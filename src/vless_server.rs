@@ -42,12 +42,31 @@ pub async fn read_request<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
-    let mut cmd = [0u8; 3];
+    let mut cmd = [0u8; 1];
     stream.read_exact(&mut cmd).await?;
-    if cmd[0] != 1 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "vless: only tcp is supported"));
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("SDBG addon_len={addon_len} cmd={cmd:?}");
     }
-    let port = u16::from_be_bytes([cmd[1], cmd[2]]);
+    if cmd[0] == 3 {
+        // Command mux carries no port/address; the dispatcher is `v1.mux.cool`.
+        let mut user = [0u8; 16];
+        user.copy_from_slice(&head[1..17]);
+        return Ok(Request {
+            uuid: user,
+            target: crate::mux::MUX_COOL_HOST.to_string(),
+            port: crate::mux::MUX_COOL_PORT,
+            flow,
+        });
+    }
+    if cmd[0] == 2 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "vless: udp not implemented"));
+    }
+    if cmd[0] != 1 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "vless: bad command"));
+    }
+    let mut port_bytes = [0u8; 2];
+    stream.read_exact(&mut port_bytes).await?;
+    let port = u16::from_be_bytes(port_bytes);
 
     let mut atyp = [0u8; 1];
     stream.read_exact(&mut atyp).await?;
@@ -156,7 +175,7 @@ fn parse_addon_flow(addon: &[u8]) -> Option<String> {
     None
 }
 
-pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     users: &[[u8; 16]],
 ) -> io::Result<()> {
@@ -173,6 +192,12 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         crate::vision::UnpadReader::raw(stream)
     };
+
+    if req.target == crate::mux::MUX_COOL_HOST {
+        stream.write_all(&[0u8, 0u8]).await?;
+        stream.flush().await?;
+        return crate::mux::serve(stream).await;
+    }
 
     let addr: SocketAddr = format!("{}:{}", req.target, req.port)
         .parse()

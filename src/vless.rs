@@ -19,6 +19,29 @@ fn encode_addr(host: &str) -> Vec<u8> {
     out
 }
 
+/// VLESS mux request: version 0 + uuid + empty addons + command 3, no address.
+pub async fn write_mux_request<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    uuid: &[u8; 16],
+    flow: Option<&str>,
+) -> io::Result<()> {
+    let mut header = Vec::with_capacity(24);
+    header.push(0u8);
+    header.extend_from_slice(uuid);
+    match flow {
+        Some(f) => {
+            header.push((2 + f.len()) as u8);
+            header.push(0x0a);
+            header.push(f.len() as u8);
+            header.extend_from_slice(f.as_bytes());
+        }
+        None => header.push(0),
+    }
+    header.push(3); // command: mux
+    w.write_all(&header).await?;
+    w.flush().await
+}
+
 pub async fn write_request<W: AsyncWrite + Unpin>(
     w: &mut W,
     uuid: &[u8; 16],

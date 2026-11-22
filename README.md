@@ -27,13 +27,15 @@
 | XHTTP `stream-up`（HTTP/1.1：POST 长 body 上行 + GET 下行，按 session 聚合） | ✅ 双向 | 同上 |
 | XHTTP h2（REALITY/TLS 之上，HTTP/2 双工） | ✅ 双向 | `src/http2.rs`，官方两端互测 200 |
 | XHTTP h3（TLS + QUIC，ALPN `h3`，支持 `pinnedPeerCertSha256`） | ✅ 双向 | `src/http3.rs`（quinn + rustls + h3），官方两端互测 200 |
+| Mux（`common/mux` MuxCool，VLESS `command=3`，帧编解码 + per-session relay） | ✅ 双向 | `src/mux.rs`，官方两端互测 200 |
 | gRPC（`network: "grpc"`/`"gun"`，h2c 与 TLS/REALITY 之上，`/<service>/Tun` + Hunk 帧 + trailers） | ✅ 双向 | `src/grpc.rs`，官方两端互测 200 |
-| XHTTP 的 `xmux` / `xpadding` 全量语义（obfs/header/cookie 位置） | ⬜ 未实现 | 后续 |
+| VLESS UDP / SOCKS5 UDP ASSOCIATE | ⬜ 未实现 | 后续 |
+| XHTTP 剩余配置项（`scMaxEachPostBytes`、`scMinPostsIntervalMs`、`xmux` 等） | ⬜ 未实现 | 后续 |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-51 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
+53 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -56,6 +58,7 @@
 | XHTTP 自定义 placement（全部 cookie + `repeat-x` padding） | RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP `uplinkDataPlacement=header` + `uplinkHTTPMethod=GET` | RX↔GOp、GOp↔RX | 200 / 27 B |
 | mKCP（`header: none`） | RX↔GOp、GOp↔RX | 200 / 27 B |
+| Mux（`common/mux` MuxCool，VLESS `command=3`） | RX↔GOp、GOp↔RX | 200 / 27 B |
 
 额外验证：
 
@@ -100,6 +103,21 @@ ack 17 B + N×4、cmd 16 B 三种段格式；发送窗口（`snd_nxt`/`snd_una`�
 服务端一条 UDP socket 上按 `(peer, conv)` 分流到各自 `KcpConn`，客户端用
 connected UDP socket。当前对拍用 `header: none`；官方 26.11.9 已把老的
 `fec` 配置整体移除，故无 FEC 可移植（README 的 `已知限制` 同步注明）。
+
+## Mux（`src/mux.rs`）
+
+按官方 `common/mux`（MuxCool）移植。帧格式 `[meta_len u16][session u16][status u8][option u8]`，
+`New` 帧追加 `[network u8][port u16][addr_type+addr]`（官方地址解析是 PortThenAddress，
+端口在前），带数据的帧再追加 `[data_len u16][data]` 且 `option |= 0x01`。
+status 1/2/3/4（New/Keep/End/KeepAlive）、option 1/2（Data/Error）照搬。
+
+关键细节：**官方 VLESS 的 mux 请求用 `command = 3`，且不带 port/address**，
+服务端把目标直接当成 `v1.mux.cool`（9527）。rxray 的 `write_mux_request` 与
+`read_request` 都按这条走；VLESS 响应头 `00 00` 必须在 mux 帧之前写/剥。
+
+客户端 `MuxClient` 每条 SOCKS 连接一个 session（首帧 New，之后 Keep，8 KiB 分块）；
+服务端 `mux::serve` 按 session 各自 spawn TCP relay、共享互斥写端，KeepAlive 丢 payload。
+对拍：官方 mux 客户端 → rxray 服务端、rxray mux 客户端 → 官方服务端双向 200。
 
 ## h2/h3 多流复用（跨栈才暴露）
 
@@ -173,8 +191,11 @@ cargo test                       # 8 个单元测试
 
 ## 路线
 
-1. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 `command=2` 之后的 splice 直通（目前 `command=2` 等价于切回 raw 透传，功能对、只剩性能）。
-2. XHTTP 的 h2/h3 `packet-up`/`stream-up`、`xmux`、`xpadding` 全量语义；KCP 传输。
-3. SOCKS5 UDP ASSOCIATE（目前只做 CONNECT）。
-4. 多 vnext / 负载均衡、Mux。
-4. 与 v2rayN 的适配器（`ECoreType.xrayRust`，`run -config {0}`），保留官方兜底。
+1. VLESS UDP / SOCKS5 UDP ASSOCIATE（目前 SOCKS5 只做 CONNECT，`command=2` 仍拒绝）。
+2. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 splice 直通（功能对、只剩性能）。
+3. XHTTP 剩余配置项（`scMaxEachPostBytes`、`scMinPostsIntervalMs`、`xmux` 等）。
+4. 多 vnext / 负载均衡、统计 API、路由、DNS。
+5. 与 v2rayN 的适配器（`ECoreType.xrayRust`，`run -config {0}`），保留官方兜底。
+
+已完成：Vision、ws、httpupgrade、XHTTP（h1.1/h2/h3，stream/packet/stream-up）、gRPC、
+REALITY（服务端 + 客户端）、xpadding/placement、mKCP、Mux。
