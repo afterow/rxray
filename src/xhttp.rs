@@ -364,6 +364,385 @@ where
     Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: Some(writer) })
 }
 
+
+async fn spawn_get_reader<R>(mut rd: R, down_tx: UnboundedSender<Vec<u8>>) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let dbg = std::env::var_os("RXRAY_DBG").is_some();
+    tokio::spawn(async move {
+        let status = match read_line(&mut rd).await {
+            Ok(s) => s,
+            Err(e) => {
+                if dbg {
+                    eprintln!("XDBG get status error: {e}");
+                }
+                return;
+            }
+        };
+        if dbg {
+            eprintln!("XDBG get status: {status}");
+        }
+        loop {
+            match read_line(&mut rd).await {
+                Ok(l) if l.is_empty() => break,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+        loop {
+            match read_chunk(&mut rd).await {
+                Ok(Some(data)) => {
+                    if down_tx.send(data).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+/// `packet-up`: uplink is one POST per chunk (fresh connection each time),
+/// downlink is a single long-lived GET.
+pub async fn connect_packet_up<S>(
+    stream: S,
+    cfg: &XhttpConfig,
+    session: &str,
+    server: &str,
+) -> io::Result<XhttpStream>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let path = format!("{}{}", cfg.normalized_path(), session);
+    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
+    let (rd, mut wr) = tokio::io::split(stream);
+    let head = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rxray\r\nAccept: */*\r\nConnection: close\r\nReferer: http://{}{}?{}\r\n\r\n",
+        path,
+        host,
+        host,
+        path,
+        padding_query()
+    );
+    wr.write_all(head.as_bytes()).await?;
+    wr.flush().await?;
+
+    let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
+    let reader = spawn_get_reader(rd, down_tx).await;
+
+    let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+    let host_for_task = host.clone();
+    let path_for_task = path.clone();
+    let server = server.to_string();
+    tokio::spawn(async move {
+        let mut seq = 0u64;
+        while let Some(chunk) = up_rx.recv().await {
+            if post_packet(&server, &host_for_task, &path_for_task, seq, &chunk).await.is_err() {
+                break;
+            }
+            seq += 1;
+        }
+    });
+
+    Ok(XhttpStream {
+        tx: Some(up_tx),
+        rx: down_rx,
+        pending: None,
+        _guard: Some(reader),
+    })
+}
+
+async fn post_packet(server: &str, host: &str, path: &str, seq: u64, body: &[u8]) -> io::Result<()> {
+    use tokio::net::TcpStream;
+    let mut tcp = TcpStream::connect(server).await?;
+    tcp.set_nodelay(true).ok();
+    tcp.write_all(packet_request(host, path, seq, body).as_bytes()).await?;
+    tcp.write_all(body).await?;
+    tcp.flush().await?;
+    let mut rd = tcp;
+    let status = read_line(&mut rd).await?;
+    if !status.contains(" 200 ") {
+        return Err(io::Error::new(io::ErrorKind::Other, format!("xhttp: packet status {status}")));
+    }
+    loop {
+        match read_line(&mut rd).await {
+            Ok(l) if l.is_empty() => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// `stream-up`: uplink is one POST with a chunked body, downlink is one GET,
+/// both keyed by the session id in the path.
+pub async fn connect_stream_up<S>(
+    stream: S,
+    cfg: &XhttpConfig,
+    session: &str,
+    server: &str,
+) -> io::Result<XhttpStream>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let path = format!("{}{}", cfg.normalized_path(), session);
+    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
+    let (_rd, mut wr) = tokio::io::split(stream);
+    let head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rxray\r\nAccept: */*\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nReferer: http://{}{}?{}\r\n\r\n",
+        path,
+        host,
+        host,
+        path,
+        padding_query()
+    );
+    wr.write_all(head.as_bytes()).await?;
+    wr.flush().await?;
+
+    // Response head is only flushed once the first body chunk arrives.
+    let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Some(chunk) = up_rx.recv().await {
+            if write_chunk(&mut wr, &chunk).await.is_err() {
+                return;
+            }
+        }
+        let _ = finish_body(&mut wr).await;
+    });
+
+    // Downlink goes on a second connection.
+    let mut down_stream = tokio::net::TcpStream::connect(server).await?;
+    down_stream.set_nodelay(true).ok();
+    let get_head = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rxray\r\nAccept: */*\r\nConnection: close\r\nReferer: http://{}{}?{}\r\n\r\n",
+        path,
+        host,
+        host,
+        path,
+        padding_query()
+    );
+    down_stream.write_all(get_head.as_bytes()).await?;
+    down_stream.flush().await?;
+    let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
+    let reader = spawn_get_reader(down_stream, down_tx).await;
+
+    Ok(XhttpStream {
+        tx: Some(up_tx),
+        rx: down_rx,
+        pending: None,
+        _guard: Some(reader),
+    })
+}
+
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::Mutex as AsyncMutex;
+
+struct Session {
+    up_tx: UnboundedSender<Vec<u8>>,
+    up_rx: AsyncMutex<Option<UnboundedReceiver<Vec<u8>>>>,
+}
+
+impl Session {
+    fn new() -> Self {
+        let (up_tx, up_rx) = unbounded_channel::<Vec<u8>>();
+        Session { up_tx, up_rx: AsyncMutex::new(Some(up_rx)) }
+    }
+
+    async fn take_rx(&self) -> Option<UnboundedReceiver<Vec<u8>>> {
+        self.up_rx.lock().await.take()
+    }
+}
+
+/// Server-side hub for XHTTP `packet-up` / `stream-up` over HTTP/1.1.
+/// Each request arrives on its own TCP connection, so the session id in the
+/// path is what glues the uplink POST(s) and the downlink GET together.
+pub struct XhttpHub {
+    path: String,
+    sessions: AsyncMutex<HashMap<String, Arc<Session>>>,
+}
+
+impl XhttpHub {
+    pub fn new(path: String) -> Self {
+        XhttpHub { path, sessions: AsyncMutex::new(HashMap::new()) }
+    }
+
+    async fn session(&self, id: &str) -> Arc<Session> {
+        let mut map = self.sessions.lock().await;
+        map.entry(id.to_string()).or_insert_with(|| Arc::new(Session::new())).clone()
+    }
+
+    /// Handle one HTTP/1.1 request. Returns the duplex stream when the request
+    /// was the downlink GET; uplink posts are fully handled in place.
+    pub async fn handle<S>(&self, stream: S) -> io::Result<Option<XhttpStream>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let request_line = read_line(&mut rd).await?;
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+
+        let mut headers: HashMap<String, String> = HashMap::new();
+        loop {
+            let line = read_line(&mut rd).await?;
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        // xray validates `x_padding` (defaults: range 100..1000, method repeat-x).
+        if !padding_valid(&headers, &target) {
+            wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
+            wr.flush().await?;
+            return Ok(None);
+        }
+
+        let path_only = target.split('?').next().unwrap_or("/");
+        if !path_only.starts_with(&self.path) {
+            wr.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await?;
+            wr.flush().await?;
+            return Ok(None);
+        }
+        let rest = &path_only[self.path.len()..];
+        let mut segs = rest.split('/').filter(|s| !s.is_empty());
+        let session_id = match segs.next() {
+            Some(v) => v.to_string(),
+            None => {
+                wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
+                wr.flush().await?;
+                return Ok(None);
+            }
+        };
+        let seq = segs.next().map(|v| v.to_string());
+
+        let dbg = std::env::var_os("RXRAY_DBG").is_some();
+        if dbg {
+            eprintln!("XDBG server {method} {path_only} seq={seq:?}");
+        }
+        let sess = self.session(&session_id).await;
+
+        if method == "POST" {
+            if seq.is_some() {
+                // packet-up: one self-contained body per request.
+                let mut body = Vec::new();
+                if let Some(len) = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
+                    body.resize(len, 0);
+                    if len > 0 {
+                        rd.read_exact(&mut body).await?;
+                    }
+                } else {
+                    while let Some(chunk) = read_chunk(&mut rd).await? {
+                        body.extend_from_slice(&chunk);
+                    }
+                }
+                if sess.up_tx.send(body).is_err() {
+                    wr.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n").await?;
+                    wr.flush().await?;
+                    return Ok(None);
+                }
+                wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n").await?;
+                wr.flush().await?;
+                return Ok(None);
+            }
+
+            // stream-up: the request body itself is the uplink.
+            wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
+            wr.flush().await?;
+            let up_tx = sess.up_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match read_chunk(&mut rd).await {
+                        Ok(Some(data)) => {
+                            if up_tx.send(data).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+            });
+            return Ok(None);
+        }
+
+        if method == "GET" {
+            let up_rx = match sess.take_rx().await {
+                Some(rx) => rx,
+                None => {
+                    wr.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n").await?;
+                    wr.flush().await?;
+                    return Ok(None);
+                }
+            };
+            wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
+            wr.flush().await?;
+            let (down_tx, mut down_rx) = unbounded_channel::<Vec<u8>>();
+            let writer = tokio::spawn(async move {
+                while let Some(chunk) = down_rx.recv().await {
+                    if write_chunk(&mut wr, &chunk).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = finish_body(&mut wr).await;
+            });
+            return Ok(Some(XhttpStream {
+                tx: Some(down_tx),
+                rx: up_rx,
+                pending: None,
+                _guard: Some(writer),
+            }));
+        }
+
+        wr.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n").await?;
+        wr.flush().await?;
+        Ok(None)
+    }
+}
+
+fn padding_valid(headers: &HashMap<String, String>, target: &str) -> bool {
+    let from_query = |q: &str| -> Option<String> {
+        q.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            if k == "x_padding" {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        })
+    };
+    let pad = headers
+        .get("referer")
+        .and_then(|r| r.split_once('?').map(|(_, q)| q.to_string()))
+        .and_then(|q| from_query(&q))
+        .or_else(|| target.split_once('?').and_then(|(_, q)| from_query(q)));
+    match pad {
+        Some(value) => {
+            let len = value.len();
+            if !(100..=1000).contains(&len) {
+                return false;
+            }
+            value.chars().all(|c| c == 'X')
+        }
+        None => false,
+    }
+}
+
+fn packet_request(host: &str, path: &str, seq: u64, body: &[u8]) -> String {
+    format!(
+        "POST {}/{seq} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: rxray\r\nAccept: */*\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\nReferer: http://{host}{path}?{}\r\n\r\n",
+        path,
+        body.len(),
+        padding_query()
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
