@@ -22,13 +22,23 @@ fn encode_addr(host: &str) -> Vec<u8> {
 pub async fn write_request<W: AsyncWrite + Unpin>(
     w: &mut W,
     uuid: &[u8; 16],
+    flow: Option<&str>,
     host: &str,
     port: u16,
 ) -> io::Result<()> {
     let mut header = Vec::with_capacity(64);
     header.push(0u8); // version: VLESS request/response version is 0
     header.extend_from_slice(uuid);
-    header.push(0); // addon length
+    match flow {
+        Some(f) => {
+            // protobuf Addons: field 1 (flow, string) = 0x0a <len> <value>
+            header.push((2 + f.len()) as u8);
+            header.push(0x0a);
+            header.push(f.len() as u8);
+            header.extend_from_slice(f.as_bytes());
+        }
+        None => header.push(0), // addon length
+    }
     header.push(1); // command: tcp
     // VLESS wire order is: cmd, port(u16), then atyp+address.
     header.extend_from_slice(&port.to_be_bytes());
