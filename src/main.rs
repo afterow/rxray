@@ -8,6 +8,7 @@ mod vless_server;
 mod vless;
 mod vision;
 mod ws;
+mod xhttp;
 
 use config::{parse_reality_privkey, parse_reality_pubkey, parse_uuid, StreamSettings, Config};
 use std::io;
@@ -23,6 +24,7 @@ enum Transport {
     Tls(tls13::Tls13Stream),
     Vision(Box<vision::UnpadReader<Transport>>),
     Ws(Box<ws::WsStream<Transport>>),
+    H2(Box<xhttp::XhttpStream>),
 }
 
 impl AsyncRead for Transport {
@@ -32,6 +34,7 @@ impl AsyncRead for Transport {
             Transport::Tls(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Vision(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Ws(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::H2(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -43,6 +46,7 @@ impl AsyncWrite for Transport {
             Transport::Tls(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Vision(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Ws(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::H2(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -52,6 +56,7 @@ impl AsyncWrite for Transport {
             Transport::Tls(s) => Pin::new(s).poll_flush(cx),
             Transport::Vision(s) => Pin::new(s).poll_flush(cx),
             Transport::Ws(s) => Pin::new(s).poll_flush(cx),
+            Transport::H2(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -61,6 +66,7 @@ impl AsyncWrite for Transport {
             Transport::Tls(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Vision(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Ws(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::H2(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -163,7 +169,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .ok_or_else(|| "vless inbound: missing streamSettings".to_string())?;
     let plain = !matches!(ss.security.as_deref(), Some("reality"));
     if let Some(net) = ss.network.as_deref() {
-        if !matches!(net, "tcp" | "raw" | "ws" | "httpupgrade") {
+        if !matches!(net, "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp") {
             return Err(format!("transport {net} not implemented"));
         }
     }
@@ -210,6 +216,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             _ => None,
         },
         httpupgrade: ss.network.as_deref() == Some("httpupgrade"),
+        xhttp: ss.network.as_deref() == Some("xhttp"),
     });
 
     let listen = format!(
@@ -235,6 +242,17 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         let users = users.clone();
         tokio::spawn(async move {
             if params.plain {
+                if params.xhttp {
+                    match xhttp::accept(socket).await {
+                        Ok(s) => {
+                            if let Err(e) = vless_server::serve(s, &users).await {
+                                eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                            }
+                        }
+                        Err(e) => eprintln!("rxray: xhttp error from {peer}: {e}"),
+                    }
+                    return;
+                }
                 let wcfg = params.ws.clone();
                 let upgrade = params.httpupgrade;
                 let serve_raw = |socket: TcpStream, wcfg: Option<ws::WsConfig>| async move {
@@ -267,6 +285,17 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             }
             match tls13_server::accept(socket, &params).await {
                 Ok(tls13_server::Accepted::Proxy(stream)) => {
+                    if params.xhttp {
+                        match xhttp::accept(stream).await {
+                            Ok(s) => {
+                                if let Err(e) = vless_server::serve(s, &users).await {
+                                    eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                                }
+                            }
+                            Err(e) => eprintln!("rxray: xhttp error from {peer}: {e}"),
+                        }
+                        return;
+                    }
                     if let Some(wcfg) = params.ws.clone() {
                         match ws::accept(stream, &wcfg).await {
                             Ok(s) => {
@@ -286,6 +315,14 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                 Err(e) => eprintln!("rxray: handshake error from {peer}: {e}"),
             }
         });
+    }
+}
+
+fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
+    xhttp::XhttpConfig {
+        path: s.and_then(|x| x.path.clone()).unwrap_or_else(|| "/".to_string()),
+        host: s.and_then(|x| x.host.clone()),
+        mode: s.and_then(|x| x.mode.clone()).unwrap_or_default(),
     }
 }
 
@@ -321,9 +358,10 @@ async fn handle(
         tls_settings: None,
         ws_settings: None,
         httpupgrade_settings: None,
+        xhttp_settings: None,
     });
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
-    if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade") {
+    if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp") {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("transport {network} not implemented"),
@@ -383,6 +421,10 @@ async fn handle(
     } else if network == "httpupgrade" {
         let wcfg = ws_cfg_from(ss.httpupgrade_settings.as_ref());
         stream = ws::connect_httpupgrade(stream, &wcfg, None).await?;
+    } else if network == "xhttp" {
+        let xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
+        let session = xhttp::random_session();
+        stream = Transport::H2(Box::new(xhttp::connect(stream, &xcfg, &session).await?));
     }
 
     if std::env::var_os("RXRAY_DBG").is_some() {

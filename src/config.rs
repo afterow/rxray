@@ -66,6 +66,16 @@ pub struct StreamSettings {
     pub ws_settings: Option<WsSettings>,
     #[serde(rename = "httpupgradeSettings")]
     pub httpupgrade_settings: Option<WsSettings>,
+    #[serde(rename = "xhttpSettings")]
+    pub xhttp_settings: Option<XhttpSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct XhttpSettings {
+    pub path: Option<String>,
+    pub host: Option<String>,
+    #[allow(dead_code)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

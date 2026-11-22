@@ -44,6 +44,8 @@ pub struct RealityServerParams {
     /// `security: "none"`: plain TCP (used by the ws transport rig).
     pub plain: bool,
     pub httpupgrade: bool,
+    /// `network: "xhttp"`: HTTP/2 stream multiplexing over the same socket.
+    pub xhttp: bool,
 }
 
 pub enum Accepted {
@@ -647,6 +649,7 @@ mod tests {
             ws: None,
             plain: false,
             httpupgrade: false,
+        xhttp: false,
         };
         let pubk = h.x25519_share.expect("share");
         let ok = try_reality_auth(&h, &params, pubk).expect("must authenticate");
@@ -663,6 +666,7 @@ mod tests {
             ws: None,
             plain: false,
             httpupgrade: false,
+        xhttp: false,
         };
         assert!(try_reality_auth(&h, &strict, h.x25519_share.expect("share")).is_none(), "wrong static key must fail");
 
@@ -677,6 +681,7 @@ mod tests {
             ws: None,
             plain: false,
             httpupgrade: false,
+        xhttp: false,
         };
         assert!(try_reality_auth(&h, &wrong_sid, h.x25519_share.expect("share")).is_none());
     }

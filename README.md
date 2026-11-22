@@ -22,7 +22,8 @@
 | Vision（`xtls-rprx-vision`） | ✅ 双向 padding 编解码：上行服务端 unpad（UUID 前缀 + 5 字节块头状态机），下行客户端 unpad；与官方 vision 客户端/服务端互通 | 双向实测 200 |
 | WebSocket（`network: "ws"`，RFC 6455 帧、掩码、ping/pong） | ✅ 双向 | `src/ws.rs`，官方两端互测 200 |
 | HTTPUpgrade（`network: "httpupgrade"`） | ✅ 双向 | 同上，握手后裸流转发 |
-| XHTTP（h2/xmux）/ gRPC / KCP | ⬜ 未实现 | 后续 |
+| XHTTP `stream-one`（HTTP/1.1，chunked 双工） | ✅ 双向 | `src/xhttp.rs`，官方两端互测 200 |
+| XHTTP h2 / packet-up / stream-up / xmux / xpadding 全量语义 | ⬜ 未实现 | 后续（h2 只在 TLS/REALITY 下才会被官方选用） |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
@@ -101,7 +102,9 @@ cargo test                       # 8 个单元测试
 * 客户端 REALITY 服务端校验已完成：证书末尾 64 字节 `HMAC-SHA512(authKey, ed25519_pub)`、`CertificateVerify`（64 空格 + `"TLS 1.3, server CertificateVerify"` + 0x00 + transcript hash）都会验，公钥配错即拒连（回落站点证书会被判为“无 ed25519 公钥”）。
 * 无普通 PKI 链校验（REALITY 不需要 CA，未知站点按上游语义回落真实站点的证书链校验失败即拒绝）。
 * `X25519MLKEM768 (0x11ec)` 已实现双向（客户端发送 + 服务端组合出共享密钥），但与官方一样只作为“混合 key share”之一上报。
-* Vision 未实现 early data / direct-copy 切换（`command=2` 后的 splice），其余 padding 语义与官方一致；XHTTP/WS/gRPC 未实现。
+* Vision 未实现 early data / direct-copy 切换（`command=2` 后的 splice），其余 padding 语义与官方一致；XHTTP 只做了 `stream-one`，h2 / packet-up / stream-up / xmux 未实现；gRPC 未实现。
+
+* XHTTP 目前只在 `security: "none"`（HTTP/1.1）下对拍。官方 `decideHTTPVersion` 的逻辑是：无 TLS/REALITY → `1.1`；有 TLS 且 ALPN 是 `h2` → `2`；REALITY → `2`。所以想跑 h2 必须挂在 TLS/REALITY 上，配置里没有强制 h2 的开关。请求必须带 `Connection: close`，否则 Go 侧会把 200 响应头一直缓冲、看起来像“服务端不回包”。
 * 无 NewSessionTicket / 会话复用 / 0-RTT。
 * `ws`/`httpupgrade` 目前只测了 `security: "none"`：官方 Xray 26.11 明确拒绝 `REALITY + ws`（"REALITY only supports RAW, XHTTP and gRPC"），真实 REALITY 组合要等 XHTTP（h2）移植后才能对齐。
 
