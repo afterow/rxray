@@ -32,6 +32,15 @@ pub struct Outbound {
     pub settings: Option<OutSettings>,
     #[serde(rename = "streamSettings")]
     pub stream_settings: Option<StreamSettings>,
+    pub mux: Option<MuxSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct MuxSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub concurrency: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

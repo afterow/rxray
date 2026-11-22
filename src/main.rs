@@ -10,6 +10,7 @@ mod vision;
 mod ws;
 mod xhttp;
 mod kcp;
+mod mux;
 mod xpadding;
 mod http2;
 mod http3;
@@ -31,6 +32,7 @@ enum Transport {
     Ws(Box<ws::WsStream<Transport>>),
     H2(Box<xhttp::XhttpStream>),
     Kcp(Box<kcp::KcpStream>),
+    Mux(Box<mux::MuxClient<Transport>>),
 }
 
 impl AsyncRead for Transport {
@@ -42,6 +44,7 @@ impl AsyncRead for Transport {
             Transport::Ws(s) => Pin::new(s).poll_read(cx, buf),
             Transport::H2(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Kcp(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Mux(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -55,6 +58,7 @@ impl AsyncWrite for Transport {
             Transport::Ws(s) => Pin::new(s).poll_write(cx, buf),
             Transport::H2(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Kcp(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Mux(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -66,6 +70,7 @@ impl AsyncWrite for Transport {
             Transport::Ws(s) => Pin::new(s).poll_flush(cx),
             Transport::H2(s) => Pin::new(s).poll_flush(cx),
             Transport::Kcp(s) => Pin::new(s).poll_flush(cx),
+            Transport::Mux(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -77,6 +82,7 @@ impl AsyncWrite for Transport {
             Transport::Ws(s) => Pin::new(s).poll_shutdown(cx),
             Transport::H2(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Kcp(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Mux(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -145,6 +151,11 @@ async fn run() -> Result<(), String> {
     let flow = user.flow.clone();
     let server = format!("{}:{}", vnext.address, vnext.port);
     let stream_settings = outbound.stream_settings.clone();
+    let mux_enabled = outbound
+        .mux
+        .as_ref()
+        .map(|m| m.enabled)
+        .unwrap_or(false);
 
     loop {
         let (mut client, req) = match socks::accept(&listener).await {
@@ -161,7 +172,7 @@ async fn run() -> Result<(), String> {
         let server = server.clone();
         let ss = stream_settings.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(&mut client, &server, &uuid, &flow, req, ss).await {
+            if let Err(e) = handle(&mut client, &server, &uuid, &flow, req, ss, mux_enabled).await {
                 eprintln!("rxray: proxy error: {e}");
                 let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             }
@@ -606,6 +617,7 @@ async fn handle(
     flow: &str,
     req: socks::Request,
     ss: Option<StreamSettings>,
+    mux_enabled: bool,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         network: Some("tcp".into()),
@@ -763,6 +775,15 @@ async fn handle(
         eprintln!("CDBG writing vless request");
     }
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
+    if mux_enabled {
+        // xray's mux: tunnel the real target through the reserved mux.cool destination.
+        let _ = mux::MUX_COOL_PORT;
+        vless::write_mux_request(&mut stream, uuid, vless_flow).await?;
+        stream = Transport::Mux(Box::new(mux::MuxClient::new(stream, mux::Target::new(&req.host, req.port))));
+        socks::reply_ok(client).await?;
+        let _ = tokio::io::copy_bidirectional(client, &mut stream).await;
+        return Ok(());
+    }
     vless::write_request(&mut stream, uuid, vless_flow, &req.host, req.port).await?;
     // Vision peers pad the first blocks of the payload; strip them on the way back.
     let vision = vless_flow.is_some();
