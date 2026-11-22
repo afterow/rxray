@@ -13,6 +13,7 @@
 | 套件 1301/1302/1303（AES-128-GCM/AES-256-GCM/ChaCha20，SHA-256/SHA-384 双 HKDF） | ✅ | `src/suite.rs`，官方客户端三种套件均 200 |
 | REALITY **客户端**（session_id 密封） | ✅ | `src/tls13.rs` |
 | REALITY **服务端**（session_id 解封校验、time window、shortId、serverName） | ✅ | `src/tls13_server.rs` |
+| REALITY **客户端校验**（证书 HMAC-SHA512 + CertificateVerify ed25519，公钥配错即拒连） | ✅ | `src/tls13.rs` |
 | REALITY **伪装证书**（rcgen 生成 ed25519 自签 DER + `HMAC-SHA512(authKey, pubkey)` 签名） | ✅ | `src/cert.rs` |
 | TLS 1.3 **服务端**（ServerHello/EE/Cert/CertVerify/Finished） | ✅ | `src/tls13_server.rs` |
 | 未通过认证的流量**回落 dest**（含纯 HTTP 探测） | ✅ | `src/tls13_server.rs` |
@@ -40,7 +41,7 @@
 额外验证：
 
 * **回落**：`dest` 指向本地 HTTP 服务，未认证/非 TLS 流量被原样转发，端口表现得像普通网站。
-* **单元测试**：`cargo test` → 8 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
+* **单元测试**：`cargo test` → 11 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
 * **复现实验台**：`testenv/`（`./run.sh up|down|test`），6 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
 
 ## 本轮修复的真实 bug（都是互通时才暴露的）
@@ -89,19 +90,22 @@ cargo test                       # 8 个单元测试
 4. **服务端 TLS ECDHE 用新生成的临时密钥**（官方 `handshake_server_tls13.go` 也是 `generateECDHEKey`，不复用 REALITY 静态私钥），认证密钥与会话密钥是两套。
 5. **伪装证书**：进程内随机 ed25519 密钥，证书由 `rcgen` 生成（`RemoteKeyPair` 适配 `ed25519-dalek`），每条连接把 DER 末尾 64 字节签名换成 `HMAC-SHA512(authKey, pubkey)`；`CertificateVerify` 用真实 ed25519 私钥签 transcript（64 个 0x20 + `"TLS 1.3, server CertificateVerify"` + 0x00 + transcript hash）。
 6. **回落**：非 TLS 首字节、解析失败、认证失败、SNI 不在白名单，都会把已读字节原样写给 `dest` 后双向 splice。
-7. VLESS addons 是 protobuf（`Addons{string flow=1}`），不是自定义 TLV；服务端只解析 flow 并记录，暂不做 padding。
+7. VLESS addons 是 protobuf（`Addons{string flow=1}`），不是自定义 TLV。
+8. Vision padding 双向实现（`src/vision.rs`）：服务端上行 unpad、客户端下行 unpad（先剥 `00 00` ack 再认 UUID 块首），`command` 0/1/2 语义齐。
 
 ## 已知限制（不藏着）
 
-* 只支持 `TLS_AES_128_GCM_SHA256 (0x1301)`，只广播这一个套件；1302（AES-256-GCM+SHA384）/1303（ChaCha20）未实现。
-* 客户端不校验服务端证书链，也未做 REALITY 的 ed25519/HMAC 校验（服务端侧已完整实现，官方客户端验证通过）。
+* 套件支持 `1301 / 1302 / 1303` 三套（服务端默认广播三套、客户端按序协商），`RXRAY_SUITE`/`RXRAY_CLIENT_SUITE` 可强制单套验证。
+* 客户端 REALITY 服务端校验已完成：证书末尾 64 字节 `HMAC-SHA512(authKey, ed25519_pub)`、`CertificateVerify`（64 空格 + `"TLS 1.3, server CertificateVerify"` + 0x00 + transcript hash）都会验，公钥配错即拒连（回落站点证书会被判为“无 ed25519 公钥”）。
+* 无普通 PKI 链校验（REALITY 不需要 CA，未知站点按上游语义回落真实站点的证书链校验失败即拒绝）。
 * `X25519MLKEM768 (0x11ec)` 已实现双向（客户端发送 + 服务端组合出共享密钥），但与官方一样只作为“混合 key share”之一上报。
 * Vision 未实现 early data / direct-copy 切换（`command=2` 后的 splice），其余 padding 语义与官方一致；XHTTP/WS/gRPC 未实现。
 * 无 NewSessionTicket / 会话复用 / 0-RTT。
 
 ## 路线
 
-1. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 splice 直通。
-2. XHTTP（h2 + xmux + packet-up/stream-up）。
-3. MLKEM768 混合 key share，兼容新版官方服务端策略。
+1. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 `command=2` 之后的 splice 直通（目前 `command=2` 等价于切回 raw 透传，功能对、只剩性能）。
+2. XHTTP（h2 + xmux + packet-up/stream-up）与 WS/gRPC 传输。
+3. SOCKS5 UDP ASSOCIATE（目前只做 CONNECT）。
+4. 多 vnext / 负载均衡、Mux。
 4. 与 v2rayN 的适配器（`ECoreType.xrayRust`，`run -config {0}`），保留官方兜底。

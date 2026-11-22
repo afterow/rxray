@@ -354,7 +354,7 @@ fn seal_reality_session_id(
     eph_secret: &StaticSecret,
     hello_zeroed: &[u8],
     session_id: &mut [u8; 32],
-) -> io::Result<()> {
+) -> io::Result<[u8; 32]> {
     let shared = eph_secret.diffie_hellman(&PublicKey::from(reality.server_pub));
     let hk = Hkdf::<Sha256>::new(Some(&random[..20]), shared.as_bytes());
     let mut auth_key = [0u8; 32];
@@ -379,7 +379,76 @@ fn seal_reality_session_id(
         .encrypt(nonce, Payload { msg: &session_id[..16], aad: hello_zeroed })
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "reality: seal"))?;
     session_id.copy_from_slice(&sealed[..32]);
-    Ok(())
+    Ok(auth_key)
+}
+
+/// Authenticate the REALITY server from its camouflage certificate.
+///
+/// Upstream overwrites the certificate's trailing signature field with
+/// `HMAC-SHA512(authKey, ed25519_pubkey)`; recomputing it is the whole point of
+/// not needing a CA. Returns the certificate's ed25519 public key.
+fn verify_reality_cert(auth_key: &[u8; 32], der: &[u8]) -> io::Result<[u8; 32]> {
+    fn bad(msg: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+    }
+    if der.len() < 64 + 32 {
+        return Err(bad("reality: certificate too short"));
+    }
+    // SPKI of ed25519: OID 1.3.101.112 (06 03 2b 65 70) then 03 21 00 <32 bytes>.
+    let oid: [u8; 5] = [0x06, 0x03, 0x2b, 0x65, 0x70];
+    let mut pubkey = None;
+    for i in 0..der.len().saturating_sub(5) {
+        if der[i..i + 5] == oid {
+            let p = i + 5;
+            if der.len() >= p + 37 && der[p..p + 3] == [0x03, 0x21, 0x00] {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&der[p + 3..p + 35]);
+                pubkey = Some(k);
+                break;
+            }
+        }
+    }
+    let pubkey = pubkey.ok_or_else(|| bad("reality: no ed25519 key in certificate"))?;
+
+    let mut mac = <Hmac<sha2::Sha512> as Mac>::new_from_slice(auth_key).expect("hmac key");
+    mac.update(&pubkey);
+    let expect = mac.finalize().into_bytes();
+    if expect[..] != der[der.len() - 64..] {
+        return Err(bad("reality: server certificate is not ours (auth HMAC mismatch)"));
+    }
+    Ok(pubkey)
+}
+
+/// Check the CertificateVerify signature with the REALITY certificate key.
+fn verify_certificate_verify(
+    pubkey: &[u8; 32],
+    body: &[u8],
+    transcript_hash: &[u8],
+) -> io::Result<()> {
+    fn bad(msg: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
+    }
+    if body.len() < 4 {
+        return Err(bad("reality: short certificate verify"));
+    }
+    let scheme = u16::from_be_bytes([body[0], body[1]]);
+    let sig_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+    if scheme != 0x0807 || body.len() < 4 + sig_len {
+        return Err(bad("reality: unexpected certificate verify scheme"));
+    }
+    let sig = ed25519_dalek::Signature::from_slice(&body[4..4 + sig_len])
+        .map_err(|_| bad("reality: bad ed25519 signature"))?;
+    // RFC 8446 §4.4.3: Ed25519 signs
+    //   64 spaces + "TLS 1.3, server CertificateVerify" + 0x00 + Transcript-Hash
+    let mut signed = Vec::with_capacity(64 + 33 + 1 + 32);
+    signed.extend_from_slice(&[0x20u8; 64]);
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    signed.push(0);
+    signed.extend_from_slice(transcript_hash);
+    let key = ed25519_dalek::VerifyingKey::from_bytes(pubkey)
+        .map_err(|_| bad("reality: bad ed25519 pubkey"))?;
+    key.verify_strict(&signed, &sig)
+        .map_err(|_| bad("reality: certificate verify mismatch"))
 }
 
 fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
@@ -423,6 +492,8 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
 
 pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityClient>) -> io::Result<Tls13Stream> {
     let mut rng = OsRng;
+    let mut reality_auth_key = [0u8; 32];
+    let mut reality_cert_key: Option<[u8; 32]> = None;
     let mut random = [0u8; 32];
     rng.fill_bytes(&mut random);
     let eph_secret = StaticSecret::random_from_rng(OsRng);
@@ -441,7 +512,7 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
     );
     let mut session_id = [0u8; 32];
     if let Some(ref r) = reality {
-        seal_reality_session_id(r, &random, &eph_secret, &hello, &mut session_id)?;
+        reality_auth_key = seal_reality_session_id(r, &random, &eph_secret, &hello, &mut session_id)?;
     } else {
         let mut sid = [0u8; 32];
         rng.fill_bytes(&mut sid);
@@ -594,6 +665,46 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
                 }
                 transcript.extend_from_slice(&msg);
                 server_finished = true;
+            } else if mt == 11 {
+                // Certificate: context(0) + uint24 list len, entries are
+                // uint24 der len, der, uint16 extensions len.
+                let body = &msg[4..];
+                if body.len() < 4 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: short certificate"));
+                }
+                let list_len = ((body[1] as usize) << 16) | ((body[2] as usize) << 8) | body[3] as usize;
+                let end = (4 + list_len).min(body.len());
+                let mut off = 4;
+                let mut leaf = None;
+                while off + 3 <= end {
+                    let l = ((body[off] as usize) << 16) | ((body[off + 1] as usize) << 8) | body[off + 2] as usize;
+                    off += 3;
+                    if off + l > end {
+                        break;
+                    }
+                    if leaf.is_none() {
+                        leaf = Some(body[off..off + l].to_vec());
+                    }
+                    off += l + 2; // entry extensions
+                }
+                let leaf = leaf.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "reality: empty certificate list")
+                })?;
+                reality_cert_key = Some(verify_reality_cert(&reality_auth_key, &leaf)?);
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    eprintln!("CDBG reality server cert authenticated");
+                }
+                transcript.extend_from_slice(&msg);
+            } else if mt == 15 {
+                let key = reality_cert_key.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "reality: certificate verify before certificate")
+                })?;
+                let th_before = suite.transcript_hash(&transcript);
+                verify_certificate_verify(&key, &msg[4..], &th_before)?;
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    eprintln!("CDBG reality certificate verify ok");
+                }
+                transcript.extend_from_slice(&msg);
             } else {
                 transcript.extend_from_slice(&msg);
             }
@@ -604,6 +715,12 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
         }
     }
 
+    if reality_cert_key.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reality: server never presented a verifiable certificate",
+        ));
+    }
     let derived2 = suite.expand_label(&hs_secret, "derived", &empty_th, hl);
     let master = suite.hkdf_extract(&derived2, &zeros);
     let th_app = suite.transcript_hash(&transcript);
