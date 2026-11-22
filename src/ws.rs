@@ -1,0 +1,551 @@
+//! WebSocket transport (RFC 6455) for `network: "ws"`, mirroring xray-core's
+//! `transport/internet/websocket`: an HTTP/1.1 Upgrade first, then frames carry
+//! the VLESS payload. Client frames are masked, server frames are not; ping is
+//! answered with pong so Xray's heartbeat (`wsSettings.heartbeatPeriod`) stays
+//! happy.
+
+use std::collections::VecDeque;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+#[derive(Debug, Clone, Default)]
+pub struct WsConfig {
+    pub path: String,
+    pub host: Option<String>,
+    pub headers: Vec<(String, String)>,
+}
+
+impl WsConfig {
+    pub fn path_or_default(&self) -> String {
+        if self.path.is_empty() {
+            "/".to_string()
+        } else {
+            self.path.clone()
+        }
+    }
+}
+
+/// Minimal SHA-1 (only used for the `Sec-WebSocket-Accept` handshake value).
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for (i, c) in block.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 3) / 3 * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn accept_key(key: &str) -> String {
+    let mut data = key.as_bytes().to_vec();
+    data.extend_from_slice(GUID.as_bytes());
+    base64(&sha1(&data))
+}
+
+fn rand_key() -> String {
+    use rand::RngCore;
+    let mut buf = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    base64(&buf)
+}
+
+async fn read_http_head<S: AsyncRead + Unpin>(s: &mut S) -> io::Result<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ws: eof in handshake"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(String::from_utf8_lossy(&buf).to_string());
+        }
+        if buf.len() > 16 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "ws: handshake too large"));
+        }
+    }
+}
+
+fn header_value(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim().to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Perform the client-side Upgrade on an already-established (possibly TLS) stream.
+pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    cfg: &WsConfig,
+) -> io::Result<WsStream<S>> {
+    let key = rand_key();
+    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
+    let mut req = String::new();
+    req.push_str(&format!("GET {} HTTP/1.1\r\n", cfg.path_or_default()));
+    req.push_str(&format!("Host: {host}\r\n"));
+    req.push_str("Upgrade: websocket\r\n");
+    req.push_str("Connection: Upgrade\r\n");
+    req.push_str(&format!("Sec-WebSocket-Key: {key}\r\n"));
+    req.push_str("Sec-WebSocket-Version: 13\r\n");
+    for (k, v) in &cfg.headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let head = read_http_head(&mut stream).await?;
+    let status = head.lines().next().unwrap_or("");
+    if !status.contains("101") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("ws: upgrade rejected ({status})"),
+        ));
+    }
+    match header_value(&head, "sec-websocket-accept") {
+        Some(v) if v == accept_key(&key) => {}
+        Some(v) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("ws: bad accept key {v}"),
+            ))
+        }
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ws: missing accept key",
+            ))
+        }
+    }
+    Ok(WsStream::new(stream, true))
+}
+
+/// Answer an incoming Upgrade request.
+pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    _cfg: &WsConfig,
+) -> io::Result<WsStream<S>> {
+    let head = read_http_head(&mut stream).await?;
+    let key = header_value(&head, "sec-websocket-key").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "ws: request without key")
+    })?;
+    let upgrade = header_value(&head, "upgrade").unwrap_or_default();
+    if !upgrade.eq_ignore_ascii_case("websocket") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ws: not an upgrade request",
+        ));
+    }
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        accept_key(&key)
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(WsStream::new(stream, false))
+}
+
+/// `network: "httpupgrade"`: same Upgrade handshake as ws, but the body is
+/// plain byte stream (no frames), so this only returns after the 101.
+pub async fn connect_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    cfg: &WsConfig,
+    early_data: Option<&[u8]>,
+) -> io::Result<S> {
+    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
+    let mut req = String::new();
+    req.push_str(&format!("GET {} HTTP/1.1\r\n", cfg.path_or_default()));
+    req.push_str(&format!("Host: {host}\r\n"));
+    req.push_str("Upgrade: websocket\r\n");
+    req.push_str("Connection: Upgrade\r\n");
+    if let Some(ed) = early_data {
+        // Xray encodes early data as base64url into Sec-WebSocket-Protocol.
+        req.push_str(&format!("Sec-WebSocket-Protocol: {}\r\n", base64url(ed)));
+    }
+    for (k, v) in &cfg.headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+    let head = read_http_head(&mut stream).await?;
+    let status = head.lines().next().unwrap_or("");
+    if !status.contains("101") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("httpupgrade: rejected ({status})"),
+        ));
+    }
+    Ok(stream)
+}
+
+pub async fn accept_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> io::Result<S> {
+    let head = read_http_head(&mut stream).await?;
+    let upgrade = header_value(&head, "upgrade").unwrap_or_default();
+    if !upgrade.eq_ignore_ascii_case("websocket") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "httpupgrade: not an upgrade request",
+        ));
+    }
+    stream
+        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+        .await?;
+    stream.flush().await?;
+    Ok(stream)
+}
+
+fn base64url(data: &[u8]) -> String {
+    base64(data)
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+struct FrameState {
+    opcode: u8,
+    masked: bool,
+    need: usize,
+    mask: Option<[u8; 4]>,
+    payload: Vec<u8>,
+}
+
+pub struct WsStream<S> {
+    inner: S,
+    mask_writes: bool,
+    inbuf: Vec<u8>,
+    frame: Option<FrameState>,
+    pending: VecDeque<u8>,
+    /// Fragmented data accumulated across continuation frames.
+    partial: Vec<u8>,
+    pong: Option<Vec<u8>>,
+}
+
+impl<S> WsStream<S> {
+    fn new(inner: S, mask_writes: bool) -> Self {
+        Self {
+            inner,
+            mask_writes,
+            inbuf: Vec::new(),
+            frame: None,
+            pending: VecDeque::new(),
+            partial: Vec::new(),
+            pong: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+}
+
+fn frame_bytes(mask: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x80 | opcode);
+    if payload.len() < 126 {
+        out.push((if mask { 0x80 } else { 0 }) | payload.len() as u8);
+    } else if payload.len() <= 0xffff {
+        out.push((if mask { 0x80 } else { 0 }) | 126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push((if mask { 0x80 } else { 0 }) | 127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    if mask {
+        let key = [0x12u8, 0x34, 0x56, 0x78];
+        out.extend_from_slice(&key);
+        out.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i % 4]));
+    } else {
+        out.extend_from_slice(payload);
+    }
+    out
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WsStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if !self.pending.is_empty() {
+                let take = self.pending.len().min(buf.remaining());
+                for _ in 0..take {
+                    if let Some(b) = self.pending.pop_front() {
+                        buf.put_slice(&[b]);
+                    }
+                }
+                return Poll::Ready(Ok(()));
+            }
+            // Try to finish a frame from the buffer we already have.
+            let mut progressed = false;
+            loop {
+                if self.frame.is_none() {
+                    if self.inbuf.len() < 2 {
+                        break;
+                    }
+                    let b0 = self.inbuf[0];
+                    let b1 = self.inbuf[1];
+                    let masked = b1 & 0x80 != 0;
+                    let len7 = (b1 & 0x7f) as usize;
+                    let (len, hdr, extra) = if len7 < 126 {
+                        (len7, 2usize, 0usize)
+                    } else if len7 == 126 {
+                        if self.inbuf.len() < 4 {
+                            break;
+                        }
+                        (u16::from_be_bytes([self.inbuf[2], self.inbuf[3]]) as usize, 4, 0)
+                    } else {
+                        if self.inbuf.len() < 10 {
+                            break;
+                        }
+                        let mut l = [0u8; 8];
+                        l.copy_from_slice(&self.inbuf[2..10]);
+                        (u64::from_be_bytes(l) as usize, 10, 0)
+                    };
+                    let mask_len = if masked { 4 } else { 0 };
+                    if self.inbuf.len() < hdr + extra + mask_len {
+                        break;
+                    }
+                    let mut off = hdr + extra;
+                    let mask = if masked {
+                        let m = [
+                            self.inbuf[off],
+                            self.inbuf[off + 1],
+                            self.inbuf[off + 2],
+                            self.inbuf[off + 3],
+                        ];
+                        off += 4;
+                        Some(m)
+                    } else {
+                        None
+                    };
+                    let opcode = b0 & 0x0f;
+                    self.inbuf.drain(..off);
+                    self.frame = Some(FrameState {
+                        opcode,
+                        masked,
+                        need: len,
+                        mask,
+                        payload: Vec::with_capacity(len.min(1 << 20)),
+                    });
+                    progressed = true;
+                }
+                let need = match self.frame.as_ref() {
+                    Some(f) => f.need,
+                    None => break,
+                };
+                let avail = self.inbuf.len().min(need);
+                if avail > 0 {
+                    let chunk: Vec<u8> = self.inbuf.drain(..avail).collect();
+                    let f = self.frame.as_mut().unwrap();
+                    let mask = f.mask;
+                    if f.masked {
+                        let key = mask.unwrap_or([0; 4]);
+                        let base = f.payload.len();
+                        f.payload
+                            .extend(chunk.iter().enumerate().map(|(i, b)| b ^ key[(base + i) % 4]));
+                    } else {
+                        f.payload.extend_from_slice(&chunk);
+                    }
+                    f.need -= avail;
+                    progressed = true;
+                }
+                let done = matches!(self.frame.as_ref(), Some(f) if f.need == 0);
+                if !done {
+                    break;
+                }
+                let f = self.frame.take().unwrap();
+                match f.opcode {
+                    0x0 | 0x1 | 0x2 => {
+                        self.partial.extend_from_slice(&f.payload);
+                        // Single-frame payloads are the common case; without FIN bookkeeping
+                        // we flush what we have, which matches how Xray writes VLESS data.
+                        let data: Vec<u8> = std::mem::take(&mut self.partial);
+                        self.pending.extend(data);
+                    }
+                    0x8 => return Poll::Ready(Ok(())), // close
+                    0x9 => {
+                        self.pong = Some(frame_bytes(self.mask_writes, 0xA, &f.payload));
+                    }
+                    _ => {}
+                }
+                progressed = true;
+            }
+
+            if !self.pending.is_empty() {
+                continue;
+            }
+            if !progressed && self.inbuf.len() < 2 {
+                // fall through to read more
+            }
+            let mut chunk = [0u8; 16 * 1024];
+            let mut rb = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    if rb.filled().is_empty() {
+                        return Poll::Ready(Ok(())); // EOF
+                    }
+                    self.inbuf.extend_from_slice(rb.filled());
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let frame = frame_bytes(self.mask_writes, 0x2, buf);
+        let pong = self.pong.take();
+        let this = self.get_mut();
+        let mut wrote = 0usize;
+        if let Some(p) = pong {
+            match Pin::new(&mut this.inner).poll_write(cx, &p) {
+                Poll::Pending => {
+                    this.pong = Some(p);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(n)) if n < p.len() => {
+                    this.pong = Some(p[n..].to_vec());
+                    return Poll::Ready(Ok(0));
+                }
+                Poll::Ready(Ok(_)) => {}
+            }
+        }
+        loop {
+            match Pin::new(&mut this.inner).poll_write(cx, &frame[wrote..]) {
+                Poll::Pending => {
+                    if wrote == 0 {
+                        return Poll::Pending;
+                    }
+                    break;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(n)) => {
+                    wrote += n;
+                    if wrote >= frame.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = Pin::new(&mut this.inner).poll_flush(cx);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let close = frame_bytes(self.mask_writes, 0x8, &[]);
+        let inner = &mut self.inner;
+        let _ = Pin::new(inner).poll_write(cx, &close);
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_key_matches_rfc_example() {
+        // RFC 6455 §1.3 example key/accept pair.
+        assert_eq!(
+            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn base64_roundtrip_known_values() {
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn frame_has_mask_when_asked() {
+        let f = frame_bytes(true, 0x2, b"abc");
+        assert_eq!(f[1] & 0x80, 0x80);
+        assert_eq!(f.len(), 2 + 4 + 3);
+        let un = frame_bytes(false, 0x2, b"abc");
+        assert_eq!(un[1] & 0x80, 0);
+        assert_eq!(un.len(), 5);
+    }
+}

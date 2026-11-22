@@ -7,6 +7,7 @@ mod tls13_server;
 mod vless_server;
 mod vless;
 mod vision;
+mod ws;
 
 use config::{parse_reality_privkey, parse_reality_pubkey, parse_uuid, StreamSettings, Config};
 use std::io;
@@ -21,6 +22,7 @@ enum Transport {
     Tcp(TcpStream),
     Tls(tls13::Tls13Stream),
     Vision(Box<vision::UnpadReader<Transport>>),
+    Ws(Box<ws::WsStream<Transport>>),
 }
 
 impl AsyncRead for Transport {
@@ -29,6 +31,7 @@ impl AsyncRead for Transport {
             Transport::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Tls(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Vision(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Ws(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -39,6 +42,7 @@ impl AsyncWrite for Transport {
             Transport::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Tls(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Vision(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Ws(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -47,6 +51,7 @@ impl AsyncWrite for Transport {
             Transport::Tcp(s) => Pin::new(s).poll_flush(cx),
             Transport::Tls(s) => Pin::new(s).poll_flush(cx),
             Transport::Vision(s) => Pin::new(s).poll_flush(cx),
+            Transport::Ws(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -55,6 +60,7 @@ impl AsyncWrite for Transport {
             Transport::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Tls(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Vision(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Ws(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -155,27 +161,24 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .stream_settings
         .as_ref()
         .ok_or_else(|| "vless inbound: missing streamSettings".to_string())?;
-    let rs = ss
-        .reality_settings
-        .as_ref()
-        .ok_or_else(|| "vless inbound: only reality transport is implemented".to_string())?;
+    let plain = !matches!(ss.security.as_deref(), Some("reality"));
     if let Some(net) = ss.network.as_deref() {
-        if net != "tcp" && net != "raw" {
+        if !matches!(net, "tcp" | "raw" | "ws" | "httpupgrade") {
             return Err(format!("transport {net} not implemented"));
         }
     }
 
-    let private_key = StaticSecret::from(parse_reality_privkey(
-        rs.private_key
-            .as_deref()
-            .ok_or_else(|| "realitySettings.privateKey is required".to_string())?,
-    )?);
+    let rs = ss.reality_settings.as_ref();
+    let private_key = match rs.and_then(|r| r.private_key.as_deref()) {
+        Some(k) => StaticSecret::from(parse_reality_privkey(k)?),
+        None if plain => StaticSecret::random_from_rng(rand::rngs::OsRng),
+        None => return Err("realitySettings.privateKey is required".to_string()),
+    };
 
     let dest = rs
-        .dest
-        .clone()
+        .and_then(|r| r.dest.clone())
         .or_else(|| inbound.settings.as_ref().and_then(|s| s.dest.clone()))
-        .ok_or_else(|| "realitySettings.dest is required".to_string())?;
+        .unwrap_or_else(|| "127.0.0.1:1".to_string());
 
     let users: Vec<[u8; 16]> = inbound
         .settings
@@ -187,7 +190,8 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
     }
 
     let short_ids: Vec<Vec<u8>> = rs
-        .short_ids
+        .map(|r| r.short_ids.as_slice())
+        .unwrap_or(&[])
         .iter()
         .filter_map(|s| hex::decode(s).ok())
         .collect();
@@ -195,10 +199,17 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
     let params = Arc::new(tls13_server::RealityServerParams {
         private_key,
         short_ids,
-        server_names: rs.server_names.clone(),
+        server_names: rs.map(|r| r.server_names.clone()).unwrap_or_default(),
         dest: dest.clone(),
-        max_time_diff_secs: rs.max_time_diff,
+        max_time_diff_secs: rs.map(|r| r.max_time_diff).unwrap_or(0),
         cert,
+        plain,
+        ws: match ss.network.as_deref() {
+            Some("ws") => Some(ws_cfg_from(ss.ws_settings.as_ref())),
+            Some("httpupgrade") => Some(ws::WsConfig::default()),
+            _ => None,
+        },
+        httpupgrade: ss.network.as_deref() == Some("httpupgrade"),
     });
 
     let listen = format!(
@@ -223,8 +234,50 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         let params = params.clone();
         let users = users.clone();
         tokio::spawn(async move {
+            if params.plain {
+                let wcfg = params.ws.clone();
+                let upgrade = params.httpupgrade;
+                let serve_raw = |socket: TcpStream, wcfg: Option<ws::WsConfig>| async move {
+                    match wcfg {
+                        Some(_cfg) if upgrade => match ws::accept_httpupgrade(socket).await {
+                            Ok(s) => {
+                                if let Err(e) = vless_server::serve(s, &users).await {
+                                    eprintln!("rxray: vless error from {peer}: {e}");
+                                }
+                            }
+                            Err(e) => eprintln!("rxray: httpupgrade error from {peer}: {e}"),
+                        },
+                        Some(cfg) => match ws::accept(socket, &cfg).await {
+                            Ok(s) => {
+                                if let Err(e) = vless_server::serve(s, &users).await {
+                                    eprintln!("rxray: vless error from {peer}: {e}");
+                                }
+                            }
+                            Err(e) => eprintln!("rxray: ws handshake error from {peer}: {e}"),
+                        },
+                        None => {
+                            if let Err(e) = vless_server::serve(socket, &users).await {
+                                eprintln!("rxray: vless error from {peer}: {e}");
+                            }
+                        }
+                    }
+                };
+                serve_raw(socket, wcfg).await;
+                return;
+            }
             match tls13_server::accept(socket, &params).await {
                 Ok(tls13_server::Accepted::Proxy(stream)) => {
+                    if let Some(wcfg) = params.ws.clone() {
+                        match ws::accept(stream, &wcfg).await {
+                            Ok(s) => {
+                                if let Err(e) = vless_server::serve(s, &users).await {
+                                    eprintln!("rxray: vless error from {peer}: {e}");
+                                }
+                            }
+                            Err(e) => eprintln!("rxray: ws handshake error from {peer}: {e}"),
+                        }
+                        return;
+                    }
                     if let Err(e) = vless_server::serve(stream, &users).await {
                         eprintln!("rxray: vless error from {peer}: {e}");
                     }
@@ -234,6 +287,20 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             }
         });
     }
+}
+
+fn ws_cfg_from(w: Option<&config::WsSettings>) -> ws::WsConfig {
+    let mut cfg = ws::WsConfig::default();
+    if let Some(w) = w {
+        if let Some(p) = &w.path {
+            cfg.path = p.clone();
+        }
+        cfg.host = w.host.clone();
+        for (k, v) in &w.headers {
+            cfg.headers.push((k.clone(), v.clone()));
+        }
+    }
+    cfg
 }
 
 async fn handle(
@@ -252,9 +319,11 @@ async fn handle(
         security: None,
         reality_settings: None,
         tls_settings: None,
+        ws_settings: None,
+        httpupgrade_settings: None,
     });
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
-    if network != "tcp" && network != "raw" {
+    if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade") {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("transport {network} not implemented"),
@@ -269,7 +338,7 @@ async fn handle(
         .or_else(|| ss.tls_settings.as_ref().and_then(|t| t.server_name.clone()))
         .unwrap_or_else(|| server.split(':').next().unwrap_or("localhost").to_string());
 
-    let mut stream: Transport = match security.as_str() {
+    let stream: Transport = match security.as_str() {
         "reality" => {
             let rs = ss
                 .reality_settings
@@ -306,6 +375,15 @@ async fn handle(
             ))
         }
     };
+
+    let mut stream: Transport = stream;
+    if network == "ws" {
+        let wcfg = ws_cfg_from(ss.ws_settings.as_ref());
+        stream = Transport::Ws(Box::new(ws::connect(stream, &wcfg).await?));
+    } else if network == "httpupgrade" {
+        let wcfg = ws_cfg_from(ss.httpupgrade_settings.as_ref());
+        stream = ws::connect_httpupgrade(stream, &wcfg, None).await?;
+    }
 
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("CDBG writing vless request");

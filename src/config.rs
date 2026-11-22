@@ -62,6 +62,18 @@ pub struct StreamSettings {
     pub reality_settings: Option<RealitySettings>,
     #[serde(rename = "tlsSettings")]
     pub tls_settings: Option<TlsSettings>,
+    #[serde(rename = "wsSettings")]
+    pub ws_settings: Option<WsSettings>,
+    #[serde(rename = "httpupgradeSettings")]
+    pub httpupgrade_settings: Option<WsSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct WsSettings {
+    pub path: Option<String>,
+    pub host: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
