@@ -74,8 +74,9 @@ pub struct StreamSettings {
 pub struct XhttpSettings {
     pub path: Option<String>,
     pub host: Option<String>,
-    #[allow(dead_code)]
     pub mode: Option<String>,
+    #[serde(rename = "httpVersion")]
+    pub http_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

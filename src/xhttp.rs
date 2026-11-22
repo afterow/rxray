@@ -22,6 +22,8 @@ pub struct XhttpConfig {
     /// `mode` from `xhttpSettings`; `stream-one` keeps the session out of the path
     /// and uses the single POST response body as the downlink.
     pub mode: String,
+    /// `httpVersion` from `xhttpSettings` ("2" / "3"); empty means HTTP/1.1.
+    pub http_version: String,
 }
 
 impl XhttpConfig {
@@ -123,6 +125,16 @@ pub struct XhttpStream {
     pending: Option<Vec<u8>>,
     /// Server side: keeps the writer task alive while the stream runs.
     _guard: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl XhttpStream {
+    pub(crate) fn from_parts(
+        tx: Option<UnboundedSender<Vec<u8>>>,
+        rx: UnboundedReceiver<Vec<u8>>,
+        guard: Option<tokio::task::JoinHandle<()>>,
+    ) -> Self {
+        XhttpStream { tx, rx, pending: None, _guard: guard }
+    }
 }
 
 impl Drop for XhttpStream {
@@ -359,17 +371,17 @@ mod tests {
 
     #[test]
     fn path_normalisation_matches_xray() {
-        let c = XhttpConfig { path: String::new(), host: None, mode: String::new() };
+        let c = XhttpConfig { path: String::new(), host: None, mode: String::new(), http_version: String::new() };
         assert_eq!(c.normalized_path(), "/");
-        let c = XhttpConfig { path: "x/".into(), host: None, mode: String::new() };
+        let c = XhttpConfig { path: "x/".into(), host: None, mode: String::new(), http_version: String::new() };
         assert_eq!(c.normalized_path(), "/x/");
-        let c = XhttpConfig { path: "/x?ed=2048".into(), host: None, mode: String::new() };
+        let c = XhttpConfig { path: "/x?ed=2048".into(), host: None, mode: String::new(), http_version: String::new() };
         assert_eq!(c.normalized_path(), "/x/");
     }
 
     #[test]
     fn session_adds_a_path_segment() {
-        let c = XhttpConfig { path: "/x".into(), host: None, mode: String::new() };
+        let c = XhttpConfig { path: "/x".into(), host: None, mode: String::new(), http_version: String::new() };
         assert_eq!(format!("{}{}", c.normalized_path(), "abc"), "/x/abc");
     }
 
@@ -387,7 +399,7 @@ mod tests {
             s.flush().await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         });
-        let cfg = XhttpConfig { path: "/x".into(), host: Some("localhost".into()), mode: String::new() };
+        let cfg = XhttpConfig { path: "/x".into(), host: Some("localhost".into()), mode: String::new(), http_version: String::new() };
         let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut c = connect(sock, &cfg, "abc").await.unwrap();
         c.write_all(b"hello").await.unwrap();
