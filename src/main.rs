@@ -279,6 +279,18 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         return Ok(());
     }
 
+    let xhttp_cfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
+    // HTTP/1.1 packet-up / stream-up share the session id via path, so they
+    // need the per-inbound session hub; h2/h3 keep the single-stream path.
+    let xhttp_hub = if ss.network.as_deref() == Some("xhttp")
+        && !xhttp_cfg.stream_one()
+        && !matches!(ss.security.as_deref(), Some("reality") | Some("tls"))
+    {
+        Some(Arc::new(xhttp::XhttpHub::new(xhttp_cfg.normalized_path())))
+    } else {
+        None
+    };
+
     let listener = TcpListener::bind(&listen)
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
@@ -295,9 +307,22 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         socket.set_nodelay(true).ok();
         let params = params.clone();
         let users = users.clone();
+        let xhttp_hub = xhttp_hub.clone();
         tokio::spawn(async move {
             if params.plain {
                 if params.xhttp {
+                    if let Some(hub) = xhttp_hub.clone() {
+                        match hub.handle(socket).await {
+                            Ok(Some(s)) => {
+                                if let Err(e) = vless_server::serve(s, &users).await {
+                                    eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => eprintln!("rxray: xhttp error from {peer}: {e}"),
+                        }
+                        return;
+                    }
                     let accepted = if params.xhttp_h2 { http2::accept(socket).await } else { xhttp::accept(socket).await };
                     match accepted {
                         Ok(s) => {
@@ -539,14 +564,21 @@ async fn handle(
             stream = Transport::H2(Box::new(grpc::connect(stream, server, &service).await?));
         } else if network == "xhttp" {
             let xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
-            // xray picks HTTP/2 whenever the transport rides on TLS/REALITY.
-            let use_h2 = xcfg.http_version == "2"
-                || (xcfg.http_version.is_empty() && matches!(ss.security.as_deref(), Some("reality") | Some("tls")));
-            let h2stream = if use_h2 {
-                http2::connect(stream, &xcfg).await?
+            let session = xhttp::random_session();
+            let h2stream = if xcfg.mode == "packet-up" {
+                xhttp::connect_packet_up(stream, &xcfg, &session, server).await?
+            } else if xcfg.mode == "stream-up" {
+                xhttp::connect_stream_up(stream, &xcfg, &session, server).await?
             } else {
-                let session = xhttp::random_session();
-                xhttp::connect(stream, &xcfg, &session).await?
+                // xray picks HTTP/2 whenever the transport rides on TLS/REALITY.
+                let use_h2 = xcfg.http_version == "2"
+                    || (xcfg.http_version.is_empty()
+                        && matches!(ss.security.as_deref(), Some("reality") | Some("tls")));
+                if use_h2 {
+                    http2::connect(stream, &xcfg).await?
+                } else {
+                    xhttp::connect(stream, &xcfg, &session).await?
+                }
             };
             stream = Transport::H2(Box::new(h2stream));
         }
