@@ -24,6 +24,7 @@ base64 = "0.22"
 hex = "0.4"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+ml-kem = "0.2"
 
 [dev-dependencies]
 x509-parser = "0.18"

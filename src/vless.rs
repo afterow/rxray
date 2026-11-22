@@ -38,6 +38,8 @@ pub async fn write_request<W: AsyncWrite + Unpin>(
     header.extend_from_slice(uuid);
     header.push(0); // addon length
     header.push(1); // command: tcp
+    // VLESS wire order is: cmd, port(u16), then atyp+address.
+    header.extend_from_slice(&port.to_be_bytes());
     header.extend_from_slice(&encode_target(host, port));
     w.write_all(&header).await?;
     w.flush().await

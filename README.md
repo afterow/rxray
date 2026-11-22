@@ -16,27 +16,39 @@
 | TLS 1.3 **服务端**（ServerHello/EE/Cert/CertVerify/Finished） | ✅ | `src/tls13_server.rs` |
 | 未通过认证的流量**回落 dest**（含纯 HTTP 探测） | ✅ | `src/tls13_server.rs` |
 | VLESS **服务端**入站 + TCP 转发 | ✅ | `src/vless_server.rs` |
+| `X25519MLKEM768 (0x11ec)` 混合 key share（双向） | ✅ | `src/tls13.rs` / `src/tls13_server.rs`，官方服务端日志 `is using X25519MLKEM768 ... true` |
 | Vision（`xtls-rprx-vision`） | △ 兼容模式：解析 addons 里的 flow，按普通 VLESS 转发（无 padding） | 实测 200 |
 | XHTTP / WS / gRPC / H2 | ⬜ 未实现 | 后续 |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
-## 互通矩阵（已实测，官方 Xray 26.11.9）
+## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-全部 `200 / 740 B`，响应体 md5 与官方客户端直连一致：`2a3f1989e72d749472433bd1c1716a77`。
+六向全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`。
 
 | # | 客户端 | 服务端 | 结果 |
 |---|---|---|---|
-| 1 | 官方 xray | 官方 xray | 200 / 740 B |
-| 2 | **rxray** | 官方 xray | 200 / 740 B |
-| 3 | 官方 xray | **rxray** | 200 / 740 B |
-| 4 | 官方 xray（flow=vision） | **rxray** | 200 / 740 B |
-| 5 | **rxray** | **rxray** | 200 / 740 B |
+| 0 | — （直连 HTTP 目标） | — | 200 / 27 B |
+| 1 | 官方 xray（vision） | 官方 xray（vision） | 200 / 27 B |
+| 2 | 官方 xray（plain nof） | 官方 xray（plain nof） | 200 / 27 B |
+| 3 | **rxray** | 官方 xray | 200 / 27 B |
+| 4 | 官方 xray | **rxray** | 200 / 27 B |
+| 5 | **rxray** | **rxray** | 200 / 27 B |
 
 额外验证：
 
-* **回落**：把 `dest` 指向本地 HTTP 服务，`curl http://127.0.0.1:24647/` 打 REALITY 端口得到 200 / 740 B —— 未认证明文流量被原样转发到 dest，端口表现得像普通网站。
-* **单元测试**：`cargo test` → 8 passed。证书结构与 HMAC 用 `x509-parser` 解析校验（不是手拼断言）；session_id 密封/解封用真实 ECDH + HKDF + AES-GCM 往返；addons 按 protobuf 编码构造。
-* 复现脚本：`scripts/interop.sh`。
+* **回落**：`dest` 指向本地 HTTP 服务，未认证/非 TLS 流量被原样转发，端口表现得像普通网站。
+* **单元测试**：`cargo test` → 8 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
+* **复现实验台**：`testenv/`（`./run.sh up|down|test`），6 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
+
+## 本轮修复的真实 bug（都是互通时才暴露的）
+
+1. `build_client_hello`：`cipher_suites` 长度字段误填成“套件个数 3”，RFC 8446 要求字节数 6，导致后续所有字段错位（官方服务端 `decode error`）。
+2. `connect`：用 `typ != 2` 判断 ServerHello，而握手记录类型实际是 22，永远报 `expected server hello`。
+3. `parse_server_hello`：`off = 2 + 32` 少跳了 4 字节手握手头，legacy_version/random 全部错位。
+4. `expand_label`：缺 HkdfLabel 的 2 字节 `length` 前缀；且对已是 PRK 的 secret 又做了一次 `Hkdf::new()` Extract（应为 `from_prk`），密钥调度与标准栈不同。
+5. 收包循环按单条 record 解析握手消息，跨 record 的 Certificate（5.9 KB）被丢弃，transcript 缺字节 → Finished 不符。
+6. **Finished 的 `verify_data` 长度写死成 12**（那是 SHA-384 的长度），SHA-256 应为 32；服务端校验与客户端发送两处都错，表现为 AEAD 全过、transcript hash 完全一致却报 `server finished mismatch`。
+7. VLESS 请求头字段顺序写成 `cmd, atyp+addr, port`，官方是 `cmd, port(u16), atyp+addr` → 服务端报 `bad address type 9`。
 
 ## 构建与运行
 
@@ -65,9 +77,9 @@ cargo test                       # 8 个单元测试
 
 ## 已知限制（不藏着）
 
-* 只支持 `TLS_AES_128_GCM_SHA256 (0x1301)`；1302/1303 拒绝。
+* 只支持 `TLS_AES_128_GCM_SHA256 (0x1301)`，只广播这一个套件；1302（AES-256-GCM+SHA384）/1303（ChaCha20）未实现。
 * 客户端不校验服务端证书链，也未做 REALITY 的 ed25519/HMAC 校验（服务端侧已完整实现，官方客户端验证通过）。
-* 不支持 `X25519MLKEM768`；新版官方服务端对高版本客户端可能要求 MLKEM key share。
+* `X25519MLKEM768 (0x11ec)` 已实现双向（客户端发送 + 服务端组合出共享密钥），但与官方一样只作为“混合 key share”之一上报。
 * Vision 未实现 padding/流控，仅兼容转发；XHTTP/WS/gRPC 未实现。
 * 无 NewSessionTicket / 会话复用 / 0-RTT。
 

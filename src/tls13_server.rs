@@ -24,6 +24,7 @@ use rand::RngCore;
 use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::cert::RealityCert;
@@ -56,6 +57,7 @@ struct ClientHello {
     alpn: Option<Vec<u8>>,
     cipher_suites: Vec<u16>,
     x25519_share: Option<[u8; 32]>,
+    mlkem_share: Option<Vec<u8>>,
 }
 
 fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
@@ -97,6 +99,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
     let mut sni = None;
     let mut alpn = None;
     let mut share = None;
+    let mut mlkem: Option<Vec<u8>> = None;
 
     while off + 4 <= end {
         let et = u16::from_be_bytes([raw[off], raw[off + 1]]);
@@ -116,10 +119,12 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
                 }
             }
             16 => {
-                // ALPN: 2-byte list length, then 1-byte length + protocol
-                if body.len() >= 3 && body[1] as usize + 2 <= body.len() {
-                    let n = body[1] as usize;
-                    alpn = Some(body[2..2 + n].to_vec());
+                // ALPN: 2-byte list length, then entries of (1-byte length + protocol)
+                if body.len() >= 3 {
+                    let n = body[2] as usize;
+                    if 3 + n <= body.len() {
+                        alpn = Some(body[3..3 + n].to_vec());
+                    }
                 }
             }
             51 => {
@@ -137,6 +142,9 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
                         s.copy_from_slice(&body[p..p + 32]);
                         share = Some(s);
                     }
+                    if group == 0x11ec && mlkem.is_none() && kl >= 32 {
+                        mlkem = Some(body[p..p + kl].to_vec());
+                    }
                     p += kl;
                 }
             }
@@ -153,6 +161,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
         alpn,
         cipher_suites,
         x25519_share: share,
+        mlkem_share: mlkem,
     })
 }
 
@@ -161,8 +170,7 @@ struct RealityAuth {
     auth_key: [u8; 32],
 }
 
-fn try_reality_auth(hello: &ClientHello, params: &RealityServerParams) -> Option<RealityAuth> {
-    let client_pub = hello.x25519_share?;
+fn try_reality_auth(hello: &ClientHello, params: &RealityServerParams, client_pub: [u8; 32]) -> Option<RealityAuth> {
     let shared = params.private_key.diffie_hellman(&PublicKey::from(client_pub));
 
     let hk = Hkdf::<Sha256>::new(Some(&hello.random[..20]), shared.as_bytes());
@@ -217,7 +225,7 @@ fn hs_message(kind: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_server_hello(hello: &ClientHello, eph_pub: &[u8; 32]) -> Vec<u8> {
+fn build_server_hello(hello: &ClientHello, group: u16, share: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(150);
     body.extend_from_slice(&[3, 3]);
     let mut random = [0u8; 32];
@@ -235,10 +243,10 @@ fn build_server_hello(hello: &ClientHello, eph_pub: &[u8; 32]) -> Vec<u8> {
     ext.extend_from_slice(&0x0304u16.to_be_bytes());
     // key_share
     ext.extend_from_slice(&51u16.to_be_bytes());
-    ext.extend_from_slice(&36u16.to_be_bytes());
-    ext.extend_from_slice(&0x001du16.to_be_bytes());
-    ext.extend_from_slice(&32u16.to_be_bytes());
-    ext.extend_from_slice(eph_pub);
+    ext.extend_from_slice(&((4 + share.len()) as u16).to_be_bytes());
+    ext.extend_from_slice(&group.to_be_bytes());
+    ext.extend_from_slice(&(share.len() as u16).to_be_bytes());
+    ext.extend_from_slice(share);
     body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
     body.extend_from_slice(&ext);
     hs_message(2, &body)
@@ -337,7 +345,20 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
         }
     };
 
-    let auth = match try_reality_auth(&hello, params) {
+    // X25519 public key of the client, either a standalone share or the tail of
+    // the X25519MLKEM768 share (upstream does exactly this).
+    let client_x25519: Option<[u8; 32]> = hello.x25519_share.or_else(|| {
+        hello.mlkem_share.as_ref().and_then(|m| {
+            if m.len() < 32 {
+                return None;
+            }
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&m[m.len() - 32..]);
+            Some(k)
+        })
+    });
+
+    let auth = match client_x25519.and_then(|k| try_reality_auth(&hello, params, k)) {
         Some(a) => a,
         None => {
             fallback(stream, &params.dest, &replayed).await?;
@@ -361,15 +382,38 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
     if !hello.cipher_suites.contains(&0x1301) {
         return Err(io::Error::new(io::ErrorKind::Other, "reality: client has no 1301"));
     }
-    let client_pub = hello
-        .x25519_share
+    let client_pub = client_x25519
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reality: no x25519 key share"))?;
 
     let eph = StaticSecret::random_from_rng(OsRng);
     let eph_pub = PublicKey::from(&eph);
-    let shared = eph.diffie_hellman(&PublicKey::from(client_pub));
+    let x25519_shared = eph.diffie_hellman(&PublicKey::from(client_pub));
 
-    let server_hello = build_server_hello(&hello, eph_pub.as_bytes());
+    // Prefer the hybrid group when the client offered X25519MLKEM768.
+    let (share_group, share_out, shared): (u16, Vec<u8>, Vec<u8>) = if let Some(ref ml) = hello.mlkem_share {
+        use ml_kem::kem::Encapsulate;
+        let ek_len = ml.len().checked_sub(32).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "reality: short mlkem share")
+        })?;
+        type Ek = <MlKem768 as KemCore>::EncapsulationKey;
+        let enc = ml_kem::Encoded::<Ek>::try_from(&ml[..ek_len])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "reality: bad mlkem key"))?;
+        let ek = Ek::from_bytes(&enc);
+        let (ct, ss) = ek
+            .encapsulate(&mut OsRng)
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "reality: mlkem encapsulate"))?;
+        let mut share_out = Vec::with_capacity(ct.len() + 32);
+        share_out.extend_from_slice(&ct[..]);
+        share_out.extend_from_slice(eph_pub.as_bytes());
+        let mut shared = Vec::with_capacity(64);
+        shared.extend_from_slice(&ss[..]);
+        shared.extend_from_slice(x25519_shared.as_bytes());
+        (0x11ec, share_out, shared)
+    } else {
+        (0x001d, eph_pub.as_bytes().to_vec(), x25519_shared.as_bytes().to_vec())
+    };
+
+    let server_hello = build_server_hello(&hello, share_group, &share_out);
     stream.write_all(&[22, 3, 3, (server_hello.len() >> 8) as u8, (server_hello.len() & 0xff) as u8]).await?;
     stream.write_all(&server_hello).await?;
     stream.flush().await?;
@@ -380,7 +424,7 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
     let zeros = [0u8; 32];
     let early = hkdf_extract(&zeros, &zeros);
     let derived = expand_label(&early, "derived", &[], 32);
-    let hs_secret = hkdf_extract(&derived, shared.as_bytes());
+    let hs_secret = hkdf_extract(&derived, &shared);
     let th = transcript_hash(&transcript);
     let client_hs = expand_label(&hs_secret, "c hs traffic", &th, 32);
     let server_hs = expand_label(&hs_secret, "s hs traffic", &th, 32);
@@ -405,13 +449,16 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
     flight.extend_from_slice(&cert_msg);
     flight.extend_from_slice(&cert_verify);
     flight.extend_from_slice(&server_fin);
-    write_record(&mut stream, &mut wkeys, &flight).await?;
+    write_record(&mut stream, &mut wkeys, 22, &flight).await?;
 
     // ---- client Finished -------------------------------------------------------
     let need = transcript_hash(&transcript);
     let mut done = false;
     while !done {
-        let plain = read_record(&mut stream, &mut rkeys).await?;
+        let (ct, plain) = read_record(&mut stream, &mut rkeys).await?;
+        if ct != 22 {
+            continue;
+        }
         let mut off = 0usize;
         while off + 4 <= plain.len() {
             let mt = plain[off];
@@ -426,7 +473,7 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
                 let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&client_finished_key).expect("hmac");
                 mac.update(&need);
                 let expect = mac.finalize().into_bytes();
-                if ml != 12 || plain[off + 4..end] != expect[..] {
+                if ml != 32 || plain[off + 4..end] != expect[..] {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: client finished mismatch"));
                 }
                 done = true;
@@ -543,7 +590,8 @@ mod tests {
             max_time_diff_secs: 60,
             cert: Arc::new(RealityCert::generate().unwrap()),
         };
-        let ok = try_reality_auth(&h, &params).expect("must authenticate");
+        let pubk = h.x25519_share.expect("share");
+        let ok = try_reality_auth(&h, &params, pubk).expect("must authenticate");
         assert_ne!(ok.auth_key, [0u8; 32]);
 
         // a server with a different shortId must reject the same hello
@@ -555,7 +603,7 @@ mod tests {
             max_time_diff_secs: 60,
             cert: params.cert.clone(),
         };
-        assert!(try_reality_auth(&h, &strict).is_none(), "wrong static key must fail");
+        assert!(try_reality_auth(&h, &strict, h.x25519_share.expect("share")).is_none(), "wrong static key must fail");
 
         // same static key but unknown shortId
         let wrong_sid = RealityServerParams {
@@ -566,6 +614,6 @@ mod tests {
             max_time_diff_secs: 60,
             cert: params.cert.clone(),
         };
-        assert!(try_reality_auth(&h, &wrong_sid).is_none());
+        assert!(try_reality_auth(&h, &wrong_sid, h.x25519_share.expect("share")).is_none());
     }
 }
