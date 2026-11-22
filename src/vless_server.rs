@@ -13,6 +13,7 @@ pub struct Request {
     pub target: String,
     pub port: u16,
     pub flow: Option<String>,
+    pub udp: bool,
 }
 
 fn parse_uuid(users: &[[u8; 16]], id: &[u8]) -> bool {
@@ -56,14 +57,13 @@ pub async fn read_request<S: AsyncRead + AsyncWrite + Unpin>(
             target: crate::mux::MUX_COOL_HOST.to_string(),
             port: crate::mux::MUX_COOL_PORT,
             flow,
+            udp: false,
         });
     }
-    if cmd[0] == 2 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "vless: udp not implemented"));
-    }
-    if cmd[0] != 1 {
+    if cmd[0] != 1 && cmd[0] != 2 {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "vless: bad command"));
     }
+    let udp = cmd[0] == 2;
     let mut port_bytes = [0u8; 2];
     stream.read_exact(&mut port_bytes).await?;
     let port = u16::from_be_bytes(port_bytes);
@@ -98,7 +98,7 @@ pub async fn read_request<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut user = [0u8; 16];
     user.copy_from_slice(&head[1..17]);
-    Ok(Request { uuid: user, target, port, flow })
+    Ok(Request { uuid: user, target, port, flow, udp })
 }
 
 fn parse_addon_flow(addon: &[u8]) -> Option<String> {
@@ -192,6 +192,15 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     } else {
         crate::vision::UnpadReader::raw(stream)
     };
+
+    if req.udp {
+        let addr: SocketAddr = format!("{}:{}", req.target, req.port)
+            .parse()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vless: bad udp target: {e}")))?;
+        stream.write_all(&[0u8, 0u8]).await?;
+        stream.flush().await?;
+        return crate::udp::serve(stream, addr).await;
+    }
 
     if req.target == crate::mux::MUX_COOL_HOST {
         stream.write_all(&[0u8, 0u8]).await?;

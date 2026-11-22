@@ -5,6 +5,8 @@ use tokio::net::{TcpListener, TcpStream};
 pub struct Request {
     pub host: String,
     pub port: u16,
+    /// 1 = CONNECT, 3 = UDP ASSOCIATE.
+    pub cmd: u8,
 }
 
 pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Request)> {
@@ -24,9 +26,9 @@ pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Request)> 
     s.write_all(&[5, 0]).await?;
     let mut req = [0u8; 4];
     s.read_exact(&mut req).await?;
-    if req[0] != 5 || req[1] != 1 {
+    if req[0] != 5 || req[1] != 1 && req[1] != 3 {
         s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "socks: only CONNECT"));
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "socks: only CONNECT/UDP"));
     }
     let host = match req[3] {
         1 => {
@@ -51,9 +53,94 @@ pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Request)> 
     let mut p = [0u8; 2];
     s.read_exact(&mut p).await?;
     let port = u16::from_be_bytes(p);
-    Ok((s, Request { host, port }))
+    Ok((s, Request { host, port, cmd: req[1] }))
 }
 
 pub async fn reply_ok(s: &mut TcpStream) -> io::Result<()> {
     s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await
+}
+
+pub async fn reply_udp_bind(s: &mut TcpStream, addr: std::net::SocketAddr) -> io::Result<()> {
+    let mut r = vec![5u8, 0, 0, 1];
+    match addr {
+        std::net::SocketAddr::V4(a) => {
+            r.extend_from_slice(&a.ip().octets());
+            r.extend_from_slice(&a.port().to_be_bytes());
+        }
+        std::net::SocketAddr::V6(a) => {
+            r[3] = 4;
+            r.extend_from_slice(&a.ip().octets());
+            r.extend_from_slice(&a.port().to_be_bytes());
+        }
+    }
+    s.write_all(&r).await?;
+    s.flush().await
+}
+
+/// Split a SOCKS5 UDP datagram: returns (host, port, payload).
+pub fn parse_udp(d: &[u8]) -> Option<(String, u16, Vec<u8>)> {
+    if d.len() < 4 || d[2] != 0 {
+        return None;
+    }
+    let mut off = 4usize;
+    let host = match d[3] {
+        1 => {
+            let a = d.get(off..off + 4)?;
+            off += 4;
+            std::net::Ipv4Addr::from([a[0], a[1], a[2], a[3]]).to_string()
+        }
+        3 => {
+            let l = *d.get(off)? as usize;
+            off += 1;
+            let a = d.get(off..off + l)?;
+            off += l;
+            String::from_utf8_lossy(a).into_owned()
+        }
+        4 => {
+            let a = d.get(off..off + 16)?;
+            off += 16;
+            let mut b = [0u8; 16];
+            b.copy_from_slice(a);
+            std::net::Ipv6Addr::from(b).to_string()
+        }
+        _ => return None,
+    };
+    let p = d.get(off..off + 2)?;
+    off += 2;
+    let port = u16::from_be_bytes([p[0], p[1]]);
+    Some((host, port, d[off..].to_vec()))
+}
+
+/// Build the SOCKS5 UDP reply header for a destination.
+pub fn udp_header(host: &str, port: u16) -> Vec<u8> {
+    let mut h = vec![0u8, 0, 0];
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        h.push(1);
+        h.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        h.push(4);
+        h.extend_from_slice(&ip.octets());
+    } else {
+        h.push(3);
+        h.push(host.len() as u8);
+        h.extend_from_slice(host.as_bytes());
+    }
+    h.extend_from_slice(&port.to_be_bytes());
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_datagram_round_trip() {
+        let hdr = udp_header("1.2.3.4", 53);
+        let mut d = hdr.clone();
+        d.extend_from_slice(b"PING");
+        let (host, port, payload) = parse_udp(&d).expect("parse");
+        assert_eq!(host, "1.2.3.4");
+        assert_eq!(port, 53);
+        assert_eq!(payload, b"PING");
+    }
 }

@@ -42,6 +42,32 @@ pub async fn write_mux_request<W: AsyncWrite + Unpin>(
     w.flush().await
 }
 
+pub async fn write_udp_request<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    uuid: &[u8; 16],
+    flow: Option<&str>,
+    host: &str,
+    port: u16,
+) -> io::Result<()> {
+    let mut header = Vec::with_capacity(64);
+    header.push(0u8);
+    header.extend_from_slice(uuid);
+    match flow {
+        Some(f) => {
+            header.push((2 + f.len()) as u8);
+            header.push(0x0a);
+            header.push(f.len() as u8);
+            header.extend_from_slice(f.as_bytes());
+        }
+        None => header.push(0),
+    }
+    header.push(2); // command: udp
+    header.extend_from_slice(&port.to_be_bytes());
+    header.extend_from_slice(&encode_addr(host));
+    w.write_all(&header).await?;
+    w.flush().await
+}
+
 pub async fn write_request<W: AsyncWrite + Unpin>(
     w: &mut W,
     uuid: &[u8; 16],

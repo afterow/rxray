@@ -11,6 +11,7 @@ mod ws;
 mod xhttp;
 mod kcp;
 mod mux;
+mod udp;
 mod xpadding;
 mod http2;
 mod http3;
@@ -171,8 +172,14 @@ async fn run() -> Result<(), String> {
         let flow = flow.clone();
         let server = server.clone();
         let ss = stream_settings.clone();
+        let udp_associate = req.cmd == 3;
         tokio::spawn(async move {
-            if let Err(e) = handle(&mut client, &server, &uuid, &flow, req, ss, mux_enabled).await {
+            let res = if udp_associate {
+                handle_udp(&mut client, &server, &uuid, &flow, ss).await
+            } else {
+                handle(&mut client, &server, &uuid, &flow, req, ss, mux_enabled).await
+            };
+            if let Err(e) = res {
                 eprintln!("rxray: proxy error: {e}");
                 let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             }
@@ -610,26 +617,7 @@ fn ws_cfg_from(w: Option<&config::WsSettings>) -> ws::WsConfig {
     cfg
 }
 
-async fn handle(
-    client: &mut TcpStream,
-    server: &str,
-    uuid: &[u8; 16],
-    flow: &str,
-    req: socks::Request,
-    ss: Option<StreamSettings>,
-    mux_enabled: bool,
-) -> io::Result<()> {
-    let ss = ss.unwrap_or(StreamSettings {
-        network: Some("tcp".into()),
-        security: None,
-        reality_settings: None,
-        tls_settings: None,
-        ws_settings: None,
-        httpupgrade_settings: None,
-        xhttp_settings: None,
-        grpc_settings: None,
-        kcp_settings: None,
-    });
+async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transport> {
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp") {
         return Err(io::Error::new(
@@ -674,7 +662,7 @@ async fn handle(
         t.set_nodelay(true).ok();
         Some(t)
     };
-    let mut stream: Transport = if network == "kcp" {
+    let stream: Transport = if network == "kcp" {
         let addr: std::net::SocketAddr = server.parse().map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("bad server addr {server}: {e}"))
         })?;
@@ -771,6 +759,85 @@ async fn handle(
         }
         stream
     };
+    Ok(stream)
+}
+
+async fn handle_udp(
+    client: &mut TcpStream,
+    server: &str,
+    uuid: &[u8; 16],
+    flow: &str,
+    ss: Option<StreamSettings>,
+) -> io::Result<()> {
+    if !flow.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "vision does not support UDP"));
+    }
+    let ss = ss.unwrap_or(StreamSettings {
+        network: Some("tcp".into()),
+        security: None,
+        reality_settings: None,
+        tls_settings: None,
+        ws_settings: None,
+        httpupgrade_settings: None,
+        xhttp_settings: None,
+        grpc_settings: None,
+        kcp_settings: None,
+    });
+    let socket = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let local = socket.local_addr()?;
+    socks::reply_udp_bind(client, local).await?;
+
+    let mut sessions: std::collections::HashMap<(String, u16), udp::Client> =
+        std::collections::HashMap::new();
+    let mut buf = vec![0u8; 65536];
+    let mut tcpbuf = [0u8; 256];
+    loop {
+        tokio::select! {
+            // The control TCP connection bounds the association's lifetime.
+            r = client.read(&mut tcpbuf) => {
+                let _ = r;
+                return Ok(());
+            }
+            r = socket.recv_from(&mut buf) => {
+                let (n, peer) = r?;
+                let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
+                let key = (host.clone(), port);
+                if !sessions.contains_key(&key) {
+                    let mut st = open_transport(server, &ss).await?;
+                    vless::write_udp_request(&mut st, uuid, None, &host, port).await?;
+                    let reply_hdr = socks::udp_header(&host, port);
+                    let c = udp::spawn_client(st, socket.clone(), peer, reply_hdr, local).await?;
+                    sessions.insert(key.clone(), c);
+                }
+                if let Some(c) = sessions.get(&key) {
+                    c.send(payload);
+                }
+            }
+        }
+    }
+}
+
+async fn handle(
+    client: &mut TcpStream,
+    server: &str,
+    uuid: &[u8; 16],
+    flow: &str,
+    req: socks::Request,
+    ss: Option<StreamSettings>,
+    mux_enabled: bool,
+) -> io::Result<()> {
+    let ss = ss.unwrap_or(StreamSettings {
+        network: Some("tcp".into()),
+        security: None,
+        reality_settings: None,
+        tls_settings: None,
+        ws_settings: None,
+        httpupgrade_settings: None,
+        xhttp_settings: None,
+        grpc_settings: None,
+        kcp_settings: None,
+    });
+    let mut stream = open_transport(server, &ss).await?;
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("CDBG writing vless request");
     }

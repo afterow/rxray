@@ -28,14 +28,15 @@
 | XHTTP h2（REALITY/TLS 之上，HTTP/2 双工） | ✅ 双向 | `src/http2.rs`，官方两端互测 200 |
 | XHTTP h3（TLS + QUIC，ALPN `h3`，支持 `pinnedPeerCertSha256`） | ✅ 双向 | `src/http3.rs`（quinn + rustls + h3），官方两端互测 200 |
 | Mux（`common/mux` MuxCool，VLESS `command=3`，帧编解码 + per-session relay） | ✅ 双向 | `src/mux.rs`，官方两端互测 200 |
+| UDP（`command=2` 数据报 + mux/UDP 会话 + SOCKS5 UDP ASSOCIATE） | ✅ 双向 | `src/udp.rs`、`src/mux.rs`，PING 回显 OK |
 | gRPC（`network: "grpc"`/`"gun"`，h2c 与 TLS/REALITY 之上，`/<service>/Tun` + Hunk 帧 + trailers） | ✅ 双向 | `src/grpc.rs`，官方两端互测 200 |
-| VLESS UDP / SOCKS5 UDP ASSOCIATE | ⬜ 未实现 | 后续 |
+
 | XHTTP 剩余配置项（`scMaxEachPostBytes`、`scMinPostsIntervalMs`、`xmux` 等） | ⬜ 未实现 | 后续 |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-53 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
+53 条 HTTP 链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`；另有 2 面 UDP `PING` 回显 OK（`testenv/run.sh test` 输出）。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -59,6 +60,7 @@
 | XHTTP `uplinkDataPlacement=header` + `uplinkHTTPMethod=GET` | RX↔GOp、GOp↔RX | 200 / 27 B |
 | mKCP（`header: none`） | RX↔GOp、GOp↔RX | 200 / 27 B |
 | Mux（`common/mux` MuxCool，VLESS `command=3`） | RX↔GOp、GOp↔RX | 200 / 27 B |
+| UDP（`command=2` / mux `network=2`，SOCKS5 UDP ASSOCIATE） | GOp→RX（mux/UDP）、RX→GOp（`command=2`） | PING 回显 OK |
 
 额外验证：
 
@@ -118,6 +120,27 @@ status 1/2/3/4（New/Keep/End/KeepAlive）、option 1/2（Data/Error）照搬。
 客户端 `MuxClient` 每条 SOCKS 连接一个 session（首帧 New，之后 Keep，8 KiB 分块）；
 服务端 `mux::serve` 按 session 各自 spawn TCP relay、共享互斥写端，KeepAlive 丢 payload。
 对拍：官方 mux 客户端 → rxray 服务端、rxray mux 客户端 → 官方服务端双向 200。
+
+## UDP（`src/udp.rs`）
+
+VLESS 的 UDP 有两种线上形态，官方 26.11.9 默认走第二种：
+
+1. `command = 2`：请求头带目标地址，流上每个数据报是 `[len u16][payload]`。
+2. **mux + UDP**（官方默认，`cone` 为真）：VLESS 仍是 `command = 3`，mux 帧的
+   `network = 2`、`New` 帧元数据里带真实目标，之后的 `Keep` 帧每帧一个数据报，
+   同样 `[len][payload]`；服务端回 `Keep` 帧。官方把它叫 XUDP。
+
+rxray 两种都实现了：`udp::serve`（服务端 `command=2`）、`mux::serve` 的 UDP 会话
+（`network=2` 分支，每会话一条 connected UDP socket 双向转发）、以及
+`udp::spawn_client` + SOCKS5 UDP ASSOCIATE（客户端把每个数据报按 `[len][payload]`
+写进 `command=2` 的隧道，回包按 SOCKS5 UDP 头写回客户端）。
+
+对拍：官方 dokodemo-door UDP 入站 → rxray 服务端（mux/UDP 路径，PING 回显 OK）、
+rxray 客户端 SOCKS5 UDP ASSOCIATE → 官方服务端（`command=2` 路径，OK）；矩阵尾部
+两条 `PING` 探测即为这两面。
+
+注意：xray 的 socks 入站不支持 UDP ASSOCIATE（官方会回 `0x07`），所以官方客户端
+侧的 UDP 面只能用 dokodemo-door 测。
 
 ## h2/h3 多流复用（跨栈才暴露）
 
@@ -191,11 +214,11 @@ cargo test                       # 8 个单元测试
 
 ## 路线
 
-1. VLESS UDP / SOCKS5 UDP ASSOCIATE（目前 SOCKS5 只做 CONNECT，`command=2` 仍拒绝）。
-2. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 splice 直通（功能对、只剩性能）。
+1. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 splice 直通（功能对、只剩性能）。
 3. XHTTP 剩余配置项（`scMaxEachPostBytes`、`scMinPostsIntervalMs`、`xmux` 等）。
 4. 多 vnext / 负载均衡、统计 API、路由、DNS。
 5. 与 v2rayN 的适配器（`ECoreType.xrayRust`，`run -config {0}`），保留官方兜底。
 
 已完成：Vision、ws、httpupgrade、XHTTP（h1.1/h2/h3，stream/packet/stream-up）、gRPC、
-REALITY（服务端 + 客户端）、xpadding/placement、mKCP、Mux。
+REALITY（服务端 + 客户端）、xpadding/placement、mKCP、Mux、UDP（`command=2` +
+mux/UDP + SOCKS5 UDP ASSOCIATE）。
