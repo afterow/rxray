@@ -1,0 +1,163 @@
+//! VLESS UDP relay: each datagram is framed as `[len u16][payload]` on the wire.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
+
+/// Maximum payload we accept from a peer frame (xray drops `len + 2 > buf.Size`).
+pub const MAX_DATAGRAM: usize = 8190;
+
+fn take_frame(pend: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if pend.len() < 2 {
+        return None;
+    }
+    let len = u16::from_be_bytes([pend[0], pend[1]]) as usize;
+    if pend.len() < 2 + len {
+        return None;
+    }
+    let data = pend[2..2 + len].to_vec();
+    pend.drain(..2 + len);
+    Some(data)
+}
+
+pub fn frame(data: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(2 + data.len());
+    v.push((data.len() >> 8) as u8);
+    v.push(data.len() as u8);
+    v.extend_from_slice(data);
+    v
+}
+
+/// Serve one VLESS UDP tunnel (request command = 2) against a fixed destination.
+pub async fn serve<S>(stream: S, dest: SocketAddr) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    sock.connect(dest).await?;
+    let (mut rd, wr) = tokio::io::split(stream);
+    let writer: Arc<Mutex<tokio::io::WriteHalf<S>>> = Arc::new(Mutex::new(wr));
+
+    let up = async {
+        let mut buf = vec![0u8; 8192];
+        let mut pend: Vec<u8> = Vec::new();
+        loop {
+            let n = rd.read(&mut buf).await?;
+            if n == 0 {
+                break Ok::<(), io::Error>(());
+            }
+            pend.extend_from_slice(&buf[..n]);
+            while let Some(d) = take_frame(&mut pend) {
+                sock.send(&d).await?;
+            }
+        }
+    };
+
+    let down = async {
+        let mut buf = vec![0u8; MAX_DATAGRAM + 1];
+        loop {
+            let n = sock.recv(&mut buf).await?;
+            if n > MAX_DATAGRAM {
+                continue;
+            }
+            let mut w = writer.lock().await;
+            w.write_all(&frame(&buf[..n])).await?;
+            w.flush().await?;
+        }
+    };
+
+    tokio::select! {
+        r = up => r,
+        r = down => r,
+    }
+}
+
+/// Client half: keep feeding framed datagrams and delivering replies.
+pub struct Client {
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    pub local: SocketAddr,
+}
+
+/// Open a UDP tunnel; replies are written to `client`'s SOCKS5 UDP address via `reply_hdr`.
+pub async fn spawn_client<S>(
+    stream: S,
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    reply_hdr: Vec<u8>,
+    local: SocketAddr,
+) -> io::Result<Client>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    tokio::spawn(async move {
+        let mut pend: Vec<u8> = Vec::new();
+        let mut hdr_left = 2usize;
+        let mut buf = vec![0u8; 8192];
+        loop {
+            tokio::select! {
+                up = rx.recv() => {
+                    let Some(data) = up else { break };
+                    if wr.write_all(&frame(&data)).await.is_err() { break; }
+                    let _ = wr.flush().await;
+                }
+                read = rd.read(&mut buf) => {
+                    let n = match read {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let mut body = &buf[..n];
+                    if hdr_left > 0 {
+                        let skip = hdr_left.min(body.len());
+                        hdr_left -= skip;
+                        body = &body[skip..];
+                    }
+                    if body.is_empty() { continue; }
+                    pend.extend_from_slice(body);
+                    while let Some(d) = take_frame(&mut pend) {
+                        let mut out = Vec::with_capacity(reply_hdr.len() + d.len());
+                        out.extend_from_slice(&reply_hdr);
+                        out.extend_from_slice(&d);
+                        let _ = socket.send_to(&out, peer).await;
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(Client { tx, local })
+}
+
+impl Client {
+    pub fn send(&self, data: Vec<u8>) {
+        let _ = self.tx.send(data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_round_trip() {
+        let f = frame(b"hello");
+        let mut pend = f.clone();
+        assert_eq!(take_frame(&mut pend).unwrap(), b"hello");
+        assert!(pend.is_empty());
+    }
+
+    #[test]
+    fn partial_frames_are_held() {
+        let f = frame(b"abcdef");
+        let mut pend = f[..4].to_vec();
+        assert!(take_frame(&mut pend).is_none());
+        pend.extend_from_slice(&f[4..]);
+        assert_eq!(take_frame(&mut pend).unwrap(), b"abcdef");
+    }
+}

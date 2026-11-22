@@ -110,6 +110,7 @@ pub struct Frame {
     pub session: u16,
     pub status: u8,
     pub option: u8,
+    pub network: u8,
     pub target: Option<Target>,
     pub data: Option<Vec<u8>>,
 }
@@ -166,8 +167,9 @@ impl FrameParser {
         let status = meta[2];
         let option = meta[3];
         let mut target = None;
+        let mut network = NETWORK_TCP;
         if status == STATUS_NEW && meta.len() > 4 {
-            let network = meta[4];
+            network = meta[4];
             if network == NETWORK_TCP || network == NETWORK_UDP {
                 if let Some((t, _)) = read_port_addr(&meta[5..]) {
                     target = Some(t);
@@ -189,7 +191,7 @@ impl FrameParser {
             consumed += 2 + dlen;
         }
         self.buf.drain(..consumed);
-        Some(Frame { session, status, option, target, data })
+        Some(Frame { session, status, option, network, target, data })
     }
 }
 
@@ -324,6 +326,16 @@ struct Session {
     up: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 }
 
+async fn resolve(target: &Target) -> Option<std::net::SocketAddr> {
+    if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
+        return Some(std::net::SocketAddr::new(ip, target.port));
+    }
+    tokio::net::lookup_host((target.host.as_str(), target.port))
+        .await
+        .ok()
+        .and_then(|mut it| it.next())
+}
+
 /// Serve one mux connection over any duplex stream.
 pub async fn serve<S>(stream: S) -> io::Result<()>
 where
@@ -345,6 +357,54 @@ where
         parser.push(&buf[..n]);
         while let Some(frame) = parser.next() {
             match frame.status {
+                STATUS_NEW if frame.network == NETWORK_UDP => {
+                    // Cone/UDP mux session (xray's xudp): one UDP socket per session.
+                    let target = match frame.target.clone() {
+                        Some(t) => t,
+                        None => continue,
+                    };
+                    let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    let addr = match resolve(&target).await {
+                        Some(a) => a,
+                        None => continue,
+                    };
+                    if sock.connect(addr).await.is_err() {
+                        continue;
+                    }
+                    let sock = Arc::new(sock);
+                    let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    let up_sock = Arc::clone(&sock);
+                    tokio::spawn(async move {
+                        while let Some(d) = up_rx.recv().await {
+                            if up_sock.send(&d).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let down_sock = Arc::clone(&sock);
+                    let w_down = writer.clone();
+                    let sess = frame.session;
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 65536];
+                        loop {
+                            let n = match down_sock.recv(&mut b).await {
+                                Ok(n) if n > 0 => n,
+                                _ => break,
+                            };
+                            let f = encode_frame(sess, STATUS_KEEP, 0, None, Some(&b[..n]));
+                            if w_down.lock().await.write_all(&f).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    sessions.insert(frame.session, Session { up: up_tx.clone() });
+                    if let Some(data) = frame.data {
+                        let _ = up_tx.send(data);
+                    }
+                }
                 STATUS_NEW => {
                     let target = match frame.target.clone() {
                         Some(t) => t,
