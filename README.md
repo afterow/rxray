@@ -28,12 +28,12 @@
 | XHTTP h2（REALITY/TLS 之上，HTTP/2 双工） | ✅ 双向 | `src/http2.rs`，官方两端互测 200 |
 | XHTTP h3（TLS + QUIC，ALPN `h3`，支持 `pinnedPeerCertSha256`） | ✅ 双向 | `src/http3.rs`（quinn + rustls + h3），官方两端互测 200 |
 | gRPC（`network: "grpc"`/`"gun"`，h2c 与 TLS/REALITY 之上，`/<service>/Tun` + Hunk 帧 + trailers） | ✅ 双向 | `src/grpc.rs`，官方两端互测 200 |
-| XHTTP 的 h3 下 packet-up/stream-up；xmux、xpadding 全量语义（obfs/header/cookie 位置） | ⬜ 未实现 | 后续 |
+| XHTTP 的 `xmux` / `xpadding` 全量语义（obfs/header/cookie 位置） | ⬜ 未实现 | 后续 |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-39 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
+43 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -50,12 +50,22 @@
 | XHTTP `stream-up`（h1.1） | GOp↔GOp、RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP `packet-up`（h2+REALITY） | RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP `stream-up`（h2+REALITY） | RX↔GOp、GOp↔RX | 200 / 27 B |
+| XHTTP `packet-up`（h3+QUIC） | RX↔GOp、GOp↔RX | 200 / 27 B |
+| XHTTP `stream-up`（h3+QUIC） | RX↔GOp、GOp↔RX | 200 / 27 B |
 
 额外验证：
 
 * **回落**：`dest` 指向本地 HTTP 服务，未认证/非 TLS 流量被原样转发，端口表现得像普通网站。
 * **单元测试**：`cargo test` → 20 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
-* **复现实验台**：`testenv/`（`./run.sh up|down|test`），39 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
+* **复现实验台**：`testenv/`（`./run.sh up|down|test`），43 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
+
+## h2/h3 多流复用（跨栈才暴露）
+
+官方客户端在 h2 / h3 上**复用一个连接跑多条隧道**：`grpc` 与 `xhttp/h2` 的 `stream-one`
+第二条隧道会在旧连接上发新的 stream。原来的服务端只服务第一条 stream，其余一律回
+`404`，官方客户端于是报 `unexpected HTTP status code received from server: 404`。
+修复：`http2::serve_streams` / `grpc::serve_session` / `http3::serve_hub` 都改成
+`accept → spawn(dispatch)` 的 per-stream 模型（`XhttpHub` 也按同一形状服务 pkt/sup）。
 
 ## 本轮修复的真实 bug（都是互通时才暴露的）
 

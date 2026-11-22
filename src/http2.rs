@@ -129,59 +129,47 @@ where
     Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
 }
 
-pub async fn accept<S>(stream: S) -> io::Result<XhttpStream>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+/// One h2 stream carrying a `stream-one` tunnel: request body = uplink,
+/// response body = downlink.
+async fn stream_one_stream<F, Fut>(
+    req: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    handler: F,
+) where
+    F: Fn(XhttpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let mut conn = h2::server::handshake(stream)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
-
-    let (req, mut respond) = conn
-        .accept()
-        .await
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "xhttp/h2: no stream"))?
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: accept: {e}")))?;
     if req.method() != http::Method::POST {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("xhttp/h2: unexpected method {}", req.method()),
-        ));
+        let r = http::Response::builder()
+            .status(405)
+            .body(())
+            .unwrap_or_else(|_| http::Response::new(()));
+        let _ = respond.send_response(r, true);
+        return;
     }
-    if dbg {
-        eprintln!("H2DBG server stream {}", req.uri().path());
-    }
-
     let resp = http::Response::builder()
         .status(200)
         .header("content-type", "application/grpc")
         .body(())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: response: {e}")))?;
-    let mut body = respond
-        .send_response(resp, false)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: send response: {e}")))?;
+        .unwrap_or_else(|_| http::Response::new(()));
+    let mut body = match respond.send_response(resp, false) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
 
-    // Keep the connection alive while this one stream runs.
-    let guard = tokio::spawn(async move {
-        while let Some(res) = conn.accept().await {
-            match res {
-                Ok((_req, mut resp)) => {
-                    let r = http::Response::builder()
-                        .status(404)
-                        .body(())
-                        .unwrap_or_else(|_| http::Response::new(()));
-                    if let Ok(mut b) = resp.send_response(r, true) {
-                        let _ = b.send_data(Bytes::new(), true);
-                    }
+    let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Some(chunk) = up_rx.recv().await {
+            for part in chunk.chunks(CHUNK_MAX) {
+                if body.send_data(Bytes::copy_from_slice(part), false).is_err() {
+                    return;
                 }
-                Err(_) => break,
             }
         }
+        let _ = body.send_data(Bytes::new(), true);
     });
 
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
-    let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
     let mut req_body = req.into_body();
     tokio::spawn(async move {
         while let Some(chunk) = req_body.data().await {
@@ -197,19 +185,39 @@ where
             }
         }
     });
-    tokio::spawn(async move {
-        while let Some(chunk) = up_rx.recv().await {
-            for part in chunk.chunks(CHUNK_MAX) {
-                if body.send_data(Bytes::copy_from_slice(part), false).is_err() {
-                    return;
-                }
-            }
-        }
-        let _ = body.send_data(Bytes::new(), true);
-    });
 
-    Ok(XhttpStream::from_parts(Some(up_tx), down_rx, Some(guard)))
+    let stream = XhttpStream::from_parts(Some(up_tx), down_rx, None);
+    handler(stream).await;
 }
+
+/// h2 server for `stream-one`: every stream on the connection is its own tunnel
+/// (the official client reuses one h2 session for many tunnels).
+pub async fn serve_streams<S, F, Fut>(stream: S, handler: F) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn(XhttpStream) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let dbg = std::env::var_os("RXRAY_DBG").is_some();
+    let mut conn = h2::server::handshake(stream)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
+    while let Some(accepted) = conn.accept().await {
+        let (req, respond) = match accepted {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        if dbg {
+            eprintln!("H2DBG server stream {} {}", req.method(), req.uri().path());
+        }
+        let handler = handler.clone();
+        tokio::spawn(async move {
+            stream_one_stream(req, respond, handler).await;
+        });
+    }
+    Ok(())
+}
+
 
 
 /// Multi-stream h2 server for XHTTP `packet-up` / `stream-up`: every request
@@ -551,13 +559,15 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            let mut s = accept(sock).await.unwrap();
-            let mut buf = [0u8; 32];
-            let n = s.read(&mut buf).await.unwrap();
-            let back = format!("echo:{}", String::from_utf8_lossy(&buf[..n]));
-            s.write_all(back.as_bytes()).await.unwrap();
-            s.flush().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = serve_streams(sock, |mut s: XhttpStream| async move {
+                let mut buf = [0u8; 32];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let back = format!("echo:{}", String::from_utf8_lossy(&buf[..n]));
+                let _ = s.write_all(back.as_bytes()).await;
+                let _ = s.flush().await;
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            })
+            .await;
         });
         let cfg = XhttpConfig { path: "/x".into(), host: Some("localhost".into()), mode: String::new(), http_version: String::new() };
         let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
