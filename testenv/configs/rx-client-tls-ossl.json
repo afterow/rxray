@@ -1,0 +1,43 @@
+{
+ "inbounds": [
+  {
+   "tag": "socks-in",
+   "protocol": "socks",
+   "listen": "127.0.0.1",
+   "port": 24558,
+   "settings": {
+    "udp": false
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "tag": "proxy",
+   "protocol": "vless",
+   "settings": {
+    "vnext": [
+     {
+      "address": "127.0.0.1",
+      "port": 24464,
+      "users": [
+       {
+        "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+        "encryption": "none"
+       }
+      ]
+     }
+    ]
+   },
+   "streamSettings": {
+    "network": "tcp",
+    "security": "tls",
+    "tlsSettings": {
+     "serverName": "www.microsoft.com"
+    }
+   }
+  }
+ ],
+ "routing": {
+  "domainStrategy": "AsIs"
+ }
+}

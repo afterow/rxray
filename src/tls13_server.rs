@@ -18,7 +18,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::Aes256Gcm;
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
@@ -28,9 +27,9 @@ use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::cert::RealityCert;
+use crate::suite::Suite;
 use crate::tls13::{
-    expand_label, hkdf_extract, read_record, transcript_hash, write_record, Tls13Stream,
-    TrafficKeys,
+    finished_mac, read_record, write_record, Tls13Stream, TrafficKeys,
 };
 
 pub struct RealityServerParams {
@@ -225,7 +224,7 @@ fn hs_message(kind: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn build_server_hello(hello: &ClientHello, group: u16, share: &[u8]) -> Vec<u8> {
+fn build_server_hello(hello: &ClientHello, suite: Suite, group: u16, share: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(150);
     body.extend_from_slice(&[3, 3]);
     let mut random = [0u8; 32];
@@ -233,7 +232,7 @@ fn build_server_hello(hello: &ClientHello, group: u16, share: &[u8]) -> Vec<u8> 
     body.extend_from_slice(&random);
     body.push(32);
     body.extend_from_slice(&hello.session_id);
-    body.extend_from_slice(&0x1301u16.to_be_bytes());
+    body.extend_from_slice(&suite.id().to_be_bytes());
     body.push(0);
 
     let mut ext = Vec::new();
@@ -273,7 +272,8 @@ fn build_encrypted_extensions(hello: &ClientHello) -> Vec<u8> {
 fn build_certificate(der: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
     body.push(0);
-    let list_len = der.len() + 3;
+    // Entries are `uint24 cert_data_len || DER || uint16 extensions_len`.
+    let list_len = der.len() + 3 + 2;
     body.extend_from_slice(&(list_len as u32).to_be_bytes()[1..]);
     body.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
     body.extend_from_slice(der);
@@ -281,12 +281,12 @@ fn build_certificate(der: &[u8]) -> Vec<u8> {
     hs_message(11, &body)
 }
 
-fn build_certificate_verify(cert: &RealityCert, transcript: &[u8]) -> Vec<u8> {
+fn build_certificate_verify(cert: &RealityCert, suite: Suite, transcript: &[u8]) -> Vec<u8> {
     let mut signed = Vec::with_capacity(64 + 33 + 1 + 32);
     signed.extend_from_slice(&[0x20u8; 64]);
     signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
     signed.push(0);
-    signed.extend_from_slice(&transcript_hash(transcript));
+    signed.extend_from_slice(&suite.transcript_hash(transcript));
 
     let sig = cert.sign_transcript(&signed);
     let mut body = Vec::new();
@@ -296,10 +296,9 @@ fn build_certificate_verify(cert: &RealityCert, transcript: &[u8]) -> Vec<u8> {
     hs_message(15, &body)
 }
 
-fn finished(kind: u8, secret: &[u8], transcript: &[u8]) -> Vec<u8> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("hmac");
-    mac.update(&transcript_hash(transcript));
-    let tag = mac.finalize().into_bytes();
+fn finished(kind: u8, suite: Suite, secret: &[u8], transcript: &[u8]) -> Vec<u8> {
+    let th = suite.transcript_hash(transcript);
+    let tag = finished_mac(suite, secret, &th);
     let mut body = Vec::new();
     body.extend_from_slice(&tag);
     hs_message(kind, &body)
@@ -379,14 +378,40 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
     }
 
     // ---- TLS 1.3 handshake -----------------------------------------------------
-    if !hello.cipher_suites.contains(&0x1301) {
-        return Err(io::Error::new(io::ErrorKind::Other, "reality: client has no 1301"));
-    }
+    // Server preference order, intersected with what the client offered
+    // (same behaviour as Go's crypto/tls). `RXRAY_SUITE=1302` pins one suite —
+    // test-only knob, so interop can be exercised per suite.
+    let forced = std::env::var("RXRAY_SUITE").ok().and_then(|v| {
+        u16::from_str_radix(v.trim_start_matches("0x"), 16).ok().and_then(Suite::from_id)
+    });
+    let order: Vec<Suite> = match forced {
+        Some(s) => vec![s],
+        None => Suite::SERVER_ORDER.to_vec(),
+    };
+    let suite = order
+        .into_iter()
+        .find(|s| hello.cipher_suites.contains(&s.id()))
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Other, "reality: no shared TLS 1.3 cipher suite")
+        })?;
     let client_pub = client_x25519
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reality: no x25519 key share"))?;
 
     let eph = StaticSecret::random_from_rng(OsRng);
     let eph_pub = PublicKey::from(&eph);
+
+    // Chrome/uTLS offers *two different* X25519 keys: one standalone `x25519` share
+    // and another inside the X25519MLKEM768 share. When the hybrid group is chosen,
+    // ECDHE must use the key that sits inside the hybrid share; using the standalone
+    // one yields a different `shared` and the peer fails with `bad record MAC`.
+    let hybrid_pub: Option<[u8; 32]> = hello.mlkem_share.as_ref().and_then(|m| {
+        if m.len() < 32 {
+            return None;
+        }
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&m[m.len() - 32..]);
+        Some(k)
+    });
     let x25519_shared = eph.diffie_hellman(&PublicKey::from(client_pub));
 
     // Prefer the hybrid group when the client offered X25519MLKEM768.
@@ -405,15 +430,19 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
         let mut share_out = Vec::with_capacity(ct.len() + 32);
         share_out.extend_from_slice(&ct[..]);
         share_out.extend_from_slice(eph_pub.as_bytes());
+        let ecdhe = hybrid_pub
+            .map(|k| eph.diffie_hellman(&PublicKey::from(k)))
+            .unwrap_or(x25519_shared);
         let mut shared = Vec::with_capacity(64);
         shared.extend_from_slice(&ss[..]);
-        shared.extend_from_slice(x25519_shared.as_bytes());
+        shared.extend_from_slice(ecdhe.as_bytes());
         (0x11ec, share_out, shared)
     } else {
         (0x001d, eph_pub.as_bytes().to_vec(), x25519_shared.as_bytes().to_vec())
     };
 
-    let server_hello = build_server_hello(&hello, share_group, &share_out);
+    eprintln!("rxray: negotiated TLS 1.3 suite {:#06x}", suite.id());
+    let server_hello = build_server_hello(&hello, suite, share_group, &share_out);
     stream.write_all(&[22, 3, 3, (server_hello.len() >> 8) as u8, (server_hello.len() & 0xff) as u8]).await?;
     stream.write_all(&server_hello).await?;
     stream.flush().await?;
@@ -421,27 +450,35 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
     let mut transcript = hello.raw.clone();
     transcript.extend_from_slice(&server_hello);
 
-    let zeros = [0u8; 32];
-    let early = hkdf_extract(&zeros, &zeros);
-    let derived = expand_label(&early, "derived", &[], 32);
-    let hs_secret = hkdf_extract(&derived, &shared);
-    let th = transcript_hash(&transcript);
-    let client_hs = expand_label(&hs_secret, "c hs traffic", &th, 32);
-    let server_hs = expand_label(&hs_secret, "s hs traffic", &th, 32);
-    let server_finished_key = expand_label(&server_hs, "finished", &[], 32);
-    let client_finished_key = expand_label(&client_hs, "finished", &[], 32);
+    let hl = suite.hash_len();
+    let zeros = vec![0u8; hl];
+    let early = suite.hkdf_extract(&zeros, &zeros);
+    // RFC 8448: "derived" uses the empty-transcript hash as context, not an empty context
+    let empty_th = suite.transcript_hash(&[]);
+    let derived = suite.expand_label(&early, "derived", &empty_th, hl);
+    let hs_secret = suite.hkdf_extract(&derived, &shared);
+    let th = suite.transcript_hash(&transcript);
+    let client_hs = suite.expand_label(&hs_secret, "c hs traffic", &th, hl);
+    let server_hs = suite.expand_label(&hs_secret, "s hs traffic", &th, hl);
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        let hx=|b:&[u8]| b.iter().map(|x| format!("{:02x}",x)).collect::<String>();
+        eprintln!("SDBG th={} c_hs={} s_hs={} suite={:?} shared={}", hx(&th), hx(&client_hs), hx(&server_hs), suite, hx(&shared));
+        eprintln!("SDBG cr={} group={:#06x} mllen={:?}", hx(&hello.random), share_group, hello.mlkem_share.as_ref().map(|m| m.len()));
+    }
+    let server_finished_key = suite.expand_label(&server_hs, "finished", &[], hl);
+    let client_finished_key = suite.expand_label(&client_hs, "finished", &[], hl);
 
-    let mut wkeys = TrafficKeys::from_secret(&server_hs);
-    let mut rkeys = TrafficKeys::from_secret(&client_hs);
+    let mut wkeys = TrafficKeys::from_secret(suite, &server_hs);
+    let mut rkeys = TrafficKeys::from_secret(suite, &client_hs);
 
     let cert_der = params.cert.certificate(&auth.auth_key);
     let ee = build_encrypted_extensions(&hello);
     let cert_msg = build_certificate(&cert_der);
     transcript.extend_from_slice(&ee);
     transcript.extend_from_slice(&cert_msg);
-    let cert_verify = build_certificate_verify(&params.cert, &transcript);
+    let cert_verify = build_certificate_verify(&params.cert, suite, &transcript);
     transcript.extend_from_slice(&cert_verify);
-    let server_fin = finished(20, &server_finished_key, &transcript);
+    let server_fin = finished(20, suite, &server_finished_key, &transcript);
     transcript.extend_from_slice(&server_fin);
 
     let mut flight = Vec::new();
@@ -450,12 +487,24 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
     flight.extend_from_slice(&cert_verify);
     flight.extend_from_slice(&server_fin);
     write_record(&mut stream, &mut wkeys, 22, &flight).await?;
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        let hx=|b:&[u8]| b.iter().map(|x| format!("{:02x}",x)).collect::<String>();
+        eprintln!("SDBG flighthex={}", hx(&flight));
+    }
 
     // ---- client Finished -------------------------------------------------------
-    let need = transcript_hash(&transcript);
+    let need = suite.transcript_hash(&transcript);
     let mut done = false;
     while !done {
         let (ct, plain) = read_record(&mut stream, &mut rkeys).await?;
+        if std::env::var_os("RXRAY_DBG").is_some() {
+            eprintln!("SDBG recv ct={} len={}", ct, plain.len());
+        }
+        if ct == 21 {
+            if std::env::var_os("RXRAY_DBG").is_some() {
+                eprintln!("SDBG alert level={} desc={}", plain.first().copied().unwrap_or(0), plain.get(1).copied().unwrap_or(0));
+            }
+        }
         if ct != 22 {
             continue;
         }
@@ -470,10 +519,8 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
                 break;
             }
             if mt == 20 {
-                let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&client_finished_key).expect("hmac");
-                mac.update(&need);
-                let expect = mac.finalize().into_bytes();
-                if ml != 32 || plain[off + 4..end] != expect[..] {
+                let expect = finished_mac(suite, &client_finished_key, &need);
+                if ml != hl || plain[off + 4..end] != expect[..] {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: client finished mismatch"));
                 }
                 done = true;
@@ -482,16 +529,19 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
         }
     }
 
-    let derived2 = expand_label(&hs_secret, "derived", &[], 32);
-    let master = hkdf_extract(&derived2, &zeros);
-    let th_app = transcript_hash(&transcript);
-    let client_app = expand_label(&master, "c ap traffic", &th_app, 32);
-    let server_app = expand_label(&master, "s ap traffic", &th_app, 32);
+    let derived2 = suite.expand_label(&hs_secret, "derived", &empty_th, hl);
+    let master = suite.hkdf_extract(&derived2, &zeros);
+    let th_app = suite.transcript_hash(&transcript);
+    let client_app = suite.expand_label(&master, "c ap traffic", &th_app, hl);
+    let server_app = suite.expand_label(&master, "s ap traffic", &th_app, hl);
 
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("SDBG handshake ok");
+    }
     Ok(Accepted::Proxy(Tls13Stream::new(
         stream,
-        TrafficKeys::from_secret(&client_app),
-        TrafficKeys::from_secret(&server_app),
+        TrafficKeys::from_secret(suite, &client_app),
+        TrafficKeys::from_secret(suite, &server_app),
     )))
 }
 

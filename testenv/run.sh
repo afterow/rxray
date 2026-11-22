@@ -30,11 +30,11 @@ case "${1:-}" in
   down) stopall ;;
   test)
     U="http://$IP:39182/"
-    base=$(curl -s --noproxy '*' -o /tmp/base "$U" -w '%{http_code} %{size_download}')
+    base=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY curl -s -o /tmp/base "$U" -w '%{http_code} %{size_download}')
     echo "DIRECT        $base md5=$(md5sum /tmp/base|cut -c1-8)"
     for pair in "GOv->GOv:24444" "GOp->GOp:24549" "RX->GOp:24555" "GOp->RX:24644" "RX->RX:24655"; do
       label=${pair%%:*}; port=${pair##*:}; out=/tmp/out-$port; rm -f "$out"
-      r=$(curl -s --max-time 15 --noproxy '*' -x "socks5h://127.0.0.1:$port" -o "$out" -w '%{http_code} %{size_download}' "$U")
+      r=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY curl -s --max-time 15 -x "socks5h://127.0.0.1:$port" -o "$out" -w '%{http_code} %{size_download}' "$U")
       echo "$label $r md5=$(md5sum "$out" 2>/dev/null|cut -c1-8)"
     done
     ;;

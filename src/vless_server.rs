@@ -21,7 +21,7 @@ fn parse_uuid(users: &[[u8; 16]], id: &[u8]) -> bool {
 pub async fn read_request(stream: &mut Tls13Stream, users: &[[u8; 16]]) -> io::Result<Request> {
     let mut head = [0u8; 18];
     stream.read_exact(&mut head).await?;
-    if head[0] != 1 {
+    if head[0] != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "vless: bad version"));
     }
     if !parse_uuid(users, &head[1..17]) {
@@ -151,6 +151,9 @@ fn parse_addon_flow(addon: &[u8]) -> Option<String> {
 }
 
 pub async fn serve(mut stream: Tls13Stream, users: &[[u8; 16]]) -> io::Result<()> {
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("SDBG serve start");
+    }
     let req = read_request(&mut stream, users).await?;
     if let Some(flow) = &req.flow {
         // Vision/padding is not implemented yet: log and fall back to plain relay.
@@ -160,11 +163,22 @@ pub async fn serve(mut stream: Tls13Stream, users: &[[u8; 16]]) -> io::Result<()
     let addr: SocketAddr = format!("{}:{}", req.target, req.port)
         .parse()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vless: bad target: {e}")))?;
-    let mut upstream = TcpStream::connect(addr).await?;
-
-    // VLESS response header
-    stream.write_all(&[1u8, 0u8]).await?;
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("SDBG dialing {addr}");
+    }
+    // VLESS response header: version 0, no addons. Xray's client always reads this
+    // before accepting payload, so it must be sent right after a valid request.
+    stream.write_all(&[0u8, 0u8]).await?;
     stream.flush().await?;
+
+    let mut upstream = TcpStream::connect(addr).await?;
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("SDBG dialed");
+    }
+
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("SDBG vless request parsed target={} port={}", req.target, req.port);
+    }
 
     let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
     Ok(())

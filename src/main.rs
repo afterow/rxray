@@ -2,6 +2,7 @@ mod cert;
 mod config;
 mod socks;
 mod tls13;
+mod suite;
 mod tls13_server;
 mod vless_server;
 mod vless;
@@ -10,7 +11,7 @@ use config::{parse_reality_privkey, parse_reality_pubkey, parse_uuid, StreamSett
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use x25519_dalek::StaticSecret;
 use std::sync::Arc;
@@ -283,6 +284,11 @@ async fn handle(
             .await?;
             Transport::Tls(tls)
         }
+        "tls" => {
+            // Plain TLS 1.3 (no REALITY), same as official `security: "tls"`.
+            let tls = tls13::connect(tcp, &server_name, None).await?;
+            Transport::Tls(tls)
+        }
         "" => Transport::Tcp(tcp),
         other => {
             return Err(io::Error::new(
@@ -292,17 +298,56 @@ async fn handle(
         }
     };
 
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("CDBG writing vless request");
+    }
     vless::write_request(&mut stream, uuid, &req.host, req.port).await?;
-    vless::read_response(&mut stream).await?;
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("CDBG vless request written");
+    }
 
     socks::reply_ok(client).await?;
 
     let (mut cr, mut cw) = client.split();
     let (mut sr, mut sw) = tokio::io::split(stream);
-    tokio::select! {
-        r = tokio::io::copy(&mut cr, &mut sw) => { r?; }
-        r = tokio::io::copy(&mut sr, &mut cw) => { r?; }
+    // Both directions run to completion: curl half-closes its write side after the
+    // request, so a finished upstream copy must not tear down the downstream one.
+    let up = tokio::io::copy(&mut cr, &mut sw);
+    // Xray's VLESS server prepends a 2-byte acknowledgement (version 0, no addons)
+    // to the first downstream payload instead of sending it eagerly; strip it here.
+    let down = async {
+        let mut hdr_left = 2usize;
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = sr.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<u64, io::Error>(total);
+            }
+            let mut off = 0usize;
+            if hdr_left > 0 {
+                // Xray only prepends the ack on some paths; strip it solely when the
+                // bytes really are `00 00`, otherwise pass them through untouched.
+                let take = hdr_left.min(n);
+                if buf[..take].iter().all(|b| *b == 0) {
+                    hdr_left -= take;
+                    off = take;
+                } else {
+                    hdr_left = 0;
+                }
+            }
+            if off < n {
+                cw.write_all(&buf[off..n]).await?;
+                total += (n - off) as u64;
+            }
+        }
+    };
+    let (up, down) = tokio::join!(up, down);
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("CDBG copies ended: up={up:?} down={down:?}");
     }
+    up?;
+    down?;
     let _ = client.flush().await;
     Ok(())
 }
