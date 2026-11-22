@@ -1,0 +1,120 @@
+use serde::Deserialize;
+use std::fs;
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Config {
+    #[serde(default)]
+    pub inbounds: Vec<Inbound>,
+    #[serde(default)]
+    pub outbounds: Vec<Outbound>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Inbound {
+    pub protocol: String,
+    pub listen: Option<String>,
+    pub port: u16,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Outbound {
+    pub protocol: String,
+    pub settings: Option<OutSettings>,
+    #[serde(rename = "streamSettings")]
+    pub stream_settings: Option<StreamSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct OutSettings {
+    pub vnext: Option<Vec<VNext>>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct VNext {
+    pub address: String,
+    pub port: u16,
+    pub users: Vec<User>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct User {
+    pub id: String,
+    #[serde(default)]
+    pub flow: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct StreamSettings {
+    pub network: Option<String>,
+    pub security: Option<String>,
+    #[serde(rename = "realitySettings")]
+    pub reality_settings: Option<RealitySettings>,
+    #[serde(rename = "tlsSettings")]
+    pub tls_settings: Option<TlsSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct RealitySettings {
+    #[serde(rename = "serverName")]
+    pub server_name: Option<String>,
+    #[serde(rename = "publicKey")]
+    pub public_key: Option<String>,
+    #[serde(rename = "shortId")]
+    pub short_id: Option<String>,
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct TlsSettings {
+    #[serde(rename = "serverName")]
+    pub server_name: Option<String>,
+    #[serde(rename = "allowInsecure")]
+    pub allow_insecure: Option<bool>,
+}
+
+impl Config {
+    pub fn load(path: &str) -> Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))
+    }
+
+    pub fn socks_inbound(&self) -> Option<&Inbound> {
+        self.inbounds.iter().find(|i| i.protocol == "socks")
+    }
+
+    pub fn proxy_outbound(&self) -> Option<&Outbound> {
+        self.outbounds.iter().find(|o| o.protocol == "vless")
+    }
+}
+
+pub fn parse_uuid(s: &str) -> Result<[u8; 16], String> {
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    let raw = hex::decode(hex).map_err(|_| "invalid uuid".to_string())?;
+    if raw.len() != 16 {
+        return Err("invalid uuid length".into());
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+pub fn parse_reality_pubkey(s: &str) -> Result<[u8; 32], String> {
+    let t = s.trim();
+    if t.len() == 64 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        let raw = hex::decode(t).map_err(|_| "invalid hex key".to_string())?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&raw);
+        return Ok(out);
+    }
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(t.trim_end_matches('='))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(t))
+        .map_err(|_| "invalid base64 key".to_string())?;
+    if raw.len() != 32 {
+        return Err("reality public key must be 32 bytes".into());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}

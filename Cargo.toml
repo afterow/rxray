@@ -1,0 +1,29 @@
+[package]
+name = "rxray"
+version = "0.1.0"
+edition = "2021"
+description = "Self-hosted Rust implementation of Xray-compatible client/server (REALITY/VLESS)"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rxray"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+bytes = "1"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hkdf = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+aes-gcm = "0.10"
+base64 = "0.22"
+hex = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
