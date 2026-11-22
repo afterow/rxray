@@ -5,3 +5,8 @@ testenv/probe/probe
 testenv/probe/recv.bin
 testenv/probe/keylog.txt
 dist/
+
+# scratch artifacts
+__pycache__/
+*.pyc
+testenv/www/
