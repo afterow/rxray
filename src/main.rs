@@ -10,6 +10,7 @@ mod vision;
 mod ws;
 mod xhttp;
 mod http2;
+mod http3;
 
 use config::{parse_reality_privkey, parse_reality_pubkey, parse_uuid, StreamSettings, Config};
 use std::io;
@@ -230,6 +231,43 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
         inbound.port
     );
+    // XHTTP over HTTP/3: TLS lives inside QUIC, so the inbound listens on UDP.
+    let h3 = ss.network.as_deref() == Some("xhttp")
+        && ss
+            .tls_settings
+            .as_ref()
+            .map(|t| t.alpn.iter().any(|a| a == "h3"))
+            .unwrap_or(false);
+    if h3 {
+        let tls = ss.tls_settings.as_ref().expect("tlsSettings for h3");
+        let cert_path = tls
+            .certificates
+            .first()
+            .and_then(|c| c.certificate_file.clone())
+            .ok_or_else(|| "h3 server: tlsSettings.certificates[0].certificateFile required".to_string())?;
+        let key_path = tls
+            .certificates
+            .first()
+            .and_then(|c| c.key_file.clone())
+            .ok_or_else(|| "h3 server: tlsSettings.certificates[0].keyFile required".to_string())?;
+        let addr: std::net::SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
+        println!("rxray: vless+xhttp/h3 listening on udp {listen}");
+        let users = Arc::new(users);
+        http3::serve(addr, &cert_path, &key_path, move |stream| {
+            let users = users.clone();
+            async move {
+                if let Err(e) = vless_server::serve(stream, users.as_slice()).await {
+                    eprintln!("rxray: vless/xhttp-h3 error: {e}");
+                }
+            }
+        })
+        .await
+        .map_err(|e| format!("h3 serve {listen}: {e}"))?;
+        return Ok(());
+    }
+
     let listener = TcpListener::bind(&listen)
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
@@ -357,9 +395,6 @@ async fn handle(
     req: socks::Request,
     ss: Option<StreamSettings>,
 ) -> io::Result<()> {
-    let tcp = TcpStream::connect(server).await?;
-    tcp.set_nodelay(true).ok();
-
     let ss = ss.unwrap_or(StreamSettings {
         network: Some("tcp".into()),
         security: None,
@@ -385,65 +420,96 @@ async fn handle(
         .or_else(|| ss.tls_settings.as_ref().and_then(|t| t.server_name.clone()))
         .unwrap_or_else(|| server.split(':').next().unwrap_or("localhost").to_string());
 
-    let stream: Transport = match security.as_str() {
-        "reality" => {
-            let rs = ss
-                .reality_settings
-                .as_ref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing realitySettings"))?;
-            let pubkey = parse_reality_pubkey(
-                rs.public_key
-                    .as_deref()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing reality publicKey"))?,
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            let short_id = hex::decode(rs.short_id.clone().unwrap_or_default()).unwrap_or_default();
-            let tls = tls13::connect(
-                tcp,
-                &server_name,
-                Some(tls13::RealityClient {
-                    server_pub: pubkey,
-                    short_id,
-                }),
-            )
-            .await?;
-            Transport::Tls(tls)
-        }
-        "tls" => {
-            // Plain TLS 1.3 (no REALITY), same as official `security: "tls"`.
-            let tls = tls13::connect(tcp, &server_name, None).await?;
-            Transport::Tls(tls)
-        }
-        "" => Transport::Tcp(tcp),
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("security {other} not implemented"),
-            ))
-        }
+    let xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
+    // XHTTP over HTTP/3: QUIC owns TLS, so no outer TCP/TLS layer is used.
+    let use_h3 = network == "xhttp"
+        && (xcfg.http_version == "3"
+            || (xcfg.http_version.is_empty()
+                && ss
+                    .tls_settings
+                    .as_ref()
+                    .map(|t| t.alpn.iter().any(|a| a == "h3"))
+                    .unwrap_or(false)));
+    let tcp = if use_h3 {
+        None
+    } else {
+        let t = TcpStream::connect(server).await?;
+        t.set_nodelay(true).ok();
+        Some(t)
     };
-
-    let mut stream: Transport = stream;
-    if network == "ws" {
-        let wcfg = ws_cfg_from(ss.ws_settings.as_ref());
-        stream = Transport::Ws(Box::new(ws::connect(stream, &wcfg).await?));
-    } else if network == "httpupgrade" {
-        let wcfg = ws_cfg_from(ss.httpupgrade_settings.as_ref());
-        stream = ws::connect_httpupgrade(stream, &wcfg, None).await?;
-    } else if network == "xhttp" {
-        let xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
-        // xray picks HTTP/2 whenever the transport rides on TLS/REALITY.
-        let use_h2 = xcfg.http_version == "2"
-            || (xcfg.http_version.is_empty() && matches!(ss.security.as_deref(), Some("reality") | Some("tls")));
-        let h2stream = if use_h2 {
-            http2::connect(stream, &xcfg).await?
-        } else {
-            let session = xhttp::random_session();
-            xhttp::connect(stream, &xcfg, &session).await?
+    let mut stream: Transport = if use_h3 {
+        let addr: std::net::SocketAddr = server.parse().map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("bad server addr {server}: {e}"))
+        })?;
+        let pin = ss
+            .tls_settings
+            .as_ref()
+            .and_then(|t| t.pinned_peer_cert_sha256.clone());
+        Transport::H2(Box::new(
+            http3::connect(addr, &server_name, &xcfg, pin.as_deref()).await?,
+        ))
+    } else {
+        let tcp = tcp.expect("tcp socket for non-h3 transports");
+        let stream: Transport = match security.as_str() {
+            "reality" => {
+                let rs = ss
+                    .reality_settings
+                    .as_ref()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing realitySettings"))?;
+                let pubkey = parse_reality_pubkey(
+                    rs.public_key
+                        .as_deref()
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing reality publicKey"))?,
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                let short_id = hex::decode(rs.short_id.clone().unwrap_or_default()).unwrap_or_default();
+                let tls = tls13::connect(
+                    tcp,
+                    &server_name,
+                    Some(tls13::RealityClient {
+                        server_pub: pubkey,
+                        short_id,
+                    }),
+                )
+                .await?;
+                Transport::Tls(tls)
+            }
+            "tls" => {
+                // Plain TLS 1.3 (no REALITY), same as official `security: "tls"`.
+                let tls = tls13::connect(tcp, &server_name, None).await?;
+                Transport::Tls(tls)
+            }
+            "" => Transport::Tcp(tcp),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("security {other} not implemented"),
+                ))
+            }
         };
-        stream = Transport::H2(Box::new(h2stream));
-    }
 
+        let mut stream: Transport = stream;
+        if network == "ws" {
+            let wcfg = ws_cfg_from(ss.ws_settings.as_ref());
+            stream = Transport::Ws(Box::new(ws::connect(stream, &wcfg).await?));
+        } else if network == "httpupgrade" {
+            let wcfg = ws_cfg_from(ss.httpupgrade_settings.as_ref());
+            stream = ws::connect_httpupgrade(stream, &wcfg, None).await?;
+        } else if network == "xhttp" {
+            let xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
+            // xray picks HTTP/2 whenever the transport rides on TLS/REALITY.
+            let use_h2 = xcfg.http_version == "2"
+                || (xcfg.http_version.is_empty() && matches!(ss.security.as_deref(), Some("reality") | Some("tls")));
+            let h2stream = if use_h2 {
+                http2::connect(stream, &xcfg).await?
+            } else {
+                let session = xhttp::random_session();
+                xhttp::connect(stream, &xcfg, &session).await?
+            };
+            stream = Transport::H2(Box::new(h2stream));
+        }
+        stream
+    };
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("CDBG writing vless request");
     }

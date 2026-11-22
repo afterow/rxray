@@ -116,6 +116,20 @@ pub struct TlsSettings {
     #[serde(rename = "allowInsecure")]
     #[allow(dead_code)]
     pub allow_insecure: Option<bool>,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    #[serde(rename = "pinnedPeerCertSha256", default)]
+    pub pinned_peer_cert_sha256: Option<String>,
+    #[serde(default)]
+    pub certificates: Vec<TlsCertificate>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct TlsCertificate {
+    #[serde(rename = "certificateFile")]
+    pub certificate_file: Option<String>,
+    #[serde(rename = "keyFile")]
+    pub key_file: Option<String>,
 }
 
 impl Config {
