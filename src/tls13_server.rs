@@ -39,6 +39,11 @@ pub struct RealityServerParams {
     pub dest: String,
     pub max_time_diff_secs: u64,
     pub cert: Arc<RealityCert>,
+    /// When set, the transport is `network: "ws"`: Upgrade after the REALITY handshake.
+    pub ws: Option<crate::ws::WsConfig>,
+    /// `security: "none"`: plain TCP (used by the ws transport rig).
+    pub plain: bool,
+    pub httpupgrade: bool,
 }
 
 pub enum Accepted {
@@ -639,6 +644,9 @@ mod tests {
             dest: "127.0.0.1:1".into(),
             max_time_diff_secs: 60,
             cert: Arc::new(RealityCert::generate().unwrap()),
+            ws: None,
+            plain: false,
+            httpupgrade: false,
         };
         let pubk = h.x25519_share.expect("share");
         let ok = try_reality_auth(&h, &params, pubk).expect("must authenticate");
@@ -652,6 +660,9 @@ mod tests {
             dest: params.dest.clone(),
             max_time_diff_secs: 60,
             cert: params.cert.clone(),
+            ws: None,
+            plain: false,
+            httpupgrade: false,
         };
         assert!(try_reality_auth(&h, &strict, h.x25519_share.expect("share")).is_none(), "wrong static key must fail");
 
@@ -663,6 +674,9 @@ mod tests {
             dest: params.dest.clone(),
             max_time_diff_secs: 60,
             cert: params.cert.clone(),
+            ws: None,
+            plain: false,
+            httpupgrade: false,
         };
         assert!(try_reality_auth(&h, &wrong_sid, h.x25519_share.expect("share")).is_none());
     }

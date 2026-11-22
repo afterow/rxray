@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::tls13::Tls13Stream;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 pub struct Request {
     pub uuid: [u8; 16],
@@ -19,7 +19,10 @@ fn parse_uuid(users: &[[u8; 16]], id: &[u8]) -> bool {
     users.iter().any(|u| u[..] == id[..])
 }
 
-pub async fn read_request(stream: &mut Tls13Stream, users: &[[u8; 16]]) -> io::Result<Request> {
+pub async fn read_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    users: &[[u8; 16]],
+) -> io::Result<Request> {
     let mut head = [0u8; 18];
     stream.read_exact(&mut head).await?;
     if head[0] != 0 {
@@ -153,7 +156,10 @@ fn parse_addon_flow(addon: &[u8]) -> Option<String> {
     None
 }
 
-pub async fn serve(stream: Tls13Stream, users: &[[u8; 16]]) -> io::Result<()> {
+pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    users: &[[u8; 16]],
+) -> io::Result<()> {
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG serve start");
     }
