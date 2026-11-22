@@ -33,7 +33,7 @@
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-47 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
+49 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -54,12 +54,13 @@
 | XHTTP `stream-up`（h3+QUIC） | RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP 自定义 placement（session/seq=header + `tokenish` padding） | RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP 自定义 placement（全部 cookie + `repeat-x` padding） | RX↔GOp、GOp↔RX | 200 / 27 B |
+| XHTTP `uplinkDataPlacement=header` + `uplinkHTTPMethod=GET` | RX↔GOp、GOp↔RX | 200 / 27 B |
 
 额外验证：
 
 * **回落**：`dest` 指向本地 HTTP 服务，未认证/非 TLS 流量被原样转发，端口表现得像普通网站。
-* **单元测试**：`cargo test` → 24 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
-* **复现实验台**：`testenv/`（`./run.sh up|down|test`），47 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
+* **单元测试**：`cargo test` → 25 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
+* **复现实验台**：`testenv/`（`./run.sh up|down|test`），49 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
 
 ## xpadding 与 session/seq placement（`xPadding*` / `sessionPlacement`）
 
@@ -76,6 +77,15 @@ h1.1 / h2 / h3 三条客户端与 h2 / h3 / hub 三个服务端共用同一套
 `sessionIDPlacement` / `sessionIDKey`（老字段被忽略 → 静默退回 path，服务端回
 `400` 且日志只写 `stream-one mode is not allowed`）。rxray 的配置解析对两套名字
 都接受（`serde alias`），`testenv/configs/*place*|*cookie*` 用官方二进制认的名字。
+
+## uplink payload 放在 header / cookie（`uplinkDataPlacement`）
+
+官方 `FillPacketRequest` 在非 `body` 放置时把整包 base64url 后按 `uplinkChunkSize`
+切成 `X-Data-0/1/…`（header）或 `x_data_0/1/…`（cookie），请求体为空；
+`uplinkHTTPMethod` 还可把 packet-up 的上行改成 `GET`。rxray 侧对应
+`build_packet_target` / `extract_payload`：h1.1、h2、h3 三条客户端与服务端一致，
+`GET` 且带 seq 的请求按上行包处理（无 seq 的 GET 仍是下行流）。
+默认 chunk：header 3000–4000、cookie 2048–3072、body 走 `scMaxEachPostBytes`。
 
 ## h2/h3 多流复用（跨栈才暴露）
 
