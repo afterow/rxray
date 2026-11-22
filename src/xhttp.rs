@@ -62,7 +62,7 @@ pub fn random_session() -> String {
     s
 }
 
-fn padding_query() -> String {
+pub(crate) fn padding_query() -> String {
     let pad_len = 100 + (rand::random::<u16>() as usize % 901);
     format!("x_padding={}", "X".repeat(pad_len))
 }
@@ -570,9 +570,23 @@ impl XhttpHub {
         XhttpHub { path, sessions: AsyncMutex::new(HashMap::new()) }
     }
 
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     async fn session(&self, id: &str) -> Arc<Session> {
         let mut map = self.sessions.lock().await;
         map.entry(id.to_string()).or_insert_with(|| Arc::new(Session::new())).clone()
+    }
+
+    /// Push one uplink chunk into a session (packet-up / stream-up / h2 / h3).
+    pub async fn push(&self, id: &str, data: Vec<u8>) -> bool {
+        self.session(id).await.up_tx.send(data).is_ok()
+    }
+
+    /// Take the uplink receiver for a session when its downlink opens.
+    pub async fn open_down(&self, id: &str) -> Option<UnboundedReceiver<Vec<u8>>> {
+        self.session(id).await.take_rx().await
     }
 
     /// Handle one HTTP/1.1 request. Returns the duplex stream when the request
@@ -707,7 +721,7 @@ impl XhttpHub {
     }
 }
 
-fn padding_valid(headers: &HashMap<String, String>, target: &str) -> bool {
+pub(crate) fn padding_value_from(headers: &HashMap<String, String>, target: &str) -> Option<String> {
     let from_query = |q: &str| -> Option<String> {
         q.split('&').find_map(|kv| {
             let (k, v) = kv.split_once('=')?;
@@ -718,19 +732,30 @@ fn padding_valid(headers: &HashMap<String, String>, target: &str) -> bool {
             }
         })
     };
-    let pad = headers
+    headers
         .get("referer")
         .and_then(|r| r.split_once('?').map(|(_, q)| q.to_string()))
         .and_then(|q| from_query(&q))
-        .or_else(|| target.split_once('?').and_then(|(_, q)| from_query(q)));
-    match pad {
-        Some(value) => {
-            let len = value.len();
-            if !(100..=1000).contains(&len) {
-                return false;
-            }
-            value.chars().all(|c| c == 'X')
-        }
+        .or_else(|| target.split_once('?').and_then(|(_, q)| from_query(q)))
+}
+
+pub(crate) fn padding_ok(value: &str) -> bool {
+    (100..=1000).contains(&value.len()) && value.chars().all(|c| c == 'X')
+}
+
+pub(crate) fn split_session(path: &str, base: &str) -> Option<(String, Option<String>)> {
+    let path_only = path.split('?').next().unwrap_or("/");
+    if !path_only.starts_with(base) {
+        return None;
+    }
+    let mut segs = path_only[base.len()..].split('/').filter(|s| !s.is_empty());
+    let session = segs.next()?.to_string();
+    Some((session, segs.next().map(|v| v.to_string())))
+}
+
+fn padding_valid(headers: &HashMap<String, String>, target: &str) -> bool {
+    match padding_value_from(headers, target) {
+        Some(value) => padding_ok(&value),
         None => false,
     }
 }

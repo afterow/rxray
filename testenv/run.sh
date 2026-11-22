@@ -71,6 +71,14 @@ up() {
   launch rx-server-xhttp-sup $RX run -c configs/rx-server-xhttp-sup.json
   launch rx-client-xhttp-sup-to-go $RX run -c configs/rx-client-xhttp-sup-to-go.json
   launch go-client-xhttp-sup-to-rx $BIN run -c configs/go-client-xhttp-sup-to-rx.json
+  launch go-server-xhttp-h2-pkt $BIN run -c configs/go-server-xhttp-h2-pkt.json
+  launch go-server-xhttp-h2-sup $BIN run -c configs/go-server-xhttp-h2-sup.json
+  launch rx-server-xhttp-h2-pkt $RX run -c configs/rx-server-xhttp-h2-pkt.json
+  launch rx-server-xhttp-h2-sup $RX run -c configs/rx-server-xhttp-h2-sup.json
+  launch rx-client-xhttp-h2-pkt-to-go $RX run -c configs/rx-client-xhttp-h2-pkt-to-go.json
+  launch rx-client-xhttp-h2-sup-to-go $RX run -c configs/rx-client-xhttp-h2-sup-to-go.json
+  launch go-client-xhttp-h2-pkt-to-rx $BIN run -c configs/go-client-xhttp-h2-pkt-to-rx.json
+  launch go-client-xhttp-h2-sup-to-rx $BIN run -c configs/go-client-xhttp-h2-sup-to-rx.json
   sleep 2; ss -ltn | grep -E '24443|24449|24444|24549|24643|24644|24555|24655|24560|24561|39181|39182|24453|24653|24454|24654|24457|24657|24459|24659'
 }
 case "${1:-}" in
@@ -80,7 +88,7 @@ case "${1:-}" in
     U="http://$IP:39182/"
     base=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY curl -s -o /tmp/base "$U" -w '%{http_code} %{size_download}')
     echo "DIRECT        $base md5=$(md5sum /tmp/base|cut -c1-8)"
-    for pair in "GOv->GOv:24444" "GOp->GOp:24549" "RX->GOp:24555" "GOp->RX:24644" "RX->RX:24655" "GOv->RX(vision):24560" "RX->GOv(vision):24561" "GOp->GOp(ws):24446" "RX->GOp(ws):24563" "GOp->RX(ws):24564" "GOp->GOp(hu):24448" "RX->GOp(hu):24565" "GOp->RX(hu):24566" "GOp->GOp(xhttp):24579" "RX->GOp(xhttp):24573" "GOp->RX(xhttp):24574" "GOp->GOp(xhttp/h2):24582" "RX->GOp(xhttp/h2):24580" "GOp->RX(xhttp/h2):24581" "GOp->GOp(xhttp/h3):24583" "RX->GOp(xhttp/h3):24584" "GOp->RX(xhttp/h3):24585" "RX->RX(xhttp/h3):24586" "GOp->GOp(grpc):24587" "RX->GOp(grpc):24588" "GOp->RX(grpc):24589" "RX->GOp(grpc/reality):24590" "GOp->RX(grpc/reality):24591" "GOp->GOp(xhttp/pkt):24592" "RX->GOp(xhttp/pkt):24593" "GOp->RX(xhttp/pkt):24594" "GOp->GOp(xhttp/sup):24595" "RX->GOp(xhttp/sup):24596" "GOp->RX(xhttp/sup):24597"; do
+    for pair in "GOv->GOv:24444" "GOp->GOp:24549" "RX->GOp:24555" "GOp->RX:24644" "RX->RX:24655" "GOv->RX(vision):24560" "RX->GOv(vision):24561" "GOp->GOp(ws):24446" "RX->GOp(ws):24563" "GOp->RX(ws):24564" "GOp->GOp(hu):24448" "RX->GOp(hu):24565" "GOp->RX(hu):24566" "GOp->GOp(xhttp):24579" "RX->GOp(xhttp):24573" "GOp->RX(xhttp):24574" "GOp->GOp(xhttp/h2):24582" "RX->GOp(xhttp/h2):24580" "GOp->RX(xhttp/h2):24581" "GOp->GOp(xhttp/h3):24583" "RX->GOp(xhttp/h3):24584" "GOp->RX(xhttp/h3):24585" "RX->RX(xhttp/h3):24586" "GOp->GOp(grpc):24587" "RX->GOp(grpc):24588" "GOp->RX(grpc):24589" "RX->GOp(grpc/reality):24590" "GOp->RX(grpc/reality):24591" "GOp->GOp(xhttp/pkt):24592" "RX->GOp(xhttp/pkt):24593" "GOp->RX(xhttp/pkt):24594" "GOp->GOp(xhttp/sup):24595" "RX->GOp(xhttp/sup):24596" "GOp->RX(xhttp/sup):24597" "RX->GOp(xhttp/h2/pkt):24601" "GOp->RX(xhttp/h2/pkt):25303" "RX->GOp(xhttp/h2/sup):24603" "GOp->RX(xhttp/h2/sup):25304"; do
       label=${pair%%:*}; port=${pair##*:}; out=/tmp/out-$port; rm -f "$out"
       r=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY curl -s --max-time 15 -x "socks5h://127.0.0.1:$port" -o "$out" -w '%{http_code} %{size_download}' "$U")
       echo "$label $r md5=$(md5sum "$out" 2>/dev/null|cut -c1-8)"

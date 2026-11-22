@@ -1,0 +1,46 @@
+{
+ "log": {
+  "loglevel": "info"
+ },
+ "inbounds": [
+  {
+   "tag": "vless-in",
+   "listen": "127.0.0.1",
+   "port": 25301,
+   "protocol": "vless",
+   "settings": {
+    "clients": [
+     {
+      "id": "b2c3d4e5-6789-4abc-8def-0123456789ab"
+     }
+    ],
+    "decryption": "none"
+   },
+   "streamSettings": {
+    "network": "xhttp",
+    "security": "reality",
+    "realitySettings": {
+     "show": true,
+     "dest": "www.microsoft.com:443",
+     "serverNames": [
+      "www.microsoft.com"
+     ],
+     "privateKey": "wA9YqIWp2qmemCpe56rzEUg-HrgWDCEm4Ei_4cT_3Vg",
+     "shortIds": [
+      "aabbccdd"
+     ],
+     "maxTimeDiff": 0
+    },
+    "xhttpSettings": {
+     "path": "/x",
+     "mode": "stream-up"
+    }
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "protocol": "freedom"
+  }
+ ]
+}

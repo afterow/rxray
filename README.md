@@ -28,12 +28,12 @@
 | XHTTP h2（REALITY/TLS 之上，HTTP/2 双工） | ✅ 双向 | `src/http2.rs`，官方两端互测 200 |
 | XHTTP h3（TLS + QUIC，ALPN `h3`，支持 `pinnedPeerCertSha256`） | ✅ 双向 | `src/http3.rs`（quinn + rustls + h3），官方两端互测 200 |
 | gRPC（`network: "grpc"`/`"gun"`，h2c 与 TLS/REALITY 之上，`/<service>/Tun` + Hunk 帧 + trailers） | ✅ 双向 | `src/grpc.rs`，官方两端互测 200 |
-| XHTTP 的 h2/h3 下 packet-up/stream-up、xmux、xpadding 全量语义（obfs/header/cookie 位置） | ⬜ 未实现 | 后续 |
+| XHTTP 的 h3 下 packet-up/stream-up；xmux、xpadding 全量语义（obfs/header/cookie 位置） | ⬜ 未实现 | 后续 |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-35 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
+39 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -48,12 +48,14 @@
 | gRPC（REALITY） | RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP `packet-up`（h1.1） | GOp↔GOp、RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP `stream-up`（h1.1） | GOp↔GOp、RX↔GOp、GOp↔RX | 200 / 27 B |
+| XHTTP `packet-up`（h2+REALITY） | RX↔GOp、GOp↔RX | 200 / 27 B |
+| XHTTP `stream-up`（h2+REALITY） | RX↔GOp、GOp↔RX | 200 / 27 B |
 
 额外验证：
 
 * **回落**：`dest` 指向本地 HTTP 服务，未认证/非 TLS 流量被原样转发，端口表现得像普通网站。
 * **单元测试**：`cargo test` → 20 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
-* **复现实验台**：`testenv/`（`./run.sh up|down|test`），35 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
+* **复现实验台**：`testenv/`（`./run.sh up|down|test`），39 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
 
 ## 本轮修复的真实 bug（都是互通时才暴露的）
 
