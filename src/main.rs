@@ -9,6 +9,7 @@ mod vless;
 mod vision;
 mod ws;
 mod xhttp;
+mod kcp;
 mod xpadding;
 mod http2;
 mod http3;
@@ -29,6 +30,7 @@ enum Transport {
     Vision(Box<vision::UnpadReader<Transport>>),
     Ws(Box<ws::WsStream<Transport>>),
     H2(Box<xhttp::XhttpStream>),
+    Kcp(Box<kcp::KcpStream>),
 }
 
 impl AsyncRead for Transport {
@@ -39,6 +41,7 @@ impl AsyncRead for Transport {
             Transport::Vision(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Ws(s) => Pin::new(s).poll_read(cx, buf),
             Transport::H2(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Kcp(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -51,6 +54,7 @@ impl AsyncWrite for Transport {
             Transport::Vision(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Ws(s) => Pin::new(s).poll_write(cx, buf),
             Transport::H2(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Kcp(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -61,6 +65,7 @@ impl AsyncWrite for Transport {
             Transport::Vision(s) => Pin::new(s).poll_flush(cx),
             Transport::Ws(s) => Pin::new(s).poll_flush(cx),
             Transport::H2(s) => Pin::new(s).poll_flush(cx),
+            Transport::Kcp(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -71,6 +76,7 @@ impl AsyncWrite for Transport {
             Transport::Vision(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Ws(s) => Pin::new(s).poll_shutdown(cx),
             Transport::H2(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Kcp(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -173,7 +179,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .ok_or_else(|| "vless inbound: missing streamSettings".to_string())?;
     let plain = !matches!(ss.security.as_deref(), Some("reality"));
     if let Some(net) = ss.network.as_deref() {
-        if !matches!(net, "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun") {
+        if !matches!(net, "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp") {
             return Err(format!("transport {net} not implemented"));
         }
     }
@@ -304,6 +310,24 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         return Ok(());
     }
 
+
+    if ss.network.as_deref() == Some("kcp") {
+        let addr: std::net::SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
+        println!("rxray: vless+kcp listening on udp {listen}");
+        let users = Arc::new(users);
+        return kcp::serve(addr, kcp_cfg_from(ss.kcp_settings.as_ref()), move |stream| {
+            let users = users.clone();
+            async move {
+                if let Err(e) = vless_server::serve(stream, users.as_slice()).await {
+                    eprintln!("rxray: vless/kcp error: {e}");
+                }
+            }
+        })
+        .await
+        .map_err(|e| format!("kcp serve {listen}: {e}"));
+    }
 
     let listener = TcpListener::bind(&listen)
         .await
@@ -536,6 +560,31 @@ fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
     }
 }
 
+fn kcp_cfg_from(s: Option<&config::KcpSettings>) -> kcp::KcpConfig {
+    let mut cfg = kcp::KcpConfig::default();
+    if let Some(s) = s {
+        if let Some(v) = s.mtu {
+            cfg.mtu = v;
+        }
+        if let Some(v) = s.tti {
+            cfg.tti = v;
+        }
+        if let Some(v) = s.uplink_capacity {
+            cfg.uplink = v;
+        }
+        if let Some(v) = s.downlink_capacity {
+            cfg.downlink = v;
+        }
+        if let Some(v) = s.write_buffer.as_ref().map(|b| b.size).filter(|v| *v > 0) {
+            cfg.write_buffer = v;
+        }
+        if let Some(v) = s.congestion {
+            cfg.congestion = v;
+        }
+    }
+    cfg
+}
+
 fn ws_cfg_from(w: Option<&config::WsSettings>) -> ws::WsConfig {
     let mut cfg = ws::WsConfig::default();
     if let Some(w) = w {
@@ -567,9 +616,10 @@ async fn handle(
         httpupgrade_settings: None,
         xhttp_settings: None,
         grpc_settings: None,
+        kcp_settings: None,
     });
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
-    if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun") {
+    if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp") {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("transport {network} not implemented"),
@@ -605,14 +655,19 @@ async fn handle(
                     .as_ref()
                     .map(|t| t.alpn.iter().any(|a| a == "h3"))
                     .unwrap_or(false)));
-    let tcp = if use_h3 {
+    let tcp = if use_h3 || network == "kcp" {
         None
     } else {
         let t = TcpStream::connect(server).await?;
         t.set_nodelay(true).ok();
         Some(t)
     };
-    let mut stream: Transport = if use_h3 {
+    let mut stream: Transport = if network == "kcp" {
+        let addr: std::net::SocketAddr = server.parse().map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("bad server addr {server}: {e}"))
+        })?;
+        Transport::Kcp(Box::new(kcp::connect(addr, kcp_cfg_from(ss.kcp_settings.as_ref())).await?))
+    } else if use_h3 {
         let addr: std::net::SocketAddr = server.parse().map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("bad server addr {server}: {e}"))
         })?;
