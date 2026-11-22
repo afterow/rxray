@@ -68,6 +68,8 @@ pub struct StreamSettings {
     pub httpupgrade_settings: Option<WsSettings>,
     #[serde(rename = "xhttpSettings")]
     pub xhttp_settings: Option<XhttpSettings>,
+    #[serde(rename = "grpcSettings")]
+    pub grpc_settings: Option<GrpcSettings>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -122,6 +124,12 @@ pub struct TlsSettings {
     pub pinned_peer_cert_sha256: Option<String>,
     #[serde(default)]
     pub certificates: Vec<TlsCertificate>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct GrpcSettings {
+    #[serde(rename = "serviceName", default)]
+    pub service_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

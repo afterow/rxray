@@ -11,6 +11,7 @@ mod ws;
 mod xhttp;
 mod http2;
 mod http3;
+mod grpc;
 
 use config::{parse_reality_privkey, parse_reality_pubkey, parse_uuid, StreamSettings, Config};
 use std::io;
@@ -171,7 +172,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .ok_or_else(|| "vless inbound: missing streamSettings".to_string())?;
     let plain = !matches!(ss.security.as_deref(), Some("reality"));
     if let Some(net) = ss.network.as_deref() {
-        if !matches!(net, "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp") {
+        if !matches!(net, "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun") {
             return Err(format!("transport {net} not implemented"));
         }
     }
@@ -224,6 +225,16 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                 Some(v) => v == "2",
                 None => matches!(ss.security.as_deref(), Some("reality") | Some("tls")),
             },
+        grpc: match ss.network.as_deref() {
+            Some("grpc") | Some("gun") => Some(
+                ss.grpc_settings
+                    .as_ref()
+                    .and_then(|g| g.service_name.clone())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "GunService".to_string()),
+            ),
+            _ => None,
+        },
     });
 
     let listen = format!(
@@ -298,6 +309,17 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                     }
                     return;
                 }
+                if let Some(service) = params.grpc.clone() {
+                    match grpc::accept(socket, &service).await {
+                        Ok(s) => {
+                            if let Err(e) = vless_server::serve(s, &users).await {
+                                eprintln!("rxray: vless/grpc error from {peer}: {e}");
+                            }
+                        }
+                        Err(e) => eprintln!("rxray: grpc error from {peer}: {e}"),
+                    }
+                    return;
+                }
                 let wcfg = params.ws.clone();
                 let upgrade = params.httpupgrade;
                 let serve_raw = |socket: TcpStream, wcfg: Option<ws::WsConfig>| async move {
@@ -339,6 +361,17 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                                 }
                             }
                             Err(e) => eprintln!("rxray: xhttp error from {peer}: {e}"),
+                        }
+                        return;
+                    }
+                    if let Some(service) = params.grpc.clone() {
+                        match grpc::accept(stream, &service).await {
+                            Ok(s) => {
+                                if let Err(e) = vless_server::serve(s, &users).await {
+                                    eprintln!("rxray: vless/grpc error from {peer}: {e}");
+                                }
+                            }
+                            Err(e) => eprintln!("rxray: grpc error from {peer}: {e}"),
                         }
                         return;
                     }
@@ -403,9 +436,10 @@ async fn handle(
         ws_settings: None,
         httpupgrade_settings: None,
         xhttp_settings: None,
+        grpc_settings: None,
     });
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
-    if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp") {
+    if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun") {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("transport {network} not implemented"),
@@ -495,6 +529,14 @@ async fn handle(
         } else if network == "httpupgrade" {
             let wcfg = ws_cfg_from(ss.httpupgrade_settings.as_ref());
             stream = ws::connect_httpupgrade(stream, &wcfg, None).await?;
+        } else if matches!(network.as_str(), "grpc" | "gun") {
+            let service = ss
+                .grpc_settings
+                .as_ref()
+                .and_then(|g| g.service_name.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "GunService".to_string());
+            stream = Transport::H2(Box::new(grpc::connect(stream, server, &service).await?));
         } else if network == "xhttp" {
             let xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
             // xray picks HTTP/2 whenever the transport rides on TLS/REALITY.
