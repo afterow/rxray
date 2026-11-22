@@ -23,7 +23,8 @@ where
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
 
-    let (uri, headers) = cfg.http_request(None, None, &[("content-type", "application/grpc")]);
+    let ct = if cfg.grpc_content_type() { &[("content-type", "application/grpc")][..] } else { &[][..] };
+    let (uri, headers) = cfg.http_request(None, None, ct);
     let mut b = Request::builder().method("POST").uri(&uri);
     for (k, v) in &headers {
         b = b.header(k, v);

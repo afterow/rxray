@@ -148,6 +148,22 @@ impl<'de> serde::Deserialize<'de> for RangeConfig {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct XhttpSettings {
+    #[serde(default)]
+    pub headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(default, rename = "noGRPCHeader", alias = "no_grpc_header")]
+    pub no_grpc_header: bool,
+    #[serde(default, rename = "noSSEHeader", alias = "no_sse_header")]
+    pub no_sse_header: bool,
+    #[serde(default, rename = "scMaxEachPostBytes")]
+    pub sc_max_each_post_bytes: Option<RangeConfig>,
+    #[serde(default, rename = "scMinPostsIntervalMs")]
+    pub sc_min_posts_interval_ms: Option<RangeConfig>,
+    #[serde(default, rename = "scMaxBufferedPosts")]
+    pub sc_max_buffered_posts: i64,
+    #[serde(default, rename = "scStreamUpServerSecs")]
+    pub sc_stream_up_server_secs: Option<RangeConfig>,
+    #[serde(default, rename = "serverMaxHeaderBytes")]
+    pub server_max_header_bytes: i32,
     pub path: Option<String>,
     pub host: Option<String>,
     pub mode: Option<String>,

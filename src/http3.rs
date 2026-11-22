@@ -154,7 +154,8 @@ pub async fn connect(
     // request handle is dropped, so keep the h3 connection handle alive.
     std::mem::forget(h3);
 
-    let (uri, headers) = cfg.http_request(None, None, &[("content-type", "application/grpc")]);
+    let ct = if cfg.grpc_content_type() { &[("content-type", "application/grpc")][..] } else { &[][..] };
+    let (uri, headers) = cfg.http_request(None, None, ct);
     let mut b = Request::builder().method("POST").uri(&uri);
     for (k, v) in &headers {
         b = b.header(k, v);
