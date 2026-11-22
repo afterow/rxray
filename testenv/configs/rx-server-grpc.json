@@ -1,0 +1,9 @@
+{
+ "inbounds": [{
+  "protocol":"vless","listen":"0.0.0.0","port":24657,
+  "settings":{"clients":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab"}],"decryption":"none"},
+  "streamSettings":{"network":"grpc","grpcSettings":{"serviceName":"GunService"}}
+ }],
+ "outbounds":[{"protocol":"freedom"}],
+ "log":{"loglevel":"debug"}
+}

@@ -25,12 +25,13 @@
 | XHTTP `stream-one`（HTTP/1.1，chunked 双工） | ✅ 双向 | `src/xhttp.rs`，官方两端互测 200 |
 | XHTTP h2（REALITY/TLS 之上，HTTP/2 双工） | ✅ 双向 | `src/http2.rs`，官方两端互测 200 |
 | XHTTP h3（TLS + QUIC，ALPN `h3`，支持 `pinnedPeerCertSha256`） | ✅ 双向 | `src/http3.rs`（quinn + rustls + h3），官方两端互测 200 |
+| gRPC（`network: "grpc"`/`"gun"`，h2c 与 TLS/REALITY 之上，`/<service>/Tun` + Hunk 帧 + trailers） | ✅ 双向 | `src/grpc.rs`，官方两端互测 200 |
 | XHTTP packet-up / stream-up / xmux / xpadding 全量语义 | ⬜ 未实现 | 后续 |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-24 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
+29 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -41,12 +42,14 @@
 | XHTTP h1.1 `stream-one` | 同上三面 | 200 / 27 B |
 | XHTTP h2（REALITY） | 同上三面 | 200 / 27 B |
 | XHTTP h3（TLS+QUIC） | GOp↔GOp、RX↔GOp、GOp↔RX、RX↔RX | 200 / 27 B |
+| gRPC（h2c） | GOp↔GOp、RX↔GOp、GOp↔RX | 200 / 27 B |
+| gRPC（REALITY） | RX↔GOp、GOp↔RX | 200 / 27 B |
 
 额外验证：
 
 * **回落**：`dest` 指向本地 HTTP 服务，未认证/非 TLS 流量被原样转发，端口表现得像普通网站。
-* **单元测试**：`cargo test` → 18 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
-* **复现实验台**：`testenv/`（`./run.sh up|down|test`），24 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
+* **单元测试**：`cargo test` → 20 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
+* **复现实验台**：`testenv/`（`./run.sh up|down|test`），29 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
 
 ## 本轮修复的真实 bug（都是互通时才暴露的）
 
@@ -103,7 +106,7 @@ cargo test                       # 8 个单元测试
 * 客户端 REALITY 服务端校验已完成：证书末尾 64 字节 `HMAC-SHA512(authKey, ed25519_pub)`、`CertificateVerify`（64 空格 + `"TLS 1.3, server CertificateVerify"` + 0x00 + transcript hash）都会验，公钥配错即拒连（回落站点证书会被判为“无 ed25519 公钥”）。
 * 无普通 PKI 链校验（REALITY 不需要 CA，未知站点按上游语义回落真实站点的证书链校验失败即拒绝）。
 * `X25519MLKEM768 (0x11ec)` 已实现双向（客户端发送 + 服务端组合出共享密钥），但与官方一样只作为“混合 key share”之一上报。
-* Vision 未实现 early data / direct-copy 切换（`command=2` 后的 splice），其余 padding 语义与官方一致；XHTTP 已支持 `stream-one` + h1.1/h2/h3，`packet-up`/`stream-up`/`xmux` 未实现；gRPC 未实现。
+* Vision 未实现 early data / direct-copy 切换（`command=2` 后的 splice），其余 padding 语义与官方一致；XHTTP 已支持 `stream-one` + h1.1/h2/h3，`packet-up`/`stream-up`/`xmux` 未实现；gRPC 已支持。
 
 * XHTTP 版本选择：官方 `decideHTTPVersion` 的逻辑是：无 TLS/REALITY → `1.1`；有 TLS 且 ALPN 是 `h2` → `2`；ALPN 只有 `["h3"]` → `3`；REALITY → `2`。配置里没有强制 h2 的开关，所以 h2 必须挂在 TLS/REALITY 上；h3 走 UDP + QUIC，TLS 在 QUIC 内自带。请求必须带 `x_padding`（默认 `range 100..1000`，从 `Referer` 的 query 或不带 `obfs` 的 URL query 取），缺失会被 400。h1.1 还必须带 `Connection: close`，否则 Go 侧会把 200 响应头一直缓冲、看起来像“服务端不回包”。
 * h3 互通的三个坑：① rustls 0.23 不再允许多签证书的叶证书直接当信任锚（`CaUsedAsEndEntity`），所以实现了与官方同名的 `pinnedPeerCertSha256`（SHA-256 钉叶证书，签名仍由 ring provider 校验）；② `ClientConfig`/`ServerConfig` 必须显式设 ALPN `h3`，否则 QUIC 握手报 `alert 120 no_application_protocol`；③ 不能对 `h3::client::Connection` 调 `poll_close`（请求句柄一释放它就会主动关连接），也不要在上行半关闭时给请求体发 FIN——两者都会让 stream-one 的下行被提前掐断。
@@ -113,7 +116,7 @@ cargo test                       # 8 个单元测试
 ## 路线
 
 1. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 `command=2` 之后的 splice 直通（目前 `command=2` 等价于切回 raw 透传，功能对、只剩性能）。
-2. XHTTP（`packet-up`/`stream-up` + xmux + xpadding 全量语义）、gRPC、KCP 传输。
+2. XHTTP（`packet-up`/`stream-up` + xmux + xpadding 全量语义）、KCP 传输。
 3. SOCKS5 UDP ASSOCIATE（目前只做 CONNECT）。
 4. 多 vnext / 负载均衡、Mux。
 4. 与 v2rayN 的适配器（`ECoreType.xrayRust`，`run -config {0}`），保留官方兜底。

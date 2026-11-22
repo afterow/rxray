@@ -48,6 +48,8 @@ pub struct RealityServerParams {
     pub xhttp: bool,
     /// HTTP/2 framing for XHTTP (used when the transport rides on REALITY/TLS).
     pub xhttp_h2: bool,
+    /// `network: "grpc"`: gRPC bidirectional stream over HTTP/2.
+    pub grpc: Option<String>,
 }
 
 pub enum Accepted {
@@ -653,6 +655,7 @@ mod tests {
             httpupgrade: false,
         xhttp: false,
         xhttp_h2: false,
+        grpc: None,
         };
         let pubk = h.x25519_share.expect("share");
         let ok = try_reality_auth(&h, &params, pubk).expect("must authenticate");
@@ -671,6 +674,7 @@ mod tests {
             httpupgrade: false,
         xhttp: false,
         xhttp_h2: false,
+        grpc: None,
         };
         assert!(try_reality_auth(&h, &strict, h.x25519_share.expect("share")).is_none(), "wrong static key must fail");
 
@@ -687,6 +691,7 @@ mod tests {
             httpupgrade: false,
         xhttp: false,
         xhttp_h2: false,
+        grpc: None,
         };
         assert!(try_reality_auth(&h, &wrong_sid, h.x25519_share.expect("share")).is_none());
     }
