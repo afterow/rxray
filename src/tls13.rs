@@ -1,7 +1,8 @@
 use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
+use hmac::{Hmac, Mac};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -16,55 +17,43 @@ use std::task::{Context, Poll};
 
 use aes_gcm::aead::generic_array::GenericArray;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes128Gcm, Aes256Gcm};
+use aes_gcm::Aes256Gcm;
+
+use crate::suite::{RecordAead, Suite};
 
 pub(crate) const MAX_PLAIN: usize = 1 << 14;
 
-pub(crate) fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
-    let (prk, _) = Hkdf::<Sha256>::extract(Some(salt), ikm);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&prk[..32]);
-    out
-}
-
-pub(crate) fn expand_label(secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
-    // RFC 8446 7.1 HkdfLabel: uint16 length || opaque label<7..255> || opaque context<0..255>
-    let full = format!("tls13 {}", label);
-    let mut info = Vec::with_capacity(full.len() + context.len() + 5);
-    info.extend_from_slice(&(len as u16).to_be_bytes());
-    info.push(full.len() as u8);
-    info.extend_from_slice(full.as_bytes());
-    info.push(context.len() as u8);
-    info.extend_from_slice(context);
-    // `secret` is already a PRK (the output of HKDF-Extract), so feed it straight
-    // into HKDF-Expand. Hkdf::new() would run another Extract over it and derive
-    // keys nobody else agrees with.
-    let hk = Hkdf::<Sha256>::from_prk(secret).expect("hkdf prk");
-    let mut out = vec![0u8; len];
-    hk.expand(&info, &mut out).expect("hkdf expand");
-    out
-}
-
-pub fn transcript_hash(data: &[u8]) -> Vec<u8> {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finalize().to_vec()
+/// Finished `verify_data = HMAC(finished_key, transcript_hash)` with the suite's hash.
+pub(crate) fn finished_mac(suite: Suite, key: &[u8], th: &[u8]) -> Vec<u8> {
+    match suite {
+        Suite::Aes256GcmSha384 => {
+            use sha2::Sha384;
+            let mut mac = <Hmac<Sha384> as Mac>::new_from_slice(key).expect("hmac");
+            mac.update(th);
+            mac.finalize().into_bytes().to_vec()
+        }
+        _ => {
+            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac");
+            mac.update(th);
+            mac.finalize().into_bytes().to_vec()
+        }
+    }
 }
 
 pub(crate) struct TrafficKeys {
-    cipher: Aes128Gcm,
+    cipher: RecordAead,
     iv: [u8; 12],
     seq: u64,
 }
 
 impl TrafficKeys {
-    pub(crate) fn from_secret(secret: &[u8]) -> Self {
-        let key = expand_label(secret, "key", &[], 16);
-        let iv_v = expand_label(secret, "iv", &[], 12);
+    pub(crate) fn from_secret(suite: Suite, secret: &[u8]) -> Self {
+        let key = suite.expand_label(secret, "key", &[], suite.key_len());
+        let iv_v = suite.expand_label(secret, "iv", &[], 12);
         let mut iv = [0u8; 12];
         iv.copy_from_slice(&iv_v);
         Self {
-            cipher: Aes128Gcm::new(GenericArray::from_slice(&key)),
+            cipher: RecordAead::new(suite, &key),
             iv,
             seq: 0,
         }
@@ -78,24 +67,22 @@ impl TrafficKeys {
         n
     }
 
-    pub(crate) fn encrypt(&mut self, plain: &[u8]) -> Vec<u8> {
+    pub(crate) fn encrypt(&mut self, plain: &[u8], aad: &[u8]) -> Vec<u8> {
         let nonce = self.nonce();
         self.seq += 1;
-        self.cipher
-            .encrypt(GenericArray::from_slice(&nonce), plain)
-            .expect("tls encrypt")
+        self.cipher.encrypt(&nonce, plain, aad)
     }
 
-    pub(crate) fn decrypt(&mut self, cipher_text: &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn decrypt(&mut self, cipher_text: &[u8], aad: &[u8]) -> io::Result<Vec<u8>> {
         let nonce = self.nonce();
         self.seq += 1;
         self.cipher
-            .decrypt(GenericArray::from_slice(&nonce), cipher_text)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tls: record decrypt failed"))
+            .decrypt(&nonce, cipher_text, aad)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tls: record decrypt failed"))
     }
 }
 
-pub(crate) async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
+pub(crate) async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, [u8; 5], Vec<u8>)> {
     let mut hdr = [0u8; 5];
     r.read_exact(&mut hdr).await?;
     let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
@@ -104,17 +91,21 @@ pub(crate) async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Resu
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
-    Ok((hdr[0], body))
+    Ok((hdr[0], hdr, body))
 }
 
 pub(crate) async fn read_record<R: AsyncRead + Unpin>(r: &mut R, keys: &mut TrafficKeys) -> io::Result<(u8, Vec<u8>)> {
     loop {
-        let (typ, body) = read_raw_record(r).await?;
+        let (typ, hdr, body) = read_raw_record(r).await?;
         match typ {
             20 => continue, // compatibility ChangeCipherSpec
             21 => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "tls: alert from peer")),
             23 => {
-                let plain = keys.decrypt(&body)?;
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    let hx=|b:&[u8]| b.iter().take(12).map(|x| format!("{:02x}",x)).collect::<String>();
+                    eprintln!("CDBG raw23 len={} head={}", body.len(), hx(&body));
+                }
+                let plain = keys.decrypt(&body, &hdr)?;
                 // RFC 8446 5.2: plaintext = content || type || zeros(padding)
                 let mut end = plain.len();
                 while end > 0 && plain[end - 1] == 0 {
@@ -145,10 +136,13 @@ pub(crate) async fn write_record<W: AsyncWrite + Unpin>(
     let mut plain = Vec::with_capacity(payload.len() + 1);
     plain.extend_from_slice(payload);
     plain.push(inner);
-    let body = keys.encrypt(&plain);
+    // TLS 1.3 passes the 5-byte record header as AEAD associated data, so the
+    // header (including the ciphertext length) has to be built first.
+    let ct_len = plain.len() + 16;
     let mut hdr = [23u8, 3, 3, 0, 0];
-    hdr[3] = (body.len() >> 8) as u8;
-    hdr[4] = (body.len() & 0xff) as u8;
+    hdr[3] = (ct_len >> 8) as u8;
+    hdr[4] = (ct_len & 0xff) as u8;
+    let body = keys.encrypt(&plain, &hdr);
     let mut framed = Vec::with_capacity(5 + body.len());
     framed.extend_from_slice(&hdr);
     framed.extend_from_slice(&body);
@@ -174,20 +168,42 @@ impl Tls13Stream {
             loop {
                 match read_record(&mut rh, &mut read_keys).await {
                     Ok((23, p)) => {
+                        if p.is_empty() {
+                            // Xray may emit zero-length application-data records; forwarding
+                            // them would look like EOF to the reader.
+                            continue;
+                        }
+                        if std::env::var_os("RXRAY_DBG").is_some() {
+                            eprintln!("CDBG rdr data {} bytes", p.len());
+                        }
                         if out_tx.send(p).is_err() {
                             break;
                         }
                     }
                     Ok((22, _)) => continue, // post-handshake messages are ignored
                     Ok((_, _)) => continue,
-                    Err(_) => break,
+                    Err(e) => {
+                        if std::env::var_os("RXRAY_DBG").is_some() {
+                            eprintln!("CDBG reader error: {e}");
+                        }
+                        break;
+                    }
                 }
             }
         });
 
         tokio::spawn(async move {
+            if std::env::var_os("RXRAY_DBG").is_some() {
+                eprintln!("CDBG writer task started");
+            }
             while let Some(p) = in_rx.recv().await {
-                if write_record(&mut wh, &mut write_keys, 23, &p).await.is_err() {
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    eprintln!("CDBG writer got {} bytes", p.len());
+                }
+                if let Err(e) = write_record(&mut wh, &mut write_keys, 23, &p).await {
+                    if std::env::var_os("RXRAY_DBG").is_some() {
+                        eprintln!("CDBG writer error: {e}");
+                    }
                     break;
                 }
             }
@@ -307,10 +323,20 @@ fn build_client_hello(sni: &str, random: &[u8; 32], eph_pub: &[u8; 32], mlkem_ek
     msg.push(32);
     msg.extend_from_slice(&[0u8; 32]); // session id placeholder
     // RFC 8446 4.1.2: cipher_suites is a vector<uint16>, so its length field
-    // counts bytes, not suites. Only 0x1301 is advertised until the
-    // SHA-384/AES-256-GCM suites are implemented on both sides.
-    msg.extend_from_slice(&2u16.to_be_bytes());
-    msg.extend_from_slice(&0x1301u16.to_be_bytes());
+    // counts bytes, not suites. Advertise the same three suites, in the same
+    // order, that Go's crypto/tls (hence the official Xray) sends.
+    let offered: Vec<Suite> = match std::env::var("RXRAY_CLIENT_SUITE") {
+        Ok(v) => v
+            .split(',')
+            .filter_map(|s| u16::from_str_radix(s.trim(), 16).ok())
+            .filter_map(Suite::from_id)
+            .collect(),
+        Err(_) => Suite::CLIENT_ORDER.to_vec(),
+    };
+    msg.extend_from_slice(&((offered.len() * 2) as u16).to_be_bytes());
+    for suite in &offered {
+        msg.extend_from_slice(&suite.id().to_be_bytes());
+    }
     msg.push(1);
     msg.push(0);
     msg.extend_from_slice(&(ext.len() as u16).to_be_bytes());
@@ -401,7 +427,9 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
     rng.fill_bytes(&mut random);
     let eph_secret = StaticSecret::random_from_rng(OsRng);
     let eph_pub = PublicKey::from(&eph_secret);
-    let hybrid = true; // ML-KEM768 key share is always advertised (matches Xray 26.x default).
+    // ML-KEM768 key share is advertised by default (matches Xray 26.x); set
+    // RXRAY_NO_MLKEM=1 to send a plain x25519-only ClientHello for diagnostics.
+    let hybrid = std::env::var_os("RXRAY_NO_MLKEM").is_none();
     let (mlkem_dk, mlkem_ek) = MlKem768::generate(&mut OsRng);
     let mlkem_ek_bytes = mlkem_ek.as_bytes();
 
@@ -419,6 +447,10 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
         rng.fill_bytes(&mut sid);
         hello[39..71].copy_from_slice(&sid);
     }
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        let hx=|b:&[u8]| b.iter().map(|x| format!("{:02x}",x)).collect::<String>();
+        eprintln!("CDBG ephpub={} sid={}", hx(eph_pub.as_bytes()), hx(&session_id));
+    }
     let mut zeroed = hello.clone();
     if reality.is_some() {
         hello[39..71].copy_from_slice(&session_id);
@@ -433,16 +465,33 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
 
     let mut transcript = hello.clone();
 
-    let (typ, body) = read_raw_record(&mut stream).await?;
+    let (typ, _hdr, body) = read_raw_record(&mut stream).await?;
     if typ != 22 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: expected server hello"));
     }
     let (cipher_suite, share_group, share_data) = parse_server_hello(&body)?;
-    if cipher_suite != 0x1301 {
-        return Err(io::Error::new(
+    let suite = Suite::from_id(cipher_suite).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::Other,
             format!("tls: cipher {cipher_suite:#06x} not implemented"),
-        ));
+        )
+    })?;
+    // REALITY note: the REALITY server forwards a ClientHello whose session_id it
+    // may have rewritten; the upstream target echoes that rewritten id back. The
+    // handshake transcript must use the CH *as the ECDH peer saw it*, so adopt the
+    // echoed id when it differs from the one we sent.
+    if body.len() > 39 {
+        let sid_len = body[38] as usize;
+        if sid_len == 32 && body.len() >= 39 + 32 {
+            let echoed = &body[39..71];
+            if echoed != &hello[39..71] {
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    let hx=|b:&[u8]| b.iter().map(|x| format!("{:02x}",x)).collect::<String>();
+                    eprintln!("CDBG sid sent={} echoed={}", hx(&hello[39..71]), hx(echoed));
+                }
+                hello[39..71].copy_from_slice(echoed);
+            }
+        }
     }
     transcript.extend_from_slice(&body);
 
@@ -474,18 +523,36 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
             format!("tls: unsupported server key share group {share_group:#06x}"),
         ));
     };
-    let zeros = [0u8; 32];
-    let early = hkdf_extract(&zeros, &zeros);
-    let derived = expand_label(&early, "derived", &[], 32);
-    let hs_secret = hkdf_extract(&derived, &shared);
-    let th = transcript_hash(&transcript);
-    let client_hs = expand_label(&hs_secret, "c hs traffic", &th, 32);
-    let server_hs = expand_label(&hs_secret, "s hs traffic", &th, 32);
-    let mut rkeys = TrafficKeys::from_secret(&server_hs);
-    let mut wkeys = TrafficKeys::from_secret(&client_hs);
+    let hl = suite.hash_len();
+    let zeros = vec![0u8; hl];
+    let early = suite.hkdf_extract(&zeros, &zeros);
+    // RFC 8448: "derived" uses the empty-transcript hash as context, not an empty context
+    let empty_th = suite.transcript_hash(&[]);
+    let derived = suite.expand_label(&early, "derived", &empty_th, hl);
+    let hs_secret = suite.hkdf_extract(&derived, &shared);
+    let th = suite.transcript_hash(&transcript);
+    let client_hs = suite.expand_label(&hs_secret, "c hs traffic", &th, hl);
+    let server_hs = suite.expand_label(&hs_secret, "s hs traffic", &th, hl);
+    let mut rkeys = TrafficKeys::from_secret(suite, &server_hs);
+    let mut wkeys = TrafficKeys::from_secret(suite, &client_hs);
 
-    let server_finished_key = expand_label(&server_hs, "finished", &[], 32);
-    let client_finished_key = expand_label(&client_hs, "finished", &[], 32);
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        let hx=|b:&[u8]| b.iter().map(|x| format!("{:02x}",x)).collect::<String>();
+        eprintln!("CDBG th={} c_hs={} s_hs={} suite={:?} shared_len={} shared={}", hx(&th), hx(&client_hs), hx(&server_hs), suite, shared.len(), hx(&shared));
+    }
+    if let Some(path) = std::env::var_os("RXRAY_KEYLOG") {
+        let hx = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "CLIENT_HANDSHAKE_TRAFFIC_SECRET {} {}", hx(&random), hx(&client_hs));
+            let _ = writeln!(f, "SERVER_HANDSHAKE_TRAFFIC_SECRET {} {}", hx(&random), hx(&server_hs));
+            let _ = writeln!(f, "EPHPRIV {}", hx(eph_secret.as_bytes()));
+            let _ = writeln!(f, "SHARED {}", hx(&shared));
+            let _ = writeln!(f, "TRANSCRIPT {}", hx(&transcript));
+        }
+    }
+    let server_finished_key = suite.expand_label(&server_hs, "finished", &[], hl);
+    let client_finished_key = suite.expand_label(&client_hs, "finished", &[], hl);
 
     let mut server_finished = false;
     // Handshake messages may span several records (the Certificate message is
@@ -496,27 +563,33 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
     let mut hsbuf: Vec<u8> = Vec::new();
     while !server_finished {
         let (ct, plain) = read_record(&mut stream, &mut rkeys).await?;
+        if std::env::var_os("RXRAY_DBG").is_some() {
+            eprintln!("CDBG recv ct={} len={}", ct, plain.len());
+        }
         if ct != 22 {
             continue;
         }
         hsbuf.extend_from_slice(&plain);
         loop {
             if hsbuf.len() < 4 {
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    eprintln!("CDBG hsbuf wait more, have={} left={}", hsbuf.len(), hsbuf.len());
+                }
                 break;
             }
             let ml = ((hsbuf[1] as usize) << 16) | ((hsbuf[2] as usize) << 8) | (hsbuf[3] as usize);
+            if std::env::var_os("RXRAY_DBG").is_some() {
+                eprintln!("CDBG hsbuf mt={} ml={} avail={}", hsbuf[0], ml, hsbuf.len());
+            }
             if hsbuf.len() < 4 + ml {
                 break;
             }
             let mt = hsbuf[0];
             let msg = hsbuf[..4 + ml].to_vec();
             if mt == 20 {
-                use hmac::{Hmac, Mac};
-                let th_before = transcript_hash(&transcript);
-                let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&server_finished_key).unwrap();
-                mac.update(&th_before);
-                let expect = mac.finalize().into_bytes();
-                if ml != 32 || msg[4..] != expect[..] {
+                let th_before = suite.transcript_hash(&transcript);
+                let expect = finished_mac(suite, &server_finished_key, &th_before);
+                if ml != hl || msg[4..] != expect[..] {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: server finished mismatch"));
                 }
                 transcript.extend_from_slice(&msg);
@@ -531,25 +604,25 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
         }
     }
 
-    let derived2 = expand_label(&hs_secret, "derived", &[], 32);
-    let master = hkdf_extract(&derived2, &zeros);
-    let th_app = transcript_hash(&transcript);
-    let client_app = expand_label(&master, "c ap traffic", &th_app, 32);
-    let server_app = expand_label(&master, "s ap traffic", &th_app, 32);
+    let derived2 = suite.expand_label(&hs_secret, "derived", &empty_th, hl);
+    let master = suite.hkdf_extract(&derived2, &zeros);
+    let th_app = suite.transcript_hash(&transcript);
+    let client_app = suite.expand_label(&master, "c ap traffic", &th_app, hl);
+    let server_app = suite.expand_label(&master, "s ap traffic", &th_app, hl);
 
-    let th_client = transcript_hash(&transcript);
-    use hmac::{Hmac, Mac};
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&client_finished_key).unwrap();
-    mac.update(&th_client);
-    let verify = mac.finalize().into_bytes().to_vec();
-    let mut fin = vec![20u8, 0, 0, 32];
+    let th_client = suite.transcript_hash(&transcript);
+    let verify = finished_mac(suite, &client_finished_key, &th_client);
+    let mut fin = vec![20u8, 0, 0, hl as u8];
     fin.extend_from_slice(&verify);
     write_record(&mut stream, &mut wkeys, 22, &fin).await?;
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("CDBG client finished sent");
+    }
 
     Ok(Tls13Stream::new(
         stream,
-        TrafficKeys::from_secret(&server_app),
-        TrafficKeys::from_secret(&client_app),
+        TrafficKeys::from_secret(suite, &server_app),
+        TrafficKeys::from_secret(suite, &client_app),
     ))
 }
 

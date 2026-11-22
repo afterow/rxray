@@ -9,7 +9,8 @@
 | Xray JSON 配置解析（socks/vless 入站、vless 出站、tcp、reality/tls） | ✅ | `src/config.rs` |
 | SOCKS5 入站（CONNECT，域名/IPv4/IPv6） | ✅ | `src/socks.rs` |
 | VLESS 客户端请求头 / 响应头 | ✅ | `src/vless.rs` |
-| 自写 TLS 1.3 **客户端**（ClientHello、X25519、HKDF 密钥调度、Finished、AES-128-GCM） | ✅ | `src/tls13.rs` |
+| 自写 TLS 1.3 **客户端**（ClientHello、X25519、HKDF 密钥调度、Finished） | ✅ | `src/tls13.rs` |
+| 套件 1301/1302/1303（AES-128-GCM/AES-256-GCM/ChaCha20，SHA-256/SHA-384 双 HKDF） | ✅ | `src/suite.rs`，官方客户端三种套件均 200 |
 | REALITY **客户端**（session_id 密封） | ✅ | `src/tls13.rs` |
 | REALITY **服务端**（session_id 解封校验、time window、shortId、serverName） | ✅ | `src/tls13_server.rs` |
 | REALITY **伪装证书**（rcgen 生成 ed25519 自签 DER + `HMAC-SHA512(authKey, pubkey)` 签名） | ✅ | `src/cert.rs` |
@@ -49,6 +50,19 @@
 5. 收包循环按单条 record 解析握手消息，跨 record 的 Certificate（5.9 KB）被丢弃，transcript 缺字节 → Finished 不符。
 6. **Finished 的 `verify_data` 长度写死成 12**（那是 SHA-384 的长度），SHA-256 应为 32；服务端校验与客户端发送两处都错，表现为 AEAD 全过、transcript hash 完全一致却报 `server finished mismatch`。
 7. VLESS 请求头字段顺序写成 `cmd, atyp+addr, port`，官方是 `cmd, port(u16), atyp+addr` → 服务端报 `bad address type 9`。
+
+## 第二轮互通修复（跨栈才暴露）
+
+1. `derived` 的 HKDF **context 必须是 `Hash("")`**（不是空字节串）→ 否则整条密钥链全错。
+2. TLS 1.3 记录层 AEAD 的 **AAD 是 5 字节记录头**（含密文长度），加密前就得把长度算好。
+3. `HkdfLabel.length` 是 **uint16（2 字节）**（曾误改成 1 字节，已回滚）。
+4. VLESS 请求头的 **version 必须是 `0x00`**（原来写 1，官方服务端直接 `invalid request version`）。
+5. VLESS **响应头**：官方客户端永远先读 `version=0 / addonLen=0` 两字节，服务端必须在请求校验通过后立刻写；客户端也要按需剥离（仅在真是 `00 00` 时剥）。
+6. Chrome/uTLS 的 ClientHello 会带**两个不同的 X25519 公钥**（独立 `x25519` share 与 `X25519MLKEM768` share 尾部）。选了混合组时 ECDHE 必须用混合 share 尾部的那个，否则 `shared` 不同 → `bad record MAC`。
+7. TLS 1.3 `Certificate` 消息里 `certificate_list` 的长度是 **uint24 且必须计入每个 entry 末尾的 2 字节 extensions 长度**；少算 2 字节 → 官方客户端 `decode_error`。
+8. 应用流量密钥的 transcript **到服务端 Finished 为止**（不含客户端 Finished）。
+9. 零长度应用数据记录不能往上层转发（会被当成 EOF 提前拆链）。
+10. 中转时不能 `select!`（任一方向结束就整个关连接）：curl 发完请求会半关闭上行，必须 `join!` 等两个方向都结束。
 
 ## 构建与运行
 
