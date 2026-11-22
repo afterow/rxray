@@ -283,20 +283,30 @@ async fn dispatch<F, Fut>(
         }
     };
 
-    if method == http::Method::POST && seq.is_some() {
-        let mut body = req.into_body();
+    if seq.is_some() && (method == http::Method::POST || method == http::Method::GET) {
+        let carried = matches!(hub.cfg().uplink_placement(), "body" | "auto");
         let mut data = Vec::new();
-        while let Some(chunk) = body.data().await {
-            match chunk {
-                Ok(buf) => {
-                    let len = buf.len();
-                    let _ = body.flow_control().release_capacity(len);
-                    data.extend_from_slice(&buf);
+        if carried {
+            let mut body = req.into_body();
+            while let Some(chunk) = body.data().await {
+                match chunk {
+                    Ok(buf) => {
+                        let len = buf.len();
+                        let _ = body.flow_control().release_capacity(len);
+                        data.extend_from_slice(&buf);
+                    }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
-        if !hub.push(&session, data).await {
+        let payload = match hub.cfg().extract_payload(&headers, if carried { Some(data) } else { None }) {
+            Some(p) => p,
+            None => {
+                let _ = respond.send_response(reply(400), true);
+                return;
+            }
+        };
+        if !hub.push(&session, payload).await {
             let _ = respond.send_response(reply(409), true);
             return;
         }
@@ -421,12 +431,16 @@ where
     tokio::spawn(async move {
         let mut seq = 0u64;
         while let Some(chunk) = up_rx.recv().await {
-            let (uri, headers) = cfg_for_task.http_request(
+            let (method, uri, mut headers) = cfg_for_task.http_packet_request(
                 Some(&session_for_task),
                 Some(&seq.to_string()),
-                &[("content-type", "application/octet-stream"), ("content-length", &chunk.len().to_string())],
+                &chunk,
             );
-            let mut b = Request::builder().method("POST").uri(&uri);
+            if matches!(cfg_for_task.uplink_placement(), "body" | "auto") {
+                headers.push(("content-type".to_string(), "application/octet-stream".to_string()));
+                headers.push(("content-length".to_string(), chunk.len().to_string()));
+            }
+            let mut b = Request::builder().method(method.as_str()).uri(&uri);
             for (k, v) in &headers {
                 b = b.header(k, v);
             }
@@ -438,7 +452,9 @@ where
                 Ok(v) => v,
                 Err(_) => break,
             };
-            if send.send_data(Bytes::from(chunk), true).is_err() {
+            let carries_body = matches!(cfg_for_task.uplink_placement(), "body" | "auto");
+            let data = if carries_body { Bytes::from(chunk) } else { Bytes::new() };
+            if send.send_data(data, true).is_err() {
                 break;
             }
             if dbg {

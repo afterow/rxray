@@ -121,8 +121,13 @@ pub struct XhttpSettings {
     #[serde(rename = "seqKey")]
     pub seq_key: Option<String>,
     #[serde(rename = "uplinkDataPlacement")]
-    #[allow(dead_code)]
     pub uplink_data_placement: Option<String>,
+    #[serde(rename = "uplinkDataKey")]
+    pub uplink_data_key: Option<String>,
+    #[serde(rename = "uplinkHTTPMethod")]
+    pub uplink_http_method: Option<String>,
+    #[serde(rename = "uplinkChunkSize")]
+    pub uplink_chunk_size: Option<RangeConfig>,
     #[serde(rename = "xPaddingBytes")]
     pub x_padding_bytes: Option<RangeConfig>,
     #[serde(rename = "xPaddingPlacement")]

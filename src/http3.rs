@@ -341,6 +341,26 @@ async fn client_open(addr: SocketAddr, server_name: &str, pin: Option<&str>) -> 
     Ok(Arc::new(tokio::sync::Mutex::new(send_request)))
 }
 
+fn build_packet_req(
+    cfg: &XhttpConfig,
+    session: Option<&str>,
+    seq: Option<&str>,
+    payload: &[u8],
+) -> io::Result<Request<()>> {
+    let (method, uri, mut headers) = cfg.http_packet_request(session, seq, payload);
+    let carries_body = matches!(cfg.uplink_placement(), "body" | "auto");
+    if carries_body {
+        headers.push(("content-type".to_string(), "application/octet-stream".to_string()));
+        headers.push(("content-length".to_string(), payload.len().to_string()));
+    }
+    let mut b = Request::builder().method(method.as_str()).uri(uri);
+    for (k, v) in headers {
+        b = b.header(k, v);
+    }
+    b.body(())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: packet request: {e}")))
+}
+
 fn build_req(
     cfg: &XhttpConfig,
     method: &str,
@@ -424,7 +444,7 @@ pub async fn connect_packet_up(
         while let Some(chunk) = up_rx.recv().await {
             let seq_s = seq.to_string();
             seq += 1;
-            let req = match build_req(&cfg_for_task, "POST", Some(session_for_task.as_str()), Some(&seq_s), &[]) {
+            let req = match build_packet_req(&cfg_for_task, Some(session_for_task.as_str()), Some(&seq_s), &chunk) {
                 Ok(r) => r,
                 Err(_) => return,
             };
@@ -438,7 +458,12 @@ pub async fn connect_packet_up(
                 }
             };
             let (mut send, mut recv) = st.split();
-            if send.send_data(Bytes::from(chunk)).await.is_err() {
+            let data = if matches!(cfg_for_task.uplink_placement(), "body" | "auto") {
+                Bytes::from(chunk)
+            } else {
+                Bytes::new()
+            };
+            if send.send_data(data).await.is_err() {
                 return;
             }
             let _ = send.finish().await;
@@ -627,19 +652,30 @@ async fn dispatch<F, Fut>(
         }
     };
 
-    if method == http::Method::POST && seq.is_some() {
+    if seq.is_some() && (method == http::Method::POST || method == http::Method::GET) {
+        let carried = matches!(hub.cfg().uplink_placement(), "body" | "auto");
         let mut data = Vec::new();
-        loop {
-            match recv.recv_data().await {
-                Ok(Some(mut buf)) => {
-                    let d = buf.copy_to_bytes(buf.remaining());
-                    data.extend_from_slice(&d);
+        if carried {
+            loop {
+                match recv.recv_data().await {
+                    Ok(Some(mut buf)) => {
+                        let d = buf.copy_to_bytes(buf.remaining());
+                        data.extend_from_slice(&d);
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
                 }
-                Ok(None) => break,
-                Err(_) => break,
             }
         }
-        if !hub.push(&session, data).await {
+        let payload = match hub.cfg().extract_payload(&headers, if carried { Some(data) } else { None }) {
+            Some(p) => p,
+            None => {
+                let _ = send.send_response(status(400)).await;
+                let _ = send.finish().await;
+                return;
+            }
+        };
+        if !hub.push(&session, payload).await {
             let _ = send.send_response(status(409)).await;
             let _ = send.finish().await;
             return;

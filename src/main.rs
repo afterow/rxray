@@ -528,6 +528,11 @@ fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
         x_padding_header: s.x_padding_header.clone().unwrap_or_default(),
         x_padding_method: s.x_padding_method.clone().unwrap_or_default(),
         x_padding_obfs: s.x_padding_obfs_mode.unwrap_or(false),
+        uplink_placement: s.uplink_data_placement.clone().unwrap_or_default(),
+        uplink_key: s.uplink_data_key.clone().unwrap_or_default(),
+        uplink_method: s.uplink_http_method.clone().unwrap_or_default(),
+        uplink_chunk_from: s.uplink_chunk_size.as_ref().map(|r| r.from).unwrap_or(0),
+        uplink_chunk_to: s.uplink_chunk_size.as_ref().map(|r| r.to).unwrap_or(0),
     }
 }
 

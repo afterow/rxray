@@ -1,0 +1,53 @@
+{
+ "inbounds": [
+  {
+   "protocol": "socks",
+   "listen": "127.0.0.1",
+   "port": 24613,
+   "settings": {
+    "udp": false
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "protocol": "vless",
+   "settings": {
+    "vnext": [
+     {
+      "address": "127.0.0.1",
+      "port": 25414,
+      "users": [
+       {
+        "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+        "encryption": "none"
+       }
+      ]
+     }
+    ]
+   },
+   "streamSettings": {
+    "network": "xhttp",
+    "xhttpSettings": {
+     "path": "/x",
+     "mode": "packet-up",
+     "xPaddingObfsMode": true,
+     "xPaddingPlacement": "header",
+     "xPaddingHeader": "X-Pad",
+     "xPaddingMethod": "tokenish",
+     "xPaddingBytes": "100-200",
+     "seqPlacement": "header",
+     "seqKey": "X-Seq",
+     "sessionIDPlacement": "header",
+     "sessionIDKey": "X-Session",
+     "uplinkDataPlacement": "header",
+     "uplinkHTTPMethod": "GET",
+     "uplinkChunkSize": "64-100"
+    }
+   }
+  }
+ ],
+ "log": {
+  "loglevel": "debug"
+ }
+}

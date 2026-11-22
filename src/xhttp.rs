@@ -20,6 +20,8 @@ pub const PLACEMENT_QUERY: &str = "query";
 pub const PLACEMENT_HEADER: &str = "header";
 pub const PLACEMENT_COOKIE: &str = "cookie";
 pub const PLACEMENT_QUERY_IN_HEADER: &str = "queryInHeader";
+pub const PLACEMENT_BODY: &str = "body";
+pub const PLACEMENT_AUTO: &str = "auto";
 
 #[derive(Debug, Clone, Default)]
 pub struct XhttpConfig {
@@ -43,6 +45,14 @@ pub struct XhttpConfig {
     pub x_padding_header: String,
     pub x_padding_method: String,
     pub x_padding_obfs: bool,
+    /// `uplinkDataPlacement` (body/header/cookie/auto) and its key.
+    pub uplink_placement: String,
+    pub uplink_key: String,
+    /// `uplinkHTTPMethod` (default POST); GET only allowed in packet-up.
+    pub uplink_method: String,
+    /// `uplinkChunkSize` range for header/cookie payload chunking.
+    pub uplink_chunk_from: i32,
+    pub uplink_chunk_to: i32,
 }
 
 /// A concrete xhttp request target: path plus the query/header/cookie carry-ons
@@ -140,6 +150,44 @@ impl XhttpConfig {
         }
     }
 
+    pub fn uplink_placement(&self) -> &str {
+        if self.uplink_placement.is_empty() {
+            PLACEMENT_BODY
+        } else {
+            &self.uplink_placement
+        }
+    }
+
+    fn uplink_key(&self) -> String {
+        if !self.uplink_key.is_empty() {
+            return self.uplink_key.clone();
+        }
+        match self.uplink_placement() {
+            PLACEMENT_COOKIE => "x_data".to_string(),
+            _ => "X-Data".to_string(),
+        }
+    }
+
+    pub fn uplink_method(&self) -> String {
+        if self.uplink_method.is_empty() {
+            "POST".to_string()
+        } else {
+            self.uplink_method.to_ascii_uppercase()
+        }
+    }
+
+    fn uplink_chunk_range(&self) -> (usize, usize) {
+        if self.uplink_chunk_to > 0 {
+            let from = self.uplink_chunk_from.max(64) as usize;
+            return (from, (self.uplink_chunk_to.max(64) as usize).max(from));
+        }
+        match self.uplink_placement() {
+            PLACEMENT_COOKIE => (2 * 1024, 3 * 1024),
+            PLACEMENT_HEADER => (3 * 1000, 4 * 1000),
+            _ => (1000, 1000),
+        }
+    }
+
     fn padding_range(&self) -> (i32, i32) {
         if self.x_padding_to <= 0 {
             (100, 1000)
@@ -214,6 +262,86 @@ impl XhttpConfig {
         t
     }
 
+    /// `GetRequestHeaderWithPayload` / `GetRequestCookiesWithPayload`: base64url
+    /// the payload and split it into `key-0`, `key-1`... headers or `key_0`
+    /// cookies, each chunk sized from `uplinkChunkSize`.
+    fn apply_payload(&self, t: &mut HttpTarget, payload: &[u8]) {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
+        let key = self.uplink_key();
+        let (from, to) = self.uplink_chunk_range();
+        let span = (to - from + 1).max(1) as u32;
+        let mut rest = encoded.as_str();
+        let mut i = 0usize;
+        while !rest.is_empty() {
+            let n = (from as u32 + rand::random::<u32>() % span) as usize;
+            let cut = n.min(rest.len());
+            let (chunk, tail) = rest.split_at(cut);
+            match self.uplink_placement() {
+                PLACEMENT_COOKIE => t.cookies.push((format!("{}_{}", key, i), chunk.to_string())),
+                _ => t.headers.push((format!("{}-{}", key, i), chunk.to_string())),
+            }
+            rest = tail;
+            i += 1;
+        }
+    }
+
+    /// Build a packet-up target: like `build_target` but with the uplink payload
+    /// carried in headers/cookies when `uplinkDataPlacement` says so.
+    pub fn build_packet_target(&self, session: Option<&str>, seq: Option<&str>, payload: &[u8]) -> HttpTarget {
+        let mut t = self.build_target(session, seq);
+        match self.uplink_placement() {
+            PLACEMENT_HEADER | PLACEMENT_COOKIE | PLACEMENT_AUTO => {
+                self.apply_payload(&mut t, payload);
+                t
+            }
+            _ => t,
+        }
+    }
+
+    /// Server side: decode the uplink payload from headers/cookies/body per
+    /// `uplinkDataPlacement`. `body` is `None` when the request had no body.
+    pub fn extract_payload(
+        &self,
+        headers: &HashMap<String, String>,
+        body: Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        use base64::Engine;
+        let placement = self.uplink_placement();
+        let key = self.uplink_key();
+        let mut collected = String::new();
+        if matches!(placement, PLACEMENT_AUTO | PLACEMENT_HEADER) {
+            let mut i = 0usize;
+            loop {
+                match headers.get(&format!("{}-{}", key, i).to_ascii_lowercase()) {
+                    Some(v) if !v.is_empty() => collected.push_str(v),
+                    _ => break,
+                }
+                i += 1;
+            }
+        }
+        if matches!(placement, PLACEMENT_AUTO | PLACEMENT_COOKIE) {
+            let mut i = 0usize;
+            loop {
+                match Self::cookie_get(headers, &format!("{}_{}", key, i)) {
+                    Some(v) if !v.is_empty() => collected.push_str(&v),
+                    _ => break,
+                }
+                i += 1;
+            }
+        }
+        if !collected.is_empty() {
+            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(collected.as_bytes())
+                .ok()?;
+            return Some(decoded);
+        }
+        if matches!(placement, PLACEMENT_AUTO | PLACEMENT_BODY) {
+            return body;
+        }
+        Some(Vec::new())
+    }
+
     fn apply_meta(&self, t: &mut HttpTarget, session: Option<&str>, seq: Option<&str>) {
         if let Some(id) = session.filter(|s| !s.is_empty()) {
             let key = self.session_key();
@@ -284,6 +412,24 @@ impl XhttpConfig {
             headers.push(("cookie".to_string(), c));
         }
         (uri, headers)
+    }
+
+    /// packet-up request line: `(method, uri, headers)` with the payload placed
+    /// in headers/cookies when configured, else sent in the body by the caller.
+    pub fn http_packet_request(
+        &self,
+        session: Option<&str>,
+        seq: Option<&str>,
+        payload: &[u8],
+    ) -> (String, String, Vec<(String, String)>) {
+        let t = self.build_packet_target(session, seq, payload);
+        let host = self.host.clone().unwrap_or_else(|| "localhost".to_string());
+        let uri = t.uri(&host);
+        let mut headers = t.headers.clone();
+        if let Some(c) = t.cookie_header() {
+            headers.push(("cookie".to_string(), c));
+        }
+        (self.uplink_method(), uri, headers)
     }
 
     fn cookie_get(headers: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -794,18 +940,26 @@ async fn post_packet(
     use tokio::net::TcpStream;
     let mut tcp = TcpStream::connect(server).await?;
     tcp.set_nodelay(true).ok();
-    let t = cfg.build_target(Some(session), Some(&seq.to_string()));
-    let head = h1_head(
-        cfg,
-        "POST",
-        &t,
-        &[
-            ("Content-Type", "application/octet-stream"),
-            ("Content-Length", &body.len().to_string()),
-        ],
-    );
+    let t = cfg.build_packet_target(Some(session), Some(&seq.to_string()), body);
+    let method = cfg.uplink_method();
+    let carries_body = matches!(cfg.uplink_placement(), PLACEMENT_BODY | PLACEMENT_AUTO);
+    let head = if carries_body {
+        h1_head(
+            cfg,
+            &method,
+            &t,
+            &[
+                ("Content-Type", "application/octet-stream"),
+                ("Content-Length", &body.len().to_string()),
+            ],
+        )
+    } else {
+        h1_head(cfg, &method, &t, &[("Content-Length", "0")])
+    };
     tcp.write_all(head.as_bytes()).await?;
-    tcp.write_all(body).await?;
+    if carries_body {
+        tcp.write_all(body).await?;
+    }
     tcp.flush().await?;
     let mut rd = tcp;
     let status = read_line(&mut rd).await?;
@@ -969,9 +1123,9 @@ impl XhttpHub {
         }
         let sess = self.session(&session_id).await;
 
-        if method == "POST" {
-            if seq.is_some() {
-                // packet-up: one self-contained body per request.
+        if seq.is_some() && (method == "POST" || method == "GET") {
+            // packet-up: payload rides in the body, or in headers/cookies.
+            let body = if matches!(self.cfg.uplink_placement(), "body" | "auto") {
                 let mut body = Vec::new();
                 if let Some(len) = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
                     body.resize(len, 0);
@@ -983,16 +1137,29 @@ impl XhttpHub {
                         body.extend_from_slice(&chunk);
                     }
                 }
-                if sess.up_tx.send(body).is_err() {
-                    wr.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n").await?;
+                Some(body)
+            } else {
+                None
+            };
+            let payload = match self.cfg.extract_payload(&headers, body) {
+                Some(p) => p,
+                None => {
+                    wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
                     wr.flush().await?;
                     return Ok(None);
                 }
-                wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n").await?;
+            };
+            if sess.up_tx.send(payload).is_err() {
+                wr.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n").await?;
                 wr.flush().await?;
                 return Ok(None);
             }
+            wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n").await?;
+            wr.flush().await?;
+            return Ok(None);
+        }
 
+        if method == "POST" {
             // stream-up: the request body itself is the uplink.
             wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
             wr.flush().await?;
@@ -1070,6 +1237,62 @@ mod tests {
     fn session_adds_a_path_segment() {
         let c = XhttpConfig { path: "/x".into(), ..Default::default() };
         assert_eq!(format!("{}{}", c.normalized_path(), "abc"), "/x/abc");
+    }
+
+    #[test]
+    fn uplink_data_placement_round_trip() {
+        for placement in ["header", "cookie"] {
+            let cfg = XhttpConfig {
+                path: "/x".into(),
+                host: Some("h".into()),
+                mode: "packet-up".into(),
+                session_placement: "header".into(),
+                session_key: "X-Session".into(),
+                seq_placement: "header".into(),
+                seq_key: "X-Seq".into(),
+                x_padding_from: 100,
+                x_padding_to: 200,
+                x_padding_obfs: true,
+                x_padding_placement: "header".into(),
+                x_padding_header: "X-Pad".into(),
+                x_padding_method: "tokenish".into(),
+                uplink_placement: placement.into(),
+                uplink_method: "GET".into(),
+                uplink_chunk_from: 64,
+                uplink_chunk_to: 100,
+                ..Default::default()
+            };
+            let payload: Vec<u8> = (0..40u8).map(|b| b * 3).collect();
+            let t = cfg.build_packet_target(Some("sess"), Some("7"), &payload);
+            assert_eq!(cfg.uplink_method(), "GET");
+            let mut headers = HashMap::new();
+            for (k, v) in &t.headers {
+                headers.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            if let Some(c) = t.cookie_header() {
+                headers.insert("cookie".to_string(), c);
+            }
+            let got = cfg.extract_payload(&headers, None).unwrap();
+            assert_eq!(got, payload, "placement {placement}");
+            let meta = cfg.extract_meta(&headers, "/x").unwrap();
+            assert_eq!(meta.0, "sess");
+            assert_eq!(meta.1.as_deref(), Some("7"));
+            // non-final chunks fill the configured range, the tail may be short
+            let mut chunks: Vec<&(String, String)> = t
+                .headers
+                .iter()
+                .chain(t.cookies.iter())
+                .filter(|(k, _)| k.starts_with("X-Data") || k.starts_with("x_data"))
+                .collect();
+            chunks.sort();
+            let last = chunks.len().saturating_sub(1);
+            for (i, (k, v)) in chunks.iter().enumerate() {
+                assert!(v.len() <= 100, "chunk {k} len {}", v.len());
+                if i != last {
+                    assert!(v.len() >= 64, "chunk {k} len {}", v.len());
+                }
+            }
+        }
     }
 
     #[test]
