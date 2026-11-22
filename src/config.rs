@@ -70,6 +70,38 @@ pub struct StreamSettings {
     pub xhttp_settings: Option<XhttpSettings>,
     #[serde(rename = "grpcSettings")]
     pub grpc_settings: Option<GrpcSettings>,
+    #[serde(rename = "kcpSettings")]
+    pub kcp_settings: Option<KcpSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct KcpBufferSize {
+    #[serde(default)]
+    pub size: u32,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+#[allow(dead_code)]
+pub struct KcpHeaderConfig {
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct KcpSettings {
+    pub mtu: Option<u32>,
+    pub tti: Option<u32>,
+    #[serde(rename = "uplinkCapacity")]
+    pub uplink_capacity: Option<u32>,
+    #[serde(rename = "downlinkCapacity")]
+    pub downlink_capacity: Option<u32>,
+    #[serde(rename = "writeBuffer")]
+    pub write_buffer: Option<KcpBufferSize>,
+    pub congestion: Option<bool>,
+    #[allow(dead_code)]
+    pub header: Option<KcpHeaderConfig>,
+    #[allow(dead_code)]
+    pub seed: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

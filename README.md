@@ -33,7 +33,7 @@
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-49 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
+51 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -55,12 +55,13 @@
 | XHTTP 自定义 placement（session/seq=header + `tokenish` padding） | RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP 自定义 placement（全部 cookie + `repeat-x` padding） | RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP `uplinkDataPlacement=header` + `uplinkHTTPMethod=GET` | RX↔GOp、GOp↔RX | 200 / 27 B |
+| mKCP（`header: none`） | RX↔GOp、GOp↔RX | 200 / 27 B |
 
 额外验证：
 
 * **回落**：`dest` 指向本地 HTTP 服务，未认证/非 TLS 流量被原样转发，端口表现得像普通网站。
-* **单元测试**：`cargo test` → 25 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
-* **复现实验台**：`testenv/`（`./run.sh up|down|test`），49 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
+* **单元测试**：`cargo test` → 27 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
+* **复现实验台**：`testenv/`（`./run.sh up|down|test`），51 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
 
 ## xpadding 与 session/seq placement（`xPadding*` / `sessionPlacement`）
 
@@ -86,6 +87,19 @@ h1.1 / h2 / h3 三条客户端与 h2 / h3 / hub 三个服务端共用同一套
 `build_packet_target` / `extract_payload`：h1.1、h2、h3 三条客户端与服务端一致，
 `GET` 且带 seq 的请求按上行包处理（无 seq 的 GET 仍是下行流）。
 默认 chunk：header 3000–4000、cookie 2048–3072、body 走 `scMaxEachPostBytes`。
+
+## mKCP 传输（`src/kcp.rs`）
+
+按官方 `transport/internet/kcp` 移植：4 字节 `conv/cmd/opt` 头 + data 18 B、
+ack 17 B + N×4、cmd 16 B 三种段格式；发送窗口（`snd_nxt`/`snd_una`、
+`firstUnacknowledged`、按 TTI 重传、`transmit/timeout`）、接收窗口（乱序缓存 +
+`rcv_nxt` 连续上抛）、ack list 按 RTO/2（≥20 ms）节流、RFC 6298 风格 RTT/RTO
+估计、每 3 s ping、30 s 无包自动 `ReadyToClose`、close/terminate 状态机都照搬。
+`congestion: true` 时的丢包率窗口调整（15%/5% 阈值，3/4 与 +1/4）也实现了。
+
+服务端一条 UDP socket 上按 `(peer, conv)` 分流到各自 `KcpConn`，客户端用
+connected UDP socket。当前对拍用 `header: none`；官方 26.11.9 已把老的
+`fec` 配置整体移除，故无 FEC 可移植（README 的 `已知限制` 同步注明）。
 
 ## h2/h3 多流复用（跨栈才暴露）
 

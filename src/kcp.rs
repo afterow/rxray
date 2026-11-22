@@ -1,0 +1,960 @@
+//! mKCP transport, ported from xray-core `transport/internet/kcp`.
+//!
+//! The wire format is the KCP segment layout used by xray/xtaci: a 4 byte
+//! `conv/cmd/opt` prefix followed by either a data header (18 B + payload),
+//! an ack list (17 B + N×4) or a command-only header (16 B). Reliability,
+//! windows, RTO estimation and the ping/pong bookkeeping follow
+//! `connection.go`, `sending.go` and `receiving.go` one-to-one.
+
+use std::collections::HashMap;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+pub const DATA_OVERHEAD: u32 = 18;
+
+const CMD_ACK: u8 = 0;
+const CMD_DATA: u8 = 1;
+const CMD_TERMINATE: u8 = 2;
+const CMD_PING: u8 = 3;
+
+const OPT_CLOSE: u8 = 1;
+
+#[derive(Debug, Clone)]
+pub struct KcpConfig {
+    pub mtu: u32,
+    pub tti: u32,
+    pub uplink: u32,
+    pub downlink: u32,
+    pub write_buffer: u32,
+    pub congestion: bool,
+}
+
+impl Default for KcpConfig {
+    fn default() -> Self {
+        KcpConfig {
+            mtu: 1350,
+            tti: 50,
+            uplink: 5,
+            downlink: 20,
+            write_buffer: 2 * 1024 * 1024,
+            congestion: false,
+        }
+    }
+}
+
+impl KcpConfig {
+    fn mss(&self) -> u32 {
+        self.mtu - DATA_OVERHEAD
+    }
+    fn sending_in_flight(&self) -> u32 {
+        let size = self.uplink * 1024 * 1024 / self.mtu / (1000 / self.tti);
+        size.max(8)
+    }
+    fn sending_buffer(&self) -> u32 {
+        self.write_buffer / self.mtu
+    }
+    fn receiving_in_flight(&self) -> u32 {
+        let size = self.downlink * 1024 * 1024 / self.mtu / (1000 / self.tti);
+        size.max(8)
+    }
+}
+
+/// One parsed segment.
+#[derive(Debug, Clone)]
+pub enum Segment {
+    Data {
+        conv: u16,
+        opt: u8,
+        ts: u32,
+        number: u32,
+        sending_next: u32,
+        payload: Vec<u8>,
+    },
+    Ack {
+        conv: u16,
+        opt: u8,
+        receiving_window: u32,
+        receiving_next: u32,
+        timestamp: u32,
+        numbers: Vec<u32>,
+    },
+    Cmd {
+        conv: u16,
+        cmd: u8,
+        opt: u8,
+        sending_next: u32,
+        receiving_next: u32,
+        peer_rto: u32,
+    },
+}
+
+impl Segment {
+    fn conv(&self) -> u16 {
+        match self {
+            Segment::Data { conv, .. } | Segment::Ack { conv, .. } | Segment::Cmd { conv, .. } => *conv,
+        }
+    }
+    fn is_close(&self) -> bool {
+        let opt = match self {
+            Segment::Data { opt, .. } | Segment::Ack { opt, .. } | Segment::Cmd { opt, .. } => *opt,
+        };
+        opt & OPT_CLOSE != 0
+    }
+}
+
+fn put_u16(b: &mut Vec<u8>, v: u16) {
+    b.extend_from_slice(&v.to_be_bytes());
+}
+fn put_u32(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_be_bytes());
+}
+
+fn serialize_data(conv: u16, opt: u8, ts: u32, number: u32, sending_next: u32, payload: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(18 + payload.len());
+    put_u16(&mut b, conv);
+    b.push(CMD_DATA);
+    b.push(opt);
+    put_u32(&mut b, ts);
+    put_u32(&mut b, number);
+    put_u32(&mut b, sending_next);
+    put_u16(&mut b, payload.len() as u16);
+    b.extend_from_slice(payload);
+    b
+}
+
+fn serialize_ack(conv: u16, opt: u8, window: u32, next: u32, ts: u32, numbers: &[u32]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(17 + numbers.len() * 4);
+    put_u16(&mut b, conv);
+    b.push(CMD_ACK);
+    b.push(opt);
+    put_u32(&mut b, window);
+    put_u32(&mut b, next);
+    put_u32(&mut b, ts);
+    b.push(numbers.len() as u8);
+    for n in numbers {
+        put_u32(&mut b, *n);
+    }
+    b
+}
+
+fn serialize_cmd(conv: u16, cmd: u8, opt: u8, sending_next: u32, receiving_next: u32, peer_rto: u32) -> Vec<u8> {
+    let mut b = Vec::with_capacity(16);
+    put_u16(&mut b, conv);
+    b.push(cmd);
+    b.push(opt);
+    put_u32(&mut b, sending_next);
+    put_u32(&mut b, receiving_next);
+    put_u32(&mut b, peer_rto);
+    b
+}
+
+/// Parse as many segments as possible out of one UDP datagram.
+pub fn parse_packet(buf: &[u8]) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut rest = buf;
+    while rest.len() >= 4 {
+        let conv = u16::from_be_bytes([rest[0], rest[1]]);
+        let cmd = rest[2];
+        let opt = rest[3];
+        rest = &rest[4..];
+        match cmd {
+            CMD_DATA => {
+                if rest.len() < 14 {
+                    break;
+                }
+                let ts = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                let number = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]);
+                let sending_next = u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
+                let len = u16::from_be_bytes([rest[12], rest[13]]) as usize;
+                if rest.len() < 14 + len {
+                    break;
+                }
+                let payload = rest[14..14 + len].to_vec();
+                rest = &rest[14 + len..];
+                out.push(Segment::Data { conv, opt, ts, number, sending_next, payload });
+            }
+            CMD_ACK => {
+                if rest.len() < 13 {
+                    break;
+                }
+                let window = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                let next = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]);
+                let ts = u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
+                let count = rest[12] as usize;
+                if rest.len() < 13 + count * 4 {
+                    break;
+                }
+                let mut numbers = Vec::with_capacity(count);
+                for i in 0..count {
+                    let o = 13 + i * 4;
+                    numbers.push(u32::from_be_bytes([rest[o], rest[o + 1], rest[o + 2], rest[o + 3]]));
+                }
+                rest = &rest[13 + count * 4..];
+                out.push(Segment::Ack { conv, opt, receiving_window: window, receiving_next: next, timestamp: ts, numbers });
+            }
+            _ => {
+                if rest.len() < 12 {
+                    break;
+                }
+                let sending_next = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                let receiving_next = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]);
+                let peer_rto = u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
+                rest = &rest[12..];
+                out.push(Segment::Cmd { conv, cmd, opt, sending_next, receiving_next, peer_rto });
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct RoundTrip {
+    variation: u32,
+    srtt: u32,
+    rto: u32,
+    min_rtt: u32,
+    updated: u32,
+}
+
+impl RoundTrip {
+    fn new(tti: u32) -> Self {
+        RoundTrip { rto: 100, min_rtt: tti, ..Default::default() }
+    }
+
+    fn update_peer_rto(&mut self, rto: u32, current: u32) {
+        if current.wrapping_sub(self.updated) < 3000 {
+            return;
+        }
+        self.updated = current;
+        self.rto = rto;
+    }
+
+    fn update(&mut self, rtt: u32, current: u32) {
+        if rtt > 0x7FFF_FFFF {
+            return;
+        }
+        if self.srtt == 0 {
+            self.srtt = rtt;
+            self.variation = rtt / 2;
+        } else {
+            let mut delta = rtt.wrapping_sub(self.srtt);
+            if self.srtt > rtt {
+                delta = self.srtt - rtt;
+            }
+            self.variation = (3 * self.variation + delta) / 4;
+            self.srtt = (7 * self.srtt + rtt) / 8;
+            if self.srtt < self.min_rtt {
+                self.srtt = self.min_rtt;
+            }
+        }
+        let mut rto = if self.min_rtt < 4 * self.variation {
+            self.srtt + 4 * self.variation
+        } else {
+            self.srtt + self.variation
+        };
+        if rto > 10000 {
+            rto = 10000;
+        }
+        self.rto = rto * 5 / 4;
+        self.updated = current;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Active,
+    ReadyToClose,
+    PeerClosed,
+    Terminating,
+    PeerTerminating,
+    Terminated,
+}
+
+struct SendEntry {
+    number: u32,
+    payload: Vec<u8>,
+    ts: u32,
+    timeout: u32,
+    transmit: u32,
+}
+
+struct Inner {
+    conv: u16,
+    cfg: KcpConfig,
+    started: Instant,
+    state: State,
+    state_begin: u32,
+    last_incoming: u32,
+    last_ping: u32,
+
+    // sending
+    send_window: Vec<SendEntry>,
+    next_number: u32,
+    first_unacked: u32,
+    remote_next: u32,
+    control_window: u32,
+    window_size: u32,
+    total_in_flight: u32,
+    first_unacked_updated: bool,
+    closed_write: bool,
+
+    // receiving
+    recv_window: HashMap<u32, Vec<u8>>,
+    recv_next: u32,
+    recv_size: u32,
+    acks: Vec<(u32, u32, u32)>,
+    acks_dirty: bool,
+
+    roundtrip: RoundTrip,
+
+    // output + read side
+    out: UnboundedSender<Vec<u8>>,
+    down: UnboundedSender<Option<Vec<u8>>>,
+}
+
+impl Inner {
+    fn elapsed(&self) -> u32 {
+        self.started.elapsed().as_millis() as u32
+    }
+
+    fn emit(&self, seg: Vec<u8>) {
+        let _ = self.out.send(seg);
+    }
+
+    fn ping(&mut self, current: u32, cmd: u8) {
+        let opt = if self.state == State::ReadyToClose { OPT_CLOSE } else { 0 };
+        let data = serialize_cmd(
+            self.conv,
+            cmd,
+            opt,
+            self.first_unacked,
+            self.recv_next,
+            self.roundtrip.rto,
+        );
+        self.emit(data);
+        self.last_ping = current;
+    }
+
+    fn set_state(&mut self, state: State) {
+        self.state = state;
+        self.state_begin = self.elapsed();
+        match state {
+            State::ReadyToClose => {}
+            State::PeerClosed => self.closed_write = true,
+            State::Terminating => {
+                self.closed_write = true;
+            }
+            State::PeerTerminating => self.closed_write = true,
+            State::Terminated => {
+                self.closed_write = true;
+                let _ = self.down.send(None);
+            }
+            State::Active => {}
+        }
+    }
+
+    // ---- sending window ----
+
+    fn window_push(&mut self, number: u32, payload: Vec<u8>) {
+        self.send_window.push(SendEntry { number, payload, ts: 0, timeout: 0, transmit: 0 });
+    }
+
+    fn window_len(&self) -> u32 {
+        self.send_window.len() as u32
+    }
+
+    fn window_clear(&mut self, una: u32) {
+        self.send_window.retain(|e| e.number >= una);
+    }
+
+    fn find_first_unacked(&mut self) {
+        let first = self.first_unacked;
+        let now = self.send_window.first().map(|e| e.number).unwrap_or(self.next_number);
+        self.first_unacked = now;
+        if first != now {
+            self.first_unacked_updated = true;
+        }
+    }
+
+    fn window_remove(&mut self, number: u32) -> bool {
+        if let Some(pos) = self.send_window.iter().position(|e| e.number == number) {
+            self.send_window.remove(pos);
+            if self.total_in_flight > 0 {
+                self.total_in_flight -= 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_fast_ack(&mut self, number: u32, rto: u32) {
+        for e in self.send_window.iter_mut() {
+            if e.number == number {
+                continue;
+            }
+            if number.wrapping_sub(e.number) > 0x7FFF_FFFF {
+                break;
+            }
+            if e.transmit > 0 && e.timeout > rto / 3 {
+                e.timeout -= rto / 3;
+            }
+        }
+    }
+
+    fn flush_sending(&mut self, current: u32) {
+        let base = self.cfg.sending_in_flight();
+        let diff = self.remote_next.wrapping_sub(self.first_unacked);
+        let mut cwnd = if base > diff { diff } else { base };
+        if self.cfg.congestion && cwnd > self.control_window {
+            cwnd = self.control_window;
+        }
+        let cwnd = cwnd.saturating_mul(20);
+        let rto = self.roundtrip.rto;
+
+        let mut lost = 0u32;
+        let mut in_flight = 0u32;
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        let conv = self.conv;
+        let state = self.state;
+        for e in self.send_window.iter_mut() {
+            let expired = current.wrapping_sub(e.timeout) < 0x7FFF_FFFF;
+            if !expired {
+                continue;
+            }
+            if e.transmit == 0 {
+                self.total_in_flight += 1;
+            } else {
+                lost += 1;
+            }
+            e.timeout = current.wrapping_add(rto);
+            e.ts = current;
+            e.transmit += 1;
+            let opt = if state == State::ReadyToClose { OPT_CLOSE } else { 0 };
+            let seg = serialize_data(conv, opt, e.ts, e.number, self.first_unacked, &e.payload);
+            payloads.push(seg);
+            in_flight += 1;
+            if in_flight >= cwnd {
+                break;
+            }
+        }
+        for p in payloads {
+            self.emit(p);
+        }
+        if in_flight > 0 && self.total_in_flight != 0 && self.cfg.congestion {
+            let rate = lost * 100 / self.total_in_flight;
+            self.on_packet_loss(rate);
+        }
+        self.first_unacked_updated = false;
+    }
+
+    fn on_packet_loss(&mut self, loss_rate: u32) {
+        if self.roundtrip.rto == 0 {
+            return;
+        }
+        if loss_rate >= 15 {
+            self.control_window = 3 * self.control_window / 4;
+        } else if loss_rate <= 5 {
+            self.control_window += self.control_window / 4;
+        }
+        self.control_window = self.control_window.max(16);
+        let limit = 2 * self.cfg.sending_in_flight();
+        if self.control_window > limit {
+            self.control_window = limit;
+        }
+    }
+
+    // ---- receiving + ack list ----
+
+    fn acks_clear(&mut self, una: u32) {
+        let before = self.acks.len();
+        self.acks.retain(|(n, _, _)| *n >= una);
+        if self.acks.len() != before {
+            self.acks_dirty = true;
+        }
+    }
+
+    fn flush_acks(&mut self, current: u32) {
+        let rto = self.roundtrip.rto;
+        let limit = ((self.cfg.mss() + DATA_OVERHEAD).saturating_sub(17) / 4).max(1) as usize;
+        let mut chunks: Vec<Vec<u32>> = Vec::new();
+        let mut cur: Vec<u32> = Vec::new();
+        let mut ts: u32 = 0;
+        for (number, timestamp, next_flush) in self.acks.iter_mut() {
+            if *next_flush > current {
+                continue;
+            }
+            cur.push(*number);
+            ts = *timestamp;
+            let mut timeout = rto / 2;
+            if timeout < 20 {
+                timeout = 20;
+            }
+            *next_flush = current.wrapping_add(timeout);
+            if cur.len() >= limit {
+                chunks.push(std::mem::take(&mut cur));
+            }
+        }
+        if self.acks_dirty {
+            self.acks_dirty = false;
+        }
+        let conv = self.conv;
+        let window = self.recv_next.wrapping_add(self.recv_size);
+        let next = self.recv_next;
+        let opt = if self.state == State::ReadyToClose { OPT_CLOSE } else { 0 };
+        for c in chunks {
+            let seg = serialize_ack(conv, opt, window, next, ts, &c);
+            self.emit(seg);
+        }
+    }
+
+    fn flush(&mut self) {
+        let current = self.elapsed();
+        if self.state == State::Terminated {
+            return;
+        }
+        if self.state == State::Active && current.wrapping_sub(self.last_incoming) >= 30000 {
+            self.set_state(State::ReadyToClose);
+        }
+        if self.state == State::ReadyToClose && self.window_len() == 0 {
+            self.set_state(State::Terminating);
+        }
+        if self.state == State::Terminating {
+            self.ping(current, CMD_TERMINATE);
+            if current.wrapping_sub(self.state_begin) > 8000 {
+                self.set_state(State::Terminated);
+            }
+            return;
+        }
+        if self.state == State::PeerTerminating && current.wrapping_sub(self.state_begin) > 4000 {
+            self.set_state(State::Terminating);
+        }
+        if self.state == State::ReadyToClose && current.wrapping_sub(self.state_begin) > 15000 {
+            self.set_state(State::Terminating);
+        }
+
+        self.flush_acks(current);
+        self.flush_sending(current);
+
+        if current.wrapping_sub(self.last_ping) >= 3000 {
+            self.ping(current, CMD_PING);
+        }
+    }
+
+    fn input(&mut self, segments: Vec<Segment>) {
+        let current = self.elapsed();
+        self.last_incoming = current;
+        for seg in segments {
+            if seg.conv() != self.conv {
+                continue;
+            }
+            if seg.is_close() {
+                match self.state {
+                    State::ReadyToClose => self.set_state(State::Terminating),
+                    State::Active => self.set_state(State::PeerClosed),
+                    _ => {}
+                }
+            }
+            match seg {
+                Segment::Data { opt: _, ts, number, sending_next, payload, .. } => {
+                    let idx = number.wrapping_sub(self.recv_next);
+                    if idx >= self.recv_size {
+                        continue;
+                    }
+                    self.acks_clear(sending_next);
+                    self.acks.push((number, ts, 0));
+                    self.acks_dirty = true;
+                    self.recv_window.entry(number).or_insert(payload);
+                    // drain contiguous data
+                    while let Some(p) = self.recv_window.remove(&self.recv_next) {
+                        self.recv_next += 1;
+                        let _ = self.down.send(Some(p));
+                    }
+                }
+                Segment::Ack { opt: _, receiving_window, receiving_next, timestamp, numbers, .. } => {
+                    if self.remote_next < receiving_window {
+                        self.remote_next = receiving_window;
+                    }
+                    self.window_clear(receiving_next);
+                    self.find_first_unacked();
+                    if numbers.is_empty() {
+                        continue;
+                    }
+                    let mut maxack = 0u32;
+                    let mut maxack_removed = false;
+                    for n in numbers {
+                        let removed = self.window_remove(n);
+                        if maxack < n {
+                            maxack = n;
+                            maxack_removed = removed;
+                        }
+                    }
+                    if maxack_removed {
+                        self.handle_fast_ack(maxack, self.roundtrip.rto);
+                        if current.wrapping_sub(timestamp) < 10000 {
+                            self.roundtrip.update(current.wrapping_sub(timestamp), current);
+                        }
+                    }
+                }
+                Segment::Cmd { cmd, sending_next, receiving_next, peer_rto, .. } => {
+                    if cmd == CMD_TERMINATE {
+                        match self.state {
+                            State::Active | State::PeerClosed => self.set_state(State::PeerTerminating),
+                            State::ReadyToClose => self.set_state(State::Terminating),
+                            State::Terminating => self.set_state(State::Terminated),
+                            _ => {}
+                        }
+                    }
+                    self.window_clear(receiving_next);
+                    self.find_first_unacked();
+                    self.acks_clear(sending_next);
+                    self.roundtrip.update_peer_rto(peer_rto, current);
+                }
+            }
+        }
+    }
+}
+
+/// Read side shared between the conn and its stream façade.
+type DownRx = Arc<tokio::sync::Mutex<UnboundedReceiver<Option<Vec<u8>>>>>;
+
+/// A live KCP session over one UDP 4-tuple.
+pub struct KcpConn {
+    inner: Arc<Mutex<Inner>>,
+    down: DownRx,
+}
+
+impl KcpConn {
+    fn new(conv: u16, cfg: KcpConfig, out: UnboundedSender<Vec<u8>>) -> (Arc<KcpConn>, UnboundedSender<Segment>) {
+        let (down_tx, down_rx) = unbounded_channel();
+        let inner = Inner {
+            conv,
+            cfg: cfg.clone(),
+            started: Instant::now(),
+            state: State::Active,
+            state_begin: 0,
+            last_incoming: 0,
+            last_ping: 0,
+            send_window: Vec::new(),
+            next_number: 0,
+            first_unacked: 0,
+            remote_next: 32,
+            control_window: cfg.sending_in_flight(),
+            window_size: cfg.sending_buffer(),
+            total_in_flight: 0,
+            first_unacked_updated: false,
+            closed_write: false,
+            recv_window: HashMap::new(),
+            recv_next: 0,
+            recv_size: cfg.receiving_in_flight(),
+            acks: Vec::new(),
+            acks_dirty: false,
+            roundtrip: RoundTrip::new(cfg.tti),
+            out,
+            down: down_tx,
+        };
+        let conn = Arc::new(KcpConn { inner: Arc::new(Mutex::new(inner)), down: Arc::new(tokio::sync::Mutex::new(down_rx)) });
+        let (seg_tx, mut seg_rx) = unbounded_channel::<Segment>();
+        let c = conn.clone();
+        tokio::spawn(async move {
+            while let Some(seg) = seg_rx.recv().await {
+                let mut inner = c.inner.lock().unwrap();
+                inner.input(vec![seg]);
+            }
+        });
+        (conn, seg_tx)
+    }
+
+    /// Start the periodic flush timer (TTI cadence).
+    pub fn spawn_driver(self: &Arc<Self>, tti: u32) {
+        let c = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(tti as u64));
+            loop {
+                ticker.tick().await;
+                let terminated = {
+                    let mut inner = c.inner.lock().unwrap();
+                    inner.flush();
+                    inner.state == State::Terminated
+                };
+                if terminated {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub fn feed(&self, segments: Vec<Segment>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.input(segments);
+    }
+
+    fn write_payload(&self, data: &[u8]) -> io::Result<usize> {
+        let mss = self.inner.lock().unwrap().cfg.mss() as usize;
+        let mut sent = 0usize;
+        while sent < data.len() {
+            let end = (sent + mss).min(data.len());
+            let chunk = data[sent..end].to_vec();
+            let mut attempts = 0u8;
+            loop {
+                let mut inner = self.inner.lock().unwrap();
+                if !inner.closed_write && (inner.window_len() <= inner.window_size || attempts >= 8) {
+                    let number = inner.next_number;
+                    inner.next_number += 1;
+                    inner.window_push(number, chunk.clone());
+                    break;
+                }
+                inner.flush();
+                drop(inner);
+                attempts += 1;
+            }
+            sent = end;
+        }
+        self.inner.lock().unwrap().flush();
+        Ok(data.len())
+    }
+
+    fn close_write(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.flush();
+        match inner.state {
+            State::Active => inner.set_state(State::ReadyToClose),
+            State::PeerClosed => inner.set_state(State::Terminating),
+            _ => {}
+        }
+        let now = inner.elapsed();
+        inner.ping(now, CMD_TERMINATE);
+    }
+}
+
+impl Drop for KcpConn {
+    fn drop(&mut self) {
+        if let Ok(inner) = self.inner.lock() {
+            if inner.state != State::Terminated {
+                let current = inner.elapsed();
+                let conv = inner.conv;
+                let sn = inner.first_unacked;
+                let rcv = inner.recv_next;
+                let rto = inner.roundtrip.rto;
+                let _ = inner.out.send(serialize_cmd(conv, CMD_TERMINATE, 0, sn, rcv, rto));
+                let _ = inner.out.send(serialize_cmd(conv, CMD_TERMINATE, 0, sn, rcv, rto));
+                let _ = current;
+            }
+        }
+    }
+}
+
+/// AsyncRead/AsyncWrite façade handed to the vless layer.
+pub struct KcpStream {
+    conn: Arc<KcpConn>,
+    down: DownRx,
+    current: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+impl KcpStream {
+    pub fn new(conn: Arc<KcpConn>) -> Self {
+        let down = conn.down.clone();
+        KcpStream { conn, down, current: Vec::new(), pos: 0, eof: false }
+    }
+}
+
+impl AsyncRead for KcpStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        loop {
+            if me.pos < me.current.len() {
+                let n = (me.current.len() - me.pos).min(buf.remaining());
+                buf.put_slice(&me.current[me.pos..me.pos + n]);
+                me.pos += n;
+                return Poll::Ready(Ok(()));
+            }
+            if me.eof {
+                return Poll::Ready(Ok(()));
+            }
+            let mut down = match me.down.try_lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+            };
+            match down.poll_recv(cx) {
+                Poll::Ready(Some(Some(data))) => {
+                    me.current = data;
+                    me.pos = 0;
+                    continue;
+                }
+                Poll::Ready(Some(None)) | Poll::Ready(None) => {
+                    me.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for KcpStream {
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match self.conn.write_payload(buf) {
+            Ok(n) => Poll::Ready(Ok(n)),
+            Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.conn.inner.lock().unwrap().flush();
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.conn.close_write();
+        Poll::Ready(Ok(()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Socket glue: dial (client) and listen (server)
+// ---------------------------------------------------------------------------
+
+use tokio::net::UdpSocket;
+
+/// Dial one mKCP session to `addr` with a fresh conversation id.
+pub async fn connect(addr: std::net::SocketAddr, cfg: KcpConfig) -> io::Result<KcpStream> {
+    let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    sock.connect(addr).await?;
+    let (out_tx, mut out_rx) = unbounded_channel::<Vec<u8>>();
+    let writer_sock = sock.clone();
+    tokio::spawn(async move {
+        while let Some(data) = out_rx.recv().await {
+            let _ = writer_sock.send(&data).await;
+        }
+    });
+
+    let conv: u16 = rand::random();
+    let (conn, _) = KcpConn::new(conv, cfg.clone(), out_tx);
+    conn.spawn_driver(cfg.tti);
+
+    let reader_conn = conn.clone();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 4096];
+        loop {
+            match sock.recv(&mut buf).await {
+                Ok(n) => reader_conn.feed(parse_packet(&buf[..n])),
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok(KcpStream::new(conn))
+}
+
+/// Listen on `addr` and hand every new conversation to `handler`.
+pub async fn serve<F, Fut>(addr: std::net::SocketAddr, cfg: KcpConfig, handler: F) -> io::Result<()>
+where
+    F: Fn(KcpStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let sock = Arc::new(UdpSocket::bind(addr).await?);
+    let handler = Arc::new(handler);
+    let mut sessions: HashMap<(std::net::SocketAddr, u16), Arc<KcpConn>> = HashMap::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let (n, peer) = match sock.recv_from(&mut buf).await {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let segments = parse_packet(&buf[..n]);
+        let Some(first) = segments.first() else { continue };
+        let conv = first.conv();
+        if let Segment::Cmd { cmd: CMD_TERMINATE, .. } = first {
+            if !sessions.contains_key(&(peer, conv)) {
+                continue;
+            }
+        }
+        let key = (peer, conv);
+        let conn = sessions.entry(key).or_insert_with(|| {
+            let (out_tx, mut out_rx) = unbounded_channel::<Vec<u8>>();
+            let s = sock.clone();
+            tokio::spawn(async move {
+                while let Some(data) = out_rx.recv().await {
+                    let _ = s.send_to(&data, peer).await;
+                }
+            });
+            let (conn, _) = KcpConn::new(conv, cfg.clone(), out_tx);
+            conn.spawn_driver(cfg.tti);
+            let h = handler.clone();
+            let c = conn.clone();
+            tokio::spawn(async move {
+                h(KcpStream::new(c.clone())).await;
+            });
+            conn
+        });
+        conn.feed(segments);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_round_trip() {
+        let data = serialize_data(7, 0, 11, 42, 40, b"hello kcp");
+        let segs = parse_packet(&data);
+        match &segs[0] {
+            Segment::Data { conv, ts, number, sending_next, payload, .. } => {
+                assert_eq!(*conv, 7);
+                assert_eq!(*ts, 11);
+                assert_eq!(*number, 42);
+                assert_eq!(*sending_next, 40);
+                assert_eq!(payload.as_slice(), b"hello kcp");
+            }
+            other => panic!("expected data segment, got {other:?}"),
+        }
+        assert_eq!(data.len(), (18 + 9) as usize);
+
+        let ack = serialize_ack(7, 1, 40, 43, 9, &[40, 41, 42]);
+        let segs = parse_packet(&ack);
+        match &segs[0] {
+            Segment::Ack { conv, opt, receiving_window, receiving_next, numbers, .. } => {
+                assert_eq!(*conv, 7);
+                assert_eq!(*opt, 1);
+                assert_eq!(*receiving_window, 40);
+                assert_eq!(*receiving_next, 43);
+                assert_eq!(numbers, &vec![40, 41, 42]);
+            }
+            other => panic!("expected ack segment, got {other:?}"),
+        }
+        assert_eq!(ack.len(), 17 + 12);
+
+        let cmd = serialize_cmd(9, CMD_PING, 0, 5, 6, 120);
+        let segs = parse_packet(&cmd);
+        match &segs[0] {
+            Segment::Cmd { conv, cmd, sending_next, receiving_next, peer_rto, .. } => {
+                assert_eq!(*conv, 9);
+                assert_eq!(*cmd, CMD_PING);
+                assert_eq!(*sending_next, 5);
+                assert_eq!(*receiving_next, 6);
+                assert_eq!(*peer_rto, 120);
+            }
+            other => panic!("expected cmd segment, got {other:?}"),
+        }
+        assert_eq!(cmd.len(), 16);
+    }
+
+    #[test]
+    fn batches_parse_back_to_back() {
+        let mut buf = serialize_data(3, 0, 1, 0, 0, b"a");
+        buf.extend(serialize_data(3, 0, 2, 1, 1, b"bb"));
+        let segs = parse_packet(&buf);
+        assert_eq!(segs.len(), 2);
+    }
+}
