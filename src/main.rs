@@ -9,6 +9,7 @@ mod vless;
 mod vision;
 mod ws;
 mod xhttp;
+mod http2;
 
 use config::{parse_reality_privkey, parse_reality_pubkey, parse_uuid, StreamSettings, Config};
 use std::io;
@@ -217,6 +218,11 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         },
         httpupgrade: ss.network.as_deref() == Some("httpupgrade"),
         xhttp: ss.network.as_deref() == Some("xhttp"),
+        xhttp_h2: ss.network.as_deref() == Some("xhttp")
+            && match ss.xhttp_settings.as_ref().and_then(|x| x.http_version.as_deref()) {
+                Some(v) => v == "2",
+                None => matches!(ss.security.as_deref(), Some("reality") | Some("tls")),
+            },
     });
 
     let listen = format!(
@@ -243,7 +249,8 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         tokio::spawn(async move {
             if params.plain {
                 if params.xhttp {
-                    match xhttp::accept(socket).await {
+                    let accepted = if params.xhttp_h2 { http2::accept(socket).await } else { xhttp::accept(socket).await };
+                    match accepted {
                         Ok(s) => {
                             if let Err(e) = vless_server::serve(s, &users).await {
                                 eprintln!("rxray: vless/xhttp error from {peer}: {e}");
@@ -286,7 +293,8 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             match tls13_server::accept(socket, &params).await {
                 Ok(tls13_server::Accepted::Proxy(stream)) => {
                     if params.xhttp {
-                        match xhttp::accept(stream).await {
+                        let accepted = if params.xhttp_h2 { http2::accept(stream).await } else { xhttp::accept(stream).await };
+                        match accepted {
                             Ok(s) => {
                                 if let Err(e) = vless_server::serve(s, &users).await {
                                     eprintln!("rxray: vless/xhttp error from {peer}: {e}");
@@ -323,6 +331,7 @@ fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
         path: s.and_then(|x| x.path.clone()).unwrap_or_else(|| "/".to_string()),
         host: s.and_then(|x| x.host.clone()),
         mode: s.and_then(|x| x.mode.clone()).unwrap_or_default(),
+        http_version: s.and_then(|x| x.http_version.clone()).unwrap_or_default(),
     }
 }
 
@@ -423,8 +432,16 @@ async fn handle(
         stream = ws::connect_httpupgrade(stream, &wcfg, None).await?;
     } else if network == "xhttp" {
         let xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
-        let session = xhttp::random_session();
-        stream = Transport::H2(Box::new(xhttp::connect(stream, &xcfg, &session).await?));
+        // xray picks HTTP/2 whenever the transport rides on TLS/REALITY.
+        let use_h2 = xcfg.http_version == "2"
+            || (xcfg.http_version.is_empty() && matches!(ss.security.as_deref(), Some("reality") | Some("tls")));
+        let h2stream = if use_h2 {
+            http2::connect(stream, &xcfg).await?
+        } else {
+            let session = xhttp::random_session();
+            xhttp::connect(stream, &xcfg, &session).await?
+        };
+        stream = Transport::H2(Box::new(h2stream));
     }
 
     if std::env::var_os("RXRAY_DBG").is_some() {
