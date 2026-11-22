@@ -6,6 +6,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use ml_kem::kem::Decapsulate;
+use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use std::io;
@@ -26,13 +28,18 @@ pub(crate) fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
 }
 
 pub(crate) fn expand_label(secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
+    // RFC 8446 7.1 HkdfLabel: uint16 length || opaque label<7..255> || opaque context<0..255>
     let full = format!("tls13 {}", label);
-    let mut info = Vec::with_capacity(full.len() + context.len() + 4);
+    let mut info = Vec::with_capacity(full.len() + context.len() + 5);
+    info.extend_from_slice(&(len as u16).to_be_bytes());
     info.push(full.len() as u8);
     info.extend_from_slice(full.as_bytes());
     info.push(context.len() as u8);
     info.extend_from_slice(context);
-    let hk = Hkdf::<Sha256>::new(None, secret);
+    // `secret` is already a PRK (the output of HKDF-Extract), so feed it straight
+    // into HKDF-Expand. Hkdf::new() would run another Extract over it and derive
+    // keys nobody else agrees with.
+    let hk = Hkdf::<Sha256>::from_prk(secret).expect("hkdf prk");
     let mut out = vec![0u8; len];
     hk.expand(&info, &mut out).expect("hkdf expand");
     out
@@ -100,13 +107,25 @@ pub(crate) async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Resu
     Ok((hdr[0], body))
 }
 
-pub(crate) async fn read_record<R: AsyncRead + Unpin>(r: &mut R, keys: &mut TrafficKeys) -> io::Result<Vec<u8>> {
+pub(crate) async fn read_record<R: AsyncRead + Unpin>(r: &mut R, keys: &mut TrafficKeys) -> io::Result<(u8, Vec<u8>)> {
     loop {
         let (typ, body) = read_raw_record(r).await?;
         match typ {
-            20 => continue,
+            20 => continue, // compatibility ChangeCipherSpec
             21 => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "tls: alert from peer")),
-            23 => return keys.decrypt(&body),
+            23 => {
+                let plain = keys.decrypt(&body)?;
+                // RFC 8446 5.2: plaintext = content || type || zeros(padding)
+                let mut end = plain.len();
+                while end > 0 && plain[end - 1] == 0 {
+                    end -= 1;
+                }
+                if end == 0 {
+                    continue;
+                }
+                let inner = plain[end - 1];
+                return Ok((inner, plain[..end - 1].to_vec()));
+            }
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -117,8 +136,16 @@ pub(crate) async fn read_record<R: AsyncRead + Unpin>(r: &mut R, keys: &mut Traf
     }
 }
 
-pub(crate) async fn write_record<W: AsyncWrite + Unpin>(w: &mut W, keys: &mut TrafficKeys, plain: &[u8]) -> io::Result<()> {
-    let body = keys.encrypt(plain);
+pub(crate) async fn write_record<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    keys: &mut TrafficKeys,
+    inner: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut plain = Vec::with_capacity(payload.len() + 1);
+    plain.extend_from_slice(payload);
+    plain.push(inner);
+    let body = keys.encrypt(&plain);
     let mut hdr = [23u8, 3, 3, 0, 0];
     hdr[3] = (body.len() >> 8) as u8;
     hdr[4] = (body.len() & 0xff) as u8;
@@ -146,11 +173,13 @@ impl Tls13Stream {
         tokio::spawn(async move {
             loop {
                 match read_record(&mut rh, &mut read_keys).await {
-                    Ok(p) => {
+                    Ok((23, p)) => {
                         if out_tx.send(p).is_err() {
                             break;
                         }
                     }
+                    Ok((22, _)) => continue, // post-handshake messages are ignored
+                    Ok((_, _)) => continue,
                     Err(_) => break,
                 }
             }
@@ -158,7 +187,7 @@ impl Tls13Stream {
 
         tokio::spawn(async move {
             while let Some(p) = in_rx.recv().await {
-                if write_record(&mut wh, &mut write_keys, &p).await.is_err() {
+                if write_record(&mut wh, &mut write_keys, 23, &p).await.is_err() {
                     break;
                 }
             }
@@ -210,7 +239,7 @@ pub struct RealityClient {
     pub short_id: Vec<u8>,
 }
 
-fn build_client_hello(sni: &str, random: &[u8; 32], eph_pub: &[u8; 32]) -> Vec<u8> {
+fn build_client_hello(sni: &str, random: &[u8; 32], eph_pub: &[u8; 32], mlkem_ek: Option<&[u8]>) -> Vec<u8> {
     let mut ext = Vec::new();
     {
         let name = sni.as_bytes();
@@ -223,11 +252,18 @@ fn build_client_hello(sni: &str, random: &[u8; 32], eph_pub: &[u8; 32]) -> Vec<u
         ext.extend_from_slice(&(body.len() as u16).to_be_bytes());
         ext.extend_from_slice(&body);
     }
-    // supported_groups: x25519
+    // supported_groups: x25519, plus X25519MLKEM768 when a hybrid share is offered
+    let mut groups: Vec<u16> = Vec::new();
+    if mlkem_ek.is_some() {
+        groups.push(0x11ec);
+    }
+    groups.push(29);
     ext.extend_from_slice(&10u16.to_be_bytes());
-    ext.extend_from_slice(&4u16.to_be_bytes());
-    ext.extend_from_slice(&2u16.to_be_bytes());
-    ext.extend_from_slice(&29u16.to_be_bytes());
+    ext.extend_from_slice(&((groups.len() * 2 + 2) as u16).to_be_bytes());
+    ext.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
+    for g in groups {
+        ext.extend_from_slice(&g.to_be_bytes());
+    }
     // signature_algorithms
     {
         let algs: [u16; 5] = [0x0807, 0x0804, 0x0403, 0x0503, 0x0603];
@@ -238,19 +274,29 @@ fn build_client_hello(sni: &str, random: &[u8; 32], eph_pub: &[u8; 32]) -> Vec<u
             ext.extend_from_slice(&a.to_be_bytes());
         }
     }
-    // key_share: x25519
-    ext.extend_from_slice(&51u16.to_be_bytes());
-    // extension data = list_len(2) + entry(group 2 + key_len 2 + key 32) = 38
-    ext.extend_from_slice(&(2 + 2 + 2 + 32u16).to_be_bytes());
-    // key_share client list length = entry size (group 2 + key_len 2 + key 32) = 36
-    ext.extend_from_slice(&(2 + 2 + 32u16).to_be_bytes());
-    ext.extend_from_slice(&29u16.to_be_bytes());
-    ext.extend_from_slice(&32u16.to_be_bytes());
-    ext.extend_from_slice(eph_pub);
+    // key_share: x25519 entry, plus X25519MLKEM768 (mlkem ek || x25519 pub)
+    {
+        let mut list = Vec::new();
+        // Upstream REALITY scans key shares in order and stops at the first
+        // X25519 entry, so the hybrid share has to come first.
+        if let Some(ek) = mlkem_ek {
+            list.extend_from_slice(&0x11ecu16.to_be_bytes());
+            list.extend_from_slice(&((ek.len() + 32) as u16).to_be_bytes());
+            list.extend_from_slice(ek);
+            list.extend_from_slice(eph_pub);
+        }
+        list.extend_from_slice(&29u16.to_be_bytes());
+        list.extend_from_slice(&32u16.to_be_bytes());
+        list.extend_from_slice(eph_pub);
+        ext.extend_from_slice(&51u16.to_be_bytes());
+        ext.extend_from_slice(&((list.len() + 2) as u16).to_be_bytes());
+        ext.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&list);
+    }
     // supported_versions: TLS 1.3
     ext.extend_from_slice(&43u16.to_be_bytes());
     ext.extend_from_slice(&3u16.to_be_bytes());
-    ext.extend_from_slice(&2u16.to_be_bytes());
+    ext.push(2u8); // supported_versions vector length is a single byte
     ext.extend_from_slice(&0x0304u16.to_be_bytes());
 
     let mut msg = Vec::new();
@@ -260,10 +306,11 @@ fn build_client_hello(sni: &str, random: &[u8; 32], eph_pub: &[u8; 32]) -> Vec<u
     msg.extend_from_slice(random);
     msg.push(32);
     msg.extend_from_slice(&[0u8; 32]); // session id placeholder
-    msg.extend_from_slice(&3u16.to_be_bytes());
+    // RFC 8446 4.1.2: cipher_suites is a vector<uint16>, so its length field
+    // counts bytes, not suites. Only 0x1301 is advertised until the
+    // SHA-384/AES-256-GCM suites are implemented on both sides.
+    msg.extend_from_slice(&2u16.to_be_bytes());
     msg.extend_from_slice(&0x1301u16.to_be_bytes());
-    msg.extend_from_slice(&0x1302u16.to_be_bytes());
-    msg.extend_from_slice(&0x1303u16.to_be_bytes());
     msg.push(1);
     msg.push(0);
     msg.extend_from_slice(&(ext.len() as u16).to_be_bytes());
@@ -309,8 +356,10 @@ fn seal_reality_session_id(
     Ok(())
 }
 
-fn parse_server_hello(body: &[u8]) -> io::Result<(u16, [u8; 32])> {
-    let mut off = 2 + 32;
+fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
+    // `body` is a whole handshake message, so skip the 4-byte handshake header
+    // (msg_type + uint24 length) before the ServerHello fields.
+    let mut off = 4 + 2 + 32;
     let sid_len = body[off] as usize;
     off += 1 + sid_len;
     if off + 2 > body.len() {
@@ -324,7 +373,7 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, [u8; 32])> {
     let ext_total = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
     off += 2;
     let end = (off + ext_total).min(body.len());
-    let mut server_pub = None;
+    let mut share: Option<(u16, Vec<u8>)> = None;
     while off + 4 <= end {
         let et = u16::from_be_bytes([body[off], body[off + 1]]);
         let el = u16::from_be_bytes([body[off + 2], body[off + 3]]) as usize;
@@ -332,15 +381,18 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, [u8; 32])> {
         if off + el > end {
             break;
         }
-        if et == 51 && el >= 36 && body[off + 2] == 29 {
-            let mut p = [0u8; 32];
-            p.copy_from_slice(&body[off + 4..off + 36]);
-            server_pub = Some(p);
+        if et == 51 && el >= 4 && share.is_none() {
+            let group = u16::from_be_bytes([body[off], body[off + 1]]);
+            let kl = u16::from_be_bytes([body[off + 2], body[off + 3]]) as usize;
+            if off + 4 + kl <= end {
+                share = Some((group, body[off + 4..off + 4 + kl].to_vec()));
+            }
         }
         off += el;
     }
-    let p = server_pub.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tls: no x25519 key share"))?;
-    Ok((cipher, p))
+    let (group, data) = share
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tls: no key share in server hello"))?;
+    Ok((cipher, group, data))
 }
 
 pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityClient>) -> io::Result<Tls13Stream> {
@@ -349,8 +401,16 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
     rng.fill_bytes(&mut random);
     let eph_secret = StaticSecret::random_from_rng(OsRng);
     let eph_pub = PublicKey::from(&eph_secret);
+    let hybrid = true; // ML-KEM768 key share is always advertised (matches Xray 26.x default).
+    let (mlkem_dk, mlkem_ek) = MlKem768::generate(&mut OsRng);
+    let mlkem_ek_bytes = mlkem_ek.as_bytes();
 
-    let mut hello = build_client_hello(sni, &random, eph_pub.as_bytes());
+    let mut hello = build_client_hello(
+        sni,
+        &random,
+        eph_pub.as_bytes(),
+        if hybrid { Some(mlkem_ek_bytes.as_slice()) } else { None },
+    );
     let mut session_id = [0u8; 32];
     if let Some(ref r) = reality {
         seal_reality_session_id(r, &random, &eph_secret, &hello, &mut session_id)?;
@@ -366,7 +426,7 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
     }
 
     let mut rec = Vec::with_capacity(hello.len() + 5);
-    rec.extend_from_slice(&[1u8, 3, 1, (hello.len() >> 8) as u8, (hello.len() & 0xff) as u8]);
+    rec.extend_from_slice(&[22u8, 3, 1, (hello.len() >> 8) as u8, (hello.len() & 0xff) as u8]);
     rec.extend_from_slice(&hello);
     stream.write_all(&rec).await?;
     stream.flush().await?;
@@ -374,10 +434,10 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
     let mut transcript = hello.clone();
 
     let (typ, body) = read_raw_record(&mut stream).await?;
-    if typ != 2 {
+    if typ != 22 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: expected server hello"));
     }
-    let (cipher_suite, server_pub) = parse_server_hello(&body)?;
+    let (cipher_suite, share_group, share_data) = parse_server_hello(&body)?;
     if cipher_suite != 0x1301 {
         return Err(io::Error::new(
             io::ErrorKind::Other,
@@ -386,11 +446,38 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
     }
     transcript.extend_from_slice(&body);
 
-    let shared = eph_secret.diffie_hellman(&PublicKey::from(server_pub));
+    // Hybrid key share: X25519MLKEM768 = ML-KEM shared secret || X25519 shared secret
+    let shared: Vec<u8> = if share_group == 0x11ec && share_data.len() >= 32 {
+        let ct_len = share_data.len() - 32;
+        let ct = ml_kem::Ciphertext::<MlKem768>::try_from(&share_data[..ct_len])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tls: bad mlkem ciphertext"))?;
+        let ss = mlkem_dk
+            .decapsulate(&ct)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "tls: mlkem decapsulate"))?;
+        let mut peer_x = [0u8; 32];
+        peer_x.copy_from_slice(&share_data[ct_len..]);
+        let x = eph_secret.diffie_hellman(&PublicKey::from(peer_x));
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(&ss[..]);
+        out.extend_from_slice(x.as_bytes());
+        out
+    } else if share_group == 0x001d && share_data.len() == 32 {
+        let mut peer_x = [0u8; 32];
+        peer_x.copy_from_slice(&share_data);
+        eph_secret
+            .diffie_hellman(&PublicKey::from(peer_x))
+            .as_bytes()
+            .to_vec()
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("tls: unsupported server key share group {share_group:#06x}"),
+        ));
+    };
     let zeros = [0u8; 32];
     let early = hkdf_extract(&zeros, &zeros);
     let derived = expand_label(&early, "derived", &[], 32);
-    let hs_secret = hkdf_extract(&derived, shared.as_bytes());
+    let hs_secret = hkdf_extract(&derived, &shared);
     let th = transcript_hash(&transcript);
     let client_hs = expand_label(&hs_secret, "c hs traffic", &th, 32);
     let server_hs = expand_label(&hs_secret, "s hs traffic", &th, 32);
@@ -401,31 +488,46 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
     let client_finished_key = expand_label(&client_hs, "finished", &[], 32);
 
     let mut server_finished = false;
+    // Handshake messages may span several records (the Certificate message is
+    // routinely 5 kB+), so accumulate plaintext across records and only consume
+    // a message once its full length is present. Parsing per record and
+    // `break`-ing on a partial message silently drops those bytes and makes the
+    // Finished MAC mismatch.
+    let mut hsbuf: Vec<u8> = Vec::new();
     while !server_finished {
-        let plain = read_record(&mut stream, &mut rkeys).await?;
-        let mut off = 0usize;
-        while off + 4 <= plain.len() {
-            let mt = plain[off];
-            let ml = ((plain[off + 1] as usize) << 16) | ((plain[off + 2] as usize) << 8) | (plain[off + 3] as usize);
-            let end = off + 4 + ml;
-            if end > plain.len() {
+        let (ct, plain) = read_record(&mut stream, &mut rkeys).await?;
+        if ct != 22 {
+            continue;
+        }
+        hsbuf.extend_from_slice(&plain);
+        loop {
+            if hsbuf.len() < 4 {
                 break;
             }
+            let ml = ((hsbuf[1] as usize) << 16) | ((hsbuf[2] as usize) << 8) | (hsbuf[3] as usize);
+            if hsbuf.len() < 4 + ml {
+                break;
+            }
+            let mt = hsbuf[0];
+            let msg = hsbuf[..4 + ml].to_vec();
             if mt == 20 {
                 use hmac::{Hmac, Mac};
                 let th_before = transcript_hash(&transcript);
                 let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&server_finished_key).unwrap();
                 mac.update(&th_before);
                 let expect = mac.finalize().into_bytes();
-                if ml != 12 || plain[off + 4..end] != expect[..] {
+                if ml != 32 || msg[4..] != expect[..] {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: server finished mismatch"));
                 }
-                transcript.extend_from_slice(&plain[off..end]);
+                transcript.extend_from_slice(&msg);
                 server_finished = true;
             } else {
-                transcript.extend_from_slice(&plain[off..end]);
+                transcript.extend_from_slice(&msg);
             }
-            off = end;
+            hsbuf.drain(..4 + ml);
+            if server_finished {
+                break;
+            }
         }
     }
 
@@ -440,9 +542,9 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&client_finished_key).unwrap();
     mac.update(&th_client);
     let verify = mac.finalize().into_bytes().to_vec();
-    let mut fin = vec![20u8, 0, 0, 12];
+    let mut fin = vec![20u8, 0, 0, 32];
     fin.extend_from_slice(&verify);
-    write_record(&mut stream, &mut wkeys, &fin).await?;
+    write_record(&mut stream, &mut wkeys, 22, &fin).await?;
 
     Ok(Tls13Stream::new(
         stream,

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# rxray <-> official Xray interop rig. All probes MUST use --noproxy '*'
+set -u
+cd "$(dirname "$0")"
+IP=$(cat ip.txt)
+BIN=./bin/xray
+RX=../target/debug/rxray
+launch() { local name=$1; shift; nohup "$@" >"logs/$name.log" 2>&1 & }
+stopall() {
+  fuser -k 24443/tcp 24449/tcp 24444/tcp 24549/tcp 24643/tcp 24644/tcp 24555/tcp 24655/tcp 2>/dev/null
+  pkill -x rxray 2>/dev/null
+  sleep 1
+}
+up() {
+  stopall
+  (nohup python3 -m http.server 39181 --bind 127.0.0.1 -d www >logs/www-39181.log 2>&1 &)
+  (nohup python3 -m http.server 39182 --bind 0.0.0.0 -d www >logs/www-39182.log 2>&1 &)
+  launch go-server-nof    $BIN run -c configs/go-server-nof.json
+  launch go-client-nof    $BIN run -c configs/go-client-nof.json
+  launch go-server-vision $BIN run -c configs/go-server-vision.json
+  launch go-client-vision $BIN run -c configs/go-client-vision.json
+  launch rx-server        $RX  run -c configs/rx-server.json
+  launch rx-client-nof    $RX  run -c configs/rx-client-nof.json
+  launch rx-client2-nof   $RX  run -c configs/rx-client2-nof.json
+  launch go-client-to-rx  $BIN run -c configs/go-client-to-rx.json
+  sleep 2; ss -ltn | grep -E '24443|24449|24444|24549|24643|24644|24555|24655|39181|39182'
+}
+case "${1:-}" in
+  up) up ;;
+  down) stopall ;;
+  test)
+    U="http://$IP:39182/"
+    base=$(curl -s --noproxy '*' -o /tmp/base "$U" -w '%{http_code} %{size_download}')
+    echo "DIRECT        $base md5=$(md5sum /tmp/base|cut -c1-8)"
+    for pair in "GOv->GOv:24444" "GOp->GOp:24549" "RX->GOp:24555" "GOp->RX:24644" "RX->RX:24655"; do
+      label=${pair%%:*}; port=${pair##*:}; out=/tmp/out-$port; rm -f "$out"
+      r=$(curl -s --max-time 15 --noproxy '*' -x "socks5h://127.0.0.1:$port" -o "$out" -w '%{http_code} %{size_download}' "$U")
+      echo "$label $r md5=$(md5sum "$out" 2>/dev/null|cut -c1-8)"
+    done
+    ;;
+esac

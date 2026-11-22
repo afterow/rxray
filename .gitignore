@@ -1,2 +1,7 @@
-/target
-*.log
+target/
+testenv/bin/
+testenv/logs/
+testenv/probe/probe
+testenv/probe/recv.bin
+testenv/probe/keylog.txt
+dist/
