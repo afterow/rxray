@@ -9,6 +9,7 @@ use tokio::net::TcpStream;
 use crate::tls13::Tls13Stream;
 
 pub struct Request {
+    pub uuid: [u8; 16],
     pub target: String,
     pub port: u16,
     pub flow: Option<String>,
@@ -73,7 +74,9 @@ pub async fn read_request(stream: &mut Tls13Stream, users: &[[u8; 16]]) -> io::R
         }
     };
 
-    Ok(Request { target, port, flow })
+    let mut user = [0u8; 16];
+    user.copy_from_slice(&head[1..17]);
+    Ok(Request { uuid: user, target, port, flow })
 }
 
 fn parse_addon_flow(addon: &[u8]) -> Option<String> {
@@ -150,15 +153,20 @@ fn parse_addon_flow(addon: &[u8]) -> Option<String> {
     None
 }
 
-pub async fn serve(mut stream: Tls13Stream, users: &[[u8; 16]]) -> io::Result<()> {
+pub async fn serve(stream: Tls13Stream, users: &[[u8; 16]]) -> io::Result<()> {
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG serve start");
     }
+    let mut stream = stream;
     let req = read_request(&mut stream, users).await?;
-    if let Some(flow) = &req.flow {
-        // Vision/padding is not implemented yet: log and fall back to plain relay.
-        eprintln!("rxray: vless flow `{flow}` requested, relaying without padding");
-    }
+    // `flow: xtls-rprx-vision` pads the first payload blocks (and prefixes the
+    // user UUID once); decode the uplink. Our downlink stays raw, which an
+    // official vision client passes straight through.
+    let mut stream = if req.flow.as_deref() == Some("xtls-rprx-vision") {
+        crate::vision::UnpadReader::new(stream, req.uuid)
+    } else {
+        crate::vision::UnpadReader::raw(stream)
+    };
 
     let addr: SocketAddr = format!("{}:{}", req.target, req.port)
         .parse()

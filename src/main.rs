@@ -6,6 +6,7 @@ mod suite;
 mod tls13_server;
 mod vless_server;
 mod vless;
+mod vision;
 
 use config::{parse_reality_privkey, parse_reality_pubkey, parse_uuid, StreamSettings, Config};
 use std::io;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 enum Transport {
     Tcp(TcpStream),
     Tls(tls13::Tls13Stream),
+    Vision(Box<vision::UnpadReader<Transport>>),
 }
 
 impl AsyncRead for Transport {
@@ -26,6 +28,7 @@ impl AsyncRead for Transport {
         match self.get_mut() {
             Transport::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Vision(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -35,6 +38,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Transport::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Vision(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -42,6 +46,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Transport::Tcp(s) => Pin::new(s).poll_flush(cx),
             Transport::Tls(s) => Pin::new(s).poll_flush(cx),
+            Transport::Vision(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -49,6 +54,7 @@ impl AsyncWrite for Transport {
         match self.get_mut() {
             Transport::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Vision(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -114,6 +120,7 @@ async fn run() -> Result<(), String> {
         .first()
         .ok_or_else(|| "vless: missing users".to_string())?;
     let uuid = parse_uuid(&user.id)?;
+    let flow = user.flow.clone();
     let server = format!("{}:{}", vnext.address, vnext.port);
     let stream_settings = outbound.stream_settings.clone();
 
@@ -128,10 +135,11 @@ async fn run() -> Result<(), String> {
             }
         };
         let uuid = uuid;
+        let flow = flow.clone();
         let server = server.clone();
         let ss = stream_settings.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(&mut client, &server, &uuid, req, ss).await {
+            if let Err(e) = handle(&mut client, &server, &uuid, &flow, req, ss).await {
                 eprintln!("rxray: proxy error: {e}");
                 let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             }
@@ -232,6 +240,7 @@ async fn handle(
     client: &mut TcpStream,
     server: &str,
     uuid: &[u8; 16],
+    flow: &str,
     req: socks::Request,
     ss: Option<StreamSettings>,
 ) -> io::Result<()> {
@@ -301,7 +310,15 @@ async fn handle(
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("CDBG writing vless request");
     }
-    vless::write_request(&mut stream, uuid, &req.host, req.port).await?;
+    let vless_flow = if flow.is_empty() { None } else { Some(flow) };
+    vless::write_request(&mut stream, uuid, vless_flow, &req.host, req.port).await?;
+    // Vision peers pad the first blocks of the payload; strip them on the way back.
+    let vision = vless_flow.is_some();
+    let stream = if vision {
+        Transport::Vision(Box::new(vision::UnpadReader::new(stream, *uuid)))
+    } else {
+        stream
+    };
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("CDBG vless request written");
     }

@@ -18,13 +18,13 @@
 | 未通过认证的流量**回落 dest**（含纯 HTTP 探测） | ✅ | `src/tls13_server.rs` |
 | VLESS **服务端**入站 + TCP 转发 | ✅ | `src/vless_server.rs` |
 | `X25519MLKEM768 (0x11ec)` 混合 key share（双向） | ✅ | `src/tls13.rs` / `src/tls13_server.rs`，官方服务端日志 `is using X25519MLKEM768 ... true` |
-| Vision（`xtls-rprx-vision`） | △ 兼容模式：解析 addons 里的 flow，按普通 VLESS 转发（无 padding） | 实测 200 |
+| Vision（`xtls-rprx-vision`） | ✅ 双向 padding 编解码：上行服务端 unpad（UUID 前缀 + 5 字节块头状态机），下行客户端 unpad；与官方 vision 客户端/服务端互通 | 双向实测 200 |
 | XHTTP / WS / gRPC / H2 | ⬜ 未实现 | 后续 |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-六向全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`。
+八向全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`。
 
 | # | 客户端 | 服务端 | 结果 |
 |---|---|---|---|
@@ -34,6 +34,8 @@
 | 3 | **rxray** | 官方 xray | 200 / 27 B |
 | 4 | 官方 xray | **rxray** | 200 / 27 B |
 | 5 | **rxray** | **rxray** | 200 / 27 B |
+| 6 | 官方 xray（vision 客户端） | **rxray** | 200 / 27 B |
+| 7 | **rxray**（vision 客户端） | 官方 xray（vision 服务端） | 200 / 27 B |
 
 额外验证：
 
@@ -94,12 +96,12 @@ cargo test                       # 8 个单元测试
 * 只支持 `TLS_AES_128_GCM_SHA256 (0x1301)`，只广播这一个套件；1302（AES-256-GCM+SHA384）/1303（ChaCha20）未实现。
 * 客户端不校验服务端证书链，也未做 REALITY 的 ed25519/HMAC 校验（服务端侧已完整实现，官方客户端验证通过）。
 * `X25519MLKEM768 (0x11ec)` 已实现双向（客户端发送 + 服务端组合出共享密钥），但与官方一样只作为“混合 key share”之一上报。
-* Vision 未实现 padding/流控，仅兼容转发；XHTTP/WS/gRPC 未实现。
+* Vision 未实现 early data / direct-copy 切换（`command=2` 后的 splice），其余 padding 语义与官方一致；XHTTP/WS/gRPC 未实现。
 * 无 NewSessionTicket / 会话复用 / 0-RTT。
 
 ## 路线
 
-1. Vision 真实实现（padding、early data 语义）。
+1. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 splice 直通。
 2. XHTTP（h2 + xmux + packet-up/stream-up）。
 3. MLKEM768 混合 key share，兼容新版官方服务端策略。
 4. 与 v2rayN 的适配器（`ECoreType.xrayRust`，`run -config {0}`），保留官方兜底。

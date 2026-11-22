@@ -7,7 +7,7 @@ BIN=./bin/xray
 RX=../target/debug/rxray
 launch() { local name=$1; shift; nohup "$@" >"logs/$name.log" 2>&1 & }
 stopall() {
-  fuser -k 24443/tcp 24449/tcp 24444/tcp 24549/tcp 24643/tcp 24644/tcp 24555/tcp 24655/tcp 2>/dev/null
+  fuser -k 24443/tcp 24449/tcp 24444/tcp 24549/tcp 24643/tcp 24644/tcp 24555/tcp 24655/tcp 24560/tcp 24561/tcp 2>/dev/null
   pkill -x rxray 2>/dev/null
   sleep 1
 }
@@ -23,7 +23,9 @@ up() {
   launch rx-client-nof    $RX  run -c configs/rx-client-nof.json
   launch rx-client2-nof   $RX  run -c configs/rx-client2-nof.json
   launch go-client-to-rx  $BIN run -c configs/go-client-to-rx.json
-  sleep 2; ss -ltn | grep -E '24443|24449|24444|24549|24643|24644|24555|24655|39181|39182'
+  launch go-client-vision-to-rx $BIN run -c configs/go-client-vision-to-rx.json
+  launch rx-client-vision-to-go $RX run -c configs/rx-client-vision-to-go.json
+  sleep 2; ss -ltn | grep -E '24443|24449|24444|24549|24643|24644|24555|24655|24560|24561|39181|39182'
 }
 case "${1:-}" in
   up) up ;;
@@ -32,7 +34,7 @@ case "${1:-}" in
     U="http://$IP:39182/"
     base=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY curl -s -o /tmp/base "$U" -w '%{http_code} %{size_download}')
     echo "DIRECT        $base md5=$(md5sum /tmp/base|cut -c1-8)"
-    for pair in "GOv->GOv:24444" "GOp->GOp:24549" "RX->GOp:24555" "GOp->RX:24644" "RX->RX:24655"; do
+    for pair in "GOv->GOv:24444" "GOp->GOp:24549" "RX->GOp:24555" "GOp->RX:24644" "RX->RX:24655" "GOv->RX(vision):24560" "RX->GOv(vision):24561"; do
       label=${pair%%:*}; port=${pair##*:}; out=/tmp/out-$port; rm -f "$out"
       r=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY curl -s --max-time 15 -x "socks5h://127.0.0.1:$port" -o "$out" -w '%{http_code} %{size_download}' "$U")
       echo "$label $r md5=$(md5sum "$out" 2>/dev/null|cut -c1-8)"
