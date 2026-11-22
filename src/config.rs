@@ -14,6 +14,16 @@ pub struct Inbound {
     pub protocol: String,
     pub listen: Option<String>,
     pub port: u16,
+    pub settings: Option<InSettings>,
+    #[serde(rename = "streamSettings")]
+    pub stream_settings: Option<StreamSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct InSettings {
+    #[serde(default)]
+    pub clients: Vec<User>,
+    pub dest: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -40,6 +50,7 @@ pub struct VNext {
 pub struct User {
     pub id: String,
     #[serde(default)]
+    #[allow(dead_code)]
     pub flow: String,
 }
 
@@ -61,7 +72,18 @@ pub struct RealitySettings {
     pub public_key: Option<String>,
     #[serde(rename = "shortId")]
     pub short_id: Option<String>,
+    #[allow(dead_code)]
     pub fingerprint: Option<String>,
+    // --- server side ---
+    pub dest: Option<String>,
+    #[serde(rename = "serverNames", default)]
+    pub server_names: Vec<String>,
+    #[serde(rename = "privateKey")]
+    pub private_key: Option<String>,
+    #[serde(rename = "shortIds", default)]
+    pub short_ids: Vec<String>,
+    #[serde(rename = "maxTimeDiff", default)]
+    pub max_time_diff: u64,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -69,6 +91,7 @@ pub struct TlsSettings {
     #[serde(rename = "serverName")]
     pub server_name: Option<String>,
     #[serde(rename = "allowInsecure")]
+    #[allow(dead_code)]
     pub allow_insecure: Option<bool>,
 }
 
@@ -80,6 +103,10 @@ impl Config {
 
     pub fn socks_inbound(&self) -> Option<&Inbound> {
         self.inbounds.iter().find(|i| i.protocol == "socks")
+    }
+
+    pub fn vless_inbound(&self) -> Option<&Inbound> {
+        self.inbounds.iter().find(|i| i.protocol == "vless")
     }
 
     pub fn proxy_outbound(&self) -> Option<&Outbound> {
@@ -96,6 +123,11 @@ pub fn parse_uuid(s: &str) -> Result<[u8; 16], String> {
     let mut out = [0u8; 16];
     out.copy_from_slice(&raw);
     Ok(out)
+}
+
+pub fn parse_reality_privkey(s: &str) -> Result<[u8; 32], String> {
+    let raw = parse_reality_pubkey(s)?;
+    Ok(raw)
 }
 
 pub fn parse_reality_pubkey(s: &str) -> Result<[u8; 32], String> {

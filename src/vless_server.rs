@@ -1,0 +1,188 @@
+//! VLESS server (inbound) — mirrors the wire format used by `src/vless.rs`.
+
+use std::io;
+use std::net::SocketAddr;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::tls13::Tls13Stream;
+
+pub struct Request {
+    pub target: String,
+    pub port: u16,
+    pub flow: Option<String>,
+}
+
+fn parse_uuid(users: &[[u8; 16]], id: &[u8]) -> bool {
+    users.iter().any(|u| u[..] == id[..])
+}
+
+pub async fn read_request(stream: &mut Tls13Stream, users: &[[u8; 16]]) -> io::Result<Request> {
+    let mut head = [0u8; 18];
+    stream.read_exact(&mut head).await?;
+    if head[0] != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "vless: bad version"));
+    }
+    if !parse_uuid(users, &head[1..17]) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "vless: unknown user"));
+    }
+    let addon_len = head[17] as usize;
+    let mut flow = None;
+    if addon_len > 0 {
+        let mut addon = vec![0u8; addon_len];
+        stream.read_exact(&mut addon).await?;
+        // addons are a length-prefixed map: [len][key][len][value]
+        if let Some(flow_bytes) = parse_addon_flow(&addon) {
+            flow = Some(flow_bytes);
+        }
+    }
+
+    let mut cmd = [0u8; 3];
+    stream.read_exact(&mut cmd).await?;
+    if cmd[0] != 1 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "vless: only tcp is supported"));
+    }
+    let port = u16::from_be_bytes([cmd[1], cmd[2]]);
+
+    let mut atyp = [0u8; 1];
+    stream.read_exact(&mut atyp).await?;
+    let target = match atyp[0] {
+        1 => {
+            let mut b = [0u8; 4];
+            stream.read_exact(&mut b).await?;
+            std::net::Ipv4Addr::from(b).to_string()
+        }
+        2 => {
+            let mut l = [0u8; 1];
+            stream.read_exact(&mut l).await?;
+            let mut b = vec![0u8; l[0] as usize];
+            stream.read_exact(&mut b).await?;
+            String::from_utf8_lossy(&b).into_owned()
+        }
+        3 => {
+            let mut b = [0u8; 16];
+            stream.read_exact(&mut b).await?;
+            std::net::Ipv6Addr::from(b).to_string()
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vless: bad address type {other}"),
+            ))
+        }
+    };
+
+    Ok(Request { target, port, flow })
+}
+
+fn parse_addon_flow(addon: &[u8]) -> Option<String> {
+    // VLESS addons are protobuf: `Addons { string flow = 1; }`
+    let mut off = 0usize;
+    while off < addon.len() {
+        let tag = addon[off];
+        off += 1;
+        match tag {
+            0x0a => {
+                // field 1, wire type 2 (string)
+                if off >= addon.len() {
+                    return None;
+                }
+                let mut len = addon[off] as usize;
+                off += 1;
+                if len & 0x80 != 0 {
+                    // multi-byte varint length (long flow names are not expected)
+                    let mut shift = 7;
+                    let mut val = (len & 0x7f) as usize;
+                    while off < addon.len() && addon[off] & 0x80 != 0 {
+                        val |= ((addon[off] & 0x7f) as usize) << shift;
+                        shift += 7;
+                        off += 1;
+                    }
+                    if off < addon.len() {
+                        val |= (addon[off] as usize) << shift;
+                        off += 1;
+                    }
+                    len = val;
+                }
+                if off + len > addon.len() {
+                    return None;
+                }
+                return Some(String::from_utf8_lossy(&addon[off..off + len]).into_owned());
+            }
+            0x08 => {
+                // unknown varint field: skip
+                while off < addon.len() && addon[off] & 0x80 != 0 {
+                    off += 1;
+                }
+                off += 1;
+            }
+            other => {
+                // unknown field with wire type 2: skip length + payload
+                let wt = other & 0x07;
+                if wt == 2 {
+                    if off >= addon.len() {
+                        return None;
+                    }
+                    let mut len = addon[off] as usize;
+                    off += 1;
+                    if len & 0x80 != 0 {
+                        let mut shift = 7;
+                        let mut val = (len & 0x7f) as usize;
+                        while off < addon.len() && addon[off] & 0x80 != 0 {
+                            val |= ((addon[off] & 0x7f) as usize) << shift;
+                            shift += 7;
+                            off += 1;
+                        }
+                        if off < addon.len() {
+                            val |= (addon[off] as usize) << shift;
+                            off += 1;
+                        }
+                        len = val;
+                    }
+                    off += len;
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+pub async fn serve(mut stream: Tls13Stream, users: &[[u8; 16]]) -> io::Result<()> {
+    let req = read_request(&mut stream, users).await?;
+    if let Some(flow) = &req.flow {
+        // Vision/padding is not implemented yet: log and fall back to plain relay.
+        eprintln!("rxray: vless flow `{flow}` requested, relaying without padding");
+    }
+
+    let addr: SocketAddr = format!("{}:{}", req.target, req.port)
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vless: bad target: {e}")))?;
+    let mut upstream = TcpStream::connect(addr).await?;
+
+    // VLESS response header
+    stream.write_all(&[1u8, 0u8]).await?;
+    stream.flush().await?;
+
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_addon_is_parsed() {
+        // protobuf: 0x0a (field1, string) + len 16 + "xtls-rprx-vision"
+        let addon = [0x0au8, 16, b'x', b't', b'l', b's', b'-', b'r', b'p', b'r', b'x', b'-', b'v', b'i', b's', b'i', b'o', b'n'];
+        assert_eq!(parse_addon_flow(&addon).as_deref(), Some("xtls-rprx-vision"));
+    }
+
+    #[test]
+    fn empty_addon_has_no_flow() {
+        assert_eq!(parse_addon_flow(&[]), None);
+    }
+}

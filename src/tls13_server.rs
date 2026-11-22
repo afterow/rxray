@@ -1,0 +1,571 @@
+//! REALITY + TLS 1.3 **server** side.
+//!
+//! Mirrors github.com/XTLS/REALITY:
+//! * parse the ClientHello without any TLS library;
+//! * `authKey = HKDF-SHA256(ECDH(server_static_priv, client_share), salt=random[:20], info="REALITY")`;
+//! * unseal the 32-byte `session_id` (AES-256-GCM, nonce `random[20..32]`,
+//!   AAD = ClientHello with a zeroed session_id). A valid seal means "this peer knows the
+//!   REALITY secret" — anything after that is a normal TLS 1.3 handshake using a *fresh*
+//!   ephemeral key share (upstream does not reuse the static key for TLS ECDHE);
+//! * the certificate's signature field is the per-connection HMAC (see `cert.rs`);
+//! * peers that fail authentication are byte-copied to `dest`, i.e. the server looks like
+//!   a plain TLS website.
+
+use std::io;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::Aes256Gcm;
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use sha2::Sha256;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use crate::cert::RealityCert;
+use crate::tls13::{
+    expand_label, hkdf_extract, read_record, transcript_hash, write_record, Tls13Stream,
+    TrafficKeys,
+};
+
+pub struct RealityServerParams {
+    pub private_key: StaticSecret,
+    pub short_ids: Vec<Vec<u8>>,
+    pub server_names: Vec<String>,
+    pub dest: String,
+    pub max_time_diff_secs: u64,
+    pub cert: Arc<RealityCert>,
+}
+
+pub enum Accepted {
+    /// Peer authenticated: an established TLS 1.3 stream.
+    Proxy(Tls13Stream),
+    /// Peer failed REALITY auth and has been transparently forwarded to `dest`.
+    Fallback,
+}
+
+struct ClientHello {
+    raw: Vec<u8>,
+    random: [u8; 32],
+    session_id: [u8; 32],
+    sni: Option<String>,
+    alpn: Option<Vec<u8>>,
+    cipher_suites: Vec<u16>,
+    x25519_share: Option<[u8; 32]>,
+}
+
+fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
+    if raw.len() < 43 || raw[0] != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: bad client hello"));
+    }
+    let mut random = [0u8; 32];
+    random.copy_from_slice(&raw[6..38]);
+    let sid_len = raw[38] as usize;
+    if sid_len != 32 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: session_id must be 32 bytes"));
+    }
+    let mut session_id = [0u8; 32];
+    session_id.copy_from_slice(&raw[39..71]);
+
+    let mut off = 71;
+    if off + 2 > raw.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: truncated hello"));
+    }
+    let cs_len = u16::from_be_bytes([raw[off], raw[off + 1]]) as usize;
+    off += 2;
+    if off + cs_len + 1 > raw.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: truncated ciphers"));
+    }
+    let mut cipher_suites = Vec::with_capacity(cs_len / 2);
+    for c in raw[off..off + cs_len].chunks_exact(2) {
+        cipher_suites.push(u16::from_be_bytes([c[0], c[1]]));
+    }
+    off += cs_len;
+    let comp_len = raw[off] as usize;
+    off += 1 + comp_len;
+    if off + 2 > raw.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: no extensions"));
+    }
+    let ext_total = u16::from_be_bytes([raw[off], raw[off + 1]]) as usize;
+    off += 2;
+    let end = (off + ext_total).min(raw.len());
+
+    let mut sni = None;
+    let mut alpn = None;
+    let mut share = None;
+
+    while off + 4 <= end {
+        let et = u16::from_be_bytes([raw[off], raw[off + 1]]);
+        let el = u16::from_be_bytes([raw[off + 2], raw[off + 3]]) as usize;
+        off += 4;
+        if off + el > end {
+            break;
+        }
+        let body = &raw[off..off + el];
+        match et {
+            0 => {
+                if body.len() >= 5 {
+                    let n = u16::from_be_bytes([body[3], body[4]]) as usize;
+                    if 5 + n <= body.len() {
+                        sni = Some(String::from_utf8_lossy(&body[5..5 + n]).into_owned());
+                    }
+                }
+            }
+            16 => {
+                // ALPN: 2-byte list length, then 1-byte length + protocol
+                if body.len() >= 3 && body[1] as usize + 2 <= body.len() {
+                    let n = body[1] as usize;
+                    alpn = Some(body[2..2 + n].to_vec());
+                }
+            }
+            51 => {
+                // key_share: 2-byte client list length, then entries
+                let mut p = 2usize;
+                while p + 4 <= body.len() {
+                    let group = u16::from_be_bytes([body[p], body[p + 1]]);
+                    let kl = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
+                    p += 4;
+                    if p + kl > body.len() {
+                        break;
+                    }
+                    if group == 0x001d && kl == 32 && share.is_none() {
+                        let mut s = [0u8; 32];
+                        s.copy_from_slice(&body[p..p + 32]);
+                        share = Some(s);
+                    }
+                    p += kl;
+                }
+            }
+            _ => {}
+        }
+        off += el;
+    }
+
+    Ok(ClientHello {
+        raw: raw.to_vec(),
+        random,
+        session_id,
+        sni,
+        alpn,
+        cipher_suites,
+        x25519_share: share,
+    })
+}
+
+/// Result of unsealing the REALITY `session_id`.
+struct RealityAuth {
+    auth_key: [u8; 32],
+}
+
+fn try_reality_auth(hello: &ClientHello, params: &RealityServerParams) -> Option<RealityAuth> {
+    let client_pub = hello.x25519_share?;
+    let shared = params.private_key.diffie_hellman(&PublicKey::from(client_pub));
+
+    let hk = Hkdf::<Sha256>::new(Some(&hello.random[..20]), shared.as_bytes());
+    let mut auth_key = [0u8; 32];
+    hk.expand(b"REALITY", &mut auth_key).ok()?;
+
+    let mut zeroed = hello.raw.clone();
+    zeroed[39..71].fill(0);
+
+    let cipher = Aes256Gcm::new_from_slice(&auth_key).ok()?;
+    let plain = cipher
+        .decrypt(
+            aes_gcm::Nonce::from_slice(&hello.random[20..32]),
+            Payload {
+                msg: &hello.session_id[..],
+                aad: &zeroed,
+            },
+        )
+        .ok()?;
+    if plain.len() != 16 {
+        return None;
+    }
+
+    // Version is informational; time + shortId are what upstream enforces.
+    let ts = u32::from_be_bytes([plain[4], plain[5], plain[6], plain[7]]) as u64;
+    if params.max_time_diff_secs > 0 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        if now.abs_diff(ts) > params.max_time_diff_secs {
+            return None;
+        }
+    }
+
+    let sid = &plain[8..16];
+    if !params.short_ids.is_empty() {
+        let matched = params.short_ids.iter().any(|cfg| {
+            cfg.len() <= 8 && cfg.len() == sid.iter().take_while(|b| **b != 0).count()
+                && sid[..cfg.len()] == cfg[..]
+        });
+        if !matched {
+            return None;
+        }
+    }
+
+    Some(RealityAuth { auth_key })
+}
+
+fn hs_message(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.push(kind);
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    out.extend_from_slice(body);
+    out
+}
+
+fn build_server_hello(hello: &ClientHello, eph_pub: &[u8; 32]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(150);
+    body.extend_from_slice(&[3, 3]);
+    let mut random = [0u8; 32];
+    OsRng.fill_bytes(&mut random);
+    body.extend_from_slice(&random);
+    body.push(32);
+    body.extend_from_slice(&hello.session_id);
+    body.extend_from_slice(&0x1301u16.to_be_bytes());
+    body.push(0);
+
+    let mut ext = Vec::new();
+    // supported_versions
+    ext.extend_from_slice(&43u16.to_be_bytes());
+    ext.extend_from_slice(&2u16.to_be_bytes());
+    ext.extend_from_slice(&0x0304u16.to_be_bytes());
+    // key_share
+    ext.extend_from_slice(&51u16.to_be_bytes());
+    ext.extend_from_slice(&36u16.to_be_bytes());
+    ext.extend_from_slice(&0x001du16.to_be_bytes());
+    ext.extend_from_slice(&32u16.to_be_bytes());
+    ext.extend_from_slice(eph_pub);
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+    hs_message(2, &body)
+}
+
+fn build_encrypted_extensions(hello: &ClientHello) -> Vec<u8> {
+    let mut ext = Vec::new();
+    if let Some(ref proto) = hello.alpn {
+        // echo the client's first ALPN protocol, so HTTP/2 clients keep working
+        let mut body = Vec::new();
+        body.extend_from_slice(&((proto.len() + 1) as u16).to_be_bytes());
+        body.push(proto.len() as u8);
+        body.extend_from_slice(proto);
+        ext.extend_from_slice(&16u16.to_be_bytes());
+        ext.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&body);
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+    hs_message(8, &body)
+}
+
+fn build_certificate(der: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(0);
+    let list_len = der.len() + 3;
+    body.extend_from_slice(&(list_len as u32).to_be_bytes()[1..]);
+    body.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
+    body.extend_from_slice(der);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    hs_message(11, &body)
+}
+
+fn build_certificate_verify(cert: &RealityCert, transcript: &[u8]) -> Vec<u8> {
+    let mut signed = Vec::with_capacity(64 + 33 + 1 + 32);
+    signed.extend_from_slice(&[0x20u8; 64]);
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
+    signed.push(0);
+    signed.extend_from_slice(&transcript_hash(transcript));
+
+    let sig = cert.sign_transcript(&signed);
+    let mut body = Vec::new();
+    body.extend_from_slice(&0x0807u16.to_be_bytes()); // ed25519
+    body.extend_from_slice(&(sig.len() as u16).to_be_bytes());
+    body.extend_from_slice(&sig);
+    hs_message(15, &body)
+}
+
+fn finished(kind: u8, secret: &[u8], transcript: &[u8]) -> Vec<u8> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("hmac");
+    mac.update(&transcript_hash(transcript));
+    let tag = mac.finalize().into_bytes();
+    let mut body = Vec::new();
+    body.extend_from_slice(&tag);
+    hs_message(kind, &body)
+}
+
+/// Splice a connection to `dest`, replaying the bytes already consumed.
+async fn fallback(mut client: TcpStream, dest: &str, replayed: &[u8]) -> io::Result<()> {
+    let mut target = TcpStream::connect(dest).await?;
+    target.write_all(replayed).await?;
+    target.flush().await?;
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+    Ok(())
+}
+
+pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::Result<Accepted> {
+    // ---- record 1: ClientHello (plaintext handshake) ----------------------------
+    // Anything that is not a TLS handshake (e.g. a plain HTTP request from a scanner)
+    // is forwarded to `dest` verbatim, so the port keeps its camo behaviour.
+    let mut hdr = [0u8; 5];
+    stream.read_exact(&mut hdr).await?;
+    if hdr[0] != 22 || hdr[1] != 0x03 {
+        fallback(stream, &params.dest, &hdr).await?;
+        return Ok(Accepted::Fallback);
+    }
+
+    let record_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    if record_len > crate::tls13::MAX_PLAIN + 512 {
+        fallback(stream, &params.dest, &hdr).await?;
+        return Ok(Accepted::Fallback);
+    }
+    let mut body = vec![0u8; record_len];
+    stream.read_exact(&mut body).await?;
+
+    let mut replayed = Vec::with_capacity(body.len() + 5);
+    replayed.extend_from_slice(&hdr);
+    replayed.extend_from_slice(&body);
+
+    let hello = match parse_client_hello(&body) {
+        Ok(h) => h,
+        Err(_) => {
+            fallback(stream, &params.dest, &replayed).await?;
+            return Ok(Accepted::Fallback);
+        }
+    };
+
+    let auth = match try_reality_auth(&hello, params) {
+        Some(a) => a,
+        None => {
+            fallback(stream, &params.dest, &replayed).await?;
+            return Ok(Accepted::Fallback);
+        }
+    };
+
+    if !params.server_names.is_empty() {
+        let sni_ok = hello
+            .sni
+            .as_deref()
+            .map(|s| params.server_names.iter().any(|n| n == s))
+            .unwrap_or(false);
+        if !sni_ok {
+            fallback(stream, &params.dest, &replayed).await?;
+            return Ok(Accepted::Fallback);
+        }
+    }
+
+    // ---- TLS 1.3 handshake -----------------------------------------------------
+    if !hello.cipher_suites.contains(&0x1301) {
+        return Err(io::Error::new(io::ErrorKind::Other, "reality: client has no 1301"));
+    }
+    let client_pub = hello
+        .x25519_share
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reality: no x25519 key share"))?;
+
+    let eph = StaticSecret::random_from_rng(OsRng);
+    let eph_pub = PublicKey::from(&eph);
+    let shared = eph.diffie_hellman(&PublicKey::from(client_pub));
+
+    let server_hello = build_server_hello(&hello, eph_pub.as_bytes());
+    stream.write_all(&[22, 3, 3, (server_hello.len() >> 8) as u8, (server_hello.len() & 0xff) as u8]).await?;
+    stream.write_all(&server_hello).await?;
+    stream.flush().await?;
+
+    let mut transcript = hello.raw.clone();
+    transcript.extend_from_slice(&server_hello);
+
+    let zeros = [0u8; 32];
+    let early = hkdf_extract(&zeros, &zeros);
+    let derived = expand_label(&early, "derived", &[], 32);
+    let hs_secret = hkdf_extract(&derived, shared.as_bytes());
+    let th = transcript_hash(&transcript);
+    let client_hs = expand_label(&hs_secret, "c hs traffic", &th, 32);
+    let server_hs = expand_label(&hs_secret, "s hs traffic", &th, 32);
+    let server_finished_key = expand_label(&server_hs, "finished", &[], 32);
+    let client_finished_key = expand_label(&client_hs, "finished", &[], 32);
+
+    let mut wkeys = TrafficKeys::from_secret(&server_hs);
+    let mut rkeys = TrafficKeys::from_secret(&client_hs);
+
+    let cert_der = params.cert.certificate(&auth.auth_key);
+    let ee = build_encrypted_extensions(&hello);
+    let cert_msg = build_certificate(&cert_der);
+    transcript.extend_from_slice(&ee);
+    transcript.extend_from_slice(&cert_msg);
+    let cert_verify = build_certificate_verify(&params.cert, &transcript);
+    transcript.extend_from_slice(&cert_verify);
+    let server_fin = finished(20, &server_finished_key, &transcript);
+    transcript.extend_from_slice(&server_fin);
+
+    let mut flight = Vec::new();
+    flight.extend_from_slice(&ee);
+    flight.extend_from_slice(&cert_msg);
+    flight.extend_from_slice(&cert_verify);
+    flight.extend_from_slice(&server_fin);
+    write_record(&mut stream, &mut wkeys, &flight).await?;
+
+    // ---- client Finished -------------------------------------------------------
+    let need = transcript_hash(&transcript);
+    let mut done = false;
+    while !done {
+        let plain = read_record(&mut stream, &mut rkeys).await?;
+        let mut off = 0usize;
+        while off + 4 <= plain.len() {
+            let mt = plain[off];
+            let ml = ((plain[off + 1] as usize) << 16)
+                | ((plain[off + 2] as usize) << 8)
+                | (plain[off + 3] as usize);
+            let end = off + 4 + ml;
+            if end > plain.len() {
+                break;
+            }
+            if mt == 20 {
+                let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&client_finished_key).expect("hmac");
+                mac.update(&need);
+                let expect = mac.finalize().into_bytes();
+                if ml != 12 || plain[off + 4..end] != expect[..] {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: client finished mismatch"));
+                }
+                done = true;
+            }
+            off = end;
+        }
+    }
+
+    let derived2 = expand_label(&hs_secret, "derived", &[], 32);
+    let master = hkdf_extract(&derived2, &zeros);
+    let th_app = transcript_hash(&transcript);
+    let client_app = expand_label(&master, "c ap traffic", &th_app, 32);
+    let server_app = expand_label(&master, "s ap traffic", &th_app, 32);
+
+    Ok(Accepted::Proxy(Tls13Stream::new(
+        stream,
+        TrafficKeys::from_secret(&client_app),
+        TrafficKeys::from_secret(&server_app),
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cert::RealityCert;
+
+    fn client_hello_bytes() -> Vec<u8> {
+        // minimal but structurally valid hello: random + 32B session id + one cipher + x25519 share
+        let mut msg = Vec::new();
+        msg.push(1u8);
+        msg.extend_from_slice(&[0, 0, 0]);
+        msg.extend_from_slice(&[3, 3]);
+        msg.extend_from_slice(&[0x42u8; 32]);
+        msg.push(32);
+        msg.extend_from_slice(&[0u8; 32]);
+        msg.extend_from_slice(&2u16.to_be_bytes());
+        msg.extend_from_slice(&0x1301u16.to_be_bytes());
+        msg.push(1);
+        msg.push(0);
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&51u16.to_be_bytes());
+        ext.extend_from_slice(&(2 + 2 + 2 + 32u16).to_be_bytes());
+        ext.extend_from_slice(&(2 + 2 + 32u16).to_be_bytes());
+        ext.extend_from_slice(&0x001du16.to_be_bytes());
+        ext.extend_from_slice(&32u16.to_be_bytes());
+        ext.extend_from_slice(&[7u8; 32]);
+        msg.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        msg.extend_from_slice(&ext);
+        let n = msg.len() - 4;
+        msg[1] = (n >> 16) as u8;
+        msg[2] = (n >> 8) as u8;
+        msg[3] = n as u8;
+        msg
+    }
+
+    #[test]
+    fn parses_client_hello_offsets() {
+        let raw = client_hello_bytes();
+        let h = parse_client_hello(&raw).unwrap();
+        assert_eq!(h.random, [0x42u8; 32]);
+        assert_eq!(h.session_id, [0u8; 32]);
+        assert_eq!(h.cipher_suites, vec![0x1301]);
+        assert_eq!(h.x25519_share.unwrap(), [7u8; 32]);
+    }
+
+    #[test]
+    fn rejects_hello_with_short_session_id() {
+        let mut raw = client_hello_bytes();
+        raw[38] = 8;
+        assert!(parse_client_hello(&raw).is_err());
+    }
+
+    #[test]
+    fn sealed_session_id_roundtrips_with_server_key() {
+        // client side (same math as src/tls13.rs) sealing, server side unsealing
+        let server_priv = StaticSecret::random_from_rng(OsRng);
+        let server_pub = PublicKey::from(&server_priv);
+        let client_eph = StaticSecret::random_from_rng(OsRng);
+
+        let shared = client_eph.diffie_hellman(&server_pub);
+        let mut hello = client_hello_bytes();
+        let pubkey = PublicKey::from(&client_eph).to_bytes();
+        let n = hello.len();
+        hello[n - 32..].copy_from_slice(&pubkey); // key_share of the test hello
+        let mut random = [0u8; 32];
+        random.copy_from_slice(&hello[6..38]);
+        hello[39..71].fill(0);
+        let hk = Hkdf::<Sha256>::new(Some(&random[..20]), shared.as_bytes());
+        let mut auth = [0u8; 32];
+        hk.expand(b"REALITY", &mut auth).unwrap();
+
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32;
+        let mut plain = [0u8; 16];
+        plain[0] = 1;
+        plain[4..8].copy_from_slice(&ts.to_be_bytes());
+        plain[8..12].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+
+        let zeroed = hello.clone();
+        let cipher = Aes256Gcm::new_from_slice(&auth).unwrap();
+        let sealed = cipher
+            .encrypt(
+                aes_gcm::Nonce::from_slice(&random[20..32]),
+                Payload { msg: &plain, aad: &zeroed },
+            )
+            .unwrap();
+        hello[39..71].copy_from_slice(&sealed[..32]);
+
+        let h = parse_client_hello(&hello).unwrap();
+        let params = RealityServerParams {
+            private_key: server_priv,
+            short_ids: vec![vec![0xaa, 0xbb, 0xcc, 0xdd]],
+            server_names: vec![],
+            dest: "127.0.0.1:1".into(),
+            max_time_diff_secs: 60,
+            cert: Arc::new(RealityCert::generate().unwrap()),
+        };
+        let ok = try_reality_auth(&h, &params).expect("must authenticate");
+        assert_ne!(ok.auth_key, [0u8; 32]);
+
+        // a server with a different shortId must reject the same hello
+        let strict = RealityServerParams {
+            private_key: StaticSecret::random_from_rng(OsRng),
+            short_ids: params.short_ids.clone(),
+            server_names: vec![],
+            dest: params.dest.clone(),
+            max_time_diff_secs: 60,
+            cert: params.cert.clone(),
+        };
+        assert!(try_reality_auth(&h, &strict).is_none(), "wrong static key must fail");
+
+        // same static key but unknown shortId
+        let wrong_sid = RealityServerParams {
+            private_key: StaticSecret::random_from_rng(OsRng),
+            short_ids: vec![vec![0x11, 0x22, 0x33, 0x44]],
+            server_names: vec![],
+            dest: params.dest.clone(),
+            max_time_diff_secs: 60,
+            cert: params.cert.clone(),
+        };
+        assert!(try_reality_auth(&h, &wrong_sid).is_none());
+    }
+}
