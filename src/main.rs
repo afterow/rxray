@@ -1,14 +1,19 @@
+mod cert;
 mod config;
 mod socks;
 mod tls13;
+mod tls13_server;
+mod vless_server;
 mod vless;
 
-use config::{parse_reality_pubkey, parse_uuid, StreamSettings, Config};
+use config::{parse_reality_privkey, parse_reality_pubkey, parse_uuid, StreamSettings, Config};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use x25519_dalek::StaticSecret;
+use std::sync::Arc;
 
 enum Transport {
     Tcp(TcpStream),
@@ -76,6 +81,10 @@ async fn run() -> Result<(), String> {
     let path = parse_args()?;
     let cfg = Config::load(&path)?;
 
+    if cfg.vless_inbound().is_some() {
+        return run_server(&cfg).await;
+    }
+
     let inbound = cfg
         .socks_inbound()
         .ok_or_else(|| "no socks inbound in config".to_string())?;
@@ -124,6 +133,95 @@ async fn run() -> Result<(), String> {
             if let Err(e) = handle(&mut client, &server, &uuid, req, ss).await {
                 eprintln!("rxray: proxy error: {e}");
                 let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            }
+        });
+    }
+}
+
+async fn run_server(cfg: &Config) -> Result<(), String> {
+    let inbound = cfg
+        .vless_inbound()
+        .ok_or_else(|| "no vless inbound in config".to_string())?;
+    let ss = inbound
+        .stream_settings
+        .as_ref()
+        .ok_or_else(|| "vless inbound: missing streamSettings".to_string())?;
+    let rs = ss
+        .reality_settings
+        .as_ref()
+        .ok_or_else(|| "vless inbound: only reality transport is implemented".to_string())?;
+    if let Some(net) = ss.network.as_deref() {
+        if net != "tcp" && net != "raw" {
+            return Err(format!("transport {net} not implemented"));
+        }
+    }
+
+    let private_key = StaticSecret::from(parse_reality_privkey(
+        rs.private_key
+            .as_deref()
+            .ok_or_else(|| "realitySettings.privateKey is required".to_string())?,
+    )?);
+
+    let dest = rs
+        .dest
+        .clone()
+        .or_else(|| inbound.settings.as_ref().and_then(|s| s.dest.clone()))
+        .ok_or_else(|| "realitySettings.dest is required".to_string())?;
+
+    let users: Vec<[u8; 16]> = inbound
+        .settings
+        .as_ref()
+        .map(|s| s.clients.iter().filter_map(|c| parse_uuid(&c.id).ok()).collect())
+        .unwrap_or_default();
+    if users.is_empty() {
+        return Err("vless inbound: no valid clients".to_string());
+    }
+
+    let short_ids: Vec<Vec<u8>> = rs
+        .short_ids
+        .iter()
+        .filter_map(|s| hex::decode(s).ok())
+        .collect();
+    let cert = Arc::new(crate::cert::RealityCert::generate()?);
+    let params = Arc::new(tls13_server::RealityServerParams {
+        private_key,
+        short_ids,
+        server_names: rs.server_names.clone(),
+        dest: dest.clone(),
+        max_time_diff_secs: rs.max_time_diff,
+        cert,
+    });
+
+    let listen = format!(
+        "{}:{}",
+        inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
+        inbound.port
+    );
+    let listener = TcpListener::bind(&listen)
+        .await
+        .map_err(|e| format!("bind {listen}: {e}"))?;
+    println!("rxray: vless+reality listening on {listen}, fallback dest {dest}");
+
+    loop {
+        let (socket, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("rxray: accept error: {e}");
+                continue;
+            }
+        };
+        socket.set_nodelay(true).ok();
+        let params = params.clone();
+        let users = users.clone();
+        tokio::spawn(async move {
+            match tls13_server::accept(socket, &params).await {
+                Ok(tls13_server::Accepted::Proxy(stream)) => {
+                    if let Err(e) = vless_server::serve(stream, &users).await {
+                        eprintln!("rxray: vless error from {peer}: {e}");
+                    }
+                }
+                Ok(tls13_server::Accepted::Fallback) => {}
+                Err(e) => eprintln!("rxray: handshake error from {peer}: {e}"),
             }
         });
     }

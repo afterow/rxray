@@ -16,16 +16,16 @@ use aes_gcm::aead::generic_array::GenericArray;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 
-const MAX_PLAIN: usize = 1 << 14;
+pub(crate) const MAX_PLAIN: usize = 1 << 14;
 
-fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+pub(crate) fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
     let (prk, _) = Hkdf::<Sha256>::extract(Some(salt), ikm);
     let mut out = [0u8; 32];
     out.copy_from_slice(&prk[..32]);
     out
 }
 
-fn expand_label(secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
+pub(crate) fn expand_label(secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
     let full = format!("tls13 {}", label);
     let mut info = Vec::with_capacity(full.len() + context.len() + 4);
     info.push(full.len() as u8);
@@ -44,14 +44,14 @@ pub fn transcript_hash(data: &[u8]) -> Vec<u8> {
     h.finalize().to_vec()
 }
 
-struct TrafficKeys {
+pub(crate) struct TrafficKeys {
     cipher: Aes128Gcm,
     iv: [u8; 12],
     seq: u64,
 }
 
 impl TrafficKeys {
-    fn from_secret(secret: &[u8]) -> Self {
+    pub(crate) fn from_secret(secret: &[u8]) -> Self {
         let key = expand_label(secret, "key", &[], 16);
         let iv_v = expand_label(secret, "iv", &[], 12);
         let mut iv = [0u8; 12];
@@ -71,7 +71,7 @@ impl TrafficKeys {
         n
     }
 
-    fn encrypt(&mut self, plain: &[u8]) -> Vec<u8> {
+    pub(crate) fn encrypt(&mut self, plain: &[u8]) -> Vec<u8> {
         let nonce = self.nonce();
         self.seq += 1;
         self.cipher
@@ -79,7 +79,7 @@ impl TrafficKeys {
             .expect("tls encrypt")
     }
 
-    fn decrypt(&mut self, cipher_text: &[u8]) -> io::Result<Vec<u8>> {
+    pub(crate) fn decrypt(&mut self, cipher_text: &[u8]) -> io::Result<Vec<u8>> {
         let nonce = self.nonce();
         self.seq += 1;
         self.cipher
@@ -88,7 +88,7 @@ impl TrafficKeys {
     }
 }
 
-async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
+pub(crate) async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 5];
     r.read_exact(&mut hdr).await?;
     let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
@@ -100,7 +100,7 @@ async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, Vec
     Ok((hdr[0], body))
 }
 
-async fn read_record<R: AsyncRead + Unpin>(r: &mut R, keys: &mut TrafficKeys) -> io::Result<Vec<u8>> {
+pub(crate) async fn read_record<R: AsyncRead + Unpin>(r: &mut R, keys: &mut TrafficKeys) -> io::Result<Vec<u8>> {
     loop {
         let (typ, body) = read_raw_record(r).await?;
         match typ {
@@ -117,7 +117,7 @@ async fn read_record<R: AsyncRead + Unpin>(r: &mut R, keys: &mut TrafficKeys) ->
     }
 }
 
-async fn write_record<W: AsyncWrite + Unpin>(w: &mut W, keys: &mut TrafficKeys, plain: &[u8]) -> io::Result<()> {
+pub(crate) async fn write_record<W: AsyncWrite + Unpin>(w: &mut W, keys: &mut TrafficKeys, plain: &[u8]) -> io::Result<()> {
     let body = keys.encrypt(plain);
     let mut hdr = [23u8, 3, 3, 0, 0];
     hdr[3] = (body.len() >> 8) as u8;
@@ -138,7 +138,7 @@ pub struct Tls13Stream {
 }
 
 impl Tls13Stream {
-    fn new(stream: TcpStream, mut read_keys: TrafficKeys, mut write_keys: TrafficKeys) -> Self {
+    pub(crate) fn new(stream: TcpStream, mut read_keys: TrafficKeys, mut write_keys: TrafficKeys) -> Self {
         let (mut rh, mut wh) = stream.into_split();
         let (tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (out_tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -240,9 +240,12 @@ fn build_client_hello(sni: &str, random: &[u8; 32], eph_pub: &[u8; 32]) -> Vec<u
     }
     // key_share: x25519
     ext.extend_from_slice(&51u16.to_be_bytes());
+    // extension data = list_len(2) + entry(group 2 + key_len 2 + key 32) = 38
+    ext.extend_from_slice(&(2 + 2 + 2 + 32u16).to_be_bytes());
+    // key_share client list length = entry size (group 2 + key_len 2 + key 32) = 36
     ext.extend_from_slice(&(2 + 2 + 32u16).to_be_bytes());
-    ext.extend_from_slice(&(2 + 32u16).to_be_bytes());
     ext.extend_from_slice(&29u16.to_be_bytes());
+    ext.extend_from_slice(&32u16.to_be_bytes());
     ext.extend_from_slice(eph_pub);
     // supported_versions: TLS 1.3
     ext.extend_from_slice(&43u16.to_be_bytes());

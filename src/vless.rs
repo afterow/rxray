@@ -1,6 +1,7 @@
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, AsyncRead, AsyncWrite};
 
+#[allow(dead_code)]
 pub struct Target {
     pub port: u16,
     pub addr: Vec<u8>, // already encoded address bytes (atyp + payload)

@@ -22,6 +22,11 @@ hmac = "0.12"
 aes-gcm = "0.10"
 base64 = "0.22"
 hex = "0.4"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+
+[dev-dependencies]
+x509-parser = "0.18"
 
 [profile.release]
 opt-level = 3
