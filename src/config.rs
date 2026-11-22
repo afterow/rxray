@@ -72,6 +72,39 @@ pub struct StreamSettings {
     pub grpc_settings: Option<GrpcSettings>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RangeConfig {
+    pub from: i32,
+    pub to: i32,
+}
+
+impl<'de> serde::Deserialize<'de> for RangeConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Int(i32),
+            Str(String),
+            Map { from: i32, to: i32 },
+        }
+        match Repr::deserialize(d)? {
+            // xray accepts `"100-200"` or a plain integer.
+            Repr::Int(n) => Ok(RangeConfig { from: n, to: n }),
+            Repr::Str(s) => {
+                if let Some((a, b)) = s.split_once('-') {
+                    let from = a.trim().parse().map_err(serde::de::Error::custom)?;
+                    let to = b.trim().parse().map_err(serde::de::Error::custom)?;
+                    Ok(RangeConfig { from, to })
+                } else {
+                    let n = s.trim().parse().map_err(serde::de::Error::custom)?;
+                    Ok(RangeConfig { from: n, to: n })
+                }
+            }
+            Repr::Map { from, to } => Ok(RangeConfig { from, to }),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct XhttpSettings {
     pub path: Option<String>,
@@ -79,6 +112,29 @@ pub struct XhttpSettings {
     pub mode: Option<String>,
     #[serde(rename = "httpVersion")]
     pub http_version: Option<String>,
+    #[serde(rename = "sessionPlacement", alias = "sessionIDPlacement")]
+    pub session_placement: Option<String>,
+    #[serde(rename = "sessionKey", alias = "sessionIDKey")]
+    pub session_key: Option<String>,
+    #[serde(rename = "seqPlacement")]
+    pub seq_placement: Option<String>,
+    #[serde(rename = "seqKey")]
+    pub seq_key: Option<String>,
+    #[serde(rename = "uplinkDataPlacement")]
+    #[allow(dead_code)]
+    pub uplink_data_placement: Option<String>,
+    #[serde(rename = "xPaddingBytes")]
+    pub x_padding_bytes: Option<RangeConfig>,
+    #[serde(rename = "xPaddingPlacement")]
+    pub x_padding_placement: Option<String>,
+    #[serde(rename = "xPaddingKey")]
+    pub x_padding_key: Option<String>,
+    #[serde(rename = "xPaddingHeader")]
+    pub x_padding_header: Option<String>,
+    #[serde(rename = "xPaddingMethod")]
+    pub x_padding_method: Option<String>,
+    #[serde(rename = "xPaddingObfsMode")]
+    pub x_padding_obfs_mode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

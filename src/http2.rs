@@ -23,20 +23,16 @@ where
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
 
-    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
-    let path = cfg.normalized_path();
-    let uri = format!("https://{}{}", host, path);
-    let pad_len = 100 + (rand::random::<u16>() as usize % 901);
-    let referer = format!("https://{}{}?x_padding={}", host, path, "X".repeat(pad_len));
-    let req = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header("content-type", "application/grpc")
-        .header("referer", referer)
+    let (uri, headers) = cfg.http_request(None, None, &[("content-type", "application/grpc")]);
+    let mut b = Request::builder().method("POST").uri(&uri);
+    for (k, v) in &headers {
+        b = b.header(k, v);
+    }
+    let req = b
         .body(())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp/h2: request: {e}")))?;
     if dbg {
-        eprintln!("H2DBG request {path}");
+        eprintln!("H2DBG request {uri}");
     }
 
     let (resp, mut body) = send_request
@@ -258,8 +254,6 @@ async fn dispatch<F, Fut>(
     F: Fn(XhttpStream) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    use crate::xhttp::{padding_ok, padding_value_from, split_session};
-
     let method = req.method().clone();
     let target = req
         .uri()
@@ -281,14 +275,10 @@ async fn dispatch<F, Fut>(
             .unwrap_or_else(|_| http::Response::new(()))
     };
 
-    if !padding_value_from(&headers, &target).map(|v| padding_ok(&v)).unwrap_or(false) {
-        let _ = respond.send_response(reply(400), true);
-        return;
-    }
-    let (session, seq) = match split_session(&target, hub.path()) {
+    let (session, seq, _padding) = match hub.cfg().extract_meta(&headers, &target) {
         Some(v) => v,
         None => {
-            let _ = respond.send_response(reply(404), true);
+            let _ = respond.send_response(reply(400), true);
             return;
         }
     };
@@ -384,13 +374,12 @@ where
         let _ = conn.await;
     });
 
-    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
-    let path = format!("{}{}", cfg.normalized_path(), session);
-
-    let get = Request::builder()
-        .method("GET")
-        .uri(format!("https://{}{}", host, path))
-        .header("referer", format!("https://{}{}?{}", host, path, crate::xhttp::padding_query()))
+    let (get_uri, get_headers) = cfg.http_request(Some(session), None, &[]);
+    let mut gb = Request::builder().method("GET").uri(&get_uri);
+    for (k, v) in &get_headers {
+        gb = gb.header(k, v);
+    }
+    let get = gb
         .body(())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp/h2: get: {e}")))?;
     let (get_resp, _) = send_request
@@ -427,16 +416,21 @@ where
     });
 
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+    let cfg_for_task = cfg.clone();
+    let session_for_task = session.to_string();
     tokio::spawn(async move {
         let mut seq = 0u64;
         while let Some(chunk) = up_rx.recv().await {
-            let req = match Request::builder()
-                .method("POST")
-                .uri(format!("https://{}{}/{seq}", host, path))
-                .header("referer", format!("https://{}{}?{}", host, path, crate::xhttp::padding_query()))
-                .header("content-length", chunk.len().to_string())
-                .body(())
-            {
+            let (uri, headers) = cfg_for_task.http_request(
+                Some(&session_for_task),
+                Some(&seq.to_string()),
+                &[("content-type", "application/octet-stream"), ("content-length", &chunk.len().to_string())],
+            );
+            let mut b = Request::builder().method("POST").uri(&uri);
+            for (k, v) in &headers {
+                b = b.header(k, v);
+            }
+            let req = match b.body(()) {
                 Ok(r) => r,
                 Err(_) => break,
             };
@@ -477,23 +471,24 @@ where
         let _ = conn.await;
     });
 
-    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
-    let path = format!("{}{}", cfg.normalized_path(), session);
-
-    let get = Request::builder()
-        .method("GET")
-        .uri(format!("https://{}{}", host, path))
-        .header("referer", format!("https://{}{}?{}", host, path, crate::xhttp::padding_query()))
+    let (get_uri, get_headers) = cfg.http_request(Some(session), None, &[]);
+    let mut gb = Request::builder().method("GET").uri(&get_uri);
+    for (k, v) in &get_headers {
+        gb = gb.header(k, v);
+    }
+    let get = gb
         .body(())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp/h2: get: {e}")))?;
     let (get_resp, _) = send_request
         .send_request(get, true)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: get send: {e}")))?;
 
-    let post = Request::builder()
-        .method("POST")
-        .uri(format!("https://{}{}", host, path))
-        .header("referer", format!("https://{}{}?{}", host, path, crate::xhttp::padding_query()))
+    let (post_uri, post_headers) = cfg.http_request(Some(session), None, &[]);
+    let mut pb = Request::builder().method("POST").uri(&post_uri);
+    for (k, v) in &post_headers {
+        pb = pb.header(k, v);
+    }
+    let post = pb
         .body(())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp/h2: post: {e}")))?;
     let (post_resp, mut post_send) = send_request
@@ -569,7 +564,7 @@ mod tests {
             })
             .await;
         });
-        let cfg = XhttpConfig { path: "/x".into(), host: Some("localhost".into()), mode: String::new(), http_version: String::new() };
+        let cfg = XhttpConfig { path: "/x".into(), host: Some("localhost".into()), ..Default::default() };
         let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut c = connect(sock, &cfg).await.unwrap();
         c.write_all(b"hello").await.unwrap();

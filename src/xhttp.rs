@@ -15,6 +15,12 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+pub const PLACEMENT_PATH: &str = "path";
+pub const PLACEMENT_QUERY: &str = "query";
+pub const PLACEMENT_HEADER: &str = "header";
+pub const PLACEMENT_COOKIE: &str = "cookie";
+pub const PLACEMENT_QUERY_IN_HEADER: &str = "queryInHeader";
+
 #[derive(Debug, Clone, Default)]
 pub struct XhttpConfig {
     pub path: String,
@@ -24,11 +30,221 @@ pub struct XhttpConfig {
     pub mode: String,
     /// `httpVersion` from `xhttpSettings` ("2" / "3"); empty means HTTP/1.1.
     pub http_version: String,
+    /// Where the session / sequence id rides (`sessionPlacement` etc.).
+    pub session_placement: String,
+    pub session_key: String,
+    pub seq_placement: String,
+    pub seq_key: String,
+    /// `xPaddingBytes` normalized to 100..1000 when unset.
+    pub x_padding_from: i32,
+    pub x_padding_to: i32,
+    pub x_padding_placement: String,
+    pub x_padding_key: String,
+    pub x_padding_header: String,
+    pub x_padding_method: String,
+    pub x_padding_obfs: bool,
+}
+
+/// A concrete xhttp request target: path plus the query/header/cookie carry-ons
+/// that xray may use for `session`, `seq` and `x_padding`.
+#[derive(Debug, Clone, Default)]
+pub struct HttpTarget {
+    pub path: String,
+    pub query: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+    pub cookies: Vec<(String, String)>,
+}
+
+impl HttpTarget {
+    pub fn uri(&self, host: &str) -> String {
+        let mut u = format!("https://{}{}", host, self.path);
+        if !self.query.is_empty() {
+            u.push('?');
+            u.push_str(&self.query_string());
+        }
+        u
+    }
+
+    pub fn query_string(&self) -> String {
+        self.query
+            .iter()
+            .map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    pub fn cookie_header(&self) -> Option<String> {
+        if self.cookies.is_empty() {
+            return None;
+        }
+        Some(
+            self.cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{:02X}", b),
+        })
+        .collect()
+}
+
+fn norm_meta_placement(p: &str) -> String {
+    match p {
+        "" => PLACEMENT_PATH.to_string(),
+        other => other.to_string(),
+    }
 }
 
 impl XhttpConfig {
     pub fn stream_one(&self) -> bool {
         self.mode.is_empty() || self.mode == "auto" || self.mode == "stream-one"
+    }
+
+    pub fn session_placement(&self) -> String {
+        norm_meta_placement(&self.session_placement)
+    }
+
+    pub fn seq_placement(&self) -> String {
+        norm_meta_placement(&self.seq_placement)
+    }
+
+    pub fn session_key(&self) -> String {
+        if !self.session_key.is_empty() {
+            return self.session_key.clone();
+        }
+        match self.session_placement().as_str() {
+            PLACEMENT_HEADER => "X-Session".to_string(),
+            PLACEMENT_QUERY | PLACEMENT_COOKIE => "x_session".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn seq_key(&self) -> String {
+        if !self.seq_key.is_empty() {
+            return self.seq_key.clone();
+        }
+        match self.seq_placement().as_str() {
+            PLACEMENT_HEADER => "X-Seq".to_string(),
+            PLACEMENT_QUERY | PLACEMENT_COOKIE => "x_seq".to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn padding_range(&self) -> (i32, i32) {
+        if self.x_padding_to <= 0 {
+            (100, 1000)
+        } else {
+            (self.x_padding_from.max(0), self.x_padding_to)
+        }
+    }
+
+    pub fn padding_value(&self) -> String {
+        let (from, to) = self.padding_range();
+        let span = (to - from + 1).max(1) as u32;
+        let len = from as u32 + rand::random::<u32>() % span;
+        crate::xpadding::generate(self.padding_method(), len as usize)
+    }
+
+    fn padding_method(&self) -> &str {
+        if self.x_padding_method.is_empty() {
+            "repeat-x"
+        } else {
+            &self.x_padding_method
+        }
+    }
+
+    pub fn padding_valid(&self, value: &str) -> bool {
+        let (from, to) = self.padding_range();
+        crate::xpadding::is_valid(value, from, to, self.padding_method())
+    }
+
+    fn obfs_placement(&self) -> (String, String, String) {
+        let key = if self.x_padding_key.is_empty() { "x_padding".to_string() } else { self.x_padding_key.clone() };
+        let header = if self.x_padding_header.is_empty() { "X-Padding".to_string() } else { self.x_padding_header.clone() };
+        (self.x_padding_placement.clone(), key, header)
+    }
+
+    /// Build the request target the way official `FillStreamRequest` /
+    /// `FillPacketRequest` + `ApplyMetaToRequest` do.
+    pub fn build_target(&self, session: Option<&str>, seq: Option<&str>) -> HttpTarget {
+        let mut t = HttpTarget {
+            path: self.normalized_path(),
+            ..Default::default()
+        };
+        let value = self.padding_value();
+        let (placement, key, header) = if self.x_padding_obfs {
+            self.obfs_placement()
+        } else {
+            (
+                PLACEMENT_QUERY_IN_HEADER.to_string(),
+                "x_padding".to_string(),
+                "Referer".to_string(),
+            )
+        };
+        match placement.as_str() {
+            PLACEMENT_HEADER => {
+                if !header.is_empty() {
+                    t.headers.push((header, value));
+                }
+            }
+            PLACEMENT_QUERY_IN_HEADER => {
+                let k = if key.is_empty() { "x_padding".to_string() } else { key };
+                let h = if header.is_empty() { "X-Padding".to_string() } else { header };
+                let mut referer = format!("https://{}", self.host.clone().unwrap_or_else(|| "localhost".into()));
+                referer.push_str(&t.path);
+                referer.push('?');
+                referer.push_str(&format!("{}={}", urlencode(&k), urlencode(&value)));
+                t.headers.push((h, referer));
+            }
+            PLACEMENT_QUERY => t.query.push((key, value)),
+            PLACEMENT_COOKIE => t.cookies.push((key, value)),
+            _ => {}
+        }
+        self.apply_meta(&mut t, session, seq);
+        t
+    }
+
+    fn apply_meta(&self, t: &mut HttpTarget, session: Option<&str>, seq: Option<&str>) {
+        if let Some(id) = session.filter(|s| !s.is_empty()) {
+            let key = self.session_key();
+            match self.session_placement().as_str() {
+                PLACEMENT_PATH => {
+                    if !t.path.ends_with('/') {
+                        t.path.push('/');
+                    }
+                    t.path.push_str(id);
+                }
+                PLACEMENT_QUERY => t.query.push((key, id.to_string())),
+                PLACEMENT_HEADER => t.headers.push((key, id.to_string())),
+                PLACEMENT_COOKIE => t.cookies.push((key, id.to_string())),
+                _ => {}
+            }
+        }
+        if let Some(sq) = seq.filter(|s| !s.is_empty()) {
+            let key = self.seq_key();
+            match self.seq_placement().as_str() {
+                PLACEMENT_PATH => {
+                    if !t.path.ends_with('/') {
+                        t.path.push('/');
+                    }
+                    t.path.push_str(sq);
+                }
+                PLACEMENT_QUERY => t.query.push((key, sq.to_string())),
+                PLACEMENT_HEADER => t.headers.push((key, sq.to_string())),
+                PLACEMENT_COOKIE => t.cookies.push((key, sq.to_string())),
+                _ => {}
+            }
+        }
     }
 
     /// xray normalises the path to start and end with `/`.
@@ -48,6 +264,119 @@ impl XhttpConfig {
     }
 }
 
+impl XhttpConfig {
+    /// Build an absolute https URI plus the header list for a request.
+    pub fn http_request(
+        &self,
+        session: Option<&str>,
+        seq: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> (String, Vec<(String, String)>) {
+        let t = self.build_target(session, seq);
+        let host = self.host.clone().unwrap_or_else(|| "localhost".to_string());
+        let uri = t.uri(&host);
+        let mut headers: Vec<(String, String)> = extra
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        headers.extend(t.headers.clone());
+        if let Some(c) = t.cookie_header() {
+            headers.push(("cookie".to_string(), c));
+        }
+        (uri, headers)
+    }
+
+    fn cookie_get(headers: &HashMap<String, String>, key: &str) -> Option<String> {
+        let cookie = headers.get("cookie")?;
+        for pair in cookie.split(';') {
+            let (k, v) = pair.trim().split_once('=')?;
+            if k.trim() == key {
+                return Some(v.trim().to_string());
+            }
+        }
+        None
+    }
+
+    /// Server side of `ExtractMetaFromRequest` + `ExtractXPaddingFromRequest`.
+    /// Returns `(session, seq, padding)` or `None` when padding is invalid.
+    pub fn extract_meta(
+        &self,
+        headers: &HashMap<String, String>,
+        target: &str,
+    ) -> Option<(String, Option<String>, String)> {
+        let (path_only, query) = match target.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (target, ""),
+        };
+        let qget = |k: &str| -> Option<String> {
+            query
+                .split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .find(|(kk, _)| *kk == k)
+                .map(|(_, v)| v.to_string())
+        };
+        let cget = |k: &str| Self::cookie_get(headers, k);
+
+        let padding = if !self.x_padding_obfs {
+            if let Some(referer) = headers.get("referer").filter(|r| !r.is_empty()) {
+                referer
+                    .split_once('?')
+                    .and_then(|(_, q)| {
+                        q.split('&')
+                            .filter_map(|kv| kv.split_once('='))
+                            .find(|(kk, _)| *kk == "x_padding")
+                            .map(|(_, v)| v.to_string())
+                    })
+            } else {
+                qget("x_padding")
+            }
+        } else {
+            let key = if self.x_padding_key.is_empty() { "x_padding".to_string() } else { self.x_padding_key.clone() };
+            let header = if self.x_padding_header.is_empty() { "X-Padding".to_string() } else { self.x_padding_header.clone() };
+            cget(&key)
+                .or_else(|| {
+                    let hv = headers.get(&header.to_ascii_lowercase())?;
+                    if self.x_padding_placement == PLACEMENT_HEADER {
+                        Some(hv.clone())
+                    } else {
+                        hv.split_once('?').and_then(|(_, q)| {
+                            q.split('&')
+                                .filter_map(|kv| kv.split_once('='))
+                                .find(|(kk, _)| *kk == key)
+                                .map(|(_, v)| v.to_string())
+                        })
+                    }
+                })
+                .or_else(|| qget(&key))
+        }?;
+        if !self.padding_valid(&padding) {
+            return None;
+        }
+
+        let base = self.normalized_path();
+        let mut segs = path_only
+            .strip_prefix(base.as_str())
+            .unwrap_or("")
+            .split('/')
+            .filter(|s| !s.is_empty());
+        let session = match self.session_placement().as_str() {
+            PLACEMENT_PATH => segs.next()?.to_string(),
+            PLACEMENT_QUERY => qget(&self.session_key())?,
+            PLACEMENT_HEADER => headers.get(&self.session_key().to_ascii_lowercase())?.clone(),
+            PLACEMENT_COOKIE => cget(&self.session_key())?,
+            _ => return None,
+        };
+        let seq = match self.seq_placement().as_str() {
+            PLACEMENT_PATH => segs.next().map(|v| v.to_string()),
+            PLACEMENT_QUERY => qget(&self.seq_key()),
+            PLACEMENT_HEADER => headers.get(&self.seq_key().to_ascii_lowercase()).cloned(),
+            PLACEMENT_COOKIE => cget(&self.seq_key()),
+            _ => None,
+        };
+        Some((session, seq, padding))
+    }
+}
+
 pub fn random_session() -> String {
     use rand::RngCore;
     let mut b = [0u8; 16];
@@ -62,10 +391,6 @@ pub fn random_session() -> String {
     s
 }
 
-pub(crate) fn padding_query() -> String {
-    let pad_len = 100 + (rand::random::<u16>() as usize % 901);
-    format!("x_padding={}", "X".repeat(pad_len))
-}
 
 async fn write_chunk<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> io::Result<()> {
     if data.is_empty() {
@@ -195,27 +520,40 @@ impl AsyncWrite for XhttpStream {
     }
 }
 
+
+fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str)]) -> String {
+    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
+    let mut head = format!("{method} {}", t.path);
+    if !t.query.is_empty() {
+        head.push('?');
+        head.push_str(&t.query_string());
+    }
+    head.push_str(" HTTP/1.1\r\n");
+    head.push_str(&format!("Host: {host}\r\nUser-Agent: rxray\r\nAccept: */*\r\n"));
+    for (k, v) in extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    for (k, v) in &t.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(cookie) = t.cookie_header() {
+        head.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("XDBG head {method}: {}", head.lines().collect::<Vec<_>>().join(" | "));
+    }
+    head
+}
+
 pub async fn connect<S>(stream: S, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let path = if cfg.stream_one() {
-        cfg.normalized_path()
-    } else {
-        format!("{}{}", cfg.normalized_path(), session)
-    };
-    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
-    // Mimic xray's own client: padding rides in `Referer`, the path stays clean.
-    // (In `stream-one` mode the server does not inject `X` keep-alive padding.)
-    let head = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rxray\r\nAccept: */*\r\nContent-Type: application/grpc\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nReferer: http://{}{}?{}\r\n\r\n",
-        path,
-        host,
-        host,
-        path,
-        padding_query()
-    );
+    let meta_session = if cfg.stream_one() { None } else { Some(session) };
+    let t = cfg.build_target(meta_session, None);
+    let head = h1_head(cfg, "POST", &t, &[("Content-Type", "application/grpc"), ("Transfer-Encoding", "chunked")]);
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     if dbg {
         eprintln!("XDBG sending head: {}", head.lines().next().unwrap_or(""));
@@ -415,17 +753,9 @@ pub async fn connect_packet_up<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let path = format!("{}{}", cfg.normalized_path(), session);
-    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
+    let t = cfg.build_target(Some(session), None);
     let (rd, mut wr) = tokio::io::split(stream);
-    let head = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rxray\r\nAccept: */*\r\nConnection: close\r\nReferer: http://{}{}?{}\r\n\r\n",
-        path,
-        host,
-        host,
-        path,
-        padding_query()
-    );
+    let head = h1_head(cfg, "GET", &t, &[]);
     wr.write_all(head.as_bytes()).await?;
     wr.flush().await?;
 
@@ -433,13 +763,13 @@ where
     let reader = spawn_get_reader(rd, down_tx).await;
 
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
-    let host_for_task = host.clone();
-    let path_for_task = path.clone();
+    let cfg_for_task = cfg.clone();
+    let session_for_task = session.to_string();
     let server = server.to_string();
     tokio::spawn(async move {
         let mut seq = 0u64;
         while let Some(chunk) = up_rx.recv().await {
-            if post_packet(&server, &host_for_task, &path_for_task, seq, &chunk).await.is_err() {
+            if post_packet(&server, &cfg_for_task, &session_for_task, seq, &chunk).await.is_err() {
                 break;
             }
             seq += 1;
@@ -454,11 +784,27 @@ where
     })
 }
 
-async fn post_packet(server: &str, host: &str, path: &str, seq: u64, body: &[u8]) -> io::Result<()> {
+async fn post_packet(
+    server: &str,
+    cfg: &XhttpConfig,
+    session: &str,
+    seq: u64,
+    body: &[u8],
+) -> io::Result<()> {
     use tokio::net::TcpStream;
     let mut tcp = TcpStream::connect(server).await?;
     tcp.set_nodelay(true).ok();
-    tcp.write_all(packet_request(host, path, seq, body).as_bytes()).await?;
+    let t = cfg.build_target(Some(session), Some(&seq.to_string()));
+    let head = h1_head(
+        cfg,
+        "POST",
+        &t,
+        &[
+            ("Content-Type", "application/octet-stream"),
+            ("Content-Length", &body.len().to_string()),
+        ],
+    );
+    tcp.write_all(head.as_bytes()).await?;
     tcp.write_all(body).await?;
     tcp.flush().await?;
     let mut rd = tcp;
@@ -487,16 +833,13 @@ pub async fn connect_stream_up<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let path = format!("{}{}", cfg.normalized_path(), session);
-    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
+    let t = cfg.build_target(Some(session), None);
     let (_rd, mut wr) = tokio::io::split(stream);
-    let head = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rxray\r\nAccept: */*\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nReferer: http://{}{}?{}\r\n\r\n",
-        path,
-        host,
-        host,
-        path,
-        padding_query()
+    let head = h1_head(
+        cfg,
+        "POST",
+        &t,
+        &[("Content-Type", "application/octet-stream"), ("Transfer-Encoding", "chunked")],
     );
     wr.write_all(head.as_bytes()).await?;
     wr.flush().await?;
@@ -515,14 +858,7 @@ where
     // Downlink goes on a second connection.
     let mut down_stream = tokio::net::TcpStream::connect(server).await?;
     down_stream.set_nodelay(true).ok();
-    let get_head = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: rxray\r\nAccept: */*\r\nConnection: close\r\nReferer: http://{}{}?{}\r\n\r\n",
-        path,
-        host,
-        host,
-        path,
-        padding_query()
-    );
+    let get_head = h1_head(cfg, "GET", &cfg.build_target(Some(session), None), &[]);
     down_stream.write_all(get_head.as_bytes()).await?;
     down_stream.flush().await?;
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
@@ -561,17 +897,17 @@ impl Session {
 /// Each request arrives on its own TCP connection, so the session id in the
 /// path is what glues the uplink POST(s) and the downlink GET together.
 pub struct XhttpHub {
-    path: String,
+    cfg: XhttpConfig,
     sessions: AsyncMutex<HashMap<String, Arc<Session>>>,
 }
 
 impl XhttpHub {
-    pub fn new(path: String) -> Self {
-        XhttpHub { path, sessions: AsyncMutex::new(HashMap::new()) }
+    pub fn new(cfg: XhttpConfig) -> Self {
+        XhttpHub { cfg, sessions: AsyncMutex::new(HashMap::new()) }
     }
 
-    pub fn path(&self) -> &str {
-        &self.path
+    pub fn cfg(&self) -> &XhttpConfig {
+        &self.cfg
     }
 
     async fn session(&self, id: &str) -> Arc<Session> {
@@ -612,30 +948,20 @@ impl XhttpHub {
             }
         }
 
-        // xray validates `x_padding` (defaults: range 100..1000, method repeat-x).
-        if !padding_valid(&headers, &target) {
-            wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
-            wr.flush().await?;
-            return Ok(None);
+        if std::env::var_os("RXRAY_DBG").is_some() {
+            eprintln!("XDBG srv {method} {target} hdrs={headers:?}");
         }
 
-        let path_only = target.split('?').next().unwrap_or("/");
-        if !path_only.starts_with(&self.path) {
-            wr.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await?;
-            wr.flush().await?;
-            return Ok(None);
-        }
-        let rest = &path_only[self.path.len()..];
-        let mut segs = rest.split('/').filter(|s| !s.is_empty());
-        let session_id = match segs.next() {
-            Some(v) => v.to_string(),
+        // Padding validation + session/seq extraction (`xPadding*` config).
+        let (session_id, seq, _padding) = match self.cfg.extract_meta(&headers, &target) {
+            Some(v) => v,
             None => {
                 wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
                 wr.flush().await?;
                 return Ok(None);
             }
         };
-        let seq = segs.next().map(|v| v.to_string());
+        let path_only = target.split('?').next().unwrap_or("/");
 
         let dbg = std::env::var_os("RXRAY_DBG").is_some();
         if dbg {
@@ -721,53 +1047,10 @@ impl XhttpHub {
     }
 }
 
-pub(crate) fn padding_value_from(headers: &HashMap<String, String>, target: &str) -> Option<String> {
-    let from_query = |q: &str| -> Option<String> {
-        q.split('&').find_map(|kv| {
-            let (k, v) = kv.split_once('=')?;
-            if k == "x_padding" {
-                Some(v.to_string())
-            } else {
-                None
-            }
-        })
-    };
-    headers
-        .get("referer")
-        .and_then(|r| r.split_once('?').map(|(_, q)| q.to_string()))
-        .and_then(|q| from_query(&q))
-        .or_else(|| target.split_once('?').and_then(|(_, q)| from_query(q)))
-}
 
-pub(crate) fn padding_ok(value: &str) -> bool {
-    (100..=1000).contains(&value.len()) && value.chars().all(|c| c == 'X')
-}
 
-pub(crate) fn split_session(path: &str, base: &str) -> Option<(String, Option<String>)> {
-    let path_only = path.split('?').next().unwrap_or("/");
-    if !path_only.starts_with(base) {
-        return None;
-    }
-    let mut segs = path_only[base.len()..].split('/').filter(|s| !s.is_empty());
-    let session = segs.next()?.to_string();
-    Some((session, segs.next().map(|v| v.to_string())))
-}
 
-fn padding_valid(headers: &HashMap<String, String>, target: &str) -> bool {
-    match padding_value_from(headers, target) {
-        Some(value) => padding_ok(&value),
-        None => false,
-    }
-}
 
-fn packet_request(host: &str, path: &str, seq: u64, body: &[u8]) -> String {
-    format!(
-        "POST {}/{seq} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: rxray\r\nAccept: */*\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\nReferer: http://{host}{path}?{}\r\n\r\n",
-        path,
-        body.len(),
-        padding_query()
-    )
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,18 +1058,67 @@ mod tests {
 
     #[test]
     fn path_normalisation_matches_xray() {
-        let c = XhttpConfig { path: String::new(), host: None, mode: String::new(), http_version: String::new() };
+        let c = XhttpConfig { path: String::new(), ..Default::default() };
         assert_eq!(c.normalized_path(), "/");
-        let c = XhttpConfig { path: "x/".into(), host: None, mode: String::new(), http_version: String::new() };
+        let c = XhttpConfig { path: "x/".into(), ..Default::default() };
         assert_eq!(c.normalized_path(), "/x/");
-        let c = XhttpConfig { path: "/x?ed=2048".into(), host: None, mode: String::new(), http_version: String::new() };
+        let c = XhttpConfig { path: "/x?ed=2048".into(), ..Default::default() };
         assert_eq!(c.normalized_path(), "/x/");
     }
 
     #[test]
     fn session_adds_a_path_segment() {
-        let c = XhttpConfig { path: "/x".into(), host: None, mode: String::new(), http_version: String::new() };
+        let c = XhttpConfig { path: "/x".into(), ..Default::default() };
         assert_eq!(format!("{}{}", c.normalized_path(), "abc"), "/x/abc");
+    }
+
+    #[test]
+    fn placements_round_trip() {
+        for placement in ["query", "header", "cookie"] {
+            let cfg = XhttpConfig {
+                path: "/x".into(),
+                host: Some("h".into()),
+                session_placement: placement.into(),
+                session_key: String::new(),
+                seq_placement: placement.into(),
+                seq_key: String::new(),
+                x_padding_obfs: true,
+                x_padding_placement: placement.into(),
+                x_padding_from: 100,
+                x_padding_to: 200,
+                x_padding_method: "repeat-x".into(),
+                ..Default::default()
+            };
+            let t = cfg.build_target(Some("sess"), Some("7"));
+            assert_eq!(t.path, "/x/");
+            let mut headers = std::collections::HashMap::new();
+            for (k, v) in &t.headers {
+                headers.insert(k.to_ascii_lowercase(), v.clone());
+            }
+            if let Some(c) = t.cookie_header() {
+                headers.insert("cookie".to_string(), c);
+            }
+            let target = format!("{}{}", t.path, if t.query.is_empty() { String::new() } else { format!("?{}", t.query_string()) });
+            let (sess, seq, _pad) = cfg
+                .extract_meta(&headers, &target)
+                .unwrap_or_else(|| panic!("meta {placement} target={target} headers={headers:?}"));
+            assert_eq!(sess, "sess");
+            assert_eq!(seq.as_deref(), Some("7"));
+        }
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            host: Some("h".into()),
+            x_padding_obfs: true,
+            x_padding_placement: "header".into(),
+            x_padding_header: "X-Pad".into(),
+            x_padding_from: 100,
+            x_padding_to: 300,
+            x_padding_method: "tokenish".into(),
+            ..Default::default()
+        };
+        let t = cfg.build_target(Some("s"), Some("1"));
+        let pad = t.headers.iter().find(|(k, _)| k == "X-Pad").map(|(_, v)| v.clone()).unwrap();
+        assert!(cfg.padding_valid(&pad));
     }
 
     #[tokio::test]
@@ -803,7 +1135,7 @@ mod tests {
             s.flush().await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         });
-        let cfg = XhttpConfig { path: "/x".into(), host: Some("localhost".into()), mode: String::new(), http_version: String::new() };
+        let cfg = XhttpConfig { path: "/x".into(), host: Some("localhost".into()), ..Default::default() };
         let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut c = connect(sock, &cfg, "abc").await.unwrap();
         c.write_all(b"hello").await.unwrap();

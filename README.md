@@ -33,7 +33,7 @@
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-43 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
+47 条链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`（`testenv/run.sh test` 输出）。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -52,12 +52,30 @@
 | XHTTP `stream-up`（h2+REALITY） | RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP `packet-up`（h3+QUIC） | RX↔GOp、GOp↔RX | 200 / 27 B |
 | XHTTP `stream-up`（h3+QUIC） | RX↔GOp、GOp↔RX | 200 / 27 B |
+| XHTTP 自定义 placement（session/seq=header + `tokenish` padding） | RX↔GOp、GOp↔RX | 200 / 27 B |
+| XHTTP 自定义 placement（全部 cookie + `repeat-x` padding） | RX↔GOp、GOp↔RX | 200 / 27 B |
 
 额外验证：
 
 * **回落**：`dest` 指向本地 HTTP 服务，未认证/非 TLS 流量被原样转发，端口表现得像普通网站。
-* **单元测试**：`cargo test` → 20 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
-* **复现实验台**：`testenv/`（`./run.sh up|down|test`），43 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
+* **单元测试**：`cargo test` → 24 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
+* **复现实验台**：`testenv/`（`./run.sh up|down|test`），47 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
+
+## xpadding 与 session/seq placement（`xPadding*` / `sessionPlacement`）
+
+`src/xpadding.rs` 内嵌 RFC 7541 Appendix B 的 256 项 Huffman 位长表，实现官方的
+`hpack.HuffmanEncodeLength` 语义：`tokenish` 方法先生成长度落在 `xPaddingBytes`
+区间内的 base62 串，再逐轮调整到「Huffman 编码后长度」命中目标（±容差），
+`is_valid` 用同一口径校验。`XhttpConfig` 支持 query / header / cookie / path 四种
+session 与 seq 放置、`uplinkDataPlacement`、`xPaddingKey/Header/Placement/Method`，
+h1.1 / h2 / h3 三条客户端与 h2 / h3 / hub 三个服务端共用同一套
+`build_target` / `apply_meta` / `extract_meta`。
+
+对齐中发现一个**命名差异**：官方上游源码（v1.260327.0）里字段是
+`sessionPlacement` / `sessionKey`，而实测的官方二进制 26.11.9 只认
+`sessionIDPlacement` / `sessionIDKey`（老字段被忽略 → 静默退回 path，服务端回
+`400` 且日志只写 `stream-one mode is not allowed`）。rxray 的配置解析对两套名字
+都接受（`serde alias`），`testenv/configs/*place*|*cookie*` 用官方二进制认的名字。
 
 ## h2/h3 多流复用（跨栈才暴露）
 

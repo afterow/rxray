@@ -9,6 +9,7 @@ mod vless;
 mod vision;
 mod ws;
 mod xhttp;
+mod xpadding;
 mod http2;
 mod http3;
 mod grpc;
@@ -248,7 +249,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
     let xhttp_hub = if ss.network.as_deref() == Some("xhttp")
         && matches!(xhttp_cfg.mode.as_str(), "packet-up" | "stream-up")
     {
-        Some(Arc::new(xhttp::XhttpHub::new(xhttp_cfg.normalized_path())))
+        Some(Arc::new(xhttp::XhttpHub::new(xhttp_cfg.clone())))
     } else {
         None
     };
@@ -508,11 +509,25 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
 }
 
 fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
+    let d = config::XhttpSettings::default();
+    let s = s.unwrap_or(&d);
+    let pad = s.x_padding_bytes.unwrap_or(config::RangeConfig { from: 0, to: 0 });
     xhttp::XhttpConfig {
-        path: s.and_then(|x| x.path.clone()).unwrap_or_else(|| "/".to_string()),
-        host: s.and_then(|x| x.host.clone()),
-        mode: s.and_then(|x| x.mode.clone()).unwrap_or_default(),
-        http_version: s.and_then(|x| x.http_version.clone()).unwrap_or_default(),
+        path: s.path.clone().unwrap_or_else(|| "/".to_string()),
+        host: s.host.clone(),
+        mode: s.mode.clone().unwrap_or_default(),
+        http_version: s.http_version.clone().unwrap_or_default(),
+        session_placement: s.session_placement.clone().unwrap_or_default(),
+        session_key: s.session_key.clone().unwrap_or_default(),
+        seq_placement: s.seq_placement.clone().unwrap_or_default(),
+        seq_key: s.seq_key.clone().unwrap_or_default(),
+        x_padding_from: pad.from,
+        x_padding_to: pad.to,
+        x_padding_placement: s.x_padding_placement.clone().unwrap_or_default(),
+        x_padding_key: s.x_padding_key.clone().unwrap_or_default(),
+        x_padding_header: s.x_padding_header.clone().unwrap_or_default(),
+        x_padding_method: s.x_padding_method.clone().unwrap_or_default(),
+        x_padding_obfs: s.x_padding_obfs_mode.unwrap_or(false),
     }
 }
 

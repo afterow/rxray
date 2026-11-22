@@ -1,0 +1,41 @@
+{
+ "inbounds": [
+  {
+   "protocol": "vless",
+   "listen": "0.0.0.0",
+   "port": 25405,
+   "settings": {
+    "clients": [
+     {
+      "id": "b2c3d4e5-6789-4abc-8def-0123456789ab"
+     }
+    ],
+    "decryption": "none"
+   },
+   "streamSettings": {
+    "network": "xhttp",
+    "xhttpSettings": {
+     "path": "/x",
+     "mode": "packet-up",
+     "xPaddingObfsMode": true,
+     "xPaddingPlacement": "header",
+     "xPaddingHeader": "X-Pad",
+     "xPaddingMethod": "tokenish",
+     "xPaddingBytes": "100-200",
+     "seqPlacement": "header",
+     "seqKey": "X-Seq",
+     "sessionIDPlacement": "header",
+     "sessionIDKey": "X-Session"
+    }
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "protocol": "freedom"
+  }
+ ],
+ "log": {
+  "loglevel": "debug"
+ }
+}

@@ -154,15 +154,12 @@ pub async fn connect(
     // request handle is dropped, so keep the h3 connection handle alive.
     std::mem::forget(h3);
 
-    let host = cfg.host.clone().unwrap_or_else(|| server_name.to_string());
-    let uri = format!("https://{}{}", host, cfg.normalized_path());
-    let pad_len = 100 + (rand::random::<u16>() as usize % 901);
-    let referer = format!("https://{}{}?x_padding={}", host, cfg.normalized_path(), "X".repeat(pad_len));
-    let req = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header("content-type", "application/grpc")
-        .header("referer", referer)
+    let (uri, headers) = cfg.http_request(None, None, &[("content-type", "application/grpc")]);
+    let mut b = Request::builder().method("POST").uri(&uri);
+    for (k, v) in &headers {
+        b = b.header(k, v);
+    }
+    let req = b
         .body(())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: request: {e}")))?;
     let stream = send_request
@@ -344,15 +341,22 @@ async fn client_open(addr: SocketAddr, server_name: &str, pin: Option<&str>) -> 
     Ok(Arc::new(tokio::sync::Mutex::new(send_request)))
 }
 
-fn xhttp_req(method: &str, uri: String, referer: String) -> io::Result<Request<()>> {
-    Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("content-type", "application/grpc")
-        .header("referer", referer)
-        .body(())
+fn build_req(
+    cfg: &XhttpConfig,
+    method: &str,
+    session: Option<&str>,
+    seq: Option<&str>,
+    extra: &[(&str, &str)],
+) -> io::Result<Request<()>> {
+    let (uri, headers) = cfg.http_request(session, seq, extra);
+    let mut b = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(k, v);
+    }
+    b.body(())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: request: {e}")))
 }
+
 
 /// `packet-up` over h3: one GET for the downlink, one short POST stream per
 /// packet sharing the same QUIC connection.
@@ -365,14 +369,7 @@ pub async fn connect_packet_up(
 ) -> io::Result<XhttpStream> {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     let handle = client_open(addr, server_name, pin).await?;
-    let host = cfg.host.clone().unwrap_or_else(|| server_name.to_string());
-    let path = format!("{}{}", cfg.normalized_path(), session);
-
-    let get = xhttp_req(
-        "GET",
-        format!("https://{}{}", host, path),
-        format!("https://{}{}?{}", host, path, crate::xhttp::padding_query()),
-    )?;
+    let get = build_req(cfg, "GET", Some(session), None, &[])?;
     let get_stream = handle
         .lock()
         .await
@@ -419,20 +416,19 @@ pub async fn connect_packet_up(
     });
 
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+    let cfg_for_task = cfg.clone();
+    let session_for_task = session.to_string();
+    let handle_for_task = handle.clone();
     tokio::spawn(async move {
         let mut seq: u64 = 0;
         while let Some(chunk) = up_rx.recv().await {
-            let p = format!("{}/{}", path, seq);
+            let seq_s = seq.to_string();
             seq += 1;
-            let req = match xhttp_req(
-                "POST",
-                format!("https://{}{}", host, p),
-                format!("https://{}{}?{}", host, p, crate::xhttp::padding_query()),
-            ) {
+            let req = match build_req(&cfg_for_task, "POST", Some(session_for_task.as_str()), Some(&seq_s), &[]) {
                 Ok(r) => r,
                 Err(_) => return,
             };
-            let st = match handle.lock().await.send_request(req).await {
+            let st = match handle_for_task.lock().await.send_request(req).await {
                 Ok(s) => s,
                 Err(e) => {
                     if dbg {
@@ -465,14 +461,7 @@ pub async fn connect_stream_up(
 ) -> io::Result<XhttpStream> {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     let handle = client_open(addr, server_name, pin).await?;
-    let host = cfg.host.clone().unwrap_or_else(|| server_name.to_string());
-    let path = format!("{}{}", cfg.normalized_path(), session);
-
-    let get = xhttp_req(
-        "GET",
-        format!("https://{}{}", host, path),
-        format!("https://{}{}?{}", host, path, crate::xhttp::padding_query()),
-    )?;
+    let get = build_req(cfg, "GET", Some(session), None, &[])?;
     let get_stream = handle
         .lock()
         .await
@@ -507,11 +496,7 @@ pub async fn connect_stream_up(
         }
     });
 
-    let post = xhttp_req(
-        "POST",
-        format!("https://{}{}", host, path),
-        format!("https://{}{}?{}", host, path, crate::xhttp::padding_query()),
-    )?;
+    let post = build_req(cfg, "POST", Some(session), None, &[])?;
     let post_stream = handle
         .lock()
         .await
@@ -609,7 +594,6 @@ async fn dispatch<F, Fut>(
     F: Fn(XhttpStream) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    use crate::xhttp::{padding_ok, padding_value_from, split_session};
 
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     let method = req.method().clone();
@@ -634,15 +618,10 @@ async fn dispatch<F, Fut>(
             .unwrap_or_else(|_| Response::new(()))
     };
 
-    if !padding_value_from(&headers, &target).map(|v| padding_ok(&v)).unwrap_or(false) {
-        let _ = send.send_response(status(400)).await;
-        let _ = send.finish().await;
-        return;
-    }
-    let (session, seq) = match split_session(&target, hub.path()) {
+    let (session, seq, _padding) = match hub.cfg().extract_meta(&headers, &target) {
         Some(v) => v,
         None => {
-            let _ = send.send_response(status(404)).await;
+            let _ = send.send_response(status(400)).await;
             let _ = send.finish().await;
             return;
         }
