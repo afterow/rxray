@@ -1,0 +1,36 @@
+{
+ "inbounds": [
+  {
+   "protocol": "vless",
+   "listen": "0.0.0.0",
+   "port": 25435,
+   "settings": {
+    "clients": [
+     {
+      "id": "b2c3d4e5-6789-4abc-8def-0123456789ab"
+     }
+    ],
+    "decryption": "none"
+   },
+   "streamSettings": {
+    "network": "xhttp",
+    "xhttpSettings": {
+     "path": "/x",
+     "mode": "packet-up",
+     "noSSEHeader": true,
+     "serverMaxHeaderBytes": 4096,
+     "scMaxEachPostBytes": "100-200",
+     "scStreamUpServerSecs": "20-40"
+    }
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "protocol": "freedom"
+  }
+ ],
+ "log": {
+  "loglevel": "debug"
+ }
+}

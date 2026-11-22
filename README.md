@@ -36,7 +36,7 @@
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-53 条 HTTP 链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`；另有 2 面 UDP `PING` 回显 OK（`testenv/run.sh test` 输出）。
+55 条 HTTP 链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`；另有 2 面 UDP `PING` 回显 OK（`testenv/run.sh test` 输出）。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -120,6 +120,25 @@ status 1/2/3/4（New/Keep/End/KeepAlive）、option 1/2（Data/Error）照搬。
 客户端 `MuxClient` 每条 SOCKS 连接一个 session（首帧 New，之后 Keep，8 KiB 分块）；
 服务端 `mux::serve` 按 session 各自 spawn TCP relay、共享互斥写端，KeepAlive 丢 payload。
 对拍：官方 mux 客户端 → rxray 服务端、rxray mux 客户端 → 官方服务端双向 200。
+
+## XHTTP 配置项补齐（Headers / sc* 系列）
+
+本轮补的字段与官方 `splithttp/config.go` 对齐：
+
+- `headers`：客户端请求带上自定义头（h1.1/h2/h3 共用 `http_request` / `h1_head`）。
+- `noGRPCHeader`：为真时不再发 `Content-Type: application/grpc`（stream-one/stream-up）。
+- `noSSEHeader`：h1.1 下行改成 `application/octet-stream`（原来固定 `text/event-stream`）。
+- `scMaxEachPostBytes`：packet-up 的每个 POST 上限（默认 1 MB），客户端按区间随机取长度切分。
+- `scMinPostsIntervalMs`：packet-up 相邻 POST 的间隔（默认 30 ms），按区间随机。
+- `scMaxBufferedPosts` / `scStreamUpServerSecs` / `serverMaxHeaderBytes`：已解析进配置，
+  rxray 目前不做队列/心跳/头部上限强制（只保证不因未知字段拒绝配置）。
+
+对拍新增两面：`RX->GOp(xhttp/knobs)`、`GOp->RX(xhttp/knobs)`，配置同时打开
+`headers`+`noGRPCHeader`+`scMaxEachPostBytes 100-200`+`scMinPostsIntervalMs 20-40`，
+双向 200。
+
+`scMaxEachPostBytes` / `scMinPostsIntervalMs` 的分片与节流目前只作用于 h1.1 packet-up；
+h2/h3 的 packet-up 每个 stream 仍按写缓冲整块发。
 
 ## UDP（`src/udp.rs`）
 

@@ -53,6 +53,18 @@ pub struct XhttpConfig {
     /// `uplinkChunkSize` range for header/cookie payload chunking.
     pub uplink_chunk_from: i32,
     pub uplink_chunk_to: i32,
+    /// custom request headers (`headers`)
+    pub extra_headers: Vec<(String, String)>,
+    /// `noGRPCHeader`: skip `Content-Type: application/grpc` on stream bodies
+    pub no_grpc_header: bool,
+    /// `noSSEHeader`: server side, skip `Content-Type: text/event-stream`
+    pub no_sse_header: bool,
+    /// `scMaxEachPostBytes` normalized to 1000000 when unset
+    pub max_post_from: i32,
+    pub max_post_to: i32,
+    /// `scMinPostsIntervalMs` normalized to 30 ms when unset
+    pub min_interval_from: i32,
+    pub min_interval_to: i32,
 }
 
 /// A concrete xhttp request target: path plus the query/header/cookie carry-ons
@@ -116,6 +128,32 @@ fn norm_meta_placement(p: &str) -> String {
 }
 
 impl XhttpConfig {
+    /// `scMaxEachPostBytes` clamped to a sane range (xray default 1 MB).
+    pub fn max_post_bytes(&self) -> usize {
+        let (from, to) = if self.max_post_to <= 0 {
+            (1_000_000, 1_000_000)
+        } else {
+            (self.max_post_from.max(1), self.max_post_to)
+        };
+        let span = (to - from).max(1) as u64;
+        let pick = from + (rand_u64() % span) as i32;
+        pick.clamp(64, 8 * 1024 * 1024) as usize
+    }
+
+    pub fn min_interval_ms(&self) -> u64 {
+        let (from, to) = if self.min_interval_to <= 0 {
+            (30, 30)
+        } else {
+            (self.min_interval_from.max(0), self.min_interval_to)
+        };
+        let span = (to - from).max(1) as u64;
+        (from + (rand_u64() % span) as i32).max(0) as u64
+    }
+
+    pub fn grpc_content_type(&self) -> bool {
+        !self.no_grpc_header
+    }
+
     pub fn stream_one(&self) -> bool {
         self.mode.is_empty() || self.mode == "auto" || self.mode == "stream-one"
     }
@@ -403,10 +441,11 @@ impl XhttpConfig {
         let t = self.build_target(session, seq);
         let host = self.host.clone().unwrap_or_else(|| "localhost".to_string());
         let uri = t.uri(&host);
-        let mut headers: Vec<(String, String)> = extra
+        let mut headers: Vec<(String, String)> = self.extra_headers.clone();
+        headers.extend(extra
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+            .collect::<Vec<_>>());
         headers.extend(t.headers.clone());
         if let Some(c) = t.cookie_header() {
             headers.push(("cookie".to_string(), c));
@@ -425,7 +464,8 @@ impl XhttpConfig {
         let t = self.build_packet_target(session, seq, payload);
         let host = self.host.clone().unwrap_or_else(|| "localhost".to_string());
         let uri = t.uri(&host);
-        let mut headers = t.headers.clone();
+        let mut headers = self.extra_headers.clone();
+        headers.extend(t.headers.clone());
         if let Some(c) = t.cookie_header() {
             headers.push(("cookie".to_string(), c));
         }
@@ -521,6 +561,11 @@ impl XhttpConfig {
         };
         Some((session, seq, padding))
     }
+}
+
+fn rand_u64() -> u64 {
+    use rand::RngCore;
+    rand::rngs::OsRng.next_u64()
 }
 
 pub fn random_session() -> String {
@@ -676,6 +721,9 @@ fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str
     }
     head.push_str(" HTTP/1.1\r\n");
     head.push_str(&format!("Host: {host}\r\nUser-Agent: rxray\r\nAccept: */*\r\n"));
+    for (k, v) in &cfg.extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
     for (k, v) in extra {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -699,7 +747,12 @@ where
     let (mut rd, mut wr) = tokio::io::split(stream);
     let meta_session = if cfg.stream_one() { None } else { Some(session) };
     let t = cfg.build_target(meta_session, None);
-    let head = h1_head(cfg, "POST", &t, &[("Content-Type", "application/grpc"), ("Transfer-Encoding", "chunked")]);
+    let mut extra: Vec<(&str, &str)> = Vec::new();
+    if cfg.grpc_content_type() {
+        extra.push(("Content-Type", "application/grpc"));
+    }
+    extra.push(("Transfer-Encoding", "chunked"));
+    let head = h1_head(cfg, "POST", &t, &extra);
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     if dbg {
         eprintln!("XDBG sending head: {}", head.lines().next().unwrap_or(""));
@@ -914,11 +967,18 @@ where
     let server = server.to_string();
     tokio::spawn(async move {
         let mut seq = 0u64;
+        let max = cfg_for_task.max_post_bytes();
+        let interval = cfg_for_task.min_interval_ms();
         while let Some(chunk) = up_rx.recv().await {
-            if post_packet(&server, &cfg_for_task, &session_for_task, seq, &chunk).await.is_err() {
-                break;
+            for piece in chunk.chunks(max) {
+                if post_packet(&server, &cfg_for_task, &session_for_task, seq, piece).await.is_err() {
+                    return;
+                }
+                seq += 1;
+                if interval > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
+                }
             }
-            seq += 1;
         }
     });
 
@@ -1189,7 +1249,14 @@ impl XhttpHub {
                     return Ok(None);
                 }
             };
-            wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
+            let ct = if self.cfg.no_sse_header { "application/octet-stream" } else { "text/event-stream" };
+            wr.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
             wr.flush().await?;
             let (down_tx, mut down_rx) = unbounded_channel::<Vec<u8>>();
             let writer = tokio::spawn(async move {

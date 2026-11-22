@@ -575,6 +575,17 @@ fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
         uplink_method: s.uplink_http_method.clone().unwrap_or_default(),
         uplink_chunk_from: s.uplink_chunk_size.as_ref().map(|r| r.from).unwrap_or(0),
         uplink_chunk_to: s.uplink_chunk_size.as_ref().map(|r| r.to).unwrap_or(0),
+        extra_headers: s
+            .headers
+            .as_ref()
+            .map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default(),
+        no_grpc_header: s.no_grpc_header,
+        no_sse_header: s.no_sse_header,
+        max_post_from: s.sc_max_each_post_bytes.as_ref().map(|r| r.from).unwrap_or(0),
+        max_post_to: s.sc_max_each_post_bytes.as_ref().map(|r| r.to).unwrap_or(0),
+        min_interval_from: s.sc_min_posts_interval_ms.as_ref().map(|r| r.from).unwrap_or(0),
+        min_interval_to: s.sc_min_posts_interval_ms.as_ref().map(|r| r.to).unwrap_or(0),
     }
 }
 
