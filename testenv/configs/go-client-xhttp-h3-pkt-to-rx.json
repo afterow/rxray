@@ -1,0 +1,54 @@
+{
+ "inbounds": [
+  {
+   "tag": "socks-in",
+   "protocol": "socks",
+   "listen": "127.0.0.1",
+   "port": 24607,
+   "settings": {
+    "udp": false
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "tag": "proxy",
+   "protocol": "vless",
+   "settings": {
+    "vnext": [
+     {
+      "address": "127.0.0.1",
+      "port": 24463,
+      "users": [
+       {
+        "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+        "encryption": "none"
+       }
+      ]
+     }
+    ]
+   },
+   "streamSettings": {
+    "network": "xhttp",
+    "security": "tls",
+    "tlsSettings": {
+     "alpn": [
+      "h3"
+     ],
+     "serverName": "localhost",
+     "pinnedPeerCertSha256": "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
+    },
+    "xhttpSettings": {
+     "path": "/x",
+     "mode": "packet-up"
+    }
+   }
+  }
+ ],
+ "routing": {
+  "domainStrategy": "AsIs"
+ },
+ "log": {
+  "loglevel": "debug"
+ }
+}

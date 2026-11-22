@@ -242,6 +242,16 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
         inbound.port
     );
+    let xhttp_cfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
+    // packet-up / stream-up share one session id via the path, so they need a
+    // per-inbound hub. stream-one keeps the single-stream path.
+    let xhttp_hub = if ss.network.as_deref() == Some("xhttp")
+        && matches!(xhttp_cfg.mode.as_str(), "packet-up" | "stream-up")
+    {
+        Some(Arc::new(xhttp::XhttpHub::new(xhttp_cfg.normalized_path())))
+    } else {
+        None
+    };
     // XHTTP over HTTP/3: TLS lives inside QUIC, so the inbound listens on UDP.
     let h3 = ss.network.as_deref() == Some("xhttp")
         && ss
@@ -266,6 +276,20 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
         println!("rxray: vless+xhttp/h3 listening on udp {listen}");
         let users = Arc::new(users);
+        if let Some(hub) = xhttp_hub.clone() {
+            let users = Arc::new(users);
+            http3::serve_hub(addr, &cert_path, &key_path, hub, move |stream| {
+                let users = users.clone();
+                async move {
+                    if let Err(e) = vless_server::serve(stream, users.as_slice()).await {
+                        eprintln!("rxray: vless/xhttp-h3 error: {e}");
+                    }
+                }
+            })
+            .await
+            .map_err(|e| format!("h3 serve {listen}: {e}"))?;
+            return Ok(());
+        }
         http3::serve(addr, &cert_path, &key_path, move |stream| {
             let users = users.clone();
             async move {
@@ -279,16 +303,6 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         return Ok(());
     }
 
-    let xhttp_cfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
-    // HTTP/1.1 packet-up / stream-up share the session id via path, so they
-    // need the per-inbound session hub; h2/h3 keep the single-stream path.
-    let xhttp_hub = if ss.network.as_deref() == Some("xhttp")
-        && matches!(xhttp_cfg.mode.as_str(), "packet-up" | "stream-up")
-    {
-        Some(Arc::new(xhttp::XhttpHub::new(xhttp_cfg.normalized_path())))
-    } else {
-        None
-    };
 
     let listener = TcpListener::bind(&listen)
         .await
@@ -322,7 +336,23 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         }
                         return;
                     }
-                    let accepted = if params.xhttp_h2 { http2::accept(socket).await } else { xhttp::accept(socket).await };
+                    if params.xhttp_h2 {
+                        let users = Arc::new(users.clone());
+                        if let Err(e) = http2::serve_streams(socket, move |s| {
+                            let users = users.clone();
+                            async move {
+                                if let Err(e) = vless_server::serve(s, &users).await {
+                                    eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                                }
+                            }
+                        })
+                        .await
+                        {
+                            eprintln!("rxray: xhttp/h2 error from {peer}: {e}");
+                        }
+                        return;
+                    }
+                    let accepted = xhttp::accept(socket).await;
                     match accepted {
                         Ok(s) => {
                             if let Err(e) = vless_server::serve(s, &users).await {
@@ -334,13 +364,19 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                     return;
                 }
                 if let Some(service) = params.grpc.clone() {
-                    match grpc::accept(socket, &service).await {
-                        Ok(s) => {
+                    let users = Arc::new(users.clone());
+                    let service = service.clone();
+                    if let Err(e) = grpc::serve_session(socket, service, move |s| {
+                        let users = users.clone();
+                        async move {
                             if let Err(e) = vless_server::serve(s, &users).await {
-                                eprintln!("rxray: vless/grpc error from {peer}: {e}");
+                                eprintln!("rxray: vless/grpc error: {e}");
                             }
                         }
-                        Err(e) => eprintln!("rxray: grpc error from {peer}: {e}"),
+                    })
+                    .await
+                    {
+                        eprintln!("rxray: grpc error from {peer}: {e}");
                     }
                     return;
                 }
@@ -405,7 +441,23 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                             }
                             return;
                         }
-                        let accepted = if params.xhttp_h2 { http2::accept(stream).await } else { xhttp::accept(stream).await };
+                        if params.xhttp_h2 {
+                        let users = Arc::new(users.clone());
+                        if let Err(e) = http2::serve_streams(stream, move |s| {
+                            let users = users.clone();
+                            async move {
+                                if let Err(e) = vless_server::serve(s, &users).await {
+                                    eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                                }
+                            }
+                        })
+                        .await
+                        {
+                            eprintln!("rxray: xhttp/h2 error from {peer}: {e}");
+                        }
+                        return;
+                    }
+                        let accepted = xhttp::accept(stream).await;
                         match accepted {
                             Ok(s) => {
                                 if let Err(e) = vless_server::serve(s, &users).await {
@@ -417,13 +469,19 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         return;
                     }
                     if let Some(service) = params.grpc.clone() {
-                        match grpc::accept(stream, &service).await {
-                            Ok(s) => {
+                        let users = Arc::new(users.clone());
+                        let service = service.clone();
+                        if let Err(e) = grpc::serve_session(stream, service, move |s| {
+                            let users = users.clone();
+                            async move {
                                 if let Err(e) = vless_server::serve(s, &users).await {
-                                    eprintln!("rxray: vless/grpc error from {peer}: {e}");
+                                    eprintln!("rxray: vless/grpc error: {e}");
                                 }
                             }
-                            Err(e) => eprintln!("rxray: grpc error from {peer}: {e}"),
+                        })
+                        .await
+                        {
+                            eprintln!("rxray: grpc error from {peer}: {e}");
                         }
                         return;
                     }
@@ -507,6 +565,17 @@ async fn handle(
         .unwrap_or_else(|| server.split(':').next().unwrap_or("localhost").to_string());
 
     let xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
+    // xray's `auto` mode: REALITY keeps `stream-one`, everything else
+    // defaults to `packet-up`.
+    let mode = if xcfg.mode.is_empty() || xcfg.mode == "auto" {
+        if security == "reality" {
+            "stream-one".to_string()
+        } else {
+            "packet-up".to_string()
+        }
+    } else {
+        xcfg.mode.clone()
+    };
     // XHTTP over HTTP/3: QUIC owns TLS, so no outer TCP/TLS layer is used.
     let use_h3 = network == "xhttp"
         && (xcfg.http_version == "3"
@@ -531,9 +600,17 @@ async fn handle(
             .tls_settings
             .as_ref()
             .and_then(|t| t.pinned_peer_cert_sha256.clone());
-        Transport::H2(Box::new(
-            http3::connect(addr, &server_name, &xcfg, pin.as_deref()).await?,
-        ))
+        let session = xhttp::random_session();
+        let s3 = match mode.as_str() {
+            "packet-up" => {
+                http3::connect_packet_up(addr, &server_name, &xcfg, &session, pin.as_deref()).await?
+            }
+            "stream-up" => {
+                http3::connect_stream_up(addr, &server_name, &xcfg, &session, pin.as_deref()).await?
+            }
+            _ => http3::connect(addr, &server_name, &xcfg, pin.as_deref()).await?,
+        };
+        Transport::H2(Box::new(s3))
     } else {
         let tcp = tcp.expect("tcp socket for non-h3 transports");
         let stream: Transport = match security.as_str() {
@@ -590,19 +667,7 @@ async fn handle(
                 .unwrap_or_else(|| "GunService".to_string());
             stream = Transport::H2(Box::new(grpc::connect(stream, server, &service).await?));
         } else if network == "xhttp" {
-            let xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
             let session = xhttp::random_session();
-            // xray's `auto` mode: REALITY keeps `stream-one`, everything else
-            // defaults to `packet-up`.
-            let mode = if xcfg.mode.is_empty() || xcfg.mode == "auto" {
-                if matches!(ss.security.as_deref(), Some("reality")) {
-                    "stream-one".to_string()
-                } else {
-                    "packet-up".to_string()
-                }
-            } else {
-                xcfg.mode.clone()
-            };
             // HTTP/2 kicks in whenever the transport rides on TLS/REALITY.
             let use_h2 = xcfg.http_version == "2"
                 || (xcfg.http_version.is_empty()

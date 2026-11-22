@@ -188,20 +188,18 @@ where
     Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
 }
 
-pub async fn accept<S>(stream: S, service: &str) -> io::Result<XhttpStream>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+/// One gRPC `/<service>/Tun` stream: request body hunks = uplink, response
+/// body hunks = downlink.
+async fn handle_stream<F, Fut>(
+    req: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    service: &str,
+    handler: F,
+) where
+    F: Fn(XhttpStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let mut conn = h2::server::handshake(stream)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: handshake: {e}")))?;
-
-    let (req, mut respond) = conn
-        .accept()
-        .await
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "grpc: no stream"))?
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: accept: {e}")))?;
     let path = req.uri().path().to_string();
     let content_type = req
         .headers()
@@ -209,17 +207,24 @@ where
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    if req.method() != http::Method::POST || !content_type.starts_with("application/grpc") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("grpc: unexpected request {} {content_type}", req.method()),
-        ));
-    }
-    if !path.starts_with(&format!("/{service}/")) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("grpc: unexpected path {path}"),
-        ));
+    let bad = if req.method() != http::Method::POST || !content_type.starts_with("application/grpc") {
+        Some(format!("grpc: unexpected request {} {content_type}", req.method()))
+    } else if !path.starts_with(&format!("/{service}/")) {
+        Some(format!("grpc: unexpected path {path}"))
+    } else {
+        None
+    };
+    if let Some(why) = bad {
+        if dbg {
+            eprintln!("{why}");
+        }
+        let r = Response::builder()
+            .status(404)
+            .header("content-type", "application/grpc")
+            .body(())
+            .unwrap_or_else(|_| Response::new(()));
+        let _ = respond.send_response(r, true);
+        return;
     }
     if dbg {
         eprintln!("GRPCDBG server stream {path}");
@@ -230,28 +235,11 @@ where
         .header("content-type", "application/grpc")
         .header("grpc-accept-encoding", "identity")
         .body(())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: response: {e}")))?;
-    let mut body = respond
-        .send_response(resp, false)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: send response: {e}")))?;
-
-    // Keep the h2 session alive while this stream runs; extra streams get 404.
-    tokio::spawn(async move {
-        while let Some(res) = conn.accept().await {
-            match res {
-                Ok((_req, mut resp)) => {
-                    let r = Response::builder()
-                        .status(404)
-                        .body(())
-                        .unwrap_or_else(|_| Response::new(()));
-                    if let Ok(mut b) = resp.send_response(r, true) {
-                        let _ = b.send_data(Bytes::new(), true);
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
+        .unwrap_or_else(|_| Response::new(()));
+    let mut body = match respond.send_response(resp, false) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
 
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
@@ -273,7 +261,6 @@ where
                 Err(_) => break,
             }
         }
-        // Dropping `down_tx` turns the visible request-body EOF into stream EOF.
         let _ = &down_tx;
     });
     tokio::spawn(async move {
@@ -288,7 +275,32 @@ where
         let _ = body.send_trailers(trailers_ok());
     });
 
-    Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+    handler(XhttpStream::from_parts(Some(up_tx), down_rx, None)).await;
+}
+
+/// gRPC server: every `Tun` stream on the h2 session is an independent tunnel
+/// (the official client reuses one h2 connection for many tunnels).
+pub async fn serve_session<S, F, Fut>(stream: S, service: String, handler: F) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn(XhttpStream) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut conn = h2::server::handshake(stream)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: handshake: {e}")))?;
+    while let Some(accepted) = conn.accept().await {
+        let (req, respond) = match accepted {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let service = service.clone();
+        let handler = handler.clone();
+        tokio::spawn(async move {
+            handle_stream(req, respond, &service, handler).await;
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
