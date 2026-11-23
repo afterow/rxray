@@ -231,7 +231,7 @@ pub struct User {
     pub alter_id: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct StreamSettings {
     pub network: Option<String>,
     pub security: Option<String>,
@@ -249,6 +249,38 @@ pub struct StreamSettings {
     pub grpc_settings: Option<GrpcSettings>,
     #[serde(rename = "kcpSettings")]
     pub kcp_settings: Option<KcpSettings>,
+    #[serde(default)]
+    pub sockopt: Option<Sockopt>,
+}
+
+/// `streamSettings.sockopt`: socket-level knobs for outbound dials and inbound
+/// accepts. Unknown/unsupported values fall back to the default silently.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct Sockopt {
+    #[serde(default, rename = "tcpFastOpen")]
+    pub tcp_fast_open: Option<bool>,
+    #[serde(default, rename = "tcpKeepAlive")]
+    pub tcp_keep_alive: Option<bool>,
+    #[serde(default, rename = "tcpKeepAliveInterval")]
+    pub tcp_keep_alive_interval: Option<u32>,
+    #[serde(default, rename = "tcpKeepAliveIdle")]
+    pub tcp_keep_alive_idle: Option<u32>,
+    #[serde(default, rename = "tcpUserTimeout")]
+    pub tcp_user_timeout: Option<u32>,
+    #[serde(default, rename = "tcpMaxSeg")]
+    pub tcp_max_seg: Option<u32>,
+    #[serde(default)]
+    pub tcpcongestion: Option<String>,
+    #[serde(default)]
+    pub mark: Option<u32>,
+    #[serde(default)]
+    pub interface: Option<String>,
+    #[serde(default, rename = "acceptProxyProtocol")]
+    pub accept_proxy_protocol: Option<bool>,
+    #[serde(default, rename = "dialerProxy")]
+    pub dialer_proxy: Option<String>,
+    #[serde(default, rename = "domainStrategy")]
+    pub domain_strategy: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

@@ -26,6 +26,7 @@ mod route;
 mod mux;
 mod udp;
 mod xpadding;
+mod sockopt;
 mod http2;
 mod http3;
 mod grpc;
@@ -875,8 +876,14 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
     println!("rxray: trojan listening on {listen} ({security})");
+    let accept_proxy = inbound
+        .stream_settings
+        .as_ref()
+        .and_then(|s| s.sockopt.as_ref())
+        .and_then(|s| s.accept_proxy_protocol)
+        .unwrap_or(false);
     loop {
-        let (socket, _peer) = match listener.accept().await {
+        let (mut socket, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("rxray: trojan accept error: {e}");
@@ -884,6 +891,16 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
             }
         };
         socket.set_nodelay(true).ok();
+        if accept_proxy {
+            match sockopt::accept_proxy_header(&mut socket, true).await {
+                Ok(Some(real)) => eprintln!("rxray: trojan PROXY src {real} (peer {peer})"),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("rxray: trojan bad PROXY header from {peer}: {e}");
+                    continue;
+                }
+            }
+        }
         let passwords = passwords.clone();
         let params = params.clone();
         tokio::spawn(async move {
@@ -1004,6 +1021,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         xhttp_settings: None,
         grpc_settings: None,
         kcp_settings: None,
+        sockopt: None,
     };
     let ss = inbound.stream_settings.as_ref().unwrap_or(&default_ss);
     let tls_mode = matches!(ss.security.as_deref(), Some("tls"));
@@ -1192,9 +1210,15 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .map_err(|e| format!("bind {listen}: {e}"))?;
     println!("rxray: vless+reality listening on {listen}, fallback dest {dest}");
     let local = listener.local_addr().ok();
+    let accept_proxy = inbound
+        .stream_settings
+        .as_ref()
+        .and_then(|s| s.sockopt.as_ref())
+        .and_then(|s| s.accept_proxy_protocol)
+        .unwrap_or(false);
 
     loop {
-        let (socket, peer) = match listener.accept().await {
+        let (mut socket, peer) = match listener.accept().await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("rxray: accept error: {e}");
@@ -1202,6 +1226,16 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             }
         };
         socket.set_nodelay(true).ok();
+        if accept_proxy {
+            match sockopt::accept_proxy_header(&mut socket, true).await {
+                Ok(Some(real)) => eprintln!("rxray: vless PROXY src {real} (peer {peer})"),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("rxray: vless bad PROXY header from {peer}: {e}");
+                    continue;
+                }
+            }
+        }
         let params = params.clone();
         let users = users.clone();
         let xhttp_hub = xhttp_hub.clone();
@@ -1553,9 +1587,22 @@ fn tls_server_name(server: &str, ss: &StreamSettings) -> String {
         .unwrap_or_else(|| server.split(':').next().unwrap_or("localhost").to_string())
 }
 
+/// Split `host:port` (also `[v6]:port`) into its parts.
+fn split_host_port(addr: &str) -> io::Result<(&str, u16)> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        if let Some((host, port)) = rest.split_once("]:") {
+            return Ok((host, port.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("bad port in {addr}")))?));
+        }
+    }
+    addr.rsplit_once(':')
+        .map(|(h, p)| Ok((h, p.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("bad port in {addr}")))?)))
+        .unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad addr {addr}"))))
+}
+
 /// Dial TCP + TLS/REALITY, then complete the h2 handshake.
 async fn dial_h2_conn(server: &str, ss: &StreamSettings) -> io::Result<std::sync::Arc<http2::H2Conn>> {
-    let tcp = TcpStream::connect(server).await?;
+    let (host, port) = split_host_port(server)?;
+    let tcp = sockopt::dial_tcp(host, port, ss).await?;
     tcp.set_nodelay(true).ok();
     let security = ss.security.clone().unwrap_or_default();
     let server_name = tls_server_name(server, ss);
@@ -1820,7 +1867,8 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
     let tcp = if use_h3 || network == "kcp" {
         None
     } else {
-        let t = TcpStream::connect(server).await?;
+        let (host, port) = split_host_port(server)?;
+        let t = sockopt::dial_tcp(host, port, ss).await?;
         t.set_nodelay(true).ok();
         Some(t)
     };
@@ -2028,6 +2076,7 @@ async fn handle_udp(
         xhttp_settings: None,
         grpc_settings: None,
         kcp_settings: None,
+        sockopt: None,
     });
     let socket = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
     let local = socket.local_addr()?;
@@ -2250,6 +2299,7 @@ fn spawn_dokodemo_udp(
                     xhttp_settings: None,
                     grpc_settings: None,
                     kcp_settings: None,
+                    sockopt: None,
                 });
                 let mut st = match open_transport(&chosen.server, &ss).await {
                     Ok(st) => st,
@@ -2736,6 +2786,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         xhttp_settings: None,
         grpc_settings: None,
         kcp_settings: None,
+        sockopt: None,
     });
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if mux_enabled {
@@ -2832,9 +2883,10 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         return Ok(());
     }
     if let Some((addr, method, password)) = ss_server.as_ref() {
+        let (ss_host, ss_port) = split_host_port(addr)?;
         let mut tcp = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            TcpStream::connect(addr.as_str()),
+            sockopt::dial_tcp(ss_host, ss_port, &StreamSettings::default()),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("ss: {addr} timed out")))??;
