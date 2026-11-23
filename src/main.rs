@@ -460,7 +460,14 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
         if i.protocol == "masque" {
             let settings = i.settings.clone().unwrap_or_default();
             masque::MasqueServerSettings::from_in(&settings, i.stream_settings.as_ref())
-                .map_err(|e| format!("masque inbound: {e}"))?;
+                .map_err(|e| {
+                    // 官方 Build 期的三层包装：inbound config → inbound handler → MASQUE。
+                    let tag = i.tag.clone().unwrap_or_default();
+                    format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e}"
+                    )
+                })?;
         }
         // `tun` 没有端口概念（官方 Config 里也没有 port 字段）。
         if i.port == 0 && i.protocol != "tun" {
@@ -579,8 +586,12 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
 }
 
 fn load_checked(path: &str) -> Result<Config, String> {
-    let cfg = Config::load(path)?;
-    validate_config(&cfg)?;
+    // 官方 `-test` 的错误链是：
+    // `main: failed to load config files: [<path>] > infra/conf: …`
+    let cfg = Config::load(path)
+        .map_err(|e| format!("main: failed to load config files: [{path}] > {e}"))?;
+    validate_config(&cfg)
+        .map_err(|e| format!("main: failed to load config files: [{path}] > {e}"))?;
     Ok(cfg)
 }
 
