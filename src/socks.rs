@@ -10,6 +10,14 @@ pub struct Request {
 }
 
 pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Request)> {
+    accept_auth(listener, &[]).await
+}
+
+/// SOCKS5 accept with optional RFC 1929 username/password accounts.
+pub async fn accept_auth(
+    listener: &TcpListener,
+    auth: &[(String, String)],
+) -> io::Result<(TcpStream, Request)> {
     let (mut s, _) = listener.accept().await?;
     let mut hdr = [0u8; 2];
     s.read_exact(&mut hdr).await?;
@@ -19,11 +27,40 @@ pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Request)> 
     let n = hdr[1] as usize;
     let mut methods = vec![0u8; n];
     s.read_exact(&mut methods).await?;
-    if !methods.contains(&0) {
-        s.write_all(&[5, 0xff]).await?;
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "socks: no acceptable auth"));
+    if auth.is_empty() {
+        if !methods.contains(&0) {
+            s.write_all(&[5, 0xff]).await?;
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "socks: no acceptable auth"));
+        }
+        s.write_all(&[5, 0]).await?;
+    } else {
+        if !methods.contains(&2) {
+            // Tell the client we only take username/password.
+            s.write_all(&[5, 0x02]).await?;
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "socks: auth required"));
+        }
+        s.write_all(&[5, 2]).await?;
+        let mut ver = [0u8; 2];
+        s.read_exact(&mut ver).await?;
+        if ver[0] != 1 {
+            s.write_all(&[1, 1]).await?;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "socks: bad auth version"));
+        }
+        // RFC 1929: [VER=1][ULEN] then the user name.
+        let mut user = vec![0u8; ver[1] as usize];
+        s.read_exact(&mut user).await?;
+        let mut pl = [0u8; 1];
+        s.read_exact(&mut pl).await?;
+        let mut pass = vec![0u8; pl[0] as usize];
+        s.read_exact(&mut pass).await?;
+        let u = String::from_utf8_lossy(&user).to_string();
+        let pw = String::from_utf8_lossy(&pass).to_string();
+        if !auth.iter().any(|(eu, ep)| *eu == u && *ep == pw) {
+            s.write_all(&[1, 1]).await?;
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "socks: bad credentials"));
+        }
+        s.write_all(&[1, 0]).await?;
     }
-    s.write_all(&[5, 0]).await?;
     let mut req = [0u8; 4];
     s.read_exact(&mut req).await?;
     if req[0] != 5 || req[1] != 1 && req[1] != 3 {

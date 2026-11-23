@@ -321,16 +321,15 @@ async fn run() -> Result<(), String> {
             inflight: std::sync::atomic::AtomicUsize::new(0),
         }));
     }
-    if proxies.is_empty() {
-        return Err("no vless outbound in config".to_string());
-    }
+    // A config without vless outbounds is still valid (freedom-only, e.g. a
+    // redirect/blackhole box); proxy actions then fail per-connection.
     let freedom_tags: Vec<String> = cfg
         .outbounds
         .iter()
         .filter(|o| o.protocol == "freedom")
         .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
         .collect();
-    let default_tag = proxies[0].tag.clone();
+    let default_tag = proxies.first().map(|p| p.tag.clone()).unwrap_or_else(|| "direct".into());
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
     let inbound_tag = inbound.tag.clone().unwrap_or_else(|| "socks-in".to_string());
     // dns.servers: plain "1.1.1.1", "1.1.1.1:53", or objects carrying `address`.
@@ -364,8 +363,18 @@ async fn run() -> Result<(), String> {
         .and_then(|r| r.domain_strategy.clone())
         .unwrap_or_else(|| "AsIs".to_string());
 
+    let redirect = cfg
+        .outbounds
+        .iter()
+        .filter(|o| o.protocol == "freedom")
+        .find_map(|o| o.settings.as_ref().and_then(|s| s.redirect.clone()))
+        .and_then(|r| {
+            let (h, p) = r.rsplit_once(':')?;
+            Some((h.to_string(), p.parse::<u16>().ok()?))
+        });
     let ctx = std::sync::Arc::new(Ctx {
         proxies,
+        redirect,
         freedom_tags,
         default_tag,
         router,
@@ -385,10 +394,15 @@ async fn run() -> Result<(), String> {
                     .await
                     .map_err(|e| format!("bind {listen}: {e}"))?;
                 println!("rxray: socks5 listening on {listen}");
+                let accounts = inb
+                    .settings
+                    .as_ref()
+                    .map(|s| s.accounts.iter().map(|a| (a.user.clone(), a.pass.clone())).collect::<Vec<_>>())
+                    .unwrap_or_default();
                 let ctx = ctx.clone();
                 tasks.push(tokio::spawn(async move {
                     loop {
-                        match socks::accept(&l).await {
+                        match socks::accept_auth(&l, &accounts).await {
                             Ok((c, r)) => ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks, Vec::new()),
                             Err(e) => {
                                 if e.kind() != io::ErrorKind::PermissionDenied {
@@ -1565,7 +1579,7 @@ fn spawn_dokodemo_udp(
             if !sessions.contains_key(&peer) {
                 // dokodemo UDP runs in proxy mode: the fixed target is sent to
                 // the first vless outbound (routing rules still apply to TCP).
-                let p = ctx.proxies[0].clone();
+                let Some(p) = ctx.proxies.first().cloned() else { continue };
                 let chosen = p.pick();
                 let ss = p.ss.clone().unwrap_or(StreamSettings {
                     network: Some("tcp".into()),
@@ -1630,6 +1644,8 @@ enum Reply {
 /// Everything the per-connection dispatcher needs; shared by every inbound.
 struct Ctx {
     proxies: Vec<std::sync::Arc<ProxyOut>>,
+    /// freedom outbound `settings.redirect`: direct traffic goes there.
+    redirect: Option<(String, u16)>,
     freedom_tags: Vec<String>,
     default_tag: String,
     router: Option<std::sync::Arc<route::Router>>,
@@ -1647,7 +1663,10 @@ impl Ctx {
     /// Routing + domainStrategy, exactly as the SOCKS loop used to do inline.
     async fn resolve(&self, req: &mut socks::Request, inbound_tag: &str, network: &str) -> Target {
         let Some(r) = self.router.as_ref() else {
-            return Target::Proxy(self.proxies[0].clone());
+            return match self.proxies.first() {
+                Some(p) => Target::Proxy(p.clone()),
+                None => Target::Direct,
+            };
         };
         let mut action = r.route(&req.host, req.port, network, inbound_tag);
         let unmatched = matches!(&action, route::Action::Proxy(t) if t == &self.default_tag);
@@ -1684,6 +1703,9 @@ impl Ctx {
                 if cands.is_empty() {
                     cands = self.proxies.clone();
                 }
+                if cands.is_empty() {
+                    return Target::Direct;
+                }
                 let idx = if strategy == "leastLoad" {
                     cands
                         .iter()
@@ -1707,13 +1729,10 @@ impl Ctx {
                 if self.freedom_tags.iter().any(|t| t == &tag) {
                     Target::Direct
                 } else {
-                    Target::Proxy(
-                        self.proxies
-                            .iter()
-                            .find(|p| p.tag == tag)
-                            .cloned()
-                            .unwrap_or_else(|| self.proxies[0].clone()),
-                    )
+                    match self.proxies.iter().find(|p| p.tag == tag).cloned().or_else(|| self.proxies.first().cloned()) {
+                        Some(p) => Target::Proxy(p),
+                        None => Target::Direct,
+                    }
                 }
             }
         }
@@ -1753,6 +1772,11 @@ impl Ctx {
                 }
                 Target::Direct if udp => handle_udp_direct(&mut client).await,
                 Target::Direct => {
+                    let mut req = req;
+                    if let Some((host, port)) = ctx.redirect.clone() {
+                        req.host = host;
+                        req.port = port;
+                    }
                     handle_direct(&mut client, &req, &inbound_tag, reply, &prelude).await
                 }
                 Target::Proxy(p) => {

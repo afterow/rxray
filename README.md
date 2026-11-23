@@ -323,3 +323,12 @@ mux/UDP + SOCKS5 UDP ASSOCIATE）。
 
 测例 `testenv/configs/rx-client-dokodemo.json`：tcp 25445 → 公网 HTTP 目标（200），
 udp 25446 → UDP echo（PING OK）。
+
+## socks 认证与 freedom redirect
+
+- socks 入站读 `settings.accounts`（`user`/`pass`）启用 RFC 1929 用户名口令认证，无凭据/错凭据分别回 `0xFF`、`01 01`。
+- freedom 出站支持 `settings.redirect: "host:port"`：命中直连的流量改投该地址。
+- 只有 freedom 出站、没有 vless 的配置现在也能启动（直连/重定向盒子）。
+
+测例：`rx-client-socks-auth.json`（25447，u2/p2，好凭据 200、坏凭据拒绝）、
+`rx-client-freedom-redirect.json`（25448，任意目标都被重定向到 39181，200）。
