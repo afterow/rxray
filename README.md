@@ -33,6 +33,7 @@
 
 | XHTTP `xmux`（跨隧道连接复用） | ✅ h2 + h3 已实现 | — |
 | 路由 `routing.rules` + 多 vnext 轮询 | ✅ 已实现 | — |
+| DNS（`dns.servers` + `domainStrategy`） | ✅ IPIfNonMatch / UseIP 已实现 | — |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
@@ -165,6 +166,24 @@ TCP 走 `copy_bidirectional`、UDP ASSOCIATE 走每目标一条 connected UDP so
 
 未做：`balancerTag`（负载均衡器对象）与 `domainStrategy` 仅解析不生效；`observatory` 未做。
 
+
+### DNS 与 `domainStrategy`
+
+`dns.servers` 支持 `"1.1.1.1"`、`"1.1.1.1:53"` 与对象形式（取其 `address`）；`localhost` / `fakedns` /
+`https://` 等非 UDP 地址目前忽略。客户端内置一个最小 DNS 解析器（UDP、A/AAAA、压缩指针、TTL 缓存，4 s 超时）。
+
+`routing.domainStrategy`：
+
+- `AsIs`（默认）：只按原样域名匹配，不解析。
+- `IPIfNonMatch`：域名规则没命中时解析成 IP，再拿 IP 重跑一遍规则；命中 `direct` 时改用解析出的 IP 直连。
+- `IPOnDemand`：同上（本项目里与 `IPIfNonMatch` 行为一致）。
+- `UseIP` / `UseIPv4` / `UseIPv6`：规则仍不命中时，把发往代理的目标从域名换成解析出的 IP。
+
+实测：`route.test` 由测试 DNS 解析到本机公网 IP；`IPIfNonMatch` 下命中 `ip` 规则走直连（服务端日志无该请求），
+`UseIP` 下服务端日志显示 `accepted tcp:9.129.79.45:39182`，证明域名确实被换成了 IP。
+
+注意：官方 freedom 会拦掉 `127.0.0.1` 之类的目标（`target blocked by a finalrule`），所以直连测试必须用非回环地址。
+
 ### XHTTP `xmux`（h2 跨隧道连接复用）
 
 `xhttpSettings.xmux` 支持 `maxConcurrency`、`maxConnections`、`hMaxRequestTimes`、`hMaxReusableSecs`
@@ -277,7 +296,7 @@ cargo test                       # 8 个单元测试
 ## 路线
 
 1. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 splice 直通（功能对、只剩性能）。
-3. DNS、统计 API、`balancerTag` 负载均衡器对象。
+3. 统计 API、`balancerTag` 负载均衡器对象。
 4. 多 vnext / 负载均衡、统计 API、路由、DNS。
 5. 与 v2rayN 的适配器（`ECoreType.xrayRust`，`run -config {0}`），保留官方兜底。
 

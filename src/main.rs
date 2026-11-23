@@ -10,6 +10,7 @@ mod vision;
 mod ws;
 mod xhttp;
 mod kcp;
+mod dns;
 mod route;
 mod mux;
 mod udp;
@@ -112,6 +113,15 @@ async fn main() {
         eprintln!("rxray: {e}");
         std::process::exit(1);
     }
+}
+
+fn parse_dns_server(addr: &str) -> Option<dns::DnsServer> {
+    if addr.starts_with("localhost") || addr.starts_with("fakedns") || addr.starts_with("https://") || addr.starts_with("tcp://") {
+        return None;
+    }
+    let has_port = addr.rfind(':').map(|i| addr[i + 1..].parse::<u16>().is_ok()).unwrap_or(false);
+    let full = if has_port { addr.to_string() } else { format!("{addr}:53") };
+    full.parse().ok().map(|a| dns::DnsServer { addr: a })
 }
 
 struct VnextClient {
@@ -286,6 +296,27 @@ async fn run() -> Result<(), String> {
     let default_tag = proxies[0].tag.clone();
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
     let inbound_tag = inbound.tag.clone().unwrap_or_else(|| "socks-in".to_string());
+    // dns.servers: plain "1.1.1.1", "1.1.1.1:53", or objects carrying `address`.
+    let dns_servers: Vec<dns::DnsServer> = cfg
+        .dns
+        .as_ref()
+        .map(|d| {
+            d.servers
+                .iter()
+                .filter_map(|v| match v {
+                    serde_json::Value::String(s) => parse_dns_server(s),
+                    serde_json::Value::Object(o) => o.get("address").and_then(|a| a.as_str()).map(parse_dns_server).flatten(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let resolver = std::sync::Arc::new(dns::Resolver::new(dns_servers));
+    let domain_strategy = cfg
+        .routing
+        .as_ref()
+        .and_then(|r| r.domain_strategy.clone())
+        .unwrap_or_else(|| "AsIs".to_string());
 
     loop {
         let (mut client, req) = match socks::accept(&listener).await {
@@ -297,10 +328,39 @@ async fn run() -> Result<(), String> {
                 continue;
             }
         };
-        let action = match (&router, req.cmd) {
-            (Some(r), 3) => r.route(&req.host, req.port, "udp", &inbound_tag),
-            (Some(r), _) => r.route(&req.host, req.port, "tcp", &inbound_tag),
-            (None, _) => route::Action::Proxy(default_tag.clone()),
+        let mut req = req;
+        let network = if req.cmd == 3 { "udp" } else { "tcp" };
+        let action = match &router {
+            Some(r) => {
+                let mut action = r.route(&req.host, req.port, network, &inbound_tag);
+                let unmatched = matches!(&action, route::Action::Proxy(t) if t == &default_tag);
+                if unmatched
+                    && domain_strategy != "AsIs"
+                    && req.host.parse::<std::net::IpAddr>().is_err()
+                {
+                    if let Some(ips) = resolver.lookup(&req.host).await {
+                        if let Some(ip) = ips.first() {
+                            let by_ip = r.route(&ip.to_string(), req.port, network, &inbound_tag);
+                            if !matches!(&by_ip, route::Action::Proxy(t) if t == &default_tag) {
+                                if std::env::var_os("RXRAY_DBG").is_some() {
+                                    eprintln!("dns: {} -> {ip} matched a rule", req.host);
+                                }
+                                if matches!(by_ip, route::Action::Direct) {
+                                    // Direct needs a real address: there is no system resolver here.
+                                    req.host = ip.to_string();
+                                }
+                                action = by_ip;
+                            } else if domain_strategy.starts_with("UseIP") {
+                                // Hand the resolved address to the proxy instead of the name.
+                                req.host = ip.to_string();
+                                action = route::Action::Proxy(default_tag.clone());
+                            }
+                        }
+                    }
+                }
+                action
+            }
+            None => route::Action::Proxy(default_tag.clone()),
         };
         let udp_associate = req.cmd == 3;
         let target = match action {
@@ -989,64 +1049,98 @@ async fn open_xmux(
             && e.created.elapsed() < max_age
     };
 
-    let picked = {
-        let pool = xmux_pool().lock().await;
-        pool.get(&key).and_then(|list| list.iter().find(|e| usable(e)).cloned())
-    };
-
-    let entry = match picked {
-        Some(e) => {
-            if std::env::var_os("RXRAY_DBG").is_some() {
-                eprintln!("xmux: reuse session (active={}/{max_concurrency})", e.active.load(Ordering::SeqCst));
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let picked = picked_from(&key, &usable).await;
+        let entry = match picked {
+            Some(e) => {
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    eprintln!("xmux: reuse session (active={}/{max_concurrency})", e.active.load(Ordering::SeqCst));
+                }
+                e
             }
-            e
-        }
-        None => {
-            let create_guard = xmux_create_lock(&key).await;
-            let _held = create_guard.lock().await;
-            {
-                let pool = xmux_pool().lock().await;
-                if let Some(list) = pool.get(&key) {
-                    if let Some(e) = list.iter().find(|e| usable(e)) {
-                        if std::env::var_os("RXRAY_DBG").is_some() {
-                            eprintln!("xmux: reuse session (after create lock)");
+            None => {
+                let create_guard = xmux_create_lock(&key).await;
+                let _held = create_guard.lock().await;
+                if let Some(e) = picked_from(&key, &usable).await {
+                    if std::env::var_os("RXRAY_DBG").is_some() {
+                        eprintln!("xmux: reuse session (after create lock)");
+                    }
+                    match finish_xmux_tunnel(&e, xcfg, mode, session).await {
+                        Ok(t) => return Ok(t),
+                        Err(err) if attempt < 2 => {
+                            evict(&key, &e).await;
+                            continue;
                         }
-                        return finish_xmux_tunnel(&e, xcfg, mode, session).await;
+                        Err(err) => return Err(err),
                     }
                 }
-            }
-            let mut pool = xmux_pool().lock().await;
-            let full = pool
-                .get(&key)
-                .map(|list| max_connections > 0 && list.len() >= max_connections)
-                .unwrap_or(false);
-            if full {
-                let e = pool
+                let pool = xmux_pool().lock().await;
+                let full = pool
                     .get(&key)
-                    .and_then(|list| list.iter().min_by_key(|e| e.active.load(Ordering::SeqCst)).cloned())
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "xmux: empty pool"))?;
-                return finish_xmux_tunnel(&e, xcfg, mode, session).await;
+                    .map(|list| max_connections > 0 && list.len() >= max_connections)
+                    .unwrap_or(false);
+                if full {
+                    let e = pool
+                        .get(&key)
+                        .and_then(|list| list.iter().min_by_key(|e| e.active.load(Ordering::SeqCst)).cloned())
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "xmux: empty pool"))?;
+                    drop(pool);
+                    match finish_xmux_tunnel(&e, xcfg, mode, session).await {
+                        Ok(t) => return Ok(t),
+                        Err(err) if attempt < 2 => {
+                            evict(&key, &e).await;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                drop(pool);
+                let conn = spec.dial().await?;
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    eprintln!("xmux: new session");
+                }
+                let entry = std::sync::Arc::new(XmuxEntry {
+                    conn,
+                    active: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    created: std::time::Instant::now(),
+                });
+                let mut pool = xmux_pool().lock().await;
+                let list = pool.entry(key.clone()).or_default();
+                list.retain(|e| e.conn.alive());
+                list.push(std::sync::Arc::clone(&entry));
+                entry
             }
-            drop(pool);
-            let conn = spec.dial().await?;
-            if std::env::var_os("RXRAY_DBG").is_some() {
-                eprintln!("xmux: new session");
+        };
+        match finish_xmux_tunnel(&entry, xcfg, mode, session).await {
+            Ok(t) => return Ok(t),
+            Err(err) if attempt < 2 => {
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    eprintln!("xmux: pooled session unusable ({err}), retrying");
+                }
+                evict(&key, &entry).await;
+                continue;
             }
-            let entry = std::sync::Arc::new(XmuxEntry {
-                conn,
-                active: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                created: std::time::Instant::now(),
-            });
-            let mut pool = xmux_pool().lock().await;
-            let list = pool.entry(key).or_default();
-            list.retain(|e| e.conn.alive());
-            list.push(std::sync::Arc::clone(&entry));
-            entry
+            Err(err) => return Err(err),
         }
-    };
+    }
+}
 
-    finish_xmux_tunnel(&entry, xcfg, mode, session).await
+async fn picked_from(
+    key: &str,
+    usable: &(impl Fn(&std::sync::Arc<XmuxEntry>) -> bool + Sync),
+) -> Option<std::sync::Arc<XmuxEntry>> {
+    let pool = xmux_pool().lock().await;
+    pool.get(key).and_then(|list| list.iter().find(|e| usable(e)).cloned())
+}
+
+async fn evict(key: &str, entry: &std::sync::Arc<XmuxEntry>) {
+    let mut pool = xmux_pool().lock().await;
+    if let Some(list) = pool.get_mut(key) {
+        list.retain(|e| !std::sync::Arc::ptr_eq(e, entry));
+    }
 }
 
 async fn finish_xmux_tunnel(
@@ -1409,7 +1503,7 @@ async fn handle(
     });
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if std::env::var_os("RXRAY_DBG").is_some() {
-        eprintln!("CDBG writing vless request");
+        eprintln!("CDBG writing vless request to {}:{}", req.host, req.port);
     }
     if mux_enabled {
         // xray's mux: one worker connection carries up to `concurrency` sessions.
