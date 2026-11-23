@@ -4,6 +4,7 @@
 set -u
 cd "$(dirname "$0")/.."
 BIN=./target/debug/rxray
+export PATH=/home/user/.cargo/bin:$PATH
 CFG_DIR=$(mktemp -d)
 HOST_IP=$(ip -4 addr | grep -oP 'inet \K\d+(\.\d+){3}' | grep -v '^127\.' | head -1)
 
@@ -47,17 +48,30 @@ while True:
     d,a=s.recvfrom(65535); s.sendto(d,a)
 " > /dev/null 2>&1 < /dev/null &
 ECHO_PID=$!
+python3 -c "
+import socket,threading
+srv=socket.socket();srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);srv.bind(('0.0.0.0',39398));srv.listen(8)
+def h(c):
+    while True:
+        d=c.recv(65535)
+        if not d: break
+        c.sendall(d)
+    c.close()
+while True:
+    c,_=srv.accept();threading.Thread(target=h,args=(c,),daemon=True).start()
+" > /dev/null 2>&1 < /dev/null &
+TCP_ECHO_PID=$!
 sleep 0.4
 
-MASQUE_H2_PROBE=127.0.0.1:39400 MASQUE_H2_ECHO="$HOST_IP:39399" \
+MASQUE_H2_PROBE=127.0.0.1:39400 MASQUE_H2_ECHO="$HOST_IP:39399" MASQUE_H2_TCP_ECHO="$HOST_IP:39398" \
   timeout 90 cargo test dial_self_inbound -- --ignored --nocapture > "$CFG_DIR/dial.log" 2>&1
 RC=$?
-grep -E "assigned:|routes:|echo ok|panicked|test result" "$CFG_DIR/dial.log" | sed 's/^/  /'
+grep -E "assigned:|routes:|echo ok|syn-ack|panicked|test result" "$CFG_DIR/dial.log" | sed 's/^/  /'
 
-kill $SERVER_PID $ECHO_PID 2>/dev/null
+kill $SERVER_PID $ECHO_PID $TCP_ECHO_PID 2>/dev/null
 wait 2>/dev/null
 if [ "$RC" -eq 0 ]; then
-  echo "[PASS] 9-6c 入站验收通过（分配 + 路由 + UDP 回显）"
+  echo "[PASS] 9-6c 入站验收通过（分配 + 路由 + UDP 回显 + TCP 回显）"
 else
   echo "[FAIL] 见 $CFG_DIR/dial.log"; grep -a "datagram" "$CFG_DIR/run.log" | tail -3
 fi

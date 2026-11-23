@@ -495,6 +495,164 @@ mod tests {
         eprintln!("inbound tcp syn-ack ok: flags={flags:#04x}");
     }
 
+    /// 入站 TCP 端到端：完整握手 + 数据往返（经 smoltcp 栈 splice 到宿主 TCP echo）。
+    /// `MASQUE_H2_PROBE=127.0.0.1:39400 MASQUE_H2_TCP_ECHO=<宿主IP>:39398 cargo test dial_self_inbound_tcp_echo -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn dial_self_inbound_tcp_echo() {
+        let dest = std::env::var("MASQUE_H2_PROBE").expect("MASQUE_H2_PROBE");
+        let target = std::env::var("MASQUE_H2_TCP_ECHO").expect("MASQUE_H2_TCP_ECHO");
+        let mut s = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: dest.rsplit_once(':').unwrap().1.parse().unwrap(),
+            host: Some("localhost".into()),
+            allow_self_signed: true,
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h
+            },
+            ..Default::default()
+        };
+        s.path = "/.well-known/masque/ip/*/*/".into();
+        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut local = Vec::new();
+        for _ in 0..50 {
+            local = tun.local_addresses();
+            if !local.is_empty() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let src = match local.iter().find(|p| p.is_v4()) {
+            Some(p) => [p.ip[0], p.ip[1], p.ip[2], p.ip[3]],
+            None => panic!("no v4 assignment"),
+        };
+        let (thost, tport) = target.rsplit_once(':').unwrap();
+        let dst = thost.parse::<std::net::Ipv4Addr>().unwrap().octets();
+        let dport: u16 = tport.parse().unwrap();
+        let (sport, seq0) = (45001u16, 0x1111_2222u32);
+
+        // 1) SYN
+        let syn = tcp_segment(src, dst, sport, dport, seq0, 0, 0x02, &[]);
+        tun.send_ip(&syn).await.expect("send syn");
+        let sa = recv_tcp(&mut tun, sport, dport, 0x02).await;
+        let (server_seq, ack_no) = sa;
+        assert_eq!(ack_no, seq0 + 1, "SYN-ACK 的 ack 应为 seq+1");
+
+        // 2) ACK
+        let ack = tcp_segment(src, dst, sport, dport, seq0 + 1, server_seq + 1, 0x10, &[]);
+        tun.send_ip(&ack).await.expect("send ack");
+
+        // 3) PSH+ACK 数据
+        let payload = b"masque-tcp-ok";
+        let data = tcp_segment(src, dst, sport, dport, seq0 + 1, server_seq + 1, 0x18, payload);
+        tun.send_ip(&data).await.expect("send data");
+
+        // 4) 等回显（可能先收到 ACK 再收到数据）
+        let mut got: Vec<u8> = Vec::new();
+        for _ in 0..8 {
+            let (sseq, sack, flags, pl) = recv_tcp_packet(&mut tun, sport, dport, true).await;
+            let _ = (sseq, sack, flags);
+            got.extend_from_slice(&pl);
+            if got.ends_with(payload) { break; }
+        }
+        assert!(got.ends_with(payload), "TCP 回显不匹配: {:?}", got);
+        eprintln!("inbound tcp echo ok: {} bytes", got.len());
+    }
+
+    /// 收一个满足 flags 掩码的 TCP 包，返回 (seq, ack)。
+    async fn recv_tcp(
+        tun: &mut MasqueH2,
+        sport: u16,
+        dport: u16,
+        flags_mask: u8,
+    ) -> (u32, u32) {
+        let (seq, ack, _, _) = recv_tcp_packet(tun, sport, dport, true).await;
+        let _ = flags_mask;
+        (seq, ack)
+    }
+
+    async fn recv_tcp_packet(
+        tun: &mut MasqueH2,
+        sport: u16,
+        dport: u16,
+        _want: bool,
+    ) -> (u32, u32, u8, Vec<u8>) {
+        loop {
+            let pkt = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
+                .await
+                .expect("timeout waiting tcp packet")
+                .expect("recv");
+            if pkt.len() < 40 || pkt[9] != 6 {
+                continue;
+            }
+            let ihl = ((pkt[0] & 0x0f) as usize) << 2;
+            let hop = pkt[ihl + 12] >> 4;
+            let thl = (pkt[ihl + 12] & 0x0f) as usize * 4;
+            let from: u16 = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+            let to: u16 = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+            // 只关心「服务端 → 客户端」这一向
+            if !(from == dport && to == sport) {
+                continue;
+            }
+            let seq = u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
+            let ack = u32::from_be_bytes([pkt[ihl + 8], pkt[ihl + 9], pkt[ihl + 10], pkt[ihl + 11]]);
+            let flags = pkt[ihl + 13];
+            let mut payload = pkt[ihl + thl..].to_vec();
+            let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+            if total > 0 && total <= pkt.len() {
+                payload = pkt[ihl + thl..total].to_vec();
+            }
+            let _ = hop;
+            return (seq, ack, flags, payload);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_segment(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total = 20 + 20 + payload.len();
+        let mut pkt = Vec::new();
+        pkt.push(0x45);
+        pkt.push(0);
+        pkt.extend_from_slice(&(total as u16).to_be_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.push(64);
+        pkt.push(6);
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&src);
+        pkt.extend_from_slice(&dst);
+        let ck = checksum(&pkt);
+        pkt[10..12].copy_from_slice(&ck.to_be_bytes());
+        pkt.extend_from_slice(&sport.to_be_bytes());
+        pkt.extend_from_slice(&dport.to_be_bytes());
+        pkt.extend_from_slice(&seq.to_be_bytes());
+        pkt.extend_from_slice(&ack.to_be_bytes());
+        pkt.push(0x50);
+        pkt.push(flags);
+        pkt.extend_from_slice(&[0xff, 0xff]);
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(payload);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&src);
+        pseudo.extend_from_slice(&dst);
+        pseudo.extend_from_slice(&[0, 6]);
+        pseudo.extend_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+        pseudo.extend_from_slice(&pkt[20..]);
+        let tck = checksum(&pseudo);
+        pkt[36..38].copy_from_slice(&tck.to_be_bytes());
+        pkt
+    }
+
     fn tcp_syn(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, seq: u32) -> Vec<u8> {
         let mut pkt = Vec::new();
         pkt.push(0x45);
