@@ -95,6 +95,9 @@ pub struct Inbound {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct InSettings {
+    /// VLESS inbound TLS fallback: non-VLESS TLS clients are relayed here.
+    #[serde(default)]
+    pub fallbacks: Vec<Fallback>,
     /// shadowsocks inbound: cipher name (`method`) and `password`.
     #[serde(default)]
     pub method: Option<String>,
@@ -155,6 +158,19 @@ pub struct OutSettings {
     /// freedom outbound: send all direct traffic to this `host:port` instead.
     #[serde(default)]
     pub redirect: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct Fallback {
+    pub dest: String,
+    #[serde(default)]
+    pub xver: u8,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub alpn: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

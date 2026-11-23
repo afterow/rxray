@@ -858,6 +858,11 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .iter()
         .filter_map(|s| hex::decode(s).ok())
         .collect();
+    let fallbacks = inbound
+        .settings
+        .as_ref()
+        .map(|s| s.fallbacks.clone())
+        .unwrap_or_default();
     let cert = Arc::new(crate::cert::RealityCert::generate()?);
     let params = Arc::new(tls13_server::RealityServerParams {
         private_key,
@@ -981,6 +986,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
     println!("rxray: vless+reality listening on {listen}, fallback dest {dest}");
+    let local = listener.local_addr().ok();
 
     loop {
         let (socket, peer) = match listener.accept().await {
@@ -994,6 +1000,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         let params = params.clone();
         let users = users.clone();
         let xhttp_hub = xhttp_hub.clone();
+        let fallbacks = fallbacks.clone();
         tokio::spawn(async move {
             if params.plain {
                 if params.xhttp {
@@ -1169,7 +1176,15 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         }
                         return;
                     }
-                    if let Err(e) = vless_server::serve(stream, &users).await {
+                    if let Err(e) = vless_server::serve_with_fallback(
+                        stream,
+                        &users,
+                        &fallbacks,
+                        Some(peer),
+                        local,
+                    )
+                    .await
+                    {
                         eprintln!("rxray: vless error from {peer}: {e}");
                     }
                 }

@@ -1,0 +1,46 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "vless-in",
+      "listen": "127.0.0.1",
+      "port": 24667,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+            "flow": ""
+          }
+        ],
+        "fallbacks": [
+          {
+            "dest": "127.0.0.1:39181",
+            "xver": 0
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "certificates": [
+            {
+              "certificateFile": "/home/user/rxray/testenv/certs/h3.crt",
+              "keyFile": "/home/user/rxray/testenv/certs/h3.key"
+            }
+          ],
+          "serverName": "localhost"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom"
+    }
+  ]
+}

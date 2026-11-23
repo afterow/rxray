@@ -20,7 +20,7 @@ fn parse_uuid(users: &[[u8; 16]], id: &[u8]) -> bool {
     users.iter().any(|u| u[..] == id[..])
 }
 
-pub async fn read_request<S: AsyncRead + AsyncWrite + Unpin>(
+pub async fn read_request<S: AsyncRead + Unpin>(
     stream: &mut S,
     users: &[[u8; 16]],
 ) -> io::Result<Request> {
@@ -184,6 +184,115 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
     let mut stream = stream;
     let req = read_request(&mut stream, users).await?;
+    handle_request(stream, req).await
+}
+
+/// A VLESS inbound with `settings.fallbacks`: a plain TLS client that speaks
+/// anything other than VLESS is relayed to `fallbacks[0].dest` instead of
+/// being dropped.
+pub async fn serve_with_fallback<S>(
+    mut stream: S,
+    users: &[[u8; 16]],
+    fallbacks: &[crate::config::Fallback],
+    peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(fb) = fallbacks.first() else {
+        return serve(stream, users).await;
+    };
+    let mut tee = Tee { inner: &mut stream, log: Vec::new() };
+    match read_request(&mut tee, users).await {
+        Ok(req) => {
+            let captured = std::mem::take(&mut tee.log);
+            drop(tee);
+            if std::env::var_os("RXRAY_DBG").is_some() {
+                eprintln!("SDBG vless ok after {} fallback probe bytes", captured.len());
+            }
+            handle_request(stream, req).await
+        }
+        Err(e) => {
+            let captured = tee.log.clone();
+            drop(tee);
+            if std::env::var_os("RXRAY_DBG").is_some() {
+                eprintln!("SDBG fallback -> {} ({e})", fb.dest);
+            }
+            fallback_forward(stream, fb, &captured, peer, local).await
+        }
+    }
+}
+
+struct Tee<'a, S> {
+    inner: &'a mut S,
+    log: Vec<u8>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Tee<'_, S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match std::pin::Pin::new(&mut *self.inner).poll_read(cx, buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                let after = buf.filled().len();
+                self.log.extend_from_slice(&buf.filled()[before..after]);
+                std::task::Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+async fn fallback_forward<S>(
+    mut stream: S,
+    fb: &crate::config::Fallback,
+    captured: &[u8],
+    peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut upstream = tokio::net::TcpStream::connect(fb.dest.as_str()).await?;
+    match fb.xver {
+        0 => {}
+        1 => {
+            // PROXY protocol v1
+            let (src, dst) = match (peer, local) {
+                (Some(p), Some(l)) => (p.to_string(), l.to_string()),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "fallback xver=1 needs peer/local addresses",
+                    ))
+                }
+            };
+            let line = format!("PROXY TCP4 {src} {dst}
+");
+            upstream.write_all(line.as_bytes()).await?;
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("fallback xver={other} not implemented"),
+            ))
+        }
+    }
+    if !captured.is_empty() {
+        upstream.write_all(captured).await?;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    Ok(())
+}
+
+async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut stream: S,
+    req: Request,
+) -> io::Result<()> {
     // `flow: xtls-rprx-vision` pads the first payload blocks (and prefixes the
     // user UUID once); decode the uplink. Our downlink stays raw, which an
     // official vision client passes straight through.
