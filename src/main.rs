@@ -10,7 +10,9 @@ mod vision;
 mod ws;
 mod xhttp;
 mod kcp;
+mod api;
 mod dns;
+mod stats;
 mod route;
 mod mux;
 mod udp;
@@ -151,13 +153,15 @@ impl ProxyOut {
 }
 
 /// `direct` / freedom action: relay the socks stream straight to the target.
-async fn handle_direct(client: &mut TcpStream, req: &socks::Request) -> io::Result<()> {
+async fn handle_direct(client: &mut TcpStream, req: &socks::Request, inbound_tag: &str) -> io::Result<()> {
     let addr = format!("{}:{}", req.host, req.port);
     let mut up = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr} timed out")))??;
     socks::reply_ok(client).await?;
-    tokio::io::copy_bidirectional(client, &mut up).await?;
+    let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut up).await?;
+    stats::add_inbound(inbound_tag, up_bytes, down_bytes);
+    stats::add_outbound("direct", up_bytes, down_bytes);
     Ok(())
 }
 
@@ -312,6 +316,15 @@ async fn run() -> Result<(), String> {
         })
         .unwrap_or_default();
     let resolver = std::sync::Arc::new(dns::Resolver::new(dns_servers));
+    if let Some(api) = cfg.api.as_ref() {
+        if let Some(listen) = api.listen.clone() {
+            tokio::spawn(async move {
+                if let Err(e) = api::serve(&listen).await {
+                    eprintln!("rxray: stats api: {e}");
+                }
+            });
+        }
+    }
     let domain_strategy = cfg
         .routing
         .as_ref()
@@ -399,7 +412,7 @@ async fn run() -> Result<(), String> {
                 None if udp_associate => {
                     handle_udp_direct(&mut client).await
                 }
-                None => handle_direct(&mut client, &req).await,
+                None => handle_direct(&mut client, &req, &inbound_tag).await,
                 Some(p) => {
                     let chosen = p.pick();
                     let _ = inbound_tag;
@@ -415,6 +428,8 @@ async fn run() -> Result<(), String> {
                             p.ss.clone(),
                             p.mux_enabled,
                             p.mux_concurrency,
+                            &inbound_tag,
+                            &p.tag,
                         )
                         .await
                     }
@@ -1489,6 +1504,8 @@ async fn handle(
     ss: Option<StreamSettings>,
     mux_enabled: bool,
     mux_concurrency: usize,
+    inbound_tag: &str,
+    outbound_tag: &str,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         network: Some("tcp".into()),
@@ -1563,6 +1580,10 @@ async fn handle(
         }
     };
     let (up, down) = tokio::join!(up, down);
+    let up_bytes = up.as_ref().copied().unwrap_or(0);
+    let down_bytes = down.as_ref().copied().unwrap_or(0);
+    stats::add_inbound(inbound_tag, up_bytes, down_bytes);
+    stats::add_outbound(outbound_tag, up_bytes, down_bytes);
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("CDBG copies ended: up={up:?} down={down:?}");
     }

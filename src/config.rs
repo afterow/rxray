@@ -11,6 +11,18 @@ pub struct Config {
     pub routing: Option<RoutingSettings>,
     #[serde(default)]
     pub dns: Option<DnsSettings>,
+    #[serde(default)]
+    pub api: Option<ApiSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct ApiSettings {
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub services: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
