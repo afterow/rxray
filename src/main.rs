@@ -27,6 +27,7 @@ mod mux;
 mod udp;
 mod xpadding;
 mod sockopt;
+mod finalrule;
 mod http2;
 mod http3;
 mod grpc;
@@ -291,7 +292,11 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 }
 
 /// Direct-mode UDP: real UDP sockets straight to each target, no proxy hop.
-async fn handle_udp_direct(client: &mut TcpStream) -> io::Result<()> {
+async fn handle_udp_direct(
+    ctx: &Ctx,
+    client: &mut TcpStream,
+    inbound_tag: &str,
+) -> io::Result<()> {
     use std::collections::HashMap;
     use std::sync::Arc;
     let socks_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
@@ -317,6 +322,19 @@ async fn handle_udp_direct(client: &mut TcpStream) -> io::Result<()> {
                     let target = format!("{host}:{port}");
                     let Ok(resolved) = tokio::net::lookup_host(&target).await else { continue };
                     let Some(addr) = resolved.into_iter().next() else { continue };
+                    // freedom finalRules / default private-IP policy also cover
+                    // relayed UDP: drop the packet instead of dialing the target.
+                    if let Some(d) = ctx.final_rules.decide("udp", port, &[addr.ip()]) {
+                        if matches!(d.action, crate::finalrule::Action::Block) {
+                            eprintln!("rxray: freedom finalRules block udp {addr} (explicit rule)");
+                            continue;
+                        }
+                    } else if ctx.proxy_inbound_tags.iter().any(|t| t == inbound_tag)
+                        && crate::finalrule::default_blocked(addr.ip())
+                    {
+                        eprintln!("rxray: freedom finalRules block udp {addr} (default private-ip policy)");
+                        continue;
+                    }
                     let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else { continue };
                     if sock.connect(addr).await.is_err() { continue; }
                     let sock = Arc::new(sock);
@@ -494,6 +512,32 @@ async fn run() -> Result<(), String> {
         })
         .unwrap_or_default();
     let resolver = std::sync::Arc::new(dns::Resolver::new(dns_servers));
+    // freedom `finalRules` see the same order as the config, merged across
+    // freedom outbounds (routing keeps no per-outbound tag for `direct` here).
+    let final_rules = finalrule::RuleSet::from_config(
+        &cfg.outbounds
+            .iter()
+            .filter(|o| o.protocol == "freedom")
+            .flat_map(|o| {
+                o.settings
+                    .as_ref()
+                    .and_then(|s| s.final_rules.clone())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>(),
+    );
+    // The default "block private/reserved IPs" policy applies to proxy inbounds.
+    let proxy_inbound_tags: Vec<String> = cfg
+        .inbounds
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.protocol.as_str(),
+                "vless" | "vmess" | "trojan" | "shadowsocks" | "wireguard" | "hysteria"
+            )
+        })
+        .map(|i| i.tag.clone().unwrap_or_else(|| format!("{}-in", i.protocol)))
+        .collect();
     if let Some(api) = cfg.api.as_ref() {
         if let Some(listen) = api.listen.clone() {
             tokio::spawn(async move {
@@ -572,6 +616,8 @@ async fn run() -> Result<(), String> {
         router,
         resolver,
         domain_strategy,
+        final_rules,
+        proxy_inbound_tags,
     });
 
     // One listener per inbound; both socks and http share the same dispatcher.
@@ -946,6 +992,12 @@ async fn dispatch_stream<C>(
     let target = ctx.resolve(&mut req, &inbound_tag, "tcp").await;
     let res = match target {
         Target::Block => Ok(()),
+        // freedom `finalRules` refused this target: hold the tunnel idle (xray's
+        // blackhole) then close without answering the client.
+        Target::BlockDelay(d) => {
+            tokio::time::sleep(d).await;
+            Ok(())
+        }
         Target::Direct => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
@@ -1001,6 +1053,20 @@ where
 }
 
 async fn run_server(cfg: &Config) -> Result<(), String> {
+    // Server relay paths dial directly, so freedom `finalRules` and the default
+    // private-IP policy are installed once for the whole process.
+    let rules = cfg
+        .outbounds
+        .iter()
+        .filter(|o| o.protocol == "freedom")
+        .flat_map(|o| {
+            o.settings
+                .as_ref()
+                .and_then(|s| s.final_rules.clone())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>();
+    finalrule::install(finalrule::RuleSet::from_config(&rules), true);
     if let Some(inbound) = cfg.trojan_inbound() {
         return run_trojan_server(cfg, inbound).await;
     }
@@ -2363,6 +2429,11 @@ struct Ctx {
     router: Option<std::sync::Arc<route::Router>>,
     resolver: std::sync::Arc<dns::Resolver>,
     domain_strategy: String,
+    /// freedom `settings.finalRules`, merged over every freedom outbound.
+    final_rules: finalrule::RuleSet,
+    /// Inbound tags whose protocol is a proxy (vless/vmess/trojan/ss/…);
+    /// freedom's default policy only blocks private IPs for these.
+    proxy_inbound_tags: Vec<String>,
 }
 
 /// Map a misc outbound to a dispatch target. Loopback re-enters routing under
@@ -2386,6 +2457,8 @@ async fn target_of_misc(
 
 enum Target {
     Block,
+    /// Refused by freedom `finalRules`; stays open for `blockDelay` like xray.
+    BlockDelay(std::time::Duration),
     Direct,
     Proxy(std::sync::Arc<ProxyOut>),
     Misc(MiscOutbound),
@@ -2428,12 +2501,16 @@ impl Ctx {
                     return Target::Proxy(p.clone());
                 }
                 if self.freedom_tags.iter().any(|t| t == tag) {
-                    return Target::Direct;
+                    let (h, p) = (req.host.clone(), req.port);
+                    return self.direct_target(&h, p, network, inbound_tag).await;
                 }
             }
             return match self.proxies.first() {
                 Some(p) => Target::Proxy(p.clone()),
-                None => Target::Direct,
+                None => {
+                    let (h, p) = (req.host.clone(), req.port);
+                    self.direct_target(&h, p, network, inbound_tag).await
+                }
             };
         };
         let mut action = r.route(&req.host, req.port, network, inbound_tag);
@@ -2456,7 +2533,10 @@ impl Ctx {
         }
         match action {
             route::Action::Block => Target::Block,
-            route::Action::Direct => Target::Direct,
+            route::Action::Direct => {
+                let (h, p) = (req.host.clone(), req.port);
+                self.direct_target(&h, p, network, inbound_tag).await
+            }
             route::Action::Balancer(name) => {
                 let (selector, strategy) = r.balancer_candidates(&name);
                 let mut cands: Vec<std::sync::Arc<ProxyOut>> = self
@@ -2469,7 +2549,8 @@ impl Ctx {
                     cands = self.proxies.clone();
                 }
                 if cands.is_empty() {
-                    return Target::Direct;
+                    let (h, p) = (req.host.clone(), req.port);
+                    return self.direct_target(&h, p, network, inbound_tag).await;
                 }
                 let idx = if strategy == "leastLoad" {
                     cands
@@ -2488,16 +2569,61 @@ impl Ctx {
                     return target_of_misc(self, m, req, network, depth).await;
                 }
                 if self.freedom_tags.iter().any(|t| t == &tag) {
-                    Target::Direct
+                    let (h, p) = (req.host.clone(), req.port);
+                    self.direct_target(&h, p, network, inbound_tag).await
                 } else {
                     match self.proxies.iter().find(|p| p.tag == tag).cloned().or_else(|| self.proxies.first().cloned()) {
                         Some(p) => Target::Proxy(p),
-                        None => Target::Direct,
+                        None => {
+                            let (h, p) = (req.host.clone(), req.port);
+                            self.direct_target(&h, p, network, inbound_tag).await
+                        }
                     }
                 }
             }
         }
     })
+    }
+
+    /// Resolve a direct target for `finalRules`; `None` means "not resolved",
+    /// in which case only literal IPs can be matched (official behaviour when
+    /// `sockopt.domainStrategy` is AsIs).
+    async fn screen_ips(&self, host: &str) -> Option<Vec<std::net::IpAddr>> {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return Some(vec![ip]);
+        }
+        if self.domain_strategy != "AsIs" {
+            self.resolver.lookup(host).await
+        } else {
+            None
+        }
+    }
+
+    /// Apply freedom `finalRules` and the built-in private-IP policy to a
+    /// direct target, returning `Target::BlockDelay` when it must be dropped.
+    async fn direct_target(&self, host: &str, port: u16, network: &str, inbound_tag: &str) -> Target {
+        let Some(ips) = self.screen_ips(host).await else {
+            return Target::Direct;
+        };
+        if let Some(d) = self.final_rules.decide(network, port, &ips) {
+            return match d.action {
+                finalrule::Action::Allow => Target::Direct,
+                finalrule::Action::Block => {
+                    eprintln!(
+                        "rxray: freedom finalRules block {host}:{port} (explicit rule, delay {}s)",
+                        d.delay.as_secs()
+                    );
+                    Target::BlockDelay(d.delay)
+                }
+            };
+        }
+        if self.proxy_inbound_tags.iter().any(|t| t == inbound_tag)
+            && ips.iter().any(|ip| finalrule::default_blocked(*ip))
+        {
+            eprintln!("rxray: freedom finalRules block {host}:{port} (default private-ip policy)");
+            return Target::BlockDelay(std::time::Duration::from_secs(60));
+        }
+        Target::Direct
     }
 
     fn spawn_dispatch(
@@ -2520,7 +2646,13 @@ impl Ctx {
                     let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
                     return;
                 }
-                Target::Direct if udp => handle_udp_direct(&mut client).await,
+                Target::BlockDelay(d) => {
+                    // Spirit of xray's `blockDelay`: keep the connection open,
+                    // send nothing, close after the delay.
+                    tokio::time::sleep(d).await;
+                    return;
+                }
+                Target::Direct if udp => handle_udp_direct(&ctx, &mut client, &inbound_tag).await,
                 Target::Direct => {
                     let mut req = req;
                     if let Some((host, port)) = ctx.redirect.clone() {

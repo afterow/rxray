@@ -8,7 +8,7 @@ BIN=./bin/xray
 RX=../target/debug/rxray
 launch() { local name=$1; shift; nohup "$@" >"logs/$name.log" 2>&1 & }
 stopall() {
-  fuser -k 24443/tcp 24449/tcp 24444/tcp 24549/tcp 24643/tcp 24644/tcp 24555/tcp 24655/tcp 24560/tcp 24561/tcp 24445/tcp 24446/tcp 24645/tcp 24563/tcp 24564/tcp 24447/tcp 24448/tcp 24647/tcp 24565/tcp 24566/tcp 24453/tcp 24653/tcp 24573/tcp 24574/tcp 24579/tcp 24454/tcp 24654/tcp 24580/tcp 24581/tcp 24582/tcp 24583/tcp 24584/tcp 24585/tcp 24586/tcp 24587/tcp 24588/tcp 24589/tcp 24590/tcp 24591/tcp 24457/tcp 24657/tcp 24458/tcp 24658/tcp 24459/tcp 24659/tcp 24592/tcp 24593/tcp 24594/tcp 24460/tcp 24660/tcp 24595/tcp 24596/tcp 24597/tcp 24464/tcp 24609/tcp 25405/tcp 25406/tcp 24465/tcp 24611/tcp 25407/tcp 25408/tcp 25413/tcp 24612/tcp 25414/tcp 24613/tcp 25420/udp 25421/udp 24620/tcp 24621/tcp 25430/tcp 25431/tcp 24630/tcp 24631/tcp 25432/tcp 25433/tcp 24633/tcp 24632/udp 25434/tcp 25435/tcp 24636/tcp 24635/tcp 25436/tcp 25437/tcp 24638/tcp 24637/tcp 25440/tcp 25441/tcp 25442/tcp 25443/tcp 25444/tcp 25445/tcp 25446/udp 25447/tcp 25448/tcp 25449/tcp 24660/tcp 24661/tcp 24680/tcp 24722/tcp 24721/tcp 25545/tcp 25450/tcp 25451/tcp 24662/tcp 25452/tcp 25453/tcp 24663/tcp 24664/tcp 24665/tcp 24666/tcp 25454/tcp 25455/tcp 25456/tcp 25457/tcp 25458/tcp 24667/tcp 24700/tcp 24701/tcp 24702/tcp 24703/tcp 24704/tcp 24705/tcp 25510/tcp 25511/tcp 25512/tcp 25513/tcp 25514/tcp 25515/tcp 24710/tcp 24711/tcp 24713/tcp 24714/tcp 24715/tcp 24716/tcp 25520/tcp 25521/tcp 25522/tcp 25523/tcp 25524/tcp 25525/tcp 25459/tcp 24677/tcp 24678/tcp 25530/tcp 25531/tcp 25532/tcp 25533/tcp 25534/tcp 25536/tcp 25540/tcp 25541/tcp 25542/tcp 24670/tcp 24671/tcp 24672/tcp 24673/tcp 24674/tcp 25470/tcp 25471/tcp 25472/tcp 25473/tcp 25474/tcp 25475/tcp 25476/tcp 10089/tcp 10086/tcp 10087/tcp 10088/tcp 39191/udp 24461/tcp 25301/tcp 24601/tcp 24603/tcp 25303/tcp 25304/tcp 24462/udp 24463/udp 25401/udp 25402/udp 24605/tcp 24607/tcp 25403/tcp 25404/tcp 2>/dev/null
+  fuser -k 24443/tcp 24449/tcp 24444/tcp 24549/tcp 24643/tcp 24644/tcp 24555/tcp 24655/tcp 24560/tcp 24561/tcp 24445/tcp 24446/tcp 24645/tcp 24563/tcp 24564/tcp 24447/tcp 24448/tcp 24647/tcp 24565/tcp 24566/tcp 24453/tcp 24653/tcp 24573/tcp 24574/tcp 24579/tcp 24454/tcp 24654/tcp 24580/tcp 24581/tcp 24582/tcp 24583/tcp 24584/tcp 24585/tcp 24586/tcp 24587/tcp 24588/tcp 24589/tcp 24590/tcp 24591/tcp 24457/tcp 24657/tcp 24458/tcp 24658/tcp 24459/tcp 24659/tcp 24592/tcp 24593/tcp 24594/tcp 24460/tcp 24660/tcp 24595/tcp 24596/tcp 24597/tcp 24464/tcp 24609/tcp 25405/tcp 25406/tcp 24465/tcp 24611/tcp 25407/tcp 25408/tcp 25413/tcp 24612/tcp 25414/tcp 24613/tcp 25420/udp 25421/udp 24620/tcp 24621/tcp 25430/tcp 25431/tcp 24630/tcp 24631/tcp 25432/tcp 25433/tcp 24633/tcp 24632/udp 25434/tcp 25435/tcp 24636/tcp 24635/tcp 25436/tcp 25437/tcp 24638/tcp 24637/tcp 25440/tcp 25441/tcp 25442/tcp 25443/tcp 25444/tcp 25445/tcp 25446/udp 25447/tcp 25448/tcp 25449/tcp 24660/tcp 24661/tcp 24680/tcp 24722/tcp 24721/tcp 25545/tcp 25450/tcp 25451/tcp 24662/tcp 25452/tcp 25453/tcp 24663/tcp 24664/tcp 24665/tcp 24666/tcp 25454/tcp 25455/tcp 25456/tcp 25457/tcp 25458/tcp 24667/tcp 24700/tcp 24701/tcp 24702/tcp 24703/tcp 24704/tcp 24705/tcp 25510/tcp 25511/tcp 25512/tcp 25513/tcp 25514/tcp 25515/tcp 24710/tcp 24711/tcp 24713/tcp 24714/tcp 24715/tcp 24716/tcp 25520/tcp 25521/tcp 25522/tcp 25523/tcp 25524/tcp 25525/tcp 25459/tcp 24677/tcp 24678/tcp 25530/tcp 25531/tcp 25532/tcp 25533/tcp 25534/tcp 25536/tcp 25540/tcp 25541/tcp 25542/tcp 24730/tcp 24731/tcp 24732/tcp 24733/tcp 24734/tcp 24735/tcp 25560/tcp 25561/tcp 25562/tcp 25563/tcp 25564/tcp 25565/tcp 25566/tcp 25567/tcp 24730/tcp 24731/tcp 24732/tcp 24733/tcp 24734/tcp 24735/tcp 25560/tcp 25561/tcp 25562/tcp 25563/tcp 25564/tcp 25565/tcp 25566/tcp 25567/tcp 24670/tcp 24671/tcp 24672/tcp 24673/tcp 24674/tcp 25470/tcp 25471/tcp 25472/tcp 25473/tcp 25474/tcp 25475/tcp 25476/tcp 10089/tcp 10086/tcp 10087/tcp 10088/tcp 39191/udp 24461/tcp 25301/tcp 24601/tcp 24603/tcp 25303/tcp 25304/tcp 24462/udp 24463/udp 25401/udp 25402/udp 24605/tcp 24607/tcp 25403/tcp 25404/tcp 2>/dev/null
   fuser -k 24455/udp 24456/udp 2>/dev/null
   fuser -k 24710/udp 24711/udp 24713/udp 24714/udp 24715/udp 24716/udp 15353/udp 2>/dev/null
   pkill -x rxray 2>/dev/null
@@ -239,6 +239,20 @@ up() {
   launch rx-client-xhttp-h2-knobs-to-go $RX run -c configs/rx-client-xhttp-h2-knobs-to-go.json
   launch rx-server-xhttp-h2-knobs $RX run -c configs/rx-server-xhttp-h2-knobs.json
   launch go-client-xhttp-h2-knobs-to-rx $BIN run -c configs/go-client-xhttp-h2-knobs-to-rx.json
+  launch rx-server-fr-default $RX run -c configs/rx-server-fr-default.json
+  launch rx-server-fr-allow $RX run -c configs/rx-server-fr-allow.json
+  launch rx-server-fr-block $RX run -c configs/rx-server-fr-block.json
+  launch go-server-fr-default $BIN run -c configs/go-server-fr-default.json
+  launch go-server-fr-allow $BIN run -c configs/go-server-fr-allow.json
+  launch go-server-fr-block $BIN run -c configs/go-server-fr-block.json
+  launch rx-client-fr-default $RX run -c configs/rx-client-fr-default.json
+  launch rx-client-fr-allow $RX run -c configs/rx-client-fr-allow.json
+  launch rx-client-fr-block $RX run -c configs/rx-client-fr-block.json
+  launch go-client-fr-default $BIN run -c configs/go-client-fr-default.json
+  launch go-client-fr-allow $BIN run -c configs/go-client-fr-allow.json
+  launch go-client-fr-block $BIN run -c configs/go-client-fr-block.json
+  launch rx-client-fr-noproxy $RX run -c configs/rx-client-fr-noproxy.json
+  launch go-client-fr-noproxy $BIN run -c configs/go-client-fr-noproxy.json
   sleep 2; ss -ltn | grep -E '24443|24449|24444|24549|24643|24644|24555|24655|24560|24561|39181|39182|24453|24653|24454|24654|24457|24657|24459|24659'
 }
 case "${1:-}" in
@@ -280,6 +294,15 @@ EOF
       label=${pair%%:*}; port=${pair##*:}
       r=$($PX curl -s --noproxy '' --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/s6-$port -w '%{http_code} %{size_download}' "http://127.0.0.1:39182/")
       echo "$label $r md5=$(md5sum /tmp/s6-$port 2>/dev/null|cut -c1-8)"
+    done
+    ;;
+  test7)
+    PX="env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY"
+    for pair in "RX(fr/default block):25560" "GO(fr/default block):25563" "RX(fr/allow):25561" "GO(fr/allow):25564" "RX(fr/block 39182):25562" "GO(fr/block 39182):25565" "RX(fr/socks-direct):25566" "GO(fr/socks-direct):25567"; do
+      label=${pair%%:*}; port=${pair##*:}
+      rm -f "/tmp/s7-$port"
+      r=$($PX curl -s --noproxy '' --max-time 6 -x "socks5h://127.0.0.1:$port" -o "/tmp/s7-$port" -w '%{http_code} %{size_download}' "http://127.0.0.1:39182/")
+      echo "$label $r md5=$(md5sum "/tmp/s7-$port" 2>/dev/null|cut -c1-8)"
     done
     ;;
   test)

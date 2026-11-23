@@ -144,6 +144,12 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 
     let addr = format!("{}:{}", header.host, header.port);
+    if let Ok(ip) = header.host.parse::<std::net::IpAddr>() {
+        if let Some(delay) = crate::finalrule::server_gate("tcp", header.port, ip) {
+            tokio::time::sleep(delay).await;
+            return Ok(());
+        }
+    }
     let upstream = tokio::net::TcpStream::connect(&addr).await?;
     upstream.set_nodelay(true).ok();
     let (mut ur, mut uw) = tokio::io::split(upstream);

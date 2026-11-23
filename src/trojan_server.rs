@@ -62,6 +62,12 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream.read_exact(&mut crlf2).await?;
 
     let addr = format!("{target}:{}", u16::from_be_bytes(port));
+    if let Ok(ip) = target.parse::<std::net::IpAddr>() {
+        if let Some(delay) = crate::finalrule::server_gate("tcp", u16::from_be_bytes(port), ip) {
+            tokio::time::sleep(delay).await;
+            return Ok(());
+        }
+    }
     let mut up = TcpStream::connect(&addr).await?;
     tokio::io::copy_bidirectional(&mut stream, &mut up).await?;
     Ok(())

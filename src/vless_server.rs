@@ -307,6 +307,10 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .parse()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vless: bad udp target: {e}")))?;
         stream.write_all(&[0u8, 0u8]).await?;
+        if crate::finalrule::server_gate("udp", addr.port(), addr.ip()).is_some() {
+            stream.flush().await?;
+            return Ok(());
+        }
         stream.flush().await?;
         return crate::udp::serve(stream, addr).await;
     }
@@ -320,6 +324,12 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let addr: SocketAddr = format!("{}:{}", req.target, req.port)
         .parse()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vless: bad target: {e}")))?;
+    if let Some(delay) = crate::finalrule::server_gate("tcp", addr.port(), addr.ip()) {
+        stream.write_all(&[0u8, 0u8]).await?;
+        stream.flush().await?;
+        tokio::time::sleep(delay).await;
+        return Ok(());
+    }
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG dialing {addr}");
     }
