@@ -33,6 +33,14 @@ impl MasquePool {
         }
     }
 
+    /// 隧道内的服务端 IPv4 地址（smoltcp 栈的本地地址）。
+    pub fn server_ipv4(&self) -> Option<[u8; 4]> {
+        self.addrs
+            .iter()
+            .find(|a| a.prefix.is_v4() && a.server.len() == 4)
+            .map(|a| [a.server[0], a.server[1], a.server[2], a.server[3]])
+    }
+
     /// 分配一个与 `want_v4` 同族的可用主机地址；跳过网络地址与 server 自身地址。
     pub fn alloc(&self, want_v4: bool) -> Option<Vec<u8>> {
         let mut cursors = match self.cursors.lock() {
@@ -163,6 +171,28 @@ async fn handle_stream(
         let _ = send.send_data(Bytes::new(), true);
     });
 
+    // TCP 走 smoltcp 用户态栈（AnyIP 透明代理）；回包同样经 down_tx 写回。
+    let stack = pool.server_ipv4().map(|ip| {
+        let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let down = down_tx.clone();
+        tokio::spawn(async move {
+            while let Some(pkt) = net_rx.recv().await {
+                match masque::compose_datagram(&pkt) {
+                    Ok(cap) => {
+                        if down.send(cap).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => eprintln!("rxray: masque tcp reply: {e}"),
+                }
+            }
+        });
+        crate::masque_netstack::start(
+            smoltcp::wire::Ipv4Address::from(std::net::Ipv4Addr::from(ip)),
+            net_tx,
+        )
+    });
+
     let mut buf: Vec<u8> = Vec::new();
     let mut body = req.into_body();
     while let Some(chunk) = body.data().await {
@@ -199,10 +229,18 @@ async fn handle_stream(
                     } else {
                         payload
                     };
-                    let tx = down_tx.clone();
-                    tokio::spawn(async move {
-                        forward_ip_packet(&pkt, tx).await;
-                    });
+                    // 协议分流：TCP(6) 交给 smoltcp 栈，其余走 UDP 直转。
+                    if pkt.len() >= 20 && pkt[9] == 6 {
+                        match stack.as_ref() {
+                            Some(s) => s.push(pkt),
+                            None => eprintln!("rxray: masque tcp: 未配置 IPv4 地址池，丢弃"),
+                        }
+                    } else {
+                        let tx = down_tx.clone();
+                        tokio::spawn(async move {
+                            forward_ip_packet(&pkt, tx).await;
+                        });
+                    }
                 }
                 _ => {}
             }
