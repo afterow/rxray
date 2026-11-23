@@ -90,6 +90,12 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     )?;
     let (mut sr, mut sw) = tokio::io::split(stream);
 
+    if std::env::var("RXRAY_DBG").is_ok() {
+        eprintln!(
+            "VDBG cmd={} host={} port={} opt={} sec={}",
+            header.command, header.host, header.port, header.option, header.security
+        );
+    }
     match header.command {
         vmess::CMD_MUX => {
             // xray sends UDP over the mux protocol (`v1.mux.cool:666`, xudp).
