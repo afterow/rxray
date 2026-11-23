@@ -19,8 +19,8 @@ TARGET = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
 TPORT = int(sys.argv[3]) if len(sys.argv) > 3 else 39191
 N = int(sys.argv[4]) if len(sys.argv) > 4 else 20
 PASSWORD = b"ss-pass"
-MODE = "aes-128-gcm"
-KEYLEN = 16
+MODE = os.environ.get("SS_METHOD", "aes-128-gcm")
+KEYLEN = 32 if "256" in MODE else 16
 
 
 def evp_bytes_to_key(password: bytes, n: int) -> bytes:
