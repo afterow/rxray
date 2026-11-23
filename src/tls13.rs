@@ -156,9 +156,28 @@ pub struct Tls13Stream {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
     pending: Vec<u8>,
+    /// SNI sent by the peer, when this stream was produced by a server handshake.
+    sni: Option<String>,
+    /// First ALPN protocol offered by the peer (the server echoes that one).
+    alpn: Option<String>,
 }
 
 impl Tls13Stream {
+    /// Attaches the client-visible handshake metadata used by VLESS fallbacks.
+    pub(crate) fn with_handshake_meta(mut self, sni: Option<String>, alpn: Option<String>) -> Self {
+        self.sni = sni;
+        self.alpn = alpn;
+        self
+    }
+
+    pub fn sni(&self) -> Option<&str> {
+        self.sni.as_deref()
+    }
+
+    pub fn alpn(&self) -> Option<&str> {
+        self.alpn.as_deref()
+    }
+
     pub(crate) fn new(stream: TcpStream, mut read_keys: TrafficKeys, mut write_keys: TrafficKeys) -> Self {
         let (mut rh, mut wh) = stream.into_split();
         let (tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -213,6 +232,8 @@ impl Tls13Stream {
             tx,
             rx,
             pending: Vec::new(),
+            sni: None,
+            alpn: None,
         }
     }
 }
