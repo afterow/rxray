@@ -422,7 +422,11 @@ where
                     // Server-side parity with vless/vmess/trojan: blackhole the
                     // sub-stream when freedom finalRules refuse the target, then
                     // report END after blockDelay instead of dialling.
-                    if let Some(delay) = crate::finalrule::server_gate("tcp", peer.port(), peer.ip()) {
+                    let gate = crate::finalrule::server_gate("tcp", peer.port(), peer.ip());
+                    if std::env::var_os("RXRAY_DBG").is_some() {
+                        eprintln!("MDBG gate tcp {peer} -> {gate:?}");
+                    }
+                    if let Some(delay) = gate {
                         let w = writer.clone();
                         let sess = frame.session;
                         tokio::spawn(async move {
