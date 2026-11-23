@@ -157,6 +157,11 @@ async fn run() -> Result<(), String> {
         .as_ref()
         .map(|m| m.enabled)
         .unwrap_or(false);
+    let mux_concurrency = outbound
+        .mux
+        .as_ref()
+        .and_then(|m| m.concurrency)
+        .unwrap_or(8) as usize;
 
     loop {
         let (mut client, req) = match socks::accept(&listener).await {
@@ -177,7 +182,7 @@ async fn run() -> Result<(), String> {
             let res = if udp_associate {
                 handle_udp(&mut client, &server, &uuid, &flow, ss).await
             } else {
-                handle(&mut client, &server, &uuid, &flow, req, ss, mux_enabled).await
+                handle(&mut client, &server, &uuid, &flow, req, ss, mux_enabled, mux_concurrency).await
             };
             if let Err(e) = res {
                 eprintln!("rxray: proxy error: {e}");
@@ -773,6 +778,69 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
     Ok(stream)
 }
 
+struct MuxPoolEntry {
+    worker: std::sync::Arc<mux::Worker>,
+    created: std::time::Instant,
+}
+
+type MuxPool = std::sync::OnceLock<
+    tokio::sync::Mutex<std::collections::HashMap<String, Vec<std::sync::Arc<MuxPoolEntry>>>>,
+>;
+
+static MUX_POOL: MuxPool = std::sync::OnceLock::new();
+
+fn mux_pool() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, Vec<std::sync::Arc<MuxPoolEntry>>>> {
+    MUX_POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn mux_pool_key(server: &str, uuid: &[u8; 16], flow: Option<&str>, ss: &StreamSettings) -> String {
+    let id: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{server}|{id}|{}|{:?}", flow.unwrap_or(""), ss)
+}
+
+/// Reuse an existing multiplexed worker, or dial a fresh one and add it to the pool.
+async fn mux_acquire(
+    server: &str,
+    uuid: &[u8; 16],
+    flow: Option<&str>,
+    ss: &StreamSettings,
+    concurrency: usize,
+) -> io::Result<std::sync::Arc<mux::Worker>> {
+    const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
+    let key = mux_pool_key(server, uuid, flow, ss);
+    {
+        let pool = mux_pool().lock().await;
+        if let Some(list) = pool.get(&key) {
+            for entry in list {
+                if entry.worker.is_alive()
+                    && entry.worker.active() < concurrency
+                    && entry.created.elapsed() < WORKER_LIFETIME
+                {
+                    if std::env::var_os("RXRAY_DBG").is_some() {
+                        eprintln!("mux: reuse worker (active={}/{concurrency})", entry.worker.active());
+                    }
+                    return Ok(std::sync::Arc::clone(&entry.worker));
+                }
+            }
+        }
+    }
+
+    let mut stream = open_transport(server, ss).await?;
+    vless::write_mux_request(&mut stream, uuid, flow).await?;
+    let worker = mux::Worker::new(stream).await?;
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("mux: new worker connection");
+    }
+    let mut pool = mux_pool().lock().await;
+    let list = pool.entry(key).or_default();
+    list.retain(|e| e.worker.is_alive());
+    list.push(std::sync::Arc::new(MuxPoolEntry {
+        worker: std::sync::Arc::clone(&worker),
+        created: std::time::Instant::now(),
+    }));
+    Ok(worker)
+}
+
 async fn handle_udp(
     client: &mut TcpStream,
     server: &str,
@@ -836,6 +904,7 @@ async fn handle(
     req: socks::Request,
     ss: Option<StreamSettings>,
     mux_enabled: bool,
+    mux_concurrency: usize,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         network: Some("tcp".into()),
@@ -848,20 +917,19 @@ async fn handle(
         grpc_settings: None,
         kcp_settings: None,
     });
-    let mut stream = open_transport(server, &ss).await?;
+    let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("CDBG writing vless request");
     }
-    let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if mux_enabled {
-        // xray's mux: tunnel the real target through the reserved mux.cool destination.
-        let _ = mux::MUX_COOL_PORT;
-        vless::write_mux_request(&mut stream, uuid, vless_flow).await?;
-        stream = Transport::Mux(Box::new(mux::MuxClient::new(stream, mux::Target::new(&req.host, req.port))));
+        // xray's mux: one worker connection carries up to `concurrency` sessions.
+        let worker = mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency).await?;
+        let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;
         socks::reply_ok(client).await?;
-        let _ = tokio::io::copy_bidirectional(client, &mut stream).await;
+        let _ = tokio::io::copy_bidirectional(client, &mut session).await;
         return Ok(());
     }
+    let mut stream = open_transport(server, &ss).await?;
     vless::write_request(&mut stream, uuid, vless_flow, &req.host, req.port).await?;
     // Vision peers pad the first blocks of the payload; strip them on the way back.
     let vision = vless_flow.is_some();

@@ -506,3 +506,184 @@ mod tests {
         assert!(got.target.is_none());
     }
 }
+
+// ---------------------------------------------------------------------------
+// Client worker pool: one VLESS mux stream carrying many sessions
+// (xray `mux.concurrency` — up to N sessions per worker connection).
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use tokio::sync::mpsc::UnboundedSender;
+
+pub type MuxTransport = crate::Transport;
+
+pub struct Worker {
+    out: UnboundedSender<Vec<u8>>,
+    sessions: Arc<std::sync::Mutex<HashMap<u16, UnboundedSender<Vec<u8>>>>>,
+    next_session: AtomicU16,
+    active: AtomicUsize,
+}
+
+impl Worker {
+    /// Takes the stream after the VLESS mux request was already written.
+    pub async fn new(stream: MuxTransport) -> io::Result<Arc<Worker>> {
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            while let Some(frame) = out_rx.recv().await {
+                if wr.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let sessions: Arc<std::sync::Mutex<HashMap<u16, UnboundedSender<Vec<u8>>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let sessions_task = Arc::clone(&sessions);
+        tokio::spawn(async move {
+            let mut parser = FrameParser::default();
+            let mut buf = [0u8; 8192];
+            let mut hdr_left = 2usize;
+            loop {
+                let n = match rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let mut body = &buf[..n];
+                if hdr_left > 0 {
+                    let skip = hdr_left.min(body.len());
+                    hdr_left -= skip;
+                    body = &body[skip..];
+                }
+                if body.is_empty() {
+                    continue;
+                }
+                parser.push(body);
+                while let Some(frame) = parser.next() {
+                    match frame.status {
+                        STATUS_END => {
+                            sessions_task.lock().unwrap().remove(&frame.session);
+                        }
+                        STATUS_KEEPALIVE => {}
+                        _ => {
+                            if let Some(data) = frame.data {
+                                let tx = sessions_task.lock().unwrap().get(&frame.session).cloned();
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(data);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sessions_task.lock().unwrap().clear();
+        });
+
+        Ok(Arc::new(Worker {
+            out: out_tx,
+            sessions,
+            next_session: AtomicU16::new(1),
+            active: AtomicUsize::new(0),
+        }))
+    }
+
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.out.is_closed()
+    }
+
+    pub fn open_session(self: &Arc<Self>, target: Target) -> io::Result<MuxSession> {
+        let id = self.next_session.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        self.sessions.lock().unwrap().insert(id, tx.clone());
+        self.active.fetch_add(1, Ordering::SeqCst);
+        Ok(MuxSession {
+            id,
+            target,
+            started: false,
+            tx,
+            rx,
+            pending: None,
+            worker: Arc::clone(self),
+        })
+    }
+}
+
+pub struct MuxSession {
+    id: u16,
+    target: Target,
+    started: bool,
+    tx: UnboundedSender<Vec<u8>>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    pending: Option<Vec<u8>>,
+    worker: Arc<Worker>,
+}
+
+impl Drop for MuxSession {
+    fn drop(&mut self) {
+        self.worker.sessions.lock().unwrap().remove(&self.id);
+        self.worker.active.fetch_sub(1, Ordering::SeqCst);
+        let frame = encode_frame(self.id, STATUS_END, 0, None, None);
+        let _ = self.worker.out.send(frame);
+    }
+}
+
+impl AsyncWrite for MuxSession {
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let me = self.get_mut();
+        let chunk_len = buf.len().min(8 * 1024);
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let status = if me.started { STATUS_KEEP } else { STATUS_NEW };
+        let target = if me.started { None } else { Some(me.target.clone()) };
+        let frame = encode_frame(me.id, status, 0, target.as_ref(), Some(&buf[..chunk_len]));
+        match me.worker.out.send(frame) {
+            Ok(()) => {
+                me.started = true;
+                Poll::Ready(Ok(chunk_len))
+            }
+            Err(_) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "mux: worker closed"))),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for MuxSession {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        loop {
+            if let Some(p) = me.pending.take() {
+                let take = p.len().min(buf.remaining());
+                buf.put_slice(&p[..take]);
+                if take < p.len() {
+                    me.pending = Some(p[take..].to_vec());
+                }
+                return Poll::Ready(Ok(()));
+            }
+            match me.rx.poll_recv(cx) {
+                Poll::Ready(Some(chunk)) => {
+                    let take = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        me.pending = Some(chunk[take..].to_vec());
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
