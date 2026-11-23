@@ -1,0 +1,9 @@
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": 25530, "protocol": "socks", "settings": {"udp": false}}],
+  "outbounds": [
+    {"tag": "bh", "protocol": "blackhole", "settings": {"response": {"type": "http"}}},
+    {"tag": "direct", "protocol": "freedom"}
+  ],
+  "routing": {"domainStrategy": "AsIs", "rules": [{"type": "field", "port": "39182", "outboundTag": "bh"}]}
+}

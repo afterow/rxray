@@ -1,0 +1,6 @@
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": 24677, "protocol": "socks",
+    "settings": {"accounts": [{"user": "u2", "pass": "p2"}]}}],
+  "outbounds": [{"protocol": "freedom"}]
+}
