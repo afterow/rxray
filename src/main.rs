@@ -27,6 +27,7 @@ mod dns;
 mod dns_out;
 mod wireguard;
 mod wireguard_out;
+mod hysteria;
 mod stats;
 mod metrics;
 mod route;
@@ -430,7 +431,7 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
     }
     let known_out = [
         "freedom", "blackhole", "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "loopback", "dns",
-        "wireguard",
+        "wireguard", "hysteria",
     ];
     let mut otags: Vec<String> = Vec::new();
     for o in &cfg.outbounds {
@@ -444,6 +445,13 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
                     return Err(format!("dns outbound: unknown nonIPQuery {v}"));
                 }
             }
+        }
+        // 官方 `HysteriaClientConfig.Build` 只认 version=2，且 address/port 必填。
+        if o.protocol == "hysteria" {
+            let st = o.settings.clone().unwrap_or_default();
+            let cfg = hysteria::HysteriaSettings::from_out(&st, o.stream_settings.as_ref())
+                .map_err(|e| format!("hysteria outbound: {e}"))?;
+            hysteria::HysteriaOutbound::new(cfg).map_err(|e| format!("hysteria outbound: {e}"))?;
         }
         // 官方在 Build（core.New）阶段就构造 outbound，wireguard 的密钥/长度问题会直接报错。
         if o.protocol == "wireguard" {
@@ -1153,6 +1161,10 @@ async fn run(cfg: Config) -> Result<(), String> {
                     ));
                 }
             }
+            "hysteria" => {
+                let c = hysteria::HysteriaSettings::from_out(&st, ob.stream_settings.as_ref())?;
+                misc.push((tag, MiscOutbound::Hysteria(hysteria::HysteriaOutbound::new(c)?)));
+            }
             "dns" => {
                 // 官方 `nonIPQuery` 只认 reject/drop/skip（空串按 reject），
                 // 其它值在 Build 阶段就报错。
@@ -1771,6 +1783,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         sockopt: None,
         tcp_settings: None,
         finalmask: None,
+        hysteria_settings: None,
     };
     let ss = inbound.stream_settings.as_ref().unwrap_or(&default_ss);
     let tls_mode = matches!(ss.security.as_deref(), Some("tls"));
@@ -2896,6 +2909,7 @@ async fn handle_udp(
         sockopt: None,
         tcp_settings: None,
         finalmask: None,
+        hysteria_settings: None,
     });
     let socket = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
     let local = socket.local_addr()?;
@@ -3158,6 +3172,7 @@ fn spawn_dokodemo_udp(
                     sockopt: None,
                     tcp_settings: None,
                     finalmask: None,
+                    hysteria_settings: None,
                 });
                 let mut st = match open_transport(&chosen.server, &ss).await {
                     Ok(st) => st,
@@ -3272,6 +3287,8 @@ enum MiscOutbound {
     Http { addr: String, user: Option<String>, pass: Option<String> },
     /// `dns`: DNS 出站（A/AAAA 本地作答、其它按 `nonIPQuery` 处理）。
     Dns(std::sync::Arc<dns_out::DnsOutbound>),
+    /// `hysteria`（Hysteria2 / QUIC + HTTP/3 鉴权），官方 `Network()` 只有 TCP。
+    Hysteria(std::sync::Arc<hysteria::HysteriaOutbound>),
     /// `wireguard`: 用户态 netstack 出站（Noise + smoltcp）。
     Wireguard(std::sync::Arc<wireguard_out::WireguardOutbound>),
 }
@@ -3599,6 +3616,20 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             let _ = tokio::io::copy_bidirectional(client, &mut t).await;
             Ok(())
         }
+        MiscOutbound::Hysteria(ob) => {
+            let mut t = ob.connect_tcp(&req.host, req.port).await?;
+            match reply {
+                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Silent => {}
+            }
+            if !prelude.is_empty() {
+                t.write_all(prelude).await?;
+                t.flush().await?;
+            }
+            let _ = tokio::io::copy_bidirectional(client, &mut t).await;
+            Ok(())
+        }
         MiscOutbound::Dns(d) => {
             // 官方先完成入站握手再处理 DNS（`Process` 只碰 link，不动握手）。
             let route = d.route(&req.host, req.port).await?;
@@ -3783,6 +3814,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         sockopt: None,
         tcp_settings: None,
         finalmask: None,
+        hysteria_settings: None,
     });
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if mux_enabled {

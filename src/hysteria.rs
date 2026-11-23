@@ -1,0 +1,595 @@
+//! Hysteria2 出站（QUIC 版）：对齐官方 `transport/internet/hysteria` + `proxy/hysteria`。
+//!
+//! 协议分层（全部取自官方源码，见 `artifacts/logs/9-5a-hysteria-client-run.log`）：
+//!   1. QUIC（quinn 0.11）+ TLS1.3，ALPN 必须是 `h3`；
+//!   2. 鉴权：HTTP/3 `POST https://hysteria/auth`，头 `Hysteria-Auth` /
+//!      `Hysteria-CC-RX` / `Hysteria-Padding`，应答状态码 `233` 才算通过；
+//!   3. TCP：直接 `open_bi()` 一条 QUIC 双工流，首帧是 QUIC varint `0x401`
+//!      （`FrameTypeTCPRequest`），随后是
+//!      `addrLen varint | addr | padLen varint | padding`；
+//!      服务端先回 `status(0=ok) | msgLen varint | msg | padLen varint | padding`，
+//!      之后双向就是裸载荷。
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const URL_HOST: &str = "hysteria";
+pub const URL_PATH: &str = "/auth";
+pub const HEADER_AUTH: &str = "Hysteria-Auth";
+pub const HEADER_CC_RX: &str = "Hysteria-CC-RX";
+pub const HEADER_PADDING: &str = "Hysteria-Padding";
+pub const HEADER_UDP: &str = "Hysteria-UDP";
+pub const STATUS_AUTH_OK: u16 = 233;
+pub const FRAME_TCP_REQUEST: u64 = 0x401;
+
+/// 官方 `MaxAddressLength` / `MaxPaddingLength`，用来挡住越界输入。
+pub const MAX_ADDRESS_LENGTH: u64 = 2048;
+pub const MAX_PADDING_LENGTH: u64 = 4096;
+
+// ---------------------------------------------------------------- QUIC varint
+
+/// QUIC 可变长整数长度（RFC 9000 §16）。
+pub fn varint_len(v: u64) -> usize {
+    if v < 1 << 6 {
+        1
+    } else if v < 1 << 14 {
+        2
+    } else if v < 1 << 30 {
+        4
+    } else if v < 1 << 62 {
+        8
+    } else {
+        panic!("varint 超范围")
+    }
+}
+
+pub fn varint_put(out: &mut Vec<u8>, v: u64) -> usize {
+    match varint_len(v) {
+        1 => {
+            out.push(v as u8);
+            1
+        }
+        2 => {
+            out.push(0x40 | (v >> 8) as u8);
+            out.push(v as u8);
+            2
+        }
+        4 => {
+            out.push(0x80 | (v >> 24) as u8);
+            out.push((v >> 16) as u8);
+            out.push((v >> 8) as u8);
+            out.push(v as u8);
+            4
+        }
+        _ => {
+            out.push(0xc0 | (v >> 56) as u8);
+            out.push((v >> 48) as u8);
+            out.push((v >> 40) as u8);
+            out.push((v >> 32) as u8);
+            out.push((v >> 24) as u8);
+            out.push((v >> 16) as u8);
+            out.push((v >> 8) as u8);
+            out.push(v as u8);
+            8
+        }
+    }
+}
+
+/// 从字节串里解一个 varint，返回 (值, 消费字节数)。
+pub fn varint_read(buf: &[u8]) -> Option<(u64, usize)> {
+    let first = *buf.first()?;
+    let len = 1usize << (first >> 6);
+    if buf.len() < len {
+        return None;
+    }
+    let mut v = (first & 0x3f) as u64;
+    for b in &buf[1..len] {
+        v = (v << 8) | *b as u64;
+    }
+    Some((v, len))
+}
+
+async fn read_varint<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<u64> {
+    let mut first = [0u8; 1];
+    r.read_exact(&mut first).await?;
+    let len = 1usize << (first[0] >> 6);
+    let mut rest = vec![0u8; len - 1];
+    if len > 1 {
+        r.read_exact(&mut rest).await?;
+    }
+    let mut v = (first[0] & 0x3f) as u64;
+    for b in rest {
+        v = (v << 8) | b as u64;
+    }
+    Ok(v)
+}
+
+// ------------------------------------------------------------------ padding
+
+const PADDING_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// 官方 `padding.Padding{Min,Max}.String()`：`[Min,Max)` 内随机长度、纯字母数字。
+pub fn rand_padding(min: usize, max: usize) -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let n = if max > min { rng.gen_range(min..max) } else { min };
+    (0..n)
+        .map(|_| PADDING_CHARS[rng.gen_range(0..PADDING_CHARS.len())] as char)
+        .collect()
+}
+
+// ------------------------------------------------------------- TCP 帧编解码
+
+/// `WriteTCPRequest`：`addrLen varint | addr | padLen varint | padding`
+pub fn encode_tcp_request(addr: &str, padding: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(addr.len() + padding.len() + 16);
+    varint_put(&mut out, addr.len() as u64);
+    out.extend_from_slice(addr.as_bytes());
+    varint_put(&mut out, padding.len() as u64);
+    out.extend_from_slice(padding.as_bytes());
+    out
+}
+
+/// `ReadTCPRequest`：返回地址串，同时校验长度上限。
+pub fn decode_tcp_request(buf: &[u8]) -> Result<(String, usize), String> {
+    let (addr_len, mut pos) = varint_read(buf).ok_or("address length 截断")?;
+    if addr_len == 0 || addr_len > MAX_ADDRESS_LENGTH {
+        return Err(format!("invalid address length {addr_len}"));
+    }
+    let end = pos + addr_len as usize;
+    if buf.len() < end {
+        return Err("address 截断".into());
+    }
+    let addr = String::from_utf8_lossy(&buf[pos..end]).to_string();
+    pos = end;
+    let (pad_len, used) = varint_read(&buf[pos..]).ok_or("padding length 截断")?;
+    pos += used;
+    if pad_len > MAX_PADDING_LENGTH {
+        return Err(format!("invalid padding length {pad_len}"));
+    }
+    pos += pad_len as usize;
+    if buf.len() < pos {
+        return Err("padding 截断".into());
+    }
+    Ok((addr, pos))
+}
+
+/// `WriteTCPResponse`：`status(0=ok,1=err) | msgLen varint | msg | padLen varint | padding`
+pub fn encode_tcp_response(ok: bool, msg: &str, padding: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(msg.len() + padding.len() + 16);
+    out.push(if ok { 0 } else { 1 });
+    varint_put(&mut out, msg.len() as u64);
+    out.extend_from_slice(msg.as_bytes());
+    varint_put(&mut out, padding.len() as u64);
+    out.extend_from_slice(padding.as_bytes());
+    out
+}
+
+/// `ReadTCPResponse`：异步版本，解出 (ok, message)。
+async fn read_tcp_response<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(bool, String)> {
+    let mut status = [0u8; 1];
+    r.read_exact(&mut status).await?;
+    let msg_len = read_varint(r).await?;
+    if msg_len > 2048 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid message length"));
+    }
+    let mut msg = vec![0u8; msg_len as usize];
+    if msg_len > 0 {
+        r.read_exact(&mut msg).await?;
+    }
+    let pad_len = read_varint(r).await?;
+    if pad_len > MAX_PADDING_LENGTH {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid padding length"));
+    }
+    if pad_len > 0 {
+        let mut pad = vec![0u8; pad_len as usize];
+        r.read_exact(&mut pad).await?;
+    }
+    Ok((status[0] == 0, String::from_utf8_lossy(&msg).to_string()))
+}
+
+// -------------------------------------------------------------------- TLS
+
+/// `allowInsecure` 只跳过证书链校验，TLS1.3 握手签名仍然要验（否则等于没握手）。
+#[derive(Debug)]
+struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for AnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn client_tls(server_name: &str, allow_insecure: bool, alpn: &[String]) -> io::Result<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria tls: {e}")))?
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    if allow_insecure {
+        cfg.dangerous()
+            .set_certificate_verifier(Arc::new(AnyCert(provider)));
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "hysteria: tlsSettings.allowInsecure=false 时需要可信 CA，当前只支持 allowInsecure=true",
+        ));
+    }
+    let _ = server_name;
+    // 官方 http3.Transport 强制 ALPN `h3`；配置里给的 alpn 只用于校验一致性。
+    if !alpn.is_empty() && !alpn.iter().any(|a| a == "h3") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("hysteria: tlsSettings.alpn 必须包含 h3，当前 {:?}", alpn),
+        ));
+    }
+    cfg.alpn_protocols = vec![b"h3".to_vec()];
+    Ok(cfg)
+}
+
+// ------------------------------------------------------------------- 配置
+
+#[derive(Debug, Clone)]
+pub struct HysteriaSettings {
+    pub address: String,
+    pub port: u16,
+    pub auth: String,
+    pub server_name: String,
+    pub allow_insecure: bool,
+    pub alpn: Vec<String>,
+}
+
+impl HysteriaSettings {
+    /// 官方 `HysteriaClientConfig.Build`：`version` 必须等于 2；`address`/`port` 必填；
+    /// 鉴权串来自 `streamSettings.hysteriaSettings.auth`。
+    pub fn from_out(st: &crate::config::OutSettings, ss: Option<&crate::config::StreamSettings>) -> Result<Self, String> {
+        if st.version.unwrap_or(0) != 2 {
+            return Err("version != 2".to_string());
+        }
+        let address = st
+            .address
+            .as_ref()
+            .and_then(|a| a.text())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing settings.address".to_string())?;
+        let port = st.port.ok_or_else(|| "missing settings.port".to_string())?;
+        let hy = ss.and_then(|s| s.hysteria_settings.as_ref());
+        if let Some(v) = hy.and_then(|h| h.version) {
+            if v != 2 {
+                return Err(format!("hysteriaSettings.version != 2 ({v})"));
+            }
+        }
+        let auth = hy
+            .and_then(|h| h.auth.clone())
+            .or_else(|| ss.and_then(|s| s.tls_settings.as_ref()).and_then(|_| None))
+            .unwrap_or_default();
+        let tls = ss.and_then(|s| s.tls_settings.as_ref());
+        let server_name = tls
+            .and_then(|t| t.server_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| address.clone());
+        let allow_insecure = tls.and_then(|t| t.allow_insecure).unwrap_or(false);
+        let alpn = tls.map(|t| t.alpn.clone()).unwrap_or_default();
+        Ok(HysteriaSettings {
+            address,
+            port,
+            auth,
+            server_name,
+            allow_insecure,
+            alpn,
+        })
+    }
+}
+
+// ------------------------------------------------------------------ 出站
+
+pub struct HysteriaOutbound {
+    cfg: HysteriaSettings,
+    inner: tokio::sync::Mutex<Option<Conn>>,
+}
+
+impl std::fmt::Debug for HysteriaOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HysteriaOutbound({}:{})", self.cfg.address, self.cfg.port)
+    }
+}
+
+/// h3 的客户端对象必须活到连接结束：`Connection` 一 drop 就会触发关闭，
+/// 表现为「鉴权成功、立刻开流就 connection lost」。这里用 `Box<dyn Any>` 兜住
+/// 具体泛型类型，只负责延长生命周期。
+struct H3KeepAlive {
+    _send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+}
+
+struct Conn {
+    _endpoint: quinn::Endpoint,
+    conn: quinn::Connection,
+    _h3: Option<Box<H3KeepAlive>>,
+}
+
+impl HysteriaOutbound {
+    pub fn new(cfg: HysteriaSettings) -> Result<Arc<Self>, String> {
+        // TLS 参数在建期就校验（照官方 Build 期语义），真正握手留到首包。
+        client_tls(&cfg.server_name, cfg.allow_insecure, &cfg.alpn).map_err(|e| e.to_string())?;
+        Ok(Arc::new(HysteriaOutbound {
+            cfg,
+            inner: tokio::sync::Mutex::new(None),
+        }))
+    }
+
+    pub fn auth(&self) -> &str {
+        &self.cfg.auth
+    }
+
+    async fn ensure(&self) -> io::Result<()> {
+        let mut slot = self.inner.lock().await;
+        if let Some(c) = slot.as_ref() {
+            if c.conn.close_reason().is_none() {
+                return Ok(());
+            }
+            *slot = None;
+        }
+        let c = self.dial_and_auth().await?;
+        *slot = Some(c);
+        Ok(())
+    }
+
+    async fn dial_and_auth(&self) -> io::Result<Conn> {
+        let addr: std::net::SocketAddr = format!("{}:{}", self.cfg.address, self.cfg.port)
+            .parse()
+            .or_else(|_| {
+                std::net::ToSocketAddrs::to_socket_addrs(&format!("{}:{}", self.cfg.address, self.cfg.port))
+                    .map(|mut it| it.next().unwrap_or_else(|| "0.0.0.0:0".parse().unwrap()))
+            })
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria address: {e}")))?;
+
+        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())?;
+        let tls = client_tls(&self.cfg.server_name, self.cfg.allow_insecure, &self.cfg.alpn)?;
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria quic tls: {e}")))?;
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .max_concurrent_bidi_streams(256u32.into())
+            .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
+            .keep_alive_interval(Some(Duration::from_secs(10)))
+            .datagram_receive_buffer_size(Some(1 << 20))
+            .datagram_send_buffer_size(1 << 20);
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(crypto));
+        client_cfg.transport_config(Arc::new(transport));
+        endpoint.set_default_client_config(client_cfg);
+
+        let connecting = endpoint
+            .connect(addr, &self.cfg.server_name)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria connect: {e}")))?;
+        let conn = tokio::time::timeout(Duration::from_secs(10), connecting)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hysteria QUIC 握手超时"))?
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria QUIC: {e}")))?;
+
+        // ---- HTTP/3 鉴权
+        let h3conn_obj = h3_quinn::Connection::new(conn.clone());
+        let (mut driver, mut send_request) = h3::client::new(h3conn_obj)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria h3: {e}")))?;
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let padding = rand_padding(256, 2048);
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("https://{URL_HOST}{URL_PATH}"))
+            .header(HEADER_AUTH, &self.cfg.auth)
+            .header(HEADER_CC_RX, "0")
+            .header(HEADER_PADDING, &padding)
+            .body(())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria request: {e}")))?;
+        let mut stream = send_request
+            .send_request(req)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria auth send: {e}")))?;
+        let resp = stream
+            .recv_response()
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria auth recv: {e}")))?;
+        if resp.status().as_u16() != STATUS_AUTH_OK {
+            let _ = conn.close(0x101u32.into(), b"auth failed");
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("hysteria auth failed: status {}", resp.status().as_u16()),
+            ));
+        }
+
+        Ok(Conn {
+            _endpoint: endpoint,
+            conn,
+            _h3: Some(Box::new(H3KeepAlive {
+                _send: send_request,
+            })),
+        })
+    }
+
+    /// 开一条 TCP 隧道：写 `FrameTypeTCPRequest` + 请求帧，等应答帧，然后返回裸双向流。
+    pub async fn connect_tcp(&self, host: &str, port: u16) -> io::Result<HystStream> {
+        self.ensure().await?;
+        let conn = {
+            let slot = self.inner.lock().await;
+            slot.as_ref().map(|c| c.conn.clone()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "hysteria 连接未建立")
+            })?
+        };
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria open stream: {e}")))?;
+        let addr = format!("{host}:{port}");
+        let padding = rand_padding(64, 512);
+        let mut head = Vec::new();
+        varint_put(&mut head, FRAME_TCP_REQUEST);
+        head.extend_from_slice(&encode_tcp_request(&addr, &padding));
+        send.write_all(&head)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("hysteria write: {e}")))?;
+        send.flush().await.ok();
+
+        let (ok, msg) = read_tcp_response(&mut recv).await?;
+        if !ok {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("hysteria 服务端拒绝 {addr}: {msg}"),
+            ));
+        }
+        Ok(HystStream { send, recv })
+    }
+
+    pub async fn close(&self) {
+        if let Some(c) = self.inner.lock().await.take() {
+            let _ = c.conn.close(0x100u32.into(), b"");
+        }
+    }
+}
+
+/// 一条 hysteria TCP 隧道，直接当 `AsyncRead + AsyncWrite` 用。
+pub struct HystStream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+}
+
+impl AsyncRead for HystStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for HystStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.send), cx)
+    }
+}
+
+/// h3 用到的 `Bytes` 载荷类型（保持签名显式，便于后续 UDP datagram 复用）。
+pub type Payload = Bytes;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_roundtrip_all_sizes() {
+        for v in [0u64, 1, 63, 64, 16383, 16384, 1073741823, 1073741824, 1 << 40] {
+            let mut buf = Vec::new();
+            let n = varint_put(&mut buf, v);
+            assert_eq!(n, varint_len(v));
+            assert_eq!(varint_read(&buf), Some((v, n)));
+        }
+    }
+
+    #[test]
+    fn tcp_request_matches_official_layout() {
+        let pad = "xy";
+        let mut expect = Vec::new();
+        expect.extend_from_slice(&[9u8]);
+        expect.extend_from_slice(b"1.2.3.4:9");
+        expect.extend_from_slice(&[2u8]);
+        expect.extend_from_slice(b"xy");
+        let got = encode_tcp_request("1.2.3.4:9", pad);
+        assert_eq!(got, expect);
+        let (addr, used) = decode_tcp_request(&got).unwrap();
+        assert_eq!(addr, "1.2.3.4:9");
+        assert_eq!(used, got.len());
+    }
+
+    #[test]
+    fn tcp_request_rejects_oversized_padding() {
+        let mut buf = Vec::new();
+        varint_put(&mut buf, 3);
+        buf.extend_from_slice(b"a:1");
+        varint_put(&mut buf, MAX_PADDING_LENGTH + 1);
+        assert!(decode_tcp_request(&buf).is_err());
+    }
+
+    #[test]
+    fn tcp_response_layout() {
+        let got = encode_tcp_response(true, "", "zz");
+        assert_eq!(&got[..1], &[0]);
+        assert_eq!(got[1], 0); // msgLen=0
+        assert_eq!(got[2], 2); // padLen
+        assert_eq!(&got[3..], b"zz");
+    }
+
+    #[test]
+    fn padding_charset_and_range() {
+        for _ in 0..64 {
+            let p = rand_padding(64, 512);
+            assert!(p.len() >= 64 && p.len() < 512);
+            assert!(p.bytes().all(|b| b.is_ascii_alphanumeric()));
+        }
+    }
+
+    #[test]
+    fn settings_require_version_2() {
+        let st = crate::config::OutSettings {
+            version: Some(1),
+            ..Default::default()
+        };
+        assert!(HysteriaSettings::from_out(&st, None).is_err());
+    }
+}
