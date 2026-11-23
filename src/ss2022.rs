@@ -62,7 +62,7 @@ fn session_key(psk: &[u8], salt: &[u8], method: Method) -> Vec<u8> {
 }
 
 /// Base64 PSK as configured; accepts both standard and URL-safe alphabets.
-fn decode_psk(password: &str) -> io::Result<Vec<u8>> {
+pub(crate) fn decode_psk(password: &str) -> io::Result<Vec<u8>> {
     for engine in [
         base64::engine::general_purpose::STANDARD,
         base64::engine::general_purpose::URL_SAFE,

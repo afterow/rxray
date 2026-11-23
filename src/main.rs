@@ -19,6 +19,7 @@ mod tls_cert;
 mod trojan_server;
 mod shadowsocks;
 mod ss2022;
+mod ss2022_udp;
 mod dns;
 mod stats;
 mod route;
@@ -627,6 +628,23 @@ async fn run() -> Result<(), String> {
                 if password.is_empty() {
                     eprintln!("rxray: shadowsocks {listen}: missing settings.password");
                     continue;
+                }
+                let wants_udp = settings
+                    .network
+                    .as_deref()
+                    .map(|n| n.split(',').any(|x| x.trim() == "udp"))
+                    .unwrap_or(false);
+                if wants_udp {
+                    match method {
+                        SsMethod::V2022(m) => {
+                            if let Err(e) = ss2022_udp::serve(listen.clone(), m, password.clone()) {
+                                eprintln!("rxray: shadowsocks-2022 udp {listen}: {e}");
+                            }
+                        }
+                        SsMethod::Legacy(_) => {
+                            eprintln!("rxray: shadowsocks udp {listen}: legacy AEAD UDP not implemented yet");
+                        }
+                    }
                 }
                 let l = TcpListener::bind(&listen)
                     .await
@@ -1942,6 +1960,7 @@ async fn handle_udp(
     flow: &str,
     ss: Option<StreamSettings>,
     vmess_security: Option<u8>,
+    ss_server: Option<(String, SsMethod, String)>,
     inbound_tag: &str,
     outbound_tag: &str,
 ) -> io::Result<()> {
@@ -1980,7 +1999,34 @@ async fn handle_udp(
                 let key = (host.clone(), port);
                 if !sessions.contains_key(&key) {
                     let reply_hdr = socks::udp_header(&host, port);
-                    let c = match vmess_security {
+                    let c = if let Some((saddr, SsMethod::V2022(m), pw)) = ss_server.as_ref() {
+                        let (mut relay, mut replies, _down) =
+                            ss2022_udp::spawn_client(saddr.clone(), *m, pw.clone()).await?;
+                        let s2 = socket.clone();
+                        let peer2 = peer;
+                        let hdr2 = reply_hdr.clone();
+                        let itag = inbound_tag.to_string();
+                        let otag = outbound_tag.to_string();
+                        tokio::spawn(async move {
+                            while let Some((_h, _port, payload)) = replies.recv().await {
+                                crate::stats::add_inbound(&itag, 0, payload.len() as u64);
+                                crate::stats::add_outbound(&otag, 0, payload.len() as u64);
+                                let mut out = Vec::with_capacity(hdr2.len() + payload.len());
+                                out.extend_from_slice(&hdr2);
+                                out.extend_from_slice(&payload);
+                                let _ = s2.send_to(&out, peer2).await;
+                            }
+                        });
+                        let host2 = host.clone();
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        tokio::spawn(async move {
+                            while let Some(data) = rx.recv().await {
+                                relay.send(&host2, port, &data);
+                            }
+                        });
+                        udp::Client::from_tx(tx, local)
+                    } else {
+                        match vmess_security {
                         Some(sec) => {
                             spawn_vmess_udp_client(
                                 server,
@@ -2011,6 +2057,7 @@ async fn handle_udp(
                                 outbound_tag.to_string(),
                             )
                             .await?
+                        }
                         }
                     };
                     sessions.insert(key.clone(), c);
@@ -2330,6 +2377,7 @@ impl Ctx {
                             &chosen.flow,
                             p.ss.clone(),
                             p.vmess_security,
+                            p.ss_server.clone(),
                             &inbound_tag,
                             &p.tag,
                         )
