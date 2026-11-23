@@ -200,6 +200,13 @@ pub struct User {
     #[serde(default)]
     #[allow(dead_code)]
     pub flow: String,
+    /// vmess users: body security (`auto` / `none` / `aes-128-gcm` / `chacha20-poly1305`).
+    #[serde(default)]
+    pub security: Option<String>,
+    /// Accepted for compatibility, AEAD-only builds ignore alterId.
+    #[serde(default, rename = "alterId")]
+    #[allow(dead_code)]
+    pub alter_id: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -431,6 +438,10 @@ impl Config {
 
     pub fn trojan_inbound(&self) -> Option<&Inbound> {
         self.inbounds.iter().find(|i| i.protocol == "trojan")
+    }
+
+    pub fn vmess_inbound(&self) -> Option<&Inbound> {
+        self.inbounds.iter().find(|i| i.protocol == "vmess")
     }
 
     pub fn proxy_outbound(&self) -> Option<&Outbound> {

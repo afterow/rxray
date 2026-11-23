@@ -6,7 +6,7 @@
    "port": 24632,
    "protocol": "dokodemo-door",
    "settings": {
-    "address": "9.129.79.45",
+    "address": "9.128.59.57",
     "port": 39191,
     "network": "udp"
    }

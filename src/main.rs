@@ -4,6 +4,8 @@ mod socks;
 mod tls13;
 mod suite;
 mod tls13_server;
+mod vmess;
+mod vmess_server;
 mod vless_server;
 mod vless;
 mod vision;
@@ -152,6 +154,8 @@ struct ProxyOut {
     trojan_password: Option<String>,
     /// Set for shadowsocks outbounds: `(server, cipher, password)`.
     ss_server: Option<(String, crate::shadowsocks::Method, String)>,
+    /// Set for vmess outbounds: the body security byte (0 none / 1 aes-128-gcm / 3 chacha20-poly1305).
+    vmess_security: Option<u8>,
 }
 
 /// Keeps the balancer's `leastLoad` accounting honest for a tunnel's lifetime.
@@ -271,7 +275,7 @@ async fn run() -> Result<(), String> {
     let path = parse_args()?;
     let cfg = Config::load(&path)?;
 
-    if cfg.vless_inbound().is_some() || cfg.trojan_inbound().is_some() {
+    if cfg.vless_inbound().is_some() || cfg.trojan_inbound().is_some() || cfg.vmess_inbound().is_some() {
         return run_server(&cfg).await;
     }
 
@@ -287,7 +291,8 @@ async fn run() -> Result<(), String> {
     for ob in &cfg.outbounds {
         let is_trojan = ob.protocol == "trojan";
         let is_ss = ob.protocol == "shadowsocks";
-        if ob.protocol != "vless" && !is_trojan && !is_ss {
+        let is_vmess = ob.protocol == "vmess";
+        if ob.protocol != "vless" && !is_trojan && !is_ss && !is_vmess {
             continue;
         }
         let tag = ob.tag.clone().unwrap_or_else(|| format!("proxy{}", proxies.len()));
@@ -311,6 +316,25 @@ async fn run() -> Result<(), String> {
                 method,
                 srv.password.clone(),
             ));
+        }
+        let mut vmess_security = None;
+        if is_vmess {
+            let security = ob
+                .settings
+                .as_ref()
+                .and_then(|s| s.vnext.as_ref())
+                .and_then(|l| l.first())
+                .and_then(|v| v.users.first())
+                .and_then(|u| u.security.as_deref())
+                .unwrap_or("auto");
+            vmess_security = Some(match security {
+                // xray >= 26.x removed NONE/ZERO from the wire enum and upgrades
+                // `none` to aes-128-gcm; mirror that behaviour.
+                "none" | "zero" | "auto" => crate::vmess::SEC_AES128_GCM,
+                "aes-128-gcm" => crate::vmess::SEC_AES128_GCM,
+                "chacha20-poly1305" => crate::vmess::SEC_CHACHA20,
+                _ => crate::vmess::SEC_AES128_GCM,
+            });
         }
         if is_trojan {
             for srv in ob.settings.as_ref().and_then(|s| s.servers.as_ref()).into_iter().flatten() {
@@ -359,6 +383,7 @@ async fn run() -> Result<(), String> {
             inflight: std::sync::atomic::AtomicUsize::new(0),
             trojan_password,
             ss_server,
+            vmess_security,
         }));
     }
     // A config without vless outbounds is still valid (freedom-only, e.g. a
@@ -586,6 +611,7 @@ mod client_tests {
             inflight: std::sync::atomic::AtomicUsize::new(0),
             trojan_password: None,
             ss_server: None,
+            vmess_security: None,
         };
         assert_eq!(out.pick().server, "a:1");
         assert_eq!(out.pick().server, "b:2");
@@ -593,6 +619,57 @@ mod client_tests {
     }
 }
 
+
+/// VMess inbound (AEAD header + chunked body). Plain TCP for now; the transport
+/// wrappers (ws/grpc/xhttp) plug in through the same `serve` entry point later.
+async fn run_vmess_server(_cfg: &Config, inbound: &config::Inbound) -> Result<(), String> {
+    let ss = inbound.stream_settings.as_ref();
+    if let Some(ss) = ss {
+        let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
+        if !matches!(network.as_str(), "tcp" | "raw") {
+            return Err(format!("vmess inbound: transport {network} not supported yet"));
+        }
+    }
+    let users: Vec<[u8; 16]> = inbound
+        .settings
+        .as_ref()
+        .map(|s| {
+            s.clients
+                .iter()
+                .filter_map(|c| config::parse_uuid(&c.id).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if users.is_empty() {
+        return Err("vmess inbound: no clients".to_string());
+    }
+    let users = std::sync::Arc::new(users);
+    let listen = format!(
+        "{}:{}",
+        inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
+        inbound.port
+    );
+    let listener = TcpListener::bind(&listen)
+        .await
+        .map_err(|e| format!("bind {listen}: {e}"))?;
+    println!("rxray: vmess listening on {listen}");
+    loop {
+        let (socket, _peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("rxray: vmess accept: {e}");
+                continue;
+            }
+        };
+        socket.set_nodelay(true).ok();
+        let users = users.clone();
+        tokio::spawn(async move {
+            if let Err(e) = vmess_server::serve(socket, users.as_slice()).await {
+                eprintln!("rxray: vmess session error: {e}");
+            }
+        });
+    }
+}
 
 /// Trojan inbound: TLS (configured certificate) or plain TCP, then the
 /// `<hex sha224(password)>\r\n` header from `src/trojan_server.rs`.
@@ -746,13 +823,6 @@ async fn dispatch_stream<C>(
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let target = ctx.resolve(&mut req, &inbound_tag, "tcp").await;
-    if std::env::var_os("RXRAY_DBG").is_some() {
-        eprintln!("route(ss): {}:{} -> {}", req.host, req.port, match &target {
-            Target::Block => "block",
-            Target::Direct => "direct",
-            Target::Proxy(p) => p.tag.as_str(),
-        });
-    }
     let res = match target {
         Target::Block => Ok(()),
         Target::Direct => {
@@ -781,6 +851,7 @@ async fn dispatch_stream<C>(
                 Vec::new(),
                 p.trojan_password.clone(),
                 p.ss_server.clone(),
+                p.vmess_security,
             )
             .await
         }
@@ -791,6 +862,9 @@ async fn dispatch_stream<C>(
 }
 
 async fn run_server(cfg: &Config) -> Result<(), String> {
+    if let Some(inbound) = cfg.vmess_inbound() {
+        return run_vmess_server(cfg, inbound).await;
+    }
     if let Some(inbound) = cfg.trojan_inbound() {
         return run_trojan_server(cfg, inbound).await;
     }
@@ -1436,18 +1510,12 @@ async fn open_xmux(
         let picked = picked_from(&key, &usable).await;
         let entry = match picked {
             Some(e) => {
-                if std::env::var_os("RXRAY_DBG").is_some() {
-                    eprintln!("xmux: reuse session (active={}/{max_concurrency})", e.active.load(Ordering::SeqCst));
-                }
                 e
             }
             None => {
                 let create_guard = xmux_create_lock(&key).await;
                 let _held = create_guard.lock().await;
                 if let Some(e) = picked_from(&key, &usable).await {
-                    if std::env::var_os("RXRAY_DBG").is_some() {
-                        eprintln!("xmux: reuse session (after create lock)");
-                    }
                     match finish_xmux_tunnel(&e, xcfg, mode, session).await {
                         Ok(t) => return Ok(t),
                         Err(err) if attempt < 2 => {
@@ -1479,9 +1547,6 @@ async fn open_xmux(
                 }
                 drop(pool);
                 let conn = spec.dial().await?;
-                if std::env::var_os("RXRAY_DBG").is_some() {
-                    eprintln!("xmux: new session");
-                }
                 let entry = std::sync::Arc::new(XmuxEntry {
                     conn,
                     active: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1498,9 +1563,6 @@ async fn open_xmux(
         match finish_xmux_tunnel(&entry, xcfg, mode, session).await {
             Ok(t) => return Ok(t),
             Err(err) if attempt < 2 => {
-                if std::env::var_os("RXRAY_DBG").is_some() {
-                    eprintln!("xmux: pooled session unusable ({err}), retrying");
-                }
                 evict(&key, &entry).await;
                 continue;
             }
@@ -1786,9 +1848,6 @@ async fn mux_acquire(
                     && entry.worker.active() < concurrency
                     && entry.created.elapsed() < WORKER_LIFETIME
                 {
-                    if std::env::var_os("RXRAY_DBG").is_some() {
-                        eprintln!("mux: reuse worker (active={}/{concurrency})", entry.worker.active());
-                    }
                     return Ok(std::sync::Arc::clone(&entry.worker));
                 }
             }
@@ -1798,9 +1857,6 @@ async fn mux_acquire(
     let mut stream = open_transport(server, ss).await?;
     vless::write_mux_request(&mut stream, uuid, flow).await?;
     let worker = mux::Worker::new(stream).await?;
-    if std::env::var_os("RXRAY_DBG").is_some() {
-        eprintln!("mux: new worker connection");
-    }
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
     list.retain(|e| e.worker.is_alive());
@@ -2006,9 +2062,6 @@ impl Ctx {
                 if let Some(ip) = ips.first() {
                     let by_ip = r.route(&ip.to_string(), req.port, network, inbound_tag);
                     if !matches!(&by_ip, route::Action::Proxy(t) if t == &self.default_tag) {
-                        if std::env::var_os("RXRAY_DBG").is_some() {
-                            eprintln!("dns: {} -> {ip} matched a rule", req.host);
-                        }
                         if matches!(by_ip, route::Action::Direct) {
                             req.host = ip.to_string();
                         }
@@ -2047,13 +2100,6 @@ impl Ctx {
                 } else {
                     rand::random::<usize>() % cands.len()
                 };
-                if std::env::var_os("RXRAY_DBG").is_some() {
-                    eprintln!(
-                        "balancer {name}: strategy={strategy} cands={:?} pick={}",
-                        cands.iter().map(|p| p.tag.clone()).collect::<Vec<_>>(),
-                        cands[idx].tag
-                    );
-                }
                 Target::Proxy(cands[idx].clone())
             }
             route::Action::Proxy(tag) => {
@@ -2081,18 +2127,6 @@ impl Ctx {
         tokio::spawn(async move {
             let network = if req.cmd == 3 { "udp" } else { "tcp" };
             let target = ctx.resolve(&mut req, &inbound_tag, network).await;
-            if std::env::var_os("RXRAY_DBG").is_some() {
-                eprintln!(
-                    "route: {}:{} -> {}",
-                    req.host,
-                    req.port,
-                    match &target {
-                        Target::Block => "block",
-                        Target::Direct => "direct",
-                        Target::Proxy(p) => p.tag.as_str(),
-                    }
-                );
-            }
             let udp = req.cmd == 3;
             let res = match target {
                 Target::Block => {
@@ -2141,6 +2175,7 @@ impl Ctx {
                             prelude,
                             p.trojan_password.clone(),
                             p.ss_server.clone(),
+                            p.vmess_security,
                         )
                         .await
                     }
@@ -2168,6 +2203,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     prelude: Vec<u8>,
     trojan_password: Option<String>,
     ss_server: Option<(String, crate::shadowsocks::Method, String)>,
+    vmess_security: Option<u8>,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         network: Some("tcp".into()),
@@ -2181,15 +2217,89 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         kcp_settings: None,
     });
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
-    if std::env::var_os("RXRAY_DBG").is_some() {
-        eprintln!("CDBG writing vless request to {}:{}", req.host, req.port);
-    }
     if mux_enabled {
         // xray's mux: one worker connection carries up to `concurrency` sessions.
         let worker = mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency).await?;
         let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;
         socks::reply_ok(client).await?;
         let _ = tokio::io::copy_bidirectional(client, &mut session).await;
+        return Ok(());
+    }
+    if let Some(security) = vmess_security {
+        // VMess AEAD: request header (sealed), sealed response header, then chunked
+        // unidirectional body in each direction.
+        let mut tcp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            TcpStream::connect(server),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("vmess: {server} timed out")))??;
+        tcp.set_nodelay(true).ok();
+        let key = crate::vmess::cmd_key(uuid);
+        let option = crate::vmess::OPT_CHUNK_STREAM
+            | crate::vmess::OPT_CHUNK_MASKING
+            | if security == crate::vmess::SEC_NONE { 0 } else { crate::vmess::OPT_GLOBAL_PADDING };
+        let keys =
+            crate::vmess::client_handshake(&mut tcp, &key, &req.host, req.port, security, option).await?;
+
+        match reply {
+            Reply::Socks => socks::reply_ok(client).await?,
+            Reply::Http200 => {
+                use tokio::io::AsyncWriteExt as _;
+                client.write_all(b"HTTP/1.1 200 Connection established
+
+").await?;
+            }
+            Reply::Silent => {}
+        }
+
+        let mut up_writer = crate::vmess::BodyWriter::new(security, &keys.body_key, &keys.body_iv, option)?;
+        let mut down_reader =
+            crate::vmess::BodyReader::new(security, &keys.response_body_key, &keys.response_body_iv, option)?;
+        let (mut cr, mut cw) = tokio::io::split(&mut *client);
+        let (mut sr, mut sw) = tokio::io::split(tcp);
+        let up = async move {
+            use tokio::io::AsyncWriteExt as _;
+            let mut buf = vec![0u8; 8192];
+            if !prelude.is_empty() {
+                up_writer.write_chunk(&mut sw, &prelude).await?;
+                sw.flush().await?;
+            }
+            loop {
+                use tokio::io::AsyncReadExt as _;
+                let n = cr.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                up_writer.write_chunk(&mut sw, &buf[..n]).await?;
+                sw.flush().await?;
+            }
+            Ok::<u64, io::Error>(0)
+        };
+        let down = async move {
+            use tokio::io::AsyncWriteExt as _;
+            // The official server only flushes its buffered response header with
+            // the first downlink data, so request and response paths must run
+            // concurrently instead of waiting for the header before uploading.
+            crate::vmess::read_response_header(&mut sr, &keys).await?;
+            let mut total = 0u64;
+            let mut buf = Vec::with_capacity(8192);
+            loop {
+                buf.clear();
+                let more = down_reader.read_chunk(&mut sr, &mut buf).await?;
+                if !more {
+                    break;
+                }
+                cw.write_all(&buf).await?;
+                total += buf.len() as u64;
+            }
+            Ok::<u64, io::Error>(total)
+        };
+        let (up, down) = tokio::join!(up, down);
+        let up_bytes = up?;
+        let down_bytes = down?;
+        stats::add_inbound(inbound_tag, up_bytes, down_bytes);
+        stats::add_outbound(outbound_tag, up_bytes, down_bytes);
         return Ok(());
     }
     if let Some((addr, method, password)) = ss_server.as_ref() {
@@ -2260,10 +2370,6 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     } else {
         stream
     };
-    if std::env::var_os("RXRAY_DBG").is_some() {
-        eprintln!("CDBG vless request written");
-    }
-
     match reply {
         Reply::Socks => socks::reply_ok(client).await?,
         Reply::Http200 => {
@@ -2279,9 +2385,6 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let (mut sr, mut sw) = tokio::io::split(stream);
     if !prelude.is_empty() {
         use tokio::io::AsyncWriteExt as _;
-        if std::env::var_os("RXRAY_DBG").is_some() {
-            eprintln!("CDBG prelude {} bytes", prelude.len());
-        }
         sw.write_all(&prelude).await?;
         sw.flush().await?;
     }
@@ -2322,9 +2425,6 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let down_bytes = down.as_ref().copied().unwrap_or(0);
     stats::add_inbound(inbound_tag, up_bytes, down_bytes);
     stats::add_outbound(outbound_tag, up_bytes, down_bytes);
-    if std::env::var_os("RXRAY_DBG").is_some() {
-        eprintln!("CDBG copies ended: up={up:?} down={down:?}");
-    }
     up?;
     down?;
     let _ = client.flush().await;
