@@ -1,0 +1,19 @@
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "vmess-ws-in",
+      "listen": "127.0.0.1",
+      "port": 24680,
+      "protocol": "vmess",
+      "settings": {
+        "clients": [ { "id": "b2c3d4e5-6789-4abc-8def-0123456789ab", "alterId": 0 } ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "wsSettings": { "path": "/vm" }
+      }
+    }
+  ],
+  "outbounds": [ { "protocol": "freedom" } ]
+}

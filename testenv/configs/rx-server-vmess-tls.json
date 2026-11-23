@@ -1,0 +1,39 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "vmess-in",
+      "listen": "127.0.0.1",
+      "port": 24682,
+      "protocol": "vmess",
+      "settings": {
+        "clients": [
+          {
+            "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+            "alterId": 0
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "certificates": [
+            {
+              "certificateFile": "/home/user/rxray/testenv/certs/h3.crt",
+              "keyFile": "/home/user/rxray/testenv/certs/h3.key"
+            }
+          ],
+          "serverName": "localhost"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom"
+    }
+  ]
+}

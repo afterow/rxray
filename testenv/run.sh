@@ -151,6 +151,30 @@ up() {
   launch go-client-vmess-cha-to-rx  $BIN run -c configs/go-client-vmess-cha-to-rx.json
   launch rx-client-vmess-to-rx      $RX run -c configs/rx-client-vmess-to-rx.json
   launch rx-client-vmess-cha-to-rx  $RX run -c configs/rx-client-vmess-cha-to-rx.json
+  launch rx-server-vmess-ws       $RX run -c configs/rx-server-vmess-ws.json
+  launch go-server-vmess-ws       $BIN run -c configs/go-server-vmess-ws.json
+  launch rx-server-vmess-tls      $RX run -c configs/rx-server-vmess-tls.json
+  launch go-server-vmess-tls      $BIN run -c configs/go-server-vmess-tls.json
+  launch rx-server-vmess-grpc     $RX run -c configs/rx-server-vmess-grpc.json
+  launch go-server-vmess-grpc     $BIN run -c configs/go-server-vmess-grpc.json
+  launch rx-server-vmess-xhttp    $RX run -c configs/rx-server-vmess-xhttp.json
+  launch go-server-vmess-xhttp    $BIN run -c configs/go-server-vmess-xhttp.json
+  launch rx-server-vmess-kcp      $RX run -c configs/rx-server-vmess-kcp.json
+  launch go-server-vmess-kcp      $BIN run -c configs/go-server-vmess-kcp.json
+  launch rx-server-vmess-hu       $RX run -c configs/rx-server-vmess-hu.json
+  launch go-server-vmess-hu       $BIN run -c configs/go-server-vmess-hu.json
+  launch go-client-vmess-ws-to-rx $BIN run -c configs/go-client-vmess-ws-to-rx.json
+  launch rx-client-vmess-ws-to-go $RX run -c configs/rx-client-vmess-ws-to-go.json
+  launch go-client-vmess-tls-to-rx $BIN run -c configs/go-client-vmess-tls-to-rx.json
+  launch rx-client-vmess-tls-to-go $RX run -c configs/rx-client-vmess-tls-to-go.json
+  launch go-client-vmess-grpc-to-rx $BIN run -c configs/go-client-vmess-grpc-to-rx.json
+  launch rx-client-vmess-grpc-to-go $RX run -c configs/rx-client-vmess-grpc-to-go.json
+  launch go-client-vmess-xhttp-to-rx $BIN run -c configs/go-client-vmess-xhttp-to-rx.json
+  launch rx-client-vmess-xhttp-to-go $RX run -c configs/rx-client-vmess-xhttp-to-go.json
+  launch go-client-vmess-kcp-to-rx $BIN run -c configs/go-client-vmess-kcp-to-rx.json
+  launch rx-client-vmess-kcp-to-go $RX run -c configs/rx-client-vmess-kcp-to-go.json
+  launch go-client-vmess-hu-to-rx $BIN run -c configs/go-client-vmess-hu-to-rx.json
+  launch rx-client-vmess-hu-to-go $RX run -c configs/rx-client-vmess-hu-to-go.json
   launch go-server-udp $BIN run -c configs/go-server-udp.json
   launch rx-client-udp-to-go $RX run -c configs/rx-client-udp-to-go.json
   launch rx-server-udp $RX run -c configs/rx-server-udp.json
@@ -235,6 +259,11 @@ case "${1:-}" in
       port=${pair%%:*}; label=${pair#*:}
       V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/vm -w "%{http_code} %{size_download}" "http://$TIP:39182/")
       echo "$label $V md5=$(md5sum /tmp/vm 2>/dev/null|cut -c1-8)"
+    done
+    for pair in "25480:RXG->GO(vmess/ws)" "25481:GO->RXs(vmess/ws)" "25482:RXG->GO(vmess/tls)" "25483:GO->RXs(vmess/tls)" "25484:RXG->GO(vmess/grpc)" "25485:GO->RXs(vmess/grpc)" "25486:RXG->GO(vmess/xhttp)" "25487:GO->RXs(vmess/xhttp)" "25488:RXG->GO(vmess/kcp)" "25489:GO->RXs(vmess/kcp)" "25490:RXG->GO(vmess/httpupgrade)" "25491:GO->RXs(vmess/httpupgrade)"; do
+      port=${pair%%:*}; label=${pair#*:}
+      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/vt -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+      echo "$label $V md5=$(md5sum /tmp/vt 2>/dev/null|cut -c1-8)"
     done
     for pair in "25457:aes-128-gcm" "25458:chacha20-ietf"; do
       port=${pair%%:*}; label=${pair#*:}
