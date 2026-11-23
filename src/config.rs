@@ -9,6 +9,16 @@ pub struct Config {
     pub outbounds: Vec<Outbound>,
     #[serde(default)]
     pub routing: Option<RoutingSettings>,
+    #[serde(default)]
+    pub dns: Option<DnsSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct DnsSettings {
+    #[serde(default)]
+    pub servers: Vec<serde_json::Value>,
+    #[serde(default, rename = "queryStrategy")]
+    pub query_strategy: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
