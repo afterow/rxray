@@ -141,7 +141,19 @@ struct ProxyOut {
     mux_enabled: bool,
     mux_concurrency: usize,
     next: std::sync::atomic::AtomicUsize,
+    /// In-flight tunnels, used by `balancerTag` with `leastLoad`.
+    inflight: std::sync::atomic::AtomicUsize,
 }
+
+/// Keeps the balancer's `leastLoad` accounting honest for a tunnel's lifetime.
+struct InflightGuard(std::sync::Arc<ProxyOut>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 
 impl ProxyOut {
     /// Round-robin over vnext entries (xray's balancer does the same by default).
@@ -286,6 +298,7 @@ async fn run() -> Result<(), String> {
             mux_enabled,
             mux_concurrency,
             next: std::sync::atomic::AtomicUsize::new(0),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
         }));
     }
     if proxies.is_empty() {
@@ -383,6 +396,34 @@ async fn run() -> Result<(), String> {
                 continue;
             }
             route::Action::Direct => None,
+            route::Action::Balancer(name) => {
+                let (selector, strategy) = match router.as_ref() {
+                    Some(r) => r.balancer_candidates(&name),
+                    None => (Vec::new(), "random".into()),
+                };
+                let mut cands: Vec<std::sync::Arc<ProxyOut>> = proxies
+                    .iter()
+                    .filter(|p| selector.iter().any(|s| s == &p.tag))
+                    .cloned()
+                    .collect();
+                if cands.is_empty() {
+                    cands = proxies.clone();
+                }
+                let idx = if strategy == "leastLoad" {
+                    cands
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, p)| p.inflight.load(std::sync::atomic::Ordering::Relaxed))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0)
+                } else {
+                    (rand::random::<usize>()) % cands.len()
+                };
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    eprintln!("balancer {name}: strategy={strategy} cands={:?} pick={}", cands.iter().map(|p| p.tag.clone()).collect::<Vec<_>>(), cands[idx].tag);
+                }
+                Some(cands[idx].clone())
+            }
             route::Action::Proxy(tag) => {
                 if freedom_tags.iter().any(|t| t == &tag) {
                     None
@@ -414,6 +455,8 @@ async fn run() -> Result<(), String> {
                 }
                 None => handle_direct(&mut client, &req, &inbound_tag).await,
                 Some(p) => {
+                    p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _guard = InflightGuard(p.clone());
                     let chosen = p.pick();
                     let _ = inbound_tag;
                     if udp_associate {
@@ -459,6 +502,7 @@ mod client_tests {
             mux_enabled: false,
             mux_concurrency: 8,
             next: std::sync::atomic::AtomicUsize::new(0),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
         };
         assert_eq!(out.pick().server, "a:1");
         assert_eq!(out.pick().server, "b:2");
