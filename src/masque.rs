@@ -501,6 +501,12 @@ pub struct MasqueClientSettings {
     pub headers: HashMap<String, String>,
     /// 是否带 WARP（官方 `config.Warp != nil` 时走 Cloudflare 协议）。
     pub warp: bool,
+    /// TLS SNI：`tlsSettings.serverName`，缺省回落到 `masqueSettings.host`。
+    pub sni: Option<String>,
+    /// 是否接受自签名证书，默认 `true`；`allowSelfSigned=false` 时必须有 pin 才放行。
+    pub allow_self_signed: bool,
+    /// `tlsSettings.pinnedPeerCertSha256`（hex，可带冒号）。
+    pub pin: Option<[u8; 32]>,
 }
 
 /// 官方 path 模板只允许 `{target}` / `{ipproto}` 两个变量，其余花括号直接报错。
@@ -531,6 +537,7 @@ impl MasqueClientSettings {
             port,
             remote_dns: settings.remote_dns.clone().unwrap_or_default(),
             path: DEFAULT_PATH.to_string(),
+            allow_self_signed: true,
             ..Default::default()
         };
         for s in &out.remote_dns.clone() {
@@ -548,7 +555,23 @@ impl MasqueClientSettings {
             if st.security.as_deref() != Some("tls") {
                 return Err("MASQUE: transport must use tls".to_string());
             }
+            if let Some(ts) = st.tls_settings.as_ref() {
+                out.sni = ts.server_name.clone().or(out.sni.clone());
+                if let Some(p) = ts.pinned_peer_cert_sha256.as_ref() {
+                    out.pin = Some(parse_pin_hex(p)?);
+                }
+            }
             if let Some(ms) = st.masque_settings.as_ref() {
+                if let Some(v) = ms.allow_self_signed {
+                    out.allow_self_signed = v;
+                    // 关闭自签名放行时，必须能和某个 pin 对上，否则握手阶段必然失败。
+                    if !v && out.pin.is_none() {
+                        return Err(
+                            "MASQUE: \"allowSelfSigned\" is false but no pinnedPeerCertSha256 is set"
+                                .to_string(),
+                        );
+                    }
+                }
                 if ms.warp.is_some() {
                     // WARP 需要 Cloudflare 的 0x276 草稿 datagram 协商，本步未实现。
                     return Err("MASQUE: \"warp\" is not implemented yet".to_string());
@@ -594,6 +617,20 @@ impl MasqueClientSettings {
     }
 }
 
+/// `pinnedPeerCertSha256` 是 64 位 hex（允许冒号分隔）。
+fn parse_pin_hex(s: &str) -> Result<[u8; 32], String> {
+    let clean: String = s.chars().filter(|c| *c != ':').collect();
+    if clean.len() != 64 {
+        return Err(format!("MASQUE: invalid \"pinnedPeerCertSha256\": {s}"));
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16)
+            .map_err(|_| format!("MASQUE: invalid \"pinnedPeerCertSha256\": {s}"))?;
+    }
+    Ok(out)
+}
+
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -637,6 +674,7 @@ pub fn default_address_requests() -> Vec<(u64, IpPrefix)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{MasqueStreamSettings, TlsSettings};
 
     #[test]
     fn address_assign_roundtrip() {
@@ -856,5 +894,86 @@ mod tests {
         let cfg = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
         assert_eq!(cfg.users.len(), 1);
         assert_eq!(cfg.users[0].email, "c1");
+    }
+
+    fn out_with(ms: Option<MasqueStreamSettings>, ts: Option<TlsSettings>) -> MasqueClientSettings {
+        let o = OutSettings {
+            address: Some(crate::config::AddressValue::One("127.0.0.1".into())),
+            port: Some(443),
+            ..Default::default()
+        };
+        let st = StreamSettings {
+            network: Some("masque".into()),
+            security: Some("tls".into()),
+            tls_settings: ts,
+            masque_settings: ms,
+            ..Default::default()
+        };
+        MasqueClientSettings::from_out(&o, Some(&st)).unwrap()
+    }
+
+    #[test]
+    fn self_signed_is_allowed_by_default() {
+        let s = out_with(Some(MasqueStreamSettings::default()), None);
+        assert!(s.allow_self_signed);
+        assert!(s.pin.is_none());
+    }
+
+    #[test]
+    fn allow_self_signed_false_requires_pin() {
+        let ms = MasqueStreamSettings { allow_self_signed: Some(false), ..Default::default() };
+        let st = StreamSettings {
+            network: Some("masque".into()),
+            security: Some("tls".into()),
+            masque_settings: Some(ms),
+            ..Default::default()
+        };
+        let o = OutSettings {
+            address: Some(crate::config::AddressValue::One("127.0.0.1".into())),
+            port: Some(443),
+            ..Default::default()
+        };
+        let err = MasqueClientSettings::from_out(&o, Some(&st)).unwrap_err();
+        assert!(err.contains("pinnedPeerCertSha256"), "{err}");
+    }
+
+    #[test]
+    fn allow_self_signed_false_with_pin_parses_hex_and_sni() {
+        let pin = "AA:".to_string() + &"bb".repeat(31);
+        let ts = TlsSettings {
+            server_name: Some("masque.example".into()),
+            allow_insecure: None,
+            alpn: vec![],
+            pinned_peer_cert_sha256: Some(pin),
+            certificates: vec![],
+        };
+        let ms = MasqueStreamSettings { allow_self_signed: Some(false), ..Default::default() };
+        let s = out_with(Some(ms), Some(ts));
+        assert!(!s.allow_self_signed);
+        assert_eq!(s.pin.unwrap()[0], 0xaa);
+        assert_eq!(s.sni.as_deref(), Some("masque.example"));
+    }
+
+    #[test]
+    fn bad_pin_is_rejected() {
+        let ts = TlsSettings {
+            server_name: None,
+            allow_insecure: None,
+            alpn: vec![],
+            pinned_peer_cert_sha256: Some("zz".into()),
+            certificates: vec![],
+        };
+        let o = OutSettings {
+            address: Some(crate::config::AddressValue::One("127.0.0.1".into())),
+            port: Some(443),
+            ..Default::default()
+        };
+        let st = StreamSettings {
+            network: Some("masque".into()),
+            security: Some("tls".into()),
+            tls_settings: Some(ts),
+            ..Default::default()
+        };
+        assert!(MasqueClientSettings::from_out(&o, Some(&st)).is_err());
     }
 }

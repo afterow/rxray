@@ -521,6 +521,10 @@ pub struct MasqueStreamSettings {
     pub headers: Option<std::collections::HashMap<String, String>>,
     #[serde(default)]
     pub warp: Option<MasqueWarpSettings>,
+    /// 是否接受自签名/不受信任的证书，默认 `true`（masque 常用来对接自建服务端）。
+    /// 显式写 `"allowSelfSigned": false` 时按 `pinnedPeerCertSha256` 校验，缺 pin 就拒绝。
+    #[serde(default, rename = "allowSelfSigned")]
+    pub allow_self_signed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
