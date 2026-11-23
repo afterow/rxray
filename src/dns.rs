@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn skips_compressed_names() {
-        let msg = [0u8, 0b1100_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let msg = [0b1100_0000u8, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(skip_name(&msg, 0), Some(2));
     }
 }
