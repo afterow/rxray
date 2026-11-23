@@ -35,10 +35,12 @@ impl VmessStream {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut writer = BodyWriter::new(security, &keys.body_key, &keys.body_iv, option)?;
-        let mut reader = BodyReader::new(
+        let mut reader = BodyReader::new_with_len(
             security,
             &keys.response_body_key,
             &keys.response_body_iv,
+            &keys.body_key,
+            &keys.body_iv,
             option,
         )?;
         let keys = keys.clone();

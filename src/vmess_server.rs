@@ -77,7 +77,17 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         iv.copy_from_slice(&Sha256::digest(&header.body_iv)[..16]);
         (k, iv)
     };
-    let mut writer = BodyWriter::new(header.security, &resp_key, &resp_iv, header.option)?;
+    // Response body is encrypted with the response keys, but its chunk lengths
+    // are authenticated with the *request* body key/IV (official
+    // `EncodeResponseBody`).
+    let mut writer = BodyWriter::new_with_len(
+        header.security,
+        &resp_key,
+        &resp_iv,
+        &header.body_key,
+        &header.body_iv,
+        header.option,
+    )?;
     let (mut sr, mut sw) = tokio::io::split(stream);
 
     match header.command {
