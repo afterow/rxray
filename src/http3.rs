@@ -131,28 +131,17 @@ pub async fn connect(
     cfg: &XhttpConfig,
     pin: Option<&str>,
 ) -> io::Result<XhttpStream> {
-    let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let ca = std::env::var("RXRAY_H3_CA").ok();
-    let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
-    let mut endpoint = quinn::Endpoint::client(bind)?;
-    endpoint.set_default_client_config(quic_client_config(ca.as_deref(), pin).await?);
-    let conn = endpoint
-        .connect(addr, server_name)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: quic connect: {e}")))?
+    H3Conn::handshake(addr, server_name, pin)
+        .await?
+        .open_stream_one(cfg)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: quic connect: {e}")))?;
-    if dbg {
-        eprintln!("H3DBG quic connected");
-    }
-    // The endpoint owns the QUIC driver task; keep it alive for the tunnel's life.
-    std::mem::forget(endpoint);
+}
 
-    let (h3, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: client: {e}")))?;
-    // Polling `Connection::poll_close` would tear the tunnel down once the
-    // request handle is dropped, so keep the h3 connection handle alive.
-    std::mem::forget(h3);
+impl H3Conn {
+pub async fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream> {
+    let dbg = std::env::var_os("RXRAY_DBG").is_some();
+    let mut send_request = self.handle.clone();
+    let mut send_request = send_request.lock().await;
 
     let ct = if cfg.grpc_content_type() { &[("content-type", "application/grpc")][..] } else { &[][..] };
     let (uri, headers) = cfg.http_request(None, None, ct);
@@ -223,6 +212,7 @@ pub async fn connect(
     });
 
     Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+}
 }
 
 pub async fn serve<F, Fut>(addr: SocketAddr, cert_path: &str, key_path: &str, handler: F) -> io::Result<()>
@@ -320,7 +310,11 @@ fn server_stream(
 /// driver alive (dropping either tears the tunnel down).
 type SendHandle = Arc<tokio::sync::Mutex<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>>;
 
-async fn client_open(addr: SocketAddr, server_name: &str, pin: Option<&str>) -> io::Result<SendHandle> {
+async fn client_open(
+    addr: SocketAddr,
+    server_name: &str,
+    pin: Option<&str>,
+) -> io::Result<(SendHandle, quinn::Connection)> {
     let ca = std::env::var("RXRAY_H3_CA").ok();
     let bind: SocketAddr = if addr.is_ipv6() {
         "[::]:0".parse().unwrap()
@@ -335,11 +329,11 @@ async fn client_open(addr: SocketAddr, server_name: &str, pin: Option<&str>) -> 
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: quic connect: {e}")))?;
     std::mem::forget(endpoint);
-    let (h3, send_request) = h3::client::new(h3_quinn::Connection::new(conn))
+    let (h3, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: client: {e}")))?;
     std::mem::forget(h3);
-    Ok(Arc::new(tokio::sync::Mutex::new(send_request)))
+    Ok((Arc::new(tokio::sync::Mutex::new(send_request)), conn))
 }
 
 fn build_packet_req(
@@ -388,8 +382,42 @@ pub async fn connect_packet_up(
     session: &str,
     pin: Option<&str>,
 ) -> io::Result<XhttpStream> {
+    H3Conn::handshake(addr, server_name, pin)
+        .await?
+        .open_packet_up(cfg, session)
+        .await
+}
+
+pub struct H3Conn {
+    handle: SendHandle,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl H3Conn {
+    pub async fn handshake(
+        addr: SocketAddr,
+        server_name: &str,
+        pin: Option<&str>,
+    ) -> io::Result<Arc<H3Conn>> {
+        let (handle, conn) = client_open(addr, server_name, pin).await?;
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = Arc::clone(&alive);
+        tokio::spawn(async move {
+            conn.closed().await;
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        Ok(Arc::new(H3Conn { handle, alive }))
+    }
+
+    pub fn alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl H3Conn {
+pub async fn open_packet_up(&self, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream> {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let handle = client_open(addr, server_name, pin).await?;
+    let handle = self.handle.clone();
     let get = build_req(cfg, "GET", Some(session), None, &[])?;
     let get_stream = handle
         .lock()
@@ -485,16 +513,9 @@ pub async fn connect_packet_up(
     Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
 }
 
-/// `stream-up` over h3: long GET downlink plus one long POST uplink.
-pub async fn connect_stream_up(
-    addr: SocketAddr,
-    server_name: &str,
-    cfg: &XhttpConfig,
-    session: &str,
-    pin: Option<&str>,
-) -> io::Result<XhttpStream> {
+pub async fn open_stream_up(&self, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream> {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let handle = client_open(addr, server_name, pin).await?;
+    let handle = self.handle.clone();
     let get = build_req(cfg, "GET", Some(session), None, &[])?;
     let get_stream = handle
         .lock()
@@ -554,6 +575,21 @@ pub async fn connect_stream_up(
     });
 
     Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+}
+}
+
+/// `stream-up` over h3: long GET downlink plus one long POST uplink.
+pub async fn connect_stream_up(
+    addr: SocketAddr,
+    server_name: &str,
+    cfg: &XhttpConfig,
+    session: &str,
+    pin: Option<&str>,
+) -> io::Result<XhttpStream> {
+    H3Conn::handshake(addr, server_name, pin)
+        .await?
+        .open_stream_up(cfg, session)
+        .await
 }
 
 fn build_server_endpoint(

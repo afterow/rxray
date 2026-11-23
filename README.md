@@ -31,7 +31,7 @@
 | UDP（`command=2` 数据报 + mux/UDP 会话 + SOCKS5 UDP ASSOCIATE） | ✅ 双向 | `src/udp.rs`、`src/mux.rs`，PING 回显 OK |
 | gRPC（`network: "grpc"`/`"gun"`，h2c 与 TLS/REALITY 之上，`/<service>/Tun` + Hunk 帧 + trailers） | ✅ 双向 | `src/grpc.rs`，官方两端互测 200 |
 
-| XHTTP `xmux`（h2 跨隧道连接复用） | ✅ h2 已实现（h3 未做） | — |
+| XHTTP `xmux`（跨隧道连接复用） | ✅ h2 + h3 已实现 | — |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
@@ -159,7 +159,9 @@ mux 客户端现在按 `mux.concurrency` 做**连接池复用**：同一 outboun
 实测（`xmux.maxConcurrency=4`）8 条并发隧道 → 2 条 h2 连接（`new h2 session` ×2、`reuse` ×6）；
 `maxConnections=2` 时 8 条隧道全部复用 1 条连接。官方客户端开 `xmux` 打 rxray 服务端同样 8/8 200。
 
-XHTTP over **h3**（QUIC）的 `xmux` 尚未做（h3 需要复用整条 QUIC 连接 + 多 stream 调度）。
+h3（QUIC）同样支持：`H3Conn` 只在池里建一条 QUIC 连接，多条隧道各开自己的一对双向 stream（stream-one 一个
+POST，packet-up 一个 GET 下行 + 每包一个 POST），失效由 `conn.closed()` 监听。实测 `maxConcurrency=4` 时 6 条
+并发隧道 → 2 条 QUIC 连接；h3 packet-up 6/6 200；官方客户端开 `xmux` 打 rxray h3 服务端 200。
 
 ## UDP（`src/udp.rs`）
 
@@ -245,7 +247,7 @@ cargo test                       # 8 个单元测试
 * 客户端 REALITY 服务端校验已完成：证书末尾 64 字节 `HMAC-SHA512(authKey, ed25519_pub)`、`CertificateVerify`（64 空格 + `"TLS 1.3, server CertificateVerify"` + 0x00 + transcript hash）都会验，公钥配错即拒连（回落站点证书会被判为“无 ed25519 公钥”）。
 * 无普通 PKI 链校验（REALITY 不需要 CA，未知站点按上游语义回落真实站点的证书链校验失败即拒绝）。
 * `X25519MLKEM768 (0x11ec)` 已实现双向（客户端发送 + 服务端组合出共享密钥），但与官方一样只作为“混合 key share”之一上报。
-* Vision 未实现 early data / direct-copy 切换（`command=2` 后的 splice），其余 padding 语义与官方一致；XHTTP 已支持 `stream-one` + h1.1/h2/h3 与 h1.1 的 `packet-up`/`stream-up`，h2/h3 的这两种模式已实现；h2 的 `xmux` 已实现（h3 未做）；gRPC 已支持。
+* Vision 未实现 early data / direct-copy 切换（`command=2` 后的 splice），其余 padding 语义与官方一致；XHTTP 已支持 `stream-one` + h1.1/h2/h3 与 h1.1 的 `packet-up`/`stream-up`，h2/h3 的这两种模式已实现；h2/h3 的 `xmux` 均已实现；gRPC 已支持。
 
 * XHTTP 版本选择：官方 `decideHTTPVersion` 的逻辑是：无 TLS/REALITY → `1.1`；有 TLS 且 ALPN 是 `h2` → `2`；ALPN 只有 `["h3"]` → `3`；REALITY → `2`。配置里没有强制 h2 的开关，所以 h2 必须挂在 TLS/REALITY 上；h3 走 UDP + QUIC，TLS 在 QUIC 内自带。请求必须带 `x_padding`（默认 `range 100..1000`，从 `Referer` 的 query 或不带 `obfs` 的 URL query 取），缺失会被 400。h1.1 还必须带 `Connection: close`，否则 Go 侧会把 200 响应头一直缓冲、看起来像“服务端不回包”。
 * h3 互通的三个坑：① rustls 0.23 不再允许多签证书的叶证书直接当信任锚（`CaUsedAsEndEntity`），所以实现了与官方同名的 `pinnedPeerCertSha256`（SHA-256 钉叶证书，签名仍由 ring provider 校验）；② `ClientConfig`/`ServerConfig` 必须显式设 ALPN `h3`，否则 QUIC 握手报 `alert 120 no_application_protocol`；③ 不能对 `h3::client::Connection` 调 `poll_close`（请求句柄一释放它就会主动关连接），也不要在上行半关闭时给请求体发 FIN——两者都会让 stream-one 的下行被提前掐断。
@@ -255,7 +257,7 @@ cargo test                       # 8 个单元测试
 ## 路线
 
 1. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 splice 直通（功能对、只剩性能）。
-3. XHTTP `xmux` 的 h3（QUIC）分支。
+3. 路由 rules、多 vnext / 负载均衡、DNS、统计 API。
 4. 多 vnext / 负载均衡、统计 API、路由、DNS。
 5. 与 v2rayN 的适配器（`ECoreType.xrayRust`，`run -config {0}`），保留官方兜底。
 
