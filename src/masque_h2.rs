@@ -439,4 +439,94 @@ mod tests {
         assert!(reply.ends_with(b"masque-in-ok"), "echo mismatch: {} bytes", reply.len());
         eprintln!("inbound echo ok: {} bytes", reply.len());
     }
+
+    /// 入站 TCP 数据面自测（9-6c-3）：发 SYN，断言拿到 SYN-ACK（smoltcp 栈接住连接）。
+    /// `MASQUE_H2_PROBE=127.0.0.1:39400 MASQUE_H2_ECHO=<宿主IP>:39399 cargo test dial_self_inbound_tcp -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn dial_self_inbound_tcp_synack() {
+        let dest = std::env::var("MASQUE_H2_PROBE").expect("MASQUE_H2_PROBE");
+        let target = std::env::var("MASQUE_H2_ECHO").expect("MASQUE_H2_ECHO");
+        let mut s = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: dest.rsplit_once(':').unwrap().1.parse().unwrap(),
+            host: Some("localhost".into()),
+            allow_self_signed: true,
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h
+            },
+            ..Default::default()
+        };
+        s.path = "/.well-known/masque/ip/*/*/".into();
+        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut local = Vec::new();
+        for _ in 0..50 {
+            local = tun.local_addresses();
+            if !local.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(!local.is_empty(), "no ADDRESS_ASSIGN received");
+        let src = match local.iter().find(|p| p.is_v4()) {
+            Some(p) => [p.ip[0], p.ip[1], p.ip[2], p.ip[3]],
+            None => panic!("no v4 assignment"),
+        };
+        let (thost, tport) = target.rsplit_once(':').unwrap();
+        let dst = thost.parse::<std::net::Ipv4Addr>().unwrap().octets();
+        let sport = 45000u16;
+        let dport: u16 = tport.parse().unwrap();
+        let pkt = tcp_syn(src, dst, sport, dport, 0x1234_5678);
+        tun.send_ip(&pkt).await.expect("send syn");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
+            .await
+            .expect("timeout waiting SYN-ACK")
+            .expect("recv");
+        // 回包：src=dst 目标、dst=我们，TCP 标志含 SYN|ACK
+        assert_eq!(reply.len() >= 40, true, "reply too short: {}", reply.len());
+        let ihl = ((reply[0] & 0x0f) as usize) << 2;
+        assert!(reply[9] == 6, "not TCP: proto {}", reply[9]);
+        let flags = reply[ihl + 13];
+        assert!(flags & 0x12 == 0x12, "not SYN-ACK, flags={flags:#04x}");
+        let back_sport = u16::from_be_bytes([reply[ihl], reply[ihl + 1]]);
+        assert_eq!(back_sport, dport, "SYN-ACK 的源端口应为目标端口");
+        eprintln!("inbound tcp syn-ack ok: flags={flags:#04x}");
+    }
+
+    fn tcp_syn(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, seq: u32) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.push(0x45);
+        pkt.push(0);
+        let total = 40u16;
+        pkt.extend_from_slice(&total.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.push(64);
+        pkt.push(6);
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&src);
+        pkt.extend_from_slice(&dst);
+        let ck = checksum(&pkt);
+        pkt[10..12].copy_from_slice(&ck.to_be_bytes());
+        pkt.extend_from_slice(&sport.to_be_bytes());
+        pkt.extend_from_slice(&dport.to_be_bytes());
+        pkt.extend_from_slice(&seq.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0, 0]);
+        pkt.push(0x50);
+        pkt.push(0x02);
+        pkt.extend_from_slice(&[0xff, 0xff]);
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&[0, 0]);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&src);
+        pseudo.extend_from_slice(&dst);
+        pseudo.extend_from_slice(&[0, 6]);
+        pseudo.extend_from_slice(&20u16.to_be_bytes());
+        pseudo.extend_from_slice(&pkt[20..]);
+        let tck = checksum(&pseudo);
+        pkt[36..38].copy_from_slice(&tck.to_be_bytes());
+        pkt
+    }
 }
