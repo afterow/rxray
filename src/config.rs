@@ -229,6 +229,19 @@ pub struct OutSettings {
     /// freedom outbound: final-stage allow/block rules, matched in order.
     #[serde(default, rename = "finalRules")]
     pub final_rules: Option<Vec<FinalRule>>,
+    /// `dns` outbound：上游网络（`tcp` / `udp`），缺省跟随来源。
+    #[serde(default)]
+    pub network: Option<String>,
+    /// `dns` outbound：非 A/AAAA 查询的处理方式，官方取值 `reject`（缺省）/`drop`/`skip`。
+    #[serde(default, rename = "nonIPQuery")]
+    pub non_ip_query: Option<String>,
+    /// `dns` outbound：命中即结束会话的查询类型（数字，如 28 = AAAA）。
+    #[serde(default, rename = "blockTypes")]
+    pub block_types: Option<Vec<i32>>,
+    /// `dns` outbound 空闲超时（秒）；官方取 `policy.levels[*].connIdle`，
+    /// rxray 暂不支持 `policy.levels`，这里用扩展键，缺省 300s。
+    #[serde(default)]
+    pub timeout: Option<u64>,
 }
 
 /// One `freedom.settings.finalRules` entry. Every present condition must match.

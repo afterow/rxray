@@ -24,6 +24,7 @@ mod ss_udp;
 mod ss2022;
 mod ss2022_udp;
 mod dns;
+mod dns_out;
 mod stats;
 mod metrics;
 mod route;
@@ -411,6 +412,14 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
         if !known_out.contains(&o.protocol.as_str()) {
             return Err(format!("unknown outbound protocol: {}", o.protocol));
         }
+        // 官方的 `nonIPQuery` 校验发生在 Build（`-test` 会走到），非官方取值直接报错。
+        if o.protocol == "dns" {
+            if let Some(v) = o.settings.as_ref().and_then(|s| s.non_ip_query.as_deref()) {
+                if !matches!(v, "" | "reject" | "drop" | "skip") {
+                    return Err(format!("dns outbound: unknown nonIPQuery {v}"));
+                }
+            }
+        }
         if let Some(tag) = o.tag.clone() {
             if otags.contains(&tag) {
                 return Err(format!("duplicate outbound tag: {tag}"));
@@ -610,6 +619,8 @@ async fn handle_udp_direct(
     let client_peer = Arc::new(std::sync::Mutex::new(None::<std::net::SocketAddr>));
     // target -> connected socket that pumps replies back to the SOCKS client
     let mut sessions: HashMap<(String, u16), Arc<tokio::net::UdpSocket>> = HashMap::new();
+    // `dns` 出站会话：目标 -> 报文队列（应答由 serve_udp 自己写回 SOCKS 客户端）。
+    let mut dns_sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut buf = vec![0u8; 65536];
     let mut tcpbuf = [0u8; 256];
     loop {
@@ -623,11 +634,34 @@ async fn handle_udp_direct(
                 *client_peer.lock().unwrap() = Some(peer);
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 let key = (host.clone(), port);
+                if let Some(tx) = dns_sessions.get(&key) {
+                    if tx.send(payload.clone()).await.is_err() {
+                        dns_sessions.remove(&key);
+                    }
+                    continue;
+                }
                 if !sessions.contains_key(&key) {
                     let mut probe = socks::Request { host: host.clone(), port, cmd: 3 };
                     match ctx.resolve(&mut probe, inbound_tag, "udp").await {
                         Target::Block | Target::BlockDelay(_) => {
                             eprintln!("rxray: route block udp {host}:{port}");
+                            continue;
+                        }
+                        Target::Misc(MiscOutbound::Dns(d)) => {
+                            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+                            match d.route(&host, port).await {
+                                Ok(route) => {
+                                    let relay = Arc::clone(&socks_sock);
+                                    let peer = Arc::clone(&client_peer);
+                                    let dst = format!("{host}:{port}");
+                                    tokio::spawn(async move {
+                                        dns_out::serve_udp((*d).clone(), route, relay, peer, dst, rx).await;
+                                    });
+                                    dns_sessions.insert(key.clone(), tx);
+                                    let _ = dns_sessions.get(&key).map(|t| t.try_send(payload.clone()));
+                                }
+                                Err(e) => eprintln!("rxray: dns outbound {host}:{port}: {e}"),
+                            }
                             continue;
                         }
                         _ => {}
@@ -981,6 +1015,34 @@ async fn run(cfg: Config) -> Result<(), String> {
                         },
                     ));
                 }
+            }
+            "dns" => {
+                // 官方 `nonIPQuery` 只认 reject/drop/skip（空串按 reject），
+                // 其它值在 Build 阶段就报错。
+                let non_ip_query = match st.non_ip_query.as_deref().unwrap_or("") {
+                    "" | "reject" => dns_out::NonIpQuery::Reject,
+                    "drop" => dns_out::NonIpQuery::Drop,
+                    "skip" => dns_out::NonIpQuery::Skip,
+                    other => return Err(format!("dns outbound: unknown nonIPQuery {other}")),
+                };
+                misc.push((
+                    tag,
+                    MiscOutbound::Dns(std::sync::Arc::new(dns_out::DnsOutbound {
+                        server: st.address.clone(),
+                        port: st.port,
+                        network: st.network.clone(),
+                        non_ip_query,
+                        block_types: st
+                            .block_types
+                            .clone()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|t| u16::try_from(t).ok())
+                            .collect(),
+                        timeout: std::time::Duration::from_secs(st.timeout.unwrap_or(300)),
+                        resolver: std::sync::Arc::clone(&resolver),
+                    })),
+                ));
             }
             _ => {}
         }
@@ -3037,6 +3099,8 @@ enum MiscOutbound {
     Socks { addr: String, user: Option<String>, pass: Option<String> },
     /// `http`: HTTP CONNECT outbound with optional Basic credentials.
     Http { addr: String, user: Option<String>, pass: Option<String> },
+    /// `dns`: DNS 出站（A/AAAA 本地作答、其它按 `nonIPQuery` 处理）。
+    Dns(std::sync::Arc<dns_out::DnsOutbound>),
 }
 
 impl Ctx {
@@ -3329,6 +3393,16 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         // Loopback is resolved before dispatch; reaching here means a cycle.
         MiscOutbound::Loopback { .. } => Ok(()),
+        MiscOutbound::Dns(d) => {
+            // 官方先完成入站握手再处理 DNS（`Process` 只碰 link，不动握手）。
+            let route = d.route(&req.host, req.port).await?;
+            match reply {
+                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Silent => {}
+            }
+            dns_out::serve_tcp((*d).clone(), client, route).await
+        }
         MiscOutbound::Socks { addr, user, pass } => {
             let mut tcp = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))
                 .await
