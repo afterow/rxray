@@ -173,6 +173,60 @@ pub struct OutSettings {
     /// blackhole outbound: bytes sent before closing the connection.
     #[serde(default)]
     pub response: Option<BlackholeResponse>,
+    /// freedom outbound: final-stage allow/block rules, matched in order.
+    #[serde(default, rename = "finalRules")]
+    pub final_rules: Option<Vec<FinalRule>>,
+}
+
+/// One `freedom.settings.finalRules` entry. Every present condition must match.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FinalRule {
+    #[serde(default)]
+    pub action: Option<String>,
+    /// "tcp" | "udp" | "tcp,udp" | ["tcp", "udp"].
+    #[serde(default)]
+    pub network: Option<NetworkSpec>,
+    /// number | string, same syntax as routing `port` ("53,443", "1000-2000").
+    #[serde(default)]
+    pub port: Option<PortSpec>,
+    /// CIDR list; routing `ip` syntax, `geoip:*` is not supported and is ignored.
+    #[serde(default)]
+    pub ip: Option<Vec<String>>,
+    /// "30" | "30-90" seconds of blackhole before the connection is closed.
+    #[serde(default, rename = "blockDelay")]
+    pub block_delay: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum NetworkSpec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl NetworkSpec {
+    pub fn all(&self) -> Vec<&str> {
+        match self {
+            NetworkSpec::One(s) => s.split(',').map(str::trim).filter(|s| !s.is_empty()).collect(),
+            NetworkSpec::Many(v) => v.iter().map(|s| s.as_str()).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum PortSpec {
+    One(u16),
+    Text(String),
+}
+
+impl PortSpec {
+    pub fn text(&self) -> String {
+        match self {
+            PortSpec::One(n) => n.to_string(),
+            PortSpec::Text(s) => s.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
