@@ -491,12 +491,19 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
 }
 
 pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityClient>) -> io::Result<Tls13Stream> {
-    connect_insecure(stream, sni, reality, false).await
+    connect_insecure(stream, sni, reality, None, false).await
 }
 
 /// `insecure` skips certificate authentication entirely (official `allowInsecure`,
 /// useful for self-signed trojan/tls servers).
-pub async fn connect_insecure(mut stream: TcpStream, sni: &str, reality: Option<RealityClient>, insecure: bool) -> io::Result<Tls13Stream> {
+pub async fn connect_insecure(
+    mut stream: TcpStream,
+    sni: &str,
+    reality: Option<RealityClient>,
+    pin: Option<[u8; 32]>,
+    insecure: bool,
+) -> io::Result<Tls13Stream> {
+    let mut insecure = insecure;
     let mut rng = OsRng;
     let mut reality_auth_key = [0u8; 32];
     let mut reality_cert_key: Option<[u8; 32]> = None;
@@ -696,7 +703,20 @@ pub async fn connect_insecure(mut stream: TcpStream, sni: &str, reality: Option<
                 let leaf = leaf.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "reality: empty certificate list")
                 })?;
-                if insecure {
+                if let Some(want) = pin {
+                    // pinnedPeerCertSha256: trust the leaf only if its SPKI-less
+                    // DER digest matches. No chain validation, same as upstream.
+                    use sha2::Digest as _;
+                    let got = sha2::Sha256::digest(&leaf);
+                    if got[..] != want[..] {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "tls: pinned peer certificate mismatch",
+                        ));
+                    }
+                    reality_cert_key = Some([0u8; 32]);
+                    insecure = true;
+                } else if insecure {
                     // allowInsecure: accept whatever certificate the peer sent.
                     reality_cert_key = Some([0u8; 32]);
                 } else {
