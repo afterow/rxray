@@ -3242,7 +3242,18 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     // Vision peers pad the first blocks of the payload; strip them on the way back.
     let vision = vless_flow.is_some();
     let stream = if vision {
-        Transport::Vision(Box::new(vision::UnpadReader::new(stream, *uuid)))
+        let flag = match &stream {
+            Transport::Tls(t) => {
+                t.set_vision_uuid(*uuid);
+                Some(t.raw_downlink_flag())
+            }
+            _ => None,
+        };
+        let mut reader = vision::UnpadReader::new(stream, *uuid);
+        if let Some(flag) = flag {
+            reader = reader.with_raw_downlink(flag);
+        }
+        Transport::Vision(Box::new(reader))
     } else {
         stream
     };
