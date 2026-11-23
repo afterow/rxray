@@ -39,6 +39,26 @@ pub struct RoutingSettings {
     pub domain_strategy: Option<String>,
     #[serde(default)]
     pub rules: Vec<RoutingRule>,
+    #[serde(default)]
+    pub balancers: Vec<Balancer>,
+}
+
+/// Official `routing.balancers[]` entry: a rule can ask for `balancerTag`
+/// and the selected selector list decides which outbounds may serve it.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct Balancer {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub selector: Vec<String>,
+    #[serde(default)]
+    pub strategy: Option<BalancerStrategy>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct BalancerStrategy {
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

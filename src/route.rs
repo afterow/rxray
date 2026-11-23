@@ -9,6 +9,8 @@ pub enum Action {
     Block,
     Direct,
     Proxy(String),
+    /// Resolved by main via `Router::pick_balancer` (random / leastLoad).
+    Balancer(String),
 }
 
 struct Rule {
@@ -24,6 +26,7 @@ struct Rule {
 pub struct Router {
     rules: Vec<Rule>,
     default: String,
+    balancers: Vec<(String, Vec<String>, String)>,
 }
 
 impl Router {
@@ -32,11 +35,29 @@ impl Router {
         if routing.rules.is_empty() {
             return None;
         }
+        let balancers = routing
+            .balancers
+            .iter()
+            .map(|b| {
+                (
+                    b.tag.clone(),
+                    b.selector.clone(),
+                    b.strategy
+                        .as_ref()
+                        .and_then(|s| s.kind.clone())
+                        .unwrap_or_else(|| "random".to_string()),
+                )
+            })
+            .collect();
         let rules: Vec<Rule> = routing
             .rules
             .iter()
             .filter_map(|r: &RoutingRule| {
-                let outbound = r.outbound_tag.clone()?;
+                let outbound = match (r.outbound_tag.clone(), r.balancer_tag.clone()) {
+                    (Some(t), _) => t,
+                    (None, Some(b)) => format!("@balancer:{b}"),
+                    (None, None) => return None,
+                };
                 Some(Rule {
                     domains: r.domain.clone(),
                     nets: r.ip.iter().filter_map(|s| parse_cidr(s)).collect(),
@@ -57,7 +78,7 @@ impl Router {
                 .find(|o| o.protocol == "vless")
                 .and_then(|o| o.tag.clone())
                 .unwrap_or_else(|| "proxy0".to_string());
-            Some(Router { rules, default })
+            Some(Router { rules, default, balancers })
         }
     }
 
@@ -75,28 +96,43 @@ impl Router {
             if !rule.ports.is_empty() && !rule.ports.iter().any(|(lo, hi)| port >= *lo && port <= *hi) {
                 continue;
             }
-            let mut matched = false;
-            if !rule.domains.is_empty() && rule.domains.iter().any(|p| domain_match(p, host)) {
-                matched = true;
-            }
-            if !matched && (!rule.ips.is_empty() || !rule.nets.is_empty()) {
-                if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                    if rule.ips.contains(&ip)
-                        || rule.nets.iter().any(|(net, len)| ip_in_net(ip, *net, *len))
-                    {
-                        matched = true;
-                    }
-                }
-            }
-            if matched {
+            // xray ANDs the field conditions: every specified field must hit,
+            // while a field that is absent imposes nothing. This also lets
+            // port-only / network-only / inboundTag-only rules match.
+            let domain_ok = rule.domains.is_empty()
+                || rule.domains.iter().any(|p| domain_match(p, host));
+            let ip_ok = if rule.ips.is_empty() && rule.nets.is_empty() {
+                true
+            } else {
+                host.parse::<std::net::IpAddr>()
+                    .map(|ip| {
+                        rule.ips.contains(&ip)
+                            || rule.nets.iter().any(|(net, len)| ip_in_net(ip, *net, *len))
+                    })
+                    .unwrap_or(false)
+            };
+            if domain_ok && ip_ok {
                 return match rule.outbound.as_str() {
                     "block" => Action::Block,
                     "direct" => Action::Direct,
+                    tag if tag.starts_with("@balancer:") => {
+                        Action::Balancer(tag["@balancer:".len()..].to_string())
+                    }
                     tag => Action::Proxy(tag.to_string()),
                 };
             }
         }
         Action::Proxy(self.default.clone())
+    }
+
+    /// Candidate outbound tags for a balancer, in selector order.
+    pub fn balancer_candidates(&self, tag: &str) -> (Vec<String>, String) {
+        for (t, sel, strategy) in &self.balancers {
+            if t == tag {
+                return (sel.clone(), strategy.clone());
+            }
+        }
+        (Vec::new(), "random".into())
     }
 }
 
@@ -168,6 +204,20 @@ fn parse_ports(s: &str) -> Vec<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_only_and_balancer_rules() {
+        let cfg: Config = serde_json::from_str(r#"{
+            "inbounds": [{"protocol":"socks","port":1080,"tag":"socks-in"}],
+            "outbounds": [{"protocol":"vless","tag":"proxy-a"},{"protocol":"vless","tag":"proxy-b"}],
+            "routing": {"balancers":[{"tag":"lb","selector":["proxy-a","proxy-b"],"strategy":{"type":"random"}}],
+                        "rules":[{"port":"443","balancerTag":"lb"},{"port":"80","outboundTag":"block"}]}
+        }"#).unwrap();
+        let r = Router::from_config(&cfg).unwrap();
+        assert_eq!(r.route("anything.test", 443, "tcp", "socks-in"), Action::Balancer("lb".into()));
+        assert_eq!(r.route("anything.test", 80, "tcp", "socks-in"), Action::Block);
+        assert_eq!(r.balancer_candidates("lb").1, "random");
+    }
 
     #[test]
     fn domain_and_ip_matching() {
