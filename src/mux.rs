@@ -522,11 +522,19 @@ pub struct Worker {
     sessions: Arc<std::sync::Mutex<HashMap<u16, UnboundedSender<Vec<u8>>>>>,
     next_session: AtomicU16,
     active: AtomicUsize,
+    /// Flips to false as soon as the read loop ends, so a worker whose
+    /// connection died is never picked from the pool again (otherwise a
+    /// pooled-but-dead worker swallows new sessions forever).
+    alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Worker {
-    /// Takes the stream after the VLESS mux request was already written.
-    pub async fn new(stream: MuxTransport) -> io::Result<Arc<Worker>> {
+    /// Takes the stream after the mux request was already written.
+    ///
+    /// `skip` bytes are dropped before frame parsing starts: the VLESS mux
+    /// request leaves a 2-byte trailer on the wire, while a VMess mux body
+    /// starts directly with the first frame.
+    pub async fn new(stream: MuxTransport, skip: usize) -> io::Result<Arc<Worker>> {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
@@ -540,10 +548,12 @@ impl Worker {
         let sessions: Arc<std::sync::Mutex<HashMap<u16, UnboundedSender<Vec<u8>>>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let sessions_task = Arc::clone(&sessions);
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_task = Arc::clone(&alive);
         tokio::spawn(async move {
             let mut parser = FrameParser::default();
             let mut buf = [0u8; 8192];
-            let mut hdr_left = 2usize;
+            let mut hdr_left = skip;
             loop {
                 let n = match rd.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
@@ -577,6 +587,7 @@ impl Worker {
                 }
             }
             sessions_task.lock().unwrap().clear();
+            alive_task.store(false, Ordering::SeqCst);
         });
 
         Ok(Arc::new(Worker {
@@ -584,6 +595,7 @@ impl Worker {
             sessions,
             next_session: AtomicU16::new(1),
             active: AtomicUsize::new(0),
+            alive,
         }))
     }
 
@@ -592,7 +604,7 @@ impl Worker {
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.out.is_closed()
+        self.alive.load(Ordering::SeqCst) && !self.out.is_closed()
     }
 
     pub fn open_session(self: &Arc<Self>, target: Target) -> io::Result<MuxSession> {

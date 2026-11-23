@@ -74,6 +74,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     match header.command {
         vmess::CMD_MUX => {
             // xray sends UDP over the mux protocol (`v1.mux.cool:666`, xudp).
+            eprintln!("rxray: vmess mux transport accepted");
             let (ours, theirs) = tokio::io::duplex(256 * 1024);
             tokio::spawn(async move {
                 let (mut dr, mut dw) = tokio::io::split(theirs);

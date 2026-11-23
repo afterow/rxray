@@ -5,6 +5,7 @@ mod tls13;
 mod suite;
 mod tls13_server;
 mod vmess;
+mod vmess_stream;
 mod vmess_server;
 mod vless_server;
 mod vless;
@@ -50,6 +51,7 @@ enum Transport {
     H2(Box<xhttp::XhttpStream>),
     Kcp(Box<kcp::KcpStream>),
     Mux(Box<mux::MuxClient<Transport>>),
+    Vmess(Box<vmess_stream::VmessStream>),
 }
 
 impl AsyncRead for Transport {
@@ -62,6 +64,7 @@ impl AsyncRead for Transport {
             Transport::H2(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Kcp(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Mux(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Vmess(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -76,6 +79,7 @@ impl AsyncWrite for Transport {
             Transport::H2(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Kcp(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Mux(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Vmess(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -88,6 +92,7 @@ impl AsyncWrite for Transport {
             Transport::H2(s) => Pin::new(s).poll_flush(cx),
             Transport::Kcp(s) => Pin::new(s).poll_flush(cx),
             Transport::Mux(s) => Pin::new(s).poll_flush(cx),
+            Transport::Vmess(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -100,6 +105,7 @@ impl AsyncWrite for Transport {
             Transport::H2(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Kcp(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Mux(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Vmess(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -2128,7 +2134,64 @@ async fn mux_acquire(
 
     let mut stream = open_transport(server, ss).await?;
     vless::write_mux_request(&mut stream, uuid, flow).await?;
-    let worker = mux::Worker::new(stream).await?;
+    let worker = mux::Worker::new(stream, 2).await?;
+    let mut pool = mux_pool().lock().await;
+    let list = pool.entry(key).or_default();
+    list.retain(|e| e.worker.is_alive());
+    list.push(std::sync::Arc::new(MuxPoolEntry {
+        worker: std::sync::Arc::clone(&worker),
+        created: std::time::Instant::now(),
+    }));
+    Ok(worker)
+}
+
+/// Same as `mux_acquire`, but the worker connection is a VMess one: the mux
+/// request rides on `command = 0x03` with host `v1.mux.cool`, and the framed
+/// body is adapted into a byte stream by `vmess_stream`.
+async fn mux_acquire_vmess(
+    server: &str,
+    uuid: &[u8; 16],
+    ss: &StreamSettings,
+    security: u8,
+    concurrency: usize,
+) -> io::Result<std::sync::Arc<mux::Worker>> {
+    const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
+    let key = format!(
+        "vmess|{}|{}",
+        mux_pool_key(server, uuid, None, ss),
+        security
+    );
+    {
+        let pool = mux_pool().lock().await;
+        if let Some(list) = pool.get(&key) {
+            for entry in list {
+                if entry.worker.is_alive()
+                    && entry.worker.active() < concurrency
+                    && entry.created.elapsed() < WORKER_LIFETIME
+                {
+                    return Ok(std::sync::Arc::clone(&entry.worker));
+                }
+            }
+        }
+    }
+
+    let mut stream = open_transport(server, ss).await?;
+    let cmd_key = crate::vmess::cmd_key(uuid);
+    let option = crate::vmess::OPT_CHUNK_STREAM
+        | crate::vmess::OPT_CHUNK_MASKING
+        | if security == crate::vmess::SEC_NONE { 0 } else { crate::vmess::OPT_GLOBAL_PADDING };
+    let keys = crate::vmess::client_handshake(
+        &mut stream,
+        &cmd_key,
+        mux::MUX_COOL_HOST,
+        mux::MUX_COOL_PORT,
+        security,
+        option,
+        crate::vmess::CMD_MUX,
+    )
+    .await?;
+    let framed = vmess_stream::VmessStream::spawn(stream, &keys, security, option)?;
+    let worker = mux::Worker::new(Transport::Vmess(Box::new(framed)), 0).await?;
     let mut pool = mux_pool().lock().await;
     let list = pool.entry(key).or_default();
     list.retain(|e| e.worker.is_alive());
@@ -2981,7 +3044,10 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if mux_enabled {
         // xray's mux: one worker connection carries up to `concurrency` sessions.
-        let worker = mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency).await?;
+        let worker = match vmess_security {
+            Some(security) => mux_acquire_vmess(server, uuid, &ss, security, mux_concurrency).await?,
+            None => mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency).await?,
+        };
         let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;
         socks::reply_ok(client).await?;
         let _ = tokio::io::copy_bidirectional(client, &mut session).await;
