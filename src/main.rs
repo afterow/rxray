@@ -1856,6 +1856,7 @@ async fn handle_udp(
     uuid: &[u8; 16],
     flow: &str,
     ss: Option<StreamSettings>,
+    vmess_security: Option<u8>,
     inbound_tag: &str,
     outbound_tag: &str,
 ) -> io::Result<()> {
@@ -1893,19 +1894,40 @@ async fn handle_udp(
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 let key = (host.clone(), port);
                 if !sessions.contains_key(&key) {
-                    let mut st = open_transport(server, &ss).await?;
-                    vless::write_udp_request(&mut st, uuid, None, &host, port).await?;
                     let reply_hdr = socks::udp_header(&host, port);
-                    let c = udp::spawn_client(
-                        st,
-                        socket.clone(),
-                        peer,
-                        reply_hdr,
-                        local,
-                        inbound_tag.to_string(),
-                        outbound_tag.to_string(),
-                    )
-                    .await?;
+                    let c = match vmess_security {
+                        Some(sec) => {
+                            spawn_vmess_udp_client(
+                                server,
+                                &ss,
+                                uuid,
+                                sec,
+                                &host,
+                                port,
+                                socket.clone(),
+                                peer,
+                                reply_hdr,
+                                local,
+                                inbound_tag.to_string(),
+                                outbound_tag.to_string(),
+                            )
+                            .await?
+                        }
+                        None => {
+                            let mut st = open_transport(server, &ss).await?;
+                            vless::write_udp_request(&mut st, uuid, None, &host, port).await?;
+                            udp::spawn_client(
+                                st,
+                                socket.clone(),
+                                peer,
+                                reply_hdr,
+                                local,
+                                inbound_tag.to_string(),
+                                outbound_tag.to_string(),
+                            )
+                            .await?
+                        }
+                    };
                     sessions.insert(key.clone(), c);
                 }
                 if let Some(c) = sessions.get(&key) {
@@ -1917,6 +1939,90 @@ async fn handle_udp(
 }
 
 
+
+/// VMess UDP (command 0x02): one datagram per body chunk in each direction.
+#[allow(clippy::too_many_arguments)]
+async fn spawn_vmess_udp_client(
+    server: &str,
+    ss: &StreamSettings,
+    uuid: &[u8; 16],
+    security: u8,
+    host: &str,
+    port: u16,
+    socket: std::sync::Arc<tokio::net::UdpSocket>,
+    peer: std::net::SocketAddr,
+    reply_hdr: Vec<u8>,
+    local: std::net::SocketAddr,
+    inbound_tag: String,
+    outbound_tag: String,
+) -> io::Result<udp::Client> {
+    let mut st = open_transport(server, ss).await?;
+    let key = crate::vmess::cmd_key(uuid);
+    let option = crate::vmess::OPT_CHUNK_STREAM
+        | crate::vmess::OPT_CHUNK_MASKING
+        | if security == crate::vmess::SEC_NONE { 0 } else { crate::vmess::OPT_GLOBAL_PADDING };
+    let keys = crate::vmess::client_handshake(
+        &mut st,
+        &key,
+        host,
+        port,
+        security,
+        option,
+        crate::vmess::CMD_UDP,
+    )
+    .await?;
+
+    let (mut rd, mut wr) = tokio::io::split(st);
+    let mut writer = crate::vmess::BodyWriter::new(security, &keys.body_key, &keys.body_iv, option)?;
+    let keys = keys.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let up = async {
+            while let Some(data) = rx.recv().await {
+                use crate::stats;
+                stats::add_inbound(&inbound_tag, data.len() as u64, 0);
+                stats::add_outbound(&outbound_tag, data.len() as u64, 0);
+                if writer.write_chunk(&mut wr, &data).await.is_err() {
+                    return;
+                }
+                let _ = wr.flush().await;
+            }
+        };
+        let down = async {
+            // xray buffers the response header until the first downlink payload,
+            // so the uplink must be allowed to fire before this read completes.
+            if crate::vmess::read_response_header(&mut rd, &keys).await.is_err() {
+                return;
+            }
+            let mut reader = match crate::vmess::BodyReader::new(
+                security,
+                &keys.response_body_key,
+                &keys.response_body_iv,
+                option,
+            ) {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            loop {
+                let mut buf = Vec::new();
+                match reader.read_chunk(&mut rd, &mut buf).await {
+                    Ok(true) => {}
+                    _ => return,
+                }
+                let mut out = Vec::with_capacity(reply_hdr.len() + buf.len());
+                out.extend_from_slice(&reply_hdr);
+                out.extend_from_slice(&buf);
+                let _ = socket.send_to(&out, peer).await;
+                crate::stats::add_inbound(&inbound_tag, 0, buf.len() as u64);
+            }
+        };
+        tokio::join!(up, down);
+    });
+
+    Ok(udp::Client::from_tx(tx, local))
+}
 
 /// dokodemo-door UDP: every client peer gets a VLESS UDP tunnel to the fixed
 /// target, and replies come straight back to that peer (no SOCKS header).
@@ -2138,6 +2244,7 @@ impl Ctx {
                             &chosen.uuid,
                             &chosen.flow,
                             p.ss.clone(),
+                            p.vmess_security,
                             &inbound_tag,
                             &p.tag,
                         )
@@ -2222,7 +2329,16 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             | crate::vmess::OPT_CHUNK_MASKING
             | if security == crate::vmess::SEC_NONE { 0 } else { crate::vmess::OPT_GLOBAL_PADDING };
         let keys =
-            crate::vmess::client_handshake(&mut tcp, &key, &req.host, req.port, security, option).await?;
+            crate::vmess::client_handshake(
+                &mut tcp,
+                &key,
+                &req.host,
+                req.port,
+                security,
+                option,
+                crate::vmess::CMD_TCP,
+            )
+            .await?;
 
         match reply {
             Reply::Socks => socks::reply_ok(client).await?,

@@ -348,6 +348,8 @@ pub const SEC_NONE: u8 = 0x05;
 pub const SEC_ZERO: u8 = 0x06;
 
 pub const CMD_TCP: u8 = 0x01;
+pub const CMD_UDP: u8 = 0x02;
+pub const CMD_MUX: u8 = 0x03;
 
 /// What the client keeps for the lifetime of the connection.
 #[derive(Clone, Debug)]
@@ -909,6 +911,7 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     port: u16,
     security: u8,
     option: u8,
+    command: u8,
 ) -> io::Result<SessionKeys> {
     let body_key: [u8; 16] = rand::random();
     let body_iv: [u8; 16] = rand::random();
@@ -919,7 +922,7 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         response_header,
         option,
         security,
-        command: CMD_TCP,
+        command,
         host: host.to_string(),
         port,
     };
