@@ -388,6 +388,30 @@ async fn run() -> Result<(), String> {
     let path = parse_args()?;
     let cfg = Config::load(&path)?;
 
+    // Server relay paths dial directly and need the freedom `finalRules`
+    // policy (plus the default private-IP block). Install it for every
+    // server-style config before any inbound starts — pure shadowsocks /
+    // dokodemo configs never reach `run_server`, and used to run without a
+    // policy, which silently disabled `finalrule::server_gate`.
+    let is_server = cfg
+        .inbounds
+        .iter()
+        .any(|i| !matches!(i.protocol.as_str(), "socks" | "http" | "mixed"));
+    if is_server {
+        let rules = cfg
+            .outbounds
+            .iter()
+            .filter(|o| o.protocol == "freedom")
+            .flat_map(|o| {
+                o.settings
+                    .as_ref()
+                    .and_then(|s| s.final_rules.clone())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
+        finalrule::install(finalrule::RuleSet::from_config(&rules), true);
+    }
+
     if cfg.vless_inbound().is_some() || cfg.trojan_inbound().is_some() || cfg.vmess_inbound().is_some() {
         return run_server(&cfg).await;
     }
@@ -1111,20 +1135,8 @@ where
 }
 
 async fn run_server(cfg: &Config) -> Result<(), String> {
-    // Server relay paths dial directly, so freedom `finalRules` and the default
-    // private-IP policy are installed once for the whole process.
-    let rules = cfg
-        .outbounds
-        .iter()
-        .filter(|o| o.protocol == "freedom")
-        .flat_map(|o| {
-            o.settings
-                .as_ref()
-                .and_then(|s| s.final_rules.clone())
-                .unwrap_or_default()
-        })
-        .collect::<Vec<_>>();
-    finalrule::install(finalrule::RuleSet::from_config(&rules), true);
+    // `finalrule` policy is installed in `run()` for every server-style config
+    // (including pure shadowsocks / dokodemo), so it is already in place here.
     if let Some(inbound) = cfg.trojan_inbound() {
         return run_trojan_server(cfg, inbound).await;
     }
