@@ -371,6 +371,11 @@ where
                         Some(a) => a,
                         None => continue,
                     };
+                    // Server-side parity with vless/vmess/trojan: mux sub-streams
+                    // must respect the freedom finalRules policy too.
+                    if crate::finalrule::server_gate("udp", addr.port(), addr.ip()).is_some() {
+                        continue;
+                    }
                     if sock.connect(addr).await.is_err() {
                         continue;
                     }
@@ -410,8 +415,24 @@ where
                         Some(t) => t,
                         None => continue,
                     };
-                    let addr = format!("{}:{}", target.host, target.port);
-                    let upstream = match TcpStream::connect(&addr).await {
+                    let peer = match resolve(&target).await {
+                        Some(a) => a,
+                        None => continue,
+                    };
+                    // Server-side parity with vless/vmess/trojan: blackhole the
+                    // sub-stream when freedom finalRules refuse the target, then
+                    // report END after blockDelay instead of dialling.
+                    if let Some(delay) = crate::finalrule::server_gate("tcp", peer.port(), peer.ip()) {
+                        let w = writer.clone();
+                        let sess = frame.session;
+                        tokio::spawn(async move {
+                            tokio::time::sleep(delay).await;
+                            let f = encode_frame(sess, STATUS_END, OPTION_ERROR, None, None);
+                            let _ = w.lock().await.write_all(&f).await;
+                        });
+                        continue;
+                    }
+                    let upstream = match TcpStream::connect(peer).await {
                         Ok(s) => s,
                         Err(_) => {
                             let w = writer.clone();

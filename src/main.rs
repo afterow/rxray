@@ -815,6 +815,18 @@ async fn run() -> Result<(), String> {
                                     let header = io.read_request_header().await;
                                     match header {
                                         Ok((host, port)) => {
+                                            // Server-side parity with vless/vmess/trojan: shadowsocks
+                                            // inbound dials must pass the freedom finalRules gate.
+                                            if let Some(peer) = tokio::net::lookup_host((host.as_str(), port))
+                                                .await
+                                                .ok()
+                                                .and_then(|mut it| it.next())
+                                            {
+                                                if let Some(delay) = finalrule::server_gate("tcp", peer.port(), peer.ip()) {
+                                                    tokio::time::sleep(delay).await;
+                                                    return;
+                                                }
+                                            }
                                             dispatch_stream(ctx, io, socks::Request { host, port, cmd: 1 }, tag).await;
                                         }
                                         Err(e) => eprintln!("rxray: shadowsocks header: {e}"),
