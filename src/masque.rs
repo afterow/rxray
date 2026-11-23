@@ -90,7 +90,7 @@ fn last_addr(ip: &[u8], bits: u8) -> Vec<u8> {
     out
 }
 
-fn next_addr(ip: &[u8]) -> Vec<u8> {
+pub(crate) fn next_addr(ip: &[u8]) -> Vec<u8> {
     let mut out = ip.to_vec();
     for b in out.iter_mut().rev() {
         let (v, carry) = b.overflowing_add(1);
