@@ -750,7 +750,8 @@ impl Drop for KcpConn {
                 let sn = inner.first_unacked;
                 let rcv = inner.recv_next;
                 let rto = inner.roundtrip.rto;
-                let _ = inner.out.send(serialize_cmd(conv, CMD_TERMINATE, 0, sn, rcv, rto));
+                // One terminate is enough: duplicates make the peer discard
+                // whatever the last ACK-sequence still allowed in flight.
                 let _ = inner.out.send(serialize_cmd(conv, CMD_TERMINATE, 0, sn, rcv, rto));
                 let _ = current;
             }
