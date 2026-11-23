@@ -18,6 +18,7 @@ mod trojan;
 mod tls_cert;
 mod trojan_server;
 mod shadowsocks;
+mod ss2022;
 mod dns;
 mod stats;
 mod route;
@@ -99,6 +100,80 @@ impl AsyncWrite for Transport {
     }
 }
 
+/// Shadowsocks method selection: the legacy AEAD family or the 2022 edition.
+#[derive(Clone, Copy, Debug)]
+enum SsMethod {
+    Legacy(shadowsocks::Method),
+    V2022(ss2022::Method),
+}
+
+impl SsMethod {
+    fn parse(name: &str) -> Option<Self> {
+        if let Some(m) = shadowsocks::Method::parse(name) {
+            return Some(SsMethod::Legacy(m));
+        }
+        ss2022::Method::parse(name).map(SsMethod::V2022)
+    }
+}
+
+/// Unified shadowsocks stream so inbound/outbound code can stay generic.
+enum SsStream<S> {
+    Legacy(shadowsocks::SsIo<S>),
+    V2022(ss2022::Ss2022Io<S>),
+}
+
+impl<S> SsStream<S> {
+    async fn write_request_header(&mut self, host: &str, port: u16) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        match self {
+            SsStream::Legacy(io) => shadowsocks::write_header(io, host, port).await,
+            SsStream::V2022(io) => io.write_request_header(host, port).await,
+        }
+    }
+
+    async fn read_request_header(&mut self) -> io::Result<(String, u16)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        match self {
+            SsStream::Legacy(io) => shadowsocks::read_header(io).await,
+            SsStream::V2022(io) => io.read_request_header().await,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for SsStream<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            SsStream::Legacy(s) => Pin::new(s).poll_read(cx, buf),
+            SsStream::V2022(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for SsStream<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            SsStream::Legacy(s) => Pin::new(s).poll_write(cx, buf),
+            SsStream::V2022(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            SsStream::Legacy(s) => Pin::new(s).poll_flush(cx),
+            SsStream::V2022(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            SsStream::Legacy(s) => Pin::new(s).poll_shutdown(cx),
+            SsStream::V2022(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
 fn parse_args() -> Result<String, String> {
     let mut args = std::env::args().skip(1);
     let mut path: Option<String> = None;
@@ -153,7 +228,7 @@ struct ProxyOut {
     /// Set for trojan outbounds: the server password (framed per connection).
     trojan_password: Option<String>,
     /// Set for shadowsocks outbounds: `(server, cipher, password)`.
-    ss_server: Option<(String, crate::shadowsocks::Method, String)>,
+    ss_server: Option<(String, SsMethod, String)>,
     /// Set for vmess outbounds: the body security byte (0 none / 1 aes-128-gcm / 3 chacha20-poly1305).
     vmess_security: Option<u8>,
 }
@@ -309,7 +384,7 @@ async fn run() -> Result<(), String> {
             let method = srv
                 .method
                 .as_deref()
-                .and_then(crate::shadowsocks::Method::parse)
+                .and_then(SsMethod::parse)
                 .ok_or_else(|| format!("outbound {tag}: unsupported shadowsocks method"))?;
             ss_server = Some((
                 format!("{}:{}", srv.address, srv.port),
@@ -543,7 +618,7 @@ async fn run() -> Result<(), String> {
                 let method = settings
                     .method
                     .as_deref()
-                    .and_then(crate::shadowsocks::Method::parse);
+                    .and_then(SsMethod::parse);
                 let Some(method) = method else {
                     eprintln!("rxray: shadowsocks {listen}: unsupported method {:?}", settings.method);
                     continue;
@@ -567,9 +642,19 @@ async fn run() -> Result<(), String> {
                                 let tag = tag.clone();
                                 let password = password.clone();
                                 tokio::spawn(async move {
-                                    use tokio::io::AsyncReadExt as _;
-                                    let mut io = crate::shadowsocks::server(c, method, &password).await;
-                                    let header = crate::shadowsocks::read_header(&mut io).await;
+                                    let mut io: SsStream<TcpStream> = match method {
+                                        SsMethod::Legacy(m) => {
+                                            SsStream::Legacy(shadowsocks::server(c, m, &password).await)
+                                        }
+                                        SsMethod::V2022(m) => match ss2022::server(c, m, &password) {
+                                            Ok(io) => SsStream::V2022(io),
+                                            Err(e) => {
+                                                eprintln!("rxray: shadowsocks-2022 {tag}: {e}");
+                                                return;
+                                            }
+                                        },
+                                    };
+                                    let header = io.read_request_header().await;
                                     match header {
                                         Ok((host, port)) => {
                                             dispatch_stream(ctx, io, socks::Request { host, port, cmd: 1 }, tag).await;
@@ -2292,7 +2377,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     reply: Reply,
     prelude: Vec<u8>,
     trojan_password: Option<String>,
-    ss_server: Option<(String, crate::shadowsocks::Method, String)>,
+    ss_server: Option<(String, SsMethod, String)>,
     vmess_security: Option<u8>,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
@@ -2408,8 +2493,11 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("ss: {addr} timed out")))??;
         tcp.set_nodelay(true).ok();
-        let mut stream = crate::shadowsocks::client(tcp, *method, password).await?;
-        crate::shadowsocks::write_header(&mut stream, &req.host, req.port).await?;
+        let mut stream: SsStream<TcpStream> = match method {
+            SsMethod::Legacy(m) => SsStream::Legacy(shadowsocks::client(tcp, *m, password).await?),
+            SsMethod::V2022(m) => SsStream::V2022(ss2022::client(tcp, *m, password)?),
+        };
+        stream.write_request_header(&req.host, req.port).await?;
         match reply {
             Reply::Socks => socks::reply_ok(client).await?,
             Reply::Http200 => {
