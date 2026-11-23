@@ -38,6 +38,15 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     })?;
 
     let header = vmess::open_request_header(&mut stream, &cmd_key, &auth).await?;
+    // Anti-replay: official keeps `(user, requestBodyKey, requestBodyIV)` for
+    // three minutes and drops a repeated request header.
+    if !crate::session_history::check_session(&cmd_key, &header.body_key, &header.body_iv) {
+        eprintln!("rxray: vmess duplicated session id (possible replay), connection dropped");
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "vmess: duplicated session id, possibly under replay attack",
+        ));
+    }
     if header.command != vmess::CMD_TCP
         && header.command != vmess::CMD_UDP
         && header.command != vmess::CMD_MUX

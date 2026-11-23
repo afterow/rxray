@@ -6,6 +6,7 @@ mod suite;
 mod tls13_server;
 mod vmess;
 mod vmess_stream;
+mod session_history;
 mod vmess_server;
 mod vless_server;
 mod vless;
