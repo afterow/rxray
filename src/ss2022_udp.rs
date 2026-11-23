@@ -1,0 +1,541 @@
+//! Shadowsocks 2022 UDP relay (SIP022 §3.2 and §4.1).
+//!
+//! Per packet: an 8-byte session id plus an 8-byte big-endian packet id form
+//! the "separate header". For the AES methods that header is encrypted with a
+//! raw AES block cipher under the PSK, the low 12 bytes of the encrypted header
+//! double as the AEAD nonce, and the session subkey is BLAKE3(PSK || session
+//! id). `2022-blake3-chacha20-poly1305` instead prefixes a random 24-byte nonce
+//! and encrypts the whole body with XChaCha20-Poly1305 under the PSK directly,
+//! carrying the session and packet ids inside the body.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::Aes128;
+use aes::Aes256;
+use chacha20poly1305::aead::{Aead, KeyInit as _};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+
+use crate::ss2022::Method;
+
+const TYPE_CLIENT: u8 = 0;
+const TYPE_SERVER: u8 = 1;
+const KEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+/// A relay session must be remembered for at least 60 seconds.
+const SESSION_IDLE: Duration = Duration::from_secs(90);
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn psk_of(password: &str) -> io::Result<Vec<u8>> {
+    crate::ss2022::decode_psk(password)
+}
+
+fn session_key(psk: &[u8], session_id: &[u8]) -> [u8; 32] {
+    let mut km = Vec::with_capacity(psk.len() + 8);
+    km.extend_from_slice(psk);
+    km.extend_from_slice(session_id);
+    blake3::derive_key(KEY_CONTEXT, &km)
+}
+
+fn subkey_of(psk: &[u8], session_id: &[u8], method: Method) -> LessSafeKey {
+    let sub = session_key(psk, session_id);
+    let alg: &'static ring::aead::Algorithm = match method {
+        Method::Aes128Gcm => &AES_128_GCM,
+        Method::Aes256Gcm => &AES_256_GCM,
+        // XChaCha uses a different construction; this path is unused for it.
+        Method::ChaCha20Poly1305 => &AES_256_GCM,
+    };
+    LessSafeKey::new(UnboundKey::new(alg, &sub[..alg.key_len()]).expect("key length"))
+}
+
+fn aes_block_encrypt(psk: &[u8], block: &mut [u8; 16]) {
+    if psk.len() == 16 {
+        let c = Aes128::new_from_slice(psk).expect("aes128 key");
+        c.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(block));
+    } else {
+        let c = Aes256::new_from_slice(psk).expect("aes256 key");
+        c.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(block));
+    }
+}
+
+fn aes_block_decrypt(psk: &[u8], block: &mut [u8; 16]) {
+    if psk.len() == 16 {
+        let c = Aes128::new_from_slice(psk).expect("aes128 key");
+        c.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(block));
+    } else {
+        let c = Aes256::new_from_slice(psk).expect("aes256 key");
+        c.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(block));
+    }
+}
+
+fn xchacha(psk: &[u8]) -> XChaCha20Poly1305 {
+    XChaCha20Poly1305::new_from_slice(psk).expect("xchacha key")
+}
+
+/// Encrypt one UDP packet. `body` is the plaintext main header + payload.
+pub fn seal_packet(
+    method: Method,
+    psk: &[u8],
+    session_id: [u8; 8],
+    packet_id: u64,
+    body: &[u8],
+) -> Vec<u8> {
+    match method {
+        Method::ChaCha20Poly1305 => {
+            let mut nonce = [0u8; 24];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+            let mut plain = Vec::with_capacity(16 + body.len());
+            plain.extend_from_slice(&session_id);
+            plain.extend_from_slice(&packet_id.to_be_bytes());
+            plain.extend_from_slice(body);
+            let ct = xchacha(psk)
+                .encrypt(XNonce::from_slice(&nonce), plain.as_slice())
+                .expect("xchacha seal");
+            let mut out = Vec::with_capacity(24 + ct.len());
+            out.extend_from_slice(&nonce);
+            out.extend_from_slice(&ct);
+            out
+        }
+        _ => {
+            let mut header = [0u8; 16];
+            header[..8].copy_from_slice(&session_id);
+            header[8..].copy_from_slice(&packet_id.to_be_bytes());
+            let plain_header = header;
+            let mut enc = header;
+            aes_block_encrypt(psk, &mut enc);
+            let key = subkey_of(psk, &session_id, method);
+            let mut buf = body.to_vec();
+            key.seal_in_place_append_tag(Nonce::assume_unique_for_key({
+                let mut n = [0u8; 12];
+                n.copy_from_slice(&plain_header[4..16]);
+                n
+            }), Aad::empty(), &mut buf)
+            .expect("aead seal");
+            let mut out = Vec::with_capacity(16 + buf.len());
+            out.extend_from_slice(&enc);
+            out.extend_from_slice(&buf);
+            out
+        }
+    }
+}
+
+/// Decrypt one UDP packet into `(session_id, packet_id, body)`.
+pub fn open_packet<'a>(
+    method: Method,
+    psk: &[u8],
+    packet: &'a [u8],
+) -> io::Result<([u8; 8], u64, Vec<u8>)> {
+    match method {
+        Method::ChaCha20Poly1305 => {
+            if packet.len() < 24 + 16 + 16 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short packet"));
+            }
+            let plain = xchacha(psk)
+                .decrypt(XNonce::from_slice(&packet[..24]), &packet[24..])
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: bad tag"))?;
+            if plain.len() < 16 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short body"));
+            }
+            let mut sid = [0u8; 8];
+            sid.copy_from_slice(&plain[..8]);
+            let pid = u64::from_be_bytes(plain[8..16].try_into().unwrap());
+            Ok((sid, pid, plain[16..].to_vec()))
+        }
+        _ => {
+            if packet.len() < 16 + 16 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short packet"));
+            }
+            let mut header = [0u8; 16];
+            header.copy_from_slice(&packet[..16]);
+            aes_block_decrypt(psk, &mut header);
+            let sid = {
+                let mut s = [0u8; 8];
+                s.copy_from_slice(&header[..8]);
+                s
+            };
+            let pid = u64::from_be_bytes(header[8..].try_into().unwrap());
+            let key = subkey_of(psk, &sid, method);
+            let mut buf = packet[16..].to_vec();
+            let n = {
+                let mut n = [0u8; 12];
+                n.copy_from_slice(&header[4..16]);
+                n
+            };
+            let plain = key
+                .open_in_place(Nonce::assume_unique_for_key(n), Aad::empty(), &mut buf)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: bad tag"))?
+                .to_vec();
+            Ok((sid, pid, plain))
+        }
+    }
+}
+
+fn put_addr(buf: &mut Vec<u8>, host: &str, port: u16) {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        buf.push(1);
+        buf.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        buf.push(4);
+        buf.extend_from_slice(&ip.octets());
+    } else {
+        buf.push(3);
+        buf.push(host.len() as u8);
+        buf.extend_from_slice(host.as_bytes());
+    }
+    buf.extend_from_slice(&port.to_be_bytes());
+}
+
+fn read_addr(buf: &[u8]) -> Option<(String, u16, usize)> {
+    match *buf.first()? {
+        1 if buf.len() >= 7 => Some((
+            std::net::Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]).to_string(),
+            u16::from_be_bytes([buf[5], buf[6]]),
+            7,
+        )),
+        4 if buf.len() >= 19 => {
+            let mut o = [0u8; 16];
+            o.copy_from_slice(&buf[1..17]);
+            Some((
+                std::net::Ipv6Addr::from(o).to_string(),
+                u16::from_be_bytes([buf[17], buf[18]]),
+                19,
+            ))
+        }
+        3 if buf.len() >= 2 => {
+            let l = buf[1] as usize;
+            if buf.len() < 4 + l {
+                return None;
+            }
+            let host = String::from_utf8(buf[2..2 + l].to_vec()).ok()?;
+            Some((
+                host,
+                u16::from_be_bytes([buf[2 + l], buf[3 + l]]),
+                4 + l,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Client-to-server plaintext: `type | ts | padlen | pad | addr | port | payload`.
+fn client_body(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(64 + payload.len());
+    b.push(TYPE_CLIENT);
+    b.extend_from_slice(&now_secs().to_be_bytes());
+    b.extend_from_slice(&0u16.to_be_bytes());
+    put_addr(&mut b, host, port);
+    b.extend_from_slice(payload);
+    b
+}
+
+/// Server-to-client plaintext: `type | ts | client_sid | padlen | pad | addr | port | payload`.
+fn server_body(client_sid: [u8; 8], host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(72 + payload.len());
+    b.push(TYPE_SERVER);
+    b.extend_from_slice(&now_secs().to_be_bytes());
+    b.extend_from_slice(&client_sid);
+    b.extend_from_slice(&0u16.to_be_bytes());
+    put_addr(&mut b, host, port);
+    b.extend_from_slice(payload);
+    b
+}
+
+fn parse_client_body(body: &[u8]) -> io::Result<(String, u16, Vec<u8>)> {
+    if body.len() < 11 + 2 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short body"));
+    }
+    if body[0] != TYPE_CLIENT {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: not client packet"));
+    }
+    let ts = u64::from_be_bytes(body[1..9].try_into().unwrap());
+    if (ts as i64 - now_secs() as i64).abs() > 30 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: replay"));
+    }
+    let pad = u16::from_be_bytes([body[9], body[10]]) as usize;
+    let (host, port, off) = read_addr(&body[11 + pad..])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: bad address"))?;
+    Ok((host, port, body[11 + pad + off..].to_vec()))
+}
+
+fn parse_server_body(body: &[u8]) -> io::Result<([u8; 8], String, u16, Vec<u8>)> {
+    if body.len() < 19 + 2 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short body"));
+    }
+    if body[0] != TYPE_SERVER {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: not server packet"));
+    }
+    let ts = u64::from_be_bytes(body[1..9].try_into().unwrap());
+    if (ts as i64 - now_secs() as i64).abs() > 30 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: replay"));
+    }
+    let mut sid = [0u8; 8];
+    sid.copy_from_slice(&body[9..17]);
+    let pad = u16::from_be_bytes([body[17], body[18]]) as usize;
+    let (host, port, off) = read_addr(&body[19 + pad..])
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: bad address"))?;
+    Ok((sid, host, port, body[19 + pad + off..].to_vec()))
+}
+
+/// Sliding-window replay filter (64-packet window), per relay session.
+#[derive(Default)]
+struct Window {
+    max: u64,
+    seen: u64,
+    started: bool,
+}
+
+impl Window {
+    /// Returns false for duplicates and packets older than the window.
+    fn accept(&mut self, id: u64) -> bool {
+        if !self.started {
+            self.started = true;
+            self.max = id;
+            self.seen = 1;
+            return true;
+        }
+        if id > self.max {
+            let shift = id - self.max;
+            self.seen = if shift >= 64 { 0 } else { self.seen << shift };
+            self.seen |= 1;
+            self.max = id;
+            return true;
+        }
+        let back = self.max - id;
+        if back >= 64 {
+            return false;
+        }
+        let bit = 1u64 << back;
+        if self.seen & bit != 0 {
+            return false;
+        }
+        self.seen |= bit;
+        true
+    }
+}
+
+struct ServerSession {
+    out: Arc<UdpSocket>,
+    client: Arc<std::sync::Mutex<SocketAddr>>,
+    window: Window,
+    last: Instant,
+}
+
+/// Server side: one UDP listener, one outgoing socket per client session.
+pub fn serve(listen: String, method: Method, password: String) -> io::Result<()> {
+    let psk = Arc::new(psk_of(&password)?);
+    let sock = std::net::UdpSocket::bind(&listen)?;
+    sock.set_nonblocking(true)?;
+    let sock = UdpSocket::from_std(sock)?;
+    println!("rxray: shadowsocks-2022 udp listening on {listen}");
+    tokio::spawn(async move {
+        let sock = Arc::new(sock);
+        let mut sessions: HashMap<[u8; 8], ServerSession> = HashMap::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let (n, peer) = match sock.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let (sid, pid, body) = match open_packet(method, psk.as_slice(), &buf[..n]) {
+                Ok(v) => v,
+                Err(_) => continue, // stay silent: never confirm a probe
+            };
+            let (host, port, payload) = match parse_client_body(&body) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let entry = match sessions.get_mut(&sid) {
+                Some(s) => s,
+                None => {
+                    let bind = "0.0.0.0:0";
+                    let out = match std::net::UdpSocket::bind(bind) {
+                        Ok(s) => {
+                            s.set_nonblocking(true).ok();
+                            match UdpSocket::from_std(s) {
+                                Ok(u) => Arc::new(u),
+                                Err(_) => continue,
+                            }
+                        }
+                        Err(_) => continue,
+                    };
+                    let recv_sock = out.clone();
+                    let client_sid = sid;
+                    let reply_sock = sock.clone();
+                    let client_addr = Arc::new(std::sync::Mutex::new(peer));
+                    let client_addr2 = client_addr.clone();
+                    let psk = psk.clone();
+                    let mut server_sid = [0u8; 8];
+                    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_sid);
+                    tokio::spawn(async move {
+                        let mut rbuf = vec![0u8; 65536];
+                        let mut counter = 0u64;
+                        loop {
+                            let (n, from) = match recv_sock.recv_from(&mut rbuf).await {
+                                Ok(v) => v,
+                                Err(_) => continue,
+                            };
+                            counter += 1;
+                            let body = server_body(
+                                client_sid,
+                                &from.ip().to_string(),
+                                from.port(),
+                                &rbuf[..n],
+                            );
+                            let pkt = seal_packet(method, psk.as_slice(), server_sid, counter, &body);
+                            let dest = *client_addr2.lock().unwrap();
+                            let _ = reply_sock.send_to(&pkt, dest).await;
+                        }
+                    });
+                    sessions.insert(
+                        sid,
+                        ServerSession {
+                            out: out.clone(),
+                            client: client_addr.clone(),
+                            window: Window::default(),
+                            last: Instant::now(),
+                        },
+                    );
+                    sessions.get_mut(&sid).unwrap()
+                }
+            };
+            if !entry.window.accept(pid) {
+                continue;
+            }
+            *entry.client.lock().unwrap() = peer;
+            entry.last = Instant::now();
+            let target = format!("{host}:{port}");
+            let _ = entry.out.send_to(&payload, target).await;
+            // Opportunistic cleanup; sessions outlive the 60s minimum.
+            sessions.retain(|_, s| s.last.elapsed() < SESSION_IDLE);
+        }
+    });
+    Ok(())
+}
+
+/// Client side: send one datagram, replies arrive through the channel sink
+/// installed by [`Ss2022UdpClient`].
+pub struct Ss2022UdpClient {
+    tx: mpsc::UnboundedSender<(String, u16, Vec<u8>)>,
+}
+
+impl Ss2022UdpClient {
+    pub fn send(&mut self, host: &str, port: u16, payload: &[u8]) {
+        let _ = self.tx.send((host.to_string(), port, payload.to_vec()));
+    }
+}
+
+/// Spawn a client relay session: a UDP socket to the server, an uplink task and
+/// a receive loop returning every decrypted reply as `(host, port, payload)`.
+pub async fn spawn_client(
+    server: String,
+    method: Method,
+    password: String,
+) -> io::Result<(
+    Ss2022UdpClient,
+    mpsc::UnboundedReceiver<(String, u16, Vec<u8>)>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let psk = psk_of(&password)?;
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let server: SocketAddr = server
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ss2022 udp: bad server"))?;
+    let mut session_id = [0u8; 8];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut session_id);
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, u16, Vec<u8>)>();
+
+    let up_sock = sock.clone();
+    let psk2 = psk.clone();
+    tokio::spawn(async move {
+        let mut counter = 0u64;
+        while let Some((host, port, payload)) = rx.recv().await {
+            counter += 1;
+            let body = client_body(&host, port, &payload);
+            let pkt = seal_packet(method, &psk2, session_id, counter, &body);
+            let _ = up_sock.send_to(&pkt, server).await;
+        }
+    });
+
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel::<(String, u16, Vec<u8>)>();
+    let down_sock = sock.clone();
+    let down = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        let mut window = Window::default();
+        loop {
+            let (n, _) = match down_sock.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let (sid, pid, body) = match open_packet(method, &psk, &buf[..n]) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if sid == session_id {
+                // A server must never reuse the client session id.
+                continue;
+            }
+            if !window.accept(pid) {
+                continue;
+            }
+            if let Ok((client_sid, host, port, payload)) = parse_server_body(&body) {
+                if client_sid == session_id {
+                    let _ = reply_tx.send((host, port, payload));
+                }
+            }
+        }
+    });
+
+    Ok((Ss2022UdpClient { tx }, reply_rx, down))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_rejects_replays() {
+        let mut w = Window::default();
+        assert!(w.accept(1));
+        assert!(!w.accept(1));
+        assert!(w.accept(3));
+        assert!(w.accept(2));
+        assert!(!w.accept(2));
+    }
+
+    #[test]
+    fn aes_packet_round_trip() {
+        let psk = vec![1u8; 32];
+        let body = client_body("1.2.3.4", 80, b"hello");
+        let pkt = seal_packet(Method::Aes256Gcm, &psk, [9u8; 8], 7, &body);
+        let (sid, pid, plain) = open_packet(Method::Aes256Gcm, &psk, &pkt).unwrap();
+        assert_eq!(sid, [9u8; 8]);
+        assert_eq!(pid, 7);
+        let (h, p, payload) = parse_client_body(&plain).unwrap();
+        assert_eq!((h.as_str(), p, payload.as_slice()), ("1.2.3.4", 80, &b"hello"[..]));
+    }
+
+    #[test]
+    fn chacha_packet_round_trip() {
+        let psk = vec![2u8; 32];
+        let body = client_body("example.com", 443, b"x");
+        let pkt = seal_packet(Method::ChaCha20Poly1305, &psk, [5u8; 8], 1, &body);
+        let (sid, pid, plain) = open_packet(Method::ChaCha20Poly1305, &psk, &pkt).unwrap();
+        assert_eq!((sid, pid), ([5u8; 8], 1));
+        let (h, p, _) = parse_client_body(&plain).unwrap();
+        assert_eq!((h.as_str(), p), ("example.com", 443));
+    }
+}
+
+
