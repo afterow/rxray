@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # 9-6c 入站自测：rxray masque 入站（TLS h2 + CONNECT-IP）↔ rxray 自家 masque 出站。
-# 只验「监听 + TLS(ALPN h2) + Basic 认证 + ADDRESS_ASSIGN + ROUTE_ADVERTISEMENT」。
-# 数据面（DATAGRAM 转发）属 9-6c-2，本脚本不涉及。
+# 覆盖：监听 + TLS(ALPN h2) + Basic 认证 + ADDRESS_ASSIGN + ROUTE_ADVERTISEMENT + IPv4/UDP 数据面。
 set -u
 cd "$(dirname "$0")/.."
 BIN=./target/debug/rxray
 CFG_DIR=$(mktemp -d)
+HOST_IP=$(ip -4 addr | grep -oP 'inet \K\d+(\.\d+){3}' | grep -v '^127\.' | head -1)
+
 cat > "$CFG_DIR/masque_in.json" <<JSON
 {
   "inbounds": [{
@@ -28,15 +29,36 @@ cat > "$CFG_DIR/masque_in.json" <<JSON
   "outbounds": [{ "protocol": "freedom" }]
 }
 JSON
-$BIN run -c "$CFG_DIR/masque_in.json" > "$CFG_DIR/run.log" 2>&1 &
-PID=$!
+
+$BIN run -c "$CFG_DIR/masque_in.json" > "$CFG_DIR/run.log" 2>&1 < /dev/null &
+SERVER_PID=$!
 sleep 1.5
 if ! grep -q "masque inbound listening" "$CFG_DIR/run.log"; then
-  echo "[FAIL] 入站未监听"; cat "$CFG_DIR/run.log"; kill $PID 2>/dev/null; exit 1
+  echo "[FAIL] 入站未监听"; cat "$CFG_DIR/run.log"; kill $SERVER_PID 2>/dev/null; exit 1
 fi
-echo "[i] 入站已监听 39400，开始拨号"
-MASQUE_H2_PROBE=127.0.0.1:39400 cargo test dial_self_inbound -- --ignored --nocapture 2>&1 | tee "$CFG_DIR/dial.log" | grep -E "assigned|routes|panicked|test result"
-RC=${PIPESTATUS[0]}
-kill $PID 2>/dev/null
-if [ "$RC" -eq 0 ]; then echo "[PASS] 9-6c-1 入站分配验收通过"; else echo "[FAIL] 见 $CFG_DIR/dial.log"; fi
+echo "[i] 入站已监听 39400（echo 目标 $HOST_IP:39399），开始拨号"
+
+python3 -c "
+import socket
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(('0.0.0.0',39399))
+while True:
+    d,a=s.recvfrom(65535); s.sendto(d,a)
+" > /dev/null 2>&1 < /dev/null &
+ECHO_PID=$!
+sleep 0.4
+
+MASQUE_H2_PROBE=127.0.0.1:39400 MASQUE_H2_ECHO="$HOST_IP:39399" \
+  timeout 90 cargo test dial_self_inbound -- --ignored --nocapture > "$CFG_DIR/dial.log" 2>&1
+RC=$?
+grep -E "assigned:|routes:|echo ok|panicked|test result" "$CFG_DIR/dial.log" | sed 's/^/  /'
+
+kill $SERVER_PID $ECHO_PID 2>/dev/null
+wait 2>/dev/null
+if [ "$RC" -eq 0 ]; then
+  echo "[PASS] 9-6c 入站验收通过（分配 + 路由 + UDP 回显）"
+else
+  echo "[FAIL] 见 $CFG_DIR/dial.log"; grep -a "datagram" "$CFG_DIR/run.log" | tail -3
+fi
 exit $RC
