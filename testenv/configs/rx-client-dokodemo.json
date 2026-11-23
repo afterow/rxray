@@ -1,0 +1,57 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "doko-tcp",
+      "listen": "127.0.0.1",
+      "port": 25445,
+      "protocol": "dokodemo-door",
+      "settings": {
+        "address": "9.129.79.45",
+        "port": 39182,
+        "network": "tcp"
+      }
+    },
+    {
+      "tag": "doko-udp",
+      "listen": "127.0.0.1",
+      "port": 25446,
+      "protocol": "dokodemo-door",
+      "settings": {
+        "address": "9.129.79.45",
+        "port": 39191,
+        "network": "udp"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 24453,
+            "users": [
+              {
+                "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+                "encryption": "none",
+                "flow": ""
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "/x",
+          "mode": "stream-one"
+        }
+      }
+    }
+  ]
+}

@@ -313,3 +313,13 @@ mux/UDP + SOCKS5 UDP ASSOCIATE）。
 
 测例 `testenv/configs/rx-client-http.json`（25444，账号 u1/p1）：absolute-form、CONNECT、
 无认证 407、以及按 port 规则直连到 39181，四条都是 200 / 407。
+
+## dokodemo-door 入站
+
+`"protocol": "dokodemo-door"` + `settings.address` / `settings.port` / `settings.network`：
+`network` 含 `tcp` 时把整条连接直接投递到固定目标（走同一套路由/出站），含 `udp` 时按每个
+客户端地址建一条 VLESS UDP 隧道，回包直接写回该客户端。UDP 这一路固定在第一条 vless 出站
+（路由规则只作用于 TCP），这是当前已知的简化点。
+
+测例 `testenv/configs/rx-client-dokodemo.json`：tcp 25445 → 公网 HTTP 目标（200），
+udp 25446 → UDP echo（PING OK）。

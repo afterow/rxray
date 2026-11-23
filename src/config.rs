@@ -93,7 +93,7 @@ pub struct Inbound {
     pub stream_settings: Option<StreamSettings>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct InSettings {
     #[serde(default)]
     pub clients: Vec<User>,
@@ -101,6 +101,15 @@ pub struct InSettings {
     /// HTTP proxy inbound accounts (`{"user": "...", "pass": "..."}`).
     #[serde(default)]
     pub accounts: Vec<Account>,
+    /// dokodemo-door fixed target.
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default, rename = "followRedirect")]
+    pub follow_redirect: Option<bool>,
     #[serde(default)]
     pub udp: Option<bool>,
 }

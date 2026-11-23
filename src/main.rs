@@ -267,10 +267,9 @@ async fn run() -> Result<(), String> {
     // tags differ. A config with neither is a hard error.
     let inbound = cfg
         .inbounds
-        .iter()
-        .find(|i| i.protocol == "socks" || i.protocol == "http")
+        .first()
         .cloned()
-        .ok_or_else(|| "no socks/http inbound in config".to_string())?;
+        .ok_or_else(|| "no inbound in config".to_string())?;
     let listen = format!(
         "{}:{}",
         inbound.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
@@ -427,6 +426,38 @@ async fn run() -> Result<(), String> {
                         }
                     }
                 }));
+            }
+            "dokodemo-door" => {
+                let settings = inb.settings.clone().unwrap_or_default();
+                let addr = settings.address.clone().unwrap_or_default();
+                let port = settings.port.unwrap_or(0);
+                if addr.is_empty() || port == 0 {
+                    eprintln!("rxray: dokodemo-door {listen}: missing settings.address/port");
+                    continue;
+                }
+                let network = settings.network.clone().unwrap_or_else(|| "tcp".into());
+                if network.contains("udp") {
+                    spawn_dokodemo_udp(ctx.clone(), listen.clone(), (addr.clone(), port), tag.clone());
+                    println!("rxray: dokodemo-door udp listening on {listen} -> {addr}:{port}");
+                }
+                if network.contains("tcp") || network.is_empty() {
+                    let l = TcpListener::bind(&listen)
+                        .await
+                        .map_err(|e| format!("bind {listen}: {e}"))?;
+                    println!("rxray: dokodemo-door tcp listening on {listen} -> {addr}:{port}");
+                    let ctx = ctx.clone();
+                    tasks.push(tokio::spawn(async move {
+                        loop {
+                            match l.accept().await {
+                                Ok((c, _)) => {
+                                    let req = socks::Request { host: addr.clone(), port, cmd: 1 };
+                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new());
+                                }
+                                Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),
+                            }
+                        }
+                    }));
+                }
             }
             other => eprintln!("rxray: inbound protocol '{other}' not implemented, skip {listen}"),
         }
@@ -1501,6 +1532,89 @@ async fn handle_udp(
     }
 }
 
+
+
+/// dokodemo-door UDP: every client peer gets a VLESS UDP tunnel to the fixed
+/// target, and replies come straight back to that peer (no SOCKS header).
+fn spawn_dokodemo_udp(
+    ctx: std::sync::Arc<Ctx>,
+    listen: String,
+    dest: (String, u16),
+    inbound_tag: String,
+) {
+    tokio::spawn(async move {
+        let socket = match tokio::net::UdpSocket::bind(&listen).await {
+            Ok(s) => std::sync::Arc::new(s),
+            Err(e) => {
+                eprintln!("rxray: dokodemo udp bind {listen}: {e}");
+                return;
+            }
+        };
+        let local = socket.local_addr().ok();
+        let mut sessions: std::collections::HashMap<std::net::SocketAddr, udp::Client> =
+            std::collections::HashMap::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let (n, peer) = match socket.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("rxray: dokodemo udp recv: {e}");
+                    continue;
+                }
+            };
+            if !sessions.contains_key(&peer) {
+                // dokodemo UDP runs in proxy mode: the fixed target is sent to
+                // the first vless outbound (routing rules still apply to TCP).
+                let p = ctx.proxies[0].clone();
+                let chosen = p.pick();
+                let ss = p.ss.clone().unwrap_or(StreamSettings {
+                    network: Some("tcp".into()),
+                    security: None,
+                    reality_settings: None,
+                    tls_settings: None,
+                    ws_settings: None,
+                    httpupgrade_settings: None,
+                    xhttp_settings: None,
+                    grpc_settings: None,
+                    kcp_settings: None,
+                });
+                let mut st = match open_transport(&chosen.server, &ss).await {
+                    Ok(st) => st,
+                    Err(e) => {
+                        eprintln!("rxray: dokodemo udp dial: {e}");
+                        continue;
+                    }
+                };
+                if let Err(e) =
+                    vless::write_udp_request(&mut st, &chosen.uuid, None, &dest.0, dest.1).await
+                {
+                    eprintln!("rxray: dokodemo udp request: {e}");
+                    continue;
+                }
+                let Some(local) = local else { continue };
+                match udp::spawn_client(
+                    st,
+                    socket.clone(),
+                    peer,
+                    Vec::new(),
+                    local,
+                    inbound_tag.clone(),
+                    p.tag.clone(),
+                )
+                .await
+                {
+                    Ok(c) => {
+                        sessions.insert(peer, c);
+                    }
+                    Err(e) => eprintln!("rxray: dokodemo udp session: {e}"),
+                }
+            }
+            if let Some(c) = sessions.get(&peer) {
+                c.send(buf[..n].to_vec());
+            }
+        }
+    });
+}
 
 /// How the inbound side acknowledges a new TCP tunnel.
 #[derive(Clone, Copy, PartialEq)]
