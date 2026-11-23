@@ -7,10 +7,42 @@ pub struct Config {
     pub inbounds: Vec<Inbound>,
     #[serde(default)]
     pub outbounds: Vec<Outbound>,
+    #[serde(default)]
+    pub routing: Option<RoutingSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct RoutingSettings {
+    #[serde(default, rename = "domainStrategy")]
+    pub domain_strategy: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<RoutingRule>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct RoutingRule {
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub domain: Vec<String>,
+    #[serde(default)]
+    pub ip: Vec<String>,
+    #[serde(default)]
+    pub port: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default, rename = "inboundTag")]
+    pub inbound_tag: Option<Vec<String>>,
+    #[serde(default, rename = "outboundTag")]
+    pub outbound_tag: Option<String>,
+    #[serde(default, rename = "balancerTag")]
+    pub balancer_tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Inbound {
+    #[serde(default)]
+    pub tag: Option<String>,
     pub protocol: String,
     pub listen: Option<String>,
     pub port: u16,
@@ -28,6 +60,8 @@ pub struct InSettings {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Outbound {
+    #[serde(default)]
+    pub tag: Option<String>,
     pub protocol: String,
     pub settings: Option<OutSettings>,
     #[serde(rename = "streamSettings")]
