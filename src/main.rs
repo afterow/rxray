@@ -384,19 +384,42 @@ fn pick_config(paths: Vec<String>) -> Result<String, String> {
     }
 }
 
+/// 探测 `/dev/net/tun` 是否可用（不创建接口，只验证环境条件）。
+fn tun_device_probe() -> Result<(), String> {
+    let path = std::path::Path::new("/dev/net/tun");
+    if !path.exists() {
+        return Err("/dev/net/tun not present".to_string());
+    }
+    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("/dev/net/tun: {e}")),
+    }
+}
+
 /// Structural checks the official core performs at `core.New` time. Keep them
 /// cheap but enough that a bad config fails before any listener is bound.
 fn validate_config(cfg: &Config) -> Result<(), String> {
     if cfg.inbounds.is_empty() {
         return Err("no inbound in config".to_string());
     }
-    let known_in = ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "mixed", "dokodemo-door"];
+    let known_in = [
+        "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "mixed", "dokodemo-door", "tunnel", "tun",
+    ];
     let mut tags: Vec<String> = Vec::new();
     for i in &cfg.inbounds {
         if !known_in.contains(&i.protocol.as_str()) {
             return Err(format!("unknown inbound protocol: {}", i.protocol));
         }
-        if i.port == 0 {
+        // `tun` 的 MTU 是「结构上就能判定」的错，放在 `-test` 里报，和起核时一致。
+        if i.protocol == "tun" {
+            if let Some(mtu) = i.settings.as_ref().and_then(|s| s.mtu) {
+                if mtu != 0 && (mtu < 68 || mtu > 65535) {
+                    return Err(format!("tun inbound: invalid MTU {mtu}"));
+                }
+            }
+        }
+        // `tun` 没有端口概念（官方 Config 里也没有 port 字段）。
+        if i.port == 0 && i.protocol != "tun" {
             return Err(format!("inbound {}: port 0", i.tag.clone().unwrap_or_default()));
         }
         let tag = i.tag.clone().unwrap_or_else(|| format!("{}-in", i.protocol));
@@ -1288,24 +1311,47 @@ async fn run(cfg: Config) -> Result<(), String> {
                     }
                 }));
             }
-            "dokodemo-door" => {
+            // `tun` 入站：官方在 Handler.Init 里 NewTun（拿不到设备直接失败）。
+            // 本环境无 /dev/net/tun、无 CAP_NET_ADMIN，按 roadmap 9-4 只做配置加载 + 结构测试，
+            // 数据面（用户态栈 + 路由回注）显式报未实现，避免「看起来起来了其实没用」。
+            "tun" => {
+                let settings = inb.settings.clone().unwrap_or_default();
+                let tun = config::TunInbound::from_settings(&settings);
+                println!(
+                    "rxray: tun inbound tag={tag} name={} mtu={} userLevel={}",
+                    tun.name, tun.mtu, tun.user_level
+                );
+                match tun_device_probe() {
+                    Err(e) => {
+                        return Err(format!("tun inbound {}: failed to create TUN device: {e}", tun.name))
+                    }
+                    Ok(()) => {
+                        return Err(format!(
+                            "tun inbound {}: /dev/net/tun 可用，但用户态数据面尚未实现（roadmap 9-4 仅覆盖配置加载与结构测试）",
+                            tun.name
+                        ))
+                    }
+                }
+            }
+            // 官方把 `tunnel` 直接映射到 DokodemoConfig（`infra/conf/xray.go`）。
+            "dokodemo-door" | "tunnel" => {
                 let settings = inb.settings.clone().unwrap_or_default();
                 let addr = settings.address.clone().unwrap_or_default();
                 let port = settings.port.unwrap_or(0);
                 if addr.is_empty() || port == 0 {
-                    eprintln!("rxray: dokodemo-door {listen}: missing settings.address/port");
+                    eprintln!("rxray: {} {listen}: missing settings.address/port", inb.protocol);
                     continue;
                 }
                 let network = settings.network.clone().unwrap_or_else(|| "tcp".into());
                 if network.contains("udp") {
                     spawn_dokodemo_udp(ctx.clone(), listen.clone(), (addr.clone(), port), tag.clone());
-                    println!("rxray: dokodemo-door udp listening on {listen} -> {addr}:{port}");
+                    println!("rxray: {} udp listening on {listen} -> {addr}:{port}", inb.protocol);
                 }
                 if network.contains("tcp") || network.is_empty() {
                     let l = TcpListener::bind(&listen)
                         .await
                         .map_err(|e| format!("bind {listen}: {e}"))?;
-                    println!("rxray: dokodemo-door tcp listening on {listen} -> {addr}:{port}");
+                    println!("rxray: {} tcp listening on {listen} -> {addr}:{port}", inb.protocol);
                     let ctx = ctx.clone();
                     tasks.push(tokio::spawn(async move {
                         loop {
@@ -3989,6 +4035,45 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn tun_inbound_settings_defaults_and_overrides() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"inbounds":[{"protocol":"tun","settings":{}}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        let st = cfg.inbounds[0].settings.clone().unwrap_or_default();
+        let tun = config::TunInbound::from_settings(&st);
+        assert_eq!(tun.name, "xray0");
+        assert_eq!(tun.mtu, 1500);
+        assert_eq!(tun.user_level, 0);
+
+        let cfg: Config = serde_json::from_str(
+            r#"{"inbounds":[{"protocol":"tun","settings":{"name":"tun9","MTU":1420,"userLevel":2}}],
+                "outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        let st = cfg.inbounds[0].settings.clone().unwrap_or_default();
+        let tun = config::TunInbound::from_settings(&st);
+        assert_eq!(tun.name, "tun9");
+        assert_eq!(tun.mtu, 1420);
+        assert_eq!(tun.user_level, 2);
+        // tun 入站没有端口，缺省 port=0 不应被当成错误
+        assert!(validate_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn tunnel_is_alias_of_dokodemo() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"inbounds":[{"protocol":"tunnel","port":5300,"settings":{"address":"127.0.0.1","port":53}}],
+                "outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_config(&cfg).is_ok());
+        let mut bad = cfg.clone();
+        bad.inbounds[0].protocol = "dokodemo".to_string();
+        assert!(validate_config(&bad).is_err());
+    }
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

@@ -128,6 +128,8 @@ pub struct Inbound {
     pub tag: Option<String>,
     pub protocol: String,
     pub listen: Option<String>,
+    /// `tun` 入站没有端口（官方 Config 里也没有），故缺省 0。
+    #[serde(default)]
     pub port: u16,
     pub settings: Option<InSettings>,
     #[serde(rename = "streamSettings")]
@@ -161,6 +163,43 @@ pub struct InSettings {
     pub follow_redirect: Option<bool>,
     #[serde(default)]
     pub udp: Option<bool>,
+    /// `tun` inbound: 设备名（官方默认 `xray0`）。
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `tun` inbound: MTU（官方默认 1500）。
+    #[serde(default, rename = "MTU")]
+    pub mtu: Option<u32>,
+    /// `tun` inbound: 策略级别（官方默认 0）。
+    #[serde(default, rename = "userLevel")]
+    pub user_level: Option<u32>,
+}
+
+/// `tun` 入站的生效参数（官方 `proxy/tun.Config` 的三个字段）。
+#[derive(Debug, Clone)]
+pub struct TunInbound {
+    pub name: String,
+    pub mtu: u32,
+    pub user_level: u32,
+}
+
+impl TunInbound {
+    /// 官方 `TunConfig.Build` 的默认值：空名字 → `xray0`，MTU 0 → 1500，userLevel 缺省 0。
+    pub fn from_settings(s: &InSettings) -> Self {
+        let name = s
+            .name
+            .clone()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "xray0".to_string());
+        let mtu = match s.mtu.unwrap_or(0) {
+            0 => 1500,
+            v => v,
+        };
+        TunInbound {
+            name,
+            mtu,
+            user_level: s.user_level.unwrap_or(0),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
