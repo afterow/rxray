@@ -1,0 +1,34 @@
+{
+  "log": {
+    "loglevel": "info"
+  },
+  "inbounds": [
+    {
+      "tag": "ss-in",
+      "listen": "127.0.0.1",
+      "port": 24740,
+      "protocol": "shadowsocks",
+      "settings": {
+        "method": "aes-128-gcm",
+        "password": "ss-pass",
+        "network": "tcp,udp"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "settings": {
+        "finalRules": [
+          {
+            "action": "allow",
+            "ip": [
+              "127.0.0.0/8",
+              "::1/128"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

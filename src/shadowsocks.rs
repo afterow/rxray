@@ -187,6 +187,35 @@ impl<S> SsIo<S> {
     }
 }
 
+
+/// Legacy AEAD UDP packet: random salt + `AEAD(subkey, nonce=0, plaintext)`.
+/// Each datagram is independent, hence the all-zero nonce (SIP002).
+pub fn seal_udp(method: Method, password: &str, plain: &[u8]) -> Vec<u8> {
+    let mut salt = vec![0u8; method.key_len()];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut salt);
+    let key = method.sinkey(password, &salt);
+    let mut buf = plain.to_vec();
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key([0u8; 12]), Aad::empty(), &mut buf)
+        .expect("aead seal");
+    let mut out = salt;
+    out.extend_from_slice(&buf);
+    out
+}
+
+/// Decrypt one legacy AEAD UDP packet; `None` = wrong key, truncated or corrupt.
+pub fn open_udp(method: Method, password: &str, packet: &[u8]) -> Option<Vec<u8>> {
+    let klen = method.key_len();
+    if packet.len() <= klen + 16 {
+        return None;
+    }
+    let (salt, body) = packet.split_at(klen);
+    let key = method.sinkey(password, salt);
+    let mut buf = body.to_vec();
+    key.open_in_place(Nonce::assume_unique_for_key([0u8; 12]), Aad::empty(), &mut buf)
+        .ok()
+        .map(|p| p.to_vec())
+}
+
 /// Server-side constructor (identical wire behaviour, kept for readability).
 pub type ServerIo<S> = SsIo<S>;
 
