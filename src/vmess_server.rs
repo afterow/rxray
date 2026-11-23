@@ -38,10 +38,13 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     })?;
 
     let header = vmess::open_request_header(&mut stream, &cmd_key, &auth).await?;
-    if header.command != vmess::CMD_TCP {
+    if header.command != vmess::CMD_TCP
+        && header.command != vmess::CMD_UDP
+        && header.command != vmess::CMD_MUX
+    {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "vmess: only tcp command",
+            format!("vmess: command {} not supported", header.command),
         ));
     }
     if header.security != vmess::SEC_NONE
@@ -50,10 +53,6 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "vmess: security"));
     }
-
-    let addr = format!("{}:{}", header.host, header.port);
-    let upstream = tokio::net::TcpStream::connect(&addr).await?;
-    upstream.set_nodelay(true).ok();
 
     // Response header must be the first thing the client can read.
     let response = vmess::seal_response_header(&header.body_key, &header.body_iv, header.response_header, 0);
@@ -70,8 +69,83 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         (k, iv)
     };
     let mut writer = BodyWriter::new(header.security, &resp_key, &resp_iv, header.option)?;
-
     let (mut sr, mut sw) = tokio::io::split(stream);
+
+    match header.command {
+        vmess::CMD_MUX => {
+            // xray sends UDP over the mux protocol (`v1.mux.cool:666`, xudp).
+            let (ours, theirs) = tokio::io::duplex(256 * 1024);
+            tokio::spawn(async move {
+                let (mut dr, mut dw) = tokio::io::split(theirs);
+                let uplink = async {
+                    let mut buf = Vec::with_capacity(8192);
+                    loop {
+                        buf.clear();
+                        let more = reader.read_chunk(&mut sr, &mut buf).await?;
+                        if !more {
+                            let _ = dw.shutdown().await;
+                            return Ok::<(), io::Error>(());
+                        }
+                        dw.write_all(&buf).await?;
+                    }
+                };
+                let downlink = async {
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        let n = dr.read(&mut buf).await?;
+                        if n == 0 {
+                            return Ok::<(), io::Error>(());
+                        }
+                        writer.write_chunk(&mut sw, &buf[..n]).await?;
+                        sw.flush().await?;
+                    }
+                };
+                let (a, b) = tokio::join!(uplink, downlink);
+                let _ = a;
+                let _ = b;
+            });
+            return crate::mux::serve(ours).await;
+        }
+        vmess::CMD_UDP => {
+            // One datagram per chunk body, no length prefix (xray `buf.Copy`).
+            let addr = format!("{}:{}", header.host, header.port);
+            let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+            sock.connect(&addr).await?;
+            let sock = std::sync::Arc::new(sock);
+            let uplink_sock = sock.clone();
+            let uplink = async {
+                let mut buf = Vec::with_capacity(8192);
+                loop {
+                    buf.clear();
+                    let more = reader.read_chunk(&mut sr, &mut buf).await?;
+                    if !more {
+                        return Ok::<(), io::Error>(());
+                    }
+                    uplink_sock.send(&buf).await?;
+                }
+            };
+            let downlink = async {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let n = match sock.recv(&mut buf).await {
+                        Ok(0) | Err(_) => return Ok::<(), io::Error>(()),
+                        Ok(n) => n,
+                    };
+                    writer.write_chunk(&mut sw, &buf[..n]).await?;
+                    sw.flush().await?;
+                }
+            };
+            let (a, b) = tokio::join!(uplink, downlink);
+            a?;
+            b?;
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let addr = format!("{}:{}", header.host, header.port);
+    let upstream = tokio::net::TcpStream::connect(&addr).await?;
+    upstream.set_nodelay(true).ok();
     let (mut ur, mut uw) = tokio::io::split(upstream);
 
     let uplink = async {

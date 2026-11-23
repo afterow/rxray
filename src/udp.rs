@@ -141,6 +141,10 @@ where
 }
 
 impl Client {
+    pub(crate) fn from_tx(tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>, local: SocketAddr) -> Self {
+        Client { tx, local }
+    }
+
     pub fn send(&self, data: Vec<u8>) {
         let _ = self.tx.send(data);
     }

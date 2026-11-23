@@ -175,6 +175,12 @@ up() {
   launch rx-client-vmess-kcp-to-go $RX run -c configs/rx-client-vmess-kcp-to-go.json
   launch go-client-vmess-hu-to-rx $BIN run -c configs/go-client-vmess-hu-to-rx.json
   launch rx-client-vmess-hu-to-go $RX run -c configs/rx-client-vmess-hu-to-go.json
+  launch rx-client-vmess-udp-to-go $RX run -c configs/rx-client-vmess-udp-to-go.json
+  launch go-client-vmess-udp-to-rx $BIN run -c configs/go-client-vmess-udp-to-rx.json
+  launch rx-client-vmess-udp-to-rx $RX run -c configs/rx-client-vmess-udp-to-rx.json
+  launch rx-client-vmess-ws-udp-to-go $RX run -c configs/rx-client-vmess-ws-udp-to-go.json
+  launch go-client-vmess-ws-udp-to-rx $BIN run -c configs/go-client-vmess-ws-udp-to-rx.json
+  launch go-client-vmess-mux-to-rx $BIN run -c configs/go-client-vmess-mux-to-rx.json
   launch go-server-udp $BIN run -c configs/go-server-udp.json
   launch rx-client-udp-to-go $RX run -c configs/rx-client-udp-to-go.json
   launch rx-server-udp $RX run -c configs/rx-server-udp.json
@@ -265,6 +271,13 @@ case "${1:-}" in
       V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/vt -w "%{http_code} %{size_download}" "http://$TIP:39182/")
       echo "$label $V md5=$(md5sum /tmp/vt 2>/dev/null|cut -c1-8)"
     done
+    for pair in "socks:25492:RXG->GOs(vmess/udp)" "socks:25493:GO->RXs(vmess/udp/xudp)" "socks:25494:RX->RXs(vmess/udp)" "socks:25497:RXG->GOs(vmess/ws/udp)" "socks:25500:GO->RXs(vmess/ws/udp/xudp)"; do
+      mode=${pair%%:*}; rest=${pair#*:}; port=${rest%%:*}; label=${rest#*:}
+      r=$(python3 udp_probe.py "$mode" "$port" "$TIP" 39191 2>&1 | tail -1)
+      echo "$label PING->$r"
+    done
+    V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25498" -o /tmp/vmx -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    echo "GO->RXs(vmess/mux/tcp) $V md5=$(md5sum /tmp/vmx 2>/dev/null|cut -c1-8)"
     for pair in "25457:aes-128-gcm" "25458:chacha20-ietf"; do
       port=${pair%%:*}; label=${pair#*:}
       V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/ssy -w "%{http_code} %{size_download}" "http://$TIP:39182/")
