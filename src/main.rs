@@ -26,6 +26,7 @@ mod ss2022_udp;
 mod dns;
 mod dns_out;
 mod wireguard;
+mod wireguard_out;
 mod stats;
 mod metrics;
 mod route;
@@ -421,6 +422,12 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
                 }
             }
         }
+        // 官方在 Build（core.New）阶段就构造 outbound，wireguard 的密钥/长度问题会直接报错。
+        if o.protocol == "wireguard" {
+            let st = o.settings.clone().unwrap_or_default();
+            let wg = wireguard_out::WgSettings::from_out(&st).map_err(|e| format!("wireguard outbound: {e}"))?;
+            wireguard_out::WireguardOutbound::new(&wg).map_err(|e| format!("wireguard outbound: {e}"))?;
+        }
         if let Some(tag) = o.tag.clone() {
             if otags.contains(&tag) {
                 return Err(format!("duplicate outbound tag: {tag}"));
@@ -654,6 +661,7 @@ async fn handle_udp_direct(
     ctx: &Ctx,
     client: &mut TcpStream,
     inbound_tag: &str,
+    via: Option<std::sync::Arc<wireguard_out::WireguardOutbound>>,
 ) -> io::Result<()> {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -665,6 +673,8 @@ async fn handle_udp_direct(
     let mut sessions: HashMap<(String, u16), Arc<tokio::net::UdpSocket>> = HashMap::new();
     // `dns` 出站会话：目标 -> 报文队列（应答由 serve_udp 自己写回 SOCKS 客户端）。
     let mut dns_sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> = HashMap::new();
+    // `wireguard` 出站会话：目标 -> 隧道内 UDP 队列。
+    let mut wg_sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut buf = vec![0u8; 65536];
     let mut tcpbuf = [0u8; 256];
     loop {
@@ -678,9 +688,69 @@ async fn handle_udp_direct(
                 *client_peer.lock().unwrap() = Some(peer);
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 let key = (host.clone(), port);
+                // 出站被整条指向 wireguard：所有目标都走隧道，不再做逐目标的真实 dial。
+                if let Some(ob) = via.as_ref() {
+                    let ip = match host.parse::<std::net::IpAddr>() {
+                        Ok(ip) => ip,
+                        Err(_) => match tokio::net::lookup_host(format!("{host}:{port}")).await {
+                            Ok(mut it) => match it.next() {
+                                Some(a) => a.ip(),
+                                None => continue,
+                            },
+                            Err(_) => continue,
+                        },
+                    };
+                    if !wg_sessions.contains_key(&key) {
+                        let dst = std::net::SocketAddr::new(ip, port);
+                        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+                        let mut udp = match ob.connect_udp(dst).await {
+                            Ok(u) => u,
+                            Err(e) => {
+                                eprintln!("rxray: wireguard udp {dst}: {e}");
+                                continue;
+                            }
+                        };
+                        let relay = Arc::clone(&socks_sock);
+                        let peer_slot = Arc::clone(&client_peer);
+                        let framed_host = ip.to_string();
+                        tokio::spawn(async move {
+                            let mut rx = rx;
+                            loop {
+                                tokio::select! {
+                                    maybe = rx.recv() => {
+                                        match maybe {
+                                            Some(p) => { if udp.send(&p).await.is_err() { break; } }
+                                            None => break,
+                                        }
+                                    }
+                                    r = udp.recv() => {
+                                        let Ok(p) = r else { break };
+                                        let Some(peer) = *peer_slot.lock().unwrap() else { continue };
+                                        let mut framed = socks::udp_header(&framed_host, port);
+                                        framed.extend_from_slice(&p);
+                                        let _ = relay.send_to(&framed, peer).await;
+                                    }
+                                }
+                            }
+                        });
+                        wg_sessions.insert(key.clone(), tx);
+                    }
+                    if let Some(tx) = wg_sessions.get(&key) {
+                        if tx.send(payload.clone()).await.is_err() {
+                            wg_sessions.remove(&key);
+                        }
+                    }
+                    continue;
+                }
                 if let Some(tx) = dns_sessions.get(&key) {
                     if tx.send(payload.clone()).await.is_err() {
                         dns_sessions.remove(&key);
+                    }
+                    continue;
+                }
+                if let Some(tx) = wg_sessions.get(&key) {
+                    if tx.send(payload.clone()).await.is_err() {
+                        wg_sessions.remove(&key);
                     }
                     continue;
                 }
@@ -898,7 +968,7 @@ async fn run(cfg: Config) -> Result<(), String> {
         // `settings.address/port/id` 等价于单条 vnext + 单用户。
         if vnexts.is_empty() && (is_vless || is_vmess) {
             if let (Some(addr), Some(p), Some(id)) = (
-                ob.settings.as_ref().and_then(|s| s.address.clone()),
+                ob.settings.as_ref().and_then(|s| s.address.as_ref().and_then(|a| a.text())),
                 ob.settings.as_ref().and_then(|s| s.port),
                 ob.settings.as_ref().and_then(|s| s.id.clone()),
             ) {
@@ -1037,7 +1107,7 @@ async fn run(cfg: Config) -> Result<(), String> {
                 }
             }
             "socks" => {
-                if let (Some(a), Some(p)) = (st.address.clone(), st.port) {
+                if let (Some(a), Some(p)) = (st.address.as_ref().and_then(|a| a.text()), st.port) {
                     misc.push((
                         tag,
                         MiscOutbound::Socks {
@@ -1049,7 +1119,7 @@ async fn run(cfg: Config) -> Result<(), String> {
                 }
             }
             "http" => {
-                if let (Some(a), Some(p)) = (st.address.clone(), st.port) {
+                if let (Some(a), Some(p)) = (st.address.as_ref().and_then(|a| a.text()), st.port) {
                     misc.push((
                         tag,
                         MiscOutbound::Http {
@@ -1072,7 +1142,7 @@ async fn run(cfg: Config) -> Result<(), String> {
                 misc.push((
                     tag,
                     MiscOutbound::Dns(std::sync::Arc::new(dns_out::DnsOutbound {
-                        server: st.address.clone(),
+                        server: st.address.as_ref().and_then(|a| a.text()),
                         port: st.port,
                         network: st.network.clone(),
                         non_ip_query,
@@ -1087,6 +1157,11 @@ async fn run(cfg: Config) -> Result<(), String> {
                         resolver: std::sync::Arc::clone(&resolver),
                     })),
                 ));
+            }
+            "wireguard" => {
+                let wg = wireguard_out::WgSettings::from_out(&st).map_err(|e| format!("outbound {tag}: {e}"))?;
+                let ob = wireguard_out::WireguardOutbound::new(&wg).map_err(|e| format!("outbound {tag}: {e}"))?;
+                misc.push((tag, MiscOutbound::Wireguard(std::sync::Arc::new(ob))));
             }
             _ => {}
         }
@@ -1576,7 +1651,7 @@ async fn dispatch_stream<C>(
             }
             handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[]).await
         }
-        Target::Misc(m) => handle_misc(&mut client, m, req, Reply::Silent, &[]).await,
+        Target::Misc(m) => handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver).await,
         Target::Proxy(p) => {
             p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _guard = InflightGuard(p.clone());
@@ -3151,6 +3226,8 @@ enum MiscOutbound {
     Http { addr: String, user: Option<String>, pass: Option<String> },
     /// `dns`: DNS 出站（A/AAAA 本地作答、其它按 `nonIPQuery` 处理）。
     Dns(std::sync::Arc<dns_out::DnsOutbound>),
+    /// `wireguard`: 用户态 netstack 出站（Noise + smoltcp）。
+    Wireguard(std::sync::Arc<wireguard_out::WireguardOutbound>),
 }
 
 impl Ctx {
@@ -3342,7 +3419,7 @@ impl Ctx {
                     return;
                 }
                 Target::Direct | Target::DirectTag(_) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None).await
                 }
                 Target::Direct => {
                     let mut req = req;
@@ -3353,6 +3430,9 @@ impl Ctx {
                     handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude).await
                 }
                 Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude).await,
+                Target::Misc(MiscOutbound::Wireguard(ob)) if udp => {
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(ob)).await
+                }
                 Target::Misc(m) => {
                     if udp {
                         use tokio::io::AsyncWriteExt as _;
@@ -3361,7 +3441,7 @@ impl Ctx {
                         let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
                         return;
                     }
-                    handle_misc(&mut client, m, req, reply, &prelude).await
+                    handle_misc(&mut client, m, req, reply, &prelude, &ctx.resolver).await
                 }
                 Target::Proxy(p) => {
                     p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3419,6 +3499,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     req: socks::Request,
     reply: Reply,
     prelude: &[u8],
+    resolver: &std::sync::Arc<dns::Resolver>,
 ) -> io::Result<()> {
     use base64::Engine as _;
     use tokio::io::AsyncWriteExt as _;
@@ -3443,6 +3524,35 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         // Loopback is resolved before dispatch; reaching here means a cycle.
         MiscOutbound::Loopback { .. } => Ok(()),
+        MiscOutbound::Wireguard(ob) => {
+            let dst = match req.host.parse::<std::net::IpAddr>() {
+                Ok(ip) => std::net::SocketAddr::new(ip, req.port),
+                Err(_) => {
+                    // 官方按 domainStrategy 解析域名后再进隧道（隧道里没有 DNS）。
+                    let ips = resolver
+                        .lookup(&req.host)
+                        .await
+                        .unwrap_or_default();
+                    let pick = ips
+                        .into_iter()
+                        .find(|ip| ip.is_ipv4() || ob.allows_ipv6())
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("wireguard 无法解析 {}", req.host)))?;
+                    std::net::SocketAddr::new(pick, req.port)
+                }
+            };
+            let mut t = ob.connect_tcp(dst).await?;
+            match reply {
+                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Silent => {}
+            }
+            if !prelude.is_empty() {
+                t.write_all(prelude).await?;
+                t.flush().await?;
+            }
+            let _ = tokio::io::copy_bidirectional(client, &mut t).await;
+            Ok(())
+        }
         MiscOutbound::Dns(d) => {
             // 官方先完成入站握手再处理 DNS（`Process` 只碰 link，不动握手）。
             let route = d.route(&req.host, req.port).await?;
