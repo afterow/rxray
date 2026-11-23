@@ -1,0 +1,43 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 25453,
+      "protocol": "socks"
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "trojan",
+      "protocol": "trojan",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 24662,
+            "password": "trojan-pass"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "localhost",
+          "allowInsecure": true
+        }
+      }
+    }
+  ],
+  "api": {
+    "tag": "api",
+    "services": [
+      "StatsService"
+    ],
+    "listen": "127.0.0.1:10089"
+  }
+}

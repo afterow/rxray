@@ -425,7 +425,6 @@ where
                     };
                     let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                     let (mut up_rd, mut up_wr) = upstream.into_split();
-                    let w_up = writer.clone();
                     let sess = frame.session;
                     tokio::spawn(async move {
                         while let Some(data) = up_rx.recv().await {

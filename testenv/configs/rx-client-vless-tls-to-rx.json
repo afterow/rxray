@@ -1,0 +1,49 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 25450,
+      "protocol": "socks"
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 24661,
+            "users": [
+              {
+                "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+                "encryption": "none",
+                "flow": ""
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "localhost",
+          "allowInsecure": true
+        }
+      }
+    }
+  ],
+  "api": {
+    "tag": "api",
+    "services": [
+      "StatsService"
+    ],
+    "listen": "127.0.0.1:10090"
+  }
+}

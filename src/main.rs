@@ -13,6 +13,8 @@ mod kcp;
 mod api;
 mod httpin;
 mod trojan;
+mod tls_cert;
+mod trojan_server;
 mod dns;
 mod stats;
 mod route;
@@ -262,7 +264,7 @@ async fn run() -> Result<(), String> {
     let path = parse_args()?;
     let cfg = Config::load(&path)?;
 
-    if cfg.vless_inbound().is_some() {
+    if cfg.vless_inbound().is_some() || cfg.trojan_inbound().is_some() {
         return run_server(&cfg).await;
     }
 
@@ -273,12 +275,6 @@ async fn run() -> Result<(), String> {
         .first()
         .cloned()
         .ok_or_else(|| "no inbound in config".to_string())?;
-    let listen = format!(
-        "{}:{}",
-        inbound.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
-        inbound.port
-    );
-
     // Build every vless outbound; routing picks among them by tag.
     let mut proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
     for ob in &cfg.outbounds {
@@ -523,7 +519,151 @@ mod client_tests {
     }
 }
 
+
+/// Trojan inbound: TLS (configured certificate) or plain TCP, then the
+/// `<hex sha224(password)>\r\n` header from `src/trojan_server.rs`.
+async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<(), String> {
+    let ss = inbound
+        .stream_settings
+        .as_ref()
+        .ok_or_else(|| "trojan inbound: missing streamSettings".to_string())?;
+    let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
+    if !matches!(network.as_str(), "tcp" | "raw") {
+        return Err(format!("trojan inbound: transport {network} not supported yet"));
+    }
+    let security = ss.security.clone().unwrap_or_else(|| "none".into());
+    let tls_mode = security == "tls";
+    let reality_mode = security == "reality";
+    if !matches!(security.as_str(), "tls" | "none" | "reality") {
+        return Err(format!("trojan inbound: security {security} not supported"));
+    }
+    let passwords: Vec<String> = inbound
+        .settings
+        .as_ref()
+        .map(|s| {
+            s.clients
+                .iter()
+                .filter_map(|c| c.password.clone().or_else(|| {
+                    if c.id.is_empty() {
+                        None
+                    } else {
+                        Some(c.id.clone())
+                    }
+                }))
+                .collect()
+        })
+        .unwrap_or_default();
+    if passwords.is_empty() {
+        return Err("trojan inbound: no clients".to_string());
+    }
+    let passwords = std::sync::Arc::new(passwords);
+
+    let tls_cert = if tls_mode {
+        let cert = ss
+            .tls_settings
+            .as_ref()
+            .and_then(|t| t.certificates.first())
+            .ok_or_else(|| "trojan tls: tlsSettings.certificates[0] required".to_string())?;
+        let cert_file = cert
+            .certificate_file
+            .clone()
+            .ok_or_else(|| "trojan tls: certificateFile required".to_string())?;
+        let key_file = cert
+            .key_file
+            .clone()
+            .ok_or_else(|| "trojan tls: keyFile required".to_string())?;
+        Some(tls_cert::ServerCert::load(&cert_file, &key_file).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let params = if tls_mode || reality_mode {
+        let rs = ss.reality_settings.as_ref();
+        let private_key = match rs.and_then(|r| r.private_key.as_deref()) {
+            Some(k) => StaticSecret::from(parse_reality_privkey(k)?),
+            None if tls_mode => StaticSecret::random_from_rng(rand::rngs::OsRng),
+            None => return Err("trojan reality: privateKey required".to_string()),
+        };
+        Some(std::sync::Arc::new(tls13_server::RealityServerParams {
+            private_key,
+            short_ids: rs
+                .map(|r| r.short_ids.as_slice())
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|s| hex::decode(s).ok())
+                .collect(),
+            server_names: rs.map(|r| r.server_names.clone()).unwrap_or_default(),
+            dest: rs
+                .and_then(|r| r.dest.clone())
+                .or_else(|| inbound.settings.as_ref().and_then(|s| s.dest.clone()))
+                .unwrap_or_else(|| "127.0.0.1:1".to_string()),
+            max_time_diff_secs: rs.map(|r| r.max_time_diff).unwrap_or(0),
+            cert: std::sync::Arc::new(crate::cert::RealityCert::generate().map_err(|e| e.to_string())?),
+            tls_cert,
+            plain: false,
+            ws: None,
+            httpupgrade: false,
+            xhttp: false,
+            xhttp_h2: false,
+            grpc: None,
+        }))
+    } else {
+        None
+    };
+
+    let listen = format!(
+        "{}:{}",
+        inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
+        inbound.port
+    );
+    let listener = TcpListener::bind(&listen)
+        .await
+        .map_err(|e| format!("bind {listen}: {e}"))?;
+    println!("rxray: trojan listening on {listen} ({security})");
+    loop {
+        let (socket, _peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("rxray: trojan accept error: {e}");
+                continue;
+            }
+        };
+        socket.set_nodelay(true).ok();
+        let passwords = passwords.clone();
+        let params = params.clone();
+        tokio::spawn(async move {
+            let stream = match params.as_ref() {
+                None => Some(SocketOrTls::Raw(socket)),
+                Some(p) => match tls13_server::accept(socket, p).await {
+                    Ok(tls13_server::Accepted::Proxy(s)) => Some(SocketOrTls::Tls(Box::new(s))),
+                    Ok(tls13_server::Accepted::Fallback) => None,
+                    Err(e) => {
+                        eprintln!("rxray: trojan tls error: {e}");
+                        None
+                    }
+                },
+            };
+            let Some(stream) = stream else { return };
+            let res = match stream {
+                SocketOrTls::Raw(s) => trojan_server::serve(s, &passwords).await,
+                SocketOrTls::Tls(s) => trojan_server::serve(*s, &passwords).await,
+            };
+            if let Err(e) = res {
+                eprintln!("rxray: trojan error: {e}");
+            }
+        });
+    }
+}
+
+enum SocketOrTls {
+    Raw(TcpStream),
+    Tls(Box<tls13::Tls13Stream>),
+}
+
 async fn run_server(cfg: &Config) -> Result<(), String> {
+    if let Some(inbound) = cfg.trojan_inbound() {
+        return run_trojan_server(cfg, inbound).await;
+    }
     let inbound = cfg
         .vless_inbound()
         .ok_or_else(|| "no vless inbound in config".to_string())?;
@@ -531,7 +671,26 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .stream_settings
         .as_ref()
         .ok_or_else(|| "vless inbound: missing streamSettings".to_string())?;
-    let plain = !matches!(ss.security.as_deref(), Some("reality"));
+    let tls_mode = matches!(ss.security.as_deref(), Some("tls"));
+    let plain = !matches!(ss.security.as_deref(), Some("reality") | Some("tls"));
+    let tls_cert = if tls_mode {
+        let cert = ss
+            .tls_settings
+            .as_ref()
+            .and_then(|t| t.certificates.first())
+            .ok_or_else(|| "security tls: tlsSettings.certificates[0] required".to_string())?;
+        let cert_file = cert
+            .certificate_file
+            .clone()
+            .ok_or_else(|| "security tls: certificateFile required".to_string())?;
+        let key_file = cert
+            .key_file
+            .clone()
+            .ok_or_else(|| "security tls: keyFile required".to_string())?;
+        Some(tls_cert::ServerCert::load(&cert_file, &key_file).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     if let Some(net) = ss.network.as_deref() {
         if !matches!(net, "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp") {
             return Err(format!("transport {net} not implemented"));
@@ -541,7 +700,11 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
     let rs = ss.reality_settings.as_ref();
     let private_key = match rs.and_then(|r| r.private_key.as_deref()) {
         Some(k) => StaticSecret::from(parse_reality_privkey(k)?),
+        // Plain TLS never uses the static key; REALITY needs it.
         None if plain => StaticSecret::random_from_rng(rand::rngs::OsRng),
+        None if matches!(ss.security.as_deref(), Some("tls")) => {
+            StaticSecret::random_from_rng(rand::rngs::OsRng)
+        }
         None => return Err("realitySettings.privateKey is required".to_string()),
     };
 
@@ -573,6 +736,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         dest: dest.clone(),
         max_time_diff_secs: rs.map(|r| r.max_time_diff).unwrap_or(0),
         cert,
+        tls_cert,
         plain,
         ws: match ss.network.as_deref() {
             Some("ws") => Some(ws_cfg_from(ss.ws_settings.as_ref())),

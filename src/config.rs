@@ -168,7 +168,11 @@ pub struct VNext {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct User {
+    #[serde(default)]
     pub id: String,
+    /// trojan inbound clients use `password` instead of `id`.
+    #[serde(default)]
+    pub password: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
     pub flow: String,
@@ -399,6 +403,10 @@ impl Config {
 
     pub fn vless_inbound(&self) -> Option<&Inbound> {
         self.inbounds.iter().find(|i| i.protocol == "vless")
+    }
+
+    pub fn trojan_inbound(&self) -> Option<&Inbound> {
+        self.inbounds.iter().find(|i| i.protocol == "trojan")
     }
 
     pub fn proxy_outbound(&self) -> Option<&Outbound> {

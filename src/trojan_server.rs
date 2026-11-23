@@ -4,7 +4,7 @@
 use std::io;
 
 use sha2::{Digest, Sha224};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
 
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
