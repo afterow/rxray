@@ -95,6 +95,11 @@ pub struct Inbound {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct InSettings {
+    /// shadowsocks inbound: cipher name (`method`) and `password`.
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
     #[serde(default)]
     pub clients: Vec<User>,
     pub dest: Option<String>,
@@ -157,6 +162,9 @@ pub struct TrojanServer {
     pub address: String,
     pub port: u16,
     pub password: String,
+    /// shadowsocks outbound: cipher name next to `password`.
+    #[serde(default)]
+    pub method: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

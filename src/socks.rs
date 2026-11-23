@@ -93,7 +93,7 @@ pub async fn accept_auth(
     Ok((s, Request { host, port, cmd: req[1] }))
 }
 
-pub async fn reply_ok(s: &mut TcpStream) -> io::Result<()> {
+pub async fn reply_ok<W: tokio::io::AsyncWrite + Unpin>(s: &mut W) -> io::Result<()> {
     s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 

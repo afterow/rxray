@@ -352,3 +352,12 @@ udp 25446 → UDP echo（PING OK）。
 - `security: "tls"` 的服务端不再要求 `realitySettings.privateKey`，直接从 `tlsSettings.certificates[0]` 读取 PEM 证书链与私钥（`src/tls_cert.rs`），用 `ring` 按证书类型签 `CertificateVerify`（ECDSA P-256 / RSA-PSS / Ed25519）。
 - 官方 26.11.9 已移除客户端 `allowInsecure`，自签服务端需改用 `tlsSettings.pinnedPeerCertSha256`（证书 DER 的 sha256）。
 - trojan 入站（`src/trojan_server.rs`）：`protocol: "trojan"`，密码取自 `settings.clients[].password`（兼容 `id`），支持 `security: none / tls / reality`，仅 CONNECT。
+
+## shadowsocks（legacy AEAD）
+
+- 密文族：`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`（`src/shadowsocks.rs`，AEAD 走 `ring`，主密钥 `EVP_BytesToKey(MD5)`，子密钥 `HKDF-SHA1(master, salt, "ss-subkey")`）。
+- 双向各自带 salt：写方首次发送时先发 32/16 字节随机 salt，读方首次读取时先吃一个 salt 再取帧；每个方向一个 nonce 计数器，长度帧与负载帧共用并逐次递增。
+- 入站 `protocol: "shadowsocks"`（`settings.method` / `settings.password`），解密出 SOCKS5 风格目标头后走完整路由（block / direct / vless 出站）。
+- 出站 `protocol: "shadowsocks"`（`settings.servers[{address,port,method,password}]`）。
+- 三条互操作全部对拍通过：官方客户端 → 我方服务端、我方客户端 → 官方服务端、我方互连；三种密文族均 200。
+

@@ -15,6 +15,7 @@ mod httpin;
 mod trojan;
 mod tls_cert;
 mod trojan_server;
+mod shadowsocks;
 mod dns;
 mod stats;
 mod route;
@@ -149,6 +150,8 @@ struct ProxyOut {
     inflight: std::sync::atomic::AtomicUsize,
     /// Set for trojan outbounds: the server password (framed per connection).
     trojan_password: Option<String>,
+    /// Set for shadowsocks outbounds: `(server, cipher, password)`.
+    ss_server: Option<(String, crate::shadowsocks::Method, String)>,
 }
 
 /// Keeps the balancer's `leastLoad` accounting honest for a tunnel's lifetime.
@@ -164,6 +167,10 @@ impl Drop for InflightGuard {
 impl ProxyOut {
     /// Round-robin over vnext entries (xray's balancer does the same by default).
     fn pick(&self) -> VnextClient {
+        if self.vnexts.is_empty() {
+            // shadowsocks/trojan outbounds carry no vnext entry.
+            return VnextClient { server: String::new(), uuid: [0u8; 16], flow: String::new() };
+        }
         let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let v = &self.vnexts[idx % self.vnexts.len()];
         VnextClient { server: v.server.clone(), uuid: v.uuid, flow: v.flow.clone() }
@@ -171,8 +178,8 @@ impl ProxyOut {
 }
 
 /// `direct` / freedom action: relay the socks stream straight to the target.
-async fn handle_direct(
-    client: &mut TcpStream,
+async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    client: &mut C,
     req: &socks::Request,
     inbound_tag: &str,
     reply: Reply,
@@ -279,12 +286,32 @@ async fn run() -> Result<(), String> {
     let mut proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
     for ob in &cfg.outbounds {
         let is_trojan = ob.protocol == "trojan";
-        if ob.protocol != "vless" && !is_trojan {
+        let is_ss = ob.protocol == "shadowsocks";
+        if ob.protocol != "vless" && !is_trojan && !is_ss {
             continue;
         }
         let tag = ob.tag.clone().unwrap_or_else(|| format!("proxy{}", proxies.len()));
         let mut vnexts = Vec::new();
         let mut trojan_password = None;
+        let mut ss_server = None;
+        if is_ss {
+            let srv = ob
+                .settings
+                .as_ref()
+                .and_then(|s| s.servers.as_ref())
+                .and_then(|l| l.first())
+                .ok_or_else(|| format!("outbound {tag}: shadowsocks needs settings.servers"))?;
+            let method = srv
+                .method
+                .as_deref()
+                .and_then(crate::shadowsocks::Method::parse)
+                .ok_or_else(|| format!("outbound {tag}: unsupported shadowsocks method"))?;
+            ss_server = Some((
+                format!("{}:{}", srv.address, srv.port),
+                method,
+                srv.password.clone(),
+            ));
+        }
         if is_trojan {
             for srv in ob.settings.as_ref().and_then(|s| s.servers.as_ref()).into_iter().flatten() {
                 vnexts.push(VnextClient {
@@ -307,7 +334,7 @@ async fn run() -> Result<(), String> {
                 });
             }
         }
-        if vnexts.is_empty() {
+        if vnexts.is_empty() && ss_server.is_none() {
             return Err(format!("outbound {tag}: missing settings.vnext/servers"));
         }
         let stream_settings = ob.stream_settings.clone();
@@ -331,6 +358,7 @@ async fn run() -> Result<(), String> {
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             trojan_password,
+            ss_server,
         }));
     }
     // A config without vless outbounds is still valid (freedom-only, e.g. a
@@ -485,6 +513,51 @@ async fn run() -> Result<(), String> {
                     }));
                 }
             }
+            "shadowsocks" => {
+                let settings = inb.settings.clone().unwrap_or_default();
+                let method = settings
+                    .method
+                    .as_deref()
+                    .and_then(crate::shadowsocks::Method::parse);
+                let Some(method) = method else {
+                    eprintln!("rxray: shadowsocks {listen}: unsupported method {:?}", settings.method);
+                    continue;
+                };
+                let password = settings.password.clone().unwrap_or_default();
+                if password.is_empty() {
+                    eprintln!("rxray: shadowsocks {listen}: missing settings.password");
+                    continue;
+                }
+                let l = TcpListener::bind(&listen)
+                    .await
+                    .map_err(|e| format!("bind {listen}: {e}"))?;
+                println!("rxray: shadowsocks listening on {listen}");
+                let ctx = ctx.clone();
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        match l.accept().await {
+                            Ok((c, _)) => {
+                                c.set_nodelay(true).ok();
+                                let ctx = ctx.clone();
+                                let tag = tag.clone();
+                                let password = password.clone();
+                                tokio::spawn(async move {
+                                    use tokio::io::AsyncReadExt as _;
+                                    let mut io = crate::shadowsocks::server(c, method, &password).await;
+                                    let header = crate::shadowsocks::read_header(&mut io).await;
+                                    match header {
+                                        Ok((host, port)) => {
+                                            dispatch_stream(ctx, io, socks::Request { host, port, cmd: 1 }, tag).await;
+                                        }
+                                        Err(e) => eprintln!("rxray: shadowsocks header: {e}"),
+                                    }
+                                });
+                            }
+                            Err(e) => eprintln!("rxray: shadowsocks accept error: {e}"),
+                        }
+                    }
+                }));
+            }
             other => eprintln!("rxray: inbound protocol '{other}' not implemented, skip {listen}"),
         }
     }
@@ -512,6 +585,7 @@ mod client_tests {
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
             trojan_password: None,
+            ss_server: None,
         };
         assert_eq!(out.pick().server, "a:1");
         assert_eq!(out.pick().server, "b:2");
@@ -658,6 +732,62 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
 enum SocketOrTls {
     Raw(TcpStream),
     Tls(Box<tls13::Tls13Stream>),
+}
+
+
+/// Routing + dispatch for a client stream that is not a raw `TcpStream`
+/// (shadowsocks decrypts before routing; UDP associate stays socks-only).
+async fn dispatch_stream<C>(
+    ctx: std::sync::Arc<Ctx>,
+    mut client: C,
+    mut req: socks::Request,
+    inbound_tag: String,
+) where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let target = ctx.resolve(&mut req, &inbound_tag, "tcp").await;
+    if std::env::var_os("RXRAY_DBG").is_some() {
+        eprintln!("route(ss): {}:{} -> {}", req.host, req.port, match &target {
+            Target::Block => "block",
+            Target::Direct => "direct",
+            Target::Proxy(p) => p.tag.as_str(),
+        });
+    }
+    let res = match target {
+        Target::Block => Ok(()),
+        Target::Direct => {
+            if let Some((host, port)) = ctx.redirect.clone() {
+                req.host = host;
+                req.port = port;
+            }
+            handle_direct(&mut client, &req, &inbound_tag, Reply::Silent, &[]).await
+        }
+        Target::Proxy(p) => {
+            p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _guard = InflightGuard(p.clone());
+            let chosen = p.pick();
+            handle(
+                &mut client,
+                &chosen.server,
+                &chosen.uuid,
+                &chosen.flow,
+                req,
+                p.ss.clone(),
+                p.mux_enabled,
+                p.mux_concurrency,
+                &inbound_tag,
+                &p.tag,
+                Reply::Silent,
+                Vec::new(),
+                p.trojan_password.clone(),
+                p.ss_server.clone(),
+            )
+            .await
+        }
+    };
+    if let Err(e) = res {
+        eprintln!("rxray: proxy error: {e}");
+    }
 }
 
 async fn run_server(cfg: &Config) -> Result<(), String> {
@@ -1995,6 +2125,7 @@ impl Ctx {
                             reply,
                             prelude,
                             p.trojan_password.clone(),
+                            p.ss_server.clone(),
                         )
                         .await
                     }
@@ -2007,8 +2138,8 @@ impl Ctx {
     }
 }
 
-async fn handle(
-    client: &mut TcpStream,
+async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    client: &mut C,
     server: &str,
     uuid: &[u8; 16],
     flow: &str,
@@ -2021,6 +2152,7 @@ async fn handle(
     reply: Reply,
     prelude: Vec<u8>,
     trojan_password: Option<String>,
+    ss_server: Option<(String, crate::shadowsocks::Method, String)>,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         network: Some("tcp".into()),
@@ -2043,6 +2175,61 @@ async fn handle(
         let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;
         socks::reply_ok(client).await?;
         let _ = tokio::io::copy_bidirectional(client, &mut session).await;
+        return Ok(());
+    }
+    if let Some((addr, method, password)) = ss_server.as_ref() {
+        let mut tcp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            TcpStream::connect(addr.as_str()),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("ss: {addr} timed out")))??;
+        tcp.set_nodelay(true).ok();
+        let mut stream = crate::shadowsocks::client(tcp, *method, password).await?;
+        crate::shadowsocks::write_header(&mut stream, &req.host, req.port).await?;
+        match reply {
+            Reply::Socks => socks::reply_ok(client).await?,
+            Reply::Http200 => {
+                use tokio::io::AsyncWriteExt as _;
+                client
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await?;
+            }
+            Reply::Silent => {}
+        }
+        let (mut cr, mut cw) = tokio::io::split(&mut *client);
+        let (up, down) = {
+            use tokio::io::AsyncWriteExt as _;
+            if !prelude.is_empty() {
+                stream.write_all(&prelude).await?;
+                stream.flush().await?;
+            }
+            let (mut sr, mut sw2) = {
+                use tokio::io::AsyncReadExt as _;
+                tokio::io::split(&mut stream)
+            };
+            let up = tokio::io::copy(&mut cr, &mut sw2);
+            let down = async { 
+                let mut buf = vec![0u8; 16 * 1024];
+                let mut total = 0u64;
+                use tokio::io::AsyncReadExt as _;
+                loop {
+                    let n = sr.read(&mut buf).await?;
+                    if n == 0 {
+                        return Ok::<u64, io::Error>(total);
+                    }
+                    cw.write_all(&buf[..n]).await?;
+                    total += n as u64;
+                }
+            };
+            tokio::join!(up, down)
+        };
+        let up_bytes = up.as_ref().copied().unwrap_or(0);
+        let down_bytes = down.as_ref().copied().unwrap_or(0);
+        stats::add_inbound(inbound_tag, up_bytes, down_bytes);
+        stats::add_outbound(outbound_tag, up_bytes, down_bytes);
+        up?;
+        down?;
         return Ok(());
     }
     let mut stream = open_transport(server, &ss).await?;
@@ -2073,7 +2260,7 @@ async fn handle(
         Reply::Silent => {}
     }
 
-    let (mut cr, mut cw) = client.split();
+    let (mut cr, mut cw) = tokio::io::split(&mut *client);
     let (mut sr, mut sw) = tokio::io::split(stream);
     if !prelude.is_empty() {
         use tokio::io::AsyncWriteExt as _;
