@@ -393,4 +393,50 @@ mod tests {
         assert!(!routes.is_empty(), "no ROUTE_ADVERTISEMENT received");
         eprintln!("routes: {} 条", routes.len());
     }
+
+    /// 入站数据面自测（9-6c-2）：走 rxray 自家 masque 出站 → 入站 → 本机 UDP echo。
+    /// `MASQUE_H2_PROBE=127.0.0.1:39400 MASQUE_H2_ECHO=<宿主IP>:39399 cargo test dial_self_inbound_udp_echo -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn dial_self_inbound_udp_echo() {
+        let dest = std::env::var("MASQUE_H2_PROBE").expect("MASQUE_H2_PROBE");
+        let target = std::env::var("MASQUE_H2_ECHO").expect("MASQUE_H2_ECHO");
+        let mut s = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: dest.rsplit_once(':').unwrap().1.parse().unwrap(),
+            host: Some("localhost".into()),
+            allow_self_signed: true,
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h
+            },
+            ..Default::default()
+        };
+        s.path = "/.well-known/masque/ip/*/*/".into();
+        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut local = Vec::new();
+        for _ in 0..50 {
+            local = tun.local_addresses();
+            if !local.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(!local.is_empty(), "no ADDRESS_ASSIGN received");
+        let src = match local.iter().find(|p| p.is_v4()) {
+            Some(p) => [p.ip[0], p.ip[1], p.ip[2], p.ip[3]],
+            None => panic!("no v4 assignment"),
+        };
+        let (thost, tport) = target.rsplit_once(':').unwrap();
+        let dst = thost.parse::<std::net::Ipv4Addr>().unwrap().octets();
+        let pkt = udp_packet(src, dst, 40000, tport.parse().unwrap(), b"masque-in-ok");
+        tun.send_ip(&pkt).await.expect("send");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
+            .await
+            .expect("timeout waiting echo")
+            .expect("recv");
+        assert!(reply.ends_with(b"masque-in-ok"), "echo mismatch: {} bytes", reply.len());
+        eprintln!("inbound echo ok: {} bytes", reply.len());
+    }
 }
