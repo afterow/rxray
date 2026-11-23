@@ -366,7 +366,8 @@ pub struct StreamSettings {
     pub ws_settings: Option<WsSettings>,
     #[serde(rename = "httpupgradeSettings")]
     pub httpupgrade_settings: Option<WsSettings>,
-    #[serde(rename = "xhttpSettings")]
+    /// 官方 `StreamConfig` 同时认 `xhttpSettings` 与 `splithttpSettings`（同一个结构）。
+    #[serde(rename = "xhttpSettings", alias = "splithttpSettings")]
     pub xhttp_settings: Option<XhttpSettings>,
     #[serde(rename = "grpcSettings")]
     pub grpc_settings: Option<GrpcSettings>,
@@ -374,10 +375,52 @@ pub struct StreamSettings {
     pub kcp_settings: Option<KcpSettings>,
     #[serde(default)]
     pub sockopt: Option<Sockopt>,
+    /// 官方 `tcpSettings` / `rawSettings`（同一个 `TCPConfig`）：目前只认
+    /// `header.type`，用于在 `-test` 阶段显式拒绝未实现的混淆头。
+    #[serde(default, rename = "tcpSettings", alias = "rawSettings")]
+    pub tcp_settings: Option<TcpSettings>,
+    /// 官方 `finalmask`：`tcp` / `udp` 的报文级 mask 链 + QUIC 参数。
+    /// rxray 还没有实现任何 mask，因此非空即显式拒绝（不静默忽略，否则等同
+    /// 「配置说加了伪装、实际裸奔」）。
+    #[serde(default)]
+    pub finalmask: Option<FinalMaskSettings>,
 }
 
 /// `streamSettings.sockopt`: socket-level knobs for outbound dials and inbound
 /// accepts. Unknown/unsupported values fall back to the default silently.
+/// `tcpSettings` / `rawSettings`：只解析 `header`（官方还可配 `acceptProxyProtocol`）。
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct TcpSettings {
+    #[serde(default)]
+    pub header: Option<TcpHeader>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct TcpHeader {
+    /// `none`（缺省）/ `http` / `srambled` / `dns`…官方按 type 分派。
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub request: Option<serde_json::Value>,
+}
+
+/// 官方 `FinalMask`：`{"tcp":[{type,settings}], "udp":[...], "quicParams":{}}`。
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct FinalMaskSettings {
+    #[serde(default)]
+    pub tcp: Vec<MaskEntry>,
+    #[serde(default)]
+    pub udp: Vec<MaskEntry>,
+    #[serde(default, rename = "quicParams")]
+    pub quic_params: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct MaskEntry {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct Sockopt {
     #[serde(default, rename = "tcpFastOpen")]
