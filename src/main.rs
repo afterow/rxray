@@ -18,6 +18,7 @@ mod trojan;
 mod tls_cert;
 mod trojan_server;
 mod shadowsocks;
+mod ss_udp;
 mod ss2022;
 mod ss2022_udp;
 mod dns;
@@ -319,6 +320,14 @@ async fn handle_udp_direct(
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 let key = (host.clone(), port);
                 if !sessions.contains_key(&key) {
+                    let mut probe = socks::Request { host: host.clone(), port, cmd: 3 };
+                    match ctx.resolve(&mut probe, inbound_tag, "udp").await {
+                        Target::Block | Target::BlockDelay(_) => {
+                            eprintln!("rxray: route block udp {host}:{port}");
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let target = format!("{host}:{port}");
                     let Ok(resolved) = tokio::net::lookup_host(&target).await else { continue };
                     let Some(addr) = resolved.into_iter().next() else { continue };
@@ -738,8 +747,14 @@ async fn run() -> Result<(), String> {
                                 eprintln!("rxray: shadowsocks-2022 udp {listen}: {e}");
                             }
                         }
-                        SsMethod::Legacy(_) => {
-                            eprintln!("rxray: shadowsocks udp {listen}: legacy AEAD UDP not implemented yet");
+                        SsMethod::Legacy(m) => {
+                            let listen2 = listen.clone();
+                            let password2 = password.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = ss_udp::serve(listen2, m, password2).await {
+                                    eprintln!("rxray: shadowsocks udp: {e}");
+                                }
+                            });
                         }
                     }
                 }
@@ -2119,6 +2134,7 @@ async fn mux_acquire(
 }
 
 async fn handle_udp(
+    ctx: &Ctx,
     client: &mut TcpStream,
     server: &str,
     uuid: &[u8; 16],
@@ -2164,6 +2180,16 @@ async fn handle_udp(
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 let key = (host.clone(), port);
                 if !sessions.contains_key(&key) {
+                    // UDP routing: apply `network: udp` rules per target before
+                    // opening a relay session (xray decides per datagram path).
+                    let mut probe = socks::Request { host: host.clone(), port, cmd: 3 };
+                    match ctx.resolve(&mut probe, inbound_tag, "udp").await {
+                        Target::Block | Target::BlockDelay(_) => {
+                            eprintln!("rxray: route block udp {host}:{port}");
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let reply_hdr = socks::udp_header(&host, port);
                     let c = if let Some((saddr, SsMethod::V2022(m), pw)) = ss_server.as_ref() {
                         let (mut relay, mut replies, _down) =
@@ -2188,6 +2214,31 @@ async fn handle_udp(
                         tokio::spawn(async move {
                             while let Some(data) = rx.recv().await {
                                 relay.send(&host2, port, &data);
+                            }
+                        });
+                        udp::Client::from_tx(tx, local)
+                    } else if let Some((saddr, SsMethod::Legacy(m), pw)) = ss_server.as_ref() {
+                        let saddr = saddr.clone();
+                        let pw = pw.clone();
+                        let method = *m;
+                        let host2 = host.clone();
+                        let s2 = socket.clone();
+                        let hdr2 = reply_hdr.clone();
+                        let peer2 = peer;
+                        let itag = inbound_tag.to_string();
+                        let otag = outbound_tag.to_string();
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        tokio::spawn(async move {
+                            while let Some(data) = rx.recv().await {
+                                if let Some(resp) =
+                                    ss_udp::client_round_trip(&saddr, method, &pw, &host2, port, &data).await
+                                {
+                                    crate::stats::add_inbound(&itag, 0, resp.len() as u64);
+                                    crate::stats::add_outbound(&otag, 0, resp.len() as u64);
+                                    let mut out = hdr2.clone();
+                                    out.extend_from_slice(&resp);
+                                    let _ = s2.send_to(&out, peer2).await;
+                                }
                             }
                         });
                         udp::Client::from_tx(tx, local)
@@ -2677,6 +2728,7 @@ impl Ctx {
                     let chosen = p.pick();
                     if udp {
                         handle_udp(
+                            &ctx,
                             &mut client,
                             &chosen.server,
                             &chosen.uuid,
