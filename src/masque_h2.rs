@@ -102,7 +102,10 @@ impl MasqueH2 {
 
         // 申请地址：官方固定申请 0.0.0.0/32 与 ::/128。
         let reqs = masque::default_address_requests();
-        let cap = masque::encode_capsule(2, &masque::encode_address_request(&reqs));
+        // encode_address_request 返回的已经是完整 capsule（type+len+payload），
+        // 这里绝不能再套一层 encode_capsule，否则官方会把内层长度字节当成 ipVersion。
+        let cap = masque::encode_address_request(&reqs);
+        debug_assert_eq!(cap[0], 2, "ADDRESS_REQUEST capsule type must lead the buffer");
         uplink
             .send_data(Bytes::from(cap), false)
             .map_err(|e| io::Error::other(format!("masque/h2: address request: {e}")))?;
