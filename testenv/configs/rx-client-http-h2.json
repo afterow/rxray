@@ -1,0 +1,81 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "http-in",
+      "listen": "127.0.0.1",
+      "port": 25444,
+      "protocol": "http",
+      "settings": {
+        "accounts": [
+          {
+            "user": "u1",
+            "pass": "p1"
+          }
+        ]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 24454,
+            "users": [
+              {
+                "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "www.microsoft.com",
+          "publicKey": "IU3zPsZXkBq5VCkhyNG99By7qeKcBbWooUwfgmQqrHw",
+          "shortId": "aabbccdd",
+          "fingerprint": "chrome"
+        },
+        "xhttpSettings": {
+          "path": "/x",
+          "mode": "stream-one",
+          "xmux": {
+            "maxConnections": 2,
+            "hMaxRequestTimes": 200,
+            "hMaxReusableSecs": 600
+          }
+        }
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ],
+  "api": {
+    "tag": "api",
+    "services": [
+      "StatsService"
+    ],
+    "listen": "127.0.0.1:10088"
+  },
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "port": "39181",
+        "outboundTag": "direct"
+      }
+    ]
+  }
+}
