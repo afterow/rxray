@@ -89,6 +89,8 @@ pub async fn spawn_client<S>(
     peer: SocketAddr,
     reply_hdr: Vec<u8>,
     local: SocketAddr,
+    inbound_tag: String,
+    outbound_tag: String,
 ) -> io::Result<Client>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -106,6 +108,8 @@ where
                     let Some(data) = up else { break };
                     if wr.write_all(&frame(&data)).await.is_err() { break; }
                     let _ = wr.flush().await;
+                    crate::stats::add_inbound(&inbound_tag, data.len() as u64, 0);
+                    crate::stats::add_outbound(&outbound_tag, data.len() as u64, 0);
                 }
                 read = rd.read(&mut buf) => {
                     let n = match read {
@@ -125,6 +129,8 @@ where
                         out.extend_from_slice(&reply_hdr);
                         out.extend_from_slice(&d);
                         let _ = socket.send_to(&out, peer).await;
+                        crate::stats::add_inbound(&inbound_tag, 0, d.len() as u64);
+                        crate::stats::add_outbound(&outbound_tag, 0, d.len() as u64);
                     }
                 }
             }

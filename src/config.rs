@@ -98,6 +98,19 @@ pub struct InSettings {
     #[serde(default)]
     pub clients: Vec<User>,
     pub dest: Option<String>,
+    /// HTTP proxy inbound accounts (`{"user": "...", "pass": "..."}`).
+    #[serde(default)]
+    pub accounts: Vec<Account>,
+    #[serde(default)]
+    pub udp: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct Account {
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub pass: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]

@@ -1,0 +1,225 @@
+//! HTTP proxy inbound (`"protocol": "http"`): supports `CONNECT host:port`
+//! tunnels and absolute-form requests (`GET http://host/path HTTP/1.1`),
+//! with optional `Basic` authentication from `settings.accounts`.
+
+use std::io;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::socks;
+
+pub struct Handler {
+    listener: TcpListener,
+    users: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    /// `CONNECT`: answer `200 Connection established`, then raw tunnel.
+    Tunnel,
+    /// Absolute-form: forward the original request head to the origin.
+    Forward,
+}
+
+impl Handler {
+    pub async fn bind(listen: &str, users: Vec<(String, String)>) -> io::Result<Handler> {
+        Ok(Handler {
+            listener: TcpListener::bind(listen).await?,
+            users,
+        })
+    }
+
+    /// Accepts one client: returns the request target, how to answer it, and
+    /// the raw bytes that must be replayed to the upstream (the head for
+    /// absolute-form requests, empty for CONNECT).
+    pub async fn accept(&self) -> io::Result<(TcpStream, socks::Request, Mode, Vec<u8>)> {
+        loop {
+            let (mut s, _) = self.listener.accept().await?;
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = s.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 16 * 1024 {
+                    break;
+                }
+            }
+            let parsed = match parse(&head) {
+                Some(v) => v,
+                None => {
+                    let _ = reject(&mut s, 400, "Bad Request").await;
+                    continue;
+                }
+            };
+            if !self.users.is_empty() {
+                let ok = first_headers(&head).and_then(|h| basic_user(&h)).map_or(false, |(u, p)| {
+                    self.users.iter().any(|(eu, ep)| *eu == u && *ep == p)
+                });
+                if !ok {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"rxray\"\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    continue;
+                }
+            }
+            let (host, port) = split_target(&parsed.0)?;
+            let req = socks::Request { host, port, cmd: 1 };
+            return Ok((s, req, parsed.2, parsed.1));
+        }
+    }
+}
+
+/// Raw header block (without the request line) for credential extraction.
+fn first_headers(head: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(head);
+    let mut out = String::new();
+    for line in text.split("\r\n").skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    Some(out)
+}
+
+async fn reject(s: &mut TcpStream, code: u16, why: &str) -> io::Result<()> {
+    s.write_all(format!("HTTP/1.1 {code} {why}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+        .await
+}
+
+/// `(target, rewritten head, mode)`; target is `host:port` for CONNECT and the
+/// absolute URI for the forward case. For forward requests the head is rewritten
+/// into origin-form (`GET /path HTTP/1.1`) and hop-by-hop `Proxy-*` headers are
+/// dropped, which is what a real proxy sends upstream.
+fn parse(head: &[u8]) -> Option<(String, Vec<u8>, Mode)> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let first = lines.next()?;
+    let mut parts = first.split(' ');
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    if method.eq_ignore_ascii_case("CONNECT") {
+        return Some((target, Vec::new(), Mode::Tunnel));
+    }
+    let origin = match target.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(i) => rest[i..].to_string(),
+            None => "/".to_string(),
+        },
+        None => target.clone(),
+    };
+    let mut rewritten = format!("{method} {origin} HTTP/1.1\r\n");
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let name = line.split(':').next().unwrap_or("");
+        if name.eq_ignore_ascii_case("proxy-authorization")
+            || name.eq_ignore_ascii_case("proxy-connection")
+        {
+            continue;
+        }
+        rewritten.push_str(line);
+        rewritten.push_str("\r\n");
+    }
+    rewritten.push_str("\r\n");
+    Some((target, rewritten.into_bytes(), Mode::Forward))
+}
+
+fn basic_user(headers: &str) -> Option<(String, String)> {
+    for line in headers.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("proxy-authorization") {
+                let value = value.trim();
+                let b64 = value.strip_prefix("Basic ").or_else(|| value.strip_prefix("basic "))?;
+                let decoded = base64_decode(b64)?;
+                let text = String::from_utf8(decoded).ok()?;
+                let (u, p) = text.split_once(':')?;
+                return Some((u.to_string(), p.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for c in s.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b' ' | b'\r' | b'\n' => continue,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            if bits == 0 { buf = 0; } else { buf &= (1 << bits) - 1; }
+        }
+    }
+    Some(out)
+}
+
+/// `CONNECT` targets are `host:port`; forward targets are `http://host[:port]/path`
+/// (or `https://`, though browsers only tunnel TLS with CONNECT).
+fn split_target(target: &str) -> io::Result<(String, u16)> {
+    let t = target.trim();
+    if let Some(rest) = t.strip_prefix("http://").or_else(|| t.strip_prefix("https://")) {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        return split_host_port(authority, if t.starts_with("https") { 443 } else { 80 });
+    }
+    split_host_port(t, 0)
+}
+
+fn split_host_port(authority: &str, default_port: u16) -> io::Result<(String, u16)> {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()),
+        None => (authority.to_string(), None),
+    };
+    let port = port.or(if default_port > 0 { Some(default_port) } else { None });
+    match port {
+        Some(p) => Ok((host, p)),
+        None => Err(io::Error::new(io::ErrorKind::InvalidInput, "http: missing port")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_connect_and_forward() {
+        let (t, pre, m) = parse(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n").unwrap();
+        assert_eq!(t, "example.test:443");
+        assert_eq!(m, Mode::Tunnel);
+        assert!(pre.is_empty());
+        let (t, pre, m) = parse(b"GET http://example.test/a HTTP/1.1\r\nProxy-Connection: keep-alive\r\n\r\n").unwrap();
+        assert_eq!(t, "http://example.test/a");
+        assert_eq!(m, Mode::Forward);
+        let rewritten = String::from_utf8(pre).unwrap();
+        assert!(rewritten.starts_with("GET /a HTTP/1.1\r\n"));
+        assert!(!rewritten.contains("Proxy-Connection"));
+        assert_eq!(split_target("http://h.test:8080/x").unwrap(), ("h.test".into(), 8080));
+        assert_eq!(split_target("h.test:1080").unwrap(), ("h.test".into(), 1080));
+    }
+
+    #[test]
+    fn decodes_basic_credentials() {
+        assert_eq!(basic_user("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n").unwrap(), ("user".into(), "pass".into()));
+    }
+}

@@ -11,6 +11,7 @@ mod ws;
 mod xhttp;
 mod kcp;
 mod api;
+mod httpin;
 mod dns;
 mod stats;
 mod route;
@@ -165,12 +166,31 @@ impl ProxyOut {
 }
 
 /// `direct` / freedom action: relay the socks stream straight to the target.
-async fn handle_direct(client: &mut TcpStream, req: &socks::Request, inbound_tag: &str) -> io::Result<()> {
+async fn handle_direct(
+    client: &mut TcpStream,
+    req: &socks::Request,
+    inbound_tag: &str,
+    reply: Reply,
+    prelude: &[u8],
+) -> io::Result<()> {
     let addr = format!("{}:{}", req.host, req.port);
     let mut up = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr} timed out")))??;
-    socks::reply_ok(client).await?;
+    match reply {
+        Reply::Socks => socks::reply_ok(client).await?,
+        Reply::Http200 => {
+            use tokio::io::AsyncWriteExt as _;
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await?
+        }
+        Reply::Silent => {}
+    }
+    if !prelude.is_empty() {
+        use tokio::io::AsyncWriteExt as _;
+        up.write_all(prelude).await?;
+    }
     let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut up).await?;
     stats::add_inbound(inbound_tag, up_bytes, down_bytes);
     stats::add_outbound("direct", up_bytes, down_bytes);
@@ -243,18 +263,19 @@ async fn run() -> Result<(), String> {
         return run_server(&cfg).await;
     }
 
+    // Client side: socks and http inbounds are both served below; only their
+    // tags differ. A config with neither is a hard error.
     let inbound = cfg
-        .socks_inbound()
-        .ok_or_else(|| "no socks inbound in config".to_string())?;
+        .inbounds
+        .iter()
+        .find(|i| i.protocol == "socks" || i.protocol == "http")
+        .cloned()
+        .ok_or_else(|| "no socks/http inbound in config".to_string())?;
     let listen = format!(
         "{}:{}",
         inbound.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
         inbound.port
     );
-    let listener = TcpListener::bind(&listen)
-        .await
-        .map_err(|e| format!("bind {listen}: {e}"))?;
-    println!("rxray: socks5 listening on {listen}");
 
     // Build every vless outbound; routing picks among them by tag.
     let mut proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
@@ -344,146 +365,76 @@ async fn run() -> Result<(), String> {
         .and_then(|r| r.domain_strategy.clone())
         .unwrap_or_else(|| "AsIs".to_string());
 
-    loop {
-        let (mut client, req) = match socks::accept(&listener).await {
-            Ok(v) => v,
-            Err(e) => {
-                if e.kind() != io::ErrorKind::PermissionDenied {
-                    eprintln!("rxray: socks accept error: {e}");
-                }
-                continue;
-            }
-        };
-        let mut req = req;
-        let network = if req.cmd == 3 { "udp" } else { "tcp" };
-        let action = match &router {
-            Some(r) => {
-                let mut action = r.route(&req.host, req.port, network, &inbound_tag);
-                let unmatched = matches!(&action, route::Action::Proxy(t) if t == &default_tag);
-                if unmatched
-                    && domain_strategy != "AsIs"
-                    && req.host.parse::<std::net::IpAddr>().is_err()
-                {
-                    if let Some(ips) = resolver.lookup(&req.host).await {
-                        if let Some(ip) = ips.first() {
-                            let by_ip = r.route(&ip.to_string(), req.port, network, &inbound_tag);
-                            if !matches!(&by_ip, route::Action::Proxy(t) if t == &default_tag) {
-                                if std::env::var_os("RXRAY_DBG").is_some() {
-                                    eprintln!("dns: {} -> {ip} matched a rule", req.host);
+    let ctx = std::sync::Arc::new(Ctx {
+        proxies,
+        freedom_tags,
+        default_tag,
+        router,
+        resolver,
+        domain_strategy,
+    });
+
+    // One listener per inbound; both socks and http share the same dispatcher.
+    let mut tasks = Vec::new();
+    for inb in &cfg.inbounds {
+        let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
+        let listen = format!("{host}:{}", inb.port);
+        let tag = inb.tag.clone().unwrap_or_else(|| "in".to_string());
+        match inb.protocol.as_str() {
+            "socks" => {
+                let l = TcpListener::bind(&listen)
+                    .await
+                    .map_err(|e| format!("bind {listen}: {e}"))?;
+                println!("rxray: socks5 listening on {listen}");
+                let ctx = ctx.clone();
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        match socks::accept(&l).await {
+                            Ok((c, r)) => ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks, Vec::new()),
+                            Err(e) => {
+                                if e.kind() != io::ErrorKind::PermissionDenied {
+                                    eprintln!("rxray: socks accept error: {e}");
                                 }
-                                if matches!(by_ip, route::Action::Direct) {
-                                    // Direct needs a real address: there is no system resolver here.
-                                    req.host = ip.to_string();
-                                }
-                                action = by_ip;
-                            } else if domain_strategy.starts_with("UseIP") {
-                                // Hand the resolved address to the proxy instead of the name.
-                                req.host = ip.to_string();
-                                action = route::Action::Proxy(default_tag.clone());
                             }
                         }
                     }
-                }
-                action
+                }));
             }
-            None => route::Action::Proxy(default_tag.clone()),
-        };
-        let udp_associate = req.cmd == 3;
-        let target = match action {
-            route::Action::Block => {
-                // xray answers "connection not allowed by ruleset" (0x02).
-                let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                continue;
-            }
-            route::Action::Direct => None,
-            route::Action::Balancer(name) => {
-                let (selector, strategy) = match router.as_ref() {
-                    Some(r) => r.balancer_candidates(&name),
-                    None => (Vec::new(), "random".into()),
-                };
-                let mut cands: Vec<std::sync::Arc<ProxyOut>> = proxies
-                    .iter()
-                    .filter(|p| selector.iter().any(|s| s == &p.tag))
-                    .cloned()
-                    .collect();
-                if cands.is_empty() {
-                    cands = proxies.clone();
-                }
-                let idx = if strategy == "leastLoad" {
-                    cands
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, p)| p.inflight.load(std::sync::atomic::Ordering::Relaxed))
-                        .map(|(i, _)| i)
-                        .unwrap_or(0)
-                } else {
-                    (rand::random::<usize>()) % cands.len()
-                };
-                if std::env::var_os("RXRAY_DBG").is_some() {
-                    eprintln!("balancer {name}: strategy={strategy} cands={:?} pick={}", cands.iter().map(|p| p.tag.clone()).collect::<Vec<_>>(), cands[idx].tag);
-                }
-                Some(cands[idx].clone())
-            }
-            route::Action::Proxy(tag) => {
-                if freedom_tags.iter().any(|t| t == &tag) {
-                    None
-                } else {
-                    proxies
-                        .iter()
-                        .find(|p| p.tag == tag)
-                        .cloned()
-                        .or_else(|| proxies.first().cloned())
-                }
-            }
-        };
-        if std::env::var_os("RXRAY_DBG").is_some() {
-            eprintln!(
-                "route: {}:{} -> {}",
-                req.host,
-                req.port,
-                match &target {
-                    None => "direct",
-                    Some(p) => p.tag.as_str(),
-                }
-            );
-        }
-        let inbound_tag = inbound_tag.clone();
-        tokio::spawn(async move {
-            let res = match target {
-                None if udp_associate => {
-                    handle_udp_direct(&mut client).await
-                }
-                None => handle_direct(&mut client, &req, &inbound_tag).await,
-                Some(p) => {
-                    p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let _guard = InflightGuard(p.clone());
-                    let chosen = p.pick();
-                    let _ = inbound_tag;
-                    if udp_associate {
-                        handle_udp(&mut client, &chosen.server, &chosen.uuid, &chosen.flow, p.ss.clone()).await
-                    } else {
-                        handle(
-                            &mut client,
-                            &chosen.server,
-                            &chosen.uuid,
-                            &chosen.flow,
-                            req,
-                            p.ss.clone(),
-                            p.mux_enabled,
-                            p.mux_concurrency,
-                            &inbound_tag,
-                            &p.tag,
-                        )
+            "http" => {
+                let users = inb
+                    .settings
+                    .as_ref()
+                    .map(|s| s.accounts.iter().map(|a| (a.user.clone(), a.pass.clone())).collect())
+                    .unwrap_or_default();
+                let h = std::sync::Arc::new(
+                    httpin::Handler::bind(&listen, users)
                         .await
+                        .map_err(|e| format!("bind {listen}: {e}"))?,
+                );
+                println!("rxray: http proxy listening on {listen}");
+                let ctx = ctx.clone();
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        match h.accept().await {
+                            Ok((c, r, mode, pre)) => {
+                                let reply = match mode {
+                                    httpin::Mode::Tunnel => Reply::Http200,
+                                    httpin::Mode::Forward => Reply::Silent,
+                                };
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre);
+                            }
+                            Err(e) => eprintln!("rxray: http accept error: {e}"),
+                        }
                     }
-                }
-            };
-            if let Err(e) = res {
-                eprintln!("rxray: proxy error: {e}");
-                let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                }));
             }
-        });
+            other => eprintln!("rxray: inbound protocol '{other}' not implemented, skip {listen}"),
+        }
     }
+    for t in tasks {
+        let _ = t.await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1490,6 +1441,8 @@ async fn handle_udp(
     uuid: &[u8; 16],
     flow: &str,
     ss: Option<StreamSettings>,
+    inbound_tag: &str,
+    outbound_tag: &str,
 ) -> io::Result<()> {
     if !flow.is_empty() {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "vision does not support UDP"));
@@ -1528,7 +1481,16 @@ async fn handle_udp(
                     let mut st = open_transport(server, &ss).await?;
                     vless::write_udp_request(&mut st, uuid, None, &host, port).await?;
                     let reply_hdr = socks::udp_header(&host, port);
-                    let c = udp::spawn_client(st, socket.clone(), peer, reply_hdr, local).await?;
+                    let c = udp::spawn_client(
+                        st,
+                        socket.clone(),
+                        peer,
+                        reply_hdr,
+                        local,
+                        inbound_tag.to_string(),
+                        outbound_tag.to_string(),
+                    )
+                    .await?;
                     sessions.insert(key.clone(), c);
                 }
                 if let Some(c) = sessions.get(&key) {
@@ -1536,6 +1498,187 @@ async fn handle_udp(
                 }
             }
         }
+    }
+}
+
+
+/// How the inbound side acknowledges a new TCP tunnel.
+#[derive(Clone, Copy, PartialEq)]
+enum Reply {
+    /// SOCKS5 success reply (`05 00 00 01 ...`).
+    Socks,
+    /// HTTP proxy `200 Connection established`.
+    Http200,
+    /// Nothing to send: absolute-form requests already carried their head.
+    Silent,
+}
+
+/// Everything the per-connection dispatcher needs; shared by every inbound.
+struct Ctx {
+    proxies: Vec<std::sync::Arc<ProxyOut>>,
+    freedom_tags: Vec<String>,
+    default_tag: String,
+    router: Option<std::sync::Arc<route::Router>>,
+    resolver: std::sync::Arc<dns::Resolver>,
+    domain_strategy: String,
+}
+
+enum Target {
+    Block,
+    Direct,
+    Proxy(std::sync::Arc<ProxyOut>),
+}
+
+impl Ctx {
+    /// Routing + domainStrategy, exactly as the SOCKS loop used to do inline.
+    async fn resolve(&self, req: &mut socks::Request, inbound_tag: &str, network: &str) -> Target {
+        let Some(r) = self.router.as_ref() else {
+            return Target::Proxy(self.proxies[0].clone());
+        };
+        let mut action = r.route(&req.host, req.port, network, inbound_tag);
+        let unmatched = matches!(&action, route::Action::Proxy(t) if t == &self.default_tag);
+        if unmatched && self.domain_strategy != "AsIs" && req.host.parse::<std::net::IpAddr>().is_err() {
+            if let Some(ips) = self.resolver.lookup(&req.host).await {
+                if let Some(ip) = ips.first() {
+                    let by_ip = r.route(&ip.to_string(), req.port, network, inbound_tag);
+                    if !matches!(&by_ip, route::Action::Proxy(t) if t == &self.default_tag) {
+                        if std::env::var_os("RXRAY_DBG").is_some() {
+                            eprintln!("dns: {} -> {ip} matched a rule", req.host);
+                        }
+                        if matches!(by_ip, route::Action::Direct) {
+                            req.host = ip.to_string();
+                        }
+                        action = by_ip;
+                    } else if self.domain_strategy.starts_with("UseIP") {
+                        req.host = ip.to_string();
+                        action = route::Action::Proxy(self.default_tag.clone());
+                    }
+                }
+            }
+        }
+        match action {
+            route::Action::Block => Target::Block,
+            route::Action::Direct => Target::Direct,
+            route::Action::Balancer(name) => {
+                let (selector, strategy) = r.balancer_candidates(&name);
+                let mut cands: Vec<std::sync::Arc<ProxyOut>> = self
+                    .proxies
+                    .iter()
+                    .filter(|p| selector.iter().any(|s| s == &p.tag))
+                    .cloned()
+                    .collect();
+                if cands.is_empty() {
+                    cands = self.proxies.clone();
+                }
+                let idx = if strategy == "leastLoad" {
+                    cands
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, p)| p.inflight.load(std::sync::atomic::Ordering::Relaxed))
+                        .map(|(i, _)| i)
+                        .unwrap_or(0)
+                } else {
+                    rand::random::<usize>() % cands.len()
+                };
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    eprintln!(
+                        "balancer {name}: strategy={strategy} cands={:?} pick={}",
+                        cands.iter().map(|p| p.tag.clone()).collect::<Vec<_>>(),
+                        cands[idx].tag
+                    );
+                }
+                Target::Proxy(cands[idx].clone())
+            }
+            route::Action::Proxy(tag) => {
+                if self.freedom_tags.iter().any(|t| t == &tag) {
+                    Target::Direct
+                } else {
+                    Target::Proxy(
+                        self.proxies
+                            .iter()
+                            .find(|p| p.tag == tag)
+                            .cloned()
+                            .unwrap_or_else(|| self.proxies[0].clone()),
+                    )
+                }
+            }
+        }
+    }
+
+    fn spawn_dispatch(
+        self: &std::sync::Arc<Self>,
+        mut client: TcpStream,
+        mut req: socks::Request,
+        inbound_tag: String,
+        reply: Reply,
+        prelude: Vec<u8>,
+    ) {
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            let network = if req.cmd == 3 { "udp" } else { "tcp" };
+            let target = ctx.resolve(&mut req, &inbound_tag, network).await;
+            if std::env::var_os("RXRAY_DBG").is_some() {
+                eprintln!(
+                    "route: {}:{} -> {}",
+                    req.host,
+                    req.port,
+                    match &target {
+                        Target::Block => "block",
+                        Target::Direct => "direct",
+                        Target::Proxy(p) => p.tag.as_str(),
+                    }
+                );
+            }
+            let udp = req.cmd == 3;
+            let res = match target {
+                Target::Block => {
+                    use tokio::io::AsyncWriteExt as _;
+                    // xray answers "connection not allowed by ruleset" (0x02).
+                    let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    return;
+                }
+                Target::Direct if udp => handle_udp_direct(&mut client).await,
+                Target::Direct => {
+                    handle_direct(&mut client, &req, &inbound_tag, reply, &prelude).await
+                }
+                Target::Proxy(p) => {
+                    p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _guard = InflightGuard(p.clone());
+                    let chosen = p.pick();
+                    if udp {
+                        handle_udp(
+                            &mut client,
+                            &chosen.server,
+                            &chosen.uuid,
+                            &chosen.flow,
+                            p.ss.clone(),
+                            &inbound_tag,
+                            &p.tag,
+                        )
+                        .await
+                    } else {
+                        handle(
+                            &mut client,
+                            &chosen.server,
+                            &chosen.uuid,
+                            &chosen.flow,
+                            req,
+                            p.ss.clone(),
+                            p.mux_enabled,
+                            p.mux_concurrency,
+                            &inbound_tag,
+                            &p.tag,
+                            reply,
+                            prelude,
+                        )
+                        .await
+                    }
+                }
+            };
+            if let Err(e) = res {
+                eprintln!("rxray: proxy error: {e}");
+            }
+        });
     }
 }
 
@@ -1550,6 +1693,8 @@ async fn handle(
     mux_concurrency: usize,
     inbound_tag: &str,
     outbound_tag: &str,
+    reply: Reply,
+    prelude: Vec<u8>,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         network: Some("tcp".into()),
@@ -1587,10 +1732,27 @@ async fn handle(
         eprintln!("CDBG vless request written");
     }
 
-    socks::reply_ok(client).await?;
+    match reply {
+        Reply::Socks => socks::reply_ok(client).await?,
+        Reply::Http200 => {
+            use tokio::io::AsyncWriteExt as _;
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await?
+        }
+        Reply::Silent => {}
+    }
 
     let (mut cr, mut cw) = client.split();
     let (mut sr, mut sw) = tokio::io::split(stream);
+    if !prelude.is_empty() {
+        use tokio::io::AsyncWriteExt as _;
+        if std::env::var_os("RXRAY_DBG").is_some() {
+            eprintln!("CDBG prelude {} bytes", prelude.len());
+        }
+        sw.write_all(&prelude).await?;
+        sw.flush().await?;
+    }
     // Both directions run to completion: curl half-closes its write side after the
     // request, so a finished upstream copy must not tear down the downstream one.
     let up = tokio::io::copy(&mut cr, &mut sw);

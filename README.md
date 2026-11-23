@@ -303,3 +303,13 @@ cargo test                       # 8 个单元测试
 已完成：Vision、ws、httpupgrade、XHTTP（h1.1/h2/h3，stream/packet/stream-up）、gRPC、
 REALITY（服务端 + 客户端）、xpadding/placement、mKCP、Mux、UDP（`command=2` +
 mux/UDP + SOCKS5 UDP ASSOCIATE）。
+
+## HTTP 代理入站（protocol: http）
+
+`"protocol": "http"` 与 socks 入站共用同一套分发器（`Ctx::resolve` + `Ctx::spawn_dispatch`），
+支持 `CONNECT host:port` 隧道与 absolute-form（`GET http://host/path`）两种请求；absolute-form
+会改写成 origin-form 并剥掉 `Proxy-Authorization` / `Proxy-Connection` 再上行。`settings.accounts`
+里的 `user`/`pass` 走 Basic 认证，缺凭据回 `407`。
+
+测例 `testenv/configs/rx-client-http.json`（25444，账号 u1/p1）：absolute-form、CONNECT、
+无认证 407、以及按 port 规则直连到 39181，四条都是 200 / 407。
