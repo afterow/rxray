@@ -68,10 +68,15 @@ def main():
     check("version exits 0", rc == 0, f"rc={rc}")
     check("version line starts with Xray", out.strip().startswith("Xray "), out.strip()[:60])
     check("version line carries semver", "0.1.0" in out, "")
+    check("version carries compat version 26.11.9", "Xray 26.11.9" in out, out.strip()[:40])
+    check("version prints official two-line banner", len(out.strip().splitlines()) == 2, "")
+    check("version second line is tagline", "A unified platform for anti-censorship." in out, "")
 
     rc, out, _ = run_cmd(["help"])
     check("help exits 0", rc == 0)
     check("help mentions run/version/api", all(k in out for k in ("run", "version", "api")), "")
+    check("help uses official Go-style header", "Usage:" in out and "The commands are:" in out, "")
+    check("help footer points to help <command>", 'help <command>" for more information' in out, "")
 
     # ---- CLI: -test -----------------------------------------------------
     good = os.path.join(workdir, "good.json")
@@ -89,7 +94,10 @@ def main():
         )
     rc, out, err = run_cmd(["run", "-test", "-c", good])
     check("run -test good rc=0", rc == 0, f"rc={rc} {err.strip()[:60]}")
+    check("run -test prints version banner first", out.strip().splitlines()[0].startswith("Xray "), out.strip()[:40])
+    check("run -test prints serial Reading config line", "[Info] infra/conf/serial: Reading config:" in out, "")
     check("run -test prints Configuration OK.", "Configuration OK." in out, out.strip()[:60])
+    check("run -test ends with Configuration OK.", out.strip().endswith("Configuration OK."), out.strip()[-40:])
 
     bad = os.path.join(workdir, "bad.json")
     with open(bad, "w") as f:

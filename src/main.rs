@@ -195,12 +195,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsStream<S> {
 /// v2rayN's `SemVerRegex` + `Match = "Xray"` both find what they look for.
 const VERSION: &str = "0.1.0";
 
+/// 与官方 `core/version.go` 对齐的兼容版本号：v2rayN 与官方 CLI 都以
+/// `Xray <版本>` 作为核心版本行，这里沿用官方 26.11.9 的兼容标识，
+/// 但括号内如实标注 rxray 与自身版本，不冒充官方构建。
+fn go_arch(arch: &str) -> &str {
+    match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+const XRAY_COMPAT_VERSION: &str = "26.11.9";
+
 fn version_statement() -> String {
     format!(
-        "Xray {VERSION} (rxray, Rust core) {} ({}/{})",
-        "rust reimplementation of Xray-core",
+        "Xray {XRAY_COMPAT_VERSION} (rxray, Rust core) rxray-{VERSION} ({}/{})\n\
+         A unified platform for anti-censorship.",
         std::env::consts::OS,
-        std::env::consts::ARCH
+        go_arch(std::env::consts::ARCH)
     )
 }
 
@@ -208,19 +221,40 @@ fn usage() -> &'static str {
     "Xray is a platform for building proxies.\n\
      \n\
      Usage:\n\
-     \x20   rxray run [-c config.json] [-confdir dir] [-test]\n\
-     \x20   rxray version\n\
-     \x20   rxray api statsquery --server=127.0.0.1:10085 [-pattern=] [-reset]\n\
-     \x20   rxray api stats    --server=127.0.0.1:10085 -name=outbound>>>proxy>>>traffic>>>uplink [-reset]\n\
      \n\
-     Objects:\n\
-     \x20   run      Run rxray with config, the default command (same as `rxray`).\n\
-     \x20   version  Show current version.\n\
-     \x20   api      Query the running core's stats gRPC service.\n\
+     \txray <command> [arguments]\n\
      \n\
-     Flags of run:\n\
-     \x20   -c, -config, --config   Config file path (single file; `-confdir` picks the only *.json).\n\
-     \x20   -test                   Test config files only, without launching the server."
+     The commands are:\n\
+     \n\
+     \trun          Run Xray with config, the default command\n\
+     \tversion      Show current version of Xray\n\
+     \tapi          Call an API in an Xray process\n\
+     \n\
+     Use \"rxray help <command>\" for more information about a command.\n\
+     \n\
+     Run flags:\n\
+     \t-c, -config   Config file path (single file; `-confdir` picks the only *.json)\n\
+     \t-test         Test config files only, without launching the server"
+}
+
+/// 官方 `-test` 在 stdout 上先打版本横幅，再打一行 `[Info] ... Reading config`，
+/// 最后才是 `Configuration OK.`；这里按同一顺序与同一措辞输出，方便逐行比对。
+fn print_serial_log(path: &str) {
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let now = libc::time(std::ptr::null_mut());
+        libc::localtime_r(&now, &mut tm);
+        println!(
+            "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.000000 [Info] infra/conf/serial: Reading config: &{{Name:{} Format:json}}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+            path
+        );
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -572,6 +606,8 @@ async fn main() {
                     std::process::exit(23);
                 }
             };
+            println!("{}", version_statement());
+            print_serial_log(&path);
             match load_checked(&path) {
                 Ok(_) => println!("Configuration OK."),
                 Err(e) => {
@@ -1411,7 +1447,7 @@ async fn run(cfg: Config) -> Result<(), String> {
             // 官方把 `tunnel` 直接映射到 DokodemoConfig（`infra/conf/xray.go`）。
             "dokodemo-door" | "tunnel" => {
                 let settings = inb.settings.clone().unwrap_or_default();
-                let addr = settings.address.clone().unwrap_or_default();
+                let addr = settings.address.as_ref().map(|a| a.text_or_empty()).unwrap_or_default();
                 let port = settings.port.unwrap_or(0);
                 if addr.is_empty() || port == 0 {
                     eprintln!("rxray: {} {listen}: missing settings.address/port", inb.protocol);
