@@ -25,6 +25,7 @@ mod ss2022;
 mod ss2022_udp;
 mod dns;
 mod dns_out;
+mod wireguard;
 mod stats;
 mod metrics;
 mod route;
