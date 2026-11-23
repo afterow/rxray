@@ -442,7 +442,11 @@ pub async fn connect_packet_up(
     let handle_for_task = handle.clone();
     tokio::spawn(async move {
         let mut seq: u64 = 0;
+        let max = cfg_for_task.max_post_bytes();
+        let interval = cfg_for_task.min_interval_ms();
         while let Some(chunk) = up_rx.recv().await {
+            for piece in chunk.chunks(max) {
+            let chunk = piece.to_vec();
             let seq_s = seq.to_string();
             seq += 1;
             let req = match build_packet_req(&cfg_for_task, Some(session_for_task.as_str()), Some(&seq_s), &chunk) {
@@ -469,6 +473,10 @@ pub async fn connect_packet_up(
             }
             let _ = send.finish().await;
             let _ = recv.recv_response().await;
+            if interval > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
+            }
+            }
         }
         // Keep the shared connection open for the downlink.
         std::mem::forget(handle.clone());
