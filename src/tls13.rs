@@ -13,6 +13,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use aes_gcm::aead::generic_array::GenericArray;
@@ -156,6 +158,12 @@ pub struct Tls13Stream {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
     pending: Vec<u8>,
+    /// XTLS Vision `Direct`: once set the reader task stops decrypting and hands
+    /// the raw TCP bytes upwards (the peer switched its downlink to raw).
+    raw_read: Arc<AtomicBool>,
+    /// Set by the vision client so the reader task can spot `CMD_DIRECT` in the
+    /// decrypted payload before it starts handing raw bytes upwards.
+    vision_uuid: Arc<std::sync::Mutex<Option<[u8; 16]>>>,
     /// SNI sent by the peer, when this stream was produced by a server handshake.
     sni: Option<String>,
     /// First ALPN protocol offered by the peer (the server echoes that one).
@@ -170,6 +178,20 @@ impl Tls13Stream {
         self
     }
 
+    /// Called when a `CommandPaddingDirect` block has been consumed: everything
+    /// after it on this connection is raw.
+    pub fn set_vision_uuid(&self, uuid: [u8; 16]) {
+        *self.vision_uuid.lock().unwrap() = Some(uuid);
+    }
+
+    pub fn raw_downlink_flag(&self) -> Arc<AtomicBool> {
+        self.raw_read.clone()
+    }
+
+    pub fn switch_raw_downlink(&self) {
+        self.raw_read.store(true, Ordering::SeqCst);
+    }
+
     pub fn sni(&self) -> Option<&str> {
         self.sni.as_deref()
     }
@@ -182,11 +204,34 @@ impl Tls13Stream {
         let (mut rh, mut wh) = stream.into_split();
         let (tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (out_tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let raw_read = Arc::new(AtomicBool::new(false));
+        let raw_flag = raw_read.clone();
+        let vision_uuid = Arc::new(std::sync::Mutex::new(None));
+        let uuid_flag = vision_uuid.clone();
 
         tokio::spawn(async move {
             loop {
+                if raw_flag.load(Ordering::SeqCst) {
+                    // Vision direct copy: the peer no longer wraps the inner TLS in
+                    // the outer record layer, so pass bytes through untouched.
+                    let mut buf = vec![0u8; 64 * 1024];
+                    match rh.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if out_tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 match read_record(&mut rh, &mut read_keys).await {
                     Ok((23, p)) => {
+                        let uuid = *uuid_flag.lock().unwrap();
+                        if crate::vision::payload_has_direct(&p, uuid.as_ref()) {
+                            raw_flag.store(true, Ordering::SeqCst);
+                        }
                         if p.is_empty() {
                             // Xray may emit zero-length application-data records; forwarding
                             // them would look like EOF to the reader.
@@ -232,6 +277,8 @@ impl Tls13Stream {
             tx,
             rx,
             pending: Vec::new(),
+            raw_read,
+            vision_uuid,
             sni: None,
             alpn: None,
         }

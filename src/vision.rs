@@ -35,6 +35,8 @@ pub struct Unpad {
     remaining_content: i64,
     remaining_padding: i64,
     buf: Vec<u8>,
+    /// Set when a `CMD_DIRECT` block terminates: the peer's downlink is raw.
+    directed: bool,
 }
 
 impl Unpad {
@@ -46,6 +48,7 @@ impl Unpad {
             remaining_content: INIT,
             remaining_padding: INIT,
             buf: Vec::new(),
+            directed: false,
         }
     }
 
@@ -57,6 +60,11 @@ impl Unpad {
     /// "initial" state it only enters padded mode when the chunk starts with the
     /// 16-byte user UUID (plus room for a block header); otherwise bytes pass
     /// through untouched, which is exactly how raw data after `CMD_END` travels.
+    /// Consumes the "downlink became raw" edge.
+    pub fn take_directed(&mut self) -> bool {
+        std::mem::replace(&mut self.directed, false)
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::with_capacity(self.buf.len());
@@ -108,6 +116,9 @@ impl Unpad {
                 if self.current_command == CMD_CONTINUE {
                     self.remaining_command = 5;
                 } else {
+                    if self.current_command == CMD_DIRECT {
+                        self.directed = true;
+                    }
                     // Raw from here on: back to the initial state.
                     self.remaining_command = INIT;
                     self.remaining_content = INIT;
@@ -142,10 +153,144 @@ pub fn pad_block(
     out
 }
 
+
+pub const TLS_CLIENT_HANDSHAKE_START: [u8; 2] = [0x16, 0x03];
+pub const TLS_SERVER_HANDSHAKE_START: [u8; 3] = [0x16, 0x03, 0x03];
+pub const TLS_APPLICATION_DATA_START: [u8; 3] = [0x17, 0x03, 0x03];
+pub const TLS13_SUPPORTED_VERSIONS: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
+const TLS_HANDSHAKE_SERVER_HELLO: u8 = 0x02;
+const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+
+/// Detects the inner TLS session inside a Vision stream, mirroring Go's
+/// `TrafficState` + `XtlsFilterTls`. Detection only observes: bytes are never
+/// dropped or rewritten, exactly like the official filter.
+#[derive(Debug, Clone)]
+pub struct VisionState {
+    pub is_tls: bool,
+    pub is_tls12_or_above: bool,
+    pub enable_xtls: bool,
+    pub cipher: u16,
+    pub number_of_packet_to_filter: i32,
+    pub remaining_server_hello: i32,
+}
+
+impl Default for VisionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VisionState {
+    pub fn new() -> Self {
+        Self {
+            is_tls: false,
+            is_tls12_or_above: false,
+            enable_xtls: false,
+            cipher: 0,
+            number_of_packet_to_filter: 8,
+            remaining_server_hello: -1,
+        }
+    }
+
+    /// One payload chunk. Returns true when XTLS eligibility flipped on.
+    pub fn filter_tls(&mut self, chunk: &[u8]) -> bool {
+        if self.number_of_packet_to_filter <= 0 {
+            return false;
+        }
+        self.number_of_packet_to_filter -= 1;
+        let mut flipped = false;
+        if chunk.len() >= 6 {
+            let head = &chunk[..6];
+            if head[..3] == TLS_SERVER_HANDSHAKE_START && head[5] == TLS_HANDSHAKE_SERVER_HELLO {
+                self.remaining_server_hello =
+                    ((head[3] as i32) << 8 | head[4] as i32) + 5;
+                self.is_tls12_or_above = true;
+                self.is_tls = true;
+                if chunk.len() >= 79 && self.remaining_server_hello >= 79 {
+                    let session_id_len = chunk[43] as usize;
+                    if 44 + session_id_len + 1 < chunk.len() {
+                        let cs = &chunk[44 + session_id_len..46 + session_id_len];
+                        self.cipher = ((cs[0] as u16) << 8) | cs[1] as u16;
+                    }
+                }
+            } else if head[..2] == TLS_CLIENT_HANDSHAKE_START
+                && head[5] == TLS_HANDSHAKE_CLIENT_HELLO
+            {
+                self.is_tls = true;
+            }
+        }
+        if self.remaining_server_hello > 0 {
+            let end = (self.remaining_server_hello as usize).min(chunk.len());
+            self.remaining_server_hello -= chunk.len() as i32;
+            if chunk[..end]
+                .windows(TLS13_SUPPORTED_VERSIONS.len())
+                .any(|w| w == TLS13_SUPPORTED_VERSIONS)
+            {
+                if !matches!(self.cipher, 0x1305) {
+                    self.enable_xtls = true;
+                    flipped = true;
+                }
+                self.number_of_packet_to_filter = 0;
+            } else if self.remaining_server_hello <= 0 {
+                self.number_of_packet_to_filter = 0;
+            }
+            return flipped;
+        }
+        flipped
+    }
+
+    pub fn cipher_name(&self) -> String {
+        match self.cipher {
+            0x1301 => "TLS_AES_128_GCM_SHA256".into(),
+            0x1302 => "TLS_AES_256_GCM_SHA384".into(),
+            0x1303 => "TLS_CHACHA20_POLY1305_SHA256".into(),
+            0x1304 => "TLS_AES_128_CCM_SHA256".into(),
+            0x1305 => "TLS_AES_128_CCM_8_SHA256".into(),
+            other => format!("old cipher 0x{other:04x}"),
+        }
+    }
+}
+
+
+/// True when the decrypted Vision payload contains a `CMD_DIRECT` block. The
+/// TLS reader task uses this to stop decrypting before the peer starts sending
+/// raw bytes (the block itself is still delivered to the unpadder).
+pub fn payload_has_direct(payload: &[u8], uuid: Option<&[u8; 16]>) -> bool {
+    let mut pos = 0usize;
+    if let Some(uuid) = uuid {
+        if payload.len() >= 16 && payload[..16] == uuid[..] {
+            pos = 16;
+        }
+    }
+    loop {
+        if payload.len() < pos + 5 {
+            return false;
+        }
+        let command = payload[pos];
+        let content = ((payload[pos + 1] as usize) << 8) | payload[pos + 2] as usize;
+        let padding = ((payload[pos + 3] as usize) << 8) | payload[pos + 4] as usize;
+        let end = pos + 5 + content + padding;
+        if end > payload.len() {
+            return false;
+        }
+        if command == CMD_DIRECT {
+            return true;
+        }
+        if command != CMD_CONTINUE {
+            return false;
+        }
+        pos = end;
+        if pos == payload.len() {
+            return false;
+        }
+    }
+}
+
 /// Read-only view over a stream whose payload is Vision-padded.
 pub struct UnpadReader<S> {
     inner: S,
     unpad: Unpad,
+    state: VisionState,
     pending: Vec<u8>,
     /// When the peer did not ask for vision, bytes are passed through untouched.
     bypass: bool,
@@ -153,6 +298,10 @@ pub struct UnpadReader<S> {
     /// padded block, so it has to be dropped before the unpadder can see the
     /// user UUID at the head of a chunk.
     ack_left: usize,
+    /// `rxray: vision detected tls1.3` is printed once per connection.
+    xtls_logged: bool,
+    /// Shared with `Tls13Stream`: setting it makes the reader task pass raw bytes.
+    raw_downlink: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl<S> UnpadReader<S> {
@@ -160,9 +309,12 @@ impl<S> UnpadReader<S> {
         Self {
             inner,
             unpad: Unpad::new(uuid),
+            state: VisionState::new(),
             pending: Vec::new(),
             bypass: false,
             ack_left: 2,
+            xtls_logged: false,
+            raw_downlink: None,
         }
     }
 
@@ -170,15 +322,48 @@ impl<S> UnpadReader<S> {
         Self {
             inner,
             unpad: Unpad::new([0u8; 16]),
+            state: VisionState::new(),
             pending: Vec::new(),
             bypass: true,
             ack_left: 0,
+            xtls_logged: false,
+            raw_downlink: None,
         }
     }
 
     #[allow(dead_code)]
     pub fn into_inner(self) -> S {
         self.inner
+    }
+
+    /// Enables the XTLS direct-copy hand-off: after a `CMD_DIRECT` block the
+    /// shared flag is set and the outer TLS reader switches to raw bytes.
+    pub fn with_raw_downlink(
+        mut self,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.raw_downlink = Some(flag);
+        self
+    }
+
+    pub fn state(&self) -> &VisionState {
+        &self.state
+    }
+
+    /// Feeds a payload chunk to the TLS detector; the inner ServerHello travels
+    /// on the downlink, so both directions have to be observed.
+    fn observe(&mut self, chunk: &[u8]) {
+        if self.bypass || chunk.is_empty() {
+            return;
+        }
+        let flipped = self.state.filter_tls(chunk);
+        if flipped && !self.xtls_logged {
+            self.xtls_logged = true;
+            eprintln!(
+                "rxray: vision detected tls1.3 (xtls-ready), cipher={}",
+                self.state.cipher_name()
+            );
+        }
     }
 }
 
@@ -221,6 +406,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for UnpadReader<S> {
                         continue;
                     }
                     let out = self.unpad.push(&chunk);
+                    if self.unpad.take_directed() {
+                        eprintln!("rxray: vision direct copy engaged (downlink raw)");
+                        if let Some(flag) = &self.raw_downlink {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    self.observe(&out);
                     if std::env::var_os("RXRAY_DBG").is_some() {
                         eprintln!(
                             "CDBG unpad in={} out={} head={:02x?}",
@@ -245,6 +437,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UnpadReader<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.observe(buf);
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -258,6 +451,78 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UnpadReader<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn server_hello(cipher: [u8; 2], with_tls13: bool) -> Vec<u8> {
+        // Real ServerHellos are > 79 bytes; the official parser needs that
+        // much room to read the cipher suite at 43+sessionIdLen+1.
+        let filler = 40usize;
+        let ext: [u8; 6] = if with_tls13 {
+            [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]
+        } else {
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        };
+        let hs_len = 2 + 32 + 1 + 2 + 1 + 6 + filler;
+        let rec_len = hs_len + 4;
+        let mut v = vec![0x16, 0x03, 0x03];
+        v.extend_from_slice(&(rec_len as u16).to_be_bytes());
+        v.push(0x02);
+        v.extend_from_slice(&[(hs_len >> 8) as u8, (hs_len & 0xff) as u8, 0x00]);
+        v.extend_from_slice(&[0x03, 0x03]);
+        v.extend_from_slice(&[0xa5u8; 32]);
+        v.push(0x00);
+        v.extend_from_slice(&cipher);
+        v.push(0x00);
+        v.extend_from_slice(&ext);
+        v.extend_from_slice(&vec![0u8; filler]);
+        v
+    }
+
+    #[test]
+    fn tls13_server_hello_enables_xtls() {
+        let mut st = VisionState::new();
+        let hello = server_hello([0x13, 0x01], true);
+        assert!(hello.len() >= 79);
+        assert!(st.filter_tls(&hello), "TLS1.3 hello should enable xtls");
+        assert!(st.is_tls && st.is_tls12_or_above && st.enable_xtls);
+        assert_eq!(st.cipher, 0x1301);
+        assert_eq!(st.number_of_packet_to_filter, 0);
+    }
+
+    #[test]
+    fn tls12_hello_stops_filtering_without_xtls() {
+        let mut st = VisionState::new();
+        let hello = server_hello([0xc0, 0x2f], false);
+        assert!(!st.filter_tls(&hello));
+        assert!(st.is_tls && st.is_tls12_or_above);
+        assert!(!st.enable_xtls, "TLS1.2 must not enable xtls");
+        assert_eq!(st.number_of_packet_to_filter, 0);
+    }
+
+    #[test]
+    fn ccm8_cipher_is_not_xtls_capable() {
+        let mut st = VisionState::new();
+        let hello = server_hello([0x13, 0x05], true);
+        assert!(!st.filter_tls(&hello), "TLS_AES_128_CCM_8 must stay filtered");
+        assert!(!st.enable_xtls);
+        assert_eq!(st.cipher_name(), "TLS_AES_128_CCM_8_SHA256");
+    }
+
+    #[test]
+    fn client_hello_marks_tls_and_budget_shrinks() {
+        let mut st = VisionState::new();
+        let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x20, 0x01];
+        hello.extend_from_slice(&[0u8; 32]);
+        assert!(!st.filter_tls(&hello));
+        assert!(st.is_tls);
+        assert_eq!(st.number_of_packet_to_filter, 7);
+        // Once the budget runs out the filter is inert.
+        for _ in 0..7 {
+            st.filter_tls(&[0u8; 6]);
+        }
+        assert_eq!(st.number_of_packet_to_filter, 0);
+        assert!(!st.filter_tls(&server_hello([0x13, 0x01], true) ));
+    }
 
     fn uuid() -> [u8; 16] {
         [
