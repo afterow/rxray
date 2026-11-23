@@ -342,7 +342,12 @@ struct Conn {
     _endpoint: quinn::Endpoint,
     conn: quinn::Connection,
     _h3: Option<Box<H3KeepAlive>>,
+    udp_enabled: bool,
+    routes: UdpRoutes,
+    next_udp: Arc<std::sync::atomic::AtomicU32>,
 }
+
+type UdpRoutes = Arc<tokio::sync::Mutex<std::collections::HashMap<u32, tokio::sync::mpsc::Sender<Vec<u8>>>>>;
 
 impl HysteriaOutbound {
     pub fn new(cfg: HysteriaSettings) -> Result<Arc<Self>, String> {
@@ -404,6 +409,7 @@ impl HysteriaOutbound {
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria QUIC: {e}")))?;
 
         // ---- HTTP/3 鉴权
+        let routes: UdpRoutes = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
         let h3conn_obj = h3_quinn::Connection::new(conn.clone());
         let (mut driver, mut send_request) = h3::client::new(h3conn_obj)
             .await
@@ -436,12 +442,46 @@ impl HysteriaOutbound {
             ));
         }
 
+        let udp_enabled = resp
+            .headers()
+            .get(HEADER_UDP)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if udp_enabled {
+            // 整个连接只有一个 datagram 读取方：按 sessionID 分发给各 UDP 会话。
+            let routes = Arc::clone(&routes);
+            let rconn = conn.clone();
+            tokio::spawn(async move {
+                loop {
+                    let d = match rconn.read_datagram().await {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    };
+                    if d.len() < 4 {
+                        continue;
+                    }
+                    let id = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+                    let tx = {
+                        let g = routes.lock().await;
+                        g.get(&id).cloned()
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.try_send(d[4..].to_vec());
+                    }
+                }
+            });
+        }
+
         Ok(Conn {
             _endpoint: endpoint,
             conn,
             _h3: Some(Box::new(H3KeepAlive {
                 _send: send_request,
             })),
+            udp_enabled,
+            routes,
+            next_udp: Arc::new(std::sync::atomic::AtomicU32::new(1)),
         })
     }
 
@@ -478,11 +518,127 @@ impl HysteriaOutbound {
         Ok(HystStream { send, recv })
     }
 
+    /// 开一个 UDP 会话：每个会话一个 32 位 id，数据以 QUIC datagram 收发。
+    pub async fn connect_udp(&self, addr: &str) -> io::Result<HystUdp> {
+        self.ensure().await?;
+        let (conn, id, rx) = {
+            let slot = self.inner.lock().await;
+            let c = slot
+                .as_ref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "hysteria 连接未建立"))?;
+            if !c.udp_enabled {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "hysteria 服务端未开启 UDP（Hysteria-UDP: false）",
+                ));
+            }
+            let id = c.next_udp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+            c.routes.lock().await.insert(id, tx);
+            (c.conn.clone(), id, rx)
+        };
+        Ok(HystUdp {
+            conn,
+            id,
+            addr: addr.to_string(),
+            rx,
+            packet_id: 0,
+            routes: {
+                let slot = self.inner.lock().await;
+                slot.as_ref().map(|c| Arc::clone(&c.routes)).unwrap()
+            },
+        })
+    }
+
     pub async fn close(&self) {
         if let Some(c) = self.inner.lock().await.take() {
             let _ = c.conn.close(0x100u32.into(), b"");
         }
     }
+}
+
+/// 一个 hysteria UDP 会话（一个目标地址对应一个 session id）。
+pub struct HystUdp {
+    conn: quinn::Connection,
+    id: u32,
+    addr: String,
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    packet_id: u16,
+    routes: UdpRoutes,
+}
+
+/// 单个 datagram 的最大载荷（官方 `MaxDatagramFrameSize = 1200`，扣掉头部）。
+const MAX_UDP_PAYLOAD: usize = 1150;
+
+impl HystUdp {
+    pub async fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() > MAX_UDP_PAYLOAD {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "hysteria UDP 载荷超过 1150 字节"));
+        }
+        let mut msg = Vec::with_capacity(data.len() + self.addr.len() + 16);
+        msg.extend_from_slice(&self.id.to_be_bytes());
+        msg.extend_from_slice(&self.packet_id.to_be_bytes());
+        msg.push(0); // FragID
+        msg.push(1); // FragCount
+        varint_put(&mut msg, self.addr.len() as u64);
+        msg.extend_from_slice(self.addr.as_bytes());
+        msg.extend_from_slice(data);
+        self.packet_id = self.packet_id.wrapping_add(1);
+        self.conn
+            .send_datagram(Bytes::from(msg))
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria datagram: {e}")))
+    }
+
+    pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
+        loop {
+            let raw = match self.rx.recv().await {
+                Some(v) => v,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "hysteria UDP 会话已关闭",
+                    ))
+                }
+            };
+            let Some((packet_id, frag_id, frag_count, addr, data)) = decode_udp_message(&raw) else {
+                continue;
+            };
+            let _ = packet_id;
+            if frag_count != 1 || frag_id != 0 {
+                // 分片重组未实现：单包 >1150 的载荷官方也少见，先只认不分片的消息。
+                continue;
+            }
+            if addr != self.addr {
+                continue;
+            }
+            return Ok(data);
+        }
+    }
+
+    pub async fn close(&mut self) {
+        self.routes.lock().await.remove(&self.id);
+    }
+}
+
+/// 解出 `packetID | FragID | FragCount | addrLen varint | addr | data`（不含前 4 字节 sessionID）。
+pub fn decode_udp_message(buf: &[u8]) -> Option<(u16, u8, u8, String, Vec<u8>)> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let packet_id = u16::from_be_bytes([buf[0], buf[1]]);
+    let frag_id = buf[2];
+    let frag_count = buf[3];
+    let (addr_len, used) = varint_read(&buf[4..])?;
+    if addr_len == 0 || addr_len > MAX_ADDRESS_LENGTH {
+        return None;
+    }
+    let start = 4 + used;
+    let end = start + addr_len as usize;
+    if buf.len() <= end {
+        return None;
+    }
+    let addr = String::from_utf8_lossy(&buf[start..end]).to_string();
+    Some((packet_id, frag_id, frag_count, addr, buf[end..].to_vec()))
 }
 
 /// 一条 hysteria TCP 隧道，直接当 `AsyncRead + AsyncWrite` 用。
@@ -540,6 +696,34 @@ mod tests {
             assert_eq!(n, varint_len(v));
             assert_eq!(varint_read(&buf), Some((v, n)));
         }
+    }
+
+    #[test]
+    fn udp_message_roundtrip() {
+        // 客户端编码：sessionID | packetID(2) | FragID | FragCount | addrLen varint | addr | data
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&7u32.to_be_bytes());
+        buf.extend_from_slice(&3u16.to_be_bytes());
+        buf.push(0);
+        buf.push(1);
+        buf.push(10); // "1.2.3.4:53" 长度
+        buf.extend_from_slice(b"1.2.3.4:53");
+        buf.extend_from_slice(b"q");
+        let body = &buf[4..];
+        let (pid, fid, fcnt, addr, data) = decode_udp_message(body).unwrap();
+        assert_eq!(pid, 3);
+        assert_eq!(fid, 0);
+        assert_eq!(fcnt, 1);
+        assert_eq!(addr, "1.2.3.4:53");
+        assert_eq!(data, b"q");
+    }
+
+    #[test]
+    fn udp_message_rejects_truncated_and_zero_addr() {
+        assert!(decode_udp_message(&[0, 1, 0, 1]).is_none());
+        let mut buf = vec![0u8, 1, 0, 1, 0];
+        buf.extend_from_slice(b"x");
+        assert!(decode_udp_message(&buf).is_none());
     }
 
     #[test]

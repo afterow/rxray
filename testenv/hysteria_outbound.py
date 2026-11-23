@@ -5,7 +5,8 @@
   1. `-test` 接受 hysteria 出站（version=2 + address/port + hysteriaSettings.auth）；
   2. `-test` 拒绝 version != 2 / 缺 address；
   3. 真链路：SOCKS5 CONNECT 后回显原样返回（证明 QUIC 握手 + H3 鉴权 + 帧格式全对）；
-  4. 错 auth：SOCKS 失败或被拒，但不 panic、不挂死。
+  4. 错 auth：SOCKS 失败或被拒，但不 panic、不挂死；
+  5. UDP：SOCKS5 UDP ASSOCIATE -> hysteria datagram -> 官方入站 -> UDP echo 回包。
 """
 
 import json
@@ -26,6 +27,7 @@ KEY = os.path.join(ROOT, "certs", "h3.key")
 HY_PORT = 39300
 SOCKS_PORT = 39302
 ECHO_PORT = 39301
+UDP_ECHO_PORT = 39303
 AUTH = "hysecret"
 
 ok = 0
@@ -125,6 +127,59 @@ def echo_server(port, ready):
     return srv
 
 
+def udp_echo_server(port, ready):
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    u.bind(("127.0.0.1", port))
+    ready.set()
+
+    def serve():
+        while True:
+            try:
+                d, peer = u.recvfrom(2048)
+            except OSError:
+                return
+            try:
+                u.sendto(d, peer)
+            except OSError:
+                return
+
+    threading.Thread(target=serve, daemon=True).start()
+    return u
+
+
+def socks_udp_associate(host, port, payload, timeout=10):
+    """SOCKS5 UDP ASSOCIATE：先 TCP 建关联拿 relay 地址，再从本地 UDP 发带头的包。"""
+    s = socket.create_connection(("127.0.0.1", SOCKS_PORT), timeout=timeout)
+    s.sendall(b"\x05\x01\x00")
+    if s.recv(2) != b"\x05\x00":
+        s.close()
+        raise RuntimeError("socks 握手失败")
+    s.sendall(b"\x05\x03\x00\x01" + socket.inet_aton("0.0.0.0") + b"\x00\x00")
+    rep = s.recv(10)
+    if len(rep) < 2 or rep[1] != 0:
+        s.close()
+        raise RuntimeError(f"socks UDP ASSOCIATE 被拒: {rep.hex()}")
+    atyp = rep[3]
+    if atyp == 1:
+        relay = (socket.inet_ntoa(rep[4:8]), int.from_bytes(rep[8:10], "big"))
+    else:
+        s.close()
+        raise RuntimeError(f"未预期的 relay 地址类型 {atyp}")
+    if relay[0] == "0.0.0.0":
+        relay = ("127.0.0.1", relay[1])
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.settimeout(timeout)
+    framed = b"\x00\x00\x00\x01" + socket.inet_aton(host) + port.to_bytes(2, "big") + payload
+    u.sendto(framed, relay)
+    got, _ = u.recvfrom(2048)
+    u.close()
+    s.close()
+    if len(got) < 10:
+        raise RuntimeError(f"UDP 回包过短: {got.hex()}")
+    return got[10:]
+
+
 def wait_port(port, timeout=20):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -207,6 +262,16 @@ def main():
             got = s.recv(64)
             s.close()
             check("经 hysteria 隧道回显正确", got == b"hysteria-ok\n", repr(got))
+
+            print("== 3b. UDP over hysteria datagram ==")
+            uready = threading.Event()
+            uecho = udp_echo_server(UDP_ECHO_PORT, uready)
+            uready.wait(3)
+            try:
+                got_u = socks_udp_associate("127.0.0.1", UDP_ECHO_PORT, b"hy-udp-ok")
+                check("UDP datagram 回显正确", got_u == b"hy-udp-ok", repr(got_u))
+            finally:
+                uecho.close()
 
             print("== 4. 错 auth ==")
             proc.terminate()
