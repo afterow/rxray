@@ -33,6 +33,18 @@ impl MasquePool {
         }
     }
 
+    /// 隧道内的服务端 IPv6 地址（smoltcp 栈的本地地址）。
+    pub fn server_ipv6(&self) -> Option<[u8; 16]> {
+        self.addrs
+            .iter()
+            .find(|a| !a.prefix.is_v4() && a.server.len() == 16)
+            .map(|a| {
+                let mut v = [0u8; 16];
+                v.copy_from_slice(&a.server);
+                v
+            })
+    }
+
     /// 隧道内的服务端 IPv4 地址（smoltcp 栈的本地地址）。
     pub fn server_ipv4(&self) -> Option<[u8; 4]> {
         self.addrs
@@ -187,8 +199,12 @@ async fn handle_stream(
                 }
             }
         });
+        let ip6 = pool.server_ipv6().map(|v| {
+            smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v))
+        });
         crate::masque_netstack::start(
             smoltcp::wire::Ipv4Address::from(std::net::Ipv4Addr::from(ip)),
+            ip6,
             net_tx,
         )
     });
@@ -224,12 +240,14 @@ async fn handle_stream(
                 // DATAGRAM：用户态数据面（9-6c-2）。目前只处理 IPv4 UDP。
                 masque::CAPSULE_DATAGRAM => {
                     // DATAGRAM 载荷 = contextID(varint, 通常 1 字节 0x00) + IP 包。
-                    let pkt = if payload.len() > 1 && payload[1] >> 4 == 4 {
+                    let pkt = if payload.len() > 1
+                        && (payload[1] >> 4 == 4 || payload[1] >> 4 == 6)
+                    {
                         payload[1..].to_vec()
                     } else {
                         payload
                     };
-                    // 协议分流：TCP(6) 交给 smoltcp 栈，其余走 UDP 直转。
+                    // 协议分流：TCP(6) 交给 smoltcp 栈，其余走 UDP 直转（v4/v6 同判）。
                     if pkt.len() >= 20 && pkt[9] == 6 {
                         match stack.as_ref() {
                             Some(s) => s.push(pkt),
@@ -251,6 +269,9 @@ async fn handle_stream(
 
 /// 一帧 DATAGRAM 里的 IP 包：UDP 走本机 socket 转发，回包封装成 DATAGRAM 写回。
 async fn forward_ip_packet(packet: &[u8], down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
+    if packet.len() >= 40 && packet[0] >> 4 == 6 {
+        return forward_ipv6_udp(packet, down).await;
+    }
     let Some(pkt) = parse_ipv4_udp(packet) else {
         let head = &packet[..packet.len().min(12)];
         eprintln!("rxray: masque datagram: 暂只支持 IPv4/UDP（{}B, head={:02x?}）", packet.len(), head);
@@ -343,6 +364,92 @@ fn build_ipv4_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, payload: &[u8]
     let ck = ipv4_hdr_checksum(&pseudo);
     let off = 20 + 6;
     pkt[off..off + 2].copy_from_slice(&if ck == 0 { 0xffffu16 } else { ck }.to_be_bytes());
+    pkt
+}
+
+async fn forward_ipv6_udp(packet: &[u8], down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
+    let Some(pkt) = parse_ipv6_udp(packet) else {
+        eprintln!("rxray: masque datagram: 暂只支持 IPv4/IPv6 UDP（v6 {}B）", packet.len());
+        return;
+    };
+    let sock = match tokio::net::UdpSocket::bind("[::]:0").await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("rxray: masque udp6 bind: {e}");
+            return;
+        }
+    };
+    let Ok(dst): Result<std::net::SocketAddr, _> =
+        format!("[{}]:{}", fmt_ip6(&pkt.dst), pkt.dport).parse()
+    else {
+        eprintln!("rxray: masque v6 dst 解析失败: {:?}", pkt.dst);
+        return;
+    };
+    let _ = sock.send_to(&pkt.payload, dst).await;
+    let mut rbuf = vec![0u8; 65535];
+    let reply = match tokio::time::timeout(std::time::Duration::from_secs(5), sock.recv_from(&mut rbuf)).await {
+        Ok(Ok((n, _))) => build_ipv6_udp(&pkt.dst, &pkt.src, pkt.dport, pkt.sport, &rbuf[..n]),
+        _ => return,
+    };
+    if let Ok(cap) = masque::compose_datagram(&reply) {
+        let _ = down.send(cap);
+    }
+}
+
+fn parse_ipv6_udp(packet: &[u8]) -> Option<UdpPacket> {
+    if packet.len() < 48 || packet[0] >> 4 != 6 || packet[6] != 17 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    if packet.len() < 40 + payload_len || payload_len < 8 {
+        return None;
+    }
+    Some(UdpPacket {
+        src: packet[8..24].to_vec(),
+        dst: packet[24..40].to_vec(),
+        sport: u16::from_be_bytes([packet[40], packet[41]]),
+        dport: u16::from_be_bytes([packet[42], packet[43]]),
+        payload: packet[48..40 + payload_len].to_vec(),
+    })
+}
+
+fn fmt_ip6(ip: &[u8]) -> String {
+    if ip.len() != 16 {
+        return "::1".to_string();
+    }
+    let mut parts = Vec::new();
+    for c in ip.chunks(2) {
+        parts.push(format!("{:x}", u16::from_be_bytes([c[0], c[1]])));
+    }
+    parts.join(":")
+}
+
+fn build_ipv6_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+    let plen = 8 + payload.len();
+    let mut pkt = vec![0u8; 40];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&(plen as u16).to_be_bytes());
+    pkt[6] = 17;
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(src);
+    pkt[24..40].copy_from_slice(dst);
+    pkt.extend_from_slice(&sport.to_be_bytes());
+    pkt.extend_from_slice(&dport.to_be_bytes());
+    pkt.extend_from_slice(&(plen as u16).to_be_bytes());
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(payload);
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(src);
+    pseudo.extend_from_slice(dst);
+    pseudo.extend_from_slice(&(plen as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 17]);
+    pseudo.extend_from_slice(&pkt[40..]);
+    let ck = {
+        let s = ipv4_hdr_checksum(&pseudo);
+        if s == 0 { 0xffff } else { s }
+    };
+    let off = 40 + 6;
+    pkt[off..off + 2].copy_from_slice(&ck.to_be_bytes());
     pkt
 }
 
@@ -538,5 +645,23 @@ mod tests {
         assert!(!check_basic_auth(&headers, &users));
         headers.remove("authorization");
         assert!(!check_basic_auth(&headers, &users));
+    }
+}
+
+#[cfg(test)]
+mod v6_tests {
+    use super::*;
+
+    #[test]
+    fn build_and_parse_ipv6_udp_roundtrip() {
+        let src = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let body = b"rxray-v6";
+        let pkt = build_ipv6_udp(&src, &dst, 5000, 4000, body);
+        let back = parse_ipv6_udp(&pkt).expect("parse");
+        assert_eq!(back.src, src);
+        assert_eq!(back.dst, dst);
+        assert_eq!((back.sport, back.dport), (5000, 4000));
+        assert_eq!(back.payload, body);
     }
 }

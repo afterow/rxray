@@ -559,6 +559,82 @@ mod tests {
         eprintln!("inbound tcp echo ok: {} bytes", got.len());
     }
 
+    /// 入站 IPv6 数据面自测（9-6c-4）：v6 UDP 到 ::1 回显。
+    #[tokio::test]
+    #[ignore]
+    async fn dial_self_inbound_udp6_echo() {
+        let dest = std::env::var("MASQUE_H2_PROBE").expect("MASQUE_H2_PROBE");
+        let port6: u16 = std::env::var("MASQUE_H2_ECHO6_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(39397);
+        let mut s = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: dest.rsplit_once(':').unwrap().1.parse().unwrap(),
+            host: Some("localhost".into()),
+            allow_self_signed: true,
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h
+            },
+            ..Default::default()
+        };
+        s.path = "/.well-known/masque/ip/*/*/".into();
+        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut local = Vec::new();
+        for _ in 0..50 {
+            local = tun.local_addresses();
+            if local.iter().any(|p| !p.is_v4()) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let src6 = match local.iter().find(|p| !p.is_v4()) {
+            Some(p) => {
+                let mut v = [0u8; 16];
+                v.copy_from_slice(&p.ip);
+                v
+            }
+            None => panic!("no v6 assignment: {:?}", local.iter().map(|p| p.to_string()).collect::<Vec<_>>()),
+        };
+        let mut dst6 = [0u8; 16];
+        dst6[15] = 1; // ::1
+        let pkt = udp_packet6(src6, dst6, 40100, port6, b"masque-v6-ok");
+        tun.send_ip(&pkt).await.expect("send v6");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
+            .await
+            .expect("timeout waiting v6 echo")
+            .expect("recv");
+        assert!(reply.ends_with(b"masque-v6-ok"), "v6 echo mismatch: {} bytes", reply.len());
+        eprintln!("inbound v6 echo ok: {} bytes", reply.len());
+    }
+
+    fn udp_packet6(src: [u8; 16], dst: [u8; 16], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+        let plen = 8 + payload.len();
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(plen as u16).to_be_bytes());
+        pkt[6] = 17;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src);
+        pkt[24..40].copy_from_slice(&dst);
+        pkt.extend_from_slice(&sport.to_be_bytes());
+        pkt.extend_from_slice(&dport.to_be_bytes());
+        pkt.extend_from_slice(&(plen as u16).to_be_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(payload);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&src);
+        pseudo.extend_from_slice(&dst);
+        pseudo.extend_from_slice(&(plen as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(&pkt[40..]);
+        let ck = checksum(&pseudo);
+        let off = 40 + 6;
+        let v = if ck == 0 { 0xffffu16 } else { ck };
+        pkt[off..off + 2].copy_from_slice(&v.to_be_bytes());
+        pkt
+    }
+
     /// 收一个满足 flags 掩码的 TCP 包，返回 (seq, ack)。
     async fn recv_tcp(
         tun: &mut MasqueH2,
