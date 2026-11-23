@@ -13,3 +13,5 @@ testenv/www/
 testenv/big/
 artifacts/pack-*/
 artifacts/archive/
+artifacts/archive/
+artifacts/*.tar.gz
