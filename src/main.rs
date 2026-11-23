@@ -25,6 +25,7 @@ mod ss2022;
 mod ss2022_udp;
 mod dns;
 mod stats;
+mod metrics;
 mod route;
 mod mux;
 mod udp;
@@ -185,28 +186,321 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsStream<S> {
     }
 }
 
-fn parse_args() -> Result<String, String> {
-    let mut args = std::env::args().skip(1);
-    let mut path: Option<String> = None;
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "run" => continue,
-            "-c" | "-config" | "--config" => path = args.next(),
-            "-version" | "--version" | "version" => {
-                println!("rxray 0.1.0 (rust xray-compatible core)");
-                std::process::exit(0);
+/// Version line kept in the official shape (`Xray <ver> (<codename>) ...`) so
+/// v2rayN's `SemVerRegex` + `Match = "Xray"` both find what they look for.
+const VERSION: &str = "0.1.0";
+
+fn version_statement() -> String {
+    format!(
+        "Xray {VERSION} (rxray, Rust core) {} ({}/{})",
+        "rust reimplementation of Xray-core",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+fn usage() -> &'static str {
+    "Xray is a platform for building proxies.\n\
+     \n\
+     Usage:\n\
+     \x20   rxray run [-c config.json] [-confdir dir] [-test]\n\
+     \x20   rxray version\n\
+     \x20   rxray api statsquery --server=127.0.0.1:10085 [-pattern=] [-reset]\n\
+     \x20   rxray api stats    --server=127.0.0.1:10085 -name=outbound>>>proxy>>>traffic>>>uplink [-reset]\n\
+     \n\
+     Objects:\n\
+     \x20   run      Run rxray with config, the default command (same as `rxray`).\n\
+     \x20   version  Show current version.\n\
+     \x20   api      Query the running core's stats gRPC service.\n\
+     \n\
+     Flags of run:\n\
+     \x20   -c, -config, --config   Config file path (single file; `-confdir` picks the only *.json).\n\
+     \x20   -test                   Test config files only, without launching the server."
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Run(Vec<String>),
+    Test(Vec<String>),
+    Version,
+    Help,
+    Api { method: String, server: String, name: String, reset: bool },
+}
+
+/// Flags shared by `run` and the legacy (no-subcommand) form.
+fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command, String> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_string())),
+            None => (a, None),
+        };
+        // `-c x.json` and `-c=x.json` are both accepted, like Go's flag pkg.
+        let take = |i: &mut usize, what: &str| -> Result<String, String> {
+            if let Some(v) = inline.clone() {
+                return Ok(v);
             }
-            other => return Err(format!("unknown argument: {other}")),
+            *i += 1;
+            argv.get(*i).cloned().ok_or_else(|| format!("flag needs an argument: {what}"))
+        };
+        match flag {
+            "-c" | "-config" | "--config" => paths.push(take(&mut i, flag)?),
+            "-confdir" | "--confdir" => {
+                let dir = take(&mut i, flag)?;
+                let mut found = Vec::new();
+                for e in std::fs::read_dir(&dir).map_err(|e| format!("confdir {dir}: {e}"))? {
+                    let p = e.map_err(|e| format!("confdir {dir}: {e}"))?.path();
+                    if p.extension().map(|x| matches!(x.to_str(), Some("json" | "jsonc"))).unwrap_or(false) {
+                        found.push(p.display().to_string());
+                    }
+                }
+                found.sort();
+                match found.len() {
+                    0 => return Err(format!("confdir {dir}: no *.json config found")),
+                    1 => paths.push(found.remove(0)),
+                    // Official merges every file; rxray has no merge step yet,
+                    // so refuse instead of silently using one of them.
+                    n => return Err(format!("confdir {dir}: {n} config files found, merging is not supported")),
+                }
+            }
+            "-test" | "--test" => test = true,
+            "-format" | "--format" => {
+                let f = take(&mut i, flag)?;
+                let lower = f.to_ascii_lowercase();
+                if lower != "auto" && lower != "json" {
+                    return Err(format!("-format {f}: only auto/json is supported"));
+                }
+            }
+            "-dump" | "--dump" => {
+                return Err("-dump is not supported (rxray has no merged-config output)".to_string())
+            }
+            other => return Err(format!("flag provided but not defined: {other}")),
+        }
+        i += 1;
+    }
+    Ok(if test { Command::Test(paths) } else { Command::Run(paths) })
+}
+
+fn parse_api_flags(argv: &[String]) -> Result<Command, String> {
+    let method = argv.first().cloned().ok_or_else(|| "api: missing method".to_string())?;
+    if !matches!(method.as_str(), "statsquery" | "stats") {
+        return Err(format!("api: unsupported method {method}"));
+    }
+    // Official default: --server=127.0.0.1:8080
+    let mut server = "127.0.0.1:8080".to_string();
+    let mut name = String::new();
+    let mut reset = false;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_string())),
+            None => (a, None),
+        };
+        match flag {
+            "-server" | "--server" | "-s" => {
+                server = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        argv.get(i).cloned().ok_or("api: -server needs a value")?
+                    }
+                }
+            }
+            "-pattern" | "--pattern" | "-p" => {
+                name = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        argv.get(i).cloned().unwrap_or_default()
+                    }
+                }
+            }
+            "-name" | "--name" | "-n" => {
+                name = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        argv.get(i).cloned().ok_or("api: -name needs a value")?
+                    }
+                }
+            }
+            "-reset" | "--reset" | "-r" => reset = true,
+            other => return Err(format!("api: flag provided but not defined: {other}")),
+        }
+        i += 1;
+    }
+    if method != "statsquery" && name.is_empty() {
+        return Err(format!("api {method}: -name is required"));
+    }
+    Ok(Command::Api { method, server, name, reset })
+}
+
+/// Parse argv (without the program name).
+fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
+    let Some(first) = argv.first().cloned() else {
+        // Official: no arguments == `xray run`, config discovered from cwd.
+        return Ok(Command::Run(Vec::new()));
+    };
+    match first.as_str() {
+        "version" | "-version" | "--version" => Ok(Command::Version),
+        "help" | "-h" | "--help" | "-help" => Ok(Command::Help),
+        "api" => parse_api_flags(&argv[1..]),
+        "run" => parse_run_flags(&argv[1..], false),
+        // Legacy v4-compatible form: flags straight after the executable.
+        _ if first.starts_with('-') => parse_run_flags(&argv, false),
+        other => Err(format!("unknown command: {other}")),
+    }
+}
+
+
+/// Find the config the official CLI would pick when no `-c` is given:
+/// `./config.json`, `./config.jsonc`, then `$XRAY_LOCATION_CONFIG/config.json`.
+fn discover_config() -> Result<String, String> {
+    for name in ["config.json", "config.jsonc"] {
+        if std::path::Path::new(name).is_file() {
+            return Ok(name.to_string());
         }
     }
-    path.ok_or_else(|| "usage: rxray run -c config.json".to_string())
+    if let Ok(dir) = std::env::var("XRAY_LOCATION_CONFIG") {
+        let p = std::path::Path::new(&dir).join("config.json");
+        if p.is_file() {
+            return Ok(p.display().to_string());
+        }
+    }
+    Err("usage: rxray run -c config.json (no config.json in the working directory)".to_string())
+}
+
+fn pick_config(paths: Vec<String>) -> Result<String, String> {
+    match paths.len() {
+        0 => discover_config(),
+        1 => Ok(paths.into_iter().next().unwrap()),
+        n => Err(format!("{n} config files given; rxray loads a single file")),
+    }
+}
+
+/// Structural checks the official core performs at `core.New` time. Keep them
+/// cheap but enough that a bad config fails before any listener is bound.
+fn validate_config(cfg: &Config) -> Result<(), String> {
+    if cfg.inbounds.is_empty() {
+        return Err("no inbound in config".to_string());
+    }
+    let known_in = ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "mixed", "dokodemo-door"];
+    let mut tags: Vec<String> = Vec::new();
+    for i in &cfg.inbounds {
+        if !known_in.contains(&i.protocol.as_str()) {
+            return Err(format!("unknown inbound protocol: {}", i.protocol));
+        }
+        if i.port == 0 {
+            return Err(format!("inbound {}: port 0", i.tag.clone().unwrap_or_default()));
+        }
+        let tag = i.tag.clone().unwrap_or_else(|| format!("{}-in", i.protocol));
+        if tags.contains(&tag) {
+            return Err(format!("duplicate inbound tag: {tag}"));
+        }
+        tags.push(tag);
+    }
+    let known_out = [
+        "freedom", "blackhole", "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "loopback", "dns",
+        "wireguard",
+    ];
+    let mut otags: Vec<String> = Vec::new();
+    for o in &cfg.outbounds {
+        if !known_out.contains(&o.protocol.as_str()) {
+            return Err(format!("unknown outbound protocol: {}", o.protocol));
+        }
+        if let Some(tag) = o.tag.clone() {
+            if otags.contains(&tag) {
+                return Err(format!("duplicate outbound tag: {tag}"));
+            }
+            otags.push(tag);
+        }
+    }
+    if let Some(routing) = cfg.routing.as_ref() {
+        for rule in &routing.rules {
+            if let Some(target) = rule.outbound_tag.as_ref() {
+                // `block` is the routing-level blackhole alias (see route.rs)
+                // and needs no matching outbound.
+                if target == "block" || target == "blocked" {
+                    continue;
+                }
+                if !otags.contains(target) {
+                    return Err(format!("rule references unknown outbound tag: {target}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_checked(path: &str) -> Result<Config, String> {
+    let cfg = Config::load(path)?;
+    validate_config(&cfg)?;
+    Ok(cfg)
 }
 
 #[tokio::main]
 async fn main() {
-    if let Err(e) = run().await {
-        eprintln!("rxray: {e}");
-        std::process::exit(1);
+    let cmd = match parse_args_from(std::env::args().skip(1).collect()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            eprintln!("{}", usage());
+            std::process::exit(2);
+        }
+    };
+    match cmd {
+        Command::Version => println!("{}", version_statement()),
+        Command::Help => println!("{}", usage()),
+        Command::Api { method, server, name, reset } => {
+            match api::cli(&method, &server, &name, reset).await {
+                Ok(json) => println!("{json}"),
+                Err(e) => {
+                    eprintln!("api {method}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::Test(paths) => {
+            let path = match pick_config(paths) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("Failed to start: {e}");
+                    std::process::exit(23);
+                }
+            };
+            match load_checked(&path) {
+                Ok(_) => println!("Configuration OK."),
+                Err(e) => {
+                    // Official uses 23 so systemd does not keep restarting.
+                    println!("Failed to start: {e}");
+                    std::process::exit(23);
+                }
+            }
+        }
+        Command::Run(paths) => {
+            let path = match pick_config(paths) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("Failed to start: {e}");
+                    std::process::exit(23);
+                }
+            };
+            let cfg = match load_checked(&path) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("Failed to start: {e}");
+                    std::process::exit(23);
+                }
+            };
+            println!("{}", version_statement());
+            if let Err(e) = run(cfg).await {
+                eprintln!("rxray: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 }
 
@@ -384,9 +678,26 @@ async fn handle_udp_direct(
     }
 }
 
-async fn run() -> Result<(), String> {
-    let path = parse_args()?;
-    let cfg = Config::load(&path)?;
+async fn run(cfg: Config) -> Result<(), String> {
+    stats::configure(&cfg);
+    // `/debug/vars` (v2rayN's traffic display) is served for both client and
+    // server configs, so start it before any branch below.
+    if let Some(listen) = cfg.metrics.as_ref().and_then(|m| m.listen.clone()) {
+        tokio::spawn(async move {
+            if let Err(e) = metrics::serve(&listen).await {
+                eprintln!("rxray: metrics: {e}");
+            }
+        });
+    }
+    // Stats gRPC (`xray api statsquery`) works for both client and server
+    // configs — official exposes it as a feature, not a server-only path.
+    if let Some(listen) = cfg.api.as_ref().and_then(|a| a.listen.clone()) {
+        tokio::spawn(async move {
+            if let Err(e) = api::serve(&listen).await {
+                eprintln!("rxray: stats api: {e}");
+            }
+        });
+    }
 
     // Server relay paths dial directly and need the freedom `finalRules`
     // policy (plus the default private-IP block). Install it for every
@@ -589,15 +900,6 @@ async fn run() -> Result<(), String> {
         })
         .map(|i| i.tag.clone().unwrap_or_else(|| format!("{}-in", i.protocol)))
         .collect();
-    if let Some(api) = cfg.api.as_ref() {
-        if let Some(listen) = api.listen.clone() {
-            tokio::spawn(async move {
-                if let Err(e) = api::serve(&listen).await {
-                    eprintln!("rxray: stats api: {e}");
-                }
-            });
-        }
-    }
     let domain_strategy = cfg
         .routing
         .as_ref()
@@ -3345,4 +3647,125 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     down?;
     let _ = client.flush().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn no_args_means_run_with_discovered_config() {
+        assert_eq!(parse_args_from(args(&[])).unwrap(), Command::Run(Vec::new()));
+    }
+
+    #[test]
+    fn version_forms_all_work() {
+        for v in ["version", "-version", "--version"] {
+            assert_eq!(parse_args_from(args(&[v])).unwrap(), Command::Version);
+        }
+    }
+
+    #[test]
+    fn run_flags_accept_both_value_forms() {
+        assert_eq!(
+            parse_args_from(args(&["run", "-c", "a.json"])).unwrap(),
+            Command::Run(vec!["a.json".into()])
+        );
+        assert_eq!(
+            parse_args_from(args(&["run", "-c=a.json"])).unwrap(),
+            Command::Run(vec!["a.json".into()])
+        );
+        assert_eq!(
+            parse_args_from(args(&["run", "--config", "a.json"])).unwrap(),
+            Command::Run(vec!["a.json".into()])
+        );
+    }
+
+    #[test]
+    fn legacy_form_without_subcommand_is_run() {
+        // `xray -c cfg.json` — the v4-compatible path v2rayN-era configs use.
+        assert_eq!(
+            parse_args_from(args(&["-c", "cfg.json", "-format", "json"])).unwrap(),
+            Command::Run(vec!["cfg.json".into()])
+        );
+    }
+
+    #[test]
+    fn test_flag_switches_to_config_check() {
+        assert_eq!(
+            parse_args_from(args(&["run", "-test", "-c", "a.json"])).unwrap(),
+            Command::Test(vec!["a.json".into()])
+        );
+    }
+
+    #[test]
+    fn unknown_flag_is_rejected() {
+        assert!(parse_args_from(args(&["run", "--nope"])).is_err());
+        assert!(parse_args_from(args(&["frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn api_flags_parse_like_official() {
+        let cmd = parse_args_from(args(&[
+            "api",
+            "statsquery",
+            "--server=127.0.0.1:10085",
+            "-pattern",
+            "outbound>>>proxy",
+            "-reset",
+        ]))
+        .unwrap();
+        match cmd {
+            Command::Api { method, server, name, reset } => {
+                assert_eq!(method, "statsquery");
+                assert_eq!(server, "127.0.0.1:10085");
+                assert_eq!(name, "outbound>>>proxy");
+                assert!(reset);
+            }
+            _ => panic!("expected api command"),
+        }
+        // Default server follows the official CLI.
+        match parse_args_from(args(&["api", "statsquery"])).unwrap() {
+            Command::Api { server, .. } => assert_eq!(server, "127.0.0.1:8080"),
+            _ => panic!("expected api command"),
+        }
+        assert!(parse_args_from(args(&["api", "stats"])).is_err()); // stats needs -name
+    }
+
+    #[test]
+    fn validation_rejects_dangling_outbound_tag() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "inbounds": [{"protocol": "socks", "port": 10808, "tag": "in"}],
+                "outbounds": [{"protocol": "freedom", "tag": "direct"}],
+                "routing": {"rules": [{"type": "field", "outboundTag": "ghost"}]}
+            }"#,
+        )
+        .unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert!(err.contains("unknown outbound tag"), "{err}");
+    }
+
+    #[test]
+    fn validation_accepts_a_normal_client_config() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "inbounds": [{"protocol": "socks", "port": 10808, "tag": "socks-in"}],
+                "outbounds": [{"protocol": "vless", "tag": "proxy"}]
+            }"#,
+        )
+        .unwrap();
+        validate_config(&cfg).unwrap();
+    }
+
+    #[test]
+    fn version_line_is_parseable_by_v2rayn_regex() {
+        let line = version_statement();
+        assert!(line.starts_with("Xray "), "{line}");
+        assert!(line.contains("0.1.0"), "{line}");
+    }
 }

@@ -13,6 +13,47 @@ pub struct Config {
     pub dns: Option<DnsSettings>,
     #[serde(default)]
     pub api: Option<ApiSettings>,
+    /// v2rayN (and v2ray/Xray users) put the expvar HTTP endpoint here:
+    /// `"metrics": { "listen": "127.0.0.1:10085" }`.
+    #[serde(default)]
+    pub metrics: Option<MetricsSettings>,
+    /// Presence of `"stats": {}` enables the counters (they are always
+    /// recorded; this mirrors the official "stats is required" gate).
+    #[serde(default)]
+    pub stats: Option<StatsSettings>,
+    #[serde(default)]
+    pub policy: Option<PolicySettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct MetricsSettings {
+    #[serde(default)]
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
+/// `"stats": {}` — an empty object in every real config; fields are accepted
+/// and ignored so that `{}` and `{"stats": {}}` both parse.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct StatsSettings {}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct PolicySettings {
+    #[serde(default)]
+    pub system: Option<SystemPolicySettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct SystemPolicySettings {
+    #[serde(default, rename = "statsInboundUplink")]
+    pub stats_inbound_uplink: Option<bool>,
+    #[serde(default, rename = "statsInboundDownlink")]
+    pub stats_inbound_downlink: Option<bool>,
+    #[serde(default, rename = "statsOutboundUplink")]
+    pub stats_outbound_uplink: Option<bool>,
+    #[serde(default, rename = "statsOutboundDownlink")]
+    pub stats_outbound_downlink: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
