@@ -688,11 +688,18 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 }
 
 /// Direct-mode UDP: real UDP sockets straight to each target, no proxy hop.
+/// SOCKS5 UDP ASSOCIATE 的出站通道：隧道型出站把每个目标包塞进自己的传输里。
+#[derive(Clone)]
+enum UdpVia {
+    Wireguard(std::sync::Arc<wireguard_out::WireguardOutbound>),
+    Hysteria(std::sync::Arc<hysteria::HysteriaOutbound>),
+}
+
 async fn handle_udp_direct(
     ctx: &Ctx,
     client: &mut TcpStream,
     inbound_tag: &str,
-    via: Option<std::sync::Arc<wireguard_out::WireguardOutbound>>,
+    via: Option<UdpVia>,
 ) -> io::Result<()> {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -719,8 +726,54 @@ async fn handle_udp_direct(
                 *client_peer.lock().unwrap() = Some(peer);
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 let key = (host.clone(), port);
-                // 出站被整条指向 wireguard：所有目标都走隧道，不再做逐目标的真实 dial。
-                if let Some(ob) = via.as_ref() {
+                // 隧道型出站：所有目标都走隧道，不再做逐目标的真实 dial。
+                if let Some(v) = via.as_ref() {
+                    // ---- hysteria：一个目标一个 datagram 会话，目标串直接进 UDPMessage
+                    if let UdpVia::Hysteria(ob) = v {
+                        if !wg_sessions.contains_key(&key) {
+                            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+                            let addr = format!("{host}:{port}");
+                            let mut udp = match ob.connect_udp(&addr).await {
+                                Ok(u) => u,
+                                Err(e) => {
+                                    eprintln!("rxray: hysteria udp {addr}: {e}");
+                                    continue;
+                                }
+                            };
+                            let relay = std::sync::Arc::clone(&socks_sock);
+                            let peer_slot = std::sync::Arc::clone(&client_peer);
+                            tokio::spawn(async move {
+                                let mut rx = rx;
+                                loop {
+                                    tokio::select! {
+                                        maybe = rx.recv() => {
+                                            match maybe {
+                                                Some(p) => { if udp.send(&p).await.is_err() { break; } }
+                                                None => break,
+                                            }
+                                        }
+                                        r = udp.recv() => {
+                                            let Ok(p) = r else { break };
+                                            let Some(peer) = *peer_slot.lock().unwrap() else { continue };
+                                            let mut framed = socks::udp_header(&host, port);
+                                            framed.extend_from_slice(&p);
+                                            let _ = relay.send_to(&framed, peer).await;
+                                        }
+                                    }
+                                }
+                                udp.close().await;
+                            });
+                            wg_sessions.insert(key.clone(), tx);
+                        }
+                        if let Some(tx) = wg_sessions.get(&key) {
+                            if tx.send(payload.clone()).await.is_err() {
+                                wg_sessions.remove(&key);
+                            }
+                        }
+                        continue;
+                    }
+                    // ---- wireguard：内层是真实 IP 包，域名先解析
+                    let UdpVia::Wireguard(ob) = v else { unreachable!() };
                     let ip = match host.parse::<std::net::IpAddr>() {
                         Ok(ip) => ip,
                         Err(_) => match tokio::net::lookup_host(format!("{host}:{port}")).await {
@@ -741,8 +794,8 @@ async fn handle_udp_direct(
                                 continue;
                             }
                         };
-                        let relay = Arc::clone(&socks_sock);
-                        let peer_slot = Arc::clone(&client_peer);
+                        let relay = std::sync::Arc::clone(&socks_sock);
+                        let peer_slot = std::sync::Arc::clone(&client_peer);
                         let framed_host = ip.to_string();
                         tokio::spawn(async move {
                             let mut rx = rx;
@@ -3494,7 +3547,10 @@ impl Ctx {
                 }
                 Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude).await,
                 Target::Misc(MiscOutbound::Wireguard(ob)) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(ob)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob))).await
+                }
+                Target::Misc(MiscOutbound::Hysteria(ob)) if udp => {
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob))).await
                 }
                 Target::Misc(m) => {
                     if udp {
