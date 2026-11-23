@@ -9,7 +9,7 @@
       "port": 25445,
       "protocol": "dokodemo-door",
       "settings": {
-        "address": "9.129.79.45",
+        "address": "9.128.59.57",
         "port": 39182,
         "network": "tcp"
       }
@@ -20,7 +20,7 @@
       "port": 25446,
       "protocol": "dokodemo-door",
       "settings": {
-        "address": "9.129.79.45",
+        "address": "9.128.59.57",
         "port": 39191,
         "network": "udp"
       }
