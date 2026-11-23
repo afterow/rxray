@@ -415,7 +415,10 @@ impl Inner {
         if self.cfg.congestion && cwnd > self.control_window {
             cwnd = self.control_window;
         }
-        let cwnd = cwnd.saturating_mul(20);
+        // Never burst more than a modest number of segments at once: the peer's
+        // UDP socket buffer is far smaller than a full window of segments, and
+        // overflowing it turns into retransmission storms on loopback.
+        let cwnd = cwnd.min(64);
         let rto = self.roundtrip.rto;
 
         let mut lost = 0u32;
@@ -522,8 +525,12 @@ impl Inner {
         if self.state == State::Active && current.wrapping_sub(self.last_incoming) >= 30000 {
             self.set_state(State::ReadyToClose);
         }
-        if self.state == State::ReadyToClose && self.window_len() == 0 {
-            self.set_state(State::Terminating);
+        // Half-closed peers keep the session alive until the peer terminates; an
+        // idle session is reaped below.
+        if matches!(self.state, State::ReadyToClose | State::PeerClosed | State::PeerTerminating)
+            && current.wrapping_sub(self.last_incoming) >= 60000
+        {
+            self.set_state(State::Terminated);
         }
         if self.state == State::Terminating {
             self.ping(current, CMD_TERMINATE);
@@ -536,7 +543,7 @@ impl Inner {
             self.set_state(State::Terminating);
         }
         if self.state == State::ReadyToClose && current.wrapping_sub(self.state_begin) > 15000 {
-            self.set_state(State::Terminating);
+            self.set_state(State::PeerTerminating);
         }
 
         self.flush_acks(current);
@@ -721,15 +728,16 @@ impl KcpConn {
     }
 
     fn close_write(&self) {
+        // xray's kcp rides inside a protocol that still expects a downlink after
+        // the uplink ends, so this is a *half* close: mark our write side closed
+        // (data then carries OPT_CLOSE) and keep the session readable until the
+        // peer terminates or it goes idle.
         let mut inner = self.inner.lock().unwrap();
+        inner.closed_write = true;
         inner.flush();
-        match inner.state {
-            State::Active => inner.set_state(State::ReadyToClose),
-            State::PeerClosed => inner.set_state(State::Terminating),
-            _ => {}
+        if inner.state == State::Active {
+            inner.set_state(State::ReadyToClose);
         }
-        let now = inner.elapsed();
-        inner.ping(now, CMD_TERMINATE);
     }
 }
 
@@ -809,11 +817,37 @@ impl AsyncWrite for KcpStream {
             Err(e) => Poll::Ready(Err(e)),
         }
     }
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.conn.inner.lock().unwrap().flush();
-        Poll::Ready(Ok(()))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        {
+            let mut inner = self.conn.inner.lock().unwrap();
+            inner.flush();
+            if inner.send_window.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+        // Data is still unacknowledged. Dropping the connection now would send a
+        // TERMINATE that makes the peer discard it, so keep polling until the
+        // peer's ACKs drain the send window.
+        let waker = cx.waker().clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            waker.wake();
+        });
+        Poll::Pending
     }
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        {
+            let mut inner = self.conn.inner.lock().unwrap();
+            inner.flush();
+            if !inner.send_window.is_empty() {
+                let waker = cx.waker().clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    waker.wake();
+                });
+                return Poll::Pending;
+            }
+        }
         self.conn.close_write();
         Poll::Ready(Ok(()))
     }
