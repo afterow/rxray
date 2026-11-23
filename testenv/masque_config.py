@@ -188,6 +188,23 @@ def main():
     rc, out = rxray(bad)
     check("缺 tls 被拒", rc != 0 and 'security": "tls"' in out, out.strip()[:200])
 
+    print("== 7. 自签名开关 allowSelfSigned ==")
+    c = base_cfg()
+    c["outbounds"][0]["streamSettings"]["masqueSettings"]["allowSelfSigned"] = False
+    rc, out = rxray(c)
+    check("关闭自签名但无 pin 被拒", rc != 0 and "pinnedPeerCertSha256" in out, out.strip()[:200])
+
+    c = base_cfg()
+    c["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"] = "aa"
+    rc, out = rxray(c)
+    check("pin 非 64 位 hex 被拒", rc != 0 and "pinnedPeerCertSha256" in out, out.strip()[:200])
+
+    c = base_cfg()
+    c["outbounds"][0]["streamSettings"]["masqueSettings"]["allowSelfSigned"] = False
+    c["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"] = "aa" * 32
+    rc, out = rxray(c)
+    check("关闭自签名 + 合法 pin 通过 -test", rc == 0 and "Configuration OK." in out, out.strip()[:200])
+
     print()
     print(f"结果: {ok} passed, {fail} failed")
     return 0 if fail == 0 else 1
