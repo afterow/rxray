@@ -431,7 +431,11 @@ where
     let session_for_task = session.to_string();
     tokio::spawn(async move {
         let mut seq = 0u64;
+        let max = cfg_for_task.max_post_bytes();
+        let interval = cfg_for_task.min_interval_ms();
         while let Some(chunk) = up_rx.recv().await {
+            for piece in chunk.chunks(max) {
+            let chunk = piece.to_vec();
             let (method, uri, mut headers) = cfg_for_task.http_packet_request(
                 Some(&session_for_task),
                 Some(&seq.to_string()),
@@ -466,6 +470,10 @@ where
                 let _ = resp.await;
             }
             seq += 1;
+            if interval > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
+            }
+            }
         }
         // Keep the h2 session (and the GET) alive until the tunnel tears down.
         std::mem::forget(send_request);

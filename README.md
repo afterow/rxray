@@ -36,7 +36,7 @@
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
 
-55 条 HTTP 链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`；另有 2 面 UDP `PING` 回显 OK（`testenv/run.sh test` 输出）。
+57 条 HTTP 链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`；另有 2 面 UDP `PING` 回显 OK（`testenv/run.sh test` 输出）。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -133,12 +133,14 @@ status 1/2/3/4（New/Keep/End/KeepAlive）、option 1/2（Data/Error）照搬。
 - `scMaxBufferedPosts` / `scStreamUpServerSecs` / `serverMaxHeaderBytes`：已解析进配置，
   rxray 目前不做队列/心跳/头部上限强制（只保证不因未知字段拒绝配置）。
 
-对拍新增两面：`RX->GOp(xhttp/knobs)`、`GOp->RX(xhttp/knobs)`，配置同时打开
+对拍新增四面：h1.1 的 `RX->GOp(xhttp/knobs)`、`GOp->RX(xhttp/knobs)`，h2 的
+`RX->GOp(xhttp/h2/knobs)`、`GOp->RX(xhttp/h2/knobs)`，配置同时打开
 `headers`+`noGRPCHeader`+`scMaxEachPostBytes 100-200`+`scMinPostsIntervalMs 20-40`，
 双向 200。
 
-`scMaxEachPostBytes` / `scMinPostsIntervalMs` 的分片与节流目前只作用于 h1.1 packet-up；
-h2/h3 的 packet-up 每个 stream 仍按写缓冲整块发。
+`scMaxEachPostBytes` / `scMinPostsIntervalMs` 的分片与节流现在 h1.1、h2、h3 的
+packet-up 都生效（三条客户端各自在 POST 循环里按区间切分 + 睡眠）；
+`xmux` 仍是 ⬜（不做跨隧道连接复用，每条隧道各开各的 stream）。
 
 ## UDP（`src/udp.rs`）
 
