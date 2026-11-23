@@ -13,8 +13,61 @@ pub enum Action {
     Balancer(String),
 }
 
+/// One parsed `domain` entry. Compiled once when the router is built, exactly
+/// like Xray's `strmatcher.MphMatcherGroup.AddPattern` (regexp is compiled at
+/// load time and reused by every match).
+#[derive(Clone, Debug)]
+enum DomainPattern {
+    Full(String),
+    Keyword(String),
+    Domain(String),
+    Regex(regex::Regex),
+    /// Invalid regexp: Xray logs and skips the entry, so it never matches.
+    Invalid,
+}
+
+fn compile_regex(pat: &str) -> Option<regex::Regex> {
+    regex::Regex::new(pat).ok()
+}
+
+impl DomainPattern {
+    fn parse(pattern: &str) -> Self {
+        let (kind, pat) = if let Some(p) = pattern.strip_prefix("regexp:") {
+            ("regexp", p)
+        } else if let Some(p) = pattern.strip_prefix("domain:") {
+            ("domain", p)
+        } else if let Some(p) = pattern.strip_prefix("full:") {
+            ("full", p)
+        } else if let Some(p) = pattern.strip_prefix("keyword:") {
+            ("keyword", p)
+        } else {
+            ("domain", pattern)
+        };
+        match kind {
+            // Xray keeps the regexp as written: matching is case-sensitive.
+            "regexp" => match compile_regex(pat) {
+                Some(re) => DomainPattern::Regex(re),
+                None => DomainPattern::Invalid,
+            },
+            "full" => DomainPattern::Full(pat.to_ascii_lowercase()),
+            "keyword" => DomainPattern::Keyword(pat.to_ascii_lowercase()),
+            _ => DomainPattern::Domain(pat.to_ascii_lowercase()),
+        }
+    }
+
+    fn matches(&self, host: &str) -> bool {
+        match self {
+            DomainPattern::Full(p) => host == p,
+            DomainPattern::Keyword(p) => host.contains(p),
+            DomainPattern::Domain(p) => host == p || host.ends_with(&format!(".{p}")),
+            DomainPattern::Regex(re) => re.is_match(host),
+            DomainPattern::Invalid => false,
+        }
+    }
+}
+
 struct Rule {
-    domains: Vec<String>,
+    domains: Vec<DomainPattern>,
     nets: Vec<(std::net::IpAddr, u8)>,
     ips: Vec<std::net::IpAddr>,
     ports: Vec<(u16, u16)>,
@@ -59,7 +112,7 @@ impl Router {
                     (None, None) => return None,
                 };
                 Some(Rule {
-                    domains: r.domain.clone(),
+                    domains: r.domain.iter().map(|d| DomainPattern::parse(d)).collect(),
                     nets: r.ip.iter().filter_map(|s| parse_cidr(s)).collect(),
                     ips: r.ip.iter().filter_map(|s| s.parse().ok()).collect(),
                     ports: r.port.as_deref().map(parse_ports).unwrap_or_default(),
@@ -84,6 +137,10 @@ impl Router {
 
     /// First matching rule wins, exactly like xray's rule list.
     pub fn route(&self, host: &str, port: u16, network: &str, inbound_tag: &str) -> Action {
+        // Xray lowercases the input once (`ApplyDomain(strings.ToLower(domain))`);
+        // regexp patterns themselves stay untouched.
+        let host_lower = host.to_ascii_lowercase();
+        let host_lower = host_lower.trim_end_matches('.');
         for rule in &self.rules {
             if !rule.inbound_tags.is_empty() && !rule.inbound_tags.iter().any(|t| t == inbound_tag) {
                 continue;
@@ -100,7 +157,7 @@ impl Router {
             // while a field that is absent imposes nothing. This also lets
             // port-only / network-only / inboundTag-only rules match.
             let domain_ok = rule.domains.is_empty()
-                || rule.domains.iter().any(|p| domain_match(p, host));
+                || rule.domains.iter().any(|p| p.matches(host_lower));
             let ip_ok = if rule.ips.is_empty() && rule.nets.is_empty() {
                 true
             } else {
@@ -136,30 +193,12 @@ impl Router {
     }
 }
 
+/// Thin wrapper for tests and one-off checks. Production routing goes through
+/// `DomainPattern::parse` at router build time, so regexps are compiled once.
 fn domain_match(pattern: &str, host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     let host = host.trim_end_matches('.');
-    let (kind, pat) = if let Some(p) = pattern.strip_prefix("domain:") {
-        ("domain", p)
-    } else if let Some(p) = pattern.strip_prefix("full:") {
-        ("full", p)
-    } else if let Some(p) = pattern.strip_prefix("keyword:") {
-        ("keyword", p)
-    } else if let Some(p) = pattern.strip_prefix("regexp:") {
-        ("regexp", p)
-    } else {
-        ("domain", pattern)
-    };
-    let pat = pat.to_ascii_lowercase();
-    if kind == "regexp" {
-        return regex::Regex::new(&pat).map(|re| re.is_match(&host)).unwrap_or(false);
-    }
-    match kind {
-        "full" => host == pat,
-        "keyword" => host.contains(&pat),
-        // xray's plain strings and `domain:` both match the domain and its subdomains.
-        _ => host == pat || host.ends_with(&format!(".{pat}")),
-    }
+    DomainPattern::parse(pattern).matches(host)
 }
 
 fn parse_cidr(s: &str) -> Option<(std::net::IpAddr, u8)> {
@@ -230,6 +269,58 @@ mod tests {
         assert!(ip_in_net("10.1.2.3".parse().unwrap(), "10.1.0.0".parse().unwrap(), 16));
         assert!(!ip_in_net("10.2.2.3".parse().unwrap(), "10.1.0.0".parse().unwrap(), 16));
         assert_eq!(parse_ports("80,443,1000-2000"), vec![(80, 80), (443, 443), (1000, 2000)]);
+    }
+
+    #[test]
+    fn regexp_stays_case_sensitive_while_domain_folds_case() {
+        // Xray lowercases the input but never the regexp, so an uppercase pattern
+        // cannot match once the input has been folded.
+        assert!(!DomainPattern::parse("regexp:^Ads\\.").matches("ads.example"));
+        assert!(DomainPattern::parse("regexp:^ads\\.").matches("ads.example"));
+        assert!(DomainPattern::parse("full:Ads.Example").matches("ads.example"));
+        // Invalid regexps are skipped like Xray does, never matched.
+        assert!(!domain_match("regexp:[", "ads.example"));
+        assert!(matches!(DomainPattern::parse("regexp:["), DomainPattern::Invalid));
+    }
+
+    /// 500 regexp rules, 500 non-matching lookups: Xray compiles the rule set once
+    /// at load. With per-match compilation this is 250k `regex::Regex::new` calls,
+    /// which takes seconds even in a debug build; with pre-compilation it is
+    /// 1k constructions + 250k cheap `is_match` calls.
+    #[test]
+    fn regexp_rules_are_not_recompiled_per_match() {
+        const N: usize = 500;
+        let domains: Vec<DomainPattern> = (0..N).map(|i| DomainPattern::parse(&format!("regexp:^site{i}\\.example\\.com$"))).collect();
+        let r = Router {
+            rules: vec![Rule {
+                domains,
+                nets: vec![],
+                ips: vec![],
+                ports: vec![],
+                network: None,
+                inbound_tags: vec![],
+                outbound: "block".into(),
+            }],
+            default: "direct".into(),
+            balancers: vec![],
+        };
+        let started = std::time::Instant::now();
+        for i in 0..N {
+            // None of these hit, so every lookup walks all 500 rules.
+            let a = r.route(&format!("miss{i}.example.com"), 443, "tcp", "socks-in");
+            assert_eq!(a, Action::Proxy("direct".into()), "miss{i} must fall through");
+        }
+        let elapsed = started.elapsed();
+        eprintln!(
+            "route bench: {} rules x {} lookups in {:?}",
+            N,
+            N,
+            elapsed
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "500x500 matches took {elapsed:?}; regexps are being recompiled per match"
+        );
     }
 }
 
