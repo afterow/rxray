@@ -1,52 +1,52 @@
 {
- "inbounds": [
-  {
-   "tag": "socks-in",
-   "protocol": "socks",
-   "listen": "127.0.0.1",
-   "port": 24590,
-   "settings": {
-    "udp": false
-   }
-  }
- ],
- "outbounds": [
-  {
-   "tag": "proxy",
-   "protocol": "vless",
-   "settings": {
-    "vnext": [
-     {
-      "address": "127.0.0.1",
-      "port": 24458,
-      "users": [
-       {
-        "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
-        "encryption": "none"
-       }
-      ]
-     }
-    ]
-   },
-   "streamSettings": {
-    "network": "grpc",
-    "security": "reality",
-    "realitySettings": {
-     "serverName": "www.microsoft.com",
-     "publicKey": "IU3zPsZXkBq5VCkhyNG99By7qeKcBbWooUwfgmQqrHw",
-     "shortId": "aabbccdd",
-     "fingerprint": "chrome"
-    },
-    "grpcSettings": {
-     "serviceName": "GunService"
-    },
-    "tlsSettings": {
-     "serverName": "www.microsoft.com"
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "protocol": "socks",
+      "listen": "127.0.0.1",
+      "port": 24590,
+      "settings": {
+        "udp": false
+      }
     }
-   }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 24458,
+            "users": [
+              {
+                "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "grpc",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "www.microsoft.com",
+          "publicKey": "IU3zPsZXkBq5VCkhyNG99By7qeKcBbWooUwfgmQqrHw",
+          "shortId": "aabbccdd",
+          "fingerprint": "chrome"
+        },
+        "grpcSettings": {
+          "serviceName": "GunService"
+        },
+        "tlsSettings": {
+          "serverName": "www.microsoft.com"
+        }
+      }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs"
   }
- ],
- "routing": {
-  "domainStrategy": "AsIs"
- }
 }

@@ -1,51 +1,68 @@
 {
- "log": {
-  "loglevel": "info"
- },
- "inbounds": [
-  {
-   "tag": "vless-in",
-   "listen": "127.0.0.1",
-   "port": 25436,
-   "protocol": "vless",
-   "settings": {
-    "clients": [
-     {
-      "id": "b2c3d4e5-6789-4abc-8def-0123456789ab"
-     }
-    ],
-    "decryption": "none"
-   },
-   "streamSettings": {
-    "network": "xhttp",
-    "security": "reality",
-    "realitySettings": {
-     "show": true,
-     "dest": "www.microsoft.com:443",
-     "serverNames": [
-      "www.microsoft.com"
-     ],
-     "privateKey": "wA9YqIWp2qmemCpe56rzEUg-HrgWDCEm4Ei_4cT_3Vg",
-     "shortIds": [
-      "aabbccdd"
-     ],
-     "maxTimeDiff": 0
-    },
-    "xhttpSettings": {
-     "path": "/x",
-     "mode": "packet-up",
-     "scMaxEachPostBytes": "100-200",
-     "scMinPostsIntervalMs": "20-40",
-     "headers": {
-      "X-Knob": "1"
-     }
+  "log": {
+    "loglevel": "info"
+  },
+  "inbounds": [
+    {
+      "tag": "vless-in",
+      "listen": "127.0.0.1",
+      "port": 25436,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "b2c3d4e5-6789-4abc-8def-0123456789ab"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "reality",
+        "realitySettings": {
+          "show": true,
+          "dest": "www.microsoft.com:443",
+          "serverNames": [
+            "www.microsoft.com"
+          ],
+          "privateKey": "wA9YqIWp2qmemCpe56rzEUg-HrgWDCEm4Ei_4cT_3Vg",
+          "shortIds": [
+            "aabbccdd"
+          ],
+          "maxTimeDiff": 0
+        },
+        "xhttpSettings": {
+          "path": "/x",
+          "mode": "packet-up",
+          "scMaxEachPostBytes": "100-200",
+          "scMinPostsIntervalMs": "20-40",
+          "headers": {
+            "X-Knob": "1"
+          }
+        }
+      }
     }
-   }
-  }
- ],
- "outbounds": [
-  {
-   "protocol": "freedom"
-  }
- ]
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "settings": {
+        "finalRules": [
+          {
+            "action": "allow",
+            "ip": [
+              "127.0.0.0/8",
+              "10.0.0.0/8",
+              "172.16.0.0/12",
+              "192.168.0.0/16",
+              "169.254.0.0/16",
+              "::1/128",
+              "fc00::/7",
+              "fe80::/10"
+            ]
+          }
+        ]
+      }
+    }
+  ]
 }

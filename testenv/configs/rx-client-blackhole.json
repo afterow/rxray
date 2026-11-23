@@ -1,9 +1,58 @@
 {
-  "log": {"loglevel": "warning"},
-  "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": 25530, "protocol": "socks", "settings": {"udp": false}}],
-  "outbounds": [
-    {"tag": "bh", "protocol": "blackhole", "settings": {"response": {"type": "http"}}},
-    {"tag": "direct", "protocol": "freedom"}
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 25530,
+      "protocol": "socks",
+      "settings": {
+        "udp": false
+      }
+    }
   ],
-  "routing": {"domainStrategy": "AsIs", "rules": [{"type": "field", "port": "39182", "outboundTag": "bh"}]}
+  "outbounds": [
+    {
+      "tag": "bh",
+      "protocol": "blackhole",
+      "settings": {
+        "response": {
+          "type": "http"
+        }
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {
+        "finalRules": [
+          {
+            "action": "allow",
+            "ip": [
+              "127.0.0.0/8",
+              "10.0.0.0/8",
+              "172.16.0.0/12",
+              "192.168.0.0/16",
+              "169.254.0.0/16",
+              "::1/128",
+              "fc00::/7",
+              "fe80::/10"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "port": "39182",
+        "outboundTag": "bh"
+      }
+    ]
+  }
 }

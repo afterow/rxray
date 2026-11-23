@@ -1,50 +1,50 @@
 {
- "inbounds": [
-  {
-   "protocol": "socks",
-   "listen": "127.0.0.1",
-   "port": 24611,
-   "settings": {
-    "udp": false
-   }
-  }
- ],
- "outbounds": [
-  {
-   "protocol": "vless",
-   "settings": {
-    "vnext": [
-     {
-      "address": "127.0.0.1",
-      "port": 24465,
-      "users": [
-       {
-        "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
-        "encryption": "none"
-       }
-      ]
-     }
-    ]
-   },
-   "streamSettings": {
-    "network": "xhttp",
-    "xhttpSettings": {
-     "path": "/x",
-     "mode": "packet-up",
-     "xPaddingObfsMode": true,
-     "xPaddingPlacement": "cookie",
-     "xPaddingKey": "x_padding",
-     "xPaddingMethod": "repeat-x",
-     "xPaddingBytes": "50-400",
-     "sessionPlacement": "cookie",
-     "sessionKey": "x_session",
-     "seqPlacement": "cookie",
-     "seqKey": "x_seq"
+  "inbounds": [
+    {
+      "protocol": "socks",
+      "listen": "127.0.0.1",
+      "port": 24611,
+      "settings": {
+        "udp": false
+      }
     }
-   }
+  ],
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 24465,
+            "users": [
+              {
+                "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "/x",
+          "mode": "packet-up",
+          "xPaddingObfsMode": true,
+          "xPaddingPlacement": "cookie",
+          "xPaddingKey": "x_padding",
+          "xPaddingMethod": "repeat-x",
+          "xPaddingBytes": "50-400",
+          "sessionPlacement": "cookie",
+          "sessionKey": "x_session",
+          "seqPlacement": "cookie",
+          "seqKey": "x_seq"
+        }
+      }
+    }
+  ],
+  "log": {
+    "loglevel": "debug"
   }
- ],
- "log": {
-  "loglevel": "debug"
- }
 }
