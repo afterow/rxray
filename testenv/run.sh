@@ -7,7 +7,7 @@ BIN=./bin/xray
 RX=../target/debug/rxray
 launch() { local name=$1; shift; nohup "$@" >"logs/$name.log" 2>&1 & }
 stopall() {
-  fuser -k 24443/tcp 24449/tcp 24444/tcp 24549/tcp 24643/tcp 24644/tcp 24555/tcp 24655/tcp 24560/tcp 24561/tcp 24445/tcp 24446/tcp 24645/tcp 24563/tcp 24564/tcp 24447/tcp 24448/tcp 24647/tcp 24565/tcp 24566/tcp 24453/tcp 24653/tcp 24573/tcp 24574/tcp 24579/tcp 24454/tcp 24654/tcp 24580/tcp 24581/tcp 24582/tcp 24583/tcp 24584/tcp 24585/tcp 24586/tcp 24587/tcp 24588/tcp 24589/tcp 24590/tcp 24591/tcp 24457/tcp 24657/tcp 24458/tcp 24658/tcp 24459/tcp 24659/tcp 24592/tcp 24593/tcp 24594/tcp 24460/tcp 24660/tcp 24595/tcp 24596/tcp 24597/tcp 24464/tcp 24609/tcp 25405/tcp 25406/tcp 24465/tcp 24611/tcp 25407/tcp 25408/tcp 25413/tcp 24612/tcp 25414/tcp 24613/tcp 25420/udp 25421/udp 24620/tcp 24621/tcp 25430/tcp 25431/tcp 24630/tcp 24631/tcp 25432/tcp 25433/tcp 24633/tcp 24632/udp 25434/tcp 25435/tcp 24636/tcp 24635/tcp 25436/tcp 25437/tcp 24638/tcp 24637/tcp 25440/tcp 25441/tcp 25442/tcp 25443/tcp 25444/tcp 25445/tcp 25446/udp 25447/tcp 25448/tcp 10086/tcp 10087/tcp 10088/tcp 39191/udp 24461/tcp 25301/tcp 24601/tcp 24603/tcp 25303/tcp 25304/tcp 24462/udp 24463/udp 25401/udp 25402/udp 24605/tcp 24607/tcp 25403/tcp 25404/tcp 2>/dev/null
+  fuser -k 24443/tcp 24449/tcp 24444/tcp 24549/tcp 24643/tcp 24644/tcp 24555/tcp 24655/tcp 24560/tcp 24561/tcp 24445/tcp 24446/tcp 24645/tcp 24563/tcp 24564/tcp 24447/tcp 24448/tcp 24647/tcp 24565/tcp 24566/tcp 24453/tcp 24653/tcp 24573/tcp 24574/tcp 24579/tcp 24454/tcp 24654/tcp 24580/tcp 24581/tcp 24582/tcp 24583/tcp 24584/tcp 24585/tcp 24586/tcp 24587/tcp 24588/tcp 24589/tcp 24590/tcp 24591/tcp 24457/tcp 24657/tcp 24458/tcp 24658/tcp 24459/tcp 24659/tcp 24592/tcp 24593/tcp 24594/tcp 24460/tcp 24660/tcp 24595/tcp 24596/tcp 24597/tcp 24464/tcp 24609/tcp 25405/tcp 25406/tcp 24465/tcp 24611/tcp 25407/tcp 25408/tcp 25413/tcp 24612/tcp 25414/tcp 24613/tcp 25420/udp 25421/udp 24620/tcp 24621/tcp 25430/tcp 25431/tcp 24630/tcp 24631/tcp 25432/tcp 25433/tcp 24633/tcp 24632/udp 25434/tcp 25435/tcp 24636/tcp 24635/tcp 25436/tcp 25437/tcp 24638/tcp 24637/tcp 25440/tcp 25441/tcp 25442/tcp 25443/tcp 25444/tcp 25445/tcp 25446/udp 25447/tcp 25448/tcp 25449/tcp 24660/tcp 10089/tcp 10086/tcp 10087/tcp 10088/tcp 39191/udp 24461/tcp 25301/tcp 24601/tcp 24603/tcp 25303/tcp 25304/tcp 24462/udp 24463/udp 25401/udp 25402/udp 24605/tcp 24607/tcp 25403/tcp 25404/tcp 2>/dev/null
   fuser -k 24455/udp 24456/udp 2>/dev/null
   fuser -k 15353/udp 2>/dev/null
   pkill -x rxray 2>/dev/null
@@ -115,6 +115,8 @@ up() {
   launch rx-server-mux $RX run -c configs/rx-server-mux.json
   launch go-client-mux-to-rx $BIN run -c configs/go-client-mux-to-rx.json
   launch udp-echo python3 udp_echo.py
+  (cd /home/user/rxray/testenv && nohup ./bin/xray run -c configs/go-server-trojan.json >logs/go-server-trojan.log 2>&1 &)
+  launch rx-client-trojan-to-go $RX run -c configs/rx-client-trojan-to-go.json
   launch go-server-udp $BIN run -c configs/go-server-udp.json
   launch rx-client-udp-to-go $RX run -c configs/rx-client-udp-to-go.json
   launch rx-server-udp $RX run -c configs/rx-server-udp.json
@@ -172,6 +174,9 @@ case "${1:-}" in
       echo "$label PING->$r"
     done
     # Stats API: query rxray over gRPC with the official xray client.
+    # trojan outbound -> official trojan server (TLS, self-signed cert)
+    TR=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25449" -o /tmp/tr -w "%{http_code} %{size_download}" "http://$IP:39182/")
+    echo "RX->GOs(trojan) $TR md5=$(md5sum /tmp/tr 2>/dev/null|cut -c1-8)"
     # socks5 username/password + freedom redirect
     SA=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -x "socks5h://u2:p2@127.0.0.1:25447" -o /tmp/sa -w "%{http_code} %{size_download}" "http://$IP:39182/")
     echo "RX(socks-auth/ok) $SA md5=$(md5sum /tmp/sa 2>/dev/null|cut -c1-8)"

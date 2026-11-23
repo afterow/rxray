@@ -12,6 +12,7 @@ mod xhttp;
 mod kcp;
 mod api;
 mod httpin;
+mod trojan;
 mod dns;
 mod stats;
 mod route;
@@ -144,6 +145,8 @@ struct ProxyOut {
     next: std::sync::atomic::AtomicUsize,
     /// In-flight tunnels, used by `balancerTag` with `leastLoad`.
     inflight: std::sync::atomic::AtomicUsize,
+    /// Set for trojan outbounds: the server password (framed per connection).
+    trojan_password: Option<String>,
 }
 
 /// Keeps the balancer's `leastLoad` accounting honest for a tunnel's lifetime.
@@ -279,11 +282,23 @@ async fn run() -> Result<(), String> {
     // Build every vless outbound; routing picks among them by tag.
     let mut proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
     for ob in &cfg.outbounds {
-        if ob.protocol != "vless" {
+        let is_trojan = ob.protocol == "trojan";
+        if ob.protocol != "vless" && !is_trojan {
             continue;
         }
         let tag = ob.tag.clone().unwrap_or_else(|| format!("proxy{}", proxies.len()));
         let mut vnexts = Vec::new();
+        let mut trojan_password = None;
+        if is_trojan {
+            for srv in ob.settings.as_ref().and_then(|s| s.servers.as_ref()).into_iter().flatten() {
+                vnexts.push(VnextClient {
+                    server: format!("{}:{}", srv.address, srv.port),
+                    uuid: [0u8; 16],
+                    flow: String::new(),
+                });
+                trojan_password = Some(srv.password.clone());
+            }
+        }
         let vnext_list = ob.settings.as_ref().and_then(|s| s.vnext.as_ref());
         if let Some(list) = vnext_list {
             for vnext in list {
@@ -297,7 +312,7 @@ async fn run() -> Result<(), String> {
             }
         }
         if vnexts.is_empty() {
-            return Err(format!("vless outbound {tag}: missing settings.vnext"));
+            return Err(format!("outbound {tag}: missing settings.vnext/servers"));
         }
         let stream_settings = ob.stream_settings.clone();
         if let Some(x) = stream_settings
@@ -319,6 +334,7 @@ async fn run() -> Result<(), String> {
             mux_concurrency,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
+            trojan_password,
         }));
     }
     // A config without vless outbounds is still valid (freedom-only, e.g. a
@@ -499,6 +515,7 @@ mod client_tests {
             mux_concurrency: 8,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
+            trojan_password: None,
         };
         assert_eq!(out.pick().server, "a:1");
         assert_eq!(out.pick().server, "b:2");
@@ -1357,7 +1374,12 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
             }
             "tls" => {
                 // Plain TLS 1.3 (no REALITY), same as official `security: "tls"`.
-                let tls = tls13::connect(tcp, &server_name, None).await?;
+                let insecure = ss
+                    .tls_settings
+                    .as_ref()
+                    .and_then(|t| t.allow_insecure)
+                    .unwrap_or(false);
+                let tls = tls13::connect_insecure(tcp, &server_name, None, insecure).await?;
                 Transport::Tls(tls)
             }
             "" => Transport::Tcp(tcp),
@@ -1808,6 +1830,7 @@ impl Ctx {
                             &p.tag,
                             reply,
                             prelude,
+                            p.trojan_password.clone(),
                         )
                         .await
                     }
@@ -1833,6 +1856,7 @@ async fn handle(
     outbound_tag: &str,
     reply: Reply,
     prelude: Vec<u8>,
+    trojan_password: Option<String>,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         network: Some("tcp".into()),
@@ -1858,7 +1882,11 @@ async fn handle(
         return Ok(());
     }
     let mut stream = open_transport(server, &ss).await?;
-    vless::write_request(&mut stream, uuid, vless_flow, &req.host, req.port).await?;
+    if let Some(password) = trojan_password.as_deref() {
+        trojan::write_request(&mut stream, password, &req.host, req.port).await?;
+    } else {
+        vless::write_request(&mut stream, uuid, vless_flow, &req.host, req.port).await?;
+    }
     // Vision peers pad the first blocks of the payload; strip them on the way back.
     let vision = vless_flow.is_some();
     let stream = if vision {

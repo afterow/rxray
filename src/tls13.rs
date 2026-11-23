@@ -491,6 +491,12 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
 }
 
 pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityClient>) -> io::Result<Tls13Stream> {
+    connect_insecure(stream, sni, reality, false).await
+}
+
+/// `insecure` skips certificate authentication entirely (official `allowInsecure`,
+/// useful for self-signed trojan/tls servers).
+pub async fn connect_insecure(mut stream: TcpStream, sni: &str, reality: Option<RealityClient>, insecure: bool) -> io::Result<Tls13Stream> {
     let mut rng = OsRng;
     let mut reality_auth_key = [0u8; 32];
     let mut reality_cert_key: Option<[u8; 32]> = None;
@@ -690,7 +696,12 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
                 let leaf = leaf.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "reality: empty certificate list")
                 })?;
-                reality_cert_key = Some(verify_reality_cert(&reality_auth_key, &leaf)?);
+                if insecure {
+                    // allowInsecure: accept whatever certificate the peer sent.
+                    reality_cert_key = Some([0u8; 32]);
+                } else {
+                    reality_cert_key = Some(verify_reality_cert(&reality_auth_key, &leaf)?);
+                }
                 if std::env::var_os("RXRAY_DBG").is_some() {
                     eprintln!("CDBG reality server cert authenticated");
                 }
@@ -700,7 +711,9 @@ pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityCl
                     io::Error::new(io::ErrorKind::InvalidData, "reality: certificate verify before certificate")
                 })?;
                 let th_before = suite.transcript_hash(&transcript);
-                verify_certificate_verify(&key, &msg[4..], &th_before)?;
+                if !insecure {
+                    verify_certificate_verify(&key, &msg[4..], &th_before)?;
+                }
                 if std::env::var_os("RXRAY_DBG").is_some() {
                     eprintln!("CDBG reality certificate verify ok");
                 }

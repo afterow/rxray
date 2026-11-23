@@ -144,9 +144,19 @@ pub struct MuxSettings {
 #[derive(Debug, Deserialize, Clone)]
 pub struct OutSettings {
     pub vnext: Option<Vec<VNext>>,
+    /// trojan outbound: `{"servers": [{"address", "port", "password"}]}`.
+    #[serde(default)]
+    pub servers: Option<Vec<TrojanServer>>,
     /// freedom outbound: send all direct traffic to this `host:port` instead.
     #[serde(default)]
     pub redirect: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct TrojanServer {
+    pub address: String,
+    pub port: u16,
+    pub password: String,
 }
 
 #[derive(Debug, Deserialize, Clone)]

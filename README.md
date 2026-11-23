@@ -332,3 +332,17 @@ udp 25446 → UDP echo（PING OK）。
 
 测例：`rx-client-socks-auth.json`（25447，u2/p2，好凭据 200、坏凭据拒绝）、
 `rx-client-freedom-redirect.json`（25448，任意目标都被重定向到 39181，200）。
+
+## trojan 出站
+
+`protocol: "trojan"` + `settings.servers[{address,port,password}]`：按官方framing 发
+`hex(sha224(password))` + `\r\n` + CONNECT + 地址 + 端口 + `\r\n`，随后直接跟载荷；
+服务端回包无应答头。可与 `security: "tls"`（含 `allowInsecure`）/ `reality` / ws / xhttp 等
+传输组合。
+
+`allowInsecure` 现在真的生效（`tls13::connect_insecure` 跳过证书校验），
+这是连自签 trojan/tls 服务端的前提。
+
+测例 `rx-client-trojan-to-go.json`（25449）→ 官方 trojan 服务端（24660，自签证书）：
+200 / 27 B。trojan **入站**还没做（需要先实现按配置加载服务端证书并签 CertificateVerify，
+属于下一步）。
