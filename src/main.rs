@@ -650,8 +650,31 @@ fn ws_cfg_from(w: Option<&config::WsSettings>) -> ws::WsConfig {
 // maxConnections, hMaxRequestTimes, hMaxReusableSecs).
 // ---------------------------------------------------------------------------
 
+enum XmuxConn {
+    H2(std::sync::Arc<http2::H2Conn>),
+    H3(std::sync::Arc<http3::H3Conn>),
+}
+
+impl XmuxConn {
+    fn alive(&self) -> bool {
+        match self {
+            XmuxConn::H2(c) => c.alive(),
+            XmuxConn::H3(c) => c.alive(),
+        }
+    }
+
+    async fn open(&self, xcfg: &xhttp::XhttpConfig, mode: &str, session: &str) -> io::Result<xhttp::XhttpStream> {
+        match (self, mode) {
+            (XmuxConn::H2(c), "packet-up") => c.open_packet_up(xcfg, session),
+            (XmuxConn::H2(c), _) => c.open_stream_one(xcfg),
+            (XmuxConn::H3(c), "packet-up") => c.open_packet_up(xcfg, session).await,
+            (XmuxConn::H3(c), _) => c.open_stream_one(xcfg).await,
+        }
+    }
+}
+
 struct XmuxEntry {
-    conn: std::sync::Arc<http2::H2Conn>,
+    conn: XmuxConn,
     active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     created: std::time::Instant,
@@ -676,9 +699,13 @@ async fn xmux_create_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
         .await;
-    std::sync::Arc::clone(map.entry(key.to_string()).or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-)}
+    std::sync::Arc::clone(
+        map.entry(key.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
 
+/// How a fresh pooled connection is established.
 fn tls_server_name(server: &str, ss: &StreamSettings) -> String {
     ss.reality_settings
         .as_ref()
@@ -710,7 +737,10 @@ async fn dial_h2_conn(server: &str, ss: &StreamSettings) -> io::Result<std::sync
                 tls13::connect(
                     tcp,
                     &server_name,
-                    Some(tls13::RealityClient { server_pub: pubkey, short_id }),
+                    Some(tls13::RealityClient {
+                        server_pub: pubkey,
+                        short_id,
+                    }),
                 )
                 .await?,
             )
@@ -727,67 +757,73 @@ async fn dial_h2_conn(server: &str, ss: &StreamSettings) -> io::Result<std::sync
     http2::H2Conn::handshake(stream).await.map(std::sync::Arc::new)
 }
 
-/// Open one h2 tunnel, reusing a pooled session when the `xmux` limits allow it.
-async fn open_xhttp_h2_xmux(
-    server: &str,
-    ss: &StreamSettings,
+enum DialSpec<'a> {
+    H2 {
+        server: &'a str,
+        ss: &'a StreamSettings,
+    },
+    H3 {
+        addr: std::net::SocketAddr,
+        server_name: &'a str,
+        pin: Option<&'a str>,
+    },
+}
+
+impl<'a> DialSpec<'a> {
+    async fn dial(&self) -> io::Result<XmuxConn> {
+        match self {
+            DialSpec::H2 { server, ss } => Ok(XmuxConn::H2(dial_h2_conn(server, ss).await?)),
+            DialSpec::H3 { addr, server_name, pin } => Ok(XmuxConn::H3(
+                http3::H3Conn::handshake(*addr, server_name, *pin).await?,
+            )),
+        }
+    }
+}
+
+async fn open_xmux(
+    key: String,
+    spec: DialSpec<'_>,
+    xm: &crate::config::XmuxSettings,
     xcfg: &xhttp::XhttpConfig,
     mode: &str,
     session: &str,
 ) -> io::Result<Transport> {
     use std::sync::atomic::Ordering;
-    let xm = ss
-        .xhttp_settings
-        .as_ref()
-        .and_then(|x| x.xmux.clone())
-        .unwrap_or_default();
     let max_concurrency = xm.max_concurrency.unwrap_or(16) as usize;
     let max_connections = xm.max_connections.unwrap_or(0) as usize;
     let max_requests = xm.h_max_request_times.unwrap_or(600) as usize;
     let max_age = std::time::Duration::from_secs(xm.h_max_reusable_secs.unwrap_or(1800));
-    let key = format!("{server}|{mode}|{:?}", ss);
 
-    let picked: Option<std::sync::Arc<XmuxEntry>> = {
+    let usable = |e: &std::sync::Arc<XmuxEntry>| {
+        e.conn.alive()
+            && e.active.load(Ordering::SeqCst) < max_concurrency
+            && (max_requests == 0 || e.requests.load(Ordering::SeqCst) < max_requests)
+            && e.created.elapsed() < max_age
+    };
+
+    let picked = {
         let pool = xmux_pool().lock().await;
-        pool.get(&key).and_then(|list| {
-            list.iter()
-                .find(|e| {
-                    e.conn.alive()
-                        && e.active.load(Ordering::SeqCst) < max_concurrency
-                        && (max_requests == 0 || e.requests.load(Ordering::SeqCst) < max_requests)
-                        && e.created.elapsed() < max_age
-                })
-                .cloned()
-        })
+        pool.get(&key).and_then(|list| list.iter().find(|e| usable(e)).cloned())
     };
 
     let entry = match picked {
         Some(e) => {
             if std::env::var_os("RXRAY_DBG").is_some() {
-                eprintln!(
-                    "xmux: reuse h2 session (active={}/{max_concurrency})",
-                    e.active.load(Ordering::SeqCst)
-                );
+                eprintln!("xmux: reuse session (active={}/{max_concurrency})", e.active.load(Ordering::SeqCst));
             }
             e
         }
         None => {
-            // One creator at a time per key; the others re-check the pool afterwards.
             let create_guard = xmux_create_lock(&key).await;
             let _held = create_guard.lock().await;
             {
                 let pool = xmux_pool().lock().await;
                 if let Some(list) = pool.get(&key) {
-                    if let Some(e) = list.iter().find(|e| {
-                        e.conn.alive()
-                            && e.active.load(Ordering::SeqCst) < max_concurrency
-                            && (max_requests == 0 || e.requests.load(Ordering::SeqCst) < max_requests)
-                            && e.created.elapsed() < max_age
-                    }) {
+                    if let Some(e) = list.iter().find(|e| usable(e)) {
                         if std::env::var_os("RXRAY_DBG").is_some() {
-                            eprintln!("xmux: reuse h2 session (after create lock)");
+                            eprintln!("xmux: reuse session (after create lock)");
                         }
-                        return finish_xmux_tunnel(e, xcfg, mode, session);
+                        return finish_xmux_tunnel(&e, xcfg, mode, session).await;
                     }
                 }
             }
@@ -797,17 +833,16 @@ async fn open_xhttp_h2_xmux(
                 .map(|list| max_connections > 0 && list.len() >= max_connections)
                 .unwrap_or(false);
             if full {
-                // Every connection is at its stream limit: fall back to the least loaded one.
                 let e = pool
                     .get(&key)
                     .and_then(|list| list.iter().min_by_key(|e| e.active.load(Ordering::SeqCst)).cloned())
                     .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "xmux: empty pool"))?;
-                return finish_xmux_tunnel(&e, xcfg, mode, session);
+                return finish_xmux_tunnel(&e, xcfg, mode, session).await;
             }
             drop(pool);
-            let conn = dial_h2_conn(server, ss).await?;
+            let conn = spec.dial().await?;
             if std::env::var_os("RXRAY_DBG").is_some() {
-                eprintln!("xmux: new h2 session");
+                eprintln!("xmux: new session");
             }
             let entry = std::sync::Arc::new(XmuxEntry {
                 conn,
@@ -823,24 +858,64 @@ async fn open_xhttp_h2_xmux(
         }
     };
 
-    finish_xmux_tunnel(&entry, xcfg, mode, session)
+    finish_xmux_tunnel(&entry, xcfg, mode, session).await
 }
 
-fn finish_xmux_tunnel(
+async fn finish_xmux_tunnel(
     entry: &std::sync::Arc<XmuxEntry>,
     xcfg: &xhttp::XhttpConfig,
     mode: &str,
     session: &str,
 ) -> io::Result<Transport> {
     use std::sync::atomic::Ordering;
-    let stream = if mode == "packet-up" {
-        entry.conn.open_packet_up(xcfg, session)?
-    } else {
-        entry.conn.open_stream_one(xcfg)?
-    };
+    let stream = entry.conn.open(xcfg, mode, session).await?;
     entry.active.fetch_add(1, Ordering::SeqCst);
     entry.requests.fetch_add(1, Ordering::SeqCst);
-    Ok(Transport::H2(Box::new(stream.with_pool_slot(std::sync::Arc::clone(&entry.active)))))
+    // The slot is released when this tunnel's stream is dropped.
+    let slot = std::sync::Arc::clone(&entry.active);
+    Ok(Transport::H2(Box::new(stream.with_pool_slot(slot))))
+}
+
+async fn open_xhttp_h2_xmux(
+    server: &str,
+    ss: &StreamSettings,
+    xcfg: &xhttp::XhttpConfig,
+    mode: &str,
+    session: &str,
+) -> io::Result<Transport> {
+    let xm = ss
+        .xhttp_settings
+        .as_ref()
+        .and_then(|x| x.xmux.clone())
+        .unwrap_or_default();
+    let key = format!("h2|{server}|{mode}|{:?}", ss);
+    open_xmux(key, DialSpec::H2 { server, ss }, &xm, xcfg, mode, session).await
+}
+
+async fn open_xhttp_h3_xmux(
+    addr: std::net::SocketAddr,
+    server_name: &str,
+    pin: Option<&str>,
+    ss: &StreamSettings,
+    xcfg: &xhttp::XhttpConfig,
+    mode: &str,
+    session: &str,
+) -> io::Result<Transport> {
+    let xm = ss
+        .xhttp_settings
+        .as_ref()
+        .and_then(|x| x.xmux.clone())
+        .unwrap_or_default();
+    let key = format!("h3|{addr}|{server_name}|{mode}|{:?}", ss);
+    open_xmux(
+        key,
+        DialSpec::H3 { addr, server_name, pin },
+        &xm,
+        xcfg,
+        mode,
+        session,
+    )
+    .await
 }
 
 async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transport> {
@@ -902,6 +977,11 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
             .as_ref()
             .and_then(|t| t.pinned_peer_cert_sha256.clone());
         let session = xhttp::random_session();
+        let h3_xmux = ss.xhttp_settings.as_ref().and_then(|x| x.xmux.as_ref()).is_some()
+            && matches!(mode.as_str(), "stream-one" | "packet-up");
+        if h3_xmux {
+            return open_xhttp_h3_xmux(addr, &server_name, pin.as_deref(), ss, &xcfg, &mode, &session).await;
+        }
         let s3 = match mode.as_str() {
             "packet-up" => {
                 http3::connect_packet_up(addr, &server_name, &xcfg, &session, pin.as_deref()).await?
