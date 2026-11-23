@@ -242,6 +242,8 @@ struct ProxyOut {
     ss_server: Option<(String, SsMethod, String)>,
     /// Set for vmess outbounds: the body security byte (0 none / 1 aes-128-gcm / 3 chacha20-poly1305).
     vmess_security: Option<u8>,
+    /// vmess `experiments` (official `TestsEnabled`), e.g. `AuthenticatedLength`.
+    vmess_experiments: Option<String>,
 }
 
 /// Keeps the balancer's `leastLoad` accounting honest for a tunnel's lifetime.
@@ -429,7 +431,15 @@ async fn run() -> Result<(), String> {
             ));
         }
         let mut vmess_security = None;
+        let mut vmess_experiments: Option<String> = None;
         if is_vmess {
+            vmess_experiments = ob
+                .settings
+                .as_ref()
+                .and_then(|s| s.vnext.as_ref())
+                .and_then(|l| l.first())
+                .and_then(|v| v.users.first())
+                .and_then(|u| u.experiments.clone());
             let security = ob
                 .settings
                 .as_ref()
@@ -495,6 +505,7 @@ async fn run() -> Result<(), String> {
             trojan_password,
             ss_server,
             vmess_security,
+            vmess_experiments,
         }));
     }
     // A config without vless outbounds is still valid (freedom-only, e.g. a
@@ -834,6 +845,7 @@ mod client_tests {
             trojan_password: None,
             ss_server: None,
             vmess_security: None,
+            vmess_experiments: None,
         };
         assert_eq!(out.pick().server, "a:1");
         assert_eq!(out.pick().server, "b:2");
@@ -1049,6 +1061,7 @@ async fn dispatch_stream<C>(
                 p.trojan_password.clone(),
                 p.ss_server.clone(),
                 p.vmess_security,
+                p.vmess_experiments.clone(),
             )
             .await
         }
@@ -2154,6 +2167,7 @@ async fn mux_acquire_vmess(
     uuid: &[u8; 16],
     ss: &StreamSettings,
     security: u8,
+    experiments: Option<String>,
     concurrency: usize,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
     const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
@@ -2178,9 +2192,7 @@ async fn mux_acquire_vmess(
 
     let mut stream = open_transport(server, ss).await?;
     let cmd_key = crate::vmess::cmd_key(uuid);
-    let option = crate::vmess::OPT_CHUNK_STREAM
-        | crate::vmess::OPT_CHUNK_MASKING
-        | if security == crate::vmess::SEC_NONE { 0 } else { crate::vmess::OPT_GLOBAL_PADDING };
+    let option = crate::vmess::body_option(security, experiments.as_deref());
     let keys = crate::vmess::client_handshake(
         &mut stream,
         &cmd_key,
@@ -2211,6 +2223,7 @@ async fn handle_udp(
     flow: &str,
     ss: Option<StreamSettings>,
     vmess_security: Option<u8>,
+    vmess_experiments: Option<String>,
     ss_server: Option<(String, SsMethod, String)>,
     inbound_tag: &str,
     outbound_tag: &str,
@@ -2319,7 +2332,8 @@ async fn handle_udp(
                                 server,
                                 &ss,
                                 uuid,
-                                sec,
+                sec,
+                vmess_experiments.clone(),
                                 &host,
                                 port,
                                 socket.clone(),
@@ -2366,6 +2380,7 @@ async fn spawn_vmess_udp_client(
     ss: &StreamSettings,
     uuid: &[u8; 16],
     security: u8,
+    experiments: Option<String>,
     host: &str,
     port: u16,
     socket: std::sync::Arc<tokio::net::UdpSocket>,
@@ -2377,9 +2392,7 @@ async fn spawn_vmess_udp_client(
 ) -> io::Result<udp::Client> {
     let mut st = open_transport(server, ss).await?;
     let key = crate::vmess::cmd_key(uuid);
-    let option = crate::vmess::OPT_CHUNK_STREAM
-        | crate::vmess::OPT_CHUNK_MASKING
-        | if security == crate::vmess::SEC_NONE { 0 } else { crate::vmess::OPT_GLOBAL_PADDING };
+    let option = crate::vmess::body_option(security, experiments.as_deref());
     let keys = crate::vmess::client_handshake(
         &mut st,
         &key,
@@ -2415,10 +2428,12 @@ async fn spawn_vmess_udp_client(
             if crate::vmess::read_response_header(&mut rd, &keys).await.is_err() {
                 return;
             }
-            let mut reader = match crate::vmess::BodyReader::new(
+            let mut reader = match crate::vmess::BodyReader::new_with_len(
                 security,
                 &keys.response_body_key,
                 &keys.response_body_iv,
+                &keys.body_key,
+                &keys.body_iv,
                 option,
             ) {
                 Ok(r) => r,
@@ -2805,6 +2820,7 @@ impl Ctx {
                             &chosen.flow,
                             p.ss.clone(),
                             p.vmess_security,
+                            p.vmess_experiments.clone(),
                             p.ss_server.clone(),
                             &inbound_tag,
                             &p.tag,
@@ -2827,6 +2843,7 @@ impl Ctx {
                             p.trojan_password.clone(),
                             p.ss_server.clone(),
                             p.vmess_security,
+                            p.vmess_experiments.clone(),
                         )
                         .await
                     }
@@ -3029,6 +3046,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     trojan_password: Option<String>,
     ss_server: Option<(String, SsMethod, String)>,
     vmess_security: Option<u8>,
+    vmess_experiments: Option<String>,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         network: Some("tcp".into()),
@@ -3046,7 +3064,9 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     if mux_enabled {
         // xray's mux: one worker connection carries up to `concurrency` sessions.
         let worker = match vmess_security {
-            Some(security) => mux_acquire_vmess(server, uuid, &ss, security, mux_concurrency).await?,
+            Some(security) => {
+            mux_acquire_vmess(server, uuid, &ss, security, vmess_experiments.clone(), mux_concurrency).await?
+        },
             None => mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency).await?,
         };
         let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;
@@ -3064,9 +3084,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("vmess: {server} timed out")))??;
         let key = crate::vmess::cmd_key(uuid);
-        let option = crate::vmess::OPT_CHUNK_STREAM
-            | crate::vmess::OPT_CHUNK_MASKING
-            | if security == crate::vmess::SEC_NONE { 0 } else { crate::vmess::OPT_GLOBAL_PADDING };
+        let option = crate::vmess::body_option(security, vmess_experiments.as_deref());
         let keys =
             crate::vmess::client_handshake(
                 &mut tcp,
@@ -3092,7 +3110,14 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 
         let mut up_writer = crate::vmess::BodyWriter::new(security, &keys.body_key, &keys.body_iv, option)?;
         let mut down_reader =
-            crate::vmess::BodyReader::new(security, &keys.response_body_key, &keys.response_body_iv, option)?;
+            crate::vmess::BodyReader::new_with_len(
+                security,
+                &keys.response_body_key,
+                &keys.response_body_iv,
+                &keys.body_key,
+                &keys.body_iv,
+                option,
+            )?;
         let (mut cr, mut cw) = tokio::io::split(&mut *client);
         let (mut sr, mut sw) = tokio::io::split(tcp);
         let up = async move {

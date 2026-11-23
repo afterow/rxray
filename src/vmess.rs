@@ -719,11 +719,26 @@ pub struct BodyWriter {
 
 impl BodyWriter {
     pub fn new(security: u8, key: &[u8; 16], iv: &[u8; 16], option: u8) -> io::Result<Self> {
+        Self::new_with_len(security, key, iv, key, iv, option)
+    }
+
+    /// The response direction authenticates its chunk lengths with the
+    /// **request** body key/IV (official `DecodeResponseBody` /
+    /// `EncodeResponseBody` derive `KDF16(requestBodyKey, "auth_len")`), so the
+    /// length key must be passed in explicitly.
+    pub fn new_with_len(
+        security: u8,
+        key: &[u8; 16],
+        iv: &[u8; 16],
+        len_key: &[u8; 16],
+        len_iv: &[u8; 16],
+        option: u8,
+    ) -> io::Result<Self> {
         let chunk_stream = option & OPT_CHUNK_STREAM != 0;
         let cipher = sec_cipher(security, key)?;
         let auth_len = option & OPT_AUTH_LEN != 0 && cipher.is_some();
         let len_cipher = if auth_len {
-            let k = kdf16(key, &[b"auth_len"]);
+            let k = kdf16(len_key, &[b"auth_len"]);
             Some(if security == SEC_CHACHA20 {
                 AeadCipher::chacha20_poly1305(&chacha_key(&k))?
             } else {
@@ -741,7 +756,7 @@ impl BodyWriter {
             cipher,
             len_cipher,
             nonce: ChunkNonce::new(iv),
-            len_nonce: ChunkNonce::new(iv),
+            len_nonce: ChunkNonce::new(len_iv),
         })
     }
 
@@ -814,7 +829,21 @@ pub struct BodyReader {
 
 impl BodyReader {
     pub fn new(security: u8, key: &[u8; 16], iv: &[u8; 16], option: u8) -> io::Result<Self> {
-        let w = BodyWriter::new(security, key, iv, option)?;
+        Self::new_with_len(security, key, iv, key, iv, option)
+    }
+
+    /// See [`BodyWriter::new_with_len`]: the response reader uses the request
+    /// body key/IV for the authenticated length while decrypting the body with
+    /// the response keys.
+    pub fn new_with_len(
+        security: u8,
+        key: &[u8; 16],
+        iv: &[u8; 16],
+        len_key: &[u8; 16],
+        len_iv: &[u8; 16],
+        option: u8,
+    ) -> io::Result<Self> {
+        let w = BodyWriter::new_with_len(security, key, iv, len_key, len_iv, option)?;
         Ok(BodyReader {
             chunk_stream: w.chunk_stream,
             plain: w.plain,
@@ -824,7 +853,7 @@ impl BodyReader {
             cipher: w.cipher,
             len_cipher: w.len_cipher,
             nonce: ChunkNonce::new(iv),
-            len_nonce: ChunkNonce::new(iv),
+            len_nonce: ChunkNonce::new(len_iv),
             done: false,
         })
     }
@@ -901,6 +930,19 @@ impl BodyReader {
         out.extend_from_slice(&body);
         Ok(true)
     }
+}
+
+/// Request option byte for a client session. `AuthenticatedLength` comes from
+/// the user's `experiments` string, mirroring official `TestsEnabled`.
+pub fn body_option(security: u8, experiments: Option<&str>) -> u8 {
+    let mut option = OPT_CHUNK_STREAM | OPT_CHUNK_MASKING;
+    if security != SEC_NONE {
+        option |= OPT_GLOBAL_PADDING;
+    }
+    if experiments.map(|e| e.contains("AuthenticatedLength")).unwrap_or(false) {
+        option |= OPT_AUTH_LEN;
+    }
+    option
 }
 
 /// Client-side handshake: writes the request header and returns session keys.
@@ -1005,6 +1047,35 @@ mod tests {
         let id = create_auth_id(&key, 1_700_000_000);
         let (t, _) = decode_auth_id(&key, &id).expect("decodes");
         assert_eq!(t, 1_700_000_000);
+    }
+
+
+    #[test]
+    fn authenticated_length_option_flags() {
+        let key = [3u8; 16];
+        let iv = [4u8; 16];
+        let opt = body_option(SEC_AES128_GCM, Some("AuthenticatedLength"));
+        assert_ne!(opt & OPT_AUTH_LEN, 0);
+        assert_ne!(opt & OPT_CHUNK_STREAM, 0);
+        assert_ne!(opt & OPT_CHUNK_MASKING, 0);
+        assert_ne!(opt & OPT_GLOBAL_PADDING, 0);
+        let w = BodyWriter::new(SEC_AES128_GCM, &key, &iv, opt).expect("writer");
+        assert!(w.auth_len && w.len_cipher.is_some());
+        // The AEAD length key must differ from the body key derivation.
+        let r = BodyReader::new(SEC_AES128_GCM, &key, &iv, opt).expect("reader");
+        assert!(r.auth_len);
+        // Other experiments must not switch the length path on.
+        let plain_opt = body_option(SEC_AES128_GCM, Some("NoTerminationSignal"));
+        assert_eq!(plain_opt & OPT_AUTH_LEN, 0);
+        assert!(!BodyWriter::new(SEC_AES128_GCM, &key, &iv, plain_opt)
+            .unwrap()
+            .auth_len);
+        // The bit is still advertised with `none` (official sets it from the
+        // account), but both sides fall back to the plain length path because
+        // the AEAD length cipher is only wired for AEAD securities.
+        let none_opt = body_option(SEC_NONE, Some("AuthenticatedLength"));
+        assert_ne!(none_opt & OPT_AUTH_LEN, 0);
+        assert!(!BodyWriter::new(SEC_NONE, &key, &iv, none_opt).unwrap().auth_len);
     }
 
     #[test]

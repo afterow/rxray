@@ -283,6 +283,9 @@ pub struct User {
     #[serde(default, rename = "alterId")]
     #[allow(dead_code)]
     pub alter_id: Option<u32>,
+    /// vmess `experiments` (official `TestsEnabled`): `AuthenticatedLength` etc.
+    #[serde(default)]
+    pub experiments: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
