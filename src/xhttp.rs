@@ -65,6 +65,16 @@ pub struct XhttpConfig {
     /// `scMinPostsIntervalMs` normalized to 30 ms when unset
     pub min_interval_from: i32,
     pub min_interval_to: i32,
+    /// `serverMaxHeaderBytes`: cap on the request line + header block a server
+    /// accepts. 0 means the official default (4096).
+    pub server_max_header_bytes: usize,
+    /// `scMaxBufferedPosts`: how many uplinks the client may queue ahead of the
+    /// socket before `poll_write` applies back-pressure. 0 means 30.
+    pub max_buffered_posts: usize,
+    /// `scStreamUpServerSecs`: server-side uplink idle window (seconds). 0/0
+    /// means the official default range 20-80; the lower bound is enforced.
+    pub stream_up_secs_from: i32,
+    pub stream_up_secs_to: i32,
 }
 
 /// A concrete xhttp request target: path plus the query/header/cookie carry-ons
@@ -152,6 +162,32 @@ impl XhttpConfig {
 
     pub fn grpc_content_type(&self) -> bool {
         !self.no_grpc_header
+    }
+
+    /// `serverMaxHeaderBytes`: request line + header block budget, default 4096.
+    pub fn header_budget(&self) -> usize {
+        if self.server_max_header_bytes == 0 {
+            4096
+        } else {
+            self.server_max_header_bytes
+        }
+    }
+
+    /// `scMaxBufferedPosts`: uplink chunks queued ahead of the socket, default 30.
+    pub fn buffered_posts(&self) -> usize {
+        if self.max_buffered_posts == 0 {
+            30
+        } else {
+            self.max_buffered_posts
+        }
+    }
+
+    /// `scStreamUpServerSecs`: idle window for the server-side uplink, default 20-80.
+    pub fn stream_up_idle(&self) -> std::time::Duration {
+        let from = if self.stream_up_secs_from <= 0 { 20 } else { self.stream_up_secs_from };
+        let to = if self.stream_up_secs_to <= 0 { 80 } else { self.stream_up_secs_to };
+        let secs = from.min(to).clamp(1, 3600) as u64;
+        std::time::Duration::from_secs(secs)
     }
 
     pub fn stream_one(&self) -> bool {
@@ -643,6 +679,56 @@ pub struct XhttpStream {
     _guard: Option<tokio::task::JoinHandle<()>>,
     /// Client side xmux: counts this tunnel as active on the shared h2 session.
     pool_slot: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// Client side `scMaxBufferedPosts`: one slot per uplink chunk that may be
+    /// queued ahead of the socket. `poll_write` claims a slot, the writer task
+    /// releases it once the chunk hits the wire.
+    flow: Option<std::sync::Arc<BufferedPosts>>,
+}
+
+/// Slots for `scMaxBufferedPosts`; a plain counter rather than a semaphore so
+/// `poll_write` can claim one synchronously and park the task when full.
+#[derive(Debug)]
+pub struct BufferedPosts {
+    cap: usize,
+    queued: std::sync::atomic::AtomicUsize,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+
+impl BufferedPosts {
+    pub fn new(cap: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(BufferedPosts {
+            cap: cap.max(1),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+            waker: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Claim one slot without blocking; false means the buffer is full.
+    fn try_acquire(&self) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        loop {
+            let cur = self.queued.load(Relaxed);
+            if cur >= self.cap {
+                return false;
+            }
+            if self.queued.compare_exchange(cur, cur + 1, AcqRel, Relaxed).is_ok() {
+                return true;
+            }
+        }
+    }
+
+    /// Give the slot back after the chunk reached the socket.
+    fn release(&self) {
+        use std::sync::atomic::Ordering::AcqRel;
+        self.queued.fetch_sub(1, AcqRel);
+        if let Some(w) = self.waker.lock().unwrap().take() {
+            w.wake();
+        }
+    }
+
+    fn park(&self, cx: &mut Context<'_>) {
+        *self.waker.lock().unwrap() = Some(cx.waker().clone());
+    }
 }
 
 impl XhttpStream {
@@ -651,7 +737,7 @@ impl XhttpStream {
         rx: UnboundedReceiver<Vec<u8>>,
         guard: Option<tokio::task::JoinHandle<()>>,
     ) -> Self {
-        XhttpStream { tx, rx, pending: None, _guard: guard, pool_slot: None }
+        XhttpStream { tx, rx, pending: None, _guard: guard, pool_slot: None, flow: None }
     }
 
     /// Attribute this tunnel to a shared xmux connection slot.
@@ -702,8 +788,19 @@ impl AsyncRead for XhttpStream {
 }
 
 impl AsyncWrite for XhttpStream {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        match self.tx.as_ref() {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let mut my = self;
+        // `scMaxBufferedPosts`: back-pressure before the chunk enters the queue.
+        if let Some(flow) = my.flow.clone() {
+            if !flow.try_acquire() {
+                flow.park(cx);
+                // Re-check after parking so a slot released in between is not lost.
+                if !flow.try_acquire() {
+                    return Poll::Pending;
+                }
+            }
+        }
+        match my.tx.as_ref() {
             Some(tx) => match tx.send(buf.to_vec()) {
                 Ok(()) => Poll::Ready(Ok(buf.len())),
                 Err(_) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "xhttp: uplink closed"))),
@@ -842,15 +939,26 @@ where
         }
     });
 
-    Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: None, pool_slot: None })
+    Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: None, pool_slot: None, flow: None })
 }
 
 pub async fn accept<S>(stream: S) -> io::Result<XhttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    accept_cfg(stream, &XhttpConfig::default()).await
+}
+
+/// Server side of `stream-one`: reads one chunked POST and streams both ways.
+/// `cfg` supplies `serverMaxHeaderBytes` and `scStreamUpServerSecs`.
+pub async fn accept_cfg<S>(stream: S, cfg: &XhttpConfig) -> io::Result<XhttpStream>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let budget = cfg.header_budget();
     let (mut rd, mut wr) = tokio::io::split(stream);
     let request_line = read_line(&mut rd).await?;
+    let mut used = request_line.len() + 2;
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
@@ -860,6 +968,16 @@ where
     let mut chunked = false;
     loop {
         let line = read_line(&mut rd).await?;
+        used += line.len() + 2;
+        if used > budget {
+            let _ = wr
+                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("xhttp: headers exceed serverMaxHeaderBytes ({budget})"),
+            ));
+        }
         if line.is_empty() {
             break;
         }
@@ -883,9 +1001,15 @@ where
 
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+    // `scStreamUpServerSecs`: drop the uplink once it goes idle that long.
+    let idle = cfg.stream_up_idle();
     let reader = tokio::spawn(async move {
         loop {
-            match read_chunk(&mut rd).await {
+            let next = match tokio::time::timeout(idle, read_chunk(&mut rd)).await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            match next {
                 Ok(Some(data)) => {
                     if down_tx.send(data).is_err() {
                         break;
@@ -909,7 +1033,7 @@ where
         let _ = reader.await;
     });
 
-    Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: Some(writer), pool_slot: None })
+    Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: Some(writer), pool_slot: None, flow: None })
 }
 
 
@@ -976,6 +1100,9 @@ where
     let cfg_for_task = cfg.clone();
     let session_for_task = session.to_string();
     let server = server.to_string();
+    // `scMaxBufferedPosts` applies here too: one slot per queued chunk.
+    let flow = BufferedPosts::new(cfg.buffered_posts());
+    let flow_w = flow.clone();
     tokio::spawn(async move {
         let mut seq = 0u64;
         let max = cfg_for_task.max_post_bytes();
@@ -990,6 +1117,7 @@ where
                     tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
                 }
             }
+            flow_w.release();
         }
     });
 
@@ -999,6 +1127,7 @@ where
         pending: None,
         _guard: Some(reader),
         pool_slot: None,
+        flow: Some(flow),
     })
 }
 
@@ -1071,12 +1200,18 @@ where
     wr.flush().await?;
 
     // Response head is only flushed once the first body chunk arrives.
+    // `scMaxBufferedPosts` bounds how many chunks may sit between the caller and
+    // the socket: each accepted chunk burns one permit, each written chunk
+    // returns it.
+    let flow = BufferedPosts::new(cfg.buffered_posts());
+    let flow_w = flow.clone();
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         while let Some(chunk) = up_rx.recv().await {
             if write_chunk(&mut wr, &chunk).await.is_err() {
                 return;
             }
+            flow_w.release();
         }
         let _ = finish_body(&mut wr).await;
     });
@@ -1096,6 +1231,7 @@ where
         pending: None,
         _guard: Some(reader),
         pool_slot: None,
+        flow: Some(flow),
     })
 }
 
@@ -1158,8 +1294,10 @@ impl XhttpHub {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let budget = self.cfg.header_budget();
         let (mut rd, mut wr) = tokio::io::split(stream);
         let request_line = read_line(&mut rd).await?;
+        let mut used = request_line.len() + 2;
         let mut parts = request_line.split_whitespace();
         let method = parts.next().unwrap_or("").to_string();
         let target = parts.next().unwrap_or("").to_string();
@@ -1167,6 +1305,18 @@ impl XhttpHub {
         let mut headers: HashMap<String, String> = HashMap::new();
         loop {
             let line = read_line(&mut rd).await?;
+            used += line.len() + 2;
+            if used > budget {
+                wr.write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+                wr.flush().await?;
+                if std::env::var_os("RXRAY_DBG").is_some() {
+                    eprintln!("XDBG srv reject: {used} > serverMaxHeaderBytes {budget}");
+                }
+                return Ok(None);
+            }
             if line.is_empty() {
                 break;
             }
@@ -1237,9 +1387,15 @@ impl XhttpHub {
             wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
             wr.flush().await?;
             let up_tx = sess.up_tx.clone();
+            // `scStreamUpServerSecs`: close the uplink after that much silence.
+            let idle = self.cfg.stream_up_idle();
             tokio::spawn(async move {
                 loop {
-                    match read_chunk(&mut rd).await {
+                    let next = match tokio::time::timeout(idle, read_chunk(&mut rd)).await {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    };
+                    match next {
                         Ok(Some(data)) => {
                             if up_tx.send(data).is_err() {
                                 break;
@@ -1286,6 +1442,7 @@ impl XhttpHub {
                 pending: None,
                 _guard: Some(writer),
                 pool_slot: None,
+                flow: None,
             }));
         }
 
@@ -1447,5 +1604,77 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = c.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"echo:hello");
+    }
+
+    #[test]
+    fn buffered_posts_caps_queue() {
+        let f = BufferedPosts::new(2);
+        assert!(f.try_acquire());
+        assert!(f.try_acquire());
+        assert!(!f.try_acquire(), "third chunk must wait");
+        f.release();
+        assert!(f.try_acquire(), "slot is reusable after the writer drains");
+    }
+
+    #[tokio::test]
+    async fn server_max_header_bytes_rejects_oversized_head() {
+        let cfg = XhttpConfig { path: "/x".into(), server_max_header_bytes: 64, ..Default::default() };
+        let (a, mut cli) = tokio::io::duplex(4096);
+        let hub = std::sync::Arc::new(XhttpHub::new(cfg));
+        tokio::spawn(async move {
+            let _ = hub.handle(a).await;
+        });
+        let big = format!("X-Big: {}\r\n", "a".repeat(200));
+        let req = format!("POST /x/abc HTTP/1.1\r\nHost: h\r\n{big}Transfer-Encoding: chunked\r\n\r\n");
+        cli.write_all(req.as_bytes()).await.unwrap();
+        cli.flush().await.unwrap();
+        let mut out = [0u8; 256];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), cli.read(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        let s = String::from_utf8_lossy(&out[..n]);
+        assert!(s.starts_with("HTTP/1.1 431"), "expected 431, got {s}");
+    }
+
+    #[tokio::test]
+    async fn accept_cfg_rejects_oversized_head() {
+        let cfg = XhttpConfig { server_max_header_bytes: 64, ..Default::default() };
+        let (a, mut cli) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move { accept_cfg(a, &cfg).await });
+        let big = format!("X-Big: {}\r\n", "a".repeat(200));
+        let req = format!("POST /x HTTP/1.1\r\nHost: h\r\n{big}Transfer-Encoding: chunked\r\n\r\n");
+        cli.write_all(req.as_bytes()).await.unwrap();
+        cli.flush().await.unwrap();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.is_err(), "accept_cfg must fail past serverMaxHeaderBytes");
+    }
+
+    #[tokio::test]
+    async fn stream_up_idle_closes_uplink() {
+        let cfg = XhttpConfig { path: "/x".into(), stream_up_secs_from: 1, stream_up_secs_to: 1, ..Default::default() };
+        let (a, mut cli) = tokio::io::duplex(16384);
+        let task = tokio::spawn(async move { accept_cfg(a, &cfg).await.unwrap() });
+        cli.write_all(b"POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+        cli.flush().await.unwrap();
+        let mut s = task.await.unwrap();
+        cli.write_all(b"3\r\nabc\r\n").await.unwrap();
+        cli.flush().await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(1), s.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"abc");
+        // No further chunks: the 1s `scStreamUpServerSecs` window must end the uplink.
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        let n2 = tokio::time::timeout(std::time::Duration::from_secs(1), s.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n2, 0, "uplink should be closed by scStreamUpServerSecs");
     }
 }

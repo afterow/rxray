@@ -1376,6 +1376,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         let params = params.clone();
         let users = users.clone();
         let xhttp_hub = xhttp_hub.clone();
+        let xhttp_cfg = xhttp_cfg.clone();
         let fallbacks = fallbacks.clone();
         tokio::spawn(async move {
             if params.plain {
@@ -1408,7 +1409,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         }
                         return;
                     }
-                    let accepted = xhttp::accept(socket).await;
+                    let accepted = xhttp::accept_cfg(socket, &xhttp_cfg).await;
                     match accepted {
                         Ok(s) => {
                             if let Err(e) = proxy_serve(kind, s, &users).await {
@@ -1513,7 +1514,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         }
                         return;
                     }
-                        let accepted = xhttp::accept(stream).await;
+                        let accepted = xhttp::accept_cfg(stream, &xhttp_cfg).await;
                         match accepted {
                             Ok(s) => {
                                 if let Err(e) = proxy_serve(kind, s, &users).await {
@@ -1616,6 +1617,10 @@ fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
         max_post_to: s.sc_max_each_post_bytes.as_ref().map(|r| r.to).unwrap_or(0),
         min_interval_from: s.sc_min_posts_interval_ms.as_ref().map(|r| r.from).unwrap_or(0),
         min_interval_to: s.sc_min_posts_interval_ms.as_ref().map(|r| r.to).unwrap_or(0),
+        server_max_header_bytes: s.server_max_header_bytes.max(0) as usize,
+        max_buffered_posts: s.sc_max_buffered_posts.max(0) as usize,
+        stream_up_secs_from: s.sc_stream_up_server_secs.as_ref().map(|r| r.from).unwrap_or(0),
+        stream_up_secs_to: s.sc_stream_up_server_secs.as_ref().map(|r| r.to).unwrap_or(0),
     }
 }
 
