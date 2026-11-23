@@ -323,7 +323,13 @@ pub struct RealityClient {
     pub short_id: Vec<u8>,
 }
 
-fn build_client_hello(sni: &str, random: &[u8; 32], eph_pub: &[u8; 32], mlkem_ek: Option<&[u8]>) -> Vec<u8> {
+fn build_client_hello(
+    sni: &str,
+    random: &[u8; 32],
+    eph_pub: &[u8; 32],
+    mlkem_ek: Option<&[u8]>,
+    alpn: &[String],
+) -> Vec<u8> {
     let mut ext = Vec::new();
     {
         let name = sni.as_bytes();
@@ -373,6 +379,19 @@ fn build_client_hello(sni: &str, random: &[u8; 32], eph_pub: &[u8; 32], mlkem_ek
         list.extend_from_slice(&32u16.to_be_bytes());
         list.extend_from_slice(eph_pub);
         ext.extend_from_slice(&51u16.to_be_bytes());
+        ext.extend_from_slice(&((list.len() + 2) as u16).to_be_bytes());
+        ext.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&list);
+    }
+    // ALPN（extension 16）：只在调用方显式要求时发送（masque 走 h2 需要 `h2`）。
+    if !alpn.is_empty() {
+        let mut list = Vec::new();
+        // RFC 7301：ProtocolNameList 总长是 u16，每个 ProtocolName 的长度是 u8。
+        for p in alpn {
+            list.push(p.len() as u8);
+            list.extend_from_slice(p.as_bytes());
+        }
+        ext.extend_from_slice(&16u16.to_be_bytes());
         ext.extend_from_slice(&((list.len() + 2) as u16).to_be_bytes());
         ext.extend_from_slice(&(list.len() as u16).to_be_bytes());
         ext.extend_from_slice(&list);
@@ -559,17 +578,41 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
 }
 
 pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityClient>) -> io::Result<Tls13Stream> {
-    connect_insecure(stream, sni, reality, None, false).await
+    handshake(stream, sni, reality, None, false, &[]).await
+}
+
+/// 带 ALPN 的握手：`alpn` 为空时与 `connect` 完全一致（不下发 extension 16）。
+/// masque 的 HTTP/2 出站走这条路径，`alpn = ["h2"]`。
+pub async fn connect_with_alpn(
+    stream: TcpStream,
+    sni: &str,
+    reality: Option<RealityClient>,
+    pin: Option<[u8; 32]>,
+    insecure: bool,
+    alpn: Vec<String>,
+) -> io::Result<Tls13Stream> {
+    handshake(stream, sni, reality, pin, insecure, &alpn).await
 }
 
 /// `insecure` skips certificate authentication entirely (official `allowInsecure`,
 /// useful for self-signed trojan/tls servers).
 pub async fn connect_insecure(
+    stream: TcpStream,
+    sni: &str,
+    reality: Option<RealityClient>,
+    pin: Option<[u8; 32]>,
+    insecure: bool,
+) -> io::Result<Tls13Stream> {
+    handshake(stream, sni, reality, pin, insecure, &[]).await
+}
+
+async fn handshake(
     mut stream: TcpStream,
     sni: &str,
     reality: Option<RealityClient>,
     pin: Option<[u8; 32]>,
     insecure: bool,
+    alpn: &[String],
 ) -> io::Result<Tls13Stream> {
     let mut insecure = insecure;
     let mut rng = OsRng;
@@ -590,6 +633,7 @@ pub async fn connect_insecure(
         &random,
         eph_pub.as_bytes(),
         if hybrid { Some(mlkem_ek_bytes.as_slice()) } else { None },
+        alpn,
     );
     let mut session_id = [0u8; 32];
     if let Some(ref r) = reality {
@@ -847,3 +891,51 @@ pub async fn connect_insecure(
 // Keep OwnedReadHalf/OwnedWriteHalf referenced for clarity of the split design.
 #[allow(dead_code)]
 type _Halves = (OwnedReadHalf, OwnedWriteHalf);
+
+#[cfg(test)]
+mod alpn_tests {
+    use super::*;
+
+    /// 从 ClientHello 里取出扩展列表（只够测试用：跳过定长头与 SNI 可变部分）。
+    fn extensions(hello: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut off = 4 + 2 + 32 + 1 + hello[4 + 2 + 32] as usize; // 头 + random + session id
+        let suites = u16::from_be_bytes([hello[off], hello[off + 1]]) as usize;
+        off += 2 + suites + 1 + 1; // cipher suites + compression
+        let total = u16::from_be_bytes([hello[off], hello[off + 1]]) as usize;
+        off += 2;
+        let end = off + total;
+        let mut out = Vec::new();
+        while off + 4 <= end {
+            let kind = u16::from_be_bytes([hello[off], hello[off + 1]]);
+            let len = u16::from_be_bytes([hello[off + 2], hello[off + 3]]) as usize;
+            out.push((kind, hello[off + 4..off + 4 + len].to_vec()));
+            off += 4 + len;
+        }
+        out
+    }
+
+    fn hello_with(alpn: &[&str]) -> Vec<u8> {
+        let random = [7u8; 32];
+        let eph = [9u8; 32];
+        build_client_hello("example.com", &random, &eph, None, &alpn.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn no_alpn_extension_by_default() {
+        let hello = hello_with(&[]);
+        assert!(extensions(&hello).iter().all(|(k, _)| *k != 16));
+    }
+
+    #[test]
+    fn alpn_extension_lists_every_protocol() {
+        let hello = hello_with(&["h2", "http/1.1"]);
+        let ext = extensions(&hello);
+        let body = ext.iter().find(|(k, _)| *k == 16).expect("ALPN extension").1.clone();
+        let list_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+        assert_eq!(list_len, body.len() - 2);
+        assert_eq!(body[2], 2);
+        assert_eq!(&body[3..5], b"h2");
+        assert_eq!(body[5], 8);
+        assert_eq!(&body[6..14], b"http/1.1");
+    }
+}
