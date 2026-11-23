@@ -1,42 +1,42 @@
 {
- "inbounds": [
-  {
-   "tag": "socks-in",
-   "protocol": "socks",
-   "listen": "127.0.0.1",
-   "port": 24564,
-   "settings": {
-    "udp": false
-   }
-  }
- ],
- "outbounds": [
-  {
-   "tag": "proxy",
-   "protocol": "vless",
-   "settings": {
-    "vnext": [
-     {
-      "address": "127.0.0.1",
-      "port": 24645,
-      "users": [
-       {
-        "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
-        "encryption": "none"
-       }
-      ]
-     }
-    ]
-   },
-   "streamSettings": {
-    "network": "ws",
-    "wsSettings": {
-     "path": "/ws"
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "protocol": "socks",
+      "listen": "127.0.0.1",
+      "port": 24564,
+      "settings": {
+        "udp": false
+      }
     }
-   }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 24645,
+            "users": [
+              {
+                "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "wsSettings": {
+          "path": "/ws"
+        }
+      }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs"
   }
- ],
- "routing": {
-  "domainStrategy": "AsIs"
- }
 }

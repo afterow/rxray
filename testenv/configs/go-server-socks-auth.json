@@ -1,6 +1,43 @@
 {
-  "log": {"loglevel": "warning"},
-  "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": 24677, "protocol": "socks",
-    "settings": {"accounts": [{"user": "u2", "pass": "p2"}]}}],
-  "outbounds": [{"protocol": "freedom"}]
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 24677,
+      "protocol": "socks",
+      "settings": {
+        "accounts": [
+          {
+            "user": "u2",
+            "pass": "p2"
+          }
+        ]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "settings": {
+        "finalRules": [
+          {
+            "action": "allow",
+            "ip": [
+              "127.0.0.0/8",
+              "10.0.0.0/8",
+              "172.16.0.0/12",
+              "192.168.0.0/16",
+              "169.254.0.0/16",
+              "::1/128",
+              "fc00::/7",
+              "fe80::/10"
+            ]
+          }
+        ]
+      }
+    }
+  ]
 }

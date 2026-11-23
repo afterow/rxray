@@ -2,6 +2,7 @@
 # rxray <-> official Xray interop rig. All probes MUST use --noproxy '*'
 set -u
 cd "$(dirname "$0")"
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY
 IP=$(cat ip.txt); TIP=$(cat vpcip.txt 2>/dev/null || echo "$IP")
 BIN=./bin/xray
 RX=../target/debug/rxray
@@ -17,8 +18,8 @@ stopall() {
 up() {
   stopall
   (nohup python3 -m http.server 39181 --bind 127.0.0.1 -d www >logs/www-39181.log 2>&1 &)
-  (nohup python3 -m http.server 39182 --bind 0.0.0.0 -d www >logs/www-39182.log 2>&1 &)
-  (nohup python3 dns_server.py 15353 "$TIP" >logs/dns-15353.log 2>&1 &)
+  (nohup python3 -m http.server 39182 --bind 127.0.0.1 -d www >logs/www-39182.log 2>&1 &)
+  (nohup python3 dns_server.py 15353 "127.0.0.1" >logs/dns-15353.log 2>&1 &)
   launch go-server-nof    $BIN run -c configs/go-server-nof.json
   launch go-client-nof    $BIN run -c configs/go-client-nof.json
   launch go-server-vision $BIN run -c configs/go-server-vision.json
@@ -244,7 +245,7 @@ case "${1:-}" in
   up) up ;;
   down) stopall ;;
   test5)
-    U5="http://$TIP:39182/"
+    U5="http://127.0.0.1:39182/"
     PX="env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY"
     r=$($PX curl -s --noproxy '' --max-time 12 -x socks5h://127.0.0.1:25545 -o /tmp/s5 -w '%{http_code} %{size_download}' "$U5")
     echo "RX(sockopt/UseIP) $r md5=$(md5sum /tmp/s5 2>/dev/null|cut -c1-8)"
@@ -282,7 +283,7 @@ EOF
     done
     ;;
   test)
-    U="http://$TIP:39182/"
+    U="http://127.0.0.1:39182/"
     base=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY curl -s -o /tmp/base "$U" -w '%{http_code} %{size_download}')
     echo "DIRECT        $base md5=$(md5sum /tmp/base|cut -c1-8)"
     for pair in "GOv->GOv:24444" "GOp->GOp:24549" "RX->GOp:24555" "GOp->RX:24644" "RX->RX:24655" "GOv->RX(vision):24560" "RX->GOv(vision):24561" "GOp->GOp(ws):24446" "RX->GOp(ws):24563" "GOp->RX(ws):24564" "GOp->GOp(hu):24448" "RX->GOp(hu):24565" "GOp->RX(hu):24566" "GOp->GOp(xhttp):24579" "RX->GOp(xhttp):24573" "GOp->RX(xhttp):24574" "GOp->GOp(xhttp/h2):24582" "RX->GOp(xhttp/h2):24580" "GOp->RX(xhttp/h2):24581" "GOp->GOp(xhttp/h3):24583" "RX->GOp(xhttp/h3):24584" "GOp->RX(xhttp/h3):24585" "RX->RX(xhttp/h3):24586" "GOp->GOp(grpc):24587" "RX->GOp(grpc):24588" "GOp->RX(grpc):24589" "RX->GOp(grpc/reality):24590" "GOp->RX(grpc/reality):24591" "GOp->GOp(xhttp/pkt):24592" "RX->GOp(xhttp/pkt):24593" "GOp->RX(xhttp/pkt):24594" "GOp->GOp(xhttp/sup):24595" "RX->GOp(xhttp/sup):24596" "GOp->RX(xhttp/sup):24597" "RX->GOp(xhttp/h2/pkt):24601" "GOp->RX(xhttp/h2/pkt):25303" "RX->GOp(xhttp/h2/sup):24603" "GOp->RX(xhttp/h2/sup):25304" "RX->GOp(xhttp/h3/pkt):24605" "GOp->RX(xhttp/h3/pkt):24607" "RX->GOp(xhttp/h3/sup):25403" "GOp->RX(xhttp/h3/sup):25404" "RX->GOp(xhttp/hdr/tokenish):24609" "GOp->RX(xhttp/hdr/tokenish):25406" "RX->GOp(xhttp/cookie):24611" "GOp->RX(xhttp/cookie):25408" "RX->GOp(xhttp/uhdr+get):24612" "GOp->RX(xhttp/uhdr+get):24613" "RX->GOp(kcp):24620" "GOp->RX(kcp):24621" "GOp->RX(mux):24630" "RX->GOp(mux):24631" "RX->GOp(xhttp/knobs):24635" "GOp->RX(xhttp/knobs):24636" "RX->GOp(xhttp/h2/knobs):24637" "GOp->RX(xhttp/h2/knobs):24638"; do
@@ -313,75 +314,75 @@ EOF
       if [ "$mode" = raw ]; then
         r=$(python3 udp_probe.py raw "$port" 2>&1)
       else
-        r=$(python3 udp_probe.py socks "$port" "$TIP" 39191 2>&1)
+        r=$(python3 udp_probe.py socks "$port" "127.0.0.1" 39191 2>&1)
       fi
       echo "$label PING->$r"
     done
     # Stats API: query rxray over gRPC with the official xray client.
     # trojan outbound -> official trojan server (TLS, self-signed cert)
-    TR=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25449" -o /tmp/tr -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    TR=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25449" -o /tmp/tr -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX->GOs(trojan) $TR md5=$(md5sum /tmp/tr 2>/dev/null|cut -c1-8)"
     # server-side TLS with configured cert: our client + official client
-    T1=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25450" -o /tmp/t1 -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    T1=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25450" -o /tmp/t1 -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX->RXs(tls-cert) $T1 md5=$(md5sum /tmp/t1 2>/dev/null|cut -c1-8)"
-    T2=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25451" -o /tmp/t2 -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    T2=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25451" -o /tmp/t2 -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "GO->RXs(tls-cert) $T2 md5=$(md5sum /tmp/t2 2>/dev/null|cut -c1-8)"
     # trojan inbound
-    T3=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25452" -o /tmp/t3 -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    T3=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25452" -o /tmp/t3 -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "GO->RXs(trojan-in) $T3 md5=$(md5sum /tmp/t3 2>/dev/null|cut -c1-8)"
-    T4=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25453" -o /tmp/t4 -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    T4=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25453" -o /tmp/t4 -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX->RXs(trojan-in) $T4 md5=$(md5sum /tmp/t4 2>/dev/null|cut -c1-8)"
     # shadowsocks AEAD (aes-256-gcm) both directions + our own pair
     for pair in "25454:GO->RXs(ss)" "25455:RX->GOs(ss)" "25456:RX->RXs(ss)"; do
       port=${pair%%:*}; label=${pair#*:}
-      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/ssx -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/ssx -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
       echo "$label $V md5=$(md5sum /tmp/ssx 2>/dev/null|cut -c1-8)"
     done
-    FB=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25459" -o /tmp/fbo -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    FB=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25459" -o /tmp/fbo -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX->RXs(fallback/vless) $FB md5=$(md5sum /tmp/fbo 2>/dev/null|cut -c1-8)"
     echo "RX->RXs(fallback/tls) $(python3 fbprobe.py 24667)"
     # VMess AEAD: official<->ours in both directions, three body securities, and ours<->ours
     for pair in "25470:RX->GOs(vmess/aes)" "25471:GO->RXs(vmess/aes)" "25472:GO->RXs(vmess/none)" "25473:RX->GOs(vmess/none)" "25474:RX->GOs(vmess/chacha)" "25475:GO->RXs(vmess/chacha)" "25476:RX->RXs(vmess/aes)" "25478:RX->RXs(vmess/chacha)"; do
       port=${pair%%:*}; label=${pair#*:}
-      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/vm -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/vm -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
       echo "$label $V md5=$(md5sum /tmp/vm 2>/dev/null|cut -c1-8)"
     done
     for pair in "25480:RXG->GO(vmess/ws)" "25481:GO->RXs(vmess/ws)" "25482:RXG->GO(vmess/tls)" "25483:GO->RXs(vmess/tls)" "25484:RXG->GO(vmess/grpc)" "25485:GO->RXs(vmess/grpc)" "25486:RXG->GO(vmess/xhttp)" "25487:GO->RXs(vmess/xhttp)" "25488:RXG->GO(vmess/kcp)" "25489:GO->RXs(vmess/kcp)" "25490:RXG->GO(vmess/httpupgrade)" "25491:GO->RXs(vmess/httpupgrade)"; do
       port=${pair%%:*}; label=${pair#*:}
-      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/vt -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/vt -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
       echo "$label $V md5=$(md5sum /tmp/vt 2>/dev/null|cut -c1-8)"
     done
     for pair in "socks:25492:RXG->GOs(vmess/udp)" "socks:25493:GO->RXs(vmess/udp/xudp)" "socks:25494:RX->RXs(vmess/udp)" "socks:25497:RXG->GOs(vmess/ws/udp)" "socks:25500:GO->RXs(vmess/ws/udp/xudp)"; do
       mode=${pair%%:*}; rest=${pair#*:}; port=${rest%%:*}; label=${rest#*:}
-      r=$(python3 udp_probe.py "$mode" "$port" "$TIP" 39191 2>&1 | tail -1)
+      r=$(python3 udp_probe.py "$mode" "$port" "127.0.0.1" 39191 2>&1 | tail -1)
       echo "$label PING->$r"
     done
-    V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25498" -o /tmp/vmx -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25498" -o /tmp/vmx -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "GO->RXs(vmess/mux/tcp) $V md5=$(md5sum /tmp/vmx 2>/dev/null|cut -c1-8)"
     for pair in "25457:aes-128-gcm" "25458:chacha20-ietf"; do
       port=${pair%%:*}; label=${pair#*:}
-      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/ssy -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/ssy -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
       echo "RX->RXs(ss/$label) $V md5=$(md5sum /tmp/ssy 2>/dev/null|cut -c1-8)"
     done
     for pair in "25510:RX->GOs(ss2022/a256)" "25513:GO->RXs(ss2022/a256)" "25511:RX->GOs(ss2022/a128)" "25514:GO->RXs(ss2022/a128)" "25512:RX->GOs(ss2022/cha)" "25515:GO->RXs(ss2022/cha)"; do
       port=${pair%%:*}; label=${pair#*:}
-      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/ss22 -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+      V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/ss22 -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
       echo "$label $V md5=$(md5sum /tmp/ss22 2>/dev/null|cut -c1-8)"
     done
     for pair in "socks:25520:RX->GOs(ss2022/udp/a256)" "socks:25521:GO->RXs(ss2022/udp/a256)" "socks:25522:RX->GOs(ss2022/udp/cha)" "socks:25523:GO->RXs(ss2022/udp/cha)" "socks:25524:RX->GOs(ss2022/udp/a128)" "socks:25525:GO->RXs(ss2022/udp/a128)"; do
       mode=${pair%%:*}; rest=${pair#*:}; port=${rest%%:*}; label=${rest#*:}
-      r=$(python3 udp_probe.py "$mode" "$port" "$TIP" 39191 2>&1 | tail -1)
+      r=$(python3 udp_probe.py "$mode" "$port" "127.0.0.1" 39191 2>&1 | tail -1)
       echo "$label PING->$r"
     done
     # socks5 username/password + freedom redirect
-    SA=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -x "socks5h://u2:p2@127.0.0.1:25447" -o /tmp/sa -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    SA=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -x "socks5h://u2:p2@127.0.0.1:25447" -o /tmp/sa -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX(socks-auth/ok) $SA md5=$(md5sum /tmp/sa 2>/dev/null|cut -c1-8)"
-    SB=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 8 -x "socks5h://u2:bad@127.0.0.1:25447" -o /dev/null -w "%{http_code}" "http://$TIP:39182/")
+    SB=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 8 -x "socks5h://u2:bad@127.0.0.1:25447" -o /dev/null -w "%{http_code}" "http://127.0.0.1:39182/")
     echo "RX(socks-auth/bad) $SB"
     FR=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -x "socks5h://127.0.0.1:25448" -o /tmp/fr -w "%{http_code} %{size_download}" "http://example.invalid/")
     echo "RX(freedom/redirect) $FR md5=$(md5sum /tmp/fr 2>/dev/null|cut -c1-8)"
     # dokodemo-door: fixed-target TCP forward and fixed-target UDP relay.
-    T=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -o /tmp/doko -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    T=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -o /tmp/doko -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX(dokodemo/tcp) $T md5=$(md5sum /tmp/doko 2>/dev/null|cut -c1-8)"
     U=$(python3 - <<'EOF'
 import socket
@@ -394,16 +395,16 @@ EOF
 )
     echo "RX(dokodemo/udp) PING->$U"
     # HTTP proxy inbound: absolute-form GET with Basic auth, then a CONNECT tunnel.
-    H=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "http://u1:p1@127.0.0.1:25444" -o /tmp/httpin -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    H=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "http://u1:p1@127.0.0.1:25444" -o /tmp/httpin -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     D=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "http://u1:p1@127.0.0.1:25444" -o /tmp/httpind -w "%{http_code} %{size_download}" "http://127.0.0.1:39181/")
     echo "RX(http-in/direct) $D md5=$(md5sum /tmp/httpind 2>/dev/null|cut -c1-8)"
     echo "RX(http-in/get) $H md5=$(md5sum /tmp/httpin 2>/dev/null|cut -c1-8)"
-    C=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "http://u1:p1@127.0.0.1:25444" --proxytunnel -o /tmp/httpin2 -w "%{http_code} %{size_download}" "http://$TIP:39182/")
+    C=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "http://u1:p1@127.0.0.1:25444" --proxytunnel -o /tmp/httpin2 -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX(http-in/connect) $C md5=$(md5sum /tmp/httpin2 2>/dev/null|cut -c1-8)"
-    A=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "http://127.0.0.1:25444" -o /dev/null -w "%{http_code}" "http://$TIP:39182/")
+    A=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "http://127.0.0.1:25444" -o /dev/null -w "%{http_code}" "http://127.0.0.1:39182/")
     echo "RX(http-in/noauth) $A"
     # Balancer: 10 requests through one rule, selector must serve both outbounds.
-    for i in $(seq 1 10); do env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -x socks5h://127.0.0.1:25443 -o /dev/null "http://$TIP:39182/"; done
+    for i in $(seq 1 10); do env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -x socks5h://127.0.0.1:25443 -o /dev/null "http://127.0.0.1:39182/"; done
     sleep 1
     BAL=$(env -u http_proxy -u https_proxy -u all_proxy ./bin/xray api statsquery -s 127.0.0.1:10087 -pattern "outbound>>>proxy-" 2>&1 | tr -d "\n ")
     echo "RX->GOc(balancer) $BAL" | cut -c1-160

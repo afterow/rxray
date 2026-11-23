@@ -1,32 +1,49 @@
 {
- "inbounds": [
-  {
-   "protocol": "vless",
-   "listen": "0.0.0.0",
-   "port": 24460,
-   "settings": {
-    "clients": [
-     {
-      "id": "b2c3d4e5-6789-4abc-8def-0123456789ab"
-     }
-    ],
-    "decryption": "none"
-   },
-   "streamSettings": {
-    "network": "xhttp",
-    "xhttpSettings": {
-     "path": "/x",
-     "mode": "stream-up"
+  "inbounds": [
+    {
+      "protocol": "vless",
+      "listen": "127.0.0.1",
+      "port": 24460,
+      "settings": {
+        "clients": [
+          {
+            "id": "b2c3d4e5-6789-4abc-8def-0123456789ab"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "/x",
+          "mode": "stream-up"
+        }
+      }
     }
-   }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "settings": {
+        "finalRules": [
+          {
+            "action": "allow",
+            "ip": [
+              "127.0.0.0/8",
+              "10.0.0.0/8",
+              "172.16.0.0/12",
+              "192.168.0.0/16",
+              "169.254.0.0/16",
+              "::1/128",
+              "fc00::/7",
+              "fe80::/10"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "log": {
+    "loglevel": "debug"
   }
- ],
- "outbounds": [
-  {
-   "protocol": "freedom"
-  }
- ],
- "log": {
-  "loglevel": "debug"
- }
 }

@@ -1,43 +1,43 @@
 {
- "inbounds": [
-  {
-   "tag": "socks-in",
-   "protocol": "socks",
-   "listen": "127.0.0.1",
-   "port": 24579,
-   "settings": {
-    "udp": false
-   }
-  }
- ],
- "outbounds": [
-  {
-   "tag": "proxy",
-   "protocol": "vless",
-   "settings": {
-    "vnext": [
-     {
-      "address": "127.0.0.1",
-      "port": 24453,
-      "users": [
-       {
-        "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
-        "encryption": "none"
-       }
-      ]
-     }
-    ]
-   },
-   "streamSettings": {
-    "network": "xhttp",
-    "xhttpSettings": {
-     "path": "/x",
-     "mode": "stream-one"
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "protocol": "socks",
+      "listen": "127.0.0.1",
+      "port": 24579,
+      "settings": {
+        "udp": false
+      }
     }
-   }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "127.0.0.1",
+            "port": 24453,
+            "users": [
+              {
+                "id": "b2c3d4e5-6789-4abc-8def-0123456789ab",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "/x",
+          "mode": "stream-one"
+        }
+      }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs"
   }
- ],
- "routing": {
-  "domainStrategy": "AsIs"
- }
 }
