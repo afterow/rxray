@@ -24,17 +24,27 @@ impl Resolver {
 
     /// Resolve a host name to addresses, cached until the record's TTL expires.
     pub async fn lookup(&self, host: &str) -> Option<Vec<IpAddr>> {
+        self.lookup_type(host, 1).await
+    }
+
+    /// 按查询类型解析：`1` = A，`28` = AAAA（`dns` 出站本地作答要用）。
+    pub async fn lookup_type(&self, host: &str, qtype: u16) -> Option<Vec<IpAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Some(vec![ip]);
         }
-        let key = (host.to_ascii_lowercase(), 1u16);
+        let key = (host.to_ascii_lowercase(), qtype);
         if let Some((ips, until)) = self.cache.lock().unwrap().get(&key) {
             if *until > Instant::now() {
                 return Some(ips.clone());
             }
         }
         for server in &self.servers {
-            if let Some((ips, ttl)) = self.query(server.addr, host, 1).await {
+            if let Some((ips, ttl)) = self.query(server.addr, host, qtype).await {
+                // 一次应答里可能 A/AAAA 混排，按查询类型过滤。
+                let ips: Vec<IpAddr> = match qtype {
+                    28 => ips.into_iter().filter(|ip| ip.is_ipv6()).collect(),
+                    _ => ips.into_iter().filter(|ip| ip.is_ipv4()).collect(),
+                };
                 if !ips.is_empty() {
                     self.cache
                         .lock()
@@ -127,6 +137,12 @@ fn skip_name(msg: &[u8], mut off: usize) -> Option<usize> {
 fn rand_u16() -> u16 {
     use rand::Rng;
     rand::thread_rng().gen()
+}
+
+impl std::fmt::Debug for Resolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolver").field("servers", &self.servers).finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
