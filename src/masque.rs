@@ -1,0 +1,640 @@
+//! MASQUE（CONNECT-IP over HTTP/3，RFC 9484）。
+//!
+//! 9-6a 先落「配置 + capsule 编解码」：配置口径对齐官方
+//! `infra/conf/transport_method.go` 的 `MasqueConfig` 与 `infra/conf/masque.go` 的
+//! `MasqueClientConfig`；capsule 布局对齐官方
+//! `transport/internet/masque/connectip/{capsule.go,conn.go}`。
+
+use std::collections::HashMap;
+
+use crate::config::{OutSettings, StreamSettings};
+use crate::hysteria::{varint_len, varint_put, varint_read};
+
+/// 官方 `transport/internet/masque.DefaultPath`。
+pub const DEFAULT_PATH: &str = "/.well-known/masque/ip/*/*/";
+/// 官方 `masque.MinPacketSize`。
+pub const MIN_PACKET_SIZE: usize = 1280;
+/// 官方 `connectip.maxCapsulePacketSize`。
+pub const MAX_CAPSULE_PAYLOAD: usize = (1 << 16) - 1;
+
+pub const CAPSULE_DATAGRAM: u64 = 0;
+pub const CAPSULE_ADDRESS_ASSIGN: u64 = 1;
+pub const CAPSULE_ADDRESS_REQUEST: u64 = 2;
+pub const CAPSULE_ROUTE_ADVERTISEMENT: u64 = 3;
+
+/// 一个 IP 前缀（`ip` 是 4 或 16 字节）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpPrefix {
+    pub ip: Vec<u8>,
+    pub bits: u8,
+}
+
+impl IpPrefix {
+    pub fn new(ip: Vec<u8>, bits: u8) -> Result<Self, String> {
+        if ip.len() != 4 && ip.len() != 16 {
+            return Err(format!("invalid IP length {}", ip.len()));
+        }
+        if bits as usize > ip.len() * 8 {
+            return Err(format!("prefix length {bits} exceeds IP address length {}", ip.len() * 8));
+        }
+        // 官方要求低位必须已被前缀长度覆盖（prefix == prefix.Masked()）。
+        let masked = mask_prefix(&ip, bits);
+        if masked != ip {
+            return Err("lower bits not covered by prefix length are not all zero".to_string());
+        }
+        Ok(Self { ip, bits })
+    }
+
+    pub fn is_v4(&self) -> bool {
+        self.ip.len() == 4
+    }
+
+    /// 隧道内可用的本地地址：官方 `localAddrs` 对非全位前缀取 `Masked().Next()`。
+    pub fn local_addr(&self) -> Vec<u8> {
+        if self.bits as usize == self.ip.len() * 8 {
+            return self.ip.clone();
+        }
+        next_addr(&mask_prefix(&self.ip, self.bits))
+    }
+
+    pub fn to_string(&self) -> String {
+        let a = format_addr(&self.ip);
+        format!("{a}/{}", self.bits)
+    }
+}
+
+fn mask_prefix(ip: &[u8], bits: u8) -> Vec<u8> {
+    let mut out = ip.to_vec();
+    for (i, b) in out.iter_mut().enumerate() {
+        let keep = (bits as usize).saturating_sub(i * 8);
+        if keep == 0 {
+            *b = 0;
+        } else if keep < 8 {
+            *b &= 0xffu8 << (8 - keep);
+        }
+    }
+    out
+}
+
+fn next_addr(ip: &[u8]) -> Vec<u8> {
+    let mut out = ip.to_vec();
+    for b in out.iter_mut().rev() {
+        let (v, carry) = b.overflowing_add(1);
+        *b = v;
+        if !carry {
+            break;
+        }
+    }
+    out
+}
+
+pub fn format_addr(ip: &[u8]) -> String {
+    match ip.len() {
+        4 => format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+        16 => {
+            let mut parts = Vec::new();
+            for i in 0..8 {
+                parts.push(format!("{:x}", u16::from_be_bytes([ip[i * 2], ip[i * 2 + 1]])));
+            }
+            parts.join(":")
+        }
+        _ => String::new(),
+    }
+}
+
+/// `ADDRESS_ASSIGN` 里的一条（官方 `AssignedAddress`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignedAddress {
+    pub request_id: u64,
+    pub prefix: IpPrefix,
+}
+
+/// `ROUTE_ADVERTISEMENT` 里的一段（官方 `IPRoute`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpRoute {
+    pub start: Vec<u8>,
+    pub end: Vec<u8>,
+    pub ip_protocol: u8,
+}
+
+/// 一条 raw capsule（type + payload）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capsule {
+    pub type_id: u64,
+    pub payload: Vec<u8>,
+}
+
+/// 把整段缓冲切成 capsule 序列（官方 `http3.CapsuleReader` 的等价实现）。
+pub fn parse_capsules(buf: &[u8]) -> Result<Vec<Capsule>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let (type_id, n) = varint_read(&buf[pos..]).ok_or("capsule: truncated type")?;
+        pos += n;
+        let (len, n) = varint_read(&buf[pos..]).ok_or("capsule: truncated length")?;
+        pos += n;
+        let len = len as usize;
+        if len > MAX_CAPSULE_PAYLOAD {
+            return Err(format!("capsule: payload {len} exceeds {MAX_CAPSULE_PAYLOAD}"));
+        }
+        let end = pos.checked_add(len).ok_or("capsule: length overflow")?;
+        if end > buf.len() {
+            return Err("capsule: truncated payload".to_string());
+        }
+        out.push(Capsule { type_id, payload: buf[pos..end].to_vec() });
+        pos = end;
+    }
+    Ok(out)
+}
+
+/// 编码一条 capsule。
+pub fn encode_capsule(type_id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(varint_len(type_id) + varint_len(payload.len() as u64) + payload.len());
+    varint_put(&mut out, type_id);
+    varint_put(&mut out, payload.len() as u64);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn encode_addr_entry(request_id: u64, prefix: &IpPrefix, out: &mut Vec<u8>) {
+    varint_put(out, request_id);
+    out.push(if prefix.is_v4() { 4 } else { 6 });
+    out.extend_from_slice(&prefix.ip);
+    out.push(prefix.bits);
+}
+
+fn parse_addr_entry(buf: &[u8], pos: &mut usize) -> Result<(u64, IpPrefix), String> {
+    let (request_id, n) = varint_read(&buf[*pos..]).ok_or("address: truncated request id")?;
+    *pos += n;
+    if *pos >= buf.len() {
+        return Err("address: truncated ip version".to_string());
+    }
+    let ver = buf[*pos];
+    *pos += 1;
+    let len = match ver {
+        4 => 4,
+        6 => 16,
+        other => return Err(format!("invalid IP version: {other}")),
+    };
+    if *pos + len + 1 > buf.len() {
+        return Err("address: truncated ip".to_string());
+    }
+    let ip = buf[*pos..*pos + len].to_vec();
+    *pos += len;
+    let bits = buf[*pos];
+    *pos += 1;
+    Ok((request_id, IpPrefix::new(ip, bits)?))
+}
+
+/// 编码 `ADDRESS_REQUEST`（客户端向服务端申请地址）。
+pub fn encode_address_request(reqs: &[(u64, IpPrefix)]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for (id, p) in reqs {
+        encode_addr_entry(*id, p, &mut payload);
+    }
+    encode_capsule(CAPSULE_ADDRESS_REQUEST, &payload)
+}
+
+pub fn parse_address_request(payload: &[u8]) -> Result<Vec<(u64, IpPrefix)>, String> {
+    if payload.is_empty() {
+        return Err("ADDRESS_REQUEST capsule contains no addresses".to_string());
+    }
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < payload.len() {
+        if out.len() >= 8192 {
+            return Err("ADDRESS_REQUEST capsule contains too many addresses".to_string());
+        }
+        let (id, prefix) = parse_addr_entry(payload, &mut pos)?;
+        if id == 0 {
+            return Err("ADDRESS_REQUEST capsule contains a zero request ID".to_string());
+        }
+        out.push((id, prefix));
+    }
+    Ok(out)
+}
+
+pub fn encode_address_assign(assigned: &[AssignedAddress]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for a in assigned {
+        encode_addr_entry(a.request_id, &a.prefix, &mut payload);
+    }
+    encode_capsule(CAPSULE_ADDRESS_ASSIGN, &payload)
+}
+
+pub fn parse_address_assign(payload: &[u8]) -> Result<Vec<AssignedAddress>, String> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < payload.len() {
+        if out.len() >= 8192 {
+            return Err("ADDRESS_ASSIGN capsule contains too many addresses".to_string());
+        }
+        let (request_id, prefix) = parse_addr_entry(payload, &mut pos)?;
+        out.push(AssignedAddress { request_id, prefix });
+    }
+    Ok(out)
+}
+
+pub fn encode_route_advertisement(routes: &[IpRoute]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for r in routes {
+        payload.push(if r.start.len() == 4 { 4 } else { 6 });
+        payload.extend_from_slice(&r.start);
+        payload.extend_from_slice(&r.end);
+        payload.push(r.ip_protocol);
+    }
+    encode_capsule(CAPSULE_ROUTE_ADVERTISEMENT, &payload)
+}
+
+pub fn parse_route_advertisement(payload: &[u8]) -> Result<Vec<IpRoute>, String> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < payload.len() {
+        if out.len() >= 8192 {
+            return Err("ROUTE_ADVERTISEMENT capsule contains too many routes".to_string());
+        }
+        let ver = payload[pos];
+        pos += 1;
+        let len = match ver {
+            4 => 4,
+            6 => 16,
+            other => return Err(format!("invalid IP version: {other}")),
+        };
+        if pos + len * 2 + 1 > payload.len() {
+            return Err("ROUTE_ADVERTISEMENT capsule truncated".to_string());
+        }
+        let start = payload[pos..pos + len].to_vec();
+        pos += len;
+        let end = payload[pos..pos + len].to_vec();
+        pos += len;
+        let ip_protocol = payload[pos];
+        pos += 1;
+        if start > end {
+            return Err(format!("start IP {} is greater than end IP {}", format_addr(&start), format_addr(&end)));
+        }
+        out.push(IpRoute { start, end, ip_protocol });
+    }
+    Ok(out)
+}
+
+fn ipv4_checksum(header: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < header.len() {
+        sum += u16::from_be_bytes([header[i], header[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < header.len() {
+        sum += (header[i] as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// 组装一条 datagram capsule：`contextID(0) | IPv4/IPv6 包`，
+/// 并按官方 `composeDatagram` 递减 TTL / HopLimit 后重算 IPv4 头校验和。
+pub fn compose_datagram(packet: &[u8]) -> Result<Vec<u8>, String> {
+    if packet.is_empty() {
+        return Err("empty IP packet".to_string());
+    }
+    let mut body = packet.to_vec();
+    match body[0] >> 4 {
+        4 => {
+            if body.len() < 20 {
+                return Err("connect-ip: IPv4 packet too short".to_string());
+            }
+            let hdr_len = ((body[0] & 0x0f) as usize) << 2;
+            let total_len = u16::from_be_bytes([body[2], body[3]]) as usize;
+            if hdr_len < 20 || hdr_len > total_len || total_len > body.len() {
+                return Err(format!(
+                    "connect-ip: malformed IPv4 header: header length {hdr_len}, total length {total_len}, packet length {}",
+                    body.len()
+                ));
+            }
+            let ttl = body[8];
+            if ttl <= 1 {
+                return Err(format!("connect-ip: datagram TTL too small: {ttl}"));
+            }
+            body[8] -= 1;
+            // 官方 `calculateIPv4Checksum` 按「校验和字段置零」计算；这里保持同样的口径。
+            body[10..12].copy_from_slice(&[0, 0]);
+            let sum = ipv4_checksum(&body[..hdr_len]);
+            body[10..12].copy_from_slice(&sum.to_be_bytes());
+        }
+        6 => {
+            if body.len() < 40 {
+                return Err("connect-ip: IPv6 packet too short".to_string());
+            }
+            let hop = body[7];
+            if hop <= 1 {
+                return Err(format!("connect-ip: datagram Hop Limit too small: {hop}"));
+            }
+            body[7] -= 1;
+        }
+        other => return Err(format!("connect-ip: unknown IP versions: {other}")),
+    }
+    let mut payload = vec![0u8]; // contextID = 0
+    payload.extend_from_slice(&body);
+    Ok(encode_capsule(CAPSULE_DATAGRAM, &payload))
+}
+
+/// 打开一条 datagram capsule，返回其中的 IP 包（忽略 contextID）。
+pub fn parse_datagram_capsule(payload: &[u8]) -> Result<&[u8], String> {
+    if payload.is_empty() {
+        return Err("datagram capsule: empty".to_string());
+    }
+    let (ctx, n) = varint_read(payload).ok_or("datagram capsule: bad context id")?;
+    if ctx != 0 {
+        return Err(format!("datagram capsule: unsupported context id {ctx}"));
+    }
+    Ok(&payload[n..])
+}
+
+/// masque 出站的生效参数（等价官方 `masque.ClientConfig` + `masque.Config`）。
+#[derive(Debug, Clone, Default)]
+pub struct MasqueClientSettings {
+    pub address: String,
+    pub port: u16,
+    pub remote_dns: Vec<String>,
+    pub host: Option<String>,
+    pub path: String,
+    pub headers: HashMap<String, String>,
+    /// 是否带 WARP（官方 `config.Warp != nil` 时走 Cloudflare 协议）。
+    pub warp: bool,
+}
+
+/// 官方 path 模板只允许 `{target}` / `{ipproto}` 两个变量，其余花括号直接报错。
+fn normalize_path(path: &str) -> Result<String, String> {
+    let replaced = path
+        .replace("{target}", "*")
+        .replace("{ipproto}", "*")
+        .replace("{?target,ipproto}", "?target=*&ipproto=*")
+        .replace("{?ipproto,target}", "?ipproto=*&target=*")
+        .replace("{&target,ipproto}", "&target=*&ipproto=*")
+        .replace("{&ipproto,target}", "&ipproto=*&target=*");
+    if !replaced.starts_with('/') || replaced.contains('{') || replaced.contains('}') {
+        return Err(format!("invalid \"path\": {path}, only the variables {{target}} and {{ipproto}} are supported"));
+    }
+    Ok(replaced)
+}
+
+impl MasqueClientSettings {
+    pub fn from_out(settings: &OutSettings, stream: Option<&StreamSettings>) -> Result<Self, String> {
+        let address = settings
+            .address
+            .as_ref()
+            .and_then(|a| a.text())
+            .ok_or_else(|| "MASQUE: \"address\" is not set".to_string())?;
+        let port = settings.port.ok_or_else(|| "MASQUE: \"port\" is not set".to_string())?;
+        let mut out = Self {
+            address,
+            port,
+            remote_dns: settings.remote_dns.clone().unwrap_or_default(),
+            path: DEFAULT_PATH.to_string(),
+            ..Default::default()
+        };
+        for s in &out.remote_dns.clone() {
+            if s.parse::<std::net::IpAddr>().is_err() {
+                return Err(format!("MASQUE: invalid \"remoteDNS\" {s}"));
+            }
+        }
+        if let Some(st) = stream {
+            // 官方 `masque` 传输只能配 `tls`；network 不填时按 masque 处理。
+            if let Some(net) = st.network.as_deref() {
+                if net != "masque" {
+                    return Err(format!("MASQUE: transport must be \"masque\", got {net}"));
+                }
+            }
+            if st.security.as_deref() != Some("tls") {
+                return Err("MASQUE: transport must use tls".to_string());
+            }
+            if let Some(ms) = st.masque_settings.as_ref() {
+                if ms.warp.is_some() {
+                    // WARP 需要 Cloudflare 的 0x276 草稿 datagram 协商，本步未实现。
+                    return Err("MASQUE: \"warp\" is not implemented yet".to_string());
+                }
+                if let Some(h) = ms.host.as_ref() {
+                    out.host = Some(h.clone());
+                }
+                if let Some(p) = ms.path.as_ref() {
+                    if !p.is_empty() {
+                        out.path = normalize_path(p)?;
+                    }
+                }
+                for (k, v) in ms.headers.clone().unwrap_or_default() {
+                    match k.to_ascii_lowercase().as_str() {
+                        "host" | "capsule-protocol" => {
+                            return Err(format!("MASQUE: \"headers\" can't contain \"{k}\""));
+                        }
+                        "authorization" => {
+                            if ms.user.is_some() || ms.pass.is_some() {
+                                return Err(
+                                    "MASQUE: \"headers\" can't contain \"authorization\" when \"user\" or \"pass\" is set"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    out.headers.insert(k, v);
+                }
+                if let Some(u) = ms.user.as_ref() {
+                    if u.contains(':') {
+                        return Err(format!("MASQUE: invalid \"user\": {u}"));
+                    }
+                    let pass = ms.pass.clone().unwrap_or_default();
+                    out.headers.insert(
+                        "Authorization".to_string(),
+                        format!("Basic {}", base64_encode(format!("{u}:{pass}").as_bytes())),
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut i = 0;
+    while i + 2 < input.len() {
+        let b = [input[i], input[i + 1], input[i + 2]];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(TABLE[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char);
+        out.push(TABLE[(b[2] & 0x3f) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let b = [input[i], 0, 0];
+            out.push(TABLE[(b[0] >> 2) as usize] as char);
+            out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let b = [input[i], input[i + 1], 0];
+            out.push(TABLE[(b[0] >> 2) as usize] as char);
+            out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+            out.push(TABLE[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// 请求地址时官方固定申请 `0.0.0.0/32` 与 `::/128`。
+pub fn default_address_requests() -> Vec<(u64, IpPrefix)> {
+    vec![
+        (1, IpPrefix { ip: vec![0, 0, 0, 0], bits: 32 }),
+        (2, IpPrefix { ip: vec![0; 16], bits: 128 }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_assign_roundtrip() {
+        let assigned = vec![
+            AssignedAddress { request_id: 1, prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap() },
+            AssignedAddress {
+                request_id: 2,
+                prefix: IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 64).unwrap(),
+            },
+        ];
+        let buf = encode_address_assign(&assigned);
+        let caps = parse_capsules(&buf).unwrap();
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].type_id, CAPSULE_ADDRESS_ASSIGN);
+        assert_eq!(parse_address_assign(&caps[0].payload).unwrap(), assigned);
+    }
+
+    #[test]
+    fn address_request_roundtrip_and_rejects_zero_id() {
+        let reqs = default_address_requests();
+        let buf = encode_address_request(&reqs);
+        let caps = parse_capsules(&buf).unwrap();
+        assert_eq!(parse_address_request(&caps[0].payload).unwrap(), reqs);
+
+        let mut payload = Vec::new();
+        encode_addr_entry(0, &IpPrefix::new(vec![0, 0, 0, 0], 32).unwrap(), &mut payload);
+        assert!(parse_address_request(&payload).is_err());
+    }
+
+    #[test]
+    fn address_assign_rejects_non_masked_prefix() {
+        // 10.0.0.1/24 的低 8 位非零，官方会拒绝。
+        assert!(IpPrefix::new(vec![10, 0, 0, 1], 24).is_err());
+        assert!(IpPrefix::new(vec![10, 0, 0, 0], 24).is_ok());
+    }
+
+    #[test]
+    fn local_addr_masks_and_steps() {
+        assert_eq!(IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap().local_addr(), vec![10, 0, 0, 1]);
+        assert_eq!(IpPrefix::new(vec![10, 0, 0, 7], 32).unwrap().local_addr(), vec![10, 0, 0, 7]);
+    }
+
+    #[test]
+    fn route_advertisement_roundtrip() {
+        let routes = vec![IpRoute {
+            start: vec![0, 0, 0, 0],
+            end: vec![255, 255, 255, 255],
+            ip_protocol: 0,
+        }];
+        let buf = encode_route_advertisement(&routes);
+        let caps = parse_capsules(&buf).unwrap();
+        assert_eq!(caps[0].type_id, CAPSULE_ROUTE_ADVERTISEMENT);
+        assert_eq!(parse_route_advertisement(&caps[0].payload).unwrap(), routes);
+    }
+
+    #[test]
+    fn datagram_decrements_ttl_and_fixes_checksum() {
+        // 一个最小 IPv4/UDP 包：20 字节头 + 8 字节 UDP 头。
+        let mut pkt = vec![0u8; 28];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        let orig_sum = ipv4_checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&orig_sum.to_be_bytes());
+        let cap = compose_datagram(&pkt).unwrap();
+        let caps = parse_capsules(&cap).unwrap();
+        assert_eq!(caps[0].type_id, CAPSULE_DATAGRAM);
+        let body = parse_datagram_capsule(&caps[0].payload).unwrap();
+        assert_eq!(body[8], 63);
+        assert_eq!(ipv4_checksum(&body[..20]), 0, "重算后的头校验和必须自校验为 0");
+    }
+
+    #[test]
+    fn datagram_rejects_small_ttl_and_bad_version() {
+        let mut pkt = vec![0u8; 28];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+        pkt[8] = 1;
+        assert!(compose_datagram(&pkt).is_err());
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        v6[7] = 64;
+        assert!(compose_datagram(&v6).is_ok());
+        let mut bad = vec![0u8; 40];
+        bad[0] = 0x30;
+        assert!(compose_datagram(&bad).is_err());
+    }
+
+    #[test]
+    fn capsule_stream_truncation_is_error() {
+        let buf = encode_capsule(9, b"abc");
+        assert!(parse_capsules(&buf[..buf.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn settings_require_address_and_port() {
+        let mut o = OutSettings::default();
+        assert!(MasqueClientSettings::from_out(&o, None).is_err());
+        o.address = Some(crate::config::AddressValue::One("127.0.0.1".to_string()));
+        assert!(MasqueClientSettings::from_out(&o, None).is_err());
+        o.port = Some(443);
+        let s = MasqueClientSettings::from_out(&o, None).unwrap();
+        assert_eq!(s.path, DEFAULT_PATH);
+        assert_eq!(s.address, "127.0.0.1");
+    }
+
+    #[test]
+    fn settings_build_basic_auth_and_reject_bad_path() {
+        let mut o = OutSettings::default();
+        o.address = Some(crate::config::AddressValue::One("example.com".to_string()));
+        o.port = Some(443);
+        let st = StreamSettings {
+            network: Some("masque".to_string()),
+            security: Some("tls".to_string()),
+            masque_settings: Some(crate::config::MasqueStreamSettings {
+                user: Some("u".to_string()),
+                pass: Some("p".to_string()),
+                path: Some("/{target}/{ipproto}".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let s = MasqueClientSettings::from_out(&o, Some(&st)).unwrap();
+        assert_eq!(s.headers["Authorization"], "Basic dTpw");
+        assert_eq!(s.path, "/*/*");
+
+        let bad = StreamSettings {
+            network: Some("masque".to_string()),
+            security: Some("tls".to_string()),
+            masque_settings: Some(crate::config::MasqueStreamSettings {
+                path: Some("/{foo}".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(MasqueClientSettings::from_out(&o, Some(&bad)).is_err());
+    }
+}

@@ -28,6 +28,7 @@ mod dns_out;
 mod wireguard;
 mod wireguard_out;
 mod hysteria;
+mod masque;
 mod stats;
 mod metrics;
 mod route;
@@ -431,7 +432,7 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
     }
     let known_out = [
         "freedom", "blackhole", "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "loopback", "dns",
-        "wireguard", "hysteria",
+        "wireguard", "hysteria", "masque",
     ];
     let mut otags: Vec<String> = Vec::new();
     for o in &cfg.outbounds {
@@ -452,6 +453,15 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
             let cfg = hysteria::HysteriaSettings::from_out(&st, o.stream_settings.as_ref())
                 .map_err(|e| format!("hysteria outbound: {e}"))?;
             hysteria::HysteriaOutbound::new(cfg).map_err(|e| format!("hysteria outbound: {e}"))?;
+        }
+        // 官方 masque：address/port 必填，传输必须 masque + tls，path 不能含未知变量。
+        if o.protocol == "masque" {
+            let st = o.settings.clone().unwrap_or_default();
+            let cfg = masque::MasqueClientSettings::from_out(&st, o.stream_settings.as_ref())
+                .map_err(|e| format!("masque outbound: {e}"))?;
+            if cfg.path.is_empty() {
+                return Err("masque outbound: empty path".to_string());
+            }
         }
         // 官方在 Build（core.New）阶段就构造 outbound，wireguard 的密钥/长度问题会直接报错。
         if o.protocol == "wireguard" {
@@ -1837,6 +1847,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         tcp_settings: None,
         finalmask: None,
         hysteria_settings: None,
+        masque_settings: None,
     };
     let ss = inbound.stream_settings.as_ref().unwrap_or(&default_ss);
     let tls_mode = matches!(ss.security.as_deref(), Some("tls"));
@@ -2963,6 +2974,7 @@ async fn handle_udp(
         tcp_settings: None,
         finalmask: None,
         hysteria_settings: None,
+        masque_settings: None,
     });
     let socket = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
     let local = socket.local_addr()?;
@@ -3226,6 +3238,7 @@ fn spawn_dokodemo_udp(
                     tcp_settings: None,
                     finalmask: None,
                     hysteria_settings: None,
+                masque_settings: None,
                 });
                 let mut st = match open_transport(&chosen.server, &ss).await {
                     Ok(st) => st,
@@ -3871,6 +3884,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         tcp_settings: None,
         finalmask: None,
         hysteria_settings: None,
+        masque_settings: None,
     });
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if mux_enabled {

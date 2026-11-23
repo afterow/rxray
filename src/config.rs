@@ -233,6 +233,9 @@ pub struct MuxSettings {
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct OutSettings {
     pub vnext: Option<Vec<VNext>>,
+    /// `masque` 出站：`remoteDNS`（隧道内解析用的上游 DNS 地址）。
+    #[serde(default, rename = "remoteDNS")]
+    pub remote_dns: Option<Vec<String>>,
     /// `hysteria` outbound: `version`（官方只认 2）。
     #[serde(default)]
     pub version: Option<i32>,
@@ -474,6 +477,36 @@ pub struct StreamSettings {
     /// 官方 `hysteriaSettings`（`transport/internet/hysteria.Config`）：客户端用它带 `auth`。
     #[serde(default, rename = "hysteriaSettings")]
     pub hysteria_settings: Option<HysteriaStreamSettings>,
+    /// 官方 `masqueSettings`（`transport/internet/masque.Config`）。
+    #[serde(default, rename = "masqueSettings")]
+    pub masque_settings: Option<MasqueStreamSettings>,
+}
+
+/// `masqueSettings`：官方 `MasqueConfig` 的 JSON 字段（`warp` 单列，本步显式不实现）。
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct MasqueStreamSettings {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub pass: Option<String>,
+    #[serde(default)]
+    pub headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub warp: Option<MasqueWarpSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct MasqueWarpSettings {
+    #[serde(default, rename = "privateKey")]
+    pub private_key: Option<String>,
+    #[serde(default, rename = "publicKey")]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub address: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
