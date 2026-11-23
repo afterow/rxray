@@ -439,7 +439,7 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
         return Err("no inbound in config".to_string());
     }
     let known_in = [
-        "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "mixed", "dokodemo-door", "tunnel", "tun",
+        "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "mixed", "dokodemo-door", "tunnel", "tun", "masque",
     ];
     let mut tags: Vec<String> = Vec::new();
     for i in &cfg.inbounds {
@@ -453,6 +453,12 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
                     return Err(format!("tun inbound: invalid MTU {mtu}"));
                 }
             }
+        }
+        // masque 入站：官方在 Build 期就校验 users / address 前缀 / mtu。
+        if i.protocol == "masque" {
+            let settings = i.settings.clone().unwrap_or_default();
+            masque::MasqueServerSettings::from_in(&settings, i.stream_settings.as_ref())
+                .map_err(|e| format!("masque inbound: {e}"))?;
         }
         // `tun` 没有端口概念（官方 Config 里也没有 port 字段）。
         if i.port == 0 && i.protocol != "tun" {

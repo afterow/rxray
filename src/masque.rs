@@ -76,6 +76,20 @@ fn mask_prefix(ip: &[u8], bits: u8) -> Vec<u8> {
     out
 }
 
+/// 前缀内最后一个地址（IPv4 广播地址判定用）。
+fn last_addr(ip: &[u8], bits: u8) -> Vec<u8> {
+    let mut out = ip.to_vec();
+    for (i, b) in out.iter_mut().enumerate() {
+        let keep = (bits as usize).saturating_sub(i * 8);
+        if keep >= 8 {
+            continue;
+        }
+        let mask = if keep == 0 { 0xff } else { !(0xffu16 << (8 - keep)) as u8 };
+        *b |= mask;
+    }
+    out
+}
+
 fn next_addr(ip: &[u8]) -> Vec<u8> {
     let mut out = ip.to_vec();
     for b in out.iter_mut().rev() {
@@ -353,6 +367,130 @@ pub fn parse_datagram_capsule(payload: &[u8]) -> Result<&[u8], String> {
 }
 
 /// masque 出站的生效参数（等价官方 `masque.ClientConfig` + `masque.Config`）。
+/// masque 入站账号：官方 `MasqueUserConfig`（`email` 即账号名，`pass` 是 Basic 密码）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasqueServerUser {
+    pub email: String,
+    pub pass: String,
+    pub level: u32,
+}
+
+/// masque 入站配置：官方 `MasqueServerConfig{Users, Clients, Address []string, MTU}`。
+/// `address` 必须是带前缀的地址（`127.0.0.1/32`、`::/128`），最多一个 IPv4 加一个 IPv6。
+#[derive(Debug, Clone, Default)]
+pub struct MasqueServerSettings {
+    pub users: Vec<MasqueServerUser>,
+    /// 每个地址族一项：`prefix` 是官方 `Masked()` 后的池前缀，`server` 是配置里写的主机地址。
+    pub address: Vec<MasqueServerAddress>,
+    pub mtu: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MasqueServerAddress {
+    pub prefix: IpPrefix,
+    pub server: Vec<u8>,
+}
+
+impl MasqueServerSettings {
+    /// 按官方 `infra/conf/masque.go` 的 `Build` 顺序逐条校验，报错措辞尽量保持官方原文。
+    pub fn from_in(
+        s: &crate::config::InSettings,
+        stream: Option<&crate::config::StreamSettings>,
+    ) -> Result<Self, String> {
+        // 官方 `NewServer`：先要求传输是 masque，再要求 security=tls。
+        let network = stream.and_then(|st| st.network.clone()).unwrap_or_default();
+        if network != "masque" {
+            return Err("not masque transport".to_string());
+        }
+        let security = stream.and_then(|st| st.security.clone()).unwrap_or_default();
+        if security != "tls" {
+            return Err(r#"MASQUE requires "security": "tls""#.to_string());
+        }
+        let mut users = Vec::new();
+        let mut emails: Vec<String> = Vec::new();
+        // 官方 `Build`：`clients` 非空时覆盖 `users`。
+        let list = if s.clients.is_empty() { &s.users } else { &s.clients };
+        for u in list {
+            let email = u.email.clone().unwrap_or_default();
+            if email.is_empty() {
+                return Err(r#"MASQUE: "email" is empty"#.to_string());
+            }
+            if email.contains(':') {
+                return Err(format!(r#"MASQUE: invalid "email" {email}"#));
+            }
+            let pass = u.pass.clone().unwrap_or_default();
+            if pass.is_empty() {
+                return Err(format!(r#"MASQUE: "pass" of {email} is empty"#));
+            }
+            let key = email.to_lowercase();
+            if emails.contains(&key) {
+                return Err(format!(r#"MASQUE: duplicate "email" {email}"#));
+            }
+            emails.push(key);
+            users.push(MasqueServerUser { email, pass, level: u.level.unwrap_or(0) });
+        }
+        let addrs = s.address.as_ref().map(|a| a.all()).unwrap_or_default();
+        if addrs.is_empty() {
+            return Err(r#"MASQUE: "address" is not set"#.to_string());
+        }
+        let mut prefixes = Vec::new();
+        let mut v4 = false;
+        let mut v6 = false;
+        for a in &addrs {
+            // 官方 `netip.ParsePrefix` 保留配置里的主机地址，池用的是 `Masked()`。
+            let (server, bits) = parse_server_addr(a).map_err(|e| format!(r#"MASQUE: invalid "address" {a} > {e}"#))?;
+            let masked = mask_prefix(&server, bits);
+            let prefix = IpPrefix::new(masked.clone(), bits)?;
+            if (prefix.is_v4() && v4) || (!prefix.is_v4() && v6) {
+                return Err(r#"MASQUE: "address" takes at most one IPv4 and one IPv6 prefix"#.to_string());
+            }
+            // 官方 `newAddressPool`：服务端地址必须是前缀内的可用主机地址（不能是网络地址/广播地址）。
+            let is_bcast = prefix.is_v4() && last_addr(&masked, bits) == server;
+            if masked == server || is_bcast {
+                return Err(format!(
+                    "MASQUE: address {}/{bits} is not a host address",
+                    format_addr(&server)
+                ));
+            }
+            v4 |= prefix.is_v4();
+            v6 |= !prefix.is_v4();
+            prefixes.push(MasqueServerAddress { prefix, server });
+        }
+        let mtu = s.mtu.unwrap_or(0);
+        if mtu != 0 && !(1280..=65535).contains(&mtu) {
+            return Err(r#"MASQUE: "mtu" must be between 1280 and 65535"#.to_string());
+        }
+        Ok(Self { users, address: prefixes, mtu })
+    }
+}
+
+/// 解析 `a.b.c.d/n` 或 `[::]/n` 为「主机地址 + 前缀长度」，不要求低位全零。
+pub fn parse_server_addr(s: &str) -> Result<(Vec<u8>, u8), String> {
+    let (addr, bits) = s.rsplit_once('/').ok_or_else(|| format!("netip.ParsePrefix({s:?}): no '/'"))?;
+    let bits: u8 = bits
+        .parse()
+        .map_err(|_| format!("netip.ParsePrefix({s:?}): bad prefix length {bits}"))?;
+    let ip: std::net::IpAddr = addr
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .map_err(|_| format!("netip.ParsePrefix({s:?}): ParseAddr({addr:?}): unable to parse IP"))?;
+    let bytes = match ip {
+        std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+        std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    if bits as usize > bytes.len() * 8 {
+        return Err(format!("prefix length {bits} exceeds IP address length {}", bytes.len() * 8));
+    }
+    Ok((bytes, bits))
+}
+
+/// 解析 `a.b.c.d/n` 或 `[::]/n`：与官方 `netip.ParsePrefix` 的 `Masked()` 要求一致。
+pub fn parse_prefix(s: &str) -> Result<IpPrefix, String> {
+    let (server, bits) = parse_server_addr(s)?;
+    IpPrefix::new(mask_prefix(&server, bits), bits)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MasqueClientSettings {
     pub address: String,
@@ -636,5 +774,87 @@ mod tests {
             ..Default::default()
         };
         assert!(MasqueClientSettings::from_out(&o, Some(&bad)).is_err());
+    }
+
+    fn in_cfg(address: Option<&[&str]>, mtu: Option<u32>, users: Vec<crate::config::User>) -> crate::config::InSettings {
+        crate::config::InSettings {
+            address: address.map(|a| crate::config::AddressValue::Many(a.iter().map(|s| s.to_string()).collect())),
+            mtu,
+            users,
+            ..Default::default()
+        }
+    }
+
+    fn stream(network: &str, security: &str) -> crate::config::StreamSettings {
+        crate::config::StreamSettings { network: Some(network.into()), security: Some(security.into()), ..Default::default() }
+    }
+
+    fn user(email: &str, pass: &str) -> crate::config::User {
+        crate::config::User {
+            id: String::new(),
+            password: None,
+            flow: String::new(),
+            security: None,
+            alter_id: None,
+            experiments: None,
+            email: Some(email.into()),
+            pass: Some(pass.into()),
+            level: Some(0),
+        }
+    }
+
+    #[test]
+    fn server_settings_accept_host_prefix() {
+        let s = in_cfg(Some(&["10.0.0.1/24", "fd00::1/120"]), Some(1280), vec![user("u1", "p1")]);
+        let st = stream("masque", "tls");
+        let cfg = MasqueServerSettings::from_in(&s, Some(&st)).unwrap();
+        assert_eq!(cfg.address.len(), 2);
+        assert_eq!(cfg.address[0].server, vec![10, 0, 0, 1]);
+        assert_eq!(cfg.address[0].prefix.to_string(), "10.0.0.0/24");
+        assert_eq!(cfg.mtu, 1280);
+        assert_eq!(cfg.users[0].email, "u1");
+    }
+
+    #[test]
+    fn server_settings_require_masque_transport_and_tls() {
+        let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("u1", "p1")]);
+        assert!(MasqueServerSettings::from_in(&s, Some(&stream("tcp", "tls"))).unwrap_err().contains("not masque transport"));
+        assert!(MasqueServerSettings::from_in(&s, Some(&stream("masque", "none"))).unwrap_err().contains("security"));
+    }
+
+    #[test]
+    fn server_settings_reject_network_and_broadcast_addresses() {
+        let s = in_cfg(Some(&["10.0.0.0/24"]), None, vec![user("u1", "p1")]);
+        let err = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap_err();
+        assert!(err.contains("is not a host address"), "{err}");
+        let s = in_cfg(Some(&["10.0.0.255/24"]), None, vec![user("u1", "p1")]);
+        let err = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap_err();
+        assert!(err.contains("is not a host address"), "{err}");
+    }
+
+    #[test]
+    fn server_settings_validate_users_and_mtu() {
+        let st = stream("masque", "tls");
+        let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("", "p")]);
+        assert_eq!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err(), r#"MASQUE: "email" is empty"#);
+        let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("a:b", "p")]);
+        assert!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err().contains("invalid \"email\""));
+        let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("a", "")]);
+        assert!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err().contains("is empty"));
+        let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("a", "p"), user("A", "q")]);
+        assert!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err().contains("duplicate"));
+        let s = in_cfg(Some(&["10.0.0.1/24"]), Some(1000), vec![user("u1", "p1")]);
+        assert!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err().contains("between 1280 and 65535"));
+        let s = in_cfg(None, None, vec![user("u1", "p1")]);
+        assert_eq!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err(), r#"MASQUE: "address" is not set"#);
+    }
+
+    #[test]
+    fn server_settings_clients_override_users() {
+        let mut s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("u1", "p1")]);
+        s.clients = vec![user("c1", "p2")];
+        let cfg = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
+        assert_eq!(cfg.users.len(), 1);
+        assert_eq!(cfg.users[0].email, "c1");
     }
 }

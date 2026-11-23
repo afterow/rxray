@@ -148,6 +148,9 @@ pub struct InSettings {
     pub password: Option<String>,
     #[serde(default)]
     pub clients: Vec<User>,
+    /// masque 入站的 `users[]`（官方 `Clients` 非空时覆盖 `Users`）。
+    #[serde(default)]
+    pub users: Vec<User>,
     pub dest: Option<String>,
     /// HTTP proxy inbound accounts (`{"user": "...", "pass": "..."}`).
     #[serde(default)]
@@ -167,8 +170,8 @@ pub struct InSettings {
     /// `tun` inbound: 设备名（官方默认 `xray0`）。
     #[serde(default)]
     pub name: Option<String>,
-    /// `tun` inbound: MTU（官方默认 1500）。
-    #[serde(default, rename = "MTU")]
+    /// `tun` inbound: MTU（官方默认 1500）；masque 入站的 `mtu` 是同一语义的小写键。
+    #[serde(default, rename = "MTU", alias = "mtu")]
     pub mtu: Option<u32>,
     /// `tun` inbound: 策略级别（官方默认 0）。
     #[serde(default, rename = "userLevel")]
@@ -319,6 +322,14 @@ pub enum AddressValue {
 }
 
 impl AddressValue {
+    /// 全部地址（数组场景逐个返回，单地址只有一个）。
+    pub fn all(&self) -> Vec<String> {
+        match self {
+            AddressValue::One(s) => vec![s.clone()],
+            AddressValue::Many(v) => v.clone(),
+        }
+    }
+
     /// 单地址场景取字符串；数组取第一个；缺省为空串。
     pub fn text_or_empty(&self) -> String {
         self.text().unwrap_or_default()
@@ -432,6 +443,13 @@ pub struct VNext {
 pub struct User {
     #[serde(default)]
     pub id: String,
+    /// masque 入站的 `users[]`：官方以 `email` 作为账号标识，`pass` 作为密码。
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub pass: Option<String>,
+    #[serde(default, rename = "level")]
+    pub level: Option<u32>,
     /// trojan inbound clients use `password` instead of `id`.
     #[serde(default)]
     pub password: Option<String>,

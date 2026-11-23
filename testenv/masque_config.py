@@ -130,6 +130,64 @@ def main():
     # 官方对 warp 还会校验 privateKey（PKCS#8 / SEC 1）与 publicKey，这里只确认 rxray 的拒绝口径
     # 与官方"warp 需要真实密钥"一致，因此不再做"官方接受"对照。
 
+    print("== 6. 入站配置契约（对齐官方 MasqueServerConfig）==")
+    def in_cfg(address=None, mtu=None, users=None, network="masque", security="tls"):
+        cfg = {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+                "listen": "127.0.0.1", "port": 39400, "protocol": "masque",
+                "settings": {},
+                "streamSettings": {},
+            }],
+            "outbounds": [{"protocol": "freedom"}],
+        }
+        ib = cfg["inbounds"][0]
+        if network is not None:
+            ib["streamSettings"]["network"] = network
+        if security is not None:
+            ib["streamSettings"]["security"] = security
+        if address is not None:
+            ib["settings"]["address"] = address
+        if mtu is not None:
+            ib["settings"]["mtu"] = mtu
+        if users is not None:
+            ib["settings"]["users"] = users
+        return cfg
+
+    good = in_cfg(address=["10.0.0.1/24"], mtu=1280, users=[{"email": "u1", "pass": "p1"}])
+    rc_r, out_r = rxray(good)
+    rc_o, out_o = official(good)
+    check("入站主机前缀配置被接受", rc_r == 0 and "Configuration OK." in out_r, out_r.strip()[:160])
+    check("官方接受同一入站配置", rc_o == 0 and "Configuration OK." in out_o, out_o.strip()[:160])
+
+    bad = in_cfg(address=None, users=[{"email": "u1", "pass": "p1"}])
+    rc, out = rxray(bad)
+    check("缺 address 被拒", rc != 0 and '"address" is not set' in out, out.strip()[:200])
+
+    bad = in_cfg(address=["10.0.0.0/24"], users=[{"email": "u1", "pass": "p1"}])
+    rc, out = rxray(bad)
+    check("网络地址被拒（非主机地址）", rc != 0 and "is not a host address" in out, out.strip()[:200])
+
+    bad = in_cfg(address=["10.0.0.1/24"], mtu=1000, users=[{"email": "u1", "pass": "p1"}])
+    rc, out = rxray(bad)
+    check("mtu 越界被拒", rc != 0 and "1280" in out, out.strip()[:200])
+
+    bad = in_cfg(address=["10.0.0.1/24"], users=[{"email": "u1", "pass": "p1"}, {"email": "U1", "pass": "p2"}])
+    rc, out = rxray(bad)
+    check("重复 email 被拒", rc != 0 and "duplicate" in out, out.strip()[:200])
+
+    bad = in_cfg(address=["10.0.0.1/24"], users=[{"email": "u1"}])
+    rc, out = rxray(bad)
+    check("空 pass 被拒", rc != 0 and "is empty" in out, out.strip()[:200])
+
+    bad = in_cfg(address=["10.0.0.1/24"], users=[{"email": "u1", "pass": "p1"}], network="tcp")
+    rc, out = rxray(bad)
+    check("传输非 masque 被拒", rc != 0 and "not masque transport" in out, out.strip()[:200])
+
+    bad = in_cfg(address=["10.0.0.1/24"], users=[{"email": "u1", "pass": "p1"}], security=None)
+    rc, out = rxray(bad)
+    check("缺 tls 被拒", rc != 0 and 'security": "tls"' in out, out.strip()[:200])
+
     print()
     print(f"结果: {ok} passed, {fail} failed")
     return 0 if fail == 0 else 1
