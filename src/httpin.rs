@@ -23,6 +23,11 @@ pub enum Mode {
 }
 
 impl Handler {
+    /// `mixed` 入站用：listener 由调用方持有，这里只保留解析/认证逻辑。
+    pub async fn detached(users: Vec<(String, String)>) -> io::Result<Handler> {
+        Ok(Handler { listener: TcpListener::bind("127.0.0.1:0").await?, users })
+    }
+
     pub async fn bind(listen: &str, users: Vec<(String, String)>) -> io::Result<Handler> {
         Ok(Handler {
             listener: TcpListener::bind(listen).await?,
@@ -35,7 +40,20 @@ impl Handler {
     /// absolute-form requests, empty for CONNECT).
     pub async fn accept(&self) -> io::Result<(TcpStream, socks::Request, Mode, Vec<u8>)> {
         loop {
-            let (mut s, _) = self.listener.accept().await?;
+            let (s, _) = self.listener.accept().await?;
+            if let Some(v) = self.handle_stream(s).await? {
+                return Ok(v);
+            }
+        }
+    }
+
+    /// 处理一个已 accept 的流；`None` 表示这条连接被拒绝（400/407），调用方继续 accept。
+    /// `mixed` 入站按首字节把非 SOCKS 的分到这条路径。
+    pub async fn handle_stream(
+        &self,
+        mut s: TcpStream,
+    ) -> io::Result<Option<(TcpStream, socks::Request, Mode, Vec<u8>)>> {
+        {
             let mut head = Vec::new();
             let mut buf = [0u8; 1024];
             loop {
@@ -52,7 +70,7 @@ impl Handler {
                 Some(v) => v,
                 None => {
                     let _ = reject(&mut s, 400, "Bad Request").await;
-                    continue;
+                    return Ok(None);
                 }
             };
             if !self.users.is_empty() {
@@ -63,12 +81,12 @@ impl Handler {
                     let _ = s
                         .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"rxray\"\r\nContent-Length: 0\r\n\r\n")
                         .await;
-                    continue;
+                    return Ok(None);
                 }
             }
             let (host, port) = split_target(&parsed.0)?;
             let req = socks::Request { host, port, cmd: 1 };
-            return Ok((s, req, parsed.2, parsed.1));
+            return Ok(Some((s, req, parsed.2, parsed.1)));
         }
     }
 }

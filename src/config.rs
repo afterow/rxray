@@ -186,8 +186,9 @@ pub struct Outbound {
 pub struct MuxSettings {
     #[serde(default)]
     pub enabled: bool,
+    /// 官方是 `int16`：负数（v2rayN 写 -1）表示「完全关闭 mux」，0 表示用默认 8。
     #[serde(default)]
-    pub concurrency: Option<u32>,
+    pub concurrency: Option<i32>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -199,7 +200,9 @@ pub struct OutSettings {
     /// freedom outbound: send all direct traffic to this `host:port` instead.
     #[serde(default)]
     pub redirect: Option<String>,
-    /// socks / http outbound: single proxy endpoint + optional credentials.
+    /// socks / http outbound: single proxy endpoint + optional credentials；
+    /// vless/vmess 也有官方支持的「扁平写法」（v2rayN 生成的就是这种）：
+    /// `{"address","port","id","flow","encryption"}`，与 `vnext` 等价。
     #[serde(default)]
     pub address: Option<String>,
     #[serde(default)]
@@ -208,6 +211,15 @@ pub struct OutSettings {
     pub user: Option<String>,
     #[serde(default)]
     pub pass: Option<String>,
+    /// 扁平 vless/vmess：用户 id（UUID）。
+    #[serde(default)]
+    pub id: Option<String>,
+    /// 扁平 vless：`flow`（如 `xtls-rprx-vision`）。
+    #[serde(default)]
+    pub flow: Option<String>,
+    /// 扁平 vless/vmess：`encryption`（vless outbound 为 `none`）。
+    #[serde(default)]
+    pub encryption: Option<String>,
     /// loopback outbound: re-enter routing under this inbound tag.
     #[serde(default, rename = "inboundTag")]
     pub inbound_tag: Option<String>,

@@ -18,7 +18,12 @@ pub async fn accept_auth(
     listener: &TcpListener,
     auth: &[(String, String)],
 ) -> io::Result<(TcpStream, Request)> {
-    let (mut s, _) = listener.accept().await?;
+    let (s, _) = listener.accept().await?;
+    handshake(s, auth).await
+}
+
+/// SOCKS5 握手，作用在已经 accept 好的流上（`mixed` 入站先看首字节再决定走哪条）。
+pub async fn handshake(mut s: TcpStream, auth: &[(String, String)]) -> io::Result<(TcpStream, Request)> {
     let mut hdr = [0u8; 2];
     s.read_exact(&mut hdr).await?;
     if hdr[0] != 5 {
