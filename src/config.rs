@@ -144,6 +144,9 @@ pub struct MuxSettings {
 #[derive(Debug, Deserialize, Clone)]
 pub struct OutSettings {
     pub vnext: Option<Vec<VNext>>,
+    /// freedom outbound: send all direct traffic to this `host:port` instead.
+    #[serde(default)]
+    pub redirect: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
