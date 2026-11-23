@@ -233,6 +233,9 @@ pub struct MuxSettings {
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct OutSettings {
     pub vnext: Option<Vec<VNext>>,
+    /// `hysteria` outbound: `version`（官方只认 2）。
+    #[serde(default)]
+    pub version: Option<i32>,
     /// trojan outbound: `{"servers": [{"address", "port", "password"}]}`.
     #[serde(default)]
     pub servers: Option<Vec<TrojanServer>>,
@@ -468,6 +471,19 @@ pub struct StreamSettings {
     /// 「配置说加了伪装、实际裸奔」）。
     #[serde(default)]
     pub finalmask: Option<FinalMaskSettings>,
+    /// 官方 `hysteriaSettings`（`transport/internet/hysteria.Config`）：客户端用它带 `auth`。
+    #[serde(default, rename = "hysteriaSettings")]
+    pub hysteria_settings: Option<HysteriaStreamSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct HysteriaStreamSettings {
+    #[serde(default)]
+    pub version: Option<i32>,
+    #[serde(default)]
+    pub auth: Option<String>,
+    #[serde(default, rename = "udpIdleTimeout")]
+    pub udp_idle_timeout: Option<i64>,
 }
 
 /// `streamSettings.sockopt`: socket-level knobs for outbound dials and inbound
