@@ -14,14 +14,47 @@ use crate::xhttp::{XhttpConfig, XhttpStream};
 
 const CHUNK_MAX: usize = 64 * 1024;
 
+
+/// A reused HTTP/2 connection: official xray's `xmux` shares one h2 session
+/// across many tunnels, each tunnel using its own stream(s).
+pub struct H2Conn {
+    send: h2::client::SendRequest<Bytes>,
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl H2Conn {
+    pub async fn handshake<S>(stream: S) -> io::Result<H2Conn>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (send, conn) = h2::client::handshake(stream)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = std::sync::Arc::clone(&alive);
+        tokio::spawn(async move {
+            let _ = conn.await;
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        Ok(H2Conn { send, alive })
+    }
+
+    pub fn alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 pub async fn connect<S>(stream: S, cfg: &XhttpConfig) -> io::Result<XhttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    H2Conn::handshake(stream).await?.open_stream_one(cfg)
+}
+
+impl H2Conn {
+pub fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream> {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let (mut send_request, conn) = h2::client::handshake(stream)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
+    let mut send_request = self.send.clone();
 
     let ct = if cfg.grpc_content_type() { &[("content-type", "application/grpc")][..] } else { &[][..] };
     let (uri, headers) = cfg.http_request(None, None, ct);
@@ -39,13 +72,6 @@ where
     let (resp, mut body) = send_request
         .send_request(req, false)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: send: {e}")))?;
-
-    // The connection future has to be polled for the whole stream's life, and the
-    // `SendRequest` handle must stay alive or the connection is closed early.
-    tokio::spawn(async move {
-        let _send_request = send_request;
-        let _ = conn.await;
-    });
 
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
@@ -124,6 +150,7 @@ where
     });
 
     Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+}
 }
 
 /// One h2 stream carrying a `stream-one` tunnel: request body = uplink,
@@ -377,13 +404,13 @@ pub async fn connect_packet_up<S>(stream: S, cfg: &XhttpConfig, session: &str) -
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    H2Conn::handshake(stream).await?.open_packet_up(cfg, session)
+}
+
+impl H2Conn {
+pub fn open_packet_up(&self, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream> {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let (mut send_request, conn) = h2::client::handshake(stream)
-        .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    let mut send_request = self.send.clone();
 
     let (get_uri, get_headers) = cfg.http_request(Some(session), None, &[]);
     let mut gb = Request::builder().method("GET").uri(&get_uri);
@@ -480,6 +507,7 @@ where
     });
 
     Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+}
 }
 
 /// `stream-up` over h2: POST body carries the uplink, a second stream on the

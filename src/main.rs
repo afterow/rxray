@@ -152,6 +152,17 @@ async fn run() -> Result<(), String> {
     let flow = user.flow.clone();
     let server = format!("{}:{}", vnext.address, vnext.port);
     let stream_settings = outbound.stream_settings.clone();
+    // Official xray rejects a config that sets both limits; mirror that so a
+    // config accepted here is also accepted by the reference client.
+    if let Some(x) = stream_settings
+        .as_ref()
+        .and_then(|s| s.xhttp_settings.as_ref())
+        .and_then(|x| x.xmux.as_ref())
+    {
+        if x.max_connections.unwrap_or(0) > 0 && x.max_concurrency.unwrap_or(0) > 0 {
+            return Err("xhttp: maxConnections cannot be specified together with maxConcurrency".to_string());
+        }
+    }
     let mux_enabled = outbound
         .mux
         .as_ref()
@@ -633,6 +644,205 @@ fn ws_cfg_from(w: Option<&config::WsSettings>) -> ws::WsConfig {
     cfg
 }
 
+
+// ---------------------------------------------------------------------------
+// XHTTP `xmux`: share one HTTP/2 session across tunnels (maxConcurrency,
+// maxConnections, hMaxRequestTimes, hMaxReusableSecs).
+// ---------------------------------------------------------------------------
+
+struct XmuxEntry {
+    conn: std::sync::Arc<http2::H2Conn>,
+    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    created: std::time::Instant,
+}
+
+static XMUX_POOL: std::sync::OnceLock<
+    tokio::sync::Mutex<std::collections::HashMap<String, Vec<std::sync::Arc<XmuxEntry>>>>,
+> = std::sync::OnceLock::new();
+
+fn xmux_pool() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, Vec<std::sync::Arc<XmuxEntry>>>> {
+    XMUX_POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Serialises connection creation per pool key so parallel tunnels reuse the
+/// first connection instead of each dialing its own.
+static XMUX_CREATE: std::sync::OnceLock<
+    tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+async fn xmux_create_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut map = XMUX_CREATE
+        .get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .await;
+    std::sync::Arc::clone(map.entry(key.to_string()).or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+)}
+
+fn tls_server_name(server: &str, ss: &StreamSettings) -> String {
+    ss.reality_settings
+        .as_ref()
+        .and_then(|r| r.server_name.clone())
+        .or_else(|| ss.tls_settings.as_ref().and_then(|t| t.server_name.clone()))
+        .unwrap_or_else(|| server.split(':').next().unwrap_or("localhost").to_string())
+}
+
+/// Dial TCP + TLS/REALITY, then complete the h2 handshake.
+async fn dial_h2_conn(server: &str, ss: &StreamSettings) -> io::Result<std::sync::Arc<http2::H2Conn>> {
+    let tcp = TcpStream::connect(server).await?;
+    tcp.set_nodelay(true).ok();
+    let security = ss.security.clone().unwrap_or_default();
+    let server_name = tls_server_name(server, ss);
+    let stream: Transport = match security.as_str() {
+        "reality" => {
+            let rs = ss
+                .reality_settings
+                .as_ref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing realitySettings"))?;
+            let pubkey = parse_reality_pubkey(
+                rs.public_key
+                    .as_deref()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing reality publicKey"))?,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let short_id = hex::decode(rs.short_id.clone().unwrap_or_default()).unwrap_or_default();
+            Transport::Tls(
+                tls13::connect(
+                    tcp,
+                    &server_name,
+                    Some(tls13::RealityClient { server_pub: pubkey, short_id }),
+                )
+                .await?,
+            )
+        }
+        "tls" => Transport::Tls(tls13::connect(tcp, &server_name, None).await?),
+        "" => Transport::Tcp(tcp),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("xmux: security {other} not supported"),
+            ))
+        }
+    };
+    http2::H2Conn::handshake(stream).await.map(std::sync::Arc::new)
+}
+
+/// Open one h2 tunnel, reusing a pooled session when the `xmux` limits allow it.
+async fn open_xhttp_h2_xmux(
+    server: &str,
+    ss: &StreamSettings,
+    xcfg: &xhttp::XhttpConfig,
+    mode: &str,
+    session: &str,
+) -> io::Result<Transport> {
+    use std::sync::atomic::Ordering;
+    let xm = ss
+        .xhttp_settings
+        .as_ref()
+        .and_then(|x| x.xmux.clone())
+        .unwrap_or_default();
+    let max_concurrency = xm.max_concurrency.unwrap_or(16) as usize;
+    let max_connections = xm.max_connections.unwrap_or(0) as usize;
+    let max_requests = xm.h_max_request_times.unwrap_or(600) as usize;
+    let max_age = std::time::Duration::from_secs(xm.h_max_reusable_secs.unwrap_or(1800));
+    let key = format!("{server}|{mode}|{:?}", ss);
+
+    let picked: Option<std::sync::Arc<XmuxEntry>> = {
+        let pool = xmux_pool().lock().await;
+        pool.get(&key).and_then(|list| {
+            list.iter()
+                .find(|e| {
+                    e.conn.alive()
+                        && e.active.load(Ordering::SeqCst) < max_concurrency
+                        && (max_requests == 0 || e.requests.load(Ordering::SeqCst) < max_requests)
+                        && e.created.elapsed() < max_age
+                })
+                .cloned()
+        })
+    };
+
+    let entry = match picked {
+        Some(e) => {
+            if std::env::var_os("RXRAY_DBG").is_some() {
+                eprintln!(
+                    "xmux: reuse h2 session (active={}/{max_concurrency})",
+                    e.active.load(Ordering::SeqCst)
+                );
+            }
+            e
+        }
+        None => {
+            // One creator at a time per key; the others re-check the pool afterwards.
+            let create_guard = xmux_create_lock(&key).await;
+            let _held = create_guard.lock().await;
+            {
+                let pool = xmux_pool().lock().await;
+                if let Some(list) = pool.get(&key) {
+                    if let Some(e) = list.iter().find(|e| {
+                        e.conn.alive()
+                            && e.active.load(Ordering::SeqCst) < max_concurrency
+                            && (max_requests == 0 || e.requests.load(Ordering::SeqCst) < max_requests)
+                            && e.created.elapsed() < max_age
+                    }) {
+                        if std::env::var_os("RXRAY_DBG").is_some() {
+                            eprintln!("xmux: reuse h2 session (after create lock)");
+                        }
+                        return finish_xmux_tunnel(e, xcfg, mode, session);
+                    }
+                }
+            }
+            let mut pool = xmux_pool().lock().await;
+            let full = pool
+                .get(&key)
+                .map(|list| max_connections > 0 && list.len() >= max_connections)
+                .unwrap_or(false);
+            if full {
+                // Every connection is at its stream limit: fall back to the least loaded one.
+                let e = pool
+                    .get(&key)
+                    .and_then(|list| list.iter().min_by_key(|e| e.active.load(Ordering::SeqCst)).cloned())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "xmux: empty pool"))?;
+                return finish_xmux_tunnel(&e, xcfg, mode, session);
+            }
+            drop(pool);
+            let conn = dial_h2_conn(server, ss).await?;
+            if std::env::var_os("RXRAY_DBG").is_some() {
+                eprintln!("xmux: new h2 session");
+            }
+            let entry = std::sync::Arc::new(XmuxEntry {
+                conn,
+                active: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                requests: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                created: std::time::Instant::now(),
+            });
+            let mut pool = xmux_pool().lock().await;
+            let list = pool.entry(key).or_default();
+            list.retain(|e| e.conn.alive());
+            list.push(std::sync::Arc::clone(&entry));
+            entry
+        }
+    };
+
+    finish_xmux_tunnel(&entry, xcfg, mode, session)
+}
+
+fn finish_xmux_tunnel(
+    entry: &std::sync::Arc<XmuxEntry>,
+    xcfg: &xhttp::XhttpConfig,
+    mode: &str,
+    session: &str,
+) -> io::Result<Transport> {
+    use std::sync::atomic::Ordering;
+    let stream = if mode == "packet-up" {
+        entry.conn.open_packet_up(xcfg, session)?
+    } else {
+        entry.conn.open_stream_one(xcfg)?
+    };
+    entry.active.fetch_add(1, Ordering::SeqCst);
+    entry.requests.fetch_add(1, Ordering::SeqCst);
+    Ok(Transport::H2(Box::new(stream.with_pool_slot(std::sync::Arc::clone(&entry.active)))))
+}
+
 async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transport> {
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp") {
@@ -763,13 +973,25 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
             let use_h2 = xcfg.http_version == "2"
                 || (xcfg.http_version.is_empty()
                     && matches!(ss.security.as_deref(), Some("reality") | Some("tls")));
-            let h2stream = match (mode.as_str(), use_h2) {
+            let use_xmux = use_h2
+                && ss.xhttp_settings.as_ref().and_then(|x| x.xmux.as_ref()).is_some()
+                && matches!(mode.as_str(), "stream-one" | "packet-up");
+            if use_xmux {
+                stream = open_xhttp_h2_xmux(server, ss, &xcfg, &mode, &session).await?;
+            }
+            let h2stream = if use_xmux {
+                // already built above
+                return Ok(stream);
+            } else {
+            match (mode.as_str(), use_h2) {
+
                 ("packet-up", true) => http2::connect_packet_up(stream, &xcfg, &session).await?,
                 ("stream-up", true) => http2::connect_stream_up(stream, &xcfg, &session).await?,
                 ("packet-up", false) => xhttp::connect_packet_up(stream, &xcfg, &session, server).await?,
                 ("stream-up", false) => xhttp::connect_stream_up(stream, &xcfg, &session, server).await?,
                 _ if use_h2 => http2::connect(stream, &xcfg).await?,
                 _ => xhttp::connect(stream, &xcfg, &session).await?,
+            }
             };
             stream = Transport::H2(Box::new(h2stream));
         }

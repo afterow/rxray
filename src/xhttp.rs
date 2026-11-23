@@ -641,6 +641,8 @@ pub struct XhttpStream {
     pending: Option<Vec<u8>>,
     /// Server side: keeps the writer task alive while the stream runs.
     _guard: Option<tokio::task::JoinHandle<()>>,
+    /// Client side xmux: counts this tunnel as active on the shared h2 session.
+    pool_slot: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl XhttpStream {
@@ -649,13 +651,22 @@ impl XhttpStream {
         rx: UnboundedReceiver<Vec<u8>>,
         guard: Option<tokio::task::JoinHandle<()>>,
     ) -> Self {
-        XhttpStream { tx, rx, pending: None, _guard: guard }
+        XhttpStream { tx, rx, pending: None, _guard: guard, pool_slot: None }
+    }
+
+    /// Attribute this tunnel to a shared xmux connection slot.
+    pub fn with_pool_slot(mut self, slot: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        self.pool_slot = Some(slot);
+        self
     }
 }
 
 impl Drop for XhttpStream {
     fn drop(&mut self) {
         self.tx = None;
+        if let Some(slot) = self.pool_slot.take() {
+            slot.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -831,7 +842,7 @@ where
         }
     });
 
-    Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: None })
+    Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: None, pool_slot: None })
 }
 
 pub async fn accept<S>(stream: S) -> io::Result<XhttpStream>
@@ -898,7 +909,7 @@ where
         let _ = reader.await;
     });
 
-    Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: Some(writer) })
+    Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: Some(writer), pool_slot: None })
 }
 
 
@@ -987,6 +998,7 @@ where
         rx: down_rx,
         pending: None,
         _guard: Some(reader),
+        pool_slot: None,
     })
 }
 
@@ -1083,6 +1095,7 @@ where
         rx: down_rx,
         pending: None,
         _guard: Some(reader),
+        pool_slot: None,
     })
 }
 
@@ -1272,6 +1285,7 @@ impl XhttpHub {
                 rx: up_rx,
                 pending: None,
                 _guard: Some(writer),
+                pool_slot: None,
             }));
         }
 

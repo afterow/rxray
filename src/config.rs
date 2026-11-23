@@ -197,6 +197,24 @@ pub struct XhttpSettings {
     pub x_padding_method: Option<String>,
     #[serde(rename = "xPaddingObfsMode")]
     pub x_padding_obfs_mode: Option<bool>,
+    #[serde(default, rename = "xmux", alias = "XmuxConfig")]
+    pub xmux: Option<XmuxSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct XmuxSettings {
+    #[serde(default, rename = "maxConcurrency")]
+    pub max_concurrency: Option<u32>,
+    #[serde(default, rename = "maxConnections")]
+    pub max_connections: Option<u32>,
+    #[serde(default, rename = "cMaxReuseTimes", alias = "maxConnectionReuseTimes")]
+    pub c_max_reuse_times: Option<u64>,
+    #[serde(default, rename = "hMaxRequestTimes", alias = "maxRequestTimes")]
+    pub h_max_request_times: Option<u64>,
+    #[serde(default, rename = "hMaxReusableSecs", alias = "maxReusableSecs")]
+    pub h_max_reusable_secs: Option<u64>,
+    #[serde(default, rename = "hKeepAlivePeriod")]
+    pub h_keep_alive_period: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
