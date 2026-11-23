@@ -568,6 +568,7 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     client: &mut C,
     req: &socks::Request,
     inbound_tag: &str,
+    outbound_tag: &str,
     reply: Reply,
     prelude: &[u8],
 ) -> io::Result<()> {
@@ -591,7 +592,7 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut up).await?;
     stats::add_inbound(inbound_tag, up_bytes, down_bytes);
-    stats::add_outbound("direct", up_bytes, down_bytes);
+    stats::add_outbound(outbound_tag, up_bytes, down_bytes);
     Ok(())
 }
 
@@ -851,11 +852,14 @@ async fn run(cfg: Config) -> Result<(), String> {
         .filter(|o| o.protocol == "freedom")
         .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
         .collect();
-    let default_tag = proxies.first().map(|p| p.tag.clone()).unwrap_or_else(|| "direct".into());
-    let first_outbound = cfg
+    // 与 Xray 的 GetDefaultHandler 对齐：未命中规则时走第一个出站（不看协议），
+    // `default_tag` 必须与首出站一致，否则 UseIP 回退与"是否走默认"的判断会错位。
+    let default_tag = cfg
         .outbounds
         .first()
-        .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()));
+        .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
+        .unwrap_or_else(|| "direct".into());
+    let first_outbound = Some(default_tag.clone());
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
     let inbound_tag = inbound.tag.clone().unwrap_or_else(|| "socks-in".to_string());
     // dns.servers: plain "1.1.1.1", "1.1.1.1:53", or objects carrying `address`.
@@ -1386,7 +1390,14 @@ async fn dispatch_stream<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, Reply::Silent, &[]).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[]).await
+        }
+        Target::DirectTag(tag) => {
+            if let Some((host, port)) = ctx.redirect.clone() {
+                req.host = host;
+                req.port = port;
+            }
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[]).await
         }
         Target::Misc(m) => handle_misc(&mut client, m, req, Reply::Silent, &[]).await,
         Target::Proxy(p) => {
@@ -2937,6 +2948,9 @@ enum Target {
     /// Refused by freedom `finalRules`; stays open for `blockDelay` like xray.
     BlockDelay(std::time::Duration),
     Direct,
+    /// freedom 出站，但带自己的 tag：Xray 的出站统计是 per-tag 的，
+    /// 这里必须按 tag 记，否则 v2rayN 的 `proxy` 桶永远是 0。
+    DirectTag(String),
     Proxy(std::sync::Arc<ProxyOut>),
     Misc(MiscOutbound),
 }
@@ -2979,14 +2993,15 @@ impl Ctx {
                 }
                 if self.freedom_tags.iter().any(|t| t == tag) {
                     let (h, p) = (req.host.clone(), req.port);
-                    return self.direct_target(&h, p, network, inbound_tag).await;
+                    let t = tag.clone();
+                    return self.direct_target(&h, p, network, inbound_tag, Some(&t)).await;
                 }
             }
             return match self.proxies.first() {
                 Some(p) => Target::Proxy(p.clone()),
                 None => {
                     let (h, p) = (req.host.clone(), req.port);
-                    self.direct_target(&h, p, network, inbound_tag).await
+                    self.direct_target(&h, p, network, inbound_tag, None).await
                 }
             };
         };
@@ -3012,7 +3027,7 @@ impl Ctx {
             route::Action::Block => Target::Block,
             route::Action::Direct => {
                 let (h, p) = (req.host.clone(), req.port);
-                self.direct_target(&h, p, network, inbound_tag).await
+                self.direct_target(&h, p, network, inbound_tag, None).await
             }
             route::Action::Balancer(name) => {
                 let (selector, strategy) = r.balancer_candidates(&name);
@@ -3027,7 +3042,7 @@ impl Ctx {
                 }
                 if cands.is_empty() {
                     let (h, p) = (req.host.clone(), req.port);
-                    return self.direct_target(&h, p, network, inbound_tag).await;
+                    return self.direct_target(&h, p, network, inbound_tag, None).await;
                 }
                 let idx = if strategy == "leastLoad" {
                     cands
@@ -3047,13 +3062,14 @@ impl Ctx {
                 }
                 if self.freedom_tags.iter().any(|t| t == &tag) {
                     let (h, p) = (req.host.clone(), req.port);
-                    self.direct_target(&h, p, network, inbound_tag).await
+                    let t = tag.clone();
+                    self.direct_target(&h, p, network, inbound_tag, Some(&t)).await
                 } else {
                     match self.proxies.iter().find(|p| p.tag == tag).cloned().or_else(|| self.proxies.first().cloned()) {
                         Some(p) => Target::Proxy(p),
                         None => {
                             let (h, p) = (req.host.clone(), req.port);
-                            self.direct_target(&h, p, network, inbound_tag).await
+                            self.direct_target(&h, p, network, inbound_tag, None).await
                         }
                     }
                 }
@@ -3078,13 +3094,24 @@ impl Ctx {
 
     /// Apply freedom `finalRules` and the built-in private-IP policy to a
     /// direct target, returning `Target::BlockDelay` when it must be dropped.
-    async fn direct_target(&self, host: &str, port: u16, network: &str, inbound_tag: &str) -> Target {
+    async fn direct_target(
+        &self,
+        host: &str,
+        port: u16,
+        network: &str,
+        inbound_tag: &str,
+        outbound_tag: Option<&str>,
+    ) -> Target {
+        let direct = |tag: Option<&str>| match tag {
+            Some(t) => Target::DirectTag(t.to_string()),
+            None => Target::Direct,
+        };
         let Some(ips) = self.screen_ips(host).await else {
-            return Target::Direct;
+            return direct(outbound_tag);
         };
         if let Some(d) = self.final_rules.decide(network, port, &ips) {
             return match d.action {
-                finalrule::Action::Allow => Target::Direct,
+                finalrule::Action::Allow => direct(outbound_tag),
                 finalrule::Action::Block => {
                     eprintln!(
                         "rxray: freedom finalRules block {host}:{port} (explicit rule, delay {}s)",
@@ -3100,7 +3127,7 @@ impl Ctx {
             eprintln!("rxray: freedom finalRules block {host}:{port} (default private-ip policy)");
             return Target::BlockDelay(std::time::Duration::from_secs(60));
         }
-        Target::Direct
+        direct(outbound_tag)
     }
 
     fn spawn_dispatch(
@@ -3129,15 +3156,18 @@ impl Ctx {
                     tokio::time::sleep(d).await;
                     return;
                 }
-                Target::Direct if udp => handle_udp_direct(&ctx, &mut client, &inbound_tag).await,
+                Target::Direct | Target::DirectTag(_) if udp => {
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag).await
+                }
                 Target::Direct => {
                     let mut req = req;
                     if let Some((host, port)) = ctx.redirect.clone() {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, reply, &prelude).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude).await
                 }
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude).await,
                 Target::Misc(m) => {
                     if udp {
                         use tokio::io::AsyncWriteExt as _;

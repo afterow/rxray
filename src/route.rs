@@ -125,12 +125,15 @@ impl Router {
         if rules.is_empty() {
             None
         } else {
+            // Xray 未命中任何规则时落到 `outbound.Manager.GetDefaultHandler()`，
+            // 也就是**第一个出站**（与协议无关），不是"第一个 vless"。
+            // v2rayN 生成的配置首出站就是 proxy，若这里按 vless 猜，freedom-only
+            // 或首出站非 vless 的配置会把流量错投到 direct（统计也跟着记错）。
             let default = cfg
                 .outbounds
-                .iter()
-                .find(|o| o.protocol == "vless")
-                .and_then(|o| o.tag.clone())
-                .unwrap_or_else(|| "proxy0".to_string());
+                .first()
+                .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
+                .unwrap_or_else(|| "direct".to_string());
             Some(Router { rules, default, balancers })
         }
     }
@@ -256,6 +259,20 @@ mod tests {
         assert_eq!(r.route("anything.test", 443, "tcp", "socks-in"), Action::Balancer("lb".into()));
         assert_eq!(r.route("anything.test", 80, "tcp", "socks-in"), Action::Block);
         assert_eq!(r.balancer_candidates("lb").1, "random");
+    }
+
+    /// v2rayN 生成的配置：首出站是 freedom 的 `proxy`（测试/直连场景），规则里只有 block。
+    /// Xray 未命中规则时落到第一个出站，所以这里必须是 Proxy("proxy")，不能猜 `proxy0`/`direct`。
+    #[test]
+    fn unmatched_falls_to_first_outbound_regardless_of_protocol() {
+        let cfg: Config = serde_json::from_str(r#"{
+            "outbounds": [{"protocol":"freedom","tag":"proxy"},{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"block"}],
+            "routing": {"rules":[{"outboundTag":"block","domain":["domain:ads.example"]}]}
+        }"#).unwrap();
+        let r = Router::from_config(&cfg).unwrap();
+        assert_eq!(r.default, "proxy");
+        assert_eq!(r.route("normal.example", 443, "tcp", "socks"), Action::Proxy("proxy".into()));
+        assert_eq!(r.route("ads.example", 443, "tcp", "socks"), Action::Block);
     }
 
     #[test]
