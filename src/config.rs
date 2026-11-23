@@ -152,9 +152,10 @@ pub struct InSettings {
     /// HTTP proxy inbound accounts (`{"user": "...", "pass": "..."}`).
     #[serde(default)]
     pub accounts: Vec<Account>,
-    /// dokodemo-door fixed target.
+    /// dokodemo-door fixed target；masque 入站是 `[]string` 形式的地址前缀
+    /// （官方 `MasqueServerConfig.Address []string`），因此这里用可单可复的 `AddressValue`。
     #[serde(default)]
-    pub address: Option<String>,
+    pub address: Option<AddressValue>,
     #[serde(default)]
     pub port: Option<u16>,
     #[serde(default)]
@@ -318,6 +319,11 @@ pub enum AddressValue {
 }
 
 impl AddressValue {
+    /// 单地址场景取字符串；数组取第一个；缺省为空串。
+    pub fn text_or_empty(&self) -> String {
+        self.text().unwrap_or_default()
+    }
+
     /// 取第一个地址（单地址 outbound 用）。
     pub fn text(&self) -> Option<String> {
         match self {
