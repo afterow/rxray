@@ -1,0 +1,358 @@
+//! masque 的 HTTP/2 拨号，对齐官方 `transport/internet/masque/http2.go` + `dialer.go` 的
+//! `dialHTTP2`：TCP → TLS（ALPN `h2`）→ 单条 `CONNECT` 流（`:protocol: connect-ip`）→
+//! 在同一条流的 capsule 协议上收发 `ADDRESS_REQUEST` / `ADDRESS_ASSIGN` / `DATAGRAM`。
+//!
+//! h2 没有公开导出 `SendStream`，所以上行不持有它：用一个 channel 把字节交给写任务，
+//! 由写任务独占 `SendStream` 逐帧写出。
+
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use tokio::sync::mpsc;
+
+use crate::masque::{self, IpPrefix, MasqueClientSettings};
+
+/// capsule 类型（RFC 9297 + CONNECT-IP 草案）。
+const CAPSULE_DATAGRAM: u64 = 0;
+const CAPSULE_ADDRESS_ASSIGN: u64 = 1;
+const CAPSULE_ROUTE_ADVERTISEMENT: u64 = 3;
+
+pub struct MasqueH2 {
+    up_tx: mpsc::UnboundedSender<Vec<u8>>,
+    local: Arc<Mutex<Vec<IpPrefix>>>,
+    routes: Arc<Mutex<Vec<masque::IpRoute>>>,
+    down: mpsc::UnboundedReceiver<Vec<u8>>,
+    driver: tokio::task::JoinHandle<()>,
+    writer: tokio::task::JoinHandle<()>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MasqueH2 {
+    fn drop(&mut self) {
+        self.driver.abort();
+        self.writer.abort();
+        self.reader.abort();
+    }
+}
+
+impl MasqueH2 {
+    pub async fn dial(s: &MasqueClientSettings) -> io::Result<Self> {
+        let dest = format!("{}:{}", s.address, s.port);
+        let tcp = tokio::net::TcpStream::connect(&dest).await?;
+        tcp.set_nodelay(true).ok();
+        let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
+        let tls = crate::tls13::connect_with_alpn(
+            tcp,
+            &sni,
+            None,
+            s.pin,
+            s.allow_self_signed,
+            vec!["h2".to_string()],
+        )
+        .await?;
+        if let Some(p) = tls.alpn() {
+            if p != "h2" {
+                return Err(io::Error::other(format!("the server negotiated {p:?} instead of h2")));
+            }
+        }
+
+        let (send, conn) = h2::client::handshake(tls)
+            .await
+            .map_err(|e| io::Error::other(format!("masque/h2: handshake: {e}")))?;
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let authority = s.host.clone().unwrap_or_else(|| s.address.clone());
+        let uri = format!("https://{authority}{}", s.path);
+        let mut req = http::Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(&uri)
+            .header("capsule-protocol", "?1")
+            .header("user-agent", "Go-http-client/2.0")
+            .body(())
+            .map_err(|e| io::Error::other(format!("masque/h2: bad request: {e}")))?;
+        req.extensions_mut()
+            .insert(h2::ext::Protocol::from_static("connect-ip"));
+        for (k, v) in &s.headers {
+            if k.eq_ignore_ascii_case("authorization") {
+                req.headers_mut().insert(
+                    "authorization",
+                    v.parse()
+                        .map_err(|_| io::Error::other("masque/h2: bad authorization header"))?,
+                );
+            }
+        }
+
+        let mut sender = send;
+        let (resp, mut uplink) = sender
+            .send_request(req, false)
+            .map_err(|e| io::Error::other(format!("masque/h2: send request: {e}")))?;
+        let resp = resp
+            .await
+            .map_err(|e| io::Error::other(format!("masque/h2: response: {e}")))?;
+        if resp.status() != http::StatusCode::OK {
+            return Err(io::Error::other(format!(
+                "CONNECT-IP request failed: HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let mut body = resp.into_body();
+
+        // 申请地址：官方固定申请 0.0.0.0/32 与 ::/128。
+        let reqs = masque::default_address_requests();
+        let cap = masque::encode_capsule(2, &masque::encode_address_request(&reqs));
+        uplink
+            .send_data(Bytes::from(cap), false)
+            .map_err(|e| io::Error::other(format!("masque/h2: address request: {e}")))?;
+
+        // 上行：channel → 写任务（独占 SendStream）。
+        let (up_tx, mut up_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let writer = tokio::spawn(async move {
+            while let Some(bytes) = up_rx.recv().await {
+                if uplink.send_data(Bytes::from(bytes), false).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let local = Arc::new(Mutex::new(Vec::<IpPrefix>::new()));
+        let routes = Arc::new(Mutex::new(Vec::<masque::IpRoute>::new()));
+        let (down_tx, down) = mpsc::unbounded_channel();
+        let local_r = Arc::clone(&local);
+        let routes_r = Arc::clone(&routes);
+        let reader = tokio::spawn(async move {
+            let mut buf: Vec<u8> = Vec::new();
+            loop {
+                let chunk = match body.data().await {
+                    Some(Ok(c)) => c,
+                    Some(Err(_)) | None => break,
+                };
+                buf.extend_from_slice(&chunk);
+                while let Some((type_id, payload, used)) = take_capsule(&buf) {
+                    buf.drain(..used);
+                    match type_id {
+                        CAPSULE_ADDRESS_ASSIGN => {
+                            if let Ok(list) = masque::parse_address_assign(&payload) {
+                                let mut g = local_r.lock().unwrap();
+                                for a in list {
+                                    if !g.iter().any(|p| p.to_string() == a.prefix.to_string()) {
+                                        g.push(a.prefix);
+                                    }
+                                }
+                            }
+                        }
+                        CAPSULE_ROUTE_ADVERTISEMENT => {
+                            if let Ok(list) = masque::parse_route_advertisement(&payload) {
+                                *routes_r.lock().unwrap() = list;
+                            }
+                        }
+                        CAPSULE_DATAGRAM => {
+                            if let Ok(pkt) = masque::parse_datagram_capsule(&payload) {
+                                if down_tx.send(pkt.to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        Ok(Self { up_tx, local, routes, down, driver, writer, reader })
+    }
+
+    /// 已收到的 `ADDRESS_ASSIGN` 地址；空表示服务端还没分配。
+    pub fn local_addresses(&self) -> Vec<IpPrefix> {
+        self.local.lock().unwrap().clone()
+    }
+
+    pub fn routes(&self) -> Vec<masque::IpRoute> {
+        self.routes.lock().unwrap().clone()
+    }
+
+    /// 把整个 IP 包发进隧道（TTL-1 与 IPv4 校验和重算沿用 `compose_datagram`）。
+    /// 注意 `compose_datagram` 返回的已经是完整 capsule，不能再套一层。
+    pub async fn send_ip(&mut self, packet: &[u8]) -> io::Result<()> {
+        let cap = masque::compose_datagram(packet)
+            .map_err(|e| io::Error::other(format!("masque/h2: datagram: {e}")))?;
+        self.up_tx
+            .send(cap)
+            .map_err(|_| io::Error::other("masque/h2: tunnel closed"))
+    }
+
+    /// 取下一个从隧道回来的 IP 包。
+    pub async fn recv_ip(&mut self) -> io::Result<Vec<u8>> {
+        self.down
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::other("masque/h2: tunnel closed"))
+    }
+}
+
+/// 从缓冲区头部取一个 capsule：类型和长度都是 varint（QUIC 编码）。
+/// 返回 `(type_id, payload, 已消费字节数)`；字节不够时返回 `None`。
+fn take_capsule(buf: &[u8]) -> Option<(u64, Vec<u8>, usize)> {
+    let (type_id, n1) = read_varint(buf)?;
+    let (len, n2) = read_varint(&buf[n1..])?;
+    let end = n1 + n2 + len as usize;
+    if buf.len() < end {
+        return None;
+    }
+    Some((type_id, buf[n1 + n2..end].to_vec(), end))
+}
+
+fn read_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    let first = *buf.first()?;
+    let len = 1usize << (first >> 6);
+    if buf.len() < len {
+        return None;
+    }
+    let mut v = (first & 0x3f) as u64;
+    for b in &buf[1..len] {
+        v = (v << 8) | *b as u64;
+    }
+    Some((v, len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_capsule_waits_for_complete_payload() {
+        let cap = masque::encode_capsule(1, &[0xaa, 0xbb]);
+        assert!(take_capsule(&cap[..cap.len() - 1]).is_none());
+        let got = take_capsule(&cap).unwrap();
+        assert_eq!(got.0, 1);
+        assert_eq!(got.1, vec![0xaa, 0xbb]);
+        assert_eq!(got.2, cap.len());
+    }
+
+    #[test]
+    fn take_capsule_reads_two_capsules_in_one_chunk() {
+        let mut buf = masque::encode_capsule(3, &[1, 2, 3]);
+        buf.extend(masque::encode_capsule(0, &[9]));
+        let (t, p, used) = take_capsule(&buf).unwrap();
+        assert_eq!(t, 3);
+        assert_eq!(p, vec![1, 2, 3]);
+        let (t2, p2, used2) = take_capsule(&buf[used..]).unwrap();
+        assert_eq!(t2, 0);
+        assert_eq!(p2, vec![9]);
+        assert_eq!(used + used2, buf.len());
+    }
+
+    fn base64_of(input: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in input.chunks(3) {
+            let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+            out.push(T[(b[0] >> 2) as usize] as char);
+            out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+            out.push(if c.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+            out.push(if c.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+        }
+        out
+    }
+
+    fn checksum(data: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let mut i = 0;
+        while i + 1 < data.len() {
+            sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+            i += 2;
+        }
+        if i < data.len() {
+            sum += (data[i] as u32) << 8;
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn udp_packet(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+        let mut pkt = Vec::new();
+        pkt.push(0x45);
+        pkt.push(0);
+        let total = (20 + 8 + payload.len()) as u16;
+        pkt.extend_from_slice(&total.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.push(64);
+        pkt.push(17);
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&src);
+        pkt.extend_from_slice(&dst);
+        let ck = checksum(&pkt);
+        let hlen = pkt.len();
+        pkt[10..12].copy_from_slice(&ck.to_be_bytes());
+        pkt.extend_from_slice(&sport.to_be_bytes());
+        pkt.extend_from_slice(&dport.to_be_bytes());
+        pkt.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(payload);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&src);
+        pseudo.extend_from_slice(&dst);
+        pseudo.extend_from_slice(&[0, 17]);
+        pseudo.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        pseudo.extend_from_slice(&pkt[hlen..]);
+        let uck = checksum(&pseudo);
+        pkt[hlen + 6..hlen + 8].copy_from_slice(&uck.to_be_bytes());
+        pkt
+    }
+
+    /// 真机互通：需要外部先起官方 masque 入站与 UDP echo，用环境变量指定。
+    /// `MASQUE_H2_PROBE=127.0.0.1:39400 MASQUE_H2_ECHO=127.0.0.1:39399 cargo test -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn dial_official_masque_h2_and_echo() {
+        let dest = std::env::var("MASQUE_H2_PROBE").expect("MASQUE_H2_PROBE");
+        let target = std::env::var("MASQUE_H2_ECHO").unwrap_or_else(|_| "127.0.0.1:39399".into());
+        let mut s = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: dest.rsplit_once(':').unwrap().1.parse().unwrap(),
+            host: Some("localhost".into()),
+            allow_self_signed: true,
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", base64_of(b"u1:p1")),
+                );
+                h
+            },
+            ..Default::default()
+        };
+        s.path = "/.well-known/masque/ip/*/*/".into();
+        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut local = Vec::new();
+        for _ in 0..50 {
+            local = tun.local_addresses();
+            if !local.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(!local.is_empty(), "no ADDRESS_ASSIGN received");
+        eprintln!("assigned: {:?}", local.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+
+        let src = match local.iter().find(|p| p.is_v4()) {
+            Some(p) => [p.ip[0], p.ip[1], p.ip[2], p.ip[3]],
+            None => panic!("no v4 assignment"),
+        };
+        let (thost, tport) = target.rsplit_once(':').unwrap();
+        let dst = thost.parse::<std::net::Ipv4Addr>().unwrap().octets();
+        let pkt = udp_packet(src, dst, 40000, tport.parse().unwrap(), b"masque-ok");
+        tun.send_ip(&pkt).await.expect("send");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
+            .await
+            .expect("timeout waiting echo")
+            .expect("recv");
+        assert!(reply.ends_with(b"masque-ok"), "echo mismatch: {} bytes", reply.len());
+        eprintln!("echo ok: {} bytes", reply.len());
+    }
+}

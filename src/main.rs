@@ -29,6 +29,7 @@ mod wireguard;
 mod wireguard_out;
 mod hysteria;
 mod masque;
+mod masque_h2;
 mod stats;
 mod metrics;
 mod route;
