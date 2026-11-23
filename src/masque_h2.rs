@@ -197,7 +197,7 @@ impl MasqueH2 {
 
 /// 从缓冲区头部取一个 capsule：类型和长度都是 varint（QUIC 编码）。
 /// 返回 `(type_id, payload, 已消费字节数)`；字节不够时返回 `None`。
-fn take_capsule(buf: &[u8]) -> Option<(u64, Vec<u8>, usize)> {
+pub(crate) fn take_capsule(buf: &[u8]) -> Option<(u64, Vec<u8>, usize)> {
     let (type_id, n1) = read_varint(buf)?;
     let (len, n2) = read_varint(&buf[n1..])?;
     let end = n1 + n2 + len as usize;
@@ -357,5 +357,40 @@ mod tests {
             .expect("recv");
         assert!(reply.ends_with(b"masque-ok"), "echo mismatch: {} bytes", reply.len());
         eprintln!("echo ok: {} bytes", reply.len());
+    }
+
+    /// 入站自测（9-6c）：连 rxray 自己的 masque 入站，只验「地址分配 + 路由通告」。
+    /// `MASQUE_H2_PROBE=127.0.0.1:39400 cargo test dial_self_inbound -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn dial_self_inbound_assignment() {
+        let dest = std::env::var("MASQUE_H2_PROBE").expect("MASQUE_H2_PROBE");
+        let mut s = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: dest.rsplit_once(':').unwrap().1.parse().unwrap(),
+            host: Some("localhost".into()),
+            allow_self_signed: true,
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h
+            },
+            ..Default::default()
+        };
+        s.path = "/.well-known/masque/ip/*/*/".into();
+        let tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut local = Vec::new();
+        for _ in 0..50 {
+            local = tun.local_addresses();
+            if !local.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(!local.is_empty(), "no ADDRESS_ASSIGN received");
+        eprintln!("assigned: {:?}", local.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        let routes = tun.routes();
+        assert!(!routes.is_empty(), "no ROUTE_ADVERTISEMENT received");
+        eprintln!("routes: {} 条", routes.len());
     }
 }

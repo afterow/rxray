@@ -30,6 +30,7 @@ mod wireguard_out;
 mod hysteria;
 mod masque;
 mod masque_h2;
+mod masque_h2_server;
 mod stats;
 mod metrics;
 mod route;
@@ -1581,6 +1582,85 @@ async fn run(cfg: Config) -> Result<(), String> {
                             }
                             Err(e) => eprintln!("rxray: shadowsocks accept error: {e}"),
                         }
+                    }
+                }));
+            }
+            // masque 入站（9-6c）：TLS(ALPN h2) + HTTP/2 扩展 CONNECT(`:protocol: connect-ip`)。
+            // 地址池来自 `settings.address`，认证来自 `settings.users`；h3 路径留待后续。
+            "masque" => {
+                let settings = std::sync::Arc::new(
+                    masque::MasqueServerSettings::from_in(
+                        inb.settings.as_ref().unwrap_or(&Default::default()),
+                        inb.stream_settings.as_ref(),
+                    )
+                    .map_err(|e| format!("masque inbound: {e}"))?,
+                );
+                let ss = inb
+                    .stream_settings
+                    .as_ref()
+                    .ok_or_else(|| "masque inbound: streamSettings required".to_string())?;
+                let cert = ss
+                    .tls_settings
+                    .as_ref()
+                    .and_then(|t| t.certificates.first())
+                    .ok_or_else(|| "masque inbound: tlsSettings.certificates[0] required".to_string())?;
+                let cert_file = cert
+                    .certificate_file
+                    .clone()
+                    .ok_or_else(|| "masque inbound: certificateFile required".to_string())?;
+                let key_file = cert
+                    .key_file
+                    .clone()
+                    .ok_or_else(|| "masque inbound: keyFile required".to_string())?;
+                let tls_cert =
+                    tls_cert::ServerCert::load(&cert_file, &key_file).map_err(|e| e.to_string())?;
+                // 官方 `hub.go` 的 serverVersions：alpn 含 h2 才开 TCP/h2 监听。
+                let params = std::sync::Arc::new(tls13_server::RealityServerParams {
+                    private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
+                    short_ids: Vec::new(),
+                    server_names: Vec::new(),
+                    dest: "127.0.0.1:1".to_string(),
+                    max_time_diff_secs: 0,
+                    cert: std::sync::Arc::new(
+                        crate::cert::RealityCert::generate().map_err(|e| e.to_string())?,
+                    ),
+                    tls_cert: Some(tls_cert),
+                    plain: false,
+                    ws: None,
+                    httpupgrade: false,
+                    xhttp: false,
+                    xhttp_h2: false,
+                    grpc: None,
+                    alpn: vec!["h2".to_string()],
+                });
+                let pool = std::sync::Arc::new(masque_h2_server::MasquePool::new(&settings.address));
+                let l = TcpListener::bind(&listen)
+                    .await
+                    .map_err(|e| format!("bind {listen}: {e}"))?;
+                println!("rxray: masque inbound listening on {listen} (h2 CONNECT-IP)");
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        let (c, _) = match l.accept().await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("rxray: masque accept error: {e}");
+                                continue;
+                            }
+                        };
+                        let params = params.clone();
+                        let settings = settings.clone();
+                        let pool = pool.clone();
+                        tokio::spawn(async move {
+                            match tls13_server::accept(c, &params).await {
+                                Ok(tls13_server::Accepted::Proxy(stream)) => {
+                                    if let Err(e) = masque_h2_server::serve(stream, settings, pool).await {
+                                        eprintln!("rxray: masque/h2: {e}");
+                                    }
+                                }
+                                Ok(tls13_server::Accepted::Fallback) => {}
+                                Err(e) => eprintln!("rxray: masque tls accept: {e}"),
+                            }
+                        });
                     }
                 }));
             }
