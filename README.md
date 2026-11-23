@@ -346,3 +346,9 @@ udp 25446 → UDP echo（PING OK）。
 测例 `rx-client-trojan-to-go.json`（25449）→ 官方 trojan 服务端（24660，自签证书）：
 200 / 27 B。trojan **入站**还没做（需要先实现按配置加载服务端证书并签 CertificateVerify，
 属于下一步）。
+
+## 服务端证书与 trojan 入站
+
+- `security: "tls"` 的服务端不再要求 `realitySettings.privateKey`，直接从 `tlsSettings.certificates[0]` 读取 PEM 证书链与私钥（`src/tls_cert.rs`），用 `ring` 按证书类型签 `CertificateVerify`（ECDSA P-256 / RSA-PSS / Ed25519）。
+- 官方 26.11.9 已移除客户端 `allowInsecure`，自签服务端需改用 `tlsSettings.pinnedPeerCertSha256`（证书 DER 的 sha256）。
+- trojan 入站（`src/trojan_server.rs`）：`protocol: "trojan"`，密码取自 `settings.clients[].password`（兼容 `id`），支持 `security: none / tls / reality`，仅 CONNECT。

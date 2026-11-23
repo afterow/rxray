@@ -39,6 +39,9 @@ pub struct RealityServerParams {
     pub dest: String,
     pub max_time_diff_secs: u64,
     pub cert: Arc<RealityCert>,
+    /// `security: "tls"`: serve this configured certificate chain instead of the
+    /// REALITY camouflage certificate, and skip REALITY authentication.
+    pub tls_cert: Option<Arc<crate::tls_cert::ServerCert>>,
     /// When set, the transport is `network: "ws"`: Upgrade after the REALITY handshake.
     pub ws: Option<crate::ws::WsConfig>,
     /// `security: "none"`: plain TCP (used by the ws transport rig).
@@ -280,28 +283,40 @@ fn build_encrypted_extensions(hello: &ClientHello) -> Vec<u8> {
     hs_message(8, &body)
 }
 
-fn build_certificate(der: &[u8]) -> Vec<u8> {
+fn build_certificate(chain: &[Vec<u8>]) -> Vec<u8> {
+    let mut entries = Vec::new();
+    for der in chain {
+        // Each entry: `uint24 cert_data_len || DER || uint16 extensions_len`.
+        entries.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
+        entries.extend_from_slice(der);
+        entries.extend_from_slice(&0u16.to_be_bytes());
+    }
     let mut body = Vec::new();
-    body.push(0);
-    // Entries are `uint24 cert_data_len || DER || uint16 extensions_len`.
-    let list_len = der.len() + 3 + 2;
-    body.extend_from_slice(&(list_len as u32).to_be_bytes()[1..]);
-    body.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
-    body.extend_from_slice(der);
-    body.extend_from_slice(&0u16.to_be_bytes());
+    body.push(0); // certificate_request_context
+    body.extend_from_slice(&(entries.len() as u32).to_be_bytes()[1..]);
+    body.extend_from_slice(&entries);
     hs_message(11, &body)
 }
 
-fn build_certificate_verify(cert: &RealityCert, suite: Suite, transcript: &[u8]) -> Vec<u8> {
+fn build_certificate_verify(
+    reality: Option<&RealityCert>,
+    tls_cert: Option<&crate::tls_cert::ServerCert>,
+    suite: Suite,
+    transcript: &[u8],
+) -> Vec<u8> {
     let mut signed = Vec::with_capacity(64 + 33 + 1 + 32);
     signed.extend_from_slice(&[0x20u8; 64]);
     signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
     signed.push(0);
     signed.extend_from_slice(&suite.transcript_hash(transcript));
 
-    let sig = cert.sign_transcript(&signed);
+    let (scheme, sig) = match (reality, tls_cert) {
+        (_, Some(c)) => c.sign(&signed).unwrap_or((0x0807, Vec::new())),
+        (Some(r), None) => (0x0807u16, r.sign_transcript(&signed)),
+        (None, None) => (0x0807u16, Vec::new()),
+    };
     let mut body = Vec::new();
-    body.extend_from_slice(&0x0807u16.to_be_bytes()); // ed25519
+    body.extend_from_slice(&scheme.to_be_bytes());
     body.extend_from_slice(&(sig.len() as u16).to_be_bytes());
     body.extend_from_slice(&sig);
     hs_message(15, &body)
@@ -368,15 +383,21 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
         })
     });
 
-    let auth = match client_x25519.and_then(|k| try_reality_auth(&hello, params, k)) {
-        Some(a) => a,
-        None => {
-            fallback(stream, &params.dest, &replayed).await?;
-            return Ok(Accepted::Fallback);
+    // Plain TLS (`security: "tls"`) has no REALITY session handshake: any client
+    // that sends a well-formed ClientHello is served the configured certificate.
+    let auth = if params.tls_cert.is_some() {
+        RealityAuth { auth_key: [0u8; 32] }
+    } else {
+        match client_x25519.and_then(|k| try_reality_auth(&hello, params, k)) {
+            Some(a) => a,
+            None => {
+                fallback(stream, &params.dest, &replayed).await?;
+                return Ok(Accepted::Fallback);
+            }
         }
     };
 
-    if !params.server_names.is_empty() {
+    if params.tls_cert.is_none() && !params.server_names.is_empty() {
         let sni_ok = hello
             .sni
             .as_deref()
@@ -482,12 +503,16 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
     let mut wkeys = TrafficKeys::from_secret(suite, &server_hs);
     let mut rkeys = TrafficKeys::from_secret(suite, &client_hs);
 
-    let cert_der = params.cert.certificate(&auth.auth_key);
+    let (chain, reality_cert) = match params.tls_cert.as_ref() {
+        Some(c) => (c.chain.clone(), None),
+        None => (vec![params.cert.certificate(&auth.auth_key)], Some(params.cert.clone())),
+    };
     let ee = build_encrypted_extensions(&hello);
-    let cert_msg = build_certificate(&cert_der);
+    let cert_msg = build_certificate(&chain);
     transcript.extend_from_slice(&ee);
     transcript.extend_from_slice(&cert_msg);
-    let cert_verify = build_certificate_verify(&params.cert, suite, &transcript);
+    let cert_verify =
+        build_certificate_verify(reality_cert.as_deref(), params.tls_cert.as_deref(), suite, &transcript);
     transcript.extend_from_slice(&cert_verify);
     let server_fin = finished(20, suite, &server_finished_key, &transcript);
     transcript.extend_from_slice(&server_fin);
@@ -650,6 +675,7 @@ mod tests {
             dest: "127.0.0.1:1".into(),
             max_time_diff_secs: 60,
             cert: Arc::new(RealityCert::generate().unwrap()),
+            tls_cert: None,
             ws: None,
             plain: false,
             httpupgrade: false,
@@ -669,6 +695,7 @@ mod tests {
             dest: params.dest.clone(),
             max_time_diff_secs: 60,
             cert: params.cert.clone(),
+            tls_cert: None,
             ws: None,
             plain: false,
             httpupgrade: false,
@@ -686,6 +713,7 @@ mod tests {
             dest: params.dest.clone(),
             max_time_diff_secs: 60,
             cert: params.cert.clone(),
+            tls_cert: None,
             ws: None,
             plain: false,
             httpupgrade: false,
