@@ -11,3 +11,5 @@ __pycache__/
 *.pyc
 testenv/www/
 testenv/big/
+artifacts/pack-*/
+artifacts/archive/
