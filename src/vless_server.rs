@@ -1,7 +1,7 @@
 //! VLESS server (inbound) — mirrors the wire format used by `src/vless.rs`.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -188,21 +188,24 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 /// A VLESS inbound with `settings.fallbacks`: a plain TLS client that speaks
-/// anything other than VLESS is relayed to `fallbacks[0].dest` instead of
-/// being dropped.
+/// anything other than VLESS is relayed to the fallback whose `name`, `alpn`
+/// and `path` match, instead of being dropped.
+#[allow(clippy::too_many_arguments)]
 pub async fn serve_with_fallback<S>(
     mut stream: S,
     users: &[[u8; 16]],
     fallbacks: &[crate::config::Fallback],
+    sni: Option<&str>,
+    alpn: Option<&str>,
     peer: Option<SocketAddr>,
     local: Option<SocketAddr>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Some(fb) = fallbacks.first() else {
+    if fallbacks.is_empty() {
         return serve(stream, users).await;
-    };
+    }
     let mut tee = Tee { inner: &mut stream, log: Vec::new() };
     match read_request(&mut tee, users).await {
         Ok(req) => {
@@ -216,12 +219,170 @@ where
         Err(e) => {
             let captured = tee.log.clone();
             drop(tee);
+            let path = http_path_of(&captured);
+            let fb = match select_fallback(fallbacks, sni, alpn, path.as_deref()) {
+                Some(fb) => fb,
+                None => {
+                    if std::env::var_os("RXRAY_DBG").is_some() {
+                        eprintln!("SDBG fallback none matched (name={sni:?} alpn={alpn:?} path={path:?})");
+                    }
+                    // Official behaviour: no matching fallback closes the connection.
+                    return Ok(());
+                }
+            };
             if std::env::var_os("RXRAY_DBG").is_some() {
-                eprintln!("SDBG fallback -> {} ({e})", fb.dest);
+                eprintln!(
+                    "SDBG fallback -> {} ({e}) name={sni:?} alpn={alpn:?} path={path:?}",
+                    fb.dest
+                );
             }
             fallback_forward(stream, fb, &captured, peer, local).await
         }
     }
+}
+
+/// Picks the first fallback whose `name` (SNI), `alpn` and `path` constraints
+/// all hold; `None` inside a constraint means "no restriction".
+pub fn select_fallback<'a>(
+    fallbacks: &'a [crate::config::Fallback],
+    sni: Option<&str>,
+    alpn: Option<&str>,
+    path: Option<&str>,
+) -> Option<&'a crate::config::Fallback> {
+    let sni = sni.map(|s| s.to_ascii_lowercase());
+    let alpn = alpn.map(|s| s.to_ascii_lowercase());
+    fallbacks.iter().find(|fb| {
+        let name_ok = match fb.name.as_deref() {
+            None => true,
+            Some(n) => sni.as_deref() == Some(n.to_ascii_lowercase().as_str()),
+        };
+        let alpn_ok = match fb.alpn.as_deref() {
+            None => true,
+            Some(a) => alpn.as_deref() == Some(a.to_ascii_lowercase().as_str()),
+        };
+        let path_ok = match fb.path.as_deref() {
+            None => true,
+            Some(p) => path == Some(p),
+        };
+        name_ok && alpn_ok && path_ok
+    })
+}
+
+/// Extracts the request path the way official VLESS does: look for `" /"` at
+/// offsets 4..=8 of the first payload chunk, then cut at `?` or space.
+pub fn http_path_of(first: &[u8]) -> Option<String> {
+    if first.len() < 18 || first[4] == b'*' {
+        return None;
+    }
+    for i in 4..=8 {
+        if i >= first.len() {
+            return None;
+        }
+        if first[i] == b'/' && first[i - 1] == b' ' {
+            let search = first.len().min(64);
+            for j in i + 1..search {
+                if first[j] == b'\r' || first[j] == b'\n' {
+                    break;
+                }
+                if first[j] == b'?' || first[j] == b' ' {
+                    return Some(String::from_utf8_lossy(&first[i..j]).to_string());
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn proxy_v2_header(peer: Option<SocketAddr>, local: Option<SocketAddr>) -> Vec<u8> {
+    let mut out = b"\r\n\r\n\x00\r\nQUIT\n".to_vec();
+    match (peer, local) {
+        (Some(p), Some(l)) => match (p, l) {
+            (SocketAddr::V4(p), SocketAddr::V4(l)) => {
+                out.extend_from_slice(&[0x21, 0x11, 0x00, 0x0C]);
+                out.extend_from_slice(p.ip().octets().as_slice());
+                out.extend_from_slice(l.ip().octets().as_slice());
+                out.extend_from_slice(&p.port().to_be_bytes());
+                out.extend_from_slice(&l.port().to_be_bytes());
+            }
+            _ => {
+                out.extend_from_slice(&[0x21, 0x21, 0x00, 0x24]);
+                out.extend_from_slice(ip16(p.ip()).as_slice());
+                out.extend_from_slice(ip16(l.ip()).as_slice());
+                out.extend_from_slice(&p.port().to_be_bytes());
+                out.extend_from_slice(&l.port().to_be_bytes());
+            }
+        },
+        // v2 + LOCAL + AF_UNSPEC + UNSPEC + 0 bytes, as official emits.
+        _ => out.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]),
+    }
+    out
+}
+
+fn ip16(ip: IpAddr) -> [u8; 16] {
+    match ip {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        IpAddr::V6(v6) => v6.octets(),
+    }
+}
+
+fn proxy_v1_header(peer: Option<SocketAddr>, local: Option<SocketAddr>) -> Vec<u8> {
+    match (peer, local) {
+        (Some(p), Some(l)) => {
+            let (fam, src, dst) = match (&p, &l) {
+                (SocketAddr::V4(_), SocketAddr::V4(_)) => ("TCP4", p.ip().to_string(), l.ip().to_string()),
+                _ => ("TCP6", ip6_str(p.ip()), ip6_str(l.ip())),
+            };
+            format!("PROXY {fam} {src} {dst} {} {}\r\n", p.port(), l.port()).into_bytes()
+        }
+        _ => b"PROXY UNKNOWN\r\n".to_vec(),
+    }
+}
+
+fn ip6_str(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().to_string(),
+        IpAddr::V6(v6) => v6.to_string(),
+    }
+}
+
+/// Builds the PROXY header prepended to a fallback connection for `xver`.
+pub fn fallback_prologue(
+    xver: u8,
+    peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
+) -> io::Result<Vec<u8>> {
+    match xver {
+        0 => Ok(Vec::new()),
+        1 => Ok(proxy_v1_header(peer, local)),
+        2 => Ok(proxy_v2_header(peer, local)),
+        other => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("fallback xver={other} not implemented"),
+        )),
+    }
+}
+
+async fn fallback_forward<S>(
+    mut stream: S,
+    fb: &crate::config::Fallback,
+    captured: &[u8],
+    peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut upstream = tokio::net::TcpStream::connect(fb.dest.as_str()).await?;
+    let prologue = fallback_prologue(fb.xver, peer, local)?;
+    if !prologue.is_empty() {
+        upstream.write_all(&prologue).await?;
+    }
+    if !captured.is_empty() {
+        upstream.write_all(captured).await?;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    Ok(())
 }
 
 struct Tee<'a, S> {
@@ -245,48 +406,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for Tee<'_, S> {
             other => other,
         }
     }
-}
-
-async fn fallback_forward<S>(
-    mut stream: S,
-    fb: &crate::config::Fallback,
-    captured: &[u8],
-    peer: Option<SocketAddr>,
-    local: Option<SocketAddr>,
-) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut upstream = tokio::net::TcpStream::connect(fb.dest.as_str()).await?;
-    match fb.xver {
-        0 => {}
-        1 => {
-            // PROXY protocol v1
-            let (src, dst) = match (peer, local) {
-                (Some(p), Some(l)) => (p.to_string(), l.to_string()),
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "fallback xver=1 needs peer/local addresses",
-                    ))
-                }
-            };
-            let line = format!("PROXY TCP4 {src} {dst}
-");
-            upstream.write_all(line.as_bytes()).await?;
-        }
-        other => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("fallback xver={other} not implemented"),
-            ))
-        }
-    }
-    if !captured.is_empty() {
-        upstream.write_all(captured).await?;
-    }
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
-    Ok(())
 }
 
 async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -365,5 +484,113 @@ mod tests {
     #[test]
     fn empty_addon_has_no_flow() {
         assert_eq!(parse_addon_flow(&[]), None);
+    }
+
+    fn fb(dest: &str, name: Option<&str>, alpn: Option<&str>, path: Option<&str>) -> crate::config::Fallback {
+        crate::config::Fallback {
+            dest: dest.to_string(),
+            xver: 0,
+            name: name.map(|s| s.to_string()),
+            alpn: alpn.map(|s| s.to_string()),
+            path: path.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn proxy_v2_ipv4_header_matches_official() {
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let got = fallback_prologue(2, Some(peer), Some(local)).unwrap();
+        assert_eq!(&got[..12], b"\r\n\r\n\x00\r\nQUIT\n");
+        assert_eq!(&got[12..16], &[0x21, 0x11, 0x00, 0x0C]);
+        assert_eq!(&got[16..20], &[127, 0, 0, 1]);
+        assert_eq!(&got[20..24], &[127, 0, 0, 1]);
+        assert_eq!(&got[24..26], &12345u16.to_be_bytes());
+        assert_eq!(&got[26..28], &443u16.to_be_bytes());
+        assert_eq!(got.len(), 28);
+    }
+
+    #[test]
+    fn proxy_v2_ipv6_header_uses_36_byte_body() {
+        let peer: SocketAddr = "[::1]:12345".parse().unwrap();
+        let local: SocketAddr = "[::1]:443".parse().unwrap();
+        let got = fallback_prologue(2, Some(peer), Some(local)).unwrap();
+        assert_eq!(&got[12..16], &[0x21, 0x21, 0x00, 0x24]);
+        assert_eq!(got.len(), 52);
+    }
+
+    #[test]
+    fn proxy_v2_without_addresses_is_local_unspec() {
+        let got = fallback_prologue(2, None, None).unwrap();
+        assert_eq!(got.len(), 16);
+        assert_eq!(&got[12..16], &[0x20, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn proxy_v1_header_and_unknown_fallback() {
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let got = fallback_prologue(1, Some(peer), Some(local)).unwrap();
+        assert_eq!(
+            String::from_utf8(got).unwrap(),
+            "PROXY TCP4 127.0.0.1 127.0.0.1 12345 443\r\n"
+        );
+        assert_eq!(
+            fallback_prologue(1, None, None).unwrap(),
+            b"PROXY UNKNOWN\r\n".to_vec()
+        );
+        assert!(fallback_prologue(3, Some(peer), Some(local)).is_err());
+    }
+
+    #[test]
+    fn xver_zero_sends_nothing() {
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        assert!(fallback_prologue(0, Some(peer), Some(peer)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn http_path_is_extracted_like_official() {
+        assert_eq!(
+            http_path_of(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n").as_deref(),
+            Some("/a")
+        );
+        assert_eq!(
+            http_path_of(b"GET /b?q=1 HTTP/1.1\r\n\r\n").as_deref(),
+            Some("/b")
+        );
+        // h2c preface is not treated as a request line.
+        assert_eq!(http_path_of(b"PRI * HTTP/2.0\r\n\r\n"), None);
+        assert_eq!(http_path_of(b"short"), None);
+    }
+
+    #[test]
+    fn fallback_selection_honours_name_alpn_path() {
+        let list = vec![
+            fb("10.0.0.2:2", None, Some("h2"), Some("/a")),
+            fb("10.0.0.1:1", None, None, Some("/a")),
+            fb("10.0.0.3:3", Some("www.example.com"), None, None),
+            fb("10.0.0.4:4", None, None, None),
+        ];
+        // first rule matches h2 + /a, second matches /a for any ALPN.
+        assert_eq!(
+            select_fallback(&list, None, Some("H2"), Some("/a")).unwrap().dest,
+            "10.0.0.2:2"
+        );
+        assert_eq!(
+            select_fallback(&list, None, Some("http/1.1"), Some("/a"))
+                .unwrap()
+                .dest,
+            "10.0.0.1:1"
+        );
+        assert_eq!(
+            select_fallback(&list, Some("WWW.example.com"), None, None)
+                .unwrap()
+                .dest,
+            "10.0.0.3:3"
+        );
+        // catch-all last entry
+        assert_eq!(select_fallback(&list, None, None, None).unwrap().dest, "10.0.0.4:4");
+        let none = vec![fb("10.0.0.9:9", None, Some("h2"), None)];
+        assert!(select_fallback(&none, None, Some("http/1.1"), None).is_none());
     }
 }

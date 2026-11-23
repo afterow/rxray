@@ -53,6 +53,10 @@ pub struct RealityServerParams {
     pub xhttp_h2: bool,
     /// `network: "grpc"`: gRPC bidirectional stream over HTTP/2.
     pub grpc: Option<String>,
+    /// `tlsSettings.alpn`: server-side preference list. The negotiated protocol is
+    /// the first entry here that the client also offered, which is also what
+    /// fallback `alpn` rules are matched against.
+    pub alpn: Vec<String>,
 }
 
 pub enum Accepted {
@@ -67,7 +71,8 @@ struct ClientHello {
     random: [u8; 32],
     session_id: [u8; 32],
     sni: Option<String>,
-    alpn: Option<Vec<u8>>,
+    /// Every protocol the client offered, in client order.
+    alpn: Option<Vec<Vec<u8>>>,
     cipher_suites: Vec<u16>,
     x25519_share: Option<[u8; 32]>,
     mlkem_share: Option<Vec<u8>>,
@@ -133,10 +138,22 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
             }
             16 => {
                 // ALPN: 2-byte list length, then entries of (1-byte length + protocol)
-                if body.len() >= 3 {
-                    let n = body[2] as usize;
-                    if 3 + n <= body.len() {
-                        alpn = Some(body[3..3 + n].to_vec());
+                if body.len() >= 2 {
+                    let total = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let end2 = (2 + total).min(body.len());
+                    let mut p = 2usize;
+                    let mut protos = Vec::new();
+                    while p < end2 {
+                        let n = body[p] as usize;
+                        p += 1;
+                        if p + n > end2 {
+                            break;
+                        }
+                        protos.push(body[p..p + n].to_vec());
+                        p += n;
+                    }
+                    if !protos.is_empty() {
+                        alpn = Some(protos);
                     }
                 }
             }
@@ -265,14 +282,34 @@ fn build_server_hello(hello: &ClientHello, suite: Suite, group: u16, share: &[u8
     hs_message(2, &body)
 }
 
-fn build_encrypted_extensions(hello: &ClientHello) -> Vec<u8> {
+/// Server-preference ALPN negotiation, mirroring Go's `negotiateALPN`: the first
+/// protocol in the server's configured list that the client also offered wins.
+/// Without a server list the client's first protocol is echoed (historic
+/// behaviour); an empty intersection yields no ALPN extension instead of a fatal
+/// alert, so plain TLS clients that offer nothing keep working.
+fn negotiate_alpn(server_alpn: &[String], client: Option<&Vec<Vec<u8>>>) -> Option<String> {
+    let client = client?;
+    if client.is_empty() {
+        return None;
+    }
+    if server_alpn.is_empty() {
+        return Some(String::from_utf8_lossy(&client[0]).into_owned());
+    }
+    for srv in server_alpn {
+        if client.iter().any(|c| c.as_slice() == srv.as_bytes()) {
+            return Some(srv.clone());
+        }
+    }
+    None
+}
+
+fn build_encrypted_extensions(proto: Option<&str>) -> Vec<u8> {
     let mut ext = Vec::new();
-    if let Some(ref proto) = hello.alpn {
-        // echo the client's first ALPN protocol, so HTTP/2 clients keep working
+    if let Some(proto) = proto {
         let mut body = Vec::new();
         body.extend_from_slice(&((proto.len() + 1) as u16).to_be_bytes());
         body.push(proto.len() as u8);
-        body.extend_from_slice(proto);
+        body.extend_from_slice(proto.as_bytes());
         ext.extend_from_slice(&16u16.to_be_bytes());
         ext.extend_from_slice(&(body.len() as u16).to_be_bytes());
         ext.extend_from_slice(&body);
@@ -507,7 +544,8 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
         Some(c) => (c.chain.clone(), None),
         None => (vec![params.cert.certificate(&auth.auth_key)], Some(params.cert.clone())),
     };
-    let ee = build_encrypted_extensions(&hello);
+    let negotiated_alpn = negotiate_alpn(&params.alpn, hello.alpn.as_ref());
+    let ee = build_encrypted_extensions(negotiated_alpn.as_deref());
     let cert_msg = build_certificate(&chain);
     transcript.extend_from_slice(&ee);
     transcript.extend_from_slice(&cert_msg);
@@ -574,11 +612,14 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG handshake ok");
     }
-    Ok(Accepted::Proxy(Tls13Stream::new(
-        stream,
-        TrafficKeys::from_secret(suite, &client_app),
-        TrafficKeys::from_secret(suite, &server_app),
-    )))
+    Ok(Accepted::Proxy(
+        Tls13Stream::new(
+            stream,
+            TrafficKeys::from_secret(suite, &client_app),
+            TrafficKeys::from_secret(suite, &server_app),
+        )
+        .with_handshake_meta(hello.sni.clone(), negotiated_alpn.clone()),
+    ))
 }
 
 #[cfg(test)]
@@ -633,6 +674,32 @@ mod tests {
     }
 
     #[test]
+    fn alpn_negotiation_uses_server_preference() {
+        // Server list order wins over the client's order, like Go's negotiateALPN.
+        let server = vec!["h2".to_string(), "http/1.1".to_string()];
+        let client = Some(vec![b"http/1.1".to_vec(), b"h2".to_vec()]);
+        assert_eq!(negotiate_alpn(&server, client.as_ref()).as_deref(), Some("h2"));
+
+        // Only intersection members are accepted.
+        let client = Some(vec![b"http/1.1".to_vec()]);
+        assert_eq!(
+            negotiate_alpn(&server, client.as_ref()).as_deref(),
+            Some("http/1.1")
+        );
+
+        // No server list: echo the client's first protocol (historic behaviour).
+        let client = Some(vec![b"h2".to_vec()]);
+        assert_eq!(negotiate_alpn(&[], client.as_ref()).as_deref(), Some("h2"));
+
+        // Nothing in common: negotiate nothing rather than kill the handshake.
+        let client = Some(vec![b"acme-tls/1".to_vec()]);
+        assert_eq!(negotiate_alpn(&server, client.as_ref()), None);
+
+        // Client offered no ALPN at all.
+        assert_eq!(negotiate_alpn(&server, None), None);
+    }
+
+    #[test]
     fn sealed_session_id_roundtrips_with_server_key() {
         // client side (same math as src/tls13.rs) sealing, server side unsealing
         let server_priv = StaticSecret::random_from_rng(OsRng);
@@ -679,9 +746,10 @@ mod tests {
             ws: None,
             plain: false,
             httpupgrade: false,
-        xhttp: false,
-        xhttp_h2: false,
-        grpc: None,
+            xhttp: false,
+            xhttp_h2: false,
+            grpc: None,
+            alpn: vec![],
         };
         let pubk = h.x25519_share.expect("share");
         let ok = try_reality_auth(&h, &params, pubk).expect("must authenticate");
@@ -699,9 +767,10 @@ mod tests {
             ws: None,
             plain: false,
             httpupgrade: false,
-        xhttp: false,
-        xhttp_h2: false,
-        grpc: None,
+            xhttp: false,
+            xhttp_h2: false,
+            grpc: None,
+            alpn: vec![],
         };
         assert!(try_reality_auth(&h, &strict, h.x25519_share.expect("share")).is_none(), "wrong static key must fail");
 
@@ -717,9 +786,10 @@ mod tests {
             ws: None,
             plain: false,
             httpupgrade: false,
-        xhttp: false,
-        xhttp_h2: false,
-        grpc: None,
+            xhttp: false,
+            xhttp_h2: false,
+            grpc: None,
+            alpn: vec![],
         };
         assert!(try_reality_auth(&h, &wrong_sid, h.x25519_share.expect("share")).is_none());
     }

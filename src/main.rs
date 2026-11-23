@@ -923,6 +923,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
             xhttp: false,
             xhttp_h2: false,
             grpc: None,
+            alpn: ss.tls_settings.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
         }))
     } else {
         None
@@ -1199,6 +1200,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             ),
             _ => None,
         },
+        alpn: ss.tls_settings.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
     });
 
     let listen = format!(
@@ -1496,12 +1498,16 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         }
                         return;
                     }
+                    let sni_of = stream.sni().map(|s| s.to_string());
+                    let alpn_of = stream.alpn().map(|s| s.to_string());
                     let res = match kind {
                         ProxyKind::Vless => {
                             vless_server::serve_with_fallback(
                                 stream,
                                 &users,
                                 &fallbacks,
+                                sni_of.as_deref(),
+                                alpn_of.as_deref(),
                                 Some(peer),
                                 local,
                             )
