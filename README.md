@@ -32,6 +32,7 @@
 | gRPC（`network: "grpc"`/`"gun"`，h2c 与 TLS/REALITY 之上，`/<service>/Tun` + Hunk 帧 + trailers） | ✅ 双向 | `src/grpc.rs`，官方两端互测 200 |
 
 | XHTTP `xmux`（跨隧道连接复用） | ✅ h2 + h3 已实现 | — |
+| 路由 `routing.rules` + 多 vnext 轮询 | ✅ 已实现 | — |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
 ## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
@@ -145,6 +146,25 @@ mux 客户端现在按 `mux.concurrency` 做**连接池复用**：同一 outboun
 `concurrency` 或超过 300 s 才新开连接。实测 8 条并发隧道只建立 2 条 worker 连接（`RXRAY_DBG=1` 可看到
 `mux: new worker connection` / `mux: reuse worker (active=n/N)`）。
 
+
+### 客户端路由（`routing.rules`）
+
+支持官方 `routing` 的字段匹配与 `block` / `direct` / 指定 outbound 三种动作，第一条命中即生效：
+
+- `domain`：`example.com`（等价 `domain:`，匹配域及其子域）、`full:`、`keyword:`、`regexp:`（真正的正则）。
+- `ip`：`1.2.3.4` 与 CIDR（`10.0.0.0/8`，v4/v6 都支持）。
+- `port`：`80`、`443,8080`、`1000-2000`。
+- `network`（tcp/udp）、`inboundTag`（按 inbound tag 过滤）。
+- 规则全部不命中时走第一个 vless outbound（与 xray 默认 outbound 一致）。
+
+动作语义：`outboundTag: "block"` 直接回 SOCKS 拒绝码 `0x02`；`"direct"`（或 `protocol: "freedom"` 的 outbound）用真实 socket 直连，
+TCP 走 `copy_bidirectional`、UDP ASSOCIATE 走每目标一条 connected UDP socket；其余 tag 按名字找到对应 outbound 并走代理。
+
+多 `settings.vnext` 的 outbound 按轮询（round-robin）选服务器，一条连接一个 vnext。实测把上游代理停掉后，
+`direct` 规则目标仍 200、`proxy` 规则目标 000，证明直连确实没走代理；`block` 规则目标被拒。
+
+未做：`balancerTag`（负载均衡器对象）与 `domainStrategy` 仅解析不生效；`observatory` 未做。
+
 ### XHTTP `xmux`（h2 跨隧道连接复用）
 
 `xhttpSettings.xmux` 支持 `maxConcurrency`、`maxConnections`、`hMaxRequestTimes`、`hMaxReusableSecs`
@@ -257,7 +277,7 @@ cargo test                       # 8 个单元测试
 ## 路线
 
 1. Vision 的 early data（`XtlsFilterTls` 前若干包 TLS 过滤）与 splice 直通（功能对、只剩性能）。
-3. 路由 rules、多 vnext / 负载均衡、DNS、统计 API。
+3. DNS、统计 API、`balancerTag` 负载均衡器对象。
 4. 多 vnext / 负载均衡、统计 API、路由、DNS。
 5. 与 v2rayN 的适配器（`ECoreType.xrayRust`，`run -config {0}`），保留官方兜底。
 

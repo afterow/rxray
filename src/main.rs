@@ -10,6 +10,7 @@ mod vision;
 mod ws;
 mod xhttp;
 mod kcp;
+mod route;
 mod mux;
 mod udp;
 mod xpadding;
@@ -113,6 +114,101 @@ async fn main() {
     }
 }
 
+struct VnextClient {
+    server: String,
+    uuid: [u8; 16],
+    flow: String,
+}
+
+/// One vless outbound: a tag, its (possibly several) vnext entries, and the
+/// stream/mux settings shared by all of them.
+struct ProxyOut {
+    tag: String,
+    vnexts: Vec<VnextClient>,
+    ss: Option<StreamSettings>,
+    mux_enabled: bool,
+    mux_concurrency: usize,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl ProxyOut {
+    /// Round-robin over vnext entries (xray's balancer does the same by default).
+    fn pick(&self) -> VnextClient {
+        let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let v = &self.vnexts[idx % self.vnexts.len()];
+        VnextClient { server: v.server.clone(), uuid: v.uuid, flow: v.flow.clone() }
+    }
+}
+
+/// `direct` / freedom action: relay the socks stream straight to the target.
+async fn handle_direct(client: &mut TcpStream, req: &socks::Request) -> io::Result<()> {
+    let addr = format!("{}:{}", req.host, req.port);
+    let mut up = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr} timed out")))??;
+    socks::reply_ok(client).await?;
+    tokio::io::copy_bidirectional(client, &mut up).await?;
+    Ok(())
+}
+
+/// Direct-mode UDP: real UDP sockets straight to each target, no proxy hop.
+async fn handle_udp_direct(client: &mut TcpStream) -> io::Result<()> {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    let socks_sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let local = socks_sock.local_addr()?;
+    socks::reply_udp_bind(client, local).await?;
+    let client_peer = Arc::new(std::sync::Mutex::new(None::<std::net::SocketAddr>));
+    // target -> connected socket that pumps replies back to the SOCKS client
+    let mut sessions: HashMap<(String, u16), Arc<tokio::net::UdpSocket>> = HashMap::new();
+    let mut buf = vec![0u8; 65536];
+    let mut tcpbuf = [0u8; 256];
+    loop {
+        tokio::select! {
+            r = client.read(&mut tcpbuf) => {
+                let _ = r;
+                return Ok(());
+            }
+            r = socks_sock.recv_from(&mut buf) => {
+                let (n, peer) = r?;
+                *client_peer.lock().unwrap() = Some(peer);
+                let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
+                let key = (host.clone(), port);
+                if !sessions.contains_key(&key) {
+                    let target = format!("{host}:{port}");
+                    let Ok(resolved) = tokio::net::lookup_host(&target).await else { continue };
+                    let Some(addr) = resolved.into_iter().next() else { continue };
+                    let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else { continue };
+                    if sock.connect(addr).await.is_err() { continue; }
+                    let sock = Arc::new(sock);
+                    sessions.insert(key.clone(), Arc::clone(&sock));
+                    // Reply pump: every datagram from this target goes back to the client.
+                    let out = Arc::clone(&socks_sock);
+                    let client_peer = Arc::clone(&client_peer);
+                    let dst = addr.to_string();
+                    tokio::spawn(async move {
+                        let mut rbuf = vec![0u8; 65536];
+                        loop {
+                            let n = match sock.recv(&mut rbuf).await {
+                                Ok(n) => n,
+                                Err(_) => return,
+                            };
+                            let Some(peer) = *client_peer.lock().unwrap() else { continue };
+                            let mut framed = socks::udp_header(&dst, addr.port());
+                            // header already carries the exact ip:port of this target
+                            framed.extend_from_slice(&rbuf[..n]);
+                            let _ = out.send_to(&framed, peer).await;
+                        }
+                    });
+                }
+                if let Some(sock) = sessions.get(&key) {
+                    let _ = sock.send(&payload).await;
+                }
+            }
+        }
+    }
+}
+
 async fn run() -> Result<(), String> {
     let path = parse_args()?;
     let cfg = Config::load(&path)?;
@@ -124,10 +220,6 @@ async fn run() -> Result<(), String> {
     let inbound = cfg
         .socks_inbound()
         .ok_or_else(|| "no socks inbound in config".to_string())?;
-    let outbound = cfg
-        .proxy_outbound()
-        .ok_or_else(|| "no vless outbound in config".to_string())?;
-
     let listen = format!(
         "{}:{}",
         inbound.listen.clone().unwrap_or_else(|| "127.0.0.1".into()),
@@ -138,41 +230,62 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("bind {listen}: {e}"))?;
     println!("rxray: socks5 listening on {listen}");
 
-    let vnext = outbound
-        .settings
-        .as_ref()
-        .and_then(|s| s.vnext.as_ref())
-        .and_then(|v| v.first())
-        .ok_or_else(|| "vless: missing settings.vnext".to_string())?;
-    let user = vnext
-        .users
-        .first()
-        .ok_or_else(|| "vless: missing users".to_string())?;
-    let uuid = parse_uuid(&user.id)?;
-    let flow = user.flow.clone();
-    let server = format!("{}:{}", vnext.address, vnext.port);
-    let stream_settings = outbound.stream_settings.clone();
-    // Official xray rejects a config that sets both limits; mirror that so a
-    // config accepted here is also accepted by the reference client.
-    if let Some(x) = stream_settings
-        .as_ref()
-        .and_then(|s| s.xhttp_settings.as_ref())
-        .and_then(|x| x.xmux.as_ref())
-    {
-        if x.max_connections.unwrap_or(0) > 0 && x.max_concurrency.unwrap_or(0) > 0 {
-            return Err("xhttp: maxConnections cannot be specified together with maxConcurrency".to_string());
+    // Build every vless outbound; routing picks among them by tag.
+    let mut proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
+    for ob in &cfg.outbounds {
+        if ob.protocol != "vless" {
+            continue;
         }
+        let tag = ob.tag.clone().unwrap_or_else(|| format!("proxy{}", proxies.len()));
+        let mut vnexts = Vec::new();
+        let vnext_list = ob.settings.as_ref().and_then(|s| s.vnext.as_ref());
+        if let Some(list) = vnext_list {
+            for vnext in list {
+                let Some(user) = vnext.users.first() else { continue };
+                let uuid = parse_uuid(&user.id)?;
+                vnexts.push(VnextClient {
+                    server: format!("{}:{}", vnext.address, vnext.port),
+                    uuid,
+                    flow: user.flow.clone(),
+                });
+            }
+        }
+        if vnexts.is_empty() {
+            return Err(format!("vless outbound {tag}: missing settings.vnext"));
+        }
+        let stream_settings = ob.stream_settings.clone();
+        if let Some(x) = stream_settings
+            .as_ref()
+            .and_then(|s| s.xhttp_settings.as_ref())
+            .and_then(|x| x.xmux.as_ref())
+        {
+            if x.max_connections.unwrap_or(0) > 0 && x.max_concurrency.unwrap_or(0) > 0 {
+                return Err("xhttp: maxConnections cannot be specified together with maxConcurrency".to_string());
+            }
+        }
+        let mux_enabled = ob.mux.as_ref().map(|m| m.enabled).unwrap_or(false);
+        let mux_concurrency = ob.mux.as_ref().and_then(|m| m.concurrency).unwrap_or(8) as usize;
+        proxies.push(std::sync::Arc::new(ProxyOut {
+            tag,
+            vnexts,
+            ss: stream_settings,
+            mux_enabled,
+            mux_concurrency,
+            next: std::sync::atomic::AtomicUsize::new(0),
+        }));
     }
-    let mux_enabled = outbound
-        .mux
-        .as_ref()
-        .map(|m| m.enabled)
-        .unwrap_or(false);
-    let mux_concurrency = outbound
-        .mux
-        .as_ref()
-        .and_then(|m| m.concurrency)
-        .unwrap_or(8) as usize;
+    if proxies.is_empty() {
+        return Err("no vless outbound in config".to_string());
+    }
+    let freedom_tags: Vec<String> = cfg
+        .outbounds
+        .iter()
+        .filter(|o| o.protocol == "freedom")
+        .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
+        .collect();
+    let default_tag = proxies[0].tag.clone();
+    let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
+    let inbound_tag = inbound.tag.clone().unwrap_or_else(|| "socks-in".to_string());
 
     loop {
         let (mut client, req) = match socks::accept(&listener).await {
@@ -184,22 +297,97 @@ async fn run() -> Result<(), String> {
                 continue;
             }
         };
-        let uuid = uuid;
-        let flow = flow.clone();
-        let server = server.clone();
-        let ss = stream_settings.clone();
+        let action = match (&router, req.cmd) {
+            (Some(r), 3) => r.route(&req.host, req.port, "udp", &inbound_tag),
+            (Some(r), _) => r.route(&req.host, req.port, "tcp", &inbound_tag),
+            (None, _) => route::Action::Proxy(default_tag.clone()),
+        };
         let udp_associate = req.cmd == 3;
+        let target = match action {
+            route::Action::Block => {
+                // xray answers "connection not allowed by ruleset" (0x02).
+                let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                continue;
+            }
+            route::Action::Direct => None,
+            route::Action::Proxy(tag) => {
+                if freedom_tags.iter().any(|t| t == &tag) {
+                    None
+                } else {
+                    proxies
+                        .iter()
+                        .find(|p| p.tag == tag)
+                        .cloned()
+                        .or_else(|| proxies.first().cloned())
+                }
+            }
+        };
+        if std::env::var_os("RXRAY_DBG").is_some() {
+            eprintln!(
+                "route: {}:{} -> {}",
+                req.host,
+                req.port,
+                match &target {
+                    None => "direct",
+                    Some(p) => p.tag.as_str(),
+                }
+            );
+        }
+        let inbound_tag = inbound_tag.clone();
         tokio::spawn(async move {
-            let res = if udp_associate {
-                handle_udp(&mut client, &server, &uuid, &flow, ss).await
-            } else {
-                handle(&mut client, &server, &uuid, &flow, req, ss, mux_enabled, mux_concurrency).await
+            let res = match target {
+                None if udp_associate => {
+                    handle_udp_direct(&mut client).await
+                }
+                None => handle_direct(&mut client, &req).await,
+                Some(p) => {
+                    let chosen = p.pick();
+                    let _ = inbound_tag;
+                    if udp_associate {
+                        handle_udp(&mut client, &chosen.server, &chosen.uuid, &chosen.flow, p.ss.clone()).await
+                    } else {
+                        handle(
+                            &mut client,
+                            &chosen.server,
+                            &chosen.uuid,
+                            &chosen.flow,
+                            req,
+                            p.ss.clone(),
+                            p.mux_enabled,
+                            p.mux_concurrency,
+                        )
+                        .await
+                    }
+                }
             };
             if let Err(e) = res {
                 eprintln!("rxray: proxy error: {e}");
                 let _ = client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+
+    #[test]
+    fn vnext_round_robin() {
+        let out = ProxyOut {
+            tag: "proxy".into(),
+            vnexts: vec![
+                VnextClient { server: "a:1".into(), uuid: [1u8; 16], flow: String::new() },
+                VnextClient { server: "b:2".into(), uuid: [2u8; 16], flow: String::new() },
+            ],
+            ss: None,
+            mux_enabled: false,
+            mux_concurrency: 8,
+            next: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert_eq!(out.pick().server, "a:1");
+        assert_eq!(out.pick().server, "b:2");
+        assert_eq!(out.pick().server, "a:1");
     }
 }
 
