@@ -749,6 +749,11 @@ async fn run() -> Result<(), String> {
                     continue;
                 };
                 let password = settings.password.clone().unwrap_or_default();
+                let client_psks: Vec<String> = settings
+                    .clients
+                    .iter()
+                    .filter_map(|u| u.password.clone())
+                    .collect();
                 if password.is_empty() {
                     eprintln!("rxray: shadowsocks {listen}: missing settings.password");
                     continue;
@@ -789,12 +794,17 @@ async fn run() -> Result<(), String> {
                                 let ctx = ctx.clone();
                                 let tag = tag.clone();
                                 let password = password.clone();
+                                let client_psks = client_psks.clone();
                                 tokio::spawn(async move {
                                     let mut io: SsStream<TcpStream> = match method {
                                         SsMethod::Legacy(m) => {
                                             SsStream::Legacy(shadowsocks::server(c, m, &password).await)
                                         }
-                                        SsMethod::V2022(m) => match ss2022::server(c, m, &password) {
+                                        SsMethod::V2022(m) => match if client_psks.is_empty() {
+                                            ss2022::server(c, m, &password)
+                                        } else {
+                                            ss2022::server_multi(c, m, &password, &client_psks)
+                                        } {
                                             Ok(io) => SsStream::V2022(io),
                                             Err(e) => {
                                                 eprintln!("rxray: shadowsocks-2022 {tag}: {e}");
@@ -3175,7 +3185,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         tcp.set_nodelay(true).ok();
         let mut stream: SsStream<TcpStream> = match method {
             SsMethod::Legacy(m) => SsStream::Legacy(shadowsocks::client(tcp, *m, password).await?),
-            SsMethod::V2022(m) => SsStream::V2022(ss2022::client(tcp, *m, password)?),
+            SsMethod::V2022(m) => SsStream::V2022(ss2022::client_chain(tcp, *m, password)?),
         };
         stream.write_request_header(&req.host, req.port).await?;
         match reply {
