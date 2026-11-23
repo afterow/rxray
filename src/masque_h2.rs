@@ -635,6 +635,55 @@ mod tests {
         pkt
     }
 
+    /// 入站 ICMP 自测（9-6c-5）：发 ICMP echo 到未监听地址，应回目的不可达（type 3 code 3）。
+    #[tokio::test]
+    #[ignore]
+    async fn dial_self_inbound_icmp_unreachable() {
+        let dest = std::env::var("MASQUE_H2_PROBE").expect("MASQUE_H2_PROBE");
+        let mut s = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: dest.rsplit_once(':').unwrap().1.parse().unwrap(),
+            host: Some("localhost".into()),
+            allow_self_signed: true,
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h
+            },
+            ..Default::default()
+        };
+        s.path = "/.well-known/masque/ip/*/*/".into();
+        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut local = Vec::new();
+        for _ in 0..50 {
+            local = tun.local_addresses();
+            if local.iter().any(|p| p.is_v4()) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let src = local.iter().find(|p| p.is_v4()).map(|p| p.ip.clone()).expect("v4 assignment");
+        let mut pkt = vec![0u8; 20];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+        pkt[6] = 0x40;
+        pkt[8] = 64;
+        pkt[9] = 1;
+        pkt[12..16].copy_from_slice(&src);
+        pkt[16..20].copy_from_slice(&[10, 0, 0, 99, 0, 0, 0, 0][..4]);
+        let mut icmp = vec![8u8, 0, 0, 0, 0x12, 0x34, 0x00, 0x01];
+        let ck = checksum(&icmp);
+        icmp[2..4].copy_from_slice(&ck.to_be_bytes());
+        pkt.extend_from_slice(&icmp);
+        tun.send_ip(&pkt).await.expect("send icmp");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
+            .await
+            .expect("timeout waiting icmp unreachable")
+            .expect("recv");
+        assert!(reply.len() >= 28, "short reply {}B", reply.len());
+        assert_eq!(reply[9], 1, "reply proto != icmp");
+        assert_eq!((reply[20], reply[21]), (3, 3), "icmp type/code mismatch");
+        eprintln!("inbound icmp unreachable ok: type=3 code=3, {} bytes", reply.len());
+    }
+
     /// 收一个满足 flags 掩码的 TCP 包，返回 (seq, ack)。
     async fn recv_tcp(
         tun: &mut MasqueH2,

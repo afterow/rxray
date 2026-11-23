@@ -270,11 +270,28 @@ async fn handle_stream(
 /// 一帧 DATAGRAM 里的 IP 包：UDP 走本机 socket 转发，回包封装成 DATAGRAM 写回。
 async fn forward_ip_packet(packet: &[u8], down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
     if packet.len() >= 40 && packet[0] >> 4 == 6 {
-        return forward_ipv6_udp(packet, down).await;
+        if packet[6] == 17 {
+            return forward_ipv6_udp(packet, down).await;
+        }
+        // 非 UDP：回 ICMPv6 目的不可达（code 4 端口不可达），避免客户端超时黑洞。
+        if let Some(reply) = build_icmpv6_unreachable(packet) {
+            if let Ok(cap) = masque::compose_datagram(&reply) {
+                let _ = down.send(cap);
+            }
+        }
+        return;
     }
     let Some(pkt) = parse_ipv4_udp(packet) else {
+        if packet.len() >= 20 && packet[9] != 17 {
+            if let Some(reply) = build_icmp_unreachable_v4(packet) {
+                if let Ok(cap) = masque::compose_datagram(&reply) {
+                    let _ = down.send(cap);
+                }
+            }
+            return;
+        }
         let head = &packet[..packet.len().min(12)];
-        eprintln!("rxray: masque datagram: 暂只支持 IPv4/UDP（{}B, head={:02x?}）", packet.len(), head);
+        eprintln!("rxray: masque datagram: 暂只支持 IPv4/IPv6 UDP/TCP（{}B, head={:02x?}）", packet.len(), head);
         return;
     };
     let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
@@ -663,5 +680,88 @@ mod v6_tests {
         assert_eq!(back.dst, dst);
         assert_eq!((back.sport, back.dport), (5000, 4000));
         assert_eq!(back.payload, body);
+    }
+}
+
+fn build_icmp_unreachable_v4(orig: &[u8]) -> Option<Vec<u8>> {
+    if orig.len() < 20 || orig[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = ((orig[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || orig.len() < ihl {
+        return None;
+    }
+    let quoted = &orig[..orig.len().min(ihl + 8)];
+    let mut icmp = vec![3u8, 3, 0, 0, 0, 0, 0, 0];
+    icmp.extend_from_slice(quoted);
+    let ck = ipv4_hdr_checksum(&icmp);
+    icmp[2..4].copy_from_slice(&ck.to_be_bytes());
+    let mut pkt = vec![0u8; 20];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
+    pkt[6] = 0x40;
+    pkt[8] = 64;
+    pkt[9] = 1;
+    pkt[12..16].copy_from_slice(&orig[16..20]); // src = 原 dst
+    pkt[16..20].copy_from_slice(&orig[12..16]); // dst = 原 src
+    let hck = ipv4_hdr_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&hck.to_be_bytes());
+    pkt.extend_from_slice(&icmp);
+    Some(pkt)
+}
+
+fn build_icmpv6_unreachable(orig: &[u8]) -> Option<Vec<u8>> {
+    if orig.len() < 40 || orig[0] >> 4 != 6 {
+        return None;
+    }
+    let quoted = &orig[..orig.len().min(48)];
+    let mut icmp = vec![1u8, 4, 0, 0, 0, 0, 0, 0];
+    icmp.extend_from_slice(quoted);
+    let mut pkt = vec![0u8; 40];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&(icmp.len() as u16).to_be_bytes());
+    pkt[6] = 58; // ICMPv6
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&orig[24..40]);
+    pkt[24..40].copy_from_slice(&orig[8..24]);
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&pkt[8..24]);
+    pseudo.extend_from_slice(&pkt[24..40]);
+    pseudo.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 58]);
+    pseudo.extend_from_slice(&icmp);
+    let ck = ipv4_hdr_checksum(&pseudo);
+    icmp[2..4].copy_from_slice(&(if ck == 0 { 0xffff } else { ck }).to_be_bytes());
+    pkt.extend_from_slice(&icmp);
+    Some(pkt)
+}
+
+#[cfg(test)]
+mod icmp_tests {
+    use super::*;
+
+    #[test]
+    fn v4_unreachable_mirrors_addresses() {
+        let mut orig = vec![0u8; 20];
+        orig[0] = 0x45;
+        orig[9] = 1;
+        orig[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        orig[16..20].copy_from_slice(&[10, 0, 0, 99]);
+        orig.extend_from_slice(&[8, 0, 0, 0, 0, 1, 0, 1]);
+        let pkt = build_icmp_unreachable_v4(&orig).expect("build");
+        assert_eq!((pkt[12..16].to_vec(), pkt[16..20].to_vec()), (vec![10, 0, 0, 99], vec![10, 0, 0, 2]));
+        assert_eq!((pkt[20], pkt[21]), (3, 3));
+    }
+
+    #[test]
+    fn v6_unreachable_mirrors_addresses() {
+        let mut orig = vec![0u8; 40];
+        orig[0] = 0x60;
+        orig[6] = 1;
+        orig[8..24].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        orig[24..40].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
+        let pkt = build_icmpv6_unreachable(&orig).expect("build");
+        assert_eq!(pkt[8..24], orig[24..40]);
+        assert_eq!((pkt[40], pkt[41]), (1, 4));
     }
 }
