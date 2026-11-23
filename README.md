@@ -361,3 +361,9 @@ udp 25446 → UDP echo（PING OK）。
 - 出站 `protocol: "shadowsocks"`（`settings.servers[{address,port,method,password}]`）。
 - 三条互操作全部对拍通过：官方客户端 → 我方服务端、我方客户端 → 官方服务端、我方互连；三种密文族均 200。
 
+## VLESS-TLS 回落（fallbacks）
+
+- `settings.fallbacks[{dest, xver}]`：TLS 握手成功但首个数据不是合法 VLESS（版本/UUID/命令不对）时，把已读字节回放并整体中继到 `dest`（`src/vless_server.rs::serve_with_fallback`，用 `Tee` 包装 reader 记录探测字节）。
+- `xver: 1` 会在转发前写 PROXY protocol v1（需要 peer/local 地址），`xver: 2` 暂未实现。
+- 实测：vless 客户端走正常路径 200/27；裸 TLS 客户端拿到回落 HTTP 页 `HTTP/1.0 200 OK`。
+
