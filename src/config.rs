@@ -149,7 +149,7 @@ pub struct MuxSettings {
     pub concurrency: Option<u32>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct OutSettings {
     pub vnext: Option<Vec<VNext>>,
     /// trojan outbound: `{"servers": [{"address", "port", "password"}]}`.
@@ -158,6 +158,28 @@ pub struct OutSettings {
     /// freedom outbound: send all direct traffic to this `host:port` instead.
     #[serde(default)]
     pub redirect: Option<String>,
+    /// socks / http outbound: single proxy endpoint + optional credentials.
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub pass: Option<String>,
+    /// loopback outbound: re-enter routing under this inbound tag.
+    #[serde(default, rename = "inboundTag")]
+    pub inbound_tag: Option<String>,
+    /// blackhole outbound: bytes sent before closing the connection.
+    #[serde(default)]
+    pub response: Option<BlackholeResponse>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct BlackholeResponse {
+    /// `"none"` (close silently) or `"http"` (send an HTTP 403 page).
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

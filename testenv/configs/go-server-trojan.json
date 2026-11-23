@@ -6,7 +6,7 @@
     {
       "tag": "trojan-in",
       "listen": "127.0.0.1",
-      "port": 24660,
+      "port": 24680,
       "protocol": "trojan",
       "settings": {
         "clients": [

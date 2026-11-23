@@ -1,0 +1,46 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 25541,
+      "protocol": "socks",
+      "settings": {
+        "udp": false
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    },
+    {
+      "tag": "lb",
+      "protocol": "loopback",
+      "settings": {
+        "inboundTag": "lo-in"
+      }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": [
+          "lo-in"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "type": "field",
+        "port": "39182",
+        "outboundTag": "lb"
+      }
+    ]
+  }
+}

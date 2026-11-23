@@ -471,6 +471,10 @@ async fn run() -> Result<(), String> {
         .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
         .collect();
     let default_tag = proxies.first().map(|p| p.tag.clone()).unwrap_or_else(|| "direct".into());
+    let first_outbound = cfg
+        .outbounds
+        .first()
+        .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()));
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
     let inbound_tag = inbound.tag.clone().unwrap_or_else(|| "socks-in".to_string());
     // dns.servers: plain "1.1.1.1", "1.1.1.1:53", or objects carrying `address`.
@@ -513,10 +517,56 @@ async fn run() -> Result<(), String> {
             let (h, p) = r.rsplit_once(':')?;
             Some((h.to_string(), p.parse::<u16>().ok()?))
         });
+    // Outbounds that plug into routing without a proxy handshake.
+    let mut misc: Vec<(String, MiscOutbound)> = Vec::new();
+    for ob in &cfg.outbounds {
+        let tag = ob.tag.clone().unwrap_or_else(|| ob.protocol.clone());
+        let st = ob.settings.clone().unwrap_or_default();
+        match ob.protocol.as_str() {
+            "blackhole" => misc.push((
+                tag,
+                MiscOutbound::Blackhole {
+                    response: st.response.as_ref().and_then(|r| r.kind.clone()),
+                },
+            )),
+            "loopback" => {
+                if let Some(inbound) = st.inbound_tag.clone() {
+                    misc.push((tag, MiscOutbound::Loopback { inbound }));
+                }
+            }
+            "socks" => {
+                if let (Some(a), Some(p)) = (st.address.clone(), st.port) {
+                    misc.push((
+                        tag,
+                        MiscOutbound::Socks {
+                            addr: format!("{a}:{p}"),
+                            user: st.user.clone(),
+                            pass: st.pass.clone(),
+                        },
+                    ));
+                }
+            }
+            "http" => {
+                if let (Some(a), Some(p)) = (st.address.clone(), st.port) {
+                    misc.push((
+                        tag,
+                        MiscOutbound::Http {
+                            addr: format!("{a}:{p}"),
+                            user: st.user.clone(),
+                            pass: st.pass.clone(),
+                        },
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
     let ctx = std::sync::Arc::new(Ctx {
         proxies,
+        misc,
         redirect,
         freedom_tags,
+        first_outbound,
         default_tag,
         router,
         resolver,
@@ -886,6 +936,7 @@ async fn dispatch_stream<C>(
             }
             handle_direct(&mut client, &req, &inbound_tag, Reply::Silent, &[]).await
         }
+        Target::Misc(m) => handle_misc(&mut client, m, req, Reply::Silent, &[]).await,
         Target::Proxy(p) => {
             p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _guard = InflightGuard(p.clone());
@@ -2252,25 +2303,84 @@ enum Reply {
 /// Everything the per-connection dispatcher needs; shared by every inbound.
 struct Ctx {
     proxies: Vec<std::sync::Arc<ProxyOut>>,
+    misc: Vec<(String, MiscOutbound)>,
     /// freedom outbound `settings.redirect`: direct traffic goes there.
     redirect: Option<(String, u16)>,
     freedom_tags: Vec<String>,
+    /// Tag of the first configured outbound, used when no routing rule matches.
+    first_outbound: Option<String>,
     default_tag: String,
     router: Option<std::sync::Arc<route::Router>>,
     resolver: std::sync::Arc<dns::Resolver>,
     domain_strategy: String,
 }
 
+/// Map a misc outbound to a dispatch target. Loopback re-enters routing under
+/// another inbound tag instead of dialing anything; the depth cap breaks
+/// `outbound -> loopback -> same outbound` cycles.
+async fn target_of_misc(
+    ctx: &Ctx,
+    m: &MiscOutbound,
+    req: &mut socks::Request,
+    network: &str,
+    depth: u8,
+) -> Target {
+    match m {
+        MiscOutbound::Loopback { inbound } if depth < 8 => {
+            ctx.resolve_inner(req, inbound, network, depth + 1).await
+        }
+        MiscOutbound::Loopback { .. } => Target::Block,
+        other => Target::Misc(other.clone()),
+    }
+}
+
 enum Target {
     Block,
     Direct,
     Proxy(std::sync::Arc<ProxyOut>),
+    Misc(MiscOutbound),
+}
+
+/// Non-proxy outbounds that still take part in routing.
+#[derive(Clone, Debug)]
+enum MiscOutbound {
+    /// `blackhole`: optionally answer with a canned response, then close.
+    Blackhole { response: Option<String> },
+    /// `loopback`: re-enter routing under another inbound tag (never dials).
+    Loopback { inbound: String },
+    /// `socks`: plain SOCKS5 outbound (TCP CONNECT only for now).
+    Socks { addr: String, user: Option<String>, pass: Option<String> },
+    /// `http`: HTTP CONNECT outbound with optional Basic credentials.
+    Http { addr: String, user: Option<String>, pass: Option<String> },
 }
 
 impl Ctx {
     /// Routing + domainStrategy, exactly as the SOCKS loop used to do inline.
     async fn resolve(&self, req: &mut socks::Request, inbound_tag: &str, network: &str) -> Target {
+        self.resolve_inner(req, inbound_tag, network, 0).await
+    }
+
+    fn resolve_inner<'a>(
+        &'a self,
+        req: &'a mut socks::Request,
+        inbound_tag: &'a str,
+        network: &'a str,
+        depth: u8,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Target> + Send + 'a>> {
+        Box::pin(async move {
         let Some(r) = self.router.as_ref() else {
+            // No `routing` section: xray sends everything to the first outbound.
+            if let Some(tag) = self.first_outbound.as_deref() {
+                if let Some((_, m)) = self.misc.iter().find(|(t, _)| t == tag) {
+                    return target_of_misc(self, m, req, network, depth).await;
+                }
+                if let Some(p) = self.proxies.iter().find(|p| p.tag == tag) {
+                    return Target::Proxy(p.clone());
+                }
+                if self.freedom_tags.iter().any(|t| t == tag) {
+                    return Target::Direct;
+                }
+            }
             return match self.proxies.first() {
                 Some(p) => Target::Proxy(p.clone()),
                 None => Target::Direct,
@@ -2324,6 +2434,9 @@ impl Ctx {
                 Target::Proxy(cands[idx].clone())
             }
             route::Action::Proxy(tag) => {
+                if let Some((_, m)) = self.misc.iter().find(|(t, _)| t == &tag) {
+                    return target_of_misc(self, m, req, network, depth).await;
+                }
                 if self.freedom_tags.iter().any(|t| t == &tag) {
                     Target::Direct
                 } else {
@@ -2334,6 +2447,7 @@ impl Ctx {
                 }
             }
         }
+    })
     }
 
     fn spawn_dispatch(
@@ -2364,6 +2478,16 @@ impl Ctx {
                         req.port = port;
                     }
                     handle_direct(&mut client, &req, &inbound_tag, reply, &prelude).await
+                }
+                Target::Misc(m) => {
+                    if udp {
+                        use tokio::io::AsyncWriteExt as _;
+                        // socks/http outbounds have no UDP relay here; report
+                        // "connection not allowed" like a blocked route.
+                        let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                        return;
+                    }
+                    handle_misc(&mut client, m, req, reply, &prelude).await
                 }
                 Target::Proxy(p) => {
                     p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2409,6 +2533,180 @@ impl Ctx {
             }
         });
     }
+}
+
+/// blackhole / socks / http outbounds share one entry point.
+async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    client: &mut C,
+    m: MiscOutbound,
+    req: socks::Request,
+    reply: Reply,
+    prelude: &[u8],
+) -> io::Result<()> {
+    use base64::Engine as _;
+    use tokio::io::AsyncWriteExt as _;
+    match m {
+        MiscOutbound::Blackhole { response } => {
+            // xray-core first completes the inbound handshake, then appends the
+            // configured response body (if any) and closes.
+            match reply {
+                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Silent => {}
+            }
+            if response.as_deref() == Some("http") {
+                let _ = client
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nCache-Control: max-age=3600, public\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await;
+            }
+            let _ = client.flush().await;
+            Ok(())
+        }
+        // Loopback is resolved before dispatch; reaching here means a cycle.
+        MiscOutbound::Loopback { .. } => Ok(()),
+        MiscOutbound::Socks { addr, user, pass } => {
+            let mut tcp = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("socks out: {addr} timed out")))??;
+            tcp.set_nodelay(true).ok();
+            socks_out_handshake(&mut tcp, &req, user.as_deref(), pass.as_deref()).await?;
+            match reply {
+                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Silent => {}
+            }
+            if !prelude.is_empty() {
+                tcp.write_all(prelude).await?;
+                tcp.flush().await?;
+            }
+            let _ = tokio::io::copy_bidirectional(client, &mut tcp).await;
+            Ok(())
+        }
+        MiscOutbound::Http { addr, user, pass } => {
+            let mut tcp = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("http out: {addr} timed out")))??;
+            tcp.set_nodelay(true).ok();
+            let mut head = format!(
+                "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\n",
+                host = req.host,
+                port = req.port
+            );
+            if let Some(u) = user.as_deref() {
+                let token = base64::engine::general_purpose::STANDARD.encode(format!(
+                    "{}:{}",
+                    u,
+                    pass.as_deref().unwrap_or("")
+                ));
+                head.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+            }
+            head.push_str("\r\n");
+            tcp.write_all(head.as_bytes()).await?;
+            tcp.flush().await?;
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") && buf.len() < 8192 {
+                if tcp.read(&mut b).await? == 0 {
+                    break;
+                }
+                buf.push(b[0]);
+            }
+            let status = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string();
+            if !status.contains(" 200") {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("http out: proxy answered {status}"),
+                ));
+            }
+            match reply {
+                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Silent => {}
+            }
+            if !prelude.is_empty() {
+                tcp.write_all(prelude).await?;
+                tcp.flush().await?;
+            }
+            let _ = tokio::io::copy_bidirectional(client, &mut tcp).await;
+            Ok(())
+        }
+    }
+}
+
+/// Minimal SOCKS5 client: greeting (with optional user/pass), CONNECT, reply.
+async fn socks_out_handshake(
+    tcp: &mut TcpStream,
+    req: &socks::Request,
+    user: Option<&str>,
+    pass: Option<&str>,
+) -> io::Result<()> {
+    let methods: &[u8] = if user.is_some() { &[0x00, 0x02] } else { &[0x00] };
+    let mut greet = vec![5u8, methods.len() as u8];
+    greet.extend_from_slice(methods);
+    tcp.write_all(&greet).await?;
+    let mut resp = [0u8; 2];
+    tcp.read_exact(&mut resp).await?;
+    if resp[0] != 5 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "socks out: bad version"));
+    }
+    if resp[1] == 0x02 {
+        let u = user.unwrap_or("");
+        let p = pass.unwrap_or("");
+        let mut auth = vec![1u8, u.len() as u8];
+        auth.extend_from_slice(u.as_bytes());
+        auth.push(p.len() as u8);
+        auth.extend_from_slice(p.as_bytes());
+        tcp.write_all(&auth).await?;
+        let mut ar = [0u8; 2];
+        tcp.read_exact(&mut ar).await?;
+        if ar[1] != 0 {
+            return Err(io::Error::new(io::ErrorKind::Other, "socks out: auth rejected"));
+        }
+    } else if resp[1] != 0x00 {
+        return Err(io::Error::new(io::ErrorKind::Other, "socks out: no acceptable method"));
+    }
+    let mut creq = vec![5u8, 1, 0];
+    if let Ok(ip) = req.host.parse::<std::net::Ipv4Addr>() {
+        creq.push(1);
+        creq.extend_from_slice(&ip.octets());
+    } else if let Ok(ip) = req.host.parse::<std::net::Ipv6Addr>() {
+        creq.push(4);
+        creq.extend_from_slice(&ip.octets());
+    } else {
+        creq.push(3);
+        creq.push(req.host.len() as u8);
+        creq.extend_from_slice(req.host.as_bytes());
+    }
+    creq.extend_from_slice(&req.port.to_be_bytes());
+    tcp.write_all(&creq).await?;
+
+    let mut hdr = [0u8; 2];
+    tcp.read_exact(&mut hdr).await?;
+    if hdr[1] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("socks out: connect failed ({} )", hdr[1]),
+        ));
+    }
+    // Reply layout is VER REP RSV ATYP ADDR PORT: consume RSV before ATYP.
+    let mut rsv_atyp = [0u8; 2];
+    tcp.read_exact(&mut rsv_atyp).await?;
+    let atyp = [rsv_atyp[1]];
+    let n = match atyp[0] {
+        1 => 6,
+        4 => 18,
+        3 => {
+            let mut l = [0u8; 1];
+            tcp.read_exact(&mut l).await?;
+            l[0] as usize + 2
+        }
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "socks out: bad atyp")),
+    };
+    let mut rest = vec![0u8; n];
+    tcp.read_exact(&mut rest).await?;
+    Ok(())
 }
 
 async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(

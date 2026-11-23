@@ -1,0 +1,6 @@
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [{"tag": "http-in", "listen": "127.0.0.1", "port": 24678, "protocol": "http",
+    "settings": {"accounts": [{"user": "u1", "pass": "p1"}]}}],
+  "outbounds": [{"protocol": "freedom"}]
+}
