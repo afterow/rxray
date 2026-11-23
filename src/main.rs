@@ -741,6 +741,7 @@ async fn run(cfg: Config) -> Result<(), String> {
         let is_trojan = ob.protocol == "trojan";
         let is_ss = ob.protocol == "shadowsocks";
         let is_vmess = ob.protocol == "vmess";
+        let is_vless = ob.protocol == "vless";
         if ob.protocol != "vless" && !is_trojan && !is_ss && !is_vmess {
             continue;
         }
@@ -815,6 +816,25 @@ async fn run(cfg: Config) -> Result<(), String> {
                 });
             }
         }
+        // 官方 vless/vmess outbound 也接受扁平写法（v2rayN 生成的就是扁平形态），
+        // `settings.address/port/id` 等价于单条 vnext + 单用户。
+        if vnexts.is_empty() && (is_vless || is_vmess) {
+            if let (Some(addr), Some(p), Some(id)) = (
+                ob.settings.as_ref().and_then(|s| s.address.clone()),
+                ob.settings.as_ref().and_then(|s| s.port),
+                ob.settings.as_ref().and_then(|s| s.id.clone()),
+            ) {
+                let flow = ob.settings.as_ref().and_then(|s| s.flow.clone()).unwrap_or_default();
+                vnexts.push(VnextClient {
+                    server: format!("{addr}:{p}"),
+                    uuid: parse_uuid(&id)?,
+                    flow,
+                });
+                if is_vmess {
+                    vmess_security = Some(crate::vmess::SEC_AES128_GCM);
+                }
+            }
+        }
         if vnexts.is_empty() && ss_server.is_none() {
             return Err(format!("outbound {tag}: missing settings.vnext/servers"));
         }
@@ -828,8 +848,10 @@ async fn run(cfg: Config) -> Result<(), String> {
                 return Err("xhttp: maxConnections cannot be specified together with maxConcurrency".to_string());
             }
         }
-        let mux_enabled = ob.mux.as_ref().map(|m| m.enabled).unwrap_or(false);
-        let mux_concurrency = ob.mux.as_ref().and_then(|m| m.concurrency).unwrap_or(8) as usize;
+        // 官方 `MuxConfig.Build`：Concurrency < 0 完全关闭 mux；0 视作默认 8。
+        let mux_concurrency_raw = ob.mux.as_ref().and_then(|m| m.concurrency).unwrap_or(8);
+        let mux_enabled = ob.mux.as_ref().map(|m| m.enabled).unwrap_or(false) && mux_concurrency_raw > 0;
+        let mux_concurrency = if mux_concurrency_raw > 0 { mux_concurrency_raw as usize } else { 8 };
         proxies.push(std::sync::Arc::new(ProxyOut {
             tag,
             vnexts,
@@ -1004,6 +1026,55 @@ async fn run(cfg: Config) -> Result<(), String> {
                                     eprintln!("rxray: socks accept error: {e}");
                                 }
                             }
+                        }
+                    }
+                }));
+            }
+            // xray 的 `mixed`：同一端口先按首字节分流，0x05 走 SOCKS5，其余按 HTTP 代理。
+            // v2rayN 生成的客户端配置默认就是 `protocol: "mixed"`。
+            "mixed" => {
+                let l = TcpListener::bind(&listen)
+                    .await
+                    .map_err(|e| format!("bind {listen}: {e}"))?;
+                println!("rxray: mixed (socks+http) listening on {listen}");
+                let accounts: Vec<(String, String)> = inb
+                    .settings
+                    .as_ref()
+                    .map(|s| s.accounts.iter().map(|a| (a.user.clone(), a.pass.clone())).collect())
+                    .unwrap_or_default();
+                let h = std::sync::Arc::new(
+                    httpin::Handler::detached(accounts.clone())
+                        .await
+                        .map_err(|e| format!("mixed http handler: {e}"))?,
+                );
+                let ctx = ctx.clone();
+                tasks.push(tokio::spawn(async move {
+                    loop {
+                        match l.accept().await {
+                            Ok((s, _)) => {
+                                let ctx = ctx.clone();
+                                let tag = tag.clone();
+                                let accounts = accounts.clone();
+                                let h = h.clone();
+                                tokio::spawn(async move {
+                                    let mut first = [0u8; 1];
+                                    if s.peek(&mut first).await.is_err() {
+                                        return;
+                                    }
+                                    if first[0] == 0x05 {
+                                        if let Ok((c, r)) = socks::handshake(s, &accounts).await {
+                                            ctx.spawn_dispatch(c, r, tag, Reply::Socks, Vec::new());
+                                        }
+                                    } else if let Ok(Some((c, r, mode, pre))) = h.handle_stream(s).await {
+                                        let reply = match mode {
+                                            httpin::Mode::Tunnel => Reply::Http200,
+                                            httpin::Mode::Forward => Reply::Silent,
+                                        };
+                                        ctx.spawn_dispatch(c, r, tag, reply, pre);
+                                    }
+                                });
+                            }
+                            Err(e) => eprintln!("rxray: mixed accept error: {e}"),
                         }
                     }
                 }));
