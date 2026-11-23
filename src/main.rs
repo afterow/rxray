@@ -427,6 +427,49 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
             otags.push(tag);
         }
     }
+    // streamSettings 里「已解析但没实现」的项必须显式拒绝：静默忽略等于
+    // 配置声称加了伪装/分流，实际以裸协议上线。
+    let mut check_stream = |who: &str, ss: &config::StreamSettings| -> Result<(), String> {
+        if let Some(fm) = ss.finalmask.as_ref() {
+            let mut kinds: Vec<&str> = fm.tcp.iter().map(|m| m.kind.as_str()).collect();
+            kinds.extend(fm.udp.iter().map(|m| m.kind.as_str()));
+            if !kinds.is_empty() {
+                return Err(format!(
+                    "{who}: finalmask [{}] is not implemented (rxray supports none yet)",
+                    kinds.join(",")
+                ));
+            }
+            if fm.quic_params.is_some() {
+                return Err(format!("{who}: finalmask.quicParams is not implemented"));
+            }
+        }
+        if let Some(tcp) = ss.tcp_settings.as_ref() {
+            if let Some(h) = tcp.header.as_ref() {
+                match h.kind.as_deref().unwrap_or("none") {
+                    "none" => {}
+                    other => {
+                        return Err(format!(
+                            "{who}: tcpSettings.header.type={other} is not implemented (only none)"
+                        ))
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    for i in &cfg.inbounds {
+        if let Some(ss) = i.stream_settings.as_ref() {
+            let who = format!("inbound {}", i.tag.clone().unwrap_or_else(|| i.protocol.clone()));
+            check_stream(&who, ss)?;
+        }
+    }
+    for o in &cfg.outbounds {
+        if let Some(ss) = o.stream_settings.as_ref() {
+            let who = format!("outbound {}", o.tag.clone().unwrap_or_else(|| o.protocol.clone()));
+            check_stream(&who, ss)?;
+        }
+    }
+
     if let Some(routing) = cfg.routing.as_ref() {
         for rule in &routing.rules {
             if let Some(target) = rule.outbound_tag.as_ref() {
@@ -1604,6 +1647,8 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         grpc_settings: None,
         kcp_settings: None,
         sockopt: None,
+        tcp_settings: None,
+        finalmask: None,
     };
     let ss = inbound.stream_settings.as_ref().unwrap_or(&default_ss);
     let tls_mode = matches!(ss.security.as_deref(), Some("tls"));
@@ -2727,6 +2772,8 @@ async fn handle_udp(
         grpc_settings: None,
         kcp_settings: None,
         sockopt: None,
+        tcp_settings: None,
+        finalmask: None,
     });
     let socket = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
     let local = socket.local_addr()?;
@@ -2987,6 +3034,8 @@ fn spawn_dokodemo_udp(
                     grpc_settings: None,
                     kcp_settings: None,
                     sockopt: None,
+                    tcp_settings: None,
+                    finalmask: None,
                 });
                 let mut st = match open_transport(&chosen.server, &ss).await {
                     Ok(st) => st,
@@ -3575,6 +3624,8 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         grpc_settings: None,
         kcp_settings: None,
         sockopt: None,
+        tcp_settings: None,
+        finalmask: None,
     });
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if mux_enabled {
