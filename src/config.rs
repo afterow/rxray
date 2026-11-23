@@ -203,8 +203,9 @@ pub struct OutSettings {
     /// socks / http outbound: single proxy endpoint + optional credentials；
     /// vless/vmess 也有官方支持的「扁平写法」（v2rayN 生成的就是这种）：
     /// `{"address","port","id","flow","encryption"}`，与 `vnext` 等价。
+    /// 类型是字符串（socks/http/dns 单地址）或数组（wireguard 多地址）。
     #[serde(default)]
-    pub address: Option<String>,
+    pub address: Option<AddressValue>,
     #[serde(default)]
     pub port: Option<u16>,
     #[serde(default)]
@@ -242,6 +243,50 @@ pub struct OutSettings {
     /// rxray 暂不支持 `policy.levels`，这里用扩展键，缺省 300s。
     #[serde(default)]
     pub timeout: Option<u64>,
+
+    // ---- wireguard outbound（官方 `WireGuardConfig` 的 JSON 视图）----
+    /// 本端私钥：64 位 hex 或 base64。
+    #[serde(default, rename = "secretKey")]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    pub peers: Option<Vec<crate::wireguard_out::WgPeer>>,
+    #[serde(default)]
+    pub mtu: Option<i32>,
+    #[serde(default, rename = "workers")]
+    pub workers: Option<i32>,
+    /// WARP 的 3 字节握手扰动；官方 proto 是 `bytes`，JSON 里是 base64/数组。
+    #[serde(default)]
+    pub reserved: Option<serde_json::Value>,
+    #[serde(default, rename = "domainStrategy")]
+    pub domain_strategy: Option<String>,
+    /// 官方用它切到内核 TUN；rxray 只有用户态 netstack，接受但忽略。
+    #[serde(default, rename = "noKernelTun")]
+    pub no_kernel_tun: Option<bool>,
+}
+
+/// `address` 既可能是单个字符串（socks/http/dns outbound），也可能是数组（wireguard）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum AddressValue {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl AddressValue {
+    /// 取第一个地址（单地址 outbound 用）。
+    pub fn text(&self) -> Option<String> {
+        match self {
+            AddressValue::One(s) => Some(s.clone()),
+            AddressValue::Many(v) => v.first().cloned(),
+        }
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        match self {
+            AddressValue::One(s) => vec![s.clone()],
+            AddressValue::Many(v) => v.clone(),
+        }
+    }
 }
 
 /// One `freedom.settings.finalRules` entry. Every present condition must match.

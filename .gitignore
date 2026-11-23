@@ -15,3 +15,5 @@ artifacts/pack-*/
 artifacts/archive/
 artifacts/archive/
 artifacts/*.tar.gz
+testenv/wireguard_outbound.json
+testenv/wireguard_outbound_bad.json

@@ -57,9 +57,15 @@ func (t *fakeTUN) Write(bufs [][]byte, offset int) (int, error) {
 		pkt := append([]byte(nil), b[offset:]...)
 		fmt.Printf("IN %s\n", hex.EncodeToString(pkt))
 		// 收到 rxray 的 ICMP echo request，立刻回一个 echo reply
-		reply := icmpEchoReply(pkt)
-		if reply != nil {
+		if reply := icmpEchoReply(pkt); reply != nil {
 			fmt.Printf("OUT %s\n", hex.EncodeToString(reply))
+			t.in <- reply
+		}
+		// TCP 走极简应答端（验证 netstack 的握手/收发/挥手）
+		for _, reply := range tcpRespond(pkt) {
+			t.in <- reply
+		}
+		for _, reply := range udpRespond(pkt) {
 			t.in <- reply
 		}
 	}
