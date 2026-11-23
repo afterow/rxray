@@ -14,7 +14,7 @@ cat > "$CFG_DIR/masque_in.json" <<JSON
     "listen": "127.0.0.1",
     "port": 39400,
     "protocol": "masque",
-    "settings": { "address": ["10.0.0.1/24"], "users": [{"email": "u1", "pass": "p1"}], "mtu": 1280 },
+    "settings": { "address": ["10.0.0.1/24", "fd00::1/64"], "users": [{"email": "u1", "pass": "p1"}], "mtu": 1280 },
     "streamSettings": {
       "network": "masque",
       "security": "tls",
@@ -61,6 +61,13 @@ while True:
     c,_=srv.accept();threading.Thread(target=h,args=(c,),daemon=True).start()
 " > /dev/null 2>&1 < /dev/null &
 TCP_ECHO_PID=$!
+python3 -c "
+import socket
+s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM);s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('::1',39397))
+while True:
+    d,a=s.recvfrom(65535); s.sendto(d,a)
+" > /dev/null 2>&1 < /dev/null &
+V6_ECHO_PID=$!
 sleep 0.4
 
 MASQUE_H2_PROBE=127.0.0.1:39400 MASQUE_H2_ECHO="$HOST_IP:39399" MASQUE_H2_TCP_ECHO="$HOST_IP:39398" \
@@ -68,7 +75,7 @@ MASQUE_H2_PROBE=127.0.0.1:39400 MASQUE_H2_ECHO="$HOST_IP:39399" MASQUE_H2_TCP_EC
 RC=$?
 grep -E "assigned:|routes:|echo ok|syn-ack|panicked|test result" "$CFG_DIR/dial.log" | sed 's/^/  /'
 
-kill $SERVER_PID $ECHO_PID $TCP_ECHO_PID 2>/dev/null
+kill $SERVER_PID $ECHO_PID $TCP_ECHO_PID $V6_ECHO_PID 2>/dev/null
 wait 2>/dev/null
 if [ "$RC" -eq 0 ]; then
   echo "[PASS] 9-6c 入站验收通过（分配 + 路由 + UDP 回显 + TCP 回显）"

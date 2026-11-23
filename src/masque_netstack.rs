@@ -99,9 +99,13 @@ impl NetStack {
 }
 
 /// 起一条栈：`reply` 收到的是要回给客户端的完整 IP 包。
-pub fn start(local_ip: Ipv4Address, reply: mpsc::UnboundedSender<Vec<u8>>) -> NetStack {
+pub fn start(
+    local_ip: Ipv4Address,
+    local_ip6: Option<smoltcp::wire::Ipv6Address>,
+    reply: mpsc::UnboundedSender<Vec<u8>>,
+) -> NetStack {
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let core = Arc::new(Mutex::new(Core::new(local_ip)));
+    let core = Arc::new(Mutex::new(Core::new(local_ip, local_ip6)));
 
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(5));
@@ -140,18 +144,24 @@ pub fn start(local_ip: Ipv4Address, reply: mpsc::UnboundedSender<Vec<u8>>) -> Ne
 }
 
 impl Core {
-    fn new(local_ip: Ipv4Address) -> Self {
+    fn new(local_ip: Ipv4Address, local_ip6: Option<smoltcp::wire::Ipv6Address>) -> Self {
         let mut cfg = Config::new(HardwareAddress::Ip);
         cfg.random_seed = 0x5eed_1234;
         let mut dev = Dev { rx: VecDeque::new(), tx: VecDeque::new(), mtu: MTU };
         let mut iface = Interface::new(cfg, &mut dev, Instant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
             addrs.push(IpCidr::new(IpAddress::Ipv4(local_ip), 24)).unwrap();
+            if let Some(v6) = local_ip6 {
+                addrs.push(IpCidr::new(IpAddress::Ipv6(v6), 64)).unwrap();
+            }
         });
         // 透明代理的关键：接住任意目标地址的包。
         // smoltcp 的 AnyIP 还要求「目标地址能被路由到本机」，所以再挂一条默认路由指向自己。
         iface.set_any_ip(true);
         let _ = iface.routes_mut().add_default_ipv4_route(local_ip);
+        if let Some(v6) = local_ip6 {
+            let _ = iface.routes_mut().add_default_ipv6_route(v6);
+        }
         Core {
             iface,
             sockets: SocketSet::new(Vec::new()),
@@ -285,11 +295,12 @@ async fn splice_flow(
 
 /// 从 IP 包里取 TCP SYN 的目的端口（只认 IPv4/TCP，SYN 且无 ACK）。
 fn tcp_syn_dport(pkt: &[u8]) -> Option<u16> {
-    if pkt.len() < 20 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
-        return None;
-    }
-    let ihl = ((pkt[0] & 0x0f) as usize) << 2;
-    if pkt.len() < ihl + 20 {
+    let ihl = match pkt.first().map(|b| b >> 4) {
+        Some(4) => ((pkt[0] & 0x0f) as usize) << 2,
+        Some(6) => 40,
+        _ => return None,
+    };
+    if pkt.len() < ihl + 20 || pkt[9] != 6 {
         return None;
     }
     let flags = pkt[ihl + 13];
