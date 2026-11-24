@@ -1,0 +1,9 @@
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [
+    {"tag": "b", "port": 2002, "protocol": "http", "settings": {"accounts": [{"user": "u", "pass": "p"}]}}
+  ],
+  "outbounds": [
+    {"tag": "z", "protocol": "freedom", "settings": {}}
+  ]
+}

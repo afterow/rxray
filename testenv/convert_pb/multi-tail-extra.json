@@ -1,0 +1,7 @@
+{
+  "outbounds": [
+    {"tag": "w", "protocol": "blackhole", "settings": {}},
+    {"tag": "x", "protocol": "freedom", "settings": {"domainStrategy": "UseIP"}}
+  ],
+  "env": {"A": "1"}
+}

@@ -4,6 +4,7 @@ mod config;
 mod tls_tools;
 mod gencmd;
 mod pbjson;
+mod configfmt;
 mod confpb;
 mod socks;
 mod tls13;

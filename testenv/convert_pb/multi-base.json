@@ -1,0 +1,12 @@
+{
+  "log": {"loglevel": "info"},
+  "inbounds": [
+    {"tag": "a", "port": 1001, "protocol": "socks", "settings": {"auth": "noauth"}},
+    {"tag": "b", "port": 1002, "protocol": "http", "settings": {}}
+  ],
+  "outbounds": [
+    {"tag": "x", "protocol": "freedom", "settings": {}},
+    {"tag": "y", "protocol": "blackhole", "settings": {}}
+  ],
+  "routing": {"domainStrategy": "AsIs", "rules": [{"type": "field", "outboundTag": "x"}]}
+}

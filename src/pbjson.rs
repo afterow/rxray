@@ -970,7 +970,7 @@ pub fn to_json_string(value: &Value) -> String {
 
 const CONVERT_USAGE: &str = "xray convert provides tools to convert config.\n\nUsage:\n\n\txray convert <command> [arguments]\n\nThe commands are:\n\n\tpb           Convert multiple json configs to protobuf\n\tjson         Convert typedMessage to json\n\nUse \"xray help convert <command>\" for more information about a command.\n";
 
-fn read_input(path: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_input(path: &str) -> Result<Vec<u8>, String> {
     if let Some(rest) = path.strip_prefix("stdin:") {
         let _ = rest;
         let mut buf = Vec::new();
@@ -1145,7 +1145,7 @@ fn flag_value(
         .ok_or_else(|| format!("flag needs an argument: {flag}"))
 }
 
-fn format_of(path: &str) -> &'static str {
+pub(crate) fn format_of(path: &str) -> &'static str {
     match path.rsplit_once('.').map(|(_, e)| e.to_lowercase()) {
         Some(ext) => match ext.as_str() {
             "pb" | "protobuf" => "protobuf",
@@ -1221,16 +1221,21 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
         bytes = read_input(&positional[0])?;
     } else {
         let mut merged: Option<Value> = None;
-        for path in &positional {
-            if format_of(path) != "json" && format_of(path) != "" {
-                return Err(format!("配置文件格式暂不支持（仅 JSON）：{path}"));
+        for (idx, path) in positional.iter().enumerate() {
+            let f = if path == "stdin:" { "json" } else { format_of(path) };
+            if f == "" {
+                return Err(format!("Failed to get format of {path}"));
             }
-            let raw = read_input(path)?;
-            let parsed: Value = serde_json::from_slice(&raw)
-                .map_err(|e| format!("failed to load config: {}", go_json_error(&e)))?;
+            if f == "protobuf" {
+                return Err("Only one protobuf config file is allowed".to_string());
+            }
+            let parsed = crate::configfmt::load_config_value(path)?;
             match &mut merged {
                 None => merged = Some(parsed),
-                Some(base) => merge_configs(base, &parsed),
+                Some(base) => {
+                    let _ = idx;
+                    crate::configfmt::override_config(base, &parsed, path);
+                }
             }
         }
         let cfg = merged.unwrap_or(Value::Object(Map::new()));
