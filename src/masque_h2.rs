@@ -684,6 +684,93 @@ mod tests {
         eprintln!("inbound icmp unreachable ok: type=3 code=3, {} bytes", reply.len());
     }
 
+    /// 入站 ICMP echo 真实透传自测（9-6c-6）：v4 打 `10.0.0.1`、v6 打 `fd00::1`，要拿到 id/seq/载荷一致的 echo reply。
+    #[tokio::test]
+    #[ignore]
+    async fn dial_self_inbound_icmp_echo() {
+        let dest = std::env::var("MASQUE_H2_PROBE").expect("MASQUE_H2_PROBE");
+        let mut s = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: dest.rsplit_once(':').unwrap().1.parse().unwrap(),
+            host: Some("localhost".into()),
+            allow_self_signed: true,
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h
+            },
+            ..Default::default()
+        };
+        s.path = "/.well-known/masque/ip/*/*/".into();
+        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut local = Vec::new();
+        for _ in 0..50 {
+            local = tun.local_addresses();
+            if local.iter().any(|p| p.is_v4()) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let src4 = local.iter().find(|p| p.is_v4()).map(|p| p.ip.clone()).expect("v4 assignment");
+        let mut pkt = vec![0u8; 20];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&36u16.to_be_bytes());
+        pkt[6] = 0x40;
+        pkt[8] = 64;
+        pkt[9] = 1;
+        pkt[12..16].copy_from_slice(&src4);
+        // 目标必须是宿主真实可达地址：容器无 10.0.0.1，用回环 127.0.0.1。
+        pkt[16..20].copy_from_slice(&[127, 0, 0, 1]);
+        let mut icmp = vec![8u8, 0, 0, 0, 0x12, 0x34, 0x00, 0x01];
+        icmp.extend_from_slice(b"abcdefgh");
+        let ck = checksum(&icmp);
+        icmp[2..4].copy_from_slice(&ck.to_be_bytes());
+        let hck = checksum(&pkt[..20]);
+        pkt[10..12].copy_from_slice(&hck.to_be_bytes());
+        pkt.extend_from_slice(&icmp);
+        tun.send_ip(&pkt).await.expect("send icmp4");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
+            .await
+            .expect("timeout waiting icmp4 echo")
+            .expect("recv");
+        assert_eq!(reply[9], 1, "reply proto != icmp");
+        assert_eq!((reply[20], reply[21]), (0, 0), "不是 echo reply");
+        assert_eq!((reply[24], reply[25], reply[26], reply[27]), (0x12, 0x34, 0x00, 0x01), "id/seq 被改写");
+        assert_eq!(&reply[28..], b"abcdefgh", "载荷不一致");
+        eprintln!("inbound icmp4 echo ok: {} bytes", reply.len());
+
+        let Some(src6) = local.iter().find(|p| !p.is_v4()).map(|p| p.ip.clone()) else {
+            eprintln!("[i] 无 v6 地址分配，跳过 v6 echo");
+            return;
+        };
+        let mut p6 = vec![0u8; 40];
+        p6[0] = 0x60;
+        p6[6] = 58;
+        p6[7] = 64;
+        p6[8..24].copy_from_slice(&src6);
+        p6[24..40].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]); // ::1
+        let mut icmp6 = vec![128u8, 0, 0, 0, 0xab, 0xcd, 0x00, 0x02];
+        icmp6.extend_from_slice(b"rxray-v6-echo");
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&p6[8..24]);
+        pseudo.extend_from_slice(&p6[24..40]);
+        pseudo.extend_from_slice(&(icmp6.len() as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 58]);
+        pseudo.extend_from_slice(&icmp6);
+        let ck6 = checksum(&pseudo);
+        icmp6[2..4].copy_from_slice(&(if ck6 == 0 { 0xffff } else { ck6 }).to_be_bytes());
+        p6[4..6].copy_from_slice(&(icmp6.len() as u16).to_be_bytes());
+        p6.extend_from_slice(&icmp6);
+        tun.send_ip(&p6).await.expect("send icmp6");
+        let r6 = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
+            .await
+            .expect("timeout waiting icmp6 echo")
+            .expect("recv");
+        assert_eq!(r6[6], 58, "reply next_header != icmpv6");
+        assert_eq!((r6[40], r6[41]), (129, 0), "不是 echo reply");
+        assert_eq!((r6[44], r6[45], r6[46], r6[47]), (0xab, 0xcd, 0x00, 0x02), "id/seq 被改写");
+        assert_eq!(&r6[48..], b"rxray-v6-echo", "载荷不一致");
+        eprintln!("inbound icmp6 echo ok: {} bytes", r6.len());
+    }
+
     /// 收一个满足 flags 掩码的 TCP 包，返回 (seq, ack)。
     async fn recv_tcp(
         tun: &mut MasqueH2,
