@@ -289,21 +289,40 @@ pub(crate) fn log_line(level: LogLevel, message: &str) {
     };
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
-        let mut tv: libc::timeval = std::mem::zeroed();
-        libc::gettimeofday(&mut tv, std::ptr::null_mut());
-        libc::localtime_r(&tv.tv_sec, &mut tm);
-        println!(
-            "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{:06} [{}] {}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec,
-            tv.tv_usec,
-            name,
-            message
-        );
+        #[cfg(unix)]
+        {
+            let mut tv: libc::timeval = std::mem::zeroed();
+            libc::gettimeofday(&mut tv, std::ptr::null_mut());
+            libc::localtime_r(&tv.tv_sec, &mut tm);
+            println!(
+                "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{:06} [{}] {}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec,
+                tv.tv_usec,
+                name,
+                message
+            );
+        }
+        #[cfg(windows)]
+        {
+            let now = libc::time(std::ptr::null_mut());
+            libc::localtime_s(&mut tm, &now);
+            println!(
+                "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.000000 [{}] {}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec,
+                name,
+                message
+            );
+        }
     }
 }
 
@@ -325,7 +344,10 @@ fn print_serial_log(path: &str) {
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         let now = libc::time(std::ptr::null_mut());
+        #[cfg(unix)]
         libc::localtime_r(&now, &mut tm);
+        #[cfg(windows)]
+        libc::localtime_s(&mut tm, &now);
         println!(
             "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.000000 [Info] infra/conf/serial: Reading config: &{{Name:{} Format:json}}",
             tm.tm_year + 1900,
