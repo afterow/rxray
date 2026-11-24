@@ -1,0 +1,17 @@
+{
+  "log": {"loglevel": "warning"},
+  "metrics": {"listen": "127.0.0.1:1111"},
+  "stats": {},
+  "policy": {
+    "levels": {
+      "0": {"handshake": 4, "connIdle": 300, "uplinkOnly": 2, "downlinkOnly": 5, "statsUserUplink": true, "bufferSize": 0},
+      "1": {"bufferSize": -1}
+    },
+    "system": {"statsInboundUplink": true, "statsOutboundDownlink": true}
+  },
+  "observatory": {"subjectSelector": ["direct"], "probeURL": "https://example.com", "probeInterval": "10s", "enableConcurrency": true},
+  "burstObservatory": {"subjectSelector": ["direct"], "pingConfig": {"destination": "https://example.com", "connectivity": "http", "interval": "10s", "sampling": 3, "timeout": "5s"}},
+  "version": {"min": "1.0.0", "max": "99.0.0"},
+  "geodata": {"cron": "0 3 * * *", "outbound": "direct", "assets": [{"url": "https://github.com/xtls/xray-rules-dat/releases/download/latest/geosite.dat", "file": "geosite.dat"}]},
+  "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+}

@@ -1,0 +1,1 @@
+{"dns": {"servers": ["fakedns", "1.1.1.1"]}, "inbounds": [{"tag": "s", "port": 1080, "protocol": "socks", "settings": {"auth": "noauth"}, "sniffing": {"enabled": true, "destOverride": ["fakedns"]}}], "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]}

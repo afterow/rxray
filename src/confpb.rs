@@ -3335,6 +3335,19 @@ fn build_api(cfg: &Value) -> Result<Value, String> {
     Ok(typed("xray.app.commander.Config", out))
 }
 
+
+fn resolve_dns_query_strategy(text: &str) -> &'static str {
+    match text.to_lowercase().as_str() {
+        "useip" | "use_ip" | "use-ip" => "USE_IP",
+        "useip4" | "useipv4" | "use_ip4" | "use_ipv4" | "use_ip_v4" | "use-ip4" | "use-ipv4"
+        | "use-ip-v4" => "USE_IP4",
+        "useip6" | "useipv6" | "use_ip6" | "use_ipv6" | "use_ip_v6" | "use-ip6" | "use-ipv6"
+        | "use-ip-v6" => "USE_IP6",
+        "usesys" | "usesystem" | "use_sys" | "use_system" | "use-sys" | "use-system" => "USE_SYS",
+        _ => "USE_IP",
+    }
+}
+
 fn build_dns(cfg: &Value) -> Result<Value, String> {
     let obj = cfg.as_object().ok_or("dns 必须是对象")?;
     strict_keys(
@@ -3356,12 +3369,18 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
         ],
         "dns",
     )?;
-    for key in ["hosts", "clientIp", "queryStrategy", "script", "useSystemHosts"] {
+    for key in ["hosts", "clientIp", "script", "useSystemHosts"] {
         if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
             return Err(format!("dns.{key} 暂未实现"));
         }
     }
     let mut out = Map::new();
+    if let Some(qs) = get_ci(obj, "queryStrategy").and_then(|v| v.as_str()) {
+        let name = resolve_dns_query_strategy(qs);
+        if name != "USE_IP" {
+            out.insert("queryStrategy".into(), json!(name));
+        }
+    }
     if let Some(servers) = obj.get("servers").filter(|v| !v.is_null()) {
         let arr = servers.as_array().ok_or("dns.servers 必须是数组")?;
         let mut list = Vec::new();
@@ -3370,7 +3389,9 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
             let text = item
                 .as_str()
                 .ok_or_else(|| format!("dns.servers[{i}] 只支持字符串形式"))?;
-            let key = format!("server={text}");
+            // 官方 policyID 的 key 只含 client/skip/qs/tag/domains/expected/unexpected 等属性，
+            // **不含 address**；我们只支持字符串 server，所有条目 key 相同 → 恒为 1。
+            let key = "client=none|skip=0|qs=|tag=|domains=[]|expected=[]|expect=[]|unexpected=[]|".to_string();
             let next = policy.len() as u32 + 1;
             let id = *policy.entry(key).or_insert(next);
             let mut ep = Map::new();
@@ -3708,11 +3729,62 @@ fn build_dokodemo(settings: &Value) -> Result<Value, String> {
     Ok(typed("xray.proxy.dokodemo.Config", out))
 }
 
+
+fn build_sniffing(v: &Value) -> Result<Value, String> {
+    let obj = v.as_object().ok_or("sniffing 必须是对象")?;
+    strict_keys(
+        obj,
+        &["enabled", "destOverride", "domainsExcluded", "ipsExcluded", "metadataOnly", "routeOnly"],
+        "sniffing",
+    )?;
+    let mut out = Map::new();
+    if get_ci(obj, "enabled").and_then(|x| x.as_bool()).unwrap_or(false) {
+        out.insert("enabled".into(), Value::Bool(true));
+    }
+    if let Some(list) = get_ci(obj, "destOverride").filter(|x| !x.is_null()) {
+        let arr = list.as_array().ok_or("destOverride 必须是数组")?;
+        let mut protocols = Vec::new();
+        for item in arr {
+            let text = item.as_str().ok_or("destOverride 元素必须是字符串")?;
+            let mapped = match text.to_lowercase().as_str() {
+                "http" => "http",
+                "tls" | "https" | "ssl" => "tls",
+                "quic" => "quic",
+                "fakedns" | "fakedns+others" => "fakedns",
+                other => return Err(format!("unknown protocol: {other}")),
+            };
+            protocols.push(json!(mapped));
+        }
+        if !protocols.is_empty() {
+            out.insert("destinationOverride".into(), Value::Array(protocols));
+        }
+    }
+    if let Some(d) = get_ci(obj, "domainsExcluded").filter(|x| !x.is_null()) {
+        let rules = build_domain_rules(Some(d))?;
+        if !rules.is_empty() {
+            out.insert("domainsExcluded".into(), Value::Array(rules));
+        }
+    }
+    if let Some(i) = get_ci(obj, "ipsExcluded").filter(|x| !x.is_null()) {
+        let rules = build_ip_rules(Some(i))?;
+        if !rules.is_empty() {
+            out.insert("ipsExcluded".into(), Value::Array(rules));
+        }
+    }
+    if get_ci(obj, "metadataOnly").and_then(|x| x.as_bool()).unwrap_or(false) {
+        out.insert("metadataOnly".into(), Value::Bool(true));
+    }
+    if get_ci(obj, "routeOnly").and_then(|x| x.as_bool()).unwrap_or(false) {
+        out.insert("routeOnly".into(), Value::Bool(true));
+    }
+    Ok(typed("xray.app.proxyman.SniffingConfig", out))
+}
+
 fn build_inbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("inbound 必须是对象")?;
     strict_keys(
         obj,
-        &["tag", "listen", "port", "protocol", "settings", "streamSettings"],
+        &["tag", "listen", "port", "protocol", "settings", "streamSettings", "sniffing"],
         "inbound",
     )?;
     let protocol = lower(obj.get("protocol"));
@@ -3736,6 +3808,9 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
     if let Some(ss) = obj.get("streamSettings").filter(|v| !v.is_null()) {
         let stream = build_stream_settings(ss)?;
         receiver.insert("streamSettings".into(), stream);
+    }
+    if let Some(sn) = obj.get("sniffing").filter(|v| !v.is_null()) {
+        receiver.insert("sniffingSettings".into(), build_sniffing(sn)?);
     }
     let empty = Value::Object(Map::new());
     let settings = obj.get("settings").unwrap_or(&empty);
@@ -3888,13 +3963,534 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
 }
 
 /// 复刻 `infra/conf.Config.Build()` 的主干（暂只覆盖 log + inbounds + outbounds）。
-pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
-    let obj = cfg.as_object().ok_or("配置根必须是对象")?;
-    for key in ["metrics", "stats", "policy", "transport", "reverse", "fakeDns", "observatory", "burstObservatory", "version", "geodata"] {
-        if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
-            return Err(format!("配置段 {key} 暂未实现"));
+fn opt_u32(obj: &Map<String, Value>, key: &str) -> Option<u32> {
+    get_ci(obj, key)
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.as_u64().map(|n| n as u32))
+}
+
+fn opt_i64(obj: &Map<String, Value>, key: &str) -> Option<i64> {
+    get_ci(obj, key).filter(|v| !v.is_null()).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().map(|f| f as i64))
+    })
+}
+
+/// Go `time.ParseDuration`：支持 `1h30m`、`1.5s`、`250ms`、`0` 等写法。
+fn go_duration_ns(text: &str) -> Result<i64, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("invalid duration".into());
+    }
+    let mut chars = t.char_indices().peekable();
+    let mut sign = 1f64;
+    if let Some((_, c)) = chars.peek().copied() {
+        if c == '+' || c == '-' {
+            if c == '-' {
+                sign = -1.0;
+            }
+            chars.next();
         }
     }
+    let mut total = 0f64;
+    let mut any = false;
+    let rest: Vec<char> = chars.map(|(_, c)| c).collect();
+    let mut i = 0usize;
+    while i < rest.len() {
+        let num_start = i;
+        while i < rest.len() && (rest[i].is_ascii_digit() || rest[i] == '.') {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!("invalid duration: {t}"));
+        }
+        let num_text: String = rest[num_start..i].iter().collect();
+        let n: f64 = num_text
+            .parse()
+            .map_err(|_| format!("invalid duration: {t}"))?;
+        let mut unit: Option<f64> = None;
+        let mut consumed = 0usize;
+        for (u, mul) in [
+            ("ns", 1f64),
+            ("us", 1e3),
+            ("µs", 1e3),
+            ("μs", 1e3),
+            ("ms", 1e6),
+            ("s", 1e9),
+            ("m", 6e10),
+            ("h", 3.6e12),
+        ] {
+            let ulen = u.chars().count();
+            if i + ulen <= rest.len() {
+                let cand: String = rest[i..i + ulen].iter().collect();
+                if cand == u {
+                    unit = Some(mul);
+                    consumed = ulen;
+                    break;
+                }
+            }
+        }
+        let Some(mul) = unit else {
+            return Err(format!("missing unit in duration: {t}"));
+        };
+        total += n * mul;
+        i += consumed;
+        any = true;
+        let _ = consumed;
+    }
+    if !any {
+        return Err(format!("invalid duration: {t}"));
+    }
+    Ok((sign * total) as i64)
+}
+
+fn duration_field(v: &Value) -> Result<i64, String> {
+    match v {
+        Value::String(text) => go_duration_ns(text),
+        _ => Err(format!("invalid duration: {}", v)),
+    }
+}
+
+fn build_metrics(v: &Value) -> Result<Value, String> {
+    let obj = v.as_object().ok_or("metrics 必须是对象")?;
+    strict_keys(obj, &["tag", "listen"], "metrics")?;
+    let tag = get_ci(obj, "tag").and_then(|x| x.as_str()).unwrap_or("");
+    let listen = get_ci(obj, "listen").and_then(|x| x.as_str()).unwrap_or("");
+    if tag.is_empty() && listen.is_empty() {
+        return Err("Metrics must have a tag or listen address.".to_string());
+    }
+    let tag = if tag.is_empty() { "Metrics" } else { tag };
+    let mut out = Map::new();
+    out.insert("tag".into(), json!(tag));
+    if !listen.is_empty() {
+        out.insert("listen".into(), json!(listen));
+    }
+    Ok(typed("xray.app.metrics.Config", out))
+}
+
+fn build_stats() -> Value {
+    typed_empty("xray.app.stats.Config")
+}
+
+fn build_second(value: u32) -> Value {
+    let mut out = Map::new();
+    if value > 0 {
+        out.insert("value".into(), json!(value));
+    }
+    typed("xray.app.policy.Second", out)
+}
+
+fn build_policy_level(v: &Value) -> Result<Value, String> {
+    let obj = v.as_object().ok_or("policy level 必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "handshake",
+            "connIdle",
+            "uplinkOnly",
+            "downlinkOnly",
+            "statsUserUplink",
+            "statsUserDownlink",
+            "statsUserOnline",
+            "bufferSize",
+        ],
+        "policy level",
+    )?;
+    let mut out = Map::new();
+    let mut timeout = Map::new();
+    for (json_key, proto_key) in [
+        ("handshake", "handshake"),
+        ("connIdle", "connectionIdle"),
+        ("uplinkOnly", "uplinkOnly"),
+        ("downlinkOnly", "downlinkOnly"),
+    ] {
+        if let Some(n) = opt_u32(obj, json_key) {
+            timeout.insert(proto_key.into(), build_second(n));
+        }
+    }
+    // 官方无论如何都写一个 Timeout message。
+    out.insert(
+        "timeout".into(),
+        typed("xray.app.policy.Policy.Timeout", timeout),
+    );
+    let mut stats = Map::new();
+    for (json_key, proto_key) in [
+        ("statsUserUplink", "userUplink"),
+        ("statsUserDownlink", "userDownlink"),
+        ("statsUserOnline", "userOnline"),
+    ] {
+        if get_ci(obj, json_key).and_then(|x| x.as_bool()).unwrap_or(false) {
+            stats.insert(proto_key.into(), Value::Bool(true));
+        }
+    }
+    out.insert("stats".into(), typed("xray.app.policy.Policy.Stats", stats));
+    if let Some(size) = opt_i64(obj, "bufferSize") {
+        let connection = if size >= 0 {
+            (size as i32).saturating_mul(1024)
+        } else {
+            -1
+        };
+        let mut buffer = Map::new();
+        if connection != 0 {
+            buffer.insert("connection".into(), json!(connection));
+        }
+        out.insert("buffer".into(), typed("xray.app.policy.Policy.Buffer", buffer));
+    }
+    Ok(typed("xray.app.policy.Policy", out))
+}
+
+fn build_policy(v: &Value) -> Result<Value, String> {
+    let obj = v.as_object().ok_or("policy 必须是对象")?;
+    strict_keys(obj, &["levels", "system"], "policy")?;
+    let mut out = Map::new();
+    if let Some(levels) = get_ci(obj, "levels").filter(|x| !x.is_null()) {
+        let map = levels.as_object().ok_or("policy.levels 必须是对象")?;
+        let mut level = Map::new();
+        for (k, pv) in map {
+            if pv.is_null() {
+                continue;
+            }
+            if k.parse::<u32>().is_err() {
+                return Err(format!("policy.levels key 必须是数字: {k}"));
+            }
+            level.insert(k.clone(), build_policy_level(pv)?);
+        }
+        if !level.is_empty() {
+            out.insert("level".into(), Value::Object(level));
+        }
+    }
+    if let Some(system) = get_ci(obj, "system").filter(|x| !x.is_null()) {
+        let s = system.as_object().ok_or("policy.system 必须是对象")?;
+        strict_keys(
+            s,
+            &[
+                "statsInboundUplink",
+                "statsInboundDownlink",
+                "statsOutboundUplink",
+                "statsOutboundDownlink",
+            ],
+            "policy.system",
+        )?;
+        let mut stats = Map::new();
+        for (json_key, proto_key) in [
+            ("statsInboundUplink", "inboundUplink"),
+            ("statsInboundDownlink", "inboundDownlink"),
+            ("statsOutboundUplink", "outboundUplink"),
+            ("statsOutboundDownlink", "outboundDownlink"),
+        ] {
+            if get_ci(s, json_key).and_then(|x| x.as_bool()).unwrap_or(false) {
+                stats.insert(proto_key.into(), Value::Bool(true));
+            }
+        }
+        let mut sys = Map::new();
+        sys.insert(
+            "stats".into(),
+            typed("xray.app.policy.SystemPolicy.Stats", stats),
+        );
+        out.insert("system".into(), typed("xray.app.policy.SystemPolicy", sys));
+    }
+    Ok(typed("xray.app.policy.Config", out))
+}
+
+fn build_fakedns_pool(ip_pool: &str, lru_size: i64) -> Value {
+    let mut out = Map::new();
+    if !ip_pool.is_empty() {
+        out.insert("ipPool".into(), json!(ip_pool));
+    }
+    if lru_size != 0 {
+        out.insert("lruSize".into(), json!(lru_size));
+    }
+    typed("xray.app.dns.fakedns.FakeDnsPool", out)
+}
+
+fn fakedns_element(v: &Value) -> Result<(String, i64), String> {
+    let obj = v.as_object().ok_or("fakedns 元素必须是对象")?;
+    strict_keys(obj, &["ipPool", "poolSize"], "fakedns")?;
+    let ip = get_ci(obj, "ipPool").and_then(|x| x.as_str()).unwrap_or("");
+    let size = opt_i64(obj, "poolSize").unwrap_or(0);
+    Ok((ip.to_string(), size))
+}
+
+fn build_fakedns(v: &Value) -> Result<Value, String> {
+    let mut pools: Vec<Value> = Vec::new();
+    match v {
+        Value::Array(items) => {
+            for item in items {
+                if item.is_null() {
+                    return Err("invalid fakedns config".into());
+                }
+                let (ip, size) = fakedns_element(item)?;
+                pools.push(build_fakedns_pool(&ip, size));
+            }
+        }
+        Value::Object(_) => {
+            let (ip, size) = fakedns_element(v)?;
+            pools.push(build_fakedns_pool(&ip, size));
+        }
+        _ => return Err("invalid fakedns config".to_string()),
+    }
+    let mut out = Map::new();
+    if !pools.is_empty() {
+        out.insert("pools".into(), Value::Array(pools));
+    }
+    Ok(typed("xray.app.dns.fakedns.FakeDnsPoolMulti", out))
+}
+
+fn string_list_field(obj: &Map<String, Value>, key: &str) -> Vec<Value> {
+    get_ci(obj, key)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| Value::String(s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_observatory(v: &Value) -> Result<Value, String> {
+    let obj = v.as_object().ok_or("observatory 必须是对象")?;
+    strict_keys(
+        obj,
+        &["subjectSelector", "probeURL", "probeInterval", "enableConcurrency"],
+        "observatory",
+    )?;
+    let mut out = Map::new();
+    let subjects = string_list_field(obj, "subjectSelector");
+    if !subjects.is_empty() {
+        out.insert("subjectSelector".into(), Value::Array(subjects));
+    }
+    if let Some(url) = get_ci(obj, "probeURL").and_then(|x| x.as_str()) {
+        if !url.is_empty() {
+            out.insert("probeUrl".into(), json!(url));
+        }
+    }
+    if let Some(interval) = get_ci(obj, "probeInterval").filter(|x| !x.is_null()) {
+        let ns = duration_field(interval)?;
+        if ns != 0 {
+            out.insert("probeInterval".into(), json!(ns));
+        }
+    }
+    if get_ci(obj, "enableConcurrency").and_then(|x| x.as_bool()).unwrap_or(false) {
+        out.insert("enableConcurrency".into(), Value::Bool(true));
+    }
+    Ok(typed("xray.core.app.observatory.Config", out))
+}
+
+fn build_burst_observatory(v: &Value) -> Result<Value, String> {
+    let obj = v.as_object().ok_or("burstObservatory 必须是对象")?;
+    strict_keys(obj, &["subjectSelector", "pingConfig"], "burstObservatory")?;
+    let ping = get_ci(obj, "pingConfig")
+        .filter(|x| !x.is_null())
+        .ok_or("BurstObservatory requires a valid pingConfig")?;
+    let p = ping.as_object().ok_or("pingConfig 必须是对象")?;
+    strict_keys(
+        p,
+        &["destination", "connectivity", "interval", "sampling", "timeout", "httpMethod"],
+        "pingConfig",
+    )?;
+    let mut ping_out = Map::new();
+    for (json_key, proto_key) in [("destination", "destination"), ("connectivity", "connectivity")] {
+        if let Some(text) = get_ci(p, json_key).and_then(|x| x.as_str()) {
+            if !text.is_empty() {
+                ping_out.insert(proto_key.into(), json!(text));
+            }
+        }
+    }
+    for (json_key, proto_key) in [("interval", "interval"), ("timeout", "timeout")] {
+        if let Some(dur) = get_ci(p, json_key).filter(|x| !x.is_null()) {
+            let ns = duration_field(dur)?;
+            if ns != 0 {
+                ping_out.insert(proto_key.into(), json!(ns));
+            }
+        }
+    }
+    if let Some(n) = opt_i64(p, "sampling") {
+        if n != 0 {
+            ping_out.insert("samplingCount".into(), json!(n as i32));
+        }
+    }
+    let method = get_ci(p, "httpMethod")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let method = if method.is_empty() { "HEAD".to_string() } else { method };
+    ping_out.insert("httpMethod".into(), json!(method));
+    let mut out = Map::new();
+    let subjects = string_list_field(obj, "subjectSelector");
+    if !subjects.is_empty() {
+        out.insert("subjectSelector".into(), Value::Array(subjects));
+    }
+    out.insert(
+        "pingConfig".into(),
+        typed("xray.core.app.observatory.burst.HealthPingConfig", ping_out),
+    );
+    Ok(typed("xray.core.app.observatory.burst.Config", out))
+}
+
+fn build_version(v: &Value) -> Result<Value, String> {
+    let obj = v.as_object().ok_or("version 必须是对象")?;
+    strict_keys(obj, &["min", "max"], "version")?;
+    let mut out = Map::new();
+    // 官方用编译期常量拼出 core_version；26.11.9 固定为 26.11.9。
+    out.insert("coreVersion".into(), json!("26.11.9"));
+    for (json_key, proto_key) in [("min", "minVersion"), ("max", "maxVersion")] {
+        if let Some(text) = get_ci(obj, json_key).and_then(|x| x.as_str()) {
+            if !text.is_empty() {
+                out.insert(proto_key.into(), json!(text));
+            }
+        }
+    }
+    Ok(typed("xray.app.version.Config", out))
+}
+
+fn validate_https(url: &str) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("https://") {
+        return Err("scheme must be https".to_string());
+    }
+    let rest = &url["https://".len()..];
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err("scheme must be https".to_string());
+    }
+    Ok(())
+}
+
+fn migrate_geodata_url(url: &str) -> String {
+    let lower = url.to_ascii_lowercase();
+    if lower.ends_with(".dat")
+        && (lower.starts_with("https://github.com/xtls/xray-rules-dat/")
+            || lower.starts_with("https://raw.githubusercontent.com/xtls/xray-rules-dat/"))
+    {
+        return format!("{url}.gz");
+    }
+    url.to_string()
+}
+
+fn validate_cron(spec: &str) -> Result<(), String> {
+    let text = spec.trim();
+    if text.is_empty() {
+        return Err("invalid geodata cron".to_string());
+    }
+    if let Some(desc) = text.strip_prefix('@') {
+        if let Some(rest) = desc.strip_prefix("every ") {
+            go_duration_ns(rest.trim()).map_err(|_| "invalid geodata cron".to_string())?;
+            return Ok(());
+        }
+        return match desc {
+            "yearly" | "annually" | "monthly" | "weekly" | "daily" | "midnight" | "hourly" => {
+                Ok(())
+            }
+            _ => Err("invalid geodata cron".to_string()),
+        };
+    }
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err("invalid geodata cron".to_string());
+    }
+    Ok(())
+}
+
+fn build_geodata(v: &Value) -> Result<Value, String> {
+    let obj = v.as_object().ok_or("geodata 必须是对象")?;
+    strict_keys(obj, &["cron", "outbound", "assets"], "geodata")?;
+    let mut out = Map::new();
+    if let Some(cron) = get_ci(obj, "cron").filter(|x| !x.is_null()) {
+        let text = cron.as_str().ok_or("geodata.cron 必须是字符串")?;
+        validate_cron(text)?;
+        out.insert("cron".into(), json!(text));
+    }
+    if let Some(ob) = get_ci(obj, "outbound").and_then(|x| x.as_str()) {
+        if !ob.is_empty() {
+            out.insert("outbound".into(), json!(ob));
+        }
+    }
+    if let Some(assets) = get_ci(obj, "assets").filter(|x| !x.is_null()) {
+        let list = assets.as_array().ok_or("geodata.assets 必须是数组")?;
+        let mut built = Vec::new();
+        for item in list {
+            let a = item.as_object().ok_or("geodata asset 必须是对象")?;
+            strict_keys(a, &["url", "file"], "geodata asset")?;
+            let url = get_ci(a, "url").and_then(|x| x.as_str()).unwrap_or("");
+            validate_https(url)
+                .map_err(|e| format!("invalid geodata asset url: {url}: {e}"))?;
+            let mut asset = Map::new();
+            asset.insert("url".into(), json!(migrate_geodata_url(url)));
+            if let Some(file) = get_ci(a, "file").and_then(|x| x.as_str()) {
+                if !file.is_empty() {
+                    asset.insert("file".into(), json!(file));
+                }
+            }
+            built.push(typed("xray.app.geodata.Asset", asset));
+        }
+        if !built.is_empty() {
+            out.insert("assets".into(), Value::Array(built));
+        }
+    }
+    Ok(typed("xray.app.geodata.Config", out))
+}
+
+/// 官方 `FakeDNSPostProcessingStage`：dns 使用 fakedns 但没配 fakedns 段时自动补默认池。
+fn apply_fakedns_postprocess(obj: &mut Map<String, Value>) {
+    let mut in_use = false;
+    let mut query_strategy = String::new();
+    if let Some(dns) = get_ci(obj, "dns").and_then(|v| v.as_object()) {
+        if let Some(servers) = get_ci(dns, "servers").and_then(|v| v.as_array()) {
+            for s in servers {
+                if let Some(text) = s.as_str() {
+                    if text.eq_ignore_ascii_case("fakedns") {
+                        in_use = true;
+                    }
+                }
+            }
+        }
+        query_strategy = get_ci(dns, "queryStrategy")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+    }
+    if !in_use {
+        return;
+    }
+    let norm: String = query_strategy.chars().filter(|c| *c != '_' && *c != '-').collect();
+    let (v4, v6) = match norm.as_str() {
+        "useip4" | "useipv4" => (true, false),
+        "useip6" | "useipv6" => (false, true),
+        _ => (true, true),
+    };
+    let has_fakedns = obj.keys().any(|k| k.eq_ignore_ascii_case("fakedns"));
+    if !has_fakedns {
+        let value = if v4 && v6 {
+            Value::Array(vec![
+                json!({"ipPool": "198.18.0.0/15", "poolSize": 32768}),
+                json!({"ipPool": "2001:2::/48", "poolSize": 32768}),
+            ])
+        } else if v4 {
+            json!({"ipPool": "198.18.0.0/15", "poolSize": 65535})
+        } else {
+            json!({"ipPool": "2001:2::/48", "poolSize": 65535})
+        };
+        obj.insert("fakedns".to_string(), value);
+    }
+}
+
+fn removed_feature(feature: &str, migrate_to: &str) -> String {
+    if migrate_to.is_empty() {
+        format!(
+            "The feature {feature} has been removed. Please update your config(s) according to release note and documentation."
+        )
+    } else {
+        format!(
+            "The feature {feature} has been removed and migrated to {migrate_to}. Please update your config(s) according to release note and documentation."
+        )
+    }
+}
+
+pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
+    let mut obj = cfg
+        .as_object()
+        .ok_or("配置根必须是对象")?
+        .clone();
+
     // env：Build 最开始就把键值写进进程环境（官方 os.Setenv）。
     if let Some(v) = obj.get("env").filter(|v| !v.is_null()) {
         let env = v.as_object().ok_or("failed to apply environment configuration: env must be an object")?;
@@ -3906,6 +4502,22 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
         }
     }
 
+    // PostProcessConfigureFile：fakeDNS 自动注入。
+    apply_fakedns_postprocess(&mut obj);
+
+    if let Some(t) = obj.get("transport").filter(|v| !v.is_null()) {
+        let empty = t.as_object().map(|o| o.is_empty()).unwrap_or(true);
+        if !empty {
+            return Err(removed_feature(
+                "Global transport config",
+                "streamSettings in inbounds and outbounds",
+            ));
+        }
+    }
+    if obj.get("reverse").map(|v| !v.is_null()).unwrap_or(false) {
+        return Err(removed_feature("\"legacy reverse\"", "\"VLESS Reverse Proxy\""));
+    }
+
     let mut app = vec![
         typed_empty("xray.app.dispatcher.Config"),
         typed_empty("xray.app.proxyman.OutboundConfig"),
@@ -3913,14 +4525,37 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
     if let Some(api) = obj.get("api").filter(|v| !v.is_null()) {
         app.push(build_api(api)?);
     }
+    if let Some(metrics) = obj.get("metrics").filter(|v| !v.is_null()) {
+        app.push(build_metrics(metrics)?);
+    }
+    if obj.get("stats").map(|v| !v.is_null()).unwrap_or(false) {
+        app.push(build_stats());
+    }
     let log = build_log(obj.get("log"))?;
     app.insert(0, log);
-    // routing 在 log 之后、InboundConfig 之前（Build 的 append 顺序）。
-    if let Some(routing) = obj.get("routing") {
+    if let Some(routing) = obj.get("routing").filter(|v| !v.is_null()) {
         app.push(build_router(routing)?);
     }
     if let Some(dns) = obj.get("dns").filter(|v| !v.is_null()) {
         app.push(build_dns(dns)?);
+    }
+    if let Some(policy) = obj.get("policy").filter(|v| !v.is_null()) {
+        app.push(build_policy(policy)?);
+    }
+    if let Some(fakedns) = obj.get("fakedns").filter(|v| !v.is_null()) {
+        app.insert(0, build_fakedns(fakedns)?);
+    }
+    if let Some(observatory) = obj.get("observatory").filter(|v| !v.is_null()) {
+        app.push(build_observatory(observatory)?);
+    }
+    if let Some(burst) = get_ci(&obj, "burstObservatory").filter(|v| !v.is_null()) {
+        app.push(build_burst_observatory(burst)?);
+    }
+    if let Some(version) = obj.get("version").filter(|v| !v.is_null()) {
+        app.push(build_version(version)?);
+    }
+    if let Some(geodata) = obj.get("geodata").filter(|v| !v.is_null()) {
+        app.push(build_geodata(geodata)?);
     }
     app.push(typed_empty("xray.app.proxyman.InboundConfig"));
 
@@ -4021,9 +4656,33 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 
+
+    #[test]
+    fn sections_config_matches_official_bytes() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/sections.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("EkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciNAoXeHJheS5hcHAubWV0cmljcy5Db25maWcSGQoHTWV0cmljcxIOMTI3LjAuMC4xOjExMTEiFwoVeHJheS5hcHAuc3RhdHMuQ29uZmlnIlgKFnhyYXkuYXBwLnBvbGljeS5Db25maWcSPgodCAASGQoRCgIIBBIDCKwCGgIIAiICCAUSAggBGgAKFQgBEhEKABIAGgsI////////////ARIGCgQIASABIkkKIHhyYXkuY29yZS5hcHAub2JzZXJ2YXRvcnkuQ29uZmlnEiUSBmRpcmVjdBoTaHR0cHM6Ly9leGFtcGxlLmNvbSCAyK+gJSgBImMKJnhyYXkuY29yZS5hcHAub2JzZXJ2YXRvcnkuYnVyc3QuQ29uZmlnEjkSBmRpcmVjdBovChNodHRwczovL2V4YW1wbGUuY29tEgRodHRwGIDIr6AlIAMogOSX0BIyBEhFQUQiMwoXeHJheS5hcHAudmVyc2lvbi5Db25maWcSGAoHMjYuMTEuORIFMS4wLjAaBjk5LjAuMCKNAQoXeHJheS5hcHAuZ2VvZGF0YS5Db25maWcScgoJMCAzICogKiAqEgZkaXJlY3QaXQpOaHR0cHM6Ly9naXRodWIuY29tL3h0bHMveHJheS1ydWxlcy1kYXQvcmVsZWFzZXMvZG93bmxvYWQvbGF0ZXN0L2dlb3NpdGUuZGF0Lmd6EgtnZW9zaXRlLmRhdCIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn fakedns_autoinject_matches_official_bytes() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/fakedns.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CmEKAXMSOwogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSFwoICgYIuAgQuAgyCwgBEgdmYWtlZG5zGh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyJRCiV4cmF5LmFwcC5kbnMuZmFrZWRucy5GYWtlRG5zUG9vbE11bHRpEigKEwoNMTk4LjE4LjAuMC8xNRCAgAIKEQoLMjAwMToyOjovNDgQgIACIhsKE3hyYXkuYXBwLmxvZy5Db25maWcSBAgBEAIiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciPAoTeHJheS5hcHAuZG5zLkNvbmZpZxIlKhIKDQgDEgkSB2Zha2VkbnOIAQEqDwoKCAMSBgoEAQEBAYgBASIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
     #[test]
     fn unimplemented_sections_are_explicit_errors() {
-        let cfg: Value = serde_json::from_str(r#"{"policy": {}}"#).unwrap();
+        let cfg: Value =
+            serde_json::from_str(r#"{"dns": {"hosts": {"example.com": "1.1.1.1"}}}"#).unwrap();
         assert!(build_config(&cfg).is_err());
     }
 }
