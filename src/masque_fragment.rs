@@ -24,7 +24,9 @@ struct Fragments {
     source: Vec<u8>,
     destination: Vec<u8>,
     next_header: u8,
-    /// 重组所需的原始头：v4 是首片的 IP 头，v6 是 40 字节基本头。
+    /// 重组完成后需要回填 Next Header 的字节位置；v6 存在扩展头时指向 Fragment 前一个头。
+    chain_next: Option<usize>,
+    /// 重组所需的原始头：v4 是首片的 IP 头，v6 是基本头 + Fragment 之前的扩展头。
     header: Option<Vec<u8>>,
     pieces: HashMap<usize, Vec<u8>>,
     total: Option<usize>,
@@ -62,10 +64,12 @@ impl Fragments {
             payload.extend_from_slice(&piece);
         }
         let mut header = self.header?;
-        if header.len() == 40 && self.source.len() == 16 {
-            // IPv6：恢复 Fragment 头之前的 Next Header，重写 Payload Length。
-            header[6] = self.next_header;
-            header[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        if self.source.len() == 16 {
+            // IPv6：恢复 Fragment 之前链路上的 Next Header，重写 Payload Length。
+            let chain_next = self.chain_next.unwrap_or(6);
+            let retained_ext = header.len() - 40;
+            header[chain_next] = self.next_header;
+            header[4..6].copy_from_slice(&((retained_ext + payload.len()) as u16).to_be_bytes());
         } else {
             // IPv4：清 MF 与片偏移，重写 Total Length 与校验和。
             let ihl = ((header[0] & 0x0f) as usize) * 4;
@@ -79,6 +83,50 @@ impl Fragments {
         }
         header.extend_from_slice(&payload);
         Some(header)
+    }
+}
+
+/// 遍历 IPv6 基本头/扩展头链，返回上层协议号。
+pub fn ipv6_upper_protocol(packet: &[u8]) -> Option<u8> {
+    traverse_v6(packet).map(|(next, _, _, _)| next)
+}
+
+fn ext_header_len(next: u8, len_byte: u8) -> Option<usize> {
+    match next {
+        0 | 43 | 60 => Some(8 * (len_byte as usize + 1)),
+        51 => Some(4 * (len_byte as usize + 2)),
+        _ => None,
+    }
+}
+
+/// 返回 `(上层协议号, 当前位置, 前一个头的 Next Header 字节, Fragment 字段)`。
+fn traverse_v6(packet: &[u8]) -> Option<(u8, usize, usize, Option<(u16, u32)>)> {
+    if packet.len() < 40 {
+        return None;
+    }
+    let mut next = packet[6];
+    let mut pos = 40;
+    let mut chain_next = 6usize;
+    loop {
+        match next {
+            44 => {
+                if packet.len() < pos + 8 {
+                    return None;
+                }
+                let upper = packet[pos];
+                let field = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+                let id = u32::from_be_bytes([packet[pos + 4], packet[pos + 5], packet[pos + 6], packet[pos + 7]]);
+                return Some((upper, pos, chain_next, Some((field, id))));
+            }
+            0 | 43 | 60 | 51 => {
+                let len = ext_header_len(next, packet[pos + 1])?;
+                let prev_byte = pos;
+                pos += len;
+                chain_next = prev_byte;
+                next = packet[prev_byte];
+            }
+            _ => return Some((next, pos, chain_next, None)),
+        }
     }
 }
 
@@ -126,7 +174,7 @@ impl FragmentReassembler {
         };
         let payload = packet[ihl..total_len].to_vec();
         let header = packet[..ihl].to_vec();
-        let entry = self.insert(key.clone(), packet[9], &packet[12..16], &packet[16..20]);
+        let entry = self.insert(key.clone(), packet[9], &packet[12..16], &packet[16..20], None);
         if offset == 0 && entry.header.is_none() {
             entry.header = Some(header);
         }
@@ -142,31 +190,29 @@ impl FragmentReassembler {
     }
 
     fn push_v6(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
-        if packet.len() < 40 || packet[6] != 44 {
+        let Some((upper, frag_pos, chain_next, fragment)) = traverse_v6(packet) else {
             return Some(packet.to_vec());
-        }
-        if packet.len() < 48 {
+        };
+        let Some((field, identification)) = fragment else {
+            return Some(packet.to_vec());
+        };
+        let payload_start = frag_pos + 8;
+        if packet.len() < payload_start {
             return None;
         }
-        let next_header = packet[40];
-        let field = u16::from_be_bytes([packet[42], packet[43]]);
         let offset = ((field >> 3) as usize) * 8;
         let more = field & 1 != 0;
-        let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
-        if payload_len < 8 || 40 + payload_len > packet.len() {
-            return None;
-        }
+        let payload = packet[payload_start..].to_vec();
         let key = FragmentKey {
             version: 6,
-            next_header,
-            identification: u32::from_be_bytes([packet[44], packet[45], packet[46], packet[47]]),
+            next_header: upper,
+            identification,
             source: packet[8..24].to_vec(),
             destination: packet[24..40].to_vec(),
         };
-        let payload = packet[48..40 + payload_len].to_vec();
-        let entry = self.insert(key.clone(), next_header, &packet[8..24], &packet[24..40]);
+        let entry = self.insert(key.clone(), upper, &packet[8..24], &packet[24..40], Some(chain_next));
         if offset == 0 && entry.header.is_none() {
-            entry.header = Some(packet[..40].to_vec());
+            entry.header = Some(packet[..frag_pos].to_vec());
         }
         if !more {
             entry.total = Some(offset + payload.len());
@@ -179,7 +225,14 @@ impl FragmentReassembler {
         self.take_if_complete(&key)
     }
 
-    fn insert(&mut self, key: FragmentKey, next_header: u8, source: &[u8], destination: &[u8]) -> &mut Fragments {
+    fn insert(
+        &mut self,
+        key: FragmentKey,
+        next_header: u8,
+        source: &[u8],
+        destination: &[u8],
+        chain_next: Option<usize>,
+    ) -> &mut Fragments {
         if !self.groups.contains_key(&key) && self.groups.len() >= MAX_DATAGRAMS {
             if let Some(oldest) = self
                 .groups
@@ -194,6 +247,7 @@ impl FragmentReassembler {
             source: source.to_vec(),
             destination: destination.to_vec(),
             next_header,
+            chain_next,
             header: None,
             pieces: HashMap::new(),
             total: None,
@@ -421,6 +475,40 @@ mod tests {
     }
 
     #[test]
+    fn reassembles_ipv6_fragment_inside_extension_chain() {
+        fn build(payload: &[u8], offset: usize, more: bool) -> Vec<u8> {
+            let mut pkt = vec![0u8; 40];
+            pkt[0] = 0x60;
+            pkt[6] = 0; // Hop-by-Hop
+            pkt[7] = 64;
+            pkt[8] = 0xfd;
+            pkt[23] = 1;
+            pkt[24] = 0xfd;
+            pkt[39] = 2;
+            // HBH 头（8 字节）：Next=Fragment, Len=0。
+            pkt.extend_from_slice(&[44, 0, 0, 0, 0, 0, 0, 0]);
+            // Fragment 头（8 字节）。
+            let field = (((offset / 8) as u16) << 3) | more as u16;
+            pkt.extend_from_slice(&[17, 0]);
+            pkt.extend_from_slice(&field.to_be_bytes());
+            pkt.extend_from_slice(&0x11223344u32.to_be_bytes());
+            pkt.extend_from_slice(payload);
+            pkt[4..6].copy_from_slice(&((8 + 8 + payload.len()) as u16).to_be_bytes());
+            pkt
+        }
+
+        let mut reassembler = FragmentReassembler::new();
+        let payload: Vec<u8> = (0..16).collect();
+        assert!(ipv6_upper_protocol(&build(&payload[..8], 0, true)) == Some(17));
+        assert!(reassembler.push(&build(&payload[8..], 8, false)).is_none());
+        let complete = reassembler.push(&build(&payload[..8], 0, true)).unwrap();
+        assert_eq!(complete.len(), 64);
+        assert_eq!(complete[40], 17, "HBH Next Header 应恢复为 UDP");
+        assert_eq!(&complete[48..], &payload[..]);
+        assert_eq!(u16::from_be_bytes([complete[4], complete[5]]), 24);
+    }
+
+    #[test]
     fn ipv6_packet_too_big_uses_type_two_and_valid_checksum() {
         let mut original = v6_fragment(&vec![0; 1400], 0, false);
         // 去掉 Fragment 头，构造普通 IPv6 UDP 包。
@@ -434,5 +522,16 @@ mod tests {
         assert_eq!(&ptb[8..24], &original[24..40]);
         assert_eq!(&ptb[24..40], &original[8..24]);
         assert_eq!(icmpv6_checksum(&ptb[8..24], &ptb[24..40], &ptb[40..]), 0);
+    }
+
+    #[test]
+    fn ipv6_upper_protocol_skips_non_fragment_extension_header() {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x60;
+        pkt[6] = 0; // Hop-by-Hop
+        pkt[7] = 64;
+        pkt.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0]);
+        pkt.extend_from_slice(&[17, 17, 0, 8, 0, 0, 0, 0]);
+        assert_eq!(ipv6_upper_protocol(&pkt), Some(17));
     }
 }

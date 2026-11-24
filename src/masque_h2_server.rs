@@ -259,8 +259,9 @@ async fn handle_stream(
                         continue;
                     }
                     // 协议分流：TCP(6) 交给 smoltcp 栈，其余走 UDP/ICMP 直转。
+                    let v6_proto = crate::masque_fragment::ipv6_upper_protocol(&pkt).unwrap_or(0);
                     let tcp = (pkt[0] >> 4 == 4 && pkt.len() >= 20 && pkt[9] == 6)
-                        || (pkt[0] >> 4 == 6 && pkt.len() >= 40 && pkt[6] == 6);
+                        || (pkt[0] >> 4 == 6 && v6_proto == 6);
                     if tcp {
                         match stack.as_ref() {
                             Some(s) => s.push(pkt),
@@ -298,11 +299,12 @@ async fn forward_ip_packet(
     mtu: u32,
 ) {
     if packet.len() >= 40 && packet[0] >> 4 == 6 {
-        if packet[6] == 17 {
+        let proto = crate::masque_fragment::ipv6_upper_protocol(packet).unwrap_or(0);
+        if proto == 17 {
             return forward_ipv6_udp(packet, down, mtu).await;
         }
         // ICMPv6 echo request 真实透传（9-6c-6）；失败/无回显才落回不可达。
-        if packet[6] == 58 && forward_icmp_echo_v6(packet, &down, mtu).await {
+        if proto == 58 && forward_icmp_echo_v6(packet, &down, mtu).await {
             return;
         }
         // 非 UDP：回 ICMPv6 目的不可达（code 4 端口不可达），避免客户端超时黑洞。
