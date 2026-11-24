@@ -1459,6 +1459,144 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
 }
 
 /// `cutReversePrefix`：循环剥掉 `!`，每剥一个翻转一次。
+fn asset_path(file: &str) -> std::path::PathBuf {
+    let dir = std::env::var("xray.location.asset")
+        .or_else(|_| std::env::var("XRAY_LOCATION_ASSET"))
+        .unwrap_or_else(|_| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
+                .unwrap_or_default()
+        });
+    let def = std::path::Path::new(&dir).join(file);
+    if def.exists() {
+        return def;
+    }
+    for base in ["/usr/local/share/xray/", "/usr/share/xray/", "/opt/share/xray/"] {
+        let p = std::path::Path::new(base).join(file);
+        if p.exists() {
+            return p;
+        }
+    }
+    def
+}
+
+fn read_varint_at(buf: &[u8], mut i: usize) -> Result<(u64, usize), String> {
+    let mut x: u64 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        if i >= buf.len() {
+            return Err("unexpected EOF".to_string());
+        }
+        let b = buf[i];
+        i += 1;
+        if shift == 63 && b > 1 {
+            return Err("varint overflow".to_string());
+        }
+        x |= (b as u64 & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Ok((x, i));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err("varint overflow".to_string());
+        }
+    }
+}
+
+/// `geodata.seek`：按顶层 `0x0a` + body(len) 流式寻找 `code` 条目。
+fn geo_file_has_code(file: &str, code: &str) -> Result<bool, String> {
+    let path = asset_path(file);
+    let bytes = std::fs::read(&path).map_err(|e| format!("failed to open {file}: {e}"))?;
+    let codeb = code.as_bytes();
+    let need = 2 + codeb.len();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let tag = bytes[i];
+        i += 1;
+        let (x, ni) = read_varint_at(&bytes, i)?;
+        i = ni;
+        if x == 0 {
+            return Err(format!("failed to check code {code} from {file}: invalid body length: {x}"));
+        }
+        let body_len = x as usize;
+        if i + body_len > bytes.len() {
+            return Err(format!("failed to check code {code} from {file}: unexpected EOF"));
+        }
+        if tag == 0x0a
+            && body_len >= need
+            && bytes[i] == 0x0a
+            && bytes[i + 1] as usize == codeb.len()
+            && &bytes[i + 2..i + 2 + codeb.len()] == codeb
+        {
+            return Ok(true);
+        }
+        i += body_len;
+    }
+    Err(format!("failed to check code {code} from {file}: EOF"))
+}
+
+fn check_geo_file(file: &str, code: &str) -> Result<(), String> {
+    match geo_file_has_code(file, code) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("failed to check code {code} from {file}: EOF")),
+        Err(e) => Err(e),
+    }
+}
+
+fn geo_site_rule(rest: &str) -> Result<Value, String> {
+    let (file, code_with_attrs) = rest
+        .split_once(':')
+        .ok_or_else(|| "illegal domain rule: syntax error".to_string())?;
+    if file.is_empty() {
+        return Err(format!("illegal domain rule: {rest}: empty file"));
+    }
+    if code_with_attrs.ends_with('@') || code_with_attrs.contains("@@") {
+        return Err(format!("illegal domain rule: {rest}: empty attr"));
+    }
+    let (code, attrs) = match code_with_attrs.split_once('@') {
+        Some((c, a)) => (c, a),
+        None => (code_with_attrs, ""),
+    };
+    if code.is_empty() {
+        return Err(format!("illegal domain rule: {rest}: empty code"));
+    }
+    let code = code.to_uppercase();
+    check_geo_file(file, &code)?;
+    let mut g = Map::new();
+    g.insert("file".into(), json!(file));
+    g.insert("code".into(), json!(code));
+    if !attrs.is_empty() {
+        g.insert("attrs".into(), json!(attrs.to_lowercase()));
+    }
+    Ok(json!({ "Value": { "Geosite": g } }))
+}
+
+fn geo_ip_rule(rest: &str, reverse: bool) -> Result<Value, String> {
+    let (mut file, mut code) = rest
+        .split_once(':')
+        .ok_or_else(|| format!("illegal ip rule: {rest}: syntax error"))?;
+    if file.is_empty() {
+        return Err(format!("illegal ip rule: {rest}: empty file"));
+    }
+    let (code_rest, code_reverse) = cut_reverse(code);
+    code = &code_rest;
+    let reverse = reverse ^ code_reverse;
+    if code.is_empty() {
+        return Err(format!("illegal ip rule: {rest}: empty code"));
+    }
+    let code = code.to_uppercase();
+    let _ = file;
+    check_geo_file(file, &code)?;
+    let mut g = Map::new();
+    g.insert("file".into(), json!(file));
+    g.insert("code".into(), json!(code));
+    if reverse {
+        g.insert("reverseMatch".into(), json!(true));
+    }
+    Ok(json!({ "Value": { "Geoip": g } }))
+}
+
 fn cut_reverse(text: &str) -> (String, bool) {
     let mut s = text;
     let mut reverse = false;
@@ -1504,12 +1642,12 @@ fn parse_cidr(text: &str) -> Result<Value, String> {
 
 fn build_ip_rule(text: &str) -> Result<Value, String> {
     let (rule, reverse) = cut_reverse(text);
-    if rule.starts_with("geoip:") {
-        return Err(format!("routing 规则 {text} 需要 geodata 文件校验，暂未实现"));
+    if let Some(rest) = rule.strip_prefix("geoip:") {
+        return geo_ip_rule(&format!("geoip.dat:{rest}"), reverse);
     }
     for ext in ["ext:", "ext-ip:"] {
-        if rule.starts_with(ext) {
-            return Err(format!("routing 规则 {text} 需要 geodata 文件校验，暂未实现"));
+        if let Some(rest) = rule.strip_prefix(ext) {
+            return geo_ip_rule(rest, reverse);
         }
     }
     let cidr = parse_cidr(&rule)?;
@@ -1531,12 +1669,12 @@ fn build_ip_rules(v: Option<&Value>) -> Result<Vec<Value>, String> {
 
 /// `geodata.parseCustomDomainRule`：默认类型是 `Substr`（零值，省略）。
 fn build_domain_rule(text: &str, default_type: &str) -> Result<Value, String> {
-    if text.starts_with("geosite:") {
-        return Err(format!("routing 规则 {text} 需要 geodata 文件校验，暂未实现"));
+    if let Some(rest) = text.strip_prefix("geosite:") {
+        return geo_site_rule(&format!("geosite.dat:{rest}"));
     }
     for ext in ["ext:", "ext-domain:", "ext-site:"] {
-        if text.starts_with(ext) {
-            return Err(format!("routing 规则 {text} 需要 geodata 文件校验，暂未实现"));
+        if let Some(rest) = text.strip_prefix(ext) {
+            return geo_site_rule(rest);
         }
     }
     let (kind, value) = if let Some(rest) = text.strip_prefix("regexp:") {
@@ -3348,6 +3486,331 @@ fn resolve_dns_query_strategy(text: &str) -> &'static str {
     }
 }
 
+fn resolve_env_address(text: &str) -> String {
+    if let Some(name) = text.strip_prefix("env:") {
+        return std::env::var(name).unwrap_or_default();
+    }
+    text.to_string()
+}
+
+fn ip_bytes(text: &str) -> Result<Vec<Value>, String> {
+    let addr: std::net::IpAddr = text
+        .parse()
+        .map_err(|_| format!("not an IP address: {text}"))?;
+    let octets: Vec<u8> = match addr {
+        std::net::IpAddr::V4(v) => v.octets().to_vec(),
+        std::net::IpAddr::V6(v) => v.octets().to_vec(),
+    };
+    Ok(octets.into_iter().map(|b| json!(b)).collect())
+}
+
+fn dns_policy_key(
+    client_ip: Option<&str>,
+    skip: bool,
+    qs: &str,
+    tag: &str,
+    domains: &[String],
+    expected: &[String],
+    expect: &[String],
+    unexpected: &[String],
+) -> String {
+    let mut s = String::new();
+    match client_ip {
+        Some(ip) => {
+            s.push_str("client=");
+            s.push_str(ip);
+            s.push('|');
+        }
+        None => s.push_str("client=none|"),
+    }
+    s.push_str(if skip { "skip=1|" } else { "skip=0|" });
+    s.push_str("qs=");
+    s.push_str(&qs.trim().to_lowercase());
+    s.push('|');
+    s.push_str("tag=");
+    s.push_str(&tag.trim().to_lowercase());
+    s.push('|');
+    for (name, list) in [
+        ("domains", domains),
+        ("expected", expected),
+        ("expect", expect),
+        ("unexpected", unexpected),
+    ] {
+        s.push_str(name);
+        s.push('=');
+        if list.is_empty() {
+            s.push_str("[]|");
+        } else {
+            let mut cp: Vec<String> = list.iter().map(|x| x.trim().to_lowercase()).collect();
+            cp.sort();
+            s.push_str(&cp.join(","));
+            s.push('|');
+        }
+    }
+    s
+}
+
+fn nameserver_field_list(obj: &Map<String, Value>, key: &str) -> Vec<String> {
+    get_ci(obj, key)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
+    let mut ns = Map::new();
+    let mut key = String::new();
+    match item {
+        Value::String(text) => {
+            let addr = resolve_env_address(text);
+            let mut ep = Map::new();
+            ep.insert("network".into(), json!("UDP"));
+            ep.insert("address".into(), ip_or_domain(&addr));
+            ns.insert("address".into(), typed("xray.common.net.Endpoint", ep));
+            key = dns_policy_key(None, false, "", "", &[], &[], &[], &[]);
+        }
+        Value::Object(obj) => {
+            strict_keys(
+                obj,
+                &[
+                    "id",
+                    "address",
+                    "clientIp",
+                    "port",
+                    "skipFallback",
+                    "domains",
+                    "expectedIPs",
+                    "expectIPs",
+                    "queryStrategy",
+                    "tag",
+                    "timeoutMs",
+                    "disableCache",
+                    "serveStale",
+                    "serveExpiredTTL",
+                    "finalQuery",
+                    "unexpectedIPs",
+                ],
+                "dns server",
+            )?;
+            let raw_address = get_ci(obj, "address")
+                .and_then(|v| v.as_str())
+                .ok_or("nameserver address is not specified")?;
+            let addr = resolve_env_address(raw_address);
+            let mut ep = Map::new();
+            ep.insert("network".into(), json!("UDP"));
+            ep.insert("address".into(), ip_or_domain(&addr));
+            if let Some(port) = opt_u32(obj, "port") {
+                if port != 0 {
+                    ep.insert("port".into(), json!(port));
+                }
+            }
+            ns.insert("address".into(), typed("xray.common.net.Endpoint", ep));
+            if let Some(id) = get_ci(obj, "id").and_then(|v| v.as_str()) {
+                if !id.is_empty() {
+                    ns.insert("id".into(), json!(id));
+                }
+            }
+            let client_ip = get_ci(obj, "clientIp").and_then(|v| v.as_str()).map(|s| resolve_env_address(s));
+            if let Some(ci) = &client_ip {
+                ns.insert("clientIp".into(), Value::Array(ip_bytes(ci)?));
+            }
+            let skip = get_ci(obj, "skipFallback").and_then(|v| v.as_bool()).unwrap_or(false);
+            if skip {
+                ns.insert("skipFallback".into(), Value::Bool(true));
+            }
+            let domains = nameserver_field_list(obj, "domains");
+            if !domains.is_empty() {
+                let rules = build_domain_rules(get_ci(obj, "domains"))?;
+                if !rules.is_empty() {
+                    ns.insert("domain".into(), Value::Array(rules));
+                }
+            }
+            let expected_raw = {
+                let e = nameserver_field_list(obj, "expectedIPs");
+                if e.is_empty() {
+                    nameserver_field_list(obj, "expectIPs")
+                } else {
+                    e
+                }
+            };
+            let expect_raw = nameserver_field_list(obj, "expectIPs");
+            let unexpected_raw = nameserver_field_list(obj, "unexpectedIPs");
+            let mut act_prior = false;
+            let mut expected_ips: Vec<String> = Vec::new();
+            for s in &expected_raw {
+                if s == "*" {
+                    act_prior = true;
+                } else {
+                    expected_ips.push(s.clone());
+                }
+            }
+            let expected_values: Vec<Value> = expected_ips.iter().map(|s| json!(s)).collect();
+            let rules = build_ip_rules(Some(&Value::Array(expected_values)))?;
+            if !rules.is_empty() {
+                ns.insert("expectedIp".into(), Value::Array(rules));
+            }
+            if act_prior {
+                ns.insert("actPrior".into(), Value::Bool(true));
+            }
+            let mut act_unprior = false;
+            let mut unexpected_ips: Vec<String> = Vec::new();
+            for s in &unexpected_raw {
+                if s == "*" {
+                    act_unprior = true;
+                } else {
+                    unexpected_ips.push(s.clone());
+                }
+            }
+            let unexpected_values: Vec<Value> = unexpected_ips.iter().map(|s| json!(s)).collect();
+            let rules = build_ip_rules(Some(&Value::Array(unexpected_values)))?;
+            if !rules.is_empty() {
+                ns.insert("unexpectedIp".into(), Value::Array(rules));
+            }
+            if act_unprior {
+                ns.insert("actUnprior".into(), Value::Bool(true));
+            }
+            let qs = get_ci(obj, "queryStrategy").and_then(|v| v.as_str()).unwrap_or("");
+            let qs_name = resolve_dns_query_strategy(qs);
+            if qs_name != "USE_IP" {
+                ns.insert("queryStrategy".into(), json!(qs_name));
+            }
+            if let Some(tag) = get_ci(obj, "tag").and_then(|v| v.as_str()) {
+                if !tag.is_empty() {
+                    ns.insert("tag".into(), json!(tag));
+                }
+            }
+            if let Some(t) = get_ci(obj, "timeoutMs").and_then(|v| v.as_u64()) {
+                if t != 0 {
+                    ns.insert("timeoutMs".into(), json!(t));
+                }
+            }
+            if get_ci(obj, "disableCache").and_then(|v| v.as_bool()).unwrap_or(false) {
+                ns.insert("disableCache".into(), Value::Bool(true));
+            }
+            if get_ci(obj, "serveStale").and_then(|v| v.as_bool()).unwrap_or(false) {
+                ns.insert("serveStale".into(), Value::Bool(true));
+            }
+            if let Some(ttl) = get_ci(obj, "serveExpiredTTL").and_then(|v| v.as_u64()) {
+                if ttl != 0 {
+                    ns.insert("serveExpiredTTL".into(), json!(ttl));
+                }
+            }
+            if get_ci(obj, "finalQuery").and_then(|v| v.as_bool()).unwrap_or(false) {
+                ns.insert("finalQuery".into(), Value::Bool(true));
+            }
+            key = dns_policy_key(
+                client_ip.as_deref(),
+                skip,
+                qs,
+                get_ci(obj, "tag").and_then(|v| v.as_str()).unwrap_or(""),
+                &domains,
+                &expected_raw,
+                &expect_raw,
+                &unexpected_raw,
+            );
+        }
+        _ => {
+            return Err(format!(
+                "failed to parse name server: {}",
+                serde_json::to_string(item).unwrap_or_default()
+            ))
+        }
+    }
+    Ok((Value::Object(ns), key))
+}
+
+fn host_mapping(src: &Value) -> Result<Value, String> {
+    let addrs: Vec<String> = match src {
+        Value::String(text) => vec![resolve_env_address(text)],
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| resolve_env_address(s)))
+            .collect(),
+        Value::Null => Vec::new(),
+        _ => return Err("invalid address".to_string()),
+    };
+    let mut proxied: Option<String> = None;
+    let mut ips: Vec<Value> = Vec::new();
+    for addr in &addrs {
+        if addr.parse::<std::net::IpAddr>().is_ok() {
+            ips.push(Value::Array(ip_bytes(addr)?));
+        } else {
+            proxied = Some(addr.clone());
+            break;
+        }
+    }
+    let mut m = Map::new();
+    if let Some(p) = proxied {
+        m.insert("proxiedDomain".into(), json!(p));
+    } else if !ips.is_empty() {
+        m.insert("ip".into(), Value::Array(ips));
+    }
+    Ok(Value::Object(m))
+}
+
+fn build_dns_hosts(v: &Value) -> Result<Vec<Value>, String> {
+    let obj = v.as_object().ok_or("invalid DNS hosts")?;
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
+    let mut out = Vec::new();
+    for k in keys {
+        let src = obj.get(k).unwrap();
+        let mut mapping = host_mapping(src)?;
+        mapping
+            .as_object_mut()
+            .unwrap()
+            .insert("domain".into(), build_domain_rule(k, "Full")?);
+        out.push(mapping);
+    }
+    Ok(out)
+}
+
+fn system_host_mappings() -> Result<Vec<Value>, String> {
+    let text = match std::fs::read_to_string("/etc/hosts") {
+        Ok(t) => t,
+        Err(e) => return Err(format!("failed to read system hosts: {e}")),
+    };
+    let mut hosts: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for raw in text.lines() {
+        let mut line = raw.trim().to_string();
+        if let Some(idx) = line.find('#') {
+            line.truncate(idx);
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        if fields[0].parse::<std::net::IpAddr>().is_err() {
+            continue;
+        }
+        for f in fields.iter().skip(1) {
+            let domain = f.trim_end_matches('.').to_lowercase();
+            hosts
+                .entry(domain)
+                .or_default()
+                .push(fields[0].to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for (domain, ips) in hosts {
+        let mut m = Map::new();
+        m.insert("domain".into(), build_domain_rule(&domain, "Full")?);
+        let mut list = Vec::new();
+        for ip in ips {
+            list.push(Value::Array(ip_bytes(&ip)?));
+        }
+        if !list.is_empty() {
+            m.insert("ip".into(), Value::Array(list));
+        }
+        out.push(Value::Object(m));
+    }
+    Ok(out)
+}
+
 fn build_dns(cfg: &Value) -> Result<Value, String> {
     let obj = cfg.as_object().ok_or("dns 必须是对象")?;
     strict_keys(
@@ -3369,9 +3832,16 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
         ],
         "dns",
     )?;
-    for key in ["hosts", "clientIp", "script", "useSystemHosts"] {
-        if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
-            return Err(format!("dns.{key} 暂未实现"));
+    let script = obj.get("script").and_then(|v| v.as_str()).unwrap_or("");
+    if !script.is_empty() {
+        let conflict = get_ci(obj, "disableFallback").and_then(|v| v.as_bool()).unwrap_or(false)
+            || get_ci(obj, "disableFallbackIfMatch").and_then(|v| v.as_bool()).unwrap_or(false)
+            || get_ci(obj, "enableParallelQuery").and_then(|v| v.as_bool()).unwrap_or(false);
+        if conflict {
+            return Err(
+                "DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery"
+                    .to_string(),
+            );
         }
     }
     let mut out = Map::new();
@@ -3385,26 +3855,64 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
         let arr = servers.as_array().ok_or("dns.servers 必须是数组")?;
         let mut list = Vec::new();
         let mut policy: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut next_id = 1u32;
         for (i, item) in arr.iter().enumerate() {
-            let text = item
-                .as_str()
-                .ok_or_else(|| format!("dns.servers[{i}] 只支持字符串形式"))?;
-            // 官方 policyID 的 key 只含 client/skip/qs/tag/domains/expected/unexpected 等属性，
-            // **不含 address**；我们只支持字符串 server，所有条目 key 相同 → 恒为 1。
-            let key = "client=none|skip=0|qs=|tag=|domains=[]|expected=[]|expect=[]|unexpected=[]|".to_string();
-            let next = policy.len() as u32 + 1;
-            let id = *policy.entry(key).or_insert(next);
-            let mut ep = Map::new();
-            ep.insert("network".into(), json!("UDP"));
-            ep.insert("address".into(), ip_or_domain(text));
-            let mut ns = Map::new();
-            ns.insert("address".into(), Value::Object(ep));
-            ns.insert("policyID".into(), json!(id));
-            list.push(Value::Object(ns));
+            if !script.is_empty() {
+                if let Value::Object(so) = item {
+                    let has_domains = !nameserver_field_list(so, "domains").is_empty();
+                    let skip = get_ci(so, "skipFallback").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let final_q = get_ci(so, "finalQuery").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if has_domains || skip || final_q {
+                        return Err(format!(
+                            "DNS script cannot be used with domains, skipFallback or finalQuery in server {i}"
+                        ));
+                    }
+                }
+            }
+            let (mut ns, key) = build_dns_server(item)?;
+            let id = match policy.get(&key) {
+                Some(id) => *id,
+                None => {
+                    let id = next_id;
+                    next_id += 1;
+                    policy.insert(key, id);
+                    id
+                }
+            };
+            if let Some(m) = ns.as_object_mut() {
+                m.insert("policyID".into(), json!(id));
+            }
+            list.push(ns);
         }
         if !list.is_empty() {
             out.insert("nameServer".into(), Value::Array(list));
         }
+    }
+    if let Some(hosts) = obj.get("hosts").filter(|v| !v.is_null()) {
+        let list = build_dns_hosts(hosts)?;
+        if !list.is_empty() {
+            out.insert("staticHosts".into(), Value::Array(list));
+        }
+    }
+    if get_ci(obj, "useSystemHosts").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let mut list: Vec<Value> = obj
+            .get("hosts")
+            .filter(|v| !v.is_null())
+            .and_then(|v| build_dns_hosts(v).ok())
+            .unwrap_or_default();
+        list.extend(system_host_mappings()?);
+        if !list.is_empty() {
+            out.insert("staticHosts".into(), Value::Array(list));
+        }
+    }
+    if let Some(ci) = get_ci(obj, "clientIp").and_then(|v| v.as_str()) {
+        out.insert(
+            "clientIp".into(),
+            Value::Array(ip_bytes(&resolve_env_address(ci))?),
+        );
+    }
+    if !script.is_empty() {
+        out.insert("script".into(), json!(script));
     }
     for (json_key, proto_key) in [
         ("tag", "tag"),
@@ -4682,7 +5190,35 @@ mod tests {
     #[test]
     fn unimplemented_sections_are_explicit_errors() {
         let cfg: Value =
-            serde_json::from_str(r#"{"dns": {"hosts": {"example.com": "1.1.1.1"}}}"#).unwrap();
+            serde_json::from_str(r#"{"api": {"services": ["HandlerService"]}}"#).unwrap();
         assert!(build_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn dns_section_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/dns.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("Cl8KCHNvY2tzLWluEi4KIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEgoKCAoGCLgIELgIGiMKHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEgIgARJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIrsBChN4cmF5LmFwcC5kbnMuQ29uZmlnEqMBGgQKAQIDIhsSExIRCAMSDXouZXhhbXBsZS5jb20aBH8AAAEqDwoKCAMSBgoECAgICIgBASpOCg0IAxIGCgQBAQEBGOkpEhESDwgCEgtleGFtcGxlLmNvbRoMEgoKCAoECgAAABAIKgQKAAABMAE4AUoBeFDoB1gBYAFwAXgBgAEeiAECKhIKDQgDEgYKBAEBAQEY6SmIAQEyA2Ruc0gCUAFoPCIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn geodata_rules_kat() {
+        if !std::path::Path::new("../testenv/bin/geosite.dat").exists()
+            && !std::path::Path::new("testenv/bin/geosite.dat").exists()
+        {
+            return;
+        }
+        std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/geodata.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("EkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWci3gEKFnhyYXkuYXBwLnJvdXRlci5Db25maWcSwwESwAESEwoRCgtnZW9zaXRlLmRhdBICQ04SHAoaCgtnZW9zaXRlLmRhdBIGR09PR0xFGgNhZHMSIAoeCgtnZW9zaXRlLmRhdBIPR0VPTE9DQVRJT04tIUNOEiEKHwoLZ2Vvc2l0ZS5kYXQSEENBVEVHT1JZLUFEUy1BTExSEQoPCglnZW9pcC5kYXQSAkNOUhMKEQoJZ2VvaXAuZGF0EgJSVRgBUhYKFAoJZ2VvaXAuZGF0EgdQUklWQVRFCgZkaXJlY3QiIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
+            .unwrap();
+        assert_eq!(bytes, expected);
     }
 }
