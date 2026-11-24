@@ -553,6 +553,14 @@ pub(crate) fn decode_message(type_name: &str, buf: &[u8], inject: bool) -> Optio
     Some(Value::Object(out))
 }
 
+/// `xray api` 的响应 dump：嵌套 typed message 注入类型名，但**最外层不注入**（复刻
+/// `creflect.MarshalToJson(m, true)`）。
+pub fn dump_message_for_api(type_name: &str, value: &[u8]) -> Option<Value> {
+    let mut v = decode_message(type_name, value, true)?;
+    sort_json_keys(&mut v);
+    Some(v)
+}
+
 /// 顶层入口：把 TypedMessage 的 (type, value) dump 成 JSON 值；无法解析时返回 None。
 pub fn dump_typed_message(type_name: &str, value: &[u8], inject: bool) -> Option<Value> {
     if !Schema::get().messages.contains_key(type_name)

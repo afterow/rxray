@@ -265,6 +265,11 @@ Generate decryption/encryption json pair (VLESS Encryption).
 
 /// 返回某条命令（可含子命令，如 `tls cert`）的帮助文本；未知返回 `None`。
 pub fn help_for(path: &[String]) -> Option<&'static str> {
+    if let Some(first) = path.first() {
+        if first == "api" {
+            return crate::cmdhelp_api::api_help(&path[1..]);
+        }
+    }
     let key = path.join(" ");
     let text = match key.as_str() {
         "run" => H_RUN,
