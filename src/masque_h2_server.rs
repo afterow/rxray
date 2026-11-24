@@ -14,6 +14,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::masque::{
+    build_ipv4_udp, ipv4_hdr_checksum, parse_ipv4_udp, UdpPacket,
     self, AssignedAddress, IpPrefix, IpRoute, MasqueServerAddress, MasqueServerSettings,
     MasqueServerUser,
 };
@@ -319,70 +320,12 @@ async fn forward_ip_packet(packet: &[u8], down: tokio::sync::mpsc::UnboundedSend
     }
 }
 
-struct UdpPacket {
-    src: Vec<u8>,
-    dst: Vec<u8>,
-    sport: u16,
-    dport: u16,
-    payload: Vec<u8>,
-}
 
-/// 解析 IPv4 + UDP；其它协议返回 None（TCP 合成留待后续）。
-fn parse_ipv4_udp(packet: &[u8]) -> Option<UdpPacket> {
-    if packet.len() < 20 || packet[0] >> 4 != 4 {
-        return None;
-    }
-    let hdr_len = ((packet[0] & 0x0f) as usize) << 2;
-    if hdr_len < 20 || packet.len() < hdr_len + 8 {
-        return None;
-    }
-    if packet[9] != 17 {
-        return None;
-    }
-    let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-    if total > packet.len() || total < hdr_len + 8 {
-        return None;
-    }
-    Some(UdpPacket {
-        src: packet[12..16].to_vec(),
-        dst: packet[16..20].to_vec(),
-        sport: u16::from_be_bytes([packet[hdr_len], packet[hdr_len + 1]]),
-        dport: u16::from_be_bytes([packet[hdr_len + 2], packet[hdr_len + 3]]),
-        payload: packet[hdr_len + 8..total].to_vec(),
-    })
-}
 
 fn fmt_ip(ip: &[u8]) -> String {
     ip.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(".")
 }
 
-fn build_ipv4_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
-    let total = 20 + 8 + payload.len();
-    let mut pkt = vec![0u8; 20];
-    pkt[0] = 0x45;
-    pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-    pkt[8] = 64;
-    pkt[9] = 17;
-    pkt[12..16].copy_from_slice(src);
-    pkt[16..20].copy_from_slice(dst);
-    let hck = ipv4_hdr_checksum(&pkt);
-    pkt[10..12].copy_from_slice(&hck.to_be_bytes());
-    pkt.extend_from_slice(&sport.to_be_bytes());
-    pkt.extend_from_slice(&dport.to_be_bytes());
-    pkt.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
-    pkt.extend_from_slice(&[0, 0]);
-    pkt.extend_from_slice(payload);
-    let mut pseudo = Vec::with_capacity(12 + pkt.len() - 20);
-    pseudo.extend_from_slice(src);
-    pseudo.extend_from_slice(dst);
-    pseudo.extend_from_slice(&[0, 17]);
-    pseudo.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
-    pseudo.extend_from_slice(&pkt[20..]);
-    let ck = ipv4_hdr_checksum(&pseudo);
-    let off = 20 + 6;
-    pkt[off..off + 2].copy_from_slice(&if ck == 0 { 0xffffu16 } else { ck }.to_be_bytes());
-    pkt
-}
 
 async fn forward_ipv6_udp(packet: &[u8], down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
     let Some(pkt) = parse_ipv6_udp(packet) else {
@@ -470,21 +413,6 @@ fn build_ipv6_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, payload: &[u8]
     pkt
 }
 
-fn ipv4_hdr_checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i + 1 < data.len() {
-        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < data.len() {
-        sum += (data[i] as u32) << 8;
-    }
-    while sum > 0xffff {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
 
 /// `ADDRESS_REQUEST` 载荷 → `ADDRESS_ASSIGN` 条目：按请求里的族分配主机地址。
 fn assign_addresses(payload: &[u8], pool: &MasquePool) -> Vec<AssignedAddress> {

@@ -977,3 +977,98 @@ mod tests {
         assert!(MasqueClientSettings::from_out(&o, Some(&st)).is_err());
     }
 }
+
+/// 一条 IPv4/IPv6 UDP 数据报的字段视图（入站转发与出站封包共用）。
+pub(crate) struct UdpPacket {
+    pub src: Vec<u8>,
+    pub dst: Vec<u8>,
+    pub sport: u16,
+    pub dport: u16,
+    pub payload: Vec<u8>,
+}
+
+/// 解析 IPv4 + UDP；其它协议返回 None。
+pub(crate) fn parse_ipv4_udp(packet: &[u8]) -> Option<UdpPacket> {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return None;
+    }
+    let hdr_len = ((packet[0] & 0x0f) as usize) << 2;
+    if hdr_len < 20 || packet.len() < hdr_len + 8 {
+        return None;
+    }
+    if packet[9] != 17 {
+        return None;
+    }
+    let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    if total > packet.len() || total < hdr_len + 8 {
+        return None;
+    }
+    Some(UdpPacket {
+        src: packet[12..16].to_vec(),
+        dst: packet[16..20].to_vec(),
+        sport: u16::from_be_bytes([packet[hdr_len], packet[hdr_len + 1]]),
+        dport: u16::from_be_bytes([packet[hdr_len + 2], packet[hdr_len + 3]]),
+        payload: packet[hdr_len + 8..total].to_vec(),
+    })
+}
+
+pub(crate) fn build_ipv4_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+    let total = 20 + 8 + payload.len();
+    let mut pkt = vec![0u8; 20];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 17;
+    pkt[12..16].copy_from_slice(src);
+    pkt[16..20].copy_from_slice(dst);
+    let hck = ipv4_hdr_checksum(&pkt);
+    pkt[10..12].copy_from_slice(&hck.to_be_bytes());
+    pkt.extend_from_slice(&sport.to_be_bytes());
+    pkt.extend_from_slice(&dport.to_be_bytes());
+    pkt.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(payload);
+    let mut pseudo = Vec::with_capacity(12 + pkt.len() - 20);
+    pseudo.extend_from_slice(src);
+    pseudo.extend_from_slice(dst);
+    pseudo.extend_from_slice(&[0, 17]);
+    pseudo.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    pseudo.extend_from_slice(&pkt[20..]);
+    let ck = ipv4_hdr_checksum(&pseudo);
+    let off = 20 + 6;
+    pkt[off..off + 2].copy_from_slice(&if ck == 0 { 0xffffu16 } else { ck }.to_be_bytes());
+    pkt
+}
+
+pub(crate) fn ipv4_hdr_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[cfg(test)]
+mod udp_shared_tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_udp_build_parse_roundtrip() {
+        let pkt = build_ipv4_udp(&[10, 0, 0, 2], &[192, 168, 1, 5], 41234, 39399, b"rxray-udp");
+        let back = parse_ipv4_udp(&pkt).expect("parse");
+        assert_eq!((back.sport, back.dport), (41234, 39399));
+        assert_eq!(back.src, vec![10, 0, 0, 2]);
+        assert_eq!(back.dst, vec![192, 168, 1, 5]);
+        assert_eq!(back.payload, b"rxray-udp");
+        // 头校验和自校验：整头求和取反应为 0
+        assert_eq!(ipv4_hdr_checksum(&pkt[..20]), 0);
+    }
+}
