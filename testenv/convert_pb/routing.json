@@ -1,0 +1,152 @@
+{
+ "log": {
+  "loglevel": "warning"
+ },
+ "inbounds": [
+  {
+   "tag": "socks-in",
+   "listen": "127.0.0.1",
+   "port": 1080,
+   "protocol": "socks",
+   "settings": {
+    "udp": true
+   }
+  }
+ ],
+ "outbounds": [
+  {
+   "tag": "direct",
+   "protocol": "freedom",
+   "settings": {}
+  },
+  {
+   "tag": "block",
+   "protocol": "blackhole",
+   "settings": {}
+  }
+ ],
+ "routing": {
+  "domainStrategy": "IPIfNonMatch",
+  "rules": [
+   {
+    "type": "field",
+    "domain": [
+     "domain:example.com",
+     "full:full.example",
+     "regexp:^a.*b$",
+     "keyword:kw",
+     "dotless:abc",
+     "plain.com"
+    ],
+    "outboundTag": "direct"
+   },
+   {
+    "type": "field",
+    "ip": [
+     "10.0.0.0/8",
+     "::1",
+     "192.168.1.5",
+     "!172.16.0.0/12",
+     "!2001:db8::/32"
+    ],
+    "port": "80,443,1000-2000",
+    "network": "tcp,udp",
+    "outboundTag": "block"
+   },
+   {
+    "type": "field",
+    "sourceIP": [
+     "1.2.3.4"
+    ],
+    "sourcePort": 443,
+    "inboundTag": [
+     "socks-in"
+    ],
+    "protocol": [
+     "http"
+    ],
+    "user": [
+     "a@b"
+    ],
+    "attrs": {
+     "k": "v"
+    },
+    "process": [
+     "curl"
+    ],
+    "localOS": [
+     "linux"
+    ],
+    "localIP": [
+     "127.0.0.1"
+    ],
+    "localPort": "5000-6000",
+    "webhook": {
+     "url": "http://x/y",
+     "deduplication": 3,
+     "headers": {
+      "h": "1"
+     }
+    },
+    "ruleTag": "r1",
+    "outboundTag": "direct"
+   },
+   {
+    "type": "field",
+    "port": "1,2",
+    "balancerTag": "lb"
+   },
+   {
+    "type": "field",
+    "vlessRoute": "1000-2000",
+    "outboundTag": "direct"
+   },
+   {
+    "type": "field",
+    "network": [
+     "udp"
+    ],
+    "source": [
+     "8.8.8.8"
+    ],
+    "outboundTag": "block"
+   }
+  ],
+  "balancers": [
+   {
+    "tag": "lb",
+    "selector": [
+     "direct",
+     "block"
+    ],
+    "strategy": {
+     "type": "random"
+    },
+    "fallbackTag": "direct"
+   },
+   {
+    "tag": "lb2",
+    "selector": "direct,block",
+    "strategy": {
+     "type": "leastLoad",
+     "settings": {
+      "baselines": [
+       "10s",
+       "500ms"
+      ],
+      "expected": 2,
+      "maxRTT": "1s",
+      "tolerance": 0.5,
+      "costs": [
+       {
+        "regexp": true,
+        "match": "a.*",
+        "value": 1.5
+       }
+      ]
+     }
+    }
+   }
+  ]
+ }
+}

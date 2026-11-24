@@ -606,7 +606,9 @@ fn encode_scalar(out: &mut Vec<u8>, num: i32, def: &FieldDef, v: &Value) -> Resu
             Ok(true)
         }
         "string" => {
-            let text = v.as_str().ok_or("string field expects string")?;
+            let text = v
+                .as_str()
+                .ok_or_else(|| format!("string field expects string: {}", def.json))?;
             if text.is_empty() {
                 return Ok(false);
             }
@@ -860,7 +862,14 @@ pub fn encode_message(type_name: &str, value: &Value) -> Result<Vec<u8>, String>
     entries.sort_by_key(|(n, _)| *n);
 
     let mut out = Vec::new();
+    // protoc-gen-go 生成的 marshal 把 oneof 成员统一放在常规字段之后（按组内字段号），
+    // 而不是插在字段号位置，所以这里先收集、循环结束后再写。
+    let mut oneof_fields: Vec<(i32, &FieldDef)> = Vec::new();
     for (num, def) in entries {
+        if def.oneof_group.is_some() {
+            oneof_fields.push((num, def));
+            continue;
+        }
         let Some(v) = obj.get(&def.json) else {
             continue;
         };
@@ -890,6 +899,26 @@ pub fn encode_message(type_name: &str, value: &Value) -> Result<Vec<u8>, String>
             for item in arr {
                 encode_scalar(&mut out, num, def, item)?;
             }
+            continue;
+        }
+        encode_scalar(&mut out, num, def, v)?;
+    }
+    for (num, def) in oneof_fields {
+        // oneof：JSON 里是 `"<Go 组名>": {"<wrapper 名>": 值}`。
+        let inner = match def
+            .oneof_group
+            .as_ref()
+            .and_then(|g| obj.get(g))
+            .and_then(|x| x.as_object())
+        {
+            Some(o) => o,
+            None => continue,
+        };
+        let v = match inner.get(&def.wrap_name).or_else(|| inner.get(&def.json)) {
+            Some(v) => v,
+            None => continue,
+        };
+        if v.is_null() {
             continue;
         }
         encode_scalar(&mut out, num, def, v)?;
@@ -1034,6 +1063,13 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oneof_encodes_by_go_group_name() {
+        let v: Value = serde_json::from_str(r#"{"TargetTag":{"Tag":"direct"}}"#).unwrap();
+        let b = encode_message("xray.app.router.RoutingRule", &v).unwrap();
+        assert_eq!(b, vec![10, 6, 100, 105, 114, 101, 99, 116]);
+    }
+
     use super::*;
     use base64::Engine as _;
 
