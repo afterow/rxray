@@ -671,6 +671,49 @@ mod tests {
         eprintln!("inbound packet-too-big ok: mtu=1280");
     }
 
+    /// 9-6c-8：TTL=1 的内层 UDP 包按官方口径静默丢弃，不生成 time exceeded。
+    #[tokio::test]
+    #[ignore]
+    async fn dial_self_inbound_ttl_dropped() {
+        let dest = std::env::var("MASQUE_H2_PROBE").expect("MASQUE_H2_PROBE");
+        let target = std::env::var("MASQUE_H2_ECHO").expect("MASQUE_H2_ECHO");
+        let mut s = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: dest.rsplit_once(':').unwrap().1.parse().unwrap(),
+            host: Some("localhost".into()),
+            allow_self_signed: true,
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h
+            },
+            ..Default::default()
+        };
+        s.path = "/.well-known/masque/ip/*/*/".into();
+        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut local = Vec::new();
+        for _ in 0..50 {
+            local = tun.local_addresses();
+            if local.iter().any(|p| p.is_v4()) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let src = match local.iter().find(|p| p.is_v4()) {
+            Some(p) => [p.ip[0], p.ip[1], p.ip[2], p.ip[3]],
+            None => panic!("no v4 assignment"),
+        };
+        let (thost, tport) = target.rsplit_once(':').unwrap();
+        let dst = thost.parse::<std::net::Ipv4Addr>().unwrap().octets();
+        let mut pkt = udp_packet(src, dst, 40022, tport.parse().unwrap(), b"ttl-drop");
+        pkt[8] = 1;
+        let send = tun.send_ip(&pkt).await;
+        assert!(send.is_err(), "客户端应按官方口径拒绝 TTL=1");
+        assert!(
+            format!("{:?}", send.unwrap_err()).contains("TTL too small"),
+            "错误链应保留 datagram TTL too small"
+        );
+        eprintln!("inbound ttl=1 rejected ok");
+    }
+
     fn ipv4_fragment(original: &[u8], start: usize, end: usize, more: bool) -> Vec<u8> {
         let ihl = ((original[0] & 0x0f) as usize) * 4;
         assert_eq!((start - ihl) % 8, 0, "fragment offset must be 8-byte aligned");

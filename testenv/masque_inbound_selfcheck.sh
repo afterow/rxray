@@ -73,7 +73,7 @@ sleep 0.4
 MASQUE_H2_PROBE=127.0.0.1:39400 MASQUE_H2_ECHO="$HOST_IP:39399" MASQUE_H2_TCP_ECHO="$HOST_IP:39398" \
   timeout 90 cargo test dial_self_inbound -- --ignored --nocapture > "$CFG_DIR/dial.log" 2>&1
 RC=$?
-grep -E "assigned:|routes:|echo ok|fragmented udp echo ok|packet-too-big ok|icmp4 echo ok|icmp6 echo ok|unreachable ok|syn-ack|panicked|test result" "$CFG_DIR/dial.log" | sed 's/^/  /'
+grep -E "assigned:|routes:|echo ok|fragmented udp echo ok|packet-too-big ok|ttl=1 rejected|icmp4 echo ok|icmp6 echo ok|unreachable ok|syn-ack|panicked|test result" "$CFG_DIR/dial.log" | sed 's/^/  /'
 
 kill $SERVER_PID $ECHO_PID $TCP_ECHO_PID $V6_ECHO_PID 2>/dev/null
 wait 2>/dev/null

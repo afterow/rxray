@@ -254,6 +254,10 @@ async fn handle_stream(
                         // 分片尚未收齐；重组器按 (源/目的/ID/协议) 聚合，30 秒超时淘汰。
                         continue;
                     };
+                    if crate::masque_fragment::ttl_expired(&pkt) {
+                        // 与官方一致：TTL/Hop Limit <=1 的内层包静默丢弃。
+                        continue;
+                    }
                     // 协议分流：TCP(6) 交给 smoltcp 栈，其余走 UDP/ICMP 直转。
                     let tcp = (pkt[0] >> 4 == 4 && pkt.len() >= 20 && pkt[9] == 6)
                         || (pkt[0] >> 4 == 6 && pkt.len() >= 40 && pkt[6] == 6);
