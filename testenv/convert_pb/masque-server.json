@@ -1,0 +1,36 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "m-in",
+      "port": 443,
+      "protocol": "masque",
+      "settings": {
+        "clients": [
+          {
+            "email": "a@b.c",
+            "pass": "p1",
+            "level": 1
+          },
+          {
+            "email": "d@e.f",
+            "pass": "p2"
+          }
+        ],
+        "address": [
+          "10.8.0.1/32",
+          "fd00::1/128"
+        ],
+        "mtu": 1400
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}

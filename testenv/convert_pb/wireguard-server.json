@@ -1,0 +1,36 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "wg-in",
+      "port": 51820,
+      "protocol": "wireguard",
+      "settings": {
+        "secretKey": "WH9FOACWPrQUGBdLxGS9HqjF2kBMDqbt-lKmO0UQFfU",
+        "address": [
+          "10.9.0.1/24"
+        ],
+        "peers": [
+          {
+            "publicKey": "gcdnGB5QycNM6YysNrBnpP6ADJn0qKreOAKfRiJpRto",
+            "endpoint": "peer.example.com:51820",
+            "keepAlive": 25,
+            "allowedIPs": [
+              "10.9.0.2/32"
+            ],
+            "email": "p1",
+            "level": 1
+          }
+        ]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}
