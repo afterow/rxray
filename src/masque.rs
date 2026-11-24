@@ -1096,3 +1096,60 @@ fn base64_first_error(s: &str) -> Option<usize> {
     }
     None
 }
+
+pub(crate) fn build_ipv6_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+    let plen = 8 + payload.len();
+    let mut pkt = vec![0u8; 40];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&(plen as u16).to_be_bytes());
+    pkt[6] = 17;
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(src);
+    pkt[24..40].copy_from_slice(dst);
+    pkt.extend_from_slice(&sport.to_be_bytes());
+    pkt.extend_from_slice(&dport.to_be_bytes());
+    pkt.extend_from_slice(&(plen as u16).to_be_bytes());
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(payload);
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(src);
+    pseudo.extend_from_slice(dst);
+    pseudo.extend_from_slice(&(plen as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 17]);
+    pseudo.extend_from_slice(&pkt[40..]);
+    let ck = {
+        let s = ipv4_hdr_checksum(&pseudo);
+        if s == 0 { 0xffff } else { s }
+    };
+    let off = 40 + 6;
+    pkt[off..off + 2].copy_from_slice(&ck.to_be_bytes());
+    pkt
+}
+
+pub(crate) fn parse_ipv6_udp(packet: &[u8]) -> Option<UdpPacket> {
+    if packet.len() < 48 || packet[0] >> 4 != 6 || packet[6] != 17 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    if packet.len() < 40 + payload_len || payload_len < 8 {
+        return None;
+    }
+    Some(UdpPacket {
+        src: packet[8..24].to_vec(),
+        dst: packet[24..40].to_vec(),
+        sport: u16::from_be_bytes([packet[40], packet[41]]),
+        dport: u16::from_be_bytes([packet[42], packet[43]]),
+        payload: packet[48..40 + payload_len].to_vec(),
+    })
+}
+
+pub(crate) fn fmt_ip6(ip: &[u8]) -> String {
+    if ip.len() != 16 {
+        return "::1".to_string();
+    }
+    let mut parts = Vec::new();
+    for c in ip.chunks(2) {
+        parts.push(format!("{:x}", u16::from_be_bytes([c[0], c[1]])));
+    }
+    parts.join(":")
+}
