@@ -23,6 +23,22 @@ pub struct Config {
     pub stats: Option<StatsSettings>,
     #[serde(default)]
     pub policy: Option<PolicySettings>,
+    /// `"log": {"loglevel": "debug"}` — 只消费 `loglevel`（官方还接受 access/error/dnsLog，
+    /// 这些字段不校验也不落盘，保持兼容即可）。
+    #[serde(default)]
+    pub log: Option<LogSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct LogSettings {
+    #[serde(default, rename = "loglevel")]
+    pub log_level: Option<String>,
+    #[serde(default)]
+    pub access: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default, rename = "dnsLog")]
+    pub dns_log: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
