@@ -32,6 +32,8 @@ pub struct KcpConfig {
     pub uplink: u32,
     pub downlink: u32,
     pub write_buffer: u32,
+    /// 官方 `cwndMultiplier`：flushSending 里把 cwnd 乘上它（默认 1）。
+    pub cwnd_multiplier: u32,
     pub congestion: bool,
 }
 
@@ -43,6 +45,7 @@ impl Default for KcpConfig {
             uplink: 5,
             downlink: 20,
             write_buffer: 2 * 1024 * 1024,
+            cwnd_multiplier: 1,
             congestion: false,
         }
     }
@@ -409,16 +412,15 @@ impl Inner {
     }
 
     fn flush_sending(&mut self, current: u32) {
+        // 官方 `SendingWorker.Flush`：cwnd 先按 in-flight 与差额取小，再无条件受
+        // controlWindow 限制，最后乘 cwndMultiplier。
         let base = self.cfg.sending_in_flight();
         let diff = self.remote_next.wrapping_sub(self.first_unacked);
         let mut cwnd = if base > diff { diff } else { base };
-        if self.cfg.congestion && cwnd > self.control_window {
+        if cwnd > self.control_window {
             cwnd = self.control_window;
         }
-        // Never burst more than a modest number of segments at once: the peer's
-        // UDP socket buffer is far smaller than a full window of segments, and
-        // overflowing it turns into retransmission storms on loopback.
-        let cwnd = cwnd.min(64);
+        cwnd = cwnd.saturating_mul(self.cfg.cwnd_multiplier.max(1));
         let rto = self.roundtrip.rto;
 
         let mut lost = 0u32;
@@ -450,7 +452,7 @@ impl Inner {
         for p in payloads {
             self.emit(p);
         }
-        if in_flight > 0 && self.total_in_flight != 0 && self.cfg.congestion {
+        if in_flight > 0 && self.total_in_flight != 0 {
             let rate = lost * 100 / self.total_in_flight;
             self.on_packet_loss(rate);
         }
@@ -522,8 +524,14 @@ impl Inner {
         if self.state == State::Terminated {
             return;
         }
+        // 官方 `Connection.flush`：Active 下 30s 无入包直接 Close（终止）。
         if self.state == State::Active && current.wrapping_sub(self.last_incoming) >= 30000 {
-            self.set_state(State::ReadyToClose);
+            self.set_state(State::Terminated);
+            return;
+        }
+        // 官方：ReadyToClose 且发送窗口已空 → 立刻进入 Terminating（不等 15s 兜底）。
+        if self.state == State::ReadyToClose && self.send_window.is_empty() {
+            self.set_state(State::Terminating);
         }
         // Half-closed peers keep the session alive until the peer terminates; an
         // idle session is reaped below.
@@ -543,7 +551,7 @@ impl Inner {
             self.set_state(State::Terminating);
         }
         if self.state == State::ReadyToClose && current.wrapping_sub(self.state_begin) > 15000 {
-            self.set_state(State::PeerTerminating);
+            self.set_state(State::Terminating);
         }
 
         self.flush_acks(current);

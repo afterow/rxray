@@ -2741,6 +2741,9 @@ fn kcp_cfg_from(s: Option<&config::KcpSettings>) -> kcp::KcpConfig {
         if let Some(v) = s.write_buffer.as_ref().map(|b| b.size).filter(|v| *v > 0) {
             cfg.write_buffer = v;
         }
+        if let Some(v) = s.cwnd_multiplier.filter(|v| *v > 0) {
+            cfg.cwnd_multiplier = v;
+        }
         if let Some(v) = s.congestion {
             cfg.congestion = v;
         }
