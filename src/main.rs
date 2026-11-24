@@ -866,7 +866,8 @@ async fn main() {
             log_line(LogLevel::Debug, "app/log: Logger started");
             emit_inbound_debug(&cfg);
             log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
-            if let Err(e) = run(cfg).await {
+            let raw_cfg = crate::configfmt::load_config_value(&path).ok();
+            if let Err(e) = run(cfg, raw_cfg).await {
                 eprintln!("rxray: {e}");
                 std::process::exit(1);
             }
@@ -1245,7 +1246,7 @@ async fn handle_udp_direct(
     }
 }
 
-async fn run(cfg: Config) -> Result<(), String> {
+async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), String> {
     stats::configure(&cfg);
     // `/debug/vars` (v2rayN's traffic display) is served for both client and
     // server configs, so start it before any branch below.
@@ -1259,8 +1260,9 @@ async fn run(cfg: Config) -> Result<(), String> {
     // Stats gRPC (`xray api statsquery`) works for both client and server
     // configs — official exposes it as a feature, not a server-only path.
     if let Some(listen) = cfg.api.as_ref().and_then(|a| a.listen.clone()) {
+        let api_state = std::sync::Arc::new(api::ApiState::from_raw(raw_cfg.as_ref()));
         tokio::spawn(async move {
-            if let Err(e) = api::serve(&listen).await {
+            if let Err(e) = api::serve(&listen, api_state).await {
                 eprintln!("rxray: stats api: {e}");
             }
         });
