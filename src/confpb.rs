@@ -18,6 +18,15 @@ fn typed_empty(type_name: &str) -> Value {
     typed(type_name, Map::new())
 }
 
+/// Go 的 encoding/json 对字段名大小写不敏感匹配 tag；这里做同样的查找。
+fn get_ci<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    obj.get(key).or_else(|| {
+        obj.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    })
+}
+
 fn lower(v: Option<&Value>) -> String {
     v.and_then(|v| v.as_str()).unwrap_or("").to_lowercase()
 }
@@ -34,7 +43,7 @@ fn build_log(cfg: Option<&Value>) -> Result<Value, String> {
             let obj = v.as_object().ok_or("log 段必须是对象")?;
             out.insert("errorLogType".into(), json!("Console"));
             out.insert("accessLogType".into(), json!("Console"));
-            match obj.get("access").and_then(|x| x.as_str()).unwrap_or("") {
+            match get_ci(obj, "access").and_then(|x| x.as_str()).unwrap_or("") {
                 "none" => {
                     out.insert("accessLogType".into(), json!("None"));
                 }
@@ -44,7 +53,7 @@ fn build_log(cfg: Option<&Value>) -> Result<Value, String> {
                     out.insert("accessLogPath".into(), json!(path));
                 }
             }
-            match obj.get("error").and_then(|x| x.as_str()).unwrap_or("") {
+            match get_ci(obj, "error").and_then(|x| x.as_str()).unwrap_or("") {
                 "none" => {
                     out.insert("errorLogType".into(), json!("None"));
                 }
@@ -54,8 +63,7 @@ fn build_log(cfg: Option<&Value>) -> Result<Value, String> {
                     out.insert("errorLogPath".into(), json!(path));
                 }
             }
-            let level = obj
-                .get("logLevel")
+            let level = get_ci(obj, "logLevel")
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_lowercase();
@@ -77,10 +85,10 @@ fn build_log(cfg: Option<&Value>) -> Result<Value, String> {
                     out.insert("errorLogLevel".into(), json!("Warning"));
                 }
             }
-            if obj.get("dnsLog").and_then(|x| x.as_bool()).unwrap_or(false) {
+            if get_ci(obj, "dnsLog").and_then(|x| x.as_bool()).unwrap_or(false) {
                 out.insert("enableDnsLog".into(), json!(true));
             }
-            if let Some(mask) = obj.get("maskAddress").and_then(|x| x.as_str()) {
+            if let Some(mask) = get_ci(obj, "maskAddress").and_then(|x| x.as_str()) {
                 if !mask.is_empty() {
                     out.insert("maskAddress".into(), json!(mask));
                 }
@@ -530,6 +538,879 @@ fn build_http_client(settings: &Value) -> Result<Value, String> {
     ))
 }
 
+
+/// Go `uuid.ParseString` 的规范化：接受标准/无连字符/urn:uuid:/大括号形式，输出小写 8-4-4-4-12。
+fn normalize_uuid(text: &str) -> Result<String, String> {
+    let mut s = text.trim().to_string();
+    for prefix in ["urn:uuid:", "URN:UUID:"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
+        s = s[1..s.len() - 1].to_string();
+    }
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("invalid UUID: {text}"));
+    }
+    let lower = hex.to_lowercase();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &lower[0..8],
+        &lower[8..12],
+        &lower[12..16],
+        &lower[16..20],
+        &lower[20..32]
+    ))
+}
+
+/// `protocol.User`：level/email 来自原始 JSON，account 是 TypedMessage。
+fn build_user_message(obj: &Map<String, Value>, account: Value) -> Value {
+    let mut out = Map::new();
+    if let Some(level) = obj.get("level").and_then(|v| v.as_u64()) {
+        if level > 0 {
+            out.insert("level".into(), json!(level));
+        }
+    }
+    if let Some(email) = obj.get("email").and_then(|v| v.as_str()) {
+        if !email.is_empty() {
+            out.insert("email".into(), json!(email));
+        }
+    }
+    out.insert("account".into(), account);
+    Value::Object(out)
+}
+
+fn uint_list(v: Option<&Value>) -> Vec<u64> {
+    v.and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+        .unwrap_or_default()
+}
+
+fn build_vless_account(
+    obj: &Map<String, Value>,
+    inherit_flow: &str,
+    testseed: &[u64],
+    outbound: bool,
+) -> Result<Value, String> {
+    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if id.is_empty() {
+        return Err("VLESS users: invalid user (missing id)".into());
+    }
+    let id = normalize_uuid(id)?;
+    let mut flow = obj
+        .get("flow")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut encryption = obj
+        .get("encryption")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if outbound {
+        if encryption.is_empty() {
+            return Err("VLESS users: please add/set \"encryption\":\"none\" for every user".into());
+        }
+        if encryption.contains('.') && encryption.starts_with("mlkem768x25519plus") {
+            return Err("VLESS users: mlkem768x25519plus encryption 暂未实现".into());
+        }
+        if encryption != "none" {
+            return Err(format!("VLESS users: unsupported \"encryption\": {encryption}"));
+        }
+        encryption.clear();
+        match flow.as_str() {
+            "" => {}
+            "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => {}
+            other => {
+                return Err(format!(
+                    "VLESS users: \"flow\" doesn't support \"{other}\" in this version"
+                ))
+            }
+        }
+    } else {
+        if !encryption.is_empty() {
+            return Err("VLESS users: \"encryption\" should not be in inbound settings".into());
+        }
+        if flow.is_empty() {
+            flow = inherit_flow.to_string();
+        }
+        match flow.as_str() {
+            "" | "xtls-rprx-vision" => {}
+            other => {
+                return Err(format!(
+                    "VLESS users: \"flow\" doesn't support \"{other}\" in this version"
+                ))
+            }
+        }
+        if obj.get("reverse").is_some() {
+            return Err("VLESS users: reverse 暂未实现".into());
+        }
+    }
+    let mut account = Map::new();
+    account.insert("id".into(), json!(id));
+    if !flow.is_empty() {
+        account.insert("flow".into(), json!(flow));
+    }
+    if !encryption.is_empty() {
+        account.insert("encryption".into(), json!(encryption));
+    }
+    let user_seed = uint_list(obj.get("testseed"));
+    let seed = if user_seed.len() < 4 { testseed } else { &user_seed[..] };
+    if !seed.is_empty() {
+        account.insert("testseed".into(), json!(seed));
+    }
+    if let Some(pre) = obj.get("testpre").and_then(|v| v.as_u64()) {
+        if pre > 0 {
+            account.insert("testpre".into(), json!(pre));
+        }
+    }
+    Ok(typed("xray.proxy.vless.Account", account))
+}
+
+fn build_fallback(raw: &Value, ctx: &str) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("fallback 必须是对象")?;
+    let mut out = Map::new();
+    if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+        if !name.is_empty() {
+            out.insert("name".into(), json!(name));
+        }
+    }
+    if let Some(alpn) = obj.get("alpn").and_then(|v| v.as_str()) {
+        if !alpn.is_empty() {
+            out.insert("alpn".into(), json!(alpn));
+        }
+    }
+    let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if !path.is_empty() {
+        if !path.starts_with('/') {
+            return Err(format!("{ctx} fallbacks: \"path\" must be empty or start with \"/\""));
+        }
+        out.insert("path".into(), json!(path));
+    }
+    let mut dest = match obj.get("dest") {
+        Some(Value::Number(n)) => n.as_u64().map(|x| x.to_string()).unwrap_or_default(),
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let mut fb_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if fb_type.is_empty() && !dest.is_empty() {
+        if dest == "serve-ws-none" {
+            fb_type = "serve".to_string();
+        } else if dest.starts_with('/') || dest.starts_with('@') {
+            fb_type = "unix".to_string();
+            if dest.starts_with("@@") {
+                return Err(format!("{ctx} fallbacks: @@ 抽象 socket 暂未实现"));
+            }
+        } else {
+            if dest.chars().all(|c| c.is_ascii_digit()) {
+                dest = format!("localhost:{dest}");
+            }
+            if split_host_port(&dest).is_some() {
+                fb_type = "tcp".to_string();
+            }
+        }
+    }
+    if fb_type.is_empty() {
+        return Err(format!(
+            "{ctx} fallbacks: please fill in a valid value for every \"dest\""
+        ));
+    }
+    if !dest.is_empty() {
+        out.insert("dest".into(), json!(dest));
+    }
+    out.insert("type".into(), json!(fb_type));
+    if let Some(xver) = obj.get("xver").and_then(|v| v.as_u64()) {
+        if xver > 2 {
+            return Err(format!(
+                "{ctx} fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"
+            ));
+        }
+        if xver > 0 {
+            out.insert("xver".into(), json!(xver));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().cloned().unwrap_or_default();
+    strict_keys(
+        &obj,
+        &["users", "clients", "decryption", "fallbacks", "flow", "testseed"],
+        "vless settings",
+    )?;
+    let mut out = Map::new();
+    let inherit_flow = obj.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+    match inherit_flow {
+        "" | "xtls-rprx-vision" => {}
+        other => {
+            return Err(format!(
+                "VLESS \"settings.flow\" doesn't support \"{other}\" in this version"
+            ))
+        }
+    }
+    let testseed = uint_list(obj.get("testseed"));
+    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+        Some(a) => Some(a),
+        None => obj.get("users").and_then(|v| v.as_array()),
+    };
+    if let Some(list) = users {
+        let mut users_out = Vec::new();
+        for u in list {
+            let uobj = u.as_object().ok_or("VLESS users: invalid user")?;
+            let account = build_vless_account(uobj, inherit_flow, &testseed, false)?;
+            users_out.push(build_user_message(uobj, account));
+        }
+        if !users_out.is_empty() {
+            out.insert("users".into(), Value::Array(users_out));
+        }
+    }
+    let decryption = obj
+        .get("decryption")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if decryption.starts_with("mlkem768x25519plus") {
+        return Err("VLESS settings: mlkem768x25519plus decryption 暂未实现".into());
+    }
+    if decryption != "none" {
+        return Err(format!("VLESS settings: unsupported \"decryption\": {decryption}"));
+    }
+    out.insert("decryption".into(), json!("none"));
+    if let Some(fbs) = obj.get("fallbacks").and_then(|v| v.as_array()) {
+        let mut list = Vec::new();
+        for fb in fbs {
+            list.push(build_fallback(fb, "VLESS")?);
+        }
+        if !list.is_empty() {
+            out.insert("fallbacks".into(), Value::Array(list));
+        }
+    }
+    Ok(typed("xray.proxy.vless.inbound.Config", out))
+}
+
+fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().cloned().unwrap_or_default();
+    strict_keys(
+        &obj,
+        &[
+            "address", "port", "level", "email", "id", "flow", "seed", "encryption", "reverse",
+            "testpre", "testseed", "vnext",
+        ],
+        "vless settings",
+    )?;
+    if obj.get("reverse").is_some() {
+        return Err("VLESS settings: reverse 暂未实现".into());
+    }
+    // 简化写法：顶层 address/port 等价于单个 vnext。
+    let vnext: Vec<Value> = match obj.get("vnext").and_then(|v| v.as_array()) {
+        Some(list) => list.clone(),
+        None => vec![Value::Object(Map::new())],
+    };
+    if vnext.len() != 1 {
+        return Err("VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VLESS outbounds and routing balancer instead".into());
+    }
+    let rec = vnext[0].as_object().cloned().unwrap_or_default();
+    let address = rec
+        .get("address")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj.get("address").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if address.is_empty() {
+        return Err("VLESS vnext: \"address\" is not set".into());
+    }
+    let port = rec
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .or_else(|| obj.get("port").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let users = rec.get("users").and_then(|v| v.as_array());
+    let mut user_obj: Map<String, Value> = Map::new();
+    match users {
+        Some(list) => {
+            if list.len() != 1 {
+                return Err("VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead".into());
+            }
+            user_obj = list[0].as_object().cloned().unwrap_or_default();
+        }
+        None => {
+            // 简化写法：id/flow/encryption 等直接写在 settings 上
+            for key in ["id", "flow", "encryption", "testseed", "testpre", "level", "email"] {
+                if let Some(v) = obj.get(key) {
+                    user_obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+    }
+    let mut server = Map::new();
+    server.insert("address".into(), json!(address));
+    if port > 0 {
+        server.insert("port".into(), json!(port));
+    }
+    let account = build_vless_account(&user_obj, "", &[], true)?;
+    server.insert("user".into(), build_user_message(&user_obj, account));
+    Ok(typed(
+        "xray.proxy.vless.outbound.Config",
+        {
+            let mut m = Map::new();
+            m.insert("vnext".into(), Value::Object(server));
+            m
+        },
+    ))
+}
+
+fn vmess_security(text: &str) -> &'static str {
+    match text.to_lowercase().as_str() {
+        "aes-128-gcm" => "AES128_GCM",
+        "chacha20-poly1305" => "CHACHA20_POLY1305",
+        _ => "AUTO",
+    }
+}
+
+fn build_vmess_account(obj: &Map<String, Value>, outbound: bool) -> Result<Value, String> {
+    let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if id.is_empty() {
+        return Err("invalid VMess user (missing id)".into());
+    }
+    let id = normalize_uuid(id)?;
+    let security = obj
+        .get("security")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let experiments = obj
+        .get("experiments")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if outbound && security.is_empty() {
+        // 官方 outbound 允许空 security（落到 AUTO），不报错。
+    }
+    let mut account = Map::new();
+    account.insert("id".into(), json!(id));
+    account.insert(
+        "securitySettings".into(),
+        json!({ "type": vmess_security(&security) }),
+    );
+    if !experiments.is_empty() {
+        account.insert("testsEnabled".into(), json!(experiments));
+    }
+    Ok(typed("xray.proxy.vmess.Account", account))
+}
+
+fn build_vmess_inbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().cloned().unwrap_or_default();
+    strict_keys(
+        &obj,
+        &["users", "clients", "default"],
+        "vmess settings",
+    )?;
+    let mut out = Map::new();
+    if let Some(def) = obj.get("default").and_then(|v| v.as_object()) {
+        let level = def.get("level").and_then(|v| v.as_u64()).unwrap_or(0);
+        if level > 0 {
+            out.insert("default".into(), json!({ "level": level }));
+        }
+    }
+    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+        Some(a) => Some(a),
+        None => obj.get("users").and_then(|v| v.as_array()),
+    };
+    if let Some(list) = users {
+        let mut users_out = Vec::new();
+        for u in list {
+            let uobj = u.as_object().ok_or("invalid VMess user")?;
+            let account = build_vmess_account(uobj, false)?;
+            users_out.push(build_user_message(uobj, account));
+        }
+        if !users_out.is_empty() {
+            out.insert("user".into(), Value::Array(users_out));
+        }
+    }
+    Ok(typed("xray.proxy.vmess.inbound.Config", out))
+}
+
+fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().cloned().unwrap_or_default();
+    strict_keys(
+        &obj,
+        &[
+            "address", "port", "level", "email", "id", "security", "experiments", "vnext",
+        ],
+        "vmess settings",
+    )?;
+    let vnext: Vec<Value> = match obj.get("vnext").and_then(|v| v.as_array()) {
+        Some(list) => list.clone(),
+        None => vec![Value::Object(Map::new())],
+    };
+    if vnext.len() != 1 {
+        return Err("VMess settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VMess outbounds and routing balancer instead".into());
+    }
+    let rec = vnext[0].as_object().cloned().unwrap_or_default();
+    let address = rec
+        .get("address")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj.get("address").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if address.is_empty() {
+        return Err("VMess vnext: \"address\" is not set".into());
+    }
+    let port = rec
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .or_else(|| obj.get("port").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let users = rec.get("users").and_then(|v| v.as_array());
+    let mut user_obj: Map<String, Value> = Map::new();
+    match users {
+        Some(list) => {
+            if list.len() != 1 {
+                return Err("VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead".into());
+            }
+            user_obj = list[0].as_object().cloned().unwrap_or_default();
+        }
+        None => {
+            for key in ["id", "security", "experiments", "level", "email"] {
+                if let Some(v) = obj.get(key) {
+                    user_obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+    }
+    let mut server = Map::new();
+    server.insert("address".into(), json!(address));
+    if port > 0 {
+        server.insert("port".into(), json!(port));
+    }
+    let account = build_vmess_account(&user_obj, true)?;
+    server.insert("user".into(), build_user_message(&user_obj, account));
+    Ok(typed(
+        "xray.proxy.vmess.outbound.Config",
+        {
+            let mut m = Map::new();
+            m.insert("Receiver".into(), Value::Object(server));
+            m
+        },
+    ))
+}
+
+fn cipher_from_string(text: &str) -> &'static str {
+    match text.to_lowercase().as_str() {
+        "aes-128-gcm" | "aead_aes_128_gcm" => "AES_128_GCM",
+        "aes-256-gcm" | "aead_aes_256_gcm" => "AES_256_GCM",
+        "chacha20-poly1305" | "aead_chacha20_poly1305" | "chacha20-ietf-poly1305" => {
+            "CHACHA20_POLY1305"
+        }
+        "xchacha20-poly1305" | "aead_xchacha20_poly1305" | "xchacha20-ietf-poly1305" => {
+            "XCHACHA20_POLY1305"
+        }
+        _ => "UNKNOWN",
+    }
+}
+
+fn is_ss2022_method(text: &str) -> bool {
+    matches!(
+        text.to_lowercase().as_str(),
+        "2022-blake3-aes-128-gcm" | "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305"
+    )
+}
+
+fn ss_network(settings: &Map<String, Value>) -> Vec<Value> {
+    // `NetworkList.Build()`：nil 时返回 `[TCP]`。
+    match settings.get("network") {
+        None => vec![json!("TCP")],
+        Some(v) => build_networks(Some(v)),
+    }
+}
+
+fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().cloned().unwrap_or_default();
+    strict_keys(
+        &obj,
+        &["method", "password", "level", "email", "users", "clients", "network"],
+        "shadowsocks settings",
+    )?;
+    let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let networks = ss_network(&obj);
+    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+        Some(a) => Some(a),
+        None => obj.get("users").and_then(|v| v.as_array()),
+    };
+    if is_ss2022_method(method) {
+        let key = obj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+        let mut out = Map::new();
+        out.insert("method".into(), json!(method.to_lowercase()));
+        if !key.is_empty() {
+            out.insert("key".into(), json!(key));
+        }
+        let has_users = users.map(|u| !u.is_empty()).unwrap_or(false);
+        if !has_users {
+            if let Some(email) = obj.get("email").and_then(|v| v.as_str()) {
+                if !email.is_empty() {
+                    out.insert("email".into(), json!(email));
+                }
+            }
+            if let Some(level) = obj.get("level").and_then(|v| v.as_u64()) {
+                if level > 0 {
+                    out.insert("level".into(), json!(level));
+                }
+            }
+            if !networks.is_empty() {
+                out.insert("network".into(), Value::Array(networks));
+            }
+            return Ok(typed("xray.proxy.shadowsocks_2022.ServerConfig", out));
+        }
+        let mut users_out = Vec::new();
+        for u in users.unwrap_or(&Vec::new()) {
+            let uobj = u.as_object().cloned().unwrap_or_default();
+            if let Some(m) = uobj.get("method").and_then(|v| v.as_str()) {
+                if !m.is_empty() {
+                    return Err(
+                        "shadowsocks 2022 (multi-user): users must have empty method".into(),
+                    );
+                }
+            }
+            if uobj.get("address").is_some() {
+                return Err("shadowsocks 2022 relay 暂未实现".into());
+            }
+            let key = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let account = typed(
+                "xray.proxy.shadowsocks_2022.Account",
+                {
+                    let mut m = Map::new();
+                    m.insert("key".into(), json!(key));
+                    m
+                },
+            );
+            users_out.push(build_user_message(&uobj, account));
+        }
+        if !users_out.is_empty() {
+            out.insert("users".into(), Value::Array(users_out));
+        }
+        if !networks.is_empty() {
+            out.insert("network".into(), Value::Array(networks));
+        }
+        return Ok(typed("xray.proxy.shadowsocks_2022.MultiUserServerConfig", out));
+    }
+    let mut out = Map::new();
+    match users {
+        Some(list) if !list.is_empty() => {
+            let mut users_out = Vec::new();
+            for u in list {
+                let uobj = u.as_object().cloned().unwrap_or_default();
+                let password = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                if password.is_empty() {
+                    return Err("Shadowsocks password is not specified.".into());
+                }
+                let cipher = uobj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let cipher_name = cipher_from_string(cipher);
+                if cipher_name == "UNKNOWN" {
+                    return Err(format!("unsupported cipher method: {cipher}"));
+                }
+                let account = typed(
+                    "xray.proxy.shadowsocks.Account",
+                    {
+                        let mut m = Map::new();
+                        m.insert("password".into(), json!(password));
+                        m.insert("cipherType".into(), json!(cipher_name));
+                        m
+                    },
+                );
+                users_out.push(build_user_message(&uobj, account));
+            }
+            out.insert("users".into(), Value::Array(users_out));
+        }
+        _ => {
+            let password = obj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            if password.is_empty() {
+                return Err("Shadowsocks password is not specified.".into());
+            }
+            let cipher_name = cipher_from_string(method);
+            if cipher_name == "UNKNOWN" {
+                return Err(format!("unknown cipher method: {method}"));
+            }
+            let mut user = Map::new();
+            if let Some(email) = obj.get("email").and_then(|v| v.as_str()) {
+                if !email.is_empty() {
+                    user.insert("email".into(), json!(email));
+                }
+            }
+            if let Some(level) = obj.get("level").and_then(|v| v.as_u64()) {
+                if level > 0 {
+                    user.insert("level".into(), json!(level));
+                }
+            }
+            user.insert(
+                "account".into(),
+                typed(
+                    "xray.proxy.shadowsocks.Account",
+                    {
+                        let mut m = Map::new();
+                        m.insert("password".into(), json!(password));
+                        m.insert("cipherType".into(), json!(cipher_name));
+                        m
+                    },
+                ),
+            );
+            out.insert("users".into(), Value::Array(vec![Value::Object(user)]));
+        }
+    }
+    if !networks.is_empty() {
+        out.insert("network".into(), Value::Array(networks));
+    }
+    Ok(typed("xray.proxy.shadowsocks.ServerConfig", out))
+}
+
+fn build_ss_outbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().cloned().unwrap_or_default();
+    strict_keys(
+        &obj,
+        &[
+            "address", "port", "level", "email", "method", "password", "servers",
+        ],
+        "shadowsocks settings",
+    )?;
+    let servers: Vec<Value> = match obj.get("servers").and_then(|v| v.as_array()) {
+        Some(list) => list.clone(),
+        None => vec![Value::Object(Map::new())],
+    };
+    if servers.len() != 1 {
+        return Err("Shadowsocks settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Shadowsocks outbounds and routing balancer instead".into());
+    }
+    let rec = servers[0].as_object().cloned().unwrap_or_default();
+    let address = rec
+        .get("address")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj.get("address").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if address.is_empty() {
+        return Err("Shadowsocks server address is not set.".into());
+    }
+    let port = rec
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .or_else(|| obj.get("port").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    if port == 0 {
+        return Err("Invalid Shadowsocks port.".into());
+    }
+    let method = rec
+        .get("method")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj.get("method").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let password = rec
+        .get("password")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj.get("password").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if password.is_empty() {
+        return Err("Shadowsocks password is not specified.".into());
+    }
+    if is_ss2022_method(&method) {
+        let mut out = Map::new();
+        out.insert("address".into(), json!(address));
+        out.insert("port".into(), json!(port));
+        out.insert("method".into(), json!(method.to_lowercase()));
+        out.insert("key".into(), json!(password));
+        return Ok(typed("xray.proxy.shadowsocks_2022.ClientConfig", out));
+    }
+    let cipher_name = cipher_from_string(&method);
+    if cipher_name == "UNKNOWN" {
+        return Err(format!("unknown cipher method: {method}"));
+    }
+    let mut server = Map::new();
+    server.insert("address".into(), json!(address));
+    server.insert("port".into(), json!(port));
+    let mut user = Map::new();
+    let level = rec
+        .get("level")
+        .and_then(|v| v.as_u64())
+        .or_else(|| obj.get("level").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    if level > 0 {
+        user.insert("level".into(), json!(level));
+    }
+    let email = rec
+        .get("email")
+        .and_then(|v| v.as_str())
+        .or_else(|| obj.get("email").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    if !email.is_empty() {
+        user.insert("email".into(), json!(email));
+    }
+    user.insert(
+        "account".into(),
+        typed(
+            "xray.proxy.shadowsocks.Account",
+            {
+                let mut m = Map::new();
+                m.insert("password".into(), json!(password));
+                m.insert("cipherType".into(), json!(cipher_name));
+                m
+            },
+        ),
+    );
+    server.insert("user".into(), Value::Object(user));
+    let mut out = Map::new();
+    out.insert("server".into(), Value::Object(server));
+    Ok(typed("xray.proxy.shadowsocks.ClientConfig", out))
+}
+
+fn build_trojan_inbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().cloned().unwrap_or_default();
+    strict_keys(
+        &obj,
+        &["users", "clients", "fallbacks"],
+        "trojan settings",
+    )?;
+    let mut out = Map::new();
+    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+        Some(a) => Some(a),
+        None => obj.get("users").and_then(|v| v.as_array()),
+    };
+    if let Some(list) = users {
+        let mut users_out = Vec::new();
+        for u in list {
+            let uobj = u.as_object().ok_or("trojan user 必须是对象")?;
+            if uobj.get("flow").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+                return Err("Flow for Trojan 已移除".into());
+            }
+            let password = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let account = typed(
+                "xray.proxy.trojan.Account",
+                {
+                    let mut m = Map::new();
+                    if !password.is_empty() {
+                        m.insert("password".into(), json!(password));
+                    }
+                    m
+                },
+            );
+            users_out.push(build_user_message(uobj, account));
+        }
+        if !users_out.is_empty() {
+            out.insert("users".into(), Value::Array(users_out));
+        }
+    }
+    if let Some(fbs) = obj.get("fallbacks").and_then(|v| v.as_array()) {
+        let mut list = Vec::new();
+        for fb in fbs {
+            list.push(build_fallback(fb, "Trojan")?);
+        }
+        if !list.is_empty() {
+            out.insert("fallbacks".into(), Value::Array(list));
+        }
+    }
+    Ok(typed("xray.proxy.trojan.ServerConfig", out))
+}
+
+fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().cloned().unwrap_or_default();
+    strict_keys(
+        &obj,
+        &[
+            "address", "port", "level", "email", "password", "flow", "servers",
+        ],
+        "trojan settings",
+    )?;
+    let servers: Vec<Value> = match obj.get("servers").and_then(|v| v.as_array()) {
+        Some(list) => list.clone(),
+        None => vec![Value::Object(Map::new())],
+    };
+    if servers.len() != 1 {
+        return Err("Trojan settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead".into());
+    }
+    let rec = servers[0].as_object().cloned().unwrap_or_default();
+    let address = rec
+        .get("address")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj.get("address").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if address.is_empty() {
+        return Err("Trojan server address is not set.".into());
+    }
+    let port = rec
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .or_else(|| obj.get("port").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    if port == 0 {
+        return Err("Invalid Trojan port.".into());
+    }
+    if rec
+        .get("flow")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err("Flow for Trojan 已移除".into());
+    }
+    let password = rec
+        .get("password")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj.get("password").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    if password.is_empty() {
+        return Err("Trojan password is not specified.".into());
+    }
+    let mut server = Map::new();
+    server.insert("address".into(), json!(address));
+    server.insert("port".into(), json!(port));
+    let mut user = Map::new();
+    let level = rec
+        .get("level")
+        .and_then(|v| v.as_u64())
+        .or_else(|| obj.get("level").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    if level > 0 {
+        user.insert("level".into(), json!(level));
+    }
+    let email = rec
+        .get("email")
+        .and_then(|v| v.as_str())
+        .or_else(|| obj.get("email").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    if !email.is_empty() {
+        user.insert("email".into(), json!(email));
+    }
+    user.insert(
+        "account".into(),
+        typed(
+            "xray.proxy.trojan.Account",
+            {
+                let mut m = Map::new();
+                m.insert("password".into(), json!(password));
+                m
+            },
+        ),
+    );
+    server.insert("user".into(), Value::Object(user));
+    let mut out = Map::new();
+    out.insert("server".into(), Value::Object(server));
+    Ok(typed("xray.proxy.trojan.ClientConfig", out))
+}
+
 fn build_protocol_settings(
     protocol: &str,
     inbound: bool,
@@ -538,6 +1419,14 @@ fn build_protocol_settings(
     match (inbound, protocol) {
         (true, "socks") => socks_server_settings(settings),
         (false, "socks") => socks_client_settings(settings),
+        (true, "vless") => build_vless_inbound(settings),
+        (false, "vless") => build_vless_outbound(settings),
+        (true, "vmess") => build_vmess_inbound(settings),
+        (false, "vmess") => build_vmess_outbound(settings),
+        (true, "shadowsocks") => build_ss_inbound(settings),
+        (false, "shadowsocks") => build_ss_outbound(settings),
+        (true, "trojan") => build_trojan_inbound(settings),
+        (false, "trojan") => build_trojan_outbound(settings),
         (true, "http") => build_http_server(settings),
         (false, "http") => build_http_client(settings),
         (false, "freedom") => build_freedom(settings),
@@ -1020,6 +1909,7 @@ fn build_router(raw: &Value) -> Result<Value, String> {
 
 fn build_inbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("inbound 必须是对象")?;
+    strict_keys(obj, &["tag", "listen", "port", "protocol", "settings"], "inbound")?;
     let protocol = lower(obj.get("protocol"));
     if protocol.is_empty() {
         return Err("inbound 缺少 protocol".into());
@@ -1057,6 +1947,7 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
 
 fn build_outbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("outbound 必须是对象")?;
+    strict_keys(obj, &["tag", "protocol", "settings"], "outbound")?;
     let protocol = lower(obj.get("protocol"));
     if protocol.is_empty() {
         return Err("outbound 缺少 protocol".into());
