@@ -1,0 +1,16 @@
+{
+  "log": {"loglevel": "warning"},
+  "api": {"tag": "api", "listen": "127.0.0.1:8080", "services": ["StatsService"]},
+  "dns": {"servers": ["127.0.0.1:5353"]},
+  "inbounds": [
+    {"tag": "doko", "listen": "127.0.0.1", "port": 1081, "protocol": "dokodemo-door",
+     "settings": {"address": "127.0.0.1", "port": 9000, "network": "tcp"},
+     "streamSettings": {"sockopt": {"tcpFastOpen": true, "domainStrategy": "UseIP"}}},
+    {"tag": "socks-in", "listen": "127.0.0.1", "port": 1080, "protocol": "socks",
+     "settings": {"auth": "noauth", "udp": true}}
+  ],
+  "outbounds": [
+    {"tag": "lb", "protocol": "loopback", "settings": {"inboundTag": "socks-in"}},
+    {"tag": "direct", "protocol": "freedom", "settings": {}, "mux": {"enabled": true, "concurrency": 8}}
+  ]
+}
