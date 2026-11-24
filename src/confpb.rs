@@ -223,7 +223,7 @@ fn strict_keys(
     ctx: &str,
 ) -> Result<(), String> {
     for (k, v) in obj {
-        if allowed.contains(&k.as_str()) {
+        if allowed.iter().any(|a| a.eq_ignore_ascii_case(k)) {
             continue;
         }
         if v.is_null() {
@@ -1432,6 +1432,8 @@ fn build_protocol_settings(
         (false, "http") => build_http_client(settings),
         (false, "freedom") => build_freedom(settings),
         (false, "blackhole") => build_blackhole(settings),
+        (false, "loopback") => build_loopback(settings),
+        (true, "dokodemo-door") => build_dokodemo(settings),
         _ => Err(format!(
             "protocol {protocol}（{}）暂未实现",
             if inbound { "inbound" } else { "outbound" }
@@ -3196,7 +3198,7 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
         ],
         "streamSettings",
     )?;
-    for key in ["sockopt", "finalmask", "address", "port", "hysteriaSettings", "masqueSettings", "xdriveSettings"] {
+    for key in ["finalmask", "address", "port", "hysteriaSettings", "masqueSettings", "xdriveSettings"] {
         if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
             return Err(format!("streamSettings.{key} 暂未实现"));
         }
@@ -3280,6 +3282,9 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     if !transports.is_empty() {
         out.insert("transportSettings".into(), Value::Array(transports));
     }
+    if let Some(sockopt) = obj.get("sockopt").filter(|v| !v.is_null()) {
+        out.insert("socketSettings".into(), build_sockopt(sockopt)?);
+    }
     if let Some(ty) = security_type {
         out.insert("securityType".into(), json!(ty));
     }
@@ -3287,6 +3292,420 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
         out.insert("securitySettings".into(), Value::Array(security));
     }
     Ok(Value::Object(out))
+}
+
+
+// ---------------------------------------------------------------- api / dns / mux / sockopt / loopback / dokodemo（9-9a）
+
+/// IPOrDomain 在 pbjson 里有专门编码路径，直接给地址字符串即可。
+fn ip_or_domain(text: &str) -> Value {
+    json!(text)
+}
+
+fn build_api(cfg: &Value) -> Result<Value, String> {
+    let obj = cfg.as_object().ok_or("api 必须是对象")?;
+    strict_keys(obj, &["tag", "listen", "services"], "api")?;
+    let tag = obj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+    if tag.is_empty() {
+        return Err("API tag can't be empty.".into());
+    }
+    let mut out = Map::new();
+    out.insert("tag".into(), json!(tag));
+    if let Some(listen) = obj.get("listen").and_then(|v| v.as_str()) {
+        if !listen.is_empty() {
+            out.insert("listen".into(), json!(listen));
+        }
+    }
+    let mut services = Vec::new();
+    for name in string_list(obj.get("services")) {
+        let ty = match name.to_lowercase().as_str() {
+            "reflectionservice" => "xray.app.commander.ReflectionConfig",
+            "statsservice" => "xray.app.stats.command.Config",
+            "loggerservice" => "xray.app.log.command.Config",
+            "routingservice" => "xray.app.router.command.Config",
+            other => {
+                return Err(format!("api.services 里的 {other} 暂未实现"));
+            }
+        };
+        services.push(typed_empty(ty));
+    }
+    if !services.is_empty() {
+        out.insert("service".into(), Value::Array(services));
+    }
+    Ok(typed("xray.app.commander.Config", out))
+}
+
+fn build_dns(cfg: &Value) -> Result<Value, String> {
+    let obj = cfg.as_object().ok_or("dns 必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "servers",
+            "hosts",
+            "clientIp",
+            "tag",
+            "queryStrategy",
+            "disableCache",
+            "serveStale",
+            "serveExpiredTTL",
+            "disableFallback",
+            "disableFallbackIfMatch",
+            "enableParallelQuery",
+            "script",
+            "useSystemHosts",
+        ],
+        "dns",
+    )?;
+    for key in ["hosts", "clientIp", "queryStrategy", "script", "useSystemHosts"] {
+        if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
+            return Err(format!("dns.{key} 暂未实现"));
+        }
+    }
+    let mut out = Map::new();
+    if let Some(servers) = obj.get("servers").filter(|v| !v.is_null()) {
+        let arr = servers.as_array().ok_or("dns.servers 必须是数组")?;
+        let mut list = Vec::new();
+        let mut policy: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        for (i, item) in arr.iter().enumerate() {
+            let text = item
+                .as_str()
+                .ok_or_else(|| format!("dns.servers[{i}] 只支持字符串形式"))?;
+            let key = format!("server={text}");
+            let next = policy.len() as u32 + 1;
+            let id = *policy.entry(key).or_insert(next);
+            let mut ep = Map::new();
+            ep.insert("network".into(), json!("UDP"));
+            ep.insert("address".into(), ip_or_domain(text));
+            let mut ns = Map::new();
+            ns.insert("address".into(), Value::Object(ep));
+            ns.insert("policyID".into(), json!(id));
+            list.push(Value::Object(ns));
+        }
+        if !list.is_empty() {
+            out.insert("nameServer".into(), Value::Array(list));
+        }
+    }
+    for (json_key, proto_key) in [
+        ("tag", "tag"),
+        ("disableCache", "disableCache"),
+        ("serveStale", "serveStale"),
+        ("disableFallback", "disableFallback"),
+        ("disableFallbackIfMatch", "disableFallbackIfMatch"),
+        ("enableParallelQuery", "enableParallelQuery"),
+    ] {
+        match obj.get(json_key) {
+            Some(Value::Bool(true)) => {
+                out.insert(proto_key.into(), json!(true));
+            }
+            Some(Value::String(s)) if !s.is_empty() => {
+                out.insert(proto_key.into(), json!(s));
+            }
+            _ => {}
+        }
+    }
+    if let Some(n) = obj.get("serveExpiredTTL").and_then(|v| v.as_u64()) {
+        if n != 0 {
+            out.insert("serveExpiredTTL".into(), json!(n));
+        }
+    }
+    Ok(typed("xray.app.dns.Config", out))
+}
+
+fn build_mux(cfg: &Value) -> Result<Value, String> {
+    let obj = cfg.as_object().ok_or("mux 必须是对象")?;
+    strict_keys(
+        obj,
+        &["enabled", "concurrency", "xudpConcurrency", "xudpProxyUDP443"],
+        "mux",
+    )?;
+    let mut relay = obj
+        .get("xudpProxyUDP443")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if relay.is_empty() {
+        relay = "reject".to_string();
+    }
+    if !matches!(relay.as_str(), "reject" | "allow" | "skip") {
+        return Err(format!("unknown \"xudpProxyUDP443\": {relay}"));
+    }
+    let mut out = Map::new();
+    if obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out.insert("enabled".into(), json!(true));
+    }
+    if let Some(n) = obj.get("concurrency").and_then(|v| v.as_i64()) {
+        if n != 0 {
+            out.insert("concurrency".into(), json!(n));
+        }
+    }
+    if let Some(n) = obj.get("xudpConcurrency").and_then(|v| v.as_i64()) {
+        if n != 0 {
+            out.insert("xudpConcurrency".into(), json!(n));
+        }
+    }
+    out.insert("xudpProxyUDP443".into(), json!(relay));
+    Ok(typed("xray.app.proxyman.MultiplexingConfig", out))
+}
+
+fn build_sockopt(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("sockopt 必须是对象")?;
+    // tcpKeepAlive 在 26.11.9 的 SocketConfig 里已不存在，官方静默忽略。
+    strict_keys(
+        obj,
+        &[
+            "mark",
+            "tcpFastOpen",
+            "tproxy",
+            "acceptProxyProtocol",
+            "domainStrategy",
+            "dialerProxy",
+            "tcpKeepAliveInterval",
+            "tcpKeepAliveIdle",
+            "tcpCongestion",
+            "tcpWindowClamp",
+            "tcpMaxSeg",
+            "penetrate",
+            "tcpUserTimeout",
+            "v6only",
+            "interface",
+            "tcpMptcp",
+            "customSockopt",
+            "addressPortStrategy",
+            "happyEyeballs",
+            "trustedXForwardedFor",
+            "tcpKeepAlive",
+            "receiveOriginalDestAddress",
+        ],
+        "sockopt",
+    )?;
+    for key in ["customSockopt", "receiveOriginalDestAddress"] {
+        if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
+            return Err(format!("streamSettings.sockopt.{key} 暂未实现"));
+        }
+    }
+    let mut out = Map::new();
+    if let Some(n) = get_ci(obj, "mark").and_then(|v| v.as_i64()) {
+        if n != 0 {
+            out.insert("mark".into(), json!(n));
+        }
+    }
+    let tfo = match get_ci(obj, "tcpFastOpen") {
+        None | Some(Value::Null) => 0i64,
+        Some(Value::Bool(true)) => 256,
+        Some(Value::Bool(false)) => -1,
+        Some(Value::Number(n)) => {
+            let v = n.as_f64().unwrap_or(0.0);
+            (v.min(i32::MAX as f64)) as i64
+        }
+        Some(_) => return Err("tcpFastOpen: only boolean and integer value is acceptable".into()),
+    };
+    if tfo != 0 {
+        out.insert("tfo".into(), json!(tfo));
+    }
+    let tproxy = match lower(get_ci(obj, "tproxy")).as_str() {
+        "tproxy" => "TProxy",
+        "redirect" => "Redirect",
+        _ => "Off",
+    };
+    out.insert("tproxy".into(), json!(tproxy));
+    let strategy = match lower(get_ci(obj, "domainStrategy")).as_str() {
+        "" | "asis" => "AS_IS",
+        "useip" => "USE_IP",
+        "useipv4" => "USE_IP4",
+        "useipv6" => "USE_IP6",
+        "useipv4v6" => "USE_IP46",
+        "useipv6v4" => "USE_IP64",
+        "forceip" => "FORCE_IP",
+        "forceipv4" => "FORCE_IP4",
+        "forceipv6" => "FORCE_IP6",
+        "forceipv4v6" => "FORCE_IP46",
+        "forceipv6v4" => "FORCE_IP64",
+        other => return Err(format!("unsupported domain strategy: {other}")),
+    };
+    out.insert("domainStrategy".into(), json!(strategy));
+    if obj
+        .get("acceptProxyProtocol")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("acceptProxyProtocol".into(), json!(true));
+    }
+    for (json_key, proto_key) in [
+        ("dialerProxy", "dialerProxy"),
+        ("tcpCongestion", "tcpCongestion"),
+        ("interface", "interface"),
+    ] {
+        if let Some(text) = get_ci(obj, json_key).and_then(|v| v.as_str()) {
+            if !text.is_empty() {
+                out.insert(proto_key.into(), json!(text));
+            }
+        }
+    }
+    for (json_key, proto_key) in [
+        ("tcpKeepAliveInterval", "tcpKeepAliveInterval"),
+        ("tcpKeepAliveIdle", "tcpKeepAliveIdle"),
+        ("tcpWindowClamp", "tcpWindowClamp"),
+        ("tcpMaxSeg", "tcpMaxSeg"),
+        ("tcpUserTimeout", "tcpUserTimeout"),
+    ] {
+        if let Some(n) = get_ci(obj, json_key).and_then(|v| v.as_i64()) {
+            if n != 0 {
+                out.insert(proto_key.into(), json!(n));
+            }
+        }
+    }
+    for (json_key, proto_key) in [
+        ("penetrate", "penetrate"),
+        ("v6only", "v6only"),
+        ("tcpMptcp", "tcpMptcp"),
+    ] {
+        if get_ci(obj, json_key).and_then(|v| v.as_bool()).unwrap_or(false) {
+            out.insert(proto_key.into(), json!(true));
+        }
+    }
+    let aps = match lower(get_ci(obj, "addressPortStrategy")).as_str() {
+        "" | "none" => "None",
+        "srvportonly" => "SrvPortOnly",
+        "srvaddressonly" => "SrvAddressOnly",
+        "srvportandaddress" => "SrvPortAndAddress",
+        "txtportonly" => "TxtPortOnly",
+        "txtaddressonly" => "TxtAddressOnly",
+        "txtportandaddress" => "TxtPortAndAddress",
+        other => return Err(format!("unsupported address and port strategy: {other}")),
+    };
+    out.insert("addressPortStrategy".into(), json!(aps));
+    let names = string_list(get_ci(obj, "trustedXForwardedFor"));
+    if !names.is_empty() {
+        out.insert("trustedXForwardedFor".into(), json!(names));
+    }
+    // happyEyeballs 始终非 nil：默认 interleave=1、maxConcurrentTry=4。
+    let mut he = Map::new();
+    let mut v6 = false;
+    let mut interleave = 1u64;
+    let mut max_try = 4u64;
+    let mut delay = 0u64;
+    if let Some(h) = get_ci(obj, "happyEyeballs").filter(|v| !v.is_null()) {
+        let hobj = h.as_object().ok_or("sockopt.happyEyeballs 必须是对象")?;
+        strict_keys(
+            hobj,
+            &["prioritizeIPv6", "tryDelayMs", "interleave", "maxConcurrentTry"],
+            "sockopt.happyEyeballs",
+        )?;
+        v6 = hobj
+            .get("prioritizeIPv6")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Some(n) = get_ci(hobj, "interleave").and_then(|v| v.as_u64()) {
+            interleave = n;
+        }
+        if let Some(n) = get_ci(hobj, "maxConcurrentTry").and_then(|v| v.as_u64()) {
+            max_try = n;
+        }
+        if let Some(n) = get_ci(hobj, "tryDelayMs").and_then(|v| v.as_u64()) {
+            delay = n;
+        }
+    }
+    if v6 {
+        he.insert("prioritizeIpv6".into(), json!(true));
+    }
+    if interleave != 0 {
+        he.insert("interleave".into(), json!(interleave));
+    }
+    if delay != 0 {
+        he.insert("tryDelayMs".into(), json!(delay));
+    }
+    if max_try != 0 {
+        he.insert("maxConcurrentTry".into(), json!(max_try));
+    }
+    out.insert("happyEyeballs".into(), Value::Object(he));
+    Ok(typed("xray.transport.internet.SocketConfig", out))
+}
+
+fn build_loopback(settings: &Value) -> Result<Value, String> {
+    let obj = settings
+        .as_object()
+        .ok_or("loopback settings 必须是对象")?;
+    strict_keys(obj, &["inboundTag", "sniffing"], "loopback settings")?;
+    if obj.get("sniffing").map(|v| !v.is_null()).unwrap_or(false) {
+        return Err("loopback settings.sniffing 暂未实现".into());
+    }
+    let mut out = Map::new();
+    if let Some(tag) = obj.get("inboundTag").and_then(|v| v.as_str()) {
+        if !tag.is_empty() {
+            out.insert("inboundTag".into(), json!(tag));
+        }
+    }
+    Ok(typed("xray.proxy.loopback.Config", out))
+}
+
+fn build_dokodemo(settings: &Value) -> Result<Value, String> {
+    let obj = settings
+        .as_object()
+        .ok_or("dokodemo-door settings 必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "address",
+            "port",
+            "network",
+            "allowedNetwork",
+            "rewriteAddress",
+            "rewritePort",
+            "portMap",
+            "followRedirect",
+            "userLevel",
+        ],
+        "dokodemo-door settings",
+    )?;
+    let mut networks = obj.get("allowedNetwork");
+    if let Some(n) = obj.get("network") {
+        networks = Some(n);
+    }
+    let mut address = obj.get("address").and_then(|v| v.as_str());
+    if let Some(a) = obj.get("rewriteAddress").and_then(|v| v.as_str()) {
+        address = Some(a);
+    }
+    let mut port = obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+    if port == 0 {
+        port = obj.get("rewritePort").and_then(|v| v.as_u64()).unwrap_or(0);
+    }
+    let mut out = Map::new();
+    let allowed = build_networks(networks);
+    if !allowed.is_empty() {
+        out.insert("allowedNetworks".into(), Value::Array(allowed));
+    }
+    if let Some(a) = address {
+        out.insert("rewriteAddress".into(), ip_or_domain(a));
+    }
+    if port != 0 {
+        out.insert("rewritePort".into(), json!(port));
+    }
+    if let Some(pm) = obj.get("portMap").filter(|v| !v.is_null()) {
+        let pmap = string_map(Some(pm), "dokodemo-door settings.portMap")?;
+        for (k, v) in &pmap {
+            let text = v.as_str().unwrap_or("");
+            if split_host_port(text).is_none() {
+                return Err(format!("invalid portMap: {text}"));
+            }
+            let _ = k;
+        }
+        if !pmap.is_empty() {
+            out.insert("portMap".into(), Value::Object(pmap));
+        }
+    }
+    if obj
+        .get("followRedirect")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("followRedirect".into(), json!(true));
+    }
+    if let Some(n) = obj.get("userLevel").and_then(|v| v.as_u64()) {
+        if n != 0 {
+            out.insert("userLevel".into(), json!(n));
+        }
+    }
+    Ok(typed("xray.proxy.dokodemo.Config", out))
 }
 
 fn build_inbound(raw: &Value) -> Result<Value, String> {
@@ -3339,7 +3758,7 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("outbound 必须是对象")?;
     strict_keys(
         obj,
-        &["tag", "protocol", "settings", "streamSettings"],
+        &["tag", "protocol", "settings", "streamSettings", "mux"],
         "outbound",
     )?;
     let protocol = lower(obj.get("protocol"));
@@ -3350,6 +3769,9 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
     if let Some(ss) = obj.get("streamSettings").filter(|v| !v.is_null()) {
         let stream = build_stream_settings(ss)?;
         sender.insert("streamSettings".into(), stream);
+    }
+    if let Some(mux) = obj.get("mux").filter(|v| !v.is_null()) {
+        sender.insert("multiplexSettings".into(), build_mux(mux)?);
     }
     let empty = Value::Object(Map::new());
     let settings = obj.get("settings").unwrap_or(&empty);
@@ -3371,7 +3793,7 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
 /// 复刻 `infra/conf.Config.Build()` 的主干（暂只覆盖 log + inbounds + outbounds）。
 pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
     let obj = cfg.as_object().ok_or("配置根必须是对象")?;
-    for key in ["api", "metrics", "stats", "dns", "policy", "transport", "reverse", "fakeDns", "observatory", "burstObservatory", "version", "geodata", "env"] {
+    for key in ["metrics", "stats", "policy", "transport", "reverse", "fakeDns", "observatory", "burstObservatory", "version", "geodata", "env"] {
         if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
             return Err(format!("配置段 {key} 暂未实现"));
         }
@@ -3381,11 +3803,17 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
         typed_empty("xray.app.dispatcher.Config"),
         typed_empty("xray.app.proxyman.OutboundConfig"),
     ];
+    if let Some(api) = obj.get("api").filter(|v| !v.is_null()) {
+        app.push(build_api(api)?);
+    }
     let log = build_log(obj.get("log"))?;
     app.insert(0, log);
     // routing 在 log 之后、InboundConfig 之前（Build 的 append 顺序）。
     if let Some(routing) = obj.get("routing") {
         app.push(build_router(routing)?);
+    }
+    if let Some(dns) = obj.get("dns").filter(|v| !v.is_null()) {
+        app.push(build_dns(dns)?);
     }
     app.push(typed_empty("xray.app.proxyman.InboundConfig"));
 
@@ -3457,8 +3885,19 @@ mod tests {
     }
 
     #[test]
+    fn misc_sections_match_official_bytes() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/misc.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CoEBCgRkb2tvEksKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEicKCAoGCLkIELkIEgYKBH8AAAEaEyoDdGNwMgwQgAJAAbIBBBABIAQaLAoaeHJheS5wcm94eS5kb2tvZGVtby5Db25maWcSDgoGCgR/AAABEKhGOgECCmcKCHNvY2tzLWluEjYKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEhIKCAoGCLgIELgIEgYKBH8AAAEaIwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSAiABElAKAmxiEiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxooChp4cmF5LnByb3h5Lmxvb3BiYWNrLkNvbmZpZxIKCghzb2Nrcy1pbhJXCgZkaXJlY3QSMAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnEg4iDAgBEAgiBnJlamVjdBobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyJTChl4cmF5LmFwcC5jb21tYW5kZXIuQ29uZmlnEjYKA2FwaRIfCh14cmF5LmFwcC5zdGF0cy5jb21tYW5kLkNvbmZpZxoOMTI3LjAuMC4xOjgwODAiMgoTeHJheS5hcHAuZG5zLkNvbmZpZxIbKhkKFAgDEhASDjEyNy4wLjAuMTo1MzUziAEBIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
     fn unimplemented_sections_are_explicit_errors() {
-        let cfg: Value = serde_json::from_str(r#"{"dns": {"servers": ["8.8.8.8"]}}"#).unwrap();
+        let cfg: Value = serde_json::from_str(r#"{"policy": {}}"#).unwrap();
         assert!(build_config(&cfg).is_err());
     }
 }
