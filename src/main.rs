@@ -1,6 +1,7 @@
 mod cert;
 mod cmdhelp;
 mod config;
+mod tls_tools;
 mod gencmd;
 mod socks;
 mod tls13;
@@ -391,6 +392,8 @@ enum Command {
     VlessEnc,
     /// `base64 <encode|decode> ...`
     Base64(Vec<String>),
+    /// `tls <cert|hash|ping|ech> ...`
+    Tls(Vec<String>),
 }
 
 /// 生成器命令共用参数：官方只认 `-i`（`-i=值` 亦可）与 `--std-encoding`。
@@ -544,7 +547,8 @@ fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
     match first.as_str() {
         "version" | "-version" | "--version" => Ok(Command::Version),
         "help" | "-h" | "--help" | "-help" => Ok(Command::Help(argv[1..].to_vec())),
-        "convert" | "tls" => Ok(Command::Unimplemented(first.clone())),
+        "convert" => Ok(Command::Unimplemented(first.clone())),
+        "tls" => Ok(Command::Tls(argv[1..].to_vec())),
         "api" => parse_api_flags(&argv[1..]),
         "run" => parse_run_flags(&argv[1..], false),
         "uuid" => Ok(Command::Uuid(parse_gen_flags(&argv[1..], false)?.0)),
@@ -846,6 +850,12 @@ async fn main() {
         Command::MlKem768(input) => println!("{}", gencmd::cmd_mlkem768(&input)),
         Command::MlDsa65(input) => println!("{}", gencmd::cmd_mldsa65(&input)),
         Command::VlessEnc => println!("{}", gencmd::cmd_vlessenc()),
+        Command::Tls(args) => {
+            if let Err(e) = tls_tools::run_cli(&args) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         Command::Base64(args) => {
             if let Err(e) = gencmd::run_base64_cli(&args) {
                 eprintln!("{e}");
