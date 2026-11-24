@@ -385,7 +385,7 @@ fn decode_one(def: &FieldDef, raw: &Raw, inject: bool) -> Option<Value> {
     }
 }
 
-fn decode_message(type_name: &str, buf: &[u8], inject: bool) -> Option<Value> {
+pub(crate) fn decode_message(type_name: &str, buf: &[u8], inject: bool) -> Option<Value> {
     let schema = Schema::get();
     let fields = read_fields(buf)?;
 
@@ -546,6 +546,390 @@ pub fn dump_typed_message(type_name: &str, value: &[u8], inject: bool) -> Option
     Some(v)
 }
 
+// ---------------------------------------------------------------- pb 编码（JSON → wire）
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn put_tag(out: &mut Vec<u8>, num: i32, wt: u8) {
+    put_varint(out, ((num as u64) << 3) | (wt as u64));
+}
+
+fn put_len_field(out: &mut Vec<u8>, num: i32, body: &[u8]) {
+    put_tag(out, num, 2);
+    put_varint(out, body.len() as u64);
+    out.extend_from_slice(body);
+}
+
+fn put_varint_field(out: &mut Vec<u8>, num: i32, v: u64) {
+    put_tag(out, num, 0);
+    put_varint(out, v);
+}
+
+fn zigzag_encode(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+fn number_i64(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_u64().map(|u| u as i64).or_else(|| {
+            v.as_f64()
+                .and_then(|f| if f.fract() == 0.0 { Some(f as i64) } else { None })
+        })
+    })
+}
+
+fn enum_number(type_name: &str, v: &Value) -> Option<i64> {
+    if let Some(n) = number_i64(v) {
+        return Some(n);
+    }
+    let name = v.as_str()?;
+    let vals = Schema::get().enums.get(type_name)?;
+    vals.iter().find(|(_, n)| n == &name).map(|(k, _)| *k)
+}
+
+fn encode_scalar(out: &mut Vec<u8>, num: i32, def: &FieldDef, v: &Value) -> Result<bool, String> {
+    match def.kind.as_str() {
+        "message" => {
+            let ty = def.ty.as_deref().ok_or("missing message type")?;
+            let body = encode_message(ty, v)?;
+            put_len_field(out, num, &body);
+            Ok(true)
+        }
+        "string" => {
+            let text = v.as_str().ok_or("string field expects string")?;
+            if text.is_empty() {
+                return Ok(false);
+            }
+            put_len_field(out, num, text.as_bytes());
+            Ok(true)
+        }
+        "bytes" => {
+            let arr = v.as_array().ok_or("bytes field expects number array")?;
+            if arr.is_empty() {
+                return Ok(false);
+            }
+            let bytes: Vec<u8> = arr
+                .iter()
+                .map(|x| x.as_u64().unwrap_or(0) as u8)
+                .collect();
+            put_len_field(out, num, &bytes);
+            Ok(true)
+        }
+        "bool" => {
+            let b = v.as_bool().unwrap_or(false);
+            if !b {
+                return Ok(false);
+            }
+            put_varint_field(out, num, 1);
+            Ok(true)
+        }
+        "enum" => {
+            let ty = def.ty.as_deref().unwrap_or("");
+            let n = enum_number(ty, v).unwrap_or(0);
+            if n == 0 {
+                return Ok(false);
+            }
+            put_varint_field(out, num, n as u64);
+            Ok(true)
+        }
+        "sint32" | "sint64" => {
+            let n = number_i64(v).unwrap_or(0);
+            if n == 0 {
+                return Ok(false);
+            }
+            put_varint_field(out, num, zigzag_encode(n));
+            Ok(true)
+        }
+        "fixed32" | "sfixed32" => {
+            let n = number_i64(v).unwrap_or(0);
+            if n == 0 {
+                return Ok(false);
+            }
+            put_tag(out, num, 5);
+            out.extend_from_slice(&(n as u32).to_le_bytes());
+            Ok(true)
+        }
+        "fixed64" | "sfixed64" => {
+            let n = number_i64(v).unwrap_or(0);
+            if n == 0 {
+                return Ok(false);
+            }
+            put_tag(out, num, 1);
+            out.extend_from_slice(&(n as u64).to_le_bytes());
+            Ok(true)
+        }
+        "float" => {
+            let f = v.as_f64().unwrap_or(0.0) as f32;
+            if f == 0.0 {
+                return Ok(false);
+            }
+            put_tag(out, num, 5);
+            out.extend_from_slice(&f.to_bits().to_le_bytes());
+            Ok(true)
+        }
+        "double" => {
+            let f = v.as_f64().unwrap_or(0.0);
+            if f == 0.0 {
+                return Ok(false);
+            }
+            put_tag(out, num, 1);
+            out.extend_from_slice(&f.to_bits().to_le_bytes());
+            Ok(true)
+        }
+        "int32" => {
+            let n = number_i64(v).unwrap_or(0) as i32;
+            if n == 0 {
+                return Ok(false);
+            }
+            put_varint_field(out, num, n as i64 as u64);
+            Ok(true)
+        }
+        "int64" => {
+            let n = number_i64(v).unwrap_or(0);
+            if n == 0 {
+                return Ok(false);
+            }
+            put_varint_field(out, num, n as u64);
+            Ok(true)
+        }
+        "uint32" | "uint64" => {
+            let n = v.as_u64().or_else(|| number_i64(v).map(|x| x as u64)).unwrap_or(0);
+            if n == 0 {
+                return Ok(false);
+            }
+            put_varint_field(out, num, n);
+            Ok(true)
+        }
+        other => Err(format!("unsupported kind {other}")),
+    }
+}
+
+fn encode_map(out: &mut Vec<u8>, num: i32, def: &FieldDef, v: &Value) -> Result<(), String> {
+    let obj = match v.as_object() {
+        Some(o) => o,
+        None => return Ok(()),
+    };
+    for (k, val) in obj {
+        let mut entry = Vec::new();
+        // key：字符串键走 bytes，数字键走 varint。
+        if let Ok(n) = k.parse::<u64>() {
+            put_varint_field(&mut entry, 1, n);
+        } else {
+            put_len_field(&mut entry, 1, k.as_bytes());
+        }
+        let mut fake = FieldDef {
+            json: String::new(),
+            kind: def.map_value.clone(),
+            repeated: false,
+            ty: def.map_type.clone(),
+            is_map: false,
+            map_value: String::new(),
+            map_type: None,
+            oneof_group: None,
+            go_name: String::new(),
+            wrap_name: String::new(),
+        };
+        encode_scalar(&mut entry, 2, &mut fake, val)?;
+        put_len_field(out, num, &entry);
+    }
+    Ok(())
+}
+
+fn ip_or_domain_body(v: &Value) -> Result<Vec<u8>, String> {
+    let text = v.as_str().ok_or("IPOrDomain expects string")?;
+    let mut out = Vec::new();
+    if let Ok(ip) = text.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(a) => put_len_field(&mut out, 1, &a.octets()),
+            std::net::IpAddr::V6(a) => put_len_field(&mut out, 1, &a.octets()),
+        }
+    } else {
+        put_len_field(&mut out, 2, text.as_bytes());
+    }
+    Ok(out)
+}
+
+fn port_list_body(v: &Value) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let ranges: Vec<(u64, u64)> = match v {
+        Value::Number(n) => {
+            let p = n.as_u64().unwrap_or(0);
+            vec![(p, p)]
+        }
+        Value::String(text) => {
+            let mut list = Vec::new();
+            for part in text.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                match part.split_once('-') {
+                    Some((a, b)) => list.push((a.parse().unwrap_or(0), b.parse().unwrap_or(0))),
+                    None => {
+                        let p: u64 = part.parse().unwrap_or(0);
+                        list.push((p, p));
+                    }
+                }
+            }
+            list
+        }
+        Value::Array(arr) => {
+            let mut list = Vec::new();
+            for item in arr {
+                match item {
+                    Value::Number(n) => {
+                        let p = n.as_u64().unwrap_or(0);
+                        list.push((p, p));
+                    }
+                    Value::String(text) => match text.split_once('-') {
+                        Some((a, b)) => list.push((a.parse().unwrap_or(0), b.parse().unwrap_or(0))),
+                        None => {
+                            let p: u64 = text.parse().unwrap_or(0);
+                            list.push((p, p));
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            list
+        }
+        _ => return Ok(out),
+    };
+    for (from, to) in ranges {
+        let mut range = Vec::new();
+        if from != 0 {
+            put_varint_field(&mut range, 1, from);
+        }
+        if to != 0 {
+            put_varint_field(&mut range, 2, to);
+        }
+        put_len_field(&mut out, 1, &range);
+    }
+    Ok(out)
+}
+
+/// 把「proto json 名 + 值」的对象编码成 protobuf 字节；`TypedMessage` 用 `_TypedMessage_` 标记内层类型。
+pub fn encode_message(type_name: &str, value: &Value) -> Result<Vec<u8>, String> {
+    match type_name {
+        "xray.common.serial.TypedMessage" => {
+            let obj = value.as_object().ok_or("TypedMessage expects object")?;
+            let inner = obj
+                .get("_TypedMessage_")
+                .and_then(|v| v.as_str())
+                .ok_or("TypedMessage 缺少 _TypedMessage_")?
+                .to_string();
+            let mut inner_obj = Map::new();
+            for (k, v) in obj {
+                if k != "_TypedMessage_" {
+                    inner_obj.insert(k.clone(), v.clone());
+                }
+            }
+            let body = encode_message(&inner, &Value::Object(inner_obj))?;
+            let mut out = Vec::new();
+            put_len_field(&mut out, 1, inner.as_bytes());
+            // 空消息不写 value（对应 protobuf-go 对空 bytes 的省略）。
+            if !body.is_empty() {
+                put_len_field(&mut out, 2, &body);
+            }
+            return Ok(out);
+        }
+        "xray.common.net.IPOrDomain" => return ip_or_domain_body(value),
+        "xray.common.net.PortList" => return port_list_body(value),
+        _ => {}
+    }
+
+    let obj = match value.as_object() {
+        Some(o) => o,
+        None => return Ok(Vec::new()),
+    };
+    let defs = match Schema::get().messages.get(type_name) {
+        Some(d) => d,
+        None => return Err(format!("未知 message 类型 {type_name}")),
+    };
+    let mut entries: Vec<(i32, &FieldDef)> = defs.iter().map(|(k, v)| (*k, v)).collect();
+    entries.sort_by_key(|(n, _)| *n);
+
+    let mut out = Vec::new();
+    for (num, def) in entries {
+        let Some(v) = obj.get(&def.json) else {
+            continue;
+        };
+        if v.is_null() {
+            continue;
+        }
+        if def.is_map {
+            encode_map(&mut out, num, def, v)?;
+            continue;
+        }
+        if def.repeated {
+            let Some(arr) = v.as_array() else {
+                continue;
+            };
+            if arr.is_empty() {
+                continue;
+            }
+            // proto3 标量 repeated 默认 packed 编码。
+            if def.kind != "string" && def.kind != "bytes" && def.kind != "message" {
+                let mut packed = Vec::new();
+                for item in arr {
+                    encode_packed_elem(&mut packed, def, item)?;
+                }
+                put_len_field(&mut out, num, &packed);
+                continue;
+            }
+            for item in arr {
+                encode_scalar(&mut out, num, def, item)?;
+            }
+            continue;
+        }
+        encode_scalar(&mut out, num, def, v)?;
+    }
+    Ok(out)
+}
+
+fn encode_packed_elem(out: &mut Vec<u8>, def: &FieldDef, v: &Value) -> Result<(), String> {
+    match def.kind.as_str() {
+        "sint32" | "sint64" => {
+            put_varint(out, zigzag_encode(number_i64(v).unwrap_or(0)));
+        }
+        "fixed32" | "sfixed32" => {
+            out.extend_from_slice(&(number_i64(v).unwrap_or(0) as u32).to_le_bytes());
+        }
+        "fixed64" | "sfixed64" => {
+            out.extend_from_slice(&(number_i64(v).unwrap_or(0) as u64).to_le_bytes());
+        }
+        "float" => {
+            out.extend_from_slice(&(v.as_f64().unwrap_or(0.0) as f32).to_bits().to_le_bytes());
+        }
+        "double" => {
+            out.extend_from_slice(&v.as_f64().unwrap_or(0.0).to_bits().to_le_bytes());
+        }
+        "enum" => {
+            let n = enum_number(def.ty.as_deref().unwrap_or(""), v).unwrap_or(0);
+            put_varint(out, n as u64);
+        }
+        "bool" => put_varint(out, if v.as_bool().unwrap_or(false) { 1 } else { 0 }),
+        "int32" | "int64" => {
+            put_varint(out, number_i64(v).unwrap_or(0) as u64);
+        }
+        "uint32" | "uint64" => {
+            put_varint(out, v.as_u64().unwrap_or(0));
+        }
+        other => return Err(format!("unsupported packed kind {other}")),
+    }
+    Ok(())
+}
+
 /// 4 空格缩进、不转义 HTML 的序列化（对应 Go `json.Encoder` + `SetIndent("", "    ")`）。
 pub fn to_json_string(value: &Value) -> String {
     let mut buf = Vec::new();
@@ -593,13 +977,13 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
             Some((f, v)) => (f, Some(v.to_string())),
             None => (a, None),
         };
-        match flag {
-            "-t" | "--type" => inject = match inline {
+        match flag.trim_start_matches('-') {
+            "t" | "type" if flag.starts_with('-') => inject = match inline {
                 Some(v) => matches!(v.as_str(), "true" | "1" | ""),
                 None => true,
             },
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(format!("flag provided but not defined: {other}"))
+            _ if flag.starts_with('-') && flag.len() > 1 => {
+                return Err(format!("flag provided but not defined: {flag}"))
             }
             _ => positional.push(a.to_string()),
         }
@@ -643,7 +1027,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "json" => run_convert_json(&args[1..]),
-        "pb" => Err("rxray: convert pb is not implemented yet (official 26.11.9 ships it)".to_string()),
+        "pb" => run_convert_pb(&args[1..]),
         other => Err(format!("convert: unknown command {other}")),
     }
 }
@@ -708,4 +1092,126 @@ mod tests {
     fn unknown_type_fails_like_official() {
         assert!(dump_typed_message("xray.foo.Bar", &[0x0a, 0x01, 0x61], false).is_none());
     }
+}
+
+fn flag_value(
+    argv: &[String],
+    i: &mut usize,
+    inline: Option<String>,
+    flag: &str,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    *i += 1;
+    argv.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("flag needs an argument: {flag}"))
+}
+
+fn format_of(path: &str) -> &'static str {
+    match path.rsplit_once('.').map(|(_, e)| e.to_lowercase()) {
+        Some(ext) => match ext.as_str() {
+            "pb" | "protobuf" => "protobuf",
+            "yaml" | "yml" => "yaml",
+            "toml" => "toml",
+            "json" | "jsonc" => "json",
+            _ => "",
+        },
+        None => "",
+    }
+}
+
+fn merge_configs(base: &mut Value, next: &Value) {
+    let (Some(b), Some(n)) = (base.as_object_mut(), next.as_object()) else {
+        return;
+    };
+    for (k, v) in n {
+        if k == "inbounds" || k == "outbounds" {
+            // 官方 Override 对这两段是追加。
+            if let (Some(arr), Some(add)) = (b.get_mut(k).and_then(|x| x.as_array_mut()), v.as_array()) {
+                arr.extend(add.iter().cloned());
+                continue;
+            }
+        }
+        b.insert(k.clone(), v.clone());
+    }
+}
+
+fn run_convert_pb(args: &[String]) -> Result<(), String> {
+    let mut outpbfile = String::new();
+    let mut debug = false;
+    let mut inject = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_string())),
+            None => (a, None),
+        };
+        match flag.trim_start_matches('-') {
+            "o" | "outpbfile" if flag.starts_with('-') => {
+                outpbfile = flag_value(args, &mut i, inline, flag)?
+            }
+            "d" | "debug" if flag.starts_with('-') => debug = true,
+            "t" | "type" if flag.starts_with('-') => inject = true,
+            _ if flag.starts_with('-') && flag.len() > 1 => {
+                return Err(format!("flag provided but not defined: {flag}"))
+            }
+            _ => positional.push(a.to_string()),
+        }
+        i += 1;
+    }
+
+    if !outpbfile.is_empty() {
+        match format_of(&outpbfile) {
+            "protobuf" | "" => println!("Output ProtoBuf file is  {outpbfile}"),
+            _ => return Err("-outpbfile followed by a possible original config.".to_string()),
+        }
+    } else if !debug {
+        return Err("-outpbfile not specified".to_string());
+    }
+    if positional.is_empty() {
+        return Err("invalid config list length: 0".to_string());
+    }
+
+    let has_pb = positional.iter().any(|p| format_of(p) == "protobuf");
+    let bytes: Vec<u8>;
+    if has_pb {
+        if positional.len() != 1 {
+            return Err("Only one protobuf config file is allowed".to_string());
+        }
+        bytes = read_input(&positional[0])?;
+    } else {
+        let mut merged: Option<Value> = None;
+        for path in &positional {
+            if format_of(path) != "json" && format_of(path) != "" {
+                return Err(format!("配置文件格式暂不支持（仅 JSON）：{path}"));
+            }
+            let raw = read_input(path)?;
+            let parsed: Value = serde_json::from_slice(&raw)
+                .map_err(|e| format!("failed to load config: {}", go_json_error(&e)))?;
+            match &mut merged {
+                None => merged = Some(parsed),
+                Some(base) => merge_configs(base, &parsed),
+            }
+        }
+        let cfg = merged.unwrap_or(Value::Object(Map::new()));
+        bytes = super::confpb::build_config(&cfg)?;
+    }
+
+    if debug {
+        // 官方对 *core.Config 直接走反射 dump，不会给顶层注入 _TypedMessage_。
+        match decode_message("xray.core.Config", &bytes, inject) {
+            Some(v) => {
+                println!("{}\n", to_json_string(&v));
+                return Ok(());
+            }
+            None => return Err("failed to marshal proto config to json.".to_string()),
+        }
+    }
+    std::fs::write(&outpbfile, &bytes)
+        .map_err(|e| format!("failed to create proto file: {e}"))?;
+    Ok(())
 }
