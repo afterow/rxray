@@ -3754,17 +3754,73 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+
+fn strategy_by_name(name: &str) -> i64 {
+    match name {
+        "USE_IP" => 1,
+        "USE_IP4" => 2,
+        "USE_IP6" => 3,
+        "USE_IP46" => 4,
+        "USE_IP64" => 5,
+        "FORCE_IP" => 6,
+        "FORCE_IP4" => 7,
+        "FORCE_IP6" => 8,
+        "FORCE_IP46" => 9,
+        "FORCE_IP64" => 10,
+        _ => 0,
+    }
+}
+
+fn strategy_name_of(num: i64) -> &'static str {
+    match num {
+        1 => "USE_IP",
+        2 => "USE_IP4",
+        3 => "USE_IP6",
+        4 => "USE_IP46",
+        5 => "USE_IP64",
+        6 => "FORCE_IP",
+        7 => "FORCE_IP4",
+        8 => "FORCE_IP6",
+        9 => "FORCE_IP46",
+        10 => "FORCE_IP64",
+        _ => "AS_IS",
+    }
+}
+
+/// outbound.targetStrategy → 枚举号（官方 xray.go 的 switch，大小写不敏感）
+fn strategy_number(text: &str) -> Result<i64, String> {
+    match text {
+        "" | "asis" => Ok(0),
+        "useip" => Ok(1),
+        "useipv4" => Ok(2),
+        "useipv6" => Ok(3),
+        "useipv4v6" => Ok(4),
+        "useipv6v4" => Ok(5),
+        "forceip" => Ok(6),
+        "forceipv4" => Ok(7),
+        "forceipv6" => Ok(8),
+        "forceipv4v6" => Ok(9),
+        "forceipv6v4" => Ok(10),
+        other => Err(format!("unsupported target domain strategy: {other}")),
+    }
+}
+
 fn build_outbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("outbound 必须是对象")?;
     strict_keys(
         obj,
-        &["tag", "protocol", "settings", "streamSettings", "mux"],
+        &["tag", "protocol", "settings", "streamSettings", "mux", "targetStrategy", "sendThrough"],
         "outbound",
     )?;
+    if let Some(v) = obj.get("sendThrough").filter(|v| !v.is_null()) {
+        let _ = v;
+        return Err("outbound \"sendThrough\" 暂未实现".to_string());
+    }
     let protocol = lower(obj.get("protocol"));
     if protocol.is_empty() {
         return Err("outbound 缺少 protocol".into());
     }
+    let target_num = strategy_number(&lower(obj.get("targetStrategy")))?;
     let mut sender = Map::new();
     if let Some(ss) = obj.get("streamSettings").filter(|v| !v.is_null()) {
         let stream = build_stream_settings(ss)?;
@@ -3776,6 +3832,47 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
     let empty = Value::Object(Map::new());
     let settings = obj.get("settings").unwrap_or(&empty);
     let proxy = build_protocol_settings(&protocol, false, settings)?;
+
+    // freedom：targetStrategy / freedom.domainStrategy 迁移到 sockopt.domainStrategy（官方 xray.go）
+    let mut strategy = 0i64;
+    if protocol == "freedom" {
+        let aps = sender
+            .get("streamSettings")
+            .and_then(|v| v.get("socketSettings"))
+            .and_then(|v| v.get("addressPortStrategy"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        if aps != 0 {
+            return Err("freedom outbound does not support \"sockopt.addressPortStrategy\"".to_string());
+        }
+        if target_num != 0 {
+            strategy = target_num;
+        } else if let Some(name) = proxy.get("domainStrategy").and_then(|v| v.as_str()) {
+            strategy = strategy_by_name(name);
+        }
+    } else if target_num != 0 {
+        sender.insert("targetStrategy".into(), json!(strategy_name_of(target_num)));
+    }
+    if strategy != 0 {
+        let entry = sender
+            .entry("streamSettings".to_string())
+            .or_insert_with(|| typed("xray.transport.internet.StreamConfig", Map::new()));
+        if let Some(st) = entry.as_object_mut() {
+            match st.get_mut("socketSettings").and_then(|v| v.as_object_mut()) {
+                Some(sv) => {
+                    sv.insert("domainStrategy".into(), json!(strategy_name_of(strategy)));
+                }
+                None => {
+                    let mut sock = Map::new();
+                    sock.insert("domainStrategy".into(), json!(strategy_name_of(strategy)));
+                    st.insert(
+                        "socketSettings".into(),
+                        typed("xray.transport.internet.SocketConfig", sock),
+                    );
+                }
+            }
+        }
+    }
     let mut out = Map::new();
     if let Some(tag) = obj.get("tag").and_then(|v| v.as_str()) {
         if !tag.is_empty() {
@@ -3793,9 +3890,19 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
 /// 复刻 `infra/conf.Config.Build()` 的主干（暂只覆盖 log + inbounds + outbounds）。
 pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
     let obj = cfg.as_object().ok_or("配置根必须是对象")?;
-    for key in ["metrics", "stats", "policy", "transport", "reverse", "fakeDns", "observatory", "burstObservatory", "version", "geodata", "env"] {
+    for key in ["metrics", "stats", "policy", "transport", "reverse", "fakeDns", "observatory", "burstObservatory", "version", "geodata"] {
         if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
             return Err(format!("配置段 {key} 暂未实现"));
+        }
+    }
+    // env：Build 最开始就把键值写进进程环境（官方 os.Setenv）。
+    if let Some(v) = obj.get("env").filter(|v| !v.is_null()) {
+        let env = v.as_object().ok_or("failed to apply environment configuration: env must be an object")?;
+        for (k, val) in env {
+            let text = val.as_str().ok_or_else(|| {
+                format!("failed to apply environment configuration: env value for {k} must be string")
+            })?;
+            std::env::set_var(k, text);
         }
     }
 
@@ -3891,6 +3998,25 @@ mod tests {
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CoEBCgRkb2tvEksKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEicKCAoGCLkIELkIEgYKBH8AAAEaEyoDdGNwMgwQgAJAAbIBBBABIAQaLAoaeHJheS5wcm94eS5kb2tvZGVtby5Db25maWcSDgoGCgR/AAABEKhGOgECCmcKCHNvY2tzLWluEjYKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEhIKCAoGCLgIELgIEgYKBH8AAAEaIwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSAiABElAKAmxiEiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxooChp4cmF5LnByb3h5Lmxvb3BiYWNrLkNvbmZpZxIKCghzb2Nrcy1pbhJXCgZkaXJlY3QSMAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnEg4iDAgBEAgiBnJlamVjdBobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyJTChl4cmF5LmFwcC5jb21tYW5kZXIuQ29uZmlnEjYKA2FwaRIfCh14cmF5LmFwcC5zdGF0cy5jb21tYW5kLkNvbmZpZxoOMTI3LjAuMC4xOjgwODAiMgoTeHJheS5hcHAuZG5zLkNvbmZpZxIbKhkKFAgDEhASDjEyNy4wLjAuMTo1MzUziAEBIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+
+    #[test]
+    fn multi_file_override_matches_official_bytes() {
+        let base: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/multi-base.json")).unwrap();
+        let mid: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/multi-mid.json")).unwrap();
+        let tail: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/multi-tail-extra.json")).unwrap();
+        let mut merged = base;
+        crate::configfmt::override_config(&mut merged, &mid, "multi-mid.json");
+        crate::configfmt::override_config(&mut merged, &tail, "multi-tail-extra.json");
+        let bytes = build_config(&merged).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("ClQKAWESLgogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSCgoICgYI6QcQ6QcaHwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcKXQoBYhIuCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxIKCggKBgjSDxDSDxooChx4cmF5LnByb3h5Lmh0dHAuU2VydmVyQ29uZmlnEggSBgoBdRIBcBJCCgF6EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnEk4KAXgSKAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnEgYSBDICQAEaHwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZxICCAESRAoBeRIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaHQobeHJheS5wcm94eS5ibGFja2hvbGUuQ29uZmlnEkQKAXcSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGh0KG3hyYXkucHJveHkuYmxhY2tob2xlLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciHwoWeHJheS5hcHAucm91dGVyLkNvbmZpZxIFEgMKAXgiIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
             .unwrap();
         assert_eq!(bytes, expected);
     }

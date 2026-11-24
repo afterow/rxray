@@ -1,0 +1,980 @@
+//! 配置文件格式支持：JSONC 注释剥离、YAML → JSON、TOML → JSON，以及多文件 Override 语义。
+//! 对应官方 `core.GetFormat` / `infra/conf/serial/{loader,builder}.go` / `infra/conf/json/reader.go`。
+
+use serde_json::{Map, Value};
+
+use crate::pbjson::{format_of, read_input};
+
+// ---------------------------------------------------------------- JSONC
+
+#[derive(Clone, Copy, PartialEq)]
+enum JsonState {
+    Content,
+    Escape,
+    DoubleQuote,
+    DoubleQuoteEscape,
+    SingleQuote,
+    SingleQuoteEscape,
+    Comment,
+    Slash,
+    MultilineComment,
+    MultilineCommentStar,
+}
+
+/// 复刻 `infra/conf/json.Reader`：剥离 Java/Python 风格注释，保留字符串内容。
+pub fn strip_json_comments(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut state = JsonState::Content;
+    for &x in raw {
+        match state {
+            JsonState::Content => match x {
+                b'"' => {
+                    state = JsonState::DoubleQuote;
+                    out.push(x);
+                }
+                b'\'' => {
+                    state = JsonState::SingleQuote;
+                    out.push(x);
+                }
+                b'\\' => state = JsonState::Escape,
+                b'#' => state = JsonState::Comment,
+                b'/' => state = JsonState::Slash,
+                _ => out.push(x),
+            },
+            JsonState::Escape => {
+                out.push(b'\\');
+                out.push(x);
+                state = JsonState::Content;
+            }
+            JsonState::DoubleQuote => match x {
+                b'"' => {
+                    state = JsonState::Content;
+                    out.push(x);
+                }
+                b'\\' => state = JsonState::DoubleQuoteEscape,
+                _ => out.push(x),
+            },
+            JsonState::DoubleQuoteEscape => {
+                out.push(b'\\');
+                out.push(x);
+                state = JsonState::DoubleQuote;
+            }
+            JsonState::SingleQuote => match x {
+                b'\'' => {
+                    state = JsonState::Content;
+                    out.push(x);
+                }
+                b'\\' => state = JsonState::SingleQuoteEscape,
+                _ => out.push(x),
+            },
+            JsonState::SingleQuoteEscape => {
+                out.push(b'\\');
+                out.push(x);
+                state = JsonState::SingleQuote;
+            }
+            JsonState::Comment => {
+                if x == b'\n' {
+                    state = JsonState::Content;
+                    out.push(x);
+                }
+            }
+            JsonState::Slash => match x {
+                b'/' => state = JsonState::Comment,
+                b'*' => state = JsonState::MultilineComment,
+                _ => {
+                    out.push(b'/');
+                    out.push(x);
+                    state = JsonState::Content;
+                }
+            },
+            JsonState::MultilineComment => match x {
+                b'*' => state = JsonState::MultilineCommentStar,
+                b'\n' => out.push(x),
+                _ => {}
+            },
+            JsonState::MultilineCommentStar => match x {
+                b'/' => state = JsonState::Content,
+                b'*' => {}
+                b'\n' => out.push(x),
+                _ => state = JsonState::MultilineComment,
+            },
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- YAML
+
+#[derive(Clone)]
+struct YLine {
+    indent: usize,
+    text: String,
+}
+
+/// 剥离行尾注释（引号内的 `#` 保留；`#` 必须位于行首或空白之后）。
+fn strip_yaml_comment(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut st = 0u8; // 0 普通、1 双引号、2 单引号
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match st {
+            0 => {
+                if c == '#' {
+                    let prev_ws = out.is_empty() || out.ends_with(' ') || out.ends_with('\t');
+                    if prev_ws {
+                        break;
+                    }
+                    out.push(c);
+                } else if c == '"' {
+                    st = 1;
+                    out.push(c);
+                } else if c == '\'' {
+                    st = 2;
+                    out.push(c);
+                } else {
+                    out.push(c);
+                }
+            }
+            1 => {
+                out.push(c);
+                if c == '\\' {
+                    if i + 1 < chars.len() {
+                        out.push(chars[i + 1]);
+                        i += 1;
+                    }
+                } else if c == '"' {
+                    st = 0;
+                }
+            }
+            _ => {
+                out.push(c);
+                if c == '\'' {
+                    st = 0;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.trim_end().to_string()
+}
+
+fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let stripped = strip_yaml_comment(raw);
+        let t = stripped.trim_end();
+        if t.trim().is_empty() {
+            continue;
+        }
+        let trimmed = t.trim_start();
+        if trimmed == "---" || trimmed == "..." || trimmed.starts_with('%') {
+            continue;
+        }
+        if t.starts_with('\t') {
+            return Err("yaml: found character that cannot start any token".to_string());
+        }
+        let indent = t.chars().count() - trimmed.chars().count();
+        if trimmed.starts_with('\t') {
+            return Err("yaml: found character that cannot start any token".to_string());
+        }
+        out.push(YLine { indent, text: trimmed.to_string() });
+    }
+    Ok(out)
+}
+
+fn is_dash_item(text: &str) -> bool {
+    text == "-" || text.starts_with("- ") || text.starts_with("-\t")
+}
+
+fn split_key_colon(text: &str) -> Option<(&str, &str)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut st = 0u8;
+    let mut i = 0usize;
+    let mut byte_idx = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match st {
+            0 => {
+                if c == '"' {
+                    st = 1;
+                } else if c == '\'' {
+                    st = 2;
+                } else if c == '[' || c == '{' {
+                    st = 3;
+                } else if c == ':' {
+                    let next_ok = chars.get(i + 1).map(|n| *n == ' ' || *n == '\t').unwrap_or(true);
+                    if next_ok {
+                        let before: String = chars[..i].iter().collect();
+                        let after: String = chars[i + 1..].iter().collect();
+                        let after_off = text.char_indices().nth(i + 1).map(|(b, _)| b).unwrap_or(text.len());
+                        let _ = byte_idx;
+                        return Some((&text[..before.len()], text[after_off..].trim_start()));
+                    }
+                }
+            }
+            1 => {
+                if c == '\\' {
+                    i += 1;
+                } else if c == '"' {
+                    st = 0;
+                }
+            }
+            2 => {
+                if c == '\'' {
+                    st = 0;
+                }
+            }
+            _ => {
+                if c == ']' || c == '}' {
+                    st = 0;
+                }
+            }
+        }
+        byte_idx += c.len_utf8();
+        i += 1;
+    }
+    None
+}
+
+fn parse_yaml_plain(s: &str) -> Value {
+    let s = s.trim();
+    if s.is_empty() || s == "~" || s == "null" || s == "Null" || s == "NULL" {
+        return Value::Null;
+    }
+    match s {
+        "y" | "Y" | "yes" | "Yes" | "YES" | "true" | "True" | "TRUE" | "on" | "On" | "ON" => {
+            return Value::Bool(true)
+        }
+        "n" | "N" | "no" | "No" | "NO" | "false" | "False" | "FALSE" | "off" | "Off" | "OFF" => {
+            return Value::Bool(false)
+        }
+        _ => {}
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if let Ok(v) = i64::from_str_radix(hex, 16) {
+            return Value::from(v);
+        }
+    }
+    if let Ok(v) = s.parse::<i64>() {
+        return Value::from(v);
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        if f.is_finite() && !s.contains('_') {
+            if f.fract() == 0.0 && f.abs() <= 9.007_199_254_740_992e15 {
+                return Value::from(f as i64);
+            }
+            if let Some(n) = serde_json::Number::from_f64(f) {
+                return Value::Number(n);
+            }
+        }
+    }
+    Value::String(s.to_string())
+}
+
+fn unescape_double(s: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\\' {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let Some(&e) = chars.get(i) else {
+            return Err("yaml: found unknown escape character".to_string());
+        };
+        match e {
+            '0' => out.push('\0'),
+            'a' => out.push('\u{7}'),
+            'b' => out.push('\u{8}'),
+            't' | '\t' => out.push('\t'),
+            'n' => out.push('\n'),
+            'v' => out.push('\u{b}'),
+            'f' => out.push('\u{c}'),
+            'r' => out.push('\r'),
+            'e' => out.push('\u{1b}'),
+            ' ' => out.push(' '),
+            '"' => out.push('"'),
+            '/' => out.push('/'),
+            '\\' => out.push('\\'),
+            'N' => out.push('\u{85}'),
+            '_' => out.push('\u{a0}'),
+            'L' => out.push('\u{2028}'),
+            'P' => out.push('\u{2029}'),
+            'x' | 'u' | 'U' => {
+                let n = match e {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                if i + n >= chars.len() {
+                    return Err("yaml: found unknown escape character".to_string());
+                }
+                let hex: String = chars[i + 1..i + 1 + n].iter().collect();
+                let v = u32::from_str_radix(&hex, 16)
+                    .map_err(|_| "yaml: found unknown escape character".to_string())?;
+                out.push(char::from_u32(v).unwrap_or('\0'));
+                i += n;
+            }
+            _ => return Err(format!("yaml: found unknown escape character '\\{e}'")),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// 解析流式集合 `[...]` / `{...}` 或标量。
+fn parse_scalar_token(s: &str) -> Result<Value, String> {
+    let t = s.trim();
+    if t.starts_with('[') {
+        if !t.starts_with('[') || !t.trim_end().ends_with(']') {
+            return Err("yaml: did not find expected ',' or ']'".to_string());
+        }
+        let inner = &t.trim_end()[1..t.trim_end().len() - 1];
+        let items = split_flow(inner)?;
+        let mut arr = Vec::new();
+        for it in items {
+            if it.trim().is_empty() {
+                continue;
+            }
+            arr.push(parse_scalar_token(&it)?);
+        }
+        return Ok(Value::Array(arr));
+    }
+    if t.starts_with('{') {
+        if !t.trim_end().ends_with('}') {
+            return Err("yaml: did not find expected ',' or '}'".to_string());
+        }
+        let inner = &t.trim_end()[1..t.trim_end().len() - 1];
+        let items = split_flow(inner)?;
+        let mut map = Map::new();
+        for it in items {
+            if it.trim().is_empty() {
+                continue;
+            }
+            let Some((k, v)) = split_key_colon(it.trim()) else {
+                return Err("yaml: did not find expected ':'".to_string());
+            };
+            let key = yaml_key(k)?;
+            let val = parse_scalar_token(v)?;
+            map.insert(key, val);
+        }
+        return Ok(Value::Object(map));
+    }
+    if let Some(rest) = t.strip_prefix('"') {
+        let chars: Vec<char> = rest.chars().collect();
+        let mut i = 0usize;
+        let mut esc = false;
+        let mut end: Option<usize> = None;
+        while i < chars.len() {
+            let c = chars[i];
+            if esc {
+                esc = false;
+                i += 1;
+                continue;
+            }
+            if c == '\\' {
+                esc = true;
+                i += 1;
+                continue;
+            }
+            if c == '"' {
+                end = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(end) = end else {
+            return Err("yaml: found unexpected end of stream".to_string());
+        };
+        let body: String = chars[..end].iter().collect();
+        let tail: String = chars[end + 1..].iter().collect();
+        let mut v = unescape_double(&body)?;
+        if !tail.trim().is_empty() {
+            // 形如 "abc" extra：go-yaml 会报错，这里宽松当字符串拼接。
+            v.push_str(tail.trim());
+        }
+        return Ok(Value::String(v));
+    }
+    if let Some(rest) = t.strip_prefix('\'') {
+        let mut out = String::new();
+        let chars: Vec<char> = rest.chars().collect();
+        let mut i = 0usize;
+        let mut closed = false;
+        while i < chars.len() {
+            if chars[i] == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                closed = true;
+                i += 1;
+                break;
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        if !closed {
+            return Err("yaml: found unexpected end of stream".to_string());
+        }
+        let tail: String = chars[i..].iter().collect();
+        if !tail.trim().is_empty() {
+            out.push_str(tail.trim());
+        }
+        return Ok(Value::String(out));
+    }
+    if let Some(rest) = t.strip_prefix('&') {
+        // 锚点：忽略名字，返回其后内容
+        let rest_trim = rest.trim_start();
+        if let Some(pos) = rest_trim.find(char::is_whitespace) {
+            return parse_scalar_token(rest_trim[pos..].trim());
+        }
+        return Ok(Value::Null);
+    }
+    Ok(parse_yaml_plain(t))
+}
+
+/// 按顶层逗号切分流式集合内容（尊重引号与嵌套）。
+fn split_flow(s: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut st = 0u8;
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match st {
+            0 => {
+                if c == '"' {
+                    st = 1;
+                    cur.push(c);
+                } else if c == '\'' {
+                    st = 2;
+                    cur.push(c);
+                } else if c == '[' || c == '{' {
+                    depth += 1;
+                    cur.push(c);
+                } else if c == ']' || c == '}' {
+                    depth = depth.saturating_sub(1);
+                    cur.push(c);
+                } else if c == ',' && depth == 0 {
+                    out.push(cur.trim().to_string());
+                    cur.clear();
+                } else {
+                    cur.push(c);
+                }
+            }
+            1 => {
+                cur.push(c);
+                if c == '\\' {
+                    st = 3;
+                } else if c == '"' {
+                    st = 0;
+                }
+            }
+            _ => {
+                cur.push(c);
+                if c == '\'' {
+                    st = 0;
+                }
+            }
+        }
+    }
+    out.push(cur.trim().to_string());
+    Ok(out)
+}
+
+fn yaml_key(k: &str) -> Result<String, String> {
+    let t = k.trim();
+    if let Some(rest) = t.strip_prefix('"') {
+        if let Some(body) = rest.strip_suffix('"') {
+            return unescape_double(body);
+        }
+    }
+    if let Some(rest) = t.strip_prefix('\'') {
+        if let Some(body) = rest.strip_suffix('\'') {
+            return Ok(body.replace("''", "'"));
+        }
+    }
+    Ok(t.to_string())
+}
+
+fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Value, String> {
+    if *pos >= lines.len() {
+        return Ok(Value::Null);
+    }
+    let cur = lines[*pos].clone();
+    if cur.indent < min_indent {
+        return Ok(Value::Null);
+    }
+    let ind = cur.indent;
+    if is_dash_item(&cur.text) {
+        let mut arr = Vec::new();
+        while *pos < lines.len() && lines[*pos].indent == ind && is_dash_item(&lines[*pos].text) {
+            let line = lines[*pos].clone();
+            let after_raw = &line.text[1..];
+            let after = after_raw.trim_start();
+            let spaces = after_raw.chars().count() - after.chars().count();
+            let item_indent = ind + 1 + spaces;
+            if after.is_empty() {
+                *pos += 1;
+                if *pos < lines.len() && lines[*pos].indent > ind {
+                    arr.push(parse_node(lines, pos, ind + 1)?);
+                } else {
+                    arr.push(Value::Null);
+                }
+                continue;
+            }
+            let mut sub: Vec<YLine> = vec![YLine { indent: item_indent, text: after.to_string() }];
+            let mut j = *pos + 1;
+            while j < lines.len() && lines[j].indent > ind {
+                sub.push(lines[j].clone());
+                j += 1;
+            }
+            *pos = j;
+            let mut sub_pos = 0usize;
+            arr.push(parse_node(&sub, &mut sub_pos, 0)?);
+        }
+        return Ok(Value::Array(arr));
+    }
+
+    if split_key_colon(&cur.text).is_none() {
+        *pos += 1;
+        return parse_scalar_token(&cur.text);
+    }
+
+    let mut map = Map::new();
+    while *pos < lines.len() {
+        let line = lines[*pos].clone();
+        if line.indent < ind {
+            break;
+        }
+        if line.indent > ind {
+            return Err(format!("yaml: line {}: did not find expected key", *pos + 1));
+        }
+        if is_dash_item(&line.text) {
+            break;
+        }
+        let Some((k, rest)) = split_key_colon(&line.text) else {
+            return Err(format!("yaml: line {}: could not find expected ':'", *pos + 1));
+        };
+        let key = yaml_key(k)?;
+        let rest = rest.to_string();
+        *pos += 1;
+        let value = if rest == "|" || rest == "|-" || rest == "|+" || rest == ">" || rest == ">-"
+            || rest == ">+"
+        {
+            let fold = rest.starts_with('>');
+            let strip_tail = rest.ends_with('-');
+            let keep = rest.ends_with('+');
+            let block_indent = if *pos < lines.len() && lines[*pos].indent > ind {
+                lines[*pos].indent
+            } else {
+                0
+            };
+            let mut parts: Vec<String> = Vec::new();
+            while *pos < lines.len() && lines[*pos].indent > ind {
+                let raw_line = &lines[*pos];
+                let pad = raw_line.indent.saturating_sub(block_indent);
+                let mut s = " ".repeat(pad);
+                s.push_str(&raw_line.text);
+                parts.push(s);
+                *pos += 1;
+            }
+            let mut joined = if fold {
+                let mut o = String::new();
+                for (i, p) in parts.iter().enumerate() {
+                    if i > 0 {
+                        o.push(' ');
+                    }
+                    o.push_str(p);
+                }
+                o
+            } else {
+                parts.join("\n")
+            };
+            if !keep {
+                joined.push('\n');
+            }
+            if strip_tail {
+                while joined.ends_with('\n') || joined.ends_with('\r') {
+                    joined.pop();
+                }
+            }
+            Value::String(joined)
+        } else if rest.is_empty() {
+            if *pos < lines.len() && lines[*pos].indent > ind {
+                let next_ind = lines[*pos].indent;
+                parse_node(lines, pos, next_ind)?
+            } else if *pos < lines.len()
+                && lines[*pos].indent == ind
+                && is_dash_item(&lines[*pos].text)
+            {
+                // YAML 的无缩进序列（pyyaml 默认输出形态）
+                parse_node(lines, pos, ind)?
+            } else {
+                Value::Null
+            }
+        } else {
+            parse_scalar_token(&rest)?
+        };
+        map.insert(key, value);
+    }
+    Ok(Value::Object(map))
+}
+
+pub fn yaml_to_json(text: &str) -> Result<Value, String> {
+    let lines = yaml_lines(text)?;
+    if lines.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut pos = 0usize;
+    let indent = lines[0].indent;
+    let v = parse_node(&lines, &mut pos, indent)?;
+    if pos < lines.len() {
+        return Err(format!("yaml: line {}: did not find expected node content", pos + 1));
+    }
+    Ok(v)
+}
+
+// ---------------------------------------------------------------- TOML
+
+fn toml_number(f: f64) -> Value {
+    if f.is_finite() && f.fract() == 0.0 && f.abs() <= 9.007_199_254_740_992e15 {
+        return Value::from(f as i64);
+    }
+    serde_json::Number::from_f64(f).map(Value::Number).unwrap_or(Value::Null)
+}
+
+fn toml_table_to_json(t: &toml_edit::Table) -> Value {
+    let mut map = Map::new();
+    for (k, item) in t.iter() {
+        map.insert(k.to_string(), toml_item_to_json(item));
+    }
+    Value::Object(map)
+}
+
+fn toml_item_to_json(item: &toml_edit::Item) -> Value {
+    match item {
+        toml_edit::Item::Value(v) => toml_value_to_json(v),
+        toml_edit::Item::Table(t) => toml_table_to_json(t),
+        toml_edit::Item::ArrayOfTables(a) => {
+            Value::Array(a.iter().map(|t| toml_table_to_json(t)).collect())
+        }
+        toml_edit::Item::None => Value::Null,
+    }
+}
+
+fn toml_value_to_json(v: &toml_edit::Value) -> Value {
+    if let Some(s) = v.as_str() {
+        return Value::String(s.to_string());
+    }
+    if let Some(i) = v.as_integer() {
+        return Value::from(i);
+    }
+    if let Some(f) = v.as_float() {
+        return toml_number(f);
+    }
+    if let Some(b) = v.as_bool() {
+        return Value::Bool(b);
+    }
+    if let Some(d) = v.as_datetime() {
+        // 官方 pelletier/go-toml 解为 time.Time，json.Marshal 得到 RFC3339 字符串。
+        return Value::String(d.to_string());
+    }
+    if let Some(a) = v.as_array() {
+        return Value::Array(a.iter().map(toml_value_to_json).collect());
+    }
+    if let Some(t) = v.as_inline_table() {
+        let mut map = Map::new();
+        for (k, item) in t.iter() {
+            map.insert(k.to_string(), toml_value_to_json(item));
+        }
+        return Value::Object(map);
+    }
+    Value::Null
+}
+
+pub fn toml_to_json(text: &str) -> Result<Value, String> {
+    let doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| format!("toml: {e}"))?;
+    Ok(toml_table_to_json(doc.as_table()))
+}
+
+// ---------------------------------------------------------------- 加载
+
+/// 按扩展名加载配置为 JSON AST：json/jsonc 走注释剥离，yaml/toml 先转 JSON。
+pub fn load_config_value(path: &str) -> Result<Value, String> {
+    let raw = read_input(path)?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let format = if path == "stdin:" { "json" } else { format_of(path) };
+    match format {
+        "json" | "" => {}
+        "yaml" | "toml" | "protobuf" => {}
+        _ => {}
+    }
+    let json_text: String = match format {
+        "protobuf" => {
+            return Err(format!("failed to decode config: unsupported protobuf here: {path}"))
+        }
+        "yaml" => {
+            let v = yaml_to_json(&text).map_err(|e| format!("failed to convert yaml to json: {e}"))?;
+            serde_json::to_string(&v).map_err(|e| format!("failed to convert yaml to json: {e}"))?
+        }
+        "toml" => {
+            let v = toml_to_json(&text).map_err(|e| format!("failed to convert toml to map: {e}"))?;
+            serde_json::to_string(&v).map_err(|e| format!("failed to convert map to json: {e}"))?
+        }
+        _ => text,
+    };
+    let stripped = strip_json_comments(json_text.as_bytes());
+    let cleaned = String::from_utf8_lossy(&stripped).to_string();
+    let parsed: Value = serde_json::from_str(&cleaned).map_err(|e| {
+        format!("failed to decode config: failed to read config file: {}", e)
+    })?;
+    Ok(parsed)
+}
+
+// ---------------------------------------------------------------- Override
+
+fn get_ci<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
+    if let Some(v) = obj.get(key) {
+        return Some(v);
+    }
+    let lower = key.to_ascii_lowercase();
+    obj.iter().find(|(k, _)| k.to_ascii_lowercase() == lower).map(|(_, v)| v)
+}
+
+fn remove_ci(obj: &mut Map<String, Value>, key: &str) -> Option<Value> {
+    let lower = key.to_ascii_lowercase();
+    let found = obj.keys().find(|k| k.to_ascii_lowercase() == lower).cloned();
+    found.and_then(|k| obj.remove(&k))
+}
+
+/// 复刻 `conf.Config.Override(o, fn)`：段整体替换，inbounds 按 tag 替换/追加，
+/// outbounds 按 tag 替换，未命中时按文件名含 "tail" 决定 append 还是 prepend。
+pub fn override_config(base: &mut Value, next: &Value, fn_name: &str) {
+    let (Some(b), Some(n)) = (base.as_object_mut(), next.as_object()) else {
+        return;
+    };
+    for section in [
+        "log",
+        "routing",
+        "dns",
+        "transport",
+        "policy",
+        "api",
+        "metrics",
+        "stats",
+        "reverse",
+        "fakedns",
+        "observatory",
+        "burstObservatory",
+        "version",
+        "geodata",
+    ] {
+        if let Some(v) = get_ci(n, section) {
+            if !v.is_null() {
+                remove_ci(b, section);
+                b.insert(section.to_string(), v.clone());
+            }
+        }
+    }
+    // env 是逐键合并
+    if let Some(Value::Object(env_next)) = get_ci(n, "env") {
+        let key = if b.keys().any(|k| k.to_ascii_lowercase() == "env") {
+            b.keys().find(|k| k.to_ascii_lowercase() == "env").cloned().unwrap()
+        } else {
+            "env".to_string()
+        };
+        let entry = b.entry(key).or_insert_with(|| Value::Object(Map::new()));
+        if let Some(env_base) = entry.as_object_mut() {
+            for (k, v) in env_next {
+                env_base.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    if let Some(Value::Array(in_next)) = get_ci(n, "inbounds") {
+        if !in_next.is_empty() {
+            let key = b
+                .keys()
+                .find(|k| k.to_ascii_lowercase() == "inbounds")
+                .cloned()
+                .unwrap_or_else(|| "inbounds".to_string());
+            let slot = b.entry(key).or_insert_with(|| Value::Array(Vec::new()));
+            if !slot.is_array() {
+                *slot = Value::Array(Vec::new());
+            }
+            let arr = slot.as_array_mut().unwrap();
+            for item in in_next {
+                let tag = tag_of(item);
+                let idx = arr.iter().position(|x| tag_of(x) == tag);
+                match idx {
+                    Some(i) => arr[i] = item.clone(),
+                    None => arr.push(item.clone()),
+                }
+            }
+        }
+    }
+
+    if let Some(Value::Array(ob_next)) = get_ci(n, "outbounds") {
+        if !ob_next.is_empty() {
+            let key = b
+                .keys()
+                .find(|k| k.to_ascii_lowercase() == "outbounds")
+                .cloned()
+                .unwrap_or_else(|| "outbounds".to_string());
+            let slot = b.entry(key).or_insert_with(|| Value::Array(Vec::new()));
+            if !slot.is_array() {
+                *slot = Value::Array(Vec::new());
+            }
+            let arr = slot.as_array_mut().unwrap();
+            let tail = fn_name.to_ascii_lowercase().contains("tail");
+            let mut prepends: Vec<Value> = Vec::new();
+            for item in ob_next {
+                let tag = tag_of(item);
+                let idx = arr.iter().position(|x| tag_of(x) == tag);
+                match idx {
+                    Some(i) => arr[i] = item.clone(),
+                    None => {
+                        if tail {
+                            arr.push(item.clone());
+                        } else {
+                            prepends.push(item.clone());
+                        }
+                    }
+                }
+            }
+            if !tail && !prepends.is_empty() {
+                let mut merged = prepends;
+                merged.append(arr);
+                *arr = merged;
+            }
+        }
+    }
+}
+
+fn tag_of(item: &Value) -> String {
+    item.as_object()
+        .and_then(|o| get_ci(o, "tag"))
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsonc_strips_comments_but_keeps_strings() {
+        let raw = br#"{
+  # python
+  "log": {"loglevel": "warning"}, // java
+  /* block
+     comment */
+  "dns": {"servers": ["https://dns.example/q#frag"]}
+}"#;
+        let out = strip_json_comments(raw);
+        let text = String::from_utf8(out).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["dns"]["servers"][0], Value::String("https://dns.example/q#frag".into()));
+        assert_eq!(v["log"]["loglevel"], Value::String("warning".into()));
+    }
+
+    #[test]
+    fn yaml_maps_indentless_sequences_and_scalars() {
+        let text = "\
+log:
+  loglevel: warning
+inbounds:
+- tag: s
+  port: 1080
+  protocol: socks
+  settings:
+    auth: noauth
+    udp: true
+outbounds:
+- tag: d
+  protocol: freedom
+  settings:
+    domainStrategy: UseIP
+    finalRules:
+      - action: allow
+        network: tcp,udp
+        delay: 1
+flow: {a: 1, b: [x, \"y z\"]}
+quoted: 'it''s'
+";
+        let v = yaml_to_json(text).unwrap();
+        assert_eq!(v["inbounds"][0]["port"], Value::from(1080));
+        assert_eq!(v["inbounds"][0]["settings"]["udp"], Value::Bool(true));
+        assert_eq!(v["outbounds"][0]["settings"]["finalRules"][0]["action"], Value::String("allow".into()));
+        assert_eq!(v["flow"]["b"][1], Value::String("y z".into()));
+        assert_eq!(v["quoted"], Value::String("it's".into()));
+    }
+
+    #[test]
+    fn yaml_parses_block_scalars_and_null() {
+        let text = "a: |\n  line1\n  line2\nb: ~\nc: \"x\\ty\"\n";
+        let v = yaml_to_json(text).unwrap();
+        assert_eq!(v["a"], Value::String("line1\nline2\n".into()));
+        assert_eq!(v["b"], Value::Null);
+        assert_eq!(v["c"], Value::String("x\ty".into()));
+    }
+
+    #[test]
+    fn toml_maps_tables_and_arrays() {
+        let text = "\
+[log]
+loglevel = \"warning\"
+
+[[inbounds]]
+tag = \"s\"
+port = 1080
+protocol = \"socks\"
+[inbounds.settings]
+auth = \"noauth\"
+
+[outbounds]
+tags = [\"a\", \"b\"]
+";
+        let v = toml_to_json(text).unwrap();
+        assert_eq!(v["log"]["loglevel"], Value::String("warning".into()));
+        assert_eq!(v["inbounds"][0]["port"], Value::from(1080));
+        assert_eq!(v["inbounds"][0]["settings"]["auth"], Value::String("noauth".into()));
+        assert_eq!(v["outbounds"]["tags"][1], Value::String("b".into()));
+    }
+
+    #[test]
+    fn override_replaces_sections_and_merges_tags() {
+        let mut base: Value = serde_json::from_str(
+            r#"{"log":{"loglevel":"info"},"inbounds":[{"tag":"a","port":1},{"tag":"b","port":2}],
+                "outbounds":[{"tag":"x"},{"tag":"y"}],"env":{"K":"1"}}"#,
+        )
+        .unwrap();
+        let next: Value = serde_json::from_str(
+            r#"{"log":{"loglevel":"debug"},"inbounds":[{"tag":"b","port":9},{"tag":"c","port":3}],
+                "outbounds":[{"tag":"z"}],"env":{"L":"2"}}"#,
+        )
+        .unwrap();
+        override_config(&mut base, &next, "extra.json");
+        assert_eq!(base["log"]["loglevel"], Value::String("debug".into()));
+        assert_eq!(base["inbounds"][1]["port"], Value::from(9));
+        assert_eq!(base["inbounds"][2]["tag"], Value::String("c".into()));
+        assert_eq!(base["outbounds"][0]["tag"], Value::String("z".into()));
+        assert_eq!(base["outbounds"][1]["tag"], Value::String("x".into()));
+        assert_eq!(base["env"]["K"], Value::String("1".into()));
+        assert_eq!(base["env"]["L"], Value::String("2".into()));
+
+        let mut base2: Value = serde_json::from_str(r#"{"outbounds":[{"tag":"x"}]}"#).unwrap();
+        let next2: Value = serde_json::from_str(r#"{"outbounds":[{"tag":"z"}]}"#).unwrap();
+        override_config(&mut base2, &next2, "tail.json");
+        assert_eq!(base2["outbounds"][1]["tag"], Value::String("z".into()));
+    }
+}
