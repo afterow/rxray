@@ -1079,13 +1079,13 @@ mod udp_shared_tests {
     }
 
     #[test]
-    fn ipv6_udp_checksum_uses_rfc_pseudo_header() {
+    fn ipv6_udp_checksum_matches_official_verifier() {
         let src = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let dst = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let pkt = build_ipv6_udp(&src, &dst, 41000, 39397, b"rxray-v6-udp-ok");
         let checksum = u16::from_be_bytes([pkt[46], pkt[47]]);
-        // 独立按 RFC 8200 pseudo header（proto=17 紧跟 3 字节 padding）计算的参考值。
-        assert_eq!(checksum, 0x8b74);
+        // 跟随官方 tun 校验和口径：协议号按 0x0011 计入伪头，而不是 RFC 字节序里的 0x1100。
+        assert_eq!(checksum, 0x9c63);
     }
 }
 
@@ -1125,7 +1125,8 @@ pub(crate) fn build_ipv6_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, pay
     pseudo.extend_from_slice(src);
     pseudo.extend_from_slice(dst);
     pseudo.extend_from_slice(&(plen as u32).to_be_bytes());
-    pseudo.extend_from_slice(&[17, 0, 0, 0]);
+    // 官方 tun 校验和口径把协议号按 0x0011 计入伪头，而不是 RFC 字节序里的 0x1100；互操作必须跟随官方实现。
+    pseudo.extend_from_slice(&[0, 17, 0, 0]);
     pseudo.extend_from_slice(&pkt[40..]);
     let ck = {
         let s = ipv4_hdr_checksum(&pseudo);

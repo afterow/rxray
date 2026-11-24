@@ -677,7 +677,7 @@ fn build_icmp_echo_reply_v6(orig: &[u8]) -> Option<Vec<u8>> {
     pseudo.extend_from_slice(&pkt[8..24]);
     pseudo.extend_from_slice(&pkt[24..40]);
     pseudo.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
-    pseudo.extend_from_slice(&[58, 0, 0, 0]);
+    pseudo.extend_from_slice(&[0, 58, 0, 0]);
     pseudo.extend_from_slice(&icmp);
     let ck = ipv4_hdr_checksum(&pseudo);
     icmp[2..4].copy_from_slice(&(if ck == 0 { 0xffff } else { ck }).to_be_bytes());
@@ -815,7 +815,7 @@ fn build_icmpv6_unreachable(orig: &[u8]) -> Option<Vec<u8>> {
     pseudo.extend_from_slice(&pkt[8..24]);
     pseudo.extend_from_slice(&pkt[24..40]);
     pseudo.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
-    pseudo.extend_from_slice(&[58, 0, 0, 0]);
+    pseudo.extend_from_slice(&[0, 58, 0, 0]);
     pseudo.extend_from_slice(&icmp);
     let ck = ipv4_hdr_checksum(&pseudo);
     icmp[2..4].copy_from_slice(&(if ck == 0 { 0xffff } else { ck }).to_be_bytes());
@@ -902,7 +902,7 @@ mod icmp_tests {
         pseudo.extend_from_slice(&pkt[8..24]);
         pseudo.extend_from_slice(&pkt[24..40]);
         pseudo.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
-        pseudo.extend_from_slice(&[58, 0, 0, 0]);
+        pseudo.extend_from_slice(&[0, 58, 0, 0]);
         pseudo.extend_from_slice(icmp);
         assert_eq!(ipv4_hdr_checksum(&pseudo), 0, "icmpv6 校验和应自校验通过");
     }

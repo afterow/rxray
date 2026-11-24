@@ -1387,7 +1387,7 @@ async fn run(cfg: Config) -> Result<(), String> {
     let default_tag = cfg
         .outbounds
         .first()
-        .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
+        .map(|o| o.tag.clone().unwrap_or_else(|| o.protocol.clone()))
         .unwrap_or_else(|| "direct".into());
     let first_outbound = Some(default_tag.clone());
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
@@ -3738,6 +3738,9 @@ impl Ctx {
                     let t = tag.clone();
                     return self.direct_target(&h, p, network, inbound_tag, Some(&t)).await;
                 }
+            }
+            if let Some((_, m)) = self.misc.first() {
+                return target_of_misc(self, m, req, network, depth).await;
             }
             return match self.proxies.first() {
                 Some(p) => Target::Proxy(p.clone()),

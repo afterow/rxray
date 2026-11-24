@@ -746,7 +746,7 @@ mod tests {
         pseudo.extend_from_slice(&src);
         pseudo.extend_from_slice(&dst);
         pseudo.extend_from_slice(&(plen as u32).to_be_bytes());
-        pseudo.extend_from_slice(&[17, 0, 0, 0]);
+        pseudo.extend_from_slice(&[0, 17, 0, 0]);
         pseudo.extend_from_slice(&pkt[40..]);
         let ck = checksum(&pseudo);
         let off = 40 + 6;
@@ -873,7 +873,7 @@ mod tests {
         pseudo.extend_from_slice(&p6[8..24]);
         pseudo.extend_from_slice(&p6[24..40]);
         pseudo.extend_from_slice(&(icmp6.len() as u32).to_be_bytes());
-        pseudo.extend_from_slice(&[58, 0, 0, 0]);
+        pseudo.extend_from_slice(&[0, 58, 0, 0]);
         pseudo.extend_from_slice(&icmp6);
         let ck6 = checksum(&pseudo);
         icmp6[2..4].copy_from_slice(&(if ck6 == 0 { 0xffff } else { ck6 }).to_be_bytes());
