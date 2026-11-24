@@ -1077,6 +1077,16 @@ mod udp_shared_tests {
         // 头校验和自校验：整头求和取反应为 0
         assert_eq!(ipv4_hdr_checksum(&pkt[..20]), 0);
     }
+
+    #[test]
+    fn ipv6_udp_checksum_uses_rfc_pseudo_header() {
+        let src = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let pkt = build_ipv6_udp(&src, &dst, 41000, 39397, b"rxray-v6-udp-ok");
+        let checksum = u16::from_be_bytes([pkt[46], pkt[47]]);
+        // 独立按 RFC 8200 pseudo header（proto=17 紧跟 3 字节 padding）计算的参考值。
+        assert_eq!(checksum, 0x8b74);
+    }
 }
 
 /// Go `base64.StdEncoding` 出错位置的近似：返回第一个非法字符的字节下标。
@@ -1115,7 +1125,7 @@ pub(crate) fn build_ipv6_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, pay
     pseudo.extend_from_slice(src);
     pseudo.extend_from_slice(dst);
     pseudo.extend_from_slice(&(plen as u32).to_be_bytes());
-    pseudo.extend_from_slice(&[0, 0, 0, 17]);
+    pseudo.extend_from_slice(&[17, 0, 0, 0]);
     pseudo.extend_from_slice(&pkt[40..]);
     let ck = {
         let s = ipv4_hdr_checksum(&pseudo);
