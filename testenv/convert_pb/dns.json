@@ -1,0 +1,21 @@
+{
+  "log": {"loglevel": "warning"},
+  "dns": {
+    "servers": [
+      "8.8.8.8",
+      {"address": "1.1.1.1", "port": 5353, "clientIp": "10.0.0.1", "skipFallback": true,
+       "domains": ["domain:example.com"], "expectedIPs": ["10.0.0.0/8"], "queryStrategy": "useip4",
+       "tag": "x", "timeoutMs": 1000, "disableCache": true, "serveStale": true,
+       "serveExpiredTTL": 30, "finalQuery": true, "unexpectedIPs": ["*"]},
+      {"address": "1.1.1.1", "port": 5353}
+    ],
+    "hosts": {"z.example.com": "127.0.0.1"},
+    "clientIp": "10.1.2.3",
+    "queryStrategy": "useip6",
+    "disableFallback": true,
+    "serveExpiredTTL": 60,
+    "tag": "dns"
+  },
+  "inbounds": [{"tag": "socks-in", "port": 1080, "protocol": "socks", "settings": {"udp": true}}],
+  "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]
+}

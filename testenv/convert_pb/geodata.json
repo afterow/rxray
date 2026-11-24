@@ -1,0 +1,9 @@
+{
+  "log": {"loglevel": "warning"},
+  "routing": {
+    "rules": [
+      {"type": "field", "domain": ["geosite:cn", "ext:geosite.dat:google@ads", "ext-domain:geosite.dat:geolocation-!cn", "ext-site:geosite.dat:category-ads-all"], "ip": ["geoip:cn", "!geoip:ru", "ext-ip:geoip.dat:private"], "outboundTag": "direct"}
+    ]
+  },
+  "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+}
