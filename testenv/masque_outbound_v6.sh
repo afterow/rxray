@@ -6,8 +6,8 @@
 # 本容器只有 `::1/128` 与 `fe80::…`，没有非 loopback 全局 IPv6 目标，
 # 因此无法在现场验收官方入站的 v6 转发；此前“官方不转发 v6 内层包”的说法据此订正。
 # 本脚本退出码 2（LIMIT）：rxray 侧 v6 SYN/UDP 组包已合规，官方 v6 转发待全局 v6 环境复测。
-# 复测方法：在已有非 loopback 全局 IPv6 的环境里设置
-# `V6_TARGET_ADDR=<该环境本机 v6 地址>`，再跑本脚本；默认 ::1 仍会命中官方 loopback 过滤。
+# 复测方法：在已有非 loopback、非 link-local v6 的环境里设置
+# `V6_TARGET_ADDR=<该环境本机 v6 地址>`（ULA/全局 v6 均可），再跑本脚本；默认 ::1 仍会命中官方 loopback 过滤。
 set -u
 export PATH=/home/user/.cargo/bin:$PATH
 TARGET_V6="${V6_TARGET_ADDR:-::1}"
