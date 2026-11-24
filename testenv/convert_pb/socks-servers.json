@@ -1,0 +1,35 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "s",
+      "protocol": "socks",
+      "settings": {
+        "servers": [
+          {
+            "address": "1.2.3.4",
+            "port": 1080,
+            "users": [
+              {
+                "user": "u",
+                "pass": "p",
+                "level": 2,
+                "email": "a@b"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

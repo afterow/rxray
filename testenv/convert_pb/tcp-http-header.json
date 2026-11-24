@@ -1,0 +1,35 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "vless",
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "2f9e2b4d-1a3c-4d5e-8f7a-0b1c2d3e4f50"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "tcpSettings": {
+          "header": {
+            "type": "http"
+          }
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "f",
+      "protocol": "freedom",
+      "settings": {}
+    }
+  ]
+}

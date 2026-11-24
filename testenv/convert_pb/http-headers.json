@@ -1,0 +1,29 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "h",
+      "protocol": "http",
+      "settings": {
+        "address": "127.0.0.1",
+        "port": 8080,
+        "user": "u",
+        "pass": "p",
+        "headers": {
+          "X-One": "1",
+          "A-Two": "2"
+        }
+      }
+    }
+  ]
+}

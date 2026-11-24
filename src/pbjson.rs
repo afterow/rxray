@@ -32,6 +32,8 @@ struct FieldDef {
 
 struct Schema {
     messages: HashMap<String, HashMap<i32, FieldDef>>,
+    /// 每个 message 的字段声明顺序（Go 结构体字段顺序），dump 时按此输出。
+    order: HashMap<String, Vec<i32>>,
     enums: HashMap<String, BTreeMap<i64, String>>,
 }
 
@@ -41,9 +43,11 @@ impl Schema {
         SCHEMA.get_or_init(|| {
             let root: Value = serde_json::from_str(SCHEMA_JSON).expect("pb_schema.json");
             let mut messages = HashMap::new();
+            let mut order: HashMap<String, Vec<i32>> = HashMap::new();
             if let Some(msgs) = root.get("messages").and_then(|v| v.as_object()) {
                 for (name, def) in msgs {
                     let mut fields = HashMap::new();
+                    let mut declared: Vec<i32> = Vec::new();
                     for f in def
                         .get("fields")
                         .and_then(|v| v.as_array())
@@ -51,6 +55,7 @@ impl Schema {
                         .unwrap_or(&[])
                     {
                         let num = f.get("num").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                        declared.push(num);
                         fields.insert(
                             num,
                             FieldDef {
@@ -96,6 +101,7 @@ impl Schema {
                             },
                         );
                     }
+                    order.insert(name.clone(), declared);
                     messages.insert(name.clone(), fields);
                 }
             }
@@ -113,7 +119,11 @@ impl Schema {
                     enums.insert(name.clone(), vals);
                 }
             }
-            Schema { messages, enums }
+            Schema {
+                messages,
+                order,
+                enums,
+            }
         })
     }
 }
@@ -423,14 +433,27 @@ pub(crate) fn decode_message(type_name: &str, buf: &[u8], inject: bool) -> Optio
     }
 
     let mut out = Map::new();
-    for (num, raws) in &fields {
-        let def = match defs.get(num) {
+    let mut nums: Vec<i32> = match schema.order.get(type_name) {
+        Some(o) => o.iter().copied().filter(|n| fields.contains_key(n)).collect(),
+        None => fields.keys().copied().collect(),
+    };
+    for n in fields.keys() {
+        if !nums.contains(n) {
+            nums.push(*n); // 声明顺序里没有的字段兜底追加
+        }
+    }
+    for num in nums {
+        let raws = match fields.get(&num) {
+            Some(r) => r,
+            None => continue,
+        };
+        let def = match defs.get(&num) {
             Some(d) => d,
             None => continue, // 未知字段：proto.Unmarshal 会丢弃
         };
 
         if let Some(group) = &def.oneof_group {
-            if oneof_last.get(group).map(|(_, n)| *n) != Some(*num) {
+            if oneof_last.get(group).map(|(_, n)| *n) != Some(num) {
                 continue;
             }
             let raw = raws.iter().max_by_key(|(o, _)| *o)?.1.clone();
@@ -543,7 +566,32 @@ pub fn dump_typed_message(type_name: &str, value: &[u8], inject: bool) -> Option
             map.insert("_TypedMessage_".to_string(), Value::String(type_name.to_string()));
         }
     }
+    // 官方 dump 走 `json.Marshal`：对象键按字典序输出。
+    sort_json_keys(&mut v);
     Some(v)
+}
+
+/// 递归把对象键排成字典序（复刻 Go `json.Marshal` 对 map 的排序行为）。
+fn sort_json_keys(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            let taken = std::mem::take(m);
+            let mut sorted = Map::new();
+            let mut pairs: Vec<(String, Value)> = taken.into_iter().collect();
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (k, mut val) in pairs {
+                sort_json_keys(&mut val);
+                sorted.insert(k, val);
+            }
+            *m = sorted;
+        }
+        Value::Array(a) => {
+            for item in a.iter_mut() {
+                sort_json_keys(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 // ---------------------------------------------------------------- pb 编码（JSON → wire）
@@ -1245,7 +1293,8 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
     if debug {
         // 官方对 *core.Config 直接走反射 dump，不会给顶层注入 _TypedMessage_。
         match decode_message("xray.core.Config", &bytes, inject) {
-            Some(v) => {
+            Some(mut v) => {
+                sort_json_keys(&mut v);
                 println!("{}\n", to_json_string(&v));
                 return Ok(());
             }

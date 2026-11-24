@@ -2,7 +2,7 @@
 //!
 //! 复刻 `infra/conf` 的 Build 主干：默认 app 列表、log 默认值、inbound/outbound 的
 //! receiver/sender 包装，以及协议专属 settings 的最小字段映射。范围外的段（api/stats/
-//! routing/dns/policy/streamSettings 等）暂未实现，会明确报错而不是静默产出错误配置。
+//! 各段）都按官方 conf 逐字段复刻；官方没有的键仍会明确报错而不是静默产出错误配置。
 
 use base64::Engine as _;
 use num_bigint::BigUint;
@@ -159,39 +159,82 @@ fn build_client_endpoint(
     account_type: &str,
     ctx: &str,
 ) -> Result<Value, String> {
-    if obj.get("servers").is_some() {
-        return Err(format!("{ctx}.servers 暂未实现"));
-    }
-    let address = obj.get("address").and_then(|v| v.as_str()).unwrap_or("");
-    if address.is_empty() {
-        return Err(format!("{ctx}.address 为空"));
-    }
+    // 官方：顶层 `address` 非 nil 时直接用它覆盖 servers；否则必须给且只给一个 servers 项。
+    let simplified = obj.get("address").filter(|v| !v.is_null()).is_some();
+    let label = if ctx.starts_with("socks") { "SOCKS" } else { "HTTP" };
+    let (address, port, users): (String, u64, Vec<Value>) = if simplified {
+        let address = obj.get("address").and_then(|v| v.as_str()).unwrap_or("");
+        if address.is_empty() {
+            return Err(format!("{ctx}.address 为空"));
+        }
+        let port = obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+        let has_user = obj.get("user").and_then(|v| v.as_str()).map(|u| !u.is_empty()).unwrap_or(false);
+        let users = if has_user { vec![Value::Object(Map::new())] } else { Vec::new() };
+        (address.to_string(), port, users)
+    } else {
+        let servers = obj
+            .get("servers")
+            .and_then(|v| v.as_array())
+            .map(|a| a.clone())
+            .unwrap_or_default();
+        if servers.len() != 1 {
+            return Err(format!(
+                "{label} settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple {label} outbounds and routing balancer instead"
+            ));
+        }
+        let rec = servers[0].as_object().cloned().unwrap_or_default();
+        let address = rec
+            .get("address")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let port = rec.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+        let users = rec
+            .get("users")
+            .and_then(|v| v.as_array())
+            .map(|a| a.clone())
+            .unwrap_or_default();
+        if users.len() > 1 {
+            return Err(format!(
+                "{label} servers: \"users\" should have one member at most. Multiple members in \"users\" should use multiple {label} outbounds and routing balancer instead"
+            ));
+        }
+        (address, port, users)
+    };
+
     let mut server = Map::new();
-    server.insert("address".into(), json!(address));
-    if let Some(port) = obj.get("port").and_then(|v| v.as_u64()) {
-        if port > 0 {
-            server.insert("port".into(), json!(port));
-        }
+    server.insert("address".into(), ip_or_domain(&address));
+    if port > 0 {
+        server.insert("port".into(), json!(port));
     }
-    let username = obj.get("user").and_then(|v| v.as_str()).unwrap_or("");
-    if !username.is_empty() {
+    if let Some(first) = users.first() {
+        let uobj = first.as_object().cloned().unwrap_or_default();
+        let (username, pass, level, email) = if simplified {
+            (
+                obj.get("user").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                obj.get("pass").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                obj.get("level").and_then(|v| v.as_u64()).unwrap_or(0),
+                obj.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            )
+        } else {
+            (
+                uobj.get("user").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                uobj.get("pass").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                uobj.get("level").and_then(|v| v.as_u64()).unwrap_or(0),
+                uobj.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            )
+        };
         let mut user = Map::new();
-        if let Some(level) = obj.get("level").and_then(|v| v.as_u64()) {
-            if level > 0 {
-                user.insert("level".into(), json!(level));
-            }
+        if level > 0 {
+            user.insert("level".into(), json!(level));
         }
-        if let Some(email) = obj.get("email").and_then(|v| v.as_str()) {
-            if !email.is_empty() {
-                user.insert("email".into(), json!(email));
-            }
+        if !email.is_empty() {
+            user.insert("email".into(), json!(email));
         }
         let mut account = Map::new();
         account.insert("username".into(), json!(username));
-        if let Some(pass) = obj.get("pass").and_then(|v| v.as_str()) {
-            if !pass.is_empty() {
-                account.insert("password".into(), json!(pass));
-            }
+        if !pass.is_empty() {
+            account.insert("password".into(), json!(pass));
         }
         user.insert("account".into(), typed(account_type, account));
         server.insert("user".into(), Value::Object(user));
@@ -523,22 +566,28 @@ fn build_http_client(settings: &Value) -> Result<Value, String> {
         &["address", "port", "user", "pass", "level", "email", "servers", "headers"],
         "http settings",
     )?;
-    if obj
-        .get("headers")
-        .and_then(|v| v.as_object())
-        .map(|h| !h.is_empty())
-        .unwrap_or(false)
-    {
-        return Err("http settings.headers 暂未实现（Go 侧 map 序不可复现）".into());
-    }
+    let headers = string_map(obj.get("headers"), "http settings.headers")?;
     let inner = build_client_endpoint(&obj, "xray.proxy.http.Account", "http settings")?;
-    Ok(typed(
-        "xray.proxy.http.ClientConfig",
-        match inner {
-            Value::Object(m) => m,
-            _ => Map::new(),
-        },
-    ))
+    let mut cfg = match inner {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    if !headers.is_empty() {
+        // 官方按 Go map 遍历顺序写出；小 map 是插入顺序，这里保留 JSON 里的顺序。
+        let keys: Vec<&String> = headers.keys().collect();
+        let mut list = Vec::new();
+        for key in keys {
+            let value = headers[key].as_str().unwrap_or("");
+            let mut m = Map::new();
+            m.insert("key".into(), json!(key));
+            if !value.is_empty() {
+                m.insert("value".into(), json!(value));
+            }
+            list.push(typed("xray.proxy.http.Header", m));
+        }
+        cfg.insert("header".into(), Value::Array(list));
+    }
+    Ok(typed("xray.proxy.http.ClientConfig", cfg))
 }
 
 
@@ -696,7 +745,14 @@ fn build_vless_account(
         .unwrap_or("")
         .to_string();
     let mut mlkem_state: Option<MlkemParts> = None;
+    let mut reverse_value: Option<Value> = None;
     if outbound {
+        if obj.get("reverse").map(|v| !v.is_null()).unwrap_or(false) {
+            return Err(
+                "VLESS users: please use simplified outbound's config style to use \"reverse\""
+                    .into(),
+            );
+        }
         if encryption.is_empty() {
             return Err("VLESS users: please add/set \"encryption\":\"none\" for every user".into());
         }
@@ -731,14 +787,29 @@ fn build_vless_account(
                 ))
             }
         }
-        if obj.get("reverse").is_some() {
-            return Err("VLESS users: reverse 暂未实现".into());
+        if let Some(rv) = obj.get("reverse").filter(|v| !v.is_null()) {
+            let robj = rv.as_object().ok_or("VLESS users: invalid user")?;
+            let tag = robj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            if tag.is_empty() {
+                return Err("VLESS users: \"tag\" can't be empty for \"reverse\"".into());
+            }
+            if robj.get("sniffing").map(|v| !v.is_null()).unwrap_or(false) {
+                return Err("VLESS users: inbound's \"reverse\" can't have \"sniffing\"".into());
+            }
+            reverse_value = Some(typed("xray.proxy.vless.Reverse", {
+                let mut m = Map::new();
+                m.insert("tag".into(), json!(tag));
+                m
+            }));
         }
     }
     let mut account = Map::new();
     account.insert("id".into(), json!(id));
     if !flow.is_empty() {
         account.insert("flow".into(), json!(flow));
+    }
+    if let Some(rv) = reverse_value {
+        account.insert("reverse".into(), rv);
     }
     if !encryption.is_empty() {
         account.insert("encryption".into(), json!(encryption));
@@ -803,7 +874,13 @@ fn build_fallback(raw: &Value, ctx: &str) -> Result<Value, String> {
         } else if dest.starts_with('/') || dest.starts_with('@') {
             fb_type = "unix".to_string();
             if dest.starts_with("@@") {
-                return Err(format!("{ctx} fallbacks: @@ 抽象 socket 暂未实现"));
+                // 官方在 linux/android 上把 "@@name" 变成 "@name" 并补零到
+                // syscall.RawSockaddrUnix.Path 的长度（108 字节），方便 haproxy 对接。
+                let raw = dest[1..].as_bytes();
+                let mut buf = vec![0u8; 108];
+                let n = raw.len().min(108);
+                buf[..n].copy_from_slice(&raw[..n]);
+                dest = String::from_utf8_lossy(&buf).into_owned();
             }
         } else {
             if dest.chars().all(|c| c.is_ascii_digit()) {
@@ -926,9 +1003,6 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
         ],
         "vless settings",
     )?;
-    if obj.get("reverse").is_some() {
-        return Err("VLESS settings: reverse 暂未实现".into());
-    }
     // 简化写法：顶层 address/port 等价于单个 vnext。
     let vnext: Vec<Value> = match obj.get("vnext").and_then(|v| v.as_array()) {
         Some(list) => list.clone(),
@@ -976,7 +1050,30 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
     if port > 0 {
         server.insert("port".into(), json!(port));
     }
-    let account = build_vless_account(&user_obj, "", &[], true)?;
+    let mut account = build_vless_account(&user_obj, "", &[], true)?;
+    // 官方只在简化写法（顶层 address）下读 settings.reverse；vnext 形式下静默忽略。
+    let simplified = obj.get("address").filter(|v| !v.is_null()).is_some();
+    if simplified {
+        if let Some(rv) = obj.get("reverse").filter(|v| !v.is_null()) {
+            let robj = rv.as_object().ok_or("VLESS reverse 必须是对象")?;
+            let tag = robj.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            if tag.is_empty() {
+                return Err("VLESS reverse: \"tag\" can't be empty".into());
+            }
+            let mut m = Map::new();
+            m.insert("tag".into(), json!(tag));
+            if let Some(sn) = robj.get("sniffing").filter(|v| !v.is_null()) {
+                m.insert(
+                    "sniffing".into(),
+                    build_sniffing(sn)
+                        .map_err(|e| format!("VLESS reverse: invalid \"sniffing\" config > {e}"))?,
+                );
+            }
+            if let Some(a) = account.as_object_mut() {
+                a.insert("reverse".into(), typed("xray.proxy.vless.Reverse", m));
+            }
+        }
+    };
     server.insert("user".into(), build_user_message(&user_obj, account));
     Ok(typed(
         "xray.proxy.vless.outbound.Config",
@@ -1191,8 +1288,65 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
             }
             return Ok(typed("xray.proxy.shadowsocks_2022.ServerConfig", out));
         }
+        if !method.to_lowercase().contains("aes") {
+            return Err(
+                "shadowsocks 2022 (multi-user): only blake3-aes-*-gcm methods are supported".into(),
+            );
+        }
+        let empty_list: Vec<Value> = Vec::new();
+        let list = users.unwrap_or(&empty_list);
+        // 官方按「第一个用户有没有 address」决定 multi-user 还是 relay。
+        let first_has_address = list
+            .first()
+            .and_then(|u| u.get("address"))
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        if first_has_address {
+            let mut destinations = Vec::new();
+            for u in list {
+                let uobj = u.as_object().cloned().unwrap_or_default();
+                let m = uobj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                if !m.is_empty() {
+                    return Err(
+                        "shadowsocks 2022 (relay): users must have empty method".into(),
+                    );
+                }
+                let address = uobj
+                    .get("address")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or("shadowsocks 2022 (relay): all users must have relay address")?;
+                let mut d = Map::new();
+                let key = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                d.insert("key".into(), json!(key));
+                if let Some(email) = uobj.get("email").and_then(|v| v.as_str()) {
+                    if !email.is_empty() {
+                        d.insert("email".into(), json!(email));
+                    }
+                }
+                d.insert("address".into(), ip_or_domain(address));
+                if let Some(port) = uobj.get("port").and_then(|v| v.as_u64()) {
+                    if port != 0 {
+                        d.insert("port".into(), json!(port));
+                    }
+                }
+                if let Some(level) = uobj.get("level").and_then(|v| v.as_u64()) {
+                    if level != 0 {
+                        d.insert("level".into(), json!(level));
+                    }
+                }
+                destinations.push(typed("xray.proxy.shadowsocks_2022.RelayDestination", d));
+            }
+            if !destinations.is_empty() {
+                out.insert("destinations".into(), Value::Array(destinations));
+            }
+            if !networks.is_empty() {
+                out.insert("network".into(), Value::Array(networks));
+            }
+            return Ok(typed("xray.proxy.shadowsocks_2022.RelayServerConfig", out));
+        }
         let mut users_out = Vec::new();
-        for u in users.unwrap_or(&Vec::new()) {
+        for u in list {
             let uobj = u.as_object().cloned().unwrap_or_default();
             if let Some(m) = uobj.get("method").and_then(|v| v.as_str()) {
                 if !m.is_empty() {
@@ -1200,9 +1354,6 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
                         "shadowsocks 2022 (multi-user): users must have empty method".into(),
                     );
                 }
-            }
-            if uobj.get("address").is_some() {
-                return Err("shadowsocks 2022 relay 暂未实现".into());
             }
             let key = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
             let account = typed(
@@ -2133,6 +2284,220 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
     Ok(typed("xray.proxy.tun.Config", out))
 }
 
+/// `xray proxy dns` 出站（infra/conf/dns_proxy.go 的 DNSOutboundConfig.Build）。
+fn build_dns_outbound(settings: &Value) -> Result<Value, String> {
+    let empty = Map::new();
+    let obj = match settings {
+        Value::Null => &empty,
+        Value::Object(o) => o,
+        _ => return Err("dns settings 必须是对象".into()),
+    };
+    // 官方 DNSOutboundConfig 字段固定为下面 10 个，其余键被 encoding/json 静默忽略。
+
+    let network_of = |key: &str| -> String {
+        get_ci(obj, key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase()
+    };
+    let mut rewrite_network = network_of("rewriteNetwork");
+    if network_of("network").is_empty() {
+        // 官方：len(c.Network)>0 才覆盖。
+    } else {
+        rewrite_network = network_of("network");
+    }
+    let rewrite_network_value = match rewrite_network.as_str() {
+        "tcp" => "TCP",
+        "udp" => "UDP",
+        "unix" => "UNIX",
+        _ => "Unknown",
+    };
+
+    let rewrite_address = get_ci(obj, "rewriteAddress")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            get_ci(obj, "address")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+        });
+    let rewrite_port = get_ci(obj, "rewritePort")
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n != 0)
+        .or_else(|| get_ci(obj, "port").and_then(|v| v.as_u64()).filter(|n| *n != 0));
+
+    let mut ep = Map::new();
+    if rewrite_network_value != "Unknown" {
+        ep.insert("network".into(), json!(rewrite_network_value));
+    }
+    if let Some(p) = rewrite_port {
+        ep.insert("port".into(), json!(p));
+    }
+    if let Some(a) = &rewrite_address {
+        ep.insert("address".into(), ip_or_domain(a));
+    }
+    let mut config = Map::new();
+    config.insert(
+        "rewriteServer".into(),
+        typed("xray.common.net.Endpoint", ep),
+    );
+    if let Some(l) = get_ci(obj, "userLevel").and_then(|v| v.as_u64()) {
+        if l != 0 {
+            config.insert("userLevel".into(), json!(l));
+        }
+    }
+
+    let rules_value = get_ci(obj, "rules").filter(|v| !v.is_null());
+    let legacy = get_ci(obj, "nonIPQuery").is_some() || get_ci(obj, "blockTypes").is_some();
+    if legacy {
+        if rules_value.is_some() {
+            return Err("legacy nonIPQuery and blockTypes cannot be mixed with rules".into());
+        }
+        let rules = build_legacy_dns_rules(obj)?;
+        if !rules.is_empty() {
+            config.insert("rule".into(), Value::Array(rules));
+        }
+    } else if let Some(rules) = rules_value.and_then(|v| v.as_array()) {
+        let mut out = Vec::new();
+        for rule in rules {
+            out.push(build_dns_outbound_rule(rule)?);
+        }
+        if !out.is_empty() {
+            config.insert("rule".into(), Value::Array(out));
+        }
+    }
+
+    Ok(typed("xray.proxy.dns.Config", config))
+}
+
+/// `PortList.UnmarshalJSON`：只接受逗号分隔字符串或单个数字，数组直接报 `invalid port`。
+fn port_list_ranges(v: &Value) -> Result<Vec<(u32, u32)>, String> {
+    match v {
+        Value::String(text) => {
+            let mut out = Vec::new();
+            for item in text.split(',') {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.contains('-') || trimmed.contains("env:") {
+                    let (from, to) = parse_string_port(trimmed)
+                        .map_err(|e| format!("invalid port range: {trimmed} > {e}"))?;
+                    out.push((from as u32, to as u32));
+                } else {
+                    let port = port_from_string(trimmed)
+                        .map_err(|e| format!("invalid port: {trimmed} > {e}"))?;
+                    out.push((port as u32, port as u32));
+                }
+            }
+            Ok(out)
+        }
+        Value::Number(_) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| format!("invalid port: {}", v))
+                .map_err(|e: String| e)?;
+            if n > u32::MAX as u64 {
+                return Err(format!("invalid port: {n}"));
+            }
+            Ok(vec![(n as u32, n as u32)])
+        }
+        other => Err(format!("invalid port: {other}")),
+    }
+}
+
+fn dns_rule_of(action: &str, q_types: Vec<i64>, rcode: u32) -> Value {
+    let mut m = Map::new();
+    if action != "Direct" {
+        m.insert("action".into(), json!(action));
+    }
+    if !q_types.is_empty() {
+        m.insert("qType".into(), Value::Array(q_types.into_iter().map(|n| json!(n)).collect()));
+    }
+    if rcode != 0 {
+        m.insert("rCode".into(), json!(rcode));
+    }
+    typed("xray.proxy.dns.DNSRuleConfig", m)
+}
+
+fn build_dns_outbound_rule(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("dns rules 元素必须是对象")?;
+    strict_keys(obj, &["action", "qType", "domain", "rCode"], "dns rules")?;
+    let action = match get_ci(obj, "action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .as_str()
+    {
+        "direct" => "Direct",
+        "drop" => "Drop",
+        "return" => "Return",
+        "hijack" => "Hijack",
+        other => return Err(format!("unknown action: {other}")),
+    };
+    let mut q_types = Vec::new();
+    if let Some(q) = get_ci(obj, "qType").filter(|v| !v.is_null()) {
+        for (from, to) in port_list_ranges(q)? {
+            for q_type in from..=to {
+                q_types.push(q_type as i64);
+            }
+        }
+    }
+    let rcode = get_ci(obj, "rCode").and_then(|v| v.as_u64()).unwrap_or(0);
+    if rcode > 65535 {
+        return Err(format!("rCode out of range: {rcode}"));
+    }
+    let mut rule = dns_rule_of(action, q_types, rcode as u32);
+    if let Some(domains) = get_ci(obj, "domain").filter(|v| !v.is_null()) {
+        let list = build_domain_rules(Some(domains))?;
+        if !list.is_empty() {
+            if let Some(m) = rule.as_object_mut() {
+                m.insert("domain".into(), Value::Array(list));
+            }
+        }
+    }
+    Ok(rule)
+}
+
+fn build_legacy_dns_rules(obj: &Map<String, Value>) -> Result<Vec<Value>, String> {
+    let mut rules = Vec::new();
+    let mut mode = "reject".to_string();
+    if let Some(v) = get_ci(obj, "nonIPQuery").and_then(|v| v.as_str()) {
+        if !v.is_empty() {
+            mode = v.to_string();
+        }
+    }
+    match mode.as_str() {
+        "" | "reject" | "drop" | "skip" => {}
+        other => return Err(format!("unknown nonIPQuery: {other}")),
+    }
+    if let Some(types) = get_ci(obj, "blockTypes").and_then(|v| v.as_array()) {
+        if !types.is_empty() {
+            let mut q = Vec::new();
+            for t in types {
+                let n = t
+                    .as_i64()
+                    .ok_or("legacy blockTypes 只能是整数")?;
+                if !(0..=65535).contains(&n) {
+                    return Err(format!("legacy blockTypes qType out of range: {n}"));
+                }
+                q.push(n);
+            }
+            let action = if mode == "reject" { "Return" } else { "Drop" };
+            let rcode = if mode == "reject" { 5 } else { 0 };
+            rules.push(dns_rule_of(action, q, rcode));
+        }
+    }
+    rules.push(dns_rule_of("Hijack", vec![1, 28], 0));
+    let (action, rcode) = match mode.as_str() {
+        "drop" => ("Drop", 0),
+        "skip" => ("Direct", 0),
+        _ => ("Return", 5),
+    };
+    rules.push(dns_rule_of(action, Vec::new(), rcode));
+    Ok(rules)
+}
+
 fn build_protocol_settings(
     protocol: &str,
     inbound: bool,
@@ -2151,9 +2516,11 @@ fn build_protocol_settings(
         (false, "trojan") => build_trojan_outbound(settings),
         (true, "http") => build_http_server(settings),
         (false, "http") => build_http_client(settings),
-        (false, "freedom") => build_freedom(settings),
-        (false, "blackhole") => build_blackhole(settings),
+        (true, "mixed") => socks_server_settings(settings),
+        (false, "freedom") | (false, "direct") => build_freedom(settings),
+        (false, "blackhole") | (false, "block") => build_blackhole(settings),
         (false, "loopback") => build_loopback(settings),
+        (false, "dns") => build_dns_outbound(settings),
         (true, "dokodemo-door") => build_dokodemo(settings),
         (true, "masque") => build_masque_inbound(settings),
         (false, "masque") => build_masque_outbound(settings),
@@ -2161,10 +2528,9 @@ fn build_protocol_settings(
         (false, "hysteria") => build_hysteria_outbound(settings),
         (true, "wireguard") | (false, "wireguard") => build_wireguard(settings),
         (true, "tun") => build_tun(settings),
-        _ => Err(format!(
-            "protocol {protocol}（{}）暂未实现",
-            if inbound { "inbound" } else { "outbound" }
-        )),
+        // 官方 inbound/outbound 各有一张注册表，未注册的协议 id 直接报
+        // `unknown config id: <protocol>`（infra/conf/loader.go）。
+        _ => Err(format!("unknown config id: {protocol}")),
     }
 }
 
@@ -2733,6 +3099,18 @@ fn build_balancer(raw: &Value) -> Result<Value, String> {
 fn build_router(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("routing 段必须是对象")?;
     let mut out = Map::new();
+    let script = obj.get("script").and_then(|x| x.as_str()).unwrap_or("");
+    if !script.is_empty() {
+        let rules_len = obj
+            .get("rules")
+            .and_then(|x| x.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if obj.get("domainStrategy").is_some() || rules_len > 0 {
+            return Err("routing script cannot be used with domainStrategy or rules".into());
+        }
+        out.insert("script".into(), json!(script));
+    }
     let strategy = obj
         .get("domainStrategy")
         .and_then(|x| x.as_str())
@@ -2746,11 +3124,6 @@ fn build_router(raw: &Value) -> Result<Value, String> {
             out.insert("domainStrategy".into(), json!("IpOnDemand"));
         }
         _ => {}
-    }
-    if let Some(script) = obj.get("script").and_then(|x| x.as_str()) {
-        if !script.is_empty() {
-            return Err("routing script 暂未实现".into());
-        }
     }
     if let Some(rules) = obj.get("rules").and_then(|x| x.as_array()) {
         let mut list = Vec::new();
@@ -2987,13 +3360,6 @@ fn build_tls_config(raw: &Value) -> Result<Value, String> {
     {
         return Err("tlsSettings.allowInsecure 已被上游移除，请改用 pinnedPeerCertSha256 / verifyPeerCertByName".into());
     }
-    if obj
-        .get("echSockopt")
-        .map(|v| !v.is_null())
-        .unwrap_or(false)
-    {
-        return Err("tlsSettings.echSockopt 暂未实现".into());
-    }
     let mut out = Map::new();
     if let Some(certs) = obj.get("certificates") {
         let arr = certs.as_array().ok_or("tlsSettings.certificates 必须是数组")?;
@@ -3089,7 +3455,148 @@ fn build_tls_config(raw: &Value) -> Result<Value, String> {
     {
         out.insert("useSystemCa".into(), json!(true));
     }
+    if let Some(ecs) = obj.get("echSockopt").filter(|v| !v.is_null()) {
+        out.insert(
+            "echSocketSettings".into(),
+            build_sockopt(ecs).map_err(|e| format!("Failed to build ech sockopt. > {e}"))?,
+        );
+    }
     Ok(typed("xray.transport.internet.tls.Config", out))
+}
+
+/// 把 "@@name" 变成 "@name"，并补零到 `syscall.RawSockaddrUnix.Path` 的 108 字节
+/// （官方在 linux/android 上为 haproxy 对接做的补齐）。
+fn abstract_socket_pad(text: &str) -> String {
+    let raw = text.as_bytes();
+    let body = if raw.is_empty() { raw } else { &raw[1..] };
+    let mut buf = vec![0u8; 108];
+    let n = body.len().min(108);
+    buf[..n].copy_from_slice(&body[..n]);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Go `url.QueryEscape`：字母数字与 `-_.~` 保留，空格变 `+`，其余 `%XX` 大写。
+fn go_query_escape(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Go `url.QueryUnescape`：`+` 变空格，`%XX` 解码。
+fn go_query_unescape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() + 1 && i + 2 <= bytes.len() - 0 + 0 => {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if i + 2 < bytes.len() {
+                    if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                        out.push(h * 16 + l);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 复刻官方 reality 客户端对 `spiderX` 的处理：抽出 p/c/t/i/r 五个区间写进 `SpiderY`，
+/// 其余查询参数按 key 排序重新编码，最后按 Go `url.URL.String()` 拼回。
+fn parse_spider_x(text: &str) -> (String, Vec<i64>) {
+    let mut spider_y = vec![0i64; 10];
+    let (before_frag, frag) = match text.find('#') {
+        Some(i) => (&text[..i], Some(&text[i + 1..])),
+        None => (text, None),
+    };
+    let (path, query, force_query) = match before_frag.find('?') {
+        Some(i) => (&before_frag[..i], Some(&before_frag[i + 1..]), before_frag[i + 1..].is_empty()),
+        None => (before_frag, None, false),
+    };
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Some(q) = query {
+        for part in q.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            match part.split_once('=') {
+                Some((k, v)) => pairs.push((go_query_unescape(k), go_query_unescape(v))),
+                None => pairs.push((go_query_unescape(part), String::new())),
+            }
+        }
+    }
+    let params = [("p", 0usize), ("c", 2), ("t", 4), ("i", 6), ("r", 8)];
+    for (name, idx) in params {
+        let joined: Vec<String> = pairs
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .collect();
+        let value = joined.join(",");
+        if !value.is_empty() {
+            let parts: Vec<&str> = value.split('-').collect();
+            if parts.len() == 1 {
+                let n = parts[0].parse::<i64>().unwrap_or(0);
+                spider_y[idx] = n;
+                spider_y[idx + 1] = n;
+            } else {
+                spider_y[idx] = parts[0].parse::<i64>().unwrap_or(0);
+                spider_y[idx + 1] = parts[1].parse::<i64>().unwrap_or(0);
+            }
+        }
+        pairs.retain(|(k, _)| k != name);
+    }
+    // url.Values.Encode()：按 key 字典序，同 key 保持原顺序。
+    let mut encoded: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
+    keys.sort();
+    keys.dedup();
+    for k in keys {
+        for (pk, pv) in pairs.iter().filter(|(pk, _)| *pk == k) {
+            encoded.push(format!("{}={}", go_query_escape(pk), go_query_escape(pv)));
+        }
+    }
+    let mut out = String::from(path);
+    let query_text = encoded.join("&");
+    if !query_text.is_empty() {
+        out.push('?');
+        out.push_str(&query_text);
+    } else if force_query {
+        out.push('?');
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    (out, spider_y)
 }
 
 fn build_limit_fallback(raw: Option<&Value>) -> Result<Option<Value>, String> {
@@ -3187,7 +3694,7 @@ fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 if first == '@' || first == '/' {
                     ty = "unix".into();
                     if text.starts_with("@@") {
-                        return Err("realitySettings.target 的 \"@@\" 抽象命名空间暂未实现".into());
+                        dest_text = abstract_socket_pad(&text);
                     }
                 } else {
                     if text.chars().all(|c| c.is_ascii_digit()) {
@@ -3338,13 +3845,12 @@ fn build_reality_config(raw: &Value) -> Result<Value, String> {
             if !spider.starts_with('/') {
                 return Err(format!("invalid \"spiderX\": {spider}"));
             }
-            if spider.contains('?') {
-                return Err(
-                    "realitySettings.spiderX 的查询参数（p/c/t/i/r）暂未实现".into(),
-                );
-            }
-            out.insert("spiderX".into(), json!(spider));
-            out.insert("spiderY".into(), Value::Array(vec![json!(0); 10]));
+            let (spider_x, spider_y) = parse_spider_x(spider);
+            out.insert("spiderX".into(), json!(spider_x));
+            out.insert(
+                "spiderY".into(),
+                Value::Array(spider_y.into_iter().map(|n| json!(n)).collect()),
+            );
             if let Some(name) = obj.get("serverName").and_then(|v| v.as_str()) {
                 if !name.is_empty() {
                     out.insert("serverName".into(), json!(name));
@@ -3362,6 +3868,311 @@ fn transport_config(protocol: &str, settings: Value) -> Value {
     Value::Object(out)
 }
 
+/// 官方 `utils.AnchoredChromeVersion = ChromeVersion()`：以 Chrome 144（2026-01-13 发布）
+/// 为基准，按天数推进。官方还叠了一个 CPU 播种的随机量（`floor(rng^2*105)`），
+/// 这里取 0，即该 35 天窗口的上界，因此与官方当日版本多数情况下一致、跨窗口时可能
+/// 相差 1～3 个小版本。
+fn chrome_major_version() -> i64 {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86400) as i64)
+        .unwrap_or(0);
+    let time_diff = days - 20466 - 35; // 20466 = 2026-01-13 的 unix day
+    if time_diff < 0 {
+        return 144;
+    }
+    144 + time_diff / 35
+}
+
+const CLIENT_HINT_GREASE_NA: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+const CLIENT_HINT_VERSION_NA: [&str; 3] = ["8", "99", "24"];
+const CLIENT_HINT_SHUFFLE3: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+/// 复刻 `getGreasedChUa(majorVersion, "chrome")`。
+fn chrome_ua_ch(version: i64) -> String {
+    let seed = version as usize;
+    let na = CLIENT_HINT_GREASE_NA;
+    let invalid = format!(
+        "\"Not{}A{}Brand\";v=\"{}\"",
+        na[seed % na.len()],
+        na[(seed + 1) % na.len()],
+        CLIENT_HINT_VERSION_NA[seed % 3]
+    );
+    let ungreased = [
+        invalid,
+        format!("\"Chromium\";v=\"{version}\""),
+        format!("\"Google Chrome\";v=\"{version}\""),
+    ];
+    let order = CLIENT_HINT_SHUFFLE3[seed % 6];
+    let mut shuffled = vec![String::new(); ungreased.len()];
+    for (i, e) in order.iter().enumerate() {
+        shuffled[*e] = ungreased[i].clone();
+    }
+    shuffled.join(", ")
+}
+
+fn chrome_user_agent(version: i64) -> String {
+    format!(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version}.0.0.0 Safari/537.36"
+    )
+}
+
+fn http_header_message(name: &str, values: &[String]) -> Value {
+    let mut m = Map::new();
+    m.insert("name".into(), json!(name));
+    m.insert(
+        "value".into(),
+        Value::Array(values.iter().map(|v| json!(v)).collect()),
+    );
+    typed("xray.transport.internet.headers.http.Header", m)
+}
+
+fn str_list_values(v: &Value, ctx: &str) -> Result<Vec<String>, String> {
+    match v {
+        Value::String(text) => Ok(text
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()),
+        Value::Array(arr) => {
+            let mut out = Vec::new();
+            for item in arr {
+                out.push(
+                    item.as_str()
+                        .ok_or_else(|| format!("{ctx} 必须是字符串数组"))?
+                        .to_string(),
+                );
+            }
+            Ok(out)
+        }
+        _ => Err(format!("{ctx} 必须是字符串或字符串数组")),
+    }
+}
+
+fn build_http_header_list(
+    raw: Option<&Value>,
+    ctx: &str,
+    defaults: Vec<(&str, Vec<&str>)>,
+) -> Result<Vec<Value>, String> {
+    match raw.filter(|v| !v.is_null()) {
+        None => Ok(defaults
+            .into_iter()
+            .map(|(name, values)| {
+                http_header_message(name, &values.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            })
+            .collect()),
+        Some(v) => {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| format!("{ctx}.headers 必须是对象"))?;
+            if obj.is_empty() {
+                return Ok(defaults
+                    .into_iter()
+                    .map(|(name, values)| {
+                        http_header_message(
+                            name,
+                            &values.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect());
+            }
+            let mut keys: Vec<&String> = obj.keys().collect();
+            keys.sort();
+            let mut out = Vec::new();
+            for key in keys {
+                let value = &obj[key];
+                if value.is_null() {
+                    return Err(format!("empty HTTP header value: {key}"));
+                }
+                let values = str_list_values(value, &format!("{ctx}.headers.{key}"))?;
+                out.push(http_header_message(key, &values));
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("tcpSettings.header 必须是对象")?;
+    strict_keys(obj, &["type", "request", "response"], "tcpSettings.header")?;
+    let version = chrome_major_version();
+    let defaults: Vec<(&str, Vec<&str>)> = vec![
+        ("Accept-Encoding", vec!["gzip, deflate"]),
+        ("Connection", vec!["keep-alive"]),
+        ("Host", vec!["www.baidu.com", "www.bing.com"]),
+        ("Pragma", vec!["no-cache"]),
+        ("Sec-CH-UA", vec![""]),
+        ("Sec-CH-UA-Mobile", vec!["?0"]),
+        ("Sec-CH-UA-Platform", vec!["Windows"]),
+        ("Sec-Fetch-Dest", vec!["empty"]),
+        ("Sec-Fetch-Mode", vec!["no-cors", "cors", "same-origin"]),
+        ("Sec-Fetch-Site", vec!["none"]),
+        ("Sec-Fetch-User", vec!["?1"]),
+        ("User-Agent", vec![""]),
+    ];
+    let _ = defaults;
+
+    // request
+    let req_raw = obj.get("request").filter(|v| !v.is_null());
+    let mut req = Map::new();
+    let mut uri = vec!["/".to_string()];
+    let mut req_headers: Vec<Value> = Vec::new();
+    let ua = chrome_user_agent(version);
+    let uach = chrome_ua_ch(version);
+    req_headers = vec![
+        http_header_message("Host", &["www.baidu.com".into(), "www.bing.com".into()]),
+        http_header_message("User-Agent", &[ua]),
+        http_header_message("Sec-CH-UA", &[uach]),
+        http_header_message("Sec-CH-UA-Mobile", &["?0".into()]),
+        http_header_message("Sec-CH-UA-Platform", &["Windows".into()]),
+        http_header_message(
+            "Sec-Fetch-Mode",
+            &["no-cors".into(), "cors".into(), "same-origin".into()],
+        ),
+        http_header_message("Sec-Fetch-Dest", &["empty".into()]),
+        http_header_message("Sec-Fetch-Site", &["none".into()]),
+        http_header_message("Sec-Fetch-User", &["?1".into()]),
+        http_header_message("Accept-Encoding", &["gzip, deflate".into()]),
+        http_header_message("Connection", &["keep-alive".into()]),
+        http_header_message("Pragma", &["no-cache".into()]),
+    ];
+    if let Some(r) = req_raw {
+        let robj = r.as_object().ok_or("tcpSettings.header.request 必须是对象")?;
+        strict_keys(
+            robj,
+            &["version", "method", "path", "headers"],
+            "tcpSettings.header.request",
+        )?;
+        if let Some(v) = robj.get("version").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let mut m = Map::new();
+            m.insert("value".into(), json!(v));
+            req.insert(
+                "version".into(),
+                typed("xray.transport.internet.headers.http.Version", m),
+            );
+        }
+        if let Some(mth) = robj.get("method").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let mut m = Map::new();
+            m.insert("value".into(), json!(mth));
+            req.insert(
+                "method".into(),
+                typed("xray.transport.internet.headers.http.Method", m),
+            );
+        }
+        if let Some(p) = robj.get("path").filter(|v| !v.is_null()) {
+            let list = str_list_values(p, "tcpSettings.header.request.path")?;
+            if !list.is_empty() {
+                uri = list;
+            }
+        }
+        if let Some(h) = robj.get("headers").filter(|v| !v.is_null()) {
+            let hobj = h
+                .as_object()
+                .ok_or("tcpSettings.header.request.headers 必须是对象")?;
+            if !hobj.is_empty() {
+                let mut keys: Vec<&String> = hobj.keys().collect();
+                keys.sort();
+                let mut list = Vec::new();
+                for key in keys {
+                    let value = &hobj[key];
+                    if value.is_null() {
+                        return Err(format!("empty HTTP header value: {key}"));
+                    }
+                    let values = str_list_values(
+                        value,
+                        &format!("tcpSettings.header.request.headers.{key}"),
+                    )?;
+                    list.push(http_header_message(key, &values));
+                }
+                req_headers = list;
+            }
+        }
+    }
+    req.insert("uri".into(), json!(uri));
+    req.insert("header".into(), Value::Array(req_headers));
+    let req_msg = typed("xray.transport.internet.headers.http.RequestConfig", req);
+
+    // response
+    let resp_raw = obj.get("response").filter(|v| !v.is_null());
+    let mut resp = Map::new();
+    let mut resp_headers = vec![
+        http_header_message(
+            "Content-Type",
+            &["application/octet-stream".into(), "video/mpeg".into()],
+        ),
+        http_header_message("Transfer-Encoding", &["chunked".into()]),
+        http_header_message("Connection", &["keep-alive".into()]),
+        http_header_message("Pragma", &["no-cache".into()]),
+        http_header_message("Cache-Control", &["private".into(), "no-cache".into()]),
+    ];
+    let mut status = None;
+    if let Some(r) = resp_raw {
+        let robj = r.as_object().ok_or("tcpSettings.header.response 必须是对象")?;
+        strict_keys(
+            robj,
+            &["version", "status", "reason", "headers"],
+            "tcpSettings.header.response",
+        )?;
+        if let Some(v) = robj.get("version").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let mut m = Map::new();
+            m.insert("value".into(), json!(v));
+            resp.insert(
+                "version".into(),
+                typed("xray.transport.internet.headers.http.Version", m),
+            );
+        }
+        let st = robj.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let reason = robj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        if !st.is_empty() || !reason.is_empty() {
+            let code = if st.is_empty() { "200" } else { st };
+            let why = if reason.is_empty() { "OK" } else { reason };
+            let mut m = Map::new();
+            m.insert("code".into(), json!(code));
+            m.insert("reason".into(), json!(why));
+            status = Some(typed("xray.transport.internet.headers.http.Status", m));
+        }
+        if let Some(h) = robj.get("headers").filter(|v| !v.is_null()) {
+            let hobj = h
+                .as_object()
+                .ok_or("tcpSettings.header.response.headers 必须是对象")?;
+            if !hobj.is_empty() {
+                let mut keys: Vec<&String> = hobj.keys().collect();
+                keys.sort();
+                let mut list = Vec::new();
+                for key in keys {
+                    let value = &hobj[key];
+                    if value.is_null() {
+                        return Err(format!("empty HTTP header value: {key}"));
+                    }
+                    let values = str_list_values(
+                        value,
+                        &format!("tcpSettings.header.response.headers.{key}"),
+                    )?;
+                    list.push(http_header_message(key, &values));
+                }
+                resp_headers = list;
+            }
+        }
+    }
+    if let Some(sv) = status {
+        resp.insert("status".into(), sv);
+    }
+    resp.insert("header".into(), Value::Array(resp_headers));
+    let resp_msg = typed("xray.transport.internet.headers.http.ResponseConfig", resp);
+
+    let mut cfg = Map::new();
+    cfg.insert("request".into(), req_msg);
+    cfg.insert("response".into(), resp_msg);
+    Ok(typed("xray.transport.internet.headers.http.Config", cfg))
+}
+
 fn build_tcp_settings(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("tcpSettings 必须是对象")?;
     strict_keys(obj, &["header", "acceptProxyProtocol"], "tcpSettings")?;
@@ -3376,7 +4187,9 @@ fn build_tcp_settings(raw: &Value) -> Result<Value, String> {
                     typed_empty("xray.transport.internet.headers.noop.ConnectionConfig"),
                 );
             }
-            "http" => return Err("tcpSettings.header 的 \"http\" 类型暂未实现".into()),
+            "http" => {
+                out.insert("headerSettings".into(), build_http_header_settings(header)?);
+            }
             other => return Err(format!("unknown TCP header type: {other}")),
         }
     }
@@ -3403,6 +4216,97 @@ fn string_map(raw: Option<&Value>, ctx: &str) -> Result<Map<String, Value>, Stri
     Ok(out)
 }
 
+/// Go `strconv.Atoi`（int 为 64 位）：可选正负号 + 全数字，溢出返回 None。
+fn go_atoi(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let mut neg = false;
+    if bytes[0] == b'+' || bytes[0] == b'-' {
+        neg = bytes[0] == b'-';
+        i = 1;
+        if bytes.len() == 1 {
+            return None;
+        }
+    }
+    let mut value: i128 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + (b - b'0') as i128;
+        if value > i64::MAX as i128 + 1 {
+            return None;
+        }
+        i += 1;
+    }
+    let signed = if neg { -value } else { value };
+    if signed > i64::MAX as i128 || signed < i64::MIN as i128 {
+        return None;
+    }
+    Some(signed as i64)
+}
+
+/// 复刻 ws/httpupgrade 的 `path` 预处理：抽出 `ed` 查询参数（Go `url.Parse` +
+/// `q.Del("ed")` + `q.Encode()` + `u.String()`），返回 `(ed 值, 新 path)`。
+fn extract_ed_from_path(text: &str) -> Option<(u64, String)> {
+    let (before_frag, frag) = match text.find('#') {
+        Some(i) => (&text[..i], Some(&text[i + 1..])),
+        None => (text, None),
+    };
+    let (path, query, force_query) = match before_frag.find('?') {
+        Some(i) => (&before_frag[..i], Some(&before_frag[i + 1..]), before_frag[i + 1..].is_empty()),
+        None => (before_frag, None, false),
+    };
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Some(q) = query {
+        for part in q.split('&') {
+            if part.is_empty() {
+                continue;
+            }
+            match part.split_once('=') {
+                Some((k, v)) => pairs.push((go_query_unescape(k), go_query_unescape(v))),
+                None => pairs.push((go_query_unescape(part), String::new())),
+            }
+        }
+    }
+    let ed_value = pairs
+        .iter()
+        .find(|(k, _)| k == "ed")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    if ed_value.is_empty() {
+        return None;
+    }
+    let ed = go_atoi(&ed_value).unwrap_or(0) as u32 as u64;
+    pairs.retain(|(k, _)| k != "ed");
+    let mut encoded: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
+    keys.sort();
+    keys.dedup();
+    for k in keys {
+        for (pk, pv) in pairs.iter().filter(|(pk, _)| *pk == k) {
+            encoded.push(format!("{}={}", go_query_escape(pk), go_query_escape(pv)));
+        }
+    }
+    let mut out = String::from(path);
+    let query_text = encoded.join("&");
+    if !query_text.is_empty() {
+        out.push('?');
+        out.push_str(&query_text);
+    } else if force_query {
+        out.push('?');
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some((ed, out))
+}
+
 fn build_ws_settings(raw: &Value, ctx: &str) -> Result<Value, String> {
     let obj = raw.as_object().ok_or_else(|| format!("{ctx} 必须是对象"))?;
     strict_keys(
@@ -3412,13 +4316,10 @@ fn build_ws_settings(raw: &Value, ctx: &str) -> Result<Value, String> {
     )?;
     let mut path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let mut ed = 0u64;
-    if let Some(rest) = path.split_once("?ed=") {
-        // Go 用 url.Parse + q.Del("ed") + Encode() 重建路径，这里保守报未实现。
-        if !rest.0.is_empty() || !rest.1.is_empty() {
-            return Err(format!("{ctx}.path 的 \"ed\" 参数暂未实现"));
-        }
+    if let Some((value, rebuilt)) = extract_ed_from_path(&path) {
+        ed = value;
+        path = rebuilt;
     }
-    let _ = &mut ed;
     let mut host = obj
         .get("host")
         .and_then(|v| v.as_str())
@@ -3442,6 +4343,9 @@ fn build_ws_settings(raw: &Value, ctx: &str) -> Result<Value, String> {
     }
     if !headers.is_empty() {
         out.insert("header".into(), Value::Object(headers));
+    }
+    if ed != 0 {
+        out.insert("ed".into(), json!(ed));
     }
     if obj
         .get("acceptProxyProtocol")
@@ -3469,9 +4373,11 @@ fn build_httpupgrade_settings(raw: &Value) -> Result<Value, String> {
     if headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
         return Err("\"headers\" can't contain \"host\"".into());
     }
-    let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    if path.contains("?ed=") {
-        return Err("httpupgradeSettings.path 的 \"ed\" 参数暂未实现".into());
+    let mut path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut ed = 0u64;
+    if let Some((value, rebuilt)) = extract_ed_from_path(&path) {
+        ed = value;
+        path = rebuilt;
     }
     let mut out = Map::new();
     if !path.is_empty() {
@@ -3484,6 +4390,9 @@ fn build_httpupgrade_settings(raw: &Value) -> Result<Value, String> {
     }
     if !headers.is_empty() {
         out.insert("header".into(), Value::Object(headers));
+    }
+    if ed != 0 {
+        out.insert("ed".into(), json!(ed));
     }
     if obj
         .get("acceptProxyProtocol")
@@ -3723,6 +4632,32 @@ fn build_xmux_settings(raw: Option<&Value>) -> Result<Value, String> {
 
 fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("xhttpSettings 必须是对象")?;
+    // extra：整体替换配置（官方 `c = &extra`），但 host/path/mode 一定用外层的值覆盖
+    // （外层没给就是零值，会把 extra 里的同名字段清空）。
+    let merged;
+    let obj = match obj.get("extra").filter(|v| !v.is_null()) {
+        None => obj,
+        Some(extra) => {
+            let extra_obj = match extra {
+                Value::Object(m) => m.clone(),
+                _ => return Err("Failed to unmarshal \"extra\".".into()),
+            };
+            let mut m = extra_obj;
+            for key in ["host", "path", "mode"] {
+                match obj.get(key) {
+                    Some(v) => {
+                        m.insert(key.to_string(), v.clone());
+                    }
+                    None => {
+                        m.remove(key);
+                    }
+                }
+            }
+            m.insert("extra".into(), Value::Null);
+            merged = m;
+            &merged
+        }
+    };
     // sessionPlacement / sessionKey / httpVersion 是 26.11.9 里已不存在的旧键，官方静默忽略。
     strict_keys(
         obj,
@@ -3764,11 +4699,6 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         ],
         "xhttpSettings",
     )?;
-    for key in ["extra", "h2Params", "sessionIDTable"] {
-        if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
-            return Err(format!("streamSettings.xhttpSettings.{key} 暂未实现"));
-        }
-    }
     let headers = string_map(obj.get("headers"), "xhttpSettings.headers")?;
     if headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
         return Err("\"headers\" can't contain \"host\"".into());
@@ -3881,6 +4811,53 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     }
     if !matches!(seq_placement.as_str(), "path" | "cookie" | "header" | "query") {
         return Err(format!("unsupported seq placement: {seq_placement}"));
+    }
+    let mut session_table = obj
+        .get("sessionIDTable")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let session_len = parse_range_opt(
+        obj.get("sessionIDLength"),
+        "xhttpSettings.sessionIDLength",
+    )?;
+    if !session_table.is_empty() {
+        session_table = match session_table.as_str() {
+            "ALPHABET" => "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "Alphabet" => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            "BASE36" => "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "Base62" => "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+            "HEX" => "0123456789ABCDEF",
+            "alphabet" => "abcdefghijklmnopqrstuvwxyz",
+            "base36" => "0123456789abcdefghijklmnopqrstuvwxyz",
+            "hex" => "0123456789abcdef",
+            "number" => "0123456789",
+            other => other,
+        }
+        .to_string();
+        // room = Σ base^k（k ∈ [from, to]），官方要求 ≥ 2<<30 且 from > 0。
+        let base = session_table.len() as i128; // 官方用字节长度
+        let mut room: i128 = 0;
+        if base > 0 {
+            let mut k = session_len.0.max(i32::MIN as i64);
+            while k <= session_len.1 && k < 40 {
+                let mut term: i128 = 1;
+                for _ in 0..k {
+                    term = term.saturating_mul(base);
+                }
+                room = room.saturating_add(term);
+                k += 1;
+            }
+        }
+        if room < (2i128 << 30) {
+            return Err("sessionIDTable or sessionIDLength is too small".into());
+        }
+        if session_len.0 <= 0 {
+            return Err("sessionIDLength.from must be greater than 0".into());
+        }
+        if !session_table.chars().all(|c| (c as u32) < 0x80) {
+            return Err("sessionIDTable must contain only ASCII characters".into());
+        }
     }
     let mut session_key = obj
         .get("sessionIDKey")
@@ -4018,10 +4995,6 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     if server_max_header != 0 {
         out.insert("serverMaxHeaderBytes".into(), json!(server_max_header));
     }
-    let session_len = parse_range_opt(
-        obj.get("sessionIDLength"),
-        "xhttpSettings.sessionIDLength",
-    )?;
     out.insert(
         "sessionIDLength".into(),
         range_value(session_len.0, session_len.1),
@@ -4029,6 +5002,14 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     out.insert("xmux".into(), xmux);
     if let Some(ds) = download {
         out.insert("downloadSettings".into(), ds);
+    }
+    if !session_table.is_empty() {
+        out.insert("sessionIDTable".into(), json!(session_table));
+    }
+    if let Some(h2) = obj.get("h2Params").filter(|v| !v.is_null()) {
+        // 官方写 json.RawMessage 原文；这里写紧凑序列化（与 xdrive template 同）。
+        let text = serde_json::to_string(h2).map_err(|e| format!("invalid h2Params: {e}"))?;
+        out.insert("h2Params".into(), bytes_value(text.as_bytes()));
     }
     Ok(typed("xray.transport.internet.splithttp.Config", out))
 }
@@ -6727,12 +7708,13 @@ fn build_api(cfg: &Value) -> Result<Value, String> {
     for name in string_list(obj.get("services")) {
         let ty = match name.to_lowercase().as_str() {
             "reflectionservice" => "xray.app.commander.ReflectionConfig",
-            "statsservice" => "xray.app.stats.command.Config",
+            "handlerservice" => "xray.app.proxyman.command.Config",
             "loggerservice" => "xray.app.log.command.Config",
+            "statsservice" => "xray.app.stats.command.Config",
+            "observatoryservice" => "xray.core.app.observatory.command.Config",
             "routingservice" => "xray.app.router.command.Config",
-            other => {
-                return Err(format!("api.services 里的 {other} 暂未实现"));
-            }
+            // 官方对未知 service 名是静默忽略（switch 没有 default 分支）。
+            _ => continue,
         };
         services.push(typed_empty(ty));
     }
@@ -7276,11 +8258,7 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
         ],
         "sockopt",
     )?;
-    for key in ["customSockopt", "receiveOriginalDestAddress"] {
-        if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
-            return Err(format!("streamSettings.sockopt.{key} 暂未实现"));
-        }
-    }
+    // receiveOriginalDestAddress：conf.SocketConfig 没有这个字段，官方静默忽略。
     let mut out = Map::new();
     if let Some(n) = get_ci(obj, "mark").and_then(|v| v.as_i64()) {
         if n != 0 {
@@ -7372,6 +8350,33 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
         other => return Err(format!("unsupported address and port strategy: {other}")),
     };
     out.insert("addressPortStrategy".into(), json!(aps));
+    if let Some(list) = get_ci(obj, "customSockopt").and_then(|v| v.as_array()) {
+        let mut opts = Vec::new();
+        for item in list {
+            let o = item
+                .as_object()
+                .ok_or("sockopt.customSockopt 元素必须是对象")?;
+            let text = |key: &str| o.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut m = Map::new();
+            for (json_key, proto_key) in [
+                ("system", "system"),
+                ("network", "network"),
+                ("level", "level"),
+                ("opt", "opt"),
+                ("value", "value"),
+                ("type", "type"),
+            ] {
+                let v = text(json_key);
+                if !v.is_empty() {
+                    m.insert(proto_key.into(), json!(v));
+                }
+            }
+            opts.push(typed("xray.transport.internet.CustomSockopt", m));
+        }
+        if !opts.is_empty() {
+            out.insert("customSockopt".into(), Value::Array(opts));
+        }
+    }
     let names = string_list(get_ci(obj, "trustedXForwardedFor"));
     if !names.is_empty() {
         out.insert("trustedXForwardedFor".into(), json!(names));
@@ -7424,14 +8429,17 @@ fn build_loopback(settings: &Value) -> Result<Value, String> {
         .as_object()
         .ok_or("loopback settings 必须是对象")?;
     strict_keys(obj, &["inboundTag", "sniffing"], "loopback settings")?;
-    if obj.get("sniffing").map(|v| !v.is_null()).unwrap_or(false) {
-        return Err("loopback settings.sniffing 暂未实现".into());
-    }
     let mut out = Map::new();
     if let Some(tag) = obj.get("inboundTag").and_then(|v| v.as_str()) {
         if !tag.is_empty() {
             out.insert("inboundTag".into(), json!(tag));
         }
+    }
+    if let Some(sn) = obj.get("sniffing").filter(|v| !v.is_null()) {
+        out.insert(
+            "sniffing".into(),
+            build_sniffing(sn).map_err(|e| format!("failed to build sniffing config: {e}"))?,
+        );
     }
     Ok(typed("xray.proxy.loopback.Config", out))
 }
@@ -7941,16 +8949,31 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
         &["tag", "protocol", "settings", "streamSettings", "mux", "targetStrategy", "sendThrough"],
         "outbound",
     )?;
-    if let Some(v) = obj.get("sendThrough").filter(|v| !v.is_null()) {
-        let _ = v;
-        return Err("outbound \"sendThrough\" 暂未实现".to_string());
-    }
     let protocol = lower(obj.get("protocol"));
     if protocol.is_empty() {
         return Err("outbound 缺少 protocol".into());
     }
     let target_num = strategy_number(&lower(obj.get("targetStrategy")))?;
     let mut sender = Map::new();
+    if let Some(v) = obj.get("sendThrough").filter(|v| !v.is_null()) {
+        let text = v
+            .as_str()
+            .ok_or("outbound sendThrough 必须是字符串")?;
+        let (addr_text, cidr) = match text.split_once('/') {
+            Some((a, b)) => (a, Some(b.to_string())),
+            None => (text, None),
+        };
+        let is_ip = addr_text.parse::<std::net::IpAddr>().is_ok();
+        if cidr.is_none() && !is_ip {
+            if addr_text != "origin" && addr_text != "srcip" {
+                return Err(format!("unable to send through: {addr_text}"));
+            }
+        }
+        sender.insert("via".into(), ip_or_domain(addr_text));
+        if let Some(c) = cidr {
+            sender.insert("viaCidr".into(), json!(c));
+        }
+    }
     if let Some(ss) = obj.get("streamSettings").filter(|v| !v.is_null()) {
         let stream = build_stream_settings(ss)?;
         sender.insert("streamSettings".into(), stream);
@@ -8749,10 +9772,48 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_sections_are_explicit_errors() {
-        let cfg: Value =
-            serde_json::from_str(r#"{"api": {"services": ["HandlerService"]}}"#).unwrap();
-        assert!(build_config(&cfg).is_err());
+    fn unknown_protocol_and_service_behavior() {
+        // 未知 inbound 协议 id：官方 `unknown config id: <protocol>`。
+        let cfg: Value = serde_json::from_str(
+            r#"{"inbounds": [{"tag": "i", "port": 1080, "protocol": "nope", "settings": {}}]}"#,
+        )
+        .unwrap();
+        let err = build_config(&cfg).unwrap_err();
+        assert!(err.contains("unknown config id: nope"), "{}", err);
+        // 未知 api service 名被静默忽略（官方 switch 没有 default 分支）。
+        let cfg: Value = serde_json::from_str(
+            r#"{"api": {"tag": "api", "services": ["HandlerService", "NotAService"]}}"#,
+        )
+        .unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn kat_directory_matches_official_bytes() {
+        // 约定：`testenv/convert_pb/<name>.json` + `<name>.b64`（官方 `xray convert pb` 的 base64）。
+        let dir = std::path::Path::new("testenv/convert_pb");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(dir).expect("read KAT dir").flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let expect_path = path.with_extension("b64");
+            if !expect_path.exists() {
+                continue;
+            }
+            let cfg: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read KAT json"))
+                    .expect("parse KAT json");
+            let bytes = build_config(&cfg).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let expected = base64::engine::general_purpose::STANDARD
+                .decode(std::fs::read_to_string(&expect_path).expect("read KAT b64").trim())
+                .expect("decode KAT b64");
+            assert_eq!(bytes, expected, "{}", path.display());
+            checked += 1;
+        }
+        assert!(checked >= 16, "KAT 用例数量异常：{checked}");
     }
 
     #[test]

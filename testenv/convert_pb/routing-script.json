@@ -1,0 +1,23 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "f",
+      "protocol": "freedom",
+      "settings": {}
+    }
+  ],
+  "routing": {
+    "script": "function route() return 1 end"
+  }
+}

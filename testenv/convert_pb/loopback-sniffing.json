@@ -1,0 +1,39 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "mixed",
+      "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "o",
+      "protocol": "loopback",
+      "settings": {
+        "inboundTag": "i",
+        "sniffing": {
+          "enabled": true,
+          "destOverride": [
+            "http",
+            "tls",
+            "quic",
+            "fakedns+others"
+          ],
+          "domainsExcluded": [
+            "geosite:cn"
+          ],
+          "ipsExcluded": [
+            "geoip:cn"
+          ],
+          "metadataOnly": true,
+          "routeOnly": true
+        }
+      }
+    }
+  ]
+}
