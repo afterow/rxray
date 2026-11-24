@@ -6,19 +6,26 @@
 # 本容器只有 `::1/128` 与 `fe80::…`，没有非 loopback 全局 IPv6 目标，
 # 因此无法在现场验收官方入站的 v6 转发；此前“官方不转发 v6 内层包”的说法据此订正。
 # 本脚本退出码 2（LIMIT）：rxray 侧 v6 SYN/UDP 组包已合规，官方 v6 转发待全局 v6 环境复测。
+# 复测方法：在已有非 loopback 全局 IPv6 的环境里设置
+# `V6_TARGET_ADDR=<该环境本机 v6 地址>`，再跑本脚本；默认 ::1 仍会命中官方 loopback 过滤。
 set -u
 export PATH=/home/user/.cargo/bin:$PATH
-echo "[i] 官方 masque 入站双栈地址池，目标 ::1:39398(TCP)/39397(UDP)，rxray socks 127.0.0.1:39410"
+TARGET_V6="${V6_TARGET_ADDR:-::1}"
+export TARGET_V6
+echo "[i] 官方 masque 入站双栈地址池，目标 [$TARGET_V6]:39398(TCP)/39397(UDP)，rxray socks 127.0.0.1:39410"
 python3 - <<'PY'
 import json, os, socket, struct, subprocess, tempfile, threading, time, sys
 
 d = tempfile.mkdtemp()
 
-# ::1 上的 TCP echo 与 UDP echo
+target = os.environ.get("TARGET_V6", "::1")
+target_bin = socket.inet_pton(socket.AF_INET6, target)
+
+# 目标地址上的 TCP echo 与 UDP echo
 def tcp_echo():
     s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("::1", 39398)); s.listen(8)
+    s.bind((target, 39398)); s.listen(8)
     while True:
         try:
             c, _ = s.accept()
@@ -29,7 +36,7 @@ threading.Thread(target=tcp_echo, daemon=True).start()
 
 u6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
 u6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-u6.bind(("::1", 39397))
+u6.bind((target, 39397))
 def udp_echo():
     while True:
         try:
@@ -79,8 +86,8 @@ def socks_handshake(cmd, atyp, addr, port):
 
 ok_tcp = ok_udp = False
 try:
-    # ---- TCP：SOCKS5 CONNECT 到 [::1]:39398
-    t, rep = socks_handshake(1, 4, socket.inet_pton(socket.AF_INET6, "::1"), 39398)
+    # ---- TCP：SOCKS5 CONNECT 到 [目标]:39398
+    t, rep = socks_handshake(1, 4, target_bin, 39398)
     assert rep[1] == 0, ("TCP CONNECT 被拒", rep)
     t.sendall(b"masque-v6-tcp-ok")
     echo = t.recv(64)
@@ -93,7 +100,7 @@ try:
     relay = (".".join(str(b) for b in rep2[4:8]), struct.unpack("!H", rep2[8:10])[0])
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(12)
     payload = b"masque-v6-udp-ok"
-    frame = b"\x00\x00\x00\x04" + socket.inet_pton(socket.AF_INET6, "::1") + struct.pack("!H", 39397) + payload
+    frame = b"\x00\x00\x00\x04" + target_bin + struct.pack("!H", 39397) + payload
     u.sendto(frame, relay)
     data, _ = u.recvfrom(65535)
     body = data[22:] if data[3] == 4 else data[-len(payload):]
