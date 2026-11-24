@@ -649,6 +649,8 @@ pub struct KcpSettings {
     pub downlink_capacity: Option<u32>,
     #[serde(rename = "writeBuffer")]
     pub write_buffer: Option<KcpBufferSize>,
+    #[serde(rename = "cwndMultiplier")]
+    pub cwnd_multiplier: Option<u32>,
     pub congestion: Option<bool>,
     #[allow(dead_code)]
     pub header: Option<KcpHeaderConfig>,
