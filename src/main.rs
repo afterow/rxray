@@ -851,7 +851,7 @@ async fn main() {
         Command::MlDsa65(input) => println!("{}", gencmd::cmd_mldsa65(&input)),
         Command::VlessEnc => println!("{}", gencmd::cmd_vlessenc()),
         Command::Tls(args) => {
-            if let Err(e) = tls_tools::run_cli(&args) {
+            if let Err(e) = tls_tools::run_cli(&args).await {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
