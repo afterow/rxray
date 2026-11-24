@@ -395,6 +395,9 @@ impl Tunnel {
                     }
                 }
                 if let Some(udp) = crate::masque::parse_ipv6_udp(body) {
+                    if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
+                        eprintln!("[dbg] rx v6 udp sport={} dport={} {}B", udp.sport, udp.dport, udp.payload.len());
+                    }
                     if let Some(sess) = udp_for_rx.lock().unwrap().get(&udp.dport) {
                         let _ = sess.send(udp.payload);
                         continue;
