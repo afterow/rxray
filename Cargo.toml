@@ -51,3 +51,8 @@ x509-parser = "0.18"
 opt-level = 3
 lto = "thin"
 strip = "symbols"
+
+[patch.crates-io]
+# 本地补丁：h3 0.0.8 的 ext::Protocol 是封闭枚举，没有 connect-ip，MASQUE CONNECT-IP 无法构造请求。
+# 只改 ext.rs 增加 CONNECT_IP 变体，其余保持上游实现。
+h3 = { path = "vendor/h3" }

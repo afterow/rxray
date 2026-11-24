@@ -31,6 +31,7 @@ mod hysteria;
 mod masque;
 mod masque_h2;
 mod masque_h2_server;
+mod masque_h3;
 mod masque_out;
 mod masque_netstack;
 mod stats;
