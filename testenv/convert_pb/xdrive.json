@@ -1,0 +1,54 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "in",
+      "port": 1080,
+      "protocol": "vless",
+      "settings": {
+        "decryption": "mlkem768x25519plus.native.600s.CCZWXPN05vpr7xj5HE-IO6n8j3rXx1kx5YhzaA9f2FA",
+        "clients": [
+          {
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xdrive",
+        "xdriveSettings": {
+          "service": "local",
+          "remoteFolder": "rx"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "xd",
+      "protocol": "vless",
+      "settings": {
+        "address": "x.example.com",
+        "port": 443,
+        "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+        "encryption": "mlkem768x25519plus.native.0rtt.kNbxNRkunqomX8baiYg2hHO0RInogiqrNuiP_ynbQTQ"
+      },
+      "mux": {
+        "enabled": true,
+        "concurrency": 8
+      },
+      "streamSettings": {
+        "network": "xdrive",
+        "xdriveSettings": {
+          "service": "google-drive",
+          "secrets": [
+            "a",
+            "b",
+            "c"
+          ]
+        }
+      }
+    }
+  ]
+}

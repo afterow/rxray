@@ -1,0 +1,47 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ],
+  "inbounds": [
+    {
+      "tag": "in",
+      "port": 1080,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "none",
+        "hysteriaSettings": {
+          "version": 2,
+          "auth": "secret",
+          "udpIdleTimeout": 30,
+          "masquerade": {
+            "type": "file",
+            "dir": "/var/www",
+            "rewriteHost": true,
+            "xForwarded": true,
+            "insecure": true,
+            "content": "<html>x</html>",
+            "headers": {
+              "X-A": "b"
+            },
+            "statusCode": 404
+          }
+        }
+      }
+    }
+  ]
+}
