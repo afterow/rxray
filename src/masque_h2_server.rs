@@ -185,12 +185,13 @@ async fn handle_stream(
     });
 
     // TCP 走 smoltcp 用户态栈（AnyIP 透明代理）；回包同样经 down_tx 写回。
+    let mtu = settings.mtu;
     let stack = pool.server_ipv4().map(|ip| {
         let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let down = down_tx.clone();
         tokio::spawn(async move {
             while let Some(pkt) = net_rx.recv().await {
-                match masque::compose_datagram(&pkt) {
+                match compose_downlink(&pkt, mtu) {
                     Ok(cap) => {
                         if down.send(cap).is_err() {
                             return;
@@ -211,6 +212,7 @@ async fn handle_stream(
     });
 
     let mut buf: Vec<u8> = Vec::new();
+    let mut fragments = crate::masque_fragment::FragmentReassembler::new();
     let mut body = req.into_body();
     while let Some(chunk) = body.data().await {
         let data = match chunk {
@@ -248,8 +250,14 @@ async fn handle_stream(
                     } else {
                         payload
                     };
-                    // 协议分流：TCP(6) 交给 smoltcp 栈，其余走 UDP 直转（v4/v6 同判）。
-                    if pkt.len() >= 20 && pkt[9] == 6 {
+                    let Some(pkt) = fragments.push(&pkt) else {
+                        // 分片尚未收齐；重组器按 (源/目的/ID/协议) 聚合，30 秒超时淘汰。
+                        continue;
+                    };
+                    // 协议分流：TCP(6) 交给 smoltcp 栈，其余走 UDP/ICMP 直转。
+                    let tcp = (pkt[0] >> 4 == 4 && pkt.len() >= 20 && pkt[9] == 6)
+                        || (pkt[0] >> 4 == 6 && pkt.len() >= 40 && pkt[6] == 6);
+                    if tcp {
                         match stack.as_ref() {
                             Some(s) => s.push(pkt),
                             None => eprintln!("rxray: masque tcp: 未配置 IPv4 地址池，丢弃"),
@@ -257,7 +265,7 @@ async fn handle_stream(
                     } else {
                         let tx = down_tx.clone();
                         tokio::spawn(async move {
-                            forward_ip_packet(&pkt, tx).await;
+                            forward_ip_packet(&pkt, tx, mtu).await;
                         });
                     }
                 }
@@ -268,32 +276,47 @@ async fn handle_stream(
     Ok(())
 }
 
+/// 下行包先过隧道 MTU；过大时按官方 connect-ip 的格式回 PTB，而不是把超大数据报塞进隧道。
+fn compose_downlink(packet: &[u8], configured_mtu: u32) -> Result<Vec<u8>, String> {
+    let mtu = if configured_mtu == 0 { 1280 } else { configured_mtu as usize };
+    if packet.len() > mtu {
+        if let Some(ptb) = crate::masque_fragment::packet_too_big(packet, mtu) {
+            return masque::compose_datagram(&ptb);
+        }
+    }
+    masque::compose_datagram(packet)
+}
+
 /// 一帧 DATAGRAM 里的 IP 包：UDP 走本机 socket 转发，回包封装成 DATAGRAM 写回。
-async fn forward_ip_packet(packet: &[u8], down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
+async fn forward_ip_packet(
+    packet: &[u8],
+    down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    mtu: u32,
+) {
     if packet.len() >= 40 && packet[0] >> 4 == 6 {
         if packet[6] == 17 {
-            return forward_ipv6_udp(packet, down).await;
+            return forward_ipv6_udp(packet, down, mtu).await;
         }
         // ICMPv6 echo request 真实透传（9-6c-6）；失败/无回显才落回不可达。
-        if packet[6] == 58 && forward_icmp_echo_v6(packet, &down).await {
+        if packet[6] == 58 && forward_icmp_echo_v6(packet, &down, mtu).await {
             return;
         }
         // 非 UDP：回 ICMPv6 目的不可达（code 4 端口不可达），避免客户端超时黑洞。
         if let Some(reply) = build_icmpv6_unreachable(packet) {
-            if let Ok(cap) = masque::compose_datagram(&reply) {
+            if let Ok(cap) = compose_downlink(&reply, mtu) {
                 let _ = down.send(cap);
             }
         }
         return;
     }
     // ICMP echo request 真实透传（9-6c-6）；失败/无回显才落回不可达。
-    if packet.len() >= 20 && packet[9] == 1 && forward_icmp_echo_v4(packet, &down).await {
+    if packet.len() >= 20 && packet[9] == 1 && forward_icmp_echo_v4(packet, &down, mtu).await {
         return;
     }
     let Some(pkt) = parse_ipv4_udp(packet) else {
         if packet.len() >= 20 && packet[9] != 17 {
             if let Some(reply) = build_icmp_unreachable_v4(packet) {
-                if let Ok(cap) = masque::compose_datagram(&reply) {
+                if let Ok(cap) = compose_downlink(&reply, mtu) {
                     let _ = down.send(cap);
                 }
             }
@@ -320,7 +343,7 @@ async fn forward_ip_packet(packet: &[u8], down: tokio::sync::mpsc::UnboundedSend
         Ok(Ok((n, _))) => build_ipv4_udp(&pkt.dst, &pkt.src, pkt.dport, pkt.sport, &rbuf[..n]),
         _ => return,
     };
-    match masque::compose_datagram(&reply) {
+    match compose_downlink(&reply, mtu) {
         Ok(cap) => {
             let _ = down.send(cap);
         }
@@ -335,7 +358,11 @@ fn fmt_ip(ip: &[u8]) -> String {
 }
 
 
-async fn forward_ipv6_udp(packet: &[u8], down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
+async fn forward_ipv6_udp(
+    packet: &[u8],
+    down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    mtu: u32,
+) {
     let Some(pkt) = parse_ipv6_udp(packet) else {
         eprintln!("rxray: masque datagram: 暂只支持 IPv4/IPv6 UDP（v6 {}B）", packet.len());
         return;
@@ -359,7 +386,7 @@ async fn forward_ipv6_udp(packet: &[u8], down: tokio::sync::mpsc::UnboundedSende
         Ok(Ok((n, _))) => build_ipv6_udp(&pkt.dst, &pkt.src, pkt.dport, pkt.sport, &rbuf[..n]),
         _ => return,
     };
-    if let Ok(cap) = masque::compose_datagram(&reply) {
+    if let Ok(cap) = compose_downlink(&reply, mtu) {
         let _ = down.send(cap);
     }
 }
@@ -656,6 +683,7 @@ fn build_icmp_echo_reply_v6(orig: &[u8]) -> Option<Vec<u8>> {
 async fn forward_icmp_echo_v4(
     packet: &[u8],
     down: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    mtu: u32,
 ) -> bool {
     let Some(ihl) = ipv4_header_len(packet) else {
         return false;
@@ -687,7 +715,7 @@ async fn forward_icmp_echo_v4(
     let Some(reply) = build_icmp_echo_reply_v4(packet) else {
         return false;
     };
-    if let Ok(cap) = masque::compose_datagram(&reply) {
+    if let Ok(cap) = compose_downlink(&reply, mtu) {
         let _ = down.send(cap);
         return true;
     }
@@ -697,6 +725,7 @@ async fn forward_icmp_echo_v4(
 async fn forward_icmp_echo_v6(
     packet: &[u8],
     down: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    mtu: u32,
 ) -> bool {
     if packet.len() < 48 || packet[0] >> 4 != 6 || packet[6] != 58 {
         return false;
@@ -728,7 +757,7 @@ async fn forward_icmp_echo_v6(
     let Some(reply) = build_icmp_echo_reply_v6(packet) else {
         return false;
     };
-    if let Ok(cap) = masque::compose_datagram(&reply) {
+    if let Ok(cap) = compose_downlink(&reply, mtu) {
         let _ = down.send(cap);
         return true;
     }

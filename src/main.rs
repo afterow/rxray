@@ -30,6 +30,7 @@ mod wireguard_out;
 mod hysteria;
 mod masque;
 mod masque_h2;
+mod masque_fragment;
 mod masque_h2_server;
 mod masque_h3;
 mod masque_out;
