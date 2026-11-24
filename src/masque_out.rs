@@ -88,16 +88,22 @@ struct Core {
 }
 
 impl Core {
-    fn new(local_ip: Ipv4Address) -> Self {
+    fn new(local_ip: Ipv4Address, local_ip6: Option<smoltcp::wire::Ipv6Address>) -> Self {
         let mut cfg = Config::new(HardwareAddress::Ip);
         cfg.random_seed = 0x0bad_c0de;
         let mut dev = Dev { rx: VecDeque::new(), tx: VecDeque::new(), mtu: MTU };
         let mut iface = Interface::new(cfg, &mut dev, Instant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
             addrs.push(IpCidr::new(IpAddress::Ipv4(local_ip), 32)).unwrap();
+            if let Some(v6) = local_ip6 {
+                addrs.push(IpCidr::new(IpAddress::Ipv6(v6), 64)).unwrap();
+            }
         });
         // `Medium::Ip` 下不解析下一跳，网关只用于路由查表命中。
         let _ = iface.routes_mut().add_default_ipv4_route(local_ip);
+        if let Some(v6) = local_ip6 {
+            let _ = iface.routes_mut().add_default_ipv6_route(v6);
+        }
         Core { iface, sockets: SocketSet::new(Vec::new()), dev }
     }
 
@@ -106,16 +112,16 @@ impl Core {
     }
 
     fn connect(&mut self, dst: SocketAddr, local_port: u16) -> Option<SocketHandle> {
-        let ip: std::net::Ipv4Addr = match dst.ip() {
-            std::net::IpAddr::V4(v4) => v4,
-            _ => return None,
+        let peer = match dst.ip() {
+            std::net::IpAddr::V4(v4) => IpAddress::Ipv4(Ipv4Address::from(v4)),
+            std::net::IpAddr::V6(v6) => IpAddress::Ipv6(smoltcp::wire::Ipv6Address::from(v6)),
         };
         let mut s = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; BUFSZ]),
             tcp::SocketBuffer::new(vec![0u8; BUFSZ]),
         );
         s.set_nagle_enabled(false);
-        let endpoint = smoltcp::wire::IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(ip)), dst.port());
+        let endpoint = smoltcp::wire::IpEndpoint::new(peer, dst.port());
         s.connect(self.iface.context(), endpoint, local_port).ok()?;
         Some(self.sockets.add(s))
     }
@@ -160,6 +166,8 @@ struct Tunnel {
     next_lport: Arc<AtomicU16>,
     /// 隧道内本端地址（UDP 组包的源地址）。
     local_ip: [u8; 4],
+    /// 隧道内本端 v6 地址（没有 v6 分配时为 None）。
+    local_ip6: Option<[u8; 16]>,
 }
 
 /// 一条隧道内的 UDP 会话（一个目标一条）。
@@ -167,6 +175,7 @@ pub struct UdpTunnel {
     lport: u16,
     dst: SocketAddr,
     local_ip: [u8; 4],
+    local_ip6: Option<[u8; 16]>,
     tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     sessions: Arc<Mutex<std::collections::HashMap<u16, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
@@ -180,13 +189,20 @@ impl UdpTunnel {
     /// 发一个 UDP 载荷：自己组 IPv4+UDP 包塞进隧道。
     pub async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
         let dport = self.dst.port();
-        let dst_ip = match self.dst.ip() {
-            std::net::IpAddr::V4(v4) => v4.octets(),
-            _ => {
-                return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "masque udp 只支持 IPv4 目标"))
+        let pkt = match self.dst.ip() {
+            std::net::IpAddr::V4(v4) => {
+                crate::masque::build_ipv4_udp(&self.local_ip, &v4.octets(), self.lport, dport, payload)
+            }
+            std::net::IpAddr::V6(v6) => {
+                let Some(local6) = self.local_ip6 else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "masque 出站未拿到 IPv6 分配",
+                    ));
+                };
+                crate::masque::build_ipv6_udp(&local6, &v6.octets(), self.lport, dport, payload)
             }
         };
-        let pkt = crate::masque::build_ipv4_udp(&self.local_ip, &dst_ip, self.lport, dport, payload);
         self.tx
             .send(pkt)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "masque 隧道已关闭"))
@@ -223,6 +239,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v6_connect_emits_a_packet() {
+        let v4 = Ipv4Address::from(std::net::Ipv4Addr::new(10, 0, 0, 2));
+        let v6 = smoltcp::wire::Ipv6Address::from("fd00::2".parse::<std::net::Ipv6Addr>().unwrap());
+        let mut core = Core::new(v4, Some(v6));
+        let dst: std::net::SocketAddr = "[::1]:39398".parse().unwrap();
+        let h = core.connect(dst, 41000).expect("socket");
+        core.poll();
+        let out = core.drain_tx();
+        assert!(!out.is_empty(), "v6 SYN 没有产生任何包（state={:?}）", core.state(h));
+        assert_eq!(out[0][0] >> 4, 6);
+    }
+
+    #[test]
     fn ip_total_len_handles_both_families() {
         let mut v4 = vec![0u8; 24];
         v4[0] = 0x45;
@@ -243,36 +272,52 @@ impl MasqueOutbound {
 
     /// 拨一个 UDP 目标：返回隧道会话，`send` 走隧道、`recv` 收回包。
     pub async fn connect_udp(&self, dst: SocketAddr) -> std::io::Result<UdpTunnel> {
-        if !dst.ip().is_ipv4() {
+        let t = self.tunnel.get_or_try_init(|| Tunnel::start(&self.settings)).await?.clone();
+        if dst.is_ipv6() && t.local_ip6.is_none() {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                format!("masque 出站 UDP 暂只支持 IPv4 目标：{dst}"),
+                std::io::ErrorKind::NotFound,
+                format!("masque 出站未拿到 IPv6 分配，无法访问 {dst}"),
             ));
         }
-        let t = self.tunnel.get_or_try_init(|| Tunnel::start(&self.settings)).await?.clone();
         let lport = 41000
             + (t.next_lport.fetch_add(1, Ordering::Relaxed) % 20000);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         t.udp.lock().unwrap().insert(lport, tx.clone());
-        Ok(UdpTunnel { lport, dst, local_ip: t.local_ip, tx: t.tx.clone(), rx, sessions: t.udp.clone() })
+        Ok(UdpTunnel {
+            lport,
+            dst,
+            local_ip: t.local_ip,
+            local_ip6: t.local_ip6,
+            tx: t.tx.clone(),
+            rx,
+            sessions: t.udp.clone(),
+        })
     }
 
     /// 拨一个目标：返回一条本机 TCP 流，数据由隧道承载。
     pub async fn connect(&self, dst: SocketAddr) -> std::io::Result<TcpStream> {
-        if !dst.ip().is_ipv4() {
+        let t = self.tunnel.get_or_try_init(|| Tunnel::start(&self.settings)).await?.clone();
+        if dst.is_ipv6() && t.local_ip6.is_none() {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                format!("masque 出站暂只支持 IPv4 目标：{dst}"),
+                std::io::ErrorKind::NotFound,
+                format!("masque 出站未拿到 IPv6 分配，无法访问 {dst}"),
             ));
         }
-        let t = self.tunnel.get_or_try_init(|| Tunnel::start(&self.settings)).await?.clone();
         let mut c = TcpStream::connect(t.relay).await?;
         c.set_nodelay(true).ok();
-        let mut hdr = [0u8; 6];
-        if let std::net::IpAddr::V4(v4) = dst.ip() {
-            hdr[..4].copy_from_slice(&v4.octets());
+        // 中转头：1 字节族（4/6）+ 4 或 16 字节目标地址 + 2 字节端口。
+        let mut hdr: Vec<u8> = Vec::new();
+        match dst.ip() {
+            std::net::IpAddr::V4(v4) => {
+                hdr.push(4);
+                hdr.extend_from_slice(&v4.octets());
+            }
+            std::net::IpAddr::V6(v6) => {
+                hdr.push(6);
+                hdr.extend_from_slice(&v6.octets());
+            }
         }
-        hdr[4..].copy_from_slice(&dst.port().to_be_bytes());
+        hdr.extend_from_slice(&dst.port().to_be_bytes());
         c.write_all(&hdr).await?;
         Ok(c)
     }
@@ -301,7 +346,10 @@ impl Tunnel {
             4 => [local.ip[0], local.ip[1], local.ip[2], local.ip[3]],
             _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not ipv4")),
         };
-        let core = Arc::new(Mutex::new(Core::new(local_ip)));
+        let local6 = local_addresses_v6_first(&tun).await;
+        let local6_addr = local6.map(|v| smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v)));
+        let _ = local6_addr;
+        let core = Arc::new(Mutex::new(Core::new(local_ip, local6_addr)));
         let l = TcpListener::bind("127.0.0.1:0").await?;
         let relay = l.local_addr()?;
 
@@ -315,6 +363,9 @@ impl Tunnel {
         tokio::spawn(async move {
             loop {
                 while let Ok(p) = tx_rx.try_recv() {
+                    if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
+                        eprintln!("[dbg] send {}B head={:02x?}", p.len(), &p[..p.len().min(12)]);
+                    }
                     if let Err(e) = tun.send_ip(&p).await {
                         eprintln!("rxray: masque 出站隧道写失败: {e}");
                         return;
@@ -338,6 +389,12 @@ impl Tunnel {
                 }
                 // UDP 回包按 dport 命中会话表，其余包继续进 smoltcp 栈（TCP 路径不变）。
                 if let Some(udp) = crate::masque::parse_ipv4_udp(body) {
+                    if let Some(sess) = udp_for_rx.lock().unwrap().get(&udp.dport) {
+                        let _ = sess.send(udp.payload);
+                        continue;
+                    }
+                }
+                if let Some(udp) = crate::masque::parse_ipv6_udp(body) {
                     if let Some(sess) = udp_for_rx.lock().unwrap().get(&udp.dport) {
                         let _ = sess.send(udp.payload);
                         continue;
@@ -380,14 +437,38 @@ impl Tunnel {
                 let tx = tx2.clone();
                 let next_port = next_port.clone();
                 tokio::spawn(async move {
-                    let mut hdr = [0u8; 6];
-                    if real.read_exact(&mut hdr).await.is_err() {
+                    let mut fam = [0u8; 1];
+                    if real.read_exact(&mut fam).await.is_err() {
                         return;
                     }
-                    let dst = SocketAddr::from((
-                        std::net::Ipv4Addr::new(hdr[0], hdr[1], hdr[2], hdr[3]),
-                        u16::from_be_bytes([hdr[4], hdr[5]]),
-                    ));
+                    let dst = match fam[0] {
+                        4 => {
+                            let mut a = [0u8; 6];
+                            if real.read_exact(&mut a).await.is_err() {
+                                return;
+                            }
+                            SocketAddr::from((
+                                std::net::Ipv4Addr::new(a[0], a[1], a[2], a[3]),
+                                u16::from_be_bytes([a[4], a[5]]),
+                            ))
+                        }
+                        6 => {
+                            let mut a = [0u8; 18];
+                            if real.read_exact(&mut a).await.is_err() {
+                                return;
+                            }
+                            let mut ip = [0u8; 16];
+                            ip.copy_from_slice(&a[..16]);
+                            SocketAddr::from((
+                                std::net::Ipv6Addr::from(ip),
+                                u16::from_be_bytes([a[16], a[17]]),
+                            ))
+                        }
+                        other => {
+                            eprintln!("rxray: masque 出站中转头非法族 {other}");
+                            return;
+                        }
+                    };
                     let lport = 40000 + (next_port.fetch_add(1, Ordering::Relaxed) % 20000);
                     let (h, out) = {
                         let mut c = core.lock().unwrap();
@@ -440,6 +521,7 @@ impl Tunnel {
             udp: udp_sessions,
             next_lport: Arc::new(AtomicU16::new(0)),
             local_ip: local_octets,
+            local_ip6: local6,
         }))
     }
 }
@@ -518,4 +600,19 @@ fn ip_total_len(buf: &[u8]) -> usize {
         }
         _ => buf.len(),
     }
+}
+
+/// 等隧道给出 IPv6 分配（最多 3s，没有就返回 None）。
+async fn local_addresses_v6_first(tun: &MasqueH2) -> Option<[u8; 16]> {
+    for _ in 0..30 {
+        if let Some(p) = tun.local_addresses().into_iter().find(|p| !p.is_v4()) {
+            if p.ip.len() == 16 {
+                let mut v = [0u8; 16];
+                v.copy_from_slice(&p.ip);
+                return Some(v);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    None
 }
