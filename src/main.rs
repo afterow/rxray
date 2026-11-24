@@ -1,5 +1,7 @@
 mod cert;
 mod cmdhelp;
+mod cmdhelp_api;
+mod api_cli;
 mod config;
 mod tls_tools;
 mod gencmd;
@@ -381,7 +383,7 @@ enum Command {
     /// 官方有、rxray 尚未实现的命令（先如实报未实现，不伪装成 unknown command）
     Unimplemented(String),
     Convert(Vec<String>),
-    Api { method: String, server: String, name: String, reset: bool },
+    Api(Vec<String>),
     /// 官方生成器命令：`uuid -i <text>`
     Uuid(String),
     /// `x25519 [-i <key>] [--std-encoding]`
@@ -487,61 +489,6 @@ fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command, String> {
     Ok(if test { Command::Test(paths) } else { Command::Run(paths) })
 }
 
-fn parse_api_flags(argv: &[String]) -> Result<Command, String> {
-    let method = argv.first().cloned().ok_or_else(|| "api: missing method".to_string())?;
-    if !matches!(method.as_str(), "statsquery" | "stats") {
-        return Err(format!("api: unsupported method {method}"));
-    }
-    // Official default: --server=127.0.0.1:8080
-    let mut server = "127.0.0.1:8080".to_string();
-    let mut name = String::new();
-    let mut reset = false;
-    let mut i = 1usize;
-    while i < argv.len() {
-        let a = argv[i].as_str();
-        let (flag, inline) = match a.split_once('=') {
-            Some((f, v)) => (f, Some(v.to_string())),
-            None => (a, None),
-        };
-        match flag {
-            "-server" | "--server" | "-s" => {
-                server = match inline {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        argv.get(i).cloned().ok_or("api: -server needs a value")?
-                    }
-                }
-            }
-            "-pattern" | "--pattern" | "-p" => {
-                name = match inline {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        argv.get(i).cloned().unwrap_or_default()
-                    }
-                }
-            }
-            "-name" | "--name" | "-n" => {
-                name = match inline {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        argv.get(i).cloned().ok_or("api: -name needs a value")?
-                    }
-                }
-            }
-            "-reset" | "--reset" | "-r" => reset = true,
-            other => return Err(format!("api: flag provided but not defined: {other}")),
-        }
-        i += 1;
-    }
-    if method != "statsquery" && name.is_empty() {
-        return Err(format!("api {method}: -name is required"));
-    }
-    Ok(Command::Api { method, server, name, reset })
-}
-
 /// Parse argv (without the program name).
 fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
     let Some(first) = argv.first().cloned() else {
@@ -553,7 +500,7 @@ fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
         "help" | "-h" | "--help" | "-help" => Ok(Command::Help(argv[1..].to_vec())),
         "convert" => Ok(Command::Convert(argv[1..].to_vec())),
         "tls" => Ok(Command::Tls(argv[1..].to_vec())),
-        "api" => parse_api_flags(&argv[1..]),
+        "api" => Ok(Command::Api(argv[1..].to_vec())),
         "run" => parse_run_flags(&argv[1..], false),
         "uuid" => Ok(Command::Uuid(parse_gen_flags(&argv[1..], false)?.0)),
         "x25519" => {
@@ -843,13 +790,12 @@ async fn main() {
             eprintln!("rxray: command \"{name}\" is not implemented yet (official 26.11.9 ships it)");
             std::process::exit(1);
         }
-        Command::Api { method, server, name, reset } => {
-            match api::cli(&method, &server, &name, reset).await {
-                Ok(json) => println!("{json}"),
-                Err(e) => {
-                    eprintln!("api {method}: {e}");
-                    std::process::exit(1);
+        Command::Api(args) => {
+            if let Err(e) = api_cli::run(&args).await {
+                if !e.text.is_empty() {
+                    eprintln!("{}", e.text);
                 }
+                std::process::exit(e.code);
             }
         }
         Command::Uuid(input) => println!("{}", gencmd::cmd_uuid(&input)),
@@ -4727,8 +4673,9 @@ mod cli_tests {
     }
 
     #[test]
-    fn api_flags_parse_like_official() {
-        let cmd = parse_args_from(args(&[
+    fn api_subcommand_args_are_passed_through() {
+        // api 的参数由 api_cli 自己按 Go flag 语义解析，这里只确认原样传递。
+        match parse_args_from(args(&[
             "api",
             "statsquery",
             "--server=127.0.0.1:10085",
@@ -4736,22 +4683,15 @@ mod cli_tests {
             "outbound>>>proxy",
             "-reset",
         ]))
-        .unwrap();
-        match cmd {
-            Command::Api { method, server, name, reset } => {
-                assert_eq!(method, "statsquery");
-                assert_eq!(server, "127.0.0.1:10085");
-                assert_eq!(name, "outbound>>>proxy");
-                assert!(reset);
+        .unwrap()
+        {
+            Command::Api(argv) => {
+                assert_eq!(argv[0], "statsquery");
+                assert_eq!(argv[1], "--server=127.0.0.1:10085");
+                assert_eq!(argv[3], "outbound>>>proxy");
             }
             _ => panic!("expected api command"),
         }
-        // Default server follows the official CLI.
-        match parse_args_from(args(&["api", "statsquery"])).unwrap() {
-            Command::Api { server, .. } => assert_eq!(server, "127.0.0.1:8080"),
-            _ => panic!("expected api command"),
-        }
-        assert!(parse_args_from(args(&["api", "stats"])).is_err()); // stats needs -name
     }
 
     #[test]

@@ -8831,6 +8831,53 @@ fn validate_outbound_transport_security(
     Ok(())
 }
 
+/// `xray api adi/adu`：把单个 inbound 段构建成 `xray.core.InboundHandlerConfig` 的字段值。
+pub fn build_inbound_for_api(raw: &Value) -> Result<Value, String> {
+    build_inbound(raw)
+}
+
+/// `xray api ado`：把单个 outbound 段构建成 `xray.core.OutboundHandlerConfig` 的字段值。
+pub fn build_outbound_for_api(raw: &Value) -> Result<Value, String> {
+    build_outbound(raw)
+}
+
+/// `xray api adrules/sib`：把 routing 段构建成 TypedMessage 形状（`_TypedMessage_` + 字段）。
+pub fn build_router_typed_for_api(raw: &Value) -> Result<Value, String> {
+    let fields = build_router(raw)?;
+    let mut out = match fields {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    out.insert(
+        "_TypedMessage_".to_string(),
+        Value::String("xray.app.router.Config".to_string()),
+    );
+    Ok(Value::Object(out))
+}
+
+/// `xray api adu`：从已构建的 inbound 里取出可下发的 users（官方 `extractInboundUsers`）。
+pub fn inbound_users_for_api(built: &Value) -> Option<Vec<Value>> {
+    let proxy = built.get("proxySettings")?;
+    let type_name = proxy.get("_TypedMessage_")?.as_str()?;
+    let key = match type_name {
+        "xray.proxy.vmess.inbound.Config" => "user",
+        "xray.proxy.vless.inbound.Config"
+        | "xray.proxy.trojan.ServerConfig"
+        | "xray.proxy.shadowsocks.ServerConfig"
+        | "xray.proxy.shadowsocks_2022.MultiUserServerConfig"
+        | "xray.proxy.masque.ServerConfig"
+        | "xray.proxy.hysteria.ServerConfig" => "users",
+        _ => return None,
+    };
+    Some(
+        proxy
+            .get(key)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default(),
+    )
+}
+
 fn build_inbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("inbound 必须是对象")?;
     strict_keys(
