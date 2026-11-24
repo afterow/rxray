@@ -1,0 +1,436 @@
+//! masque 出站的 TCP 数据面（9-6b-2）：把 SOCKS/HTTP 会话塞进 CONNECT-IP 隧道。
+//!
+//! 出站侧不能像入站那样做「任意地址监听」，只能主动发起连接，所以这里用
+//! smoltcp 的 `tcp::Socket::connect` 主动拨号：
+//!
+//! - 隧道建立后拿到 `ADDRESS_ASSIGN` 给的 v4 地址，作为栈的本地地址；
+//! - 栈挂一条默认路由（`Medium::Ip` 下不解析网关，仅用于路由查表命中）；
+//! - 本机开一个 127.0.0.1 的中转监听，调用方连上来先发 6 字节（4B 目标 IPv4 + 2B 端口），
+//!   中转侧为该目标建 socket、拨号，并把真实 `TcpStream` 与 socket 缓冲区对拷。
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp;
+use smoltcp::time::Instant;
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::masque::MasqueClientSettings;
+use crate::masque_h2::MasqueH2;
+
+const MTU: usize = 1500;
+const BUFSZ: usize = 64 * 1024;
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+struct RxTok(Vec<u8>);
+
+impl RxToken for RxTok {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(mut self, f: F) -> R {
+        f(&mut self.0)
+    }
+}
+
+struct TxTok<'a> {
+    queue: &'a mut VecDeque<Vec<u8>>,
+    mtu: usize,
+}
+
+impl TxToken for TxTok<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, size: usize, f: F) -> R {
+        let mut buf = vec![0u8; size.min(self.mtu)];
+        let r = f(&mut buf);
+        let n = ip_total_len(&buf);
+        buf.truncate(n);
+        self.queue.push_back(buf);
+        r
+    }
+}
+
+struct Dev {
+    rx: VecDeque<Vec<u8>>,
+    tx: VecDeque<Vec<u8>>,
+    mtu: usize,
+}
+
+impl Device for Dev {
+    type RxToken<'a> = RxTok;
+    type TxToken<'a> = TxTok<'a>;
+
+    fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok)> {
+        let pkt = self.rx.pop_front()?;
+        let mtu = self.mtu;
+        Some((RxTok(pkt), TxTok { queue: &mut self.tx, mtu }))
+    }
+
+    fn transmit(&mut self, _t: Instant) -> Option<TxTok> {
+        let mtu = self.mtu;
+        Some(TxTok { queue: &mut self.tx, mtu })
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = self.mtu;
+        caps
+    }
+}
+
+struct Core {
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dev: Dev,
+}
+
+impl Core {
+    fn new(local_ip: Ipv4Address) -> Self {
+        let mut cfg = Config::new(HardwareAddress::Ip);
+        cfg.random_seed = 0x0bad_c0de;
+        let mut dev = Dev { rx: VecDeque::new(), tx: VecDeque::new(), mtu: MTU };
+        let mut iface = Interface::new(cfg, &mut dev, Instant::from_millis(0));
+        iface.update_ip_addrs(|addrs| {
+            addrs.push(IpCidr::new(IpAddress::Ipv4(local_ip), 32)).unwrap();
+        });
+        // `Medium::Ip` 下不解析下一跳，网关只用于路由查表命中。
+        let _ = iface.routes_mut().add_default_ipv4_route(local_ip);
+        Core { iface, sockets: SocketSet::new(Vec::new()), dev }
+    }
+
+    fn poll(&mut self) {
+        let _ = self.iface.poll(Instant::now(), &mut self.dev, &mut self.sockets);
+    }
+
+    fn connect(&mut self, dst: SocketAddr, local_port: u16) -> Option<SocketHandle> {
+        let ip: std::net::Ipv4Addr = match dst.ip() {
+            std::net::IpAddr::V4(v4) => v4,
+            _ => return None,
+        };
+        let mut s = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; BUFSZ]),
+            tcp::SocketBuffer::new(vec![0u8; BUFSZ]),
+        );
+        s.set_nagle_enabled(false);
+        let endpoint = smoltcp::wire::IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(ip)), dst.port());
+        s.connect(self.iface.context(), endpoint, local_port).ok()?;
+        Some(self.sockets.add(s))
+    }
+
+    fn state(&self, h: SocketHandle) -> tcp::State {
+        self.sockets.get::<tcp::Socket>(h).state()
+    }
+
+    fn send(&mut self, h: SocketHandle, data: &[u8]) -> usize {
+        self.sockets.get_mut::<tcp::Socket>(h).send_slice(data).unwrap_or(0)
+    }
+
+    fn recv(&mut self, h: SocketHandle, max: usize, out: &mut Vec<u8>) {
+        let s = self.sockets.get_mut::<tcp::Socket>(h);
+        if !s.can_recv() {
+            return;
+        }
+        let mut buf = vec![0u8; max];
+        if let Ok(n) = s.recv_slice(&mut buf) {
+            if n > 0 {
+                buf.truncate(n);
+                out.extend_from_slice(&buf);
+            }
+        }
+    }
+
+    fn close(&mut self, h: SocketHandle) {
+        self.sockets.get_mut::<tcp::Socket>(h).close();
+    }
+
+    fn drain_tx(&mut self) -> Vec<Vec<u8>> {
+        self.dev.tx.drain(..).collect()
+    }
+}
+
+struct Tunnel {
+    relay: SocketAddr,
+    /// 栈出口包统一走这条队列，由隧道任务串行写出。
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+}
+
+/// masque 出站（一条隧道复用到所有会话）。
+pub struct MasqueOutbound {
+    settings: MasqueClientSettings,
+    tunnel: tokio::sync::OnceCell<Arc<Tunnel>>,
+}
+
+impl std::fmt::Debug for MasqueOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MasqueOutbound")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_total_len_handles_both_families() {
+        let mut v4 = vec![0u8; 24];
+        v4[0] = 0x45;
+        v4[2..4].copy_from_slice(&28u16.to_be_bytes());
+        assert_eq!(ip_total_len(&v4), 24); // 截断到实际长度
+
+        let mut v6 = vec![0u8; 60];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&20u16.to_be_bytes());
+        assert_eq!(ip_total_len(&v6), 60);
+    }
+}
+
+impl MasqueOutbound {
+    pub fn new(settings: MasqueClientSettings) -> Self {
+        MasqueOutbound { settings, tunnel: tokio::sync::OnceCell::new() }
+    }
+
+    /// 拨一个目标：返回一条本机 TCP 流，数据由隧道承载。
+    pub async fn connect(&self, dst: SocketAddr) -> std::io::Result<TcpStream> {
+        if !dst.ip().is_ipv4() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("masque 出站暂只支持 IPv4 目标：{dst}"),
+            ));
+        }
+        let t = self.tunnel.get_or_try_init(|| Tunnel::start(&self.settings)).await?.clone();
+        let mut c = TcpStream::connect(t.relay).await?;
+        c.set_nodelay(true).ok();
+        let mut hdr = [0u8; 6];
+        if let std::net::IpAddr::V4(v4) = dst.ip() {
+            hdr[..4].copy_from_slice(&v4.octets());
+        }
+        hdr[4..].copy_from_slice(&dst.port().to_be_bytes());
+        c.write_all(&hdr).await?;
+        Ok(c)
+    }
+}
+
+impl Tunnel {
+    async fn start(settings: &MasqueClientSettings) -> std::io::Result<Arc<Tunnel>> {
+        let mut tun = MasqueH2::dial(settings).await?;
+        // ADDRESS_ASSIGN 在 200 之后异步到达，等一小会儿再取。
+        let mut local = None;
+        for _ in 0..30 {
+            if let Some(p) = tun.local_addresses().into_iter().find(|p| p.is_v4()) {
+                local = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let local = local.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "masque 出站未拿到 IPv4 分配")
+        })?;
+        let local_ip = match IpAddress::from(to_ip_addr(&local.ip)) {
+            IpAddress::Ipv4(v4) => v4,
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not ipv4")),
+        };
+        let core = Arc::new(Mutex::new(Core::new(local_ip)));
+        let l = TcpListener::bind("127.0.0.1:0").await?;
+        let relay = l.local_addr()?;
+
+        // 隧道 → 栈 → 隧道
+        let pump_core = core.clone();
+        let (tx, mut tx_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let tx_keep = tx.clone();
+        tokio::spawn(async move {
+            loop {
+                while let Ok(p) = tx_rx.try_recv() {
+                    if let Err(e) = tun.send_ip(&p).await {
+                        eprintln!("rxray: masque 出站隧道写失败: {e}");
+                        return;
+                    }
+                }
+                let pkt = match tokio::time::timeout(std::time::Duration::from_millis(20), tun.recv_ip()).await {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(e)) => {
+                        eprintln!("rxray: masque 出站隧道读失败: {e}");
+                        return;
+                    }
+                    Err(_) => continue,
+                };
+                let body = if pkt.len() > 1 && (pkt[1] >> 4 == 4 || pkt[1] >> 4 == 6) {
+                    &pkt[1..]
+                } else {
+                    &pkt[..]
+                };
+                if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
+                    eprintln!("[dbg] rx {}B head={:02x?}", body.len(), &body[..body.len().min(12)]);
+                }
+                let out = {
+                    let mut c = pump_core.lock().unwrap();
+                    c.dev.rx.push_back(body.to_vec());
+                    c.poll();
+                    c.drain_tx()
+                };
+                if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
+                    eprintln!("[dbg] tx {} 包", out.len());
+                }
+                for p in out {
+                    if let Err(e) = tx_keep.send(p) {
+                        eprintln!("rxray: masque 出站队列关闭: {e}");
+                        return;
+                    }
+                }
+            }
+        });
+
+        // 本机中转：读 6 字节目标头 → 建 socket → 对拷
+        let core2 = core.clone();
+        let tx2 = tx.clone();
+        tokio::spawn(async move {
+            let next_port = Arc::new(AtomicU16::new(0));
+            loop {
+                let (mut real, _) = match l.accept().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("rxray: masque 出站中转 accept: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                real.set_nodelay(true).ok();
+                let core = core2.clone();
+                let tx = tx2.clone();
+                let next_port = next_port.clone();
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 6];
+                    if real.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let dst = SocketAddr::from((
+                        std::net::Ipv4Addr::new(hdr[0], hdr[1], hdr[2], hdr[3]),
+                        u16::from_be_bytes([hdr[4], hdr[5]]),
+                    ));
+                    let lport = 40000 + (next_port.fetch_add(1, Ordering::Relaxed) % 20000);
+                    let (h, out) = {
+                        let mut c = core.lock().unwrap();
+                        let h = c.connect(dst, lport);
+                        if h.is_some() {
+                            c.poll();
+                        }
+                        (h, c.drain_tx())
+                    };
+                    for p in out {
+                        let _ = tx.send(p);
+                    }
+                    let Some(h) = h else {
+                        eprintln!("rxray: masque 出站无法建 socket: {dst}");
+                        return;
+                    };
+                    // 等握手完成
+                    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+                    loop {
+                        let (st, out) = {
+                            let mut c = core.lock().unwrap();
+                            c.poll();
+                            (c.state(h), c.drain_tx())
+                        };
+                        for p in out {
+                            let _ = tx.send(p);
+                        }
+                        match st {
+                            tcp::State::Established => break,
+                            tcp::State::Closed | tcp::State::Listen | tcp::State::SynSent => {
+                                if tokio::time::Instant::now() > deadline || matches!(st, tcp::State::Closed) {
+                                    eprintln!("rxray: masque 出站连接 {dst} 失败（{st:?}）");
+                                    let mut c = core.lock().unwrap();
+                                    c.close(h);
+                                    return;
+                                    }
+                            }
+                            _ => {}
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    pump(&core, &tx, h, &mut real).await;
+                });
+            }
+        });
+
+        Ok(Arc::new(Tunnel { relay, tx }))
+    }
+}
+
+async fn pump(
+    core: &Arc<Mutex<Core>>,
+    tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    h: SocketHandle,
+    real: &mut TcpStream,
+) {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(5), real.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => pending.extend_from_slice(&buf[..n]),
+            Ok(Err(_)) => break,
+            Err(_) => {}
+        }
+        let (out, closed, tx_pkts) = {
+            let mut c = core.lock().unwrap();
+            c.poll();
+            if !pending.is_empty() {
+                let n = c.send(h, &pending);
+                pending.drain(..n);
+            }
+            let mut out = Vec::new();
+            c.recv(h, 8192, &mut out);
+            (out, matches!(c.state(h), tcp::State::Closed), c.drain_tx())
+        };
+        for p in tx_pkts {
+            let _ = tx.send(p);
+        }
+        if !out.is_empty() && real.write_all(&out).await.is_err() {
+            break;
+        }
+        if closed && pending.is_empty() {
+            break;
+        }
+    }
+    {
+        let mut c = core.lock().unwrap();
+        c.close(h);
+    }
+    let _ = real.shutdown().await;
+}
+
+fn to_ip_addr(v: &[u8]) -> std::net::IpAddr {
+    match v.len() {
+        4 => std::net::IpAddr::V4(std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3])),
+        16 => {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(v);
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(a))
+        }
+        _ => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+    }
+}
+
+fn ip_total_len(buf: &[u8]) -> usize {
+    if buf.len() < 20 {
+        return buf.len();
+    }
+    match buf[0] >> 4 {
+        4 => {
+            let ihl = ((buf[0] & 0x0f) as usize) * 4;
+            let total = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+            total.max(ihl).min(buf.len())
+        }
+        6 => {
+            if buf.len() < 40 {
+                return buf.len();
+            }
+            let plen = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+            (40 + plen).min(buf.len())
+        }
+        _ => buf.len(),
+    }
+}
