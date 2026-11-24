@@ -1,5 +1,7 @@
 mod cert;
+mod cmdhelp;
 mod config;
+mod gencmd;
 mod socks;
 mod tls13;
 mod suite;
@@ -232,15 +234,20 @@ fn usage() -> &'static str {
      \n\
      The commands are:\n\
      \n\
-     \trun          Run Xray with config, the default command\n\
+\trun          Run Xray with config, the default command\n\
      \tversion      Show current version of Xray\n\
      \tapi          Call an API in an Xray process\n\
+     \tbase64       Encode and decode Base64\n\
+     \tconvert      Convert configs\n\
+     \ttls          TLS tools\n\
+     \tuuid         Generate UUIDv4 or UUIDv5 (VLESS)\n\
+     \tx25519       Generate key pair for X25519 key exchange (REALITY, VLESS Encryption)\n\
+     \twg           Generate key pair for X25519 key exchange (WireGuard)\n\
+     \tmldsa65      Generate key pair for ML-DSA-65 post-quantum signature (REALITY)\n\
+     \tmlkem768     Generate key pair for ML-KEM-768 post-quantum key exchange (VLESS Encryption)\n\
+     \tvlessenc     Generate decryption/encryption json pair (VLESS Encryption)\n\
      \n\
-     Use \"rxray help <command>\" for more information about a command.\n\
-     \n\
-     Run flags:\n\
-     \t-c, -config   Config file path (single file; `-confdir` picks the only *.json)\n\
-     \t-test         Test config files only, without launching the server"
+     Use \"xray help <command>\" for more information about a command."
 }
 
 /// `log.loglevel` 消费：官方按 debug/info/warning/error/none 过滤，未知值按 info 处理（不报错）。
@@ -366,8 +373,55 @@ enum Command {
     Run(Vec<String>),
     Test(Vec<String>),
     Version,
-    Help,
+    Help(Vec<String>),
+    /// 官方有、rxray 尚未实现的命令（先如实报未实现，不伪装成 unknown command）
+    Unimplemented(String),
     Api { method: String, server: String, name: String, reset: bool },
+    /// 官方生成器命令：`uuid -i <text>`
+    Uuid(String),
+    /// `x25519 [-i <key>] [--std-encoding]`
+    X25519 { std_encoding: bool, input: String },
+    /// `wg [-i <key>]`
+    Wg(String),
+    /// `mlkem768 [-i <seed>]`
+    MlKem768(String),
+    /// `mldsa65 [-i <seed>]`
+    MlDsa65(String),
+    /// `vlessenc`
+    VlessEnc,
+    /// `base64 <encode|decode> ...`
+    Base64(Vec<String>),
+}
+
+/// 生成器命令共用参数：官方只认 `-i`（`-i=值` 亦可）与 `--std-encoding`。
+fn parse_gen_flags(argv: &[String], allow_std: bool) -> Result<(String, bool), String> {
+    let mut input = String::new();
+    let mut std_encoding = false;
+    let mut i = 0usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_string())),
+            None => (a, None),
+        };
+        match flag {
+            "-i" | "-input" | "--input" => {
+                input = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        argv.get(i)
+                            .cloned()
+                            .ok_or_else(|| format!("flag needs an argument: {flag}"))?
+                    }
+                };
+            }
+            "-std-encoding" | "--std-encoding" if allow_std => std_encoding = true,
+            other => return Err(format!("unknown flag: {other}")),
+        }
+        i += 1;
+    }
+    Ok((input, std_encoding))
 }
 
 /// Flags shared by `run` and the legacy (no-subcommand) form.
@@ -489,9 +543,20 @@ fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
     };
     match first.as_str() {
         "version" | "-version" | "--version" => Ok(Command::Version),
-        "help" | "-h" | "--help" | "-help" => Ok(Command::Help),
+        "help" | "-h" | "--help" | "-help" => Ok(Command::Help(argv[1..].to_vec())),
+        "convert" | "tls" => Ok(Command::Unimplemented(first.clone())),
         "api" => parse_api_flags(&argv[1..]),
         "run" => parse_run_flags(&argv[1..], false),
+        "uuid" => Ok(Command::Uuid(parse_gen_flags(&argv[1..], false)?.0)),
+        "x25519" => {
+            let (input, std_encoding) = parse_gen_flags(&argv[1..], true)?;
+            Ok(Command::X25519 { std_encoding, input })
+        }
+        "wg" => Ok(Command::Wg(parse_gen_flags(&argv[1..], false)?.0)),
+        "mlkem768" => Ok(Command::MlKem768(parse_gen_flags(&argv[1..], false)?.0)),
+        "mldsa65" => Ok(Command::MlDsa65(parse_gen_flags(&argv[1..], false)?.0)),
+        "vlessenc" => Ok(Command::VlessEnc),
+        "base64" => Ok(Command::Base64(argv[1..].to_vec())),
         // Legacy v4-compatible form: flags straight after the executable.
         _ if first.starts_with('-') => parse_run_flags(&argv, false),
         other => Err(format!("unknown command: {other}")),
@@ -750,7 +815,20 @@ async fn main() {
     };
     match cmd {
         Command::Version => println!("{}", version_statement()),
-        Command::Help => println!("{}", usage()),
+        Command::Help(path) => {
+            if path.is_empty() {
+                println!("{}", usage());
+            } else if let Some(text) = cmdhelp::help_for(&path) {
+                print!("{text}");
+            } else {
+                println!("{}", cmdhelp::unknown_topic(&path));
+                std::process::exit(2);
+            }
+        }
+        Command::Unimplemented(name) => {
+            eprintln!("rxray: command \"{name}\" is not implemented yet (official 26.11.9 ships it)");
+            std::process::exit(1);
+        }
         Command::Api { method, server, name, reset } => {
             match api::cli(&method, &server, &name, reset).await {
                 Ok(json) => println!("{json}"),
@@ -758,6 +836,20 @@ async fn main() {
                     eprintln!("api {method}: {e}");
                     std::process::exit(1);
                 }
+            }
+        }
+        Command::Uuid(input) => println!("{}", gencmd::cmd_uuid(&input)),
+        Command::X25519 { std_encoding, input } => {
+            println!("{}", gencmd::cmd_x25519(std_encoding, &input))
+        }
+        Command::Wg(input) => println!("{}", gencmd::cmd_wg(&input)),
+        Command::MlKem768(input) => println!("{}", gencmd::cmd_mlkem768(&input)),
+        Command::MlDsa65(input) => println!("{}", gencmd::cmd_mldsa65(&input)),
+        Command::VlessEnc => println!("{}", gencmd::cmd_vlessenc()),
+        Command::Base64(args) => {
+            if let Err(e) = gencmd::run_base64_cli(&args) {
+                eprintln!("{e}");
+                std::process::exit(1);
             }
         }
         Command::Test(paths) => {
