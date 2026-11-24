@@ -274,12 +274,20 @@ async fn forward_ip_packet(packet: &[u8], down: tokio::sync::mpsc::UnboundedSend
         if packet[6] == 17 {
             return forward_ipv6_udp(packet, down).await;
         }
+        // ICMPv6 echo request 真实透传（9-6c-6）；失败/无回显才落回不可达。
+        if packet[6] == 58 && forward_icmp_echo_v6(packet, &down).await {
+            return;
+        }
         // 非 UDP：回 ICMPv6 目的不可达（code 4 端口不可达），避免客户端超时黑洞。
         if let Some(reply) = build_icmpv6_unreachable(packet) {
             if let Ok(cap) = masque::compose_datagram(&reply) {
                 let _ = down.send(cap);
             }
         }
+        return;
+    }
+    // ICMP echo request 真实透传（9-6c-6）；失败/无回显才落回不可达。
+    if packet.len() >= 20 && packet[9] == 1 && forward_icmp_echo_v4(packet, &down).await {
         return;
     }
     let Some(pkt) = parse_ipv4_udp(packet) else {
@@ -557,6 +565,176 @@ mod v6_tests {
     }
 }
 
+/// 非特权 ICMP 数据报套接字（Linux `ping_group_range` 允许时无需 `CAP_NET_RAW`）。
+fn icmp_dgram_socket_v4() -> io::Result<tokio::net::UdpSocket> {
+    let s = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::ICMPV4),
+    )?;
+    s.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(s.into())
+}
+
+fn icmp_dgram_socket_v6() -> io::Result<tokio::net::UdpSocket> {
+    let s = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::ICMPV6),
+    )?;
+    s.set_nonblocking(true)?;
+    tokio::net::UdpSocket::from_std(s.into())
+}
+
+fn ipv4_header_len(packet: &[u8]) -> Option<usize> {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = ((packet[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || packet.len() < ihl {
+        return None;
+    }
+    Some(ihl)
+}
+
+/// 由 echo request 直接构造 echo reply：id/seq/载荷原样返回，地址互换、校验和重算。
+/// 内核数据报套接字会把 id 改写成本机端口，所以回包不采信内核给的 id。
+fn build_icmp_echo_reply_v4(orig: &[u8]) -> Option<Vec<u8>> {
+    let ihl = ipv4_header_len(orig)?;
+    let req = &orig[ihl..];
+    if req.len() < 8 || req[0] != 8 || req[1] != 0 {
+        return None;
+    }
+    let mut icmp = vec![0u8, 0, 0, 0];
+    icmp.extend_from_slice(&req[4..]);
+    let ck = ipv4_hdr_checksum(&icmp);
+    icmp[2..4].copy_from_slice(&(if ck == 0 { 0xffff } else { ck }).to_be_bytes());
+    let mut pkt = vec![0u8; 20];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
+    pkt[6] = 0x40;
+    pkt[8] = 64;
+    pkt[9] = 1;
+    pkt[12..16].copy_from_slice(&orig[16..20]);
+    pkt[16..20].copy_from_slice(&orig[12..16]);
+    let hck = ipv4_hdr_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&hck.to_be_bytes());
+    pkt.extend_from_slice(&icmp);
+    Some(pkt)
+}
+
+fn build_icmp_echo_reply_v6(orig: &[u8]) -> Option<Vec<u8>> {
+    if orig.len() < 48 || orig[0] >> 4 != 6 || orig[6] != 58 {
+        return None;
+    }
+    let req = &orig[40..];
+    if req.len() < 8 || req[0] != 128 || req[1] != 0 {
+        return None;
+    }
+    let mut icmp = vec![129u8, 0, 0, 0];
+    icmp.extend_from_slice(&req[4..]);
+    let mut pkt = vec![0u8; 40];
+    pkt[0] = 0x60;
+    pkt[4..6].copy_from_slice(&(icmp.len() as u16).to_be_bytes());
+    pkt[6] = 58;
+    pkt[7] = 64;
+    pkt[8..24].copy_from_slice(&orig[24..40]); // src = 原 dst
+    pkt[24..40].copy_from_slice(&orig[8..24]); // dst = 原 src
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&pkt[8..24]);
+    pseudo.extend_from_slice(&pkt[24..40]);
+    pseudo.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 58]);
+    pseudo.extend_from_slice(&icmp);
+    let ck = ipv4_hdr_checksum(&pseudo);
+    icmp[2..4].copy_from_slice(&(if ck == 0 { 0xffff } else { ck }).to_be_bytes());
+    pkt.extend_from_slice(&icmp);
+    Some(pkt)
+}
+
+/// echo request 送到目标；成功拿到回显才写回隧道，失败返回 false 由调用方回不可达。
+async fn forward_icmp_echo_v4(
+    packet: &[u8],
+    down: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) -> bool {
+    let Some(ihl) = ipv4_header_len(packet) else {
+        return false;
+    };
+    let req = &packet[ihl..];
+    if req.len() < 8 || req[0] != 8 || req[1] != 0 {
+        return false;
+    }
+    let dst = std::net::SocketAddr::from((
+        [packet[16], packet[17], packet[18], packet[19]],
+        0,
+    ));
+    let Ok(sock) = icmp_dgram_socket_v4() else {
+        eprintln!("rxray: masque icmp4 socket 不可用");
+        return false;
+    };
+    if let Err(e) = sock.send_to(req, dst).await {
+        eprintln!("rxray: masque icmp4 send {dst}: {e}");
+        return false;
+    }
+    let mut rbuf = vec![0u8; 65535];
+    if tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv(&mut rbuf))
+        .await
+        .is_err()
+    {
+        eprintln!("rxray: masque icmp4 {dst} 无回显");
+        return false;
+    }
+    let Some(reply) = build_icmp_echo_reply_v4(packet) else {
+        return false;
+    };
+    if let Ok(cap) = masque::compose_datagram(&reply) {
+        let _ = down.send(cap);
+        return true;
+    }
+    false
+}
+
+async fn forward_icmp_echo_v6(
+    packet: &[u8],
+    down: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) -> bool {
+    if packet.len() < 48 || packet[0] >> 4 != 6 || packet[6] != 58 {
+        return false;
+    }
+    let req = &packet[40..];
+    if req.len() < 8 || req[0] != 128 || req[1] != 0 {
+        return false;
+    }
+    let dst = match format!("[{}]:0", fmt_ip6(&packet[24..40])).parse::<std::net::SocketAddr>() {
+        Ok(a) => a,
+        Err(_) => return false,
+    };
+    let Ok(sock) = icmp_dgram_socket_v6() else {
+        eprintln!("rxray: masque icmp6 socket 不可用");
+        return false;
+    };
+    if let Err(e) = sock.send_to(req, dst).await {
+        eprintln!("rxray: masque icmp6 send {dst}: {e}");
+        return false;
+    }
+    let mut rbuf = vec![0u8; 65535];
+    if tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv(&mut rbuf))
+        .await
+        .is_err()
+    {
+        eprintln!("rxray: masque icmp6 {dst} 无回显");
+        return false;
+    }
+    let Some(reply) = build_icmp_echo_reply_v6(packet) else {
+        return false;
+    };
+    if let Ok(cap) = masque::compose_datagram(&reply) {
+        let _ = down.send(cap);
+        return true;
+    }
+    false
+}
+
 fn build_icmp_unreachable_v4(orig: &[u8]) -> Option<Vec<u8>> {
     if orig.len() < 20 || orig[0] >> 4 != 4 {
         return None;
@@ -628,8 +806,7 @@ mod icmp_tests {
     }
 
     #[test]
-    fn v6_unreachable_mirrors_addresses() {
-        let mut orig = vec![0u8; 40];
+    fn v6_unreachable_mirrors_addresses() {        let mut orig = vec![0u8; 40];
         orig[0] = 0x60;
         orig[6] = 1;
         orig[8..24].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
@@ -637,5 +814,71 @@ mod icmp_tests {
         let pkt = build_icmpv6_unreachable(&orig).expect("build");
         assert_eq!(pkt[8..24], orig[24..40]);
         assert_eq!((pkt[40], pkt[41]), (1, 4));
+    }
+
+    fn v4_echo_request() -> Vec<u8> {
+        let mut orig = vec![0u8; 20];
+        orig[0] = 0x45;
+        orig[8] = 64;
+        orig[9] = 1;
+        orig[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        orig[16..20].copy_from_slice(&[10, 0, 0, 1]);
+        orig.extend_from_slice(&[8, 0, 0, 0, 0x12, 0x34, 0x00, 0x01]);
+        orig.extend_from_slice(b"abcdefgh");
+        orig
+    }
+
+    fn v6_echo_request() -> Vec<u8> {
+        let mut orig = vec![0u8; 40];
+        orig[0] = 0x60;
+        orig[6] = 58;
+        orig[7] = 64;
+        orig[8..24].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        orig[24..40].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        orig.extend_from_slice(&[128u8, 0, 0, 0, 0x12, 0x34, 0x00, 0x01]);
+        orig.extend_from_slice(b"abcdefgh");
+        orig
+    }
+
+    #[test]
+    fn v4_echo_reply_keeps_id_seq_payload() {
+        let pkt = build_icmp_echo_reply_v4(&v4_echo_request()).expect("build");
+        assert_eq!((pkt[12..16].to_vec(), pkt[16..20].to_vec()), (vec![10, 0, 0, 1], vec![10, 0, 0, 2]));
+        assert_eq!(pkt[9], 1);
+        let icmp = &pkt[20..];
+        assert_eq!((icmp[0], icmp[1]), (0, 0));
+        assert_eq!((icmp[4], icmp[5], icmp[6], icmp[7]), (0x12, 0x34, 0x00, 0x01));
+        assert_eq!(&icmp[8..], b"abcdefgh");
+        assert_eq!(ipv4_hdr_checksum(icmp), 0, "icmp checksum 应自校验通过");
+        assert_eq!(ipv4_hdr_checksum(&pkt[..20]), 0, "ip 头校验和应自校验通过");
+    }
+
+    #[test]
+    fn v6_echo_reply_keeps_id_seq_payload() {
+        let pkt = build_icmp_echo_reply_v6(&v6_echo_request()).expect("build");
+        assert_eq!(pkt[8..24], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(pkt[24..40], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        assert_eq!(pkt[6], 58);
+        let icmp = &pkt[40..];
+        assert_eq!((icmp[0], icmp[1]), (129, 0));
+        assert_eq!((icmp[4], icmp[5], icmp[6], icmp[7]), (0x12, 0x34, 0x00, 0x01));
+        assert_eq!(&icmp[8..], b"abcdefgh");
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&pkt[8..24]);
+        pseudo.extend_from_slice(&pkt[24..40]);
+        pseudo.extend_from_slice(&(icmp.len() as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 58]);
+        pseudo.extend_from_slice(icmp);
+        assert_eq!(ipv4_hdr_checksum(&pseudo), 0, "icmpv6 校验和应自校验通过");
+    }
+
+    #[test]
+    fn non_echo_is_not_treated_as_echo() {
+        let mut orig = v4_echo_request();
+        orig[20] = 3; // 目的不可达
+        assert!(build_icmp_echo_reply_v4(&orig).is_none());
+        let mut o6 = v6_echo_request();
+        o6[40] = 1;
+        assert!(build_icmp_echo_reply_v6(&o6).is_none());
     }
 }
