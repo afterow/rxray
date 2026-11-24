@@ -1,0 +1,56 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {
+        "udp": true
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "sudoku",
+              "settings": {
+                "password": "s",
+                "ascii": "x",
+                "customTables": [
+                  "a",
+                  "b"
+                ],
+                "paddingMin": 3,
+                "paddingMax": 9
+              }
+            }
+          ],
+          "udp": [
+            {
+              "type": "salamander",
+              "settings": {
+                "password": "pw",
+                "packetSize": "10-2048"
+              }
+            },
+            {
+              "type": "mkcp-legacy",
+              "settings": {
+                "header": "dns"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}

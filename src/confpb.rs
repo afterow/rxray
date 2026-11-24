@@ -5,6 +5,8 @@
 //! routing/dns/policy/streamSettings 等）暂未实现，会明确报错而不是静默产出错误配置。
 
 use base64::Engine as _;
+use num_bigint::BigUint;
+use num_integer::Integer as _;
 use serde_json::{json, Map, Value};
 
 fn typed(type_name: &str, mut fields: Map<String, Value>) -> Value {
@@ -2304,12 +2306,10 @@ fn geo_ip_rule(rest: &str, reverse: bool) -> Result<Value, String> {
     if file.is_empty() {
         return Err(format!("illegal ip rule: {rest}: empty file"));
     }
-    let (code_rest, code_reverse) = cut_reverse(code);
-    code = &code_rest;
-    let reverse = reverse ^ code_reverse;
     if code.is_empty() {
         return Err(format!("illegal ip rule: {rest}: empty code"));
     }
+    // 官方 parseGeoIPRule 不对 code 做 `!` 剥离（`geoip:cn!` 的 code 就是 `CN!`）。
     let code = code.to_uppercase();
     let _ = file;
     check_geo_file(file, &code)?;
@@ -4599,6 +4599,1911 @@ fn addr_address_text(v: &Value) -> Result<String, String> {
     }
 }
 
+
+// ================================================================ finalmask（9-9g）
+//
+// 官方入口：`infra/conf/transport_finalmask.go`。finalmask 的 tcpmask/udpmask 各自有
+// 独立的 type→struct 映射表，type 小写匹配后把 settings 反序列化到对应 struct 再 Build，
+// 产物以 TypedMessage 写进 StreamConfig.tcpmasks / udpmasks。
+
+/// `ParseRangeString`：`"114"`、`"114-514"`、`"-114-514"`、`"-1919--810"`、`""`(→0,0)。
+fn parse_range_string(text: &str) -> Option<(i64, i64)> {
+    if let Ok(v) = text.parse::<i64>() {
+        return Some((v, v));
+    }
+    if text.is_empty() {
+        return Some((0, 0));
+    }
+    let pair: Vec<&str> = if let Some(rest) = text.strip_prefix('-') {
+        // splitFromSecondDash：只把前两个 `-` 拼成负数，其余部分整体归第二段。
+        let parts: Vec<&str> = rest.splitn(3, '-').collect();
+        match parts.len() {
+            3 => return parse_range_pair(&format!("-{}-{}", parts[0], parts[1]), parts[2]),
+            _ => return parse_range_pair(&format!("-{rest}"), ""),
+        }
+    } else {
+        text.splitn(2, '-').collect()
+    };
+    if pair.len() != 2 {
+        return None;
+    }
+    parse_range_pair(pair[0], pair[1])
+}
+
+fn parse_range_pair(left: &str, right: &str) -> Option<(i64, i64)> {
+    let l = left.parse::<i64>().ok()?;
+    let r = right.parse::<i64>().ok()?;
+    Some((l, r))
+}
+
+/// `Int32Range.UnmarshalJSON`：接受 `"1-2"` 或整数，解析后按 From<=To 归一。
+fn int32_range_i32(v: Option<&Value>) -> Result<(i32, i32), String> {
+    let (left, right) = match v {
+        None | Some(Value::Null) => (0, 0),
+        Some(Value::Number(n)) => {
+            let i = n.as_i64().ok_or("Invalid integer range, expected either string of form \"1-2\" or plain integer.")?;
+            if i < i32::MIN as i64 || i > i32::MAX as i64 {
+                return Err("Invalid integer range, expected either string of form \"1-2\" or plain integer.".into());
+            }
+            (i as i32, i as i32)
+        }
+        Some(Value::String(s)) => match parse_range_string(s) {
+            Some((l, r)) => {
+                if l < i32::MIN as i64 || l > i32::MAX as i64 || r < i32::MIN as i64 || r > i32::MAX as i64 {
+                    return Err("Invalid integer range, expected either string of form \"1-2\" or plain integer.".into());
+                }
+                (l as i32, r as i32)
+            }
+            None => {
+                return Err(
+                    "Invalid integer range, expected either string of form \"1-2\" or plain integer.".into(),
+                )
+            }
+        },
+        Some(_) => {
+            return Err(
+                "Invalid integer range, expected either string of form \"1-2\" or plain integer.".into(),
+            )
+        }
+    };
+    Ok(if left > right { (right, left) } else { (left, right) })
+}
+
+/// `PraseByteSlice`：`""`/`array` 走 `[]byte` 解码（数组或 base64 字符串），`str` 原样，
+/// `hex`/`base64` 解码。字段缺失时官方拿到 nil，这里同样返回空。
+fn prase_byte_slice(v: Option<&Value>, typ: &str) -> Result<Vec<u8>, String> {
+    let v = match v {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(x) => x,
+    };
+    match typ.to_lowercase().as_str() {
+        "" | "array" => go_byte_slice(v),
+        "str" => v
+            .as_str()
+            .map(|s| s.as_bytes().to_vec())
+            .ok_or_else(|| "json: cannot unmarshal non-string into Go value of type string".to_string()),
+        "hex" => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "json: cannot unmarshal non-string into Go value of type string".to_string())?;
+            hex::decode(s).map_err(|e| e.to_string())
+        }
+        "base64" => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "json: cannot unmarshal non-string into Go value of type string".to_string())?;
+            base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .map_err(|e| e.to_string())
+        }
+        other => Err(format!("unknown type {other}")),
+    }
+}
+
+/// Go 的 `json.Unmarshal` 到 `[]byte`：字符串按 base64（标准编码）解，数组按 0-255 整数收。
+fn go_byte_slice(v: &Value) -> Result<Vec<u8>, String> {
+    match v {
+        Value::String(s) => base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .map_err(|e| e.to_string()),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let n = item
+                    .as_i64()
+                    .ok_or("json: cannot unmarshal non-integer into Go value of type uint8")?;
+                if !(0..=255).contains(&n) {
+                    return Err("json: cannot unmarshal number into Go value of type uint8".to_string());
+                }
+                out.push(n as u8);
+            }
+            Ok(out)
+        }
+        _ => Err("json: cannot unmarshal value into Go value of type []uint8".to_string()),
+    }
+}
+
+/// `PortList.UnmarshalJSON`：整体是字符串或数字；字符串按逗号切、trim、跳过空项，
+/// 含 `-` 或 `env:` 的按端口段解析，其余按单个端口解析。
+fn port_ranges(v: Option<&Value>) -> Result<Vec<(u32, u32)>, String> {
+    let mut ranges = Vec::new();
+    let mut number: u32 = 0;
+    match v {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => {
+            for raw in s.split(',') {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.contains('-') || trimmed.contains("env:") {
+                    let (from, to) = parse_string_port(trimmed)?;
+                    ranges.push((from, to));
+                } else {
+                    ranges.push(parse_int_port_text(trimmed)?);
+                }
+            }
+        }
+        Some(Value::Number(n)) => {
+            let n = n.as_i64().ok_or("invalid port")?;
+            if n < 0 || n > u32::MAX as i64 {
+                return Err(format!("invalid port: {n}"));
+            }
+            number = n as u32;
+        }
+        Some(_) => return Err("invalid port".to_string()),
+    }
+    if number != 0 {
+        ranges.push((number, number));
+    }
+    Ok(ranges)
+}
+
+/// `parseIntPort`：把子串当成 JSON 数字解析（字符串形式如 `"80"` 也走这里）。
+fn parse_int_port_text(text: &str) -> Result<(u32, u32), String> {
+    let v: u32 = text
+        .parse()
+        .map_err(|_| format!("invalid port: {text}"))?;
+    if v > 65535 {
+        return Err(format!("invalid port range: {v}"));
+    }
+    Ok((v, v))
+}
+
+/// `parseStringPort`：`env:` 前缀先取环境变量（缺省空串），再按 `from-to` 或单端口解析。
+fn parse_string_port(text: &str) -> Result<(u32, u32), String> {
+    let resolved = match text.strip_prefix("env:") {
+        Some(name) => std::env::var(name).unwrap_or_default(),
+        None => text.to_string(),
+    };
+    let mut parts = resolved.splitn(2, '-');
+    let first = parts.next().unwrap_or("");
+    match parts.next() {
+        None => {
+            let p = port_from_string(first)?;
+            Ok((p, p))
+        }
+        Some(second) => {
+            let from = port_from_string(first)?;
+            let to = port_from_string(second)?;
+            Ok((from, to))
+        }
+    }
+}
+
+/// `net.PortFromString`：十进制无符号 parse，且不超过 65535。
+fn port_from_string(text: &str) -> Result<u32, String> {
+    let v: u32 = text
+        .parse()
+        .map_err(|_| format!("invalid port range: {text}"))?;
+    if v > 65535 {
+        return Err(format!("invalid port range: {v}"));
+    }
+    Ok(v)
+}
+
+/// `PortList.Ports()`：把端口段展开成逐端口列表（`from..=to`）。
+fn ports_expanded(ranges: &[(u32, u32)]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (from, to) in ranges {
+        let mut i = *from;
+        loop {
+            out.push(i);
+            if i >= *to {
+                break;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `Bandwidth.Bps()`：数值 + 单位（b/k/m/g/t，允许带 `ps` 后缀）→ 每秒字节数。
+fn bandwidth_bps(v: Option<&Value>) -> Result<u64, String> {
+    let raw = match v {
+        None | Some(Value::Null) => return Ok(0),
+        Some(Value::String(s)) => s.trim().to_lowercase(),
+        Some(_) => return Err("json: cannot unmarshal value into Go value of type conf.Bandwidth".to_string()),
+    };
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    let idx = raw
+        .char_indices()
+        .find(|(_, c)| !c.is_ascii_digit() && *c != '.')
+        .map(|(i, _)| i)
+        .unwrap_or(raw.len());
+    let num_str = &raw[..idx];
+    let unit = raw[idx..].trim().to_string();
+    let val: f64 = num_str.parse().map_err(|e: std::num::ParseFloatError| e.to_string())?;
+    let mul: u64 = match unit.as_str() {
+        "" | "b" | "bps" => 1,
+        "k" | "kb" | "kbps" => 1024,
+        "m" | "mb" | "mbps" => 1024 * 1024,
+        "g" | "gb" | "gbps" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tbps" => 1024u64 * 1024 * 1024 * 1024,
+        other => return Err(format!("unsupported unit: {other}")),
+    };
+    Ok((val * mul as f64) as u64 / 8)
+}
+
+/// 只接受 JSON 数组的字符串列表（Go 的 `[]string` 不接受单个字符串）。
+fn strict_string_array(v: Option<&Value>) -> Result<Vec<String>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(
+                    item.as_str()
+                        .ok_or("json: cannot unmarshal non-string into Go value of type string")?
+                        .to_string(),
+                );
+            }
+            Ok(out)
+        }
+        Some(_) => Err("json: cannot unmarshal value into Go value of type []string".to_string()),
+    }
+}
+
+fn mask_obj<'a>(settings: Option<&'a Value>, mask_type: &str) -> Result<&'a Map<String, Value>, String> {
+    match settings {
+        None | Some(Value::Null) => {
+            let _ = mask_type;
+            // settings 缺省时官方用 `{}`，这里用一个 static 空 map 的替代。
+            Ok(empty_mask_obj())
+        }
+        Some(Value::Object(o)) => Ok(o),
+        Some(_) => Err("json: cannot unmarshal value into Go value of type struct".to_string()),
+    }
+}
+
+fn empty_mask_obj() -> &'static Map<String, Value> {
+    use std::sync::OnceLock;
+    static EMPTY: OnceLock<Map<String, Value>> = OnceLock::new();
+    EMPTY.get_or_init(Map::new)
+}
+
+fn build_filter_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let blocked = match obj.get("blockedSourceIPs") {
+        Some(v) => build_ip_rules(Some(v)).map_err(|e| format!("invalid \"blockedSourceIPs\": {e}"))?,
+        None => Vec::new(),
+    };
+    let allowed = match obj.get("allowedSourceIPs") {
+        Some(v) => build_ip_rules(Some(v)).map_err(|e| format!("invalid \"allowedSourceIPs\": {e}"))?,
+        None => Vec::new(),
+    };
+    let mut out = Map::new();
+    if !blocked.is_empty() {
+        out.insert("blockedSourceIps".into(), Value::Array(blocked));
+    }
+    if !allowed.is_empty() {
+        out.insert("allowedSourceIps".into(), Value::Array(allowed));
+    }
+    Ok(typed("xray.transport.internet.finalmask.filter.Config", out))
+}
+
+fn build_fragment_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut out = Map::new();
+    let packets = match obj.get("packets") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            return Err("json: cannot unmarshal value into Go value of type string".into())
+        }
+    };
+    let (pf, pt) = match packets.to_lowercase().as_str() {
+        "tlshello" => (0i64, 1i64),
+        "" => (0i64, 0i64),
+        _ => {
+            let (f, t) = parse_range_string(&packets)
+                .ok_or("Invalid PacketsFrom: invalid range string")?;
+            if f == 0 {
+                return Err("PacketsFrom can't be 0".into());
+            }
+            (f, t)
+        }
+    };
+    out.insert("packetsFrom".into(), json!(pf));
+    if pt != 0 {
+        out.insert("packetsTo".into(), json!(pt));
+    }
+
+    let lengths: Vec<(i32, i32)> = match obj.get("lengths") {
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            let mut list = Vec::new();
+            for item in arr {
+                list.push(int32_range_i32(Some(item))?);
+            }
+            list
+        }
+        _ => vec![int32_range_i32(obj.get("length"))?],
+    };
+    let last_min = lengths.last().map(|x| x.0).unwrap_or(0);
+    if last_min == 0 {
+        return Err("last lengths entry min can't be 0".into());
+    }
+    let mut min = Vec::new();
+    let mut max = Vec::new();
+    for (f, t) in &lengths {
+        min.push(json!(*f));
+        max.push(json!(*t));
+    }
+    out.insert("lengthsMin".into(), Value::Array(min));
+    out.insert("lengthsMax".into(), Value::Array(max));
+
+    let delays: Vec<(i32, i32)> = match obj.get("delays") {
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            let mut list = Vec::new();
+            for item in arr {
+                list.push(int32_range_i32(Some(item))?);
+            }
+            list
+        }
+        _ => vec![int32_range_i32(obj.get("delay"))?],
+    };
+    let mut dmin = Vec::new();
+    let mut dmax = Vec::new();
+    for (f, t) in &delays {
+        dmin.push(json!(*f));
+        dmax.push(json!(*t));
+    }
+    out.insert("delaysMin".into(), Value::Array(dmin));
+    out.insert("delaysMax".into(), Value::Array(dmax));
+
+    let (sf, st) = int32_range_i32(obj.get("maxSplit"))?;
+    if sf != 0 {
+        out.insert("maxSplitMin".into(), json!(sf));
+    }
+    if st != 0 {
+        out.insert("maxSplitMax".into(), json!(st));
+    }
+    Ok(typed("xray.transport.internet.finalmask.fragment.Config", out))
+}
+
+fn build_sudoku_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let text = |key: &str| obj.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut custom_table = text("customTable");
+    if custom_table.is_empty() {
+        custom_table = text("custom_table");
+    }
+    let mut custom_tables = strict_string_array(obj.get("customTables"))?;
+    if custom_tables.is_empty() {
+        custom_tables = strict_string_array(obj.get("custom_tables"))?;
+    }
+    let mut padding_min = obj.get("paddingMin").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    if padding_min == 0 {
+        padding_min = obj.get("padding_min").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    }
+    let mut padding_max = obj.get("paddingMax").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    if padding_max == 0 {
+        padding_max = obj.get("padding_max").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    }
+    let mut out = Map::new();
+    let password = text("password");
+    if !password.is_empty() {
+        out.insert("password".into(), json!(password));
+    }
+    let ascii = text("ascii");
+    if !ascii.is_empty() {
+        out.insert("ascii".into(), json!(ascii));
+    }
+    if !custom_table.is_empty() {
+        out.insert("customTable".into(), json!(custom_table));
+    }
+    if !custom_tables.is_empty() {
+        out.insert(
+            "customTables".into(),
+            Value::Array(custom_tables.iter().map(|s| json!(s)).collect()),
+        );
+    }
+    if padding_min != 0 {
+        out.insert("paddingMin".into(), json!(padding_min));
+    }
+    if padding_max != 0 {
+        out.insert("paddingMax".into(), json!(padding_max));
+    }
+    Ok(typed("xray.transport.internet.finalmask.sudoku.Config", out))
+}
+
+fn build_salamander_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let password = obj.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let (from, to) = int32_range_i32(obj.get("packetSize"))?;
+    if to > 0 {
+        if from <= 0 || to > 2048 {
+            return Err("gecko: invalid min/max packet size".into());
+        }
+        let mut out = Map::new();
+        if !password.is_empty() {
+            out.insert("password".into(), json!(password));
+        }
+        out.insert("MinPacketSize".into(), json!(from));
+        out.insert("MaxPacketSize".into(), json!(to));
+        return Ok(typed("xray.transport.internet.finalmask.salamander.GeckoConfig", out));
+    }
+    let mut out = Map::new();
+    if !password.is_empty() {
+        out.insert("password".into(), json!(password));
+    }
+    Ok(typed("xray.transport.internet.finalmask.salamander.Config", out))
+}
+
+fn build_mkcp_legacy_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let header = obj.get("header").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let value = obj.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if header.is_empty() {
+        if value.is_empty() {
+            return Ok(typed("xray.transport.internet.finalmask.mkcp.original.Config", Map::new()));
+        }
+        let mut out = Map::new();
+        out.insert("password".into(), json!(value));
+        return Ok(typed("xray.transport.internet.finalmask.mkcp.aes128gcm.Config", out));
+    }
+    let (id, domain) = match header.to_lowercase().as_str() {
+        "dns" => (0i32, if value.is_empty() { "www.baidu.com".to_string() } else { value }),
+        "dtls" => (1, String::new()),
+        "srtp" => (2, String::new()),
+        "utp" => (3, String::new()),
+        "wechat" => (4, String::new()),
+        "wireguard" => (5, String::new()),
+        _ => return Err(format!("invalid header {header}")),
+    };
+    let mut out = Map::new();
+    if id != 0 {
+        out.insert("ID".into(), json!(id));
+    }
+    if !domain.is_empty() {
+        out.insert("domain".into(), json!(domain));
+    }
+    Ok(typed("xray.transport.internet.finalmask.mkcp.header.Config", out))
+}
+
+fn build_xicmp_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let ips = strict_string_array(obj.get("ips"))?;
+    for ip in &ips {
+        ip.parse::<std::net::IpAddr>()
+            .map_err(|_| format!("invalid IP address: {ip}"))?;
+    }
+    let mut out = Map::new();
+    if obj.get("dgram").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out.insert("DGRAM".into(), json!(true));
+    }
+    if !ips.is_empty() {
+        out.insert("IPs".into(), Value::Array(ips.iter().map(|s| json!(s)).collect()));
+    }
+    Ok(typed("xray.transport.internet.finalmask.xicmp.Config", out))
+}
+
+fn build_udphop_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    let (mut local, mut remote, mut remote_once) = (false, false, false);
+    for part in mode.split(',') {
+        match part.to_lowercase().as_str() {
+            "intervallocal" => local = true,
+            "intervalremote" => remote = true,
+            "perconnremote" => remote_once = true,
+            other => return Err(format!("invalid mode {other}")),
+        }
+    }
+    let remote_ips = strict_string_array(obj.get("remoteIPs"))?;
+    let mut normalized_ips = Vec::new();
+    for ip in &remote_ips {
+        match ip.parse::<std::net::IpAddr>() {
+            Ok(addr) => {
+                let bits = if addr.is_ipv4() { 32 } else { 128 };
+                normalized_ips.push(format!("{addr}/{bits}"));
+            }
+            Err(_) => match ip.split_once('/') {
+                Some((a, p)) => {
+                    let addr: std::net::IpAddr =
+                        a.parse().map_err(|_| format!("invalid ip {ip}"))?;
+                    let bits: u32 = p.parse().map_err(|_| format!("invalid ip {ip}"))?;
+                    let max = if addr.is_ipv4() { 32 } else { 128 };
+                    if bits > max {
+                        return Err(format!("invalid ip {ip}"));
+                    }
+                    normalized_ips.push(format!("{addr}/{bits}"));
+                }
+                None => return Err(format!("invalid ip {ip}")),
+            },
+        }
+    }
+    let (mut from, mut to) = int32_range_i32(obj.get("interval"))?;
+    if from == 0 && to == 0 {
+        from = 30;
+        to = 30;
+    }
+    if from < 5 {
+        return Err("interval must be at least 5".into());
+    }
+    let ranges = port_ranges(obj.get("remotePorts"))?;
+    let ports = ports_expanded(&ranges);
+    let mut out = Map::new();
+    if local {
+        out.insert("local".into(), json!(true));
+    }
+    if remote {
+        out.insert("remote".into(), json!(true));
+    }
+    if remote_once {
+        out.insert("remoteOnce".into(), json!(true));
+    }
+    out.insert("intervalMin".into(), json!(from as i64));
+    out.insert("intervalMax".into(), json!(to as i64));
+    if !normalized_ips.is_empty() {
+        out.insert("remoteIPs".into(), Value::Array(normalized_ips.iter().map(|s| json!(s)).collect()));
+    }
+    if !ports.is_empty() {
+        out.insert("remotePorts".into(), Value::Array(ports.iter().map(|p| json!(p)).collect()));
+    }
+    Ok(typed("xray.transport.internet.finalmask.udphop.Config", out))
+}
+
+
+fn validate_custom_var(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    let bytes = name.as_bytes();
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Err("invalid variable name".into());
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    {
+        return Err("invalid variable name".into());
+    }
+    Ok(())
+}
+
+/// 一项 custom header / noise 的原始取值，供 validate 与 build 共用。
+struct CustomItemRaw<'a> {
+    delay: (i32, i32),
+    rand: i32,
+    rand_range: Option<(i32, i32)>,
+    capture: String,
+    typ: String,
+    reuse: String,
+    packet: Option<&'a Value>,
+    transform: Option<&'a Value>,
+}
+
+fn parse_custom_item(item: &Value, is_tcp: bool) -> Result<CustomItemRaw<'_>, String> {
+    let obj = item
+        .as_object()
+        .ok_or("json: cannot unmarshal value into Go value of type struct")?;
+    let delay = if is_tcp {
+        int32_range_i32(obj.get("delay"))?
+    } else {
+        (0, 0)
+    };
+    let rand = match obj.get("rand") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => {
+            let v = n.as_i64().ok_or("json: cannot unmarshal number into Go value of type int32")?;
+            if v < i32::MIN as i64 || v > i32::MAX as i64 {
+                return Err("json: cannot unmarshal number into Go value of type int32".into());
+            }
+            v as i32
+        }
+        Some(_) => return Err("json: cannot unmarshal value into Go value of type int32".into()),
+    };
+    let rand_range = match obj.get("randRange") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(int32_range_i32(Some(v))?),
+    };
+    let capture = obj.get("capture").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let reuse = obj.get("reuse").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Ok(CustomItemRaw {
+        delay,
+        rand,
+        rand_range,
+        capture,
+        typ,
+        reuse,
+        packet: obj.get("packet"),
+        transform: obj.get("transform").filter(|v| !v.is_null()),
+    })
+}
+
+fn validate_custom_item_spec(item: &CustomItemRaw<'_>) -> Result<(), String> {
+    validate_custom_var(&item.capture)?;
+    validate_custom_var(&item.reuse)?;
+    let mut kinds = 0;
+    if item.packet.is_some() {
+        kinds += 1;
+    }
+    if item.rand > 0 {
+        kinds += 1;
+    }
+    if !item.reuse.is_empty() {
+        kinds += 1;
+    }
+    if item.transform.is_some() {
+        kinds += 1;
+    }
+    if kinds > 1 {
+        return Err("exactly one item kind must be set".into());
+    }
+    if kinds == 0 && !item.capture.is_empty() {
+        return Err("exactly one item kind must be set".into());
+    }
+    Ok(())
+}
+
+fn build_custom_transform(t: &Value) -> Result<Value, String> {
+    let obj = t
+        .as_object()
+        .ok_or("json: cannot unmarshal value into Go value of type conf.CustomTransform")?;
+    let op = obj.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    if op.is_empty() {
+        return Err("transform op is required".into());
+    }
+    let args = match obj.get("args") {
+        Some(Value::Array(a)) => a.clone(),
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => return Err("json: cannot unmarshal value into Go value of type []conf.CustomTransformArg".into()),
+    };
+    if args.is_empty() {
+        return Err("transform args are required".into());
+    }
+    let mut out_args = Vec::new();
+    for arg in &args {
+        out_args.push(build_custom_transform_arg(arg)?);
+    }
+    let mut out = Map::new();
+    out.insert("op".into(), json!(op));
+    out.insert("args".into(), Value::Array(out_args));
+    Ok(typed("xray.transport.internet.finalmask.header.custom.Expr", out))
+}
+
+fn build_custom_transform_arg(arg: &Value) -> Result<Value, String> {
+    let obj = arg
+        .as_object()
+        .ok_or("json: cannot unmarshal value into Go value of type conf.CustomTransformArg")?;
+    let bytes = obj.get("bytes").filter(|v| !v.is_null());
+    let u64 = obj.get("u64").filter(|v| !v.is_null());
+    let reuse = obj.get("reuse").and_then(|v| v.as_str()).unwrap_or("");
+    let metadata = obj.get("metadata").and_then(|v| v.as_str()).unwrap_or("");
+    let transform = obj.get("transform").filter(|v| !v.is_null());
+    let mut kinds = 0;
+    if bytes.is_some() {
+        kinds += 1;
+    }
+    if u64.is_some() {
+        kinds += 1;
+    }
+    if !reuse.is_empty() {
+        kinds += 1;
+    }
+    if !metadata.is_empty() {
+        kinds += 1;
+    }
+    if transform.is_some() {
+        kinds += 1;
+    }
+    if kinds != 1 {
+        return Err("transform arg must set exactly one value".into());
+    }
+    let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let value = if let Some(b) = bytes {
+        json!({ "Value": { "Bytes": prase_byte_slice(Some(b), typ)? } })
+    } else if let Some(u) = u64 {
+        let v = u
+            .as_u64()
+            .ok_or("json: cannot unmarshal value into Go value of type uint64")?;
+        json!({ "Value": { "U64": v } })
+    } else if !reuse.is_empty() {
+        validate_custom_var(reuse)?;
+        json!({ "Value": { "Var": reuse } })
+    } else if !metadata.is_empty() {
+        json!({ "Value": { "Metadata": metadata } })
+    } else {
+        json!({ "Value": { "Expr": build_custom_transform(transform.unwrap())? } })
+    };
+    Ok(value)
+}
+
+fn build_custom_header_tcp(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut groups: Vec<Vec<Vec<CustomItemRaw>>> = Vec::new();
+    for key in ["clients", "servers", "errors"] {
+        let mut group = Vec::new();
+        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+            let arr = v
+                .as_array()
+                .ok_or("json: cannot unmarshal value into Go value of type [][]conf.TCPItem")?;
+            for seq in arr {
+                let items = seq
+                    .as_array()
+                    .ok_or("json: cannot unmarshal value into Go value of type []conf.TCPItem")?;
+                let mut parsed = Vec::new();
+                for item in items {
+                    parsed.push(parse_custom_item(item, true)?);
+                }
+                group.push(parsed);
+            }
+        }
+        groups.push(group);
+    }
+    for group in &groups {
+        for seq in group {
+            for item in seq {
+                validate_custom_item_spec(item)?;
+            }
+        }
+    }
+    let mut out = Map::new();
+    for (idx, key) in ["clients", "servers", "errors"].iter().enumerate() {
+        let group = &groups[idx];
+        if group.is_empty() {
+            continue;
+        }
+        let mut sequences = Vec::new();
+        for seq in group {
+            let mut items = Vec::new();
+            for item in seq.iter() {
+                let (rmin, rmax) = match item.rand_range {
+                    None => (0i32, 255i32),
+                    Some((f, t)) => {
+                        if f < 0 || t > 255 {
+                            return Err("invalid randRange".into());
+                        }
+                        (f, t)
+                    }
+                };
+                let packet = prase_byte_slice(item.packet, &item.typ)?;
+                let mut it = Map::new();
+                if item.delay.0 != 0 {
+                    it.insert("delayMin".into(), json!(item.delay.0 as i64));
+                }
+                if item.delay.1 != 0 {
+                    it.insert("delayMax".into(), json!(item.delay.1 as i64));
+                }
+                if item.rand != 0 {
+                    it.insert("rand".into(), json!(item.rand));
+                }
+                if rmin != 0 {
+                    it.insert("randMin".into(), json!(rmin));
+                }
+                it.insert("randMax".into(), json!(rmax));
+                if !packet.is_empty() {
+                    it.insert("packet".into(), json!(packet));
+                }
+                if !item.capture.is_empty() {
+                    it.insert("save".into(), json!(item.capture));
+                }
+                if !item.reuse.is_empty() {
+                    it.insert("var".into(), json!(item.reuse));
+                }
+                if let Some(t) = item.transform {
+                    it.insert("expr".into(), build_custom_transform(t)?);
+                }
+                items.push(Value::Object(it));
+            }
+            let mut sequence = Map::new();
+            if !items.is_empty() {
+                sequence.insert("sequence".into(), Value::Array(items));
+            }
+            sequences.push(typed(
+                "xray.transport.internet.finalmask.header.custom.TCPSequence",
+                sequence,
+            ));
+        }
+        out.insert(
+            (*key).to_string(),
+            Value::Array(sequences),
+        );
+    }
+    Ok(typed("xray.transport.internet.finalmask.header.custom.TCPConfig", out))
+}
+
+fn build_custom_header_udp(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    match mode {
+        "" | "prefix" | "standalone" => {}
+        _ => return Err("unknown udp mode".into()),
+    }
+    let mut groups: Vec<Vec<CustomItemRaw>> = Vec::new();
+    for key in ["client", "server"] {
+        let mut group = Vec::new();
+        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+            let arr = v
+                .as_array()
+                .ok_or("json: cannot unmarshal value into Go value of type []conf.UDPItem")?;
+            for item in arr {
+                group.push(parse_custom_item(item, false)?);
+            }
+        }
+        groups.push(group);
+    }
+    for group in &groups {
+        for item in group {
+            validate_custom_item_spec(item)?;
+        }
+    }
+    let mut out = Map::new();
+    for (idx, key) in ["client", "server"].iter().enumerate() {
+        let group = &groups[idx];
+        if group.is_empty() {
+            continue;
+        }
+        let mut items = Vec::new();
+        for item in group {
+            let (rmin, rmax) = match item.rand_range {
+                None => (0i32, 255i32),
+                Some((f, t)) => {
+                    if f < 0 || t > 255 {
+                        return Err("invalid randRange".into());
+                    }
+                    (f, t)
+                }
+            };
+            let packet = prase_byte_slice(item.packet, &item.typ)?;
+            let mut it = Map::new();
+            if item.rand != 0 {
+                it.insert("rand".into(), json!(item.rand));
+            }
+            if rmin != 0 {
+                it.insert("randMin".into(), json!(rmin));
+            }
+            it.insert("randMax".into(), json!(rmax));
+            if !packet.is_empty() {
+                it.insert("packet".into(), json!(packet));
+            }
+            if !item.capture.is_empty() {
+                it.insert("save".into(), json!(item.capture));
+            }
+            if !item.reuse.is_empty() {
+                it.insert("var".into(), json!(item.reuse));
+            }
+            if let Some(t) = item.transform {
+                it.insert("expr".into(), build_custom_transform(t)?);
+            }
+            items.push(Value::Object(it));
+        }
+        out.insert((*key).to_string(), Value::Array(items));
+    }
+    let ty = if mode == "standalone" {
+        "xray.transport.internet.finalmask.header.custom.UDPStandaloneConfig"
+    } else {
+        "xray.transport.internet.finalmask.header.custom.UDPConfig"
+    };
+    Ok(typed(ty, out))
+}
+
+fn noise_segment_size(key: &str, arg: &str, kind: &str) -> Result<Value, String> {
+    if arg.is_empty() {
+        return Err(format!("<{key}> in noise exp needs a size"));
+    }
+    let (lo, hi) = parse_range_string(arg).ok_or_else(|| format!("invalid range string: {arg}"))?;
+    if lo < 0 || hi < lo || hi > 65535 {
+        return Err(format!("invalid size in noise exp: {arg}"));
+    }
+    let mut seg = Map::new();
+    seg.insert("kind".into(), json!(kind));
+    if lo != 0 {
+        seg.insert("minSize".into(), json!(lo));
+    }
+    if hi != 0 {
+        seg.insert("maxSize".into(), json!(hi));
+    }
+    Ok(Value::Object(seg))
+}
+
+fn build_noise_segment(key: &str, arg: &str) -> Result<Value, String> {
+    match key {
+        "b" => {
+            let joined: String = arg.split_whitespace().collect::<Vec<_>>().join("");
+            let trimmed = joined
+                .strip_prefix("0x")
+                .or_else(|| joined.strip_prefix("0X"))
+                .unwrap_or(&joined)
+                .to_string();
+            if trimmed.is_empty() {
+                return Err("empty bytes in noise exp".into());
+            }
+            let raw = hex::decode(&trimmed)
+                .map_err(|_| format!("invalid hex in noise exp: {arg}"))?;
+            let mut seg = Map::new();
+            // BYTES 是枚举 0，proto3 零值省略。
+            if !raw.is_empty() {
+                seg.insert("bytes".into(), json!(raw));
+            }
+            Ok(Value::Object(seg))
+        }
+        "r" => noise_segment_size(key, arg, "RANDOM"),
+        "rc" => noise_segment_size(key, arg, "RANDOM_ASCII"),
+        "rd" => noise_segment_size(key, arg, "RANDOM_DIGIT"),
+        "t" => {
+            if !arg.is_empty() {
+                return Err("<t> in noise exp takes no argument".into());
+            }
+            Ok(json!({ "kind": "TIMESTAMP" }))
+        }
+        "c" => {
+            if !arg.is_empty() {
+                return Err("<c> in noise exp takes no argument".into());
+            }
+            Ok(json!({ "kind": "COUNTER" }))
+        }
+        "n" => {
+            if !arg.is_empty() {
+                return Err("<n> in noise exp takes no argument".into());
+            }
+            Ok(json!({ "kind": "NONCE" }))
+        }
+        other => Err(format!("unknown <{other}> in noise exp")),
+    }
+}
+
+/// `parseNoiseExp`：`<b 0x01>`、`<r 10-20>`、`<t>` 之类按正则切段，段间不允许出现其他文本。
+fn parse_noise_exp(exp: &str) -> Result<Vec<Value>, String> {
+    let re = regex::Regex::new(r"<\s*([a-z]+)(?:\s+([^>]*?))?\s*>").unwrap();
+    let mut segments = Vec::new();
+    let mut last = 0usize;
+    for cap in re.captures_iter(exp) {
+        let m = cap.get(0).unwrap();
+        let between = &exp[last..m.start()];
+        if !between.trim().is_empty() {
+            return Err(format!("invalid noise exp near {between}"));
+        }
+        last = m.end();
+        let key = cap.get(1).map(|x| x.as_str()).unwrap_or("");
+        let arg = cap.get(2).map(|x| x.as_str()).unwrap_or("");
+        segments.push(build_noise_segment(key, arg)?);
+    }
+    let tail = &exp[last..];
+    if !tail.trim().is_empty() {
+        return Err(format!("invalid noise exp near {tail}"));
+    }
+    if segments.is_empty() {
+        return Err(format!("empty noise exp: {exp}"));
+    }
+    Ok(segments)
+}
+
+/// `xlua.Compile` + `filesystem.ResolveLuaFile`：内联 base64 一律不可用，其余按 .lua 文件定位。
+fn compile_noise_script(script: &str) -> Result<(), String> {
+    if script.starts_with("base64+gzip:") || script.starts_with("base64:") {
+        return Err("currently unavailable".into());
+    }
+    let lower_ext = std::path::Path::new(script)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if lower_ext != "lua" {
+        return Err("Lua file extension must be .lua".into());
+    }
+    let path = std::path::Path::new(script);
+    if path.is_absolute() {
+        if !path.exists() {
+            return Err("file does not exist".into());
+        }
+        return Ok(());
+    }
+    let mut dirs: Vec<String> = Vec::new();
+    dirs.push(String::new()); // 官方默认为空（conf dir 未配置时）
+    if let Ok(dir) = std::env::var("XRAY_LOCATION_CONFIG") {
+        dirs.push(dir);
+    }
+    dirs.push(".".to_string());
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_string_lossy().to_string());
+        }
+    }
+    for dir in dirs {
+        if dir.is_empty() {
+            continue;
+        }
+        let resolved = std::path::Path::new(&dir).join(script);
+        if resolved.exists() {
+            return Ok(());
+        }
+    }
+    Err("file does not exist".into())
+}
+
+fn build_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let (reset_min, reset_max) = int32_range_i32(obj.get("reset"))?;
+    let script = obj.get("script").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut out = Map::new();
+    if reset_min != 0 {
+        out.insert("resetMin".into(), json!(reset_min as i64));
+    }
+    if reset_max != 0 {
+        out.insert("resetMax".into(), json!(reset_max as i64));
+    }
+    if !script.is_empty() {
+        let items = obj.get("noise").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if !items.is_empty() {
+            return Err("\"script\" and \"noise\" can't be used together".into());
+        }
+        // 官方 xlua.Compile：只接受 .lua 文件（先解析再编译）。本仓库无 Lua 运行时，
+        // 这里复刻到「文件定位」这一步——扩展名、base64 内联前缀和文件存在性。
+        compile_noise_script(&script)?;
+        out.insert("script".into(), json!(script));
+        return Ok(typed("xray.transport.internet.finalmask.noise.Config", out));
+    }
+    let mut items_out = Vec::new();
+    if let Some(arr) = obj.get("noise").and_then(|v| v.as_array()) {
+        for item in arr {
+            let iobj = item
+                .as_object()
+                .ok_or("json: cannot unmarshal value into Go value of type conf.NoiseItem")?;
+            let rand = int32_range_i32(iobj.get("rand"))?;
+            let packet = iobj.get("packet").filter(|v| !v.is_null());
+            if packet.is_some() && rand.1 > 0 {
+                return Err("len(item.Packet) > 0 && item.Rand.To > 0".into());
+            }
+            let typ = iobj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let delay = int32_range_i32(iobj.get("delay"))?;
+            if typ.to_lowercase() == "exp" {
+                let exp = match packet {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => {
+                        return Err(
+                            "\"packet\" of noise \"type\": \"exp\" must be a string".into(),
+                        )
+                    }
+                };
+                let segments = parse_noise_exp(&exp)?;
+                let mut it = Map::new();
+                it.insert("segments".into(), Value::Array(segments));
+                if delay.0 != 0 {
+                    it.insert("delayMin".into(), json!(delay.0 as i64));
+                }
+                if delay.1 != 0 {
+                    it.insert("delayMax".into(), json!(delay.1 as i64));
+                }
+                items_out.push(Value::Object(it));
+                continue;
+            }
+            let rr = match iobj.get("randRange") {
+                None | Some(Value::Null) => (0i32, 255i32),
+                Some(v) => int32_range_i32(Some(v))?,
+            };
+            if rr.0 < 0 || rr.1 > 255 {
+                return Err("invalid randRange".into());
+            }
+            let packet = prase_byte_slice(packet, typ)?;
+            let mut it = Map::new();
+            if rand.0 != 0 {
+                it.insert("randMin".into(), json!(rand.0 as i64));
+            }
+            if rand.1 != 0 {
+                it.insert("randMax".into(), json!(rand.1 as i64));
+            }
+            if rr.0 != 0 {
+                it.insert("randRangeMin".into(), json!(rr.0));
+            }
+            it.insert("randRangeMax".into(), json!(rr.1));
+            if !packet.is_empty() {
+                it.insert("packet".into(), json!(packet));
+            }
+            if delay.0 != 0 {
+                it.insert("delayMin".into(), json!(delay.0 as i64));
+            }
+            if delay.1 != 0 {
+                it.insert("delayMax".into(), json!(delay.1 as i64));
+            }
+            items_out.push(Value::Object(it));
+        }
+    }
+    if !items_out.is_empty() {
+        out.insert("items".into(), Value::Array(items_out));
+    }
+    Ok(typed("xray.transport.internet.finalmask.noise.Config", out))
+}
+
+
+fn xdns_domain_len(name: &str) -> Result<usize, String> {
+    // dnsmessage.NewName：每个 label 长度 1..63，整体（含结尾 0）不超过 255。
+    let with_dot = format!("{name}.");
+    let bytes = with_dot.as_bytes();
+    if bytes.len() > 255 {
+        return Err("dnsmessage: bad name".into());
+    }
+    let mut total = 1usize;
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 || label.as_bytes().len() > 63 {
+            return Err("dnsmessage: bad name".into());
+        }
+        total += 1 + label.len();
+    }
+    Ok(total)
+}
+
+fn check_xdns_domain(domain: &str, len_limit: i32, label_limit: i32, edns0: i32) -> Result<(), String> {
+    if domain.contains("..") {
+        return Err("invalid domain".into());
+    }
+    if !(0..=255).contains(&len_limit) {
+        return Err("lenLimit < 0 || lenLimit > 255".into());
+    }
+    if !(0..=63).contains(&label_limit) {
+        return Err("labelLimit < 0 || labelLimit > 63".into());
+    }
+    if edns0 != 0 && !(512..=4096).contains(&edns0) {
+        return Err("edns0 != 0 && (edns0 < 512 || edns0 > 4096)".into());
+    }
+    if !domain.is_ascii() {
+        // 官方用 x/net/idna 的 Punycode profile 做一次 ToASCII。
+        idna::domain_to_ascii(domain).map_err(|e| e.to_string())?;
+    }
+    let name_len = xdns_domain_len(domain)?;
+    if (len_limit as usize) < name_len + 1 {
+        return Err("lenLimit < int(name.Length)+1".into());
+    }
+    Ok(())
+}
+
+fn build_xdns_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut domains_out = Vec::new();
+    if let Some(arr) = obj.get("domains").and_then(|v| v.as_array()) {
+        for d in arr {
+            let dobj = d
+                .as_object()
+                .ok_or("json: cannot unmarshal value into Go value of type conf.XDNSDomain")?;
+            let mut len_limit = dobj.get("lenLimit").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if len_limit == 0 {
+                len_limit = 255;
+            }
+            let mut label_limit = dobj.get("labelLimit").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if label_limit == 0 {
+                label_limit = 63;
+            }
+            let edns0 = dobj.get("edns0").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let types: Vec<i32> = match dobj.get("types") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .map(|x| x.as_i64().unwrap_or(0) as i32)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let names = strict_string_array(dobj.get("names"))?;
+            for name in &names {
+                check_xdns_domain(name, len_limit, label_limit, edns0)?;
+                let mut proto = Map::new();
+                proto.insert("name".into(), json!(name));
+                proto.insert("lenLimit".into(), json!(len_limit));
+                proto.insert("labelLimit".into(), json!(label_limit));
+                if !types.is_empty() {
+                    proto.insert("types".into(), Value::Array(types.iter().map(|x| json!(x)).collect()));
+                }
+                if edns0 != 0 {
+                    proto.insert("edns0".into(), json!(edns0));
+                }
+                domains_out.push(typed(
+                    "xray.transport.internet.finalmask.xdns.DomainProto",
+                    proto,
+                ));
+            }
+        }
+    }
+    let mut resolvers_out = Vec::new();
+    if let Some(arr) = obj.get("resolvers").and_then(|v| v.as_array()) {
+        for r in arr {
+            let robj = r
+                .as_object()
+                .ok_or("json: cannot unmarshal value into Go value of type conf.XDNSResolver")?;
+            let mut worker = robj.get("worker").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if worker == 0 {
+                worker = 32;
+            }
+            let tls_config = match robj.get("tlsConfig").filter(|v| !v.is_null()) {
+                Some(v) => Some(build_tls_config(v)?),
+                None => None,
+            };
+            let quic_config = match robj.get("quicConfig").filter(|v| !v.is_null()) {
+                Some(v) => Some(build_quic_params(v)?),
+                None => None,
+            };
+            let addrs = strict_string_array(robj.get("addrs"))?;
+            for addr in &addrs {
+                let (scheme, rest) = if let Some((s, r)) = addr.split_once("://") {
+                    (s.to_string(), r.to_string())
+                } else {
+                    ("udp".to_string(), addr.to_string())
+                };
+                let resolved = match scheme.as_str() {
+                    "tcp" | "udp" => {
+                        // url.Hostname()/Port()：没有端口时 port 为空，补 53。
+                        let (host, port) = split_host_port(&rest).unwrap_or_else(|| (rest.clone(), String::new()));
+                        if host.is_empty() {
+                            return Err("invalid address".into());
+                        }
+                        let port = if port.is_empty() { "53".to_string() } else { port };
+                        if host.contains(':') {
+                            format!("[{host}]:{port}")
+                        } else {
+                            format!("{host}:{port}")
+                        }
+                    }
+                    "https" => addr.clone(),
+                    _ => return Err("invalid protocol".into()),
+                };
+                let mut proto = Map::new();
+                proto.insert("type".into(), json!(scheme));
+                proto.insert("addr".into(), json!(resolved));
+                if worker != 0 {
+                    proto.insert("worker".into(), json!(worker));
+                }
+                if let Some(t) = &tls_config {
+                    proto.insert("tlsConfig".into(), t.clone());
+                }
+                if let Some(q) = &quic_config {
+                    proto.insert("quicConfig".into(), q.clone());
+                }
+                resolvers_out.push(typed(
+                    "xray.transport.internet.finalmask.xdns.ResolverProto",
+                    proto,
+                ));
+            }
+        }
+    }
+    let extra_poll = obj.get("extraPoll").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    if !(0..=3).contains(&extra_poll) {
+        return Err("c.ExtraPoll < 0 || c.ExtraPoll > 3".into());
+    }
+    let mut out = Map::new();
+    if !domains_out.is_empty() {
+        out.insert("domains".into(), Value::Array(domains_out));
+    }
+    if !resolvers_out.is_empty() {
+        out.insert("resolvers".into(), Value::Array(resolvers_out));
+    }
+    if extra_poll != 0 {
+        out.insert("extraPoll".into(), json!(extra_poll));
+    }
+    Ok(typed("xray.transport.internet.finalmask.xdns.Config", out))
+}
+
+/// Go 的 `url.PathUnescape`：`%XX` 解码，非法转义返回错误。
+fn path_unescape(text: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("invalid URL escape".into());
+            }
+            let hex = &text[i + 1..i + 3];
+            let v = u8::from_str_radix(hex, 16).map_err(|_| "invalid URL escape".to_string())?;
+            out.push(v as char);
+            i += 3;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn build_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let raw = obj.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let (scheme_raw, rest) = raw
+        .split_once("://")
+        .ok_or_else(|| "parse \"\": missing protocol scheme".to_string())?;
+    let scheme = match scheme_raw {
+        "realm" => "https",
+        "realm+http" => "http",
+        other => return Err(format!("invalid scheme {other}")),
+    };
+    // 拆出 userinfo / host:port / path
+    let (before_path, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (userinfo, authority) = match before_path.rfind('@') {
+        Some(idx) => (Some(&before_path[..idx]), &before_path[idx + 1..]),
+        None => (None, before_path),
+    };
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let (h, tail) = stripped
+            .split_once(']')
+            .ok_or("invalid host")?;
+        let p = match tail.strip_prefix(':') {
+            Some(p) => p,
+            None => "",
+        };
+        (h.to_string(), p.to_string())
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), p.to_string())
+    } else {
+        (authority.to_string(), String::new())
+    };
+    if host.is_empty() {
+        return Err("invalid host ".to_string());
+    }
+    let port = if port.is_empty() {
+        if scheme == "http" { "80".to_string() } else { "443".to_string() }
+    } else {
+        port
+    };
+    let token = match userinfo {
+        Some(u) => path_unescape(&u.replace("%40", "@"))?, // Go 的 User.String() 已是解码后的形式
+        None => String::new(),
+    };
+    if token.is_empty() {
+        return Err("invalid token ".into());
+    }
+    let escaped_path = path.strip_prefix('/').unwrap_or(path);
+    let id = path_unescape(escaped_path)?;
+    if id.is_empty() {
+        return Err("invalid id ".into());
+    }
+    let stun = strict_string_array(obj.get("stunServers"))?;
+    if stun.is_empty() {
+        return Err("empty stunServers".into());
+    }
+    for s in &stun {
+        if split_host_port(s).is_none() {
+            return Err(format!("address {s}: missing port in address"));
+        }
+    }
+    let tls_config = match obj.get("tlsConfig").filter(|v| !v.is_null()) {
+        Some(v) => Some(build_tls_config(v)?),
+        None => None,
+    };
+    let mut out = Map::new();
+    out.insert("scheme".into(), json!(scheme));
+    out.insert("host".into(), json!(host));
+    out.insert("port".into(), json!(port));
+    out.insert("token".into(), json!(token));
+    out.insert("ID".into(), json!(id));
+    out.insert(
+        "stunServers".into(),
+        Value::Array(stun.iter().map(|s| json!(s)).collect()),
+    );
+    if let Some(t) = tls_config {
+        out.insert("tlsConfig".into(), t);
+    }
+    let ip_mode = obj.get("ipMode").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+    if !ip_mode.is_empty() {
+        out.insert("IPMode".into(), json!(ip_mode));
+    }
+    if let Some(pm) = obj.get("portMapping").filter(|v| !v.is_null()) {
+        let pmobj = pm
+            .as_object()
+            .ok_or("json: cannot unmarshal value into Go value of type realm.PortMapping")?;
+        let mut m = Map::new();
+        if pmobj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            m.insert("enabled".into(), json!(true));
+        }
+        if let Some(t) = pmobj.get("timeout").and_then(|v| v.as_i64()) {
+            if t != 0 {
+                m.insert("timeout".into(), json!(t));
+            }
+        }
+        if let Some(l) = pmobj.get("lifetime").and_then(|v| v.as_i64()) {
+            if l != 0 {
+                m.insert("lifetime".into(), json!(l));
+            }
+        }
+        out.insert(
+            "portMapping".into(),
+            typed("xray.transport.internet.finalmask.realm.PortMapping", m),
+        );
+    }
+    Ok(typed("xray.transport.internet.finalmask.realm.Config", out))
+}
+
+fn build_quic_params(raw: &Value) -> Result<Value, String> {
+    let obj = raw
+        .as_object()
+        .ok_or("json: cannot unmarshal value into Go value of type conf.QuicParamsConfig")?;
+    let bbr_profile = obj
+        .get("bbrProfile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let profile = match bbr_profile.as_str() {
+        "" => "standard".to_string(),
+        "conservative" | "standard" | "aggressive" => bbr_profile.clone(),
+        _ => return Err("unknown bbr profile".into()),
+    };
+    let up = bandwidth_bps(obj.get("brutalUp"))?;
+    let down = bandwidth_bps(obj.get("brutalDown"))?;
+    if up > 0 && up < 65536 {
+        return Err("BrutalUp must be at least 65536 bytes per second".into());
+    }
+    if down > 0 && down < 65536 {
+        return Err("BrutalDown must be at least 65536 bytes per second".into());
+    }
+    let congestion = obj
+        .get("congestion")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match congestion.as_str() {
+        "" | "brutal" | "reno" | "bbr" => {}
+        "force-brutal" => {
+            if up == 0 {
+                return Err("force-brutal requires up".into());
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown congestion control: {other}, valid values: reno, bbr, brutal, force-brutal"
+            ))
+        }
+    }
+    let u64_field = |key: &str| obj.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    let i64_field = |key: &str| obj.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+    let init_stream = u64_field("initStreamReceiveWindow");
+    let max_stream = u64_field("maxStreamReceiveWindow");
+    let init_conn = u64_field("initConnectionReceiveWindow");
+    let max_conn = u64_field("maxConnectionReceiveWindow");
+    for (value, name) in [
+        (init_stream, "InitStreamReceiveWindow"),
+        (max_stream, "MaxStreamReceiveWindow"),
+        (init_conn, "InitConnectionReceiveWindow"),
+        (max_conn, "MaxConnectionReceiveWindow"),
+    ] {
+        if value > 0 && value < 16384 {
+            return Err(format!("{name} must be at least 16384"));
+        }
+    }
+    let idle = i64_field("maxIdleTimeout");
+    if idle != 0 && !(4..=120).contains(&idle) {
+        return Err("MaxIdleTimeout must be between 4 and 120".into());
+    }
+    let keep_alive = i64_field("keepAlivePeriod");
+    if keep_alive != 0 && !(2..=60).contains(&keep_alive) {
+        return Err("KeepAlivePeriod must be between 2 and 60".into());
+    }
+    let max_incoming = i64_field("maxIncomingStreams");
+    if max_incoming != 0 && max_incoming < 8 {
+        return Err("MaxIncomingStreams must be at least 8".into());
+    }
+    let flag = |key: &str| obj.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut out = Map::new();
+    if !congestion.is_empty() {
+        out.insert("congestion".into(), json!(congestion));
+    }
+    out.insert("bbrProfile".into(), json!(profile));
+    if up != 0 {
+        out.insert("brutalUp".into(), json!(up));
+    }
+    if down != 0 {
+        out.insert("brutalDown".into(), json!(down));
+    }
+    for (key, proto, on) in [
+        ("brutalDisableLossCompensation", "brutalDisableLossCompensation", flag("brutalDisableLossCompensation")),
+        ("disablePathMTUDiscovery", "disablePathMtuDiscovery", flag("disablePathMTUDiscovery")),
+        ("disableChromeParrot", "disableChromeParrot", flag("disableChromeParrot")),
+        ("disableGSO", "disableGSO", flag("disableGSO")),
+        ("disableStatelessReset", "disableStatelessReset", flag("disableStatelessReset")),
+    ] {
+        let _ = key;
+        if on {
+            out.insert(proto.into(), json!(true));
+        }
+    }
+    if init_stream != 0 {
+        out.insert("initStreamReceiveWindow".into(), json!(init_stream));
+    }
+    if max_stream != 0 {
+        out.insert("maxStreamReceiveWindow".into(), json!(max_stream));
+    }
+    if init_conn != 0 {
+        out.insert("initConnReceiveWindow".into(), json!(init_conn));
+    }
+    if max_conn != 0 {
+        out.insert("maxConnReceiveWindow".into(), json!(max_conn));
+    }
+    if idle != 0 {
+        out.insert("maxIdleTimeout".into(), json!(idle));
+    }
+    if keep_alive != 0 {
+        out.insert("keepAlivePeriod".into(), json!(keep_alive));
+    }
+    if max_incoming != 0 {
+        out.insert("maxIncomingStreams".into(), json!(max_incoming));
+    }
+    Ok(typed("xray.transport.internet.QuicParams", out))
+}
+
+
+// —— xmc：密码派生 1024 位 RSA（sha256 流 + 素数搜索），再编码 PKCS#1 / PKIX DER。
+
+struct Sha256Stream {
+    seed: Vec<u8>,
+    counter: u64,
+    buf: Vec<u8>,
+}
+
+impl Sha256Stream {
+    fn new(seed: Vec<u8>) -> Self {
+        Sha256Stream {
+            seed,
+            counter: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    fn read(&mut self, len: usize) -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        while len > self.buf.len() {
+            let mut h = Sha256::new();
+            h.update(&self.seed);
+            h.update(format!("-{}", self.counter).as_bytes());
+            self.counter += 1;
+            self.buf.extend_from_slice(&h.finalize());
+        }
+        let out = self.buf[..len].to_vec();
+        self.buf.drain(..len);
+        out
+    }
+}
+
+fn mr_probably_prime(n: &BigUint, rounds: u32) -> bool {
+    use rand::Rng;
+    let one = BigUint::from(1u32);
+    let two = BigUint::from(2u32);
+    if n < &two {
+        return false;
+    }
+    for p in [2u32, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        let bp = BigUint::from(p);
+        if n == &bp {
+            return true;
+        }
+        if n % &bp == BigUint::from(0u32) {
+            return false;
+        }
+    }
+    let n_minus_1 = n - &one;
+    let mut d = n_minus_1.clone();
+    let mut s = 0u32;
+    while &d % &two == BigUint::from(0u32) {
+        d /= &two;
+        s += 1;
+    }
+    let byte_len = n.to_bytes_be().len() + 8;
+    'outer: for _ in 0..rounds {
+        let mut bytes = vec![0u8; byte_len];
+        rand::thread_rng().fill(&mut bytes[..]);
+        let a = BigUint::from_bytes_be(&bytes) % &n_minus_1 + &one;
+        let mut x = a.modpow(&d, n);
+        if &x == &one || x == n_minus_1 {
+            continue;
+        }
+        for _ in 1..s {
+            x = x.modpow(&two, n);
+            if x == n_minus_1 {
+                continue 'outer;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn derive_witness_prime(stream: &mut Sha256Stream) -> BigUint {
+    let mut bytes = stream.read(64);
+    bytes[0] |= 0xc0;
+    bytes[63] |= 0x01;
+    let mut p = BigUint::from_bytes_be(&bytes);
+    let e = BigUint::from(65537u32);
+    let one = BigUint::from(1u32);
+    loop {
+        if mr_probably_prime(&p, 20) {
+            let p_minus_1 = &p - &one;
+            if p_minus_1.gcd(&e) == one {
+                return p;
+            }
+        }
+        p += BigUint::from(2u32);
+    }
+}
+
+fn der_len(len: usize) -> Vec<u8> {
+    if len < 0x80 {
+        return vec![len as u8];
+    }
+    let mut bytes = Vec::new();
+    let mut v = len;
+    while v > 0 {
+        bytes.insert(0, (v & 0xff) as u8);
+        v >>= 8;
+    }
+    let mut out = vec![0x80 | bytes.len() as u8];
+    out.extend_from_slice(&bytes);
+    out
+}
+
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(&der_len(body.len()));
+    out.extend_from_slice(body);
+    out
+}
+
+fn der_int(v: &BigUint) -> Vec<u8> {
+    let mut bytes = v.to_bytes_be();
+    if bytes.is_empty() {
+        bytes.push(0);
+    }
+    if bytes[0] & 0x80 != 0 {
+        bytes.insert(0, 0);
+    }
+    der_tlv(0x02, &bytes)
+}
+
+fn pkcs1_der(key: &RsaPrivateKey) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&der_int(&BigUint::from(0u32)));
+    for part in [
+        &key.n,
+        &BigUint::from(key.e),
+        &key.d,
+        &key.p,
+        &key.q,
+        &key.dp,
+        &key.dq,
+        &key.qinv,
+    ] {
+        body.extend_from_slice(&der_int(part));
+    }
+    der_tlv(0x30, &body)
+}
+
+fn pkix_public_der(key: &RsaPrivateKey) -> Vec<u8> {
+    let rsa_oid = der_tlv(
+        0x06,
+        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
+    );
+    let null = der_tlv(0x05, &[]);
+    let mut alg_body = Vec::new();
+    alg_body.extend_from_slice(&rsa_oid);
+    alg_body.extend_from_slice(&null);
+    let alg = der_tlv(0x30, &alg_body);
+    let mut pub_body = Vec::new();
+    pub_body.extend_from_slice(&der_int(&key.n));
+    pub_body.extend_from_slice(&der_int(&BigUint::from(key.e)));
+    let pub_seq = der_tlv(0x30, &pub_body);
+    let mut bit_body = vec![0u8];
+    bit_body.extend_from_slice(&pub_seq);
+    let bits = der_tlv(0x03, &bit_body);
+    let mut body = Vec::new();
+    body.extend_from_slice(&alg);
+    body.extend_from_slice(&bits);
+    der_tlv(0x30, &body)
+}
+
+struct RsaPrivateKey {
+    n: BigUint,
+    e: u32,
+    d: BigUint,
+    p: BigUint,
+    q: BigUint,
+    dp: BigUint,
+    dq: BigUint,
+    qinv: BigUint,
+}
+
+/// `xmc.DeriveRSAKey`：p、q 各由一条 sha256 流派生（512 位），再补 n/d/CRT 参数。
+fn derive_xmc_rsa(password: &str) -> Result<RsaPrivateKey, String> {
+    let one = BigUint::from(1u32);
+    let mut p_stream = Sha256Stream::new(format!("{password}-p-prime").into_bytes());
+    let mut q_stream = Sha256Stream::new(format!("{password}-q-prime").into_bytes());
+    let p = derive_witness_prime(&mut p_stream);
+    let mut q = derive_witness_prime(&mut q_stream);
+    if p == q {
+        q += BigUint::from(2u32);
+        loop {
+            if mr_probably_prime(&q, 20) && (&q - &one).gcd(&BigUint::from(65537u32)) == one {
+                break;
+            }
+            q += BigUint::from(2u32);
+        }
+    }
+    let e = 65537u32;
+    let n = &p * &q;
+    let p_minus_1 = &p - &one;
+    let q_minus_1 = &q - &one;
+    let totient = &p_minus_1 * &q_minus_1;
+    let d = BigUint::from(e)
+        .modinv(&totient)
+        .ok_or("failed to compute mod inverse")?;
+    let dp = &d % &p_minus_1;
+    let dq = &d % &q_minus_1;
+    let qinv = q
+        .clone()
+        .modinv(&p)
+        .ok_or("failed to compute mod inverse")?;
+    Ok(RsaPrivateKey {
+        n,
+        e,
+        d,
+        p,
+        q,
+        dp,
+        dq,
+        qinv,
+    })
+}
+
+/// `google/uuid.Parse`：36 位带横线、32 位 hex、`urn:uuid:` 前缀或 `{}` 包裹。
+fn parse_uuid(text: &str) -> Result<Vec<u8>, String> {
+    let mut s = text;
+    if let Some(rest) = s.strip_prefix("urn:uuid:") {
+        s = rest;
+    }
+    let s = s.trim_start_matches('{').trim_end_matches('}');
+    let compact: String = s.chars().filter(|c| *c != '-').collect();
+    if compact.len() != 32 || !compact.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid UUID format".into());
+    }
+    if s.len() == 36 {
+        let bytes: Vec<char> = s.chars().collect();
+        for pos in [8usize, 13, 18, 23] {
+            if bytes[pos] != '-' {
+                return Err("invalid UUID format".into());
+            }
+        }
+    } else if s.len() != 32 {
+        return Err("invalid UUID format".into());
+    }
+    let mut out = Vec::with_capacity(16);
+    for i in 0..16 {
+        let byte = u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "invalid UUID format".to_string())?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
+    let profiles = match obj.get("profiles") {
+        Some(Value::Array(a)) => a.clone(),
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => return Err("json: cannot unmarshal value into Go value of type []conf.XMCProfile".into()),
+    };
+    if profiles.is_empty() {
+        return Err("minecraft profiles are required".into());
+    }
+    let password = obj.get("password").and_then(|v| v.as_str()).unwrap_or("");
+    if password.is_empty() {
+        return Err("empty password".into());
+    }
+    let key = derive_xmc_rsa(password)?;
+    let private = pkcs1_der(&key);
+    let public = pkix_public_der(&key);
+    let mut profiles_out = Vec::new();
+    for (idx, p) in profiles.iter().enumerate() {
+        let pobj = p
+            .as_object()
+            .ok_or("json: cannot unmarshal value into Go value of type conf.XMCProfile")?;
+        let username = pobj.get("username").and_then(|v| v.as_str()).unwrap_or("");
+        let ok_username = username.len() >= 3
+            && username.len() <= 16
+            && username
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !ok_username {
+            return Err(format!("build minecraft profile {idx}: invalid minecraft profile username: {:?}", username));
+        }
+        let uuid_text = pobj.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+        let uuid = parse_uuid(uuid_text)
+            .map_err(|e| format!("build minecraft profile {idx}: invalid minecraft profile UUID: {e}"))?;
+        let textures_value = pobj.get("texturesValue").and_then(|v| v.as_str()).unwrap_or("");
+        let textures_signature = pobj.get("texturesSignature").and_then(|v| v.as_str()).unwrap_or("");
+        if textures_value.is_empty() || textures_signature.is_empty() {
+            return Err(format!(
+                "build minecraft profile {idx}: incomplete minecraft profile textures"
+            ));
+        }
+        let mut prof = Map::new();
+        prof.insert("username".into(), json!(username));
+        prof.insert("uuid".into(), json!(uuid));
+        prof.insert("texturesValue".into(), json!(textures_value));
+        prof.insert("texturesSignature".into(), json!(textures_signature));
+        profiles_out.push(typed("xray.transport.internet.finalmask.xmc.Profile", prof));
+    }
+    let mut out = Map::new();
+    out.insert("password".into(), json!(password));
+    out.insert("rsaPrivateKey".into(), json!(private));
+    out.insert("rsaPublicKey".into(), json!(public));
+    let hostname = obj.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
+    if !hostname.is_empty() {
+        out.insert("hostname".into(), json!(hostname));
+    }
+    out.insert("profiles".into(), Value::Array(profiles_out));
+    Ok(typed("xray.transport.internet.finalmask.xmc.Config", out))
+}
+
+/// TCP / UDP mask 分发表：官方 `tcpmaskLoader` / `udpmaskLoader`。
+fn build_mask(raw: &Value, tcp: bool) -> Result<Value, String> {
+    let obj = raw
+        .as_object()
+        .ok_or("json: cannot unmarshal value into Go value of type conf.Mask")?;
+    let mask_type = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let settings = obj.get("settings").filter(|v| !v.is_null());
+    let settings_obj = mask_obj(settings, &mask_type)?;
+    match (tcp, mask_type.as_str()) {
+        (_, "filter") => build_filter_mask(settings_obj),
+        (true, "header-custom") => build_custom_header_tcp(settings_obj),
+        (false, "header-custom") => build_custom_header_udp(settings_obj),
+        (true, "fragment") => build_fragment_mask(settings_obj),
+        (true, "sudoku") | (false, "sudoku") => build_sudoku_mask(settings_obj),
+        (true, "xmc") => build_xmc_mask(settings_obj),
+        (false, "mkcp-legacy") => build_mkcp_legacy_mask(settings_obj),
+        (false, "noise") => build_noise_mask(settings_obj),
+        (false, "salamander") => build_salamander_mask(settings_obj),
+        (false, "xdns") => build_xdns_mask(settings_obj),
+        (false, "xicmp") => build_xicmp_mask(settings_obj),
+        (false, "realm") => build_realm_mask(settings_obj),
+        (false, "udphop") => build_udphop_mask(settings_obj),
+        _ => Err(format!("unknown config id: {mask_type}")),
+    }
+}
+
+fn build_final_mask(raw: &Value) -> Result<(Vec<Value>, Vec<Value>, Option<Value>), String> {
+    let obj = raw
+        .as_object()
+        .ok_or("json: cannot unmarshal value into Go value of type conf.FinalMask")?;
+    let mut tcps = Vec::new();
+    if let Some(arr) = obj.get("tcp").and_then(|v| v.as_array()) {
+        for mask in arr {
+            let m = build_mask(mask, true)
+                .map_err(|e| format!("failed to build mask with type {}: {e}", mask_type_of(mask)))?;
+            tcps.push(m);
+        }
+    }
+    let mut udps = Vec::new();
+    if let Some(arr) = obj.get("udp").and_then(|v| v.as_array()) {
+        for mask in arr {
+            let m = build_mask(mask, false)
+                .map_err(|e| format!("failed to build mask with type {}: {e}", mask_type_of(mask)))?;
+            udps.push(m);
+        }
+    }
+    let quic = match obj.get("quicParams").filter(|v| !v.is_null()) {
+        Some(v) => Some(build_quic_params(v)?),
+        None => None,
+    };
+    Ok((tcps, udps, quic))
+}
+
+fn mask_type_of(mask: &Value) -> String {
+    mask.as_object()
+        .and_then(|o| o.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
 fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("streamSettings 必须是对象")?;
     strict_keys(
@@ -4627,9 +6532,7 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
         ],
         "streamSettings",
     )?;
-    if obj.get("finalmask").map(|v| !v.is_null()).unwrap_or(false) {
-        return Err("streamSettings.finalmask 暂未实现".to_string());
-    }
+
     let mut network = obj.get("network").and_then(|v| v.as_str()).map(|s| s.to_string());
     if let Some(m) = obj.get("method").and_then(|v| v.as_str()) {
         network = Some(m.to_string());
@@ -4743,11 +6646,57 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     if let Some(sockopt) = obj.get("sockopt").filter(|v| !v.is_null()) {
         out.insert("socketSettings".into(), build_sockopt(sockopt)?);
     }
+    let mut final_mask: Option<(Vec<Value>, Vec<Value>, Option<Value>)> = None;
+    if let Some(fm) = obj.get("finalmask").filter(|v| !v.is_null()) {
+        let built = build_final_mask(fm)?;
+        if !built.0.is_empty() {
+            out.insert("tcpmasks".into(), Value::Array(built.0.clone()));
+        }
+        if !built.1.is_empty() {
+            out.insert("udpmasks".into(), Value::Array(built.1.clone()));
+        }
+        if let Some(q) = &built.2 {
+            out.insert("quicParams".into(), q.clone());
+        }
+        final_mask = Some(built);
+    }
     if let Some(ty) = security_type {
         out.insert("securityType".into(), json!(ty));
     }
     if !security.is_empty() {
         out.insert("securitySettings".into(), Value::Array(security));
+    }
+    if xdrive_h3 {
+        if let Some((_, udps, quic)) = &final_mask {
+            let service = obj
+                .get("xdriveSettings")
+                .and_then(|v| v.as_object())
+                .and_then(|o| o.get("service"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !service.is_empty() && service == "google-drive" {
+                for mask in udps {
+                    if mask_type_of(mask).to_lowercase() != "noise" {
+                        return Err(format!(
+                            "XDRIVE: over h3 to Google Drive the only \"udp\" mask that works is \"noise\", not \"{}\"",
+                            mask_type_of(mask)
+                        ));
+                    }
+                }
+            }
+            if let Some(q) = quic {
+                let congestion = q
+                    .as_object()
+                    .and_then(|o| o.get("congestion"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if congestion == "brutal" || congestion == "force-brutal" {
+                    return Err(format!(
+                        "XDRIVE: brutal is for Hysteria servers, over h3 \"congestion\" is \"bbr\" or \"reno\", not \"{congestion}\""
+                    ));
+                }
+            }
+        }
     }
     Ok(Value::Object(out))
 }
@@ -6861,6 +8810,83 @@ mod tests {
         )
         .unwrap();
         assert!(build_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn finalmask_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CrcCCgFpEowCCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxLnAQoICgYIuAgQuAga2gEqA3RjcFJFCjh4cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5maW5hbG1hc2suc2FsYW1hbmRlci5HZWNrb0NvbmZpZxIJCgJwdxAKGIAQUkcKNHhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay5ta2NwLmhlYWRlci5Db25maWcSDxINd3d3LmJhaWR1LmNvbVpDCi94cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5maW5hbG1hc2suc3Vkb2t1LkNvbmZpZxIQCgFzEgF4IAMoCToBYToBYhojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn finalmask_custom_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-custom.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CqoBCgFpEoMBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxJfCggKBgi4CBC4CBpTKgN0Y3BaTAo5eHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLmhlYWRlci5jdXN0b20uVENQQ29uZmlnEg8KAAoLCgko/wEyAQE6AXgaHwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn finalmask_noise_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-noise.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CtMBCgFpEqgBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKDAQoICgYIuAgQuAgadyoDdGNwUnAKLnhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay5ub2lzZS5Db25maWcSPggBEAIaLDgCQgQSAgECQgYIARgKIBRCAggEQgIIBUICCAZCBggCGAUgBUIGCAMYASADGgoIBRAGIAMwATgCGiMKHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEgIgARJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn finalmask_xdns_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-xdns.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CtUBCgFpEq4BCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKJAQoICgYIuAgQuAgafSoDdGNwUnYKLXhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay54ZG5zLkNvbmZpZxJFChoKFHN1Yi5sb25nLmV4YW1wbGUuY29tEDwYFBIlCgN1ZHASCjkuOS45Ljk6NTMYASoQCgRyZW5vEghzdGFuZGFyZBgCGh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn finalmask_quic_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-quic.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("Cp4BCgFpEnQKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnElAKCAoGCLgIELgIGkQqA3RjcGI9CgNiYnISCmFnZ3Jlc3NpdmUYgICgBiCAgJADKAEwgIAEOICAQECAgAhIgICAAVAeWApgAWgBcAF4ZIABARojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn finalmask_xmc_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-xmc.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CtAHCgFpEqkHCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKEBwoICgYIuAgQuAga9wYqA3RjcFrvBgoseHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnhtYy5Db25maWcSvgYKAnBhQt8EMIICWwIBAAKBgQCtynyKzpWGfxBx/ytcW1U0w4QBED5WhKT5bdu3Jrzn+vXbidpFXDlW0lx3Jjm8lWyHa9Wt8I3N0d5mCEkWSYqh2ASgATRlb1m09F5c9/5tMsw2jw/w5PQGaW+eSxOKSQEwPAUFrwfo3uFV9TBNAqEblSEb36ob84VfvpmP3drzmQIDAQABAoGAa1r9/DEJJQAxBHqAKpkw1VtBm/aQy5k83+gBJe6EGzlnzqolb1s9AGkKPYAbgmc7l5wBb2V983qFS7oqi936CGJp2IuGpnHui+c+RGDEi3YxFebcUBksmWdF0sbcpz2cUOlNpuy+6e4AZEfy4BCwtXCaPM3E6sx30+Wh5BHaZkECQQDmpNWXI3B2xtFQagnEyHAIbCbGRMLgi1Kek1L4o839x21jDVZlDnvIG46YvGO5dD0H8y1O8NxdldW0TP23IF41AkEAwOWaK4txadvtMLOTLK3hegW8hFwLdM+U70NuElHmki2NsdjMo9t8iasURyKkSWXkynGCJ8sgqvA4R+3cD9J8VQJAX/iav8cJVwMnubRF2FIm+/o0sC+Qf2q5uC5JShiu8Dh5dcvo9SfvrbZ5wWgyfsq1UoeHhN+IcpCUWe/narnXOQJAeK9uPK46n/ucM6s2em6zsm9iWgFonYW+bc/nTwj01CIyE8JLjn0lNtDVmAgBd3aLpWlNAG6jGq++1qnn0/JiHQJAD5QlQTU5yzPDgJSXL2L+W1N1Qqj822hgHc1ubj6BhNnREypQvwE4Cm6yieR7d/sCnZ4eWD/gsbLPxGrQh1IbeEqiATCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArcp8is6Vhn8Qcf8rXFtVNMOEARA+VoSk+W3btya85/r124naRVw5VtJcdyY5vJVsh2vVrfCNzdHeZghJFkmKodgEoAE0ZW9ZtPReXPf+bTLMNo8P8OT0BmlvnksTikkBMDwFBa8H6N7hVfUwTQKhG5UhG9+qG/OFX76Zj93a85kCAwEAAVIObWMuZXhhbXBsZS5jb21aIQoFU3RldmUSEFUOhADim0HUpxZEZlVEAAAaAnR2IgJ0cxofCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn finalmask_realm_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-realm.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CskBCgFpEqIBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxJ+CggKBgi4CBC4CBpyKgN0Y3BSawoueHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnJlYWxtLkNvbmZpZxI5CgRodHRwEg1oLmV4YW1wbGUuY29tGgI4MCIFdG9rLzEqA2EgYjIMMS4yLjMuNDozNDc4QgRpcHY0Gh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
+            .unwrap();
+        assert_eq!(bytes, expected);
     }
 
     #[test]

@@ -1,0 +1,41 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {},
+      "streamSettings": {
+        "network": "tcp",
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "xmc",
+              "settings": {
+                "password": "pa",
+                "hostname": "mc.example.com",
+                "profiles": [
+                  {
+                    "username": "Steve",
+                    "uuid": "550e8400-e29b-41d4-a716-446655440000",
+                    "texturesValue": "tv",
+                    "texturesSignature": "ts"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}
