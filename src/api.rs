@@ -2,8 +2,10 @@
 //! `xray api statsquery` client can read rxray's counters.
 
 use std::io;
+use std::sync::Arc;
 
 use bytes::Bytes;
+use serde_json::{json, Value};
 
 fn varint(mut v: u64, out: &mut Vec<u8>) {
     loop {
@@ -242,24 +244,128 @@ pub async fn cli(method: &str, server: &str, name: &str, reset: bool) -> Result<
 }
 
 /// Serve StatsService on `listen` (h2, no TLS — same as xray's `api` inbound).
-pub async fn serve(listen: &str) -> io::Result<()> {
+/// 运行期可变的 api 快照：初始值由配置 pb 反解，写操作在此登记。
+#[derive(Default, Clone)]
+pub struct ApiData {
+    pub inbounds: Vec<Value>,
+    pub outbounds: Vec<Value>,
+    pub rules: Vec<Value>,
+    /// (balancer tag, selectors)
+    pub balancers: Vec<(String, Vec<String>)>,
+    pub overrides: std::collections::HashMap<String, String>,
+}
+
+pub struct ApiState {
+    data: std::sync::Mutex<ApiData>,
+}
+
+impl Default for ApiState {
+    fn default() -> Self {
+        ApiState {
+            data: std::sync::Mutex::new(ApiData::default()),
+        }
+    }
+}
+
+impl ApiState {
+    fn data(&self) -> std::sync::MutexGuard<'_, ApiData> {
+        self.data.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 用 `confpb::build_config` 把原始配置编成 pb，再 dump 回 JSON 取三段。
+    pub fn from_raw(raw: Option<&Value>) -> ApiState {
+        let state = ApiState::default();
+        let Some(raw) = raw else { return state };
+        let bytes = match crate::confpb::build_config(raw) {
+            Ok(b) => b,
+            Err(_) => return state,
+        };
+        let dumped = match crate::pbjson::dump_message_for_api("xray.core.Config", &bytes) {
+            Some(v) => v,
+            None => return state,
+        };
+        {
+            let mut d = state.data();
+            d.inbounds = dumped
+                .get("inbound")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            d.outbounds = dumped
+                .get("outbound")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+        }
+        if let Some(apps) = dumped.get("app").and_then(|v| v.as_array()) {
+            for app in apps {
+                if app.get("_TypedMessage_").and_then(|v| v.as_str())
+                    != Some("xray.app.router.Config")
+                {
+                    continue;
+                }
+                let mut d = state.data();
+                if let Some(rules) = app.get("rule").and_then(|v| v.as_array()) {
+                    for rule in rules {
+                        let rule_tag = rule
+                            .get("ruleTag")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let out_tag = rule
+                            .get("TargetTag")
+                            .and_then(|t| t.get("Tag"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| rule.get("outboundTag").and_then(|v| v.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        d.rules.push(json!({"ruleTag": rule_tag, "tag": out_tag}));
+                    }
+                }
+                if let Some(bs) = app.get("balancingRule").and_then(|v| v.as_array()) {
+                    for b in bs {
+                        if let Some(tag) = b.get("tag").and_then(|v| v.as_str()) {
+                            let selectors = b
+                                .get("outboundSelector")
+                                .and_then(|v| v.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                        .collect::<Vec<String>>()
+                                })
+                                .unwrap_or_default();
+                            d.balancers.push((tag.to_string(), selectors));
+                        }
+                    }
+                }
+            }
+        }
+        state
+    }
+}
+
+pub async fn serve(listen: &str, state: Arc<ApiState>) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    println!("rxray: stats api listening on {listen}");
+    println!("rxray: api listening on {listen}");
     loop {
         let (client, _) = listener.accept().await?;
+        let state = state.clone();
         tokio::spawn(async move {
-            let _ = serve_conn(client).await;
+            let _ = serve_conn(client, state).await;
         });
     }
 }
 
-async fn serve_conn(client: tokio::net::TcpStream) -> io::Result<()> {
-    let mut conn = h2::server::handshake(client).await.map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::Result<()> {
+    let mut conn = h2::server::handshake(client)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     while let Some(req) = conn.accept().await {
         let (req, mut respond) = match req {
             Ok(v) => v,
             Err(_) => break,
         };
+        let state = state.clone();
         tokio::spawn(async move {
             let path = req.uri().path().to_string();
             let mut body = req.into_body();
@@ -280,20 +386,432 @@ async fn serve_conn(client: tokio::net::TcpStream) -> io::Result<()> {
 
             let mut msg = Vec::new();
             let mut status = 0u64;
+            let mut err = String::new();
             match path.as_str() {
                 "/xray.app.stats.command.StatsService/GetStats" => {
                     let value = crate::stats::get(&name, reset).unwrap_or(0);
                     let stat = stat_message(&name, value);
-                    put_tagged(1, 2, &mut msg);
-                    varint(stat.len() as u64, &mut msg);
-                    msg.extend_from_slice(&stat);
+                    put_message(1, &stat, &mut msg);
                 }
                 "/xray.app.stats.command.StatsService/QueryStats" => {
                     for (n, v) in crate::stats::query(&name, reset) {
                         let stat = stat_message(&n, v);
-                        put_tagged(1, 2, &mut msg);
-                        varint(stat.len() as u64, &mut msg);
-                        msg.extend_from_slice(&stat);
+                        put_message(1, &stat, &mut msg);
+                    }
+                }
+                "/xray.app.stats.command.StatsService/GetSysStats" => {
+                    sys_stats_message(&mut msg);
+                }
+                "/xray.app.stats.command.StatsService/GetStatsOnline" => {
+                    let value = crate::stats::get(&name, false).unwrap_or(0);
+                    let stat = stat_message(&name, value);
+                    put_message(1, &stat, &mut msg);
+                }
+                "/xray.app.stats.command.StatsService/GetStatsOnlineIpList"
+                | "/xray.app.stats.command.StatsService/GetUsersStats"
+                | "/xray.app.stats.command.StatsService/GetAllOnlineUsers"
+                | "/xray.app.log.command.LoggerService/RestartLogger" => {}
+                "/xray.app.proxyman.command.HandlerService/ListInbounds" => {
+                    let only_tags = read_varint_field(payload, 1) == Some(1);
+                    let items: Vec<Value> = {
+                        let d = state.data();
+                        d.inbounds
+                            .iter()
+                            .map(|i| {
+                                if only_tags {
+                                    json!({"tag": i.get("tag").cloned().unwrap_or(Value::Null)})
+                                } else {
+                                    i.clone()
+                                }
+                            })
+                            .collect()
+                    };
+                    encode_into(
+                        "xray.app.proxyman.command.ListInboundsResponse",
+                        &json!({"inbounds": items}),
+                        &mut msg,
+                        &mut status,
+                        &mut err,
+                    );
+                }
+                "/xray.app.proxyman.command.HandlerService/ListOutbounds" => {
+                    let outbounds = state.data().outbounds.clone();
+                    encode_into(
+                        "xray.app.proxyman.command.ListOutboundsResponse",
+                        &json!({"outbounds": outbounds}),
+                        &mut msg,
+                        &mut status,
+                        &mut err,
+                    );
+                }
+                "/xray.app.proxyman.command.HandlerService/GetInboundUsers" => {
+                    let tag = read_string_field(payload, 1).unwrap_or_default();
+                    let email = read_string_field(payload, 2).unwrap_or_default();
+                    let inbound = state.data().inbounds.iter().find(|i| tag_of(i) == tag).cloned();
+                    match inbound {
+                        None => {
+                            status = 2;
+                            err = format!("app/proxyman/command: failed to get handler: {tag} > app/proxyman/inbound: handler not found: {tag}");
+                        }
+                        Some(inbound) => match crate::confpb::inbound_users_for_api(&inbound) {
+                            None => {
+                                status = 2;
+                                err = "app/proxyman/command: proxy is not a UserManager".to_string();
+                            }
+                            Some(users) => {
+                                let list: Vec<Value> = if email.is_empty() {
+                                    users
+                                } else {
+                                    // 官方 `ToProtoUser(GetUser(email))`：找不到也给一个空 User。
+                                    users
+                                        .into_iter()
+                                        .find(|u| {
+                                            u.get("email").and_then(|e| e.as_str())
+                                                == Some(email.as_str())
+                                        })
+                                        .map(|u| vec![u])
+                                        .unwrap_or_else(|| vec![json!({})])
+                                };
+                                encode_into(
+                                    "xray.app.proxyman.command.GetInboundUserResponse",
+                                    &json!({"users": list}),
+                                    &mut msg,
+                                    &mut status,
+                                    &mut err,
+                                );
+                            }
+                        },
+                    }
+                }
+                "/xray.app.proxyman.command.HandlerService/GetInboundUsersCount" => {
+                    let tag = read_string_field(payload, 1).unwrap_or_default();
+                    let inbound = state.data().inbounds.iter().find(|i| tag_of(i) == tag).cloned();
+                    match inbound {
+                        None => {
+                            status = 2;
+                            err = format!("app/proxyman/command: failed to get handler: {tag} > app/proxyman/inbound: handler not found: {tag}");
+                        }
+                        Some(inbound) => match crate::confpb::inbound_users_for_api(&inbound) {
+                            None => {
+                                status = 2;
+                                err = "app/proxyman/command: proxy is not a UserManager".to_string();
+                            }
+                            Some(users) => {
+                                put_tagged(1, 0, &mut msg);
+                                varint(users.len() as u64, &mut msg);
+                            }
+                        },
+                    }
+                }
+                "/xray.app.proxyman.command.HandlerService/AddInbound" => {
+                    match crate::pbjson::dump_message_for_api(
+                        "xray.app.proxyman.command.AddInboundRequest",
+                        payload,
+                    ) {
+                        None => {
+                            status = 2;
+                            err = "app/proxyman/command: failed to unmarshal request".to_string();
+                        }
+                        Some(v) => {
+                            let inbound = v.get("inbound").cloned().unwrap_or_else(|| json!({}));
+                            let tag = tag_of(&inbound);
+                            let mut d = state.data();
+                            if d.inbounds.iter().any(|i| tag_of(i) == tag) {
+                                status = 2;
+                                err = format!("app/proxyman/inbound: existing tag found: {tag}");
+                            } else {
+                                d.inbounds.push(inbound);
+                            }
+                        }
+                    }
+                }
+                "/xray.app.proxyman.command.HandlerService/RemoveInbound" => {
+                    let tag = read_string_field(payload, 1).unwrap_or_default();
+                    let mut d = state.data();
+                    match d.inbounds.iter().position(|i| tag_of(i) == tag) {
+                        Some(pos) => {
+                            d.inbounds.remove(pos);
+                        }
+                        None => {
+                            status = 2;
+                            err = "common: not enough information for making a decision".to_string();
+                        }
+                    }
+                }
+                "/xray.app.proxyman.command.HandlerService/AlterInbound" => {
+                    let tag = read_string_field(payload, 1).unwrap_or_default();
+                    let req = crate::pbjson::dump_message_for_api(
+                        "xray.app.proxyman.command.AlterInboundRequest",
+                        payload,
+                    );
+                    let op = req
+                        .as_ref()
+                        .and_then(|v| v.get("operation"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let op_type = op
+                        .get("_TypedMessage_")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let pos_opt = {
+                        let d = state.data();
+                        d.inbounds.iter().position(|i| tag_of(i) == tag)
+                    };
+                    let Some(pos) = pos_opt else {
+                        status = 2;
+                        err = format!("app/proxyman/command: failed to get handler: {tag} > app/proxyman/inbound: handler not found: {tag}");
+                        reply_now(status, &err, respond).await;
+                        return;
+                    };
+                    let mut d = state.data();
+                    if !is_user_manager(&d.inbounds[pos]) {
+                        status = 2;
+                        err = "app/proxyman/command: proxy is not a UserManager".to_string();
+                    } else if op_type.ends_with("AddUserOperation") {
+                        let user = op.get("user").cloned().unwrap_or_else(|| json!({}));
+                        let email = user
+                            .get("email")
+                            .and_then(|e| e.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let exists = d.inbounds[pos]
+                            .get("proxySettings")
+                            .and_then(|p| p.get("users"))
+                            .and_then(|u| u.as_array())
+                            .map(|list| {
+                                list.iter().any(|u| {
+                                    u.get("email").and_then(|e| e.as_str())
+                                        == Some(email.as_str())
+                                })
+                            })
+                            .unwrap_or(false);
+                        if exists {
+                            let proto = inbound_proto_name(&d.inbounds[pos]);
+                            status = 2;
+                            err = format!("proxy/{proto}: User {email} already exists.");
+                            let _ = user;
+                            let _ = &d;
+                        } else {
+                        let users = d.inbounds[pos]
+                            .as_object_mut()
+                            .and_then(|o| o.get_mut("proxySettings"))
+                            .and_then(|p| p.as_object_mut())
+                            .map(|p| {
+                                p.entry("users")
+                                    .or_insert_with(|| Value::Array(Vec::new()))
+                            });
+                        match users.and_then(|u| u.as_array_mut()) {
+                            Some(list) => list.push(user),
+                            None => {
+                                status = 13;
+                                err = "app/proxyman/command: cannot add user".to_string();
+                            }
+                        }
+                        }
+                    } else if op_type.ends_with("RemoveUserOperation") {
+                        let email = op
+                            .get("email")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let existed = d.inbounds[pos]
+                            .get("proxySettings")
+                            .and_then(|p| p.get("users"))
+                            .and_then(|u| u.as_array())
+                            .map(|list| {
+                                list.iter().any(|u| {
+                                    u.get("email").and_then(|e| e.as_str())
+                                        == Some(email.as_str())
+                                })
+                            })
+                            .unwrap_or(false);
+                        if existed {
+                            if let Some(list) = d.inbounds[pos]
+                                .as_object_mut()
+                                .and_then(|o| o.get_mut("proxySettings"))
+                                .and_then(|p| p.as_object_mut())
+                                .and_then(|p| p.get_mut("users"))
+                                .and_then(|u| u.as_array_mut())
+                            {
+                                list.retain(|u| {
+                                    u.get("email").and_then(|e| e.as_str())
+                                        != Some(email.as_str())
+                                });
+                            }
+                        } else {
+                            let proto = inbound_proto_name(&d.inbounds[pos]);
+                            status = 2;
+                            err = format!("proxy/{proto}: User {email} not found.");
+                        }
+                    } else {
+                        status = 2;
+                        err = "app/proxyman/command: not an inbound operation".to_string();
+                    }
+                }
+                "/xray.app.proxyman.command.HandlerService/AddOutbound" => {
+                    match crate::pbjson::dump_message_for_api(
+                        "xray.app.proxyman.command.AddOutboundRequest",
+                        payload,
+                    ) {
+                        None => {
+                            status = 2;
+                            err = "app/proxyman/command: failed to unmarshal request".to_string();
+                        }
+                        Some(v) => {
+                            let outbound = v.get("outbound").cloned().unwrap_or_else(|| json!({}));
+                            let tag = tag_of(&outbound);
+                            let mut d = state.data();
+                            if d.outbounds.iter().any(|o| tag_of(o) == tag) {
+                                status = 2;
+                                err = format!("app/proxyman/outbound: existing tag found: {tag}");
+                            } else {
+                                d.outbounds.push(outbound);
+                            }
+                        }
+                    }
+                }
+                "/xray.app.proxyman.command.HandlerService/RemoveOutbound" => {
+                    let tag = read_string_field(payload, 1).unwrap_or_default();
+                    let mut d = state.data();
+                    if let Some(pos) = d.outbounds.iter().position(|o| tag_of(o) == tag) {
+                        d.outbounds.remove(pos);
+                    }
+                }
+                "/xray.app.router.command.RoutingService/ListRule" => {
+                    let rules = state.data().rules.clone();
+                    encode_into(
+                        "xray.app.router.command.ListRuleResponse",
+                        &json!({"rules": rules}),
+                        &mut msg,
+                        &mut status,
+                        &mut err,
+                    );
+                }
+                "/xray.app.router.command.RoutingService/AddRule" => {
+                    let should_append = read_varint_field(payload, 2) == Some(1);
+                    let req = crate::pbjson::dump_message_for_api(
+                        "xray.app.router.command.AddRuleRequest",
+                        payload,
+                    );
+                    let config = req
+                        .as_ref()
+                        .and_then(|v| v.get("config"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let new_rules = config
+                        .get("rule")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut d = state.data();
+                    if !should_append {
+                        d.rules.clear();
+                        d.balancers.clear();
+                    }
+                    let mut seen: Vec<String> = d
+                        .rules
+                        .iter()
+                        .map(|r| rule_tag_of(r))
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    for rule in new_rules {
+                        let rule_tag = rule_tag_of(&rule);
+                        if !rule_tag.is_empty() && seen.contains(&rule_tag) {
+                            status = 2;
+                            err = format!("app/router: duplicate ruleTag {rule_tag}");
+                            break;
+                        }
+                        if !rule_tag.is_empty() {
+                            seen.push(rule_tag.clone());
+                        }
+                        if let Some(btag) = rule.get("balancingTag").and_then(|v| v.as_str()) {
+                            if !d.balancers.iter().any(|(t, _)| t == btag) {
+                                status = 2;
+                                err = format!("app/router: balancer {btag} not found");
+                                break;
+                            }
+                        }
+                        let out_tag = rule
+                            .get("TargetTag")
+                            .and_then(|t| t.get("Tag"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| rule.get("outboundTag").and_then(|v| v.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        d.rules
+                            .push(json!({"ruleTag": rule_tag, "tag": out_tag}));
+                    }
+                    if let Some(bs) = config.get("balancingRule").and_then(|v| v.as_array()) {
+                        for b in bs {
+                            if let Some(tag) = b.get("tag").and_then(|v| v.as_str()) {
+                                let selectors = b
+                                    .get("outboundSelector")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                            .collect::<Vec<String>>()
+                                    })
+                                    .unwrap_or_default();
+                                if !d.balancers.iter().any(|(t, _)| t == tag) {
+                                    d.balancers.push((tag.to_string(), selectors));
+                                }
+                            }
+                        }
+                    }
+                }
+                "/xray.app.router.command.RoutingService/RemoveRule" => {
+                    let rule_tag = read_string_field(payload, 1).unwrap_or_default();
+                    let mut d = state.data();
+                    if rule_tag.is_empty() {
+                        status = 2;
+                        err = "app/router: empty tag name!".to_string();
+                    } else {
+                        d.rules.retain(|r| rule_tag_of(r) != rule_tag);
+                    }
+                }
+                "/xray.app.router.command.RoutingService/GetBalancerInfo" => {
+                    let tag = read_string_field(payload, 1).unwrap_or_default();
+                    let d = state.data();
+                    if let Some((_, selectors)) = d.balancers.iter().find(|(t, _)| *t == tag) {
+                        let override_target = d.overrides.get(&tag).cloned().unwrap_or_default();
+                        let candidates: Vec<String> = d
+                            .outbounds
+                            .iter()
+                            .map(|o| tag_of(o))
+                            .filter(|t| {
+                                selectors
+                                    .iter()
+                                    .any(|s| !s.is_empty() && (t == s || t.starts_with(s.as_str())))
+                            })
+                            .collect();
+                        let principle = candidates.first().cloned().unwrap_or_default();
+                        let balancer = json!({
+                            "override": {"target": override_target},
+                            "principleTarget": {"tag": if principle.is_empty() { Vec::<String>::new() } else { vec![principle] }},
+                        });
+                        encode_into(
+                            "xray.app.router.command.GetBalancerInfoResponse",
+                            &json!({"balancer": balancer}),
+                            &mut msg,
+                            &mut status,
+                            &mut err,
+                        );
+                    } else {
+                        status = 2;
+                        err = "app/router: cannot find tag".to_string();
+                    }
+                }
+                "/xray.app.router.command.RoutingService/OverrideBalancerTarget" => {
+                    let balancer_tag = read_string_field(payload, 1).unwrap_or_default();
+                    let target = read_string_field(payload, 2).unwrap_or_default();
+                    let mut d = state.data();
+                    if d.balancers.iter().any(|(t, _)| *t == balancer_tag) {
+                        d.overrides.insert(balancer_tag, target);
+                    } else {
+                        status = 2;
+                        err = "app/router: cannot find tag".to_string();
                     }
                 }
                 _ => status = 12, // UNIMPLEMENTED
@@ -305,10 +823,17 @@ async fn serve_conn(client: tokio::net::TcpStream) -> io::Result<()> {
                 .body(())
                 .unwrap();
             if status != 0 {
-                resp.headers_mut().insert("grpc-status", status.to_string().parse().unwrap());
+                resp.headers_mut()
+                    .insert("grpc-status", status.to_string().parse().unwrap());
+                if !err.is_empty() {
+                    if let Ok(v) = percent_encode_grpc(&err).parse() {
+                        resp.headers_mut().insert("grpc-message", v);
+                    }
+                }
             }
-            let Ok(mut send) = respond.send_response(resp, status != 0) else { return };
-            if status == 0 {
+            let trailers_only = status != 0;
+            let Ok(mut send) = respond.send_response(resp, trailers_only) else { return };
+            if !trailers_only {
                 let framed = grpc_frame(&msg);
                 let _ = send.send_data(Bytes::from(framed), false);
                 let mut trailers = http::HeaderMap::new();
@@ -318,6 +843,205 @@ async fn serve_conn(client: tokio::net::TcpStream) -> io::Result<()> {
         });
     }
     Ok(())
+}
+
+/// 供分支内提前返回的错误响应（AlterInbound 的 handler 不存在早退路径）。
+async fn reply_now(
+    status: u64,
+    err: &str,
+    mut respond: h2::server::SendResponse<Bytes>,
+) {
+    let mut resp = http::Response::builder()
+        .status(200)
+        .header("content-type", "application/grpc")
+        .body(())
+        .unwrap();
+    resp.headers_mut()
+        .insert("grpc-status", status.to_string().parse().unwrap());
+    if !err.is_empty() {
+        if let Ok(v) = percent_encode_grpc(err).parse() {
+            resp.headers_mut().insert("grpc-message", v);
+        }
+    }
+    let _ = respond.send_response(resp, true);
+}
+
+fn encode_into(
+    type_name: &str,
+    value: &Value,
+    msg: &mut Vec<u8>,
+    status: &mut u64,
+    err: &mut String,
+) {
+    match crate::pbjson::encode_message(type_name, value) {
+        Ok(b) => *msg = b,
+        Err(e) => {
+            *status = 13;
+            *err = e;
+        }
+    }
+}
+
+fn tag_of(v: &Value) -> String {
+    v.get("tag").and_then(|t| t.as_str()).unwrap_or("").to_string()
+}
+
+fn rule_tag_of(v: &Value) -> String {
+    v.get("ruleTag").and_then(|t| t.as_str()).unwrap_or("").to_string()
+}
+
+/// 是否支持用户管理的入站协议（官方 `proxy.UserManager`）。
+/// dump 的 proxySettings 不带 typed 名，这里按字段形状判定：带 `users` 数组的
+/// vless/vmess/trojan/shadowsocks 等支持用户管理，socks 的 `{auth,udpEnabled}` 不支持。
+fn is_user_manager(inbound: &Value) -> bool {
+    inbound
+        .get("proxySettings")
+        .and_then(|p| p.get("users"))
+        .map(|u| u.is_array())
+        .unwrap_or(false)
+}
+
+/// 从 shape 推断协议名（用于复刻 `proxy/<proto>: ...` 错误前缀）。
+fn inbound_proto_name(inbound: &Value) -> &'static str {
+    let p = inbound.get("proxySettings").unwrap_or(&Value::Null);
+    if p.get("decryption").is_some() || p.get("flow").is_some() {
+        return "vless";
+    }
+    if p.get("users")
+        .and_then(|u| u.as_array())
+        .and_then(|a| a.first())
+        .and_then(|u| u.get("account"))
+        .map(|a| a.get("security").is_some() || a.get("alterId").is_some())
+        .unwrap_or(false)
+    {
+        return "vmess";
+    }
+    if p.get("fallbacks").is_some() {
+        return "trojan";
+    }
+    if p.get("method").is_some() {
+        return "shadowsocks";
+    }
+    "inbound"
+}
+
+
+/// 进程近似 runtime 统计。官方是 Go runtime.MemStats，rxray 用本进程数值填充，
+/// 键集与顺序保持一致（值无法一致，属已知限制）。
+fn sys_stats_message(out: &mut Vec<u8>) {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    let rss = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|t| t.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
+        .map(|pages| pages * 4096)
+        .unwrap_or(1)
+        .max(1);
+    let threads = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find(|l| l.starts_with("Threads:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
+        })
+        .unwrap_or(1)
+        .max(1);
+    let uptime = start.elapsed().as_secs().max(1);
+    let mut field = |num: u8, val: u64| {
+        put_tagged(num, 0, out);
+        varint(val, out);
+    };
+    field(1, threads);
+    field(2, 1);
+    field(3, rss);
+    field(4, rss);
+    field(5, rss);
+    field(6, (rss / 64).max(1));
+    field(7, (rss / 128).max(1));
+    field(8, (rss / 128).max(1));
+    field(9, 1);
+    field(10, uptime);
+}
+
+fn put_message(field: u8, body: &[u8], out: &mut Vec<u8>) {
+    put_tagged(field, 2, out);
+    varint(body.len() as u64, out);
+    out.extend_from_slice(body);
+}
+
+/// gRPC 的 `grpc-message` 编码：仅转义不可见字符与 `%`。
+fn percent_encode_grpc(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch == '%' || !(0x20..0x7f).contains(&(ch as u32)) {
+            out.push_str(&format!("%{:02X}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 读取某个 varint 字段（不处理 packed）。
+fn read_varint_field(buf: &[u8], field: u64) -> Option<u64> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        let num = tag >> 3;
+        let wt = tag & 7;
+        match wt {
+            0 => {
+                let v = read_varint(buf, &mut pos)?;
+                if num == field {
+                    return Some(v);
+                }
+            }
+            1 => pos += 8,
+            5 => pos += 4,
+            2 => {
+                let len = read_varint(buf, &mut pos)? as usize;
+                if num == field {
+                    return Some(len as u64);
+                }
+                pos += len;
+            }
+            _ => return None,
+        }
+        if pos > buf.len() {
+            return None;
+        }
+    }
+    None
+}
+
+/// 读取某个 string 字段。
+fn read_string_field(buf: &[u8], field: u64) -> Option<String> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        let num = tag >> 3;
+        let wt = tag & 7;
+        match wt {
+            0 => {
+                read_varint(buf, &mut pos)?;
+            }
+            1 => pos += 8,
+            5 => pos += 4,
+            2 => {
+                let len = read_varint(buf, &mut pos)? as usize;
+                if pos + len > buf.len() {
+                    return None;
+                }
+                if num == field {
+                    return Some(String::from_utf8_lossy(&buf[pos..pos + len]).to_string());
+                }
+                pos += len;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[cfg(test)]

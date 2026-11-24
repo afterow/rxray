@@ -195,14 +195,19 @@ async fn invoke(
         .header("content-type", "application/grpc")
         .header("te", "trailers")
         .body(())
-        .map_err(|e| format!("failed to dial {server}: {e}"))?;
-    let (resp, mut send) = h2.send_request(req, false).map_err(|e| e.to_string())?;
+        .map_err(|_| format!("failed to dial {server}"))?;
+    let (resp, mut send) = h2
+        .send_request(req, false)
+        .map_err(|_| format!("failed to dial {server}"))?;
     let mut frame = Vec::with_capacity(payload.len() + 5);
     frame.push(0u8);
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     frame.extend_from_slice(payload);
-    send.send_data(Bytes::from(frame), true).map_err(|e| e.to_string())?;
-    let resp = resp.await.map_err(|e| e.to_string())?;
+    send.send_data(Bytes::from(frame), true)
+        .map_err(|_| format!("failed to dial {server}"))?;
+    let resp = resp
+        .await
+        .map_err(|_| format!("failed to dial {server}"))?;
     let headers = resp.headers().clone();
     let mut recv = resp.into_body();
 
@@ -698,12 +703,10 @@ async fn balancer_info(args: &[String]) -> Result<(), String> {
 fn show_balancer_info(v: &Value) {
     let mut sb = String::new();
     let balancer = v.get("balancer").cloned().unwrap_or(Value::Null);
-    if let Some(target) = balancer
-        .get("override")
-        .and_then(|o| o.get("target"))
-        .and_then(|t| t.as_str())
-    {
+    // 官方按 `b.Override != nil` 判断：空目标也会打印一行空白。
+    if let Some(ov) = balancer.get("override") {
         sb.push_str("  - Selecting Override:\n");
+        let target = ov.get("target").and_then(|t| t.as_str()).unwrap_or("");
         write_row(&mut sb, 4, 1, &[target], &[]);
     }
     sb.push_str("  - Selects:\n");
@@ -918,7 +921,8 @@ async fn remove_side(args: &[String], inbound: bool) -> Result<(), String> {
         });
     }
     if inbound {
-        println!("removing inbounds: {:?}", tags);
+        // 官方用 %v 打印切片：`[a b]`，不带引号。
+        println!("removing inbounds: [{}]", tags.join(" "));
     }
     let (server, timeout) = (server_of(&f), timeout_of(&f));
     for tag in tags {
@@ -1034,6 +1038,16 @@ async fn inbound_user_action(server: &str, timeout: u64, inb: &Value, add: bool)
     let built = match crate::confpb::build_inbound_for_api(inb) {
         Ok(v) => v,
         Err(e) => {
+            // 官方 adu 走 infra/conf 的 InboundDetour 构建：早期错误只带 infra/conf，
+            // 进到协议构建后是 `infra/conf: failed to build inbound handler for protocol X > ...`。
+            let e = if e.starts_with("Listen on AnyIP") {
+                format!("infra/conf: {e}")
+            } else {
+                let proto = inb.get("protocol").and_then(|p| p.as_str()).unwrap_or("");
+                format!(
+                    "infra/conf: failed to build inbound handler for protocol {proto} > infra/conf: {e}"
+                )
+            };
             println!("failed to build config: {e}");
             return 0;
         }
