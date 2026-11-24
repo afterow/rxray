@@ -226,6 +226,15 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+/// 官方 `composeDatagram` 口径：TTL/Hop Limit <= 1 的内层包直接丢弃，不回 ICMP time exceeded。
+pub fn ttl_expired(packet: &[u8]) -> bool {
+    match packet.first().map(|b| b >> 4) {
+        Some(4) => packet.len() >= 20 && packet[8] <= 1,
+        Some(6) => packet.len() >= 40 && packet[7] <= 1,
+        _ => false,
+    }
+}
+
 /// 与官方 `composeICMPTooLargePacket` 同格式：v4 ICMP 3/4，v6 ICMPv6 2/0。
 pub fn packet_too_big(original: &[u8], mtu: usize) -> Option<Vec<u8>> {
     match original.first().map(|b| b >> 4) {
@@ -344,10 +353,28 @@ mod tests {
     }
 
     #[test]
-    fn unfragmented_packet_passes_through() {
+    fn incomplete_ipv4_group_stays_buffered_without_first_fragment() {
         let mut reassembler = FragmentReassembler::new();
-        let packet = v4_packet(b"payload", 0, false);
-        assert_eq!(reassembler.push(&packet), Some(packet));
+        let payload: Vec<u8> = (0..24).collect();
+        assert!(reassembler.push(&v4_packet(&payload[16..], 16, false)).is_none());
+        assert!(reassembler.push(&v4_packet(&payload[8..16], 8, true)).is_none());
+    }
+
+    #[test]
+    fn ttl_and_hop_limit_guard_match_official_drop_rule() {
+        let mut v4 = v4_packet(b"ttl", 0, false);
+        v4[8] = 1;
+        assert!(ttl_expired(&v4));
+        v4[8] = 0;
+        assert!(ttl_expired(&v4));
+        v4[8] = 2;
+        assert!(!ttl_expired(&v4));
+
+        let mut v6 = v6_fragment(b"hop", 0, false);
+        v6[7] = 1;
+        assert!(ttl_expired(&v6));
+        v6[7] = 2;
+        assert!(!ttl_expired(&v6));
     }
 
     fn v6_fragment(payload: &[u8], offset: usize, more: bool) -> Vec<u8> {
