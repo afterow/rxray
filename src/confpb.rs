@@ -2749,6 +2749,425 @@ fn build_kcp_settings(raw: &Value) -> Result<Value, String> {
     Ok(typed("xray.transport.internet.kcp.Config", out))
 }
 
+
+/// 复刻 `Int32Range`：接受 "1-2" / "114" / 负数写法，From 取小、To 取大。
+fn parse_range_opt(v: Option<&Value>, ctx: &str) -> Result<(i64, i64), String> {
+    match v {
+        None => Ok((0, 0)),
+        Some(Value::Number(n)) => {
+            let x = n.as_i64().ok_or_else(|| format!("{ctx} 不是合法整数"))?;
+            Ok((x, x))
+        }
+        Some(Value::String(s)) => {
+            let text = s.trim();
+            if text.is_empty() {
+                return Ok((0, 0));
+            }
+            if let Ok(x) = text.parse::<i64>() {
+                return Ok((x, x));
+            }
+            let mut split_at = None;
+            let mut prev_is_digit = false;
+            for (i, c) in text.char_indices() {
+                if c == '-' && prev_is_digit {
+                    split_at = Some(i);
+                    break;
+                }
+                prev_is_digit = c.is_ascii_digit();
+            }
+            let Some(i) = split_at else {
+                return Err(format!("{ctx} 不是合法区间: {text}"));
+            };
+            let left: i64 = text[..i]
+                .parse()
+                .map_err(|_| format!("{ctx} 左端不是整数: {text}"))?;
+            let right: i64 = text[i + 1..]
+                .parse()
+                .map_err(|_| format!("{ctx} 右端不是整数: {text}"))?;
+            Ok((left.min(right), left.max(right)))
+        }
+        Some(_) => Err(format!("{ctx} 必须是整数或 \"1-2\" 字符串")),
+    }
+}
+
+fn range_value(from: i64, to: i64) -> Value {
+    let mut out = Map::new();
+    if from != 0 {
+        out.insert("from".into(), json!(from));
+    }
+    if to != 0 {
+        out.insert("to".into(), json!(to));
+    }
+    Value::Object(out)
+}
+
+fn build_xmux_settings(raw: Option<&Value>) -> Result<Value, String> {
+    let empty = Value::Object(Map::new());
+    let value = raw.unwrap_or(&empty);
+    let obj = value.as_object().ok_or("xhttpSettings.xmux 必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "maxConcurrency",
+            "maxConnections",
+            "cMaxReuseTimes",
+            "hMaxRequestTimes",
+            "hMaxReusableSecs",
+            "hKeepAlivePeriod",
+        ],
+        "xhttpSettings.xmux",
+    )?;
+    let mut ranges = Map::new();
+    let mut all_zero = true;
+    let mut h_keep_alive = 0i64;
+    for (json_key, proto_key) in [
+        ("maxConcurrency", "maxConcurrency"),
+        ("maxConnections", "maxConnections"),
+        ("cMaxReuseTimes", "cMaxReuseTimes"),
+        ("hMaxRequestTimes", "hMaxRequestTimes"),
+        ("hMaxReusableSecs", "hMaxReusableSecs"),
+    ] {
+        let (from, to) = parse_range_opt(obj.get(json_key), &format!("xhttpSettings.xmux.{json_key}"))?;
+        if from != 0 || to != 0 {
+            all_zero = false;
+        }
+        ranges.insert(proto_key.to_string(), range_value(from, to));
+    }
+    if let Some(n) = obj.get("hKeepAlivePeriod").and_then(|v| v.as_i64()) {
+        h_keep_alive = n;
+        if n != 0 {
+            all_zero = false;
+        }
+    }
+    let max_conn_to = parse_range_opt(obj.get("maxConnections"), "xmux.maxConnections")?.1;
+    let max_conc_to = parse_range_opt(obj.get("maxConcurrency"), "xmux.maxConcurrency")?.1;
+    if max_conn_to > 0 && max_conc_to > 0 {
+        return Err("maxConnections cannot be specified together with maxConcurrency".into());
+    }
+    if all_zero {
+        // 全空时官方给一套默认值（等值区间）。
+        ranges.insert("maxConnections".into(), range_value(3, 3));
+        ranges.insert("hMaxRequestTimes".into(), range_value(600, 900));
+        ranges.insert("hMaxReusableSecs".into(), range_value(1800, 3000));
+    }
+    if h_keep_alive != 0 {
+        ranges.insert("hKeepAlivePeriod".into(), json!(h_keep_alive));
+    }
+    Ok(Value::Object(ranges))
+}
+
+fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("xhttpSettings 必须是对象")?;
+    // sessionPlacement / sessionKey / httpVersion 是 26.11.9 里已不存在的旧键，官方静默忽略。
+    strict_keys(
+        obj,
+        &[
+            "host",
+            "path",
+            "mode",
+            "headers",
+            "xPaddingBytes",
+            "xPaddingObfsMode",
+            "xPaddingKey",
+            "xPaddingHeader",
+            "xPaddingPlacement",
+            "xPaddingMethod",
+            "uplinkHTTPMethod",
+            "sessionIDPlacement",
+            "sessionIDKey",
+            "sessionIDTable",
+            "sessionIDLength",
+            "seqPlacement",
+            "seqKey",
+            "uplinkDataPlacement",
+            "uplinkDataKey",
+            "uplinkChunkSize",
+            "noGRPCHeader",
+            "noSSEHeader",
+            "scMaxEachPostBytes",
+            "scMinPostsIntervalMs",
+            "scMaxBufferedPosts",
+            "scStreamUpServerSecs",
+            "serverMaxHeaderBytes",
+            "xmux",
+            "downloadSettings",
+            "h2Params",
+            "extra",
+            "sessionPlacement",
+            "sessionKey",
+            "httpVersion",
+        ],
+        "xhttpSettings",
+    )?;
+    for key in ["extra", "h2Params", "sessionIDTable"] {
+        if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
+            return Err(format!("streamSettings.xhttpSettings.{key} 暂未实现"));
+        }
+    }
+    let headers = string_map(obj.get("headers"), "xhttpSettings.headers")?;
+    if headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
+        return Err("\"headers\" can't contain \"host\"".into());
+    }
+    let mut mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if mode.is_empty() {
+        mode = "auto".to_string();
+    }
+    if !matches!(mode.as_str(), "auto" | "packet-up" | "stream-up" | "stream-one") {
+        return Err(format!("unsupported mode: {mode}"));
+    }
+    let padding_bytes = parse_range_opt(obj.get("xPaddingBytes"), "xhttpSettings.xPaddingBytes")?;
+    if padding_bytes != (0, 0) && (padding_bytes.0 <= 0 || padding_bytes.1 <= 0) {
+        return Err("xPaddingBytes cannot be disabled".into());
+    }
+    let mut padding_key = obj
+        .get("xPaddingKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if padding_key.is_empty() {
+        padding_key = "x_padding".to_string();
+    }
+    let mut padding_header = obj
+        .get("xPaddingHeader")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if padding_header.is_empty() {
+        padding_header = "X-Padding".to_string();
+    }
+    let mut padding_placement = obj
+        .get("xPaddingPlacement")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if padding_placement.is_empty() {
+        padding_placement = "queryInHeader".to_string();
+    }
+    if !matches!(
+        padding_placement.as_str(),
+        "cookie" | "header" | "query" | "queryInHeader"
+    ) {
+        return Err(format!("unsupported padding placement: {padding_placement}"));
+    }
+    let mut padding_method = obj
+        .get("xPaddingMethod")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if padding_method.is_empty() {
+        padding_method = "repeat-x".to_string();
+    }
+    if !matches!(padding_method.as_str(), "repeat-x" | "tokenish") {
+        return Err(format!("unsupported padding method: {padding_method}"));
+    }
+    let mut uplink_data_placement = obj
+        .get("uplinkDataPlacement")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if uplink_data_placement.is_empty() {
+        uplink_data_placement = "auto".to_string();
+    }
+    match uplink_data_placement.as_str() {
+        "auto" | "body" => {}
+        "cookie" | "header" => {
+            if mode != "packet-up" {
+                return Err(format!(
+                    "UplinkDataPlacement can be {uplink_data_placement} only in packet-up mode"
+                ));
+            }
+        }
+        _ => {
+            return Err(format!(
+                "unsupported uplink data placement: {uplink_data_placement}"
+            ))
+        }
+    }
+    let mut uplink_method = obj
+        .get("uplinkHTTPMethod")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if uplink_method.is_empty() {
+        uplink_method = "POST".to_string();
+    }
+    uplink_method = uplink_method.to_uppercase();
+    if uplink_method == "GET" && mode != "packet-up" {
+        return Err("uplinkHTTPMethod can be GET only in packet-up mode".into());
+    }
+    let mut session_placement = obj
+        .get("sessionIDPlacement")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if session_placement.is_empty() {
+        session_placement = "path".to_string();
+    }
+    if !matches!(session_placement.as_str(), "path" | "cookie" | "header" | "query") {
+        return Err(format!("unsupported session placement: {session_placement}"));
+    }
+    let mut seq_placement = obj
+        .get("seqPlacement")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if seq_placement.is_empty() {
+        seq_placement = "path".to_string();
+    }
+    if !matches!(seq_placement.as_str(), "path" | "cookie" | "header" | "query") {
+        return Err(format!("unsupported seq placement: {seq_placement}"));
+    }
+    let mut session_key = obj
+        .get("sessionIDKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if session_placement != "path" && session_key.is_empty() {
+        session_key = match session_placement.as_str() {
+            "cookie" | "query" => "x_session".to_string(),
+            "header" => "X-Session".to_string(),
+            _ => String::new(),
+        };
+    }
+    let mut seq_key = obj
+        .get("seqKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if seq_placement != "path" && seq_key.is_empty() {
+        seq_key = match seq_placement.as_str() {
+            "cookie" | "query" => "x_seq".to_string(),
+            "header" => "X-Seq".to_string(),
+            _ => String::new(),
+        };
+    }
+    let mut uplink_data_key = obj
+        .get("uplinkDataKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if uplink_data_placement != "body" && uplink_data_key.is_empty() {
+        uplink_data_key = match uplink_data_placement.as_str() {
+            "cookie" => "x_data".to_string(),
+            "auto" | "header" => "X-Data".to_string(),
+            _ => String::new(),
+        };
+    }
+    let server_max_header = obj
+        .get("serverMaxHeaderBytes")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if server_max_header < 0 {
+        return Err("invalid negative value of maxHeaderBytes".into());
+    }
+    let xmux = build_xmux_settings(obj.get("xmux").filter(|v| !v.is_null()))?;
+    let mut download = None;
+    if let Some(ds) = obj.get("downloadSettings").filter(|v| !v.is_null()) {
+        if mode == "stream-one" {
+            return Err("Can not use \"downloadSettings\" in \"stream-one\" mode.".into());
+        }
+        download = Some(build_stream_settings(ds)?);
+    }
+    let mut out = Map::new();
+    if let Some(host) = obj.get("host").and_then(|v| v.as_str()) {
+        if !host.is_empty() {
+            out.insert("host".into(), json!(host));
+        }
+    }
+    if let Some(path) = obj.get("path").and_then(|v| v.as_str()) {
+        if !path.is_empty() {
+            out.insert("path".into(), json!(path));
+        }
+    }
+    out.insert("mode".into(), json!(mode));
+    if !headers.is_empty() {
+        out.insert("headers".into(), Value::Object(headers));
+    }
+    out.insert("xPaddingBytes".into(), range_value(padding_bytes.0, padding_bytes.1));
+    if obj
+        .get("xPaddingObfsMode")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("xPaddingObfsMode".into(), json!(true));
+    }
+    out.insert("xPaddingKey".into(), json!(padding_key));
+    out.insert("xPaddingHeader".into(), json!(padding_header));
+    out.insert("xPaddingPlacement".into(), json!(padding_placement));
+    out.insert("xPaddingMethod".into(), json!(padding_method));
+    out.insert("uplinkHTTPMethod".into(), json!(uplink_method));
+    out.insert("sessionIDPlacement".into(), json!(session_placement));
+    if !session_key.is_empty() {
+        out.insert("sessionIDKey".into(), json!(session_key));
+    }
+    out.insert("seqPlacement".into(), json!(seq_placement));
+    if !seq_key.is_empty() {
+        out.insert("seqKey".into(), json!(seq_key));
+    }
+    out.insert("uplinkDataPlacement".into(), json!(uplink_data_placement));
+    if !uplink_data_key.is_empty() {
+        out.insert("uplinkDataKey".into(), json!(uplink_data_key));
+    }
+    let chunk = parse_range_opt(obj.get("uplinkChunkSize"), "xhttpSettings.uplinkChunkSize")?;
+    out.insert("uplinkChunkSize".into(), range_value(chunk.0, chunk.1));
+    if obj
+        .get("noGRPCHeader")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("noGRPCHeader".into(), json!(true));
+    }
+    if obj
+        .get("noSSEHeader")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("noSSEHeader".into(), json!(true));
+    }
+    let sc_each = parse_range_opt(
+        obj.get("scMaxEachPostBytes"),
+        "xhttpSettings.scMaxEachPostBytes",
+    )?;
+    out.insert("scMaxEachPostBytes".into(), range_value(sc_each.0, sc_each.1));
+    let sc_min = parse_range_opt(
+        obj.get("scMinPostsIntervalMs"),
+        "xhttpSettings.scMinPostsIntervalMs",
+    )?;
+    out.insert(
+        "scMinPostsIntervalMs".into(),
+        range_value(sc_min.0, sc_min.1),
+    );
+    if let Some(n) = obj.get("scMaxBufferedPosts").and_then(|v| v.as_i64()) {
+        if n != 0 {
+            out.insert("scMaxBufferedPosts".into(), json!(n));
+        }
+    }
+    let sc_stream = parse_range_opt(
+        obj.get("scStreamUpServerSecs"),
+        "xhttpSettings.scStreamUpServerSecs",
+    )?;
+    out.insert(
+        "scStreamUpServerSecs".into(),
+        range_value(sc_stream.0, sc_stream.1),
+    );
+    if server_max_header != 0 {
+        out.insert("serverMaxHeaderBytes".into(), json!(server_max_header));
+    }
+    let session_len = parse_range_opt(
+        obj.get("sessionIDLength"),
+        "xhttpSettings.sessionIDLength",
+    )?;
+    out.insert(
+        "sessionIDLength".into(),
+        range_value(session_len.0, session_len.1),
+    );
+    out.insert("xmux".into(), xmux);
+    if let Some(ds) = download {
+        out.insert("downloadSettings".into(), ds);
+    }
+    Ok(typed("xray.transport.internet.splithttp.Config", out))
+}
+
 fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("streamSettings 必须是对象")?;
     strict_keys(
@@ -2834,16 +3253,12 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     {
         transports.push(transport_config("tcp", build_tcp_settings(t)?));
     }
-    if obj
-        .get("xhttpSettings")
-        .map(|v| !v.is_null())
-        .unwrap_or(false)
-        || obj
-            .get("splithttpSettings")
-            .map(|v| !v.is_null())
-            .unwrap_or(false)
-    {
-        return Err("streamSettings.xhttpSettings 暂未实现".into());
+    let mut xhttp = obj.get("xhttpSettings").filter(|v| !v.is_null());
+    if let Some(t) = obj.get("splithttpSettings").filter(|v| !v.is_null()) {
+        xhttp = Some(t);
+    }
+    if let Some(t) = xhttp {
+        transports.push(transport_config("splithttp", build_xhttp_settings(t)?));
     }
     if let Some(t) = obj.get("kcpSettings").filter(|v| !v.is_null()) {
         transports.push(transport_config("mkcp", build_kcp_settings(t)?));
