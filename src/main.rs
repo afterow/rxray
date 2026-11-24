@@ -752,6 +752,7 @@ async fn main() {
                     set_log_level(log_level_from(
                         cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
                     ));
+                    log_line(LogLevel::Debug, "app/log: Logger started");
                     println!("Configuration OK.");
                 }
                 Err(e) => {
@@ -781,8 +782,9 @@ async fn main() {
             ));
             println!("{}", version_statement());
             print_serial_log(&path);
-            log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
+            log_line(LogLevel::Debug, "app/log: Logger started");
             emit_inbound_debug(&cfg);
+            log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
             if let Err(e) = run(cfg).await {
                 eprintln!("rxray: {e}");
                 std::process::exit(1);
@@ -1534,7 +1536,7 @@ async fn run(cfg: Config) -> Result<(), String> {
                 let l = TcpListener::bind(&listen)
                     .await
                     .map_err(|e| format!("bind {listen}: {e}"))?;
-                log_line(LogLevel::Info, &format!("socks5 listening on {listen}"));
+                log_line(LogLevel::Info, &format!("transport/internet/tcp: listening tcp on {listen}"));
                 let accounts = inb
                     .settings
                     .as_ref()
