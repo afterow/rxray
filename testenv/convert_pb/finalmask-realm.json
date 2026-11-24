@@ -1,0 +1,36 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {},
+      "streamSettings": {
+        "network": "tcp",
+        "finalmask": {
+          "udp": [
+            {
+              "type": "realm",
+              "settings": {
+                "url": "realm+http://tok%2F1@h.example.com/a%20b",
+                "stunServers": [
+                  "1.2.3.4:3478"
+                ],
+                "ipMode": "IPV4"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}

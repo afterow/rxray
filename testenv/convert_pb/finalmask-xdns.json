@@ -1,0 +1,52 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {},
+      "streamSettings": {
+        "network": "tcp",
+        "finalmask": {
+          "udp": [
+            {
+              "type": "xdns",
+              "settings": {
+                "domains": [
+                  {
+                    "names": [
+                      "sub.long.example.com"
+                    ],
+                    "lenLimit": 60,
+                    "labelLimit": 20
+                  }
+                ],
+                "resolvers": [
+                  {
+                    "addrs": [
+                      "udp://9.9.9.9:53"
+                    ],
+                    "worker": 1,
+                    "quicConfig": {
+                      "congestion": "reno"
+                    }
+                  }
+                ],
+                "extraPoll": 2
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}

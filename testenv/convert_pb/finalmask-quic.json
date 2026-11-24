@@ -1,0 +1,44 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {
+        "udp": true
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "finalmask": {
+          "quicParams": {
+            "congestion": "bbr",
+            "bbrProfile": "aggressive",
+            "brutalUp": "100mbps",
+            "brutalDown": "50 mbps",
+            "initStreamReceiveWindow": 65536,
+            "maxStreamReceiveWindow": 1048576,
+            "initConnectionReceiveWindow": 131072,
+            "maxConnectionReceiveWindow": 2097152,
+            "maxIdleTimeout": 30,
+            "keepAlivePeriod": 10,
+            "disablePathMTUDiscovery": true,
+            "disableChromeParrot": true,
+            "disableGSO": true,
+            "maxIncomingStreams": 100,
+            "disableStatelessReset": true,
+            "brutalDisableLossCompensation": true
+          }
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}

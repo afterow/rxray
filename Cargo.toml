@@ -47,6 +47,9 @@ ml-dsa = "0.1"
 flate2 = "1"
 x509-parser = "0.18"
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+num-bigint = "0.4"
+num-integer = "0.1"
+idna = "1"
 smoltcp = { version = "0.11", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "alloc"] }
 
 [dev-dependencies]
