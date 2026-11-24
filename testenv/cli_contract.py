@@ -99,12 +99,14 @@ def main():
     check("run -test prints Configuration OK.", "Configuration OK." in out, out.strip()[:60])
     check("run -test ends with Configuration OK.", out.strip().endswith("Configuration OK."), out.strip()[-40:])
 
-    bad = os.path.join(workdir, "bad.json")
-    with open(bad, "w") as f:
+    # 官方 26.11.9 对空配置（无入站无出站）同样报 Configuration OK（rc=0），
+    # 这里跟随官方：不再把「空配置」当作错误。
+    empty = os.path.join(workdir, "empty.json")
+    with open(empty, "w") as f:
         f.write('{"inbounds": [], "outbounds": []}')
-    rc, out, _ = run_cmd(["run", "-test", "-c", bad])
-    check("run -test bad rc=23", rc == 23, f"rc={rc}")
-    check("run -test bad says Failed to start", "Failed to start:" in out, out.strip()[:60])
+    rc, out, _ = run_cmd(["run", "-test", "-c", empty])
+    check("run -test empty rc=0", rc == 0, f"rc={rc}")
+    check("run -test empty says Configuration OK.", "Configuration OK." in out, out.strip()[:60])
 
     malformed = os.path.join(workdir, "malformed.json")
     with open(malformed, "w") as f:

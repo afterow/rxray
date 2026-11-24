@@ -549,11 +549,12 @@ impl MasqueClientSettings {
             // 官方 `masque` 传输只能配 `tls`；network 不填时按 masque 处理。
             if let Some(net) = st.network.as_deref() {
                 if net != "masque" {
-                    return Err(format!("MASQUE: transport must be \"masque\", got {net}"));
+                    return Err(format!("transport must be \"masque\", got {net}"));
                 }
             }
             if st.security.as_deref() != Some("tls") {
-                return Err("MASQUE: transport must use tls".to_string());
+                // 官方不用 load 期报错，而是在创建 handler 时报（见 main.rs 的 CREATE 标记）。
+                return Err("CREATE:MASQUE requires \"security\": \"tls\"".to_string());
             }
             if let Some(ts) = st.tls_settings.as_ref() {
                 out.sni = ts.server_name.clone().or(out.sni.clone());
@@ -567,14 +568,20 @@ impl MasqueClientSettings {
                     // 关闭自签名放行时，必须能和某个 pin 对上，否则握手阶段必然失败。
                     if !v && out.pin.is_none() {
                         return Err(
-                            "MASQUE: \"allowSelfSigned\" is false but no pinnedPeerCertSha256 is set"
+                            "\"allowSelfSigned\" is false but no pinnedPeerCertSha256 is set"
                                 .to_string(),
                         );
                     }
                 }
-                if ms.warp.is_some() {
-                    // WARP 需要 Cloudflare 的 0x276 草稿 datagram 协商，本步未实现。
-                    return Err("MASQUE: \"warp\" is not implemented yet".to_string());
+                if let Some(w) = ms.warp.as_ref() {
+                    // 官方先把 warp 私钥按 PEM/base64 解析，失败即报错；真正 WARP 数据面未实现。
+                    let key = w.private_key.clone().unwrap_or_default();
+                    if let Some(pos) = base64_first_error(&key) {
+                        return Err(format!(
+                            "invalid \"privateKey\" in \"warp\" > infra/conf: neither PEM nor base64 > illegal base64 data at input byte {pos}"
+                        ));
+                    }
+                    return Err("\"warp\" is not implemented yet".to_string());
                 }
                 if let Some(h) = ms.host.as_ref() {
                     out.host = Some(h.clone());
@@ -587,14 +594,13 @@ impl MasqueClientSettings {
                 for (k, v) in ms.headers.clone().unwrap_or_default() {
                     match k.to_ascii_lowercase().as_str() {
                         "host" | "capsule-protocol" => {
-                            return Err(format!("MASQUE: \"headers\" can't contain \"{k}\""));
+                            return Err(format!("\"headers\" can't contain \"{k}\""));
                         }
                         "authorization" => {
                             if ms.user.is_some() || ms.pass.is_some() {
-                                return Err(
-                                    "MASQUE: \"headers\" can't contain \"authorization\" when \"user\" or \"pass\" is set"
-                                        .to_string(),
-                                );
+                                return Err(format!(
+                                    "\"headers\" can't contain \"{k}\" when \"user\" or \"pass\" is set"
+                                ));
                             }
                         }
                         _ => {}
@@ -603,7 +609,7 @@ impl MasqueClientSettings {
                 }
                 if let Some(u) = ms.user.as_ref() {
                     if u.contains(':') {
-                        return Err(format!("MASQUE: invalid \"user\": {u}"));
+                        return Err(format!("invalid \"user\": {u}"));
                     }
                     let pass = ms.pass.clone().unwrap_or_default();
                     out.headers.insert(
@@ -1071,4 +1077,22 @@ mod udp_shared_tests {
         // 头校验和自校验：整头求和取反应为 0
         assert_eq!(ipv4_hdr_checksum(&pkt[..20]), 0);
     }
+}
+
+/// Go `base64.StdEncoding` 出错位置的近似：返回第一个非法字符的字节下标。
+fn base64_first_error(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return Some(0);
+    }
+    for (i, c) in b.iter().enumerate() {
+        let ok = c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/' || *c == b'=';
+        if !ok {
+            return Some(i);
+        }
+    }
+    if b.len() % 4 != 0 {
+        return Some(b.len() - 1);
+    }
+    None
 }

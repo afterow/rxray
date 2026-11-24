@@ -439,9 +439,8 @@ fn tun_device_probe() -> Result<(), String> {
 /// Structural checks the official core performs at `core.New` time. Keep them
 /// cheap but enough that a bad config fails before any listener is bound.
 fn validate_config(cfg: &Config) -> Result<(), String> {
-    if cfg.inbounds.is_empty() {
-        return Err("no inbound in config".to_string());
-    }
+    // 官方 `-test` 允许「只有出站」的配置（构建完出站就报 Configuration OK），
+    // 所以这里不再要求至少一个入站；`run` 阶段另有检查。
     let known_in = [
         "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "mixed", "dokodemo-door", "tunnel", "tun", "masque",
     ];
@@ -505,11 +504,47 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
                 .map_err(|e| format!("hysteria outbound: {e}"))?;
             hysteria::HysteriaOutbound::new(cfg).map_err(|e| format!("hysteria outbound: {e}"))?;
         }
-        // 官方 masque：address/port 必填，传输必须 masque + tls，path 不能含未知变量。
+        // 官方 masque：address/port 必填（handler 层），传输/path/headers/warp（stream 层）。
         if o.protocol == "masque" {
             let st = o.settings.clone().unwrap_or_default();
+            let tag = o.tag.clone().unwrap_or_else(|| o.protocol.clone());
+            // 官方 26.11.9 已删除 `allowInsecure`，TLS 构建期直接拒绝。
+            if o
+                .stream_settings
+                .as_ref()
+                .and_then(|ss| ss.tls_settings.as_ref())
+                .and_then(|ts| ts.allow_insecure)
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build TLS config. > \
+common/errors: The feature \"allowInsecure\" has been removed and migrated to \"pinnedPeerCertSha256\"(pcs) and \"verifyPeerCertByName\"(vcn). Please update your config(s) according to release note and documentation."
+                ));
+            }
             let cfg = masque::MasqueClientSettings::from_out(&st, o.stream_settings.as_ref())
-                .map_err(|e| format!("masque outbound: {e}"))?;
+                .map_err(|e| {
+                    if e.starts_with("CREATE:") {
+                        return e;
+                    }
+                    // 两个阶段两种链：settings（address/port/remoteDNS）走 handler，其余走 stream。
+                    let handler = e.starts_with("MASQUE: \"address\"")
+                        || e.starts_with("MASQUE: \"port\"")
+                        || e.starts_with("MASQUE: invalid \"remoteDNS\"");
+                    if handler {
+                        format!(
+                            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol masque > infra/conf: {e}"
+                        )
+                    } else {
+                        format!(
+                            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build MASQUE config. > infra/conf: {e}"
+                        )
+                    }
+                })?;
             if cfg.path.is_empty() {
                 return Err("masque outbound: empty path".to_string());
             }
@@ -592,8 +627,14 @@ fn load_checked(path: &str) -> Result<Config, String> {
     // `main: failed to load config files: [<path>] > infra/conf: …`
     let cfg = Config::load(path)
         .map_err(|e| format!("main: failed to load config files: [{path}] > {e}"))?;
-    validate_config(&cfg)
-        .map_err(|e| format!("main: failed to load config files: [{path}] > {e}"))?;
+    validate_config(&cfg).map_err(|e| {
+        // 官方把「创建 handler 期」的错误另起一条链，不带 load config 前缀。
+        if let Some(rest) = e.strip_prefix("CREATE:") {
+            format!("main: failed to create server > proxy/masque: {rest}")
+        } else {
+            format!("main: failed to load config files: [{path}] > {e}")
+        }
+    })?;
     Ok(cfg)
 }
 
