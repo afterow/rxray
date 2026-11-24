@@ -119,6 +119,11 @@ fn traverse_v6(packet: &[u8]) -> Option<(u8, usize, usize, Option<(u16, u32)>)> 
                 return Some((upper, pos, chain_next, Some((field, id))));
             }
             0 | 43 | 60 | 51 => {
+                // 短包（例如 40 字节的无载荷 v6 头）在这里必须先做边界检查，
+                // 否则读 `packet[pos + 1]` 会越界 panic，直接把 worker 打崩。
+                if pos + 2 > packet.len() {
+                    return None;
+                }
                 let len = ext_header_len(next, packet[pos + 1])?;
                 let prev_byte = pos;
                 pos += len;
@@ -522,6 +527,19 @@ mod tests {
         assert_eq!(&ptb[8..24], &original[24..40]);
         assert_eq!(&ptb[24..40], &original[8..24]);
         assert_eq!(icmpv6_checksum(&ptb[8..24], &ptb[24..40], &ptb[40..]), 0);
+    }
+
+    #[test]
+    fn ipv6_short_packet_with_extension_next_header_returns_none() {
+        // 40 字节裸 v6 头、Next Header 指向 Hop-by-Hop：没有扩展头本体可读，
+        // 必须返回 None 而不是在 `packet[pos + 1]` 越界 panic（曾打崩 worker）。
+        for next in [0u8, 43, 60, 51] {
+            let mut pkt = vec![0u8; 40];
+            pkt[0] = 0x60;
+            pkt[6] = next;
+            assert_eq!(traverse_v6(&pkt), None, "next={next}");
+            assert_eq!(ipv6_upper_protocol(&pkt), None);
+        }
     }
 
     #[test]
