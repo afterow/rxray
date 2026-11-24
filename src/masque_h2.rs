@@ -608,6 +608,83 @@ mod tests {
         eprintln!("inbound v6 echo ok: {} bytes", reply.len());
     }
 
+    /// 9-6c-7：乱序 IPv4 分片应在入站重组后再做 UDP 转发；超大回显应变成 PTB。
+    #[tokio::test]
+    #[ignore]
+    async fn dial_self_inbound_fragment_and_ptb() {
+        let dest = std::env::var("MASQUE_H2_PROBE").expect("MASQUE_H2_PROBE");
+        let target = std::env::var("MASQUE_H2_ECHO").expect("MASQUE_H2_ECHO");
+        let mut s = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: dest.rsplit_once(':').unwrap().1.parse().unwrap(),
+            host: Some("localhost".into()),
+            allow_self_signed: true,
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h
+            },
+            ..Default::default()
+        };
+        s.path = "/.well-known/masque/ip/*/*/".into();
+        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut local = Vec::new();
+        for _ in 0..50 {
+            local = tun.local_addresses();
+            if local.iter().any(|p| p.is_v4()) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let src = match local.iter().find(|p| p.is_v4()) {
+            Some(p) => [p.ip[0], p.ip[1], p.ip[2], p.ip[3]],
+            None => panic!("no v4 assignment"),
+        };
+        let (thost, tport) = target.rsplit_once(':').unwrap();
+        let dst = thost.parse::<std::net::Ipv4Addr>().unwrap().octets();
+        let dport: u16 = tport.parse().unwrap();
+
+        // 原包 52 字节，IP 载荷 32 字节；故意先发尾片，再发首片。
+        let payload = b"fragmented-masque-echo-ok!1234567";
+        let original = udp_packet(src, dst, 40020, dport, payload);
+        let ihl = ((original[0] & 0x0f) as usize) * 4;
+        let tail = ipv4_fragment(&original, ihl + 24, original.len(), false);
+        let head = ipv4_fragment(&original, ihl, ihl + 24, true);
+        tun.send_ip(&tail).await.expect("send tail fragment");
+        tun.send_ip(&head).await.expect("send head fragment");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
+            .await
+            .expect("timeout waiting fragmented echo")
+            .expect("recv");
+        assert!(reply.ends_with(payload), "fragment echo mismatch");
+        eprintln!("inbound fragmented udp echo ok: {} bytes", reply.len());
+
+        // 回显 1400 字节 > 隧道 MTU 1280，应回 ICMP 3/4，MTU 字段为 1280。
+        let large = udp_packet(src, dst, 40021, dport, &vec![b'x'; 1400]);
+        tun.send_ip(&large).await.expect("send large udp");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
+            .await
+            .expect("timeout waiting PTB")
+            .expect("recv");
+        assert_eq!(reply[9], 1, "PTB should be ICMP");
+        let ihl = ((reply[0] & 0x0f) as usize) * 4;
+        assert_eq!(&reply[ihl..ihl + 2], &[3, 4]);
+        assert_eq!(u16::from_be_bytes([reply[ihl + 6], reply[ihl + 7]]), 1280);
+        eprintln!("inbound packet-too-big ok: mtu=1280");
+    }
+
+    fn ipv4_fragment(original: &[u8], start: usize, end: usize, more: bool) -> Vec<u8> {
+        let ihl = ((original[0] & 0x0f) as usize) * 4;
+        assert_eq!((start - ihl) % 8, 0, "fragment offset must be 8-byte aligned");
+        let mut packet = original[..ihl].to_vec();
+        packet[2..4].copy_from_slice(&((ihl + end - start) as u16).to_be_bytes());
+        let offset = ((start - ihl) / 8) as u16;
+        let field = offset | if more { 0x2000 } else { 0 };
+        packet[6..8].copy_from_slice(&field.to_be_bytes());
+        packet[10] = 0;
+        packet[11] = 0;
+        packet.extend_from_slice(&original[start..end]);
+        packet
+    }
+
     fn udp_packet6(src: [u8; 16], dst: [u8; 16], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
         let plen = 8 + payload.len();
         let mut pkt = vec![0u8; 40];
