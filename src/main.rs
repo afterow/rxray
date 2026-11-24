@@ -242,6 +242,82 @@ fn usage() -> &'static str {
      \t-test         Test config files only, without launching the server"
 }
 
+/// `log.loglevel` 消费：官方按 debug/info/warning/error/none 过滤，未知值按 info 处理（不报错）。
+static LOG_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LogLevel {
+    None = 0,
+    Error = 1,
+    Warning = 2,
+    Info = 3,
+    Debug = 4,
+}
+
+pub(crate) fn log_level_from(s: Option<&str>) -> LogLevel {
+    match s.unwrap_or("info").to_ascii_lowercase().as_str() {
+        "debug" => LogLevel::Debug,
+        "warning" | "warn" => LogLevel::Warning,
+        "error" => LogLevel::Error,
+        "none" => LogLevel::None,
+        "info" => LogLevel::Info,
+        _ => LogLevel::Info,
+    }
+}
+
+pub(crate) fn set_log_level(level: LogLevel) {
+    LOG_LEVEL.store(level as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn log_enabled(level: LogLevel) -> bool {
+    let current = LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+    current >= level as u8 && current != LogLevel::None as u8
+}
+
+/// 官方日志格式：`YYYY/MM/DD HH:MM:SS.uuuuuu [Level] message`。
+pub(crate) fn log_line(level: LogLevel, message: &str) {
+    if !log_enabled(level) {
+        return;
+    }
+    let name = match level {
+        LogLevel::Debug => "Debug",
+        LogLevel::Info => "Info",
+        LogLevel::Warning => "Warning",
+        LogLevel::Error => "Error",
+        LogLevel::None => return,
+    };
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let mut tv: libc::timeval = std::mem::zeroed();
+        libc::gettimeofday(&mut tv, std::ptr::null_mut());
+        libc::localtime_r(&tv.tv_sec, &mut tm);
+        println!(
+            "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{:06} [{}] {}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+            tv.tv_usec,
+            name,
+            message
+        );
+    }
+}
+
+/// 官方在 debug 级别、构建入站时打一行 `creating stream worker on <addr>`。
+fn emit_inbound_debug(cfg: &Config) {
+    for inbound in &cfg.inbounds {
+        let listen = inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
+        let port = inbound.port;
+        log_line(
+            LogLevel::Debug,
+            &format!("app/proxyman/inbound: creating stream worker on {listen}:{port}"),
+        );
+    }
+}
+
 /// 官方 `-test` 在 stdout 上先打版本横幅，再打一行 `[Info] ... Reading config`，
 /// 最后才是 `Configuration OK.`；这里按同一顺序与同一措辞输出，方便逐行比对。
 fn print_serial_log(path: &str) {
@@ -672,7 +748,12 @@ async fn main() {
             println!("{}", version_statement());
             print_serial_log(&path);
             match load_checked(&path) {
-                Ok(_) => println!("Configuration OK."),
+                Ok(cfg) => {
+                    set_log_level(log_level_from(
+                        cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
+                    ));
+                    println!("Configuration OK.");
+                }
                 Err(e) => {
                     // Official uses 23 so systemd does not keep restarting.
                     println!("Failed to start: {e}");
@@ -695,7 +776,13 @@ async fn main() {
                     std::process::exit(23);
                 }
             };
+            set_log_level(log_level_from(
+                cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
+            ));
             println!("{}", version_statement());
+            print_serial_log(&path);
+            log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
+            emit_inbound_debug(&cfg);
             if let Err(e) = run(cfg).await {
                 eprintln!("rxray: {e}");
                 std::process::exit(1);
@@ -1447,7 +1534,7 @@ async fn run(cfg: Config) -> Result<(), String> {
                 let l = TcpListener::bind(&listen)
                     .await
                     .map_err(|e| format!("bind {listen}: {e}"))?;
-                println!("rxray: socks5 listening on {listen}");
+                log_line(LogLevel::Info, &format!("socks5 listening on {listen}"));
                 let accounts = inb
                     .settings
                     .as_ref()
@@ -4558,5 +4645,35 @@ mod cli_tests {
         let line = version_statement();
         assert!(line.starts_with("Xray "), "{line}");
         assert!(line.contains("0.1.0"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    #[test]
+    fn loglevel_mapping_follows_official() {
+        assert!(log_level_from(Some("debug")) == LogLevel::Debug);
+        assert!(log_level_from(Some("DEBUG")) == LogLevel::Debug);
+        assert!(log_level_from(Some("warning")) == LogLevel::Warning);
+        assert!(log_level_from(Some("warn")) == LogLevel::Warning);
+        assert!(log_level_from(Some("error")) == LogLevel::Error);
+        assert!(log_level_from(Some("none")) == LogLevel::None);
+        // 官方对未知取值不报错，按 info 处理。
+        assert!(log_level_from(Some("verbose")) == LogLevel::Info);
+        assert!(log_level_from(None) == LogLevel::Info);
+    }
+
+    #[test]
+    fn loglevel_gate_suppresses_lower_severities() {
+        set_log_level(LogLevel::Warning);
+        assert!(log_enabled(LogLevel::Error));
+        assert!(log_enabled(LogLevel::Warning));
+        assert!(!log_enabled(LogLevel::Info));
+        assert!(!log_enabled(LogLevel::Debug));
+        set_log_level(LogLevel::None);
+        assert!(!log_enabled(LogLevel::Error));
+        set_log_level(LogLevel::Info);
     }
 }
