@@ -1,0 +1,473 @@
+//! 官方 CLI 的生成器类命令：`uuid` / `x25519` / `wg` / `mlkem768` / `mldsa65` /
+//! `vlessenc` / `base64`。
+//!
+//! 全部对齐 `/home/user/ref/xray-core-26.11.9/main/commands/all` 的实现口径：
+//! 输出行、编码方式（RawURL / Std）、种子长度校验与错误文案都按官方逐字复现，
+//! 便于用同一种子做逐字节对比。
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use sha1::Digest as _;
+
+/// 官方 `common/uuid` 的 nil 命名空间：UUIDv5 用它和输入串做 SHA-1。
+const NIL_UUID: [u8; 16] = [0u8; 16];
+
+fn random64() -> [u8; 64] {
+    use rand::RngCore as _;
+    let mut seed = [0u8; 64];
+    rand::thread_rng().fill_bytes(&mut seed[..]);
+    seed
+}
+
+fn fmt_uuid(bytes: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// 官方 ASCII 大小写不敏感地解析 UUID 文本：8-4-4-4-12 十六进制分组。
+fn parse_uuid_text(text: &str) -> Option<[u8; 16]> {
+    const GROUPS: [usize; 5] = [8, 4, 4, 4, 12];
+    let mut rest = text;
+    let mut out = [0u8; 16];
+    let mut off = 0usize;
+    for (idx, group) in GROUPS.iter().enumerate() {
+        if idx > 0 && rest.starts_with('-') {
+            rest = &rest[1..];
+        }
+        if rest.len() < *group {
+            return None;
+        }
+        let (head, tail) = rest.split_at(*group);
+        for k in 0..group / 2 {
+            let hi = head.as_bytes()[k * 2];
+            let lo = head.as_bytes()[k * 2 + 1];
+            let hv = (hi as char).to_digit(16)? as u8;
+            let lv = (lo as char).to_digit(16)? as u8;
+            out[off + k] = (hv << 4) | lv;
+        }
+        off += group / 2;
+        rest = tail;
+    }
+    Some(out)
+}
+
+/// 官方 `xray uuid [-i "example"]`：
+/// 无 `-i` 出 UUIDv4；1..=30 字节输入按 UUIDv5（SHA-1，nil 命名空间）派生；超长回错误文案。
+pub fn cmd_uuid(input: &str) -> String {
+    if input.is_empty() {
+        let mut b: [u8; 16] = rand::random();
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        return fmt_uuid(&b);
+    }
+    let len = input.as_bytes().len();
+    if len > 30 {
+        return "Input must be within 30 bytes.".to_string();
+    }
+    // 32..=36 字节是合法 UUID 文本，直接解析；其余按 UUIDv5 派生。
+    if (32..=36).contains(&len) {
+        if let Some(u) = parse_uuid_text(input) {
+            return fmt_uuid(&u);
+        }
+    }
+    let mut h = sha1::Sha1::new();
+    {
+        h.update(NIL_UUID);
+        h.update(input.as_bytes());
+        let d = h.finalize();
+        let mut u = [0u8; 16];
+        u.copy_from_slice(&d[..16]);
+        u[6] = (u[6] & 0x0f) | 0x50;
+        u[8] = (u[8] & 0x3f) | 0x80;
+        fmt_uuid(&u)
+    }
+}
+
+/// 官方 `genCurve25519`：先按 cr.yp.to/ecdh.html 规则做钳位，再由私钥求公钥，
+/// `Hash32` 是公钥的 BLAKE3。
+fn curve25519_pair(private: [u8; 32]) -> (x25519_dalek::StaticSecret, [u8; 32], [u8; 32]) {
+    let mut p = private;
+    p[0] &= 248;
+    p[31] &= 127;
+    p[31] |= 64;
+    let secret = x25519_dalek::StaticSecret::from(p);
+    let public = x25519_dalek::PublicKey::from(&secret);
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(blake3::hash(public.as_bytes()).as_bytes());
+    (secret, public.to_bytes(), hash)
+}
+
+fn curve25519_encoding(std: bool) -> &'static base64::engine::GeneralPurpose {
+    // 官方：`--std-encoding`（或 `wg` 固定）用 StdEncoding，其余 RawURLEncoding。
+    if std {
+        &STANDARD
+    } else {
+        &URL_SAFE_NO_PAD
+    }
+}
+
+/// 官方 `xray x25519 [-i "<RawURL 私钥>"] [--std-encoding]`。
+pub fn cmd_x25519(std_encoding: bool, input: &str) -> String {
+    let enc = curve25519_encoding(std_encoding);
+    let private = if input.is_empty() {
+        rand::random::<[u8; 32]>()
+    } else {
+        match enc.decode(input) {
+            Ok(v) if v.len() == 32 => {
+                let mut p = [0u8; 32];
+                p.copy_from_slice(&v);
+                p
+            }
+            _ => return "Invalid length of X25519 private key.".to_string(),
+        }
+    };
+    let (secret, public, hash) = curve25519_pair(private);
+    format!(
+        "PrivateKey: {}\nPassword (PublicKey): {}\nHash32: {}",
+        enc.encode(secret.to_bytes()),
+        enc.encode(public),
+        enc.encode(hash)
+    )
+}
+
+/// 官方 `xray wg [-i "<Std 私钥>"]`：与 x25519 同一套算法，输出固定 StdEncoding。
+pub fn cmd_wg(input: &str) -> String {
+    cmd_x25519(true, input)
+}
+
+/// ML-KEM-768 的确定性密钥派生（FIPS 203：种子 = d ‖ z，各 32 字节）。
+fn mlkem768_from_seed(seed: [u8; 64]) -> (Vec<u8>, [u8; 32]) {
+    use ml_kem::{KemCore as _, MlKem768};
+    let d = ml_kem::B32::from(<[u8; 32]>::try_from(&seed[..32]).unwrap());
+    let z = ml_kem::B32::from(<[u8; 32]>::try_from(&seed[32..]).unwrap());
+    let (_dk, ek) = MlKem768::generate_deterministic(&d, &z);
+    use ml_kem::EncodedSizeUser as _;
+    let client = ek.as_bytes().to_vec();
+    let hash = *blake3::hash(&client).as_bytes();
+    (client, hash)
+}
+
+/// 官方 `xray mlkem768 [-i "<64 字节种子，RawURL>"]`。
+pub fn cmd_mlkem768(input: &str) -> String {
+    let seed = if input.is_empty() {
+        random64()
+    } else {
+        match URL_SAFE_NO_PAD.decode(input) {
+            Ok(v) if v.len() == 64 => {
+                let mut s = [0u8; 64];
+                s.copy_from_slice(&v);
+                s
+            }
+            _ => return "Invalid length of ML-KEM-768 seed.".to_string(),
+        }
+    };
+    let (client, hash) = mlkem768_from_seed(seed);
+    format!(
+        "Seed: {}\nClient: {}\nHash32: {}",
+        URL_SAFE_NO_PAD.encode(seed),
+        URL_SAFE_NO_PAD.encode(client),
+        URL_SAFE_NO_PAD.encode(hash)
+    )
+}
+
+/// 官方 `xray mldsa65 [-i "<32 字节种子，RawURL>"]`。
+pub fn cmd_mldsa65(input: &str) -> String {
+    use ml_dsa::signature::Keypair as _;
+    use ml_dsa::{MlDsa65, Seed, SigningKey};
+    let seed = if input.is_empty() {
+        rand::random::<[u8; 32]>()
+    } else {
+        match URL_SAFE_NO_PAD.decode(input) {
+            Ok(v) if v.len() == 32 => {
+                let mut s = [0u8; 32];
+                s.copy_from_slice(&v);
+                s
+            }
+            _ => return "Invalid length of ML-DSA-65 seed.".to_string(),
+        }
+    };
+    let key = SigningKey::<MlDsa65>::from_seed(&Seed::from(seed));
+    let verify = key.verifying_key().encode();
+    format!(
+        "Seed: {}\nVerify: {}",
+        URL_SAFE_NO_PAD.encode(seed),
+        URL_SAFE_NO_PAD.encode(verify)
+    )
+}
+
+/// 官方 `xray vlessenc`：成对输出 X25519 与 ML-KEM-768 两种认证方式的
+/// `decryption` / `encryption` 配置串。
+pub fn cmd_vlessenc() -> String {
+    let (secret, public, _) = curve25519_pair(rand::random::<[u8; 32]>());
+    let server_key = URL_SAFE_NO_PAD.encode(secret.to_bytes());
+    let client_key = URL_SAFE_NO_PAD.encode(public);
+
+    let seed = random64();
+    let (client_pq, _) = mlkem768_from_seed(seed);
+
+    let dec_x = format!("mlkem768x25519plus.native.600s.{server_key}");
+    let enc_x = format!("mlkem768x25519plus.native.0rtt.{client_key}");
+    let dec_pq = format!("mlkem768x25519plus.native.600s.{}", URL_SAFE_NO_PAD.encode(seed));
+    let enc_pq = format!(
+        "mlkem768x25519plus.native.0rtt.{}",
+        URL_SAFE_NO_PAD.encode(&client_pq)
+    );
+    format!(
+        "Choose one Authentication to use, do not mix them. Ephemeral key exchange is Post-Quantum safe anyway.\n\n\
+         Authentication: X25519, not Post-Quantum\n\
+         \"decryption\": \"{dec_x}\"\n\
+         \"encryption\": \"{enc_x}\"\n\n\
+         Authentication: ML-KEM-768, Post-Quantum\n\
+         \"decryption\": \"{dec_pq}\"\n\
+         \"encryption\": \"{enc_pq}\""
+    )
+}
+
+/// 官方 `common/base64` 的两个前缀。
+const B64_PREFIX: &str = "base64:";
+const B64_GZIP_PREFIX: &str = "base64+gzip:";
+
+fn gzip_compress(data: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(data).map_err(|e| e.to_string())?;
+    enc.finish().map_err(|e| e.to_string())
+}
+
+fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::read::GzDecoder;
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    GzDecoder::new(data)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// 官方 `xray base64 encode [-gzip] <input-file | - | stdin:>`。
+pub fn cmd_base64_encode(input: &[u8], gzip: bool) -> Result<String, String> {
+    if gzip {
+        let body = gzip_compress(input)?;
+        Ok(format!("{B64_GZIP_PREFIX}{}", STANDARD.encode(body)))
+    } else {
+        Ok(format!("{B64_PREFIX}{}", STANDARD.encode(input)))
+    }
+}
+
+/// 官方 `xray base64 decode [-gzip] <value | - | stdin:>`。
+pub fn cmd_base64_decode(value: &str, gzip: bool) -> Result<Vec<u8>, String> {
+    let mut text = value.trim().to_string();
+    let gz = if let Some(rest) = text.strip_prefix(B64_GZIP_PREFIX) {
+        text = rest.to_string();
+        true
+    } else {
+        if let Some(rest) = text.strip_prefix(B64_PREFIX) {
+            text = rest.to_string();
+        }
+        gzip
+    };
+    let raw = STANDARD
+        .decode(&text)
+        .map_err(|e| format!("failed to decode input: {e}"))?;
+    if gz {
+        gzip_decompress(&raw)
+    } else {
+        Ok(raw)
+    }
+}
+
+fn base64_usage() -> String {
+    "usage: rxray base64 encode [-gzip] <input-file | - | stdin:>\n       \
+     rxray base64 decode [-gzip] <value | - | stdin:> [output-file]"
+        .to_string()
+}
+
+/// 官方 `xray base64 <encode|decode>` 的 CLI 入口：文件 / `-` / `stdin:` 三种输入，
+/// decode 可选输出文件（`-` 表示 stdout），错误文案与官方 `base.Fatalf` 一致。
+pub fn run_base64_cli(args: &[String]) -> Result<(), String> {
+    use std::io::Read as _;
+    let Some(sub) = args.first() else {
+        return Err(base64_usage());
+    };
+    let mut gzip = false;
+    let mut positional: Vec<String> = Vec::new();
+    for a in &args[1..] {
+        match a.as_str() {
+            "-gzip" | "--gzip" => gzip = true,
+            "-" => positional.push("-".to_string()),
+            other if other.starts_with('-') => return Err(format!("unknown flag: {other}")),
+            other => positional.push(other.to_string()),
+        }
+    }
+    match sub.as_str() {
+        "encode" => {
+            if positional.len() != 1 {
+                return Err(base64_usage());
+            }
+            let src = &positional[0];
+            let data = if src == "-" || src == "stdin:" {
+                let mut buf = Vec::new();
+                std::io::stdin()
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("failed to read input: {e}"))?;
+                buf
+            } else {
+                std::fs::read(src).map_err(|e| format!("failed to read input: {e}"))?
+            };
+            let value = cmd_base64_encode(&data, gzip)?;
+            println!("{value}");
+            Ok(())
+        }
+        "decode" => {
+            if positional.is_empty() || positional.len() > 2 {
+                return Err(base64_usage());
+            }
+            let value = if positional[0] == "-" || positional[0] == "stdin:" {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read input: {e}"))?;
+                buf
+            } else {
+                positional[0].clone()
+            };
+            let data = cmd_base64_decode(&value, gzip)?;
+            if positional.len() == 2 && positional[1] != "-" {
+                std::fs::write(&positional[1], &data)
+                    .map_err(|e| format!("failed to write decoded output: {e}"))?;
+            } else {
+                use std::io::Write as _;
+                std::io::stdout()
+                    .write_all(&data)
+                    .map_err(|e| format!("failed to write decoded output: {e}"))?;
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown base64 subcommand: {other}\n{}", base64_usage())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_v5_matches_official_reference() {
+        // 官方 `xray uuid -i example` 的固定输出。
+        assert_eq!(cmd_uuid("example"), "feb54431-301b-52bb-a6dd-e1e93e81bb9e");
+    }
+
+    #[test]
+    fn uuid_long_input_is_rejected() {
+        assert_eq!(
+            cmd_uuid("0123456789012345678901234567890"),
+            "Input must be within 30 bytes."
+        );
+    }
+
+    #[test]
+    fn uuid_v4_has_version_and_variant_bits() {
+        let s = cmd_uuid("");
+        let bytes: Vec<u8> = s
+            .split('-')
+            .flat_map(|g| (0..g.len() / 2).map(move |i| u8::from_str_radix(&g[i * 2..i * 2 + 2], 16).unwrap()))
+            .collect();
+        assert_eq!(bytes.len(), 16);
+        assert_eq!(bytes[6] & 0xf0, 0x40);
+        assert_eq!(bytes[8] & 0xc0, 0x80);
+    }
+
+    #[test]
+    fn x25519_matches_official_reference() {
+        let out = cmd_x25519(false, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(
+            out,
+            "PrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEA\n\
+             Password (PublicKey): L-V9o0fNYkMVKNqsX7spBzD_9oSvxM_C7ZCZX1jLO3Q\n\
+             Hash32: 6nB1sbaVXtdUHujY77u5oLQyfgaYwZjur4N-Wog1ifk"
+        );
+    }
+
+    #[test]
+    fn wg_matches_official_reference() {
+        let out = cmd_wg("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEA=");
+        assert_eq!(
+            out,
+            "PrivateKey: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEA=\n\
+             Password (PublicKey): L+V9o0fNYkMVKNqsX7spBzD/9oSvxM/C7ZCZX1jLO3Q=\n\
+             Hash32: 6nB1sbaVXtdUHujY77u5oLQyfgaYwZjur4N+Wog1ifk="
+        );
+    }
+
+    #[test]
+    fn x25519_rejects_bad_private_key_length() {
+        assert_eq!(
+            cmd_x25519(false, "AAAA"),
+            "Invalid length of X25519 private key."
+        );
+    }
+
+    #[test]
+    fn mlkem768_matches_official_reference() {
+        let seed = URL_SAFE_NO_PAD.encode([0u8; 64]);
+        let out = cmd_mlkem768(&seed);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("Seed: AAAA"));
+        // 官方输出的固定 Hash32。
+        assert_eq!(
+            lines[2],
+            "Hash32: 7TZurzrhSyVWKV0uGc6_8I_4gofCOMBkdzsM88w4opw"
+        );
+        // ML-KEM-768 封装公钥固定 1184 字节。
+        let client = lines[1].trim_start_matches("Client: ");
+        assert_eq!(URL_SAFE_NO_PAD.decode(client).unwrap().len(), 1184);
+    }
+
+    #[test]
+    fn mldsa65_seed_path_is_deterministic() {
+        let seed = URL_SAFE_NO_PAD.encode([0u8; 32]);
+        let a = cmd_mldsa65(&seed);
+        let b = cmd_mldsa65(&seed);
+        assert_eq!(a, b);
+        let lines: Vec<&str> = a.lines().collect();
+        assert_eq!(lines[0], format!("Seed: {seed}"));
+        // ML-DSA-65 公钥固定 1952 字节。
+        let verify = lines[1].trim_start_matches("Verify: ");
+        assert_eq!(URL_SAFE_NO_PAD.decode(verify).unwrap().len(), 1952);
+    }
+
+    #[test]
+    fn mlkem768_and_mldsa65_reject_bad_seed() {
+        assert_eq!(cmd_mlkem768("AAAA"), "Invalid length of ML-KEM-768 seed.");
+        assert_eq!(cmd_mldsa65("AAAA"), "Invalid length of ML-DSA-65 seed.");
+    }
+
+    #[test]
+    fn vlessenc_emits_both_authentication_modes() {
+        let out = cmd_vlessenc();
+        assert!(out.contains("Authentication: X25519, not Post-Quantum"));
+        assert!(out.contains("Authentication: ML-KEM-768, Post-Quantum"));
+        assert_eq!(out.matches("mlkem768x25519plus.native.600s.").count(), 2);
+        assert_eq!(out.matches("mlkem768x25519plus.native.0rtt.").count(), 2);
+    }
+
+    #[test]
+    fn base64_roundtrip_plain_and_gzip() {
+        let plain = cmd_base64_encode(b"x", false).unwrap();
+        assert_eq!(plain, "base64:eA==");
+        assert_eq!(cmd_base64_decode(&plain, false).unwrap(), b"x".to_vec());
+
+        let gz = cmd_base64_encode(b"x", true).unwrap();
+        assert!(gz.starts_with(B64_GZIP_PREFIX));
+        assert_eq!(cmd_base64_decode(&gz, false).unwrap(), b"x".to_vec());
+        // 无前缀时也按 Std 解码；-gzip 可强制按 gzip 处理。
+        let bare = gz.trim_start_matches(B64_GZIP_PREFIX);
+        assert_eq!(cmd_base64_decode(bare, true).unwrap(), b"x".to_vec());
+    }
+}
