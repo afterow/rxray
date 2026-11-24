@@ -1,0 +1,34 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {},
+      "streamSettings": {
+        "network": "tcp",
+        "sockopt": {
+          "customSockopt": [
+            {
+              "system": "linux",
+              "network": "tcp",
+              "level": "6",
+              "opt": "13",
+              "value": "4",
+              "type": "int"
+            },
+            {
+              "opt": "SO_MARK",
+              "value": "0x1"
+            }
+          ],
+          "receiveOriginalDestAddress": true,
+          "mark": 7
+        }
+      }
+    }
+  ]
+}

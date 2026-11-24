@@ -1,0 +1,51 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "decryption": "none",
+        "clients": [
+          {
+            "id": "2f9e2b4d-1a3c-4d5e-8f7a-0b1c2d3e4f50"
+          }
+        ],
+        "fallbacks": [
+          {
+            "dest": "@@abs1"
+          },
+          {
+            "name": "n",
+            "alpn": "h2",
+            "path": "/p",
+            "dest": "@@a-very-long-abstract-socket-name-that-exceeds-one-hundred-and-eight-bytes-limit-for-testing-purposes-only"
+          },
+          {
+            "dest": 8080
+          },
+          {
+            "dest": "1.2.3.4:80"
+          },
+          {
+            "dest": "/tmp/x.sock"
+          },
+          {
+            "dest": "serve-ws-none",
+            "xver": 2
+          }
+        ]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "f",
+      "protocol": "freedom",
+      "settings": {}
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {}
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "a",
+      "protocol": "freedom",
+      "settings": {},
+      "sendThrough": "1.2.3.4"
+    },
+    {
+      "tag": "b",
+      "protocol": "freedom",
+      "settings": {},
+      "sendThrough": "1.2.3.4/24"
+    },
+    {
+      "tag": "c",
+      "protocol": "freedom",
+      "settings": {},
+      "sendThrough": "origin"
+    },
+    {
+      "tag": "d",
+      "protocol": "freedom",
+      "settings": {},
+      "sendThrough": "srcip"
+    },
+    {
+      "tag": "e",
+      "protocol": "freedom",
+      "settings": {},
+      "sendThrough": "::1/128"
+    }
+  ]
+}

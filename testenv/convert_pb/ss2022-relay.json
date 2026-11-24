@@ -1,0 +1,38 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "i",
+      "port": 8388,
+      "protocol": "shadowsocks",
+      "settings": {
+        "method": "2022-blake3-aes-128-gcm",
+        "password": "b3NrZXktZm9yLXJlbGF5LXRlc3Q=",
+        "network": "tcp,udp",
+        "users": [
+          {
+            "password": "b3NrZXktZm9yLXJlbGF5LXRlc3Q=",
+            "address": "1.2.3.4",
+            "port": 9001,
+            "email": "a@b.c",
+            "level": 3
+          },
+          {
+            "password": "b3NrZXktZm9yLXJlbGF5LXRlc3Q=",
+            "address": "relay.example.com",
+            "port": 9002
+          }
+        ]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "f",
+      "protocol": "freedom",
+      "settings": {}
+    }
+  ]
+}
