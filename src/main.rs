@@ -31,6 +31,7 @@ mod hysteria;
 mod masque;
 mod masque_h2;
 mod masque_h2_server;
+mod masque_out;
 mod masque_netstack;
 mod stats;
 mod metrics;
@@ -1316,6 +1317,10 @@ async fn run(cfg: Config) -> Result<(), String> {
                 let wg = wireguard_out::WgSettings::from_out(&st).map_err(|e| format!("outbound {tag}: {e}"))?;
                 let ob = wireguard_out::WireguardOutbound::new(&wg).map_err(|e| format!("outbound {tag}: {e}"))?;
                 misc.push((tag, MiscOutbound::Wireguard(std::sync::Arc::new(ob))));
+            }
+            "masque" => {
+                let cfg = masque::MasqueClientSettings::from_out(&st, ob.stream_settings.as_ref())?;
+                misc.push((tag, MiscOutbound::Masque(std::sync::Arc::new(masque_out::MasqueOutbound::new(cfg)))));
             }
             _ => {}
         }
@@ -3492,6 +3497,8 @@ enum MiscOutbound {
     Hysteria(std::sync::Arc<hysteria::HysteriaOutbound>),
     /// `wireguard`: 用户态 netstack 出站（Noise + smoltcp）。
     Wireguard(std::sync::Arc<wireguard_out::WireguardOutbound>),
+    /// `masque`：CONNECT-IP 隧道出站（一条隧道复用到所有会话）。
+    Masque(std::sync::Arc<masque_out::MasqueOutbound>),
 }
 
 impl Ctx {
@@ -3808,6 +3815,31 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 }
             };
             let mut t = ob.connect_tcp(dst).await?;
+            match reply {
+                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Silent => {}
+            }
+            if !prelude.is_empty() {
+                t.write_all(prelude).await?;
+                t.flush().await?;
+            }
+            let _ = tokio::io::copy_bidirectional(client, &mut t).await;
+            Ok(())
+        }
+        MiscOutbound::Masque(ob) => {
+            let dst = match req.host.parse::<std::net::IpAddr>() {
+                Ok(ip) => std::net::SocketAddr::new(ip, req.port),
+                Err(_) => {
+                    let ips = resolver.lookup(&req.host).await.unwrap_or_default();
+                    let pick = ips
+                        .into_iter()
+                        .find(|ip| ip.is_ipv4())
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("masque 无法解析 {}", req.host)))?;
+                    std::net::SocketAddr::new(pick, req.port)
+                }
+            };
+            let mut t = ob.connect(dst).await?;
             match reply {
                 Reply::Socks => socks::reply_ok(client).await?,
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
