@@ -590,6 +590,88 @@ fn uint_list(v: Option<&Value>) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+
+fn b64_url_raw_decode(text: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()
+}
+
+/// 复刻 `mlkem768x25519plus` 串解析（入站 decryption / 出站 encryption 两套长度规则）。
+struct MlkemParts {
+    xor_mode: u32,
+    seconds: u32,
+    seconds_from: i64,
+    seconds_to: i64,
+    padding: String,
+    tail: String,
+}
+
+fn parse_mlkem(text: &str, inbound: bool) -> Option<MlkemParts> {
+    let parts: Vec<&str> = text.split('.').collect();
+    if parts.len() < 4 || parts[0] != "mlkem768x25519plus" {
+        return None;
+    }
+    let xor_mode = match parts[1] {
+        "native" => 0,
+        "xorpub" => 1,
+        "random" => 2,
+        _ => return None,
+    };
+    let mut seconds = 0u32;
+    let mut seconds_from = 0i64;
+    let mut seconds_to = 0i64;
+    if inbound {
+        let t: Vec<&str> = parts[2].trim_end_matches('s').splitn(2, '-').collect();
+        seconds_from = t[0].parse::<i64>().ok()?;
+        if t.len() == 2 {
+            seconds_to = t[1].parse::<i64>().ok()?;
+        }
+    } else {
+        match parts[2] {
+            "1rtt" => {}
+            "0rtt" => seconds = 1,
+            _ => return None,
+        }
+    }
+    let mut padding = 0usize;
+    for r in &parts[3..] {
+        if r.len() < 20 {
+            padding += r.len() + 1;
+            continue;
+        }
+        let b = b64_url_raw_decode(r)?;
+        if inbound {
+            if b.len() != 32 && b.len() != 64 {
+                return None;
+            }
+        } else if b.len() != 32 && b.len() != 1184 {
+            return None;
+        }
+    }
+    let start = 27 + parts[2].len();
+    if text.len() < start {
+        return None;
+    }
+    let mut tail = text[start..].to_string();
+    let pad_field = if padding > 0 {
+        if tail.len() < padding {
+            return None;
+        }
+        let p = tail[..padding - 1].to_string();
+        tail = tail[padding..].to_string();
+        p
+    } else {
+        String::new()
+    };
+    Some(MlkemParts {
+        xor_mode,
+        seconds,
+        seconds_from,
+        seconds_to,
+        padding: pad_field,
+        tail,
+    })
+}
+
 fn build_vless_account(
     obj: &Map<String, Value>,
     inherit_flow: &str,
@@ -611,14 +693,15 @@ fn build_vless_account(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let mut mlkem_state: Option<MlkemParts> = None;
     if outbound {
         if encryption.is_empty() {
             return Err("VLESS users: please add/set \"encryption\":\"none\" for every user".into());
         }
-        if encryption.contains('.') && encryption.starts_with("mlkem768x25519plus") {
-            return Err("VLESS users: mlkem768x25519plus encryption 暂未实现".into());
-        }
-        if encryption != "none" {
+        if let Some(parts) = parse_mlkem(&encryption, false) {
+            encryption = parts.tail.clone();
+            mlkem_state = Some(parts);
+        } else if encryption != "none" {
             return Err(format!("VLESS users: unsupported \"encryption\": {encryption}"));
         }
         // 官方把 "none" 原样留在 Account.Encryption 里，不清空。
@@ -666,6 +749,17 @@ fn build_vless_account(
     if let Some(pre) = obj.get("testpre").and_then(|v| v.as_u64()) {
         if pre > 0 {
             account.insert("testpre".into(), json!(pre));
+        }
+    }
+    if let Some(parts) = mlkem_state {
+        if parts.xor_mode != 0 {
+            account.insert("xorMode".into(), json!(parts.xor_mode));
+        }
+        if parts.seconds != 0 {
+            account.insert("seconds".into(), json!(parts.seconds));
+        }
+        if !parts.padding.is_empty() {
+            account.insert("padding".into(), json!(parts.padding));
         }
     }
     Ok(typed("xray.proxy.vless.Account", account))
@@ -778,14 +872,37 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if decryption.starts_with("mlkem768x25519plus") {
-        return Err("VLESS settings: mlkem768x25519plus decryption 暂未实现".into());
-    }
-    if decryption != "none" {
+    if let Some(parts) = parse_mlkem(&decryption, true) {
+        out.insert("decryption".into(), json!(parts.tail));
+        if parts.xor_mode != 0 {
+            out.insert("xorMode".into(), json!(parts.xor_mode));
+        }
+        if parts.seconds_from != 0 {
+            out.insert("secondsFrom".into(), json!(parts.seconds_from));
+        }
+        if parts.seconds_to != 0 {
+            out.insert("secondsTo".into(), json!(parts.seconds_to));
+        }
+        if !parts.padding.is_empty() {
+            out.insert("padding".into(), json!(parts.padding));
+        }
+    } else if decryption == "none" {
+        out.insert("decryption".into(), json!("none"));
+    } else if decryption.is_empty() {
+        return Err(
+            "VLESS settings: please add/set \"decryption\":\"none\" to every settings".to_string(),
+        );
+    } else {
         return Err(format!("VLESS settings: unsupported \"decryption\": {decryption}"));
     }
-    out.insert("decryption".into(), json!("none"));
     if let Some(fbs) = obj.get("fallbacks").and_then(|v| v.as_array()) {
+        let final_dec = out
+            .get("decryption")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none");
+        if final_dec != "none" && !fbs.is_empty() {
+            return Err("VLESS settings: \"fallbacks\" can not be used together with \"decryption\"".to_string());
+        }
         let mut list = Vec::new();
         for fb in fbs {
             list.push(build_fallback(fb, "VLESS")?);
@@ -3308,6 +3425,572 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     Ok(typed("xray.transport.internet.splithttp.Config", out))
 }
 
+
+// ===== hysteria / masque / xdrive transportSettings =====
+
+fn warp_key_der(s: &str) -> Result<Vec<Value>, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err("empty key".to_string());
+    }
+    let der = if t.contains("-----BEGIN") {
+        let mut b64 = String::new();
+        let mut body = false;
+        for line in t.lines() {
+            let l = line.trim();
+            if l.starts_with("-----BEGIN") {
+                body = true;
+                continue;
+            }
+            if l.starts_with("-----END") {
+                break;
+            }
+            if body && !l.is_empty() && !l.contains(':') {
+                b64.push_str(l);
+            }
+        }
+        b64_std(&b64).ok_or_else(|| "neither PEM nor base64".to_string())?
+    } else {
+        b64_std(t).ok_or_else(|| "neither PEM nor base64".to_string())?
+    };
+    Ok(der.into_iter().map(|b| json!(b)).collect())
+}
+
+fn warp_addresses(list: &[String]) -> Result<Vec<Value>, String> {
+    if list.is_empty() {
+        return Err("\"address\" in \"warp\" is not set".to_string());
+    }
+    let mut v4 = false;
+    let mut v6 = false;
+    let mut out = Vec::new();
+    for s in list {
+        let (addr_text, prefix_text) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s.as_str(), None),
+        };
+        let ip: std::net::IpAddr = addr_text
+            .parse()
+            .map_err(|_| format!("invalid \"address\" in \"warp\": {s}"))?;
+        let full: u32 = if ip.is_ipv4() { 32 } else { 128 };
+        let prefix: u32 = match prefix_text {
+            Some(p) => p
+                .parse()
+                .map_err(|_| format!("invalid \"address\" in \"warp\": {s}"))?,
+            None => full,
+        };
+        if prefix > full {
+            return Err(format!("invalid \"address\" in \"warp\": {s}"));
+        }
+        if ip.is_ipv4() {
+            if v4 {
+                return Err("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address"
+                    .to_string());
+            }
+            v4 = true;
+        } else {
+            if v6 {
+                return Err("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address"
+                    .to_string());
+            }
+            v6 = true;
+        }
+        out.push(json!(format!("{}/{}", ip, prefix)));
+    }
+    Ok(out)
+}
+
+fn valid_masque_host(h: &str) -> bool {
+    if h.is_empty() || h.contains(['/', '?', '#', '@', ' ', '\\', '\t', '\r', '\n']) {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let Some((inner, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .map(|p| p.parse::<u16>().map(|x| x > 0).unwrap_or(false))
+                .unwrap_or(false);
+    }
+    match h.rsplit_once(':') {
+        Some((host, port)) => {
+            !host.is_empty()
+                && !host.contains(':')
+                && port.parse::<u16>().map(|p| p > 0).unwrap_or(false)
+        }
+        None => true,
+    }
+}
+
+fn valid_header_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
+        })
+}
+
+fn valid_header_value(s: &str) -> bool {
+    !s.chars()
+        .any(|c| c == '\r' || c == '\n' || (c.is_control() && c != '\t'))
+}
+
+fn build_hysteria_settings(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("hysteriaSettings 必须是对象")?;
+    strict_keys(obj, &["version", "auth", "udpIdleTimeout", "masquerade"], "hysteriaSettings")?;
+    let version = get_ci(obj, "version").and_then(|v| v.as_i64()).unwrap_or(0);
+    if version != 2 {
+        return Err("version != 2".to_string());
+    }
+    let idle = get_ci(obj, "udpIdleTimeout").and_then(|v| v.as_i64()).unwrap_or(0);
+    if idle != 0 && !(2..=600).contains(&idle) {
+        return Err("UdpIdleTimeout must be between 2 and 600".to_string());
+    }
+    let mut out = Map::new();
+    if let Some(auth) = get_ci(obj, "auth").and_then(|v| v.as_str()) {
+        if !auth.is_empty() {
+            out.insert("auth".into(), json!(auth));
+        }
+    }
+    let idle = if idle == 0 { 60 } else { idle };
+    out.insert("udpIdleTimeout".into(), json!(idle));
+    if let Some(masq) = get_ci(obj, "masquerade").filter(|v| !v.is_null()) {
+        let mobj = masq.as_object().ok_or("hysteriaSettings.masquerade 必须是对象")?;
+        strict_keys(
+            mobj,
+            &["type", "dir", "url", "rewriteHost", "xForwarded", "insecure", "content", "headers", "statusCode"],
+            "hysteriaSettings.masquerade",
+        )?;
+        let ty = get_ci(mobj, "type").and_then(|v| v.as_str()).unwrap_or("");
+        let dir = get_ci(mobj, "dir").and_then(|v| v.as_str()).unwrap_or("");
+        let url = get_ci(mobj, "url").and_then(|v| v.as_str()).unwrap_or("");
+        let content = get_ci(mobj, "content").and_then(|v| v.as_str()).unwrap_or("");
+        for (key, val) in [
+            ("masqType", ty),
+            ("masqFile", dir),
+            ("masqUrl", url),
+            ("masqString", content),
+        ] {
+            if !val.is_empty() {
+                out.insert(key.into(), json!(val));
+            }
+        }
+        for (json_key, proto_key) in [
+            ("rewriteHost", "masqUrlRewriteHost"),
+            ("xForwarded", "masqUrlXForwarded"),
+            ("insecure", "masqUrlInsecure"),
+        ] {
+            if get_ci(mobj, json_key).and_then(|v| v.as_bool()).unwrap_or(false) {
+                out.insert(proto_key.into(), Value::Bool(true));
+            }
+        }
+        if let Some(headers) = get_ci(mobj, "headers").filter(|v| !v.is_null()) {
+            let m = string_map(Some(headers), "hysteriaSettings.masquerade.headers")?;
+            if !m.is_empty() {
+                out.insert("masqStringHeaders".into(), Value::Object(m));
+            }
+        }
+        if let Some(sc) = get_ci(mobj, "statusCode").and_then(|v| v.as_i64()) {
+            if sc != 0 {
+                out.insert("masqStringStatusCode".into(), json!(sc));
+            }
+        }
+    }
+    Ok(typed("xray.transport.internet.hysteria.Config", out))
+}
+
+fn xmux_ranges_direct(raw: Option<&Value>, ctx: &str) -> Result<(Value, bool, i64, i64), String> {
+    let empty = Value::Object(Map::new());
+    let value = raw.unwrap_or(&empty);
+    let obj = value.as_object().ok_or_else(|| format!("{ctx} 必须是对象"))?;
+    strict_keys(
+        obj,
+        &[
+            "maxConcurrency",
+            "maxConnections",
+            "cMaxReuseTimes",
+            "hMaxRequestTimes",
+            "hMaxReusableSecs",
+            "hKeepAlivePeriod",
+        ],
+        ctx,
+    )?;
+    let mut ranges = Map::new();
+    let mut all_zero = true;
+    for (json_key, proto_key) in [
+        ("maxConcurrency", "maxConcurrency"),
+        ("maxConnections", "maxConnections"),
+        ("cMaxReuseTimes", "cMaxReuseTimes"),
+        ("hMaxRequestTimes", "hMaxRequestTimes"),
+        ("hMaxReusableSecs", "hMaxReusableSecs"),
+    ] {
+        let (from, to) = parse_range_opt(obj.get(json_key), &format!("{ctx}.{json_key}"))?;
+        if from != 0 || to != 0 {
+            all_zero = false;
+        }
+        ranges.insert(proto_key.to_string(), range_value(from, to));
+    }
+    if let Some(n) = obj.get("hKeepAlivePeriod").and_then(|v| v.as_i64()) {
+        if n != 0 {
+            all_zero = false;
+            ranges.insert("hKeepAlivePeriod".into(), json!(n));
+        }
+    }
+    let max_conn_to = parse_range_opt(obj.get("maxConnections"), "xmux.maxConnections")?.1;
+    let max_conc_to = parse_range_opt(obj.get("maxConcurrency"), "xmux.maxConcurrency")?.1;
+    Ok((Value::Object(ranges), all_zero, max_conn_to, max_conc_to))
+}
+
+fn build_masque_settings(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("masqueSettings 必须是对象")?;
+    strict_keys(
+        obj,
+        &["host", "path", "user", "pass", "headers", "warp", "xmux"],
+        "masqueSettings",
+    )?;
+    let mut host = get_ci(obj, "host").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut path = get_ci(obj, "path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let user = get_ci(obj, "user").and_then(|v| v.as_str()).unwrap_or("");
+    let pass = get_ci(obj, "pass").and_then(|v| v.as_str()).unwrap_or("");
+    let mut warp: Option<Value> = None;
+    if let Some(w) = get_ci(obj, "warp").filter(|v| !v.is_null()) {
+        if !user.is_empty() || !pass.is_empty() {
+            return Err("\"user\" and \"pass\" can't be used with \"warp\"".to_string());
+        }
+        let wobj = w.as_object().ok_or("masqueSettings.warp 必须是对象")?;
+        strict_keys(wobj, &["privateKey", "publicKey", "address"], "masqueSettings.warp")?;
+        let private_key = warp_key_der(
+            get_ci(wobj, "privateKey").and_then(|v| v.as_str()).unwrap_or(""),
+        )
+        .map_err(|e| format!("invalid \"privateKey\" in \"warp\": {e}"))?;
+        let public_key = warp_key_der(
+            get_ci(wobj, "publicKey").and_then(|v| v.as_str()).unwrap_or(""),
+        )
+        .map_err(|e| format!("invalid \"publicKey\" in \"warp\": {e}"))?;
+        let addrs = string_list(get_ci(wobj, "address"));
+        let address = warp_addresses(&addrs)?;
+        let mut wout = Map::new();
+        wout.insert("privateKey".into(), Value::Array(private_key));
+        wout.insert("publicKey".into(), Value::Array(public_key));
+        wout.insert("address".into(), Value::Array(address));
+        warp = Some(Value::Object(wout));
+        if host.is_empty() {
+            host = "cloudflareaccess.com".to_string();
+        }
+        if path.is_empty() {
+            path = "/".to_string();
+        }
+    }
+    if path.is_empty() {
+        path = "/.well-known/masque/ip/*/*/".to_string();
+    }
+    for (from, to) in [
+        ("{target}", "*"),
+        ("{ipproto}", "*"),
+        ("{?target,ipproto}", "?target=*&ipproto=*"),
+        ("{?ipproto,target}", "?ipproto=*&target=*"),
+        ("{&target,ipproto}", "&target=*&ipproto=*"),
+        ("{&ipproto,target}", "&ipproto=*&target=*"),
+    ] {
+        path = path.replace(from, to);
+    }
+    if !path.starts_with('/') || path.contains('{') || path.contains('}') {
+        return Err(format!(
+            "invalid \"path\": {path}, only the variables {{target}} and {{ipproto}} are supported"
+        ));
+    }
+    if !host.is_empty() && !valid_masque_host(&host) {
+        return Err(format!("invalid \"host\": {host}"));
+    }
+    let mut headers = string_map(get_ci(obj, "headers"), "masqueSettings.headers")?;
+    for (k, v) in headers.clone() {
+        let value = v.as_str().unwrap_or("");
+        if !valid_header_name(&k) || !valid_header_value(value) {
+            return Err(format!("invalid header in \"headers\": \"{k}\""));
+        }
+        match k.to_lowercase().as_str() {
+            "host" | "capsule-protocol" => {
+                return Err(format!("\"headers\" can't contain \"{k}\""))
+            }
+            "authorization" => {
+                if !user.is_empty() || !pass.is_empty() {
+                    return Err(format!(
+                        "\"headers\" can't contain \"{k}\" when \"user\" or \"pass\" is set"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !user.is_empty() || !pass.is_empty() {
+        if user.contains(':') {
+            return Err(format!("invalid \"user\": {user}"));
+        }
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}").as_bytes());
+        headers.insert("Authorization".into(), json!(format!("Basic {token}")));
+    }
+    let (xmux, all_zero, max_conn_to, max_conc_to) =
+        xmux_ranges_direct(get_ci(obj, "xmux"), "masqueSettings.xmux")?;
+    if max_conn_to > 0 && max_conc_to > 0 {
+        return Err("maxConnections cannot be specified together with maxConcurrency".to_string());
+    }
+    let mut xmux_obj = xmux.as_object().unwrap().clone();
+    if all_zero {
+        xmux_obj.insert("maxConnections".into(), range_value(1, 1));
+        xmux_obj.insert("hMaxReusableSecs".into(), range_value(1800, 3000));
+    }
+    let mut out = Map::new();
+    if !host.is_empty() {
+        out.insert("host".into(), json!(host));
+    }
+    out.insert("path".into(), json!(path));
+    if !headers.is_empty() {
+        out.insert("headers".into(), Value::Object(headers));
+    }
+    if let Some(w) = warp {
+        out.insert("warp".into(), w);
+    }
+    out.insert("xmux".into(), Value::Object(xmux_obj));
+    Ok(typed("xray.transport.internet.masque.Config", out))
+}
+
+fn s3_valid_endpoint(endpoint: &str) -> Result<(String, bool), String> {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return Err("S3 endpoint must be an http(s) URL without credentials, query or fragment"
+            .to_string());
+    };
+    if scheme != "https" && scheme != "http" {
+        return Err("S3 endpoint must be an http(s) URL without credentials, query or fragment"
+            .to_string());
+    }
+    if rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return Err("S3 endpoint must be an http(s) URL without credentials, query or fragment"
+            .to_string());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let hostname = if let Some(stripped) = authority.strip_prefix('[') {
+        match stripped.split_once(']') {
+            Some((inner, _)) => inner.to_string(),
+            None => String::new(),
+        }
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    if hostname.is_empty() {
+        return Err("S3 endpoint must be an http(s) URL without credentials, query or fragment"
+            .to_string());
+    }
+    let is_ip = hostname
+        .parse::<std::net::IpAddr>()
+        .map(|_| true)
+        .unwrap_or(false);
+    Ok((hostname, is_ip))
+}
+
+fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("xdriveSettings 必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "remoteFolder",
+            "service",
+            "secrets",
+            "segmentBytes",
+            "flushIntervalMs",
+            "pollIntervalMs",
+            "maxPollIntervalMs",
+            "sessionTtlSeconds",
+            "concurrency",
+            "eagerWindowMs",
+            "holeTimeoutMs",
+            "template",
+            "s3",
+            "xmux",
+        ],
+        "xdriveSettings",
+    )?;
+    let mut service = get_ci(obj, "service").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if service == "Google Drive" {
+        service = "google-drive".to_string();
+    }
+    let secrets = string_list(get_ci(obj, "secrets"));
+    match service.as_str() {
+        "local" => {}
+        "google-drive" => {
+            if secrets.len() != 3 {
+                return Err(
+                    "Google Drive needs 3 secrets in order of ClientID, ClientSecret, RefreshToken"
+                        .to_string(),
+                );
+            }
+        }
+        "template" => {
+            if get_ci(obj, "template").map(|v| v.is_null()).unwrap_or(true) {
+                return Err("service \"template\" needs a \"template\" object".to_string());
+            }
+        }
+        "s3" => {
+            if get_ci(obj, "s3").map(|v| v.is_null()).unwrap_or(true) {
+                return Err("service \"s3\" needs an \"s3\" object".to_string());
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown \"service\": \"{other}\", use \"google-drive\", \"template\", \"s3\" or \"local\""
+            ))
+        }
+    }
+    let (xmux, all_zero, max_conn_to, max_conc_to) =
+        xmux_ranges_direct(get_ci(obj, "xmux"), "xdriveSettings.xmux")?;
+    if max_conn_to > 0 && max_conc_to > 0 {
+        return Err("maxConnections cannot be specified together with maxConcurrency".to_string());
+    }
+    let mut xmux_obj = xmux.as_object().unwrap().clone();
+    if all_zero {
+        let conn = if service == "google-drive" && !h3 { 4 } else { 1 };
+        xmux_obj.insert("maxConnections".into(), range_value(conn, conn));
+        xmux_obj.insert("hMaxReusableSecs".into(), range_value(1800, 3000));
+    }
+    let mut out = Map::new();
+    for (json_key, proto_key) in [
+        ("remoteFolder", "remoteFolder"),
+        ("service", "service"),
+    ] {
+        let v = get_ci(obj, json_key).and_then(|x| x.as_str()).unwrap_or("");
+        if !v.is_empty() {
+            out.insert(proto_key.into(), json!(v));
+        }
+    }
+    if !secrets.is_empty() {
+        out.insert(
+            "secrets".into(),
+            Value::Array(secrets.iter().map(|s| json!(s)).collect()),
+        );
+    }
+    for (json_key, proto_key) in [
+        ("segmentBytes", "segmentBytes"),
+        ("flushIntervalMs", "flushIntervalMs"),
+        ("pollIntervalMs", "pollIntervalMs"),
+        ("maxPollIntervalMs", "maxPollIntervalMs"),
+        ("sessionTtlSeconds", "sessionTtlSeconds"),
+        ("concurrency", "concurrency"),
+        ("eagerWindowMs", "eagerWindowMs"),
+        ("holeTimeoutMs", "holeTimeoutMs"),
+    ] {
+        if let Some(n) = opt_u32(obj, json_key) {
+            if n != 0 {
+                out.insert(proto_key.into(), json!(n));
+            }
+        }
+    }
+    if let Some(t) = get_ci(obj, "template").filter(|v| !v.is_null()) {
+        out.insert("template".into(), json!(serde_json::to_string(t).unwrap_or_default()));
+    }
+    if service == "s3" {
+        let s3 = get_ci(obj, "s3").and_then(|v| v.as_object()).ok_or("service \"s3\" needs an \"s3\" object")?;
+        strict_keys(s3, &["endpoint", "region", "bucket", "pathStyle"], "xdriveSettings.s3")?;
+        let endpoint = get_ci(s3, "endpoint").and_then(|v| v.as_str()).unwrap_or("");
+        let region = get_ci(s3, "region").and_then(|v| v.as_str()).unwrap_or("");
+        let bucket = get_ci(s3, "bucket").and_then(|v| v.as_str()).unwrap_or("");
+        let (hostname, is_ip) = s3_valid_endpoint(endpoint)?;
+        if !valid_header_value(region) || region.contains('/') || region.contains(',') || region.contains(' ') || region.contains('\t') {
+            return Err("invalid S3 signing region".to_string());
+        }
+        let bad_bucket = bucket.is_empty()
+            || bucket
+                .chars()
+                .any(|c| c.is_control() || c == '\u{7f}' || c == '\\')
+            || bucket.split('/').any(|p| p.is_empty() || p == "." || p == "..");
+        if bad_bucket || bucket.contains('/') {
+            return Err("S3 needs a bucket name without path separators".to_string());
+        }
+        let remote_raw = get_ci(obj, "remoteFolder")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let remote = remote_raw.trim_end_matches('/');
+        let remote_bad = remote.is_empty()
+            || remote
+                .chars()
+                .any(|c| c.is_control() || c == '\u{7f}' || c == '\\')
+            || remote.split('/').any(|p| p.is_empty() || p == "." || p == "..");
+        if remote_bad {
+            return Err(
+                "S3 remoteFolder must be a nonempty relative prefix without empty, '.' or '..' components"
+                    .to_string(),
+            );
+        }
+        if secrets.len() < 2 || secrets.len() > 3 || secrets[0].is_empty() || secrets[1].is_empty() {
+            return Err(
+                "S3 needs AccessKeyID, SecretAccessKey and optionally SessionToken in secrets"
+                    .to_string(),
+            );
+        }
+        for secret in &secrets {
+            if !valid_header_value(secret) {
+                return Err("invalid S3 secret".to_string());
+            }
+        }
+        if secrets[0].contains(['/', ' ', '\t', ',']) {
+            return Err("invalid S3 AccessKeyID".to_string());
+        }
+        let path_style = get_ci(s3, "pathStyle")
+            .map(|v| v.as_bool().unwrap_or(false))
+            .unwrap_or(true);
+        if !path_style {
+            if is_ip {
+                return Err(
+                    "S3 virtual-hosted addressing requires a DNS endpoint".to_string(),
+                );
+            }
+            let allowed = bucket
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
+            if !allowed
+                || bucket.contains("..")
+                || bucket.starts_with('.')
+                || bucket.ends_with('.')
+            {
+                return Err(
+                    "S3 virtual-hosted addressing requires a DNS-compatible bucket name".to_string(),
+                );
+            }
+        }
+        let _ = hostname;
+        let mut sout = Map::new();
+        if !endpoint.is_empty() {
+            sout.insert("endpoint".into(), json!(endpoint));
+        }
+        if !region.is_empty() {
+            sout.insert("region".into(), json!(region));
+        }
+        if !bucket.is_empty() {
+            sout.insert("bucket".into(), json!(bucket));
+        }
+        sout.insert("pathStyle".into(), Value::Bool(path_style));
+        out.insert("s3".into(), typed("xray.transport.internet.xdrive.S3Config", sout));
+    }
+    out.insert("xmux".into(), Value::Object(xmux_obj));
+    Ok(typed("xray.transport.internet.xdrive.Config", out))
+}
+
+
+fn addr_address_text(v: &Value) -> Result<String, String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Object(o) => {
+            let text = o
+                .get("address")
+                .and_then(|x| x.as_str())
+                .ok_or("streamSettings.address.address 缺失")?;
+            Ok(text.to_string())
+        }
+        _ => Err("streamSettings.address 必须是字符串或对象".to_string()),
+    }
+}
+
 fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("streamSettings 必须是对象")?;
     strict_keys(
@@ -3336,10 +4019,8 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
         ],
         "streamSettings",
     )?;
-    for key in ["finalmask", "address", "port", "hysteriaSettings", "masqueSettings", "xdriveSettings"] {
-        if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
-            return Err(format!("streamSettings.{key} 暂未实现"));
-        }
+    if obj.get("finalmask").map(|v| !v.is_null()).unwrap_or(false) {
+        return Err("streamSettings.finalmask 暂未实现".to_string());
     }
     let mut network = obj.get("network").and_then(|v| v.as_str()).map(|s| s.to_string());
     if let Some(m) = obj.get("method").and_then(|v| v.as_str()) {
@@ -3354,9 +4035,20 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
             "grpc" => "grpc".to_string(),
             "ws" | "websocket" => "websocket".to_string(),
             "httpupgrade" => "httpupgrade".to_string(),
+            "hysteria" => "hysteria".to_string(),
+            "masque" => "masque".to_string(),
+            "xdrive" => "xdrive".to_string(),
             other => return Err(format!("Config: unknown transport protocol: {other}")),
         },
     };
+    let xdrive_h3 = proto == "xdrive"
+        && obj
+            .get("tlsSettings")
+            .and_then(|v| v.as_object())
+            .and_then(|o| get_ci(o, "alpn"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len() == 1 && a[0].as_str() == Some("h3"))
+            .unwrap_or(false);
     let sec = lower(obj.get("security"));
     let mut security_type: Option<&str> = None;
     let mut security = Vec::new();
@@ -3415,10 +4107,30 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
             build_httpupgrade_settings(t)?,
         ));
     }
+    if let Some(t) = obj.get("hysteriaSettings").filter(|v| !v.is_null()) {
+        transports.push(transport_config("hysteria", build_hysteria_settings(t)?));
+    }
+    if let Some(t) = obj.get("masqueSettings").filter(|v| !v.is_null()) {
+        transports.push(transport_config("masque", build_masque_settings(t)?));
+    }
+    if let Some(t) = obj.get("xdriveSettings").filter(|v| !v.is_null()) {
+        transports.push(transport_config(
+            "xdrive",
+            build_xdrive_settings(t, xdrive_h3)?,
+        ));
+    }
     let mut out = Map::new();
     out.insert("protocolName".into(), json!(proto));
     if !transports.is_empty() {
         out.insert("transportSettings".into(), Value::Array(transports));
+    }
+    if let Some(addr) = obj.get("address").filter(|v| !v.is_null()) {
+        out.insert("address".into(), ip_or_domain(&addr_address_text(addr)?));
+    }
+    if let Some(port) = opt_u32(obj, "port") {
+        if port != 0 {
+            out.insert("port".into(), json!(port));
+        }
     }
     if let Some(sockopt) = obj.get("sockopt").filter(|v| !v.is_null()) {
         out.insert("socketSettings".into(), build_sockopt(sockopt)?);
@@ -4288,6 +5000,272 @@ fn build_sniffing(v: &Value) -> Result<Value, String> {
     Ok(typed("xray.app.proxyman.SniffingConfig", out))
 }
 
+
+// ===== 协议 × 传输的顶层校验（官方 xray.go）=====
+
+fn is_private_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local(),
+        std::net::IpAddr::V6(a) => {
+            a.is_loopback()
+                || (a.segments()[0] & 0xfe00) == 0xfc00
+                || (a.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_private_domain(domain: &str) -> bool {
+    let d = domain.to_lowercase();
+    for rule in [
+        "lan",
+        "localdomain",
+        "example",
+        "invalid",
+        "localhost",
+        "test",
+        "local",
+        "home.arpa",
+        "internal",
+    ] {
+        if d == rule || d.ends_with(&format!(".{rule}")) {
+            return true;
+        }
+    }
+    let b = d.as_bytes();
+    if b.is_empty() || b.len() > 63 {
+        return false;
+    }
+    if !(b[0].is_ascii_lowercase()) {
+        return false;
+    }
+    if b.len() > 1 && !(b[b.len() - 1].is_ascii_alphanumeric()) {
+        return false;
+    }
+    b.iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+fn requires_transport_security(address_text: &str) -> bool {
+    let t = address_text.trim_end_matches('.');
+    if let Ok(ip) = t.parse::<std::net::IpAddr>() {
+        return !is_private_ip(&ip);
+    }
+    !is_private_domain(t)
+}
+
+fn address_text_of(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(o) => o.get("address").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+fn vless_facts(settings: &Value) -> Option<(String, String, String, bool, u32)> {
+    let obj = settings.as_object()?;
+    if let Some(addr) = obj.get("address").filter(|v| !v.is_null()) {
+        let address = address_text_of(addr)?;
+        let encryption = obj
+            .get("encryption")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let flow = obj.get("flow").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let reverse = obj.get("reverse").map(|v| !v.is_null()).unwrap_or(false);
+        let testpre = obj.get("testpre").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        return Some((address, encryption, flow, reverse, testpre));
+    }
+    let vnext = obj.get("vnext").and_then(|v| v.as_array())?;
+    let first = vnext.first()?;
+    let address = first.get("address").and_then(address_text_of)?;
+    let user = first
+        .get("users")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first());
+    let encryption = user
+        .and_then(|u| u.get("encryption"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let flow = user
+        .and_then(|u| u.get("flow"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let reverse = user
+        .and_then(|u| u.get("reverse"))
+        .map(|v| !v.is_null())
+        .unwrap_or(false);
+    let testpre = user
+        .and_then(|u| u.get("testpre"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    Some((address, encryption, flow, reverse, testpre))
+}
+
+fn trojan_address(settings: &Value) -> Option<String> {
+    let obj = settings.as_object()?;
+    if let Some(addr) = obj.get("address").filter(|v| !v.is_null()) {
+        return address_text_of(addr);
+    }
+    let servers = obj.get("servers").and_then(|v| v.as_array())?;
+    servers.first().and_then(|s| s.get("address")).and_then(address_text_of)
+}
+
+fn count_ports(v: Option<&Value>) -> usize {
+    match v {
+        Some(Value::Number(n)) => {
+            if n.as_u64().unwrap_or(0) > 0 {
+                1
+            } else {
+                0
+            }
+        }
+        Some(Value::String(s)) => {
+            let mut total = 0usize;
+            for part in s.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                match p.split_once('-') {
+                    Some((a, b)) => {
+                        let from = a.trim().parse::<u32>().unwrap_or(0);
+                        let to = b.trim().parse::<u32>().unwrap_or(0);
+                        if to >= from && from > 0 {
+                            total += (to - from + 1) as usize;
+                        }
+                    }
+                    None => {
+                        if p.parse::<u32>().unwrap_or(0) > 0 {
+                            total += 1;
+                        }
+                    }
+                }
+            }
+            total
+        }
+        _ => 0,
+    }
+}
+
+fn validate_xdrive_inbound(protocol: &str, settings: &Value, port_list: Option<&Value>) -> Result<(), String> {
+    if protocol != "vless" {
+        return Err("the xdrive transport can only be used by VLESS".to_string());
+    }
+    let obj = settings.as_object().ok_or("VLESS settings 必须是对象")?;
+    let decryption = obj
+        .get("decryption")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+    if decryption == "none" {
+        return Err(
+            "the xdrive transport needs VLESS \"decryption\", run \"xray vlessenc\" to get one"
+                .to_string(),
+        );
+    }
+    let users = obj
+        .get("users")
+        .or_else(|| obj.get("clients"))
+        .and_then(|v| v.as_array());
+    if let Some(list) = users {
+        for u in list {
+            let flow = u.get("flow").and_then(|v| v.as_str()).unwrap_or("");
+            if !flow.is_empty() {
+                return Err("the xdrive transport doesn't support VLESS \"flow\"".to_string());
+            }
+        }
+    }
+    if let Some(pl) = port_list {
+        let n = count_ports(Some(pl));
+        if n != 0 && n != 1 {
+            return Err("the xdrive transport can only listen on one port".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_xdrive_outbound(
+    protocol: &str,
+    settings: &Value,
+    mux: Option<&Value>,
+) -> Result<(), String> {
+    if protocol != "vless" {
+        return Err("the xdrive transport can only be used by VLESS".to_string());
+    }
+    let facts = vless_facts(settings).ok_or("VLESS settings 必须是对象")?;
+    let (_, encryption, flow, reverse, testpre) = facts;
+    if !flow.is_empty() {
+        return Err("the xdrive transport doesn't support VLESS \"flow\"".to_string());
+    }
+    if encryption == "none" || encryption.is_empty() {
+        return Err(
+            "the xdrive transport needs VLESS \"encryption\", run \"xray vlessenc\" to get one"
+                .to_string(),
+        );
+    }
+    let mux_ok = match mux.and_then(|m| m.as_object()) {
+        Some(m) => {
+            let enabled = m.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let concurrency = m.get("concurrency").and_then(|v| v.as_i64()).unwrap_or(0);
+            let xudp = m.get("xudpConcurrency").and_then(|v| v.as_i64()).unwrap_or(0);
+            let udp443 = m
+                .get("xudpProxyUDP443")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let skip = udp443 == "skip";
+            enabled && concurrency >= 0 && xudp >= 0 && !skip
+        }
+        None => false,
+    };
+    if !reverse && !mux_ok {
+        return Err(
+            "the xdrive transport needs \"mux\" enabled, with no negative \"concurrency\" or \"xudpConcurrency\" and no \"xudpProxyUDP443\":\"skip\""
+                .to_string(),
+        );
+    }
+    if testpre != 0 {
+        return Err("the xdrive transport doesn't support VLESS \"testpre\"".to_string());
+    }
+    Ok(())
+}
+
+fn validate_outbound_transport_security(
+    protocol: &str,
+    settings: &Value,
+    has_security: bool,
+) -> Result<(), String> {
+    if has_security {
+        return Ok(());
+    }
+    if protocol == "vless" {
+        if let Some(facts) = vless_facts(settings) {
+            let (address, encryption, _, _, _) = facts;
+            if !encryption.is_empty() && encryption != "none" {
+                return Ok(());
+            }
+            if requires_transport_security(&address) {
+                return Err(
+                    "vless without TLS or other encryption is prohibited unless the server address is a private IP or domain"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if protocol == "trojan" {
+        if let Some(address) = trojan_address(settings) {
+            if requires_transport_security(&address) {
+                return Err(
+                    "trojan without TLS is prohibited unless the server address is a private IP or domain"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_inbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("inbound 必须是对象")?;
     strict_keys(
@@ -4323,6 +5301,17 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
     let empty = Value::Object(Map::new());
     let settings = obj.get("settings").unwrap_or(&empty);
     let proxy = build_protocol_settings(&protocol, true, settings)?;
+    let proto_name = receiver
+        .get("streamSettings")
+        .and_then(|s| s.get("protocolName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if proto_name == "masque" && protocol != "masque" {
+        return Err("the masque transport can only be used by the masque inbound".to_string());
+    }
+    if proto_name == "xdrive" {
+        validate_xdrive_inbound(&protocol, settings, receiver.get("portList"))?;
+    }
     let mut out = Map::new();
     if let Some(tag) = obj.get("tag").and_then(|v| v.as_str()) {
         if !tag.is_empty() {
@@ -4415,6 +5404,21 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
     let empty = Value::Object(Map::new());
     let settings = obj.get("settings").unwrap_or(&empty);
     let proxy = build_protocol_settings(&protocol, false, settings)?;
+    let proto_name = sender
+        .get("streamSettings")
+        .and_then(|s| s.get("protocolName"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if proto_name == "xdrive" {
+        validate_xdrive_outbound(&protocol, settings, obj.get("mux").filter(|v| !v.is_null()))?;
+    }
+    let has_security = sender
+        .get("streamSettings")
+        .and_then(|s| s.get("securityType"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    validate_outbound_transport_security(&protocol, settings, has_security)?;
 
     // freedom：targetStrategy / freedom.domainStrategy 迁移到 sockopt.domainStrategy（官方 xray.go）
     let mut strategy = 0i64;
@@ -5203,6 +6207,52 @@ mod tests {
             .decode("Cl8KCHNvY2tzLWluEi4KIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEgoKCAoGCLgIELgIGiMKHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEgIgARJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIrsBChN4cmF5LmFwcC5kbnMuQ29uZmlnEqMBGgQKAQIDIhsSExIRCAMSDXouZXhhbXBsZS5jb20aBH8AAAEqDwoKCAMSBgoECAgICIgBASpOCg0IAxIGCgQBAQEBGOkpEhESDwgCEgtleGFtcGxlLmNvbRoMEgoKCAoECgAAABAIKgQKAAABMAE4AUoBeFDoB1gBYAFwAXgBgAEeiAECKhIKDQgDEgYKBAEBAQEY6SmIAQEyA2Ruc0gCUAFoPCIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
             .unwrap();
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn hysteria_transport_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/hysteria.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CqoCCgJpbhKyAQogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSjQEKCAoGCLgIELgIGoABEnQSaAoneHJheS50cmFuc3BvcnQuaW50ZXJuZXQuaHlzdGVyaWEuQ29uZmlnEj0SBnNlY3JldBgeIgRmaWxlKggvdmFyL3d3dzgBQAFIAVIOPGh0bWw+eDwvaHRtbD5aCAoDWC1BEgFiYJQDGghoeXN0ZXJpYSoIaHlzdGVyaWEabwofeHJheS5wcm94eS52bGVzcy5pbmJvdW5kLkNvbmZpZxJMCkQaQgoYeHJheS5wcm94eS52bGVzcy5BY2NvdW50EiYKJGI4MzEzODFkLTYzMjQtNGQ1My1hZDRmLThjZGE0OGIzMDgxMRoEbm9uZRJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn xdrive_transport_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/xdrive.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CrECCgJpbhKOAQogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSagoICgYIuAgQuAgaXhJUEkoKJXhyYXkudHJhbnNwb3J0LmludGVybmV0Lnhkcml2ZS5Db25maWcSIQoCcngSBWxvY2FsahQKABIECAEQARoAIgAqBgiIDhC4FxoGeGRyaXZlKgZ4ZHJpdmUamQEKH3hyYXkucHJveHkudmxlc3MuaW5ib3VuZC5Db25maWcSdgpEGkIKGHhyYXkucHJveHkudmxlc3MuQWNjb3VudBImCiRiODMxMzgxZC02MzI0LTRkNTMtYWQ0Zi04Y2RhNDhiMzA4MTEaK0NDWldYUE4wNXZwcjd4ajVIRS1JTzZuOGozclh4MWt4NVloemFBOWYyRkEo2AQS1wIKAnhkEpwBCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcSehJqEmASVgoleHJheS50cmFuc3BvcnQuaW50ZXJuZXQueGRyaXZlLkNvbmZpZxItEgxnb29nbGUtZHJpdmUaAWEaAWIaAWNqFAoAEgQIBBAEGgAiACoGCIgOELgXGgZ4ZHJpdmUqBnhkcml2ZSIMCAEQCCIGcmVqZWN0GrEBCiB4cmF5LnByb3h5LnZsZXNzLm91dGJvdW5kLkNvbmZpZxKMAQqJAQoPEg14LmV4YW1wbGUuY29tELsDGnMacQoYeHJheS5wcm94eS52bGVzcy5BY2NvdW50ElUKJGI4MzEzODFkLTYzMjQtNGQ1My1hZDRmLThjZGE0OGIzMDgxMRora05ieE5Sa3VucW9tWDhiYWlZZzJoSE8wUklub2dpcXJOdWlQX3luYlFUUSgBIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn xdrive_requires_encryption_and_mux() {
+        let inbound: Value = serde_json::from_str(
+            r#"{"inbounds":[{"tag":"in","port":1080,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}]},"streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local"}}}]}"#,
+        )
+        .unwrap();
+        assert!(build_config(&inbound).is_err());
+
+        let outbound: Value = serde_json::from_str(
+            r#"{"outbounds":[{"tag":"xd","protocol":"vless","settings":{"address":"x.example.com","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"},"mux":{"enabled":true},"streamSettings":{"network":"xdrive","xdriveSettings":{"service":"local"}}}]}"#,
+        )
+        .unwrap();
+        assert!(build_config(&outbound).is_err());
+    }
+
+    #[test]
+    fn masque_transport_requires_masque_inbound() {
+        let cfg: Value = serde_json::from_str(
+            r#"{"inbounds":[{"tag":"in","port":1080,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}]},"streamSettings":{"network":"masque","masqueSettings":{"host":"example.com"}}}]}"#,
+        )
+        .unwrap();
+        assert!(build_config(&cfg).is_err());
     }
 
     #[test]
