@@ -3,6 +3,7 @@ mod cmdhelp;
 mod config;
 mod tls_tools;
 mod gencmd;
+mod pbjson;
 mod socks;
 mod tls13;
 mod suite;
@@ -377,6 +378,7 @@ enum Command {
     Help(Vec<String>),
     /// 官方有、rxray 尚未实现的命令（先如实报未实现，不伪装成 unknown command）
     Unimplemented(String),
+    Convert(Vec<String>),
     Api { method: String, server: String, name: String, reset: bool },
     /// 官方生成器命令：`uuid -i <text>`
     Uuid(String),
@@ -547,7 +549,7 @@ fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
     match first.as_str() {
         "version" | "-version" | "--version" => Ok(Command::Version),
         "help" | "-h" | "--help" | "-help" => Ok(Command::Help(argv[1..].to_vec())),
-        "convert" => Ok(Command::Unimplemented(first.clone())),
+        "convert" => Ok(Command::Convert(argv[1..].to_vec())),
         "tls" => Ok(Command::Tls(argv[1..].to_vec())),
         "api" => parse_api_flags(&argv[1..]),
         "run" => parse_run_flags(&argv[1..], false),
@@ -827,6 +829,12 @@ async fn main() {
             } else {
                 println!("{}", cmdhelp::unknown_topic(&path));
                 std::process::exit(2);
+            }
+        }
+        Command::Convert(args) => {
+            if let Err(e) = pbjson::run_cli(&args) {
+                eprintln!("{e}");
+                std::process::exit(1);
             }
         }
         Command::Unimplemented(name) => {
