@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # 9-6b-4 验收：masque 出站 IPv6 目标（SOCKS5 → 隧道 → 官方入站 → ::1 上的 TCP/UDP echo）。
 #
-# 已知限制（2026-11-24）：官方 26.11.9 的 masque 入站在本环境不转发 IPv6 内层包——
-# 用「官方客户端 + 官方服务端」跑同一目标（::1:39398）同样超时，说明不是 rxray 的问题。
-# 本脚本因此退出码 2（LIMIT）而不是 0：配置层已对齐，数据面未实测。
+# 已知限制（2026-11-24 订正）：官方 tun 栈在 `stack.input` 阶段按设计丢弃
+# loopback / 4in6 / unspecified / 多播目标；`readFromTunnel` 还丢弃 link-local。
+# 本容器只有 `::1/128` 与 `fe80::…`，没有非 loopback 全局 IPv6 目标，
+# 因此无法在现场验收官方入站的 v6 转发；此前“官方不转发 v6 内层包”的说法据此订正。
+# 本脚本退出码 2（LIMIT）：rxray 侧 v6 SYN/UDP 组包已合规，官方 v6 转发待全局 v6 环境复测。
 set -u
 export PATH=/home/user/.cargo/bin:$PATH
 echo "[i] 官方 masque 入站双栈地址池，目标 ::1:39398(TCP)/39397(UDP)，rxray socks 127.0.0.1:39410"
@@ -106,7 +108,7 @@ if ok_tcp and ok_udp:
     print("[PASS] 9-6b-4 masque 出站 IPv6 目标（TCP+UDP）")
     print("[i] logs:", d)
     sys.exit(0)
-print("[LIMIT] 官方 masque 入站未转发 IPv6 内层包（官方↔官方同样不通）；rxray 侧已发出合规 v6 SYN/数据包")
+print("[LIMIT] 本环境无非 loopback 全局 IPv6 目标；官方 tun 栈按设计丢弃 loopback 目标（官方↔官方同样不通）；rxray 侧已发出合规 v6 SYN/数据包")
 print("[i] logs:", d)
 sys.exit(2)
 PY
