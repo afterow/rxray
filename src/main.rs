@@ -760,6 +760,7 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 enum UdpVia {
     Wireguard(std::sync::Arc<wireguard_out::WireguardOutbound>),
     Hysteria(std::sync::Arc<hysteria::HysteriaOutbound>),
+    Masque(std::sync::Arc<masque_out::MasqueOutbound>),
 }
 
 async fn handle_udp_direct(
@@ -829,6 +830,60 @@ async fn handle_udp_direct(
                                     }
                                 }
                                 udp.close().await;
+                            });
+                            wg_sessions.insert(key.clone(), tx);
+                        }
+                        if let Some(tx) = wg_sessions.get(&key) {
+                            if tx.send(payload.clone()).await.is_err() {
+                                wg_sessions.remove(&key);
+                            }
+                        }
+                        continue;
+                    }
+                    // ---- masque：内层也是真实 IP 包，域名先解析成 IPv4
+                    if let UdpVia::Masque(ob) = v {
+                        let ip = match host.parse::<std::net::IpAddr>() {
+                            Ok(ip) => ip,
+                            Err(_) => match tokio::net::lookup_host(format!("{host}:{port}")).await {
+                                Ok(mut it) => match it.find(|a| a.is_ipv4()) {
+                                    Some(a) => a.ip(),
+                                    None => continue,
+                                },
+                                Err(_) => continue,
+                            },
+                        };
+                        if !wg_sessions.contains_key(&key) {
+                            let dst = std::net::SocketAddr::new(ip, port);
+                            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+                            let mut udp = match ob.connect_udp(dst).await {
+                                Ok(u) => u,
+                                Err(e) => {
+                                    eprintln!("rxray: masque udp {dst}: {e}");
+                                    continue;
+                                }
+                            };
+                            let relay = std::sync::Arc::clone(&socks_sock);
+                            let peer_slot = std::sync::Arc::clone(&client_peer);
+                            let target_host = host.clone();
+                            tokio::spawn(async move {
+                                let mut rx = rx;
+                                loop {
+                                    tokio::select! {
+                                        maybe = rx.recv() => {
+                                            match maybe {
+                                                Some(p) => { if udp.send(&p).await.is_err() { break; } }
+                                                None => break,
+                                            }
+                                        }
+                                        p = udp.recv() => {
+                                            let Some(p) = p else { break };
+                                            let Some(peer) = *peer_slot.lock().unwrap() else { continue };
+                                            let mut framed = socks::udp_header(&target_host, port);
+                                            framed.extend_from_slice(&p);
+                                            let _ = relay.send_to(&framed, peer).await;
+                                        }
+                                    }
+                                }
                             });
                             wg_sessions.insert(key.clone(), tx);
                         }
@@ -3703,6 +3758,9 @@ impl Ctx {
                 Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude).await,
                 Target::Misc(MiscOutbound::Wireguard(ob)) if udp => {
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob))).await
+                }
+                Target::Misc(MiscOutbound::Masque(ob)) if udp => {
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob))).await
                 }
                 Target::Misc(MiscOutbound::Hysteria(ob)) if udp => {
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob))).await

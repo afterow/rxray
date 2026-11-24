@@ -155,6 +155,55 @@ struct Tunnel {
     relay: SocketAddr,
     /// 栈出口包统一走这条队列，由隧道任务串行写出。
     tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    /// 本地端口 → UDP 会话（回包的 dport 就是它）。
+    udp: Arc<Mutex<std::collections::HashMap<u16, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
+    next_lport: Arc<AtomicU16>,
+    /// 隧道内本端地址（UDP 组包的源地址）。
+    local_ip: [u8; 4],
+}
+
+/// 一条隧道内的 UDP 会话（一个目标一条）。
+pub struct UdpTunnel {
+    lport: u16,
+    dst: SocketAddr,
+    local_ip: [u8; 4],
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    sessions: Arc<Mutex<std::collections::HashMap<u16, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
+}
+
+impl UdpTunnel {
+    pub fn local_port(&self) -> u16 {
+        self.lport
+    }
+
+    /// 发一个 UDP 载荷：自己组 IPv4+UDP 包塞进隧道。
+    pub async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
+        let dport = self.dst.port();
+        let dst_ip = match self.dst.ip() {
+            std::net::IpAddr::V4(v4) => v4.octets(),
+            _ => {
+                return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "masque udp 只支持 IPv4 目标"))
+            }
+        };
+        let pkt = crate::masque::build_ipv4_udp(&self.local_ip, &dst_ip, self.lport, dport, payload);
+        self.tx
+            .send(pkt)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "masque 隧道已关闭"))
+    }
+
+    /// 收一个回包载荷（无回包返回 None）。
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for UdpTunnel {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.sessions.lock() {
+            m.remove(&self.lport);
+        }
+    }
 }
 
 /// masque 出站（一条隧道复用到所有会话）。
@@ -190,6 +239,22 @@ mod tests {
 impl MasqueOutbound {
     pub fn new(settings: MasqueClientSettings) -> Self {
         MasqueOutbound { settings, tunnel: tokio::sync::OnceCell::new() }
+    }
+
+    /// 拨一个 UDP 目标：返回隧道会话，`send` 走隧道、`recv` 收回包。
+    pub async fn connect_udp(&self, dst: SocketAddr) -> std::io::Result<UdpTunnel> {
+        if !dst.ip().is_ipv4() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("masque 出站 UDP 暂只支持 IPv4 目标：{dst}"),
+            ));
+        }
+        let t = self.tunnel.get_or_try_init(|| Tunnel::start(&self.settings)).await?.clone();
+        let lport = 41000
+            + (t.next_lport.fetch_add(1, Ordering::Relaxed) % 20000);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        t.udp.lock().unwrap().insert(lport, tx.clone());
+        Ok(UdpTunnel { lport, dst, local_ip: t.local_ip, tx: t.tx.clone(), rx, sessions: t.udp.clone() })
     }
 
     /// 拨一个目标：返回一条本机 TCP 流，数据由隧道承载。
@@ -232,6 +297,10 @@ impl Tunnel {
             IpAddress::Ipv4(v4) => v4,
             _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not ipv4")),
         };
+        let local_octets = match local.ip.len() {
+            4 => [local.ip[0], local.ip[1], local.ip[2], local.ip[3]],
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not ipv4")),
+        };
         let core = Arc::new(Mutex::new(Core::new(local_ip)));
         let l = TcpListener::bind("127.0.0.1:0").await?;
         let relay = l.local_addr()?;
@@ -240,6 +309,9 @@ impl Tunnel {
         let pump_core = core.clone();
         let (tx, mut tx_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let tx_keep = tx.clone();
+        let udp_sessions: Arc<Mutex<std::collections::HashMap<u16, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let udp_for_rx = udp_sessions.clone();
         tokio::spawn(async move {
             loop {
                 while let Ok(p) = tx_rx.try_recv() {
@@ -263,6 +335,13 @@ impl Tunnel {
                 };
                 if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
                     eprintln!("[dbg] rx {}B head={:02x?}", body.len(), &body[..body.len().min(12)]);
+                }
+                // UDP 回包按 dport 命中会话表，其余包继续进 smoltcp 栈（TCP 路径不变）。
+                if let Some(udp) = crate::masque::parse_ipv4_udp(body) {
+                    if let Some(sess) = udp_for_rx.lock().unwrap().get(&udp.dport) {
+                        let _ = sess.send(udp.payload);
+                        continue;
+                    }
                 }
                 let out = {
                     let mut c = pump_core.lock().unwrap();
@@ -355,7 +434,13 @@ impl Tunnel {
             }
         });
 
-        Ok(Arc::new(Tunnel { relay, tx }))
+        Ok(Arc::new(Tunnel {
+            relay,
+            tx,
+            udp: udp_sessions,
+            next_lport: Arc::new(AtomicU16::new(0)),
+            local_ip: local_octets,
+        }))
     }
 }
 
