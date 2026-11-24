@@ -1529,6 +1529,608 @@ fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
     Ok(typed("xray.proxy.trojan.ClientConfig", out))
 }
 
+
+// ===== tunnel 类协议：masque / hysteria / wireguard / tun =====
+
+fn build_masque_inbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().ok_or("MASQUE settings 必须是对象")?;
+    strict_keys(obj, &["users", "clients", "address", "mtu"], "masque settings")?;
+    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+        Some(a) => Some(a),
+        None => obj.get("users").and_then(|v| v.as_array()),
+    };
+    let mut out = Map::new();
+    let mut emails: Vec<String> = Vec::new();
+    if let Some(list) = users {
+        let mut users_out = Vec::new();
+        for u in list {
+            let uobj = u.as_object().ok_or("MASQUE users: invalid user")?;
+            let email = uobj.get("email").and_then(|v| v.as_str()).unwrap_or("");
+            if email.is_empty() {
+                return Err("MASQUE: \"email\" is empty".to_string());
+            }
+            if email.contains(':') {
+                return Err(format!("MASQUE: invalid \"email\" {email}"));
+            }
+            let pass = uobj.get("pass").and_then(|v| v.as_str()).unwrap_or("");
+            if pass.is_empty() {
+                return Err(format!("MASQUE: \"pass\" of {email} is empty"));
+            }
+            let lower = email.to_lowercase();
+            if emails.contains(&lower) {
+                return Err(format!("MASQUE: duplicate \"email\" {email}"));
+            }
+            emails.push(lower);
+            let mut account = Map::new();
+            account.insert("password".into(), json!(pass));
+            let mut user = Map::new();
+            user.insert("email".into(), json!(email));
+            if let Some(level) = uobj.get("level").and_then(|v| v.as_u64()) {
+                if level != 0 {
+                    user.insert("level".into(), json!(level));
+                }
+            }
+            user.insert("account".into(), typed("xray.proxy.masque.Account", account));
+            users_out.push(Value::Object(user));
+        }
+        if !users_out.is_empty() {
+            out.insert("users".into(), Value::Array(users_out));
+        }
+    }
+    let addresses = string_list(obj.get("address"));
+    if addresses.is_empty() {
+        return Err("MASQUE: \"address\" is not set".to_string());
+    }
+    let mut v4 = false;
+    let mut v6 = false;
+    for a in &addresses {
+        let (addr_part, prefix_part) = match a.split_once('/') {
+            Some((x, y)) => (x, Some(y)),
+            None => (a.as_str(), None),
+        };
+        let ip: std::net::IpAddr = addr_part
+            .parse()
+            .map_err(|_| format!("MASQUE: invalid \"address\" {a}"))?;
+        let full: u32 = if ip.is_ipv4() { 32 } else { 128 };
+        if let Some(p) = prefix_part {
+            let n: u32 = p
+                .parse()
+                .map_err(|_| format!("MASQUE: invalid \"address\" {a}"))?;
+            if n > full {
+                return Err(format!("MASQUE: invalid \"address\" {a}"));
+            }
+        }
+        if ip.is_ipv4() {
+            if v4 {
+                return Err(
+                    "MASQUE: \"address\" takes at most one IPv4 and one IPv6 prefix".to_string(),
+                );
+            }
+            v4 = true;
+        } else {
+            if v6 {
+                return Err(
+                    "MASQUE: \"address\" takes at most one IPv4 and one IPv6 prefix".to_string(),
+                );
+            }
+            v6 = true;
+        }
+    }
+    out.insert(
+        "address".into(),
+        Value::Array(addresses.iter().map(|a| json!(a)).collect()),
+    );
+    if let Some(mtu) = obj.get("mtu").and_then(|v| v.as_u64()) {
+        if mtu != 0 && !(1280..=65535).contains(&mtu) {
+            return Err("MASQUE: \"mtu\" must be between 1280 and 65535".to_string());
+        }
+        if mtu != 0 {
+            out.insert("mtu".into(), json!(mtu));
+        }
+    }
+    Ok(typed("xray.proxy.masque.ServerConfig", out))
+}
+
+fn build_masque_outbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().ok_or("MASQUE settings 必须是对象")?;
+    strict_keys(obj, &["address", "port", "remoteDNS"], "masque settings")?;
+    let address = obj
+        .get("address")
+        .filter(|v| !v.is_null())
+        .ok_or("MASQUE: \"address\" is not set")?;
+    let address_text = addr_address_text(address)?;
+    let port = obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+    if port == 0 {
+        return Err("MASQUE: \"port\" is not set".to_string());
+    }
+    let remote = string_list(obj.get("remoteDNS"));
+    for s in &remote {
+        s.parse::<std::net::IpAddr>()
+            .map_err(|_| format!("MASQUE: invalid \"remoteDNS\" {s}"))?;
+    }
+    let mut server = Map::new();
+    server.insert("address".into(), ip_or_domain(&address_text));
+    server.insert("port".into(), json!(port));
+    let mut out = Map::new();
+    out.insert(
+        "server".into(),
+        typed("xray.common.protocol.ServerEndpoint", server),
+    );
+    if !remote.is_empty() {
+        out.insert(
+            "remoteDns".into(),
+            Value::Array(remote.iter().map(|s| json!(s)).collect()),
+        );
+    }
+    Ok(typed("xray.proxy.masque.ClientConfig", out))
+}
+
+fn build_hysteria_inbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().ok_or("hysteria settings 必须是对象")?;
+    strict_keys(obj, &["version", "users", "clients"], "hysteria settings")?;
+    let version = obj.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+    if version != 2 {
+        return Err("version != 2".to_string());
+    }
+    let users = match obj.get("clients").and_then(|v| v.as_array()) {
+        Some(a) => Some(a),
+        None => obj.get("users").and_then(|v| v.as_array()),
+    };
+    let mut out = Map::new();
+    if let Some(list) = users {
+        let mut users_out = Vec::new();
+        for u in list {
+            let uobj = u.as_object().ok_or("hysteria users: invalid user")?;
+            let mut account = Map::new();
+            if let Some(auth) = uobj.get("auth").and_then(|v| v.as_str()) {
+                account.insert("auth".into(), json!(auth));
+            }
+            let mut user = Map::new();
+            if let Some(email) = uobj.get("email").and_then(|v| v.as_str()) {
+                if !email.is_empty() {
+                    user.insert("email".into(), json!(email));
+                }
+            }
+            if let Some(level) = uobj.get("level").and_then(|v| v.as_u64()) {
+                if level != 0 {
+                    user.insert("level".into(), json!(level));
+                }
+            }
+            user.insert(
+                "account".into(),
+                typed("xray.proxy.hysteria.account.Account", account),
+            );
+            users_out.push(Value::Object(user));
+        }
+        if !users_out.is_empty() {
+            out.insert("users".into(), Value::Array(users_out));
+        }
+    }
+    Ok(typed("xray.proxy.hysteria.ServerConfig", out))
+}
+
+fn build_hysteria_outbound(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().ok_or("hysteria settings 必须是对象")?;
+    strict_keys(obj, &["version", "address", "port"], "hysteria settings")?;
+    let version = obj.get("version").and_then(|v| v.as_i64()).unwrap_or(0);
+    if version != 2 {
+        return Err("version != 2".to_string());
+    }
+    let mut server = Map::new();
+    if let Some(addr) = obj.get("address").filter(|v| !v.is_null()) {
+        let text = addr_address_text(addr)?;
+        server.insert("address".into(), ip_or_domain(&text));
+    }
+    if let Some(port) = obj.get("port").and_then(|v| v.as_u64()) {
+        if port != 0 {
+            server.insert("port".into(), json!(port));
+        }
+    }
+    let mut out = Map::new();
+    out.insert(
+        "server".into(),
+        typed("xray.common.protocol.ServerEndpoint", server),
+    );
+    Ok(typed("xray.proxy.hysteria.ClientConfig", out))
+}
+
+fn parse_wireguard_key(text: &str) -> Result<String, String> {
+    if text.is_empty() {
+        return Err("key must not be empty".to_string());
+    }
+    if text.len() == 64 && text.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(text.to_lowercase());
+    }
+    let trimmed = text.trim_end_matches('=');
+    let std_chars = trimmed.contains('+') || trimmed.contains('/');
+    let decoded = if std_chars {
+        base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed)
+    } else {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed)
+    };
+    match decoded {
+        Ok(bytes) => Ok(bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()),
+        Err(_) => Err("failed to deserialize key".to_string()),
+    }
+}
+
+fn build_wireguard(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().ok_or("wireguard settings 必须是对象")?;
+    strict_keys(
+        obj,
+        &["secretKey", "address", "peers", "mtu", "reserved", "noKernelTun", "remoteDNS", "IsClient"],
+        "wireguard settings",
+    )?;
+    let secret_raw = obj.get("secretKey").and_then(|v| v.as_str()).unwrap_or("");
+    let secret = parse_wireguard_key(secret_raw)
+        .map_err(|e| format!("invalid WireGuard secret key: {e}"))?;
+    let is_client = obj
+        .get("IsClient")
+        .or_else(|| get_ci(obj, "isClient"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut out = Map::new();
+    out.insert("secretKey".into(), json!(secret));
+    match obj.get("address") {
+        None => {
+            out.insert(
+                "endpoint".into(),
+                json!(["10.0.0.1", "fd59:7153:2388:b5fd:0000:0000:0000:0001"]),
+            );
+        }
+        Some(v) if v.is_null() => {
+            out.insert(
+                "endpoint".into(),
+                json!(["10.0.0.1", "fd59:7153:2388:b5fd:0000:0000:0000:0001"]),
+            );
+        }
+        Some(v) => {
+            out.insert("endpoint".into(), v.clone());
+        }
+    }
+    let peers = obj.get("peers").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut peer_msgs: Vec<Value> = Vec::new();
+    for p in &peers {
+        let pobj = p.as_object().ok_or("wireguard peers: invalid peer")?;
+        strict_keys(
+            pobj,
+            &["publicKey", "preSharedKey", "endpoint", "keepAlive", "allowedIPs", "level", "email"],
+            "wireguard peer",
+        )?;
+        let mut peer = Map::new();
+        if let Some(pk) = pobj.get("publicKey").and_then(|v| v.as_str()) {
+            if !pk.is_empty() {
+                let v = parse_wireguard_key(pk).map_err(|e| format!("invalid WireGuard key: {e}"))?;
+                peer.insert("publicKey".into(), json!(v));
+            }
+        }
+        if let Some(psk) = pobj.get("preSharedKey").and_then(|v| v.as_str()) {
+            if !psk.is_empty() {
+                let v = parse_wireguard_key(psk).map_err(|e| format!("invalid WireGuard key: {e}"))?;
+                peer.insert("preSharedKey".into(), json!(v));
+            }
+        }
+        if let Some(ep) = pobj.get("endpoint").and_then(|v| v.as_str()) {
+            if !ep.is_empty() {
+                peer.insert("endpoint".into(), json!(ep));
+            }
+        }
+        if let Some(ka) = pobj.get("keepAlive").and_then(|v| v.as_u64()) {
+            if ka != 0 {
+                peer.insert("keepAlive".into(), json!(ka.to_string()));
+            }
+        }
+        match pobj.get("allowedIPs") {
+            Some(Value::Null) | None => {
+                peer.insert("allowedIps".into(), json!(["0.0.0.0/0", "::0/0"]));
+            }
+            Some(v) => {
+                peer.insert("allowedIps".into(), v.clone());
+            }
+        }
+        if is_client {
+            peer_msgs.push(typed("xray.proxy.wireguard.PeerConfig", peer));
+        } else {
+            let mut user = Map::new();
+            if let Some(email) = pobj.get("email").and_then(|v| v.as_str()) {
+                if !email.is_empty() {
+                    user.insert("email".into(), json!(email));
+                }
+            }
+            if let Some(level) = pobj.get("level").and_then(|v| v.as_u64()) {
+                if level != 0 {
+                    user.insert("level".into(), json!(level));
+                }
+            }
+            user.insert("account".into(), typed("xray.proxy.wireguard.PeerConfig", peer));
+            peer_msgs.push(Value::Object(user));
+        }
+    }
+    if !peer_msgs.is_empty() {
+        if is_client {
+            out.insert("peers".into(), Value::Array(peer_msgs));
+        } else {
+            out.insert("users".into(), Value::Array(peer_msgs));
+        }
+    }
+    let mtu = obj.get("mtu").and_then(|v| v.as_i64()).unwrap_or(0);
+    out.insert("mtu".into(), json!(if mtu == 0 { 1420 } else { mtu }));
+    if let Some(res) = obj.get("reserved").filter(|v| !v.is_null()) {
+        let bytes = match res {
+            Value::Array(a) => a.clone(),
+            Value::String(s) => match b64_std(s) {
+                Some(b) => b.into_iter().map(|x| json!(x)).collect(),
+                None => return Err("\"reserved\" should be empty or 3 bytes".to_string()),
+            },
+            _ => return Err("\"reserved\" should be empty or 3 bytes".to_string()),
+        };
+        if !bytes.is_empty() && bytes.len() != 3 {
+            return Err("\"reserved\" should be empty or 3 bytes".to_string());
+        }
+        if !bytes.is_empty() {
+            out.insert("reserved".into(), Value::Array(bytes));
+        }
+    }
+    if is_client {
+        out.insert("isClient".into(), Value::Bool(true));
+    }
+    if obj.get("noKernelTun").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out.insert("noKernelTun".into(), Value::Bool(true));
+    }
+    let dns = obj
+        .get("remoteDNS")
+        .or_else(|| obj.get("dns"))
+        .filter(|v| !v.is_null());
+    let dns_list = string_list(dns);
+    if !dns_list.is_empty() {
+        out.insert(
+            "DNS".into(),
+            Value::Array(dns_list.iter().map(|s| json!(s)).collect()),
+        );
+    }
+    Ok(typed("xray.proxy.wireguard.DeviceConfig", out))
+}
+
+struct TunLeak {
+    prefix: Option<String>,
+    name: String,
+    low: u16,
+    high: u16,
+}
+
+fn tun_leak_to_string(l: &TunLeak) -> String {
+    let mut s = l.name.clone();
+    if l.low != 0 {
+        if !s.is_empty() {
+            s.push('/');
+        }
+        s.push_str(&l.low.to_string());
+        if l.high != l.low {
+            s.push('-');
+            s.push_str(&l.high.to_string());
+        }
+    }
+    match &l.prefix {
+        None => s,
+        Some(p) => {
+            if p.contains(':') {
+                format!("[{p}]:{s}")
+            } else {
+                format!("{p}:{s}")
+            }
+        }
+    }
+}
+
+fn parse_tun_leak(value: &str) -> Option<TunLeak> {
+    let mut l = TunLeak {
+        prefix: None,
+        name: String::new(),
+        low: 0,
+        high: 0,
+    };
+    let ipv6 = value.starts_with('[');
+    let (cidr_rest, mut rest) = if ipv6 {
+        let after = &value[1..];
+        match after.split_once("]:") {
+            Some((c, r)) => (Some(c), r),
+            None => return None,
+        }
+    } else {
+        match value.split_once(':') {
+            Some((c, r)) => (Some(c), r),
+            None => (None, value),
+        }
+    };
+    if let Some(cidr) = cidr_rest {
+        if cidr.is_empty() {
+            return None;
+        }
+        let ip_part = cidr.split('/').next().unwrap_or("");
+        let ip: std::net::IpAddr = ip_part.parse().ok()?;
+        if ip.is_ipv6() != ipv6 {
+            return None;
+        }
+        l.prefix = Some(cidr.to_string());
+        let _ = &mut rest;
+    }
+    let (name, ports, has_ports) = match rest.split_once('/') {
+        Some((n, p)) => (n, Some(p), true),
+        None => (rest, None, false),
+    };
+    match name {
+        "tcp" | "udp" => {
+            l.name = name.to_string();
+            if !has_ports {
+                return Some(l);
+            }
+        }
+        "dns" | "windnsclient" | "misconfigtun" | "all" | "allexceptlan" | "icmp" => {
+            l.name = name.to_string();
+            return if has_ports { None } else { Some(l) };
+        }
+        _ => {
+            if has_ports {
+                return None;
+            }
+        }
+    }
+    let ports_text = match ports {
+        Some(p) => p,
+        None => name,
+    };
+    let (low_text, high_text, is_range) = match ports_text.split_once('-') {
+        Some((a, b)) => (a, Some(b), true),
+        None => (ports_text, None, false),
+    };
+    let low: u16 = low_text.parse().ok()?;
+    if low == 0 {
+        return None;
+    }
+    let mut high = low;
+    if is_range {
+        high = high_text.unwrap_or("").parse().ok()?;
+        if high < low {
+            return None;
+        }
+    }
+    if l.name.is_empty() || low != 1 || high != 65535 {
+        l.low = low;
+        l.high = high;
+    }
+    Some(l)
+}
+
+fn expand_wfp_block_leak(values: &[String]) -> Result<Vec<String>, String> {
+    let mut expanded: Vec<String> = Vec::new();
+    for value in values {
+        let lower = value.to_lowercase();
+        let l = parse_tun_leak(&lower)
+            .ok_or_else(|| format!("unknown autoSystemWfpBlockLeak value: {value}"))?;
+        let dns_leaks = ["53", "853", "windnsclient"];
+        let mut items: Vec<TunLeak> = Vec::new();
+        if l.name != "dns" {
+            items.push(TunLeak {
+                prefix: l.prefix.clone(),
+                name: l.name.clone(),
+                low: l.low,
+                high: l.high,
+            });
+        }
+        if l.name == "dns" || l.name == "allexceptlan" {
+            for d in dns_leaks {
+                if let Some(mut dl) = parse_tun_leak(d) {
+                    dl.prefix = l.prefix.clone();
+                    items.push(dl);
+                }
+            }
+        }
+        for it in items {
+            let s = tun_leak_to_string(&it);
+            if !expanded.contains(&s) {
+                expanded.push(s);
+            }
+        }
+    }
+    Ok(expanded)
+}
+
+fn build_tun(settings: &Value) -> Result<Value, String> {
+    let obj = settings.as_object().ok_or("tun settings 必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "name",
+            "desc",
+            "mtu",
+            "gateway",
+            "dns",
+            "userLevel",
+            "autoSystemRoutingTable",
+            "autoOutboundsInterface",
+            "autoSystemDnsToGateway",
+            "autoSystemWfpBlockLeak",
+        ],
+        "tun settings",
+    )?;
+    let mut out = Map::new();
+    let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if name.is_empty() {
+        return Err("tun.name 未设置时官方会随机生成 utun10-1024，无法逐字节复刻；请显式配置 name".to_string());
+    }
+    out.insert("name".into(), json!(name));
+    let desc = obj.get("desc").and_then(|v| v.as_str()).unwrap_or("");
+    out.insert("desc".into(), json!(if desc.is_empty() { "Wintun" } else { desc }));
+    let mtu = obj.get("mtu").and_then(|v| v.as_u64()).unwrap_or(0);
+    out.insert("MTU".into(), json!(if mtu == 0 { 1500 } else { mtu }));
+    for (json_key, proto_key) in [
+        ("gateway", "gateway"),
+        ("dns", "DNS"),
+        ("autoSystemRoutingTable", "autoSystemRoutingTable"),
+    ] {
+        let list = string_list(obj.get(json_key));
+        if !list.is_empty() {
+            out.insert(proto_key.into(), Value::Array(list.iter().map(|s| json!(s)).collect()));
+        }
+    }
+    if let Some(level) = obj.get("userLevel").and_then(|v| v.as_u64()) {
+        if level != 0 {
+            out.insert("userLevel".into(), json!(level));
+        }
+    }
+    let leaks = expand_wfp_block_leak(&string_list(obj.get("autoSystemWfpBlockLeak")))?;
+    let dns_set = !string_list(obj.get("dns")).is_empty();
+    let routes_set = !string_list(obj.get("autoSystemRoutingTable")).is_empty();
+    if std::env::consts::OS == "windows" {
+        if !leaks.is_empty() && !routes_set {
+            return Err("autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".to_string());
+        }
+        let blocks_dns = leaks.iter().any(|v| {
+            let l = parse_tun_leak(v);
+            match l {
+                Some(l) => {
+                    l.name == "windnsclient"
+                        || (l.name == "" || l.name == "udp" || l.name == "all")
+                            && (l.low == 0 || (l.low <= 53 && 53 <= l.high))
+                        || (l.name == "" || l.name == "tcp" || l.name == "all")
+                            && (l.low == 0 || (l.low <= 53 && 53 <= l.high))
+                }
+                None => false,
+            }
+        });
+        if blocks_dns && !dns_set {
+            return Err(
+                "autoSystemWfpBlockLeak \"all\", \"allexceptlan\", \"dns\", \"windnsclient\", or TCP or UDP port 53, needs dns to be set"
+                    .to_string(),
+            );
+        }
+    } else if obj.get("autoSystemDnsToGateway").and_then(|v| v.as_bool()).unwrap_or(false)
+        && string_list(obj.get("gateway")).is_empty()
+    {
+        return Err("autoSystemDnsToGateway needs gateway to be set".to_string());
+    }
+    if !leaks.is_empty() {
+        out.insert(
+            "autoSystemWfpBlockLeak".into(),
+            Value::Array(leaks.iter().map(|s| json!(s)).collect()),
+        );
+    }
+    if let Some(v) = obj.get("autoOutboundsInterface").filter(|v| !v.is_null()) {
+        if let Some(s) = v.as_str() {
+            out.insert("autoOutboundsInterface".into(), json!(s));
+        }
+    } else if routes_set {
+        out.insert("autoOutboundsInterface".into(), json!("auto"));
+    }
+    if obj.get("autoSystemDnsToGateway").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out.insert("autoSystemDnsToGateway".into(), Value::Bool(true));
+    }
+    Ok(typed("xray.proxy.tun.Config", out))
+}
+
 fn build_protocol_settings(
     protocol: &str,
     inbound: bool,
@@ -1551,6 +2153,12 @@ fn build_protocol_settings(
         (false, "blackhole") => build_blackhole(settings),
         (false, "loopback") => build_loopback(settings),
         (true, "dokodemo-door") => build_dokodemo(settings),
+        (true, "masque") => build_masque_inbound(settings),
+        (false, "masque") => build_masque_outbound(settings),
+        (true, "hysteria") => build_hysteria_inbound(settings),
+        (false, "hysteria") => build_hysteria_outbound(settings),
+        (true, "wireguard") | (false, "wireguard") => build_wireguard(settings),
+        (true, "tun") => build_tun(settings),
         _ => Err(format!(
             "protocol {protocol}（{}）暂未实现",
             if inbound { "inbound" } else { "outbound" }
@@ -6253,6 +6861,61 @@ mod tests {
         )
         .unwrap();
         assert!(build_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn masque_server_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/masque-server.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CtIBCgRtLWluEi4KIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEgoKCAoGCLsDELsDGpkBCh54cmF5LnByb3h5Lm1hc3F1ZS5TZXJ2ZXJDb25maWcSdwosCAESBWFAYi5jGiEKGXhyYXkucHJveHkubWFzcXVlLkFjY291bnQSBAoCcDEKKhIFZEBlLmYaIQoZeHJheS5wcm94eS5tYXNxdWUuQWNjb3VudBIECgJwMhILMTAuOC4wLjEvMzISC2ZkMDA6OjEvMTI4GPgKEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn hysteria_server_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/hysteria-server.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CpYBCgRoLWluEi4KIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEgoKCAoGCLsDELsDGl4KIHhyYXkucHJveHkuaHlzdGVyaWEuU2VydmVyQ29uZmlnEjoKOAgCEgJ1MRowCiN4cmF5LnByb3h5Lmh5c3RlcmlhLmFjY291bnQuQWNjb3VudBIJCgdzZWNyZXQxEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn wireguard_server_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/wireguard-server.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("Cs4CCgV3Zy1pbhIwCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxIMCgoKCAjslAMQ7JQDGpICCiF4cmF5LnByb3h5LndpcmVndWFyZC5EZXZpY2VDb25maWcS7AEKQDU4N2Y0NTM4MDA5NjNlYjQxNDE4MTc0YmM0NjRiZDFlYThjNWRhNDA0YzBlYTZlZGZhNTJhNjNiNDUxMDE1ZjUSCzEwLjkuMC4xLzI0IIwLKpcBCAESAnAxGo4BCh94cmF5LnByb3h5LndpcmVndWFyZC5QZWVyQ29uZmlnEmsKQDgxYzc2NzE4MWU1MGM5YzM0Y2U5OGNhYzM2YjA2N2E0ZmU4MDBjOTlmNGE4YWFkZTM4MDI5ZjQ2MjI2OTQ2ZGEaFnBlZXIuZXhhbXBsZS5jb206NTE4MjAiAjI1KgsxMC45LjAuMi8zMhJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn tun_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/tun.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("CrYBCgZ0dW4taW4SIgogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcahwEKFXhyYXkucHJveHkudHVuLkNvbmZpZxJuCgd4cmF5dHVuEPgKGgwxMC4xMC4wLjEvMjQiCTEwLjEwLjAuMSgBMgkwLjAuMC4wLzA6BGV0aDBCBU15VHVuSAFSAjUzUgM4NTNSDHdpbmRuc2NsaWVudFIHdWRwLzQ0M1ILWzo6LzBdOmljbXASRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn masque_warp_kat() {
+        let cfg: Value =
+            serde_json::from_str(include_str!("../testenv/convert_pb/masque-warp.json")).unwrap();
+        let bytes = build_config(&cfg).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode("Cv8DCgJtdxKbAwogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcS9gIKCAoGCLsDELsDGukCEt4CEtMCCiV4cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5tYXNxdWUuQ29uZmlnEqkCChRjbG91ZGZsYXJlYWNjZXNzLmNvbRIBLyL3AQqKATCBhwIBADATBgcqhkjOPQIBBggqhkjOPQMBBwRtMGsCAQEEIMny+wtd3ai0DN7ziJe//sd3z4kLEQnoGPau4HPzccBuoUQDQgAE4dzNs0+4Edg2iTPzCPME5XkvbErKukqg/YaaJN23jpTOTdSbdLWOJojzy0OSDVLc/HsULejgiF5oHWCfuz+UZBJbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4dzNs0+4Edg2iTPzCPME5XkvbErKukqg/YaaJN23jpTOTdSbdLWOJojzy0OSDVLc/HsULejgiF5oHWCfuz+UZBoLMTAuMC4wLjIvMzIqFAoAEgQIARABGgAiACoGCIgOELgXGgZtYXNxdWUqBm1hc3F1ZRpbCh54cmF5LnByb3h5Lm1hc3F1ZS5TZXJ2ZXJDb25maWcSOQoqEgVhQGIuYxohChl4cmF5LnByb3h5Lm1hc3F1ZS5BY2NvdW50EgQKAnAxEgsxMC44LjAuMS8zMhJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+            .unwrap();
+        assert_eq!(bytes, expected);
     }
 
     #[test]
