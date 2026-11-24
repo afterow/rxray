@@ -4,6 +4,7 @@
 //! receiver/sender 包装，以及协议专属 settings 的最小字段映射。范围外的段（api/stats/
 //! routing/dns/policy/streamSettings 等）暂未实现，会明确报错而不是静默产出错误配置。
 
+use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
 fn typed(type_name: &str, mut fields: Map<String, Value>) -> Value {
@@ -620,7 +621,7 @@ fn build_vless_account(
         if encryption != "none" {
             return Err(format!("VLESS users: unsupported \"encryption\": {encryption}"));
         }
-        encryption.clear();
+        // 官方把 "none" 原样留在 Account.Encryption 里，不清空。
         match flow.as_str() {
             "" => {}
             "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => {}
@@ -1907,9 +1908,979 @@ fn build_router(raw: &Value) -> Result<Value, String> {
     Ok(typed("xray.app.router.Config", out))
 }
 
+
+// ---------------------------------------------------------------- streamSettings（9-8e）
+
+/// uTLS 指纹名单（`tls.PresetFingerprints` + `ModernFingerprints` + `OtherFingerprints`）。
+const FINGERPRINTS: &[&str] = &[
+    "chrome",
+    "firefox",
+    "safari",
+    "ios",
+    "android",
+    "edge",
+    "360",
+    "qq",
+    "random",
+    "randomized",
+    "randomizednoalpn",
+    "unsafe",
+    "hellofirefox_120",
+    "hellofirefox_148",
+    "hellochrome_120",
+    "hellochrome_131",
+    "hellochrome_133",
+    "hellochrome_155",
+    "helloios_13",
+    "helloios_14",
+    "helloedge_106",
+    "hellosafari_26_3",
+    "hello360_11_0",
+    "helloqq_11_1",
+    "hellogolang",
+    "hellorandomized",
+    "hellorandomizedalpn",
+    "hellorandomizednoalpn",
+    "hellofirefox_auto",
+    "hellofirefox_55",
+    "hellofirefox_56",
+    "hellofirefox_63",
+    "hellofirefox_65",
+    "hellofirefox_99",
+    "hellofirefox_102",
+    "hellofirefox_105",
+    "hellochrome_auto",
+    "hellochrome_58",
+    "hellochrome_62",
+    "hellochrome_70",
+    "hellochrome_72",
+    "hellochrome_83",
+    "hellochrome_87",
+    "hellochrome_96",
+    "hellochrome_100",
+    "hellochrome_102",
+    "hellochrome_106_shuffle",
+    "helloios_auto",
+    "helloios_11_1",
+    "helloios_12_1",
+    "helloandroid_11_okhttp",
+    "helloedge_85",
+    "helloedge_auto",
+    "hellosafari_16_0",
+    "hellosafari_auto",
+    "hello360_auto",
+    "hello360_7_5",
+    "helloqq_auto",
+    "hellochrome_100_psk",
+    "hellochrome_112_psk_shuf",
+    "hellochrome_114_padding_psk_shuf",
+    "hellochrome_115_pq",
+    "hellochrome_115_pq_psk",
+    "hellochrome_120_pq",
+];
+
+fn known_fingerprint(name: &str) -> bool {
+    FINGERPRINTS.contains(&name)
+}
+
+fn bytes_value(data: &[u8]) -> Value {
+    Value::Array(data.iter().map(|b| json!(*b)).collect())
+}
+
+fn b64_url_raw(text: &str) -> Option<Vec<u8>> {
+    let trimmed = text.trim_end_matches('=');
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .ok()
+}
+
+fn b64_std(text: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD.decode(text).ok()
+}
+
+/// 复刻 Go 的 `hex.Decode` 到固定长度缓冲区：解码结果放前段，其余补 0。
+fn hex_fixed(text: &str, len: usize) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 || text.len() > len * 2 {
+        return None;
+    }
+    let decoded = hex::decode(text).ok()?;
+    let mut out = vec![0u8; len];
+    out[..decoded.len()].copy_from_slice(&decoded);
+    Some(out)
+}
+
+fn build_tls_cert(raw: &Value) -> Result<Value, String> {
+    let obj = raw
+        .as_object()
+        .ok_or("tlsSettings.certificates 的元素必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "certificateFile",
+            "certificate",
+            "keyFile",
+            "key",
+            "usage",
+            "ocspStapling",
+            "oneTimeLoading",
+            "buildChain",
+        ],
+        "tlsSettings.certificates",
+    )?;
+    let cert_file = obj
+        .get("certificateFile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let key_file = obj.get("keyFile").and_then(|v| v.as_str()).unwrap_or("");
+    let cert_str = string_list(obj.get("certificate"));
+    let key_str = string_list(obj.get("key"));
+    let cert_bytes = if !cert_file.is_empty() {
+        std::fs::read(cert_file).map_err(|e| format!("failed to parse certificate: {e}"))?
+    } else if !cert_str.is_empty() {
+        cert_str.join("\n").into_bytes()
+    } else {
+        return Err("both file and bytes are empty.".into());
+    };
+    let mut out = Map::new();
+    out.insert("certificate".into(), bytes_value(&cert_bytes));
+    let mut cert_path = "";
+    if !cert_file.is_empty() {
+        out.insert("certificatePath".into(), json!(cert_file));
+        cert_path = cert_file;
+    }
+    let mut key_path = "";
+    if !key_file.is_empty() || !key_str.is_empty() {
+        let key_bytes = if !key_file.is_empty() {
+            std::fs::read(key_file).map_err(|e| format!("failed to parse key: {e}"))?
+        } else {
+            key_str.join("\n").into_bytes()
+        };
+        out.insert("key".into(), bytes_value(&key_bytes));
+        if !key_file.is_empty() {
+            out.insert("keyPath".into(), json!(key_file));
+            key_path = key_file;
+        }
+    }
+    let usage = match lower(obj.get("usage")).as_str() {
+        "verify" => "AUTHORITY_VERIFY",
+        "issue" => "AUTHORITY_ISSUE",
+        _ => "ENCIPHERMENT",
+    };
+    out.insert("usage".into(), json!(usage));
+    let one_time = if key_path.is_empty() && cert_path.is_empty() {
+        true
+    } else {
+        obj.get("oneTimeLoading")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    };
+    if one_time {
+        out.insert("OneTimeLoading".into(), json!(true));
+    }
+    if let Some(n) = obj.get("ocspStapling").and_then(|v| v.as_u64()) {
+        if n != 0 {
+            out.insert("ocspStapling".into(), json!(n));
+        }
+    }
+    if obj.get("buildChain").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out.insert("buildChain".into(), json!(true));
+    }
+    Ok(Value::Object(out))
+}
+
+fn build_tls_config(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("tlsSettings 必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "allowInsecure",
+            "certificates",
+            "serverName",
+            "alpn",
+            "enableSessionResumption",
+            "disableSystemRoot",
+            "minVersion",
+            "maxVersion",
+            "cipherSuites",
+            "fingerprint",
+            "rejectUnknownSni",
+            "curvePreferences",
+            "masterKeyLog",
+            "pinnedPeerCertSha256",
+            "verifyPeerCertByName",
+            "echServerKeys",
+            "echConfigList",
+            "echSockopt",
+            "useSystemCA",
+        ],
+        "tlsSettings",
+    )?;
+    if obj
+        .get("allowInsecure")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Err("tlsSettings.allowInsecure 已被上游移除，请改用 pinnedPeerCertSha256 / verifyPeerCertByName".into());
+    }
+    if obj
+        .get("echSockopt")
+        .map(|v| !v.is_null())
+        .unwrap_or(false)
+    {
+        return Err("tlsSettings.echSockopt 暂未实现".into());
+    }
+    let mut out = Map::new();
+    if let Some(certs) = obj.get("certificates") {
+        let arr = certs.as_array().ok_or("tlsSettings.certificates 必须是数组")?;
+        let mut built = Vec::new();
+        for item in arr {
+            built.push(build_tls_cert(item)?);
+        }
+        if !built.is_empty() {
+            out.insert("certificate".into(), Value::Array(built));
+        }
+    }
+    if let Some(name) = obj.get("serverName").and_then(|v| v.as_str()) {
+        if !name.is_empty() {
+            out.insert("serverName".into(), json!(name));
+        }
+    }
+    let alpn = string_list(obj.get("alpn"));
+    if !alpn.is_empty() {
+        out.insert("nextProtocol".into(), json!(alpn));
+    }
+    let curves = string_list(obj.get("curvePreferences"));
+    if !curves.is_empty() {
+        out.insert("curvePreferences".into(), json!(curves));
+    }
+    for (json_key, proto_key) in [
+        ("enableSessionResumption", "enableSessionResumption"),
+        ("disableSystemRoot", "disableSystemRoot"),
+    ] {
+        if obj.get(json_key).and_then(|v| v.as_bool()).unwrap_or(false) {
+            out.insert(proto_key.into(), json!(true));
+        }
+    }
+    for (json_key, proto_key) in [
+        ("minVersion", "minVersion"),
+        ("maxVersion", "maxVersion"),
+        ("cipherSuites", "cipherSuites"),
+        ("masterKeyLog", "masterKeyLog"),
+        ("echConfigList", "echConfigList"),
+    ] {
+        if let Some(text) = obj.get(json_key).and_then(|v| v.as_str()) {
+            if !text.is_empty() {
+                out.insert(proto_key.into(), json!(text));
+            }
+        }
+    }
+    let fingerprint = lower(obj.get("fingerprint"));
+    if !fingerprint.is_empty() {
+        if fingerprint != "unsafe" && !known_fingerprint(&fingerprint) {
+            return Err(format!("unknown \"fingerprint\": {fingerprint}"));
+        }
+        out.insert("fingerprint".into(), json!(fingerprint));
+    }
+    if obj
+        .get("rejectUnknownSni")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("rejectUnknownSni".into(), json!(true));
+    }
+    if let Some(text) = obj.get("pinnedPeerCertSha256").and_then(|v| v.as_str()) {
+        let mut pins = Vec::new();
+        for item in text.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let clean = item.replace(':', "");
+            let bytes = hex::decode(&clean)
+                .map_err(|e| format!("pinnedPeerCertSha256 解析失败: {e}"))?;
+            if bytes.len() != 32 {
+                return Err(format!("incorrect pinnedPeerCertSha256 length: {item}"));
+            }
+            pins.push(bytes_value(&bytes));
+        }
+        if !pins.is_empty() {
+            out.insert("pinnedPeerCertSha256".into(), Value::Array(pins));
+        }
+    }
+    let names = string_list(obj.get("verifyPeerCertByName"));
+    if !names.is_empty() {
+        out.insert("verifyPeerCertByName".into(), json!(names));
+    }
+    if let Some(text) = obj.get("echServerKeys").and_then(|v| v.as_str()) {
+        if !text.is_empty() {
+            let bytes = b64_std(text).ok_or_else(|| format!("invalid ECH Config {text}"))?;
+            out.insert("echServerKeys".into(), bytes_value(&bytes));
+        }
+    }
+    if obj
+        .get("useSystemCA")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("useSystemCa".into(), json!(true));
+    }
+    Ok(typed("xray.transport.internet.tls.Config", out))
+}
+
+fn build_limit_fallback(raw: Option<&Value>) -> Result<Option<Value>, String> {
+    let Some(v) = raw else { return Ok(None) };
+    let obj = v.as_object().ok_or("limitFallback 必须是对象")?;
+    strict_keys(
+        obj,
+        &["AfterBytes", "BytesPerSec", "BurstBytesPerSec"],
+        "realitySettings.limitFallback",
+    )?;
+    let mut out = Map::new();
+    for (json_key, proto_key) in [
+        ("AfterBytes", "afterBytes"),
+        ("BytesPerSec", "bytesPerSec"),
+        ("BurstBytesPerSec", "burstBytesPerSec"),
+    ] {
+        if let Some(n) = get_ci(obj, json_key).and_then(|v| v.as_u64()) {
+            if n != 0 {
+                out.insert(proto_key.into(), json!(n));
+            }
+        }
+    }
+    Ok(Some(Value::Object(out)))
+}
+
+fn parse_client_version(text: &str, ctx: &str) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; 3];
+    for (i, part) in text.split('.').enumerate() {
+        if i == 3 {
+            return Err(format!("invalid \"{ctx}\": {text}"));
+        }
+        let n: u64 = part
+            .parse()
+            .map_err(|_| format!("\"{ctx}[{i}]\" should be less than 256"))?;
+        if n > 255 {
+            return Err(format!("\"{ctx}[{i}]\" should be less than 256"));
+        }
+        out[i] = n as u8;
+    }
+    Ok(out)
+}
+
+fn build_reality_config(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("realitySettings 必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "masterKeyLog",
+            "show",
+            "target",
+            "dest",
+            "type",
+            "xver",
+            "serverNames",
+            "privateKey",
+            "minClientVer",
+            "maxClientVer",
+            "maxTimeDiff",
+            "shortIds",
+            "mldsa65Seed",
+            "limitFallbackUpload",
+            "limitFallbackDownload",
+            "fingerprint",
+            "serverName",
+            "password",
+            "publicKey",
+            "shortId",
+            "mldsa65Verify",
+            "spiderX",
+        ],
+        "realitySettings",
+    )?;
+    let mut out = Map::new();
+    if let Some(text) = obj.get("masterKeyLog").and_then(|v| v.as_str()) {
+        if !text.is_empty() {
+            out.insert("masterKeyLog".into(), json!(text));
+        }
+    }
+    if obj.get("show").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out.insert("show".into(), json!(true));
+    }
+    let dest = obj.get("target").filter(|v| !v.is_null()).or(obj.get("dest").filter(|v| !v.is_null()));
+    match dest {
+        Some(dest_value) => {
+            // 服务端分支：dest 决定内容。
+            let text = match dest_value {
+                Value::Number(n) => n.to_string(),
+                Value::String(s) => s.clone(),
+                _ => return Err("realitySettings.dest 必须是数字或字符串".into()),
+            };
+            let mut ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut dest_text = text.clone();
+            if ty.is_empty() && !text.is_empty() {
+                let first = text.chars().next().unwrap();
+                if first == '@' || first == '/' {
+                    ty = "unix".into();
+                    if text.starts_with("@@") {
+                        return Err("realitySettings.target 的 \"@@\" 抽象命名空间暂未实现".into());
+                    }
+                } else {
+                    if text.chars().all(|c| c.is_ascii_digit()) {
+                        dest_text = format!("localhost:{text}");
+                    }
+                    if split_host_port(&dest_text).is_some() {
+                        ty = "tcp".into();
+                    }
+                }
+            }
+            if ty.is_empty() {
+                return Err("please fill in a valid value for \"target\"".into());
+            }
+            let xver = obj.get("xver").and_then(|v| v.as_u64()).unwrap_or(0);
+            if xver > 2 {
+                return Err(
+                    "invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2".into(),
+                );
+            }
+            let server_names = string_list(obj.get("serverNames"));
+            if server_names.is_empty() {
+                return Err("empty \"serverNames\"".into());
+            }
+            let private_key = obj.get("privateKey").and_then(|v| v.as_str()).unwrap_or("");
+            if private_key.is_empty() {
+                return Err("empty \"privateKey\"".into());
+            }
+            let pk = b64_url_raw(private_key)
+                .filter(|b| b.len() == 32)
+                .ok_or_else(|| format!("invalid \"privateKey\": {private_key}"))?;
+            out.insert("privateKey".into(), bytes_value(&pk));
+            if let Some(min) = obj.get("minClientVer").and_then(|v| v.as_str()) {
+                if !min.is_empty() {
+                    out.insert(
+                        "minClientVer".into(),
+                        bytes_value(&parse_client_version(min, "minClientVer")?),
+                    );
+                }
+            }
+            if let Some(max) = obj.get("maxClientVer").and_then(|v| v.as_str()) {
+                if !max.is_empty() {
+                    out.insert(
+                        "maxClientVer".into(),
+                        bytes_value(&parse_client_version(max, "maxClientVer")?),
+                    );
+                }
+            }
+            let short_ids = string_list(obj.get("shortIds"));
+            if short_ids.is_empty() {
+                return Err("empty \"shortIds\"".into());
+            }
+            let mut ids = Vec::new();
+            for (i, sid) in short_ids.iter().enumerate() {
+                if sid.len() > 16 {
+                    return Err(format!("too long \"shortIds[{i}]\": {sid}"));
+                }
+                let bytes =
+                    hex_fixed(sid, 8).ok_or_else(|| format!("invalid \"shortIds[{i}]\": {sid}"))?;
+                ids.push(bytes_value(&bytes));
+            }
+            out.insert("shortIds".into(), Value::Array(ids));
+            out.insert("dest".into(), json!(dest_text));
+            out.insert("type".into(), json!(ty));
+            if xver != 0 {
+                out.insert("xver".into(), json!(xver));
+            }
+            out.insert("serverNames".into(), json!(server_names));
+            if let Some(n) = obj.get("maxTimeDiff").and_then(|v| v.as_u64()) {
+                if n != 0 {
+                    out.insert("maxTimeDiff".into(), json!(n));
+                }
+            }
+            if let Some(seed) = obj.get("mldsa65Seed").and_then(|v| v.as_str()) {
+                if !seed.is_empty() {
+                    if seed == private_key {
+                        return Err(format!(
+                            "\"mldsa65Seed\" and \"privateKey\" can not be the same value: {seed}"
+                        ));
+                    }
+                    let bytes = b64_url_raw(seed)
+                        .filter(|b| b.len() == 32)
+                        .ok_or_else(|| format!("invalid \"mldsa65Seed\": {seed}"))?;
+                    out.insert("mldsa65Seed".into(), bytes_value(&bytes));
+                }
+            }
+            // 两个 limitFallback 无论配置是否给出都会 new 出来（空消息也要写出去）。
+            let upload = build_limit_fallback(obj.get("limitFallbackUpload"))?
+                .unwrap_or_else(|| Value::Object(Map::new()));
+            let download = build_limit_fallback(obj.get("limitFallbackDownload"))?
+                .unwrap_or_else(|| Value::Object(Map::new()));
+            out.insert("limitFallbackUpload".into(), upload);
+            out.insert("limitFallbackDownload".into(), download);
+        }
+        None => {
+            // 客户端分支。
+            let fingerprint = lower(obj.get("fingerprint"));
+            if fingerprint == "unsafe" || fingerprint == "hellogolang" {
+                return Err(format!("invalid \"fingerprint\": {fingerprint}"));
+            }
+            if !known_fingerprint(&fingerprint) {
+                return Err(format!("unknown \"fingerprint\": {fingerprint}"));
+            }
+            out.insert("Fingerprint".into(), json!(fingerprint));
+            if !string_list(obj.get("serverNames")).is_empty() {
+                return Err(
+                    "non-empty \"serverNames\", please use \"serverName\" instead".into(),
+                );
+            }
+            let mut public_key = obj
+                .get("publicKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(password) = obj.get("password").and_then(|v| v.as_str()) {
+                if !password.is_empty() {
+                    public_key = password.to_string();
+                }
+            }
+            if public_key.is_empty() {
+                return Err("empty \"password\"".into());
+            }
+            let pk = b64_url_raw(&public_key)
+                .filter(|b| b.len() == 32)
+                .ok_or_else(|| format!("invalid \"password\": {public_key}"))?;
+            out.insert("publicKey".into(), bytes_value(&pk));
+            if !string_list(obj.get("shortIds")).is_empty() {
+                return Err("non-empty \"shortIds\", please use \"shortId\" instead".into());
+            }
+            let short_id = obj.get("shortId").and_then(|v| v.as_str()).unwrap_or("");
+            if short_id.len() > 16 {
+                return Err(format!("too long \"shortId\": {short_id}"));
+            }
+            let bytes =
+                hex_fixed(short_id, 8).ok_or_else(|| format!("invalid \"shortId\": {short_id}"))?;
+            out.insert("shortId".into(), bytes_value(&bytes));
+            if let Some(verify) = obj.get("mldsa65Verify").and_then(|v| v.as_str()) {
+                if !verify.is_empty() {
+                    let bytes = b64_url_raw(verify)
+                        .filter(|b| b.len() == 1952)
+                        .ok_or_else(|| format!("invalid \"mldsa65Verify\": {verify}"))?;
+                    out.insert("mldsa65Verify".into(), bytes_value(&bytes));
+                }
+            }
+            let mut spider = obj.get("spiderX").and_then(|v| v.as_str()).unwrap_or("");
+            if spider.is_empty() {
+                spider = "/";
+            }
+            if !spider.starts_with('/') {
+                return Err(format!("invalid \"spiderX\": {spider}"));
+            }
+            if spider.contains('?') {
+                return Err(
+                    "realitySettings.spiderX 的查询参数（p/c/t/i/r）暂未实现".into(),
+                );
+            }
+            out.insert("spiderX".into(), json!(spider));
+            out.insert("spiderY".into(), Value::Array(vec![json!(0); 10]));
+            if let Some(name) = obj.get("serverName").and_then(|v| v.as_str()) {
+                if !name.is_empty() {
+                    out.insert("serverName".into(), json!(name));
+                }
+            }
+        }
+    }
+    Ok(typed("xray.transport.internet.reality.Config", out))
+}
+
+fn transport_config(protocol: &str, settings: Value) -> Value {
+    let mut out = Map::new();
+    out.insert("protocolName".into(), json!(protocol));
+    out.insert("settings".into(), settings);
+    Value::Object(out)
+}
+
+fn build_tcp_settings(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("tcpSettings 必须是对象")?;
+    strict_keys(obj, &["header", "acceptProxyProtocol"], "tcpSettings")?;
+    let mut out = Map::new();
+    if let Some(header) = obj.get("header").filter(|v| !v.is_null()) {
+        let header_obj = header.as_object().ok_or("tcpSettings.header 必须是对象")?;
+        let ty = lower(get_ci(header_obj, "type"));
+        match ty.as_str() {
+            "none" => {
+                out.insert(
+                    "headerSettings".into(),
+                    typed_empty("xray.transport.internet.headers.noop.ConnectionConfig"),
+                );
+            }
+            "http" => return Err("tcpSettings.header 的 \"http\" 类型暂未实现".into()),
+            other => return Err(format!("unknown TCP header type: {other}")),
+        }
+    }
+    if obj
+        .get("acceptProxyProtocol")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("acceptProxyProtocol".into(), json!(true));
+    }
+    Ok(typed("xray.transport.internet.tcp.Config", out))
+}
+
+fn string_map(raw: Option<&Value>, ctx: &str) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    let Some(v) = raw else { return Ok(out) };
+    let obj = v.as_object().ok_or_else(|| format!("{ctx} 必须是对象"))?;
+    for (k, v) in obj {
+        let text = v
+            .as_str()
+            .ok_or_else(|| format!("{ctx} 的 {k} 必须是字符串"))?;
+        out.insert(k.clone(), json!(text));
+    }
+    Ok(out)
+}
+
+fn build_ws_settings(raw: &Value, ctx: &str) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or_else(|| format!("{ctx} 必须是对象"))?;
+    strict_keys(
+        obj,
+        &["host", "path", "headers", "acceptProxyProtocol", "heartbeatPeriod"],
+        ctx,
+    )?;
+    let mut path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut ed = 0u64;
+    if let Some(rest) = path.split_once("?ed=") {
+        // Go 用 url.Parse + q.Del("ed") + Encode() 重建路径，这里保守报未实现。
+        if !rest.0.is_empty() || !rest.1.is_empty() {
+            return Err(format!("{ctx}.path 的 \"ed\" 参数暂未实现"));
+        }
+    }
+    let _ = &mut ed;
+    let mut host = obj
+        .get("host")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut headers = string_map(obj.get("headers"), &format!("{ctx}.headers"))?;
+    // headers 里的 host：warning 后挪到独立 host 字段并删除。
+    if let Some(key) = headers.keys().find(|k| k.eq_ignore_ascii_case("host")).cloned() {
+        if let Some(v) = headers.remove(&key) {
+            if host.is_empty() {
+                host = v.as_str().unwrap_or("").to_string();
+            }
+        }
+    }
+    let mut out = Map::new();
+    if !path.is_empty() {
+        out.insert("path".into(), json!(path));
+    }
+    if !host.is_empty() {
+        out.insert("host".into(), json!(host));
+    }
+    if !headers.is_empty() {
+        out.insert("header".into(), Value::Object(headers));
+    }
+    if obj
+        .get("acceptProxyProtocol")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("acceptProxyProtocol".into(), json!(true));
+    }
+    if let Some(n) = obj.get("heartbeatPeriod").and_then(|v| v.as_u64()) {
+        if n != 0 {
+            out.insert("heartbeatPeriod".into(), json!(n));
+        }
+    }
+    Ok(typed("xray.transport.internet.websocket.Config", out))
+}
+
+fn build_httpupgrade_settings(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("httpupgradeSettings 必须是对象")?;
+    strict_keys(
+        obj,
+        &["host", "path", "headers", "acceptProxyProtocol"],
+        "httpupgradeSettings",
+    )?;
+    let headers = string_map(obj.get("headers"), "httpupgradeSettings.headers")?;
+    if headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
+        return Err("\"headers\" can't contain \"host\"".into());
+    }
+    let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if path.contains("?ed=") {
+        return Err("httpupgradeSettings.path 的 \"ed\" 参数暂未实现".into());
+    }
+    let mut out = Map::new();
+    if !path.is_empty() {
+        out.insert("path".into(), json!(path));
+    }
+    if let Some(host) = obj.get("host").and_then(|v| v.as_str()) {
+        if !host.is_empty() {
+            out.insert("host".into(), json!(host));
+        }
+    }
+    if !headers.is_empty() {
+        out.insert("header".into(), Value::Object(headers));
+    }
+    if obj
+        .get("acceptProxyProtocol")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("acceptProxyProtocol".into(), json!(true));
+    }
+    Ok(typed("xray.transport.internet.httpupgrade.Config", out))
+}
+
+fn build_grpc_settings(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("grpcSettings 必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "authority",
+            "serviceName",
+            "multiMode",
+            "idle_timeout",
+            "health_check_timeout",
+            "permit_without_stream",
+            "initial_windows_size",
+            "user_agent",
+        ],
+        "grpcSettings",
+    )?;
+    let mut out = Map::new();
+    for (json_key, proto_key) in [
+        ("authority", "authority"),
+        ("serviceName", "serviceName"),
+        ("user_agent", "userAgent"),
+    ] {
+        if let Some(text) = obj.get(json_key).and_then(|v| v.as_str()) {
+            if !text.is_empty() {
+                out.insert(proto_key.into(), json!(text));
+            }
+        }
+    }
+    if obj.get("multiMode").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out.insert("multiMode".into(), json!(true));
+    }
+    if obj
+        .get("permit_without_stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("permitWithoutStream".into(), json!(true));
+    }
+    // Go 把 <=0 的 idle/health 归零、<0 的 initialWindowsSize 归零，零值不写。
+    if let Some(n) = obj.get("idle_timeout").and_then(|v| v.as_i64()) {
+        if n > 0 {
+            out.insert("idleTimeout".into(), json!(n));
+        }
+    }
+    if let Some(n) = obj.get("health_check_timeout").and_then(|v| v.as_i64()) {
+        if n > 0 {
+            out.insert("healthCheckTimeout".into(), json!(n));
+        }
+    }
+    if let Some(n) = obj.get("initial_windows_size").and_then(|v| v.as_i64()) {
+        if n > 0 {
+            out.insert("initialWindowsSize".into(), json!(n));
+        }
+    }
+    Ok(typed("xray.transport.internet.grpc.encoding.Config", out))
+}
+
+fn build_kcp_settings(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("kcpSettings 必须是对象")?;
+    // Go 的 KCPConfig 会静默忽略 header / seed / congestion，这里也接受并忽略。
+    strict_keys(
+        obj,
+        &[
+            "mtu",
+            "tti",
+            "uplinkCapacity",
+            "downlinkCapacity",
+            "cwndMultiplier",
+            "maxSendingWindow",
+            "header",
+            "seed",
+            "congestion",
+        ],
+        "kcpSettings",
+    )?;
+    let mut mtu = 1350u64;
+    let mut tti = 50u64;
+    let mut up = 5u64;
+    let mut down = 20u64;
+    let mut cwnd = 1u64;
+    let mut window = 2u64 * 1024 * 1024;
+    for (json_key, slot) in [
+        ("mtu", &mut mtu),
+        ("tti", &mut tti),
+        ("uplinkCapacity", &mut up),
+        ("downlinkCapacity", &mut down),
+        ("cwndMultiplier", &mut cwnd),
+        ("maxSendingWindow", &mut window),
+    ] {
+        if let Some(n) = obj.get(json_key).and_then(|v| v.as_u64()) {
+            *slot = n;
+        }
+    }
+    if mtu < 21 {
+        return Err("MTU must be at least 21".into());
+    }
+    if !(10..=1000).contains(&tti) {
+        return Err("TTI must be between 10 and 1000".into());
+    }
+    if cwnd < 1 {
+        return Err("CwndMultiplier must be at least 1".into());
+    }
+    if window / mtu == 0 {
+        return Err(format!("MaxSendingWindow must be at least {mtu}"));
+    }
+    let mut out = Map::new();
+    for (proto_key, value) in [
+        ("mtu", mtu),
+        ("tti", tti),
+        ("uplinkCapacity", up),
+        ("downlinkCapacity", down),
+        ("cwndMultiplier", cwnd),
+        ("maxSendingWindow", window),
+    ] {
+        out.insert(proto_key.into(), json!(value));
+    }
+    Ok(typed("xray.transport.internet.kcp.Config", out))
+}
+
+fn build_stream_settings(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("streamSettings 必须是对象")?;
+    strict_keys(
+        obj,
+        &[
+            "network",
+            "method",
+            "security",
+            "tlsSettings",
+            "realitySettings",
+            "rawSettings",
+            "tcpSettings",
+            "xhttpSettings",
+            "splithttpSettings",
+            "kcpSettings",
+            "grpcSettings",
+            "wsSettings",
+            "httpupgradeSettings",
+            "sockopt",
+            "finalmask",
+            "hysteriaSettings",
+            "masqueSettings",
+            "xdriveSettings",
+            "address",
+            "port",
+        ],
+        "streamSettings",
+    )?;
+    for key in ["sockopt", "finalmask", "address", "port", "hysteriaSettings", "masqueSettings", "xdriveSettings"] {
+        if obj.get(key).map(|v| !v.is_null()).unwrap_or(false) {
+            return Err(format!("streamSettings.{key} 暂未实现"));
+        }
+    }
+    let mut network = obj.get("network").and_then(|v| v.as_str()).map(|s| s.to_string());
+    if let Some(m) = obj.get("method").and_then(|v| v.as_str()) {
+        network = Some(m.to_string());
+    }
+    let proto = match network.as_deref() {
+        None => "tcp".to_string(),
+        Some(x) => match x.to_lowercase().as_str() {
+            "raw" | "tcp" => "tcp".to_string(),
+            "xhttp" | "splithttp" => "splithttp".to_string(),
+            "kcp" | "mkcp" => "mkcp".to_string(),
+            "grpc" => "grpc".to_string(),
+            "ws" | "websocket" => "websocket".to_string(),
+            "httpupgrade" => "httpupgrade".to_string(),
+            other => return Err(format!("Config: unknown transport protocol: {other}")),
+        },
+    };
+    let sec = lower(obj.get("security"));
+    let mut security_type: Option<&str> = None;
+    let mut security = Vec::new();
+    match sec.as_str() {
+        "" | "none" => {}
+        "tls" => {
+            let empty = Value::Object(Map::new());
+            let settings = obj
+                .get("tlsSettings")
+                .filter(|v| !v.is_null())
+                .unwrap_or(&empty);
+            security.push(build_tls_config(settings)?);
+            security_type = Some("xray.transport.internet.tls.Config");
+        }
+        "reality" => {
+            if proto != "tcp" && proto != "splithttp" && proto != "grpc" {
+                return Err("REALITY only supports RAW, XHTTP and gRPC for now.".into());
+            }
+            let settings = obj
+                .get("realitySettings")
+                .filter(|v| !v.is_null())
+                .ok_or("REALITY: Empty \"realitySettings\".")?;
+            security.push(build_reality_config(settings)?);
+            security_type = Some("xray.transport.internet.reality.Config");
+        }
+        "xtls" => return Err("Legacy XTLS 已移除（改用 xtls-rprx-vision with TLS or REALITY）".into()),
+        other => return Err(format!("Unknown security \"{other}\".")),
+    }
+    let mut transports = Vec::new();
+    if let Some(t) = obj
+        .get("rawSettings")
+        .filter(|v| !v.is_null())
+        .or(obj.get("tcpSettings").filter(|v| !v.is_null()))
+    {
+        transports.push(transport_config("tcp", build_tcp_settings(t)?));
+    }
+    if obj
+        .get("xhttpSettings")
+        .map(|v| !v.is_null())
+        .unwrap_or(false)
+        || obj
+            .get("splithttpSettings")
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
+    {
+        return Err("streamSettings.xhttpSettings 暂未实现".into());
+    }
+    if let Some(t) = obj.get("kcpSettings").filter(|v| !v.is_null()) {
+        transports.push(transport_config("mkcp", build_kcp_settings(t)?));
+    }
+    if let Some(t) = obj.get("grpcSettings").filter(|v| !v.is_null()) {
+        transports.push(transport_config("grpc", build_grpc_settings(t)?));
+    }
+    if let Some(t) = obj.get("wsSettings").filter(|v| !v.is_null()) {
+        transports.push(transport_config("websocket", build_ws_settings(t, "wsSettings")?));
+    }
+    if let Some(t) = obj.get("httpupgradeSettings").filter(|v| !v.is_null()) {
+        transports.push(transport_config(
+            "httpupgrade",
+            build_httpupgrade_settings(t)?,
+        ));
+    }
+    let mut out = Map::new();
+    out.insert("protocolName".into(), json!(proto));
+    if !transports.is_empty() {
+        out.insert("transportSettings".into(), Value::Array(transports));
+    }
+    if let Some(ty) = security_type {
+        out.insert("securityType".into(), json!(ty));
+    }
+    if !security.is_empty() {
+        out.insert("securitySettings".into(), Value::Array(security));
+    }
+    Ok(Value::Object(out))
+}
+
 fn build_inbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("inbound 必须是对象")?;
-    strict_keys(obj, &["tag", "listen", "port", "protocol", "settings"], "inbound")?;
+    strict_keys(
+        obj,
+        &["tag", "listen", "port", "protocol", "settings", "streamSettings"],
+        "inbound",
+    )?;
     let protocol = lower(obj.get("protocol"));
     if protocol.is_empty() {
         return Err("inbound 缺少 protocol".into());
@@ -1927,6 +2898,10 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
                 receiver.insert("portList".into(), port.clone());
             }
         }
+    }
+    if let Some(ss) = obj.get("streamSettings").filter(|v| !v.is_null()) {
+        let stream = build_stream_settings(ss)?;
+        receiver.insert("streamSettings".into(), stream);
     }
     let empty = Value::Object(Map::new());
     let settings = obj.get("settings").unwrap_or(&empty);
@@ -1947,10 +2922,19 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
 
 fn build_outbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("outbound 必须是对象")?;
-    strict_keys(obj, &["tag", "protocol", "settings"], "outbound")?;
+    strict_keys(
+        obj,
+        &["tag", "protocol", "settings", "streamSettings"],
+        "outbound",
+    )?;
     let protocol = lower(obj.get("protocol"));
     if protocol.is_empty() {
         return Err("outbound 缺少 protocol".into());
+    }
+    let mut sender = Map::new();
+    if let Some(ss) = obj.get("streamSettings").filter(|v| !v.is_null()) {
+        let stream = build_stream_settings(ss)?;
+        sender.insert("streamSettings".into(), stream);
     }
     let empty = Value::Object(Map::new());
     let settings = obj.get("settings").unwrap_or(&empty);
@@ -1963,7 +2947,7 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
     }
     out.insert(
         "senderSettings".into(),
-        typed_empty("xray.app.proxyman.SenderConfig"),
+        typed("xray.app.proxyman.SenderConfig", sender),
     );
     out.insert("proxySettings".into(), proxy);
     Ok(Value::Object(out))
