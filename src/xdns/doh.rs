@@ -50,6 +50,7 @@ impl DohResolver {
     pub async fn connect(
         url: &str,
         tls: Option<&serde_json::Value>,
+        quic: Option<&serde_json::Value>,
         worker: i32,
     ) -> io::Result<Self> {
         if worker < 1 {
@@ -91,6 +92,11 @@ impl DohResolver {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: tlsConfig: {e}")))?;
         let policy = TlsClientPolicy::from_settings(&settings, Some(&host))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // 官方只在 h3 分支读 `quicConfig`；这里的解析失败在配置期已由 QuicParamsConfig.Build
+        // 拦下，运行期退化为默认参数即可。
+        let quic_params: crate::config::QuicParams = quic
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
         let addr = tokio::net::lookup_host((host.as_str(), port))
             .await?
             .next()
@@ -107,9 +113,10 @@ impl DohResolver {
             let policy = policy.clone();
             let resp_tx = resp_tx.clone();
             let retry_at = retry_at.clone();
+            let quic_params = quic_params.clone();
             tokio::spawn(async move {
                 if h3 {
-                    worker_loop_h3(uri, host, addr, policy, retry_at, resp_tx, rx).await;
+                    worker_loop_h3(uri, host, addr, policy, quic_params, retry_at, resp_tx, rx).await;
                 } else {
                     worker_loop(uri, host, addr, policy, retry_at, resp_tx, rx).await;
                 }
@@ -293,7 +300,7 @@ where
         .ok_or_else(|| io_status("xdns: DoH bad status line"))?;
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
-    let mut retry_after: Option<u64> = None;
+    let mut retry_after: Option<String> = None;
     loop {
         line.clear();
         AsyncBufReadExt::read_line(&mut io, &mut line).await?;
@@ -307,14 +314,14 @@ where
         match k.as_str() {
             "content-length" => content_length = v.parse().ok(),
             "transfer-encoding" if v.to_ascii_lowercase().contains("chunked") => chunked = true,
-            "retry-after" => retry_after = v.parse().ok(),
+            "retry-after" => retry_after = Some(v.to_string()),
             _ => {}
         }
     }
     if status == 429 {
-        if let Some(secs) = retry_after {
+        if let Some(at) = retry_after.as_deref().and_then(retry_after_instant) {
             if let Ok(mut g) = retry_at.lock() {
-                *g = Instant::now() + Duration::from_secs(secs);
+                *g = at;
             }
         }
         return Err(io_status(&format!("xdns: DoH code {status}")));
@@ -377,6 +384,7 @@ async fn worker_loop_h3(
     host: String,
     addr: SocketAddr,
     policy: TlsClientPolicy,
+    quic: crate::config::QuicParams,
     retry_at: Arc<Mutex<Instant>>,
     resp: mpsc::UnboundedSender<Vec<u8>>,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -387,7 +395,7 @@ async fn worker_loop_h3(
             continue;
         }
         if session.is_none() {
-            match dial_h3(&addr, &host, &policy).await {
+            match dial_h3(&addr, &host, &policy, &quic).await {
                 Ok(s) => session = Some(s),
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -412,6 +420,7 @@ async fn dial_h3(
     addr: &SocketAddr,
     host: &str,
     policy: &TlsClientPolicy,
+    quic: &crate::config::QuicParams,
 ) -> io::Result<(H3Send, quinn::Connection, quinn::Endpoint)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -425,7 +434,7 @@ async fn dial_h3(
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: DoH h3 tls: {e}")))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
-    cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
+    cfg.transport_config(Arc::new(h3_transport_config(quic)));
 
     let bind: SocketAddr = if addr.is_ipv6() {
         "[::]:0".parse().expect("v6 bind")
@@ -485,14 +494,14 @@ async fn post_h3(
         http::StatusCode::OK => {}
         other => {
             if other == http::StatusCode::TOO_MANY_REQUESTS {
-                if let Some(secs) = resp
+                if let Some(at) = resp
                     .headers()
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .and_then(retry_after_instant)
                 {
                     if let Ok(mut g) = retry_at.lock() {
-                        *g = Instant::now() + Duration::from_secs(secs);
+                        *g = at;
                     }
                 }
             }
@@ -521,6 +530,138 @@ async fn post_h3(
         }
     }
     Ok(out)
+}
+
+/// 官方 `resolver_doh.go` 的 h3 分支：把 `QuicParams` 映射到 quic-go 的 `quic.Config`。
+/// 这里映射到 quinn 的 `TransportConfig`；`ChromeParrot`/`GSO` 之外的拥塞控制在别处处理。
+fn h3_transport_config(quic: &crate::config::QuicParams) -> quinn::TransportConfig {
+    use quinn::VarInt;
+    let mut tc = quinn::TransportConfig::default();
+    if let Some(v) = quic.init_stream_receive_window.filter(|v| *v > 0) {
+        if let Ok(v) = VarInt::from_u64(v) {
+            tc.stream_receive_window(v);
+        }
+    }
+    if let Some(v) = quic.init_conn_receive_window.filter(|v| *v > 0) {
+        if let Ok(v) = VarInt::from_u64(v) {
+            tc.receive_window(v);
+        }
+    }
+    if let Some(secs) = quic.max_idle_timeout.filter(|v| *v > 0) {
+        if let Ok(t) = quinn::IdleTimeout::try_from(Duration::from_secs(secs as u64)) {
+            tc.max_idle_timeout(Some(t));
+        }
+    }
+    if let Some(secs) = quic.keep_alive_period.filter(|v| *v > 0) {
+        tc.keep_alive_interval(Some(Duration::from_secs(secs as u64)));
+    }
+    if quic.disable_path_mtu_discovery.unwrap_or(false) {
+        tc.mtu_discovery_config(None);
+    }
+    if quic.disable_gso.unwrap_or(false) {
+        tc.enable_segmentation_offload(false);
+    }
+    if let Some(n) = quic.max_incoming_streams.filter(|v| *v >= 8) {
+        if let Ok(v) = VarInt::from_u64(n as u64) {
+            tc.max_concurrent_bidi_streams(v);
+        }
+    }
+    tc
+}
+
+/// 官方 `Retry-After` 解析：先按 `http.ParseTime`（HTTP-date），再退回纯数字秒。
+/// 支持 RFC1123 / RFC850 / ANSIC 三种格式（Go 的 `http.ParseTime` 就是这三种）。
+fn retry_after_instant(value: &str) -> Option<Instant> {
+    let v = value.trim();
+    if let Ok(secs) = v.parse::<u64>() {
+        return Some(Instant::now() + Duration::from_secs(secs));
+    }
+    let secs = parse_http_date_secs(v)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    let delta = secs - now;
+    if delta <= 0 {
+        return Some(Instant::now());
+    }
+    Some(Instant::now() + Duration::from_secs(delta as u64))
+}
+
+/// 只解析 HTTP-date 到「自 1970 起的秒」，覆盖 `http.ParseTime` 的三种格式：
+/// RFC1123（`Mon, 02 Jan 2006 15:04:05 GMT`）、RFC850（`Monday, 02-Jan-06 15:04:05 GMT`）、
+/// ANSIC（`Mon Jan  2 15:04:05 2006`）。
+fn parse_http_date_secs(v: &str) -> Option<i64> {
+    let body = match v.split_once(',') {
+        Some((_, rest)) => rest.trim().to_string(),
+        None => v.trim().to_string(),
+    };
+    let toks: Vec<&str> = body
+        .split_whitespace()
+        .filter(|t| !t.eq_ignore_ascii_case("gmt"))
+        .collect();
+    match toks.len() {
+        // RFC1123：day month year hh:mm:ss
+        4 => build_secs(toks[0], toks[1], toks[2], toks[3]),
+        // ANSIC：weekday month day hh:mm:ss year
+        5 => build_secs(toks[2], toks[1], toks[4], toks[3]),
+        // RFC850：dd-Mon-yy hh:mm:ss
+        2 => {
+            let mut it = toks[0].split('-');
+            let d = it.next()?;
+            let m = it.next()?;
+            let y = it.next()?;
+            build_secs(d, m, y, toks[1])
+        }
+        _ => None,
+    }
+}
+
+fn build_secs(day: &str, month: &str, year: &str, time: &str) -> Option<i64> {
+    let day: i64 = day.trim().trim_start_matches('0').parse().ok().or_else(|| {
+        if day.trim().is_empty() {
+            Some(1)
+        } else {
+            None
+        }
+    })?;
+    let month = match month.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let mut year: i64 = year.trim().parse().ok()?;
+    if year < 100 {
+        // RFC850 两位年份：Go 按 1970+ 规则映射（>=69 为 19xx，否则 20xx）。
+        year += if year >= 69 { 1900 } else { 2000 };
+    }
+    let time = time.trim().trim_end_matches("GMT").trim();
+    let mut parts = time.split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let s: i64 = parts.next().unwrap_or("0").parse().ok()?;
+    Some(days_from_civil(year, month, day) * 86400 + h * 3600 + m * 60 + s)
+}
+
+/// 公历日期 → 自 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil）。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
 }
 
 fn io_status(msg: &str) -> io::Error {
@@ -553,14 +694,14 @@ async fn post(
     match resp.status() {
         http::StatusCode::OK => {}
         http::StatusCode::TOO_MANY_REQUESTS => {
-            if let Some(secs) = resp
+            if let Some(at) = resp
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok())
+                .and_then(retry_after_instant)
             {
                 if let Ok(mut g) = retry_at.lock() {
-                    *g = Instant::now() + Duration::from_secs(secs);
+                    *g = at;
                 }
             }
             return Err(io::Error::new(
@@ -745,6 +886,88 @@ mod tests {
         addr
     }
 
+    #[test]
+    fn retry_after_supports_seconds_and_http_date() {
+        let now = Instant::now();
+        // 纯秒数（官方 strconv.ParseUint 兜底分支）。
+        let at = retry_after_instant("2").unwrap();
+        assert!(at >= now + Duration::from_secs(1));
+        // RFC1123（http.TimeFormat）：未来 60 秒。
+        let future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 60;
+        let (y, m, d) = civil_from_secs(future);
+        let tod = future % 86400;
+        let wday = WEEKDAYS[((future / 86400 + 4) % 7) as usize];
+        let stamp = format!(
+            "{wday}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+            d,
+            MONTHS[(m - 1) as usize],
+            y, tod / 3600, (tod % 3600) / 60, tod % 60
+        );
+        let at = retry_after_instant(&stamp).unwrap();
+        assert!(at >= now + Duration::from_secs(55), "{stamp} -> {at:?}");
+        // 过期时间 → 立即冷却（不 panic、不返回 None）。
+        assert!(retry_after_instant("Wed, 21 Oct 2015 07:28:00 GMT").is_some());
+        // 非法值 → None（官方也一样忽略）。
+        assert!(retry_after_instant("not a date").is_none());
+        // RFC850 / ANSIC 两种格式也要能解析。
+        assert!(retry_after_instant("Wednesday, 21-Oct-15 07:28:00 GMT").is_some());
+        assert!(retry_after_instant("Wed Oct 21 07:28:00 2015").is_some());
+    }
+
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    /// 自 1970 起的秒 → (年, 月, 日)（与 days_from_civil 互逆，够测试造日期）。
+    fn civil_from_secs(secs: i64) -> (i64, i64, i64) {
+        let z = secs / 86400 + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        (if m <= 2 { y + 1 } else { y }, m, d)
+    }
+
+    #[tokio::test]
+    async fn h3_uses_quic_params() {
+        // 官方 h3 分支把 quicConfig 直接塞进 quic.Config；这里验证窗口/超时都能落地且不影响回环。
+        let addr = h3_echo_server().await;
+        let tls = serde_json::json!({"serverName": "localhost", "pinnedPeerCertSha256": H3_PIN});
+        let settings: crate::config::TlsSettings = serde_json::from_value(tls).unwrap();
+        let policy = TlsClientPolicy::from_settings(&settings, Some("localhost")).unwrap();
+        let quic: crate::config::QuicParams = serde_json::from_value(serde_json::json!({
+            "initStreamReceiveWindow": 65536,
+            "maxStreamReceiveWindow": 131072,
+            "initConnectionReceiveWindow": 131072,
+            "maxConnectionReceiveWindow": 262144,
+            "maxIdleTimeout": 10,
+            "keepAlivePeriod": 5,
+            "disablePathMTUDiscovery": true,
+            "maxIncomingStreams": 16,
+        }))
+        .unwrap();
+        let tc = h3_transport_config(&quic);
+        let dbg = format!("{tc:?}");
+        assert!(dbg.contains("stream_receive_window: 65536"), "{dbg}");
+        assert!(dbg.contains("keep_alive_interval: Some(5s)"), "{dbg}");
+        assert!(dbg.contains("mtu_discovery_config: None"), "{dbg}");
+        let (send, _conn, _endpoint) = dial_h3(&addr, "localhost", &policy, &quic).await.unwrap();
+        let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
+        let retry_at = Arc::new(Mutex::new(Instant::now()));
+        let body = post_h3(send, &uri, b"abc", &retry_at).await.unwrap();
+        assert_eq!(body, b"abc");
+    }
+
     #[tokio::test]
     async fn h3_post_round_trips_dns_message() {
         let addr = h3_echo_server().await;
@@ -754,7 +977,8 @@ mod tests {
         });
         let settings: crate::config::TlsSettings = serde_json::from_value(tls).unwrap();
         let policy = TlsClientPolicy::from_settings(&settings, Some("localhost")).unwrap();
-        let (send, _conn, _endpoint) = dial_h3(&addr, "localhost", &policy).await.unwrap();
+        let quic = crate::config::QuicParams::default();
+        let (send, _conn, _endpoint) = dial_h3(&addr, "localhost", &policy, &quic).await.unwrap();
         let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
         let retry_at = Arc::new(Mutex::new(Instant::now()));
         let query = vec![0u8, 1, 2, 3, 4, 5, 6, 7];
@@ -820,23 +1044,23 @@ mod tests {
     #[tokio::test]
     async fn connect_validates_official_preconditions() {
         // 官方 NewDOHResolver：`Worker < 1`、`TlsConfig == nil` 都是先报错。
-        let err = DohResolver::connect("https://127.0.0.1/dns-query", None, 0)
+        let err = DohResolver::connect("https://127.0.0.1/dns-query", None, None, 0)
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "invalid worker");
-        let err = DohResolver::connect("https://127.0.0.1/dns-query", None, 4)
+        let err = DohResolver::connect("https://127.0.0.1/dns-query", None, None, 4)
             .await
             .unwrap_err();
         assert!(err.to_string().starts_with("empty tls config"));
         // `http://` 仍显式拒绝（官方只有 https 才有 TLS/h2/h3）。
         let tls = serde_json::json!({"pinnedPeerCertSha256": H3_PIN});
-        let err = DohResolver::connect("http://127.0.0.1/dns-query", Some(&tls), 4)
+        let err = DohResolver::connect("http://127.0.0.1/dns-query", Some(&tls), None, 4)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("https://"));
         // `nextProtocol == ["h3"]` 现在走 h3（连接懒建，这里只校验不再拒绝）。
         let tls = serde_json::json!({"nextProtocol": ["h3"], "pinnedPeerCertSha256": H3_PIN});
-        assert!(DohResolver::connect("https://127.0.0.1/dns-query", Some(&tls), 4)
+        assert!(DohResolver::connect("https://127.0.0.1/dns-query", Some(&tls), None, 4)
             .await
             .is_ok());
     }
