@@ -1,0 +1,194 @@
+//! 出站 `sendThrough` 的解析与源地址绑定（官方 `infra/conf/xray.go` 的 `ParseSendThough`
+//! + `app/proxyman/outbound/handler.go` 的 `SetOutboundGateway` + `transport/internet/system_dialer.go`）。
+//!
+//! 官方把这个值挂到 `session.Outbound.Gateway`，随后系统拨号器把它当 `LocalAddr`：
+//! - 纯 IP：直接作为本地地址；
+//! - `IP/前缀`：在子网内随机取一个地址（`ParseRandomIP`，含网络地址与广播地址）；
+//! - `origin` / `srcip`：分别取入站的本地地址、客户端源地址（本模块只做解析，运行期由调用方处理）。
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendThrough {
+    /// 固定 IP，或 `IP/前缀` 形式（`prefix` 非空时在子网内随机取地址）。
+    Ip { ip: IpAddr, prefix: Option<u8> },
+    /// 官方 `origin`：用入站的本地地址。
+    Origin,
+    /// 官方 `srcip`：用入站连接的客户端源地址。
+    SrcIp,
+}
+
+/// 官方 `ParseSendThough`：带 `/` 的一律按 CIDR 拆（前缀非法时不报错，交给后续使用）；
+/// 否则按 `net.ParseAddress` 处理，只认 IP 字面量与 `origin` / `srcip`。
+pub fn parse(raw: &str) -> Option<SendThrough> {
+    if let Some((ip, prefix)) = raw.split_once('/') {
+        let ip: IpAddr = ip.trim().parse().ok()?;
+        let prefix: u8 = prefix.trim().parse().ok()?;
+        let bits = if ip.is_ipv4() { 32 } else { 128 };
+        if u32::from(prefix) > bits {
+            return None;
+        }
+        return Some(SendThrough::Ip { ip, prefix: Some(prefix) });
+    }
+    match raw {
+        "origin" => return Some(SendThrough::Origin),
+        "srcip" => return Some(SendThrough::SrcIp),
+        _ => {}
+    }
+    let ip: IpAddr = raw.parse().ok()?;
+    Some(SendThrough::Ip { ip, prefix: None })
+}
+
+impl SendThrough {
+    /// 官方 `SetOutboundGateway` 的 `Gateway`：`origin` / `srcip` 需要入站上下文，
+    /// 这里返回 `None`，由调用方按需补充。
+    pub fn resolve(self) -> Option<IpAddr> {
+        match self {
+            SendThrough::Ip { ip, prefix: None } => Some(ip),
+            SendThrough::Ip { ip, prefix: Some(p) } => Some(random_in_cidr(ip, p)),
+            SendThrough::Origin | SendThrough::SrcIp => None,
+        }
+    }
+}
+
+/// 官方 `ParseRandomIP`：在 `base/prefix` 里随机取一个地址。
+/// 官方是 `network + rand(0..2^(bits-ones))`，等价于「掩码外的位全部随机」。
+pub fn random_in_cidr(base: IpAddr, prefix: u8) -> IpAddr {
+    use rand::Rng as _;
+    let mut rng = rand::thread_rng();
+    match base {
+        IpAddr::V4(v4) => {
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix)) };
+            let net = u32::from(v4) & mask;
+            let rnd: u32 = rng.gen();
+            IpAddr::V4(std::net::Ipv4Addr::from(net | (rnd & !mask)))
+        }
+        IpAddr::V6(v6) => {
+            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(prefix)) };
+            let net = u128::from(v6) & mask;
+            let rnd: u128 = rng.gen();
+            IpAddr::V6(std::net::Ipv6Addr::from(net | (rnd & !mask)))
+        }
+    }
+}
+
+/// 按目标地址族选 wildcard 源地址（官方 UDP 分支在 `src == nil` 时就是这么选的）。
+pub fn wildcard_for(remote: SocketAddr) -> SocketAddr {
+    if remote.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0u16; 8], 0))
+    }
+}
+
+/// TCP 拨号并按 `sendThrough` 绑源地址。`via` 为 `None` 时直接 `connect`，
+/// 保持此前「字符串目标交给系统解析」的行为。
+pub async fn tcp_connect(
+    to: &str,
+    via: Option<IpAddr>,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let Some(via) = via else {
+        return tokio::net::TcpStream::connect(to).await;
+    };
+    let remote = resolve_first(to).await?;
+    let sock = match remote {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    sock.bind(SocketAddr::new(via, 0))?;
+    sock.connect(remote).await
+}
+
+/// 带超时的 TCP 拨号（`sendThrough` 版本），用于直连路径的 10s 限时。
+pub async fn tcp_connect_timeout(
+    to: &str,
+    via: Option<IpAddr>,
+    timeout: Duration,
+) -> std::io::Result<tokio::net::TcpStream> {
+    match tokio::time::timeout(timeout, tcp_connect(to, via)).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("direct: {to} timed out"),
+        )),
+    }
+}
+
+async fn resolve_first(to: &str) -> std::io::Result<SocketAddr> {
+    let mut addrs = tokio::net::lookup_host(to).await?;
+    addrs
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("no address for {to}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ip_cidr_and_special_domains() {
+        assert_eq!(
+            parse("10.0.0.1"),
+            Some(SendThrough::Ip { ip: "10.0.0.1".parse().unwrap(), prefix: None })
+        );
+        assert_eq!(
+            parse("::1"),
+            Some(SendThrough::Ip { ip: "::1".parse().unwrap(), prefix: None })
+        );
+        assert_eq!(parse("origin"), Some(SendThrough::Origin));
+        assert_eq!(parse("srcip"), Some(SendThrough::SrcIp));
+        assert_eq!(parse("example.com"), None);
+        assert_eq!(parse("10.0.0.0/33"), None);
+        assert_eq!(
+            parse("10.0.0.0/24"),
+            Some(SendThrough::Ip { ip: "10.0.0.0".parse().unwrap(), prefix: Some(24) })
+        );
+    }
+
+    #[test]
+    fn cidr_random_stays_inside_subnet() {
+        for _ in 0..200 {
+            let ip = random_in_cidr("192.168.5.0".parse().unwrap(), 24);
+            let s = ip.to_string();
+            assert!(s.starts_with("192.168.5."), "{s}");
+        }
+        let base: IpAddr = "2001:db8::".parse().unwrap();
+        let mask = u128::MAX << (128 - 32);
+        for _ in 0..200 {
+            let ip = random_in_cidr(base, 32);
+            let value = match ip {
+                IpAddr::V6(v6) => u128::from(v6),
+                other => panic!("not v6: {other}"),
+            };
+            let base_value = match base {
+                IpAddr::V6(v6) => u128::from(v6),
+                _ => unreachable!(),
+            };
+            assert_eq!(value & mask, base_value & mask, "{ip}");
+        }
+        assert_eq!(random_in_cidr("10.1.2.3".parse().unwrap(), 32), "10.1.2.3".parse::<IpAddr>().unwrap());
+        assert_eq!(random_in_cidr("::1".parse().unwrap(), 128), "::1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn wildcard_matches_family() {
+        assert!(wildcard_for("1.2.3.4:80".parse().unwrap()).is_ipv4());
+        assert!(wildcard_for("[::1]:80".parse().unwrap()).is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_binds_source_address() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = l.accept().await;
+        });
+        let c = tcp_connect(&addr.to_string(), Some("127.0.0.1".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(c.local_addr().unwrap().ip().to_string(), "127.0.0.1");
+        // 目标族与源地址族不一致时 bind 会失败，与 Go `net.Dialer` 的 LocalAddr 行为一致。
+        assert!(tcp_connect(&addr.to_string(), Some("::1".parse().unwrap())).await.is_err());
+    }
+}
