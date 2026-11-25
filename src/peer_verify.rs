@@ -1,0 +1,322 @@
+//! TLS 客户端校验：官方 26.11.9 的 `pinnedPeerCertSha256`(pcs) / `verifyPeerCertByName`(vcn)
+//! 语义（`transport/internet/tls/config.go` 的 `verifyPeerCert`）。
+//!
+//! 官方在 26.11.9 已删除 `allowInsecure`，配置期直接报迁移错误；pcs 命中叶证书即放行，
+//! 命中链上证书则把它当信任锚，再按 vcn 逐名做 `x509.Verify(DNSName=...)`。
+
+use std::sync::Arc;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
+use sha2::{Digest, Sha256};
+
+/// 官方 `errors.PrintRemovedFeatureError("allowInsecure", ...)` 的完整文案（含包前缀）。
+pub const REMOVED_ALLOW_INSECURE: &str = "common/errors: The feature \"allowInsecure\" has been removed and \
+migrated to \"pinnedPeerCertSha256\"(pcs) and \"verifyPeerCertByName\"(vcn). Please update your config(s) \
+according to release note and documentation.";
+
+/// 复刻 Go `encoding/hex.DecodeString` 的错误文案。
+pub fn decode_hex_go(s: &str) -> Result<Vec<u8>, String> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err("encoding/hex: odd length hex string".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let mut v = 0u8;
+        for b in pair {
+            let d = match *b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                other => {
+                    return Err(format!(
+                        "encoding/hex: invalid byte: U+{:04X} '{}'",
+                        other as u32, other as char
+                    ))
+                }
+            };
+            v = (v << 4) | d;
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// 客户端 TLS 校验策略（配置期解析产物）。
+#[derive(Debug, Clone, Default)]
+pub struct TlsClientPolicy {
+    pub pcs: Vec<[u8; 32]>,
+    pub vcn: Vec<String>,
+    /// 用于「pin 到 CA 但没有 vcn」时需要校验的服务名。
+    pub server_name: String,
+}
+
+impl TlsClientPolicy {
+    /// 官方 `TLSConfig.Build`：allowInsecure 直接拒绝，pcs/vcn 按逗号拆分并 trim。
+    /// 返回的错误串已带包前缀（`common/errors:` / `infra/conf:` / `encoding/hex:`）。
+    pub fn from_settings(
+        ts: &crate::config::TlsSettings,
+        server_name: Option<&str>,
+    ) -> Result<Self, String> {
+        if ts.allow_insecure == Some(true) {
+            return Err(REMOVED_ALLOW_INSECURE.to_string());
+        }
+        let mut pcs = Vec::new();
+        if let Some(raw) = ts.pinned_peer_cert_sha256.as_deref() {
+            for v in raw.split(',') {
+                let t = v.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                // 官方允许 OpenSSL 的冒号分隔写法。
+                let decoded = decode_hex_go(&t.replace(':', ""))?;
+                if decoded.len() != 32 {
+                    return Err(format!(
+                        "infra/conf: incorrect pinnedPeerCertSha256 length: {t}"
+                    ));
+                }
+                pcs.push(<[u8; 32]>::try_from(decoded.as_slice()).unwrap());
+            }
+        }
+        let mut vcn = Vec::new();
+        if let Some(raw) = ts.verify_peer_cert_by_name.as_deref() {
+            for v in raw.split(',') {
+                let t = v.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                vcn.push(t.to_string());
+            }
+        }
+        let server_name = server_name
+            .map(|s| s.to_string())
+            .or_else(|| ts.server_name.clone())
+            .unwrap_or_default();
+        Ok(Self { pcs, vcn, server_name })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pcs.is_empty() && self.vcn.is_empty()
+    }
+
+    pub fn verifier(&self, provider: Arc<CryptoProvider>) -> Arc<dyn ServerCertVerifier> {
+        Arc::new(PeerVerifier {
+            provider,
+            pcs: self.pcs.clone(),
+            vcn: self.vcn.clone(),
+            server_name: self.server_name.clone(),
+        })
+    }
+}
+
+fn sha256_der(der: &CertificateDer<'_>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(der.as_ref());
+    h.finalize().into()
+}
+
+struct PeerVerifier {
+    provider: Arc<CryptoProvider>,
+    pcs: Vec<[u8; 32]>,
+    vcn: Vec<String>,
+    server_name: String,
+}
+
+impl std::fmt::Debug for PeerVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerVerifier")
+            .field("pcs", &self.pcs.len())
+            .field("vcn", &self.vcn)
+            .finish()
+    }
+}
+
+impl PeerVerifier {
+    fn webpki(
+        &self,
+        roots: RootCertStore,
+    ) -> Option<Arc<dyn ServerCertVerifier>> {
+        rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            self.provider.clone(),
+        )
+        .build()
+        .ok()
+        .map(|v| v as Arc<dyn ServerCertVerifier>)
+    }
+}
+
+impl ServerCertVerifier for PeerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let mut pinned_ca: Option<RootCertStore> = None;
+        if !self.pcs.is_empty() {
+            if self.pcs.contains(&sha256_der(end_entity)) {
+                // 官方 foundLeaf：直接放行，后续 vcn 也不再生效。
+                return Ok(ServerCertVerified::assertion());
+            }
+            for c in intermediates {
+                if self.pcs.contains(&sha256_der(c)) {
+                    let mut roots = RootCertStore::empty();
+                    if roots.add(c.clone()).is_ok() {
+                        pinned_ca = Some(roots);
+                    }
+                    break;
+                }
+            }
+            if pinned_ca.is_none() {
+                return Err(TlsError::General(
+                    "peer cert is unrecognized (against pinnedPeerCertSha256)".to_string(),
+                ));
+            }
+        }
+
+        if !self.vcn.is_empty() {
+            let roots = pinned_ca.clone().unwrap_or_else(RootCertStore::empty);
+            if let Some(v) = self.webpki(roots) {
+                for name in &self.vcn {
+                    let Ok(dns) = ServerName::try_from(name.as_str()) else {
+                        continue;
+                    };
+                    if v.verify_server_cert(end_entity, intermediates, &dns, ocsp_response, now)
+                        .is_ok()
+                    {
+                        return Ok(ServerCertVerified::assertion());
+                    }
+                }
+            }
+            return Err(TlsError::General(if pinned_ca.is_some() {
+                "peer cert is invalid (against pinned CA and verifyPeerCertByName)".to_string()
+            } else {
+                "peer cert is invalid (against root CAs and verifyPeerCertByName)".to_string()
+            }));
+        }
+
+        if let Some(roots) = pinned_ca {
+            if self.server_name.is_empty() {
+                return Err(TlsError::General(
+                    "Pinning CA needs a valid ServerName".to_string(),
+                ));
+            }
+            let name = if let Ok(n) = ServerName::try_from(self.server_name.as_str()) {
+                n
+            } else {
+                server_name.to_owned()
+            };
+            if let Some(v) = self.webpki(roots) {
+                if v.verify_server_cert(end_entity, intermediates, &name, ocsp_response, now)
+                    .is_ok()
+                {
+                    return Ok(ServerCertVerified::assertion());
+                }
+            }
+            return Err(TlsError::General(
+                "peer cert is invalid (against pinned CA and serverName)".to_string(),
+            ));
+        }
+
+        // 走到这里说明 pcs/vcn 都为空，调用方不该装这个 verifier。
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TlsSettings;
+
+    fn ts(json: &str) -> TlsSettings {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn allow_insecure_is_rejected_with_official_message() {
+        let err = TlsClientPolicy::from_settings(&ts(r#"{"allowInsecure":true}"#), None).unwrap_err();
+        assert_eq!(err, REMOVED_ALLOW_INSECURE);
+        // 显式 false 不报错（官方只拒 true）。
+        assert!(TlsClientPolicy::from_settings(&ts(r#"{"allowInsecure":false}"#), None).is_ok());
+    }
+
+    #[test]
+    fn pcs_hex_errors_match_go() {
+        assert_eq!(
+            decode_hex_go("zzzz").unwrap_err(),
+            "encoding/hex: invalid byte: U+007A 'z'"
+        );
+        assert_eq!(decode_hex_go("abc").unwrap_err(), "encoding/hex: odd length hex string");
+        let err = TlsClientPolicy::from_settings(&ts(r#"{"pinnedPeerCertSha256":"abcd"}"#), None)
+            .unwrap_err();
+        assert_eq!(err, "infra/conf: incorrect pinnedPeerCertSha256 length: abcd");
+    }
+
+    #[test]
+    fn pcs_accepts_colons_and_lists() {
+        let hex16: Vec<String> = (0u8..16).map(|i| format!("{i:02x}")).collect();
+        let a = format!("{}:{}", hex16.join(":"), hex16.join(":"));
+        let b = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
+        let p = TlsClientPolicy::from_settings(
+            &ts(&format!(r#"{{"pinnedPeerCertSha256":"{a}, {b}"}}"#)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.pcs.len(), 2);
+        assert_eq!(p.pcs[0][0], 0x00);
+        assert_eq!(p.pcs[1][0], 0xff);
+    }
+
+    #[test]
+    fn vcn_splits_and_trims() {
+        let p = TlsClientPolicy::from_settings(
+            &ts(r#"{"verifyPeerCertByName":"example.com, foo.com ,,"}"#),
+            Some("hysteria"),
+        )
+        .unwrap();
+        assert_eq!(p.vcn, vec!["example.com".to_string(), "foo.com".to_string()]);
+        assert!(p.pcs.is_empty());
+        assert!(!p.is_empty());
+        assert_eq!(p.server_name, "hysteria");
+    }
+}

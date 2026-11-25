@@ -578,7 +578,19 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
 }
 
 pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityClient>) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, None, false, &[]).await
+    handshake(stream, sni, reality, None, false, &[], None).await
+}
+
+/// 官方 pcs/vcn 语义（`transport/internet/tls` 的 `verifyPeerCert`）：非空时由
+/// `crate::peer_verify` 统一校验，pcs 命中叶证书即放行、命中链上证书当锚点、vcn 逐名验。
+pub async fn connect_policy(
+    stream: TcpStream,
+    sni: &str,
+    reality: Option<RealityClient>,
+    policy: &crate::peer_verify::TlsClientPolicy,
+    alpn: Vec<String>,
+) -> io::Result<Tls13Stream> {
+    handshake(stream, sni, reality, None, false, &alpn, Some(policy)).await
 }
 
 /// 带 ALPN 的握手：`alpn` 为空时与 `connect` 完全一致（不下发 extension 16）。
@@ -591,7 +603,18 @@ pub async fn connect_with_alpn(
     insecure: bool,
     alpn: Vec<String>,
 ) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, pin, insecure, &alpn).await
+    handshake(stream, sni, reality, pin, insecure, &alpn, None).await
+}
+
+/// 带 ALPN 的 policy 版握手：masque 的 h2 出站用 `alpn = ["h2"]`，证书校验走 pcs/vcn。
+pub async fn connect_with_alpn_policy(
+    stream: TcpStream,
+    sni: &str,
+    reality: Option<RealityClient>,
+    policy: &crate::peer_verify::TlsClientPolicy,
+    alpn: Vec<String>,
+) -> io::Result<Tls13Stream> {
+    handshake(stream, sni, reality, None, false, &alpn, Some(policy)).await
 }
 
 /// `insecure` skips certificate authentication entirely (official `allowInsecure`,
@@ -603,7 +626,7 @@ pub async fn connect_insecure(
     pin: Option<[u8; 32]>,
     insecure: bool,
 ) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, pin, insecure, &[]).await
+    handshake(stream, sni, reality, pin, insecure, &[], None).await
 }
 
 async fn handshake(
@@ -613,6 +636,7 @@ async fn handshake(
     pin: Option<[u8; 32]>,
     insecure: bool,
     alpn: &[String],
+    policy: Option<&crate::peer_verify::TlsClientPolicy>,
 ) -> io::Result<Tls13Stream> {
     let mut insecure = insecure;
     let mut rng = OsRng;
@@ -801,6 +825,7 @@ async fn handshake(
                 let end = (4 + list_len).min(body.len());
                 let mut off = 4;
                 let mut leaf = None;
+                let mut chain: Vec<Vec<u8>> = Vec::new();
                 while off + 3 <= end {
                     let l = ((body[off] as usize) << 16) | ((body[off + 1] as usize) << 8) | body[off + 2] as usize;
                     off += 3;
@@ -809,13 +834,36 @@ async fn handshake(
                     }
                     if leaf.is_none() {
                         leaf = Some(body[off..off + l].to_vec());
+                    } else {
+                        chain.push(body[off..off + l].to_vec());
                     }
                     off += l + 2; // entry extensions
                 }
                 let leaf = leaf.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "reality: empty certificate list")
                 })?;
-                if let Some(want) = pin {
+                if let Some(pol) = policy.filter(|p| !p.is_empty()) {
+                    use rustls::client::danger::ServerCertVerifier as _;
+                    let leaf_der = rustls::pki_types::CertificateDer::from(leaf.clone());
+                    let chain_der: Vec<rustls::pki_types::CertificateDer<'_>> =
+                        chain.iter().cloned().map(rustls::pki_types::CertificateDer::from).collect();
+                    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+                    let name = rustls::pki_types::ServerName::try_from(sni.to_string())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("tls: {e}")))?;
+                    pol.verifier(provider)
+                        .verify_server_cert(
+                            &leaf_der,
+                            &chain_der,
+                            &name,
+                            &[],
+                            rustls::pki_types::UnixTime::now(),
+                        )
+                        .map_err(|e| {
+                            io::Error::new(io::ErrorKind::InvalidData, format!("tls: {e}"))
+                        })?;
+                    reality_cert_key = Some([0u8; 32]);
+                    insecure = true;
+                } else if let Some(want) = pin {
                     // pinnedPeerCertSha256: trust the leaf only if its SPKI-less
                     // DER digest matches. No chain validation, same as upstream.
                     use sha2::Digest as _;
