@@ -20,6 +20,8 @@ use blake2::{
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 
+use crate::mkcp_legacy::MkcpLegacySocket;
+
 const SALT_LEN: usize = 8;
 const KEY_LEN: usize = 32;
 /// 官方 `smPSKMinLen`。
@@ -242,6 +244,8 @@ impl UdpPoller for PlainPoller {
 /// UDP 侧的 `finalmask` 层：包级混淆/编解码，按配置链**正序**（链前 = 内层）逐层包裹。
 #[derive(Clone, Debug)]
 pub enum UdpLayer {
+    /// `mkcp-legacy`：`original`（FNV32a + 长度 + 字异或）或 `aes128gcm`。
+    MkcpLegacy(crate::mkcp_legacy::MkcpLegacy),
     Salamander(SalamanderMask),
     Sudoku(std::sync::Arc<crate::sudoku::SudokuMask>),
     /// `finalmask.udp.header-custom`（`mode: prefix`）的每包加头形态。
@@ -260,6 +264,9 @@ pub fn layers_from_chain(chain: &[crate::config::MaskEntry]) -> Result<Vec<UdpLa
             "sudoku" => out.push(UdpLayer::Sudoku(std::sync::Arc::new(
                 crate::sudoku::SudokuMask::from_settings(entry.settings.as_ref())?,
             ))),
+            "mkcp-legacy" => out.push(UdpLayer::MkcpLegacy(
+                crate::mkcp_legacy::MkcpLegacy::from_settings(entry.settings.as_ref())?,
+            )),
             "header-custom" => out.push(UdpLayer::HeaderCustom(std::sync::Arc::new(
                 crate::hdr_custom_conf::from_udp_settings(entry.settings.as_ref())?,
             ))),
@@ -283,6 +290,7 @@ pub fn wrap_layers(
         sock = match layer {
             UdpLayer::Salamander(mask) => SalamanderSocket::new(sock, mask)?,
             UdpLayer::Sudoku(mask) => SudokuSocket::new(sock, mask)?,
+            UdpLayer::MkcpLegacy(mask) => MkcpLegacySocket::new(sock, mask.clone())?,
             UdpLayer::HeaderCustom(cfg) => match cfg.mode {
                 crate::hdr_custom_conf::UdpMode::Prefix => HeaderCustomSocket::new(sock, cfg.clone(), is_client)?,
                 crate::hdr_custom_conf::UdpMode::Standalone => {

@@ -12,6 +12,7 @@ mod socks;
 mod sudoku;
 mod sudoku_stream;
 mod hdr_custom;
+mod mkcp_legacy;
 mod hdr_custom_conf;
 mod xmc_conf;
 mod xmc_crypto;
@@ -762,7 +763,7 @@ const UDP_MASK_KINDS: &[&str] = &[
     "realm",
     "udphop",
 ];
-const SUPPORTED_MASK_KINDS: &[&str] = &["filter", "header-custom", "sudoku", "udphop", "salamander"];
+const SUPPORTED_MASK_KINDS: &[&str] = &["filter", "header-custom", "mkcp-legacy", "sudoku", "udphop", "salamander"];
 
 /// `finalmask` 分级校验：官方 schema 里认识的类型 → 逐条编译；rxray 未实现的类型显式拒绝；
 /// 官方也不认识的类型按 loader 文案报 `unknown config id`。
@@ -899,6 +900,14 @@ fn validate_mask_chain(
                 })?;
                 continue;
             }
+        }
+        if entry.kind == "mkcp-legacy" {
+            // 官方 `MkcpLegacy.Build`：`header` 空时按 `value` 选 original / aes128gcm，
+            // `header` 不是六种之一时报 `invalid header <原文>`。
+            crate::mkcp_legacy::MkcpLegacy::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type mkcp-legacy > infra/conf: {e}")
+            })?;
+            continue;
         }
         if entry.kind == "header-custom" {
             // 官方 `HeaderCustomTCP.Build` / `HeaderCustomUDP.Build` 在 `-test` 期就会校验
@@ -7224,7 +7233,7 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
                 "infra/conf: failed to build outbound config with tag direct > \
 infra/conf: failed to build stream settings for outbound detour > \
 infra/conf: failed to build mask with type xdns > \
-finalmask xdns is not implemented (rxray supports: filter,header-custom,sudoku,udphop,salamander)",
+finalmask xdns is not implemented (rxray supports: filter,header-custom,mkcp-legacy,sudoku,udphop,salamander)",
             ),
             (
                 "masque-warp",
