@@ -970,7 +970,7 @@ pub struct WsSettings {
     pub headers: std::collections::HashMap<String, String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct RealitySettings {
     #[serde(rename = "serverName")]
     pub server_name: Option<String>,
@@ -978,6 +978,14 @@ pub struct RealitySettings {
     pub public_key: Option<String>,
     #[serde(rename = "shortId")]
     pub short_id: Option<String>,
+    /// 客户端分支：官方把 `password` 当作 `publicKey` 的别名。
+    #[serde(default)]
+    pub password: Option<String>,
+    /// 客户端分支：不设时官方补 `"/"`，非 `/` 开头报 `invalid "spiderX"`。
+    #[serde(default, rename = "spiderX")]
+    pub spider_x: Option<String>,
+    #[serde(default, rename = "mldsa65Verify")]
+    pub mldsa65_verify: Option<String>,
     #[allow(dead_code)]
     pub fingerprint: Option<String>,
     // --- server side ---
@@ -990,6 +998,19 @@ pub struct RealitySettings {
     pub short_ids: Vec<String>,
     #[serde(rename = "maxTimeDiff", default)]
     pub max_time_diff: u64,
+    /// `xver` 官方是 `byte`；这里保留原始 JSON 值，尺寸错误交给校验阶段报官方文案。
+    #[serde(default)]
+    pub xver: Option<serde_json::Value>,
+    #[serde(default, rename = "minClientVer")]
+    pub min_client_ver: Option<String>,
+    #[serde(default, rename = "maxClientVer")]
+    pub max_client_ver: Option<String>,
+    #[serde(default, rename = "mldsa65Seed")]
+    pub mldsa65_seed: Option<String>,
+    #[serde(default, rename = "limitFallbackUpload")]
+    pub limit_fallback_upload: Option<serde_json::Value>,
+    #[serde(default, rename = "limitFallbackDownload")]
+    pub limit_fallback_download: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
