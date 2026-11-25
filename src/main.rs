@@ -51,6 +51,7 @@ mod udp;
 mod xpadding;
 mod sockopt;
 mod finalrule;
+mod maskfilter;
 mod http2;
 mod http3;
 mod grpc;
@@ -610,6 +611,73 @@ fn validate_fallbacks(fallbacks: &[config::Fallback]) -> Result<(), String> {
     Ok(())
 }
 
+/// 官方 `tcpmaskLoader` / `udpmaskLoader` 注册的类型表（`infra/conf/transport_finalmask.go`）。
+const TCP_MASK_KINDS: &[&str] = &["filter", "header-custom", "fragment", "sudoku", "xmc"];
+const UDP_MASK_KINDS: &[&str] = &[
+    "filter",
+    "header-custom",
+    "mkcp-legacy",
+    "noise",
+    "salamander",
+    "sudoku",
+    "xdns",
+    "xicmp",
+    "realm",
+    "udphop",
+];
+const SUPPORTED_MASK_KINDS: &[&str] = &["filter"];
+
+/// `finalmask` 分级校验：官方 schema 里认识的类型 → 逐条编译；rxray 未实现的类型显式拒绝；
+/// 官方也不认识的类型按 loader 文案报 `unknown config id`。
+fn validate_finalmask(mask_prefix: &str, fm: &config::FinalMaskSettings) -> Result<(), String> {
+    validate_mask_chain(mask_prefix, &fm.tcp, TCP_MASK_KINDS)?;
+    validate_mask_chain(mask_prefix, &fm.udp, UDP_MASK_KINDS)?;
+    if fm.quic_params.is_some() {
+        return Err(format!(
+            "{mask_prefix} > finalmask.quicParams is not implemented (rxray supports: none)"
+        ));
+    }
+    Ok(())
+}
+
+/// 单条 mask 链（tcp 或 udp）的分级校验。
+fn validate_mask_chain(
+    mask_prefix: &str,
+    chain: &[config::MaskEntry],
+    known: &[&str],
+) -> Result<(), String> {
+    let mut seen_filter = false;
+    for entry in chain {
+        if !known.contains(&entry.kind.as_str()) {
+            return Err(format!(
+                "{mask_prefix} > infra/conf: failed to build mask with type {} > infra/conf: unknown config id: {}",
+                entry.kind, entry.kind
+            ));
+        }
+        if entry.kind == "filter" {
+            if seen_filter {
+                return Err(format!(
+                    "{mask_prefix} > finalmask: multiple filter entries in one chain are not implemented (rxray supports one)"
+                ));
+            }
+            seen_filter = true;
+            // 官方客户端侧 filter 也走 Build（只是运行期不生效），这里同样校验。
+            maskfilter::MaskFilter::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type filter > infra/conf: {e}")
+            })?;
+            continue;
+        }
+        return Err(format!(
+            "{mask_prefix} > infra/conf: failed to build mask with type {} > \
+finalmask {} is not implemented (rxray supports: {})",
+            entry.kind,
+            entry.kind,
+            SUPPORTED_MASK_KINDS.join(",")
+        ));
+    }
+    Ok(())
+}
+
 fn validate_config(cfg: &Config) -> Result<(), String> {
     // 官方 `-test` 允许「只有出站」的配置（构建完出站就报 Configuration OK），
     // 所以这里不再要求至少一个入站；`run` 阶段另有检查。
@@ -776,19 +844,12 @@ documentation before removal."
     }
     // streamSettings 里「已解析但没实现」的项必须显式拒绝：静默忽略等于
     // 配置声称加了伪装/分流，实际以裸协议上线。
-    let mut check_stream = |who: &str, ss: &config::StreamSettings| -> Result<(), String> {
+    let mut check_stream = |who: &str,
+                            mask_prefix: &str,
+                            ss: &config::StreamSettings|
+     -> Result<(), String> {
         if let Some(fm) = ss.finalmask.as_ref() {
-            let mut kinds: Vec<&str> = fm.tcp.iter().map(|m| m.kind.as_str()).collect();
-            kinds.extend(fm.udp.iter().map(|m| m.kind.as_str()));
-            if !kinds.is_empty() {
-                return Err(format!(
-                    "{who}: finalmask [{}] is not implemented (rxray supports none yet)",
-                    kinds.join(",")
-                ));
-            }
-            if fm.quic_params.is_some() {
-                return Err(format!("{who}: finalmask.quicParams is not implemented"));
-            }
+            validate_finalmask(mask_prefix, fm)?;
         }
         if let Some(tcp) = ss.tcp_settings.as_ref() {
             if let Some(h) = tcp.header.as_ref() {
@@ -807,13 +868,55 @@ documentation before removal."
     for i in &cfg.inbounds {
         if let Some(ss) = i.stream_settings.as_ref() {
             let who = format!("inbound {}", i.tag.clone().unwrap_or_else(|| i.protocol.clone()));
-            check_stream(&who, ss)?;
+            let mask_prefix = format!(
+                "infra/conf: failed to build inbound config with tag {}",
+                i.tag.clone().unwrap_or_default()
+            );
+            check_stream(&who, &mask_prefix, ss)?;
+            // `filter` 是入站监听层过滤器：本批只接线了 vless/vmess/trojan 的 TCP 系传输
+            // （`run_server` / `run_trojan_server` 的 accept 钩子）。其余协议或 UDP 系传输
+            // 配了 filter 也不会有任何效果，必须显式拒绝而不是静默忽略。
+            let has_filter = ss
+                .finalmask
+                .as_ref()
+                .map(|fm| {
+                    fm.tcp
+                        .iter()
+                        .chain(fm.udp.iter())
+                        .any(|e| e.kind == "filter")
+                })
+                .unwrap_or(false);
+            if has_filter {
+                let net = ss.network.clone().unwrap_or_else(|| "tcp".into());
+                let tcp_family = matches!(
+                    net.as_str(),
+                    "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp"
+                );
+                let h3 = net == "xhttp"
+                    && ss
+                        .tls_settings
+                        .as_ref()
+                        .map(|t| t.alpn.iter().any(|a| a == "h3"))
+                        .unwrap_or(false);
+                let protocol_ok = matches!(i.protocol.as_str(), "vless" | "vmess" | "trojan");
+                if !protocol_ok || !tcp_family || h3 {
+                    return Err(format!(
+                        "{mask_prefix} > finalmask filter is not implemented for inbound {} (rxray supports vless/vmess/trojan over tcp/ws/httpupgrade/grpc/h2/http/xhttp)",
+                        i.tag.clone().unwrap_or_else(|| i.protocol.clone())
+                    ));
+                }
+            }
         }
     }
     for o in &cfg.outbounds {
         if let Some(ss) = o.stream_settings.as_ref() {
             let who = format!("outbound {}", o.tag.clone().unwrap_or_else(|| o.protocol.clone()));
-            check_stream(&who, ss)?;
+            let mask_prefix = format!(
+                "infra/conf: failed to build outbound config with tag {} > \
+infra/conf: failed to build stream settings for outbound detour",
+                o.tag.clone().unwrap_or_default()
+            );
+            check_stream(&who, &mask_prefix, ss)?;
         }
     }
 
@@ -2233,6 +2336,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
         inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
         inbound.port
     );
+    let mask = maskfilter::from_inbound(inbound, true)?;
     let listener = TcpListener::bind(&listen)
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
@@ -2244,7 +2348,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
         .and_then(|s| s.accept_proxy_protocol)
         .unwrap_or(false);
     loop {
-        let (mut socket, peer) = match listener.accept().await {
+        let (mut socket, peer) = match maskfilter::accept_checked(&listener, mask.as_ref()).await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("rxray: trojan accept error: {e}");
@@ -2605,6 +2709,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .map_err(|e| format!("kcp serve {listen}: {e}"));
     }
 
+    let mask = maskfilter::from_inbound(inbound, true)?;
     let listener = TcpListener::bind(&listen)
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
@@ -2618,7 +2723,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .unwrap_or(false);
 
     loop {
-        let (mut socket, peer) = match listener.accept().await {
+        let (mut socket, peer) = match maskfilter::accept_checked(&listener, mask.as_ref()).await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("rxray: accept error: {e}");
