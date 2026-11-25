@@ -11,6 +11,8 @@ mod confpb;
 mod socks;
 mod sudoku;
 mod sudoku_stream;
+mod hdr_custom;
+mod hdr_custom_conf;
 mod xmc_conf;
 mod xmc_crypto;
 mod xmc_padding;
@@ -818,7 +820,24 @@ async fn wrap_tcp_mask_chain(
                     .map_err(|e| format!("minecraft finalmask: {e}"))?;
                 base = Transport::Xmc(conn);
             }
-            // filter/header-custom 等不是流包装（配置期已各自校验），其余项由
+            "header-custom" => {
+                let cfg = hdr_custom_conf::from_settings(entry.settings.as_ref())?;
+                // 官方在首次 Write 时才跑 clients/servers 序列（握手完才放行业务字节）；
+                // 这里在建立连接时提前完成，效果等价且能立即暴露不匹配。
+                let mut ctx = hdr_custom::Ctx::new();
+                let remote = format!("{host}:{port}").parse::<std::net::SocketAddr>().ok();
+                let key = hdr_custom::state_key(None, remote);
+                // 官方 `stateStore`：同一对地址 5 秒内抓到的变量会喂给下一次握手。
+                if let Some(vars) = hdr_custom::state_get(&key) {
+                    ctx.vars.extend(vars);
+                }
+                hdr_custom::load_metadata(&mut ctx, None, remote);
+                hdr_custom::client_handshake(&mut base, &cfg, &mut ctx)
+                    .await
+                    .map_err(|e| format!("header-custom finalmask: {e}"))?;
+                hdr_custom::state_set(&key, ctx.vars);
+            }
+            // filter 等不是流包装（配置期已各自校验），其余项由
             // `validate_mask_chain` 拦住。
             _ => {}
         }
@@ -877,6 +896,16 @@ fn validate_mask_chain(
                 // 官方 `XMC.Build` 的错误**不带** `infra/conf: ` 前缀（与 filter/fragment 不同）。
                 xmc_conf::from_settings(entry.settings.as_ref()).map_err(|e| {
                     format!("{mask_prefix} > infra/conf: failed to build mask with type xmc > {e}")
+                })?;
+                continue;
+            }
+        }
+        if entry.kind == "header-custom" {
+            // 官方 `HeaderCustomTCP.Build` / `HeaderCustomUDP.Build` 在 `-test` 期就会校验
+            // 变量名、种类唯一、randRange、packet 编码与 transform 树。
+            if !is_udp {
+                hdr_custom_conf::from_settings(entry.settings.as_ref()).map_err(|e| {
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type header-custom > infra/conf: {e}")
                 })?;
                 continue;
             }
