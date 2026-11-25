@@ -5,14 +5,16 @@
 //!   「字异或」（`x[i] ^= x[i-4]`，长度补到 4 的倍数后再截回）；
 //! - `header: ""` + 有 `value` → `aes128gcm`：`sha256(value)[..16]` 当 AES-128-GCM 密钥，
 //!   每包 `[nonce(12)][sealed]`；
-//! - `header:` 六种之一（`dns`/`dtls`/`srtp`/`utp`/`wechat`/`wireguard`）→ 固定头部模板，
-//!   本批未实现（见 `KNOWN-DIFF` #34），配置期仍按官方文案校验 `header` 名称。
+//! - `header:` 六种之一（`dns`/`dtls`/`srtp`/`utp`/`wechat`/`wireguard`，`strings.ToLower` 后比较）
+//!   → `mkcp/header` 的固定头部模板：`dns` 用 `value` 当域名（空则 `www.baidu.com`）拼一个
+//!   标准 A 查询，首个 2 字节事务 ID 每包随机；`dtls`/`srtp`/`wechat` 带递增计数器
+//!   （`dtls` 的 `length` 还会 `+=17`、超过 100 减 50）；`utp`/`wireguard` 是恒定 4 字节。
 
 use std::{
     fmt, io,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -35,12 +37,242 @@ pub const GCM_SIZE: usize = GCM_NONCE_LEN;
 /// 官方 `header` 允许的取值（`strings.ToLower` 后比较）。
 pub const HEADER_KINDS: [&str; 6] = ["dns", "dtls", "srtp", "utp", "wechat", "wireguard"];
 
+/// 官方 `header.Config` 的 `ID` 枚举（顺序与 `header.HeaderID` 一致）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderKind {
+    Dns,
+    Dtls,
+    Srtp,
+    Utp,
+    Wechat,
+    Wireguard,
+}
+
+impl HeaderKind {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "dns" => Self::Dns,
+            "dtls" => Self::Dtls,
+            "srtp" => Self::Srtp,
+            "utp" => Self::Utp,
+            "wechat" => Self::Wechat,
+            "wireguard" => Self::Wireguard,
+            _ => return None,
+        })
+    }
+
+    /// 官方 `Size()`：`dns` 是模板长度（随域名变化），其余固定。
+    pub fn size(&self, dns_len: usize) -> usize {
+        match self {
+            Self::Dns => dns_len,
+            Self::Dtls => 1 + 2 + 2 + 6 + 2,
+            Self::Srtp | Self::Utp | Self::Wireguard => 4,
+            Self::Wechat => 13,
+        }
+    }
+}
+
+/// 官方 `header` 的可变状态（`dtls` 的 epoch/length/sequence、`srtp` 的 number、
+/// `wechat` 的 sn）。Go 侧是单 goroutine 读写，这里用 `Mutex` 串起来。
+#[derive(Debug, Default)]
+struct HeaderState {
+    epoch: u16,
+    length: u16,
+    sequence: u32,
+    srtp_header: u16,
+    srtp_number: u16,
+    utp_header: u8,
+    utp_extension: u8,
+    utp_connection_id: u16,
+    wechat_sn: u32,
+}
+
+/// 一种固定头部掩码：`seal` 时把头部写到包首，`open` 时按固定长度剥掉（不校验内容）。
+#[derive(Debug)]
+pub struct HeaderMask {
+    kind: HeaderKind,
+    domain: String,
+    /// `dns` 的报文头模板，**运行期**才构造（官方 `header.NewConnClient` 也是运行期才
+    /// `NewHeaderDNS`，所以配置期非法域名在官方 `-test` 里是放行的）。
+    dns_header: Mutex<Option<Vec<u8>>>,
+    state: Mutex<HeaderState>,
+}
+
+impl HeaderMask {
+    pub fn new(kind: HeaderKind, domain: String) -> Self {
+        Self {
+            kind,
+            domain,
+            dns_header: Mutex::new(None),
+            state: Mutex::new(HeaderState::default()),
+        }
+    }
+
+    pub fn kind(&self) -> HeaderKind {
+        self.kind
+    }
+
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// 运行期准备（等价官方 `NewConnClient` 里的 `NewHeaderDNS`）。
+    pub fn prepare(&self) -> Result<(), String> {
+        if self.kind != HeaderKind::Dns {
+            return Ok(());
+        }
+        let mut slot = self.dns_header.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(dns_header(&self.domain)?);
+        }
+        Ok(())
+    }
+
+    /// 官方 `Size()`。
+    pub fn size(&self) -> usize {
+        match self.kind {
+            HeaderKind::Dns => self
+                .dns_header
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|v| v.len())
+                .unwrap_or(0),
+            other => other.size(0),
+        }
+    }
+
+    /// 官方 `Serialize(b []byte)`：只写头部占用的前 `Size()` 字节。
+    fn serialize(&self, b: &mut [u8]) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match self.kind {
+            HeaderKind::Dns => {
+                let guard = self.dns_header.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(tpl) = guard.as_ref() else { return };
+                b[..tpl.len()].copy_from_slice(tpl);
+                drop(guard);
+                // 官方 `dice.RollUint16()`：每包换一个事务 ID。
+                b[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
+            }
+            HeaderKind::Dtls => {
+                b[0] = 23;
+                b[1] = 254;
+                b[2] = 253;
+                b[3] = (st.epoch >> 8) as u8;
+                b[4] = st.epoch as u8;
+                b[5] = 0;
+                b[6] = 0;
+                b[7] = (st.sequence >> 24) as u8;
+                b[8] = (st.sequence >> 16) as u8;
+                b[9] = (st.sequence >> 8) as u8;
+                b[10] = st.sequence as u8;
+                st.sequence = st.sequence.wrapping_add(1);
+                b[11] = (st.length >> 8) as u8;
+                b[12] = st.length as u8;
+                st.length = st.length.wrapping_add(17);
+                if st.length > 100 {
+                    st.length -= 50;
+                }
+            }
+            HeaderKind::Srtp => {
+                st.srtp_number = st.srtp_number.wrapping_add(1);
+                b[..2].copy_from_slice(&st.srtp_header.to_be_bytes());
+                b[2..4].copy_from_slice(&st.srtp_number.to_be_bytes());
+            }
+            HeaderKind::Utp => {
+                b[..2].copy_from_slice(&st.utp_connection_id.to_be_bytes());
+                b[2] = st.utp_header;
+                b[3] = st.utp_extension;
+            }
+            HeaderKind::Wechat => {
+                st.wechat_sn = st.wechat_sn.wrapping_add(1);
+                b[0] = 0xa1;
+                b[1] = 0x08;
+                b[2..6].copy_from_slice(&st.wechat_sn.to_be_bytes());
+                b[6] = 0x00;
+                b[7] = 0x10;
+                b[8] = 0x11;
+                b[9] = 0x18;
+                b[10] = 0x30;
+                b[11] = 0x22;
+                b[12] = 0x30;
+            }
+            HeaderKind::Wireguard => {
+                b[0] = 0x04;
+                b[1] = 0x00;
+                b[2] = 0x00;
+                b[3] = 0x00;
+            }
+        }
+    }
+}
+
+/// 官方 `header/header_dns.go` 的 `NewHeaderDNS`：标准查询报文头 + A/IN 问题段。
+pub fn dns_header(domain: &str) -> Result<Vec<u8>, String> {
+    let mut header = Vec::with_capacity(0x100);
+    header.extend_from_slice(&0x0000u16.to_be_bytes()); // Transaction ID
+    header.extend_from_slice(&0x0100u16.to_be_bytes()); // Flags: Standard query
+    header.extend_from_slice(&0x0001u16.to_be_bytes()); // Questions
+    header.extend_from_slice(&0x0000u16.to_be_bytes()); // Answer RRs
+    header.extend_from_slice(&0x0000u16.to_be_bytes()); // Authority RRs
+    header.extend_from_slice(&0x0000u16.to_be_bytes()); // Additional RRs
+    let mut buf = vec![0u8; 0x100];
+    let off = pack_domain_name(&format!("{domain}."), &mut buf)?;
+    header.extend_from_slice(&buf[..off]);
+    header.extend_from_slice(&0x0001u16.to_be_bytes()); // Type: A
+    header.extend_from_slice(&0x0001u16.to_be_bytes()); // Class: IN
+    Ok(header)
+}
+
+/// 官方 `packDomainName`（`header/header_dns.go`）：把点分域名写成 DNS 计数标签串。
+/// 反斜杠转义（`\.`）按官方实现的做法「删掉反斜杠字节后继续往下扫」。
+fn pack_domain_name(s: &str, msg: &mut [u8]) -> Result<usize, String> {
+    let mut buf: Vec<u8> = s.as_bytes().to_vec();
+    let mut ls = buf.len();
+    let mut off = 0usize;
+    let mut begin = 0usize;
+    let mut i = 0usize;
+    while i < ls {
+        let c = buf[i];
+        match c {
+            b'\\' => {
+                if off + 1 > msg.len() {
+                    return Err("buffer size too small".to_string());
+                }
+                buf.remove(i);
+                ls -= 1;
+            }
+            b'.' => {
+                let label_len = i - begin;
+                if label_len >= 1 << 6 {
+                    return Err("bad rdata".to_string());
+                }
+                if off + 1 + label_len > msg.len() {
+                    return Err("buffer size too small".to_string());
+                }
+                msg[off] = label_len as u8;
+                msg[off + 1..off + 1 + label_len].copy_from_slice(&buf[begin..i]);
+                off += 1 + label_len;
+                begin = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if off < msg.len() {
+        msg[off] = 0;
+    }
+    Ok(off + 1)
+}
+
 #[derive(Clone)]
 pub enum MkcpLegacy {
     /// `[FNV32a][len][payload]` + 字异或。
     Original,
     /// `sha256(password)[..16]` 派生的 AES-128-GCM。
     Aes128Gcm(Box<Aes128Gcm>),
+    /// 六种固定头部之一（`mkcp/header`）。内部计数器可变，故用 `Arc` 共享。
+    Header(Arc<HeaderMask>),
 }
 
 impl fmt::Debug for MkcpLegacy {
@@ -48,6 +280,7 @@ impl fmt::Debug for MkcpLegacy {
         match self {
             Self::Original => f.write_str("Original"),
             Self::Aes128Gcm(_) => f.write_str("Aes128Gcm"),
+            Self::Header(h) => write!(f, "Header({:?})", h.kind),
         }
     }
 }
@@ -74,12 +307,19 @@ impl MkcpLegacy {
             return Ok(Self::Aes128Gcm(Box::new(key)));
         }
         // 官方 `invalid header <原文>`（`errors.New("invalid header ", c.Header)`）。
-        if !HEADER_KINDS.contains(&header.to_ascii_lowercase().as_str()) {
+        let Some(kind) = HeaderKind::from_name(header) else {
             return Err(format!("invalid header {header}"));
-        }
-        Err(format!(
-            "mkcp-legacy header {header} is not implemented (rxray supports original and aes128gcm)"
-        ))
+        };
+        // 官方 `Build` 对 `dns` 只把 `value` 当域名（空则 `www.baidu.com`）塞进 `header.Config`，
+        // 真正的报文头在运行期 `NewConnClient` 才拼（非法域名因此 `-test` 放行）。
+        let domain = if kind == HeaderKind::Dns && !value.is_empty() {
+            value.to_string()
+        } else if kind == HeaderKind::Dns {
+            "www.baidu.com".to_string()
+        } else {
+            String::new()
+        };
+        Ok(Self::Header(Arc::new(HeaderMask::new(kind, domain))))
     }
 
     /// 发送：拼出线上字节（不含任何预留空间）。
@@ -96,6 +336,12 @@ impl MkcpLegacy {
                 out.extend_from_slice(&sealed);
                 out
             }
+            Self::Header(h) => {
+                let mut out = vec![0u8; h.size()];
+                h.serialize(&mut out);
+                out.extend_from_slice(plain);
+                out
+            }
         }
     }
 
@@ -110,6 +356,14 @@ impl MkcpLegacy {
                 let (nonce, sealed) = wire.split_at(GCM_NONCE_LEN);
                 let nonce = aes_gcm::Nonce::from_slice(nonce);
                 key.decrypt(nonce, sealed).ok()
+            }
+            // 官方 `headerConn.ReadFrom`：只按 `Size()` 剥头，不校验内容。
+            Self::Header(h) => {
+                let size = h.size();
+                if wire.len() <= size {
+                    return None;
+                }
+                Some(wire[size..].to_vec())
             }
         }
     }
@@ -193,6 +447,10 @@ impl fmt::Debug for MkcpLegacySocket {
 
 impl MkcpLegacySocket {
     pub fn new(inner: Arc<dyn AsyncUdpSocket>, mask: MkcpLegacy) -> io::Result<Arc<Self>> {
+        // 官方 `NewConnClient` 在 Wrap 阶段拼 dns 报文头，非法域名此时才会失败。
+        if let MkcpLegacy::Header(h) = &mask {
+            h.prepare().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        }
         Ok(Arc::new(Self { inner, mask }))
     }
 }
@@ -321,8 +579,119 @@ mod tests {
             MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"bogus"}))).unwrap_err(),
             "invalid header bogus"
         );
-        // 合法的 header 名称：本批未实现，错误里点名两条已实现的路径。
-        let err = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"DNS"}))).unwrap_err();
-        assert!(err.starts_with("mkcp-legacy header DNS is not implemented"), "{err}");
+        // 合法 header 名称（大小写不敏感）→ 对应固定头部模板。
+        for (name, kind) in [
+            ("dns", HeaderKind::Dns),
+            ("DTLS", HeaderKind::Dtls),
+            ("srtp", HeaderKind::Srtp),
+            ("utp", HeaderKind::Utp),
+            ("wechat", HeaderKind::Wechat),
+            ("WireGuard", HeaderKind::Wireguard),
+        ] {
+            match MkcpLegacy::from_settings(Some(&serde_json::json!({"header": name}))).unwrap() {
+                MkcpLegacy::Header(h) => assert_eq!(h.kind(), kind),
+                other => panic!("{name} 选中了 {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn header_sizes_and_templates() {
+        // 官方 `Size()` 与六个模板的固定字节。
+        for (name, size) in [("dtls", 13usize), ("srtp", 4), ("utp", 4), ("wechat", 13), ("wireguard", 4)] {
+            let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header": name}))).unwrap();
+            let MkcpLegacy::Header(h) = &m else { panic!("{name}") };
+            assert_eq!(h.size(), size, "{name}");
+        }
+        // wireguard / utp 恒定，srtp 的 number 从 1 起，wechat 的 sn 从 1 起。
+        let wg = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"wireguard"}))).unwrap();
+        assert_eq!(wg.seal(b"x"), [0x04, 0, 0, 0, b'x']);
+        let utp = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"utp"}))).unwrap();
+        assert_eq!(utp.seal(b"x"), [0, 0, 0, 0, b'x']);
+        let srtp = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"srtp"}))).unwrap();
+        assert_eq!(srtp.seal(b"x"), [0, 0, 0, 1, b'x']);
+        assert_eq!(srtp.seal(b"y"), [0, 0, 0, 2, b'y']);
+        let wc = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"wechat"}))).unwrap();
+        let wire = wc.seal(b"x");
+        assert_eq!(&wire[..2], &[0xa1, 0x08]);
+        assert_eq!(&wire[2..6], &[0, 0, 0, 1]);
+        assert_eq!(&wire[6..13], &[0x00, 0x10, 0x11, 0x18, 0x30, 0x22, 0x30]);
+        assert_eq!(wire[13], b'x');
+        // dtls 的 sequence 递增、length 从 0 起 +17，超过 100 后减 50。
+        let dtls = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dtls"}))).unwrap();
+        let a = dtls.seal(b"x");
+        assert_eq!(&a[..3], &[23, 254, 253]);
+        assert_eq!(&a[3..5], &[0, 0]);
+        assert_eq!(&a[5..7], &[0, 0]);
+        assert_eq!(&a[7..11], &[0, 0, 0, 0]);
+        assert_eq!(&a[11..13], &[0, 0]);
+        let b = dtls.seal(b"x");
+        assert_eq!(&b[7..11], &[0, 0, 0, 1]);
+        assert_eq!(u16::from_be_bytes([b[11], b[12]]), 17);
+    }
+
+    #[test]
+    fn header_dns_matches_official_layout() {
+        // `www.baidu.com` → 15 字节问题段 + 12 字节报文头 + 4 字节类型/类 = 31
+        let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns"}))).unwrap();
+        let MkcpLegacy::Header(h) = &m else { panic!("dns") };
+        h.prepare().expect("dns prepare");
+        assert_eq!(h.size(), 31);
+        let wire = m.seal(b"x");
+        assert_eq!(&wire[2..4], &[0x01, 0x00]);
+        assert_eq!(&wire[4..12], &[0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&wire[12..16], &[3, b'w', b'w', b'w']);
+        assert_eq!(&wire[16..22], &[5, b'b', b'a', b'i', b'd', b'u']);
+        assert_eq!(&wire[22..26], &[3, b'c', b'o', b'm']);
+        assert_eq!(wire[26], 0);
+        assert_eq!(&wire[27..31], &[0, 1, 0, 1]);
+        assert_eq!(wire[31], b'x');
+        // 事务 ID 每包随机：多包采样不应全部相同。
+        let ids: Vec<[u8; 2]> = (0..8)
+            .map(|_| {
+                let w = m.seal(b"x");
+                [w[0], w[1]]
+            })
+            .collect();
+        assert!(ids.windows(2).any(|w| w[0] != w[1]), "事务 ID 应随机变化");
+        // 自定义域名与反斜杠转义、空域名默认 www.baidu.com
+        let custom = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns","value":"a.b"}))).unwrap();
+        let MkcpLegacy::Header(h2) = &custom else { panic!() };
+        h2.prepare().expect("dns prepare");
+        // "a.b." → [1,a][1,b][0] = 5 字节问题段，加 12 字节报文头 + 4 字节类型/类
+        assert_eq!(h2.size(), 12 + 5 + 4);
+        // 默认域名
+        let MkcpLegacy::Header(h3) =
+            MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns"}))).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(h3.domain(), "www.baidu.com");
+        // 非法域名：`-test` 放行（`from_settings` 成功），运行期 `prepare` 才报官方文案。
+        // 单标签超过 63 字节 → 官方 `bad rdata`
+        let long = "x".repeat(300);
+        let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns","value":long}))).unwrap();
+        let MkcpLegacy::Header(h) = &m else { panic!() };
+        assert_eq!(h.prepare().unwrap_err(), "bad rdata");
+        // 总长超过 0x100 的缓冲区 → 官方 `buffer size too small`
+        let many = "a.".repeat(130) + "b";
+        let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns","value":many}))).unwrap();
+        let MkcpLegacy::Header(h) = &m else { panic!() };
+        assert_eq!(h.prepare().unwrap_err(), "buffer size too small");
+    }
+
+    #[test]
+    fn header_round_trip_strips_fixed_size() {
+        for name in HEADER_KINDS {
+            let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header": name}))).unwrap();
+            if let MkcpLegacy::Header(h) = &m {
+                h.prepare().expect("prepare");
+            }
+            let wire = m.seal(b"payload");
+            assert_eq!(m.open(&wire).as_deref(), Some(&b"payload"[..]), "{name}");
+            // 短于头部的包直接丢弃（官方 ReadFrom 会得到负长度）
+            let short = &wire[..wire.len() - 8];
+            assert!(m.open(short).is_none(), "{name}");
+        }
     }
 }
