@@ -450,6 +450,7 @@ impl XdnsClientSocket {
                     Resolver::Doh(crate::xdns::doh::DohResolver::connect(
                         &r.addr,
                         r.tls.as_ref(),
+                        r.quic.as_ref(),
                         r.worker,
                     )
                     .await?)

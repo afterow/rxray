@@ -779,6 +779,27 @@ pub struct FinalMaskSettings {
 pub struct QuicParams {
     #[serde(default)]
     pub congestion: Option<String>,
+    /// 官方 `QuicParamsConfig` 的窗口/超时字段（JSON 名与用户配置一致）。
+    #[serde(default, rename = "initStreamReceiveWindow")]
+    pub init_stream_receive_window: Option<u64>,
+    #[serde(default, rename = "maxStreamReceiveWindow")]
+    pub max_stream_receive_window: Option<u64>,
+    #[serde(default, rename = "initConnectionReceiveWindow")]
+    pub init_conn_receive_window: Option<u64>,
+    #[serde(default, rename = "maxConnectionReceiveWindow")]
+    pub max_conn_receive_window: Option<u64>,
+    #[serde(default, rename = "maxIdleTimeout")]
+    pub max_idle_timeout: Option<i64>,
+    #[serde(default, rename = "keepAlivePeriod")]
+    pub keep_alive_period: Option<i64>,
+    #[serde(default, rename = "disablePathMTUDiscovery")]
+    pub disable_path_mtu_discovery: Option<bool>,
+    #[serde(default, rename = "disableChromeParrot")]
+    pub disable_chrome_parrot: Option<bool>,
+    #[serde(default, rename = "disableGSO")]
+    pub disable_gso: Option<bool>,
+    #[serde(default, rename = "maxIncomingStreams")]
+    pub max_incoming_streams: Option<i64>,
     #[serde(default, rename = "bbrProfile")]
     pub bbr_profile: Option<String>,
     #[serde(default, rename = "brutalUp")]
