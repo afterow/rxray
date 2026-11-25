@@ -42,6 +42,7 @@ mod hysteria_server;
 mod masque;
 mod masque_h2;
 mod freedom_fragment;
+mod freedom_noise;
 mod masque_fragment;
 mod masque_h2_server;
 mod masque_h3;
@@ -1090,6 +1091,69 @@ fn go_base64_url_check(data: &str) -> Result<(), String> {
             data.len().saturating_sub(1)
         )),
     }
+}
+
+/// 官方 `ParseNoise` 的产物：`packet` 为 `None` 时用随机长度。
+fn noise_cfgs_from(st: &config::OutSettings) -> Vec<freedom_noise::NoiseCfg> {
+    let Some(list) = st.noises.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for n in list {
+        let kind = n.kind.clone().unwrap_or_default();
+        let raw = n.packet.clone().unwrap_or_default();
+        let packet = match kind.as_str() {
+            "rand" => None,
+            "str" => Some(raw.clone().into_bytes()),
+            "hex" => hex_decode(&raw).ok(),
+            "base64" => b64_url_decode(&raw).ok(),
+            _ => None,
+        };
+        if kind != "rand" && packet.is_none() {
+            continue;
+        }
+        let (len_min, len_max) = if kind == "rand" {
+            freedom_range_string(raw.trim()).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        let (delay_min, delay_max) = n
+            .delay
+            .as_ref()
+            .and_then(|d| freedom_range_value(d).ok())
+            .unwrap_or((0, 0));
+        out.push(freedom_noise::NoiseCfg {
+            apply_to: freedom_noise::ApplyTo::parse(&n.apply_to.clone().unwrap_or_default()),
+            packet,
+            len_min: len_min.max(0) as u64,
+            len_max: len_max.max(0) as u64,
+            delay_min: delay_min.max(0) as u64,
+            delay_max: delay_max.max(0) as u64,
+        });
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
+    if s.len() % 2 != 0 {
+        return Err(());
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16).ok_or(())?;
+        let lo = (pair[1] as char).to_digit(16).ok_or(())?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Ok(out)
+}
+
+fn b64_url_decode(s: &str) -> Result<Vec<u8>, ()> {
+    use base64::Engine as _;
+    let normalized = s.replace('+', "-").replace('/', "_").replace('=', "");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(normalized.as_bytes())
+        .map_err(|_| ())
 }
 
 /// 把配置期已校验过的 `fragment` 转成运行期参数（官方 `freedom.Fragment` 的 uint64 形态）。
@@ -2196,14 +2260,32 @@ async fn handle_udp_direct(
                         eprintln!("rxray: freedom finalRules block udp {addr} (default private-ip policy)");
                         continue;
                     }
-                    let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else { continue };
+                    // 源地址必须是 wildcard：绑到 loopback 再 connect 非 loopback 目标会被内核拒绝
+                    // （EINVAL），官方 freedom UDP 用 `DialUDP` 默认也是 wildcard。
+                    let local: std::net::SocketAddr = if addr.is_ipv4() {
+                        "0.0.0.0:0".parse().unwrap()
+                    } else {
+                        "[::]:0".parse().unwrap()
+                    };
+                    let Ok(sock) = tokio::net::UdpSocket::bind(local).await else { continue };
                     if sock.connect(addr).await.is_err() { continue; }
+                    // freedom `noises`：新目标的第一个真实包之前先发噪声（官方对 DNS 53 端口跳过）。
+                    if port != 53 {
+                        for n in &ctx.noises {
+                            let Some(noise) = n.payload_for(addr.ip()) else { continue };
+                            let _ = sock.send(&noise).await;
+                            let d = n.delay_ms();
+                            if d > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(d)).await;
+                            }
+                        }
+                    }
                     let sock = Arc::new(sock);
                     sessions.insert(key.clone(), Arc::clone(&sock));
                     // Reply pump: every datagram from this target goes back to the client.
                     let out = Arc::clone(&socks_sock);
                     let client_peer = Arc::clone(&client_peer);
-                    let dst = addr.to_string();
+                    let dst_host = addr.ip().to_string();
                     tokio::spawn(async move {
                         let mut rbuf = vec![0u8; 65536];
                         loop {
@@ -2212,7 +2294,7 @@ async fn handle_udp_direct(
                                 Err(_) => return,
                             };
                             let Some(peer) = *client_peer.lock().unwrap() else { continue };
-                            let mut framed = socks::udp_header(&dst, addr.port());
+                            let mut framed = socks::udp_header(&dst_host, addr.port());
                             // header already carries the exact ip:port of this target
                             framed.extend_from_slice(&rbuf[..n]);
                             let _ = out.send_to(&framed, peer).await;
@@ -2229,22 +2311,6 @@ async fn handle_udp_direct(
 
 async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), String> {
     stats::configure(&cfg);
-    // freedom 的 `fragment` / `noises`：配置期已与官方逐字对齐（`-test` 通过），但 rxray 的
-    // 发送侧还没有分段与噪声注入，启动时显式拒绝，避免「解析成功却静默不生效」的假支持。
-    for o in &cfg.outbounds {
-        if o.protocol != "freedom" {
-            continue;
-        }
-        let Some(st) = o.settings.as_ref() else {
-            continue;
-        };
-        let tag = o.tag.clone().unwrap_or_else(|| "freedom".to_string());
-        if st.noises.as_ref().is_some_and(|v| !v.is_empty()) {
-            return Err(format!(
-                "freedom outbound \"{tag}\": \"noises\" is not implemented"
-            ));
-        }
-    }
     // `/debug/vars` (v2rayN's traffic display) is served for both client and
     // server configs, so start it before any branch below.
     if let Some(listen) = cfg.metrics.as_ref().and_then(|m| m.listen.clone()) {
@@ -2618,11 +2684,29 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             );
         }
     }
+    let noises: Vec<freedom_noise::NoiseCfg> = cfg
+        .outbounds
+        .iter()
+        .filter(|o| o.protocol == "freedom")
+        .filter_map(|o| o.settings.as_ref())
+        .flat_map(noise_cfgs_from)
+        .collect();
+    // 官方 `SocksServerConfig.UdpEnabled` 默认 false：没写 `settings.udp: true` 的
+    // socks/mixed 入站对 UDP associate 回 0x07。
+    let udp_tags: Vec<String> = cfg
+        .inbounds
+        .iter()
+        .filter(|i| matches!(i.protocol.as_str(), "socks" | "mixed"))
+        .filter(|i| i.settings.as_ref().and_then(|s| s.udp).unwrap_or(false))
+        .map(|i| i.tag.clone().unwrap_or_else(|| i.protocol.clone()))
+        .collect();
     let ctx = std::sync::Arc::new(Ctx {
         proxies,
         misc,
         redirect,
         fragments,
+        noises,
+        udp_tags,
         freedom_tags,
         first_outbound,
         default_tag,
@@ -5258,6 +5342,10 @@ struct Ctx {
     final_rules: finalrule::RuleSet,
     /// freedom outbound `settings.fragment`（tag → 分段参数）。
     fragments: std::collections::HashMap<String, freedom_fragment::FragmentCfg>,
+    /// freedom outbound `settings.noises`，合并后用于 UDP 首包前的噪声注入。
+    noises: Vec<freedom_noise::NoiseCfg>,
+    /// socks/mixed 入站里显式打开 `settings.udp` 的 tag（官方默认 false，关掉 UDP associate）。
+    udp_tags: Vec<String>,
     /// Inbound tags whose protocol is a proxy (vless/vmess/trojan/ss/…);
     /// freedom's default policy only blocks private IPs for these.
     proxy_inbound_tags: Vec<String>,
@@ -5499,6 +5587,12 @@ impl Ctx {
     ) {
         let ctx = self.clone();
         tokio::spawn(async move {
+            // 官方 socks/mixed 入站默认不支持 UDP associate（`settings.udp` 必须是 true）。
+            if req.cmd == 3 && !ctx.udp_tags.iter().any(|t| t == &inbound_tag) {
+                use tokio::io::AsyncWriteExt as _;
+                let _ = client.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return;
+            }
             let network = if req.cmd == 3 { "udp" } else { "tcp" };
             let target = ctx.resolve(&mut req, &inbound_tag, network).await;
             let udp = req.cmd == 3;
