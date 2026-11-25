@@ -122,7 +122,13 @@ fn apply_options(_sock: &socket2::Socket, _opts: &Sockopt) -> io::Result<()> {
 }
 
 /// Dial `host:port` with the socket options from `ss.sockopt`.
-pub async fn dial_tcp(host: &str, port: u16, ss: &StreamSettings) -> io::Result<TcpStream> {
+/// 出站 `sendThrough`：`via` 非空时把源地址绑到它（官方 `SenderConfig.Via` → `LocalAddr`）。
+pub async fn dial_tcp(
+    host: &str,
+    port: u16,
+    ss: &StreamSettings,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<TcpStream> {
     let opts = ss.sockopt.clone().unwrap_or_default();
     let mut target = format!("{host}:{port}");
     if opts.domain_strategy.as_deref().unwrap_or("AsIs") != "AsIs" {
@@ -147,6 +153,9 @@ pub async fn dial_tcp(host: &str, port: u16, ss: &StreamSettings) -> io::Result<
     };
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     apply_options(&sock, &opts)?;
+    if let Some(ip) = via {
+        sock.bind(&SocketAddr::new(ip, 0).into())?;
+    }
     sock.connect(&addr.into())?;
     sock.set_nonblocking(true)?;
     let std_stream: std::net::TcpStream = sock.into();

@@ -3469,6 +3469,7 @@ async fn dispatch_stream<C>(
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let target = ctx.resolve(&mut req, &inbound_tag, "tcp").await;
+    // ss / trojan 入站解出来的流没有 SOCKS 层，不需要成功响应（各分支一律 `Reply::Silent`）。
     let res = match target {
         Target::Block => Ok(()),
         // freedom `finalRules` refused this target: hold the tunnel idle (xray's
@@ -3513,6 +3514,7 @@ async fn dispatch_stream<C>(
                 p.ss_server.clone(),
                 p.vmess_security,
                 p.vmess_experiments.clone(),
+                ctx.via_for(&p.tag),
             )
             .await
         }
@@ -4296,7 +4298,8 @@ fn split_host_port(addr: &str) -> io::Result<(&str, u16)> {
 /// Dial TCP + TLS/REALITY, then complete the h2 handshake.
 async fn dial_h2_conn(server: &str, ss: &StreamSettings) -> io::Result<std::sync::Arc<http2::H2Conn>> {
     let (host, port) = split_host_port(server)?;
-    let tcp = sockopt::dial_tcp(host, port, ss).await?;
+    // h2 连接池按 server 复用，暂不携带 `sendThrough`（KNOWN-DIFF #21）。
+    let tcp = sockopt::dial_tcp(host, port, ss, None).await?;
     tcp.set_nodelay(true).ok();
     let security = ss.security.clone().unwrap_or_default();
     let server_name = tls_server_name(server, ss);
@@ -4527,7 +4530,9 @@ async fn open_xhttp_h3_xmux(
     .await
 }
 
-async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transport> {
+/// `via` 是出站 `sendThrough`：TCP 系传输在建连时把源地址绑到它；
+/// kcp / hysteria / h3 走各自 socket，暂未应用（见 KNOWN-DIFF #21）。
+async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net::IpAddr>) -> io::Result<Transport> {
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     // hysteria2 传输：QUIC 自带 TLS，外层不再套 TCP/TLS；拿到的是官方 `interConn` 语义的裸流
     // （首块写入前由 `HystStream` 拼 `0x401`）。
@@ -4606,7 +4611,7 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
         None
     } else {
         let (host, port) = split_host_port(server)?;
-        let t = sockopt::dial_tcp(host, port, ss).await?;
+        let t = sockopt::dial_tcp(host, port, ss, via).await?;
         t.set_nodelay(true).ok();
         Some(t)
     };
@@ -4748,9 +4753,15 @@ fn mux_pool() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, V
     MUX_POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn mux_pool_key(server: &str, uuid: &[u8; 16], flow: Option<&str>, ss: &StreamSettings) -> String {
+fn mux_pool_key(
+    server: &str,
+    uuid: &[u8; 16],
+    flow: Option<&str>,
+    ss: &StreamSettings,
+    via: Option<std::net::IpAddr>,
+) -> String {
     let id: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{server}|{id}|{}|{:?}", flow.unwrap_or(""), ss)
+    format!("{server}|{id}|{}|{:?}|via={via:?}", flow.unwrap_or(""), ss)
 }
 
 /// Reuse an existing multiplexed worker, or dial a fresh one and add it to the pool.
@@ -4760,9 +4771,10 @@ async fn mux_acquire(
     flow: Option<&str>,
     ss: &StreamSettings,
     concurrency: usize,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
     const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
-    let key = mux_pool_key(server, uuid, flow, ss);
+    let key = mux_pool_key(server, uuid, flow, ss, via);
     {
         let pool = mux_pool().lock().await;
         if let Some(list) = pool.get(&key) {
@@ -4777,7 +4789,7 @@ async fn mux_acquire(
         }
     }
 
-    let mut stream = open_transport(server, ss).await?;
+    let mut stream = open_transport(server, ss, via).await?;
     vless::write_mux_request(&mut stream, uuid, flow).await?;
     let worker = mux::Worker::new(stream, 2).await?;
     let mut pool = mux_pool().lock().await;
@@ -4800,11 +4812,12 @@ async fn mux_acquire_vmess(
     security: u8,
     experiments: Option<String>,
     concurrency: usize,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
     const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let key = format!(
         "vmess|{}|{}",
-        mux_pool_key(server, uuid, None, ss),
+        mux_pool_key(server, uuid, None, ss, via),
         security
     );
     {
@@ -4821,7 +4834,7 @@ async fn mux_acquire_vmess(
         }
     }
 
-    let mut stream = open_transport(server, ss).await?;
+    let mut stream = open_transport(server, ss, via).await?;
     let cmd_key = crate::vmess::cmd_key(uuid);
     let option = crate::vmess::body_option(security, experiments.as_deref());
     let keys = crate::vmess::client_handshake(
@@ -4986,7 +4999,7 @@ async fn handle_udp(
                             .await?
                         }
                         None => {
-                            let mut st = open_transport(server, &ss).await?;
+                            let mut st = open_transport(server, &ss, None).await?;
                             vless::write_udp_request(&mut st, uuid, None, &host, port).await?;
                             udp::spawn_client(
                                 st,
@@ -5030,7 +5043,7 @@ async fn open_vmess_udp(
     tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 )> {
-    let mut st = open_transport(server, ss).await?;
+    let mut st = open_transport(server, ss, None).await?;
     let key = crate::vmess::cmd_key(uuid);
     let option = crate::vmess::body_option(security, experiments.as_deref());
     let keys = crate::vmess::client_handshake(
@@ -5236,7 +5249,7 @@ async fn open_udp_outbound(
         return Ok(OutUdp { tx, rx });
     }
     let ss = p.ss.clone().unwrap_or_default();
-    let mut st = open_transport(&chosen.server, &ss).await?;
+    let mut st = open_transport(&chosen.server, &ss, None).await?;
     vless::write_udp_request(&mut st, &chosen.uuid, None, host, port).await?;
     let raw = udp::spawn_raw(st, inbound_tag.to_string(), p.tag.clone()).await?;
     Ok(OutUdp { tx: raw.tx, rx: raw.rx })
@@ -5291,7 +5304,7 @@ fn spawn_dokodemo_udp(
                     hysteria_settings: None,
                 masque_settings: None,
                 });
-                let mut st = match open_transport(&chosen.server, &ss).await {
+                let mut st = match open_transport(&chosen.server, &ss, None).await {
                     Ok(st) => st,
                     Err(e) => {
                         eprintln!("rxray: dokodemo udp dial: {e}");
@@ -5327,6 +5340,18 @@ fn spawn_dokodemo_udp(
             }
         }
     });
+}
+
+/// 官方在握手阶段就写成功响应（`proxy/socks/protocol.go` 的 `handshake5`：先
+/// `writeSocks5Response`，再由 dispatcher 拨号），所以 TCP 分支统一在这里回复，
+/// 各 handler 之后一律用 `Reply::Silent`。
+async fn write_conn_reply<C: AsyncWrite + Unpin>(client: &mut C, reply: Reply) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    match reply {
+        Reply::Socks => socks::reply_ok(client).await,
+        Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await,
+        Reply::Silent => Ok(()),
+    }
 }
 
 /// How the inbound side acknowledges a new TCP tunnel.
@@ -5621,6 +5646,13 @@ impl Ctx {
             let network = if req.cmd == 3 { "udp" } else { "tcp" };
             let target = ctx.resolve(&mut req, &inbound_tag, network).await;
             let udp = req.cmd == 3;
+            // `Block` 自己回 0x02，`BlockDelay` 刻意不回；其余 TCP 目标在这里先回复。
+            let reply = if !udp && !matches!(&target, Target::Block | Target::BlockDelay(_)) {
+                let _ = write_conn_reply(&mut client, reply).await;
+                Reply::Silent
+            } else {
+                reply
+            };
             let res = match target {
                 Target::Block => {
                     use tokio::io::AsyncWriteExt as _;
@@ -5706,6 +5738,7 @@ impl Ctx {
                             p.ss_server.clone(),
                             p.vmess_security,
                             p.vmess_experiments.clone(),
+                            ctx.via_for(&p.tag),
                         )
                         .await
                     }
@@ -5988,6 +6021,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ss_server: Option<(String, SsMethod, String)>,
     vmess_security: Option<u8>,
     vmess_experiments: Option<String>,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         network: Some("tcp".into()),
@@ -6010,9 +6044,9 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         // xray's mux: one worker connection carries up to `concurrency` sessions.
         let worker = match vmess_security {
             Some(security) => {
-            mux_acquire_vmess(server, uuid, &ss, security, vmess_experiments.clone(), mux_concurrency).await?
+            mux_acquire_vmess(server, uuid, &ss, security, vmess_experiments.clone(), mux_concurrency, via).await?
         },
-            None => mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency).await?,
+            None => mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency, via).await?,
         };
         let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;
         socks::reply_ok(client).await?;
@@ -6024,7 +6058,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         // unidirectional body in each direction.
         let mut tcp = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            open_transport(server, &ss),
+            open_transport(server, &ss, via),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("vmess: {server} timed out")))??;
@@ -6113,7 +6147,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         let (ss_host, ss_port) = split_host_port(addr)?;
         let mut tcp = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            sockopt::dial_tcp(ss_host, ss_port, &StreamSettings::default()),
+            sockopt::dial_tcp(ss_host, ss_port, &StreamSettings::default(), via),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("ss: {addr} timed out")))??;
@@ -6168,7 +6202,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         down?;
         return Ok(());
     }
-    let mut stream = open_transport(server, &ss).await?;
+    let mut stream = open_transport(server, &ss, via).await?;
     if let Some(password) = trojan_password.as_deref() {
         trojan::write_request(&mut stream, password, &req.host, req.port).await?;
     } else {
