@@ -870,6 +870,73 @@ fn check_uuid_official(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 官方 `Address.Build()` 前的 domain strategy 白名单（`OutboundDetourConfig` 与 freedom 共用）。
+fn is_domain_strategy(v: &str) -> bool {
+    matches!(
+        v.to_ascii_lowercase().as_str(),
+        ""
+            | "asis"
+            | "useip"
+            | "useipv4"
+            | "useipv6"
+            | "useipv4v6"
+            | "useipv6v4"
+            | "forceip"
+            | "forceipv4"
+            | "forceipv6"
+            | "forceipv4v6"
+            | "forceipv6v4"
+    )
+}
+
+/// 官方 `net.ParseAddress` 的「是不是 IP 字面量」判定；域名走 `unable to send through`。
+fn is_ip_literal(s: &str) -> bool {
+    s.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// 复刻 Go `encoding/base64` 的错误文案；官方 wireguard 的密钥与 blackhole 的
+/// `customResponseData` 都用 Go 的 bytes 解码，非法字符位置就是 Go 的 `input byte`。
+fn go_base64_check(data: &str) -> Result<(), String> {
+    use base64::Engine as _;
+    match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
+        Ok(_) => Ok(()),
+        Err(base64::DecodeError::InvalidByte(i, _)) => {
+            Err(format!("illegal base64 data at input byte {i}"))
+        }
+        // 长度/填充类错误：Go 报的也是 `illegal base64 data at input byte N`，
+        // N 指向触发处，这里退化为末尾（无法精确复刻时不假装精确）。
+        Err(_) => Err(format!(
+            "illegal base64 data at input byte {}",
+            data.len().saturating_sub(1)
+        )),
+    }
+}
+
+/// 官方 `OutboundDetourConfig.Build` 的前三段：proxySettings → targetStrategy → sendThrough。
+/// 这三段发生在协议 handler 之前，错误链只有 `failed to build outbound config with tag <tag>`。
+fn validate_out_detour(o: &config::Outbound) -> Result<(), String> {
+    let tag = o.tag.clone().unwrap_or_default();
+    let head = format!("infra/conf: failed to build outbound config with tag {tag} > ");
+    if o.proxy_settings.is_some() {
+        return Err(format!(
+            "{head}common/errors: The feature outbound \"proxySettings\" has been removed and migrated to \"streamSettings.sockopt.dialerProxy\". Please update your config(s) according to release note and documentation."
+        ));
+    }
+    if let Some(v) = o.target_strategy.as_deref() {
+        if !is_domain_strategy(v) {
+            return Err(format!("{head}infra/conf: unsupported target domain strategy: {v}"));
+        }
+    }
+    if let Some(v) = o.send_through.as_deref() {
+        // 带 `/` 的一律按 CIDR 放过（官方只切出 ViaCidr，不再校验）；其余按 `net.ParseAddress`
+        // 的结果判定：IP 字面量放行，域名只认 `origin`/`srcip`。
+        if !v.contains('/') && !is_ip_literal(v) && v != "origin" && v != "srcip" {
+            return Err(format!("{head}infra/conf: unable to send through: {v}"));
+        }
+    }
+    Ok(())
+}
+
 /// 官方 ss/trojan 出站的扁平写法兼容：`address` 非 nil 时覆盖 `servers`（`Build` 里
 /// 就是先做这一步再数长度）。
 fn out_servers(st: &config::OutSettings) -> Vec<config::TrojanServer> {
@@ -879,6 +946,16 @@ fn out_servers(st: &config::OutSettings) -> Vec<config::TrojanServer> {
             port: st.port,
             password: st.password.clone().or_else(|| st.pass.clone()),
             method: st.method.clone(),
+            // socks/http 扁平的 `user` 非空时官方会在 servers[0] 里塞一个 users 元素
+            // （只影响「users 至多一个」这条校验）。
+            users: if st.user.is_some() {
+                vec![config::User {
+                    pass: st.pass.clone(),
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            },
         }];
     }
     st.servers.clone().unwrap_or_default()
@@ -982,6 +1059,98 @@ infra/conf: failed to build outbound handler for protocol {} > ",
                 return Err(wrap("VMess vnext: \"address\" is not set".into()));
             }
             check_uuid_official(&rec.users[0].id).map_err(wrap)?;
+        }
+        "socks" | "http" => {
+            let up = o.protocol.to_ascii_uppercase();
+            let servers = out_servers(&st);
+            if servers.len() != 1 {
+                return Err(wrap(format!(
+                    "{up} settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple {up} outbounds and routing balancer instead"
+                )));
+            }
+            if servers[0].users.len() > 1 {
+                return Err(wrap(format!(
+                    "{up} servers: \"users\" should have one member at most. Multiple members in \"users\" should use multiple {up} outbounds and routing balancer instead"
+                )));
+            }
+        }
+        "blackhole" => {
+            if let Some(r) = st.response.as_ref() {
+                let kind = r.kind.clone().unwrap_or_default().to_ascii_lowercase();
+                match kind.as_str() {
+                    "none" | "" | "http" => {}
+                    "custom" => {
+                        let data = r.custom_response_data.clone().unwrap_or_default();
+                        go_base64_check(&data).map_err(|e| {
+                            wrap(format!("failed to decode custom response data: {e}"))
+                        })?;
+                    }
+                    other => return Err(wrap(format!("unknown blackhole response: {other}"))),
+                }
+            }
+        }
+        "dns" => {
+            let has_legacy = st.non_ip_query.is_some() || st.block_types.is_some();
+            if has_legacy && st.rules.is_some() {
+                return Err(wrap(
+                    "legacy nonIPQuery and blockTypes cannot be mixed with rules".into(),
+                ));
+            }
+            if has_legacy {
+                let mode = st.non_ip_query.clone().unwrap_or_default();
+                let mode = if mode.is_empty() { "reject".to_string() } else { mode };
+                if !matches!(mode.as_str(), "reject" | "drop" | "skip") {
+                    return Err(wrap(format!("unknown nonIPQuery: {mode}")));
+                }
+                for q in st.block_types.clone().unwrap_or_default() {
+                    if !(0..=65535).contains(&q) {
+                        return Err(wrap(format!("legacy blockTypes qType out of range: {q}")));
+                    }
+                }
+                warn_pending(
+                    "infra/conf: This feature \"nonIPQuery\" and \"blockTypes\" is deprecated, will be removed soon and being migrated to \"rules\". Please update your config(s) according to release note and documentation before removal."
+                        .to_string(),
+                );
+            }
+        }
+        "wireguard" => {
+            // 官方 Build 期只做 base64 解码（`bytes` 字段的 json 反序列化），**不校验 32 字节
+            // 长度**；长度问题留到建连。secretKey 的错误文案带 Go 的格式化残留 `%w`。
+            if let Some(k) = st.secret_key.as_deref() {
+                if let Err(e) = go_base64_check(k) {
+                    return Err(wrap(format!(
+                        "invalid WireGuard secret key: %winfra/conf: failed to deserialize key > {e}"
+                    )));
+                }
+            }
+            for peer in st.peers.clone().unwrap_or_default() {
+                for key in [Some(peer.public_key.clone()), peer.pre_shared_key.clone()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Err(e) = go_base64_check(&key) {
+                        return Err(wrap(format!("failed to deserialize key > {e}")));
+                    }
+                }
+            }
+            // 官方 `createWireguardDevice`：`!NoKernelTun && kernelTunSupported` 时打
+            // 「Using kernel TUN」，其余打 built-in；rxray 只有用户态 netstack，恒走 built-in。
+            warn_pending("proxy/wireguard: Using built-in TCP/IP stack".to_string());
+        }
+        "freedom" => {
+            if st.ips_blocked.is_some() {
+                warn_pending(
+                    "infra/conf: The feature \"ipsBlocked\" has been removed and migrated to \"finalRules\". Please update your config(s) according to release note and documentation."
+                        .to_string(),
+                );
+            }
+            let strategy = match st.target_strategy.clone().unwrap_or_default() {
+                s if s.is_empty() => st.domain_strategy.clone().unwrap_or_default(),
+                s => s,
+            };
+            if !is_domain_strategy(&strategy) {
+                return Err(wrap(format!("unsupported domain strategy: {strategy}")));
+            }
         }
         "vless" => {
             let vnext = out_vnexts(&st);
@@ -1166,6 +1335,9 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
         if !known_out.contains(&o.protocol.as_str()) {
             return Err(format!("unknown outbound protocol: {}", o.protocol));
         }
+        // 官方 `OutboundDetourConfig.Build` 顺序：proxySettings → targetStrategy → sendThrough →
+        // streamSettings → mux → protocol。
+        validate_out_detour(o)?;
         // 官方 `OutboundDetourConfig.Build` 顺序：sendThrough → streamSettings → mux → protocol。
         if let Some(ss) = o.stream_settings.as_ref() {
             let who = format!("outbound {}", o.tag.clone().unwrap_or_else(|| o.protocol.clone()));
@@ -1175,14 +1347,6 @@ infra/conf: failed to build stream settings for outbound detour",
                 o.tag.clone().unwrap_or_default()
             );
             check_stream(&who, &mask_prefix, ss)?;
-        }
-        // 官方的 `nonIPQuery` 校验发生在 Build（`-test` 会走到），非官方取值直接报错。
-        if o.protocol == "dns" {
-            if let Some(v) = o.settings.as_ref().and_then(|s| s.non_ip_query.as_deref()) {
-                if !matches!(v, "" | "reject" | "drop" | "skip") {
-                    return Err(format!("dns outbound: unknown nonIPQuery {v}"));
-                }
-            }
         }
         // 官方 `HysteriaClientConfig.Build` 只认 version=2，且 address/port 必填。
         if o.protocol == "hysteria" {
@@ -1273,12 +1437,6 @@ documentation before removal."
                         .to_string(),
                 );
             }
-        }
-        // 官方在 Build（core.New）阶段就构造 outbound，wireguard 的密钥/长度问题会直接报错。
-        if o.protocol == "wireguard" {
-            let st = o.settings.clone().unwrap_or_default();
-            let wg = wireguard_out::WgSettings::from_out(&st).map_err(|e| format!("wireguard outbound: {e}"))?;
-            wireguard_out::WireguardOutbound::new(&wg).map_err(|e| format!("wireguard outbound: {e}"))?;
         }
         if let Some(tag) = o.tag.clone() {
             if otags.contains(&tag) {
