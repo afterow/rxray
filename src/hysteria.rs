@@ -340,19 +340,15 @@ impl HysteriaSettings {
         if st.version.unwrap_or(0) != 2 {
             return Err("version != 2".to_string());
         }
+        // 官方 `HysteriaClientConfig.Build` 只校验 version；address/port 缺失要等到
+        // `core.New` 建 client 时才报 `no target server found`，`-test` 仍是 OK。
         let address = st
             .address
             .as_ref()
             .and_then(|a| a.text())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "missing settings.address".to_string())?;
-        let port = st.port.ok_or_else(|| "missing settings.port".to_string())?;
+            .unwrap_or_default();
+        let port = st.port.unwrap_or(0);
         let hy = ss.and_then(|s| s.hysteria_settings.as_ref());
-        if let Some(v) = hy.and_then(|h| h.version) {
-            if v != 2 {
-                return Err(format!("hysteriaSettings.version != 2 ({v})"));
-            }
-        }
         let auth = hy
             .and_then(|h| h.auth.clone())
             .or_else(|| ss.and_then(|s| s.tls_settings.as_ref()).and_then(|_| None))
