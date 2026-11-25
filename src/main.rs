@@ -301,8 +301,18 @@ pub(crate) fn log_level_from(s: Option<&str>) -> LogLevel {
 /// 按配置生效，先入队，`set_log_level` 之后再按级别输出。
 static WARN_QUEUE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// create-server 期（官方 `core.New` 建 client 时）才产生的 Warning。官方走异步 buffered
+/// logger，`-test` 以 exit(23) 结束时这条会被丢掉，成功路径才稳定可见，所以单独入队、
+/// 只在成功路径输出（KNOWN-DIFF #19 的第三类竞态）。
+static WARN_CREATE_QUEUE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 pub(crate) fn warn_pending(message: String) {
     WARN_QUEUE.lock().unwrap().push(message);
+}
+
+/// 建 server 期的 Warning：失败退出时丢弃、成功时输出（对齐官方异步 logger 的可见性）。
+pub(crate) fn warn_create_phase(message: String) {
+    WARN_CREATE_QUEUE.lock().unwrap().push(message);
 }
 
 /// 官方 `errors.PrintNonRemovalDeprecatedFeatureWarning` 的逐字文案。
@@ -366,6 +376,12 @@ fn warn_protocol(protocol: &str) {
         ),
         _ => {}
     }
+}
+
+/// 成功路径用：把 create 期的 Warning 并进主队列后统一输出。
+pub(crate) fn flush_create_phase_warnings() {
+    let drained: Vec<String> = std::mem::take(&mut *WARN_CREATE_QUEUE.lock().unwrap());
+    WARN_QUEUE.lock().unwrap().extend(drained);
 }
 
 pub(crate) fn flush_pending_warnings() {
@@ -996,21 +1012,120 @@ fn is_ip_literal(s: &str) -> bool {
     s.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// 复刻 Go `encoding/base64` 的 `CorruptInputError`：返回 `illegal base64 data at input byte`
+/// 里的下标（即 `CorruptInputError` 值），`None` 表示解码成功。逐条照抄 Go
+/// `(*Encoding).Decode` / `decodeQuantum` 的判定顺序，`padded` 对应 `StdEncoding`
+/// 与 `RawStdEncoding` 的差别（后者 `padChar == NoPadding`）。
+fn go_b64_corrupt_index(src: &[u8], url: bool, padded: bool) -> Option<usize> {
+    fn val(b: u8, url: bool) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' if !url => Some(62),
+            b'/' if !url => Some(63),
+            b'-' if url => Some(62),
+            b'_' if url => Some(63),
+            _ => None,
+        }
+    }
+    fn quantum(src: &[u8], si0: usize, url: bool, padded: bool) -> (usize, Option<usize>) {
+        let mut si = si0;
+        let mut j: i32 = 0;
+        while j < 4 {
+            if si == src.len() {
+                if j == 0 {
+                    return (si, None);
+                }
+                if j == 1 || padded {
+                    return (si, Some(si - j as usize));
+                }
+                break;
+            }
+            let inb = src[si];
+            si += 1;
+            if val(inb, url).is_some() {
+                j += 1;
+                continue;
+            }
+            if inb == b'\n' || inb == b'\r' {
+                continue;
+            }
+            if inb != b'=' || !padded {
+                return (si, Some(si - 1));
+            }
+            match j {
+                0 | 1 => return (si, Some(si - 1)),
+                2 => {
+                    while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
+                        si += 1;
+                    }
+                    if si == src.len() {
+                        return (si, Some(src.len()));
+                    }
+                    if src[si] != b'=' {
+                        return (si, Some(si - 1));
+                    }
+                    si += 1;
+                }
+                _ => {}
+            }
+            while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
+                si += 1;
+            }
+            if si < src.len() {
+                return (si, Some(si));
+            }
+            break;
+        }
+        (si, None)
+    }
+    let mut si = 0;
+    while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
+        si += 1;
+    }
+    if si == src.len() {
+        return None;
+    }
+    loop {
+        let (nsi, err) = quantum(src, si, url, padded);
+        if err.is_some() {
+            return err;
+        }
+        if nsi <= si {
+            return None;
+        }
+        si = nsi;
+        if si >= src.len() {
+            return None;
+        }
+    }
+}
+
+/// 官方 `infra/conf/ParseWireGuardKey`：空串先报 `key must not be empty`；正好 64 字符且
+/// 是合法 hex 时直接返回（不解 base64）；否则去掉**一个**尾部 `=`，含 `+`/`/` 用
+/// `RawStdEncoding`，否则 `RawURLEncoding`，失败包一层 `failed to deserialize key`。
+fn parse_wireguard_key_error(key: &str) -> Option<String> {
+    if key.is_empty() {
+        return Some("key must not be empty".to_string());
+    }
+    if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let trimmed = key.strip_suffix('=').unwrap_or(key);
+    let url = !(trimmed.contains('+') || trimmed.contains('/'));
+    match go_b64_corrupt_index(trimmed.as_bytes(), url, false) {
+        None => None,
+        Some(i) => Some(format!("failed to deserialize key > illegal base64 data at input byte {i}")),
+    }
+}
+
 /// 复刻 Go `encoding/base64` 的错误文案；官方 wireguard 的密钥与 blackhole 的
 /// `customResponseData` 都用 Go 的 bytes 解码，非法字符位置就是 Go 的 `input byte`。
 fn go_base64_check(data: &str) -> Result<(), String> {
-    use base64::Engine as _;
-    match base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) {
-        Ok(_) => Ok(()),
-        Err(base64::DecodeError::InvalidByte(i, _)) => {
-            Err(format!("illegal base64 data at input byte {i}"))
-        }
-        // 长度/填充类错误：Go 报的也是 `illegal base64 data at input byte N`，
-        // N 指向触发处，这里退化为末尾（无法精确复刻时不假装精确）。
-        Err(_) => Err(format!(
-            "illegal base64 data at input byte {}",
-            data.len().saturating_sub(1)
-        )),
+    match go_b64_corrupt_index(data.as_bytes(), false, true) {
+        None => Ok(()),
+        Some(i) => Err(format!("illegal base64 data at input byte {i}")),
     }
 }
 
@@ -1168,19 +1283,13 @@ fn go_hex_check(data: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Go `base64.RawURLEncoding`（官方 `ParseNoise` 先把 `+`/`/`/`=` 归一化成 URL 安全字母表）。
+/// Go `base64.RawURLEncoding`（官方 `ParseNoise` 先把 `+`/`/`/`=` 归一化成 URL 安全字母表，
+/// 所以错误位置以归一化后的串为准）。
 fn go_base64_url_check(data: &str) -> Result<(), String> {
-    use base64::Engine as _;
     let normalized = data.replace('+', "-").replace('/', "_").replace('=', "");
-    match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(normalized.as_bytes()) {
-        Ok(_) => Ok(()),
-        Err(base64::DecodeError::InvalidByte(i, _)) => {
-            Err(format!("illegal base64 data at input byte {i}"))
-        }
-        Err(_) => Err(format!(
-            "illegal base64 data at input byte {}",
-            data.len().saturating_sub(1)
-        )),
+    match go_b64_corrupt_index(normalized.as_bytes(), true, false) {
+        None => Ok(()),
+        Some(i) => Err(format!("illegal base64 data at input byte {i}")),
     }
 }
 
@@ -1474,28 +1583,27 @@ infra/conf: failed to build outbound handler for protocol {} > ",
             }
         }
         "wireguard" => {
-            // 官方 Build 期只做 base64 解码（`bytes` 字段的 json 反序列化），**不校验 32 字节
-            // 长度**；长度问题留到建连。secretKey 的错误文案带 Go 的格式化残留 `%w`。
-            if let Some(k) = st.secret_key.as_deref() {
-                if let Err(e) = go_base64_check(k) {
-                    return Err(wrap(format!(
-                        "invalid WireGuard secret key: %winfra/conf: failed to deserialize key > {e}"
-                    )));
-                }
+            // 官方 `WireGuardConfig.Build` 无条件跑 `ParseWireGuardKey(c.SecretKey)`：缺省/空串
+            // 直接报 `key must not be empty`；64 位 hex 走 hex 路径，其余走 RawStd/RawURL。
+            // secretKey 的错误文案带 Go `errors.New("…%w", err)` 的格式化残留 `%w`。
+            let secret = st.secret_key.as_deref().unwrap_or_default();
+            if let Some(e) = parse_wireguard_key_error(secret) {
+                return Err(wrap(format!("invalid WireGuard secret key: %winfra/conf: {e}")));
             }
             for peer in st.peers.clone().unwrap_or_default() {
-                for key in [Some(peer.public_key.clone()), peer.pre_shared_key.clone()]
+                // 官方只有非空 key 才会解析（`if c.PublicKey != "" { … }`）。
+                for key in [peer.public_key.clone(), peer.pre_shared_key.clone().unwrap_or_default()]
                     .into_iter()
-                    .flatten()
+                    .filter(|k| !k.is_empty())
                 {
-                    if let Err(e) = go_base64_check(&key) {
-                        return Err(wrap(format!("failed to deserialize key > {e}")));
+                    if let Some(e) = parse_wireguard_key_error(&key) {
+                        return Err(wrap(e));
                     }
                 }
             }
             // 官方 `createWireguardDevice`：`!NoKernelTun && kernelTunSupported` 时打
             // 「Using kernel TUN」，其余打 built-in；rxray 只有用户态 netstack，恒走 built-in。
-            warn_pending("proxy/wireguard: Using built-in TCP/IP stack".to_string());
+            warn_create_phase("proxy/wireguard: Using built-in TCP/IP stack".to_string());
         }
         "freedom" => {
             if st.ips_blocked.is_some() {
@@ -1933,6 +2041,19 @@ documentation before removal."
         warn_transport(o.stream_settings.as_ref());
         warn_protocol(&o.protocol);
     }
+    // 官方 `proxy/wireguard.NewClient` 在建 server 期检查 peers 非空（config 全部构建完才轮到
+    // create server，所以这条错误链不带 `failed to load config files`）。
+    for o in &cfg.outbounds {
+        if o.protocol == "wireguard" {
+            let st = o.settings.clone().unwrap_or_default();
+            if st.peers.clone().unwrap_or_default().is_empty() {
+                return Err(
+                    "CREATE_RAW:main: failed to create server > proxy/wireguard: empty peers"
+                        .to_string(),
+                );
+            }
+        }
+    }
     if let Some(routing) = cfg.routing.as_ref() {
         for rule in &routing.rules {
             if let Some(target) = rule.outbound_tag.as_ref() {
@@ -2043,6 +2164,7 @@ async fn main() {
                     set_log_level(log_level_from(
                         cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
                     ));
+                    flush_create_phase_warnings();
                     flush_pending_warnings();
                     log_line(LogLevel::Debug, "app/log: Logger started");
                     println!("Configuration OK.");
@@ -2077,6 +2199,7 @@ async fn main() {
             ));
             println!("{}", version_statement());
             print_serial_log(&path);
+            flush_create_phase_warnings();
             flush_pending_warnings();
             log_line(LogLevel::Debug, "app/log: Logger started");
             emit_inbound_debug(&cfg);
@@ -6540,6 +6663,71 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn go_base64_error_index_matches_go() {
+        // 期望值由 Go 1.27 的 encoding/base64 `DecodeString` 生成（StdEncoding / RawStdEncoding / RawURLEncoding）。
+        let cases: &[(&str, Option<usize>, Option<usize>, Option<usize>)] = &[
+            ("", None, None, None),
+            ("A", Some(0), Some(0), Some(0)),
+            ("AB", Some(0), None, None),
+            ("ABC", Some(0), None, None),
+            ("ABCD", None, None, None),
+            ("ABCDE", Some(4), Some(4), Some(4)),
+            ("abcdef", Some(4), None, None),
+            ("ABCDEFGH", None, None, None),
+            ("=====", Some(0), Some(0), Some(0)),
+            ("=", Some(0), Some(0), Some(0)),
+            ("A=", Some(1), Some(1), Some(1)),
+            ("AB=", Some(3), Some(2), Some(2)),
+            ("ABC=", None, Some(3), Some(3)),
+            ("ABCD=", Some(4), Some(4), Some(4)),
+            ("A===", Some(1), Some(1), Some(1)),
+            ("AB==", None, Some(2), Some(2)),
+            ("ABC==", Some(4), Some(3), Some(3)),
+            ("AB==X", Some(4), Some(2), Some(2)),
+            ("AB===", Some(4), Some(2), Some(2)),
+            ("AB=C", Some(2), Some(2), Some(2)),
+            ("A=BC", Some(1), Some(1), Some(1)),
+            ("=BCD", Some(0), Some(0), Some(0)),
+            ("A B C", Some(1), Some(1), Some(1)),
+            ("A*C", Some(1), Some(1), Some(1)),
+            ("*BCD", Some(0), Some(0), Some(0)),
+            ("ABCD*", Some(4), Some(4), Some(4)),
+            ("AB\nCD", None, None, None),
+            ("AB\r\nCD", None, None, None),
+            ("AB\rCD", None, None, None),
+            ("SGVsbG8=", None, Some(7), Some(7)),
+            ("SGVsbG8", Some(4), None, None),
+            ("SGVsbG8h", None, None, None),
+            ("SGVsbG8hIQ==", None, Some(10), Some(10)),
+            ("SGVsbG8hIQ", Some(8), None, None),
+            ("SGVsbG8gV29ybGQ=", None, Some(15), Some(15)),
+            ("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", Some(44), Some(44), Some(44)),
+            ("AAAA!AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", Some(4), Some(4), Some(4)),
+            ("////", None, None, Some(0)),
+            ("++++", None, None, Some(0)),
+            ("____", Some(0), Some(0), None),
+            ("----", Some(0), Some(0), None),
+            ("abc_", Some(3), Some(3), None),
+            ("abc-", Some(3), Some(3), None),
+            ("abc/", None, None, Some(3)),
+            ("abc+", None, None, Some(3)),
+            ("QUJD", None, None, None),
+            ("QUJ", Some(0), None, None),
+            ("QU", Some(0), None, None),
+            ("Q", Some(0), Some(0), Some(0)),
+            ("QVJDRA==", None, Some(6), Some(6)),
+            ("QVJDRA", Some(4), None, None),
+            ("QVJDRA=", Some(7), Some(6), Some(6)),
+            ("QVJDRA===", Some(8), Some(6), Some(6)),
+        ];
+        for (s, std, rawstd, rawurl) in cases {
+            assert_eq!(go_b64_corrupt_index(s.as_bytes(), false, true), *std, "std {:?}", s);
+            assert_eq!(go_b64_corrupt_index(s.as_bytes(), false, false), *rawstd, "rawstd {:?}", s);
+            assert_eq!(go_b64_corrupt_index(s.as_bytes(), true, false), *rawurl, "rawurl {:?}", s);
+        }
+    }
 
     #[test]
     fn tun_inbound_settings_defaults_and_overrides() {
