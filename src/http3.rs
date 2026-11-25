@@ -217,7 +217,7 @@ pub async fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream
 
 pub async fn serve<F, Fut>(addr: SocketAddr, cert_path: &str, key_path: &str, handler: F) -> io::Result<()>
 where
-    F: Fn(XhttpStream) -> Fut + Send + Sync + 'static,
+    F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -239,6 +239,7 @@ where
         let handler = handler.clone();
         tokio::spawn(async move {
             let Ok(conn) = connecting.await else { return };
+            let remote = conn.remote_address();
             let Ok(mut h3) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await else {
                 return;
             };
@@ -253,7 +254,7 @@ where
             if stream.send_response(resp).await.is_err() {
                 return;
             }
-            handler(server_stream(stream)).await;
+            handler(server_stream(stream), Some(remote)).await;
         });
     }
     Ok(())
@@ -622,7 +623,7 @@ pub async fn serve_hub<F, Fut>(
     handler: F,
 ) -> io::Result<()>
 where
-    F: Fn(XhttpStream) -> Fut + Clone + Send + 'static,
+    F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let endpoint = build_server_endpoint(addr, cert_path, key_path)?;
@@ -632,6 +633,7 @@ where
         let handler = handler.clone();
         tokio::spawn(async move {
             let Ok(conn) = connecting.await else { return };
+            let remote = conn.remote_address();
             let Ok(mut h3) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await else {
                 return;
             };
@@ -646,8 +648,9 @@ where
                 };
                 let hub = hub.clone();
                 let handler = handler.clone();
+                let remote = remote;
                 tokio::spawn(async move {
-                    dispatch(req, stream, hub, handler).await;
+                    dispatch(req, stream, hub, handler, Some(remote)).await;
                 });
             }
         });
@@ -660,8 +663,9 @@ async fn dispatch<F, Fut>(
     stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     hub: Arc<crate::xhttp::XhttpHub>,
     handler: F,
+    remote: Option<SocketAddr>,
 ) where
-    F: Fn(XhttpStream) -> Fut + Send + 'static,
+    F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
 
@@ -779,7 +783,7 @@ async fn dispatch<F, Fut>(
             let _ = send.finish().await;
         });
         let stream = XhttpStream::from_parts(Some(down_tx), up_rx, None);
-        handler(stream).await;
+        handler(stream, remote).await;
         return;
     }
 
