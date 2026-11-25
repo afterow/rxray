@@ -252,6 +252,16 @@ pub enum UdpLayer {
     HeaderCustom(std::sync::Arc<crate::hdr_custom_conf::HdrCustomUdpCfg>),
     /// `finalmask.udp.xdns`：DNS 隧道（客户端编进查询、服务端塞进应答）。
     Xdns(std::sync::Arc<crate::xdns::config::XdnsSettings>),
+    /// `finalmask.udp.xicmp`：ICMP echo 隧道（`dgram` 决定非特权 ping socket / raw）。
+    Xicmp(crate::xicmp::XicmpCfg),
+}
+
+/// 客户端侧的目标信息。`xicmp` 的 `ips` 为空时要拿目标的 IP；目标还是域名时
+/// 官方直接报 `empty ip addresses`，所以这里要区分「域名」与已解析的 IP。
+#[derive(Clone, Copy, Default)]
+pub struct WrapDest {
+    pub ip: Option<std::net::IpAddr>,
+    pub is_domain: bool,
 }
 
 /// 把 `finalmask.udp` 链翻成可执行的层列表。`filter`/`udphop` 不在这一层（前者的
@@ -275,6 +285,9 @@ pub fn layers_from_chain(chain: &[crate::config::MaskEntry]) -> Result<Vec<UdpLa
             "xdns" => out.push(UdpLayer::Xdns(std::sync::Arc::new(
                 crate::xdns::config::from_settings(entry.settings.as_ref())?,
             ))),
+            "xicmp" => out.push(UdpLayer::Xicmp(crate::xicmp::XicmpCfg::from_settings(
+                entry.settings.as_ref(),
+            )?)),
             _ => {}
         }
     }
@@ -286,6 +299,7 @@ pub async fn wrap_layers(
     raw: std::sync::Arc<dyn AsyncUdpSocket>,
     layers: &[UdpLayer],
     is_client: bool,
+    dest: WrapDest,
 ) -> io::Result<std::sync::Arc<dyn AsyncUdpSocket>> {
     // 官方 `FinalMask.DialUDP` 逐个 `WrapPacketConnClient(conn, ..)` 时把新层包在旧层**外面**，
     // 也就是「链序正序 = 内→外」（第一项最靠近 socket 的明文、最后一项最外层）。
@@ -302,6 +316,14 @@ pub async fn wrap_layers(
                     crate::xdns::socket::XdnsClientSocket::new(cfg).await?
                 } else {
                     crate::xdns::socket::XdnsServerSocket::new(cfg, sock)?
+                }
+            }
+            // 官方 `xicmp` 两端都自己开 ICMP socket（丢掉传入的裸 UDP socket）。
+            UdpLayer::Xicmp(cfg) => {
+                if is_client {
+                    crate::xicmp::XicmpClientSocket::new(cfg, dest.ip, dest.is_domain)?
+                } else {
+                    crate::xicmp::XicmpServerSocket::new(cfg)?
                 }
             }
             UdpLayer::HeaderCustom(cfg) => match cfg.mode {

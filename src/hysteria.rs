@@ -483,8 +483,13 @@ impl HysteriaOutbound {
             None => crate::finalmask_udp::PlainUdpSocket::bind(bind)?,
         };
         // `finalmask.udp` 各层：链序正序 = 内→外（第一项最先包、最后一项最外层）。
+        // `xicmp` 客户端需要目标 IP（`ips` 为空时用它），并区分「目标还是域名」。
+        let dest = crate::finalmask_udp::WrapDest {
+            ip: Some(addr.ip()),
+            is_domain: self.cfg.address.parse::<std::net::IpAddr>().is_err(),
+        };
         let raw: Arc<dyn quinn::AsyncUdpSocket> =
-            crate::finalmask_udp::wrap_layers(raw, &self.cfg.udp_layers, true).await
+            crate::finalmask_udp::wrap_layers(raw, &self.cfg.udp_layers, true, dest).await
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),

@@ -727,7 +727,13 @@ pub async fn serve(
         let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
             crate::finalmask_udp::PlainUdpSocket::bind(addr)?;
         // 与客户端同一套层序（链序正序 = 内→外），方向取服务端。
-        let sock = crate::finalmask_udp::wrap_layers(raw, &cfg.udp_layers, false).await
+        let sock = crate::finalmask_udp::wrap_layers(
+            raw,
+            &cfg.udp_layers,
+            false,
+            crate::finalmask_udp::WrapDest::default(),
+        )
+        .await
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
         quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),

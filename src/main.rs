@@ -14,6 +14,7 @@ mod sudoku_stream;
 mod hdr_custom;
 mod mkcp_legacy;
 mod xdns;
+mod xicmp;
 mod hdr_custom_conf;
 mod xmc_conf;
 mod xmc_crypto;
@@ -778,6 +779,7 @@ const SUPPORTED_MASK_KINDS: &[&str] = &[
     "udphop",
     "salamander",
     "xdns",
+    "xicmp",
 ];
 
 /// `finalmask` 分级校验：官方 schema 里认识的类型 → 逐条编译；rxray 未实现的类型显式拒绝；
@@ -915,6 +917,14 @@ fn validate_mask_chain(
                 })?;
                 continue;
             }
+        }
+        if entry.kind == "xicmp" {
+            // 官方 `Xicmp.Build`：只做 `ips` 的 `netip.ParseAddr` 校验（错误原文
+            // `ParseAddr("..."): unable to parse IP`），`dgram` 的语义到运行期才生效。
+            crate::xicmp::config::XicmpCfg::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type xicmp > {e}")
+            })?;
+            continue;
         }
         if entry.kind == "xdns" {
             // 官方 `XDNS.Build`：逐域名 `NewDomain`（并 LogInfo 打印 `<name> <cap>`）、
@@ -7252,12 +7262,12 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
     fn validation_rejects_unimplemented_features_explicitly() {
         let cases = [
             (
-                "finalmask-xicmp",
-                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"udp":[{"type":"xicmp","settings":{}}]}}}]}"#,
+                "finalmask-realm",
+                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"udp":[{"type":"realm","settings":{}}]}}}]}"#,
                 "infra/conf: failed to build outbound config with tag direct > \
 infra/conf: failed to build stream settings for outbound detour > \
-infra/conf: failed to build mask with type xicmp > \
-finalmask xicmp is not implemented (rxray supports: filter,header-custom,mkcp-legacy,sudoku,udphop,salamander,xdns)",
+infra/conf: failed to build mask with type realm > \
+finalmask realm is not implemented (rxray supports: filter,header-custom,mkcp-legacy,sudoku,udphop,salamander,xdns,xicmp)",
             ),
             (
                 "masque-warp",
