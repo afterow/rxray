@@ -37,6 +37,7 @@ mod dns_out;
 mod wireguard;
 mod wireguard_out;
 mod hysteria;
+mod hysteria_proxy;
 mod hysteria_server;
 mod masque;
 mod masque_h2;
@@ -700,6 +701,7 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
     // 所以这里不再要求至少一个入站；`run` 阶段另有检查。
     let known_in = [
         "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "mixed", "dokodemo-door", "tunnel", "tun", "masque",
+        "hysteria",
     ];
     let mut tags: Vec<String> = Vec::new();
     for i in &cfg.inbounds {
@@ -728,6 +730,37 @@ infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}
 not recommended for using and might be removed. Please migrate to VLESS Encryption as soon as possible."
                     .to_string(),
             );
+        }
+        // `protocol: hysteria`（官方 `proxy/hysteria`）：Build 期先校验 version，再校验
+        // `hysteriaSettings`；错误链与官方 `-test` 逐字一致。
+        if i.protocol == "hysteria" {
+            let tag = i.tag.clone().unwrap_or_default();
+            let ver = i.settings.as_ref().and_then(|s| s.version).unwrap_or(0);
+            if ver != 2 {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol hysteria > infra/conf: version != 2"
+                ));
+            }
+            let idle = i
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.hysteria_settings.as_ref())
+                .and_then(|h| h.udp_idle_timeout)
+                .unwrap_or(0);
+            if i.stream_settings.as_ref().and_then(|s| s.network.as_deref()) != Some("hysteria") {
+                // 官方这条在 `core.New` 建 server 时报，错误链单起一支。
+                return Err(
+                    "CREATE_RAW:main: failed to create server > proxy/hysteria: not hysteria transport"
+                        .to_string(),
+                );
+            }
+            if idle != 0 && !(2..=600).contains(&idle) {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: Failed to build Hysteria config. > infra/conf: UdpIdleTimeout must be between 2 and 600"
+                ));
+            }
         }
         // `tun` 的 MTU 是「结构上就能判定」的错，放在 `-test` 里报，和起核时一致。
         if i.protocol == "tun" {
@@ -966,7 +999,9 @@ fn load_checked(path: &str) -> Result<Config, String> {
         .map_err(|e| format!("main: failed to load config files: [{path}] > {e}"))?;
     validate_config(&cfg).map_err(|e| {
         // 官方把「创建 handler 期」的错误另起一条链，不带 load config 前缀。
-        if let Some(rest) = e.strip_prefix("CREATE:") {
+        if let Some(rest) = e.strip_prefix("CREATE_RAW:") {
+            rest.to_string()
+        } else if let Some(rest) = e.strip_prefix("CREATE:") {
             format!("main: failed to create server > proxy/masque: {rest}")
         } else {
             format!("main: failed to load config files: [{path}] > {e}")
@@ -2214,6 +2249,45 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     }
                 }));
             }
+            // `protocol: hysteria`（官方 `proxy/hysteria` 协议 + `network: hysteria` 传输）。
+            "hysteria" => {
+                let settings = Arc::new(hysteria_inbound_settings(inb)?);
+                let on_tcp = Arc::new(
+                    |stream: hysteria_server::QuicStream, peer: std::net::SocketAddr| {
+                        tokio::spawn(async move {
+                            if let Err(e) = hysteria_proxy::serve_tcp_session(stream, Some(peer)).await {
+                                eprintln!("rxray: hysteria error: {e}");
+                            }
+                        });
+                    },
+                ) as Arc<dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr) + Send + Sync>;
+                let on_udp = Arc::new(
+                    |conn: quinn::Connection,
+                     id: u32,
+                     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+                     _user: Option<hysteria_server::HysteriaUser>| {
+                        let idle = std::time::Duration::from_secs(60);
+                        Box::pin(async move {
+                            let _ = hysteria_proxy::serve_udp_session(conn, id, rx, idle).await;
+                        }) as hysteria_server::UdpFuture
+                    },
+                ) as hysteria_server::UdpHandler;
+                let addr: std::net::SocketAddr = listen
+                    .parse()
+                    .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
+                println!("rxray: hysteria listening on udp {listen}");
+                tasks.push(tokio::spawn(async move {
+                    if let Err(e) =
+                        hysteria_server::serve(addr, settings, hysteria_server::Callbacks {
+                            on_tcp: Some(on_tcp),
+                            on_udp: Some(on_udp),
+                        })
+                        .await
+                    {
+                        eprintln!("rxray: hysteria serve {addr}: {e}");
+                    }
+                }));
+            }
             other => eprintln!("rxray: inbound protocol '{other}' not implemented, skip {listen}"),
         }
     }
@@ -2506,6 +2580,56 @@ where
     }
 }
 
+/// `protocol: hysteria` 入站的运行期配置（官方 `proxy/hysteria.Server` + `hysteria.Config`）。
+fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::HysteriaServerSettings, String> {
+    let ss = inb
+        .stream_settings
+        .as_ref()
+        .ok_or_else(|| "hysteria inbound: streamSettings is required".to_string())?;
+    if ss.network.as_deref() != Some("hysteria") {
+        return Err("main: failed to create server > proxy/hysteria: not hysteria transport".to_string());
+    }
+    let tls = ss
+        .tls_settings
+        .as_ref()
+        .ok_or_else(|| "hysteria inbound: tlsSettings is required".to_string())?;
+    let cert_file = tls
+        .certificates
+        .first()
+        .and_then(|c| c.certificate_file.clone())
+        .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].certificateFile required".to_string())?;
+    let key_file = tls
+        .certificates
+        .first()
+        .and_then(|c| c.key_file.clone())
+        .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].keyFile required".to_string())?;
+    let hs = ss.hysteria_settings.clone().unwrap_or_default();
+    let users: Vec<hysteria_server::HysteriaUser> = inb
+        .settings
+        .as_ref()
+        .map(|s| {
+            s.users
+                .iter()
+                .map(|u| hysteria_server::HysteriaUser {
+                    auth: u.auth.clone().or_else(|| u.password.clone()).unwrap_or_default(),
+                    email: u.email.clone(),
+                    level: u.level.unwrap_or(0),
+                })
+                .filter(|u| !u.auth.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(hysteria_server::HysteriaServerSettings {
+        auth: hs.auth.clone().unwrap_or_default(),
+        users,
+        protocol_mode: true,
+        udp_idle: hs.udp_idle_timeout.filter(|v| *v > 0).unwrap_or(60) as u64,
+        masquerade: hs.masquerade.clone().unwrap_or_default(),
+        cert_file,
+        key_file,
+    })
+}
+
 async fn run_server(cfg: &Config) -> Result<(), String> {
     // `finalrule` policy is installed in `run()` for every server-style config
     // (including pure shadowsocks / dokodemo), so it is already in place here.
@@ -2743,19 +2867,30 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         println!("rxray: vless+hysteria listening on udp {listen}");
         let settings = Arc::new(hysteria_server::HysteriaServerSettings {
             auth: hs.auth.clone().unwrap_or_default(),
+            users: Vec::new(),
+            protocol_mode: false,
+            udp_idle: hs.udp_idle_timeout.filter(|v| *v > 0).unwrap_or(60) as u64,
             masquerade: hs.masquerade.clone().unwrap_or_default(),
             cert_file: cert_path,
             key_file: key_path,
         });
         let users = Arc::new(users);
-        return hysteria_server::serve(addr, settings, move |stream, peer| {
+        let on_tcp = {
             let users = users.clone();
-            tokio::spawn(async move {
-                if let Err(e) = proxy_serve(kind, stream, users.as_slice(), Some(peer)).await {
-                    eprintln!("rxray: vless/hysteria error: {e}");
-                }
-            });
-        })
+            Arc::new(move |stream: hysteria_server::QuicStream, peer: std::net::SocketAddr| {
+                let users = users.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = proxy_serve(kind, stream, users.as_slice(), Some(peer)).await {
+                        eprintln!("rxray: vless/hysteria error: {e}");
+                    }
+                });
+            }) as Arc<dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr) + Send + Sync>
+        };
+        return hysteria_server::serve(
+            addr,
+            settings,
+            hysteria_server::Callbacks { on_tcp: Some(on_tcp), on_udp: None },
+        )
         .await
         .map_err(|e| format!("hysteria serve {listen}: {e}"));
     }

@@ -21,10 +21,24 @@ pub const REQUEST_HEADER_AUTH: &str = "hysteria-auth";
 pub const STATUS_AUTH_OK: u16 = 233;
 pub const FRAME_TYPE_TCP_REQUEST: u64 = 0x401;
 
+/// hysteria 协议入站的一个账号（官方 `proxy/hysteria/account.MemoryAccount`）。
+#[derive(Debug, Clone, Default)]
+pub struct HysteriaUser {
+    pub auth: String,
+    pub email: Option<String>,
+    pub level: u32,
+}
+
 /// 服务端配置：官方 `HysteriaConfig` 的运行期子集。
 #[derive(Debug, Clone, Default)]
 pub struct HysteriaServerSettings {
     pub auth: String,
+    /// `protocol: hysteria` 入站的账号表；非空时优先于 `auth`。
+    pub users: Vec<HysteriaUser>,
+    /// 只有 hysteria 协议入站（`proxy/hysteria`）才有 validator，才回 `Hysteria-UDP: true`。
+    pub protocol_mode: bool,
+    /// 官方 `hysteriaSettings.udpIdleTimeout`，默认 60s。
+    pub udp_idle: u64,
     pub masquerade: crate::config::Masquerade,
     pub cert_file: String,
     pub key_file: String,
@@ -431,12 +445,29 @@ async fn write_headers(w: &mut quinn::SendStream, fields: &[(String, String)]) -
 /// 一个连接上的「已鉴权」状态（官方 `httpHandler.auth`）。
 struct ConnState {
     auth: bool,
+    user: Option<HysteriaUser>,
 }
 
-pub async fn serve<F>(addr: SocketAddr, cfg: Arc<HysteriaServerSettings>, on_tcp: F) -> std::io::Result<()>
-where
-    F: Fn(QuicStream, SocketAddr) + Send + Sync + 'static,
-{
+/// UDP 会话处理器：拿到会话后返回一个代表整个会话生命周期的 future。
+pub type UdpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+pub type UdpHandler = Arc<
+    dyn Fn(quinn::Connection, u32, tokio::sync::mpsc::Receiver<Vec<u8>>, Option<HysteriaUser>) -> UdpFuture
+        + Send
+        + Sync,
+>;
+
+/// 服务端把已鉴权的流 / UDP 会话交给上层协议处理。
+#[derive(Clone, Default)]
+pub struct Callbacks {
+    pub on_tcp: Option<Arc<dyn Fn(QuicStream, SocketAddr) + Send + Sync>>,
+    pub on_udp: Option<UdpHandler>,
+}
+
+pub async fn serve(
+    addr: SocketAddr,
+    cfg: Arc<HysteriaServerSettings>,
+    cb: Callbacks,
+) -> std::io::Result<()> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -454,17 +485,18 @@ where
     let mut transport = quinn::TransportConfig::default();
     // 官方 `MaxDatagramFrameSize: 1200` + `EnableDatagrams: true`。
     transport.max_concurrent_bidi_streams(1024u32.into());
-    // 官方服务端只在 `validator != nil`（hysteria 原生账户）时才发 `Hysteria-UDP: true`，
-    // vless-over-hysteria 用不到 datagram；这里先不启用，避免与客户端 datagram 协商状态不一致。
-    let _ = &mut transport;
+    // 官方 `MaxDatagramFrameSize: 1200` + `EnableDatagrams: true`。datagram 只有在
+    // 客户端收到 `Hysteria-UDP: true` 后才会使用，开启协商本身不影响 vless-over-hysteria。
+    transport.datagram_receive_buffer_size(Some(1024 * 1024));
+    transport.datagram_send_buffer_size(1024 * 1024);
     server_cfg.transport_config(Arc::new(transport));
     let endpoint = quinn::Endpoint::server(server_cfg, addr)?;
-    let on_tcp = Arc::new(on_tcp);
+    let cb = Arc::new(cb);
     loop {
         let Some(connecting) = endpoint.accept().await else { break };
         crate::log_line(crate::LogLevel::Info, "hysteria: incoming quic connection");
         let cfg = cfg.clone();
-        let on_tcp = on_tcp.clone();
+        let cb = cb.clone();
         tokio::spawn(async move {
             let conn = match connecting.await {
                 Ok(c) => c,
@@ -477,7 +509,7 @@ where
                 }
             };
             let remote = conn.remote_address();
-            let state = Arc::new(tokio::sync::Mutex::new(ConnState { auth: false }));
+            let state = Arc::new(tokio::sync::Mutex::new(ConnState { auth: false, user: None }));
             // 单向流（HTTP/3 control / QPACK）：drain 掉，否则流控会卡住客户端。
             let uni = conn.clone();
             tokio::spawn(async move {
@@ -494,15 +526,61 @@ where
                     });
                 }
             });
-            // datagram：本版不发 `Hysteria-UDP: true`，因此不消费；保持连接可读避免阻塞。
-            let dg = conn.clone();
-            tokio::spawn(async move {
-                while dg.read_datagram().await.is_ok() {}
-            });
+            // datagram：官方 `udpSessionManager.run()`——按 session id 分发；未知 id 且已鉴权
+            // 时新建会话交给上层（首个 datagram 由上层读出目标地址）。
+            if cfg.protocol_mode {
+                let dg = conn.clone();
+                let cb = cb.clone();
+                let state = state.clone();
+                let idle = cfg.udp_idle.max(1);
+                tokio::spawn(async move {
+                    let routes: Arc<
+                        tokio::sync::Mutex<std::collections::HashMap<u32, tokio::sync::mpsc::Sender<Vec<u8>>>>,
+                    > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+                    loop {
+                        let d = match dg.read_datagram().await {
+                            Ok(d) => d,
+                            Err(_) => break,
+                        };
+                        if d.len() < 4 {
+                            continue;
+                        }
+                        let id = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+                        let tx = routes.lock().await.get(&id).cloned();
+                        if let Some(tx) = tx {
+                            let _ = tx.try_send(d.to_vec());
+                            continue;
+                        }
+                        // 新会话：官方只在已鉴权时 addConn。
+                        let authed_user = {
+                            let st = state.lock().await;
+                            if st.auth { Some(st.user.clone()) } else { None }
+                        };
+                        let Some(user) = authed_user else { continue };
+                        let Some(on_udp) = cb.on_udp.clone() else { continue };
+                        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+                        routes.lock().await.insert(id, tx.clone());
+                        let _ = tx.try_send(d.to_vec());
+                        let c2 = dg.clone();
+                        let routes2 = Arc::clone(&routes);
+                        let fut = on_udp(c2, id, rx, user);
+                        tokio::spawn(async move {
+                            fut.await;
+                            routes2.lock().await.remove(&id);
+                        });
+                    }
+                    let _ = idle;
+                });
+            } else {
+                let dg = conn.clone();
+                tokio::spawn(async move {
+                    while dg.read_datagram().await.is_ok() {}
+                });
+            }
 
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                 let cfg = cfg.clone();
-                let on_tcp = on_tcp.clone();
+                let cb = cb.clone();
                 let state = state.clone();
                 tokio::spawn(async move {
                     let first = match read_varint_stream(&mut recv).await {
@@ -521,7 +599,11 @@ where
                             crate::LogLevel::Info,
                             &format!("hysteria: tcp stream from {remote}"),
                         );
-                        on_tcp(QuicStream { send, recv }, remote);
+                        if let Some(on_tcp) = cb.on_tcp.clone() {
+                            on_tcp(QuicStream { send, recv }, remote);
+                        } else {
+                            let _ = send.finish();
+                        }
                         return;
                     }
                     // 其余视为 HTTP/3 请求流：首帧应当就是 HEADERS（0x1）。
@@ -547,14 +629,29 @@ where
                     let host = get(":authority");
                     let is_auth =
                         method.eq_ignore_ascii_case("POST") && host == URL_HOST && path == URL_PATH;
-                    if is_auth && auth_matches(&cfg.auth, &get(REQUEST_HEADER_AUTH)) {
+                    let got_auth = get(REQUEST_HEADER_AUTH);
+                    let matched_user = if !cfg.users.is_empty() {
+                        cfg.users.iter().find(|u| auth_matches(&u.auth, &got_auth)).cloned()
+                    } else if auth_matches(&cfg.auth, &got_auth) {
+                        Some(HysteriaUser { auth: cfg.auth.clone(), email: None, level: 0 })
+                    } else {
+                        None
+                    };
+                    if is_auth && matched_user.is_some() {
                         // 官方 `AuthHTTP` 失败时不会写 404，而是返回 false 交给 `ServeHTTP` 的
                         // masqHandler（默认就是 404 处理器），所以这里也只有成功分支。
-                        state.lock().await.auth = true;
+                        {
+                            let mut st = state.lock().await;
+                            st.auth = true;
+                            st.user = matched_user.clone();
+                        }
                         let headers = {
                             vec![
                                 (":status".to_string(), STATUS_AUTH_OK.to_string()),
-                                ("hysteria-udp".to_string(), "false".to_string()),
+                                (
+                                    "hysteria-udp".to_string(),
+                                    if cfg.protocol_mode { "true".into() } else { "false".into() },
+                                ),
                                 ("hysteria-cc-rx".to_string(), "0".to_string()),
                                 (
                                     "hysteria-padding".to_string(),
@@ -763,6 +860,9 @@ mod e2e_tests {
         m.kind = Some("string".into());
         m.content = Some("hello-masq".into());
         let cfg = Arc::new(HysteriaServerSettings {
+            users: Vec::new(),
+            protocol_mode: false,
+            udp_idle: 60,
             auth: "sekret".into(),
             masquerade: m,
             cert_file: cert_file.to_string_lossy().to_string(),
@@ -771,7 +871,7 @@ mod e2e_tests {
         let addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
         let cfg2 = cfg.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve(addr, cfg2, |_s, _p| {}).await {
+            if let Err(e) = serve(addr, cfg2, Callbacks::default()).await {
                 eprintln!("test serve error: {e}");
             }
         });

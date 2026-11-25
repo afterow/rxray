@@ -168,6 +168,9 @@ pub struct Inbound {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct InSettings {
+    /// `protocol: hysteria` 入站：官方 `HysteriaServerConfig.version`（只认 2）。
+    #[serde(default)]
+    pub version: Option<i32>,
     /// VLESS inbound TLS fallback: non-VLESS TLS clients are relayed here.
     #[serde(default)]
     pub fallbacks: Vec<Fallback>,
@@ -511,6 +514,9 @@ pub struct User {
     /// trojan inbound clients use `password` instead of `id`.
     #[serde(default)]
     pub password: Option<String>,
+    /// hysteria 协议入站/出站的账号口令（官方 `proxy/hysteria.Account.auth`）。
+    #[serde(default)]
+    pub auth: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
     pub flow: String,
@@ -928,6 +934,11 @@ impl Config {
 
     pub fn vmess_inbound(&self) -> Option<&Inbound> {
         self.inbounds.iter().find(|i| i.protocol == "vmess")
+    }
+
+    /// `protocol: hysteria`（官方 `proxy/hysteria` 协议入站，区别于 vless+`network: hysteria`）。
+    pub fn hysteria_inbound(&self) -> Option<&Inbound> {
+        self.inbounds.iter().find(|i| i.protocol == "hysteria")
     }
 
     pub fn proxy_outbound(&self) -> Option<&Outbound> {
