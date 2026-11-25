@@ -241,6 +241,33 @@ fn build_transform_arg(v: &Value) -> Result<ExprArg, String> {
     )?)))
 }
 
+/// 单条项的运行期构造（TCP/UDP 共用）：`randRange` 缺省 `0-255` 并在 build 期判越界。
+fn build_item(item: RawItem) -> Result<Item, String> {
+    let (rand_min, rand_max) = match item.rand_range {
+        None => (0i64, 255i64),
+        Some(r) => r,
+    };
+    if rand_min < 0 || rand_max > 255 {
+        return Err("invalid randRange".to_string());
+    }
+    let packet = parse_byte_slice(item.packet.as_ref(), &item.typ)?;
+    let expr = match item.transform.as_ref() {
+        Some(t) => Some(build_transform(t)?),
+        None => None,
+    };
+    Ok(Item {
+        delay_min: item.delay.0,
+        delay_max: item.delay.1,
+        rand: item.rand,
+        rand_min: rand_min as i32,
+        rand_max: rand_max as i32,
+        packet,
+        save: item.capture,
+        var: item.reuse,
+        expr,
+    })
+}
+
 /// 官方 `HeaderCustomTCP.Build()`。
 pub fn from_settings(settings: Option<&Value>) -> Result<HdrCustomCfg, String> {
     let empty = serde_json::Map::new();
@@ -289,29 +316,7 @@ pub fn from_settings(settings: Option<&Value>) -> Result<HdrCustomCfg, String> {
         for seq in chain {
             let mut items = Vec::with_capacity(seq.len());
             for item in seq {
-                let (rand_min, rand_max) = match item.rand_range {
-                    None => (0i64, 255i64),
-                    Some(r) => r,
-                };
-                if rand_min < 0 || rand_max > 255 {
-                    return Err("invalid randRange".to_string());
-                }
-                let packet = parse_byte_slice(item.packet.as_ref(), &item.typ)?;
-                let expr = match item.transform.as_ref() {
-                    Some(t) => Some(build_transform(t)?),
-                    None => None,
-                };
-                items.push(Item {
-                    delay_min: item.delay.0,
-                    delay_max: item.delay.1,
-                    rand: item.rand,
-                    rand_min: rand_min as i32,
-                    rand_max: rand_max as i32,
-                    packet,
-                    save: item.capture,
-                    var: item.reuse,
-                    expr,
-                });
+                items.push(build_item(item)?);
             }
             out.push(Sequence { items });
         }
@@ -322,6 +327,73 @@ pub fn from_settings(settings: Option<&Value>) -> Result<HdrCustomCfg, String> {
         clients: build_chain(clients_chain)?,
         servers: build_chain(servers_chain)?,
         errors: build_chain(errors_chain)?,
+    })
+}
+
+/// 官方 `HeaderCustomUDP.Mode`：`""`/`prefix` 走「每包加头」，`standalone` 走「先握手后裸传」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpMode {
+    Prefix,
+    Standalone,
+}
+
+/// 官方 `HeaderCustomUDP.Build()` 后的形态（`UDPConfig` 与 `UDPStandaloneConfig` 同结构）。
+#[derive(Clone, Debug)]
+pub struct HdrCustomUdpCfg {
+    pub mode: UdpMode,
+    pub client: Vec<Item>,
+    pub server: Vec<Item>,
+}
+
+fn parse_sequence_chain(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<RawItem>, String> {
+    match obj.get(key) {
+        Some(Value::Null) | None => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(raw_item(item)?);
+            }
+            Ok(out)
+        }
+        Some(_) => Err("json: cannot unmarshal non-array into Go value of type []UDPItem".to_string()),
+    }
+}
+
+/// 官方 `HeaderCustomUDP.Build()`。
+pub fn from_udp_settings(settings: Option<&Value>) -> Result<HdrCustomUdpCfg, String> {
+    let empty = serde_json::Map::new();
+    let obj = match settings {
+        None => &empty,
+        Some(v) => v
+            .as_object()
+            .ok_or_else(|| "header-custom settings must be an object".to_string())?,
+    };
+
+    let mode = match obj.get("mode").and_then(|v| v.as_str()).unwrap_or_default() {
+        "" | "prefix" => UdpMode::Prefix,
+        "standalone" => UdpMode::Standalone,
+        _ => return Err("unknown udp mode".to_string()),
+    };
+    let client = parse_sequence_chain(obj, "client")?;
+    let server = parse_sequence_chain(obj, "server")?;
+
+    // 官方顺序：先 validate 两条序列，再逐项 build。
+    for item in client.iter().chain(server.iter()) {
+        validate_item(item)?;
+    }
+
+    let build = |items: Vec<RawItem>| -> Result<Vec<Item>, String> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(build_item(item)?);
+        }
+        Ok(out)
+    };
+
+    Ok(HdrCustomUdpCfg {
+        mode,
+        client: build(client)?,
+        server: build(server)?,
     })
 }
 
@@ -370,6 +442,36 @@ mod tests {
         let two_values = json!({"clients": [[{"transform": {"op": "be16",
             "args": [{"u64": 1, "reuse": "x"}]}}]]});
         assert_eq!(from_settings(Some(&two_values)).unwrap_err(), "transform arg must set exactly one value");
+    }
+
+    #[test]
+    fn builds_udp_sequences_and_mode() {
+        let settings = json!({
+            "mode": "standalone",
+            "client": [{"rand": 3, "capture": "tag"}, {"reuse": "tag"}],
+            "server": [{"packet": [0x48, 0x43]}, {"transform": {"op": "le16", "args": [{"u64": 1}]}}]
+        });
+        let cfg = from_udp_settings(Some(&settings)).unwrap();
+        assert_eq!(cfg.mode, UdpMode::Standalone);
+        assert_eq!(cfg.client.len(), 2);
+        assert_eq!(cfg.server[0].packet, vec![0x48, 0x43]);
+
+        // mode 缺省是 prefix；未知值报 `unknown udp mode`（不分大小写都不认）
+        let cfg = from_udp_settings(Some(&json!({"client": [{"rand": 2}]}))).unwrap();
+        assert_eq!(cfg.mode, UdpMode::Prefix);
+        assert_eq!(
+            from_udp_settings(Some(&json!({"mode": "standalone2"}))).unwrap_err(),
+            "unknown udp mode"
+        );
+        // 序列项的校验与 TCP 共用同一套文案
+        assert_eq!(
+            from_udp_settings(Some(&json!({"client": [{"packet": [1], "rand": 2}]}))).unwrap_err(),
+            "exactly one item kind must be set"
+        );
+        assert_eq!(
+            from_udp_settings(Some(&json!({"server": [{"rand": 1, "randRange": "9-300"}]}))).unwrap_err(),
+            "invalid randRange"
+        );
     }
 
     #[test]

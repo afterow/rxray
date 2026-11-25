@@ -45,10 +45,8 @@ pub struct HysteriaServerSettings {
     pub masquerade: crate::config::Masquerade,
     pub cert_file: String,
     pub key_file: String,
-    /// `finalmask.udp.salamander`（非空时 QUIC socket 外再包一层包级混淆）。
-    pub salamander: Option<crate::finalmask_udp::SalamanderMask>,
-    /// `finalmask.udp.sudoku`（外观变换层，位于 salamander 之内）。
-    pub sudoku: Option<crate::sudoku::SudokuMask>,
+    /// `finalmask.udp` 的包级层（salamander / sudoku / header-custom），链序正序 = 内→外。
+    pub udp_layers: Vec<crate::finalmask_udp::UdpLayer>,
     /// 官方 `finalmask.quicParams` 落成的 quinn 控制器计划。
     pub cc: crate::quic_cc::CcPlan,
 }
@@ -723,22 +721,14 @@ pub async fn serve(
         ),
     );
     server_cfg.transport_config(Arc::new(transport));
-    let endpoint = if cfg.salamander.is_none() && cfg.sudoku.is_none() {
+    let endpoint = if cfg.udp_layers.is_empty() {
         quinn::Endpoint::server(server_cfg, addr)?
     } else {
         let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
             crate::finalmask_udp::PlainUdpSocket::bind(addr)?;
-        let raw = match cfg.sudoku.as_ref() {
-            Some(mask) => crate::finalmask_udp::SudokuSocket::new(raw, mask)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?,
-            None => raw,
-        };
-        // 与客户端同一层包装：`[8B salt][payload XOR BLAKE2b-256(PSK||salt)]`。
-        let sock = match cfg.salamander.as_ref() {
-            Some(pw) => crate::finalmask_udp::SalamanderSocket::new(raw, pw)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?,
-            None => raw,
-        };
+        // 与客户端同一套层序（链序正序 = 内→外），方向取服务端。
+        let sock = crate::finalmask_udp::wrap_layers(raw, &cfg.udp_layers, false)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
         quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(server_cfg),
@@ -1321,8 +1311,7 @@ mod e2e_tests {
             masquerade: m,
             cert_file: cert_file.to_string_lossy().to_string(),
             key_file: key_file.to_string_lossy().to_string(),
-            salamander: None,
-            sudoku: None,
+            udp_layers: Vec::new(),
             cc: Default::default(),
         });
         let addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
