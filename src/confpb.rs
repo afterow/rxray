@@ -3639,7 +3639,7 @@ fn parse_client_version(text: &str, ctx: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn build_reality_config(raw: &Value) -> Result<Value, String> {
+pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("realitySettings 必须是对象")?;
     strict_keys(
         obj,

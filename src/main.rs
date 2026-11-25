@@ -776,9 +776,99 @@ finalmask {} is not implemented (rxray supports: {})",
 
 /// streamSettings 里「已解析但没实现」的项必须显式拒绝：静默忽略等于
 /// 配置声称加了伪装/分流，实际以裸协议上线。
+/// `RealitySettings` 没有实现 `Serialize`（只用于反序列化），这里按官方 JSON 字段名
+/// 重新拼一份，供 `confpb::build_reality_config` 做同一套校验。
+fn reality_settings_json(rs: &config::RealitySettings) -> serde_json::Value {
+    fn put(m: &mut serde_json::Map<String, serde_json::Value>, k: &str, v: &Option<String>) {
+        if let Some(v) = v.as_ref() {
+            m.insert(k.to_string(), serde_json::Value::String(v.clone()));
+        }
+    }
+    let mut m = serde_json::Map::new();
+    put(&mut m, "serverName", &rs.server_name);
+    put(&mut m, "publicKey", &rs.public_key);
+    put(&mut m, "shortId", &rs.short_id);
+    put(&mut m, "password", &rs.password);
+    put(&mut m, "spiderX", &rs.spider_x);
+    put(&mut m, "mldsa65Verify", &rs.mldsa65_verify);
+    put(&mut m, "fingerprint", &rs.fingerprint);
+    put(&mut m, "dest", &rs.dest);
+    put(&mut m, "privateKey", &rs.private_key);
+    if !rs.server_names.is_empty() {
+        m.insert("serverNames".into(), serde_json::json!(rs.server_names));
+    }
+    if !rs.short_ids.is_empty() {
+        m.insert("shortIds".into(), serde_json::json!(rs.short_ids));
+    }
+    if rs.max_time_diff != 0 {
+        m.insert("maxTimeDiff".into(), serde_json::json!(rs.max_time_diff));
+    }
+    if let Some(v) = rs.xver.as_ref() {
+        m.insert("xver".into(), v.clone());
+    }
+    put(&mut m, "minClientVer", &rs.min_client_ver);
+    put(&mut m, "maxClientVer", &rs.max_client_ver);
+    put(&mut m, "mldsa65Seed", &rs.mldsa65_seed);
+    if let Some(v) = rs.limit_fallback_upload.as_ref() {
+        m.insert("limitFallbackUpload".into(), v.clone());
+    }
+    if let Some(v) = rs.limit_fallback_download.as_ref() {
+        m.insert("limitFallbackDownload".into(), v.clone());
+    }
+    serde_json::Value::Object(m)
+}
+
 fn check_stream(who: &str, mask_prefix: &str, ss: &config::StreamSettings) -> Result<(), String> {
     if let Some(fm) = ss.finalmask.as_ref() {
         validate_finalmask(mask_prefix, fm)?;
+    }
+    // 官方 `StreamConfig.Build` 的 `security` 分派：空 / `none` / `tls` 之外只有 `reality`，
+    // `xtls` 是已移除特性，其余一律 `Unknown security`。
+    let security = ss.security.clone().unwrap_or_default();
+    match security.to_ascii_lowercase().as_str() {
+        "" | "none" | "tls" => {}
+        "reality" => {
+            let net = ss
+                .network
+                .clone()
+                .unwrap_or_else(|| "tcp".into())
+                .to_ascii_lowercase();
+            // 官方 `TransportProtocol.Build` 先做别名归一（`raw`=`tcp`、`xhttp`=`splithttp`）。
+            let transport = match net.as_str() {
+                "raw" | "tcp" => "tcp",
+                "xhttp" | "splithttp" => "splithttp",
+                "kcp" | "mkcp" => "mkcp",
+                "ws" | "websocket" => "websocket",
+                other => other,
+            };
+            if !matches!(transport, "tcp" | "splithttp" | "grpc") {
+                return Err(format!(
+                    "{mask_prefix} > infra/conf: REALITY only supports RAW, XHTTP and gRPC for now."
+                ));
+            }
+            let Some(rs) = ss.reality_settings.as_ref() else {
+                return Err(format!(
+                    "{mask_prefix} > infra/conf: REALITY: Empty \"realitySettings\"."
+                ));
+            };
+            // 字段级校验与 `confpb` 的 pb 转换共用同一套文案（`REALITYConfig.Build`）。
+            let raw = reality_settings_json(rs);
+            crate::confpb::build_reality_config(&raw).map_err(|e| {
+                format!(
+                    "{mask_prefix} > infra/conf: Failed to build REALITY config. > infra/conf: {e}"
+                )
+            })?;
+        }
+        "xtls" => {
+            return Err(format!(
+                "{mask_prefix} > common/errors: The feature Legacy XTLS has been removed and migrated to xtls-rprx-vision with TLS or REALITY. Please update your config(s) according to release note and documentation."
+            ))
+        }
+        other => {
+            return Err(format!(
+                "{mask_prefix} > infra/conf: Unknown security \"{other}\"."
+            ))
+        }
     }
     // 官方 TLSConfig.Build：allowInsecure 已删除、pcs/vcn 在这里解析。
     if let Some(ts) = ss.tls_settings.as_ref() {
@@ -1188,6 +1278,63 @@ fn fragment_cfg_from(f: &config::FreedomFragment) -> Option<freedom_fragment::Fr
 }
 
 /// 官方各出站协议的 `Build()` 字段校验（顺序逐字对齐 `infra/conf/*.go`）。
+/// 官方 `requiresTransportSecurity`：`sendThrough` 无关，只看出站服务器地址。
+/// IP 用 Go 标准库语义（`IsPrivate` = RFC1918 + `fc00::/7`、`IsLoopback`、`IsLinkLocalUnicast`），
+/// 域名用 `geodata.GetPrivateDomainMatcher`（`lan` / `local` / `localhost` / `home.arpa` … 加无点域名）。
+fn requires_transport_security(address: Option<&str>) -> bool {
+    let Some(raw) = address else { return true };
+    if raw.is_empty() {
+        return true;
+    }
+    match raw.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            !(v4.is_private() || v4.is_loopback() || v4.is_link_local())
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            !(v6.is_unique_local() || v6.is_loopback() || v6.is_unicast_link_local())
+        }
+        Err(_) => !is_private_domain(raw),
+    }
+}
+
+/// 官方 `Geodata` 的私有域名表：按 `Domain` 规则（命中自身或子域）再加一条无点域名正则。
+fn is_private_domain(raw: &str) -> bool {
+    let domain = raw.trim_end_matches('.').to_ascii_lowercase();
+    const PRIVATE: [&str; 9] = [
+        "lan",
+        "localdomain",
+        "example",
+        "invalid",
+        "localhost",
+        "test",
+        "local",
+        "home.arpa",
+        "internal",
+    ];
+    if PRIVATE
+        .iter()
+        .any(|p| domain == *p || domain.ends_with(&format!(".{p}")))
+    {
+        return true;
+    }
+    // `regexp:^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`：无点（单标签）域名。
+    if domain.contains('.') {
+        return false;
+    }
+    let b = domain.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_lowercase() {
+        return false;
+    }
+    if b.len() == 1 {
+        return true;
+    }
+    if b.len() > 63 || !b[b.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    b.iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
 fn validate_out_protocol(o: &config::Outbound) -> Result<(), String> {
     let st = o.settings.clone().unwrap_or_default();
     let tag = o.tag.clone().unwrap_or_default();
@@ -1503,6 +1650,41 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
             }
         }
         _ => {}
+    }
+    // 官方 `validateOutboundTransportSecurity`：`streamSettings.security` 为空时，vless
+    // （`encryption` 为空或 `none`）与 trojan 的服务器必须是非公网地址或私有域名。
+    // 这条在 handler 构建之后执行，错误链只有 config 层（没有 `failed to build outbound handler`）。
+    let security = o
+        .stream_settings
+        .as_ref()
+        .and_then(|s| s.security.clone())
+        .unwrap_or_default();
+    if security.is_empty() {
+        let cfg_wrap = |msg: &str| {
+            format!("infra/conf: failed to build outbound config with tag {tag} > infra/conf: {msg}")
+        };
+        match o.protocol.as_str() {
+            "vless" => {
+                let enc = st.encryption.clone().unwrap_or_default();
+                if enc.is_empty() || enc == "none" {
+                    let addr = out_vnexts(&st).first().and_then(|v| v.address.clone());
+                    if requires_transport_security(addr.as_deref()) {
+                        return Err(cfg_wrap(
+                            "vless without TLS or other encryption is prohibited unless the server address is a private IP or domain",
+                        ));
+                    }
+                }
+            }
+            "trojan" => {
+                let addr = out_servers(&st).first().and_then(|s| s.address.clone());
+                if requires_transport_security(addr.as_deref()) {
+                    return Err(cfg_wrap(
+                        "trojan without TLS is prohibited unless the server address is a private IP or domain",
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -3295,10 +3477,9 @@ mod client_tests {
 /// Trojan inbound: TLS (configured certificate) or plain TCP, then the
 /// `<hex sha224(password)>\r\n` header from `src/trojan_server.rs`.
 async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<(), String> {
-    let ss = inbound
-        .stream_settings
-        .as_ref()
-        .ok_or_else(|| "trojan inbound: missing streamSettings".to_string())?;
+    // 官方 `InboundDetourConfig.Build` 允许缺省 `streamSettings`（等价 tcp + 无传输安全）。
+    let default_ss = config::StreamSettings::default();
+    let ss = inbound.stream_settings.as_ref().unwrap_or(&default_ss);
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     if !matches!(network.as_str(), "tcp" | "raw") {
         return Err(format!("trojan inbound: transport {network} not supported yet"));
@@ -4681,7 +4862,9 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
                 let tls = tls13::connect_policy(tcp, &server_name, None, &policy, Vec::new()).await?;
                 Transport::Tls(tls)
             }
-            "" => Transport::Tcp(tcp),
+            // 官方把 `""` 与 `"none"` 都当明文：只有私网/回环/私有域名才允许，
+            // 配置期已由 `validate_out_protocol` 挡住公网地址。
+            "" | "none" => Transport::Tcp(tcp),
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -6822,5 +7005,172 @@ mod log_tests {
         set_log_level(LogLevel::None);
         assert!(!log_enabled(LogLevel::Error));
         set_log_level(LogLevel::Info);
+    }
+}
+
+#[cfg(test)]
+mod transport_security_tests {
+    use super::*;
+
+    fn ss(security: &str, network: Option<&str>) -> config::StreamSettings {
+        config::StreamSettings {
+            security: Some(security.to_string()),
+            network: network.map(|n| n.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// 官方 `requiresTransportSecurity` 用的是 Go 标准库三种判定，不是 geodata 的私有 IP 表。
+    #[test]
+    fn private_address_whitelist_matches_go() {
+        for addr in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+        ] {
+            assert!(!requires_transport_security(Some(addr)), "{addr}");
+        }
+        for addr in [
+            "1.2.3.4",
+            "100.64.0.1",  // CGN：IANA 私有表有，Go `IsPrivate` 没有
+            "198.18.0.1",  // benchmarking，同上
+            "8.8.8.8",
+            "2001:db8::1",
+            "172.32.0.1",
+        ] {
+            assert!(requires_transport_security(Some(addr)), "{addr}");
+        }
+        assert!(requires_transport_security(None));
+        assert!(requires_transport_security(Some("")));
+    }
+
+    #[test]
+    fn private_domain_rules_match_geodata() {
+        for domain in [
+            "localhost",
+            "local",
+            "lan",
+            "example",
+            "invalid",
+            "test",
+            "internal",
+            "localdomain",
+            "home.arpa",
+            "foo.local",
+            "a.b.example",
+            "LOCAL",
+            "foo.local.",
+            "myhost",     // 无点单标签
+            "a",          // 单字符
+            "my-host",
+            "x1",
+            "notlocal",   // 无点单标签，正则命中
+        ] {
+            assert!(!requires_transport_security(Some(domain)), "{domain}");
+        }
+        for domain in [
+            "example.com",
+            "rutracker.org",
+            "-bad",
+            "bad-",
+            "my_host",       // 下划线不在字符集里
+            "has.dot.example.org",
+        ] {
+            assert!(requires_transport_security(Some(domain)), "{domain}");
+        }
+        // 超过 63 字节的标签也匹配不上正则。
+        let long = "a".repeat(64);
+        assert!(requires_transport_security(Some(&long)));
+    }
+
+    #[test]
+    fn security_dispatch_matches_official() {
+        let ok = check_stream("out", "infra/conf: failed to build outbound config with tag t", &ss("none", None));
+        assert!(ok.is_ok());
+
+        let e = check_stream(
+            "out",
+            "infra/conf: failed to build outbound config with tag t",
+            &ss("reality", Some("ws")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "infra/conf: failed to build outbound config with tag t > infra/conf: REALITY only supports RAW, XHTTP and gRPC for now."
+        );
+
+        let e = check_stream(
+            "out",
+            "infra/conf: failed to build outbound config with tag t",
+            &ss("reality", Some("xhttp")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "infra/conf: failed to build outbound config with tag t > infra/conf: REALITY: Empty \"realitySettings\"."
+        );
+
+        let e = check_stream(
+            "out",
+            "infra/conf: failed to build outbound config with tag t",
+            &ss("xtls", None),
+        )
+        .unwrap_err();
+        assert!(e.ends_with(
+            "> common/errors: The feature Legacy XTLS has been removed and migrated to xtls-rprx-vision with TLS or REALITY. Please update your config(s) according to release note and documentation."
+        ));
+
+        let e = check_stream(
+            "out",
+            "infra/conf: failed to build outbound config with tag t",
+            &ss("foo", None),
+        )
+        .unwrap_err();
+        assert!(e.ends_with("> infra/conf: Unknown security \"foo\"."));
+    }
+
+    /// REALITY server 分支：`xver` 越界与 `mldsa65Seed` 长度都走同一套官方文案。
+    #[test]
+    fn reality_server_fields_are_validated() {
+        let pk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        let mut s = ss("reality", None);
+        s.reality_settings = Some(config::RealitySettings {
+            dest: Some("127.0.0.1:443".into()),
+            server_names: vec!["a.com".into()],
+            private_key: Some(pk.into()),
+            short_ids: vec!["0123abcd".into()],
+            xver: Some(serde_json::json!(3)),
+            ..Default::default()
+        });
+        let e = check_stream("out", "P", &s).unwrap_err();
+        assert!(e.ends_with("invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"));
+
+        s.reality_settings.as_mut().unwrap().xver = None;
+        s.reality_settings.as_mut().unwrap().mldsa65_seed = Some("c2hvcnQ=".into());
+        let e = check_stream("out", "P", &s).unwrap_err();
+        assert!(e.ends_with("invalid \"mldsa65Seed\": c2hvcnQ="), "unexpected: {e}");
+    }
+
+    /// REALITY 客户端字段级校验：缺 `password`/`publicKey` 报 `empty "password"`，
+    /// 与官方 `REALITYConfig.Build` 的 client 分支一致。
+    #[test]
+    fn reality_client_requires_key() {
+        let mut s = ss("reality", None);
+        s.reality_settings = Some(config::RealitySettings {
+            fingerprint: Some("chrome".into()),
+            server_name: Some("www.microsoft.com".into()),
+            ..Default::default()
+        });
+        let e = check_stream("out", "P", &s).unwrap_err();
+        assert_eq!(
+            e,
+            "P > infra/conf: Failed to build REALITY config. > infra/conf: empty \"password\""
+        );
     }
 }
