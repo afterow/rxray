@@ -2335,11 +2335,64 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                             Target::Misc(MiscOutbound::Blackhole { .. }) => {
                                 hysteria_proxy::UdpVerdict::Deny
                             }
-                            // proxy / misc 出站的 UDP 转发仍是直连（KNOWN-DIFF #15）。
+                            // proxy 出站：交给 outbound 的 UDP 处理（官方 DispatchLink 语义）。
+                            Target::Proxy(_) => hysteria_proxy::UdpVerdict::Forward,
                             _ => hysteria_proxy::UdpVerdict::Allow,
                         }
                     }) as std::pin::Pin<Box<dyn std::future::Future<Output = hysteria_proxy::UdpVerdict> + Send>>
                 });
+                // 会话内按目标缓存出站通道：hysteria 一个 UDP session 固定一个目标。
+                let out_udp: Arc<tokio::sync::Mutex<std::collections::HashMap<(String, u16), OutUdp>>> =
+                    Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+                let ctx_fwd = ctx.clone();
+                let tag_fwd = tag.clone();
+                let forwarder: hysteria_proxy::UdpForwarder = Arc::new(
+                    move |host: String, port: u16, data: Vec<u8>| {
+                        let ctx = ctx_fwd.clone();
+                        let tag = tag_fwd.clone();
+                        let cache = out_udp.clone();
+                        Box::pin(async move {
+                            let mut req = socks::Request { host: host.clone(), port, cmd: 3 };
+                            let Target::Proxy(p) = ctx.resolve(&mut req, &tag, "udp").await else {
+                                return None;
+                            };
+                            let key = (host.clone(), port);
+                            let mut g = cache.lock().await;
+                            if !g.contains_key(&key) {
+                                let opened = tokio::time::timeout(
+                                    std::time::Duration::from_secs(10),
+                                    open_udp_outbound(&p, &host, port, &tag),
+                                )
+                                .await;
+                                match opened {
+                                    Ok(Ok(c)) => {
+                                        crate::log_line(
+                                            crate::LogLevel::Info,
+                                            &format!(
+                                                "rxray: hysteria udp {host}:{port} via outbound {}", p.tag
+                                            ),
+                                        );
+                                        g.insert(key.clone(), c);
+                                    }
+                                    Ok(Err(e)) => {
+                                        eprintln!("rxray: hysteria udp forward {host}:{port}: {e}");
+                                        return None;
+                                    }
+                                    Err(_) => {
+                                        eprintln!("rxray: hysteria udp forward {host}:{port}: timed out");
+                                        return None;
+                                    }
+                                }
+                            }
+                            let c = g.get_mut(&key)?;
+                            c.send(data);
+                            tokio::time::timeout(std::time::Duration::from_secs(10), c.recv())
+                                .await
+                                .ok()
+                                .flatten()
+                        }) as std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>>
+                    },
+                );
                 let on_udp = Arc::new(
                     move |conn: quinn::Connection,
                           id: u32,
@@ -2347,6 +2400,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                           _user: Option<hysteria_server::HysteriaUser>| {
                         let idle = std::time::Duration::from_secs(60);
                         let router = router.clone();
+                        let forwarder = forwarder.clone();
                         Box::pin(async move {
                             let _ = hysteria_proxy::serve_udp_session(
                                 conn,
@@ -2354,6 +2408,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                                 rx,
                                 idle,
                                 Some(router),
+                                Some(forwarder),
                             )
                             .await;
                         }) as hysteria_server::UdpFuture
@@ -4111,8 +4166,9 @@ async fn handle_udp(
 
 
 /// VMess UDP (command 0x02): one datagram per body chunk in each direction.
+/// 返回裸 payload 双向通道（回包不拼 SOCKS5 UDP 头）。
 #[allow(clippy::too_many_arguments)]
-async fn spawn_vmess_udp_client(
+async fn open_vmess_udp(
     server: &str,
     ss: &StreamSettings,
     uuid: &[u8; 16],
@@ -4120,13 +4176,12 @@ async fn spawn_vmess_udp_client(
     experiments: Option<String>,
     host: &str,
     port: u16,
-    socket: std::sync::Arc<tokio::net::UdpSocket>,
-    peer: std::net::SocketAddr,
-    reply_hdr: Vec<u8>,
-    local: std::net::SocketAddr,
     inbound_tag: String,
     outbound_tag: String,
-) -> io::Result<udp::Client> {
+) -> io::Result<(
+    tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+)> {
     let mut st = open_transport(server, ss).await?;
     let key = crate::vmess::cmd_key(uuid);
     let option = crate::vmess::body_option(security, experiments.as_deref());
@@ -4145,6 +4200,7 @@ async fn spawn_vmess_udp_client(
     let mut writer = crate::vmess::BodyWriter::new(security, &keys.body_key, &keys.body_iv, option)?;
     let keys = keys.clone();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
 
     tokio::spawn(async move {
         use tokio::io::AsyncWriteExt as _;
@@ -4182,17 +4238,156 @@ async fn spawn_vmess_udp_client(
                     Ok(true) => {}
                     _ => return,
                 }
-                let mut out = Vec::with_capacity(reply_hdr.len() + buf.len());
-                out.extend_from_slice(&reply_hdr);
-                out.extend_from_slice(&buf);
-                let _ = socket.send_to(&out, peer).await;
                 crate::stats::add_inbound(&inbound_tag, 0, buf.len() as u64);
+                if tx_out.send(buf).is_err() {
+                    return;
+                }
             }
         };
         tokio::join!(up, down);
     });
 
+    Ok((tx, rx_out))
+}
+
+/// SOCKS5 UDP 形态的 vmess 客户端：回包拼 `reply_hdr` 写回 `peer`。
+#[allow(clippy::too_many_arguments)]
+async fn spawn_vmess_udp_client(
+    server: &str,
+    ss: &StreamSettings,
+    uuid: &[u8; 16],
+    security: u8,
+    experiments: Option<String>,
+    host: &str,
+    port: u16,
+    socket: std::sync::Arc<tokio::net::UdpSocket>,
+    peer: std::net::SocketAddr,
+    reply_hdr: Vec<u8>,
+    local: std::net::SocketAddr,
+    inbound_tag: String,
+    outbound_tag: String,
+) -> io::Result<udp::Client> {
+    let (tx, mut rx) = open_vmess_udp(
+        server,
+        ss,
+        uuid,
+        security,
+        experiments,
+        host,
+        port,
+        inbound_tag,
+        outbound_tag,
+    )
+    .await?;
+    tokio::spawn(async move {
+        while let Some(buf) = rx.recv().await {
+            let mut out = Vec::with_capacity(reply_hdr.len() + buf.len());
+            out.extend_from_slice(&reply_hdr);
+            out.extend_from_slice(&buf);
+            let _ = socket.send_to(&out, peer).await;
+        }
+    });
     Ok(udp::Client::from_tx(tx, local))
+}
+
+/// hysteria UDP 会话被 routing 判给 proxy 出站时的裸 payload 双向通道。
+struct OutUdp {
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl OutUdp {
+    fn send(&self, data: Vec<u8>) {
+        let _ = self.tx.send(data);
+    }
+
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.rx.recv().await
+    }
+}
+
+/// 按出站配置打开一条到 `host:port` 的 UDP 通道（裸 payload，不含 SOCKS5 头）。
+///
+/// 官方 hysteria 服务端把每个 datagram 交给 `dispatcher` 后的 outbound UDP 处理，
+/// 因此这里同样按出站种类选择协议，而不是直连目标。
+async fn open_udp_outbound(
+    p: &ProxyOut,
+    host: &str,
+    port: u16,
+    inbound_tag: &str,
+) -> io::Result<OutUdp> {
+    if let Some((saddr, m, pw)) = p.ss_server.clone() {
+        match m {
+            SsMethod::V2022(method) => {
+                let (mut relay, mut replies, _down) =
+                    ss2022_udp::spawn_client(saddr, method, pw).await?;
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                let host2 = host.to_string();
+                tokio::spawn(async move {
+                    while let Some(data) = rx.recv().await {
+                        relay.send(&host2, port, &data);
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some((_h, _p, payload)) = replies.recv().await {
+                        if tx_out.send(payload).is_err() {
+                            break;
+                        }
+                    }
+                });
+                return Ok(OutUdp { tx, rx: rx_out });
+            }
+            SsMethod::Legacy(method) => {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                let host2 = host.to_string();
+                let pw = pw.clone();
+                tokio::spawn(async move {
+                    while let Some(data) = rx.recv().await {
+                        if let Some(resp) =
+                            ss_udp::client_round_trip(&saddr, method, &pw, &host2, port, &data).await
+                        {
+                            if tx_out.send(resp).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+                return Ok(OutUdp { tx, rx: rx_out });
+            }
+        }
+    }
+    // trojan 出站的 UDP（官方 `trojan` 的 UDP ASSOCIATE）尚未实现：宁可不发，也不按
+    // vless 协议误发（KNOWN-DIFF #15 的注记）。
+    if p.trojan_password.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "trojan udp outbound not implemented",
+        ));
+    }
+    let chosen = p.pick();
+    if let Some(security) = p.vmess_security {
+        let ss = p.ss.clone().unwrap_or_default();
+        let (tx, rx) = open_vmess_udp(
+            &chosen.server,
+            &ss,
+            &chosen.uuid,
+            security,
+            p.vmess_experiments.clone(),
+            host,
+            port,
+            inbound_tag.to_string(),
+            p.tag.clone(),
+        )
+        .await?;
+        return Ok(OutUdp { tx, rx });
+    }
+    let ss = p.ss.clone().unwrap_or_default();
+    let mut st = open_transport(&chosen.server, &ss).await?;
+    vless::write_udp_request(&mut st, &chosen.uuid, None, host, port).await?;
+    let raw = udp::spawn_raw(st, inbound_tag.to_string(), p.tag.clone()).await?;
+    Ok(OutUdp { tx: raw.tx, rx: raw.rx })
 }
 
 /// dokodemo-door UDP: every client peer gets a VLESS UDP tunnel to the fixed

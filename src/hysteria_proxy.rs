@@ -199,8 +199,10 @@ pub fn send_udp_message(conn: &quinn::Connection, msg: &UdpMessage) -> io::Resul
 /// 所以 routing 的 block / blockDelay 必须在这里生效（不能像早期实现那样直连）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum UdpVerdict {
-    /// 直连目标（direct / misc 出站）。
+    /// 直连目标（freedom / direct 出站）。
     Allow,
+    /// 目标交给 proxy 出站转发（官方 `DispatchLink` 交给 outbound 的 UDP 处理）。
+    Forward,
     /// blackhole：不建会话、不回任何包。
     Deny,
     /// 官方 `BlockDelay`：先挂起指定时长再丢弃。
@@ -214,19 +216,35 @@ pub type UdpRouter = Arc<
         + Sync,
 >;
 
-/// 把 routing 判定应用到 UDP 目标：`true` 表示允许建会话。
+/// proxy 出站的裸 payload 往返：`(目标, 上行 payload) -> 回包`。
+pub type UdpForwarder = Arc<
+    dyn Fn(String, u16, Vec<u8>)
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum UdpRoute {
+    Direct,
+    Forward,
+    Drop,
+}
+
+/// 把 routing 判定应用到 UDP 目标。
 ///
 /// `BlockDelay` 在这里就把延迟吃掉（官方 hint 语义是「挂起到超时后丢弃」），
-/// 之后不再建 socket，因此不会回任何包。
-async fn udp_allowed(router: Option<&UdpRouter>, target: &str) -> bool {
-    let Some(router) = router else { return true };
-    let Some((host, port)) = split_host_port(target) else { return true };
+/// 之后不再建 socket / 不再转发，因此不会回任何包。
+async fn udp_route_of(router: Option<&UdpRouter>, target: &str) -> UdpRoute {
+    let Some(router) = router else { return UdpRoute::Direct };
+    let Some((host, port)) = split_host_port(target) else { return UdpRoute::Direct };
     match router(host, port).await {
-        UdpVerdict::Allow => true,
-        UdpVerdict::Deny => false,
+        UdpVerdict::Allow => UdpRoute::Direct,
+        UdpVerdict::Forward => UdpRoute::Forward,
+        UdpVerdict::Deny => UdpRoute::Drop,
         UdpVerdict::DenyDelay(d) => {
             tokio::time::sleep(d).await;
-            false
+            UdpRoute::Drop
         }
     }
 }
@@ -242,6 +260,7 @@ pub async fn serve_udp_session(
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     idle: std::time::Duration,
     router: Option<UdpRouter>,
+    forwarder: Option<UdpForwarder>,
 ) -> io::Result<()> {
     let mut df = Defragger::default();
     // 首包：等一条能拼装完整、且地址合法的消息。
@@ -257,12 +276,66 @@ pub async fn serve_udp_session(
     };
     let target = first.0;
     // 与官方一致：先按 `network: udp` 的 routing 规则判定目标，被拒就整条会话丢弃。
-    if !udp_allowed(router.as_ref(), &target).await {
-        crate::log_line(
-            crate::LogLevel::Info,
-            &format!("hysteria: udp to {target} dropped by routing"),
-        );
-        return Ok(());
+    match udp_route_of(router.as_ref(), &target).await {
+        UdpRoute::Drop => {
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!("hysteria: udp to {target} dropped by routing"),
+            );
+            return Ok(());
+        }
+        // proxy 出站：官方把每个 datagram 交给 outbound 的 UDP 处理（无连接语义），
+        // 这里同样逐包转发，回包再打回同一个 session id。
+        UdpRoute::Forward => {
+            let Some(fwd) = forwarder else {
+                crate::log_line(
+                    crate::LogLevel::Info,
+                    &format!("hysteria: udp to {target} has no udp forwarder, dropped"),
+                );
+                return Ok(());
+            };
+            let Some((host, port)) = split_host_port(&target) else { return Ok(()) };
+            if let Some(resp) = fwd(host.clone(), port, first.1).await {
+                let msg = UdpMessage {
+                    session_id,
+                    packet_id: 0,
+                    frag_id: 0,
+                    frag_count: 1,
+                    addr: target.clone(),
+                    data: resp,
+                };
+                let _ = send_udp_message(&conn, &msg);
+            }
+            let mut df = Defragger::default();
+            loop {
+                let raw = match tokio::time::timeout(idle, rx.recv()).await {
+                    Err(_) => break,
+                    Ok(None) => break,
+                    Ok(Some(raw)) => raw,
+                };
+                let Some(msg) = parse_udp_message(&raw) else { continue };
+                let Some((_, data)) =
+                    df.feed(msg.packet_id, msg.frag_id, msg.frag_count, msg.addr, msg.data)
+                else {
+                    continue;
+                };
+                if let Some(resp) = fwd(host.clone(), port, data).await {
+                    let msg = UdpMessage {
+                        session_id,
+                        packet_id: 0,
+                        frag_id: 0,
+                        frag_count: 1,
+                        addr: target.clone(),
+                        data: resp,
+                    };
+                    if send_udp_message(&conn, &msg).is_err() {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        UdpRoute::Direct => {}
     }
     let sock = tokio::net::UdpSocket::bind(bind_addr_for(&target)).await?;
     sock.connect(&target).await?;
@@ -418,21 +491,25 @@ mod tests {
     #[tokio::test]
     async fn udp_router_gate() {
         let deny: UdpRouter = Arc::new(|_h, _p| Box::pin(async { UdpVerdict::Deny }));
-        assert!(!udp_allowed(Some(&deny), "1.2.3.4:53").await);
+        assert_eq!(udp_route_of(Some(&deny), "1.2.3.4:53").await, UdpRoute::Drop);
 
         let allow: UdpRouter = Arc::new(|_h, _p| Box::pin(async { UdpVerdict::Allow }));
-        assert!(udp_allowed(Some(&allow), "1.2.3.4:53").await);
+        assert_eq!(udp_route_of(Some(&allow), "1.2.3.4:53").await, UdpRoute::Direct);
+
+        // proxy 出站：交给转发回调，而不是直连目标。
+        let forward: UdpRouter = Arc::new(|_h, _p| Box::pin(async { UdpVerdict::Forward }));
+        assert_eq!(udp_route_of(Some(&forward), "1.2.3.4:53").await, UdpRoute::Forward);
 
         let delay: UdpRouter = Arc::new(|_h, _p| {
             Box::pin(async { UdpVerdict::DenyDelay(std::time::Duration::from_millis(5)) })
         });
         let t0 = std::time::Instant::now();
-        assert!(!udp_allowed(Some(&delay), "1.2.3.4:53").await);
+        assert_eq!(udp_route_of(Some(&delay), "1.2.3.4:53").await, UdpRoute::Drop);
         assert!(t0.elapsed() >= std::time::Duration::from_millis(5));
 
-        assert!(udp_allowed(None, "1.2.3.4:53").await);
+        assert_eq!(udp_route_of(None, "1.2.3.4:53").await, UdpRoute::Direct);
         // 目标地址不合法时不阻断（与官方「读不到合法地址」走的是另一条错误路径）。
-        assert!(udp_allowed(Some(&deny), "no-port").await);
+        assert_eq!(udp_route_of(Some(&deny), "no-port").await, UdpRoute::Direct);
     }
 
     #[test]
