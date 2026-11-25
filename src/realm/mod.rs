@@ -6,6 +6,7 @@
 //! （`runtime.rs`）。仍未做 `realm`（https 信令）与 `portMapping`，见 KNOWN-DIFF。
 
 pub mod config;
+pub mod portmap;
 pub mod punch;
 pub mod runtime;
 pub mod signal;
