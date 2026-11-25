@@ -279,6 +279,21 @@ pub(crate) fn log_level_from(s: Option<&str>) -> LogLevel {
     }
 }
 
+/// 配置构建期（官方 `infra/conf` Build 阶段）产生的 Warning：此时日志级别还没
+/// 按配置生效，先入队，`set_log_level` 之后再按级别输出。
+static WARN_QUEUE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn warn_pending(message: String) {
+    WARN_QUEUE.lock().unwrap().push(message);
+}
+
+pub(crate) fn flush_pending_warnings() {
+    let drained: Vec<String> = std::mem::take(&mut *WARN_QUEUE.lock().unwrap());
+    for m in drained {
+        log_line(LogLevel::Warning, &m);
+    }
+}
+
 pub(crate) fn set_log_level(level: LogLevel) {
     LOG_LEVEL.store(level as u8, std::sync::atomic::Ordering::Relaxed);
 }
@@ -558,6 +573,43 @@ fn tun_device_probe() -> Result<(), String> {
 
 /// Structural checks the official core performs at `core.New` time. Keep them
 /// cheap but enough that a bad config fails before any listener is bound.
+/// 官方 `infra/conf/vless.go` 在 Build 期校验 `fallbacks`：xver 只接受 0/1/2、
+/// path 必须为空或以 `/` 开头、dest 必须能解析成可拨号地址（或 unix socket）。
+fn validate_fallbacks(fallbacks: &[config::Fallback]) -> Result<(), String> {
+    for fb in fallbacks {
+        if fb.xver > 2 {
+            return Err(
+                "VLESS fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2".to_string(),
+            );
+        }
+        if let Some(p) = fb.path.as_deref() {
+            if !p.is_empty() && !p.starts_with('/') {
+                return Err("VLESS fallbacks: \"path\" must be empty or start with \"/\"".to_string());
+            }
+        }
+        if fb.dest.is_empty() {
+            return Err("VLESS fallbacks: please fill in a valid value for every \"dest\"".to_string());
+        }
+        if fb.dest.starts_with('@') || fb.dest.starts_with('/') {
+            return Err(format!(
+                "VLESS fallbacks: unix domain socket dest {:?} not supported",
+                fb.dest
+            ));
+        }
+        let valid = fb
+            .dest
+            .rsplit_once(':')
+            .map(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
+            .unwrap_or(false);
+        if !valid {
+            return Err(
+                "VLESS fallbacks: please fill in a valid value for every \"dest\"".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_config(cfg: &Config) -> Result<(), String> {
     // 官方 `-test` 允许「只有出站」的配置（构建完出站就报 Configuration OK），
     // 所以这里不再要求至少一个入站；`run` 阶段另有检查。
@@ -568,6 +620,29 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
     for i in &cfg.inbounds {
         if !known_in.contains(&i.protocol.as_str()) {
             return Err(format!("unknown inbound protocol: {}", i.protocol));
+        }
+        // 官方 VLESS 入站在 Build 期就校验 fallbacks，错误链带三层包装。
+        if i.protocol == "vless" {
+            let tag = i.tag.clone().unwrap_or_default();
+            let fallbacks = i
+                .settings
+                .as_ref()
+                .map(|s| s.fallbacks.clone())
+                .unwrap_or_default();
+            validate_fallbacks(&fallbacks).map_err(|e| {
+                format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}"
+                )
+            })?;
+        }
+        // 官方 `ShadowsocksServerConfig.Build` 无条件提示该特性已弃用（2022 也走这条）。
+        if i.protocol == "shadowsocks" {
+            warn_pending(
+                "common/errors: The feature Shadowsocks (with no Forward Secrecy, etc.) is deprecated, \
+not recommended for using and might be removed. Please migrate to VLESS Encryption as soon as possible."
+                    .to_string(),
+            );
         }
         // `tun` 的 MTU 是「结构上就能判定」的错，放在 `-test` 里报，和起核时一致。
         if i.protocol == "tun" {
@@ -667,6 +742,23 @@ infra/conf: Failed to build MASQUE config. > infra/conf: {e}"
                 })?;
             if cfg.path.is_empty() {
                 return Err("masque outbound: empty path".to_string());
+            }
+        }
+        // 官方 `buildFinalRule` 对仍在用 `blockDelay` 的规则逐条提示迁移到 `delay`。
+        if o.protocol == "freedom" {
+            let has_block_delay = o
+                .settings
+                .as_ref()
+                .and_then(|s| s.final_rules.as_ref())
+                .map(|rules| rules.iter().any(|r| r.block_delay.is_some()))
+                .unwrap_or(false);
+            if has_block_delay {
+                warn_pending(
+                    "common/errors: This feature finalRules.blockDelay is deprecated, will be removed soon \
+and being migrated to finalRules.delay. Please update your config(s) according to release note and \
+documentation before removal."
+                        .to_string(),
+                );
             }
         }
         // 官方在 Build（core.New）阶段就构造 outbound，wireguard 的密钥/长度问题会直接报错。
@@ -833,6 +925,7 @@ async fn main() {
                     set_log_level(log_level_from(
                         cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
                     ));
+                    flush_pending_warnings();
                     log_line(LogLevel::Debug, "app/log: Logger started");
                     println!("Configuration OK.");
                 }
@@ -863,6 +956,7 @@ async fn main() {
             ));
             println!("{}", version_statement());
             print_serial_log(&path);
+            flush_pending_warnings();
             log_line(LogLevel::Debug, "app/log: Logger started");
             emit_inbound_debug(&cfg);
             log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
@@ -2390,38 +2484,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .map(|s| s.fallbacks.clone())
         .unwrap_or_default();
     // 官方在配置加载期（`infra/conf/vless.go`）就拒绝这些非法 fallback 项。
-    for fb in &fallbacks {
-        if fb.xver > 2 {
-            return Err(format!(
-                "VLESS fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"
-            ));
-        }
-        if let Some(p) = fb.path.as_deref() {
-            if !p.is_empty() && !p.starts_with('/') {
-                return Err("VLESS fallbacks: \"path\" must be empty or start with \"/\"".to_string());
-            }
-        }
-        if fb.dest.is_empty() {
-            return Err("VLESS fallbacks: please fill in a valid value for every \"dest\"".to_string());
-        }
-        if fb.dest.starts_with('@') || fb.dest.starts_with('/') {
-            return Err(format!(
-                "VLESS fallbacks: unix domain socket dest {:?} not supported",
-                fb.dest
-            ));
-        }
-        let valid = fb
-            .dest
-            .rsplit_once(':')
-            .map(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
-            .unwrap_or(false);
-        if !valid {
-            return Err(format!(
-                "VLESS fallbacks: please fill in a valid value for every \"dest\" ({:?})",
-                fb.dest
-            ));
-        }
-    }
+    validate_fallbacks(&fallbacks).map_err(|e| e)?;
     let cert = Arc::new(crate::cert::RealityCert::generate()?);
     let params = Arc::new(tls13_server::RealityServerParams {
         private_key,
@@ -4833,6 +4896,49 @@ mod cli_tests {
         let line = version_statement();
         assert!(line.starts_with("Xray "), "{line}");
         assert!(line.contains("0.1.0"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod fallback_validate_tests {
+    use super::*;
+
+    fn fb(dest: &str, xver: u8, path: Option<&str>) -> config::Fallback {
+        config::Fallback {
+            dest: dest.to_string(),
+            xver,
+            path: path.map(|p| p.to_string()),
+            name: None,
+            alpn: None,
+        }
+    }
+
+    /// 官方 `infra/conf/vless.go` Build 期的三条硬校验，顺序也是官方顺序。
+    #[test]
+    fn rejects_xver_above_two() {
+        let e = validate_fallbacks(&[fb("127.0.0.1:39502", 3, None)]).unwrap_err();
+        assert_eq!(
+            e,
+            "VLESS fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"
+        );
+        assert!(validate_fallbacks(&[fb("127.0.0.1:39502", 2, None)]).is_ok());
+    }
+
+    #[test]
+    fn rejects_relative_path() {
+        let e = validate_fallbacks(&[fb("127.0.0.1:39502", 0, Some("vless"))]).unwrap_err();
+        assert_eq!(e, "VLESS fallbacks: \"path\" must be empty or start with \"/\"");
+        assert!(validate_fallbacks(&[fb("127.0.0.1:39502", 0, Some("/vless"))]).is_ok());
+        assert!(validate_fallbacks(&[fb("127.0.0.1:39502", 0, Some(""))]).is_ok());
+    }
+
+    #[test]
+    fn rejects_unparsable_dest() {
+        for dest in ["abc", "127.0.0.1", "127.0.0.1:0x10", ""] {
+            let e = validate_fallbacks(&[fb(dest, 0, None)]).unwrap_err();
+            assert_eq!(e, "VLESS fallbacks: please fill in a valid value for every \"dest\"");
+        }
+        assert!(validate_fallbacks(&[fb("localhost:39502", 0, None)]).is_ok());
     }
 }
 
