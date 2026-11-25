@@ -334,6 +334,8 @@ pub struct HysteriaSettings {
     pub udp_hop: Option<crate::quinn_migrate::UdpHopSettings>,
     /// `finalmask.udp.salamander`（非空时 QUIC socket 外再包一层包级混淆）。
     pub salamander: Option<crate::finalmask_udp::SalamanderMask>,
+    /// `finalmask.udp.sudoku`（外观变换层，位于 salamander 之内）。
+    pub sudoku: Option<crate::sudoku::SudokuMask>,
     /// `finalmask.quicParams` 落成的 quinn 控制器计划。
     pub cc: crate::quic_cc::CcPlan,
     /// 出站 `sendThrough`：QUIC endpoint 的本地绑定地址。
@@ -378,6 +380,9 @@ impl HysteriaSettings {
         let salamander = ss
             .and_then(|s| s.finalmask.as_ref())
             .and_then(|fm| crate::finalmask_udp::from_mask_chain(&fm.udp));
+        let sudoku = ss
+            .and_then(|s| s.finalmask.as_ref())
+            .and_then(|fm| crate::sudoku::from_mask_chain(&fm.udp));
         let cc = crate::quic_cc::plan(
             ss.and_then(|s| s.finalmask.as_ref())
                 .and_then(|fm| fm.quic_params.as_ref()),
@@ -391,6 +396,7 @@ impl HysteriaSettings {
             policy,
             udp_hop,
             salamander,
+            sudoku,
             cc,
             via: None,
         })
@@ -479,6 +485,12 @@ impl HysteriaOutbound {
                 sock
             }
             None => crate::finalmask_udp::PlainUdpSocket::bind(bind)?,
+        };
+        // `finalmask.udp.sudoku`：链序里位于 salamander 之内（rxray 只支持这一种层次）。
+        let raw: Arc<dyn quinn::AsyncUdpSocket> = match self.cfg.sudoku.as_ref() {
+            Some(mask) => crate::finalmask_udp::SudokuSocket::new(raw, mask)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?,
+            None => raw,
         };
         // `finalmask.udp.salamander`：整条链的最外层（官方 `slices.Reverse` 后逐层 wrap）。
         let raw: Arc<dyn quinn::AsyncUdpSocket> = match self.cfg.salamander.as_ref() {

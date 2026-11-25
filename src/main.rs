@@ -9,6 +9,7 @@ mod pbjson;
 mod configfmt;
 mod confpb;
 mod socks;
+mod sudoku;
 mod quinn_migrate;
 mod finalmask_udp;
 mod tls13;
@@ -43,6 +44,7 @@ mod hysteria_server;
 mod masque;
 mod masque_h2;
 mod freedom_fragment;
+mod go_rand;
 mod freedom_noise;
 mod send_through;
 mod masque_fragment;
@@ -737,8 +739,21 @@ const SUPPORTED_MASK_KINDS: &[&str] = &["filter", "udphop", "salamander"];
 /// `finalmask` 分级校验：官方 schema 里认识的类型 → 逐条编译；rxray 未实现的类型显式拒绝；
 /// 官方也不认识的类型按 loader 文案报 `unknown config id`。
 fn validate_finalmask(mask_prefix: &str, fm: &config::FinalMaskSettings) -> Result<(), String> {
-    validate_mask_chain(mask_prefix, &fm.tcp, TCP_MASK_KINDS)?;
-    validate_mask_chain(mask_prefix, &fm.udp, UDP_MASK_KINDS)?;
+    validate_mask_chain(mask_prefix, &fm.tcp, TCP_MASK_KINDS, false)?;
+    validate_mask_chain(mask_prefix, &fm.udp, UDP_MASK_KINDS, true)?;
+    // 官方按链序逐层 wrap，`sudoku` 与 `salamander` 的先后决定内外层次；rxray 只实现
+    // 「sudoku 在内、salamander 在外」，链序相反时显式拒绝而不是静默按固定层次处理。
+    let mut seen_salamander = false;
+    for entry in &fm.udp {
+        if entry.kind == "salamander" {
+            seen_salamander = true;
+        }
+        if entry.kind == "sudoku" && seen_salamander {
+            return Err(format!(
+                "{mask_prefix} > finalmask: sudoku must be listed before salamander in the udp chain (rxray only supports sudoku inside salamander)"
+            ));
+        }
+    }
     if let Some(q) = fm.quic_params.as_ref() {
         crate::quic_cc::plan(Some(q)).map_err(|e| format!("{mask_prefix} > infra/conf: {e}"))?;
     }
@@ -750,6 +765,7 @@ fn validate_mask_chain(
     mask_prefix: &str,
     chain: &[config::MaskEntry],
     known: &[&str],
+    is_udp: bool,
 ) -> Result<(), String> {
     let mut seen_filter = false;
     for entry in chain {
@@ -779,6 +795,15 @@ fn validate_mask_chain(
                 format!("{mask_prefix} > infra/conf: failed to build mask with type salamander > infra/conf: {e}")
             })?;
             continue;
+        }
+        if entry.kind == "sudoku" {
+            // 官方 `Sudoku.Build`：只做字段合并，`-test` 期不建表也不校验 ascii/表长。
+            if is_udp {
+                crate::sudoku::SudokuMask::from_settings(entry.settings.as_ref()).map_err(|e| {
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type sudoku > infra/conf: {e}")
+                })?;
+                continue;
+            }
         }
         if entry.kind == "udphop" {
             // 官方 Build 期只把 settings 反序列化成 `udphop.Config`；
@@ -3926,6 +3951,10 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         cert_file,
         key_file,
         salamander,
+        sudoku: ss
+            .finalmask
+            .as_ref()
+            .and_then(|f| crate::sudoku::from_mask_chain(&f.udp)),
         cc,
     })
 }
@@ -4177,6 +4206,10 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                 .finalmask
                 .as_ref()
                 .and_then(|f| finalmask_udp::from_mask_chain(&f.udp)),
+            sudoku: ss
+                .finalmask
+                .as_ref()
+                .and_then(|f| crate::sudoku::from_mask_chain(&f.udp)),
             cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
                 .unwrap_or_default(),
         });
@@ -4920,6 +4953,10 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
                 .finalmask
                 .as_ref()
                 .and_then(|fm| finalmask_udp::from_mask_chain(&fm.udp)),
+            sudoku: ss
+                .finalmask
+                .as_ref()
+                .and_then(|fm| crate::sudoku::from_mask_chain(&fm.udp)),
             via,
         };
         let ob = hysteria::HysteriaOutbound::new(cfg)
@@ -7066,6 +7103,58 @@ infra/conf: \"warp\" is not implemented yet",
             let err = validate_config(&cfg).unwrap_err();
             assert_eq!(err, want, "{name}: {err}");
         }
+    }
+
+    #[test]
+    fn finalmask_sudoku_udp_is_accepted_and_checkout_order_is_enforced() {
+        // udp 链里的 sudoku 现在可配置：`-test` 期与官方一样只合并字段、不建表不校验 ascii。
+        let ok = r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"hysteria","tag":"hy","settings":{"address":"127.0.0.1","port":39533,"version":2},"streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"example.com"},"hysteriaSettings":{"version":2,"auth":"sekret"},"finalmask":{"udp":[{"type":"sudoku","settings":{"password":"sekret33","paddingMin":20,"paddingMax":60}}]}}}]}"#;
+        let cfg: Config = serde_json::from_str(ok).unwrap();
+        validate_config(&cfg).expect("udp sudoku must be accepted");
+        // ascii 非法值是运行期 `getTables` 才报，`-test` 不拦（与官方一致）。
+        let bogus = ok.replace("\"paddingMin\":20", "\"ascii\":\"bogus\"");
+        let cfg: Config = serde_json::from_str(&bogus).unwrap();
+        validate_config(&cfg).expect("bad ascii is a runtime error, not a config error");
+        // 反序链（salamander 在前、sudoku 在后）显式拒绝。
+        let reversed = r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"hysteria","tag":"hy","settings":{"address":"127.0.0.1","port":39533,"version":2},"streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"example.com"},"hysteriaSettings":{"version":2,"auth":"sekret"},"finalmask":{"udp":[{"type":"salamander","settings":{"password":"sekretpsk"}},{"type":"sudoku","settings":{"password":"sekret33"}}]}}}]}"#;
+        let cfg: Config = serde_json::from_str(reversed).unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert!(
+            err.contains("sudoku must be listed before salamander"),
+            "{err}"
+        );
+    }
+
+    /// `finalmask.udp.sudoku`：配置期只做字段合并（`-test` 不建表）；链序必须 sudoku 在 salamander 之前。
+    #[test]
+    fn validation_accepts_udp_sudoku_and_rejects_reversed_chain() {
+        let base = |udp: &str| {
+            format!(
+                r#"{{"inbounds":[{{"protocol":"socks","port":10808}}],"outbounds":[{{"protocol":"hysteria","settings":{{"address":"127.0.0.1","port":443,"version":2}},"streamSettings":{{"network":"hysteria","security":"tls","tlsSettings":{{"serverName":"example.com"}},"hysteriaSettings":{{"version":2,"auth":"sekret"}},"finalmask":{{"udp":[{udp}]}}}}}}]}}"#
+            )
+        };
+        // 单 sudoku（含旧字段 custom_table / padding_min）→ 通过。
+        let cfg: Config = serde_json::from_str(&base(
+            r#"{"type":"sudoku","settings":{"password":"sekret33","custom_table":"XXPPVVVV","padding_min":10,"padding_max":20}}"#,
+        ))
+        .unwrap();
+        validate_config(&cfg).expect("udp sudoku must be accepted");
+        // sudoku 在 salamander 之内 → 通过。
+        let cfg: Config = serde_json::from_str(&base(
+            r#"{"type":"sudoku","settings":{"password":"p"}},{"type":"salamander","settings":{"password":"psk4bytes"}}"#,
+        ))
+        .unwrap();
+        validate_config(&cfg).expect("sudoku before salamander must be accepted");
+        // 顺序相反 → 显式拒绝。
+        let cfg: Config = serde_json::from_str(&base(
+            r#"{"type":"salamander","settings":{"password":"psk4bytes"}},{"type":"sudoku","settings":{"password":"p"}}"#,
+        ))
+        .unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert!(
+            err.contains("sudoku must be listed before salamander"),
+            "unexpected: {err}"
+        );
     }
 
     /// 官方 `ShadowsocksClientConfig.Build`：servers 数量 → address → port → password → cipher。
