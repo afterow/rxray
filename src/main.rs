@@ -9,6 +9,7 @@ mod pbjson;
 mod configfmt;
 mod confpb;
 mod socks;
+mod quinn_migrate;
 mod tls13;
 mod suite;
 mod tls13_server;
@@ -672,6 +673,14 @@ fn validate_mask_chain(
             // 官方客户端侧 filter 也走 Build（只是运行期不生效），这里同样校验。
             maskfilter::MaskFilter::from_settings(entry.settings.as_ref()).map_err(|e| {
                 format!("{mask_prefix} > infra/conf: failed to build mask with type filter > infra/conf: {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "udphop" {
+            // 官方 Build 期只把 settings 反序列化成 `udphop.Config`；
+            // `intervalMin/Max >= 5` 是运行期 `NewUDPHopConn` 的检查。
+            quinn_migrate::UdpHopSettings::from_conf(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type udphop > infra/conf: {e}")
             })?;
             continue;
         }
@@ -3423,6 +3432,8 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
                 .unwrap_or_else(|| host.to_string()),
             allow_insecure: tls.and_then(|t| t.allow_insecure).unwrap_or(false),
             alpn: tls.map(|t| t.alpn.clone()).unwrap_or_default(),
+            pinned: tls.and_then(|t| t.pinned_peer_cert_sha256.clone()),
+            udp_hop: None,
         };
         let ob = hysteria::HysteriaOutbound::new(cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria outbound: {e}")))?;

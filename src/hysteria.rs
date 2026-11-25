@@ -236,22 +236,75 @@ impl ServerCertVerifier for AnyCert {
     }
 }
 
-pub(crate) fn client_tls(server_name: &str, allow_insecure: bool, alpn: &[String]) -> io::Result<rustls::ClientConfig> {
+/// `pinnedPeerCertSha256`：只校验叶证书 sha256（官方 pcs 语义）。
+#[derive(Debug)]
+struct PinnedCert {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    hashes: Vec<[u8; 32]>,
+}
+
+impl ServerCertVerifier for PinnedCert {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        use sha2::Digest as _;
+        let got: [u8; 32] = sha2::Sha256::digest(end_entity.as_ref()).into();
+        if self.hashes.iter().any(|h| h == &got) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "hysteria: pinnedPeerCertSha256 不匹配".to_string(),
+            ))
+        }
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+pub(crate) fn client_tls(server_name: &str, allow_insecure: bool, alpn: &[String], pinned: Option<&str>) -> io::Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria tls: {e}")))?
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
-    if allow_insecure {
+    if let Some(hex_str) = pinned.map(str::trim).filter(|s| !s.is_empty()) {
+        let raw = hex::decode(hex_str)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria: pinnedPeerCertSha256: {e}")))?;
+        let hashes = vec![<[u8; 32]>::try_from(raw.as_slice())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "hysteria: pinnedPeerCertSha256 长度不是 32 字节"))?];
+        cfg.dangerous()
+            .set_certificate_verifier(Arc::new(PinnedCert { provider, hashes }));
+    } else if allow_insecure {
         cfg.dangerous()
             .set_certificate_verifier(Arc::new(AnyCert(provider)));
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "hysteria: tlsSettings.allowInsecure=false 时需要可信 CA，当前只支持 allowInsecure=true",
-        ));
     }
+    // 否则按官方语义用系统 CA（rustls 空根等价于「无信任锚」，运行期握手报 unknown issuer）。
     let _ = server_name;
     // 官方 http3.Transport 强制 ALPN `h3`；配置里给的 alpn 只用于校验一致性。
     if !alpn.is_empty() && !alpn.iter().any(|a| a == "h3") {
@@ -274,6 +327,10 @@ pub struct HysteriaSettings {
     pub server_name: String,
     pub allow_insecure: bool,
     pub alpn: Vec<String>,
+    /// `tlsSettings.pinnedPeerCertSha256`（hex）。
+    pub pinned: Option<String>,
+    /// `finalmask.udp.udphop`：非空时 QUIC 层走可迁移 socket。
+    pub udp_hop: Option<crate::quinn_migrate::UdpHopSettings>,
 }
 
 impl HysteriaSettings {
@@ -307,6 +364,12 @@ impl HysteriaSettings {
             .unwrap_or_else(|| address.clone());
         let allow_insecure = tls.and_then(|t| t.allow_insecure).unwrap_or(false);
         let alpn = tls.map(|t| t.alpn.clone()).unwrap_or_default();
+        let pinned = tls.and_then(|t| t.pinned_peer_cert_sha256.clone());
+        let udp_hop = ss
+            .and_then(|s| s.finalmask.as_ref())
+            .and_then(|fm| crate::quinn_migrate::from_mask_chain(&fm.udp).ok().flatten());
+        // 非法 udphop 在 `validate_config` 的 finalmask 校验里按官方链报错，这里只取合法值。
+        let udp_hop = udp_hop;
         Ok(HysteriaSettings {
             address,
             port,
@@ -314,6 +377,8 @@ impl HysteriaSettings {
             server_name,
             allow_insecure,
             alpn,
+            pinned,
+            udp_hop,
         })
     }
 }
@@ -352,7 +417,7 @@ type UdpRoutes = Arc<tokio::sync::Mutex<std::collections::HashMap<u32, tokio::sy
 impl HysteriaOutbound {
     pub fn new(cfg: HysteriaSettings) -> Result<Arc<Self>, String> {
         // TLS 参数在建期就校验（照官方 Build 期语义），真正握手留到首包。
-        client_tls(&cfg.server_name, cfg.allow_insecure, &cfg.alpn).map_err(|e| e.to_string())?;
+        client_tls(&cfg.server_name, cfg.allow_insecure, &cfg.alpn, cfg.pinned.as_deref()).map_err(|e| e.to_string())?;
         Ok(Arc::new(HysteriaOutbound {
             cfg,
             inner: tokio::sync::Mutex::new(None),
@@ -385,8 +450,22 @@ impl HysteriaOutbound {
             })
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria address: {e}")))?;
 
-        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())?;
-        let tls = client_tls(&self.cfg.server_name, self.cfg.allow_insecure, &self.cfg.alpn)?;
+        let mut endpoint = match self.cfg.udp_hop.clone() {
+            Some(hop) => {
+                let ctl = crate::quinn_migrate::prepare(&hop, addr)
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("udphop: {e}")))?;
+                let sock = ctl.sock.clone();
+                ctl.spawn();
+                quinn::Endpoint::new_with_abstract_socket(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    sock,
+                    Arc::new(quinn::TokioRuntime),
+                )?
+            }
+            None => quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())?,
+        };
+        let tls = client_tls(&self.cfg.server_name, self.cfg.allow_insecure, &self.cfg.alpn, self.cfg.pinned.as_deref())?;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria quic tls: {e}")))?;
         let mut transport = quinn::TransportConfig::default();

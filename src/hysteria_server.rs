@@ -782,7 +782,7 @@ mod e2e_tests {
             "hysteria server did not bind {addr}"
         );
 
-        let tls = crate::hysteria::client_tls("example.com", true, &[]).unwrap();
+        let tls = crate::hysteria::client_tls("example.com", true, &[], None).unwrap();
         let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
         let mut tr = quinn::TransportConfig::default();
