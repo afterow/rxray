@@ -1,0 +1,355 @@
+//! `xdns` 的 DoH resolver（对应官方 `resolver_doh.go`）。
+//!
+//! 官方用 `http.Client`：`ForceAttemptHTTP2`（协商不到 h2 时回落到 HTTP/1.1），
+//! 或当 `tlsConfig.nextProtocol == ["h3"]` 时改用 `http3.Transport`；每个 `worker` 一条
+//! 协程从 `sendCh` 取查询做 POST。本仓固定走 h2（`nextProtocol == ["h3"]` 或 URL 非
+//! `https://` 时显式报错，见 KNOWN-DIFF #44）。与官方一致的细节：
+//! `worker < 1` 报 `invalid worker`、缺 `tlsConfig` 报 `empty tls config`、
+//! `429` 按 `Retry-After` 冷却期间丢包、非 200 视为失败、应答体最多读 4096 字节。
+
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use tokio::sync::mpsc;
+
+use crate::peer_verify::TlsClientPolicy;
+
+/// 官方 `pool4K`：单条应答体上限 4096。
+const MAX_BODY: usize = 4096;
+
+/// 一个 DoH resolver：把业务包 POST 到 `url`，把应答体交回客户端。
+/// 官方是「一条 `sendCh` + N 个 worker 抢」，这里等价地给每个 worker 一条队列并轮询投递。
+pub struct DohResolver {
+    addr: SocketAddr,
+    senders: Vec<mpsc::UnboundedSender<Vec<u8>>>,
+    next: AtomicUsize,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for DohResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DohResolver")
+            .field("addr", &self.addr)
+            .field("workers", &self.senders.len())
+            .finish()
+    }
+}
+
+impl DohResolver {
+    /// 官方 `NewDOHResolver`：先校验 `worker` 与 `tlsConfig`，再按 `nextProtocol` 选 h3/h2。
+    /// 本仓只实现 h2 路径（DoH 服务端基本都支持 h2）。
+    pub async fn connect(
+        url: &str,
+        tls: Option<&serde_json::Value>,
+        worker: i32,
+    ) -> io::Result<Self> {
+        if worker < 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid worker"));
+        }
+        let Some(tls) = tls else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty tls config (xdns DoH 需要 tlsConfig，见 KNOWN-DIFF #44)",
+            ));
+        };
+        let uri: http::Uri = url.parse().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("xdns: bad DoH url {url}: {e}"),
+            )
+        })?;
+        if uri.scheme_str() != Some("https") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "xdns: DoH url must be https:// (rxray 不支持 http:// 与 h3，见 KNOWN-DIFF #44)",
+            ));
+        }
+        let host = uri
+            .host()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "xdns: DoH url missing host"))?
+            .to_string();
+        let port = uri.port_u16().unwrap_or(443);
+        // 官方只在 `nextProtocol == ["h3"]` 时才走 http3.Transport。
+        if let Some(np) = tls.get("nextProtocol").and_then(|v| v.as_array()) {
+            let list: Vec<&str> = np.iter().filter_map(|v| v.as_str()).collect();
+            if list.len() == 1 && list[0] == "h3" {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "xdns: DoH over h3 is not implemented (rxray supports h2, see KNOWN-DIFF #44)",
+                ));
+            }
+        }
+        let settings: crate::config::TlsSettings = serde_json::from_value(tls.clone())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: tlsConfig: {e}")))?;
+        let policy = TlsClientPolicy::from_settings(&settings, Some(&host))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let addr = tokio::net::lookup_host((host.as_str(), port))
+            .await?
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "xdns: no DoH address"))?;
+
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let retry_at = Arc::new(Mutex::new(Instant::now()));
+        let mut senders = Vec::with_capacity(worker as usize);
+        for _ in 0..worker {
+            let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            senders.push(tx);
+            let uri = uri.clone();
+            let host = host.clone();
+            let policy = policy.clone();
+            let resp_tx = resp_tx.clone();
+            let retry_at = retry_at.clone();
+            tokio::spawn(async move {
+                worker_loop(uri, host, addr, policy, retry_at, resp_tx, rx).await;
+            });
+        }
+        Ok(Self { addr, senders, next: AtomicUsize::new(0), rx: tokio::sync::Mutex::new(resp_rx) })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// 官方 `Send`：关闭后静默丢包；这里队列关闭同样静默丢弃。
+    pub fn send(&self, wire: &[u8]) {
+        if self.senders.is_empty() {
+            return;
+        }
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        let _ = self.senders[idx].send(wire.to_vec());
+    }
+
+    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut guard = self.rx.lock().await;
+        let v = guard
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "resolver closed"))?;
+        let n = v.len().min(buf.len());
+        buf[..n].copy_from_slice(&v[..n]);
+        Ok(n)
+    }
+}
+
+async fn worker_loop(
+    uri: http::Uri,
+    host: String,
+    addr: SocketAddr,
+    policy: TlsClientPolicy,
+    retry_at: Arc<Mutex<Instant>>,
+    resp: mpsc::UnboundedSender<Vec<u8>>,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) {
+    // 官方 `http.Client` 会复用连接（keep-alive），这里同样在 worker 内保持一条 h2 会话，
+    // 出错就丢弃重连。
+    let mut session: Option<h2::client::SendRequest<Bytes>> = None;
+    while let Some(p) = rx.recv().await {
+        if cooling(&retry_at) {
+            // 官方 `cooldown` 期间直接 `continue`（查询被丢掉）。
+            continue;
+        }
+        if session.is_none() {
+            match dial(&addr, &host, &policy).await {
+                Ok(s) => session = Some(s),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            }
+        }
+        let send = session.as_ref().expect("session").clone();
+        match post(send, &uri, &p, &retry_at).await {
+            Ok(body) => {
+                if !body.is_empty() && resp.send(body).is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                session = None
+            }
+        }
+    }
+}
+
+fn cooling(retry_at: &Arc<Mutex<Instant>>) -> bool {
+    retry_at
+        .lock()
+        .map(|g| Instant::now() < *g)
+        .unwrap_or(false)
+}
+
+async fn dial(
+    addr: &SocketAddr,
+    host: &str,
+    policy: &TlsClientPolicy,
+) -> io::Result<h2::client::SendRequest<Bytes>> {
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let _ = tcp.set_nodelay(true);
+    let tls = crate::tls13::connect_policy(tcp, host, None, policy, vec!["h2".to_string()]).await?;
+    let (send, conn) = h2::client::handshake(tls)
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h2 handshake: {e}")))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(send)
+}
+
+/// 一次 DoH 查询：`POST <url>`，`content-type/accept: application/dns-message`。
+async fn post(
+    mut send: h2::client::SendRequest<Bytes>,
+    uri: &http::Uri,
+    p: &[u8],
+    retry_at: &Arc<Mutex<Instant>>,
+) -> io::Result<Vec<u8>> {
+    let req = http::Request::builder()
+        .method("POST")
+        .uri(uri.clone())
+        .header("accept", "application/dns-message")
+        .header("content-type", "application/dns-message")
+        .header("user-agent", "")
+        .body(())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: DoH request: {e}")))?;
+    let (resp_fut, mut up) = send
+        .send_request(req, false)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH send: {e}")))?;
+    up.send_data(Bytes::from(p.to_vec()), true)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH body: {e}")))?;
+    let resp = resp_fut
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH response: {e}")))?;
+    match resp.status() {
+        http::StatusCode::OK => {}
+        http::StatusCode::TOO_MANY_REQUESTS => {
+            if let Some(secs) = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+            {
+                if let Ok(mut g) = retry_at.lock() {
+                    *g = Instant::now() + Duration::from_secs(secs);
+                }
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("xdns: DoH code {}", resp.status()),
+            ));
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("xdns: DoH code {other}"),
+            ))
+        }
+    }
+    let mut body = resp.into_body();
+    let mut out = Vec::with_capacity(MAX_BODY);
+    loop {
+        match body.data().await {
+            Some(Ok(chunk)) => {
+                let len = chunk.len();
+                let _ = body.flow_control().release_capacity(len);
+                let room = MAX_BODY.saturating_sub(out.len());
+                out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                if out.len() >= MAX_BODY {
+                    break;
+                }
+            }
+            Some(Err(e)) => {
+                return Err(io::Error::new(io::ErrorKind::Other, format!("xdns: DoH read: {e}")))
+            }
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 起一个明文 h2 服务端（不走 TLS，只验证 HTTP 语义），把请求体原样回显。
+    async fn echo_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let ls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ls.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let Ok((sock, _)) = ls.accept().await else { return };
+            let mut conn = h2::server::handshake(sock).await.unwrap();
+            // h2 服务端靠持续轮询 `accept()` 驱动连接，响应体在 handler 里发。
+            while let Some(res) = conn.accept().await {
+                let Ok((req, mut respond)) = res else { break };
+                tokio::spawn(async move {
+                    assert_eq!(req.method(), http::Method::POST);
+                    assert_eq!(
+                        req.headers().get("content-type").unwrap(),
+                        "application/dns-message"
+                    );
+                    let mut body = req.into_body();
+                    let mut got = Vec::new();
+                    while let Some(Ok(chunk)) = body.data().await {
+                        let len = chunk.len();
+                        let _ = body.flow_control().release_capacity(len);
+                        got.extend_from_slice(&chunk);
+                    }
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/dns-message")
+                        .body(())
+                        .unwrap();
+                    if let Ok(mut send) = respond.send_response(resp, false) {
+                        let _ = send.send_data(Bytes::from(got), true);
+                    }
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn post_round_trips_dns_message() {
+        let (addr, _task) = echo_server().await;
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (send, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let uri: http::Uri = "https://127.0.0.1/dns-query".parse().unwrap();
+        let retry_at = Arc::new(Mutex::new(Instant::now()));
+        let query = vec![0u8, 1, 2, 3, 4, 5, 6, 7];
+        let body = post(send, &uri, &query, &retry_at).await.unwrap();
+        assert_eq!(body, query);
+    }
+
+    #[tokio::test]
+    async fn connect_validates_official_preconditions() {
+        // 官方 NewDOHResolver：`Worker < 1`、`TlsConfig == nil` 都是先报错。
+        let err = DohResolver::connect("https://127.0.0.1/dns-query", None, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "invalid worker");
+        let err = DohResolver::connect("https://127.0.0.1/dns-query", None, 4)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("empty tls config"));
+        // 本仓只走 h2：http:// 与 nextProtocol=["h3"] 都要显式拒绝。
+        let tls = serde_json::json!({"pinnedPeerCertSha256": "3c3c3c3c"});
+        let err = DohResolver::connect("http://127.0.0.1/dns-query", Some(&tls), 4)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("https://"));
+        let tls = serde_json::json!({"nextProtocol": ["h3"], "pinnedPeerCertSha256": "3c3c3c3c"});
+        let err = DohResolver::connect("https://127.0.0.1/dns-query", Some(&tls), 4)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("h3"));
+    }
+}

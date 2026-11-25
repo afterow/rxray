@@ -4,6 +4,7 @@
 //! 从查询名里解出载荷、把回包切成 Answer 记录挂在同一次查询的应答里。
 
 pub mod config;
+pub mod doh;
 pub mod dns;
 pub mod domain;
 pub mod frag;
