@@ -3433,7 +3433,10 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
             allow_insecure: tls.and_then(|t| t.allow_insecure).unwrap_or(false),
             alpn: tls.map(|t| t.alpn.clone()).unwrap_or_default(),
             pinned: tls.and_then(|t| t.pinned_peer_cert_sha256.clone()),
-            udp_hop: None,
+            udp_hop: ss
+                .finalmask
+                .as_ref()
+                .and_then(|fm| quinn_migrate::from_mask_chain(&fm.udp).ok().flatten()),
         };
         let ob = hysteria::HysteriaOutbound::new(cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria outbound: {e}")))?;
