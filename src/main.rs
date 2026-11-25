@@ -10,6 +10,7 @@ mod configfmt;
 mod confpb;
 mod socks;
 mod quinn_migrate;
+mod finalmask_udp;
 mod tls13;
 mod suite;
 mod tls13_server;
@@ -731,7 +732,7 @@ const UDP_MASK_KINDS: &[&str] = &[
     "realm",
     "udphop",
 ];
-const SUPPORTED_MASK_KINDS: &[&str] = &["filter"];
+const SUPPORTED_MASK_KINDS: &[&str] = &["filter", "udphop", "salamander"];
 
 /// `finalmask` 分级校验：官方 schema 里认识的类型 → 逐条编译；rxray 未实现的类型显式拒绝；
 /// 官方也不认识的类型按 loader 文案报 `unknown config id`。
@@ -768,6 +769,14 @@ fn validate_mask_chain(
             // 官方客户端侧 filter 也走 Build（只是运行期不生效），这里同样校验。
             maskfilter::MaskFilter::from_settings(entry.settings.as_ref()).map_err(|e| {
                 format!("{mask_prefix} > infra/conf: failed to build mask with type filter > infra/conf: {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "salamander" {
+            // 官方 `Salamander.Build`：只反序列化 settings；`packetSize.To > 0` 走 gecko，
+            // 非 gecko 的 PSK 长度检查在建立 conn 时（`PSK must be at least 4 bytes`）。
+            finalmask_udp::SalamanderMask::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type salamander > infra/conf: {e}")
             })?;
             continue;
         }
@@ -3904,6 +3913,10 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         })
         .unwrap_or_default();
     let cc = crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))?;
+    let salamander = ss
+        .finalmask
+        .as_ref()
+        .and_then(|f| crate::finalmask_udp::from_mask_chain(&f.udp));
     Ok(hysteria_server::HysteriaServerSettings {
         auth: hs.auth.clone().unwrap_or_default(),
         users,
@@ -3912,6 +3925,7 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         masquerade: masq,
         cert_file,
         key_file,
+        salamander,
         cc,
     })
 }
@@ -4159,6 +4173,10 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             masquerade: hs.masquerade.clone().unwrap_or_default(),
             cert_file: cert_path,
             key_file: key_path,
+            salamander: ss
+                .finalmask
+                .as_ref()
+                .and_then(|f| finalmask_udp::from_mask_chain(&f.udp)),
             cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
                 .unwrap_or_default(),
         });
@@ -4898,6 +4916,10 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
                 .finalmask
                 .as_ref()
                 .and_then(|fm| quinn_migrate::from_mask_chain(&fm.udp).ok().flatten()),
+            salamander: ss
+                .finalmask
+                .as_ref()
+                .and_then(|fm| finalmask_udp::from_mask_chain(&fm.udp)),
             via,
         };
         let ob = hysteria::HysteriaOutbound::new(cfg)
@@ -7028,7 +7050,7 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
                 "infra/conf: failed to build outbound config with tag direct > \
 infra/conf: failed to build stream settings for outbound detour > \
 infra/conf: failed to build mask with type sudoku > \
-finalmask sudoku is not implemented (rxray supports: filter)",
+finalmask sudoku is not implemented (rxray supports: filter,udphop,salamander)",
             ),
             (
                 "masque-warp",
