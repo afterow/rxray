@@ -83,6 +83,18 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// 新建一个按 RFC 9204 管理动态表的解码器。
+    ///
+    /// `max_table_capacity` 要与本端 SETTINGS 里声明的
+    /// `SETTINGS_QPACK_MAX_TABLE_CAPACITY` 一致；`max_blocked_streams` 对应
+    /// `SETTINGS_QPACK_BLOCKED_STREAMS`。
+    pub fn new(max_table_capacity: usize, max_blocked_streams: usize) -> Decoder {
+        let mut table = DynamicTable::new();
+        let _ = table.set_max_size(max_table_capacity);
+        let _ = table.set_max_blocked(max_blocked_streams);
+        Decoder { table }
+    }
+
     // Decode field lines received on Request of Push stream.
     // https://www.rfc-editor.org/rfc/rfc9204.html#name-field-line-representations
     pub fn decode_header<T: Buf>(&self, buf: &mut T) -> Result<Decoded, DecoderError> {

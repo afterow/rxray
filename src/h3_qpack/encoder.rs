@@ -50,6 +50,23 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// 新建一个带动态表容量的编码器。
+    ///
+    /// `max_table_capacity` 对应对端 SETTINGS 的 `MAX_TABLE_CAPACITY`，
+    /// `max_blocked_streams` 对应 `QPACK_BLOCKED_STREAMS`——注意后者必须非零，
+    /// 否则 `insert` 会因 `blocked_count >= blocked_max` 永远返回 `NotInserted`。
+    pub fn new(max_table_capacity: usize, max_blocked_streams: usize) -> Encoder {
+        let mut table = DynamicTable::new();
+        let _ = table.set_max_size(max_table_capacity);
+        let _ = table.set_max_blocked(max_blocked_streams);
+        Encoder { table }
+    }
+
+    /// 当前动态表已插入的表项总数（调试/单测用）。
+    pub fn total_inserted(&self) -> usize {
+        self.table.total_inserted()
+    }
+
     pub fn encode<W, T, H>(
         &mut self,
         stream_id: u64,
