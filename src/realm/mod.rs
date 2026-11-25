@@ -9,6 +9,7 @@ pub mod config;
 pub mod portmap;
 pub mod punch;
 pub mod runtime;
+pub mod upnp;
 pub mod signal;
 pub mod stun;
 

@@ -371,7 +371,7 @@ async fn start_port_mapping(
             return None;
         }
     };
-    let mapper = match PortMapper::new(pm_cfg, port).await {
+    let mapper = match PortMapper::new(pm_cfg, port, local.ip()).await {
         Ok(m) => m,
         Err(e) => {
             eprintln!("rxray: [realm] [port mapping] [{port}] init failed after {:?}: {e}", start.elapsed());

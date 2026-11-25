@@ -1,9 +1,9 @@
 //! 官方 `finalmask.realm.portmap`：在本地网关上开 UDP 端口映射（UPnP / NAT-PMP），
 //! 把映射到的外网地址塞进 realm 的 `locals`，让对端能直连到本机。
 //!
-//! 本批只落地 **NAT-PMP（RFC 6886）**：默认网关从 `/proc/net/route` 读，请示发到
-//! `<gateway>:5351`。官方走 `libp2p/go-nat`，会先试 UPnP-IGD 的 SSDP 发现，拿不到再退
-//! NAT-PMP；这里没有 UPnP 分支（见 KNOWN-DIFF #39）。错误文案沿用官方的
+//! 两个分支都实现，顺序与官方 `libp2p/go-nat` 一致：先 **UPnP-IGD**（SSDP + SOAP），
+//! 失败再退 **NAT-PMP（RFC 6886）**（默认网关从 `/proc/net/route` 读，请示发到
+//! `<gateway>:5351`）。错误文案沿用官方的
 //! `gateway discovery failed: …` / `add port mapping failed: …` /
 //! `get external address failed: …` / `gateway returned unusable external address: …`。
 
@@ -11,6 +11,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
+
+use super::upnp::UpnpGateway;
 
 /// 官方 `defaultPortMapTimeout`。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -200,10 +202,17 @@ impl NatPmp {
     }
 }
 
+/// 官方 `nat.NAT` 的两种实现（go-nat 按 UPnP → NAT-PMP 的顺序发现）。
+#[derive(Debug)]
+enum Gateway {
+    Upnp(UpnpGateway),
+    Pmp(NatPmp),
+}
+
 /// 官方 `PortMapper`：发现网关 → 建映射 → 取外网地址；由调用方按 `Lifetime/2` 续期。
 #[derive(Debug)]
 pub struct PortMapper {
-    pmp: NatPmp,
+    gateway: Gateway,
     internal_port: u16,
     cfg: PortMapCfg,
     external: Option<SocketAddr>,
@@ -211,10 +220,26 @@ pub struct PortMapper {
 
 impl PortMapper {
     /// 官方 `NewPortMapper`：先 `DiscoverGateway`（官方先 UPnP 后 NAT-PMP），再立刻 `Renew`。
-    pub async fn new(cfg: PortMapCfg, internal_port: u16) -> Result<Self, String> {
-        let gw = gateway_from_proc()
-            .ok_or_else(|| "gateway discovery failed: no default gateway".to_string())?;
-        Self::with_gateway(gw, cfg, internal_port).await
+    pub async fn new(cfg: PortMapCfg, internal_port: u16, local_ip: IpAddr) -> Result<Self, String> {
+        match UpnpGateway::discover(local_ip, cfg.timeout).await {
+            Ok(gw) => {
+                let mut m = Self::from_gateway(Gateway::Upnp(gw), cfg, internal_port)?;
+                m.renew().await?;
+                Ok(m)
+            }
+            Err(upnp_err) => {
+                let Some(gw) = gateway_from_proc() else {
+                    return Err(format!(
+                        "gateway discovery failed: UPnP: {upnp_err}; NAT-PMP: no default gateway"
+                    ));
+                };
+                // 发现成功后的建映射失败由 `renew` 自己报 `add port mapping failed: …`，
+                // 与官方「discovery 与 AddPortMapping 分开记账」一致。
+                let mut m = Self::from_gateway(Gateway::Pmp(NatPmp::new(gw)), cfg, internal_port)?;
+                m.renew().await?;
+                Ok(m)
+            }
+        }
     }
 
     /// 用显式网关建映射（单测注入 mock 网关用，语义同 `new`）。
@@ -226,6 +251,15 @@ impl PortMapper {
         Self::with_gateway_addr(SocketAddrV4::new(gw, PMP_PORT), cfg, internal_port).await
     }
 
+    fn from_gateway(gateway: Gateway, cfg: PortMapCfg, internal_port: u16) -> Result<Self, String> {
+        if internal_port == 0 {
+            return Err(format!(
+                "invalid port mapping config: invalid internal port {internal_port}"
+            ));
+        }
+        Ok(Self { gateway, internal_port, cfg, external: None })
+    }
+
     /// `with_gateway` 的完整地址版（单测 mock 绑随机端口）。
     pub async fn with_gateway_addr(
         gw: SocketAddrV4,
@@ -235,32 +269,52 @@ impl PortMapper {
         if internal_port == 0 {
             return Err(format!("invalid port mapping config: invalid internal port {internal_port}"));
         }
-        let mut m = Self {
-            pmp: NatPmp::at(gw),
-            internal_port,
-            cfg,
-            external: None,
-        };
+        let mut m = Self::from_gateway(Gateway::Pmp(NatPmp::at(gw)), cfg, internal_port)?;
+        m.renew().await?;
+        Ok(m)
+    }
+
+    /// 显式 UPnP 网关注入（单测用）。
+    pub async fn with_upnp_gateway(
+        gw: UpnpGateway,
+        cfg: PortMapCfg,
+        internal_port: u16,
+    ) -> Result<Self, String> {
+        let mut m = Self::from_gateway(Gateway::Upnp(gw), cfg, internal_port)?;
         m.renew().await?;
         Ok(m)
     }
 
     /// 官方 `Renew`：返回「外网地址是否变化」和当前外网地址。
     pub async fn renew(&mut self) -> Result<(bool, SocketAddr), String> {
-        let (ext_port, _granted) = self
-            .pmp
-            .map_udp(self.internal_port, self.cfg.lifetime, self.cfg.timeout)
-            .await
-            .map_err(|e| format!("add port mapping failed: {e}"))?;
-        let ext_ip = self
-            .pmp
-            .public_address(self.cfg.timeout)
-            .await
-            .map_err(|e| format!("get external address failed: {e}"))?;
+        let ext = match &self.gateway {
+            Gateway::Pmp(pmp) => {
+                let (ext_port, _granted) = pmp
+                    .map_udp(self.internal_port, self.cfg.lifetime, self.cfg.timeout)
+                    .await
+                    .map_err(|e| format!("add port mapping failed: {e}"))?;
+                let ext_ip = pmp
+                    .public_address(self.cfg.timeout)
+                    .await
+                    .map_err(|e| format!("get external address failed: {e}"))?;
+                (IpAddr::V4(ext_ip), ext_port)
+            }
+            Gateway::Upnp(gw) => {
+                gw.add_mapping(self.internal_port, self.cfg.lifetime, self.cfg.timeout)
+                    .await
+                    .map_err(|e| format!("add port mapping failed: {e}"))?;
+                let ext_ip = gw
+                    .external_ip(self.cfg.timeout)
+                    .await
+                    .map_err(|e| format!("get external address failed: {e}"))?;
+                (ext_ip, self.internal_port)
+            }
+        };
+        let (ext_ip, ext_port) = ext;
         if ext_ip.is_unspecified() || ext_ip.is_loopback() {
             return Err(format!("gateway returned unusable external address: {ext_ip}"));
         }
-        let addr = SocketAddr::V4(SocketAddrV4::new(ext_ip, ext_port));
+        let addr = SocketAddr::new(ext_ip, ext_port);
         let changed = self.external != Some(addr);
         self.external = Some(addr);
         Ok((changed, addr))
@@ -278,14 +332,20 @@ impl PortMapper {
         self.cfg.lifetime
     }
 
-    /// 官方 `GatewayType()`：go-nat 对 NAT-PMP 网关返回 `"NAT-PMP"`。
+    /// 官方 `GatewayType()`：go-nat 分别返回 `"UPnP"` / `"NAT-PMP"`。
     pub fn gateway_type(&self) -> &'static str {
-        "NAT-PMP"
+        match &self.gateway {
+            Gateway::Upnp(g) => g.gateway_type(),
+            Gateway::Pmp(_) => "NAT-PMP",
+        }
     }
 
     /// 官方 `Close`：删掉映射（best-effort）。
     pub async fn close(&self) -> Result<(), String> {
-        self.pmp.delete_udp(self.internal_port, self.cfg.timeout).await
+        match &self.gateway {
+            Gateway::Upnp(g) => g.delete_mapping(self.internal_port, self.cfg.timeout).await,
+            Gateway::Pmp(p) => p.delete_udp(self.internal_port, self.cfg.timeout).await,
+        }
     }
 
     /// 只给 `known family` 用的外网地址（官方 `insertAddr` 不做族过滤，这里保持同语义）。
@@ -369,6 +429,21 @@ eth0\t0000FFFF\t0101160A\t0003\t0\t0\t1\t0000FFFF\t0\t0\t0\n";
         assert!(!changed);
         assert_eq!(addr, "203.0.113.7:12345".parse().unwrap());
         // 删除映射（lifetime 0）也应被网关接受。
+        m.close().await.unwrap();
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn upnp_gateway_maps_and_reports_external_addr() {
+        let (base, h, _log) = crate::realm::upnp::test_support::mock_igd().await;
+        let gw = UpnpGateway::new(format!("{base}/ctl/IPConn"), "10.0.0.2".parse().unwrap());
+        let cfg = PortMapCfg { timeout: Duration::from_secs(2), lifetime: Duration::from_secs(600) };
+        let mut m = PortMapper::with_upnp_gateway(gw, cfg, 12345).await.unwrap();
+        assert_eq!(m.gateway_type(), "UPnP");
+        // UPnP 没有「建议外网端口」的协商，外网端口沿用内网端口。
+        assert_eq!(m.external_addr(), Some("203.0.113.9:12345".parse().unwrap()));
+        let (changed, _) = m.renew().await.unwrap();
+        assert!(!changed);
         m.close().await.unwrap();
         h.abort();
     }
