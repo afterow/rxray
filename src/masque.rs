@@ -835,6 +835,7 @@ mod tests {
 
     fn user(email: &str, pass: &str) -> crate::config::User {
         crate::config::User {
+            auth: None,
             id: String::new(),
             password: None,
             flow: String::new(),
