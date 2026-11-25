@@ -339,6 +339,18 @@ pub struct OutSettings {
     /// freedom outbound: `targetStrategy`（优先于 `domainStrategy`）。
     #[serde(default, rename = "targetStrategy")]
     pub target_strategy: Option<String>,
+    /// freedom outbound: 已弃用的 `fragment`（Build 期打弃用 warning 并校验，见 9-41）。
+    #[serde(default)]
+    pub fragment: Option<FreedomFragment>,
+    /// freedom outbound: 已移除的 `noise`（Build 期报 removed feature 错误）。
+    #[serde(default)]
+    pub noise: Option<serde_json::Value>,
+    /// freedom outbound: `noises`（Build 期打弃用 warning 并逐个 `ParseNoise`）。
+    #[serde(default)]
+    pub noises: Option<Vec<FreedomNoise>>,
+    /// freedom outbound: `proxyProtocol`（官方只接受 1..=2，其余静默忽略）。
+    #[serde(default, rename = "proxyProtocol")]
+    pub proxy_protocol: Option<i64>,
     /// `dns` outbound：上游网络（`tcp` / `udp`），缺省跟随来源。
     #[serde(default)]
     pub network: Option<String>,
@@ -374,6 +386,43 @@ pub struct OutSettings {
     /// 官方用它切到内核 TUN；rxray 只有用户态 netstack，接受但忽略。
     #[serde(default, rename = "noKernelTun")]
     pub no_kernel_tun: Option<bool>,
+}
+
+/// 官方 `Int32Range`：JSON 里既可以是 `{"from":n,"to":n}`，也可以是 `"n"` / `"n-m"` 字符串
+/// （`ParseRangeString` 同时支持负数）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum IntRange {
+    Str(String),
+    Int(i64),
+    Pair { from: i64, to: i64 },
+    Any(serde_json::Value),
+}
+
+/// 官方 `infra/conf.Fragment`（freedom outbound 的旧式分片）。
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FreedomFragment {
+    #[serde(default)]
+    pub packets: Option<String>,
+    #[serde(default)]
+    pub length: Option<IntRange>,
+    #[serde(default)]
+    pub interval: Option<IntRange>,
+    #[serde(default, rename = "maxSplit")]
+    pub max_split: Option<IntRange>,
+}
+
+/// 官方 `infra/conf.Noise`（freedom outbound 的 `noises[]`）。
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct FreedomNoise {
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub packet: Option<String>,
+    #[serde(default)]
+    pub delay: Option<IntRange>,
+    #[serde(default, rename = "applyTo")]
+    pub apply_to: Option<String>,
 }
 
 /// `address` 既可能是单个字符串（socks/http/dns outbound），也可能是数组（wireguard）。
