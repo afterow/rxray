@@ -17,7 +17,7 @@ use crate::go_rand::GoRand;
 const GRID_COUNT: usize = 288;
 
 /// 编码时提示字符的排列顺序（官方 `perm4`，24 种全排列）。
-const PERM4: [[u8; 4]; 24] = [
+pub(crate) const PERM4: [[u8; 4]; 24] = [
     [0, 1, 2, 3],
     [0, 1, 3, 2],
     [0, 2, 1, 3],
@@ -96,6 +96,15 @@ impl Layout {
                 &POOL
             }
             Layout::Custom(c) => &c.padding,
+        }
+    }
+
+    /// 官方 `byteLayout.padMarker`：packed 模式下用来标记「组边界重置」。
+    pub fn pad_marker(&self) -> u8 {
+        match self {
+            Layout::Ascii => 0x3f,
+            Layout::Entropy => 0x80,
+            Layout::Custom(c) => c.padding[0],
         }
     }
 
@@ -292,6 +301,24 @@ impl SudokuMask {
         (pmin as u8, pmax as u8)
     }
 
+    /// 同一份配置的表只建一次（288×1820 的构建对 TCP 的出站/入站都是每进程一次的开销）。
+    pub fn tables_cached(&self) -> Result<std::sync::Arc<Vec<Table>>, String> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<Table>>>>> = OnceLock::new();
+        let key = format!(
+            "{}|{}|{}|{:?}",
+            self.password, self.ascii, self.custom_table, self.custom_tables
+        );
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(t) = cache.lock().unwrap().get(&key) {
+            return Ok(t.clone());
+        }
+        let built = Arc::new(self.build_tables()?);
+        cache.lock().unwrap().insert(key, built.clone());
+        Ok(built)
+    }
+
     pub fn build_tables(&self) -> Result<Vec<Table>, String> {
         let mode = normalize_ascii(&self.ascii)?;
         let patterns = self.resolved_patterns()?;
@@ -418,12 +445,26 @@ pub struct Table {
     layout: Layout,
 }
 
-fn pack_key(v: [u8; 4]) -> u32 {
+impl Table {
+    pub(crate) fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub(crate) fn encode_candidates(&self, b: u8) -> &[[u8; 4]] {
+        &self.encode[b as usize]
+    }
+
+    pub(crate) fn decode_hints(&self, hints: [u8; 4]) -> Option<u8> {
+        self.decode.get(&pack_key(sort4(hints))).copied()
+    }
+}
+
+pub(crate) fn pack_key(v: [u8; 4]) -> u32 {
     (v[0] as u32) << 24 | (v[1] as u32) << 16 | (v[2] as u32) << 8 | v[3] as u32
 }
 
 /// 官方 `sort4`：两两插入排序（与普通排序结果相同，照抄以保持一致）。
-fn sort4(mut v: [u8; 4]) -> [u8; 4] {
+pub(crate) fn sort4(mut v: [u8; 4]) -> [u8; 4] {
     if v[0] > v[1] {
         v.swap(0, 1);
     }
