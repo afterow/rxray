@@ -193,6 +193,44 @@ pub fn send_udp_message(conn: &quinn::Connection, msg: &UdpMessage) -> io::Resul
     Ok(())
 }
 
+/// UDP 目标的路由判定结果（由调用方注入，避免本模块反向依赖 routing 类型）。
+///
+/// 官方 `proxy/hysteria/server.go` 的 UDP 分支同样走 `dispatcher.DispatchLink`，
+/// 所以 routing 的 block / blockDelay 必须在这里生效（不能像早期实现那样直连）。
+#[derive(Clone, Debug, PartialEq)]
+pub enum UdpVerdict {
+    /// 直连目标（direct / misc 出站）。
+    Allow,
+    /// blackhole：不建会话、不回任何包。
+    Deny,
+    /// 官方 `BlockDelay`：先挂起指定时长再丢弃。
+    DenyDelay(std::time::Duration),
+}
+
+/// `(host, port) -> UdpVerdict` 的异步回调。
+pub type UdpRouter = Arc<
+    dyn Fn(String, u16) -> std::pin::Pin<Box<dyn std::future::Future<Output = UdpVerdict> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// 把 routing 判定应用到 UDP 目标：`true` 表示允许建会话。
+///
+/// `BlockDelay` 在这里就把延迟吃掉（官方 hint 语义是「挂起到超时后丢弃」），
+/// 之后不再建 socket，因此不会回任何包。
+async fn udp_allowed(router: Option<&UdpRouter>, target: &str) -> bool {
+    let Some(router) = router else { return true };
+    let Some((host, port)) = split_host_port(target) else { return true };
+    match router(host, port).await {
+        UdpVerdict::Allow => true,
+        UdpVerdict::Deny => false,
+        UdpVerdict::DenyDelay(d) => {
+            tokio::time::sleep(d).await;
+            false
+        }
+    }
+}
+
 /// 服务端 UDP 会话：从 `rx` 收客户端消息（已按 session id 分发），转发到目标；
 /// 回包打成 `UDPMessage` 发回同一个 session id。
 ///
@@ -203,6 +241,7 @@ pub async fn serve_udp_session(
     session_id: u32,
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     idle: std::time::Duration,
+    router: Option<UdpRouter>,
 ) -> io::Result<()> {
     let mut df = Defragger::default();
     // 首包：等一条能拼装完整、且地址合法的消息。
@@ -217,6 +256,14 @@ pub async fn serve_udp_session(
         }
     };
     let target = first.0;
+    // 与官方一致：先按 `network: udp` 的 routing 规则判定目标，被拒就整条会话丢弃。
+    if !udp_allowed(router.as_ref(), &target).await {
+        crate::log_line(
+            crate::LogLevel::Info,
+            &format!("hysteria: udp to {target} dropped by routing"),
+        );
+        return Ok(());
+    }
     let sock = tokio::net::UdpSocket::bind(bind_addr_for(&target)).await?;
     sock.connect(&target).await?;
     let sock = Arc::new(sock);
@@ -366,6 +413,26 @@ mod tests {
         assert_eq!(split_host_port("no-port"), None);
         assert_eq!(split_host_port(":443"), None);
         assert_eq!(split_host_port("[::1]"), None);
+    }
+
+    #[tokio::test]
+    async fn udp_router_gate() {
+        let deny: UdpRouter = Arc::new(|_h, _p| Box::pin(async { UdpVerdict::Deny }));
+        assert!(!udp_allowed(Some(&deny), "1.2.3.4:53").await);
+
+        let allow: UdpRouter = Arc::new(|_h, _p| Box::pin(async { UdpVerdict::Allow }));
+        assert!(udp_allowed(Some(&allow), "1.2.3.4:53").await);
+
+        let delay: UdpRouter = Arc::new(|_h, _p| {
+            Box::pin(async { UdpVerdict::DenyDelay(std::time::Duration::from_millis(5)) })
+        });
+        let t0 = std::time::Instant::now();
+        assert!(!udp_allowed(Some(&delay), "1.2.3.4:53").await);
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(5));
+
+        assert!(udp_allowed(None, "1.2.3.4:53").await);
+        // 目标地址不合法时不阻断（与官方「读不到合法地址」走的是另一条错误路径）。
+        assert!(udp_allowed(Some(&deny), "no-port").await);
     }
 
     #[test]

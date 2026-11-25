@@ -2320,14 +2320,42 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                         });
                     },
                 ) as Arc<dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr) + Send + Sync>;
+                // UDP 会话同样要过 routing（官方 `udpSessionManager` → `DispatchLink`）。
+                let ctx_udp = ctx.clone();
+                let tag_udp = tag.clone();
+                let router: hysteria_proxy::UdpRouter = Arc::new(move |host: String, port: u16| {
+                    let ctx = ctx_udp.clone();
+                    let tag = tag_udp.clone();
+                    Box::pin(async move {
+                        let mut req = socks::Request { host, port, cmd: 3 };
+                        match ctx.resolve(&mut req, &tag, "udp").await {
+                            Target::Block => hysteria_proxy::UdpVerdict::Deny,
+                            Target::BlockDelay(d) => hysteria_proxy::UdpVerdict::DenyDelay(d),
+                            // `outboundTag` 指向 blackhole 出站时也是阻断（官方同义）。
+                            Target::Misc(MiscOutbound::Blackhole { .. }) => {
+                                hysteria_proxy::UdpVerdict::Deny
+                            }
+                            // proxy / misc 出站的 UDP 转发仍是直连（KNOWN-DIFF #15）。
+                            _ => hysteria_proxy::UdpVerdict::Allow,
+                        }
+                    }) as std::pin::Pin<Box<dyn std::future::Future<Output = hysteria_proxy::UdpVerdict> + Send>>
+                });
                 let on_udp = Arc::new(
-                    |conn: quinn::Connection,
-                     id: u32,
-                     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-                     _user: Option<hysteria_server::HysteriaUser>| {
+                    move |conn: quinn::Connection,
+                          id: u32,
+                          rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+                          _user: Option<hysteria_server::HysteriaUser>| {
                         let idle = std::time::Duration::from_secs(60);
+                        let router = router.clone();
                         Box::pin(async move {
-                            let _ = hysteria_proxy::serve_udp_session(conn, id, rx, idle).await;
+                            let _ = hysteria_proxy::serve_udp_session(
+                                conn,
+                                id,
+                                rx,
+                                idle,
+                                Some(router),
+                            )
+                            .await;
                         }) as hysteria_server::UdpFuture
                     },
                 ) as hysteria_server::UdpHandler;
