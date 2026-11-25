@@ -11,6 +11,11 @@ mod confpb;
 mod socks;
 mod sudoku;
 mod sudoku_stream;
+mod xmc_conf;
+mod xmc_crypto;
+mod xmc_padding;
+mod xmc_protocol;
+mod xmc_stream;
 mod quinn_migrate;
 mod finalmask_udp;
 mod tls13;
@@ -96,6 +101,9 @@ enum Transport {
     Frag(Box<fragment_stream::FragStream<Transport>>),
     /// `finalmask.tcp.sudoku`：TCP 侧的 classic（上行）/ packed（下行）编解码。
     Sudoku(Box<sudoku_stream::SudokuStream<Transport>>),
+    /// `finalmask.tcp.xmc`：Minecraft 伪装握手 + configuration payload 通道。
+    /// 握手在内层完成，这里持有的是桥接出来的明文 duplex。
+    Xmc(tokio::io::DuplexStream),
 }
 
 impl AsyncRead for Transport {
@@ -112,6 +120,7 @@ impl AsyncRead for Transport {
             Transport::Hyst(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Frag(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Sudoku(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Xmc(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -130,6 +139,7 @@ impl AsyncWrite for Transport {
             Transport::Hyst(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Frag(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Sudoku(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Xmc(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -146,6 +156,7 @@ impl AsyncWrite for Transport {
             Transport::Hyst(s) => Pin::new(s).poll_flush(cx),
             Transport::Frag(s) => Pin::new(s).poll_flush(cx),
             Transport::Sudoku(s) => Pin::new(s).poll_flush(cx),
+            Transport::Xmc(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -162,6 +173,7 @@ impl AsyncWrite for Transport {
             Transport::Hyst(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Frag(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Sudoku(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Xmc(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -776,7 +788,12 @@ fn validate_finalmask(mask_prefix: &str, fm: &config::FinalMaskSettings) -> Resu
 
 /// 按官方 `NewFinalMask` 的层次包装 TCP 侧 mask 链（出站方向：sudoku 的
 /// classic 用于上行、packed 用于下行）。
-fn wrap_tcp_mask_chain(mut base: Transport, chain: &[config::MaskEntry]) -> Result<Transport, String> {
+async fn wrap_tcp_mask_chain(
+    mut base: Transport,
+    chain: &[config::MaskEntry],
+    host: &str,
+    port: u16,
+) -> Result<Transport, String> {
     for entry in chain.iter().rev() {
         match entry.kind.as_str() {
             "fragment" => {
@@ -791,6 +808,15 @@ fn wrap_tcp_mask_chain(mut base: Transport, chain: &[config::MaskEntry]) -> Resu
                     client: true,
                 };
                 base = Transport::Sudoku(Box::new(sudoku_stream::SudokuStream::new(base, &cfg)));
+            }
+            "xmc" => {
+                let cfg = xmc_conf::from_settings(entry.settings.as_ref())?;
+                // 握手需要在建立连接时完成（官方是懒握手，但首次读写立刻触发，
+                // 这里提前做完可以尽早暴露配置/密码错误）。
+                let conn = xmc_stream::connect(Box::new(base), &cfg, host, port)
+                    .await
+                    .map_err(|e| format!("minecraft finalmask: {e}"))?;
+                base = Transport::Xmc(conn);
             }
             // filter/header-custom 等不是流包装（配置期已各自校验），其余项由
             // `validate_mask_chain` 拦住。
@@ -843,6 +869,17 @@ fn validate_mask_chain(
                 format!("{mask_prefix} > infra/conf: failed to build mask with type sudoku > infra/conf: {e}")
             })?;
             continue;
+        }
+        if entry.kind == "xmc" {
+            // 官方 `XMC.Build` 会派生 1024-bit RSA、校验 profile 正则/UUID/textures，
+            // `-test` 期就会报（不是运行期）。
+            if !is_udp {
+                // 官方 `XMC.Build` 的错误**不带** `infra/conf: ` 前缀（与 filter/fragment 不同）。
+                xmc_conf::from_settings(entry.settings.as_ref()).map_err(|e| {
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type xmc > {e}")
+                })?;
+                continue;
+            }
         }
         if entry.kind == "fragment" {
             // 官方 `FragmentMask.Build`：packets/length/delay/lengths/delays/maxSplit 的
@@ -5111,10 +5148,14 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
         let base: Transport = Transport::Tcp(tcp);
         // `finalmask.tcp` 的整条链在这里一次性包好：官方 `NewFinalMask` 把配置里的
         // 第一项当最外层（`slices.Reverse` 后从内到外 wrap），所以从链尾往前包。
+        let (host_part, port_part) = split_host_port(server)?;
         let base = wrap_tcp_mask_chain(
             base,
             ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+            &host_part,
+            port_part,
         )
+        .await
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let stream: Transport = match security.as_str() {
             "reality" => {
@@ -7153,12 +7194,12 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
     fn validation_rejects_unimplemented_features_explicitly() {
         let cases = [
             (
-                "finalmask-xmc",
-                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"tcp":[{"type":"xmc","settings":{"password":"x"}}]}}}]}"#,
+                "finalmask-xdns",
+                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"udp":[{"type":"xdns","settings":{}}]}}}]}"#,
                 "infra/conf: failed to build outbound config with tag direct > \
 infra/conf: failed to build stream settings for outbound detour > \
-infra/conf: failed to build mask with type xmc > \
-finalmask xmc is not implemented (rxray supports: filter,udphop,salamander)",
+infra/conf: failed to build mask with type xdns > \
+finalmask xdns is not implemented (rxray supports: filter,udphop,salamander)",
             ),
             (
                 "masque-warp",
