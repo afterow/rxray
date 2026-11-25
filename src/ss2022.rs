@@ -224,6 +224,8 @@ fn read_addr(buf: &[u8]) -> Option<(String, u16, usize)> {
 
 /// One shadowsocks-2022 proxy stream (request or response direction).
 pub struct Ss2022Io<S> {
+    /// 多用户服务端：EIH 反查命中的 `users` 下标（用于 user 级统计）。
+    pub chosen_user: Option<usize>,
     inner: S,
     method: Method,
     psk: Vec<u8>,
@@ -282,6 +284,7 @@ impl<S> Ss2022Io<S> {
             master: None,
             users: Vec::new(),
             is_client,
+            chosen_user: None,
             wkey: None,
             wnonce: 0,
             out: Vec::new(),
@@ -401,10 +404,10 @@ impl<S> Ss2022Io<S> {
             self.inner.read_exact(&mut block).await?;
             let key = identity_key(&master, &salt, self.method);
             ecb_block(self.method, &key, &mut block, false)?;
-            let user = self
-                .users
-                .iter()
-                .find(|u| psk_hash(u) == block)
+            let hit = self.users.iter().enumerate().find(|(_, u)| psk_hash(u) == block);
+            self.chosen_user = hit.as_ref().map(|(i, _)| *i);
+            let user = hit
+                .map(|(_, u)| u)
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::PermissionDenied, "ss2022: unknown EIH identity")
                 })?
