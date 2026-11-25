@@ -45,6 +45,8 @@ pub struct HysteriaServerSettings {
     pub masquerade: crate::config::Masquerade,
     pub cert_file: String,
     pub key_file: String,
+    /// 官方 `finalmask.quicParams` 落成的 quinn 控制器计划。
+    pub cc: crate::quic_cc::CcPlan,
 }
 
 /// 伪装响应结果（供 handler 写回）。
@@ -706,6 +708,16 @@ pub async fn serve(
     // 客户端收到 `Hysteria-UDP: true` 后才会使用，开启协商本身不影响 vless-over-hysteria。
     transport.datagram_receive_buffer_size(Some(1024 * 1024));
     transport.datagram_send_buffer_size(1024 * 1024);
+    // 官方在连接建立后按协商结果切 CC；quinn 只能在建连前指定，按本地配置取。
+    transport.congestion_controller_factory(cfg.cc.factory());
+    crate::log_line(
+        crate::LogLevel::Info,
+        &format!(
+            "hysteria: cc plan {} (Hysteria-CC-RX: {})",
+            cfg.cc.describe(),
+            cfg.cc.down_bytes_per_second()
+        ),
+    );
     server_cfg.transport_config(Arc::new(transport));
     let endpoint = quinn::Endpoint::server(server_cfg, addr)?;
     let cb = Arc::new(cb);
@@ -910,6 +922,15 @@ pub async fn serve(
                         None
                     };
                     if is_auth && matched_user.is_some() {
+                        // 官方 `down, _ := strconv.ParseUint(...)` 忽略解析错误（非法即 0），
+                        // 这里只记录对端声明的下行带宽，便于端到端核对头协议。
+                        crate::log_line(
+                            crate::LogLevel::Info,
+                            &format!(
+                                "hysteria: auth ok client-cc-rx={}",
+                                get("hysteria-cc-rx")
+                            ),
+                        );
                         // 官方 `AuthHTTP` 失败时不会写 404，而是返回 false 交给 `ServeHTTP` 的
                         // masqHandler（默认就是 404 处理器），所以这里也只有成功分支。
                         {
@@ -924,7 +945,11 @@ pub async fn serve(
                                     "hysteria-udp".to_string(),
                                     if cfg.protocol_mode { "true".into() } else { "false".into() },
                                 ),
-                                ("hysteria-cc-rx".to_string(), "0".to_string()),
+                                // 官方 hub.go 回的是服务端 `BrutalDown`（字节/秒），没配 brutal 时为 0。
+                                (
+                                    "hysteria-cc-rx".to_string(),
+                                    cfg.cc.down_bytes_per_second().to_string(),
+                                ),
                                 (
                                     "hysteria-padding".to_string(),
                                     crate::hysteria::rand_padding(256, 2048),
@@ -1270,6 +1295,7 @@ mod e2e_tests {
             masquerade: m,
             cert_file: cert_file.to_string_lossy().to_string(),
             key_file: key_file.to_string_lossy().to_string(),
+            cc: Default::default(),
         });
         let addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
         let cfg2 = cfg.clone();
