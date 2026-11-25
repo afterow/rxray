@@ -41,6 +41,7 @@ mod hysteria_proxy;
 mod hysteria_server;
 mod masque;
 mod masque_h2;
+mod freedom_fragment;
 mod masque_fragment;
 mod masque_h2_server;
 mod masque_h3;
@@ -1091,6 +1092,36 @@ fn go_base64_url_check(data: &str) -> Result<(), String> {
     }
 }
 
+/// 把配置期已校验过的 `fragment` 转成运行期参数（官方 `freedom.Fragment` 的 uint64 形态）。
+fn fragment_cfg_from(f: &config::FreedomFragment) -> Option<freedom_fragment::FragmentCfg> {
+    let packets = f.packets.clone().unwrap_or_default().to_ascii_lowercase();
+    let (from, to) = match packets.as_str() {
+        "tlshello" => (0u64, 1u64),
+        "" => (0, 0),
+        other => {
+            let (a, b) = freedom_range_string(other).ok()?;
+            (a as u64, b as u64)
+        }
+    };
+    let (length_min, length_max) = freedom_range_value(f.length.as_ref()?).ok()?;
+    let (interval_min, interval_max) = freedom_range_value(f.interval.as_ref()?).ok()?;
+    let (max_split_min, max_split_max) = f
+        .max_split
+        .as_ref()
+        .and_then(|r| freedom_range_value(r).ok())
+        .unwrap_or((0, 0));
+    Some(freedom_fragment::FragmentCfg {
+        packets_from: from,
+        packets_to: to,
+        length_min: length_min as u64,
+        length_max: length_max as u64,
+        interval_min: interval_min.max(0) as u64,
+        interval_max: interval_max.max(0) as u64,
+        max_split_min: max_split_min.max(0) as u64,
+        max_split_max: max_split_max.max(0) as u64,
+    })
+}
+
 /// 官方各出站协议的 `Build()` 字段校验（顺序逐字对齐 `infra/conf/*.go`）。
 fn validate_out_protocol(o: &config::Outbound) -> Result<(), String> {
     let st = o.settings.clone().unwrap_or_default();
@@ -1879,6 +1910,7 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     outbound_tag: &str,
     reply: Reply,
     prelude: &[u8],
+    frag: Option<freedom_fragment::FragmentCfg>,
 ) -> io::Result<()> {
     let addr = format!("{}:{}", req.host, req.port);
     let mut up = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))
@@ -1893,6 +1925,18 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 .await?
         }
         Reply::Silent => {}
+    }
+    // freedom `fragment`：只作用于上行写；下行读直通。
+    if let Some(cfg) = frag {
+        let mut frag_up = freedom_fragment::FragmentWriter::new(up, cfg);
+        if !prelude.is_empty() {
+            use tokio::io::AsyncWriteExt as _;
+            frag_up.write_all(prelude).await?;
+        }
+        let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut frag_up).await?;
+        stats::add_inbound(inbound_tag, up_bytes, down_bytes);
+        stats::add_outbound(outbound_tag, up_bytes, down_bytes);
+        return Ok(());
     }
     if !prelude.is_empty() {
         use tokio::io::AsyncWriteExt as _;
@@ -2195,11 +2239,6 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             continue;
         };
         let tag = o.tag.clone().unwrap_or_else(|| "freedom".to_string());
-        if st.fragment.is_some() {
-            return Err(format!(
-                "freedom outbound \"{tag}\": \"fragment\" is not implemented (TCP segmentation is pending; use streamSettings.finalmask.tcp)"
-            ));
-        }
         if st.noises.as_ref().is_some_and(|v| !v.is_empty()) {
             return Err(format!(
                 "freedom outbound \"{tag}\": \"noises\" is not implemented"
@@ -2562,10 +2601,28 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             _ => {}
         }
     }
+    // freedom 出站的 TCP 分段（官方 `FragmentWriter`），按 tag 存，`direct` 落到默认出站。
+    let mut fragments: std::collections::HashMap<String, freedom_fragment::FragmentCfg> =
+        std::collections::HashMap::new();
+    for ob in &cfg.outbounds {
+        if ob.protocol != "freedom" {
+            continue;
+        }
+        let Some(f) = ob.settings.as_ref().and_then(|s| s.fragment.as_ref()) else {
+            continue;
+        };
+        if let Some(c) = fragment_cfg_from(f) {
+            fragments.insert(
+                ob.tag.clone().unwrap_or_else(|| "freedom".to_string()),
+                c,
+            );
+        }
+    }
     let ctx = std::sync::Arc::new(Ctx {
         proxies,
         misc,
         redirect,
+        fragments,
         freedom_tags,
         first_outbound,
         default_tag,
@@ -3326,14 +3383,14 @@ async fn dispatch_stream<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[]).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct")).await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[]).await
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag)).await
         }
         Target::Misc(m) => handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver).await,
         Target::Proxy(p) => {
@@ -5199,6 +5256,8 @@ struct Ctx {
     domain_strategy: String,
     /// freedom `settings.finalRules`, merged over every freedom outbound.
     final_rules: finalrule::RuleSet,
+    /// freedom outbound `settings.fragment`（tag → 分段参数）。
+    fragments: std::collections::HashMap<String, freedom_fragment::FragmentCfg>,
     /// Inbound tags whose protocol is a proxy (vless/vmess/trojan/ss/…);
     /// freedom's default policy only blocks private IPs for these.
     proxy_inbound_tags: Vec<String>,
@@ -5257,6 +5316,15 @@ enum MiscOutbound {
 }
 
 impl Ctx {
+    /// 该直连出站是否有 freedom `fragment`；`direct`（未命名的默认出站）回落到默认 tag。
+    fn fragment_for(&self, tag: &str) -> Option<freedom_fragment::FragmentCfg> {
+        self.fragments
+            .get(tag)
+            .or_else(|| self.fragments.get(&self.default_tag))
+            .or_else(|| self.fragments.values().next())
+            .cloned()
+    }
+
     /// Routing + domainStrategy, exactly as the SOCKS loop used to do inline.
     async fn resolve(&self, req: &mut socks::Request, inbound_tag: &str, network: &str) -> Target {
         self.resolve_inner(req, inbound_tag, network, 0).await
@@ -5456,9 +5524,9 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct")).await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude).await,
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag)).await,
                 Target::Misc(MiscOutbound::Wireguard(ob)) if udp => {
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob))).await
                 }
