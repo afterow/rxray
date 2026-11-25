@@ -43,6 +43,7 @@ mod masque;
 mod masque_h2;
 mod freedom_fragment;
 mod freedom_noise;
+mod send_through;
 mod masque_fragment;
 mod masque_h2_server;
 mod masque_h3;
@@ -1975,11 +1976,11 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     reply: Reply,
     prelude: &[u8],
     frag: Option<freedom_fragment::FragmentCfg>,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<()> {
     let addr = format!("{}:{}", req.host, req.port);
-    let mut up = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr} timed out")))??;
+    // 官方在握手阶段就写成功响应（`protocol.go` 的 `handshake5`：先 `writeSocks5Response`
+    // 再由 dispatcher 拨号），所以直连失败时客户端同样先拿到 0x00 / HTTP 200。
     match reply {
         Reply::Socks => socks::reply_ok(client).await?,
         Reply::Http200 => {
@@ -1990,6 +1991,8 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         Reply::Silent => {}
     }
+    // 出站 `sendThrough`：拨号前把源地址绑到 `Via`（官方 `SenderConfig.Via`）。
+    let mut up = send_through::tcp_connect_timeout(&addr, via, std::time::Duration::from_secs(10)).await?;
     // freedom `fragment`：只作用于上行写；下行读直通。
     if let Some(cfg) = frag {
         let mut frag_up = freedom_fragment::FragmentWriter::new(up, cfg);
@@ -2026,6 +2029,7 @@ async fn handle_udp_direct(
     client: &mut TcpStream,
     inbound_tag: &str,
     via: Option<UdpVia>,
+    via_ip: Option<std::net::IpAddr>,
 ) -> io::Result<()> {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -2260,12 +2264,11 @@ async fn handle_udp_direct(
                         eprintln!("rxray: freedom finalRules block udp {addr} (default private-ip policy)");
                         continue;
                     }
-                    // 源地址必须是 wildcard：绑到 loopback 再 connect 非 loopback 目标会被内核拒绝
-                    // （EINVAL），官方 freedom UDP 用 `DialUDP` 默认也是 wildcard。
-                    let local: std::net::SocketAddr = if addr.is_ipv4() {
-                        "0.0.0.0:0".parse().unwrap()
-                    } else {
-                        "[::]:0".parse().unwrap()
+                    // 源地址：出站 `sendThrough` 指定了就绑它，否则按目标族用 wildcard
+                    // （绑 loopback 再 connect 非 loopback 目标会被内核拒绝，官方 `DialUDP` 默认 wildcard）。
+                    let local: std::net::SocketAddr = match via_ip {
+                        Some(ip) => std::net::SocketAddr::new(ip, 0),
+                        None => send_through::wildcard_for(addr),
                     };
                     let Ok(sock) = tokio::net::UdpSocket::bind(local).await else { continue };
                     if sock.connect(addr).await.is_err() { continue; }
@@ -2700,6 +2703,17 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         .filter(|i| i.settings.as_ref().and_then(|s| s.udp).unwrap_or(false))
         .map(|i| i.tag.clone().unwrap_or_else(|| i.protocol.clone()))
         .collect();
+    // 官方 `SenderConfig.Via`：出站级源地址。`origin` / `srcip` 需要入站上下文，
+    // 本批先只支持 IP 与 `IP/前缀`（登记 KNOWN-DIFF #21）。
+    let send_throughs: std::collections::HashMap<String, send_through::SendThrough> = cfg
+        .outbounds
+        .iter()
+        .filter_map(|o| {
+            let raw = o.send_through.as_deref()?;
+            let tag = o.tag.clone().unwrap_or_else(|| o.protocol.clone());
+            Some((tag, send_through::parse(raw)?))
+        })
+        .collect();
     let ctx = std::sync::Arc::new(Ctx {
         proxies,
         misc,
@@ -2707,6 +2721,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         fragments,
         noises,
         udp_tags,
+        send_throughs,
         freedom_tags,
         first_outbound,
         default_tag,
@@ -3467,14 +3482,14 @@ async fn dispatch_stream<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct")).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for("direct")).await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag)).await
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for(&tag)).await
         }
         Target::Misc(m) => handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver).await,
         Target::Proxy(p) => {
@@ -5346,6 +5361,8 @@ struct Ctx {
     noises: Vec<freedom_noise::NoiseCfg>,
     /// socks/mixed 入站里显式打开 `settings.udp` 的 tag（官方默认 false，关掉 UDP associate）。
     udp_tags: Vec<String>,
+    /// 出站 `sendThrough`（tag → 源地址规则），见 `send_through` 模块。
+    send_throughs: std::collections::HashMap<String, send_through::SendThrough>,
     /// Inbound tags whose protocol is a proxy (vless/vmess/trojan/ss/…);
     /// freedom's default policy only blocks private IPs for these.
     proxy_inbound_tags: Vec<String>,
@@ -5411,6 +5428,14 @@ impl Ctx {
             .or_else(|| self.fragments.get(&self.default_tag))
             .or_else(|| self.fragments.values().next())
             .cloned()
+    }
+
+    /// 出站 `sendThrough` 的源地址：按 tag 取，缺省回落到 `default_tag`。
+    fn via_for(&self, tag: &str) -> Option<std::net::IpAddr> {
+        self.send_throughs
+            .get(tag)
+            .or_else(|| self.send_throughs.get(&self.default_tag))
+            .and_then(|s| s.resolve())
     }
 
     /// Routing + domainStrategy, exactly as the SOCKS loop used to do inline.
@@ -5609,8 +5634,12 @@ impl Ctx {
                     tokio::time::sleep(d).await;
                     return;
                 }
-                Target::Direct | Target::DirectTag(_) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None).await
+                Target::Direct if udp => {
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, ctx.via_for("direct")).await
+                }
+                Target::DirectTag(tag) if udp => {
+                    let via = ctx.via_for(&tag);
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, via).await
                 }
                 Target::Direct => {
                     let mut req = req;
@@ -5618,17 +5647,17 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct")).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for("direct")).await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag)).await,
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for(&tag)).await,
                 Target::Misc(MiscOutbound::Wireguard(ob)) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob))).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for(&inbound_tag)).await
                 }
                 Target::Misc(MiscOutbound::Masque(ob)) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob))).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for(&inbound_tag)).await
                 }
                 Target::Misc(MiscOutbound::Hysteria(ob)) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob))).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for(&inbound_tag)).await
                 }
                 Target::Misc(m) => {
                     if udp {
