@@ -850,6 +850,7 @@ mod tests {
             email: Some(email.into()),
             pass: Some(pass.into()),
             level: Some(0),
+            encryption: None,
         }
     }
 

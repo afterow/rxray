@@ -356,18 +356,6 @@ fn warn_protocol(protocol: &str) {
     }
 }
 
-/// 官方构建顺序：inbounds 先于 outbounds，且每个实体内部 streamSettings 先于协议配置。
-fn warn_deprecated(cfg: &config::Config) {
-    for i in &cfg.inbounds {
-        warn_transport(i.stream_settings.as_ref());
-        warn_protocol(&i.protocol);
-    }
-    for o in &cfg.outbounds {
-        warn_transport(o.stream_settings.as_ref());
-        warn_protocol(&o.protocol);
-    }
-}
-
 pub(crate) fn flush_pending_warnings() {
     let drained: Vec<String> = std::mem::take(&mut *WARN_QUEUE.lock().unwrap());
     if drained.is_empty() {
@@ -774,6 +762,279 @@ finalmask {} is not implemented (rxray supports: {})",
     Ok(())
 }
 
+/// streamSettings 里「已解析但没实现」的项必须显式拒绝：静默忽略等于
+/// 配置声称加了伪装/分流，实际以裸协议上线。
+fn check_stream(who: &str, mask_prefix: &str, ss: &config::StreamSettings) -> Result<(), String> {
+    if let Some(fm) = ss.finalmask.as_ref() {
+        validate_finalmask(mask_prefix, fm)?;
+    }
+    // 官方 TLSConfig.Build：allowInsecure 已删除、pcs/vcn 在这里解析。
+    if let Some(ts) = ss.tls_settings.as_ref() {
+        crate::peer_verify::TlsClientPolicy::from_settings(ts, None).map_err(|e| {
+            format!("{mask_prefix} > infra/conf: Failed to build TLS config. > {e}")
+        })?;
+    }
+    if let Some(hy) = ss.hysteria_settings.as_ref() {
+        hy.validate().map_err(|e| {
+            format!("{mask_prefix} > infra/conf: Failed to build Hysteria config. > infra/conf: {e}")
+        })?;
+    }
+    if let Some(tcp) = ss.tcp_settings.as_ref() {
+        if let Some(h) = tcp.header.as_ref() {
+            match h.kind.as_deref().unwrap_or("none") {
+                "none" => {}
+                other => {
+                    return Err(format!(
+                        "{who}: tcpSettings.header.type={other} is not implemented (only none)"
+                    ))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `filter` 是入站监听层过滤器：本批只接线了 vless/vmess/trojan 的 TCP 系传输
+/// （`run_server` / `run_trojan_server` 的 accept 钩子）。其余协议或 UDP 系传输
+/// 配了 filter 也不会有任何效果，必须显式拒绝而不是静默忽略。
+fn check_inbound_filter(
+    protocol: &str,
+    tag: &str,
+    ss: &config::StreamSettings,
+    mask_prefix: &str,
+) -> Result<(), String> {
+    let has_filter = ss
+        .finalmask
+        .as_ref()
+        .map(|fm| {
+            fm.tcp
+                .iter()
+                .chain(fm.udp.iter())
+                .any(|e| e.kind == "filter")
+        })
+        .unwrap_or(false);
+    if !has_filter {
+        return Ok(());
+    }
+    let net = ss.network.clone().unwrap_or_else(|| "tcp".into());
+    let tcp_family = matches!(
+        net.as_str(),
+        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp"
+    );
+    let h3 = net == "xhttp"
+        && ss
+            .tls_settings
+            .as_ref()
+            .map(|t| t.alpn.iter().any(|a| a == "h3"))
+            .unwrap_or(false);
+    let protocol_ok = matches!(protocol, "vless" | "vmess" | "trojan");
+    if !protocol_ok || !tcp_family || h3 {
+        return Err(format!(
+            "{mask_prefix} > finalmask filter is not implemented for inbound {tag} (rxray supports vless/vmess/trojan over tcp/ws/httpupgrade/grpc/h2/http/xhttp)"
+        ));
+    }
+    Ok(())
+}
+
+/// 官方 `common/uuid.ParseString`：长度 <32 或 >36 时，空串、超长（>30）报
+/// `invalid UUID: <str>`，其余 1..=30 用 SHA1 派生（合法）；32..=36 按
+/// 8-4-4-4-12 分组做 hex 解码，解码失败直接透出 `encoding/hex: invalid byte: …`。
+/// 错误带包路径前缀，因此调用方拼链时不能再加 `infra/conf: `。
+fn check_uuid_official(raw: &str) -> Result<(), String> {
+    let text = raw.as_bytes();
+    let l = text.len();
+    if l < 32 || l > 36 {
+        if l == 0 || l > 30 {
+            return Err(format!("common/uuid: invalid UUID: {raw}"));
+        }
+        return Ok(());
+    }
+    let mut rest = text;
+    for group in [8usize, 4, 4, 4, 12] {
+        if rest.first() == Some(&b'-') {
+            rest = &rest[1..];
+        }
+        if rest.len() < group {
+            return Err(format!("common/uuid: invalid UUID: {raw}"));
+        }
+        let (head, tail) = rest.split_at(group);
+        if let Some(bad) = head.iter().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "encoding/hex: invalid byte: U+{:04X} '{}'",
+                *bad as u32,
+                *bad as char
+            ));
+        }
+        rest = tail;
+    }
+    Ok(())
+}
+
+/// 官方 ss/trojan 出站的扁平写法兼容：`address` 非 nil 时覆盖 `servers`（`Build` 里
+/// 就是先做这一步再数长度）。
+fn out_servers(st: &config::OutSettings) -> Vec<config::TrojanServer> {
+    if st.address.is_some() {
+        return vec![config::TrojanServer {
+            address: st.address.as_ref().map(|a| a.text_or_empty()),
+            port: st.port,
+            password: st.password.clone().or_else(|| st.pass.clone()),
+            method: st.method.clone(),
+        }];
+    }
+    st.servers.clone().unwrap_or_default()
+}
+
+/// 官方 vless/vmess 出站的扁平写法兼容：`address` 非 nil 时覆盖 `vnext`。
+fn out_vnexts(st: &config::OutSettings) -> Vec<config::VNext> {
+    if st.address.is_some() {
+        return vec![config::VNext {
+            address: st.address.as_ref().map(|a| a.text_or_empty()),
+            port: st.port.unwrap_or(0),
+            users: vec![config::User {
+                id: st.id.clone().unwrap_or_default(),
+                flow: st.flow.clone().unwrap_or_default(),
+                encryption: st.encryption.clone(),
+                ..Default::default()
+            }],
+        }];
+    }
+    st.vnext.clone().unwrap_or_default()
+}
+
+/// 官方各出站协议的 `Build()` 字段校验（顺序逐字对齐 `infra/conf/*.go`）。
+fn validate_out_protocol(o: &config::Outbound) -> Result<(), String> {
+    let st = o.settings.clone().unwrap_or_default();
+    let tag = o.tag.clone().unwrap_or_default();
+    let wrap = |e: String| {
+        let head = format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol {} > ",
+            o.protocol
+        );
+        // `common/uuid`、`encoding/hex` 自带包前缀，不能再叠加 `infra/conf: `。
+        if e.starts_with("common/") || e.starts_with("encoding/") {
+            format!("{head}{e}")
+        } else {
+            format!("{head}infra/conf: {e}")
+        }
+    };
+    match o.protocol.as_str() {
+        "shadowsocks" => {
+            let servers = out_servers(&st);
+            if servers.len() != 1 {
+                return Err(wrap(
+                    "Shadowsocks settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Shadowsocks outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            let srv = &servers[0];
+            if srv.address.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("Shadowsocks server address is not set.".into()));
+            }
+            if srv.port.unwrap_or(0) == 0 {
+                return Err(wrap("Invalid Shadowsocks port.".into()));
+            }
+            if srv.password.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("Shadowsocks password is not specified.".into()));
+            }
+            let method = srv.method.clone().unwrap_or_default();
+            if crate::ss2022::Method::parse(&method).is_none()
+                && crate::shadowsocks::Method::parse(&method).is_none()
+            {
+                return Err(wrap(format!("unknown cipher method: {method}")));
+            }
+        }
+        "trojan" => {
+            let servers = out_servers(&st);
+            if servers.len() != 1 {
+                return Err(wrap(
+                    "Trojan settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            let srv = &servers[0];
+            if srv.address.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("Trojan server address is not set.".into()));
+            }
+            if srv.port.unwrap_or(0) == 0 {
+                return Err(wrap("Invalid Trojan port.".into()));
+            }
+            if srv.password.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("Trojan password is not specified.".into()));
+            }
+        }
+        "vmess" => {
+            let vnext = out_vnexts(&st);
+            if vnext.len() != 1 {
+                return Err(wrap(
+                    "VMess settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VMess outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            let rec = &vnext[0];
+            if rec.users.len() != 1 {
+                return Err(wrap(
+                    "VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            if rec.address.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("VMess vnext: \"address\" is not set".into()));
+            }
+            check_uuid_official(&rec.users[0].id).map_err(wrap)?;
+        }
+        "vless" => {
+            let vnext = out_vnexts(&st);
+            if vnext.len() != 1 {
+                return Err(wrap(
+                    "VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VLESS outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            let rec = &vnext[0];
+            if rec.address.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("VLESS vnext: \"address\" is not set".into()));
+            }
+            if rec.users.len() != 1 {
+                return Err(wrap(
+                    "VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            let user = &rec.users[0];
+            check_uuid_official(&user.id).map_err(wrap)?;
+            let flow = if user.flow.is_empty() {
+                st.flow.clone().unwrap_or_default()
+            } else {
+                user.flow.clone()
+            };
+            match flow.as_str() {
+                "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => {}
+                other => {
+                    return Err(wrap(format!(
+                        "VLESS users: \"flow\" doesn't support \"{other}\" in this version"
+                    )))
+                }
+            }
+            let enc = user
+                .encryption
+                .clone()
+                .or_else(|| st.encryption.clone())
+                .unwrap_or_default();
+            if enc != "none" {
+                if enc.is_empty() {
+                    return Err(wrap(
+                        "VLESS users: please add/set \"encryption\":\"none\" for every user".into(),
+                    ));
+                }
+                return Err(wrap(format!("VLESS users: unsupported \"encryption\": {enc}")));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_config(cfg: &Config) -> Result<(), String> {
     // 官方 `-test` 允许「只有出站」的配置（构建完出站就报 Configuration OK），
     // 所以这里不再要求至少一个入站；`run` 阶段另有检查。
@@ -785,6 +1046,21 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
     for i in &cfg.inbounds {
         if !known_in.contains(&i.protocol.as_str()) {
             return Err(format!("unknown inbound protocol: {}", i.protocol));
+        }
+        // 官方 `InboundDetourConfig.Build` 先建 streamSettings，再建协议 handler。
+        if let Some(ss) = i.stream_settings.as_ref() {
+            let who = format!("inbound {}", i.tag.clone().unwrap_or_else(|| i.protocol.clone()));
+            let mask_prefix = format!(
+                "infra/conf: failed to build inbound config with tag {}",
+                i.tag.clone().unwrap_or_default()
+            );
+            check_stream(&who, &mask_prefix, ss)?;
+            check_inbound_filter(
+                &i.protocol,
+                &i.tag.clone().unwrap_or_else(|| i.protocol.clone()),
+                ss,
+                &mask_prefix,
+            )?;
         }
         // 官方 VLESS 入站在 Build 期就校验 fallbacks，错误链带三层包装。
         if i.protocol == "vless" {
@@ -875,6 +1151,10 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
         if tags.contains(&tag) {
             return Err(format!("duplicate inbound tag: {tag}"));
         }
+        // 官方 warning 走异步 buffered logger，`-test` 失败会 `os.Exit(23)` 丢掉未 flush 的
+        // 尾部日志；所以 warning 必须等该实体全部校验通过后才入队。
+        warn_transport(i.stream_settings.as_ref());
+        warn_protocol(&i.protocol);
         tags.push(tag);
     }
     let known_out = [
@@ -885,6 +1165,16 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
     for o in &cfg.outbounds {
         if !known_out.contains(&o.protocol.as_str()) {
             return Err(format!("unknown outbound protocol: {}", o.protocol));
+        }
+        // 官方 `OutboundDetourConfig.Build` 顺序：sendThrough → streamSettings → mux → protocol。
+        if let Some(ss) = o.stream_settings.as_ref() {
+            let who = format!("outbound {}", o.tag.clone().unwrap_or_else(|| o.protocol.clone()));
+            let mask_prefix = format!(
+                "infra/conf: failed to build outbound config with tag {} > \
+infra/conf: failed to build stream settings for outbound detour",
+                o.tag.clone().unwrap_or_default()
+            );
+            check_stream(&who, &mask_prefix, ss)?;
         }
         // 官方的 `nonIPQuery` 校验发生在 Build（`-test` 会走到），非官方取值直接报错。
         if o.protocol == "dns" {
@@ -996,96 +1286,10 @@ documentation before removal."
             }
             otags.push(tag);
         }
+        validate_out_protocol(o)?;
+        warn_transport(o.stream_settings.as_ref());
+        warn_protocol(&o.protocol);
     }
-    // streamSettings 里「已解析但没实现」的项必须显式拒绝：静默忽略等于
-    // 配置声称加了伪装/分流，实际以裸协议上线。
-    let mut check_stream = |who: &str,
-                            mask_prefix: &str,
-                            ss: &config::StreamSettings|
-     -> Result<(), String> {
-        if let Some(fm) = ss.finalmask.as_ref() {
-            validate_finalmask(mask_prefix, fm)?;
-        }
-        // 官方 TLSConfig.Build：allowInsecure 已删除、pcs/vcn 在这里解析。
-        if let Some(ts) = ss.tls_settings.as_ref() {
-            crate::peer_verify::TlsClientPolicy::from_settings(ts, None).map_err(|e| {
-                format!("{mask_prefix} > infra/conf: Failed to build TLS config. > {e}")
-            })?;
-        }
-        if let Some(hy) = ss.hysteria_settings.as_ref() {
-            hy.validate().map_err(|e| {
-                format!("{mask_prefix} > infra/conf: Failed to build Hysteria config. > infra/conf: {e}")
-            })?;
-        }
-        if let Some(tcp) = ss.tcp_settings.as_ref() {
-            if let Some(h) = tcp.header.as_ref() {
-                match h.kind.as_deref().unwrap_or("none") {
-                    "none" => {}
-                    other => {
-                        return Err(format!(
-                            "{who}: tcpSettings.header.type={other} is not implemented (only none)"
-                        ))
-                    }
-                }
-            }
-        }
-        Ok(())
-    };
-    for i in &cfg.inbounds {
-        if let Some(ss) = i.stream_settings.as_ref() {
-            let who = format!("inbound {}", i.tag.clone().unwrap_or_else(|| i.protocol.clone()));
-            let mask_prefix = format!(
-                "infra/conf: failed to build inbound config with tag {}",
-                i.tag.clone().unwrap_or_default()
-            );
-            check_stream(&who, &mask_prefix, ss)?;
-            // `filter` 是入站监听层过滤器：本批只接线了 vless/vmess/trojan 的 TCP 系传输
-            // （`run_server` / `run_trojan_server` 的 accept 钩子）。其余协议或 UDP 系传输
-            // 配了 filter 也不会有任何效果，必须显式拒绝而不是静默忽略。
-            let has_filter = ss
-                .finalmask
-                .as_ref()
-                .map(|fm| {
-                    fm.tcp
-                        .iter()
-                        .chain(fm.udp.iter())
-                        .any(|e| e.kind == "filter")
-                })
-                .unwrap_or(false);
-            if has_filter {
-                let net = ss.network.clone().unwrap_or_else(|| "tcp".into());
-                let tcp_family = matches!(
-                    net.as_str(),
-                    "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp"
-                );
-                let h3 = net == "xhttp"
-                    && ss
-                        .tls_settings
-                        .as_ref()
-                        .map(|t| t.alpn.iter().any(|a| a == "h3"))
-                        .unwrap_or(false);
-                let protocol_ok = matches!(i.protocol.as_str(), "vless" | "vmess" | "trojan");
-                if !protocol_ok || !tcp_family || h3 {
-                    return Err(format!(
-                        "{mask_prefix} > finalmask filter is not implemented for inbound {} (rxray supports vless/vmess/trojan over tcp/ws/httpupgrade/grpc/h2/http/xhttp)",
-                        i.tag.clone().unwrap_or_else(|| i.protocol.clone())
-                    ));
-                }
-            }
-        }
-    }
-    for o in &cfg.outbounds {
-        if let Some(ss) = o.stream_settings.as_ref() {
-            let who = format!("outbound {}", o.tag.clone().unwrap_or_else(|| o.protocol.clone()));
-            let mask_prefix = format!(
-                "infra/conf: failed to build outbound config with tag {} > \
-infra/conf: failed to build stream settings for outbound detour",
-                o.tag.clone().unwrap_or_default()
-            );
-            check_stream(&who, &mask_prefix, ss)?;
-        }
-    }
-
     if let Some(routing) = cfg.routing.as_ref() {
         for rule in &routing.rules {
             if let Some(target) = rule.outbound_tag.as_ref() {
@@ -1108,8 +1312,6 @@ fn load_checked(path: &str) -> Result<Config, String> {
     // `main: failed to load config files: [<path>] > infra/conf: …`
     let cfg = Config::load(path)
         .map_err(|e| format!("main: failed to load config files: [{path}] > {e}"))?;
-    // 官方在 Build 各 handler 时立即打印弃用提示：解析成功即入队，错误路径也要刷出。
-    warn_deprecated(&cfg);
     validate_config(&cfg).map_err(|e| {
         // 官方把「创建 handler 期」的错误另起一条链，不带 load config 前缀。
         if let Some(rest) = e.strip_prefix("CREATE_RAW:") {
@@ -1699,11 +1901,10 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         let mut trojan_password = None;
         let mut ss_server = None;
         if is_ss {
-            let srv = ob
-                .settings
-                .as_ref()
-                .and_then(|s| s.servers.as_ref())
-                .and_then(|l| l.first())
+            let st = ob.settings.clone().unwrap_or_default();
+            let srv = out_servers(&st)
+                .into_iter()
+                .next()
                 .ok_or_else(|| format!("outbound {tag}: shadowsocks needs settings.servers"))?;
             let method = srv
                 .method
@@ -1711,9 +1912,9 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 .and_then(SsMethod::parse)
                 .ok_or_else(|| format!("outbound {tag}: unsupported shadowsocks method"))?;
             ss_server = Some((
-                format!("{}:{}", srv.address, srv.port),
+                format!("{}:{}", srv.address.clone().unwrap_or_default(), srv.port.unwrap_or(0)),
                 method,
-                srv.password.clone(),
+                srv.password.clone().unwrap_or_default(),
             ));
         }
         let mut vmess_security = None;
@@ -1744,13 +1945,13 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             });
         }
         if is_trojan {
-            for srv in ob.settings.as_ref().and_then(|s| s.servers.as_ref()).into_iter().flatten() {
+            for srv in out_servers(&ob.settings.clone().unwrap_or_default()) {
                 vnexts.push(VnextClient {
-                    server: format!("{}:{}", srv.address, srv.port),
+                    server: format!("{}:{}", srv.address.clone().unwrap_or_default(), srv.port.unwrap_or(0)),
                     uuid: [0u8; 16],
                     flow: String::new(),
                 });
-                trojan_password = Some(srv.password.clone());
+                trojan_password = Some(srv.password.clone().unwrap_or_default());
             }
         }
         let vnext_list = ob.settings.as_ref().and_then(|s| s.vnext.as_ref());
@@ -1759,7 +1960,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 let Some(user) = vnext.users.first() else { continue };
                 let uuid = parse_uuid(&user.id)?;
                 vnexts.push(VnextClient {
-                    server: format!("{}:{}", vnext.address, vnext.port),
+                    server: format!("{}:{}", vnext.address.clone().unwrap_or_default(), vnext.port),
                     uuid,
                     flow: user.flow.clone(),
                 });
@@ -5614,11 +5815,180 @@ mod cli_tests {
         let cfg: Config = serde_json::from_str(
             r#"{
                 "inbounds": [{"protocol": "socks", "port": 10808, "tag": "socks-in"}],
-                "outbounds": [{"protocol": "vless", "tag": "proxy"}]
+                "outbounds": [{
+                    "protocol": "vless",
+                    "tag": "proxy",
+                    "settings": {"vnext": [{
+                        "address": "127.0.0.1",
+                        "port": 443,
+                        "users": [{
+                            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                            "encryption": "none",
+                            "flow": "xtls-rprx-vision"
+                        }]
+                    }]}
+                }]
             }"#,
         )
         .unwrap();
         validate_config(&cfg).unwrap();
+    }
+
+    /// 官方 `VLessOutboundConfig.Build`：`vnext` 必须恰好一个成员。
+    #[test]
+    fn validation_rejects_vless_outbound_without_vnext() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "inbounds": [{"protocol": "socks", "port": 10808, "tag": "socks-in"}],
+                "outbounds": [{"protocol": "vless", "tag": "proxy"}]
+            }"#,
+        )
+        .unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert_eq!(
+            err,
+            "infra/conf: failed to build outbound config with tag proxy > \
+infra/conf: failed to build outbound handler for protocol vless > \
+infra/conf: VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \
+\"vnext\" should use multiple VLESS outbounds and routing balancer instead",
+            "{err}"
+        );
+    }
+
+    /// 官方 `ShadowsocksClientConfig.Build`：servers 数量 → address → port → password → cipher。
+    #[test]
+    fn validation_rejects_shadowsocks_outbound_fields_in_official_order() {
+        let cases = [
+            (
+                r#"{"servers": []}"#,
+                "Shadowsocks settings: \"servers\" should have one and only one member. Multiple \
+endpoints in \"servers\" should use multiple Shadowsocks outbounds and routing balancer instead",
+            ),
+            (
+                r#"{"servers": [{"port": 8388, "password": "p", "method": "aes-128-gcm"}]}"#,
+                "Shadowsocks server address is not set.",
+            ),
+            (
+                r#"{"servers": [{"address": "127.0.0.1", "password": "p", "method": "aes-128-gcm"}]}"#,
+                "Invalid Shadowsocks port.",
+            ),
+            (
+                r#"{"servers": [{"address": "127.0.0.1", "port": 8388, "method": "aes-128-gcm"}]}"#,
+                "Shadowsocks password is not specified.",
+            ),
+            (
+                r#"{"servers": [{"address": "127.0.0.1", "port": 8388, "password": "p", "method": "bogus-method"}]}"#,
+                "unknown cipher method: bogus-method",
+            ),
+        ];
+        for (settings, want) in cases {
+            let cfg: Config = serde_json::from_str(&format!(
+                r#"{{
+                    "inbounds": [{{"protocol": "socks", "port": 10808, "tag": "socks-in"}}],
+                    "outbounds": [{{"protocol": "shadowsocks", "tag": "proxy", "settings": {settings}}}]
+                }}"#
+            ))
+            .unwrap();
+            let err = validate_config(&cfg).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "infra/conf: failed to build outbound config with tag proxy > \
+infra/conf: failed to build outbound handler for protocol shadowsocks > infra/conf: {want}"
+                ),
+                "{settings}"
+            );
+        }
+    }
+
+    /// 官方 `TrojanClientConfig.Build`：servers 数量 → address → port → password。
+    #[test]
+    fn validation_rejects_trojan_outbound_fields_in_official_order() {
+        let cases = [
+            (
+                r#"{"servers": []}"#,
+                "Trojan settings: \"servers\" should have one and only one member. Multiple \
+endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead",
+            ),
+            (
+                r#"{"servers": [{"port": 443, "password": "p"}]}"#,
+                "Trojan server address is not set.",
+            ),
+            (
+                r#"{"servers": [{"address": "127.0.0.1", "password": "p"}]}"#,
+                "Invalid Trojan port.",
+            ),
+            (
+                r#"{"servers": [{"address": "127.0.0.1", "port": 443}]}"#,
+                "Trojan password is not specified.",
+            ),
+        ];
+        for (settings, want) in cases {
+            let cfg: Config = serde_json::from_str(&format!(
+                r#"{{
+                    "inbounds": [{{"protocol": "socks", "port": 10808, "tag": "socks-in"}}],
+                    "outbounds": [{{"protocol": "trojan", "tag": "proxy", "settings": {settings}}}]
+                }}"#
+            ))
+            .unwrap();
+            let err = validate_config(&cfg).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "infra/conf: failed to build outbound config with tag proxy > \
+infra/conf: failed to build outbound handler for protocol trojan > infra/conf: {want}"
+                ),
+                "{settings}"
+            );
+        }
+    }
+
+    /// 官方 vless 出站要求每个 user 显式写 `"encryption": "none"`。
+    #[test]
+    fn validation_rejects_vless_outbound_encryption() {
+        let user = |enc: &str| {
+            format!(
+                r#"{{
+                    "inbounds": [{{"protocol": "socks", "port": 10808, "tag": "socks-in"}}],
+                    "outbounds": [{{"protocol": "vless", "tag": "proxy", "settings": {{"vnext": [{{
+                        "address": "127.0.0.1",
+                        "port": 443,
+                        "users": [{{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"{enc}}}]
+                    }}]}}}}]
+                }}"#
+            )
+        };
+        let cfg: Config = serde_json::from_str(&user("")).unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert!(
+            err.ends_with("VLESS users: please add/set \"encryption\":\"none\" for every user"),
+            "{err}"
+        );
+        let cfg: Config = serde_json::from_str(&user(r#", "encryption": "aes-128-gcm""#)).unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert!(
+            err.ends_with("VLESS users: unsupported \"encryption\": aes-128-gcm"),
+            "{err}"
+        );
+    }
+
+    /// 官方构建顺序：`streamSettings` 先于协议 handler，所以 stream 的错要先报。
+    #[test]
+    fn validation_reports_stream_errors_before_protocol_errors() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "inbounds": [{"protocol": "socks", "port": 10808, "tag": "socks-in"}],
+                "outbounds": [{
+                    "protocol": "shadowsocks",
+                    "tag": "proxy",
+                    "streamSettings": {"tcpSettings": {"header": {"type": "http"}}},
+                    "settings": {"servers": []}
+                }]
+            }"#,
+        )
+        .unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert!(err.contains("tcpSettings.header.type=http"), "{err}");
     }
 
     #[test]

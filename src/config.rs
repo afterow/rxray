@@ -309,6 +309,12 @@ pub struct OutSettings {
     /// 扁平 vless/vmess：`encryption`（vless outbound 为 `none`）。
     #[serde(default)]
     pub encryption: Option<String>,
+    /// 扁平 ss/trojan 出站：`password`（官方 `ShadowsocksClientConfig`/`TrojanClientConfig`）。
+    #[serde(default)]
+    pub password: Option<String>,
+    /// 扁平 shadowsocks 出站：`method`（cipher）。
+    #[serde(default)]
+    pub method: Option<String>,
     /// loopback outbound: re-enter routing under this inbound tag.
     #[serde(default, rename = "inboundTag")]
     pub inbound_tag: Option<String>,
@@ -485,9 +491,14 @@ where
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct TrojanServer {
-    pub address: String,
-    pub port: u16,
-    pub password: String,
+    /// 字段全部按官方 `Build` 期的顺序校验：servers 数量 → address → port →
+    /// password → method/flow，所以这里保留缺省值让校验函数自己报官方文案。
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub password: Option<String>,
     /// shadowsocks outbound: cipher name next to `password`.
     #[serde(default)]
     pub method: Option<String>,
@@ -495,12 +506,16 @@ pub struct TrojanServer {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct VNext {
-    pub address: String,
+    /// 官方 `Address *Address`：缺省为 nil，由 `Build` 报 `"address" is not set`。
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
     pub port: u16,
+    #[serde(default)]
     pub users: Vec<User>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct User {
     #[serde(default)]
     pub id: String,
@@ -530,6 +545,9 @@ pub struct User {
     /// vmess `experiments` (official `TestsEnabled`): `AuthenticatedLength` etc.
     #[serde(default)]
     pub experiments: Option<String>,
+    /// vless 出站 users：`encryption`（官方要求 `none`）。
+    #[serde(default)]
+    pub encryption: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
