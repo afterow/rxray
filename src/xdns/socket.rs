@@ -1,7 +1,7 @@
 //! `xdns` 的 UDP 侧：客户端把包编进 DNS 查询、服务端把包塞进应答。
 //!
-//! 对应官方 `xdns/client.go`、`server.go`、`resolver_udp.go` 与 `frag.go`。只实现
-//! `udp:` resolver（`tcp:`/`https:` 在配置期放行、运行期显式报未实现）。
+//! 对应官方 `xdns/client.go`、`server.go`、`resolver_udp.go`/`resolver_tcp.go` 与 `frag.go`。
+//! resolver 实现 `udp:` 与 `tcp:`（DNS over TCP，2 字节长度前缀）；`https:`（DoH）仍显式报未实现。
 
 use std::{
     collections::VecDeque,
@@ -19,6 +19,7 @@ use std::{
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use super::config::{ResolverCfg, ResolverKind, XdnsSettings};
@@ -78,13 +79,146 @@ impl UdpResolver {
     }
 }
 
+/// 官方 `TCPResolver`：DNS over TCP，`[len:2][payload]` 帧，断线自动重拨。
+/// 官方把 TCP 对端伪装成一个 `*net.UDPAddr`（`Addr()` 返回 tcp remote 的 ip:port）；
+/// 这里同样把 `addr` 当作上层可见的「伪 UDP 地址」，`read_tx` 的源地址就是它。
+struct TcpResolver {
+    addr: SocketAddr,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+}
+
+impl TcpResolver {
+    /// 官方 `NewTCPResolver` 先解析 `net.ParseDestination("tcp:"+Addr)` 再立刻 dial
+    /// （首连失败即报错，之后的重连失败只丢包）。
+    async fn connect(addr: &str) -> io::Result<Self> {
+        let mut it = tokio::net::lookup_host(addr).await?;
+        let addr = it
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no address"))?;
+        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(tcp_pump(addr, rx, resp_tx));
+        Ok(Self { addr, tx, rx: tokio::sync::Mutex::new(resp_rx) })
+    }
+}
+
+/// 单个 TCP resolver 的收发泵：连接存活时边收边发，断开后按 100ms 退避重拨。
+/// 官方是「reader goroutine + `Send` 里懒重拨」，语义等价（未发出的包留在队列里）。
+async fn tcp_pump(
+    addr: SocketAddr,
+    mut tx_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    resp: mpsc::UnboundedSender<Vec<u8>>,
+) {
+    // 官方 `pool4K` / 单帧上限都是 4096。
+    const MAX_FRAME: usize = 4096;
+    loop {
+        let stream = match tokio::net::TcpStream::connect(addr).await {
+            Ok(s) => s,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let (mut rd, mut wr) = stream.into_split();
+        let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut partial: Vec<u8> = Vec::new();
+        let mut buf = vec![0u8; MAX_FRAME];
+        'conn: loop {
+            while let Some(p) = pending.front() {
+                let mut frame = Vec::with_capacity(2 + p.len());
+                frame.extend_from_slice(&(p.len() as u16).to_be_bytes());
+                frame.extend_from_slice(p);
+                if wr.write_all(&frame).await.is_err() {
+                    break 'conn;
+                }
+                pending.pop_front();
+            }
+            let _ = wr.flush().await;
+            tokio::select! {
+                maybe = tx_rx.recv() => match maybe {
+                    Some(p) => pending.push_back(p),
+                    None => return,
+                },
+                r = rd.read(&mut buf) => match r {
+                    Ok(0) | Err(_) => break 'conn,
+                    Ok(n) => {
+                        partial.extend_from_slice(&buf[..n]);
+                        loop {
+                            if partial.len() < 2 {
+                                break;
+                            }
+                            let n2 = u16::from_be_bytes([partial[0], partial[1]]) as usize;
+                            if partial.len() < 2 + n2 {
+                                break;
+                            }
+                            let frame = partial[2..2 + n2].to_vec();
+                            partial.drain(..2 + n2);
+                            // 官方 `recv`：n==0 或 >4096 的帧整帧丢弃后继续读。
+                            if n2 == 0 || n2 > MAX_FRAME {
+                                continue;
+                            }
+                            if resp.send(frame).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+enum Resolver {
+    Udp(UdpResolver),
+    Tcp(TcpResolver),
+}
+
+impl Resolver {
+    fn addr(&self) -> SocketAddr {
+        match self {
+            Resolver::Udp(u) => u.addr,
+            Resolver::Tcp(t) => t.addr,
+        }
+    }
+
+    async fn send(&self, wire: &[u8]) -> io::Result<()> {
+        match self {
+            Resolver::Udp(u) => u.sock.send(wire).await.map(|_| ()),
+            // 官方 `Send` 在 dial 失败时静默丢包，这里同样不把错误抛给调用方。
+            Resolver::Tcp(t) => {
+                let _ = t.tx.send(wire.to_vec());
+                Ok(())
+            }
+        }
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Resolver::Udp(u) => u.sock.recv(buf).await,
+            Resolver::Tcp(t) => {
+                let mut guard = t.rx.lock().await;
+                let v = guard
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "resolver closed"))?;
+                let n = v.len().min(buf.len());
+                buf[..n].copy_from_slice(&v[..n]);
+                Ok(n)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 客户端
 // ---------------------------------------------------------------------------
 
 struct ClientInner {
     domains: Vec<Arc<Domain>>,
-    resolvers: Vec<Arc<UdpResolver>>,
+    resolvers: Vec<Arc<Resolver>>,
     extra_poll: i32,
     client_id: [u8; 8],
     frag_id: AtomicU32,
@@ -94,6 +228,10 @@ struct ClientInner {
     read_tx: mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
     wake: Arc<tokio::sync::Notify>,
     local: SocketAddr,
+    /// 上层真正投递的目标地址（`transmit.destination`）。官方 `Addr()` 报的是 resolver
+    /// 自己的地址，但 quinn 会按「收包源地址 == 连接对端」过滤；TCP resolver 的伪地址
+    /// 与真实目标不同，所以这里回报上层投递的目标，UDP 模式下两者本就相同。
+    peer: std::sync::Mutex<Option<SocketAddr>>,
 }
 
 /// 客户端 socket：`try_send` 把包编进 DNS 查询发出，`poll_recv` 交出解码后的业务包。
@@ -235,10 +373,9 @@ impl ClientInner {
 
     fn send_wire(&self, wire: Vec<u8>) {
         let idx = self.pick_resolver();
-        let sock = self.resolvers[idx].sock.clone();
-        let peer = self.resolvers[idx].addr;
+        let resolver = self.resolvers[idx].clone();
         tokio::spawn(async move {
-            let _ = sock.send_to(&wire, peer).await;
+            let _ = resolver.send(&wire).await;
         });
     }
 
@@ -299,20 +436,27 @@ impl XdnsClientSocket {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let mut resolvers = Vec::new();
         for r in &settings.resolvers {
-            if r.kind != ResolverKind::Udp {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("xdns resolver type {:?} is not implemented (rxray supports udp)", r.kind),
-                ));
-            }
-            resolvers.push(Arc::new(UdpResolver::connect(&r.addr).await?));
+            let resolver = match r.kind {
+                ResolverKind::Udp => Resolver::Udp(UdpResolver::connect(&r.addr).await?),
+                ResolverKind::Tcp => Resolver::Tcp(TcpResolver::connect(&r.addr).await?),
+                ResolverKind::Https => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "xdns resolver type {:?} is not implemented (rxray supports udp/tcp)",
+                            r.kind
+                        ),
+                    ))
+                }
+            };
+            resolvers.push(Arc::new(resolver));
         }
         let (send_tx, mut send_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (read_tx, read_rx) = mpsc::unbounded_channel::<(Vec<u8>, SocketAddr)>();
         let inner = Arc::new(ClientInner {
             domains,
             resolver_sends: (0..resolvers.len()).map(|_| AtomicU32::new(0)).collect(),
-            local: resolvers[0].addr,
+            local: resolvers[0].addr(),
             resolvers,
             extra_poll,
             client_id: client_id_from_bytes(rand::random()),
@@ -321,6 +465,7 @@ impl XdnsClientSocket {
             send_tx,
             read_tx,
             wake: Arc::new(tokio::sync::Notify::new()),
+            peer: std::sync::Mutex::new(None),
         });
         let socket = Arc::new(Self { inner: inner.clone(), rx: Mutex::new(read_rx) });
 
@@ -350,10 +495,10 @@ impl XdnsClientSocket {
         for i in 0..inner.resolvers.len() {
             let inner = inner.clone();
             tokio::spawn(async move {
-                let sock = inner.resolvers[i].sock.clone();
+                let resolver = inner.resolvers[i].clone();
                 let mut buf = vec![0u8; 4096];
                 loop {
-                    let Ok(n) = sock.recv(&mut buf).await else { return };
+                    let Ok(n) = resolver.recv(&mut buf).await else { return };
                     inner.handle_response(&buf[..n]);
                 }
             });
@@ -434,9 +579,9 @@ impl ClientInner {
             }
             b = &b[length..];
         }
+        let peer = self.peer.lock().map(|g| *g).unwrap_or(None).unwrap_or(self.local);
         for p in packets {
-            let hex: String = p.iter().take(6).map(|b| format!("{:02x}", b)).collect();
-            let _ = self.read_tx.send((p, self.local));
+            let _ = self.read_tx.send((p, peer));
         }
     }
 }
@@ -449,6 +594,9 @@ impl AsyncUdpSocket for XdnsClientSocket {
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         if transmit.contents.len() > 4096 {
             return Ok(());
+        }
+        if let Ok(mut g) = self.inner.peer.lock() {
+            *g = Some(transmit.destination);
         }
         let _ = self.inner.send_tx.send(transmit.contents.to_vec());
         Ok(())
@@ -835,6 +983,76 @@ mod tests {
             "resolvers": addrs.iter().map(|a| serde_json::json!({"addrs":[a]})).collect::<Vec<_>>(),
         });
         config::from_settings(Some(&v)).unwrap()
+    }
+
+    /// DNS over TCP 的 2 字节长度前缀收发：一次请求 → 一次应答，且应答帧能被解出。
+    #[test]
+    fn tcp_resolver_frames_round_trip() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let ls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = ls.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut conn, _) = ls.accept().await.unwrap();
+                let mut hdr = [0u8; 2];
+                conn.read_exact(&mut hdr).await.unwrap();
+                let n = u16::from_be_bytes(hdr) as usize;
+                let mut q = vec![0u8; n];
+                conn.read_exact(&mut q).await.unwrap();
+                // 应答：长度前缀 + 载荷（模拟 DNS 应答帧）
+                let resp = b"dns-response";
+                conn.write_all(&(resp.len() as u16).to_be_bytes()).await.unwrap();
+                conn.write_all(resp).await.unwrap();
+                conn.flush().await.unwrap();
+            });
+            let r = Resolver::Tcp(TcpResolver::connect(&addr.to_string()).await.unwrap());
+            assert_eq!(r.addr(), addr);
+            r.send(b"dns-query").await.unwrap();
+            let mut buf = vec![0u8; 64];
+            let n = tokio::time::timeout(Duration::from_secs(2), r.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"dns-response");
+        });
+    }
+
+    /// 连接断开后自动重拨：第二个连接仍能完成一次请求/应答。
+    #[test]
+    fn tcp_resolver_reconnects() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let ls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = ls.local_addr().unwrap();
+            tokio::spawn(async move {
+                for round in 0..2 {
+                    let (mut conn, _) = ls.accept().await.unwrap();
+                    let mut hdr = [0u8; 2];
+                    conn.read_exact(&mut hdr).await.unwrap();
+                    let n = u16::from_be_bytes(hdr) as usize;
+                    let mut q = vec![0u8; n];
+                    conn.read_exact(&mut q).await.unwrap();
+                    let resp = format!("r{round}");
+                    conn.write_all(&(resp.len() as u16).to_be_bytes()).await.unwrap();
+                    conn.write_all(resp.as_bytes()).await.unwrap();
+                    conn.flush().await.unwrap();
+                    if round == 0 {
+                        // 主动断链，逼 resolver 重拨
+                        drop(conn);
+                    }
+                }
+            });
+            let r = Resolver::Tcp(TcpResolver::connect(&addr.to_string()).await.unwrap());
+            let mut buf = vec![0u8; 64];
+            for round in 0..2u8 {
+                r.send(b"q").await.unwrap();
+                let n = tokio::time::timeout(Duration::from_secs(3), r.recv(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&buf[..n], format!("r{round}").as_bytes());
+            }
+        });
     }
 
     #[test]
