@@ -102,7 +102,13 @@ pub async fn reply_ok<W: tokio::io::AsyncWrite + Unpin>(s: &mut W) -> io::Result
     s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
 
-pub async fn reply_udp_bind(s: &mut TcpStream, addr: std::net::SocketAddr) -> io::Result<()> {
+/// 带 `BND.ADDR/BND.PORT` 的成功响应。官方在握手阶段就把入站 Gateway（监听地址+端口）
+/// 填进 CONNECT 的成功响应（`proxy/socks/protocol.go` 的 `handshake5`），UDP associate
+/// 则填 UDP hub 的实际地址。
+pub async fn reply_addr<W: tokio::io::AsyncWrite + Unpin>(
+    s: &mut W,
+    addr: std::net::SocketAddr,
+) -> io::Result<()> {
     let mut r = vec![5u8, 0, 0, 1];
     match addr {
         std::net::SocketAddr::V4(a) => {
@@ -117,6 +123,11 @@ pub async fn reply_udp_bind(s: &mut TcpStream, addr: std::net::SocketAddr) -> io
     }
     s.write_all(&r).await?;
     s.flush().await
+}
+
+/// UDP associate 的回复：`BND` 填 hub 的实际地址（官方 `udpHub.LocalAddr()`）。
+pub async fn reply_udp_bind(s: &mut TcpStream, addr: std::net::SocketAddr) -> io::Result<()> {
+    reply_addr(s, addr).await
 }
 
 /// Split a SOCKS5 UDP datagram: returns (host, port, payload).
@@ -184,5 +195,20 @@ mod tests {
         assert_eq!(host, "1.2.3.4");
         assert_eq!(port, 53);
         assert_eq!(payload, b"PING");
+    }
+
+    #[tokio::test]
+    async fn reply_addr_writes_bnd() {
+        let mut out = Vec::new();
+        reply_addr(&mut out, "127.0.0.1:24801".parse().unwrap()).await.unwrap();
+        assert_eq!(out, [5, 0, 0, 1, 127, 0, 0, 1, 0x60, 0xe1]);
+        let mut out = Vec::new();
+        reply_addr(&mut out, "[::1]:24801".parse().unwrap()).await.unwrap();
+        assert_eq!(&out[..4], &[5, 0, 0, 4]);
+        assert_eq!(out.len(), 4 + 16 + 2);
+        // 无 Gateway 时（`listen` 是域名等解析不出来的情况）保持官方早期行为：全零。
+        let mut out = Vec::new();
+        reply_ok(&mut out).await.unwrap();
+        assert_eq!(out, [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     }
 }

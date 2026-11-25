@@ -2164,7 +2164,7 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     // 官方在握手阶段就写成功响应（`protocol.go` 的 `handshake5`：先 `writeSocks5Response`
     // 再由 dispatcher 拨号），所以直连失败时客户端同样先拿到 0x00 / HTTP 200。
     match reply {
-        Reply::Socks => socks::reply_ok(client).await?,
+        Reply::Socks { .. } => socks::reply_ok(client).await?,
         Reply::Http200 => {
             use tokio::io::AsyncWriteExt as _;
             client
@@ -2931,11 +2931,15 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     .as_ref()
                     .map(|s| s.accounts.iter().map(|a| (a.user.clone(), a.pass.clone())).collect::<Vec<_>>())
                     .unwrap_or_default();
+                // 官方 `inbound.Gateway` = 监听配置，CONNECT 成功响应直接回它（listen 缺省 0.0.0.0）。
+                let bnd = listen.parse::<std::net::SocketAddr>().ok();
                 let ctx = ctx.clone();
                 tasks.push(tokio::spawn(async move {
                     loop {
                         match socks::accept_auth(&l, &accounts).await {
-                            Ok((c, r)) => ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks, Vec::new()),
+                            Ok((c, r)) => {
+                                ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new())
+                            }
                             Err(e) => {
                                 if e.kind() != io::ErrorKind::PermissionDenied {
                                     eprintln!("rxray: socks accept error: {e}");
@@ -2962,6 +2966,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                         .await
                         .map_err(|e| format!("mixed http handler: {e}"))?,
                 );
+                let bnd = listen.parse::<std::net::SocketAddr>().ok();
                 let ctx = ctx.clone();
                 tasks.push(tokio::spawn(async move {
                     loop {
@@ -2978,7 +2983,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                                     }
                                     if first[0] == 0x05 {
                                         if let Ok((c, r)) = socks::handshake(s, &accounts).await {
-                                            ctx.spawn_dispatch(c, r, tag, Reply::Socks, Vec::new());
+                                            ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new());
                                         }
                                     } else if let Ok(Some((c, r, mode, pre))) = h.handle_stream(s).await {
                                         let reply = match mode {
@@ -5570,7 +5575,10 @@ fn spawn_dokodemo_udp(
 async fn write_conn_reply<C: AsyncWrite + Unpin>(client: &mut C, reply: Reply) -> io::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     match reply {
-        Reply::Socks => socks::reply_ok(client).await,
+        Reply::Socks { bnd } => match bnd {
+            Some(addr) => socks::reply_addr(client, addr).await,
+            None => socks::reply_ok(client).await,
+        },
         Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await,
         Reply::Silent => Ok(()),
     }
@@ -5579,8 +5587,8 @@ async fn write_conn_reply<C: AsyncWrite + Unpin>(client: &mut C, reply: Reply) -
 /// How the inbound side acknowledges a new TCP tunnel.
 #[derive(Clone, Copy, PartialEq)]
 enum Reply {
-    /// SOCKS5 success reply (`05 00 00 01 ...`).
-    Socks,
+    /// SOCKS5 success reply：`bnd` 是官方 `handshake5` 里填的 Gateway 地址（监听地址+端口）。
+    Socks { bnd: Option<std::net::SocketAddr> },
     /// HTTP proxy `200 Connection established`.
     Http200,
     /// Nothing to send: absolute-form requests already carried their head.
@@ -6009,7 +6017,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             // xray-core first completes the inbound handshake, then appends the
             // configured response body (if any) and closes.
             match reply {
-                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
                 Reply::Silent => {}
             }
@@ -6043,7 +6051,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             };
             let mut t = ob.connect_tcp(dst).await?;
             match reply {
-                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
                 Reply::Silent => {}
             }
@@ -6068,7 +6076,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             };
             let mut t = ob.connect(dst).await?;
             match reply {
-                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
                 Reply::Silent => {}
             }
@@ -6082,7 +6090,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         MiscOutbound::Hysteria(ob) => {
             let mut t = ob.connect_tcp(&req.host, req.port).await?;
             match reply {
-                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
                 Reply::Silent => {}
             }
@@ -6097,7 +6105,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             // 官方先完成入站握手再处理 DNS（`Process` 只碰 link，不动握手）。
             let route = d.route(&req.host, req.port).await?;
             match reply {
-                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
                 Reply::Silent => {}
             }
@@ -6110,7 +6118,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             tcp.set_nodelay(true).ok();
             socks_out_handshake(&mut tcp, &req, user.as_deref(), pass.as_deref()).await?;
             match reply {
-                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
                 Reply::Silent => {}
             }
@@ -6158,7 +6166,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 ));
             }
             match reply {
-                Reply::Socks => socks::reply_ok(client).await?,
+                Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
                 Reply::Silent => {}
             }
@@ -6319,7 +6327,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             .await?;
 
         match reply {
-            Reply::Socks => socks::reply_ok(client).await?,
+            Reply::Socks { .. } => socks::reply_ok(client).await?,
             Reply::Http200 => {
                 use tokio::io::AsyncWriteExt as _;
                 client.write_all(b"HTTP/1.1 200 Connection established
@@ -6400,7 +6408,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         };
         stream.write_request_header(&req.host, req.port).await?;
         match reply {
-            Reply::Socks => socks::reply_ok(client).await?,
+            Reply::Socks { .. } => socks::reply_ok(client).await?,
             Reply::Http200 => {
                 use tokio::io::AsyncWriteExt as _;
                 client
@@ -6469,7 +6477,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         stream
     };
     match reply {
-        Reply::Socks => socks::reply_ok(client).await?,
+        Reply::Socks { .. } => socks::reply_ok(client).await?,
         Reply::Http200 => {
             use tokio::io::AsyncWriteExt as _;
             client
