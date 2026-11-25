@@ -239,12 +239,63 @@ impl UdpPoller for PlainPoller {
     }
 
 }
-/// 从 `finalmask.udp` 链里取 salamander（返回 PSK）。多份 salamander 以最外层（首个）为准。
-pub fn from_mask_chain(chain: &[crate::config::MaskEntry]) -> Option<SalamanderMask> {
-    chain
-        .iter()
-        .find(|e| e.kind == "salamander")
-        .and_then(|e| SalamanderMask::from_settings(e.settings.as_ref()).ok())
+/// UDP 侧的 `finalmask` 层：包级混淆/编解码，按配置链**正序**（链前 = 内层）逐层包裹。
+#[derive(Clone, Debug)]
+pub enum UdpLayer {
+    Salamander(SalamanderMask),
+    Sudoku(std::sync::Arc<crate::sudoku::SudokuMask>),
+    /// `finalmask.udp.header-custom`（`mode: prefix`）的每包加头形态。
+    HeaderCustom(std::sync::Arc<crate::hdr_custom_conf::HdrCustomUdpCfg>),
+}
+
+/// 把 `finalmask.udp` 链翻成可执行的层列表。`filter`/`udphop` 不在这一层（前者的
+/// 运行期位置在入站 accept，后者是底层 socket），其余类型已在配置期拦掉。
+pub fn layers_from_chain(chain: &[crate::config::MaskEntry]) -> Result<Vec<UdpLayer>, String> {
+    let mut out = Vec::new();
+    for entry in chain.iter() {
+        match entry.kind.as_str() {
+            "salamander" => out.push(UdpLayer::Salamander(SalamanderMask::from_settings(
+                entry.settings.as_ref(),
+            )?)),
+            "sudoku" => out.push(UdpLayer::Sudoku(std::sync::Arc::new(
+                crate::sudoku::SudokuMask::from_settings(entry.settings.as_ref())?,
+            ))),
+            "header-custom" => out.push(UdpLayer::HeaderCustom(std::sync::Arc::new(
+                crate::hdr_custom_conf::from_udp_settings(entry.settings.as_ref())?,
+            ))),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// 按层列表把底层 socket 逐层包起来（`is_client` 决定 header-custom 用哪一侧的序列）。
+pub fn wrap_layers(
+    raw: std::sync::Arc<dyn AsyncUdpSocket>,
+    layers: &[UdpLayer],
+    is_client: bool,
+) -> io::Result<std::sync::Arc<dyn AsyncUdpSocket>> {
+    // 官方 `FinalMask.DialUDP` 逐个 `WrapPacketConnClient(conn, ..)` 时把新层包在旧层**外面**，
+    // 也就是「链序正序 = 内→外」（第一项最靠近 socket 的明文、最后一项最外层）。
+    // 因此这里必须**从后往前**包，才能让第一项落在最内层。
+    let mut sock = raw;
+    for layer in layers.iter().rev() {
+        sock = match layer {
+            UdpLayer::Salamander(mask) => SalamanderSocket::new(sock, mask)?,
+            UdpLayer::Sudoku(mask) => SudokuSocket::new(sock, mask)?,
+            UdpLayer::HeaderCustom(cfg) => {
+                if cfg.mode != crate::hdr_custom_conf::UdpMode::Prefix {
+                    // `mode: standalone`（先握手后裸传）尚未实现：`-test` 仍按官方放行，运行期显式拒绝。
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "finalmask.udp.header-custom: standalone mode is not implemented (rxray supports prefix only)",
+                    ));
+                }
+                HeaderCustomSocket::new(sock, cfg.clone(), is_client)?
+            }
+        };
+    }
+    Ok(sock)
 }
 
 /// 包一层 salamander 混淆的 QUIC socket（`packetSize` 命中时走 gecko 分片 + 重组）。
@@ -394,8 +445,6 @@ impl AsyncUdpSocket for SalamanderSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
-
-// ------------------------------------------------------- gecko 分片与重组
 
 }
 const GECKO_FLAG_FRAGMENT: u8 = 0x80;
@@ -851,5 +900,195 @@ mod tests {
         assert!(GeckoState::new(0, 1200).unwrap().min_pkt == 512);
         assert!(GeckoState::new(700, 512).is_err());
         assert!(GeckoState::new(100, 2049).is_err());
+    }
+}
+
+// ------------------------------------------------- finalmask.udp.header-custom
+
+/// 官方 `header-custom` 的 UDP 侧两种形态。rxray 目前实现 `prefix`（每包加头）；
+/// `standalone`（先握手后裸传）只在配置期校验，运行期由 `layers_from_chain` 拒绝。
+pub struct HeaderCustomSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    cfg: Arc<crate::hdr_custom_conf::HdrCustomUdpCfg>,
+    is_client: bool,
+    send_items: Vec<crate::hdr_custom::Item>,
+    recv_items: Vec<crate::hdr_custom::Item>,
+    /// 发送头的固定长度（官方 `merged`），生成长度不一致时整包丢弃。
+    send_len: usize,
+    /// 接收时要剥掉的字节数（官方 `read`）。
+    read: usize,
+    state: std::sync::Mutex<std::collections::HashMap<String, (std::collections::HashMap<String, Vec<u8>>, std::time::Instant)>>,
+    vars: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+}
+
+fn udp_state_key(addr: std::net::SocketAddr) -> String {
+    addr.to_string()
+}
+
+const UDP_STATE_TTL: Duration = Duration::from_secs(5);
+
+impl fmt::Debug for HeaderCustomSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeaderCustomSocket").field("client", &self.is_client).finish()
+    }
+}
+
+impl HeaderCustomSocket {
+    /// 官方 `NewConnClientUDP` / `NewConnServerUDP` 的等价构造：两侧的发送/接收序列互换。
+    pub fn new(
+        inner: Arc<dyn AsyncUdpSocket>,
+        cfg: Arc<crate::hdr_custom_conf::HdrCustomUdpCfg>,
+        is_client: bool,
+    ) -> io::Result<Arc<Self>> {
+        let (send_items, recv_items) = if is_client {
+            (cfg.client.clone(), cfg.server.clone())
+        } else {
+            (cfg.server.clone(), cfg.client.clone())
+        };
+        // 官方两侧都用 **client 序列** 的 capture 尺寸作为 fallback：
+        // 客户端 `read = measure(server, clientSaved)`，服务端 `merged = measure(server, clientSaved)`；
+        // 而 `client` 序列自身的宽度（客户端 merged / 服务端 read）不带 fallback（nil）。
+        let client_saved = crate::hdr_custom::collect_saved_sizes(&cfg.client);
+        let (send_len, read) = if is_client {
+            (
+                crate::hdr_custom::measure_items(&cfg.client, Some(&client_saved)),
+                crate::hdr_custom::measure_items(&cfg.server, Some(&client_saved)),
+            )
+        } else {
+            (
+                crate::hdr_custom::measure_items(&cfg.server, Some(&client_saved)),
+                crate::hdr_custom::measure_items(&cfg.client, None),
+            )
+        };
+        let send_len = send_len.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let read = read.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(Arc::new(Self {
+            inner,
+            cfg,
+            is_client,
+            send_items,
+            recv_items,
+            send_len,
+            read,
+            state: std::sync::Mutex::new(std::collections::HashMap::new()),
+            vars: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }))
+    }
+
+    fn state_get(&self, key: &str) -> Option<std::collections::HashMap<String, Vec<u8>>> {
+        let mut map = self.state.lock().ok()?;
+        match map.get(key) {
+            Some((vars, expires)) => {
+                if std::time::Instant::now() > *expires {
+                    map.remove(key);
+                    None
+                } else {
+                    Some(vars.clone())
+                }
+            }
+            None => None,
+        }
+    }
+
+    fn state_set(&self, key: &str, vars: std::collections::HashMap<String, Vec<u8>>) {
+        if let Ok(mut map) = self.state.lock() {
+            map.insert(
+                key.to_string(),
+                (vars, std::time::Instant::now() + UDP_STATE_TTL),
+            );
+        }
+    }
+
+    /// 官方 `WriteTo`：先算头（长度必须等于 `merged`），再拼 payload 整包发出。
+    fn send_with_header(&self, transmit: &Transmit) -> io::Result<()> {
+        let mut ctx = crate::hdr_custom::Ctx::new();
+        let local = self.inner.local_addr().ok();
+        crate::hdr_custom::load_metadata(&mut ctx, local, Some(transmit.destination));
+        if let Some(vars) = self.state_get(&udp_state_key(transmit.destination)) {
+            ctx.vars = vars;
+        } else if let Ok(vars) = self.vars.lock() {
+            if !vars.is_empty() {
+                ctx.vars = vars.clone();
+            }
+        }
+        let header = match crate::hdr_custom::evaluate_items(&self.send_items, &mut ctx) {
+            Ok(h) => h,
+            // 官方出错时也是「静默丢弃」：返回 (0, nil) 而不是把包发出去。
+            Err(_) => return Ok(()),
+        };
+        if header.len() != self.send_len {
+            return Ok(());
+        }
+        self.state_set(&udp_state_key(transmit.destination), ctx.vars);
+        let mut packet = header;
+        packet.extend_from_slice(transmit.contents);
+        let inner = Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            contents: &packet,
+            segment_size: transmit.segment_size,
+            src_ip: None,
+        };
+        self.inner.try_send(&inner)
+    }
+}
+
+impl AsyncUdpSocket for HeaderCustomSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        let inner = self.inner.clone().create_io_poller();
+        Box::pin(InnerPoller { inner })
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        self.send_with_header(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        // 与官方 `ReadFrom` 的 `for { ... continue }` 一致：不匹配的包丢掉后接着读。
+        for _ in 0..8 {
+            let n = match std::task::ready!(self.inner.poll_recv(cx, bufs, meta)) {
+                Ok(n) => n,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
+            let mut kept: Vec<(Vec<u8>, RecvMeta)> = Vec::new();
+            for i in 0..n {
+                let len = meta[i].len;
+                let key = udp_state_key(meta[i].addr);
+                let initial = self.state_get(&key);
+                let raw = bufs[i][..len].to_vec();
+                match crate::hdr_custom::match_items(&self.recv_items, &raw, self.read, initial.as_ref()) {
+                    Some(vars) => {
+                        if let Ok(mut v) = self.vars.lock() {
+                            *v = vars.clone();
+                        }
+                        self.state_set(&key, vars);
+                        kept.push((raw[self.read..].to_vec(), meta[i]));
+                    }
+                    None => {}
+                }
+            }
+            if kept.is_empty() {
+                continue;
+            }
+            for (j, (payload, src_meta)) in kept.iter().enumerate() {
+                let cap = bufs[j].len();
+                let len = payload.len().min(cap);
+                bufs[j][..len].copy_from_slice(&payload[..len]);
+                meta[j] = *src_meta;
+                meta[j].len = len;
+                meta[j].stride = len;
+            }
+            return Poll::Ready(Ok(kept.len()));
+        }
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
     }
 }

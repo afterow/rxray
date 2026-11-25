@@ -495,6 +495,76 @@ pub fn state_set(key: &str, vars: HashMap<String, Vec<u8>>) {
     }
 }
 
+/// 官方 `evaluateUDPItemsWithContext`：按序求值并拼成整个 UDP 头。
+pub fn evaluate_items(items: &[Item], ctx: &mut Ctx) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for item in items.iter() {
+        out.extend_from_slice(&evaluate_item(item, ctx)?);
+    }
+    Ok(out)
+}
+
+/// 官方 `measureUDPItemsWithFallback`：`fallback` 是发送侧 `capture` 的尺寸表，
+/// 接收序列里 `reuse` 这些变量时靠它算长度。
+pub fn measure_items(items: &[Item], fallback: Option<&HashMap<String, usize>>) -> Result<usize, String> {
+    let mut sizes: HashMap<String, usize> = fallback.cloned().unwrap_or_default();
+    let mut total = 0usize;
+    for item in items.iter() {
+        total += measure_item(item, &mut sizes)?;
+    }
+    Ok(total)
+}
+
+/// 官方 `matchUDPItems`：从 `data` 开头按序校验整段头，返回本次捕获的变量表。
+pub fn match_items(
+    items: &[Item],
+    data: &[u8],
+    total_size: usize,
+    initial: Option<&HashMap<String, Vec<u8>>>,
+) -> Option<HashMap<String, Vec<u8>>> {
+    if data.len() < total_size {
+        return None;
+    }
+    let mut ctx = Ctx::new();
+    if let Some(v) = initial {
+        ctx.vars = v.clone();
+    }
+    let mut offset = 0usize;
+    for item in items.iter() {
+        let mut sizes = ctx.sizes();
+        let length = measure_item(item, &mut sizes).ok()?;
+        if data.len() < offset + length {
+            return None;
+        }
+        let segment = data[offset..offset + length].to_vec();
+        if item.rand > 0 {
+            // 随机填充只校验长度。
+        } else if !item.packet.is_empty() {
+            if segment != item.packet {
+                return None;
+            }
+        } else if !item.var.is_empty() {
+            match ctx.vars.get(&item.var) {
+                Some(v) if *v == segment => {}
+                _ => return None,
+            }
+        } else if let Some(expr) = item.expr.as_ref() {
+            match evaluate_expr(expr, &mut ctx) {
+                Ok(v) => match v.as_bytes() {
+                    Ok(b) if b == segment => {}
+                    _ => return None,
+                },
+                Err(_) => return None,
+            }
+        }
+        if !item.save.is_empty() {
+            ctx.vars.insert(item.save.clone(), segment);
+        }
+        offset += length;
+    }
+    Some(ctx.vars)
+}
+
 // ---- 序列执行 ---------------------------------------------------------------
 
 fn rand_between(from: i64, to: i64) -> i64 {
@@ -673,6 +743,46 @@ mod tests {
         assert!(evaluate_expr(&nope, &mut ctx).unwrap_err().contains("unsupported expr op: nope"));
         let var = Expr { op: "concat".to_string(), args: vec![ExprArg::Var("missing".to_string())] };
         assert!(evaluate_expr(&var, &mut ctx).unwrap_err().contains("unknown variable: missing"));
+    }
+
+    #[test]
+    fn udp_items_roundtrip_and_match() {
+        // 发送序列：4B 固定随机（capture txid）+ "HC" + be16(0x1234)
+        let items = vec![
+            Item { rand: 4, rand_min: 0x41, rand_max: 0x41, save: "txid".into(), ..Default::default() },
+            Item { packet: b"HC".to_vec(), ..Default::default() },
+            Item {
+                expr: Some(Expr {
+                    op: "be16".to_string(),
+                    args: vec![ExprArg::U64(0x1234)],
+                }),
+                ..Default::default()
+            },
+        ];
+        let mut ctx = Ctx::new();
+        ctx.vars.insert("txid".to_string(), vec![0x41; 4]);
+        let header = evaluate_items(&items, &mut ctx).unwrap();
+        assert_eq!(header.len(), 8);
+        assert_eq!(&header[4..6], b"HC");
+        assert_eq!(&header[6..8], &[0x12, 0x34]);
+        assert_eq!(measure_items(&items, None).unwrap(), 8);
+
+        // 接收序列：先 packet 校验首段，再 capture 一段、用 reuse 复核同一段。
+        // 注意 `reuse` 依赖尺寸表：首次匹配时 `vars` 为空，只有同序列里已 capture 的
+        // 变量才有尺寸（官方的 `matchUDPItems` 同样只认 `ctx.vars`）。
+        let recv = vec![
+            Item { packet: b"HC".to_vec(), ..Default::default() },
+            Item { rand: 4, save: "tag".into(), ..Default::default() },
+            Item { var: "tag".into(), ..Default::default() },
+        ];
+        let data = [b"HC".as_slice(), &[0x41u8; 8]].concat();
+        let vars = match_items(&recv, &data, 10, None).unwrap();
+        assert_eq!(vars.get("tag").unwrap(), &vec![0x41u8; 4]);
+        // 内容不匹配 / 长度不够 都返回 None
+        let mut bad = data.clone();
+        bad[0] = b'X';
+        assert!(match_items(&recv, &bad, 10, None).is_none());
+        assert!(match_items(&recv, &data[..8], 10, None).is_none());
     }
 
     #[test]

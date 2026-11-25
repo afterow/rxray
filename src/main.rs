@@ -762,7 +762,7 @@ const UDP_MASK_KINDS: &[&str] = &[
     "realm",
     "udphop",
 ];
-const SUPPORTED_MASK_KINDS: &[&str] = &["filter", "udphop", "salamander"];
+const SUPPORTED_MASK_KINDS: &[&str] = &["filter", "header-custom", "sudoku", "udphop", "salamander"];
 
 /// `finalmask` 分级校验：官方 schema 里认识的类型 → 逐条编译；rxray 未实现的类型显式拒绝；
 /// 官方也不认识的类型按 loader 文案报 `unknown config id`。
@@ -902,13 +902,16 @@ fn validate_mask_chain(
         }
         if entry.kind == "header-custom" {
             // 官方 `HeaderCustomTCP.Build` / `HeaderCustomUDP.Build` 在 `-test` 期就会校验
-            // 变量名、种类唯一、randRange、packet 编码与 transform 树。
-            if !is_udp {
-                hdr_custom_conf::from_settings(entry.settings.as_ref()).map_err(|e| {
-                    format!("{mask_prefix} > infra/conf: failed to build mask with type header-custom > infra/conf: {e}")
-                })?;
-                continue;
-            }
+            // 变量名、种类唯一、randRange、packet 编码与 transform 树（UDP 还校验 mode）。
+            let res = if is_udp {
+                hdr_custom_conf::from_udp_settings(entry.settings.as_ref()).map(|_| ())
+            } else {
+                hdr_custom_conf::from_settings(entry.settings.as_ref()).map(|_| ())
+            };
+            res.map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type header-custom > infra/conf: {e}")
+            })?;
+            continue;
         }
         if entry.kind == "fragment" {
             // 官方 `FragmentMask.Build`：packets/length/delay/lengths/delays/maxSplit 的
@@ -4061,10 +4064,12 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         })
         .unwrap_or_default();
     let cc = crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))?;
-    let salamander = ss
+    let udp_layers = ss
         .finalmask
         .as_ref()
-        .and_then(|f| crate::finalmask_udp::from_mask_chain(&f.udp));
+        .map(|f| crate::finalmask_udp::layers_from_chain(&f.udp))
+        .transpose()?
+        .unwrap_or_default();
     Ok(hysteria_server::HysteriaServerSettings {
         auth: hs.auth.clone().unwrap_or_default(),
         users,
@@ -4073,11 +4078,7 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         masquerade: masq,
         cert_file,
         key_file,
-        salamander,
-        sudoku: ss
-            .finalmask
-            .as_ref()
-            .and_then(|f| crate::sudoku::from_mask_chain(&f.udp)),
+        udp_layers,
         cc,
     })
 }
@@ -4329,14 +4330,12 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             masquerade: hs.masquerade.clone().unwrap_or_default(),
             cert_file: cert_path,
             key_file: key_path,
-            salamander: ss
+            udp_layers: ss
                 .finalmask
                 .as_ref()
-                .and_then(|f| finalmask_udp::from_mask_chain(&f.udp)),
-            sudoku: ss
-                .finalmask
-                .as_ref()
-                .and_then(|f| crate::sudoku::from_mask_chain(&f.udp)),
+                .map(|f| finalmask_udp::layers_from_chain(&f.udp))
+                .transpose()?
+                .unwrap_or_default(),
             cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
                 .unwrap_or_default(),
         });
@@ -5076,14 +5075,11 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
                 .finalmask
                 .as_ref()
                 .and_then(|fm| quinn_migrate::from_mask_chain(&fm.udp).ok().flatten()),
-            salamander: ss
+            udp_layers: ss
                 .finalmask
                 .as_ref()
-                .and_then(|fm| finalmask_udp::from_mask_chain(&fm.udp)),
-            sudoku: ss
-                .finalmask
-                .as_ref()
-                .and_then(|fm| crate::sudoku::from_mask_chain(&fm.udp)),
+                .and_then(|fm| finalmask_udp::layers_from_chain(&fm.udp).ok())
+                .unwrap_or_default(),
             via,
         };
         let ob = hysteria::HysteriaOutbound::new(cfg)
@@ -7228,7 +7224,7 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
                 "infra/conf: failed to build outbound config with tag direct > \
 infra/conf: failed to build stream settings for outbound detour > \
 infra/conf: failed to build mask with type xdns > \
-finalmask xdns is not implemented (rxray supports: filter,udphop,salamander)",
+finalmask xdns is not implemented (rxray supports: filter,header-custom,sudoku,udphop,salamander)",
             ),
             (
                 "masque-warp",
