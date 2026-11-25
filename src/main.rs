@@ -310,6 +310,15 @@ might be removed. Please migrate to {target} as soon as possible."
     ));
 }
 
+/// 官方 `errors.PrintDeprecatedFeatureWarning` 的逐字文案（「will be removed soon」版，
+/// 与上面的 `PrintNonRemovalDeprecatedFeatureWarning` 不同）。
+fn deprecated_feature(source: &str, target: &str) {
+    warn_pending(format!(
+        "common/errors: This feature {source} is deprecated, will be removed soon and being migrated \
+to {target}. Please update your config(s) according to release note and documentation."
+    ));
+}
+
 /// 官方 `TransportProtocol.Build()` 的弃用提示（`network` 大小写不敏感）。
 fn warn_transport(ss: Option<&config::StreamSettings>) {
     let Some(ss) = ss else {
@@ -978,6 +987,110 @@ fn out_vnexts(st: &config::OutSettings) -> Vec<config::VNext> {
     st.vnext.clone().unwrap_or_default()
 }
 
+/// 官方 `infra/conf.ParseRangeString`：`"114"`、`"114-514"`、`"-1919--810"`、`""`（视为 0）。
+fn freedom_range_string(s: &str) -> Result<(i64, i64), String> {
+    if let Ok(v) = s.parse::<i64>() {
+        return Ok((v, v));
+    }
+    if s.is_empty() {
+        return Ok((0, 0));
+    }
+    let pair: Vec<&str> = if let Some(rest) = s.strip_prefix('-') {
+        match rest.find('-') {
+            Some(i) => vec![&s[..i + 1], &rest[i + 1..]],
+            None => vec![s],
+        }
+    } else {
+        s.splitn(2, '-').collect()
+    };
+    if pair.len() == 2 {
+        if let (Ok(l), Ok(r)) = (pair[0].parse::<i64>(), pair[1].parse::<i64>()) {
+            return Ok((l, r));
+        }
+    }
+    Err(format!("infra/conf: invalid range string: {s}"))
+}
+
+/// 官方 `Int32Range.UnmarshalJSON`：字符串走 `ParseRangeString`、整数原样、对象取 `from/to`；
+/// 其余（含非法字符串）报 `Invalid integer range`，且错误发生在 **JSON 解析层**
+/// （错误链是 `failed to load outbound detour config for protocol <p>`）。
+fn freedom_range_value(
+    r: &config::IntRange,
+) -> Result<(i64, i64), &'static str> {
+    const BAD: &str =
+        "Invalid integer range, expected either string of form \"1-2\" or plain integer.";
+    match r {
+        config::IntRange::Str(s) => freedom_range_string(s).map_err(|_| BAD),
+        config::IntRange::Int(v) => Ok((*v, *v)),
+        config::IntRange::Pair { from, to } => Ok((*from, *to)),
+        config::IntRange::Any(_) => Err(BAD),
+    }
+}
+
+/// 复刻 Go `net.SplitHostPort` 的三种错误（官方 freedom `redirect` 用它切地址）。
+fn go_split_host_port(s: &str) -> Result<(String, String), String> {
+    if !s.contains(':') {
+        return Err(format!("address {s}: missing port in address"));
+    }
+    if s.starts_with('[') {
+        let Some(end) = s.rfind(']') else {
+            return Err(format!("address {s}: missing ']' in address"));
+        };
+        if !s[end + 1..].starts_with(':') {
+            return Err(format!("address {s}: missing port in address"));
+        }
+        return Ok((s[1..end].to_string(), s[end + 2..].to_string()));
+    }
+    if s.matches(':').count() > 1 {
+        return Err(format!("address {s}: too many colons in address"));
+    }
+    let i = s.rfind(':').unwrap();
+    Ok((s[..i].to_string(), s[i + 1..].to_string()))
+}
+
+/// 官方 `common/net.PortFromString`：非数字/超 65535 都报 `invalid port range: <原文或数值>`。
+fn go_port_from_string(s: &str) -> Result<u16, String> {
+    let Ok(v) = s.parse::<u64>() else {
+        return Err(format!("common/net: invalid port range: {s}"));
+    };
+    if v > 65535 || v >= (1 << 32) {
+        return Err(format!("common/net: invalid port range: {v}"));
+    }
+    Ok(v as u16)
+}
+
+/// Go `encoding/hex.DecodeString` 的错误文案。
+fn go_hex_check(data: &str) -> Result<(), String> {
+    if data.len() % 2 != 0 {
+        return Err("encoding/hex: odd length hex string".to_string());
+    }
+    for ch in data.chars() {
+        if !ch.is_ascii_hexdigit() {
+            return Err(format!(
+                "encoding/hex: invalid byte: U+{:04X} '{}'",
+                ch as u32, ch
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Go `base64.RawURLEncoding`（官方 `ParseNoise` 先把 `+`/`/`/`=` 归一化成 URL 安全字母表）。
+fn go_base64_url_check(data: &str) -> Result<(), String> {
+    use base64::Engine as _;
+    let normalized = data.replace('+', "-").replace('/', "_").replace('=', "");
+    match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(normalized.as_bytes()) {
+        Ok(_) => Ok(()),
+        Err(base64::DecodeError::InvalidByte(i, _)) => {
+            Err(format!("illegal base64 data at input byte {i}"))
+        }
+        Err(_) => Err(format!(
+            "illegal base64 data at input byte {}",
+            data.len().saturating_sub(1)
+        )),
+    }
+}
+
 /// 官方各出站协议的 `Build()` 字段校验（顺序逐字对齐 `infra/conf/*.go`）。
 fn validate_out_protocol(o: &config::Outbound) -> Result<(), String> {
     let st = o.settings.clone().unwrap_or_default();
@@ -988,6 +1101,10 @@ fn validate_out_protocol(o: &config::Outbound) -> Result<(), String> {
 infra/conf: failed to build outbound handler for protocol {} > ",
             o.protocol
         );
+        // 已经拼好的完整错误链（JSON 解析层的 `failed to load outbound detour config`）。
+        if let Some(rest) = e.strip_prefix("RAW:") {
+            return rest.to_string();
+        }
         // `common/uuid`、`encoding/hex` 自带包前缀，不能再叠加 `infra/conf: `。
         if e.starts_with("common/") || e.starts_with("encoding/") {
             format!("{head}{e}")
@@ -1150,6 +1267,96 @@ infra/conf: failed to build outbound handler for protocol {} > ",
             };
             if !is_domain_strategy(&strategy) {
                 return Err(wrap(format!("unsupported domain strategy: {strategy}")));
+            }
+            // `Int32Range` 的解析失败发生在 JSON 层，链首换成了 load detour。
+            let range_head = format!(
+                "RAW:infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol freedom > infra/conf: \
+Invalid integer range, expected either string of form \"1-2\" or plain integer."
+            );
+            if let Some(f) = st.fragment.as_ref() {
+                deprecated_feature(
+                    "\"fragment\" in Freedom",
+                    "\"fragment\" in \"streamSettings.finalmask.tcp\"",
+                );
+                let packets = f.packets.clone().unwrap_or_default().to_ascii_lowercase();
+                match packets.as_str() {
+                    // `tlshello`（TLS Hello 分段）与空（整条 TCP 流分段）都合法。
+                    "tlshello" | "" => {}
+                    other => {
+                        let (from, _) = freedom_range_string(other)
+                            .map_err(|e| wrap(format!("Invalid PacketsFrom > {e}")))?;
+                        if from == 0 {
+                            return Err(wrap("PacketsFrom can't be 0".into()));
+                        }
+                    }
+                }
+                let Some(length) = f.length.as_ref() else {
+                    return Err(wrap("Length can't be empty".into()));
+                };
+                let (min, _) =
+                    freedom_range_value(length).map_err(|_| wrap(range_head.clone()))?;
+                if min == 0 {
+                    return Err(wrap("LengthMin can't be 0".into()));
+                }
+                let Some(interval) = f.interval.as_ref() else {
+                    return Err(wrap("Interval can't be empty".into()));
+                };
+                freedom_range_value(interval).map_err(|_| wrap(range_head.clone()))?;
+                if let Some(ms) = f.max_split.as_ref() {
+                    freedom_range_value(ms).map_err(|_| wrap(range_head.clone()))?;
+                }
+            }
+            if st.noise.is_some() {
+                return Err(wrap(
+                    "common/errors: The feature noise = { ... } has been removed and migrated to noises = [ { ... } ]. Please update your config(s) according to release note and documentation."
+                        .to_string(),
+                ));
+            }
+            if let Some(list) = st.noises.as_ref() {
+                deprecated_feature(
+                    "\"noises\" in Freedom",
+                    "\"noise\" in \"streamSettings.finalmask.udp\"",
+                );
+                for n in list {
+                    let kind = n.kind.clone().unwrap_or_default();
+                    let packet = n.packet.clone().unwrap_or_default();
+                    match kind.as_str() {
+                        "rand" => {
+                            let (min, _) = freedom_range_string(packet.trim())
+                                .map_err(|e| wrap(format!("invalid value for rand Length > {e}")))?;
+                            if min == 0 {
+                                return Err(wrap("rand lengthMin or lengthMax cannot be 0".into()));
+                            }
+                        }
+                        "str" => {}
+                        "hex" => {
+                            go_hex_check(&packet)
+                                .map_err(|e| wrap(format!("Invalid hex string > {e}")))?;
+                        }
+                        "base64" => {
+                            go_base64_url_check(&packet)
+                                .map_err(|e| wrap(format!("Invalid base64 string > {e}")))?;
+                        }
+                        _ => {
+                            return Err(wrap(
+                                "Invalid packet, only rand/str/hex/base64 are supported".into(),
+                            ))
+                        }
+                    }
+                    if let Some(d) = n.delay.as_ref() {
+                        freedom_range_value(d).map_err(|_| wrap(range_head.clone()))?;
+                    }
+                }
+            }
+            // 官方先 `SplitHostPort` 再解析端口，两层错误都用 `.Base(err)` 二次拼接。
+            if let Some(redirect) = st.redirect.as_deref().filter(|v| !v.is_empty()) {
+                let (host, port) = go_split_host_port(redirect)
+                    .map_err(|e| wrap(format!("invalid redirect address: {redirect}: {e} > {e}")))?;
+                go_port_from_string(&port).map_err(|e| {
+                    wrap(format!("invalid redirect port: {redirect}: {e} > {e}"))
+                })?;
+                let _ = host;
             }
         }
         "vless" => {
@@ -1978,6 +2185,27 @@ async fn handle_udp_direct(
 
 async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), String> {
     stats::configure(&cfg);
+    // freedom 的 `fragment` / `noises`：配置期已与官方逐字对齐（`-test` 通过），但 rxray 的
+    // 发送侧还没有分段与噪声注入，启动时显式拒绝，避免「解析成功却静默不生效」的假支持。
+    for o in &cfg.outbounds {
+        if o.protocol != "freedom" {
+            continue;
+        }
+        let Some(st) = o.settings.as_ref() else {
+            continue;
+        };
+        let tag = o.tag.clone().unwrap_or_else(|| "freedom".to_string());
+        if st.fragment.is_some() {
+            return Err(format!(
+                "freedom outbound \"{tag}\": \"fragment\" is not implemented (TCP segmentation is pending; use streamSettings.finalmask.tcp)"
+            ));
+        }
+        if st.noises.as_ref().is_some_and(|v| !v.is_empty()) {
+            return Err(format!(
+                "freedom outbound \"{tag}\": \"noises\" is not implemented"
+            ));
+        }
+    }
     // `/debug/vars` (v2rayN's traffic display) is served for both client and
     // server configs, so start it before any branch below.
     if let Some(listen) = cfg.metrics.as_ref().and_then(|m| m.listen.clone()) {
@@ -6011,6 +6239,148 @@ infra/conf: VLESS settings: \"vnext\" should have one and only one member. Multi
 \"vnext\" should use multiple VLESS outbounds and routing balancer instead",
             "{err}"
         );
+    }
+
+    /// 官方 `FreedomConfig.Build`：fragment（弃用 warning + Length/Interval/packets 校验）、
+    /// noise（已移除）、noises（`ParseNoise`）、redirect（`SplitHostPort` + `PortFromString`）。
+    /// 顺序与文案逐字对齐；`Int32Range` 的解析失败在 JSON 层（链首是 load detour）。
+    #[test]
+    fn validation_freedom_legacy_fields_match_official_messages() {
+        let handler = "infra/conf: failed to build outbound config with tag direct > \
+infra/conf: failed to build outbound handler for protocol freedom > ";
+        let load = "infra/conf: failed to build outbound config with tag direct > \
+infra/conf: failed to load outbound detour config for protocol freedom > ";
+        let cases: Vec<(&str, &str, String)> = vec![
+            (
+                "fragment-without-length",
+                r#"{"fragment":{"interval":"1-2"}}"#,
+                format!("{handler}infra/conf: Length can't be empty"),
+            ),
+            (
+                "fragment-without-interval",
+                r#"{"fragment":{"length":"10-20"}}"#,
+                format!("{handler}infra/conf: Interval can't be empty"),
+            ),
+            (
+                "fragment-length-zero",
+                r#"{"fragment":{"length":"0-20","interval":"1-2"}}"#,
+                format!("{handler}infra/conf: LengthMin can't be 0"),
+            ),
+            (
+                "fragment-packets-bad",
+                r#"{"fragment":{"length":"10-20","interval":"1-2","packets":"a-b"}}"#,
+                format!(
+                    "{handler}infra/conf: Invalid PacketsFrom > infra/conf: invalid range string: a-b"
+                ),
+            ),
+            (
+                "fragment-packets-zero",
+                r#"{"fragment":{"length":"10-20","interval":"1-2","packets":"0-3"}}"#,
+                format!("{handler}infra/conf: PacketsFrom can't be 0"),
+            ),
+            (
+                "fragment-range-json",
+                r#"{"fragment":{"length":"abc","interval":"1-2"}}"#,
+                format!(
+                    "{load}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                ),
+            ),
+            (
+                "noise-removed",
+                r#"{"noise":{"type":"rand"}}"#,
+                format!(
+                    "{handler}common/errors: The feature noise = {{ ... }} has been removed and migrated to noises = [ {{ ... }} ]. Please update your config(s) according to release note and documentation."
+                ),
+            ),
+            (
+                "noises-type-bad",
+                r#"{"noises":[{"type":"bogus"}]}"#,
+                format!("{handler}infra/conf: Invalid packet, only rand/str/hex/base64 are supported"),
+            ),
+            (
+                "noises-hex-bad",
+                r#"{"noises":[{"type":"hex","packet":"zz"}]}"#,
+                format!("{handler}infra/conf: Invalid hex string > encoding/hex: invalid byte: U+007A 'z'"),
+            ),
+            (
+                "noises-rand-zero",
+                r#"{"noises":[{"type":"rand","packet":"0-3"}]}"#,
+                format!("{handler}infra/conf: rand lengthMin or lengthMax cannot be 0"),
+            ),
+            (
+                "redirect-without-port",
+                r#"{"redirect":"127.0.0.1"}"#,
+                format!(
+                    "{handler}infra/conf: invalid redirect address: 127.0.0.1: address 127.0.0.1: missing port in address > address 127.0.0.1: missing port in address"
+                ),
+            ),
+            (
+                "redirect-port-range",
+                r#"{"redirect":"127.0.0.1:99999"}"#,
+                format!(
+                    "{handler}infra/conf: invalid redirect port: 127.0.0.1:99999: common/net: invalid port range: 99999 > common/net: invalid port range: 99999"
+                ),
+            ),
+            (
+                "redirect-many-colons",
+                r#"{"redirect":"a:b:c"}"#,
+                format!(
+                    "{handler}infra/conf: invalid redirect address: a:b:c: address a:b:c: too many colons in address > address a:b:c: too many colons in address"
+                ),
+            ),
+        ];
+        for (name, settings, want) in cases {
+            let json = format!(
+                r#"{{"inbounds":[{{"protocol":"socks","port":10808,"tag":"socks-in"}}],"outbounds":[{{"protocol":"freedom","tag":"direct","settings":{settings}}}]}}"#
+            );
+            let cfg: Config = serde_json::from_str(&json).unwrap();
+            let err = validate_config(&cfg).unwrap_err();
+            assert_eq!(err, want, "{name}: {err}");
+        }
+
+        // 官方同样放过：`tlshello`（大小写不敏感）/ `[::1]:8080` / 越界的 `proxyProtocol`。
+        for ok in [
+            r#"{"fragment":{"length":"10-20","interval":"1-2","packets":"TLSHello"}}"#,
+            r#"{"fragment":{"length":10,"interval":"1-2","maxSplit":"2-3"}}"#,
+            r#"{"redirect":"[::1]:8080"}"#,
+            r#"{"redirect":"127.0.0.1:0"}"#,
+            r#"{"proxyProtocol":5}"#,
+        ] {
+            let json = format!(
+                r#"{{"inbounds":[{{"protocol":"socks","port":10808,"tag":"socks-in"}}],"outbounds":[{{"protocol":"freedom","tag":"direct","settings":{ok}}}]}}"#
+            );
+            let cfg: Config = serde_json::from_str(&json).unwrap();
+            assert!(validate_config(&cfg).is_ok(), "{ok}");
+        }
+    }
+
+    /// 有意拒绝：官方 `-test` 通过、但 rxray 没有数据面的特性必须在配置期显式报错
+    /// （静默忽略等于「配置声称加了伪装、实际以裸协议上线」）。
+    #[test]
+    fn validation_rejects_unimplemented_features_explicitly() {
+        let cases = [
+            (
+                "finalmask-sudoku",
+                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"tcp":[{"type":"sudoku","settings":{"password":"x"}}]}}}]}"#,
+                "infra/conf: failed to build outbound config with tag direct > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: failed to build mask with type sudoku > \
+finalmask sudoku is not implemented (rxray supports: filter)",
+            ),
+            (
+                "masque-warp",
+                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"masque","tag":"masque-out","settings":{"address":"example.com","port":443},"streamSettings":{"network":"masque","security":"tls","tlsSettings":{"serverName":"example.com"},"masqueSettings":{"host":"example.com","path":"/","warp":{"privateKey":"AAAA","publicKey":"BBBB","address":["10.0.0.2"]}}}}]}"#,
+                "infra/conf: failed to build outbound config with tag masque-out > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build MASQUE config. > \
+infra/conf: \"warp\" is not implemented yet",
+            ),
+        ];
+        for (name, json, want) in cases {
+            let cfg: Config = serde_json::from_str(json).unwrap();
+            let err = validate_config(&cfg).unwrap_err();
+            assert_eq!(err, want, "{name}: {err}");
+        }
     }
 
     /// 官方 `ShadowsocksClientConfig.Build`：servers 数量 → address → port → password → cipher。
