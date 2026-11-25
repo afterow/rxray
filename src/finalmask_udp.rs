@@ -1,7 +1,7 @@
 //! `finalmask.udp` 的 `salamander`：每个 UDP 包前置 8 字节随机 salt，载荷与
 //! `BLAKE2b-256(PSK || salt)` 的循环密钥流异或（官方 `finalmask/salamander`）。
 //!
-//! gecko（`packetSize` > 0，分片 + 重组）暂未实现，配置期显式拒绝。
+//! gecko（`packetSize` > 0，分片 + 重组）见批次33；`sudoku` 的 UDP 外观变换见批次34。
 
 use std::{
     fmt,
@@ -607,6 +607,133 @@ impl UdpPoller for InnerPoller {
     }
 
 }
+
+// ------------------------------------------------------- sudoku（UDP 外观变换）
+
+/// 官方 `sudoku.NewUDPConn` 的 quinn 侧对应物：
+/// 发送前把明文编码成「提示字符 + padding」的字节流，接收后只挑提示字符还原。
+pub struct SudokuSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    tables: Arc<Vec<crate::sudoku::Table>>,
+    padding: (u8, u8),
+    /// 接收暂存：sudoku 会把包放大 4~5 倍，quinn 自己的 bufs（按 MSS 1200 分配）读不下，
+    /// 所以这里用一个 64KiB buffer 直接向内层 socket 取原始大包。
+    scratch: std::sync::Mutex<Vec<u8>>,
+}
+
+impl fmt::Debug for SudokuSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SudokuSocket").finish()
+    }
+}
+
+impl SudokuSocket {
+    pub fn new(inner: Arc<dyn AsyncUdpSocket>, mask: &crate::sudoku::SudokuMask) -> io::Result<Arc<Self>> {
+        let tables = mask
+            .build_tables()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(Arc::new(Self {
+            inner,
+            tables: Arc::new(tables),
+            padding: mask.padding(),
+            scratch: std::sync::Mutex::new(vec![0u8; 65535]),
+        }))
+    }
+}
+
+impl AsyncUdpSocket for SudokuSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        let inner = self.inner.clone().create_io_poller();
+        Box::pin(InnerPoller { inner })
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        // quinn 的 GSO：`segment_size` 非空时 `contents` 是若干等长分段，必须逐段编码发送，
+        // 否则会把多个 datagram 编成一条连续字符流、对端只能解出一个包。
+        let seg = transmit
+            .segment_size
+            .filter(|s| *s > 0 && *s < transmit.contents.len())
+            .unwrap_or(transmit.contents.len());
+        for chunk in transmit.contents.chunks(seg) {
+            // 官方 `udpConn.WriteTo`：编码失败时丢包并返回成功（`return 0, nil`）。
+            let encoded = match crate::sudoku::encode_datagram(&self.tables, self.padding, chunk) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let inner = Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: &encoded,
+                segment_size: None,
+                src_ip: None,
+            };
+            self.inner.try_send(&inner)?;
+        }
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        for _ in 0..8 {
+            if bufs.is_empty() || meta.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            let mut scratch = self.scratch.lock().unwrap();
+            let mut raw_meta = [RecvMeta {
+                addr: std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                len: 0,
+                stride: 0,
+                ecn: None,
+                dst_ip: None,
+            }];
+            let n = match std::task::ready!(self.inner.poll_recv(
+                cx,
+                &mut [std::io::IoSliceMut::new(&mut scratch[..])],
+                &mut raw_meta
+            )) {
+                Ok(n) => n,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
+            let mut kept: Vec<(Vec<u8>, RecvMeta)> = Vec::new();
+            if n > 0 {
+                let src = raw_meta[0];
+                let len = src.len.min(scratch.len());
+                if len > 0 {
+                    let raw = &scratch[..len];
+                    // 官方 `ReadFrom`：解码失败 / 提示残片 / 超长一律丢包并继续读。
+                    if let Some(decoded) = crate::sudoku::decode_datagram(&self.tables, raw) {
+                        if decoded.len() <= bufs[0].len() {
+                            kept.push((decoded, src));
+                        }
+                    }
+                }
+            }
+            if kept.is_empty() {
+                continue;
+            }
+            for (j, (payload, src_meta)) in kept.iter().enumerate() {
+                let cap = bufs[j].len();
+                let len = payload.len().min(cap);
+                bufs[j][..len].copy_from_slice(&payload[..len]);
+                // 与 gecko 相同的压缩规则：整条 RecvMeta 搬走 + `stride` 改写为单包长度。
+                meta[j] = *src_meta;
+                meta[j].len = len;
+                meta[j].stride = len;
+            }
+            return Poll::Ready(Ok(kept.len()));
+        }
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
