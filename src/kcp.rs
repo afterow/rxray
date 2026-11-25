@@ -869,8 +869,18 @@ impl AsyncWrite for KcpStream {
 use tokio::net::UdpSocket;
 
 /// Dial one mKCP session to `addr` with a fresh conversation id.
-pub async fn connect(addr: std::net::SocketAddr, cfg: KcpConfig) -> io::Result<KcpStream> {
-    let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+pub async fn connect(
+    addr: std::net::SocketAddr,
+    cfg: KcpConfig,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<KcpStream> {
+    // `sendThrough` 给了源地址就绑它，否则按目标族绑通配地址（官方 `KCPConn` 走
+    // `net.ListenUDP(laddr)`，`laddr` 就是 outbound 的 `LocalAddr`）。
+    let bind = match via {
+        Some(ip) => std::net::SocketAddr::new(ip, 0),
+        None => crate::send_through::wildcard_for(addr),
+    };
+    let sock = Arc::new(UdpSocket::bind(bind).await?);
     sock.connect(addr).await?;
     let (out_tx, mut out_rx) = unbounded_channel::<Vec<u8>>();
     let writer_sock = sock.clone();

@@ -334,6 +334,8 @@ pub struct HysteriaSettings {
     pub udp_hop: Option<crate::quinn_migrate::UdpHopSettings>,
     /// `finalmask.quicParams` 落成的 quinn 控制器计划。
     pub cc: crate::quic_cc::CcPlan,
+    /// 出站 `sendThrough`：QUIC endpoint 的本地绑定地址。
+    pub via: Option<std::net::IpAddr>,
 }
 
 impl HysteriaSettings {
@@ -384,6 +386,7 @@ impl HysteriaSettings {
             policy,
             udp_hop,
             cc,
+            via: None,
         })
     }
 }
@@ -455,9 +458,14 @@ impl HysteriaOutbound {
             })
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria address: {e}")))?;
 
+        // `sendThrough`：固定源地址就绑它，否则按目标族绑通配地址。
+        let bind = match self.cfg.via {
+            Some(ip) => std::net::SocketAddr::new(ip, 0),
+            None => crate::send_through::wildcard_for(addr),
+        };
         let mut endpoint = match self.cfg.udp_hop.clone() {
             Some(hop) => {
-                let ctl = crate::quinn_migrate::prepare(&hop, addr)
+                let ctl = crate::quinn_migrate::prepare(&hop, addr, self.cfg.via)
                     .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("udphop: {e}")))?;
                 let sock = ctl.sock.clone();
                 ctl.spawn();
@@ -468,7 +476,7 @@ impl HysteriaOutbound {
                     Arc::new(quinn::TokioRuntime),
                 )?
             }
-            None => quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())?,
+            None => quinn::Endpoint::client(bind)?,
         };
         let tls = client_tls(&self.cfg.server_name, &self.cfg.policy, &self.cfg.alpn)?;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)

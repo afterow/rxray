@@ -468,7 +468,11 @@ fn rand_prefix(addr: std::net::IpAddr, bits: u8) -> std::net::IpAddr {
 }
 
 /// 官方 `NewUDPHopConn` 的配置期/建连期校验与首次目标选择。
-pub fn prepare(settings: &UdpHopSettings, target: SocketAddr) -> Result<HopController, String> {
+pub fn prepare(
+    settings: &UdpHopSettings,
+    target: SocketAddr,
+    via: Option<std::net::IpAddr>,
+) -> Result<HopController, String> {
     let min = settings.interval_min;
     let max = settings.interval_max;
     if min < 5 || max < 5 {
@@ -493,14 +497,11 @@ pub fn prepare(settings: &UdpHopSettings, target: SocketAddr) -> Result<HopContr
             first_target.set_port(remote_ports[rand_in(0, remote_ports.len() as u64 - 1) as usize]);
         }
     }
-    let sock = MigratableUdpSocket::bind(
-        if first_target.is_ipv4() {
-            "0.0.0.0:0".parse().expect("static")
-        } else {
-            "[::]:0".parse().expect("static")
-        },
-        first_target,
-    )
+    let bind = match via {
+        Some(ip) => SocketAddr::new(ip, 0),
+        None => crate::send_through::wildcard_for(first_target),
+    };
+    let sock = MigratableUdpSocket::bind(bind, first_target)
     .map_err(|e| format!("udphop dial: {e}"))?;
     Ok(HopController {
         sock,
@@ -560,7 +561,7 @@ mod tests {
             interval_max: 10,
             ..Default::default()
         };
-        let err = prepare(&s, "127.0.0.1:9000".parse().unwrap()).unwrap_err();
+        let err = prepare(&s, "127.0.0.1:9000".parse().unwrap(), None).unwrap_err();
         assert_eq!(err, "invalid interval");
     }
 
@@ -574,7 +575,7 @@ mod tests {
             remote_ports: vec![9001, 9002],
             ..Default::default()
         };
-        let ctl = prepare(&s, "127.0.0.1:9000".parse().unwrap()).unwrap();
+        let ctl = prepare(&s, "127.0.0.1:9000".parse().unwrap(), None).unwrap();
         let t = ctl.sock.target();
         assert_eq!(t.ip().to_string().split('.').next().unwrap(), "127");
         assert!(t.port() == 9001 || t.port() == 9002);
@@ -603,7 +604,7 @@ mod tests {
             interval_max: 10,
             ..Default::default()
         };
-        let ctl = prepare(&s, "127.0.0.1:9000".parse().unwrap()).unwrap();
+        let ctl = prepare(&s, "127.0.0.1:9000".parse().unwrap(), None).unwrap();
         let a = ctl.sock.local_addr_of().unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let b = ctl.sock.rebind().unwrap();
@@ -666,7 +667,7 @@ mod tests {
             interval_max: 5,
             ..Default::default()
         };
-        let ctl = prepare(&hop, server_addr)?;
+        let ctl = prepare(&hop, server_addr, None)?;
         let sock = ctl.sock.clone();
         let mut ep = Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),

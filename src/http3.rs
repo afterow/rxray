@@ -130,8 +130,9 @@ pub async fn connect(
     server_name: &str,
     cfg: &XhttpConfig,
     pin: Option<&str>,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<XhttpStream> {
-    H3Conn::handshake(addr, server_name, pin)
+    H3Conn::handshake(addr, server_name, pin, via)
         .await?
         .open_stream_one(cfg)
         .await
@@ -315,12 +316,13 @@ async fn client_open(
     addr: SocketAddr,
     server_name: &str,
     pin: Option<&str>,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<(SendHandle, quinn::Connection)> {
     let ca = std::env::var("RXRAY_H3_CA").ok();
-    let bind: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
+    // `sendThrough`：固定源地址就直接绑它，否则按目标族绑通配地址。
+    let bind: SocketAddr = match via {
+        Some(ip) => SocketAddr::new(ip, 0),
+        None => crate::send_through::wildcard_for(addr),
     };
     let mut endpoint = quinn::Endpoint::client(bind)?;
     endpoint.set_default_client_config(quic_client_config(ca.as_deref(), pin).await?);
@@ -382,8 +384,9 @@ pub async fn connect_packet_up(
     cfg: &XhttpConfig,
     session: &str,
     pin: Option<&str>,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<XhttpStream> {
-    H3Conn::handshake(addr, server_name, pin)
+    H3Conn::handshake(addr, server_name, pin, via)
         .await?
         .open_packet_up(cfg, session)
         .await
@@ -399,8 +402,9 @@ impl H3Conn {
         addr: SocketAddr,
         server_name: &str,
         pin: Option<&str>,
+        via: Option<std::net::IpAddr>,
     ) -> io::Result<Arc<H3Conn>> {
-        let (handle, conn) = client_open(addr, server_name, pin).await?;
+        let (handle, conn) = client_open(addr, server_name, pin, via).await?;
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let flag = Arc::clone(&alive);
         tokio::spawn(async move {
@@ -586,8 +590,9 @@ pub async fn connect_stream_up(
     cfg: &XhttpConfig,
     session: &str,
     pin: Option<&str>,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<XhttpStream> {
-    H3Conn::handshake(addr, server_name, pin)
+    H3Conn::handshake(addr, server_name, pin, via)
         .await?
         .open_stream_up(cfg, session)
         .await
