@@ -1,7 +1,7 @@
 //! `xdns` 的 UDP 侧：客户端把包编进 DNS 查询、服务端把包塞进应答。
 //!
 //! 对应官方 `xdns/client.go`、`server.go`、`resolver_udp.go`/`resolver_tcp.go` 与 `frag.go`。
-//! resolver 实现 `udp:` 与 `tcp:`（DNS over TCP，2 字节长度前缀）；`https:`（DoH）仍显式报未实现。
+//! resolver 实现 `udp:`、`tcp:`（DNS over TCP，2 字节长度前缀）与 `https:`（DoH，h2，见 `doh.rs`）。
 
 use std::{
     collections::VecDeque,
@@ -174,6 +174,7 @@ async fn tcp_pump(
 enum Resolver {
     Udp(UdpResolver),
     Tcp(TcpResolver),
+    Doh(crate::xdns::doh::DohResolver),
 }
 
 impl Resolver {
@@ -181,6 +182,7 @@ impl Resolver {
         match self {
             Resolver::Udp(u) => u.addr,
             Resolver::Tcp(t) => t.addr,
+            Resolver::Doh(d) => d.addr(),
         }
     }
 
@@ -190,6 +192,10 @@ impl Resolver {
             // 官方 `Send` 在 dial 失败时静默丢包，这里同样不把错误抛给调用方。
             Resolver::Tcp(t) => {
                 let _ = t.tx.send(wire.to_vec());
+                Ok(())
+            }
+            Resolver::Doh(d) => {
+                d.send(wire);
                 Ok(())
             }
         }
@@ -208,6 +214,7 @@ impl Resolver {
                 buf[..n].copy_from_slice(&v[..n]);
                 Ok(n)
             }
+            Resolver::Doh(d) => d.recv(buf).await,
         }
     }
 }
@@ -440,13 +447,12 @@ impl XdnsClientSocket {
                 ResolverKind::Udp => Resolver::Udp(UdpResolver::connect(&r.addr).await?),
                 ResolverKind::Tcp => Resolver::Tcp(TcpResolver::connect(&r.addr).await?),
                 ResolverKind::Https => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!(
-                            "xdns resolver type {:?} is not implemented (rxray supports udp/tcp)",
-                            r.kind
-                        ),
-                    ))
+                    Resolver::Doh(crate::xdns::doh::DohResolver::connect(
+                        &r.addr,
+                        r.tls.as_ref(),
+                        r.worker,
+                    )
+                    .await?)
                 }
             };
             resolvers.push(Arc::new(resolver));
@@ -537,7 +543,9 @@ impl ClientInner {
 
     /// 官方 `read`：校验应答、找域名、解码、按 `[last|len][payload]` 拆出多个业务包。
     fn handle_response(&self, wire: &[u8]) {
-        let Ok(msg) = Message::unpack(wire) else { return };
+        let Ok(msg) = Message::unpack(wire) else {
+                return
+        };
         if !msg.header.response
             || msg.header.truncated
             || msg.header.rcode != RCODE_SUCCESS
@@ -547,7 +555,7 @@ impl ClientInner {
         }
         let qname = &msg.questions[0].name;
         let Some(domain) = self.domains.iter().find(|d| d.is_domain(qname)).cloned() else {
-            return;
+                return;
         };
         if !domain.has_type(msg.questions[0].qtype) {
             return;

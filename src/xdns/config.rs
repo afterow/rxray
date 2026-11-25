@@ -36,6 +36,11 @@ pub struct ResolverCfg {
     pub kind: ResolverKind,
     pub addr: String,
     pub worker: i32,
+    /// 官方 `ResolverProto.tlsConfig`（DoH 必需）。配置期只原样保存，运行期
+    /// `DohResolver::connect` 才反序列化成 `TlsSettings`（与官方 `-test` 不校验 resolver 一致）。
+    pub tls: Option<serde_json::Value>,
+    /// 官方 `ResolverProto.quicConfig`（仅 h3 路径用；本仓未实现 h3，保留原样）。
+    pub quic: Option<serde_json::Value>,
 }
 
 /// 运行期构建 `Domain` 的原料。配置期 `XDNS.Build` 只用固定 `[1,5,16,28]` 算 `Show()`/校验，
@@ -198,14 +203,16 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
                 } else {
                     normalize_host_port(raw)?
                 };
-                resolvers.push(ResolverCfg { kind, addr, worker });
+                let tls = r.get("tlsConfig").cloned();
+                let quic = r.get("quicConfig").cloned();
+                resolvers.push(ResolverCfg { kind, addr, worker, tls, quic });
                 continue;
             }
             let addrs = r.get("addrs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             for a in addrs {
                 let raw = a.as_str().unwrap_or("");
                 let (kind, addr) = parse_resolver_addr(raw).map_err(|e| format!("infra/conf: {e}"))?;
-                resolvers.push(ResolverCfg { kind, addr, worker });
+                resolvers.push(ResolverCfg { kind, addr, worker, tls: None, quic: None });
             }
         }
     }
