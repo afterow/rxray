@@ -39,6 +39,8 @@ pub enum InMaskStep {
     Sudoku(std::sync::Arc<crate::sudoku_stream::SudokuStreamCfg>),
     /// `xmc` 需要一次性握手（MC 登录流程），握手完成后才得到明文流。
     Xmc(std::sync::Arc<crate::xmc_stream::XmcConfig>),
+    /// `header-custom`：建连后先按 clients/servers 序列读应答，之后才是明文。
+    HeaderCustom(std::sync::Arc<crate::hdr_custom::HdrCustomCfg>),
 }
 
 /// 把 `finalmask.tcp` 链翻成「从内往外」的包装步骤（配置第一项在最外层）。
@@ -62,6 +64,10 @@ pub fn tcp_mask_steps(chain: &[crate::config::MaskEntry]) -> Result<Vec<InMaskSt
             "xmc" => {
                 let cfg = crate::xmc_conf::from_settings(entry.settings.as_ref())?;
                 out.push(InMaskStep::Xmc(std::sync::Arc::new(cfg)));
+            }
+            "header-custom" => {
+                let cfg = crate::hdr_custom_conf::from_settings(entry.settings.as_ref())?;
+                out.push(InMaskStep::HeaderCustom(std::sync::Arc::new(cfg)));
             }
             _ => {}
         }
@@ -487,6 +493,13 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     .await
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("minecraft finalmask: {e}")))?;
                 Box::new(conn)
+            }
+            InMaskStep::HeaderCustom(cfg) => {
+                let mut ctx = crate::hdr_custom::Ctx::new();
+                crate::hdr_custom::server_handshake(&mut stream, cfg.as_ref(), &mut ctx).await.map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("header-custom finalmask: {e}"))
+                })?;
+                stream
             }
         };
     }
