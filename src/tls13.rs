@@ -823,6 +823,10 @@ where
     let client_finished_key = suite.expand_label(&client_hs, "finished", &[], hl);
 
     let mut server_finished = false;
+    // EncryptedExtensions（消息类型 8）里带回 ALPN 协商结果：RFC 7301 下服务端只会
+    // 回一个协议名，客户端据此决定走 h2 还是 HTTP/1.1（官方 `http.Transport`
+    // `ForceAttemptHTTP2` 也靠这个结果回落）。
+    let mut negotiated_alpn: Option<String> = None;
     // Handshake messages may span several records (the Certificate message is
     // routinely 5 kB+), so accumulate plaintext across records and only consume
     // a message once its full length is present. Parsing per record and
@@ -934,6 +938,28 @@ where
                     eprintln!("CDBG reality server cert authenticated");
                 }
                 transcript.extend_from_slice(&msg);
+            } else if mt == 8 {
+                // EncryptedExtensions: body(2) extensions length + 若干 extension。
+                if msg.len() >= 6 {
+                    let total = u16::from_be_bytes([msg[4], msg[5]]) as usize;
+                    let mut off = 6;
+                    let end = (6 + total).min(msg.len());
+                    while off + 4 <= end {
+                        let kind = u16::from_be_bytes([msg[off], msg[off + 1]]);
+                        let len = u16::from_be_bytes([msg[off + 2], msg[off + 3]]) as usize;
+                        off += 4;
+                        if off + len > end {
+                            break;
+                        }
+                        // extension 16 = application_layer_protocol_negotiation：
+                        // ProtocolNameList(2) + ProtocolName(len u8 + 名字)。
+                        if kind == 16 {
+                            negotiated_alpn = parse_alpn_extension(&msg[off..off + len]);
+                        }
+                        off += len;
+                    }
+                }
+                transcript.extend_from_slice(&msg);
             } else if mt == 15 {
                 let key = reality_cert_key.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "reality: certificate verify before certificate")
@@ -977,16 +1003,49 @@ where
         eprintln!("CDBG client finished sent");
     }
 
-    Ok(Tls13Stream::from_stream(
+    let mut out = Tls13Stream::from_stream(
         stream,
         TrafficKeys::from_secret(suite, &server_app),
         TrafficKeys::from_secret(suite, &client_app),
-    ))
+    );
+    out.alpn = negotiated_alpn;
+    Ok(out)
 }
 
 // Keep OwnedReadHalf/OwnedWriteHalf referenced for clarity of the split design.
 #[allow(dead_code)]
 type _Halves = (OwnedReadHalf, OwnedWriteHalf);
+
+/// 解析 ALPN 扩展体（`ProtocolNameList`）：`u16` 列表长度 + 若干 `u8` 长度前缀的协议名。
+/// 服务端只会回一个协议名，这里取第一个；未协商（服务端不回该扩展）返回 `None`。
+pub(crate) fn parse_alpn_extension(body: &[u8]) -> Option<String> {
+    if body.len() < 3 {
+        return None;
+    }
+    let list_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+    if list_len < 1 || list_len + 2 > body.len() {
+        return None;
+    }
+    let n = body[2] as usize;
+    if n == 0 || n + 3 > body.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&body[3..3 + n]).to_string())
+}
+
+    #[test]
+    fn encrypted_extensions_alpn_is_parsed() {
+        // Node/Rust 服务端常见形态：列表长度 3 + 名字 "h2"。
+        assert_eq!(parse_alpn_extension(&[0, 3, 2, b'h', b'2']), Some("h2".to_string()));
+        assert_eq!(
+            parse_alpn_extension(&[0, 8, 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']),
+            Some("http/1.1".to_string())
+        );
+        // 空列表 / 截断 / 没有该扩展。
+        assert_eq!(parse_alpn_extension(&[]), None);
+        assert_eq!(parse_alpn_extension(&[0, 3, 2, b'h']), None);
+        assert_eq!(parse_alpn_extension(&[0, 0]), None);
+    }
 
 #[cfg(test)]
 mod alpn_tests {
