@@ -14,24 +14,36 @@ pub struct Request {
     pub port: u16,
     pub flow: Option<String>,
     pub udp: bool,
+    /// 认证出的账号：user 级统计/在线表要用（官方 `session.Inbound.User`）。
+    pub email: String,
+    pub level: u32,
 }
 
-fn parse_uuid(users: &[[u8; 16]], id: &[u8]) -> bool {
-    users.iter().any(|u| u[..] == id[..])
+/// 入站账号：官方 `protocol.MemoryUser`（uuid + email + level）。
+#[derive(Clone, Debug)]
+pub struct VlessUser {
+    pub uuid: [u8; 16],
+    pub email: String,
+    pub level: u32,
+}
+
+fn find_user<'a>(users: &'a [VlessUser], id: &[u8]) -> Option<&'a VlessUser> {
+    users.iter().find(|u| u.uuid[..] == id[..])
 }
 
 pub async fn read_request<S: AsyncRead + Unpin>(
     stream: &mut S,
-    users: &[[u8; 16]],
+    users: &[VlessUser],
 ) -> io::Result<Request> {
     let mut head = [0u8; 18];
     stream.read_exact(&mut head).await?;
     if head[0] != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "vless: bad version"));
     }
-    if !parse_uuid(users, &head[1..17]) {
+    let Some(account) = find_user(users, &head[1..17]) else {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "vless: unknown user"));
-    }
+    };
+    let (email, level) = (account.email.clone(), account.level);
     let addon_len = head[17] as usize;
     let mut flow = None;
     if addon_len > 0 {
@@ -58,6 +70,8 @@ pub async fn read_request<S: AsyncRead + Unpin>(
             port: crate::mux::MUX_COOL_PORT,
             flow,
             udp: false,
+            email,
+            level,
         });
     }
     if cmd[0] != 1 && cmd[0] != 2 {
@@ -98,7 +112,7 @@ pub async fn read_request<S: AsyncRead + Unpin>(
 
     let mut user = [0u8; 16];
     user.copy_from_slice(&head[1..17]);
-    Ok(Request { uuid: user, target, port, flow, udp })
+    Ok(Request { uuid: user, target, port, flow, udp, email, level })
 }
 
 fn parse_addon_flow(addon: &[u8]) -> Option<String> {
@@ -177,14 +191,23 @@ fn parse_addon_flow(addon: &[u8]) -> Option<String> {
 
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
-    users: &[[u8; 16]],
+    users: &[VlessUser],
+) -> io::Result<()> {
+    serve_with_peer(stream, users, None).await
+}
+
+/// 带对端地址的入口：`statsUserOnline` 打开时用它登记在线 IP。
+pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    users: &[VlessUser],
+    peer: Option<SocketAddr>,
 ) -> io::Result<()> {
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG serve start");
     }
     let mut stream = stream;
     let req = read_request(&mut stream, users).await?;
-    handle_request(stream, req).await
+    handle_request(stream, req, peer).await
 }
 
 /// A VLESS inbound with `settings.fallbacks`: a plain TLS client that speaks
@@ -193,7 +216,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_with_fallback<S>(
     mut stream: S,
-    users: &[[u8; 16]],
+    users: &[VlessUser],
     fallbacks: &[crate::config::Fallback],
     sni: Option<&str>,
     alpn: Option<&str>,
@@ -204,7 +227,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if fallbacks.is_empty() {
-        return serve(stream, users).await;
+        return serve_with_peer(stream, users, peer).await;
     }
     let mut tee = Tee { inner: &mut stream, log: Vec::new() };
     match read_request(&mut tee, users).await {
@@ -214,7 +237,7 @@ where
             if std::env::var_os("RXRAY_DBG").is_some() {
                 eprintln!("SDBG vless ok after {} fallback probe bytes", captured.len());
             }
-            handle_request(stream, req).await
+            handle_request(stream, req, peer).await
         }
         Err(e) => {
             let captured = tee.log.clone();
@@ -411,14 +434,23 @@ impl<S: AsyncRead + Unpin> AsyncRead for Tee<'_, S> {
 async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     req: Request,
+    peer: Option<SocketAddr>,
 ) -> io::Result<()> {
+    // `statsUserOnline`：连上即登记该 IP，连接结束（任何路径返回）时移除。
+    let _online = if crate::stats::tracks_online(req.level) && !req.email.is_empty() {
+        crate::stats::OnlineGuard::new(&req.email, &peer.map(|p| p.to_string()).unwrap_or_default())
+    } else {
+        crate::stats::OnlineGuard::disabled()
+    };
     // `flow: xtls-rprx-vision` pads the first payload blocks (and prefixes the
     // user UUID once); decode the uplink. Our downlink stays raw, which an
     // official vision client passes straight through.
+    // 内层字节计量（实时累加，覆盖 udp / mux / tcp 所有分支）。
+    let metered = crate::stats::meter(stream, req.email.clone(), req.level);
     let mut stream = if req.flow.as_deref() == Some("xtls-rprx-vision") {
-        crate::vision::UnpadReader::new(stream, req.uuid)
+        crate::vision::UnpadReader::new(metered, req.uuid)
     } else {
-        crate::vision::UnpadReader::raw(stream)
+        crate::vision::UnpadReader::raw(metered)
     };
 
     if req.udp {

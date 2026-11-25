@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 
 #[derive(Debug, Deserialize, Clone)]
@@ -58,6 +59,19 @@ pub struct StatsSettings {}
 pub struct PolicySettings {
     #[serde(default)]
     pub system: Option<SystemPolicySettings>,
+    /// `policy.levels."0"`：官方按用户 level 决定是否统计 user 流量/在线。
+    #[serde(default)]
+    pub levels: HashMap<String, LevelPolicySettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct LevelPolicySettings {
+    #[serde(default, rename = "statsUserUplink")]
+    pub stats_user_uplink: bool,
+    #[serde(default, rename = "statsUserDownlink")]
+    pub stats_user_downlink: bool,
+    #[serde(default, rename = "statsUserOnline")]
+    pub stats_user_online: bool,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

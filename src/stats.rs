@@ -21,6 +21,7 @@ pub fn configure(cfg: &crate::config::Config) {
     IN_DOWN.store(flag(sys.and_then(|s| s.stats_inbound_downlink)), Ordering::Relaxed);
     OUT_UP.store(flag(sys.and_then(|s| s.stats_outbound_uplink)), Ordering::Relaxed);
     OUT_DOWN.store(flag(sys.and_then(|s| s.stats_outbound_downlink)), Ordering::Relaxed);
+    configure_levels(cfg);
 }
 
 #[derive(Default)]
@@ -122,9 +123,301 @@ pub fn get(name: &str, reset: bool) -> Option<u64> {
     Some(0)
 }
 
+
+
+// ---------------------------------------------------------------------------
+// 内层字节计量（user 流量）
+//
+// 官方在 `dispatcher::getLink` 处给 inbound/outbound link 套 `SizeStatWriter`
+// / `TimeoutWrapperReader`，统计的是**解密后**的内层字节。我们在协议头解析
+// 完之后、真正转发之前包一层 `Metered`，读=下行、写=上行；由 `MeterGuard`
+// 在连接结束时一次性入库（Drop 覆盖 udp / mux / tcp 所有分支）。
+// ---------------------------------------------------------------------------
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+struct MeterInner {
+    /// `user>>>email`
+    key: String,
+    up_on: bool,
+    down_on: bool,
+}
+
+pub struct Metered<S> {
+    inner: S,
+    meter: Arc<MeterInner>,
+}
+
+/// 包一层计数流。计数是**实时**的（官方 `SizeStatWriter` 每写一次就累加），
+/// 所以下载过程中 `statsquery` 就能看到数值，而不是等连接结束。
+pub fn meter<S>(inner: S, email: String, level: u32) -> Metered<S> {
+    let f = flags_of(level);
+    let meter = Arc::new(MeterInner {
+        key: format!("user>>>{email}"),
+        up_on: f.uplink && !email.is_empty(),
+        down_on: f.downlink && !email.is_empty(),
+    });
+    Metered { inner, meter }
+}
+
+/// 直接给某个 counter 键累加（已判断过开关，避免每块再次加锁查 level）。
+fn bump_key(key: &str, up: u64, down: u64) {
+    let mut m = map().lock().unwrap();
+    let c = m.entry(key.to_string()).or_default();
+    if up > 0 {
+        c.uplink.fetch_add(up, Ordering::Relaxed);
+    }
+    if down > 0 {
+        c.downlink.fetch_add(down, Ordering::Relaxed);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &r {
+            let n = buf.filled().len().saturating_sub(before);
+            // 从对端读到的字节 = 客户端上行（uplink）。
+            if n > 0 && this.meter.up_on {
+                bump_key(&this.meter.key, n as u64, 0);
+            }
+        }
+        r
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &r {
+            // 写给对端的字节 = 客户端下行（downlink）。
+            if *n > 0 && this.meter.down_on {
+                bump_key(&this.meter.key, 0, *n as u64);
+            }
+        }
+        r
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// user 级统计（官方 `app/dispatcher/default.go::getLink` 口径）
+//
+// 只有 `policy.levels.<level>.statsUserUplink/Downlink/Online` 打开时才会
+// 注册对应的计数器/在线表；默认全关（Go 的 bool 零值）。名字固定为
+// `user>>>email>>>traffic>>>uplink|downlink` 与 `user>>>email>>>online`。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default)]
+struct UserFlags {
+    uplink: bool,
+    downlink: bool,
+    online: bool,
+}
+
+static LEVELS: OnceLock<Mutex<HashMap<u32, UserFlags>>> = OnceLock::new();
+
+fn levels() -> &'static Mutex<HashMap<u32, UserFlags>> {
+    LEVELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 解析 `policy.levels`；level 键非法时静默跳过（官方 conf 层报错，但服务器
+/// 已经成功起来了，不值得为统计开关把进程拉挂）。
+fn configure_levels(cfg: &crate::config::Config) {
+    let mut m = levels().lock().unwrap();
+    m.clear();
+    let Some(policy) = cfg.policy.as_ref() else { return };
+    for (k, v) in policy.levels.iter() {
+        let Ok(level) = k.parse::<u32>() else { continue };
+        m.insert(
+            level,
+            UserFlags {
+                uplink: v.stats_user_uplink,
+                downlink: v.stats_user_downlink,
+                online: v.stats_user_online,
+            },
+        );
+    }
+}
+
+fn flags_of(level: u32) -> UserFlags {
+    levels().lock().unwrap().get(&level).copied().unwrap_or_default()
+}
+
+/// 用户数据面计数；`level` 取自入站用户的 `level`（缺省 0）。
+pub fn add_user(email: &str, level: u32, up: u64, down: u64) {
+    if email.is_empty() {
+        return;
+    }
+    let f = flags_of(level);
+    if (up == 0 || !f.uplink) && (down == 0 || !f.downlink) {
+        return;
+    }
+    let key = format!("user>>>{email}");
+    let mut m = map().lock().unwrap();
+    let c = m.entry(key).or_default();
+    if up > 0 && f.uplink {
+        c.uplink.fetch_add(up, Ordering::Relaxed);
+    }
+    if down > 0 && f.downlink {
+        c.downlink.fetch_add(down, Ordering::Relaxed);
+    }
+}
+
+type OnlineTable = HashMap<String, HashMap<String, i64>>;
+
+static ONLINE: OnceLock<Mutex<OnlineTable>> = OnceLock::new();
+
+fn online_table() -> &'static Mutex<OnlineTable> {
+    ONLINE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 连接建立时登记在线 IP 并返回守卫；Drop 时按官方 `context.AfterFunc`
+/// 的口径移除该 IP。
+pub struct OnlineGuard {
+    email: String,
+    ip: String,
+    active: bool,
+}
+
+impl OnlineGuard {
+    pub fn new(email: &str, ip: &str) -> Self {
+        if !email.is_empty() {
+            online_table()
+                .lock()
+                .unwrap()
+                .entry(email.to_string())
+                .or_default()
+                .insert(ip.to_string(), now_secs());
+        }
+        Self { email: email.to_string(), ip: ip.to_string(), active: true }
+    }
+
+    pub fn disabled() -> Self {
+        Self { email: String::new(), ip: String::new(), active: false }
+    }
+}
+
+impl Drop for OnlineGuard {
+    fn drop(&mut self) {
+        if !self.active || self.email.is_empty() {
+            return;
+        }
+        let mut m = online_table().lock().unwrap();
+        if let Some(ips) = m.get_mut(&self.email) {
+            ips.remove(&self.ip);
+            if ips.is_empty() {
+                m.remove(&self.email);
+            }
+        }
+    }
+}
+
+/// 该用户 level 是否开启 `statsUserOnline`。
+pub fn tracks_online(level: u32) -> bool {
+    flags_of(level).online
+}
+
+/// `GetStatsOnline` 的 value：在线 IP 数；没有这张表时返回 `None`（官方 NotFound）。
+pub fn online_count(email: &str) -> Option<usize> {
+    online_table().lock().unwrap().get(email).map(|ips| ips.len())
+}
+
+/// `GetStatsOnlineIpList`：`ip -> lastSeen`（Unix 秒）。
+pub fn online_ips(email: &str) -> Option<Vec<(String, i64)>> {
+    online_table().lock().unwrap().get(email).map(|ips| {
+        let mut v: Vec<(String, i64)> = ips.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        v.sort();
+        v
+    })
+}
+
+/// `GetAllOnlineUsers`：当前有在线 IP 的邮箱列表（按字典序）。
+pub fn all_online_users() -> Vec<String> {
+    let m = online_table().lock().unwrap();
+    let mut v: Vec<String> = m.iter().filter(|(_, ips)| !ips.is_empty()).map(|(e, _)| e.clone()).collect();
+    v.sort();
+    v
+}
+
+/// `GetUsersStats` 的一行：email + 在线 IP 明细 + 可选流量。
+pub struct UserStat {
+    pub email: String,
+    pub ips: Vec<(String, i64)>,
+    pub uplink: u64,
+    pub downlink: u64,
+}
+
+pub fn users_stats(include_traffic: bool) -> Vec<UserStat> {
+    let mut out: Vec<UserStat> = {
+        let m = online_table().lock().unwrap();
+        m.iter()
+            .filter(|(_, ips)| !ips.is_empty())
+            .map(|(email, ips)| {
+                let mut v: Vec<(String, i64)> = ips.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                v.sort();
+                UserStat { email: email.clone(), ips: v, uplink: 0, downlink: 0 }
+            })
+            .collect()
+    };
+    out.sort_by(|a, b| a.email.cmp(&b.email));
+    if include_traffic {
+        let m = map().lock().unwrap();
+        for u in out.iter_mut() {
+            let key = format!("user>>>{}", u.email);
+            if let Some(c) = m.get(&key) {
+                u.uplink = c.uplink.load(Ordering::Relaxed);
+                u.downlink = c.downlink.load(Ordering::Relaxed);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_stats_follow_policy_levels() {
+        // 官方口径：`policy.levels.<level>.statsUser*` 全关时不注册计数器。
+        let cfg: crate::config::Config = serde_json::from_str(
+            r#"{"policy":{"levels":{"0":{"statsUserUplink":true,"statsUserDownlink":true,"statsUserOnline":true}}}}"#,
+        )
+        .unwrap();
+        configure(&cfg);
+        add_user("level0-user", 0, 7, 9);
+        let got = query("user>>>level0-user", false);
+        assert!(got.iter().any(|(n, v)| n.ends_with("uplink") && *v == 7), "{got:?}");
+        assert!(got.iter().any(|(n, v)| n.ends_with("downlink") && *v == 9), "{got:?}");
+        // 未配置的 level：写入被丢弃。
+        add_user("level1-user", 1, 7, 9);
+        assert!(query("user>>>level1-user", false).is_empty());
+        // email 为空不统计（官方 `len(user.Email) > 0`）。
+        add_user("", 0, 7, 9);
+        assert!(tracks_online(0));
+        assert!(!tracks_online(1));
+    }
 
     #[test]
     fn counts_and_pattern() {
