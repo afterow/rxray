@@ -283,16 +283,12 @@ pub fn wrap_layers(
         sock = match layer {
             UdpLayer::Salamander(mask) => SalamanderSocket::new(sock, mask)?,
             UdpLayer::Sudoku(mask) => SudokuSocket::new(sock, mask)?,
-            UdpLayer::HeaderCustom(cfg) => {
-                if cfg.mode != crate::hdr_custom_conf::UdpMode::Prefix {
-                    // `mode: standalone`（先握手后裸传）尚未实现：`-test` 仍按官方放行，运行期显式拒绝。
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "finalmask.udp.header-custom: standalone mode is not implemented (rxray supports prefix only)",
-                    ));
+            UdpLayer::HeaderCustom(cfg) => match cfg.mode {
+                crate::hdr_custom_conf::UdpMode::Prefix => HeaderCustomSocket::new(sock, cfg.clone(), is_client)?,
+                crate::hdr_custom_conf::UdpMode::Standalone => {
+                    StandaloneSocket::new(sock, cfg.clone(), is_client)?
                 }
-                HeaderCustomSocket::new(sock, cfg.clone(), is_client)?
-            }
+            },
         };
     }
     Ok(sock)
@@ -783,9 +779,411 @@ impl AsyncUdpSocket for SudokuSocket {
     }
 }
 
+/// `mode: standalone`：先用 `client` 序列发一个握手包、等对端用 `server` 序列应答，之后**裸传**。
+///
+/// 官方客户端在自己的后台 reader 线程里完成握手（`udpCustomStandaloneClientConn`），`WriteTo`
+/// 在握手完成前是**阻塞**的。quinn 的 `AsyncUdpSocket` 不能阻塞，所以这里改成：未握手时发握手包
+/// 并把业务包暂存（每对端最多 16 个，与官方 queue 深度一致），`poll_recv` 收到应答后立刻补发。
+/// 服务端侧只做两件事：收到「长度 == read 且匹配 client 序列」的包就回一个 server 序列应答并吞掉，
+/// 其余包原样交给上层；服务端发送方向**不加头**。
+pub struct StandaloneSocket {
+    inner: Arc<dyn AsyncUdpSocket>,
+    is_client: bool,
+    /// 客户端 = `client` 序列（发握手）、服务端 = `server` 序列（发应答）。
+    send_items: Vec<crate::hdr_custom::Item>,
+    recv_items: Vec<crate::hdr_custom::Item>,
+    read: usize,
+    /// 客户端：已完成握手的对端（官方 `stateStore` 的 5s TTL）。
+    established: std::sync::Mutex<
+        std::collections::HashMap<String, (std::collections::HashMap<String, Vec<u8>>, std::time::Instant)>,
+    >,
+    /// 客户端：握手期间暂存的业务包。
+    pending: std::sync::Mutex<std::collections::HashMap<String, Vec<(SocketAddr, Vec<u8>, Option<quinn::udp::EcnCodepoint>, Option<usize>)>>>,
+    /// 客户端：握手包里 `capture` 到的变量，供应答的 `match` 当初始值。
+    hello_vars: std::sync::Mutex<std::collections::HashMap<String, std::collections::HashMap<String, Vec<u8>>>>,
+}
+
+/// 官方 `udpCustomStandaloneClientConn.queue` 的深度。
+const STANDALONE_QUEUE: usize = 16;
+
+impl fmt::Debug for StandaloneSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StandaloneSocket")
+            .field("client", &self.is_client)
+            .finish()
+    }
+}
+
+impl StandaloneSocket {
+    pub fn new(
+        inner: Arc<dyn AsyncUdpSocket>,
+        cfg: Arc<crate::hdr_custom_conf::HdrCustomUdpCfg>,
+        is_client: bool,
+    ) -> io::Result<Arc<Self>> {
+        let client_saved = crate::hdr_custom::collect_saved_sizes(&cfg.client);
+        // 客户端 read = measure(server, clientSaved)；服务端 read = measure(client, nil)。
+        let (send_items, recv_items, read) = if is_client {
+            (
+                cfg.client.clone(),
+                cfg.server.clone(),
+                crate::hdr_custom::measure_items(&cfg.server, Some(&client_saved)),
+            )
+        } else {
+            (
+                cfg.server.clone(),
+                cfg.client.clone(),
+                crate::hdr_custom::measure_items(&cfg.client, None),
+            )
+        };
+        let read = read.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(Arc::new(Self {
+            inner,
+            is_client,
+            send_items,
+            recv_items,
+            read,
+            established: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+            hello_vars: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }))
+    }
+
+    fn established_get(&self, key: &str) -> Option<std::collections::HashMap<String, Vec<u8>>> {
+        let mut map = self.established.lock().ok()?;
+        match map.get(key) {
+            Some((vars, expires)) => {
+                if std::time::Instant::now() > *expires {
+                    map.remove(key);
+                    None
+                } else {
+                    Some(vars.clone())
+                }
+            }
+            None => None,
+        }
+    }
+
+    fn established_set(&self, key: &str, vars: std::collections::HashMap<String, Vec<u8>>) {
+        if let Ok(mut map) = self.established.lock() {
+            map.insert(key.to_string(), (vars, std::time::Instant::now() + UDP_STATE_TTL));
+        }
+    }
+
+    /// 客户端握手：发 `client` 序列并暂存业务包。
+    fn begin_handshake(&self, transmit: &Transmit) -> io::Result<()> {
+        let local = self.inner.local_addr().ok();
+        let mut ctx = crate::hdr_custom::Ctx::new();
+        crate::hdr_custom::load_metadata(&mut ctx, local, Some(transmit.destination));
+        let hello = crate::hdr_custom::evaluate_items(&self.send_items, &mut ctx)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let hello_t = Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            contents: &hello,
+            segment_size: None,
+            src_ip: None,
+        };
+        self.inner.try_send(&hello_t)?;
+        let key = udp_state_key(transmit.destination);
+        if let Ok(mut hv) = self.hello_vars.lock() {
+            hv.insert(key.clone(), ctx.vars.clone());
+        }
+        if let Ok(mut q) = self.pending.lock() {
+            let slot = q.entry(key).or_default();
+            if slot.len() >= STANDALONE_QUEUE {
+                slot.remove(0);
+            }
+            slot.push((
+                transmit.destination,
+                transmit.contents.to_vec(),
+                transmit.ecn,
+                transmit.segment_size,
+            ));
+        }
+        Ok(())
+    }
+
+    /// 握手完成后补发暂存的业务包（裸发）。
+    fn flush_pending(&self, key: &str) {
+        let taken = self
+            .pending
+            .lock()
+            .ok()
+            .and_then(|mut q| q.remove(key));
+        if let Some(list) = taken {
+            for (dest, contents, ecn, segment_size) in list {
+                let t = Transmit {
+                    destination: dest,
+                    ecn,
+                    contents: &contents,
+                    segment_size,
+                    src_ip: None,
+                };
+                let _ = self.inner.try_send(&t);
+            }
+        }
+    }
+
+    /// 客户端接收：先判是不是握手应答（长度 == read 且匹配 server 序列），是就吞掉。
+    fn try_complete_handshake(&self, addr: SocketAddr, data: &[u8]) -> bool {
+        if data.len() != self.read {
+            return false;
+        }
+        let key = udp_state_key(addr);
+        let initial = self.hello_vars.lock().ok().and_then(|m| m.get(&key).cloned());
+        match crate::hdr_custom::match_items(&self.recv_items, data, self.read, initial.as_ref()) {
+            Some(vars) => {
+                self.established_set(&key, vars);
+                if let Ok(mut hv) = self.hello_vars.lock() {
+                    hv.remove(&key);
+                }
+                self.flush_pending(&key);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 服务端接收：`n == read` 且匹配 client 序列时回一个 server 序列应答（不进上层）。
+    fn try_answer_handshake(&self, addr: SocketAddr, data: &[u8]) {
+        if data.len() != self.read {
+            return;
+        }
+        let Some(vars) = crate::hdr_custom::match_items(&self.recv_items, data, self.read, None) else {
+            return;
+        };
+        let local = self.inner.local_addr().ok();
+        let mut ctx = crate::hdr_custom::Ctx::new();
+        crate::hdr_custom::load_metadata(&mut ctx, local, Some(addr));
+        ctx.vars = vars.clone();
+        let Ok(response) = crate::hdr_custom::evaluate_items(&self.send_items, &mut ctx) else {
+            return;
+        };
+        let t = Transmit {
+            destination: addr,
+            ecn: None,
+            contents: &response,
+            segment_size: None,
+            src_ip: None,
+        };
+        let _ = self.inner.try_send(&t);
+    
+    }
+}
+
+impl AsyncUdpSocket for StandaloneSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        let inner = self.inner.clone().create_io_poller();
+        Box::pin(InnerPoller { inner })
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        if !self.is_client {
+            // 服务端发送方向完全裸传（握手应答由 `try_answer_handshake` 单独发）。
+            return self.inner.try_send(transmit);
+        }
+        if self.established_get(&udp_state_key(transmit.destination)).is_some() {
+            return self.inner.try_send(transmit);
+        }
+        self.begin_handshake(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        for _ in 0..8 {
+            let n = match std::task::ready!(self.inner.poll_recv(cx, bufs, meta)) {
+                Ok(n) => n,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
+            let mut kept: Vec<(Vec<u8>, RecvMeta)> = Vec::new();
+            for i in 0..n {
+                let len = meta[i].len;
+                let raw = bufs[i][..len].to_vec();
+                if self.is_client {
+                    if self.try_complete_handshake(meta[i].addr, &raw) {
+                        continue;
+                    }
+                } else {
+                    let matched = len == self.read
+                        && crate::hdr_custom::match_items(&self.recv_items, &raw, self.read, None).is_some();
+                    if matched {
+                        self.try_answer_handshake(meta[i].addr, &raw);
+                        continue;
+                    }
+                }
+                kept.push((raw, meta[i]));
+            }
+            if kept.is_empty() {
+                continue;
+            }
+            for (j, (payload, src_meta)) in kept.iter().enumerate() {
+                let cap = bufs[j].len();
+                let len = payload.len().min(cap);
+                bufs[j][..len].copy_from_slice(&payload[..len]);
+                meta[j] = *src_meta;
+                meta[j].len = len;
+                meta[j].stride = len;
+            }
+            return Poll::Ready(Ok(kept.len()));
+        }
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn udp_cfg(mode: &str, client: serde_json::Value, server: serde_json::Value) -> Arc<crate::hdr_custom_conf::HdrCustomUdpCfg> {
+        Arc::new(
+            crate::hdr_custom_conf::from_udp_settings(Some(&serde_json::json!({
+                "mode": mode, "client": client, "server": server
+            })))
+            .unwrap(),
+        )
+    }
+
+    async fn recv_once(sock: &dyn AsyncUdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let mut meta = [RecvMeta::default()];
+        let mut bufs = [std::io::IoSliceMut::new(buf)];
+        std::future::poll_fn(move |cx| {
+            let poll = sock.poll_recv(cx, &mut bufs, &mut meta);
+            // `poll_recv` 返回的是**包数**（batch），单包字节数在 `meta[0].len`。
+            poll.map(|r| r.map(|n| (if n == 0 { 0 } else { meta[0].len }, meta[0].addr)))
+        })
+        .await
+    }
+
+    /// 裸 socket 的 `try_send` 在刚绑定时可能是 `WouldBlock`（quinn 会重试），测试里手动退避。
+    async fn send_retry(sock: &dyn AsyncUdpSocket, t: &Transmit<'_>) {
+        for _ in 0..20 {
+            match sock.try_send(t) {
+                Ok(()) => return,
+                // 测试跑在 current_thread runtime 上，必须让出线程让 IO driver 推进 readiness。
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(e) => panic!("try_send failed: {e}"),
+            }
+        }
+        panic!("try_send kept returning WouldBlock");
+    }
+
+    #[tokio::test]
+    async fn standalone_server_answers_hello_and_passes_through() {
+        let srv_raw = PlainUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let srv_addr = srv_raw.local_addr().unwrap();
+        let cfg = udp_cfg(
+            "standalone",
+            serde_json::json!([{"rand": 4, "capture": "tag"}, {"packet": [72, 67]}]),
+            serde_json::json!([{"packet": [49, 50]}, {"reuse": "tag"}]),
+        );
+        let srv = StandaloneSocket::new(srv_raw.clone(), cfg, false).unwrap();
+
+        // 对端发一个 6 字节握手包：服务端应回 6 字节（"12" + 捕获的 4 字节），且不交给上层。
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let hello = [1u8, 2, 3, 4, b'H', b'C'];
+        peer.send_to(&hello, srv_addr).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let handed_up = tokio::time::timeout(Duration::from_millis(400), recv_once(srv.as_ref(), &mut buf)).await;
+        assert!(handed_up.is_err(), "握手包不该被交给上层");
+
+        let mut resp = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_millis(400), peer.recv_from(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(&resp[..2], b"12");
+        assert_eq!(&resp[2..6], &[1, 2, 3, 4]);
+
+        // 普通包裸传交给上层。
+        peer.send_to(b"plain-payload", srv_addr).await.unwrap();
+        let (n, from) = tokio::time::timeout(Duration::from_millis(400), recv_once(srv.as_ref(), &mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"plain-payload");
+        assert_eq!(from, peer.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn standalone_client_handshakes_then_sends_bare() {
+        let cli_raw = PlainUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let cli_addr = cli_raw.local_addr().unwrap();
+        let srv_raw = PlainUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let srv_addr = srv_raw.local_addr().unwrap();
+        let cfg = udp_cfg(
+            "standalone",
+            serde_json::json!([{"rand": 4, "capture": "tag"}, {"packet": [72, 67]}]),
+            serde_json::json!([{"packet": [49, 50]}, {"reuse": "tag"}]),
+        );
+        let cli = StandaloneSocket::new(cli_raw.clone(), cfg.clone(), true).unwrap();
+        // 服务端侧只需要构造一次验证「read 长度一致」；实际应答在测试里手搓（走裸 socket）。
+        let _srv = StandaloneSocket::new(srv_raw.clone(), cfg, false).unwrap();
+
+        // 首次发送只出握手包，业务包被暂存。
+        let t = Transmit {
+            destination: srv_addr,
+            ecn: None,
+            contents: b"business-1",
+            segment_size: None,
+            src_ip: None,
+        };
+        send_retry(cli.as_ref(), &t).await;
+        let mut buf = [0u8; 2048];
+        // 握手包直接落在裸 socket 上（服务端侧的 StandaloneSocket 还没被 poll）。
+        let (n, from) = tokio::time::timeout(Duration::from_millis(400), recv_once(srv_raw.as_ref(), &mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 6);
+        assert_eq!(&buf[4..6], b"HC");
+        assert_eq!(from, cli_addr);
+        let hello = buf[..6].to_vec();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), recv_once(srv_raw.as_ref(), &mut buf)).await.is_err(),
+            "握手完成前不该有业务包"
+        );
+
+        // 服务端回应答（"12" + 捕获的 4 字节）→ 客户端把它吞掉，并补发暂存的业务包。
+        let mut response = vec![b'1', b'2'];
+        response.extend_from_slice(&hello[..4]);
+        let rt = Transmit {
+            destination: cli_addr,
+            ecn: None,
+            contents: &response,
+            segment_size: None,
+            src_ip: None,
+        };
+        send_retry(srv_raw.as_ref(), &rt).await;
+        let mut sink = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), recv_once(cli.as_ref(), &mut sink)).await.is_err(),
+            "握手应答不该被交给上层"
+        );
+        let (n2, _) = tokio::time::timeout(Duration::from_millis(500), recv_once(srv_raw.as_ref(), &mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n2], b"business-1");
+
+        // 握手完成后就是裸传：不再出现 6 字节头。
+        send_retry(cli.as_ref(), &t).await;
+        let (n3, _) = tokio::time::timeout(Duration::from_millis(400), recv_once(srv_raw.as_ref(), &mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n3], b"business-1");
+    }
 
     #[test]
     fn salamander_round_trip() {
