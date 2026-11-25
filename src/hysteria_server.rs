@@ -45,6 +45,8 @@ pub struct HysteriaServerSettings {
     pub masquerade: crate::config::Masquerade,
     pub cert_file: String,
     pub key_file: String,
+    /// `finalmask.udp.salamander` 的 PSK（非空时 QUIC socket 外再包一层包级混淆）。
+    pub salamander: Option<String>,
     /// 官方 `finalmask.quicParams` 落成的 quinn 控制器计划。
     pub cc: crate::quic_cc::CcPlan,
 }
@@ -719,7 +721,22 @@ pub async fn serve(
         ),
     );
     server_cfg.transport_config(Arc::new(transport));
-    let endpoint = quinn::Endpoint::server(server_cfg, addr)?;
+    let endpoint = match cfg.salamander.as_ref() {
+        None => quinn::Endpoint::server(server_cfg, addr)?,
+        Some(pw) => {
+            // 与客户端同一层包装：`[8B salt][payload XOR BLAKE2b-256(PSK||salt)]`。
+            let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
+                crate::finalmask_udp::PlainUdpSocket::bind(addr)?;
+            let sock = crate::finalmask_udp::SalamanderSocket::new(raw, pw)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                Some(server_cfg),
+                sock,
+                std::sync::Arc::new(quinn::TokioRuntime),
+            )?
+        }
+    };
     let cb = Arc::new(cb);
     loop {
         let Some(connecting) = endpoint.accept().await else { break };
@@ -1295,6 +1312,7 @@ mod e2e_tests {
             masquerade: m,
             cert_file: cert_file.to_string_lossy().to_string(),
             key_file: key_file.to_string_lossy().to_string(),
+            salamander: None,
             cc: Default::default(),
         });
         let addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();

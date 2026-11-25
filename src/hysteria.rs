@@ -332,6 +332,8 @@ pub struct HysteriaSettings {
     pub policy: crate::peer_verify::TlsClientPolicy,
     /// `finalmask.udp.udphop`：非空时 QUIC 层走可迁移 socket。
     pub udp_hop: Option<crate::quinn_migrate::UdpHopSettings>,
+    /// `finalmask.udp.salamander` 的 PSK（非空时 QUIC socket 外再包一层包级混淆）。
+    pub salamander: Option<String>,
     /// `finalmask.quicParams` 落成的 quinn 控制器计划。
     pub cc: crate::quic_cc::CcPlan,
     /// 出站 `sendThrough`：QUIC endpoint 的本地绑定地址。
@@ -373,6 +375,9 @@ impl HysteriaSettings {
             .and_then(|fm| crate::quinn_migrate::from_mask_chain(&fm.udp).ok().flatten());
         // 非法 udphop 在 `validate_config` 的 finalmask 校验里按官方链报错，这里只取合法值。
         let udp_hop = udp_hop;
+        let salamander = ss
+            .and_then(|s| s.finalmask.as_ref())
+            .and_then(|fm| crate::finalmask_udp::from_mask_chain(&fm.udp));
         let cc = crate::quic_cc::plan(
             ss.and_then(|s| s.finalmask.as_ref())
                 .and_then(|fm| fm.quic_params.as_ref()),
@@ -385,6 +390,7 @@ impl HysteriaSettings {
             alpn,
             policy,
             udp_hop,
+            salamander,
             cc,
             via: None,
         })
@@ -463,21 +469,29 @@ impl HysteriaOutbound {
             Some(ip) => std::net::SocketAddr::new(ip, 0),
             None => crate::send_through::wildcard_for(addr),
         };
-        let mut endpoint = match self.cfg.udp_hop.clone() {
+        // 底层 socket：udphop 时是可迁移 socket，否则是普通 UDP socket。
+        let raw: Arc<dyn quinn::AsyncUdpSocket> = match self.cfg.udp_hop.clone() {
             Some(hop) => {
                 let ctl = crate::quinn_migrate::prepare(&hop, addr, self.cfg.via)
                     .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("udphop: {e}")))?;
                 let sock = ctl.sock.clone();
                 ctl.spawn();
-                quinn::Endpoint::new_with_abstract_socket(
-                    quinn::EndpointConfig::default(),
-                    None,
-                    sock,
-                    Arc::new(quinn::TokioRuntime),
-                )?
+                sock
             }
-            None => quinn::Endpoint::client(bind)?,
+            None => crate::finalmask_udp::PlainUdpSocket::bind(bind)?,
         };
+        // `finalmask.udp.salamander`：整条链的最外层（官方 `slices.Reverse` 后逐层 wrap）。
+        let raw: Arc<dyn quinn::AsyncUdpSocket> = match self.cfg.salamander.as_ref() {
+            Some(pw) => crate::finalmask_udp::SalamanderSocket::new(raw, pw)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?,
+            None => raw,
+        };
+        let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            None,
+            raw,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         let tls = client_tls(&self.cfg.server_name, &self.cfg.policy, &self.cfg.alpn)?;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria quic tls: {e}")))?;
