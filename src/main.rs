@@ -748,6 +748,20 @@ infra/conf: failed to build inbound handler for protocol hysteria > infra/conf: 
                 .and_then(|s| s.hysteria_settings.as_ref())
                 .and_then(|h| h.udp_idle_timeout)
                 .unwrap_or(0);
+            if let Some(v) = i
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.hysteria_settings.as_ref())
+                .and_then(|h| h.version)
+            {
+                if v != 2 {
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build stream settings for inbound detour > \
+infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
+                    ));
+                }
+            }
             if i.stream_settings.as_ref().and_then(|s| s.network.as_deref()) != Some("hysteria") {
                 // 官方这条在 `core.New` 建 server 时报，错误链单起一支。
                 return Err(
@@ -813,9 +827,30 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
         // 官方 `HysteriaClientConfig.Build` 只认 version=2，且 address/port 必填。
         if o.protocol == "hysteria" {
             let st = o.settings.clone().unwrap_or_default();
-            let cfg = hysteria::HysteriaSettings::from_out(&st, o.stream_settings.as_ref())
-                .map_err(|e| format!("hysteria outbound: {e}"))?;
-            hysteria::HysteriaOutbound::new(cfg).map_err(|e| format!("hysteria outbound: {e}"))?;
+            let tag = o.tag.clone().unwrap_or_default();
+            let wrap = |e: String| {
+                format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol hysteria > infra/conf: {e}"
+                )
+            };
+            // `hysteriaSettings.version` 属于 stream 层，官方走 `build stream settings` 链。
+            if let Some(v) = o
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.hysteria_settings.as_ref())
+                .and_then(|h| h.version)
+            {
+                if v != 2 {
+                    return Err(format!(
+                        "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
+                    ));
+                }
+            }
+            let cfg = hysteria::HysteriaSettings::from_out(&st, o.stream_settings.as_ref()).map_err(wrap)?;
+            hysteria::HysteriaOutbound::new(cfg).map_err(wrap)?;
         }
         // 官方 masque：address/port 必填（handler 层），传输/path/headers/warp（stream 层）。
         if o.protocol == "masque" {
