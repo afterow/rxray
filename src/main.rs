@@ -63,6 +63,7 @@ mod masque_fragment;
 mod masque_h2_server;
 mod masque_h3;
 mod peer_verify;
+mod realm;
 mod quic_cc;
 mod masque_out;
 mod masque_netstack;
@@ -780,6 +781,7 @@ const SUPPORTED_MASK_KINDS: &[&str] = &[
     "salamander",
     "xdns",
     "xicmp",
+    "realm",
 ];
 
 /// `finalmask` 分级校验：官方 schema 里认识的类型 → 逐条编译；rxray 未实现的类型显式拒绝；
@@ -923,6 +925,15 @@ fn validate_mask_chain(
             // `ParseAddr("..."): unable to parse IP`），`dgram` 的语义到运行期才生效。
             crate::xicmp::config::XicmpCfg::from_settings(entry.settings.as_ref()).map_err(|e| {
                 format!("{mask_prefix} > infra/conf: failed to build mask with type xicmp > {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "realm" {
+            // 官方 `infra/conf.Realm.Build`：url 解析 → scheme/host/port/token/id 校验 →
+            // stunServers 非空且逐个 SplitHostPort → 可选 tlsConfig.Build。
+            // 错误**不带** `infra/conf: ` 二级前缀（与 xicmp 一致）。
+            crate::realm::config::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type realm > {e}")
             })?;
             continue;
         }
@@ -7262,12 +7273,12 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
     fn validation_rejects_unimplemented_features_explicitly() {
         let cases = [
             (
-                "finalmask-realm",
-                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"udp":[{"type":"realm","settings":{}}]}}}]}"#,
+                "finalmask-noise",
+                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"udp":[{"type":"noise","settings":{}}]}}}]}"#,
                 "infra/conf: failed to build outbound config with tag direct > \
 infra/conf: failed to build stream settings for outbound detour > \
-infra/conf: failed to build mask with type realm > \
-finalmask realm is not implemented (rxray supports: filter,header-custom,mkcp-legacy,sudoku,udphop,salamander,xdns,xicmp)",
+infra/conf: failed to build mask with type noise > \
+finalmask noise is not implemented (rxray supports: filter,header-custom,mkcp-legacy,sudoku,udphop,salamander,xdns,xicmp,realm)",
             ),
             (
                 "masque-warp",
