@@ -2746,6 +2746,9 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         .and_then(|c| c.key_file.clone())
         .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].keyFile required".to_string())?;
     let hs = ss.hysteria_settings.clone().unwrap_or_default();
+    let masq = hs.masquerade.clone().unwrap_or_default();
+    hysteria_server::check_masquerade(&masq)
+        .map_err(|e| format!("main: failed to create server > proxy/hysteria: {e}"))?;
     let users: Vec<hysteria_server::HysteriaUser> = inb
         .settings
         .as_ref()
@@ -2766,7 +2769,7 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         users,
         protocol_mode: true,
         udp_idle: hs.udp_idle_timeout.filter(|v| *v > 0).unwrap_or(60) as u64,
-        masquerade: hs.masquerade.clone().unwrap_or_default(),
+        masquerade: masq,
         cert_file,
         key_file,
     })
