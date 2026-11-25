@@ -1289,7 +1289,18 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     .unwrap_or_default()
             })
             .collect::<Vec<_>>();
-        finalrule::install(finalrule::RuleSet::from_config(&rules), true);
+        // 官方 `getDefaultFinalRule(inbound)` 只在入站 tag 恰好是协议名（或 `shadowsocks*`
+        // 前缀）时才兜底阻断私有地址；tag 是 `vless-in` 这类自定义名字时官方不阻断。
+        // 官方 `session.Inbound.Name` 是各入站实现自己写的协议名（`proxy/*/server.go`
+        // 里的 `inbound.Name = "vless"` 等），不是用户的 tag；`getDefaultFinalRule`
+        // 就按这个协议名决定是否兜底阻断私有地址。
+        let block_private = cfg.inbounds.iter().any(|i| {
+            matches!(
+                finalrule::default_rule_for_tag(&i.protocol),
+                finalrule::DefaultRule::BlockPrivate | finalrule::DefaultRule::BlockAll
+            )
+        });
+        finalrule::install(finalrule::RuleSet::from_config(&rules), block_private);
     }
 
     if cfg.vless_inbound().is_some() || cfg.trojan_inbound().is_some() || cfg.vmess_inbound().is_some() {

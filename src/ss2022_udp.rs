@@ -415,6 +415,13 @@ pub fn serve(listen: String, method: Method, password: String) -> io::Result<()>
             }
             *entry.client.lock().unwrap() = peer;
             entry.last = Instant::now();
+            // 与 legacy ss 一致：每个数据报都复检 finalRules（roadmap 7-g-3）。
+            if let Some((host_ip, _)) = resolve_target(&host, port).await {
+                if let Some(delay) = crate::finalrule::server_gate("udp", port, host_ip) {
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
             let target = format!("{host}:{port}");
             let _ = entry.out.send_to(&payload, target).await;
             // Opportunistic cleanup; sessions outlive the 60s minimum.
@@ -422,6 +429,14 @@ pub fn serve(listen: String, method: Method, password: String) -> io::Result<()>
         }
     });
     Ok(())
+}
+
+async fn resolve_target(host: &str, port: u16) -> Option<(std::net::IpAddr, u16)> {
+    if let Ok(ip) = host.parse() {
+        return Some((ip, port));
+    }
+    let addrs = tokio::net::lookup_host((host, port)).await.ok()?;
+    addrs.into_iter().next().map(|a: SocketAddr| (a.ip(), a.port()))
 }
 
 /// Client side: send one datagram, replies arrive through the channel sink
