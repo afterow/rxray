@@ -258,6 +258,15 @@ pub struct Outbound {
     #[serde(default)]
     pub tag: Option<String>,
     pub protocol: String,
+    /// 官方 `OutboundDetourConfig.SendThrough`：`origin`/`srcip`/IP 字面量/CIDR。
+    #[serde(default, rename = "sendThrough")]
+    pub send_through: Option<String>,
+    /// 官方 `OutboundDetourConfig.TargetStrategy`（白名单校验在 Build 期）。
+    #[serde(default, rename = "targetStrategy")]
+    pub target_strategy: Option<String>,
+    /// 官方 `OutboundDetourConfig.ProxySettings`：26.11.9 已移除，非 nil 直接报错。
+    #[serde(default, rename = "proxySettings")]
+    pub proxy_settings: Option<serde_json::Value>,
     pub settings: Option<OutSettings>,
     #[serde(rename = "streamSettings")]
     pub stream_settings: Option<StreamSettings>,
@@ -324,6 +333,12 @@ pub struct OutSettings {
     /// freedom outbound: final-stage allow/block rules, matched in order.
     #[serde(default, rename = "finalRules")]
     pub final_rules: Option<Vec<FinalRule>>,
+    /// freedom outbound: 已移除的 `ipsBlocked`（Build 期打迁移 warning）。
+    #[serde(default, rename = "ipsBlocked")]
+    pub ips_blocked: Option<serde_json::Value>,
+    /// freedom outbound: `targetStrategy`（优先于 `domainStrategy`）。
+    #[serde(default, rename = "targetStrategy")]
+    pub target_strategy: Option<String>,
     /// `dns` outbound：上游网络（`tcp` / `udp`），缺省跟随来源。
     #[serde(default)]
     pub network: Option<String>,
@@ -333,6 +348,9 @@ pub struct OutSettings {
     /// `dns` outbound：命中即结束会话的查询类型（数字，如 28 = AAAA）。
     #[serde(default, rename = "blockTypes")]
     pub block_types: Option<Vec<i32>>,
+    /// `dns` outbound：新式 `rules`（与 legacy `nonIPQuery`/`blockTypes` 互斥）。
+    #[serde(default, rename = "rules")]
+    pub rules: Option<serde_json::Value>,
     /// `dns` outbound 空闲超时（秒）；官方取 `policy.levels[*].connIdle`
     /// （rxray 已在 9-13 支持 `policy.levels`），这里同时接受扩展键，缺省 300s。
     #[serde(default)]
@@ -449,9 +467,12 @@ impl PortSpec {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct BlackholeResponse {
-    /// `"none"` (close silently) or `"http"` (send an HTTP 403 page).
+    /// `"none"` (close silently) or `"http"` (send an HTTP 403 page) or `"custom"`.
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
+    /// `custom` 响应体：官方 base64 解码，失败报 `failed to decode custom response data: …`。
+    #[serde(default, rename = "customResponseData")]
+    pub custom_response_data: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -502,6 +523,9 @@ pub struct TrojanServer {
     /// shadowsocks outbound: cipher name next to `password`.
     #[serde(default)]
     pub method: Option<String>,
+    /// socks/http outbound 的 `servers[].users`（官方 `SocksRemoteConfig/HTTPRemoteConfig`）。
+    #[serde(default)]
+    pub users: Vec<User>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
