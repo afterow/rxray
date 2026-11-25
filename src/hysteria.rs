@@ -395,14 +395,9 @@ impl std::fmt::Debug for HysteriaOutbound {
 /// h3 的客户端对象必须活到连接结束：`Connection` 一 drop 就会触发关闭，
 /// 表现为「鉴权成功、立刻开流就 connection lost」。这里用 `Box<dyn Any>` 兜住
 /// 具体泛型类型，只负责延长生命周期。
-struct H3KeepAlive {
-    _send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-}
-
 struct Conn {
     _endpoint: quinn::Endpoint,
     conn: quinn::Connection,
-    _h3: Option<Box<H3KeepAlive>>,
     udp_enabled: bool,
     routes: UdpRoutes,
     next_udp: Arc<std::sync::atomic::AtomicU32>,
@@ -482,46 +477,39 @@ impl HysteriaOutbound {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hysteria QUIC 握手超时"))?
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria QUIC: {e}")))?;
+        if std::env::var("RXRAY_QPACK_DUMP").is_ok() {
+            crate::log_line(crate::LogLevel::Warning, &format!("dbg: quic connected to {addr}"));
+        }
 
-        // ---- HTTP/3 鉴权
+        // ---- HTTP/3 鉴权（自研最小客户端，静态表 QPACK；见 `h3_min`）
+        //
+        // 不用 `h3` crate：它把请求头编成动态表引用，rxray 自研的 h3 服务端只解静态表，
+        // 会导致 rxray↔rxray 在 auth 阶段静默失败（KNOWN-DIFF #7）。
         let routes: UdpRoutes = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-        let h3conn_obj = h3_quinn::Connection::new(conn.clone());
-        let (mut driver, mut send_request) = h3::client::new(h3conn_obj)
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria h3: {e}")))?;
-        tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
+        crate::h3_min::handshake(&conn).await?;
         let padding = rand_padding(256, 2048);
-        let req = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(format!("https://{URL_HOST}{URL_PATH}"))
-            .header(HEADER_AUTH, &self.cfg.auth)
-            .header(HEADER_CC_RX, "0")
-            .header(HEADER_PADDING, &padding)
-            .body(())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria request: {e}")))?;
-        let mut stream = send_request
-            .send_request(req)
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria auth send: {e}")))?;
-        let resp = stream
-            .recv_response()
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria auth recv: {e}")))?;
-        if resp.status().as_u16() != STATUS_AUTH_OK {
+        let fields = vec![
+            (":method".to_string(), "POST".to_string()),
+            (":scheme".to_string(), "https".to_string()),
+            (":path".to_string(), URL_PATH.to_string()),
+            (":authority".to_string(), URL_HOST.to_string()),
+            (HEADER_AUTH.to_string(), self.cfg.auth.clone()),
+            (HEADER_CC_RX.to_string(), "0".to_string()),
+            (HEADER_PADDING.to_string(), padding),
+        ];
+        let resp = crate::h3_min::request(&conn, &fields).await?;
+        if resp.status != STATUS_AUTH_OK {
             let _ = conn.close(0x101u32.into(), b"auth failed");
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("hysteria auth failed: status {}", resp.status().as_u16()),
+                format!("hysteria auth failed: status {}", resp.status),
             ));
         }
-
         let udp_enabled = resp
-            .headers()
-            .get(HEADER_UDP)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(HEADER_UDP))
+            .map(|(_, v)| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         if udp_enabled {
             // 整个连接只有一个 datagram 读取方：按 sessionID 分发给各 UDP 会话。
@@ -551,9 +539,6 @@ impl HysteriaOutbound {
         Ok(Conn {
             _endpoint: endpoint,
             conn,
-            _h3: Some(Box::new(H3KeepAlive {
-                _send: send_request,
-            })),
             udp_enabled,
             routes,
             next_udp: Arc::new(std::sync::atomic::AtomicU32::new(1)),
