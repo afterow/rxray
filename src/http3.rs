@@ -260,14 +260,14 @@ where
     Ok(())
 }
 
-fn load_cert(path: &str) -> io::Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn load_cert(path: &str) -> io::Result<Vec<CertificateDer<'static>>> {
     let pem = std::fs::read(path).map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("h3: cert: {e}")))?;
     rustls_pemfile::certs(&mut std::io::Cursor::new(pem))
         .collect::<Result<_, _>>()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: cert parse: {e}")))
 }
 
-fn load_key(path: &str) -> io::Result<PrivateKeyDer<'static>> {
+pub(crate) fn load_key(path: &str) -> io::Result<PrivateKeyDer<'static>> {
     let pem = std::fs::read(path).map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("h3: key: {e}")))?;
     rustls_pemfile::private_key(&mut std::io::Cursor::new(pem))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: key parse: {e}")))?
