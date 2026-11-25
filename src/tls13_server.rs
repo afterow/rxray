@@ -37,6 +37,8 @@ use crate::tls13::{
 pub enum InMaskStep {
     Fragment(crate::fragment_stream::FragConfig),
     Sudoku(std::sync::Arc<crate::sudoku_stream::SudokuStreamCfg>),
+    /// `xmc` 需要一次性握手（MC 登录流程），握手完成后才得到明文流。
+    Xmc(std::sync::Arc<crate::xmc_stream::XmcConfig>),
 }
 
 /// 把 `finalmask.tcp` 链翻成「从内往外」的包装步骤（配置第一项在最外层）。
@@ -56,6 +58,10 @@ pub fn tcp_mask_steps(chain: &[crate::config::MaskEntry]) -> Result<Vec<InMaskSt
                         client: false,
                     },
                 )));
+            }
+            "xmc" => {
+                let cfg = crate::xmc_conf::from_settings(entry.settings.as_ref())?;
+                out.push(InMaskStep::Xmc(std::sync::Arc::new(cfg)));
             }
             _ => {}
         }
@@ -476,6 +482,12 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 Some(cfg.clone()),
             )),
             InMaskStep::Sudoku(cfg) => Box::new(crate::sudoku_stream::SudokuStream::new(stream, cfg)),
+            InMaskStep::Xmc(cfg) => {
+                let conn = crate::xmc_stream::accept(stream, cfg)
+                    .await
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("minecraft finalmask: {e}")))?;
+                Box::new(conn)
+            }
         };
     }
     // ---- record 1: ClientHello (plaintext handshake) ----------------------------
