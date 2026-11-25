@@ -10,6 +10,7 @@ mod configfmt;
 mod confpb;
 mod socks;
 mod sudoku;
+mod sudoku_stream;
 mod quinn_migrate;
 mod finalmask_udp;
 mod tls13;
@@ -93,6 +94,8 @@ enum Transport {
     Hyst(Box<hysteria::HystStream>),
     /// `finalmask.tcp.fragment`：在 TCP/TLS 之下按官方规则分片写入（读侧透传）。
     Frag(Box<fragment_stream::FragStream<Transport>>),
+    /// `finalmask.tcp.sudoku`：TCP 侧的 classic（上行）/ packed（下行）编解码。
+    Sudoku(Box<sudoku_stream::SudokuStream<Transport>>),
 }
 
 impl AsyncRead for Transport {
@@ -108,6 +111,7 @@ impl AsyncRead for Transport {
             Transport::Vmess(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Hyst(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Frag(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Sudoku(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -125,6 +129,7 @@ impl AsyncWrite for Transport {
             Transport::Vmess(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Hyst(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Frag(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Sudoku(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -140,6 +145,7 @@ impl AsyncWrite for Transport {
             Transport::Vmess(s) => Pin::new(s).poll_flush(cx),
             Transport::Hyst(s) => Pin::new(s).poll_flush(cx),
             Transport::Frag(s) => Pin::new(s).poll_flush(cx),
+            Transport::Sudoku(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -155,6 +161,7 @@ impl AsyncWrite for Transport {
             Transport::Vmess(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Hyst(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Frag(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Sudoku(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -767,6 +774,32 @@ fn validate_finalmask(mask_prefix: &str, fm: &config::FinalMaskSettings) -> Resu
     Ok(())
 }
 
+/// 按官方 `NewFinalMask` 的层次包装 TCP 侧 mask 链（出站方向：sudoku 的
+/// classic 用于上行、packed 用于下行）。
+fn wrap_tcp_mask_chain(mut base: Transport, chain: &[config::MaskEntry]) -> Result<Transport, String> {
+    for entry in chain.iter().rev() {
+        match entry.kind.as_str() {
+            "fragment" => {
+                let cfg = fragment_stream::FragConfig::from_settings(entry.settings.as_ref())?;
+                base = Transport::Frag(Box::new(fragment_stream::FragStream::new(base, Some(cfg))));
+            }
+            "sudoku" => {
+                let mask = crate::sudoku::SudokuMask::from_settings(entry.settings.as_ref())?;
+                let cfg = sudoku_stream::SudokuStreamCfg {
+                    tables: mask.tables_cached()?,
+                    padding: mask.padding(),
+                    client: true,
+                };
+                base = Transport::Sudoku(Box::new(sudoku_stream::SudokuStream::new(base, &cfg)));
+            }
+            // filter/header-custom 等不是流包装（配置期已各自校验），其余项由
+            // `validate_mask_chain` 拦住。
+            _ => {}
+        }
+    }
+    Ok(base)
+}
+
 /// 单条 mask 链（tcp 或 udp）的分级校验。
 fn validate_mask_chain(
     mask_prefix: &str,
@@ -804,13 +837,12 @@ fn validate_mask_chain(
             continue;
         }
         if entry.kind == "sudoku" {
-            // 官方 `Sudoku.Build`：只做字段合并，`-test` 期不建表也不校验 ascii/表长。
-            if is_udp {
-                crate::sudoku::SudokuMask::from_settings(entry.settings.as_ref()).map_err(|e| {
-                    format!("{mask_prefix} > infra/conf: failed to build mask with type sudoku > infra/conf: {e}")
-                })?;
-                continue;
-            }
+            // 官方 `Sudoku.Build`：只做字段合并，`-test` 期不建表也不校验 ascii/表长
+            // （tcp 与 udp 共用同一个 Build）。
+            crate::sudoku::SudokuMask::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type sudoku > infra/conf: {e}")
+            })?;
+            continue;
         }
         if entry.kind == "fragment" {
             // 官方 `FragmentMask.Build`：packets/length/delay/lengths/delays/maxSplit 的
@@ -3438,9 +3470,10 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     xhttp: false,
                     xhttp_h2: false,
                     grpc: None,
-                    fragment: fragment_stream::from_mask_chain(
-                        ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
-                    ),
+                    tcp_masks: tls13_server::tcp_mask_steps(
+                    ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+                )
+                .map_err(|e| format!("infra/conf: {e}"))?,
                     alpn: vec!["h2".to_string()],
                 });
                 let pool = std::sync::Arc::new(masque_h2_server::MasquePool::new(&settings.address));
@@ -3753,9 +3786,10 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
             xhttp: false,
             xhttp_h2: false,
             grpc: None,
-            fragment: fragment_stream::from_mask_chain(
-                ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
-            ),
+            tcp_masks: tls13_server::tcp_mask_steps(
+                    ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+                )
+                .map_err(|e| format!("infra/conf: {e}"))?,
             alpn: ss.tls_settings.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
         }))
     } else {
@@ -4122,9 +4156,10 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             ),
             _ => None,
         },
-        fragment: fragment_stream::from_mask_chain(
-            ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
-        ),
+        tcp_masks: tls13_server::tcp_mask_steps(
+                    ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+                )
+                .map_err(|e| format!("infra/conf: {e}"))?,
         alpn: ss.tls_settings.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
     });
 
@@ -5074,14 +5109,13 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
         // `finalmask.tcp.fragment` 作用在 TCP 连接本身（TLS/ws 都在它上层），
         // 与官方 `transport/internet/finalmask` 的 wrap 位置一致。
         let base: Transport = Transport::Tcp(tcp);
-        let frag = fragment_stream::from_mask_chain(
+        // `finalmask.tcp` 的整条链在这里一次性包好：官方 `NewFinalMask` 把配置里的
+        // 第一项当最外层（`slices.Reverse` 后从内到外 wrap），所以从链尾往前包。
+        let base = wrap_tcp_mask_chain(
+            base,
             ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
-        );
-        let base: Transport = if frag.is_some() {
-            Transport::Frag(Box::new(fragment_stream::FragStream::new(base, frag)))
-        } else {
-            base
-        };
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let stream: Transport = match security.as_str() {
             "reality" => {
                 let rs = ss
@@ -7119,12 +7153,12 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
     fn validation_rejects_unimplemented_features_explicitly() {
         let cases = [
             (
-                "finalmask-sudoku",
-                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"tcp":[{"type":"sudoku","settings":{"password":"x"}}]}}}]}"#,
+                "finalmask-xmc",
+                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"tcp":[{"type":"xmc","settings":{"password":"x"}}]}}}]}"#,
                 "infra/conf: failed to build outbound config with tag direct > \
 infra/conf: failed to build stream settings for outbound detour > \
-infra/conf: failed to build mask with type sudoku > \
-finalmask sudoku is not implemented (rxray supports: filter,udphop,salamander)",
+infra/conf: failed to build mask with type xmc > \
+finalmask xmc is not implemented (rxray supports: filter,udphop,salamander)",
             ),
             (
                 "masque-warp",
@@ -7160,6 +7194,14 @@ infra/conf: \"warp\" is not implemented yet",
             err.contains("sudoku must be listed before salamander"),
             "{err}"
         );
+    }
+
+    /// `finalmask.tcp.sudoku`：`-test` 期与官方一样只合并字段，不建表、不校验 ascii。
+    #[test]
+    fn finalmask_sudoku_tcp_is_accepted() {
+        let json = r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"tcp":[{"type":"sudoku","settings":{"password":"sekret-tcp","paddingMin":10,"paddingMax":50}}]}}}]}"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        validate_config(&cfg).expect("tcp sudoku must be accepted at -test");
     }
 
     /// `finalmask.udp.sudoku`：配置期只做字段合并（`-test` 不建表）；链序必须 sudoku 在 salamander 之前。

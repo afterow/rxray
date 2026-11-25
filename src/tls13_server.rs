@@ -32,6 +32,37 @@ use crate::tls13::{
     finished_mac, read_record, write_record, Tls13Stream, TrafficKeys,
 };
 
+/// 入站侧的一条 TCP mask（与出站 `wrap_tcp_mask_chain` 同一套层次规则）。
+#[derive(Clone)]
+pub enum InMaskStep {
+    Fragment(crate::fragment_stream::FragConfig),
+    Sudoku(std::sync::Arc<crate::sudoku_stream::SudokuStreamCfg>),
+}
+
+/// 把 `finalmask.tcp` 链翻成「从内往外」的包装步骤（配置第一项在最外层）。
+pub fn tcp_mask_steps(chain: &[crate::config::MaskEntry]) -> Result<Vec<InMaskStep>, String> {
+    let mut out = Vec::new();
+    for entry in chain.iter().rev() {
+        match entry.kind.as_str() {
+            "fragment" => out.push(InMaskStep::Fragment(
+                crate::fragment_stream::FragConfig::from_settings(entry.settings.as_ref())?,
+            )),
+            "sudoku" => {
+                let mask = crate::sudoku::SudokuMask::from_settings(entry.settings.as_ref())?;
+                out.push(InMaskStep::Sudoku(std::sync::Arc::new(
+                    crate::sudoku_stream::SudokuStreamCfg {
+                        tables: mask.tables_cached()?,
+                        padding: mask.padding(),
+                        client: false,
+                    },
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
 pub struct RealityServerParams {
     pub private_key: StaticSecret,
     pub short_ids: Vec<Vec<u8>>,
@@ -53,8 +84,8 @@ pub struct RealityServerParams {
     pub xhttp_h2: bool,
     /// `network: "grpc"`: gRPC bidirectional stream over HTTP/2.
     pub grpc: Option<String>,
-    /// `streamSettings.finalmask.tcp` 里的 `fragment`（服务端下行分片）。
-    pub fragment: Option<crate::fragment_stream::FragConfig>,
+    /// `streamSettings.finalmask.tcp` 的整条链（配置第一项在最外层）。
+    pub tcp_masks: Vec<InMaskStep>,
     /// `tlsSettings.alpn`: server-side preference list. The negotiated protocol is
     /// the first entry here that the client also offered, which is also what
     /// fallback `alpn` rules are matched against.
@@ -424,13 +455,29 @@ async fn assemble_hello_across_records<R: AsyncRead + Unpin>(
     }
 }
 
+/// 入站链的载体：每包一层就把上一层装箱，层的数量由配置决定。
+pub type MaskedStream = Box<dyn AsyncReadWrite + Send>;
+
+pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
+
 pub async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     params: &RealityServerParams,
 ) -> io::Result<Accepted> {
-    // `finalmask.tcp.fragment`：官方在 TCP 层包一层（`WrapConnServer`），服务端同样是
-    // **写侧分片**（`Splice()` 只在 server 上关掉 splice 优化，Write 逻辑一致）。
-    let mut stream = crate::fragment_stream::FragStream::new(stream, params.fragment.clone());
+    // `finalmask.tcp`：官方在 TCP 层包好整条链（`WrapConnServer`）。服务端的
+    // `fragment` 同样是**写侧分片**（`Splice()` 只关掉 splice 优化，Write 逻辑一致），
+    // `sudoku` 则是 classic 读 / packed 写。
+    let mut stream: MaskedStream = Box::new(stream);
+    for step in params.tcp_masks.iter() {
+        stream = match step {
+            InMaskStep::Fragment(cfg) => Box::new(crate::fragment_stream::FragStream::new(
+                stream,
+                Some(cfg.clone()),
+            )),
+            InMaskStep::Sudoku(cfg) => Box::new(crate::sudoku_stream::SudokuStream::new(stream, cfg)),
+        };
+    }
     // ---- record 1: ClientHello (plaintext handshake) ----------------------------
     // Anything that is not a TLS handshake (e.g. a plain HTTP request from a scanner)
     // is forwarded to `dest` verbatim, so the port keeps its camo behaviour.
@@ -860,7 +907,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
-            fragment: None,
+            tcp_masks: Vec::new(),
         };
         let pubk = h.x25519_share.expect("share");
         let ok = try_reality_auth(&h, &params, pubk).expect("must authenticate");
@@ -882,7 +929,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
-            fragment: None,
+            tcp_masks: Vec::new(),
         };
         assert!(try_reality_auth(&h, &strict, h.x25519_share.expect("share")).is_none(), "wrong static key must fail");
 
@@ -902,7 +949,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
-            fragment: None,
+            tcp_masks: Vec::new(),
         };
         assert!(try_reality_auth(&h, &wrong_sid, h.x25519_share.expect("share")).is_none());
     }
