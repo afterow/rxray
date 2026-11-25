@@ -43,6 +43,7 @@ mod hysteria_proxy;
 mod hysteria_server;
 mod masque;
 mod masque_h2;
+mod fragment_stream;
 mod freedom_fragment;
 mod go_rand;
 mod freedom_noise;
@@ -90,6 +91,8 @@ enum Transport {
     Vmess(Box<vmess_stream::VmessStream>),
     /// hysteria2 传输（QUIC 裸流，首写自带 `0x401` 前缀，对齐官方 `interConn`）。
     Hyst(Box<hysteria::HystStream>),
+    /// `finalmask.tcp.fragment`：在 TCP/TLS 之下按官方规则分片写入（读侧透传）。
+    Frag(Box<fragment_stream::FragStream<Transport>>),
 }
 
 impl AsyncRead for Transport {
@@ -104,6 +107,7 @@ impl AsyncRead for Transport {
             Transport::Mux(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Vmess(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Hyst(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Frag(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -120,6 +124,7 @@ impl AsyncWrite for Transport {
             Transport::Mux(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Vmess(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Hyst(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Frag(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -134,6 +139,7 @@ impl AsyncWrite for Transport {
             Transport::Mux(s) => Pin::new(s).poll_flush(cx),
             Transport::Vmess(s) => Pin::new(s).poll_flush(cx),
             Transport::Hyst(s) => Pin::new(s).poll_flush(cx),
+            Transport::Frag(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -148,6 +154,7 @@ impl AsyncWrite for Transport {
             Transport::Mux(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Vmess(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Hyst(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Frag(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -801,6 +808,16 @@ fn validate_mask_chain(
             if is_udp {
                 crate::sudoku::SudokuMask::from_settings(entry.settings.as_ref()).map_err(|e| {
                     format!("{mask_prefix} > infra/conf: failed to build mask with type sudoku > infra/conf: {e}")
+                })?;
+                continue;
+            }
+        }
+        if entry.kind == "fragment" {
+            // 官方 `FragmentMask.Build`：packets/length/delay/lengths/delays/maxSplit 的
+            // 取值范围校验全部在 Build 期完成（`-test` 就会报）。
+            if !is_udp {
+                fragment_stream::FragConfig::from_settings(entry.settings.as_ref()).map_err(|e| {
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type fragment > infra/conf: {e}")
                 })?;
                 continue;
             }
@@ -3421,6 +3438,9 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     xhttp: false,
                     xhttp_h2: false,
                     grpc: None,
+                    fragment: fragment_stream::from_mask_chain(
+                        ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+                    ),
                     alpn: vec!["h2".to_string()],
                 });
                 let pool = std::sync::Arc::new(masque_h2_server::MasquePool::new(&settings.address));
@@ -3733,6 +3753,9 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
             xhttp: false,
             xhttp_h2: false,
             grpc: None,
+            fragment: fragment_stream::from_mask_chain(
+                ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+            ),
             alpn: ss.tls_settings.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
         }))
     } else {
@@ -4099,6 +4122,9 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             ),
             _ => None,
         },
+        fragment: fragment_stream::from_mask_chain(
+            ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+        ),
         alpn: ss.tls_settings.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
     });
 
@@ -5045,6 +5071,17 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
         Transport::H2(Box::new(s3))
     } else {
         let tcp = tcp.expect("tcp socket for non-h3 transports");
+        // `finalmask.tcp.fragment` 作用在 TCP 连接本身（TLS/ws 都在它上层），
+        // 与官方 `transport/internet/finalmask` 的 wrap 位置一致。
+        let base: Transport = Transport::Tcp(tcp);
+        let frag = fragment_stream::from_mask_chain(
+            ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+        );
+        let base: Transport = if frag.is_some() {
+            Transport::Frag(Box::new(fragment_stream::FragStream::new(base, frag)))
+        } else {
+            base
+        };
         let stream: Transport = match security.as_str() {
             "reality" => {
                 let rs = ss
@@ -5059,7 +5096,7 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 let short_id = hex::decode(rs.short_id.clone().unwrap_or_default()).unwrap_or_default();
                 let tls = tls13::connect(
-                    tcp,
+                    base,
                     &server_name,
                     Some(tls13::RealityClient {
                         server_pub: pubkey,
@@ -5077,12 +5114,12 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
                     None => Default::default(),
                 };
-                let tls = tls13::connect_policy(tcp, &server_name, None, &policy, Vec::new()).await?;
+                let tls = tls13::connect_policy(base, &server_name, None, &policy, Vec::new()).await?;
                 Transport::Tls(tls)
             }
             // 官方把 `""` 与 `"none"` 都当明文：只有私网/回环/私有域名才允许，
             // 配置期已由 `validate_out_protocol` 挡住公网地址。
-            "" | "none" => Transport::Tcp(tcp),
+            "" | "none" => base,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
