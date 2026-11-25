@@ -1,12 +1,11 @@
-//! 最小 HTTP/3 客户端：只用于 hysteria 的 `POST /auth` 请求。
+//! 最小 HTTP/3 客户端：hysteria 的 `POST /auth`，以及 QPACK 动态表验证路径。
 //!
-//! 目的：不依赖 `h3` crate 的完整 QPACK 实现（它会把请求头编成动态表引用，
-//! 而 rxray 自研的 h3 服务端只解静态表）。这里固定走「静态表 / 字面量」编码，
-//! 并在 SETTINGS 中声明 `QPACK_MAX_TABLE_CAPACITY = 0`，因此：
-//! - 官方 `quic-go` 服务端能正常解码（静态表是 RFC 9204 的标准编码）；
-//! - rxray 自研服务端（`hysteria_server`）也能解码，闭合 rxray↔rxray 的 hysteria 数据面。
+//! - `handshake` / `request`：静态表 + 字面量编码，与官方 `quic-go` 客户端同口径
+//!   （`quic-go` 的 QPACK 编码器不做动态表插入，`h3` crate 默认表容量也是 0）；
+//! - `request_dynamic`：按 RFC 9204 动态表编码（encoder 单向流插入表项 + HEADERS 只留
+//!   相对索引），用于验证/排查对端动态表解码（`RXRAY_H3_DYNAMIC_TABLE=1` 触发）。
 //!
-//! 只实现 hysteria auth 需要的最小帧集合：SETTINGS、HEADERS（无 DATA 请求体）。
+//! 帧集合保持最小：SETTINGS、HEADERS（无 DATA 请求体）。
 
 use std::io;
 use std::time::Duration;
@@ -167,6 +166,96 @@ pub async fn request(conn: &Connection, fields: &[(String, String)]) -> io::Resu
             _ => continue,
         }
     }
+    Ok(Response { status, headers })
+}
+
+/// 用 RFC 9204 **动态表** 编码发一条无 body 请求。
+///
+/// 官方客户端（`quic-go`）与 `h3` crate 都只用静态表，这里提供动态表路径用于：
+/// - 验证 rxray 服务端的 QPACK 动态表解码（encoder 单向流插入 + HEADERS 相对索引）；
+/// - 排查对端动态表实现问题（`RXRAY_H3_DYNAMIC_TABLE=1` 时出站会走这条路径）。
+pub async fn request_dynamic(conn: &Connection, fields: &[(String, String)]) -> io::Result<Response> {
+    // 控制流：声明本端解码器能收下的动态表容量（同时也表示允许对端用动态表）。
+    let mut ctl = conn.open_uni().await?;
+    let mut buf = Vec::with_capacity(16);
+    put_varint(&mut buf, STREAM_TYPE_CONTROL);
+    put_varint(&mut buf, FRAME_SETTINGS);
+    let mut payload = Vec::with_capacity(16);
+    put_varint(&mut payload, SETTINGS_QPACK_MAX_TABLE_CAPACITY);
+    put_varint(&mut payload, 4096);
+    put_varint(&mut payload, SETTINGS_MAX_FIELD_SECTION_SIZE);
+    put_varint(&mut payload, 65536);
+    put_varint(&mut buf, payload.len() as u64);
+    buf.extend_from_slice(&payload);
+    ctl.write_all(&buf).await?;
+
+    // 双向请求流：先拿 stream id（QPACK 的 base/引用按流跟踪），再编码。
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3 open stream: {e}")))?;
+    let sid = send.id().index() as u64;
+
+    let hf: Vec<crate::h3_qpack::HeaderField> = fields
+        .iter()
+        .map(|(k, v)| crate::h3_qpack::HeaderField::new(k.to_ascii_lowercase(), v.clone()))
+        .collect();
+    let mut encoder = crate::h3_qpack::Encoder::new(4096, 100);
+    let mut block = Vec::new();
+    let mut ebuf = Vec::new();
+    encoder.encode(sid, &mut block, &mut ebuf, hf.iter()).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("qpack encode: {e}"))
+    })?;
+
+    // encoder 单向流：把「插入表项」指令送过去，HEADERS 里只留相对索引。
+    let mut enc = conn.open_uni().await?;
+    enc.write_all(&[0x02]).await?;
+    // 默认先插表项再发 HEADERS（不会阻塞）。`RXRAY_H3_DYNAMIC_HEADERS_FIRST=1` 时
+    // 故意先发 HEADERS：服务端此时必然拿到 `MissingRefs`，用于验证阻塞/唤醒语义。
+    let headers_first = std::env::var("RXRAY_H3_DYNAMIC_HEADERS_FIRST").is_ok();
+    if headers_first {
+        write_frame(&mut send, FRAME_HEADERS, &block).await?;
+        let _ = send.finish();
+        enc.write_all(&ebuf).await?;
+    } else {
+        enc.write_all(&ebuf).await?;
+        write_frame(&mut send, FRAME_HEADERS, &block).await?;
+        let _ = send.finish();
+    }
+
+    let mut status = 0u16;
+    let mut headers = Vec::new();
+    loop {
+        let (kind, payload) = read_frame(&mut recv).await?;
+        match kind {
+            FRAME_HEADERS => {
+                headers = qpack_decode(&payload);
+                if let Some((_, v)) = headers.iter().find(|(k, _)| k == ":status") {
+                    status = v.parse().unwrap_or(0);
+                }
+                break;
+            }
+            _ => continue,
+        }
+    }
+
+    // 控制流与 encoder 流要保持打开到连接结束；对端开的反馈流读掉即可。
+    let hold = conn.clone();
+    tokio::spawn(async move {
+        let _streams = (ctl, enc);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if hold.close_reason().is_some() { break; }
+                }
+                r = hold.accept_uni() => {
+                    let Ok(mut s) = r else { break };
+                    let mut scratch = [0u8; 256];
+                    while let Ok(Some(_)) = s.read(&mut scratch).await {}
+                }
+            }
+        }
+    });
     Ok(Response { status, headers })
 }
 

@@ -47,6 +47,7 @@ mod masque_h3;
 mod masque_out;
 mod masque_netstack;
 mod stats;
+#[allow(dead_code)]
 mod h3_min;
 mod h3_qpack;
 mod metrics;

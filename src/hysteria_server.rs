@@ -6,7 +6,10 @@
 //!
 //! - 双向流首帧 varint == `0x401` → hysteria TCP 请求（需先鉴权成功）；
 //! - 否则视为 HTTP/3 请求：读 HEADERS 帧，用复制进来的 QPACK 静态解码器解出字段；
-//! - 单向流（control / QPACK encoder/decoder）直接 drain，不做 QPACK 动态表。
+//! - 单向流按流类型分派：control 读掉 SETTINGS，QPACK encoder 流喂给连接级动态表解码器
+//!   （`h3_qpack::Decoder`），decode 反馈写回本端开的 QPACK decoder 流；
+//! - HEADERS 块用连接级 `Decoder::decode_header` 解码，支持 RFC 9204 动态表引用，
+//!   引用尚未插入时按 `MissingRefs` 阻塞等待 encoder 流（不再要求客户端只用静态表）。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -408,6 +411,141 @@ async fn read_frame(r: &mut quinn::RecvStream) -> std::io::Result<(u64, Vec<u8>)
     Ok((kind, payload))
 }
 
+/// 本端声明的 QPACK 动态表容量（与 h3 crate / quic-go 默认一致，4096 字节）。
+pub const QPACK_MAX_TABLE_CAPACITY: usize = 4096;
+/// 本端声明的 `SETTINGS_QPACK_BLOCKED_STREAMS`。
+pub const QPACK_MAX_BLOCKED_STREAMS: usize = 100;
+
+/// 一条 QUIC 连接的 QPACK 解码状态（官方 quic-go 的 `qpack.Decoder` 对应物）。
+///
+/// HTTP/3 的 QPACK 动态表是**连接级**的：客户端把「插入表项」写在 encoder 单向流上，
+/// 随后在 HEADERS 块里按相对索引引用。所以服务端必须按连接维护一份解码器，把 encoder
+/// 流的指令实时吃进去，再用它解 HEADERS；否则只能退回「只解静态表」，与官方行为不符。
+struct QpackCtx {
+    decoder: tokio::sync::Mutex<crate::h3_qpack::Decoder>,
+    /// 本端开出的 QPACK decoder 单向流（`stream type 0x3`），用于回 `InsertCountIncrement`。
+    feedback: tokio::sync::Mutex<Option<quinn::SendStream>>,
+    /// encoder 流插入新表项后唤醒正在阻塞等待的 HEADERS 解码。
+    notify: tokio::sync::Notify,
+}
+
+impl QpackCtx {
+    fn new() -> QpackCtx {
+        QpackCtx {
+            decoder: tokio::sync::Mutex::new(crate::h3_qpack::Decoder::new(
+                QPACK_MAX_TABLE_CAPACITY,
+                QPACK_MAX_BLOCKED_STREAMS,
+            )),
+            feedback: tokio::sync::Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// 解一个 HEADERS 块。遇到 `MissingRefs` 时按 RFC 9204 §2.2.1 阻塞，
+    /// 等 encoder 流把被引用的表项插进来后重试（最多等 10s）。
+    async fn decode(&self, payload: &[u8]) -> Vec<(String, String)> {
+        for _ in 0..400 {
+            let res = {
+                let d = self.decoder.lock().await;
+                d.decode_header(&mut &payload[..])
+            };
+            match res {
+                Ok(dec) => {
+                    if dec.dyn_ref {
+                        crate::log_line(
+                            crate::LogLevel::Debug,
+                            "hysteria: qpack header block used the dynamic table",
+                        );
+                    }
+                    return dec
+                        .fields
+                        .into_iter()
+                        .map(|f| {
+                            (
+                                String::from_utf8_lossy(&f.name).to_string(),
+                                String::from_utf8_lossy(&f.value).to_string(),
+                            )
+                        })
+                        .collect()
+                }
+                Err(crate::h3_qpack::DecoderError::MissingRefs(need)) => {
+                    crate::log_line(
+                        crate::LogLevel::Debug,
+                        &format!("hysteria: qpack blocked, waiting for insert count >= {need}"),
+                    );
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(25),
+                        self.notify.notified(),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    crate::log_line(
+                        crate::LogLevel::Warning,
+                        &format!("hysteria: qpack decode failed: {e:?}"),
+                    );
+                    return Vec::new();
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
+/// 消费客户端的 QPACK encoder 单向流（`stream type 0x2`）。
+///
+/// 指令可能跨 read 边界，这里累积字节并按「已消费位置」推进，剩余部分留给下一轮；
+/// 每有新插入就把 `InsertCountIncrement` 写到本端 decoder 流并唤醒阻塞的 HEADERS。
+async fn serve_qpack_encoder(mut recv: quinn::RecvStream, qpack: Arc<QpackCtx>) {
+    let mut acc: Vec<u8> = Vec::new();
+    loop {
+        let mut buf = [0u8; 4096];
+        match recv.read(&mut buf).await {
+            Ok(Some(0)) => continue,
+            Ok(Some(n)) => {
+                acc.extend_from_slice(&buf[..n]);
+                let mut out = Vec::new();
+                let consumed = {
+                    let mut d = qpack.decoder.lock().await;
+                    let mut cur = std::io::Cursor::new(acc.as_slice());
+                    match d.on_encoder_recv(&mut cur, &mut out) {
+                        Ok(total) => {
+                            crate::log_line(
+                                crate::LogLevel::Debug,
+                                &format!(
+                                    "hysteria: qpack encoder stream consumed {} bytes (table now {total} entries)",
+                                    cur.position()
+                                ),
+                            );
+                            cur.position() as usize
+                        }
+                        Err(e) => {
+                            crate::log_line(
+                                crate::LogLevel::Warning,
+                                &format!("hysteria: qpack encoder stream error: {e:?}"),
+                            );
+                            return;
+                        }
+                    }
+                };
+                acc.drain(..consumed);
+                if !out.is_empty() {
+                    if let Some(fb) = qpack.feedback.lock().await.as_mut() {
+                        let _ = fb.write_all(&out).await;
+                        let _ = fb.flush().await;
+                    }
+                }
+                qpack.notify.notify_one();
+            }
+            _ => {
+                // 流结束：把剩余不完整指令丢掉（对端已关，不会再补齐）。
+                acc.clear();
+                return;
+            }
+        }
+    }
+}
+
 fn qpack_encode(fields: &[(String, String)]) -> Vec<u8> {
     let mut out = Vec::new();
     let hf: Vec<crate::h3_qpack::HeaderField> = fields
@@ -517,6 +655,20 @@ pub async fn serve(
                 }
             };
             let remote = conn.remote_address();
+            let qpack = Arc::new(QpackCtx::new());
+            // 本端作为 QPACK「解码器」要开一条 decoder 单向流（`stream type 0x3`）回反馈。
+            {
+                let d = conn.clone();
+                let qpack = qpack.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut s) = d.open_uni().await {
+                        if s.write_all(&[0x03]).await.is_ok() {
+                            let _ = s.flush().await;
+                            *qpack.feedback.lock().await = Some(s);
+                        }
+                    }
+                });
+            }
             // HTTP/3 服务端必须先开控制流并发送 SETTINGS，`h3` crate 的客户端
             // （rxray 出站）会等这条 SETTINGS 才继续发请求——少了它表现为「QUIC 连上但无任何流」。
             {
@@ -526,11 +678,14 @@ pub async fn serve(
                         let mut head = Vec::with_capacity(8);
                         varint_put(&mut head, 0x0); // stream type: control
                         varint_put(&mut head, 0x4); // frame type: SETTINGS
-                        // SETTINGS payload：QPACK_MAX_TABLE_CAPACITY=0（不允许动态表，
-                        // 自研 QPACK 只解静态表）+ MAX_FIELD_SECTION_SIZE=65536。
-                        let mut payload = Vec::with_capacity(8);
+                        // SETTINGS payload：声明动态表容量与阻塞上限，允许客户端按 RFC 9204
+                        // 使用动态表（与官方 quic-go 服务端一致，不再要求客户端只用静态表）；
+                        // 另加 MAX_FIELD_SECTION_SIZE=65536。
+                        let mut payload = Vec::with_capacity(16);
                         varint_put(&mut payload, 0x1);
-                        varint_put(&mut payload, 0);
+                        varint_put(&mut payload, QPACK_MAX_TABLE_CAPACITY as u64);
+                        varint_put(&mut payload, 0x7);
+                        varint_put(&mut payload, QPACK_MAX_BLOCKED_STREAMS as u64);
                         varint_put(&mut payload, 0x6);
                         varint_put(&mut payload, 65536);
                         varint_put(&mut head, payload.len() as u64);
@@ -538,9 +693,6 @@ pub async fn serve(
                         let _ = s.flush().await;
                         if s.write_all(&head).await.is_ok() {
                             let _ = s.flush().await;
-                            if std::env::var("RXRAY_QPACK_DUMP").is_ok() {
-                                crate::log_line(crate::LogLevel::Warning, "dbg: sent settings");
-                            }
                             // 控制流要保持打开到连接结束。
                             while ctl.close_reason().is_none() {
                                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -550,14 +702,22 @@ pub async fn serve(
                 });
             }
             let state = Arc::new(tokio::sync::Mutex::new(ConnState { auth: false, user: None }));
-            // 单向流（HTTP/3 control / QPACK）：drain 掉，否则流控会卡住客户端。
+            // 单向流按 stream type 分派：control(0x0) 读掉、QPACK encoder(0x2) 喂给动态表
+            // 解码器、其余（含客户端自开的 decoder 流）读掉，避免流控卡住对端。
             let uni = conn.clone();
+            let qpack_uni = qpack.clone();
             tokio::spawn(async move {
-                while let Ok(mut s) = uni.accept_uni().await {
+                while let Ok(mut recv) = uni.accept_uni().await {
+                    let qpack = qpack_uni.clone();
                     tokio::spawn(async move {
+                        let Ok(kind) = read_varint_stream(&mut recv).await else { return };
+                        if kind == 0x2 {
+                            serve_qpack_encoder(recv, qpack).await;
+                            return;
+                        }
                         let mut buf = [0u8; 1024];
                         loop {
-                            match s.read(&mut buf).await {
+                            match recv.read(&mut buf).await {
                                 Ok(Some(0)) => continue,
                                 Ok(Some(_)) => {}
                                 _ => break,
@@ -622,6 +782,7 @@ pub async fn serve(
                 let cfg = cfg.clone();
                 let cb = cb.clone();
                 let state = state.clone();
+                let qpack = qpack.clone();
                 tokio::spawn(async move {
                     let first = match read_varint_stream(&mut recv).await {
                         Ok(v) => v,
@@ -656,7 +817,7 @@ pub async fn serve(
                         return;
                     }
                     let Ok(payload) = read_exact_stream(&mut recv, len as usize).await else { return };
-                    let fields = qpack_decode(&payload);
+                    let fields = qpack.decode(&payload).await;
                     let get = |n: &str| {
                         fields
                             .iter()
@@ -809,6 +970,75 @@ mod tests {
     #[test]
     fn masq_unknown_type_is_404() {
         assert_eq!(masq_response(&masq("nope"), "/").status, 404);
+    }
+
+    /// 服务端 QPACK 必须能解动态表：编码器按 RFC 9204 把表项插进 encoder 流后，
+    /// HEADERS 块里只剩相对索引，解码器要等 encoder 流喂进来才解得开。
+    #[tokio::test]
+    async fn qpack_dynamic_table_roundtrip() {
+        use crate::h3_qpack::HeaderField;
+        let mut enc = crate::h3_qpack::Encoder::new(QPACK_MAX_TABLE_CAPACITY, QPACK_MAX_BLOCKED_STREAMS);
+        let mut block = Vec::new();
+        let mut ebuf = Vec::new();
+        let fields = vec![
+            HeaderField::new(":method".to_string(), "POST".to_string()),
+            HeaderField::new(":path".to_string(), "/auth".to_string()),
+            HeaderField::new("hysteria-auth".to_string(), "sekret".to_string()),
+            HeaderField::new("x-dyn-probe".to_string(), "dyn-value-1".to_string()),
+        ];
+        let required = enc.encode(1, &mut block, &mut ebuf, fields.iter()).unwrap();
+        assert!(required > 0, "有状态编码器应当引用动态表");
+        assert!(enc.total_inserted() > 0);
+
+        // 还没吃 encoder 流：必须报 MissingRefs（阻塞语义），而不是静默解出空。
+        let mut dec =
+            crate::h3_qpack::Decoder::new(QPACK_MAX_TABLE_CAPACITY, QPACK_MAX_BLOCKED_STREAMS);
+        match dec.decode_header(&mut &block[..]) {
+            Err(crate::h3_qpack::DecoderError::MissingRefs(need)) => assert!(need >= required),
+            other => panic!("应当阻塞在 MissingRefs，实际 {:?}", other.map(|d| d.dyn_ref)),
+        }
+        // 喂完 encoder 指令后应当解开，并回一条 InsertCountIncrement 反馈。
+        let mut feedback = Vec::new();
+        dec.on_encoder_recv(&mut &ebuf[..], &mut feedback).unwrap();
+        assert!(!feedback.is_empty(), "有新插入时必须回 InsertCountIncrement");
+        let decoded = dec.decode_header(&mut &block[..]).unwrap();
+        assert!(decoded.dyn_ref);
+        let names: Vec<String> = decoded
+            .fields
+            .iter()
+            .map(|f| String::from_utf8_lossy(&f.name).to_string())
+            .collect();
+        assert!(names.contains(&"hysteria-auth".to_string()));
+        assert!(names.contains(&"x-dyn-probe".to_string()));
+    }
+
+    /// 连接级 `QpackCtx`：encoder 流未到时 HEADERS 解码要挂住，插入到达后立刻放行。
+    #[tokio::test]
+    async fn qpack_ctx_blocks_then_unblocks() {
+        let mut enc = crate::h3_qpack::Encoder::new(QPACK_MAX_TABLE_CAPACITY, QPACK_MAX_BLOCKED_STREAMS);
+        let mut block = Vec::new();
+        let mut ebuf = Vec::new();
+        let f = crate::h3_qpack::HeaderField::new("x-probe".to_string(), "v1".to_string());
+        enc.encode(1, &mut block, &mut ebuf, std::iter::once(&f)).unwrap();
+
+        let ctx = Arc::new(QpackCtx::new());
+        let c2 = ctx.clone();
+        let b2 = block.clone();
+        let task = tokio::spawn(async move { c2.decode(&b2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(!task.is_finished(), "缺 encoder 流时应当阻塞，不能返回空字段");
+
+        {
+            let mut d = ctx.decoder.lock().await;
+            let mut out = Vec::new();
+            d.on_encoder_recv(&mut &ebuf[..], &mut out).unwrap();
+        }
+        ctx.notify.notify_one();
+        let fields = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("notify 后应当立即解开")
+            .unwrap();
+        assert!(fields.iter().any(|(k, v)| k == "x-probe" && v == "v1"));
     }
 }
 

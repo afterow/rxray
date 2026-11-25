@@ -1,6 +1,6 @@
 pub use self::{
-    decoder::{decode_stateless, Decoded, DecoderError},
-    encoder::{encode_stateless, EncoderError},
+    decoder::{decode_stateless, Decoded, Decoder, DecoderError},
+    encoder::{encode_stateless, Encoder, EncoderError},
     field::HeaderField,
 };
 
