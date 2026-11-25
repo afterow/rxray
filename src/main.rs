@@ -1782,11 +1782,20 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     continue;
                 };
                 let password = settings.password.clone().unwrap_or_default();
-                let client_psks: Vec<String> = settings
+                // 官方 `ShadowsocksServerConfig.Email/Level`：单密码形态的账号标识。
+                let ss_email = settings.email.clone().unwrap_or_default();
+                let ss_level = settings.level.unwrap_or(0);
+                // 多用户形态：PSK 与 email/level 一一对应（顺序与 `clients` 一致）。
+                let client_users: Vec<(String, String, u32)> = settings
                     .clients
                     .iter()
-                    .filter_map(|u| u.password.clone())
+                    .filter_map(|u| {
+                        u.password.clone().map(|psk| {
+                            (psk, u.email.clone().unwrap_or_default(), u.level.unwrap_or(0))
+                        })
+                    })
                     .collect();
+                let client_psks: Vec<String> = client_users.iter().map(|u| u.0.clone()).collect();
                 if password.is_empty() {
                     eprintln!("rxray: shadowsocks {listen}: missing settings.password");
                     continue;
@@ -1822,12 +1831,14 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 tasks.push(tokio::spawn(async move {
                     loop {
                         match l.accept().await {
-                            Ok((c, _)) => {
+                            Ok((c, ss_peer)) => {
                                 c.set_nodelay(true).ok();
                                 let ctx = ctx.clone();
                                 let tag = tag.clone();
                                 let password = password.clone();
                                 let client_psks = client_psks.clone();
+                                let client_users = client_users.clone();
+                                let ss_email = ss_email.clone();
                                 tokio::spawn(async move {
                                     let mut io: SsStream<TcpStream> = match method {
                                         SsMethod::Legacy(m) => {
@@ -1846,6 +1857,23 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                                         },
                                     };
                                     let header = io.read_request_header().await;
+                                    // user 统计：单密码形态用 settings.email/level，
+                                    // 多用户形态用 EIH 反查命中的 clients[i]。
+                                    let (email, level) = match &io {
+                                        SsStream::V2022(s) => match s.chosen_user {
+                                            Some(i) => client_users
+                                                .get(i)
+                                                .map(|u| (u.1.clone(), u.2))
+                                                .unwrap_or((ss_email.clone(), ss_level)),
+                                            None => (ss_email.clone(), ss_level),
+                                        },
+                                        SsStream::Legacy(_) => (ss_email.clone(), ss_level),
+                                    };
+                                    let _online = if crate::stats::tracks_online(level) && !email.is_empty() {
+                                        crate::stats::OnlineGuard::new(&email, &ss_peer.to_string())
+                                    } else {
+                                        crate::stats::OnlineGuard::disabled()
+                                    };
                                     match header {
                                         Ok((host, port)) => {
                                             // Server-side parity with vless/vmess/trojan: shadowsocks
@@ -1860,7 +1888,13 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                                                     return;
                                                 }
                                             }
-                                            dispatch_stream(ctx, io, socks::Request { host, port, cmd: 1 }, tag).await;
+                                            dispatch_stream(
+                                                ctx,
+                                                crate::stats::meter(io, email, level),
+                                                socks::Request { host, port, cmd: 1 },
+                                                tag,
+                                            )
+                                            .await;
                                         }
                                         Err(e) => eprintln!("rxray: shadowsocks header: {e}"),
                                     }

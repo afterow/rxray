@@ -176,6 +176,12 @@ pub struct InSettings {
     pub method: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+    /// 官方 `ShadowsocksServerConfig.{Email,Level}`：单密码形态下的账号标识
+    /// （多用户形态取 `clients[i].email/level`）。
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default, rename = "level")]
+    pub level: Option<u32>,
     #[serde(default)]
     pub clients: Vec<User>,
     /// masque 入站的 `users[]`（官方 `Clients` 非空时覆盖 `Users`）。
