@@ -534,9 +534,18 @@ async fn post_h3(
 
 /// 官方 `resolver_doh.go` 的 h3 分支：把 `QuicParams` 映射到 quic-go 的 `quic.Config`。
 /// 这里映射到 quinn 的 `TransportConfig`；`ChromeParrot`/`GSO` 之外的拥塞控制在别处处理。
+/// 官方 DoH h3 的拥塞控制来自同一份 `quicConfig`（`congestion`/`bbrProfile`/
+/// `brutalUp`/`brutalDown`），配置期已由 `quic_cc::plan` 校验过，这里只落到
+/// quinn 的 `congestion_controller_factory`。
+fn h3_cc_plan(quic: &crate::config::QuicParams) -> crate::quic_cc::CcPlan {
+    crate::quic_cc::plan(Some(quic)).unwrap_or_default()
+}
+
 fn h3_transport_config(quic: &crate::config::QuicParams) -> quinn::TransportConfig {
     use quinn::VarInt;
     let mut tc = quinn::TransportConfig::default();
+    let cc = h3_cc_plan(quic);
+    tc.congestion_controller_factory(cc.factory());
     if let Some(v) = quic.init_stream_receive_window.filter(|v| *v > 0) {
         if let Ok(v) = VarInt::from_u64(v) {
             tc.stream_receive_window(v);
@@ -966,6 +975,28 @@ mod tests {
         let retry_at = Arc::new(Mutex::new(Instant::now()));
         let body = post_h3(send, &uri, b"abc", &retry_at).await.unwrap();
         assert_eq!(body, b"abc");
+    }
+
+    #[test]
+    fn h3_congestion_plan_follows_quic_params() {
+        // 官方 h3 与 hysteria 共用同一份 quicConfig，拥塞档位必须一致落到 quinn 工厂。
+        let mk = |v: serde_json::Value| -> crate::config::QuicParams {
+            serde_json::from_value(v).unwrap()
+        };
+        assert_eq!(h3_cc_plan(&mk(serde_json::json!({}))).describe(), "bbr(standard)");
+        assert_eq!(h3_cc_plan(&mk(serde_json::json!({"congestion": "reno"}))).describe(), "reno");
+        assert_eq!(
+            h3_cc_plan(&mk(serde_json::json!({"congestion": "bbr", "bbrProfile": "conservative"})))
+                .describe(),
+            "bbr(conservative)"
+        );
+        assert_eq!(
+            h3_cc_plan(&mk(serde_json::json!({"brutalUp": "50 mbps", "brutalDown": "20 mbps"})))
+                .describe(),
+            "brutal(2621440 B/s)"
+        );
+        // 非法档位在配置期已拒（`quic_cc::plan` 返回 Err），这里退默认档而不是 panic。
+        assert_eq!(h3_cc_plan(&mk(serde_json::json!({"congestion": "nope"}))).describe(), "bbr(standard)");
     }
 
     #[tokio::test]
