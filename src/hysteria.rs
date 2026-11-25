@@ -559,7 +559,7 @@ impl HysteriaOutbound {
             id,
             addr: addr.to_string(),
             rx,
-            packet_id: 0,
+            df: Defragger::default(),
             routes: {
                 let slot = self.inner.lock().await;
                 slot.as_ref().map(|c| Arc::clone(&c.routes)).unwrap()
@@ -580,30 +580,116 @@ pub struct HystUdp {
     id: u32,
     addr: String,
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    packet_id: u16,
+    df: Defragger,
     routes: UdpRoutes,
 }
 
-/// 单个 datagram 的最大载荷（官方 `MaxDatagramFrameSize = 1200`，扣掉头部）。
-const MAX_UDP_PAYLOAD: usize = 1150;
+/// 官方 `hysteria.MaxDatagramFrameSize`：单个 QUIC datagram 的帧上限。
+const MAX_DATAGRAM_FRAME_SIZE: usize = 1200;
+
+/// 官方 `proxy/hysteria.Defragger`：同一时刻只保留一个 PacketID 的分片状态；
+/// 新 PacketID / FragCount 变化即丢弃旧状态，重复 FragID 忽略，到齐后按序拼装。
+#[derive(Debug, Default)]
+pub struct Defragger {
+    pkt_id: u16,
+    frags: Vec<Option<(String, Vec<u8>)>>,
+    count: u8,
+    size: usize,
+}
+
+impl Defragger {
+    /// 喂入一条消息；返回 `Some` 表示这一包已经完整（不分片消息原样返回）。
+    pub fn feed(&mut self, pkt_id: u16, frag_id: u8, frag_count: u8, addr: String, data: Vec<u8>) -> Option<(String, Vec<u8>)> {
+        if frag_count <= 1 {
+            return Some((addr, data));
+        }
+        if frag_id >= frag_count {
+            return None;
+        }
+        let fcount = frag_count as usize;
+        if pkt_id != self.pkt_id || fcount != self.frags.len() {
+            self.pkt_id = pkt_id;
+            self.frags = (0..fcount).map(|_| None).collect();
+            self.frags[frag_id as usize] = Some((addr, data));
+            self.count = 1;
+            self.size = 0;
+            for slot in &self.frags {
+                if let Some((_, d)) = slot {
+                    self.size += d.len();
+                }
+            }
+        } else if self.frags[frag_id as usize].is_none() {
+            self.frags[frag_id as usize] = Some((addr, data));
+            self.count += 1;
+            self.size = self.frags.iter().flatten().map(|(_, d)| d.len()).sum();
+            if self.count as usize == self.frags.len() {
+                let mut out = Vec::with_capacity(self.size);
+                let mut addr_out = String::new();
+                for slot in &self.frags {
+                    if let Some((a, d)) = slot {
+                        addr_out = a.clone();
+                        out.extend_from_slice(d);
+                    }
+                }
+                self.frags.clear();
+                self.count = 0;
+                self.size = 0;
+                self.pkt_id = 0;
+                return Some((addr_out, out));
+            }
+        }
+        None
+    }
+}
 
 impl HystUdp {
-    pub async fn send(&mut self, data: &[u8]) -> io::Result<()> {
-        if data.len() > MAX_UDP_PAYLOAD {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "hysteria UDP 载荷超过 1150 字节"));
-        }
+    fn header_size(&self) -> usize {
+        // sessionID(4) + packetID(2) + fragID(1) + fragCount(1) + varint(addrLen) + addr
+        4 + 4 + varint_len(self.addr.len() as u64) + self.addr.len()
+    }
+
+    fn build(&self, packet_id: u16, frag_id: u8, frag_count: u8, data: &[u8]) -> Vec<u8> {
         let mut msg = Vec::with_capacity(data.len() + self.addr.len() + 16);
         msg.extend_from_slice(&self.id.to_be_bytes());
-        msg.extend_from_slice(&self.packet_id.to_be_bytes());
-        msg.push(0); // FragID
-        msg.push(1); // FragCount
+        msg.extend_from_slice(&packet_id.to_be_bytes());
+        msg.push(frag_id);
+        msg.push(frag_count);
         varint_put(&mut msg, self.addr.len() as u64);
         msg.extend_from_slice(self.addr.as_bytes());
         msg.extend_from_slice(data);
-        self.packet_id = self.packet_id.wrapping_add(1);
+        msg
+    }
+
+    fn send_raw(&self, msg: Vec<u8>) -> io::Result<()> {
         self.conn
             .send_datagram(Bytes::from(msg))
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria datagram: {e}")))
+    }
+
+    /// 官方 `UDPWriter.WriteMultiBuffer`：先按不分片发；遇到 datagram 超限再用
+    /// `FragUDPMessage` 的切片规则重发（PacketID 随机非零，FragID 0..n-1）。
+    pub async fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        match self.send_raw(self.build(0, 0, 1, data)) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.to_string().contains("too large") => {}
+            Err(e) => return Err(e),
+        }
+        let max_payload = MAX_DATAGRAM_FRAME_SIZE.saturating_sub(self.header_size());
+        if max_payload == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "hysteria UDP 头超过帧上限"));
+        }
+        let frag_count = data.len().div_ceil(max_payload);
+        if frag_count > u8::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "hysteria UDP 分片过多"));
+        }
+        let packet_id = {
+            use rand::Rng;
+            rand::thread_rng().gen_range(1..=u16::MAX)
+        };
+        for (i, chunk) in data.chunks(max_payload).enumerate() {
+            self.send_raw(self.build(packet_id, i as u8, frag_count as u8, chunk))?;
+        }
+        Ok(())
     }
 
     pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
@@ -620,11 +706,10 @@ impl HystUdp {
             let Some((packet_id, frag_id, frag_count, addr, data)) = decode_udp_message(&raw) else {
                 continue;
             };
-            let _ = packet_id;
-            if frag_count != 1 || frag_id != 0 {
-                // 分片重组未实现：单包 >1150 的载荷官方也少见，先只认不分片的消息。
+            // 官方 `UDPReader`：先 `ParseUDPMessage`，再 `Defragger.Feed`；不完整的包丢弃。
+            let Some((addr, data)) = self.df.feed(packet_id, frag_id, frag_count, addr, data) else {
                 continue;
-            }
+            };
             if addr != self.addr {
                 continue;
             }
@@ -714,6 +799,54 @@ impl AsyncWrite for HystStream {
 
 /// h3 用到的 `Bytes` 载荷类型（保持签名显式，便于后续 UDP datagram 复用）。
 pub type Payload = Bytes;
+
+#[cfg(test)]
+mod defrag_tests {
+    use super::*;
+
+    #[test]
+    fn unfragmented_passes_through() {
+        let mut d = Defragger::default();
+        let (addr, data) = d.feed(0, 0, 1, "1.2.3.4:53".into(), b"one".to_vec()).unwrap();
+        assert_eq!(addr, "1.2.3.4:53");
+        assert_eq!(data, b"one".to_vec());
+    }
+
+    #[test]
+    fn out_of_order_fragments_assemble() {
+        let mut d = Defragger::default();
+        assert!(d.feed(7, 1, 2, "a:1".into(), b"world".to_vec()).is_none());
+        let (addr, data) = d.feed(7, 0, 2, "a:1".into(), b"hello ".to_vec()).unwrap();
+        assert_eq!(addr, "a:1");
+        assert_eq!(data, b"hello world".to_vec());
+    }
+
+    #[test]
+    fn duplicate_fragment_is_ignored() {
+        let mut d = Defragger::default();
+        assert!(d.feed(8, 0, 3, "a:1".into(), b"aa".to_vec()).is_none());
+        // 同一个 FragID 再来一次不算收齐
+        assert!(d.feed(8, 0, 3, "a:1".into(), b"aa".to_vec()).is_none());
+        assert!(d.feed(8, 1, 3, "a:1".into(), b"bb".to_vec()).is_none());
+        let (_, data) = d.feed(8, 2, 3, "a:1".into(), b"cc".to_vec()).unwrap();
+        assert_eq!(data, b"aabbcc".to_vec());
+    }
+
+    #[test]
+    fn new_packet_id_discards_state() {
+        let mut d = Defragger::default();
+        assert!(d.feed(9, 0, 2, "a:1".into(), b"aa".to_vec()).is_none());
+        // 换了 PacketID，旧状态丢弃；剩下一片不完整
+        assert!(d.feed(10, 1, 2, "a:1".into(), b"bb".to_vec()).is_none());
+        assert!(d.feed(10, 0, 2, "a:1".into(), b"aa".to_vec()).is_some());
+    }
+
+    #[test]
+    fn bad_frag_id_is_dropped() {
+        let mut d = Defragger::default();
+        assert!(d.feed(11, 3, 2, "a:1".into(), b"aa".to_vec()).is_none());
+    }
+}
 
 #[cfg(test)]
 mod tests {
