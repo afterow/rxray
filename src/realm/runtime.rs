@@ -5,7 +5,8 @@
 //! `AsyncUdpSocket`，所以改成「一个 reader task 独占底层 socket + mpsc 把数据递给 quinn」：
 //! reader 负责把 STUN 应答、打洞包挑出来，剩下的原样交给上层。
 //!
-//! 不支持项（见 KNOWN-DIFF）：`realm`（https 信令）、`portMapping`（UPnP/NAT-PMP）。
+//! `portMapping`（批次 54）：NAT-PMP 分支已落地，映射到的外网地址会像官方 `insertAddr`
+//! 那样插进 `locals`；UPnP-IGD 的 SSDP 发现仍未做（见 KNOWN-DIFF #39）。
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -19,6 +20,7 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::sync::{mpsc, Mutex};
 
 use super::config::RealmCfg;
+use super::portmap::{PortMapCfg, PortMapper};
 use super::punch::{PunchMetadata, PunchPacket, PunchPacketType};
 use super::signal::SignalClient;
 use super::stun::{self, Family};
@@ -352,6 +354,76 @@ fn check_scheme(cfg: &RealmCfg) -> io::Result<()> {
     }
 }
 
+
+/// 官方 `NewPortMapper` + `portMapLoop`：`portMapping.enabled` 时建映射、把外网地址
+/// 插进 locals，并按 `Lifetime/2` 续期；任何一步失败都只记日志、不阻断 realm 建连。
+async fn start_port_mapping(
+    cfg: &RealmCfg,
+    local: SocketAddr,
+) -> Option<Arc<Mutex<PortMapper>>> {
+    let pm = cfg.port_mapping.as_ref().filter(|p| p.enabled)?;
+    let port = local.port();
+    let start = Instant::now();
+    let pm_cfg = match PortMapCfg::from_secs(pm.timeout, pm.lifetime) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("rxray: [realm] [port mapping] [{port}] init failed after {:?}: {e}", start.elapsed());
+            return None;
+        }
+    };
+    let mapper = match PortMapper::new(pm_cfg, port).await {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("rxray: [realm] [port mapping] [{port}] init failed after {:?}: {e}", start.elapsed());
+            return None;
+        }
+    };
+    eprintln!(
+        "rxray: [realm] [port mapping] [{port}] gateway {}, external {}",
+        mapper.gateway_type(),
+        mapper.external_addr().map(|a| a.to_string()).unwrap_or_default()
+    );
+    eprintln!("rxray: [realm] [port mapping] [{port}] init success with {:?}", start.elapsed());
+    let mapper = Arc::new(Mutex::new(mapper));
+    let renew = mapper.clone();
+    tokio::spawn(async move {
+        let interval = renew.lock().await.lifetime() / 2;
+        let mut failing = false;
+        loop {
+            tokio::time::sleep(interval).await;
+            let mut m = renew.lock().await;
+            match m.renew().await {
+                Ok((changed, addr)) => {
+                    if failing {
+                        eprintln!("rxray: [realm] [port mapping] [{}] recovered", m.internal_port());
+                        failing = false;
+                    }
+                    eprintln!(
+                        "rxray: [realm] [port mapping] [{}] external {}, changed {}",
+                        m.internal_port(),
+                        addr,
+                        changed
+                    );
+                }
+                Err(e) => {
+                    // 官方 `renewal failed` 只记错误链，下一轮继续尝试。
+                    eprintln!("rxray: [realm] [port mapping] [{}] renewal failed: {e}", m.internal_port());
+                    failing = true;
+                }
+            }
+        }
+    });
+    Some(mapper)
+}
+
+/// 官方 `insertAddr(results, mapper.ExternalAddr())`。
+async fn insert_mapped_addr(locals: &mut Vec<SocketAddr>, mapper: Option<&Arc<Mutex<PortMapper>>>) {
+    if let Some(m) = mapper {
+        let ext = m.lock().await.external_addr();
+        stun::insert_addr(locals, ext);
+    }
+}
+
 /// 官方 `NewConnClient`：STUN 发现 → 信令 `connect` → 打洞。
 pub async fn new_client(cfg: &RealmCfg, inner: Arc<dyn AsyncUdpSocket>) -> io::Result<Arc<RealmSocket>> {
     check_scheme(cfg)?;
@@ -362,7 +434,9 @@ pub async fn new_client(cfg: &RealmCfg, inner: Arc<dyn AsyncUdpSocket>) -> io::R
     let ctrl_reader = ctrl.clone();
     tokio::spawn(async move { reader_loop(reader, ctrl_reader).await });
 
-    let locals = discover(&inner, &ctrl, &mut stun_rx, local.ip(), &cfg.stun_servers, family).await;
+    let mapper = start_port_mapping(cfg, local).await;
+    let mut locals = discover(&inner, &ctrl, &mut stun_rx, local.ip(), &cfg.stun_servers, family).await;
+    insert_mapped_addr(&mut locals, mapper.as_ref()).await;
     if locals.is_empty() {
         return Err(io_err("empty locals"));
     }
@@ -446,11 +520,13 @@ async fn server_run(
 ) -> io::Result<()> {
     let sig = SignalClient::new(cfg);
     let cache = Mutex::new(LocalsCache { value: Vec::new(), last: None });
+    let mapper = start_port_mapping(cfg, local).await;
     let family = Family::from_ip_mode(&cfg.ip_mode);
     let mut backoff = Duration::from_secs(1);
 
     loop {
-        let locals = get_locals(inner, ctrl, &mut stun_rx, &cache, cfg, local.ip(), false).await;
+        let mut locals = get_locals(inner, ctrl, &mut stun_rx, &cache, cfg, local.ip(), false).await;
+        insert_mapped_addr(&mut locals, mapper.as_ref()).await;
         let reg = sig.register(&cfg.id, &stun::addr_port_strings(&locals)).await;
         let (sid, ttl) = match reg {
             Ok(v) => {
