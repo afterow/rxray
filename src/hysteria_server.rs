@@ -1311,7 +1311,15 @@ mod e2e_tests {
             "hysteria server did not bind {addr}"
         );
 
-        let tls = crate::hysteria::client_tls("example.com", true, &[], None).unwrap();
+        // allowInsecure 已按官方删除，这里改用 pcs 锁叶证书。
+        use sha2::Digest as _;
+        let pin: [u8; 32] = sha2::Sha256::digest(cert.cert.der()).into();
+        let policy = crate::peer_verify::TlsClientPolicy {
+            pcs: vec![pin],
+            vcn: Vec::new(),
+            server_name: "example.com".to_string(),
+        };
+        let tls = crate::hysteria::client_tls("example.com", &policy, &[]).unwrap();
         let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
         let mut tr = quinn::TransportConfig::default();

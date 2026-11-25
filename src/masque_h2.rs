@@ -42,15 +42,20 @@ impl MasqueH2 {
         let tcp = tokio::net::TcpStream::connect(&dest).await?;
         tcp.set_nodelay(true).ok();
         let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
-        let tls = crate::tls13::connect_with_alpn(
-            tcp,
-            &sni,
-            None,
-            s.pin,
-            s.allow_self_signed,
-            vec!["h2".to_string()],
-        )
-        .await?;
+        let tls = if s.policy.is_empty() {
+            crate::tls13::connect_with_alpn(
+                tcp,
+                &sni,
+                None,
+                s.pin,
+                s.allow_self_signed,
+                vec!["h2".to_string()],
+            )
+            .await?
+        } else {
+            crate::tls13::connect_with_alpn_policy(tcp, &sni, None, &s.policy, vec!["h2".to_string()])
+                .await?
+        };
         if let Some(p) = tls.alpn() {
             if p != "h2" {
                 return Err(io::Error::other(format!("the server negotiated {p:?} instead of h2")));

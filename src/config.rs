@@ -912,6 +912,9 @@ pub struct TlsSettings {
     pub alpn: Vec<String>,
     #[serde(rename = "pinnedPeerCertSha256", default)]
     pub pinned_peer_cert_sha256: Option<String>,
+    /// 官方 `verifyPeerCertByName`（vcn）：逗号分隔的证书名列表。
+    #[serde(rename = "verifyPeerCertByName", default)]
+    pub verify_peer_cert_by_name: Option<String>,
     #[serde(default)]
     pub certificates: Vec<TlsCertificate>,
 }

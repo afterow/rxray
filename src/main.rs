@@ -44,6 +44,7 @@ mod masque_h2;
 mod masque_fragment;
 mod masque_h2_server;
 mod masque_h3;
+mod peer_verify;
 mod quic_cc;
 mod masque_out;
 mod masque_netstack;
@@ -936,6 +937,12 @@ documentation before removal."
      -> Result<(), String> {
         if let Some(fm) = ss.finalmask.as_ref() {
             validate_finalmask(mask_prefix, fm)?;
+        }
+        // 官方 TLSConfig.Build：allowInsecure 已删除、pcs/vcn 在这里解析。
+        if let Some(ts) = ss.tls_settings.as_ref() {
+            crate::peer_verify::TlsClientPolicy::from_settings(ts, None).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: Failed to build TLS config. > {e}")
+            })?;
         }
         if let Some(hy) = ss.hysteria_settings.as_ref() {
             hy.validate().map_err(|e| {
@@ -3502,7 +3509,14 @@ async fn dial_h2_conn(server: &str, ss: &StreamSettings) -> io::Result<std::sync
                 .await?,
             )
         }
-        "tls" => Transport::Tls(tls13::connect(tcp, &server_name, None).await?),
+        "tls" => {
+            let policy = match ss.tls_settings.as_ref() {
+                Some(t) => crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                None => Default::default(),
+            };
+            Transport::Tls(tls13::connect_policy(tcp, &server_name, None, &policy, Vec::new()).await?)
+        }
         "" => Transport::Tcp(tcp),
         other => {
             return Err(io::Error::new(
@@ -3705,17 +3719,22 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
         let (host, port) = split_host_port(server)?;
         let hy = ss.hysteria_settings.as_ref();
         let tls = ss.tls_settings.as_ref();
+        let server_name = tls
+            .and_then(|t| t.server_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| host.to_string());
+        let policy = match tls {
+            Some(t) => crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            None => Default::default(),
+        };
         let cfg = hysteria::HysteriaSettings {
             address: host.to_string(),
             port,
             auth: hy.and_then(|h| h.auth.clone()).unwrap_or_default(),
-            server_name: tls
-                .and_then(|t| t.server_name.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| host.to_string()),
-            allow_insecure: tls.and_then(|t| t.allow_insecure).unwrap_or(false),
+            server_name,
             alpn: tls.map(|t| t.alpn.clone()).unwrap_or_default(),
-            pinned: tls.and_then(|t| t.pinned_peer_cert_sha256.clone()),
+            policy,
             cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("finalmask.quicParams: {e}")))?,
             udp_hop: ss
@@ -3832,13 +3851,13 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
             }
             "tls" => {
                 // Plain TLS 1.3 (no REALITY), same as official `security: "tls"`.
-                let tls_cfg = ss.tls_settings.as_ref();
-                let insecure = tls_cfg.and_then(|t| t.allow_insecure).unwrap_or(false);
-                let pin = tls_cfg
-                    .and_then(|t| t.pinned_peer_cert_sha256.as_deref())
-                    .and_then(|h| hex::decode(h).ok())
-                    .and_then(|v| <[u8; 32]>::try_from(v).ok());
-                let tls = tls13::connect_insecure(tcp, &server_name, None, pin, insecure).await?;
+                // 证书校验统一走 pcs/vcn（官方 26.11.9 已删除 allowInsecure）。
+                let policy = match ss.tls_settings.as_ref() {
+                    Some(t) => crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                    None => Default::default(),
+                };
+                let tls = tls13::connect_policy(tcp, &server_name, None, &policy, Vec::new()).await?;
                 Transport::Tls(tls)
             }
             "" => Transport::Tcp(tcp),

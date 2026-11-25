@@ -507,6 +507,8 @@ pub struct MasqueClientSettings {
     pub allow_self_signed: bool,
     /// `tlsSettings.pinnedPeerCertSha256`（hex，可带冒号）。
     pub pin: Option<[u8; 32]>,
+    /// `tlsSettings` 的 pcs/vcn 校验策略；非空时优先于 `allowSelfSigned`。
+    pub policy: crate::peer_verify::TlsClientPolicy,
 }
 
 /// 官方 path 模板只允许 `{target}` / `{ipproto}` 两个变量，其余花括号直接报错。
@@ -561,12 +563,15 @@ impl MasqueClientSettings {
                 if let Some(p) = ts.pinned_peer_cert_sha256.as_ref() {
                     out.pin = Some(parse_pin_hex(p)?);
                 }
+                out.policy =
+                    crate::peer_verify::TlsClientPolicy::from_settings(ts, out.sni.as_deref())
+                        .map_err(|e| format!("{e}"))?;
             }
             if let Some(ms) = st.masque_settings.as_ref() {
                 if let Some(v) = ms.allow_self_signed {
                     out.allow_self_signed = v;
                     // 关闭自签名放行时，必须能和某个 pin 对上，否则握手阶段必然失败。
-                    if !v && out.pin.is_none() {
+                    if !v && out.policy.is_empty() {
                         return Err(
                             "\"allowSelfSigned\" is false but no pinnedPeerCertSha256 is set"
                                 .to_string(),
@@ -952,6 +957,7 @@ mod tests {
             allow_insecure: None,
             alpn: vec![],
             pinned_peer_cert_sha256: Some(pin),
+            verify_peer_cert_by_name: None,
             certificates: vec![],
         };
         let ms = MasqueStreamSettings { allow_self_signed: Some(false), ..Default::default() };
@@ -968,6 +974,7 @@ mod tests {
             allow_insecure: None,
             alpn: vec![],
             pinned_peer_cert_sha256: Some("zz".into()),
+            verify_peer_cert_by_name: None,
             certificates: vec![],
         };
         let o = OutSettings {

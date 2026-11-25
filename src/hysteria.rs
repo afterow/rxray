@@ -286,23 +286,25 @@ impl ServerCertVerifier for PinnedCert {
     }
 }
 
-pub(crate) fn client_tls(server_name: &str, allow_insecure: bool, alpn: &[String], pinned: Option<&str>) -> io::Result<rustls::ClientConfig> {
+pub(crate) fn client_tls(
+    server_name: &str,
+    policy: &crate::peer_verify::TlsClientPolicy,
+    alpn: &[String],
+) -> io::Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria tls: {e}")))?
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
-    if let Some(hex_str) = pinned.map(str::trim).filter(|s| !s.is_empty()) {
-        let raw = hex::decode(hex_str)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria: pinnedPeerCertSha256: {e}")))?;
-        let hashes = vec![<[u8; 32]>::try_from(raw.as_slice())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "hysteria: pinnedPeerCertSha256 长度不是 32 字节"))?];
+    if !policy.is_empty() {
+        // 官方 pcs/vcn：命中叶证书即放行，命中链上证书当锚点，vcn 逐名校验。
+        let mut p = policy.clone();
+        if p.server_name.is_empty() {
+            p.server_name = server_name.to_string();
+        }
         cfg.dangerous()
-            .set_certificate_verifier(Arc::new(PinnedCert { provider, hashes }));
-    } else if allow_insecure {
-        cfg.dangerous()
-            .set_certificate_verifier(Arc::new(AnyCert(provider)));
+            .set_certificate_verifier(p.verifier(provider));
     }
     // 否则按官方语义用系统 CA（rustls 空根等价于「无信任锚」，运行期握手报 unknown issuer）。
     let _ = server_name;
@@ -325,10 +327,9 @@ pub struct HysteriaSettings {
     pub port: u16,
     pub auth: String,
     pub server_name: String,
-    pub allow_insecure: bool,
     pub alpn: Vec<String>,
-    /// `tlsSettings.pinnedPeerCertSha256`（hex）。
-    pub pinned: Option<String>,
+    /// `tlsSettings` 的 pcs/vcn 校验策略。
+    pub policy: crate::peer_verify::TlsClientPolicy,
     /// `finalmask.udp.udphop`：非空时 QUIC 层走可迁移 socket。
     pub udp_hop: Option<crate::quinn_migrate::UdpHopSettings>,
     /// `finalmask.quicParams` 落成的 quinn 控制器计划。
@@ -360,9 +361,11 @@ impl HysteriaSettings {
             .and_then(|t| t.server_name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| address.clone());
-        let allow_insecure = tls.and_then(|t| t.allow_insecure).unwrap_or(false);
+        let policy = match tls {
+            Some(t) => crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))?,
+            None => crate::peer_verify::TlsClientPolicy::default(),
+        };
         let alpn = tls.map(|t| t.alpn.clone()).unwrap_or_default();
-        let pinned = tls.and_then(|t| t.pinned_peer_cert_sha256.clone());
         let udp_hop = ss
             .and_then(|s| s.finalmask.as_ref())
             .and_then(|fm| crate::quinn_migrate::from_mask_chain(&fm.udp).ok().flatten());
@@ -377,9 +380,8 @@ impl HysteriaSettings {
             port,
             auth,
             server_name,
-            allow_insecure,
             alpn,
-            pinned,
+            policy,
             udp_hop,
             cc,
         })
@@ -420,7 +422,7 @@ type UdpRoutes = Arc<tokio::sync::Mutex<std::collections::HashMap<u32, tokio::sy
 impl HysteriaOutbound {
     pub fn new(cfg: HysteriaSettings) -> Result<Arc<Self>, String> {
         // TLS 参数在建期就校验（照官方 Build 期语义），真正握手留到首包。
-        client_tls(&cfg.server_name, cfg.allow_insecure, &cfg.alpn, cfg.pinned.as_deref()).map_err(|e| e.to_string())?;
+        client_tls(&cfg.server_name, &cfg.policy, &cfg.alpn).map_err(|e| e.to_string())?;
         Ok(Arc::new(HysteriaOutbound {
             cfg,
             inner: tokio::sync::Mutex::new(None),
@@ -468,7 +470,7 @@ impl HysteriaOutbound {
             }
             None => quinn::Endpoint::client("0.0.0.0:0".parse().unwrap())?,
         };
-        let tls = client_tls(&self.cfg.server_name, self.cfg.allow_insecure, &self.cfg.alpn, self.cfg.pinned.as_deref())?;
+        let tls = client_tls(&self.cfg.server_name, &self.cfg.policy, &self.cfg.alpn)?;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria quic tls: {e}")))?;
         let mut transport = quinn::TransportConfig::default();
