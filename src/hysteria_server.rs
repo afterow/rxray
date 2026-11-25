@@ -377,15 +377,22 @@ async fn read_exact_stream(r: &mut quinn::RecvStream, n: usize) -> std::io::Resu
     if n == 0 {
         return Ok(Vec::new());
     }
-    let buf = r
-        .read_to_end(n)
-        .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("stream read: {e}")))?;
-    if buf.len() != n {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            format!("expected {n} bytes, got {}", buf.len()),
-        ));
+    // 逐块读到恰好 `n` 字节就返回：不能用 `read_to_end`，它会一直等到对端关闭
+    // 发送方向，遇到「对端还在等响应」的客户端就死锁。
+    let mut buf = vec![0u8; n];
+    let mut got = 0usize;
+    while got < n {
+        let k = r
+            .read(&mut buf[got..])
+            .await
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("stream read: {e}")))?;
+        let Some(k) = k else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("expected {n} bytes, got {got}"),
+            ));
+        };
+        got += k;
     }
     Ok(buf)
 }
@@ -485,6 +492,7 @@ pub async fn serve(
     let mut transport = quinn::TransportConfig::default();
     // 官方 `MaxDatagramFrameSize: 1200` + `EnableDatagrams: true`。
     transport.max_concurrent_bidi_streams(1024u32.into());
+    transport.max_concurrent_uni_streams(1024u32.into());
     // 官方 `MaxDatagramFrameSize: 1200` + `EnableDatagrams: true`。datagram 只有在
     // 客户端收到 `Hysteria-UDP: true` 后才会使用，开启协商本身不影响 vless-over-hysteria。
     transport.datagram_receive_buffer_size(Some(1024 * 1024));
@@ -509,6 +517,38 @@ pub async fn serve(
                 }
             };
             let remote = conn.remote_address();
+            // HTTP/3 服务端必须先开控制流并发送 SETTINGS，`h3` crate 的客户端
+            // （rxray 出站）会等这条 SETTINGS 才继续发请求——少了它表现为「QUIC 连上但无任何流」。
+            {
+                let ctl = conn.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut s) = ctl.open_uni().await {
+                        let mut head = Vec::with_capacity(8);
+                        varint_put(&mut head, 0x0); // stream type: control
+                        varint_put(&mut head, 0x4); // frame type: SETTINGS
+                        // SETTINGS payload：QPACK_MAX_TABLE_CAPACITY=0（不允许动态表，
+                        // 自研 QPACK 只解静态表）+ MAX_FIELD_SECTION_SIZE=65536。
+                        let mut payload = Vec::with_capacity(8);
+                        varint_put(&mut payload, 0x1);
+                        varint_put(&mut payload, 0);
+                        varint_put(&mut payload, 0x6);
+                        varint_put(&mut payload, 65536);
+                        varint_put(&mut head, payload.len() as u64);
+                        head.extend_from_slice(&payload);
+                        let _ = s.flush().await;
+                        if s.write_all(&head).await.is_ok() {
+                            let _ = s.flush().await;
+                            if std::env::var("RXRAY_QPACK_DUMP").is_ok() {
+                                crate::log_line(crate::LogLevel::Warning, "dbg: sent settings");
+                            }
+                            // 控制流要保持打开到连接结束。
+                            while ctl.close_reason().is_none() {
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            }
+                        }
+                    }
+                });
+            }
             let state = Arc::new(tokio::sync::Mutex::new(ConnState { auth: false, user: None }));
             // 单向流（HTTP/3 control / QPACK）：drain 掉，否则流控会卡住客户端。
             let uni = conn.clone();
