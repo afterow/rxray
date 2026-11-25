@@ -2289,10 +2289,32 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             // `protocol: hysteria`（官方 `proxy/hysteria` 协议 + `network: hysteria` 传输）。
             "hysteria" => {
                 let settings = Arc::new(hysteria_inbound_settings(inb)?);
+                // 官方 `proxy/hysteria` 在回成功响应后走 `dispatcher.DispatchLink`，
+                // 因此这里的 TCP 会话必须交给 routing（含出站选择与 freedom finalRules），
+                // 不能直连。
+                let ctx_tcp = ctx.clone();
+                let tag_tcp = tag.clone();
                 let on_tcp = Arc::new(
-                    |stream: hysteria_server::QuicStream, peer: std::net::SocketAddr| {
+                    move |stream: hysteria_server::QuicStream, peer: std::net::SocketAddr| {
+                        let ctx = ctx_tcp.clone();
+                        let tag = tag_tcp.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = hysteria_proxy::serve_tcp_session(stream, Some(peer)).await {
+                            let dispatch = move |s: hysteria_server::QuicStream, host: String, port: u16| {
+                                let ctx = ctx.clone();
+                                let tag = tag.clone();
+                                async move {
+                                    dispatch_stream(
+                                        ctx,
+                                        s,
+                                        socks::Request { host, port, cmd: 1 },
+                                        tag,
+                                    )
+                                    .await;
+                                }
+                            };
+                            if let Err(e) =
+                                hysteria_proxy::serve_tcp_session(stream, Some(peer), dispatch).await
+                            {
                                 eprintln!("rxray: hysteria error: {e}");
                             }
                         });

@@ -290,46 +290,51 @@ fn bind_addr_for(target: &str) -> &'static str {
     }
 }
 
-/// 服务端 TCP 会话：读目标地址 → 拨号 → 回 OK → 双向透传。
-pub async fn serve_tcp_session<S>(stream: S, peer: Option<std::net::SocketAddr>) -> io::Result<()>
+/// `host:port` / `[v6]:port` 拆解（官方 `net.ParseDestination("tcp:"+addr)` 的等价）。
+fn split_host_port(addr: &str) -> Option<(String, u16)> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':')?.parse().ok()?;
+        return Some((host.to_string(), port));
+    }
+    let (host, port) = addr.rsplit_once(':')?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+/// 服务端 TCP 会话：读目标地址 → 回成功响应 → 把整条流交给 routing 派发。
+///
+/// 对齐官方 `proxy/hysteria/server.go`：`ReadTCPRequest` → `WriteTCPResponse(ok)` →
+/// `dispatcher.DispatchLink(ctx, dest, link)`。也就是说 routing 规则、出站选择、
+/// freedom `finalRules`（私网 blackhole 等）都必须在这一层生效；早期实现是直接
+/// `TcpStream::connect` 绕过了 routing，属于行为差异，本批改为回调派发。
+pub async fn serve_tcp_session<S, F, Fut>(
+    mut stream: S,
+    peer: Option<std::net::SocketAddr>,
+    dispatch: F,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: FnOnce(S, String, u16) -> Fut,
+    Fut: std::future::Future<Output = ()>,
 {
-    let (mut rd, mut wr) = tokio::io::split(stream);
-    let addr = read_tcp_request(&mut rd).await?;
-    let target = match tokio::net::TcpStream::connect(&addr).await {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = write_tcp_response(&mut wr, false, &e.to_string()).await;
-            return Err(e);
-        }
+    let addr = read_tcp_request(&mut stream).await?;
+    // 官方先 `net.ParseDestination` 再写响应：解析失败直接断连，不回失败帧。
+    let Some((host, port)) = split_host_port(&addr) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid hysteria tcp target: {addr}"),
+        ));
     };
+    write_tcp_response(&mut stream, true, "").await?;
+    stream.flush().await?;
     crate::log_line(
         crate::LogLevel::Info,
-        &format!("hysteria: tunnelling request to tcp:{addr} (from {peer:?})"),
+        &format!("hysteria: tunnelling request to tcp:{host}:{port} (from {peer:?})"),
     );
-    write_tcp_response(&mut wr, true, "").await?;
-    let (mut t_rd, mut t_wr) = target.into_split();
-    tokio::select! {
-        r = async {
-            let mut buf = vec![0u8; 16 * 1024];
-            loop {
-                let n = rd.read(&mut buf).await?;
-                if n == 0 { break; }
-                t_wr.write_all(&buf[..n]).await?;
-            }
-            io::Result::Ok(())
-        } => r?,
-        r = async {
-            let mut buf = vec![0u8; 16 * 1024];
-            loop {
-                let n = t_rd.read(&mut buf).await?;
-                if n == 0 { break; }
-                wr.write_all(&buf[..n]).await?;
-            }
-            io::Result::Ok(())
-        } => r?,
-    }
+    dispatch(stream, host, port).await;
     Ok(())
 }
 
@@ -351,6 +356,16 @@ mod tests {
         assert_eq!(read_tcp_response(&mut b).await.unwrap(), (true, String::new()));
         write_tcp_response(&mut a, false, "boom").await.unwrap();
         assert_eq!(read_tcp_response(&mut b).await.unwrap(), (false, "boom".to_string()));
+    }
+
+    #[test]
+    fn tcp_target_split() {
+        assert_eq!(split_host_port("example.com:443"), Some(("example.com".into(), 443)));
+        assert_eq!(split_host_port("[::1]:8080"), Some(("::1".into(), 8080)));
+        assert_eq!(split_host_port("1.2.3.4:80"), Some(("1.2.3.4".into(), 80)));
+        assert_eq!(split_host_port("no-port"), None);
+        assert_eq!(split_host_port(":443"), None);
+        assert_eq!(split_host_port("[::1]"), None);
     }
 
     #[test]
