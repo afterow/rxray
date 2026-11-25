@@ -13,6 +13,7 @@ mod sudoku;
 mod sudoku_stream;
 mod hdr_custom;
 mod mkcp_legacy;
+mod xdns;
 mod hdr_custom_conf;
 mod xmc_conf;
 mod xmc_crypto;
@@ -447,6 +448,12 @@ pub(crate) fn log_line(level: LogLevel, message: &str) {
     if !log_enabled(level) {
         return;
     }
+    log_line_unfiltered(level, message);
+}
+
+/// 跳过日志级别过滤直接输出（官方 `xdns` 的 `errors.LogInfo` 在配置期没有 logger，
+/// `-test` 下 `[Info] infra/conf: <name> <cap>` 一定会出现在 stdout）。
+pub(crate) fn log_line_unfiltered(level: LogLevel, message: &str) {
     let name = match level {
         LogLevel::Debug => "Debug",
         LogLevel::Info => "Info",
@@ -763,7 +770,15 @@ const UDP_MASK_KINDS: &[&str] = &[
     "realm",
     "udphop",
 ];
-const SUPPORTED_MASK_KINDS: &[&str] = &["filter", "header-custom", "mkcp-legacy", "sudoku", "udphop", "salamander"];
+const SUPPORTED_MASK_KINDS: &[&str] = &[
+    "filter",
+    "header-custom",
+    "mkcp-legacy",
+    "sudoku",
+    "udphop",
+    "salamander",
+    "xdns",
+];
 
 /// `finalmask` 分级校验：官方 schema 里认识的类型 → 逐条编译；rxray 未实现的类型显式拒绝；
 /// 官方也不认识的类型按 loader 文案报 `unknown config id`。
@@ -900,6 +915,15 @@ fn validate_mask_chain(
                 })?;
                 continue;
             }
+        }
+        if entry.kind == "xdns" {
+            // 官方 `XDNS.Build`：逐域名 `NewDomain`（并 LogInfo 打印 `<name> <cap>`）、
+            // 逐 resolver 解析地址、最后校验 `extraPoll`。错误前缀按官方来源区分：
+            // 域名错误来自 xdns 包（无 `infra/conf:`），地址/extraPoll 错误来自 conf 包。
+            crate::xdns::config::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type xdns > {e}")
+            })?;
+            continue;
         }
         if entry.kind == "mkcp-legacy" {
             // 官方 `MkcpLegacy.Build`：`header` 空时按 `value` 选 original / aes128gcm，
@@ -7228,12 +7252,12 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
     fn validation_rejects_unimplemented_features_explicitly() {
         let cases = [
             (
-                "finalmask-xdns",
-                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"udp":[{"type":"xdns","settings":{}}]}}}]}"#,
+                "finalmask-xicmp",
+                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"udp":[{"type":"xicmp","settings":{}}]}}}]}"#,
                 "infra/conf: failed to build outbound config with tag direct > \
 infra/conf: failed to build stream settings for outbound detour > \
-infra/conf: failed to build mask with type xdns > \
-finalmask xdns is not implemented (rxray supports: filter,header-custom,mkcp-legacy,sudoku,udphop,salamander)",
+infra/conf: failed to build mask with type xicmp > \
+finalmask xicmp is not implemented (rxray supports: filter,header-custom,mkcp-legacy,sudoku,udphop,salamander,xdns)",
             ),
             (
                 "masque-warp",

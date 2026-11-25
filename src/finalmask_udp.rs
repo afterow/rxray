@@ -250,6 +250,8 @@ pub enum UdpLayer {
     Sudoku(std::sync::Arc<crate::sudoku::SudokuMask>),
     /// `finalmask.udp.header-custom`（`mode: prefix`）的每包加头形态。
     HeaderCustom(std::sync::Arc<crate::hdr_custom_conf::HdrCustomUdpCfg>),
+    /// `finalmask.udp.xdns`：DNS 隧道（客户端编进查询、服务端塞进应答）。
+    Xdns(std::sync::Arc<crate::xdns::config::XdnsSettings>),
 }
 
 /// 把 `finalmask.udp` 链翻成可执行的层列表。`filter`/`udphop` 不在这一层（前者的
@@ -270,6 +272,9 @@ pub fn layers_from_chain(chain: &[crate::config::MaskEntry]) -> Result<Vec<UdpLa
             "header-custom" => out.push(UdpLayer::HeaderCustom(std::sync::Arc::new(
                 crate::hdr_custom_conf::from_udp_settings(entry.settings.as_ref())?,
             ))),
+            "xdns" => out.push(UdpLayer::Xdns(std::sync::Arc::new(
+                crate::xdns::config::from_settings(entry.settings.as_ref())?,
+            ))),
             _ => {}
         }
     }
@@ -277,7 +282,7 @@ pub fn layers_from_chain(chain: &[crate::config::MaskEntry]) -> Result<Vec<UdpLa
 }
 
 /// 按层列表把底层 socket 逐层包起来（`is_client` 决定 header-custom 用哪一侧的序列）。
-pub fn wrap_layers(
+pub async fn wrap_layers(
     raw: std::sync::Arc<dyn AsyncUdpSocket>,
     layers: &[UdpLayer],
     is_client: bool,
@@ -291,6 +296,14 @@ pub fn wrap_layers(
             UdpLayer::Salamander(mask) => SalamanderSocket::new(sock, mask)?,
             UdpLayer::Sudoku(mask) => SudokuSocket::new(sock, mask)?,
             UdpLayer::MkcpLegacy(mask) => MkcpLegacySocket::new(sock, mask.clone())?,
+            // 官方 `xdns` 客户端自己 dial resolver（丢掉传入的裸 socket）；服务端包在裸 socket 上。
+            UdpLayer::Xdns(cfg) => {
+                if is_client {
+                    crate::xdns::socket::XdnsClientSocket::new(cfg).await?
+                } else {
+                    crate::xdns::socket::XdnsServerSocket::new(cfg, sock)?
+                }
+            }
             UdpLayer::HeaderCustom(cfg) => match cfg.mode {
                 crate::hdr_custom_conf::UdpMode::Prefix => HeaderCustomSocket::new(sock, cfg.clone(), is_client)?,
                 crate::hdr_custom_conf::UdpMode::Standalone => {

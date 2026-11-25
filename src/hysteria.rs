@@ -484,7 +484,7 @@ impl HysteriaOutbound {
         };
         // `finalmask.udp` 各层：链序正序 = 内→外（第一项最先包、最后一项最外层）。
         let raw: Arc<dyn quinn::AsyncUdpSocket> =
-            crate::finalmask_udp::wrap_layers(raw, &self.cfg.udp_layers, true)
+            crate::finalmask_udp::wrap_layers(raw, &self.cfg.udp_layers, true).await
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
