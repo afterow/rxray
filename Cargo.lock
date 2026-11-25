@@ -1552,6 +1552,7 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "quinn",
+ "quinn-proto",
  "rand 0.8.8",
  "rcgen",
  "regex",

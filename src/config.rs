@@ -679,7 +679,23 @@ pub struct FinalMaskSettings {
     #[serde(default)]
     pub udp: Vec<MaskEntry>,
     #[serde(default, rename = "quicParams")]
-    pub quic_params: Option<serde_json::Value>,
+    pub quic_params: Option<QuicParams>,
+}
+
+/// 官方 `infra/conf.QuicParamsConfig`：只保留拥塞控制相关字段，其余（窗口/超时/
+/// GSO 等）官方也接受，rxray 暂不消费但必须能解析，否则会误判成未知字段。
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct QuicParams {
+    #[serde(default)]
+    pub congestion: Option<String>,
+    #[serde(default, rename = "bbrProfile")]
+    pub bbr_profile: Option<String>,
+    #[serde(default, rename = "brutalUp")]
+    pub brutal_up: Option<String>,
+    #[serde(default, rename = "brutalDown")]
+    pub brutal_down: Option<String>,
+    #[serde(default, rename = "brutalDisableLossCompensation")]
+    pub brutal_disable_loss_compensation: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

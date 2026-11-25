@@ -44,6 +44,7 @@ mod masque_h2;
 mod masque_fragment;
 mod masque_h2_server;
 mod masque_h3;
+mod quic_cc;
 mod masque_out;
 mod masque_netstack;
 mod stats;
@@ -644,10 +645,8 @@ const SUPPORTED_MASK_KINDS: &[&str] = &["filter"];
 fn validate_finalmask(mask_prefix: &str, fm: &config::FinalMaskSettings) -> Result<(), String> {
     validate_mask_chain(mask_prefix, &fm.tcp, TCP_MASK_KINDS)?;
     validate_mask_chain(mask_prefix, &fm.udp, UDP_MASK_KINDS)?;
-    if fm.quic_params.is_some() {
-        return Err(format!(
-            "{mask_prefix} > finalmask.quicParams is not implemented (rxray supports: none)"
-        ));
+    if let Some(q) = fm.quic_params.as_ref() {
+        crate::quic_cc::plan(Some(q)).map_err(|e| format!("{mask_prefix} > infra/conf: {e}"))?;
     }
     Ok(())
 }
@@ -2764,6 +2763,7 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
                 .collect()
         })
         .unwrap_or_default();
+    let cc = crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))?;
     Ok(hysteria_server::HysteriaServerSettings {
         auth: hs.auth.clone().unwrap_or_default(),
         users,
@@ -2772,6 +2772,7 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         masquerade: masq,
         cert_file,
         key_file,
+        cc,
     })
 }
 
@@ -3018,6 +3019,8 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             masquerade: hs.masquerade.clone().unwrap_or_default(),
             cert_file: cert_path,
             key_file: key_path,
+            cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
+                .unwrap_or_default(),
         });
         let users = Arc::new(users);
         let on_tcp = {
@@ -3713,6 +3716,8 @@ async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transpo
             allow_insecure: tls.and_then(|t| t.allow_insecure).unwrap_or(false),
             alpn: tls.map(|t| t.alpn.clone()).unwrap_or_default(),
             pinned: tls.and_then(|t| t.pinned_peer_cert_sha256.clone()),
+            cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("finalmask.quicParams: {e}")))?,
             udp_hop: ss
                 .finalmask
                 .as_ref()

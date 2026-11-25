@@ -331,6 +331,8 @@ pub struct HysteriaSettings {
     pub pinned: Option<String>,
     /// `finalmask.udp.udphop`：非空时 QUIC 层走可迁移 socket。
     pub udp_hop: Option<crate::quinn_migrate::UdpHopSettings>,
+    /// `finalmask.quicParams` 落成的 quinn 控制器计划。
+    pub cc: crate::quic_cc::CcPlan,
 }
 
 impl HysteriaSettings {
@@ -366,6 +368,10 @@ impl HysteriaSettings {
             .and_then(|fm| crate::quinn_migrate::from_mask_chain(&fm.udp).ok().flatten());
         // 非法 udphop 在 `validate_config` 的 finalmask 校验里按官方链报错，这里只取合法值。
         let udp_hop = udp_hop;
+        let cc = crate::quic_cc::plan(
+            ss.and_then(|s| s.finalmask.as_ref())
+                .and_then(|fm| fm.quic_params.as_ref()),
+        )?;
         Ok(HysteriaSettings {
             address,
             port,
@@ -375,6 +381,7 @@ impl HysteriaSettings {
             alpn,
             pinned,
             udp_hop,
+            cc,
         })
     }
 }
@@ -471,6 +478,17 @@ impl HysteriaOutbound {
             .keep_alive_interval(Some(Duration::from_secs(10)))
             .datagram_receive_buffer_size(Some(1 << 20))
             .datagram_send_buffer_size(1 << 20);
+        // quinn 只能在建连前定 CC；官方是拿服务端响应头的 `Hysteria-CC-RX` 再切，
+        // 这里按本地 `brutalUp/Down` 取 min 决定（见 KNOWN-DIFF #8b）。
+        transport.congestion_controller_factory(self.cfg.cc.factory());
+        crate::log_line(
+            crate::LogLevel::Info,
+            &format!(
+                "hysteria: cc plan {} (Hysteria-CC-RX: {})",
+                self.cfg.cc.describe(),
+                self.cfg.cc.down_bytes_per_second()
+            ),
+        );
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(crypto));
         client_cfg.transport_config(Arc::new(transport));
         endpoint.set_default_client_config(client_cfg);
@@ -497,7 +515,10 @@ impl HysteriaOutbound {
                 (":path".to_string(), URL_PATH.to_string()),
                 (":authority".to_string(), URL_HOST.to_string()),
                 (HEADER_AUTH.to_string(), self.cfg.auth.clone()),
-                (HEADER_CC_RX.to_string(), "0".to_string()),
+                (
+                    HEADER_CC_RX.to_string(),
+                    self.cfg.cc.down_bytes_per_second().to_string(),
+                ),
                 (HEADER_PADDING.to_string(), padding),
             ];
             let resp = crate::h3_min::request_dynamic(&conn, &fields).await?;
@@ -519,7 +540,7 @@ impl HysteriaOutbound {
                 .method(http::Method::POST)
                 .uri(format!("https://{URL_HOST}{URL_PATH}"))
                 .header(HEADER_AUTH, &self.cfg.auth)
-                .header(HEADER_CC_RX, "0")
+                .header(HEADER_CC_RX, self.cfg.cc.down_bytes_per_second().to_string())
                 .header(HEADER_PADDING, &padding)
                 .body(())
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria request: {e}")))?;
