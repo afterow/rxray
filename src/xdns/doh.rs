@@ -2,8 +2,8 @@
 //!
 //! 官方用 `http.Client`：`ForceAttemptHTTP2`（协商不到 h2 时回落到 HTTP/1.1），
 //! 或当 `tlsConfig.nextProtocol == ["h3"]` 时改用 `http3.Transport`；每个 `worker` 一条
-//! 协程从 `sendCh` 取查询做 POST。本仓固定走 h2（`nextProtocol == ["h3"]` 或 URL 非
-//! `https://` 时显式报错，见 KNOWN-DIFF #44）。与官方一致的细节：
+//! 协程从 `sendCh` 取查询做 POST。本仓 h2 / HTTP/1.1 / h3 三条路径都实现（h3 用仓内
+//! quinn + h3 栈，`http://` 仍显式拒绝，见 KNOWN-DIFF #44）。与官方一致的细节：
 //! `worker < 1` 报 `invalid worker`、缺 `tlsConfig` 报 `empty tls config`、
 //! `429` 按 `Retry-After` 冷却期间丢包、非 200 视为失败、应答体最多读 4096 字节。
 
@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -70,7 +70,7 @@ impl DohResolver {
         if uri.scheme_str() != Some("https") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "xdns: DoH url must be https:// (rxray 不支持 http:// 与 h3，见 KNOWN-DIFF #44)",
+                "xdns: DoH url must be https:// (rxray 不支持 http://，见 KNOWN-DIFF #44)",
             ));
         }
         let host = uri
@@ -78,16 +78,15 @@ impl DohResolver {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "xdns: DoH url missing host"))?
             .to_string();
         let port = uri.port_u16().unwrap_or(443);
-        // 官方只在 `nextProtocol == ["h3"]` 时才走 http3.Transport。
-        if let Some(np) = tls.get("nextProtocol").and_then(|v| v.as_array()) {
-            let list: Vec<&str> = np.iter().filter_map(|v| v.as_str()).collect();
-            if list.len() == 1 && list[0] == "h3" {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "xdns: DoH over h3 is not implemented (rxray supports h2, see KNOWN-DIFF #44)",
-                ));
-            }
-        }
+        // 官方只在 `nextProtocol == ["h3"]` 时才走 http3.Transport，其余走 h2 / h1.1。
+        let h3 = tls
+            .get("nextProtocol")
+            .and_then(|v| v.as_array())
+            .map(|np| {
+                let list: Vec<&str> = np.iter().filter_map(|v| v.as_str()).collect();
+                list.len() == 1 && list[0] == "h3"
+            })
+            .unwrap_or(false);
         let settings: crate::config::TlsSettings = serde_json::from_value(tls.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: tlsConfig: {e}")))?;
         let policy = TlsClientPolicy::from_settings(&settings, Some(&host))
@@ -109,7 +108,11 @@ impl DohResolver {
             let resp_tx = resp_tx.clone();
             let retry_at = retry_at.clone();
             tokio::spawn(async move {
-                worker_loop(uri, host, addr, policy, retry_at, resp_tx, rx).await;
+                if h3 {
+                    worker_loop_h3(uri, host, addr, policy, retry_at, resp_tx, rx).await;
+                } else {
+                    worker_loop(uri, host, addr, policy, retry_at, resp_tx, rx).await;
+                }
             });
         }
         Ok(Self { addr, senders, next: AtomicUsize::new(0), rx: tokio::sync::Mutex::new(resp_rx) })
@@ -364,6 +367,162 @@ where
     Ok(out)
 }
 
+/// h3 的 `SendRequest` 不可 Clone 且需要串行化发送，用互斥包一层。
+type H3Send = Arc<tokio::sync::Mutex<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>>;
+
+/// `nextProtocol == ["h3"]` 时的 worker：与官方 `http3.Transport` 一样在 worker 内
+/// 常驻一条 QUIC 连接（0-RTT 不做），失败丢弃重连。
+async fn worker_loop_h3(
+    uri: http::Uri,
+    host: String,
+    addr: SocketAddr,
+    policy: TlsClientPolicy,
+    retry_at: Arc<Mutex<Instant>>,
+    resp: mpsc::UnboundedSender<Vec<u8>>,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) {
+    let mut session: Option<(H3Send, quinn::Connection, quinn::Endpoint)> = None;
+    while let Some(p) = rx.recv().await {
+        if cooling(&retry_at) {
+            continue;
+        }
+        if session.is_none() {
+            match dial_h3(&addr, &host, &policy).await {
+                Ok(s) => session = Some(s),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            }
+        }
+        let (send, _conn, _endpoint) = session.as_ref().expect("h3 session");
+        match post_h3(send.clone(), &uri, &p, &retry_at).await {
+            Ok(body) => {
+                if !body.is_empty() && resp.send(body).is_err() {
+                    return;
+                }
+            }
+            Err(_) => session = None,
+        }
+    }
+}
+
+/// QUIC + h3 建连：证书策略仍走 `TlsClientPolicy`（pcs / vcn，官方 `tlsConfig` 同源）。
+async fn dial_h3(
+    addr: &SocketAddr,
+    host: &str,
+    policy: &TlsClientPolicy,
+) -> io::Result<(H3Send, quinn::Connection, quinn::Endpoint)> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 tls: {e}")))?
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    tls.dangerous()
+        .set_certificate_verifier(policy.verifier(provider.clone()));
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: DoH h3 tls: {e}")))?;
+    let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
+    cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
+
+    let bind: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().expect("v6 bind")
+    } else {
+        "0.0.0.0:0".parse().expect("v4 bind")
+    };
+    let mut endpoint = quinn::Endpoint::client(bind)?;
+    endpoint.set_default_client_config(cfg);
+    let conn = endpoint
+        .connect(*addr, host)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 connect: {e}")))?
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 handshake: {e}")))?;
+    let (h3_conn, send) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 client: {e}")))?;
+    // h3 连接对象必须一直活着（它自带驱动，drop 会拆掉控制流）；endpoint 由调用方持有，
+    // 连接重建时会一起丢弃（否则 UDP socket 泄漏）。
+    std::mem::forget(h3_conn);
+    Ok((Arc::new(tokio::sync::Mutex::new(send)), conn, endpoint))
+}
+
+/// 一次 h3 DoH 查询：POST + 请求体 + 读应答体（同样截断到 4096）。
+async fn post_h3(
+    send: H3Send,
+    uri: &http::Uri,
+    p: &[u8],
+    retry_at: &Arc<Mutex<Instant>>,
+) -> io::Result<Vec<u8>> {
+    let req = http::Request::builder()
+        .method("POST")
+        .uri(uri.clone())
+        .header("accept", "application/dns-message")
+        .header("content-type", "application/dns-message")
+        .header("user-agent", "")
+        .body(())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: DoH h3 request: {e}")))?;
+    let stream = {
+        let mut guard = send.lock().await;
+        guard
+            .send_request(req)
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 send: {e}")))?
+    };
+    let (mut tx, mut recv) = stream.split();
+    tx.send_data(Bytes::from(p.to_vec()))
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 body: {e}")))?;
+    tx.finish()
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 finish: {e}")))?;
+    let resp = recv
+        .recv_response()
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 response: {e}")))?;
+    match resp.status() {
+        http::StatusCode::OK => {}
+        other => {
+            if other == http::StatusCode::TOO_MANY_REQUESTS {
+                if let Some(secs) = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                {
+                    if let Ok(mut g) = retry_at.lock() {
+                        *g = Instant::now() + Duration::from_secs(secs);
+                    }
+                }
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("xdns: DoH code {other}"),
+            ));
+        }
+    }
+    let mut out = Vec::with_capacity(MAX_BODY);
+    loop {
+        match recv.recv_data().await {
+            Ok(Some(buf)) => {
+                let mut buf = buf;
+                let data = buf.copy_to_bytes(buf.remaining());
+                let room = MAX_BODY.saturating_sub(out.len());
+                out.extend_from_slice(&data[..data.len().min(room)]);
+                if out.len() >= MAX_BODY {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return Err(io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 read: {e}")))
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn io_status(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Other, msg.to_string())
 }
@@ -526,6 +685,83 @@ mod tests {
         (req, body)
     }
 
+    const H3_CERT: &str = "/home/user/rxray/testenv/certs/h3.crt";
+    const H3_KEY: &str = "/home/user/rxray/testenv/certs/h3.key";
+    const H3_PIN: &str = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be";
+
+    /// 进程内 HTTP/3 DoH 服务端：收请求体、原样回写（等价真实 DoH 的 h3 端点）。
+    async fn h3_echo_server() -> SocketAddr {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                crate::http3::load_cert(H3_CERT).unwrap(),
+                crate::http3::load_key(H3_KEY).unwrap(),
+            )
+            .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
+        let endpoint = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Some(connecting) = endpoint.accept().await {
+                tokio::spawn(async move {
+                    let Ok(conn) = connecting.await else { return };
+                    let Ok(mut h3) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                    else {
+                        return;
+                    };
+                    while let Ok(Some(resolver)) = h3.accept().await {
+                        tokio::spawn(async move {
+                            let Ok((req, mut stream)) = resolver.resolve_request().await else { return };
+                            assert_eq!(req.method(), http::Method::POST);
+                            assert_eq!(
+                                req.headers().get("content-type").unwrap(),
+                                "application/dns-message"
+                            );
+                            let mut body = Vec::new();
+                            while let Ok(Some(chunk)) = stream.recv_data().await {
+                                let mut chunk = chunk;
+                                body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+                            }
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/dns-message")
+                                .body(())
+                                .unwrap();
+                            if stream.send_response(resp).await.is_ok() {
+                                let _ = stream.send_data(Bytes::from(body)).await;
+                                let _ = stream.finish().await;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn h3_post_round_trips_dns_message() {
+        let addr = h3_echo_server().await;
+        let tls = serde_json::json!({
+            "serverName": "localhost",
+            "pinnedPeerCertSha256": H3_PIN,
+        });
+        let settings: crate::config::TlsSettings = serde_json::from_value(tls).unwrap();
+        let policy = TlsClientPolicy::from_settings(&settings, Some("localhost")).unwrap();
+        let (send, _conn, _endpoint) = dial_h3(&addr, "localhost", &policy).await.unwrap();
+        let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
+        let retry_at = Arc::new(Mutex::new(Instant::now()));
+        let query = vec![0u8, 1, 2, 3, 4, 5, 6, 7];
+        let body = post_h3(send, &uri, &query, &retry_at).await.unwrap();
+        assert_eq!(body, query);
+    }
+
     #[tokio::test]
     async fn h1_chunked_body_is_decoded() {
         let (req, body) = h1_pairs(
@@ -592,16 +828,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().starts_with("empty tls config"));
-        // 本仓只走 h2：http:// 与 nextProtocol=["h3"] 都要显式拒绝。
-        let tls = serde_json::json!({"pinnedPeerCertSha256": "3c3c3c3c"});
+        // `http://` 仍显式拒绝（官方只有 https 才有 TLS/h2/h3）。
+        let tls = serde_json::json!({"pinnedPeerCertSha256": H3_PIN});
         let err = DohResolver::connect("http://127.0.0.1/dns-query", Some(&tls), 4)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("https://"));
-        let tls = serde_json::json!({"nextProtocol": ["h3"], "pinnedPeerCertSha256": "3c3c3c3c"});
-        let err = DohResolver::connect("https://127.0.0.1/dns-query", Some(&tls), 4)
+        // `nextProtocol == ["h3"]` 现在走 h3（连接懒建，这里只校验不再拒绝）。
+        let tls = serde_json::json!({"nextProtocol": ["h3"], "pinnedPeerCertSha256": H3_PIN});
+        assert!(DohResolver::connect("https://127.0.0.1/dns-query", Some(&tls), 4)
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("h3"));
+            .is_ok());
     }
 }
