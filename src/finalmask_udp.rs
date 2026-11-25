@@ -313,6 +313,15 @@ pub async fn wrap_layers(
     // 官方 `FinalMask.DialUDP` 逐个 `WrapPacketConnClient(conn, ..)` 时把新层包在旧层**外面**，
     // 也就是「链序正序 = 内→外」（第一项最靠近 socket 的明文、最后一项最外层）。
     // 因此这里必须**从后往前**包，才能让第一项落在最内层。
+    if let Some(l) = layers.iter().find(|l| matches!(l, UdpLayer::Realm(_))) {
+        if !layers.last().map(|x| matches!(x, UdpLayer::Realm(_))).unwrap_or(false) {
+            let _ = l;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "finalmask realm: 必须位于 udp 链的最内层（直接包裸 UDP），见 KNOWN-DIFF #41",
+            ));
+        }
+    }
     let mut sock = raw;
     for layer in layers.iter().rev() {
         sock = match layer {
@@ -335,14 +344,14 @@ pub async fn wrap_layers(
                     crate::xicmp::XicmpServerSocket::new(cfg)?
                 }
             }
+            // 官方把 realm 直接包在裸 `net.PacketConn` 外（要复用同一个源端口做 STUN
+            // 与打洞），所以链里必须是最内层；包在内层混淆之上会让 STUN/打洞包被污染。
             UdpLayer::Realm(cfg) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "finalmask realm: 运行期（STUN 发现 + HTTP 信令 + UDP 打洞）尚未实现，仅配置期与协议层可用（relay {}://{}/{}）",
-                        cfg.scheme, cfg.host, cfg.id
-                    ),
-                ))
+                if is_client {
+                    crate::realm::new_client(cfg, sock).await?
+                } else {
+                    crate::realm::new_server(cfg, sock).await?
+                }
             }
             UdpLayer::HeaderCustom(cfg) => match cfg.mode {
                 crate::hdr_custom_conf::UdpMode::Prefix => HeaderCustomSocket::new(sock, cfg.clone(), is_client)?,
