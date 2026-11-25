@@ -302,11 +302,87 @@ pub(crate) fn warn_pending(message: String) {
     WARN_QUEUE.lock().unwrap().push(message);
 }
 
+/// 官方 `errors.PrintNonRemovalDeprecatedFeatureWarning` 的逐字文案。
+fn deprecation(source: &str, target: &str) {
+    warn_pending(format!(
+        "common/errors: The feature {source} is deprecated, not recommended for using and \
+might be removed. Please migrate to {target} as soon as possible."
+    ));
+}
+
+/// 官方 `TransportProtocol.Build()` 的弃用提示（`network` 大小写不敏感）。
+fn warn_transport(ss: Option<&config::StreamSettings>) {
+    let Some(ss) = ss else {
+        return;
+    };
+    let net = ss
+        .network
+        .as_deref()
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    match net.as_str() {
+        "grpc" => deprecation(
+            "gRPC transport (with unnecessary costs, etc.)",
+            "XHTTP stream-up H2",
+        ),
+        "ws" | "websocket" => deprecation(
+            "WebSocket transport (with ALPN http/1.1, etc.)",
+            "XHTTP H2 & H3",
+        ),
+        "httpupgrade" => deprecation(
+            "HTTPUpgrade transport (with ALPN http/1.1, etc.)",
+            "XHTTP H2 & H3",
+        ),
+        _ => {}
+    }
+}
+
+/// 协议级弃用提示（官方 `ShadowsocksServerConfig/ShadowsocksClientConfig/VMess…/Trojan…`）。
+fn warn_protocol(protocol: &str) {
+    match protocol {
+        "shadowsocks" => deprecation(
+            "Shadowsocks (with no Forward Secrecy, etc.)",
+            "VLESS Encryption",
+        ),
+        "vmess" => deprecation(
+            "VMess (with no Forward Secrecy, etc.)",
+            "VLESS Encryption",
+        ),
+        "trojan" => deprecation(
+            "Trojan (with no Flow, etc.)",
+            "VLESS with Flow & Seed",
+        ),
+        _ => {}
+    }
+}
+
+/// 官方构建顺序：inbounds 先于 outbounds，且每个实体内部 streamSettings 先于协议配置。
+fn warn_deprecated(cfg: &config::Config) {
+    for i in &cfg.inbounds {
+        warn_transport(i.stream_settings.as_ref());
+        warn_protocol(&i.protocol);
+    }
+    for o in &cfg.outbounds {
+        warn_transport(o.stream_settings.as_ref());
+        warn_protocol(&o.protocol);
+    }
+}
+
 pub(crate) fn flush_pending_warnings() {
     let drained: Vec<String> = std::mem::take(&mut *WARN_QUEUE.lock().unwrap());
+    if drained.is_empty() {
+        return;
+    }
+    // 官方在应用 `log` 配置之前就打印弃用提示：`loglevel: "error"` 时它照样可见
+    // （实测 `-test` 两条 warning 仍在），所以这里临时把阈值降到 Warning。
+    let prev = LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+    if prev != LogLevel::Warning as u8 {
+        LOG_LEVEL.store(LogLevel::Warning as u8, std::sync::atomic::Ordering::Relaxed);
+    }
     for m in drained {
         log_line(LogLevel::Warning, &m);
     }
+    LOG_LEVEL.store(prev, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn set_log_level(level: LogLevel) {
@@ -725,14 +801,6 @@ infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}
                 )
             })?;
         }
-        // 官方 `ShadowsocksServerConfig.Build` 无条件提示该特性已弃用（2022 也走这条）。
-        if i.protocol == "shadowsocks" {
-            warn_pending(
-                "common/errors: The feature Shadowsocks (with no Forward Secrecy, etc.) is deprecated, \
-not recommended for using and might be removed. Please migrate to VLESS Encryption as soon as possible."
-                    .to_string(),
-            );
-        }
         // `protocol: hysteria`（官方 `proxy/hysteria`）：Build 期先校验 version，再校验
         // `hysteriaSettings`；错误链与官方 `-test` 逐字一致。
         if i.protocol == "hysteria" {
@@ -1040,6 +1108,8 @@ fn load_checked(path: &str) -> Result<Config, String> {
     // `main: failed to load config files: [<path>] > infra/conf: …`
     let cfg = Config::load(path)
         .map_err(|e| format!("main: failed to load config files: [{path}] > {e}"))?;
+    // 官方在 Build 各 handler 时立即打印弃用提示：解析成功即入队，错误路径也要刷出。
+    warn_deprecated(&cfg);
     validate_config(&cfg).map_err(|e| {
         // 官方把「创建 handler 期」的错误另起一条链，不带 load config 前缀。
         if let Some(rest) = e.strip_prefix("CREATE_RAW:") {
@@ -1133,7 +1203,9 @@ async fn main() {
                     println!("Configuration OK.");
                 }
                 Err(e) => {
-                    // Official uses 23 so systemd does not keep restarting.
+                    // Official prints the warnings it already emitted before the
+                    // build fails, then exits 23 so systemd does not restart.
+                    flush_pending_warnings();
                     println!("Failed to start: {e}");
                     std::process::exit(23);
                 }
@@ -1150,6 +1222,7 @@ async fn main() {
             let cfg = match load_checked(&path) {
                 Ok(c) => c,
                 Err(e) => {
+                    flush_pending_warnings();
                     println!("Failed to start: {e}");
                     std::process::exit(23);
                 }
@@ -4120,26 +4193,31 @@ async fn handle_udp(
                         });
                         udp::Client::from_tx(tx, local)
                     } else if let Some((saddr, SsMethod::Legacy(m), pw)) = ss_server.as_ref() {
-                        let saddr = saddr.clone();
-                        let pw = pw.clone();
-                        let method = *m;
-                        let host2 = host.clone();
+                        // One connected UDP socket to the server for this
+                        // association (official `dialer.Dial(net_udp)`), replies
+                        // demultiplexed by their address header.
+                        let cli = ss_udp::SsUdpClient::connect(saddr, *m, pw).await?;
+                        let mut replies = cli.subscribe(&host, port).await;
                         let s2 = socket.clone();
                         let hdr2 = reply_hdr.clone();
                         let peer2 = peer;
                         let itag = inbound_tag.to_string();
                         let otag = outbound_tag.to_string();
+                        tokio::spawn(async move {
+                            while let Some(resp) = replies.recv().await {
+                                crate::stats::add_inbound(&itag, 0, resp.len() as u64);
+                                crate::stats::add_outbound(&otag, 0, resp.len() as u64);
+                                let mut out = hdr2.clone();
+                                out.extend_from_slice(&resp);
+                                let _ = s2.send_to(&out, peer2).await;
+                            }
+                        });
+                        let host2 = host.clone();
                         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                         tokio::spawn(async move {
                             while let Some(data) = rx.recv().await {
-                                if let Some(resp) =
-                                    ss_udp::client_round_trip(&saddr, method, &pw, &host2, port, &data).await
-                                {
-                                    crate::stats::add_inbound(&itag, 0, resp.len() as u64);
-                                    crate::stats::add_outbound(&otag, 0, resp.len() as u64);
-                                    let mut out = hdr2.clone();
-                                    out.extend_from_slice(&resp);
-                                    let _ = s2.send_to(&out, peer2).await;
+                                if !cli.send(&host2, port, &data).await {
+                                    break;
                                 }
                             }
                         });
@@ -4366,18 +4444,22 @@ async fn open_udp_outbound(
                 return Ok(OutUdp { tx, rx: rx_out });
             }
             SsMethod::Legacy(method) => {
+                let cli = ss_udp::SsUdpClient::connect(&saddr, method, &pw).await?;
+                let mut replies = cli.subscribe(host, port).await;
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                 let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                tokio::spawn(async move {
+                    while let Some(resp) = replies.recv().await {
+                        if tx_out.send(resp).is_err() {
+                            break;
+                        }
+                    }
+                });
                 let host2 = host.to_string();
-                let pw = pw.clone();
                 tokio::spawn(async move {
                     while let Some(data) = rx.recv().await {
-                        if let Some(resp) =
-                            ss_udp::client_round_trip(&saddr, method, &pw, &host2, port, &data).await
-                        {
-                            if tx_out.send(resp).is_err() {
-                                break;
-                            }
+                        if !cli.send(&host2, port, &data).await {
+                            break;
                         }
                     }
                 });

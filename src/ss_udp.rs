@@ -69,31 +69,87 @@ pub fn parse_addr(buf: &[u8]) -> Option<(String, u16, usize)> {
     }
 }
 
-/// One request/reply exchange used by the client side (`socks` UDP associate
-/// through a legacy shadowsocks outbound).
-pub async fn client_round_trip(
-    server: &str,
+/// Client-side session against one legacy shadowsocks server.
+///
+/// Official `shadowsocks/client.go` dials the server with `network = UDP`
+/// (a connected socket) and keeps that socket for the whole association: every
+/// request is a self-contained `salt | AEAD(addr+payload)` datagram and every
+/// reply repeats the address header, so one fd serves mixed targets. Mirroring
+/// that gives both demultiplexing and one NAT entry per server instead of one
+/// socket per datagram.
+pub struct SsUdpClient {
+    sock: Arc<UdpSocket>,
     method: Method,
-    password: &str,
-    host: &str,
-    port: u16,
-    payload: &[u8],
-) -> Option<Vec<u8>> {
-    let sock = UdpSocket::bind("127.0.0.1:0").await.ok()?;
-    sock.connect(server).await.ok()?;
-    let mut plain = encode_addr(host, port);
-    plain.extend_from_slice(payload);
-    let packet = seal_udp(method, password, &plain);
-    sock.send(&packet).await.ok()?;
-    let mut buf = vec![0u8; 65536];
-    let n = tokio::time::timeout(std::time::Duration::from_secs(5), sock.recv(&mut buf))
-        .await
-        .ok()?
-        .ok()?;
-    let plain = open_udp(method, password, &buf[..n])?;
-    // The reply header repeats the target; strip it.
-    let (_, _, off) = parse_addr(&plain)?;
-    Some(plain[off..].to_vec())
+    password: String,
+    routes: Arc<Mutex<HashMap<(String, u16), tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
+}
+
+impl SsUdpClient {
+    pub async fn connect(server: &str, method: Method, password: &str) -> io::Result<Arc<Self>> {
+        // Bind the wildcard address, never `127.0.0.1`: a loopback-pinned
+        // socket sends with a 127.0.0.1 source, and a server on the same host
+        // answers from 127.0.0.1:<port>, which the connected socket then drops
+        // as a foreign peer. Official code lets the kernel pick the source.
+        let sock = UdpSocket::bind("0.0.0.0:0").await?;
+        sock.connect(server).await?;
+        let client = Arc::new(Self {
+            sock: Arc::new(sock),
+            method,
+            password: password.to_string(),
+            routes: Arc::new(Mutex::new(HashMap::new())),
+        });
+        let weak = Arc::downgrade(&client);
+        let sock2 = Arc::clone(&client.sock);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                match tokio::time::timeout(Duration::from_secs(30), sock2.recv(&mut buf)).await {
+                    Ok(Ok(n)) => {
+                        let Some(c) = weak.upgrade() else { break };
+                        let Some(plain) = open_udp(c.method, &c.password, &buf[..n]) else {
+                            continue;
+                        };
+                        let Some((host, port, off)) = parse_addr(&plain) else {
+                            continue;
+                        };
+                        let key = (host, port);
+                        let mut map = c.routes.lock().await;
+                        if let Some(tx) = map.get(&key) {
+                            if tx.send(plain[off..].to_vec()).is_err() {
+                                map.remove(&key);
+                            }
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        if weak.upgrade().is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(client)
+    }
+
+    /// Register the reply stream for one target; a later call for the same
+    /// target replaces the previous subscriber.
+    pub async fn subscribe(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.routes.lock().await.insert((host.to_string(), port), tx);
+        rx
+    }
+
+    pub async fn send(&self, host: &str, port: u16, payload: &[u8]) -> bool {
+        let mut plain = encode_addr(host, port);
+        plain.extend_from_slice(payload);
+        let packet = seal_udp(self.method, &self.password, &plain);
+        self.sock.send(&packet).await.is_ok()
+    }
 }
 
 /// Session reuse: one upstream socket per `(client, target)` pair, aged out
@@ -280,6 +336,71 @@ async fn resolve_target(host: &str, port: u16) -> Option<(std::net::IpAddr, u16)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
+
+    /// Minimal legacy-ss relay that echoes `addr | payload` straight back, so
+    /// tests can assert the client strips the reply header.
+    async fn spawn_echo_ss(
+        password: &'static str,
+    ) -> (String, Arc<Mutex<HashSet<SocketAddr>>>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let peers = Arc::new(Mutex::new(HashSet::new()));
+        let peers2 = Arc::clone(&peers);
+        tokio::spawn(async move {
+            let mut b = vec![0u8; 65536];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut b).await else {
+                    break;
+                };
+                peers2.lock().await.insert(peer);
+                let Some(plain) = open_udp(Method::Aes128Gcm, password, &b[..n]) else {
+                    continue;
+                };
+                let Some((host, port, off)) = parse_addr(&plain) else {
+                    continue;
+                };
+                let mut out = encode_addr(&host, port);
+                out.extend_from_slice(&plain[off..]);
+                let sealed = seal_udp(Method::Aes128Gcm, password, &out);
+                let _ = sock.send_to(&sealed, peer).await;
+            }
+        });
+        (addr.to_string(), peers)
+    }
+
+    /// One connection must carry a burst of datagrams (one server-side peer),
+    /// and every reply must come back with its address header stripped.
+    #[tokio::test]
+    async fn client_burst_shares_one_socket() {
+        let (server, peers) = spawn_echo_ss("pw").await;
+        let cli = SsUdpClient::connect(&server, Method::Aes128Gcm, "pw").await.unwrap();
+        let mut rx = cli.subscribe("echo.test", 7000).await;
+        for i in 0..20u8 {
+            assert!(cli.send("echo.test", 7000, &[i, i]).await, "send {i}");
+        }
+        let mut got = Vec::new();
+        for _ in 0..20 {
+            got.push(rx.recv().await.unwrap());
+        }
+        got.sort();
+        let want: Vec<Vec<u8>> = (0..20u8).map(|i| vec![i, i]).collect();
+        assert_eq!(got, want);
+        assert_eq!(peers.lock().await.len(), 1, "one socket must serve the whole burst");
+    }
+
+    /// Replies for different targets are routed by the address header.
+    #[tokio::test]
+    async fn client_demuxes_by_target() {
+        let (server, _) = spawn_echo_ss("pw").await;
+        let cli = SsUdpClient::connect(&server, Method::Aes128Gcm, "pw").await.unwrap();
+        let mut a = cli.subscribe("a.test", 1).await;
+        let mut b = cli.subscribe("b.test", 2).await;
+        assert!(cli.send("a.test", 1, b"A").await);
+        assert!(cli.send("b.test", 2, b"B").await);
+        assert_eq!(a.recv().await.unwrap(), b"A".to_vec());
+        assert_eq!(b.recv().await.unwrap(), b"B".to_vec());
+    }
 
     /// A burst of 20 datagrams from one client to one target must create exactly
     /// one upstream socket (roadmap 7-g-2 acceptance shape).
