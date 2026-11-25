@@ -163,14 +163,38 @@ async fn worker_loop(
     // 出错就丢弃重连；协商不到 h2 时回落到 HTTP/1.1（一次查询一条连接，
     // 与官方的连接池语义等价但更简单，见 KNOWN-DIFF #44）。
     let mut session: Option<h2::client::SendRequest<Bytes>> = None;
-    let mut h1 = false;
+    // 官方 `http.Transport` 对 h2/h1.1 都复用连接；这里 h1.1 也按 worker 保一条
+    // keep-alive 连接，`Connection: close` 或应答被截断时丢弃重连（KNOWN-DIFF #44）。
+    let mut h1: Option<H1Conn> = None;
+    let mut h1_mode = false;
     while let Some(p) = rx.recv().await {
         if cooling(&retry_at) {
             // 官方 `cooldown` 期间直接 `continue`（查询被丢掉）。
             continue;
         }
-        let body = if h1 {
-            post_h1(&addr, &host, &policy, &uri, &p, &retry_at).await
+        let body = if h1_mode {
+            if h1.is_none() {
+                match dial_h1(&addr, &host, &policy).await {
+                    Ok(conn) => h1 = Some(conn),
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                }
+            }
+            let io = h1.as_mut().expect("h1 conn");
+            match h1_exchange(io, &host, &uri, &p, &retry_at).await {
+                Ok((body, keep)) => {
+                    if !keep {
+                        h1 = None;
+                    }
+                    Ok(body)
+                }
+                Err(e) => {
+                    h1 = None;
+                    Err(e)
+                }
+            }
         } else if session.is_none() {
             match dial(&addr, &host, &policy).await {
                 Ok(Dial::H2(s)) => {
@@ -178,9 +202,22 @@ async fn worker_loop(
                     let send = session.as_ref().expect("session").clone();
                     post(send, &uri, &p, &retry_at).await
                 }
-                Ok(Dial::H1) => {
-                    h1 = true;
-                    post_h1(&addr, &host, &policy, &uri, &p, &retry_at).await
+                Ok(Dial::H1(conn)) => {
+                    h1_mode = true;
+                    h1 = Some(conn);
+                    let io = h1.as_mut().expect("h1 conn");
+                    match h1_exchange(io, &host, &uri, &p, &retry_at).await {
+                        Ok((body, keep)) => {
+                            if !keep {
+                                h1 = None;
+                            }
+                            Ok(body)
+                        }
+                        Err(e) => {
+                            h1 = None;
+                            Err(e)
+                        }
+                    }
                 }
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -198,7 +235,7 @@ async fn worker_loop(
                 }
             }
             Err(_) => {
-                // h2 会话出错就丢弃重连；h1.1 本来就是一次一连接，无需处理。
+                // h2 会话出错丢弃重连；h1.1 的丢弃已在上面各自分支处理。
                 session = None;
             }
         }
@@ -212,9 +249,12 @@ fn cooling(retry_at: &Arc<Mutex<Instant>>) -> bool {
         .unwrap_or(false)
 }
 
+/// h1.1 的连接：TLS 之上套一层缓冲读取，跨请求保留（keep-alive）。
+type H1Conn = BufReader<crate::tls13::Tls13Stream>;
+
 enum Dial {
     H2(h2::client::SendRequest<Bytes>),
-    H1,
+    H1(H1Conn),
 }
 
 /// 官方 `http.Transport{ForceAttemptHTTP2: true}`：先按 h2 协商，协商不到就回落 HTTP/1.1。
@@ -235,7 +275,7 @@ async fn dial(
     )
     .await?;
     if tls.alpn() != Some("h2") {
-        return Ok(Dial::H1);
+        return Ok(Dial::H1(BufReader::new(tls)));
     }
     let (send, conn) = h2::client::handshake(tls)
         .await
@@ -246,8 +286,17 @@ async fn dial(
     Ok(Dial::H2(send))
 }
 
-/// HTTP/1.1 回落路径：一请求一连接（`Connection: close`），支持 `content-length` /
-/// `transfer-encoding: chunked` 两种应答体，最多读 4096 字节。
+/// HTTP/1.1 回落路径的建连（TLS + ALPN `http/1.1`），连接由 worker 保留复用。
+async fn dial_h1(addr: &SocketAddr, host: &str, policy: &TlsClientPolicy) -> io::Result<H1Conn> {
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let _ = tcp.set_nodelay(true);
+    let stream = crate::tls13::connect_policy(tcp, host, None, policy, vec!["http/1.1".to_string()])
+        .await?;
+    Ok(BufReader::new(stream))
+}
+
+/// 一次性 h1.1 请求（单测/兜底用）：建一条连接、发一次、按应答决定是否可复用。
+#[allow(dead_code)]
 async fn post_h1(
     addr: &SocketAddr,
     host: &str,
@@ -256,11 +305,9 @@ async fn post_h1(
     p: &[u8],
     retry_at: &Arc<Mutex<Instant>>,
 ) -> io::Result<Vec<u8>> {
-    let tcp = tokio::net::TcpStream::connect(addr).await?;
-    let _ = tcp.set_nodelay(true);
-    let stream = crate::tls13::connect_policy(tcp, host, None, policy, vec!["http/1.1".to_string()])
-        .await?;
-    h1_request(stream, host, uri, p, retry_at).await
+    let mut conn = dial_h1(addr, host, policy).await?;
+    let (body, _keep) = h1_exchange(&mut conn, host, uri, p, retry_at).await?;
+    Ok(body)
 }
 
 /// HTTP/1.1 请求本体（与传输层解耦，便于单测用明文 TCP 驱动）。
@@ -275,6 +322,24 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let mut io = BufReader::new(stream);
+    let (body, _keep) = h1_exchange(&mut io, host, uri, p, retry_at).await?;
+    Ok(body)
+}
+
+/// 发一个 DoH POST 并读应答；第二个返回值表示「这条连接能否继续复用」。
+/// 官方 Go 客户端默认 keep-alive：HTTP/1.1 且应答没有 `connection: close`、
+/// 应答体完整读完（未被 4096 截断）时复用；其它情况（EOF 结束的应答、非 200、
+/// 截断）一律丢弃连接。
+async fn h1_exchange<S>(
+    io: &mut BufReader<S>,
+    host: &str,
+    uri: &http::Uri,
+    p: &[u8],
+    retry_at: &Arc<Mutex<Instant>>,
+) -> io::Result<(Vec<u8>, bool)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let target = uri
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
@@ -284,26 +349,29 @@ where
         None => uri.host().unwrap_or(host).to_string(),
     };
     let head = format!(
-        "POST {target} HTTP/1.1\r\nhost: {authority}\r\naccept: application/dns-message\r\ncontent-type: application/dns-message\r\nuser-agent: \r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "POST {target} HTTP/1.1\r\nhost: {authority}\r\naccept: application/dns-message\r\ncontent-type: application/dns-message\r\nuser-agent: \r\ncontent-length: {}\r\n\r\n",
         p.len()
     );
-    AsyncWriteExt::write_all(&mut io, head.as_bytes()).await?;
-    AsyncWriteExt::write_all(&mut io, p).await?;
-    AsyncWriteExt::flush(&mut io).await?;
+    AsyncWriteExt::write_all(io, head.as_bytes()).await?;
+    AsyncWriteExt::write_all(io, p).await?;
+    AsyncWriteExt::flush(io).await?;
 
     let mut line = String::new();
-    AsyncBufReadExt::read_line(&mut io, &mut line).await?;
-    let status: u16 = line
-        .split_whitespace()
-        .nth(1)
+    AsyncBufReadExt::read_line(io, &mut line).await?;
+    let mut parts = line.split_whitespace();
+    let version = parts.next().unwrap_or("").to_string();
+    let status: u16 = parts
+        .next()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| io_status("xdns: DoH bad status line"))?;
+    let http11 = version.eq_ignore_ascii_case("HTTP/1.1");
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut conn_close = false;
     let mut retry_after: Option<String> = None;
     loop {
         line.clear();
-        AsyncBufReadExt::read_line(&mut io, &mut line).await?;
+        AsyncBufReadExt::read_line(io, &mut line).await?;
         let l = line.trim_end_matches(['\r', '\n']);
         if l.is_empty() {
             break;
@@ -314,10 +382,12 @@ where
         match k.as_str() {
             "content-length" => content_length = v.parse().ok(),
             "transfer-encoding" if v.to_ascii_lowercase().contains("chunked") => chunked = true,
+            "connection" if v.to_ascii_lowercase().contains("close") => conn_close = true,
             "retry-after" => retry_after = Some(v.to_string()),
             _ => {}
         }
     }
+    let keep = http11 && !conn_close;
     if status == 429 {
         if let Some(at) = retry_after.as_deref().and_then(retry_after_instant) {
             if let Ok(mut g) = retry_at.lock() {
@@ -330,48 +400,57 @@ where
         return Err(io_status(&format!("xdns: DoH code {status}")));
     }
     let mut out = Vec::with_capacity(MAX_BODY);
+    let mut complete = false;
     if chunked {
         loop {
             line.clear();
-            AsyncBufReadExt::read_line(&mut io, &mut line).await?;
+            AsyncBufReadExt::read_line(io, &mut line).await?;
             let size = usize::from_str_radix(line.trim(), 16).unwrap_or(0);
             if size == 0 {
+                // 末尾空行（trailer 结束标志），读完才能复用连接。
+                line.clear();
+                AsyncBufReadExt::read_line(io, &mut line).await?;
+                complete = true;
                 break;
             }
             let mut chunk = vec![0u8; size];
-            AsyncReadExt::read_exact(&mut io, &mut chunk).await?;
+            AsyncReadExt::read_exact(io, &mut chunk).await?;
             let room = MAX_BODY.saturating_sub(out.len());
             out.extend_from_slice(&chunk[..chunk.len().min(room)]);
             if out.len() >= MAX_BODY {
                 break;
             }
             line.clear();
-            AsyncBufReadExt::read_line(&mut io, &mut line).await?;
+            AsyncBufReadExt::read_line(io, &mut line).await?;
         }
     } else if let Some(n) = content_length {
         let mut rest = n;
         while rest > 0 && out.len() < MAX_BODY {
             let take = rest.min(MAX_BODY - out.len());
             let mut chunk = vec![0u8; take];
-            AsyncReadExt::read_exact(&mut io, &mut chunk).await?;
+            AsyncReadExt::read_exact(io, &mut chunk).await?;
             out.extend_from_slice(&chunk);
             rest -= take;
         }
+        complete = rest == 0;
     } else {
+        // 没有长度信息：读到 EOF（官方同样靠连接关闭界定应答体），这种连接不能复用。
         loop {
             let room = MAX_BODY.saturating_sub(out.len());
             if room == 0 {
                 break;
             }
             let mut chunk = vec![0u8; room.min(1024)];
-            let n = AsyncReadExt::read(&mut io, &mut chunk).await?;
+            let n = AsyncReadExt::read(io, &mut chunk).await?;
             if n == 0 {
+                complete = true;
                 break;
             }
             out.extend_from_slice(&chunk[..n]);
         }
+        return Ok((out, false));
     }
-    Ok(out)
+    Ok((out, keep && complete))
 }
 
 /// h3 的 `SendRequest` 不可 Clone 且需要串行化发送，用互斥包一层。
@@ -945,6 +1024,89 @@ mod tests {
         let d = doy - (153 * mp + 2) / 5 + 1;
         let m = if mp < 10 { mp + 3 } else { mp - 9 };
         (if m <= 2 { y + 1 } else { y }, m, d)
+    }
+
+    /// h1.1 的 keep-alive：同一条连接上连发两个 DoH POST，服务端按 content-length 应答，
+    /// 两次都应标「可复用」，第二个请求必须还走这条连接（第二条不会再 accept）。
+    #[tokio::test]
+    async fn h1_keep_alive_reuses_one_connection() {
+        use tokio::io::AsyncBufReadExt as _;
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            for i in 0..2 {
+                {
+                    let mut r = BufReader::new(&mut s);
+                    let mut line = String::new();
+                    // 请求行 + 头。
+                    loop {
+                        line.clear();
+                        r.read_line(&mut line).await.unwrap();
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                    }
+                    // 请求体固定 1 字节（下面发的 p 都是 b"x"）。
+                    AsyncReadExt::read_exact(&mut r, &mut [0u8; 1]).await.unwrap();
+                }
+                let body = format!("r{i}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await.unwrap();
+            }
+            // 保持连接不关，让客户端有复用的机会。
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut io = BufReader::new(tcp);
+        let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
+        let ra = Arc::new(Mutex::new(Instant::now()));
+        let (b0, k0) = h1_exchange(&mut io, "localhost", &uri, b"x", &ra).await.unwrap();
+        let (b1, k1) = h1_exchange(&mut io, "localhost", &uri, b"x", &ra).await.unwrap();
+        assert_eq!(b0, b"r0");
+        assert_eq!(b1, b"r1");
+        assert!(k0 && k1, "keep={k0},{k1}");
+        srv.abort();
+    }
+
+    /// 应答带 `connection: close` 时必须丢弃连接，不能把它塞回池里。
+    #[tokio::test]
+    async fn h1_connection_close_is_not_reused() {
+        use tokio::io::AsyncBufReadExt as _;
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            {
+                let mut r = BufReader::new(&mut s);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    r.read_line(&mut line).await.unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                AsyncReadExt::read_exact(&mut r, &mut [0u8; 1]).await.unwrap();
+            }
+            AsyncWriteExt::write_all(
+                &mut s,
+                b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok",
+            )
+            .await
+            .unwrap();
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut io = BufReader::new(tcp);
+        let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
+        let ra = Arc::new(Mutex::new(Instant::now()));
+        let (body, keep) = h1_exchange(&mut io, "localhost", &uri, b"x", &ra).await.unwrap();
+        assert_eq!(body, b"ok");
+        assert!(!keep);
+        srv.abort();
     }
 
     #[tokio::test]
