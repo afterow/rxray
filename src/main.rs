@@ -36,6 +36,7 @@ mod dns_out;
 mod wireguard;
 mod wireguard_out;
 mod hysteria;
+mod hysteria_server;
 mod masque;
 mod masque_h2;
 mod masque_fragment;
@@ -44,6 +45,7 @@ mod masque_h3;
 mod masque_out;
 mod masque_netstack;
 mod stats;
+mod h3_qpack;
 mod metrics;
 mod route;
 mod mux;
@@ -74,6 +76,8 @@ enum Transport {
     Kcp(Box<kcp::KcpStream>),
     Mux(Box<mux::MuxClient<Transport>>),
     Vmess(Box<vmess_stream::VmessStream>),
+    /// hysteria2 传输（QUIC 裸流，首写自带 `0x401` 前缀，对齐官方 `interConn`）。
+    Hyst(Box<hysteria::HystStream>),
 }
 
 impl AsyncRead for Transport {
@@ -87,6 +91,7 @@ impl AsyncRead for Transport {
             Transport::Kcp(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Mux(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Vmess(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Hyst(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -102,6 +107,7 @@ impl AsyncWrite for Transport {
             Transport::Kcp(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Mux(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Vmess(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Hyst(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -115,6 +121,7 @@ impl AsyncWrite for Transport {
             Transport::Kcp(s) => Pin::new(s).poll_flush(cx),
             Transport::Mux(s) => Pin::new(s).poll_flush(cx),
             Transport::Vmess(s) => Pin::new(s).poll_flush(cx),
+            Transport::Hyst(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -128,6 +135,7 @@ impl AsyncWrite for Transport {
             Transport::Kcp(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Mux(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Vmess(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Hyst(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -891,13 +899,6 @@ documentation before removal."
                         .any(|e| e.kind == "filter")
                 })
                 .unwrap_or(false);
-            // hysteria 入站传输（QUIC + HTTP/3 鉴权 + 自定义流）尚未实现，
-            // 不能让 `network: "hysteria"` 静默落到 TCP 监听（那等于假支持）。
-            if ss.network.as_deref() == Some("hysteria") {
-                return Err(format!(
-                    "{mask_prefix} > transport hysteria is not implemented for inbound (rxray only supports hysteria outbound)"
-                ));
-            }
             if has_filter {
                 let net = ss.network.clone().unwrap_or_else(|| "tcp".into());
                 let tcp_family = matches!(
@@ -2547,7 +2548,10 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         None
     };
     if let Some(net) = ss.network.as_deref() {
-        if !matches!(net, "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp") {
+        if !matches!(
+            net,
+            "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp" | "hysteria"
+        ) {
             return Err(format!("transport {net} not implemented"));
         }
     }
@@ -2702,6 +2706,50 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         return Ok(());
     }
 
+
+    // hysteria 入站：QUIC(UDP) + HTTP/3 鉴权（`POST hysteria/auth`）+ 流首帧 0x401 的 TCP 中继，
+    // 与官方 `transport/internet/hysteria/hub.go` 同构；中继出来的流按本入站协议解析。
+    if ss.network.as_deref() == Some("hysteria") {
+        let hs = ss
+            .hysteria_settings
+            .as_ref()
+            .ok_or_else(|| "hysteria inbound: hysteriaSettings is required".to_string())?;
+        let tls = ss
+            .tls_settings
+            .as_ref()
+            .ok_or_else(|| "hysteria inbound: tlsSettings is required".to_string())?;
+        let cert_path = tls
+            .certificates
+            .first()
+            .and_then(|c| c.certificate_file.clone())
+            .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].certificateFile required".to_string())?;
+        let key_path = tls
+            .certificates
+            .first()
+            .and_then(|c| c.key_file.clone())
+            .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].keyFile required".to_string())?;
+        let addr: std::net::SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
+        println!("rxray: vless+hysteria listening on udp {listen}");
+        let settings = Arc::new(hysteria_server::HysteriaServerSettings {
+            auth: hs.auth.clone().unwrap_or_default(),
+            masquerade: hs.masquerade.clone().unwrap_or_default(),
+            cert_file: cert_path,
+            key_file: key_path,
+        });
+        let users = Arc::new(users);
+        return hysteria_server::serve(addr, settings, move |stream, peer| {
+            let users = users.clone();
+            tokio::spawn(async move {
+                if let Err(e) = proxy_serve(kind, stream, users.as_slice(), Some(peer)).await {
+                    eprintln!("rxray: vless/hysteria error: {e}");
+                }
+            });
+        })
+        .await
+        .map_err(|e| format!("hysteria serve {listen}: {e}"));
+    }
 
     if ss.network.as_deref() == Some("kcp") {
         let addr: std::net::SocketAddr = listen
@@ -3359,6 +3407,31 @@ async fn open_xhttp_h3_xmux(
 
 async fn open_transport(server: &str, ss: &StreamSettings) -> io::Result<Transport> {
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
+    // hysteria2 传输：QUIC 自带 TLS，外层不再套 TCP/TLS；拿到的是官方 `interConn` 语义的裸流
+    // （首块写入前由 `HystStream` 拼 `0x401`）。
+    if network == "hysteria" {
+        let (host, port) = split_host_port(server)?;
+        let hy = ss.hysteria_settings.as_ref();
+        let tls = ss.tls_settings.as_ref();
+        let cfg = hysteria::HysteriaSettings {
+            address: host.to_string(),
+            port,
+            auth: hy.and_then(|h| h.auth.clone()).unwrap_or_default(),
+            server_name: tls
+                .and_then(|t| t.server_name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| host.to_string()),
+            allow_insecure: tls.and_then(|t| t.allow_insecure).unwrap_or(false),
+            alpn: tls.map(|t| t.alpn.clone()).unwrap_or_default(),
+        };
+        let ob = hysteria::HysteriaOutbound::new(cfg)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria outbound: {e}")))?;
+        let stream = ob
+            .connect_plain()
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria dial {server}: {e}")))?;
+        return Ok(Transport::Hyst(Box::new(stream)));
+    }
     if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp") {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,

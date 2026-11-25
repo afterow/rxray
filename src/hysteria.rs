@@ -236,7 +236,7 @@ impl ServerCertVerifier for AnyCert {
     }
 }
 
-fn client_tls(server_name: &str, allow_insecure: bool, alpn: &[String]) -> io::Result<rustls::ClientConfig> {
+pub(crate) fn client_tls(server_name: &str, allow_insecure: bool, alpn: &[String]) -> io::Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -515,7 +515,24 @@ impl HysteriaOutbound {
                 format!("hysteria 服务端拒绝 {addr}: {msg}"),
             ));
         }
-        Ok(HystStream { send, recv })
+        Ok(HystStream { send, recv, pending_first: false })
+    }
+
+    /// transport 层裸流：官方 `client.tcp()` 只 `OpenStream()`，首块写入时由 `interConn.Write`
+    /// 拼上 `FrameTypeTCPRequest` 前缀；服务端 `StreamDispatcher` 读掉该前缀后把流交给上层协议。
+    pub async fn connect_plain(&self) -> io::Result<HystStream> {
+        self.ensure().await?;
+        let conn = {
+            let slot = self.inner.lock().await;
+            slot.as_ref().map(|c| c.conn.clone()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "hysteria 连接未建立")
+            })?
+        };
+        let (send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria open stream: {e}")))?;
+        Ok(HystStream { send, recv, pending_first: true })
     }
 
     /// 开一个 UDP 会话：每个会话一个 32 位 id，数据以 QUIC datagram 收发。
@@ -645,6 +662,9 @@ pub fn decode_udp_message(buf: &[u8]) -> Option<(u16, u8, u8, String, Vec<u8>)> 
 pub struct HystStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    /// 官方 `interConn` 语义：客户端首块写入前先拼 `FrameTypeTCPRequest`（无地址帧）。
+    /// 只有 `connect_plain()`（transport 层裸流）会置 true。
+    pending_first: bool,
 }
 
 impl AsyncRead for HystStream {
@@ -663,6 +683,17 @@ impl AsyncWrite for HystStream {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        if self.pending_first {
+            let mut prefix = Vec::with_capacity(2);
+            varint_put(&mut prefix, FRAME_TCP_REQUEST);
+            match tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.send), cx, &prefix) {
+                std::task::Poll::Ready(Ok(_)) => {
+                    self.pending_first = false;
+                }
+                std::task::Poll::Ready(Err(e)) => return std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
         tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.send), cx, buf)
     }
 
