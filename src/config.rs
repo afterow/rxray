@@ -603,6 +603,48 @@ pub struct HysteriaStreamSettings {
     pub auth: Option<String>,
     #[serde(default, rename = "udpIdleTimeout")]
     pub udp_idle_timeout: Option<i64>,
+    /// 服务端伪装（官方 `Masquerade`，`HysteriaConfig.Build` 原样透传，不做校验）。
+    #[serde(default)]
+    pub masquerade: Option<Masquerade>,
+}
+
+/// 官方 `infra/conf.Masquerade`：`type` 取 `proxy` / `file` / `string`，其余字段按类型使用。
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct Masquerade {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default, rename = "url")]
+    pub url: Option<String>,
+    #[serde(default, rename = "rewriteHost")]
+    pub rewrite_host: Option<bool>,
+    #[serde(default, rename = "xForwarded")]
+    pub x_forwarded: Option<bool>,
+    #[serde(default)]
+    pub insecure: Option<bool>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(default, rename = "statusCode")]
+    pub status_code: Option<i32>,
+}
+
+impl HysteriaStreamSettings {
+    /// 官方 `HysteriaConfig.Build`：`version` 必须为 2；`udpIdleTimeout` 只能是 0
+    /// （缺省按 60）或 2..=600。官方对 masquerade 不校验。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version.unwrap_or(0) != 2 {
+            return Err("version != 2".to_string());
+        }
+        if let Some(t) = self.udp_idle_timeout {
+            if t != 0 && !(2..=600).contains(&t) {
+                return Err("UdpIdleTimeout must be between 2 and 600".to_string());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `streamSettings.sockopt`: socket-level knobs for outbound dials and inbound
