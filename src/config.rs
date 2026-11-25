@@ -638,6 +638,9 @@ pub struct FinalMaskSettings {
 pub struct MaskEntry {
     #[serde(rename = "type", default)]
     pub kind: String,
+    /// 原始 `settings`：各 mask 类型自己解释（官方 `Mask.Build` 只把这段交给对应 loader）。
+    #[serde(default)]
+    pub settings: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
