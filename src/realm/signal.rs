@@ -2,19 +2,26 @@
 //!
 //! 官方用 `net/http` + 默认 Transport（keep-alive）。这里用最简的「一请求一连接」
 //! （`Connection: close`），语义等价，且不必维护连接池；SSE 走流式读取不关连接。
-//! 目前只支持 `realm+http`（明文）；`realm`（https）留到后续批次，见 KNOWN-DIFF #40。
+//! `realm+http` 明文直连；`realm`（https）走仓库自研 tls13 客户端，按 `tlsConfig` 的
+//! `pinnedPeerCertSha256` / `verifyPeerCertByName` 校验 relay 证书（rxray 不做系统根校验，
+//! 无 pin 时显式拒绝，见 KNOWN-DIFF #40）。
 
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 /// 官方 `maxErrorBodySize`。
 const MAX_ERROR_BODY: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 明文 TCP 或 TLS 之上的双向流（两种 scheme 共用同一套 HTTP/1.1 实现）。
+pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
+pub type Conn = Box<dyn Duplex>;
 
 #[derive(Clone, Debug)]
 pub struct SignalClient {
@@ -22,6 +29,8 @@ pub struct SignalClient {
     pub host: String,
     pub port: String,
     pub token: String,
+    /// 官方 `Config.tlsConfig`：`-test` 期只校验 PEM，运行期用于 https 的证书策略。
+    pub tls: Option<crate::config::TlsSettings>,
 }
 
 /// 官方 `StatusError`：`realm server returned <code>: <error>: <message>`，
@@ -45,12 +54,44 @@ impl std::fmt::Display for StatusError {
 
 impl SignalClient {
     pub fn new(cfg: &crate::realm::config::RealmCfg) -> Self {
+        // 配置期 `validate_tls_config` 已确认字段类型；这里按 `TlsSettings` 反序列化，
+        // 失败（类型不对）退化为「无 tlsConfig」，由 https 分支给出明确错误。
+        let tls = cfg
+            .tls_config
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<crate::config::TlsSettings>(v.clone()).ok());
         Self {
             scheme: cfg.scheme.clone(),
             host: cfg.host.clone(),
             port: cfg.port.clone(),
             token: cfg.token.clone(),
+            tls,
         }
+    }
+
+    /// https 用的证书策略；官方用 `tlsConfig.GetTLSConfig()`（系统根 + pcs/vcn），
+    /// rxray 只实现 pcs/vcn 两条（见 KNOWN-DIFF #40）。
+    /// https 的策略前置检查（`new_client`/`new_server` 入口调用，让配置错误在打洞前暴露）。
+    pub fn check_tls_policy(&self) -> io::Result<()> {
+        self.policy().map(|_| ())
+    }
+
+    fn policy(&self) -> io::Result<crate::peer_verify::TlsClientPolicy> {
+        let ts = self.tls.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "realm: https 需要 tlsConfig 提供 pinnedPeerCertSha256 或 verifyPeerCertByName（rxray 未实现系统根校验，见 KNOWN-DIFF #40）",
+            )
+        })?;
+        let pol = crate::peer_verify::TlsClientPolicy::from_settings(ts, Some(&self.host))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if pol.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "realm: https 需要 tlsConfig 提供 pinnedPeerCertSha256 或 verifyPeerCertByName（rxray 未实现系统根校验，见 KNOWN-DIFF #40）",
+            ));
+        }
+        Ok(pol)
     }
 
     fn hostport(&self) -> String {
@@ -70,14 +111,11 @@ impl SignalClient {
         })
     }
 
-    async fn open(&self) -> io::Result<TcpStream> {
-        if self.scheme != "http" {
+    async fn open(&self) -> io::Result<Conn> {
+        if self.scheme != "http" && self.scheme != "https" {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                format!(
-                    "realm 信令目前只支持明文 http（配置为 {}），https 尚未实现（KNOWN-DIFF #40）",
-                    self.scheme
-                ),
+                format!("realm 信令不支持 scheme {}", self.scheme),
             ));
         }
         let addr = self.addr().await?;
@@ -85,7 +123,13 @@ impl SignalClient {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "realm signal connect timeout"))??;
         let _ = conn.set_nodelay(true);
-        Ok(conn)
+        if self.scheme == "https" {
+            let policy = self.policy()?;
+            let tls = crate::tls13::connect_policy(conn, &self.host, None, &policy, Vec::new())
+                .await?;
+            return Ok(Box::new(tls));
+        }
+        Ok(Box::new(conn))
     }
 
     /// 官方 `joinURLPath("v1", PathEscape(realmID), subPath)`：空片段跳过，结果以 `/` 开头。
@@ -253,8 +297,8 @@ fn status_error(status: u16, body: &[u8]) -> io::Error {
 
 /// 读状态行与头部，返回 (status, headers, body reader)。
 async fn read_head(
-    conn: TcpStream,
-) -> io::Result<(u16, Vec<(String, String)>, BufReader<TcpStream>)> {
+    conn: Conn,
+) -> io::Result<(u16, Vec<(String, String)>, BufReader<Conn>)> {
     let mut reader = BufReader::new(conn);
     let mut line = String::new();
     tokio::time::timeout(TIMEOUT, reader.read_line(&mut line))
@@ -283,7 +327,7 @@ async fn read_head(
 }
 
 async fn read_body_limited(
-    reader: &mut BufReader<TcpStream>,
+    reader: &mut BufReader<Conn>,
     out: &mut Vec<u8>,
     limit: usize,
     chunked: bool,
@@ -326,7 +370,7 @@ async fn read_body_limited(
 
 /// SSE 行流（官方 `EventStream`）。
 pub struct EventStream {
-    lines: tokio::io::Lines<BufReader<TcpStream>>,
+    lines: tokio::io::Lines<BufReader<Conn>>,
 }
 
 impl EventStream {
@@ -407,6 +451,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: "9000".into(),
             token: "tok".into(),
+            tls: None,
         };
         assert_eq!(c.path("myid", ""), "/v1/myid");
         assert_eq!(c.path("myid", "connect"), "/v1/myid/connect");

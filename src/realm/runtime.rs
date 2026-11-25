@@ -342,18 +342,19 @@ fn json_addresses(v: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn need_http(cfg: &RealmCfg) -> io::Result<()> {
-    if cfg.scheme != "http" {
-        return Err(io_err(
-            "realm: 信令 https 尚未实现（KNOWN-DIFF #40）；把 url 改成 `realm+http://` 可用",
-        ));
+/// `realm+http` 明文可用；`realm`（https）要求 `tlsConfig` 给出 pin/vcn
+/// （rxray 未实现系统根校验，见 KNOWN-DIFF #40），在建连前就报错，避免跑到信令才失败。
+fn check_scheme(cfg: &RealmCfg) -> io::Result<()> {
+    match cfg.scheme.as_str() {
+        "http" => Ok(()),
+        "https" => SignalClient::new(cfg).check_tls_policy(),
+        other => Err(io_err(format!("realm 信令不支持 scheme {other}"))),
     }
-    Ok(())
 }
 
 /// 官方 `NewConnClient`：STUN 发现 → 信令 `connect` → 打洞。
 pub async fn new_client(cfg: &RealmCfg, inner: Arc<dyn AsyncUdpSocket>) -> io::Result<Arc<RealmSocket>> {
-    need_http(cfg)?;
+    check_scheme(cfg)?;
     let local = inner.local_addr()?;
     let family = Family::from_ip_mode(&cfg.ip_mode);
     let (ctrl, mut stun_rx, data_rx) = Ctrl::new();
@@ -391,7 +392,7 @@ pub async fn new_client(cfg: &RealmCfg, inner: Arc<dyn AsyncUdpSocket>) -> io::R
 /// 官方 `NewConnServer`：后台 `run()` 负责 register / heartbeat / SSE 事件 / 事件触发的打洞，
 /// 打洞成功后所有非控制包原样交给上层。
 pub async fn new_server(cfg: &RealmCfg, inner: Arc<dyn AsyncUdpSocket>) -> io::Result<Arc<RealmSocket>> {
-    need_http(cfg)?;
+    check_scheme(cfg)?;
     let local = inner.local_addr()?;
     let (ctrl, stun_rx, data_rx) = Ctrl::new();
     let reader = inner.clone();
@@ -600,19 +601,28 @@ mod tests {
     }
 
     #[test]
-    fn https_rejected_now() {
+    fn https_requires_pin() {
         let cfg = cfg_json(serde_json::json!({
             "url": "realm://tok@127.0.0.1:9000/myid",
             "stunServers": ["127.0.0.1:3478"]
         }));
         assert_eq!(cfg.scheme, "https");
-        let err = need_http(&cfg).err().unwrap();
-        assert!(err.to_string().contains("https 尚未实现"));
+        let err = check_scheme(&cfg).err().unwrap();
+        assert!(err.to_string().contains("pinnedPeerCertSha256"));
+
+        // 带 pin 即放行（证书内容运行期才用，配置期只认 32 字节 hex）。
+        let cfg = cfg_json(serde_json::json!({
+            "url": "realm://tok@127.0.0.1:9000/myid",
+            "stunServers": ["127.0.0.1:3478"],
+            "tlsConfig": {"pinnedPeerCertSha256": "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"}
+        }));
+        assert!(check_scheme(&cfg).is_ok());
+
         let cfg = cfg_json(serde_json::json!({
             "url": "realm+http://tok@127.0.0.1:9000/myid",
             "stunServers": ["127.0.0.1:3478"]
         }));
-        assert!(need_http(&cfg).is_ok());
+        assert!(check_scheme(&cfg).is_ok());
     }
 
     #[test]
