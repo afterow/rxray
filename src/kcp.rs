@@ -901,7 +901,7 @@ pub async fn connect(addr: std::net::SocketAddr, cfg: KcpConfig) -> io::Result<K
 /// Listen on `addr` and hand every new conversation to `handler`.
 pub async fn serve<F, Fut>(addr: std::net::SocketAddr, cfg: KcpConfig, handler: F) -> io::Result<()>
 where
-    F: Fn(KcpStream) -> Fut + Send + Sync + 'static,
+    F: Fn(KcpStream, std::net::SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let sock = Arc::new(UdpSocket::bind(addr).await?);
@@ -934,8 +934,9 @@ where
             conn.spawn_driver(cfg.tti);
             let h = handler.clone();
             let c = conn.clone();
+            let peer = key.0;
             tokio::spawn(async move {
-                h(KcpStream::new(c.clone())).await;
+                h(KcpStream::new(c.clone()), peer).await;
             });
             conn
         });
