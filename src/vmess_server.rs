@@ -17,25 +17,32 @@ fn now_secs() -> i64 {
 
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
-    users: &[[u8; 16]],
+    users: &[crate::stats::InboundUser],
+    peer: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
     let mut auth = [0u8; 16];
     stream.read_exact(&mut auth).await?;
 
-    let mut found: Option<[u8; 16]> = None;
+    let mut found: Option<([u8; 16], String, u32)> = None;
     for u in users {
-        let key = vmess::cmd_key(u);
+        let key = vmess::cmd_key(&u.uuid);
         if let Some((time, _)) = vmess::decode_auth_id(&key, &auth) {
             // xray tolerates ±120s of clock drift.
             if (time - now_secs()).abs() <= 120 {
-                found = Some(key);
+                found = Some((key, u.email.clone(), u.level));
                 break;
             }
         }
     }
-    let cmd_key = found.ok_or_else(|| {
+    let (cmd_key, email, level) = found.ok_or_else(|| {
         io::Error::new(io::ErrorKind::PermissionDenied, "vmess: unknown user")
     })?;
+    // `statsUserOnline`：与 vless 一样按连接生命周期登记。
+    let _online = if crate::stats::tracks_online(level) && !email.is_empty() {
+        crate::stats::OnlineGuard::new(&email, &peer.map(|p| p.to_string()).unwrap_or_default())
+    } else {
+        crate::stats::OnlineGuard::disabled()
+    };
 
     let header = vmess::open_request_header(&mut stream, &cmd_key, &auth).await?;
     // Anti-replay: official keeps `(user, requestBodyKey, requestBodyIV)` for
@@ -112,6 +119,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             let _ = dw.shutdown().await;
                             return Ok::<(), io::Error>(());
                         }
+                        crate::stats::add_user(&email, level, buf.len() as u64, 0);
                         dw.write_all(&buf).await?;
                     }
                 };
@@ -124,6 +132,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         }
                         writer.write_chunk(&mut sw, &buf[..n]).await?;
                         sw.flush().await?;
+                        crate::stats::add_user(&email, level, 0, n as u64);
                     }
                 };
                 let (a, b) = tokio::join!(uplink, downlink);
@@ -147,6 +156,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     if !more {
                         return Ok::<(), io::Error>(());
                     }
+                    crate::stats::add_user(&email, level, buf.len() as u64, 0);
                     uplink_sock.send(&buf).await?;
                 }
             };
@@ -159,6 +169,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     };
                     writer.write_chunk(&mut sw, &buf[..n]).await?;
                     sw.flush().await?;
+                    crate::stats::add_user(&email, level, 0, n as u64);
                 }
             };
             let (a, b) = tokio::join!(uplink, downlink);
@@ -189,6 +200,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 let _ = uw.shutdown().await;
                 return Ok::<(), io::Error>(());
             }
+            crate::stats::add_user(&email, level, buf.len() as u64, 0);
             uw.write_all(&buf).await?;
         }
     };
@@ -202,6 +214,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             writer.write_chunk(&mut sw, &buf[..n]).await?;
             sw.flush().await?;
+            crate::stats::add_user(&email, level, 0, n as u64);
         }
     };
     let (a, b) = tokio::join!(uplink, downlink);

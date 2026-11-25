@@ -19,13 +19,7 @@ pub struct Request {
     pub level: u32,
 }
 
-/// 入站账号：官方 `protocol.MemoryUser`（uuid + email + level）。
-#[derive(Clone, Debug)]
-pub struct VlessUser {
-    pub uuid: [u8; 16],
-    pub email: String,
-    pub level: u32,
-}
+pub use crate::stats::InboundUser as VlessUser;
 
 fn find_user<'a>(users: &'a [VlessUser], id: &[u8]) -> Option<&'a VlessUser> {
     users.iter().find(|u| u.uuid[..] == id[..])

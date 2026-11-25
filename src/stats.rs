@@ -221,6 +221,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
 // `user>>>email>>>traffic>>>uplink|downlink` 与 `user>>>email>>>online`。
 // ---------------------------------------------------------------------------
 
+/// 入站账号（官方 `protocol.MemoryUser`）：uuid + email + level。
+#[derive(Clone, Debug)]
+pub struct InboundUser {
+    pub uuid: [u8; 16],
+    pub email: String,
+    pub level: u32,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct UserFlags {
     uplink: bool,
