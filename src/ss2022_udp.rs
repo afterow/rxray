@@ -457,16 +457,22 @@ pub async fn spawn_client(
     server: String,
     method: Method,
     password: String,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<(
     Ss2022UdpClient,
     mpsc::UnboundedReceiver<(String, u16, Vec<u8>)>,
     tokio::task::JoinHandle<()>,
 )> {
     let psk = psk_of(&password)?;
-    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
     let server: SocketAddr = server
         .parse()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ss2022 udp: bad server"))?;
+    // `sendThrough` 固定源地址时绑它；否则按服务端族绑通配地址，由内核选源。
+    let bind = match via {
+        Some(ip) => SocketAddr::new(ip, 0),
+        None => crate::send_through::wildcard_for(server),
+    };
+    let sock = Arc::new(UdpSocket::bind(bind).await?);
     let mut session_id = [0u8; 8];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut session_id);
     let (tx, mut rx) = mpsc::unbounded_channel::<(String, u16, Vec<u8>)>();

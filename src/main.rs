@@ -3139,6 +3139,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                         match l.accept().await {
                             Ok((c, ss_peer)) => {
                                 c.set_nodelay(true).ok();
+                                let ss_local_ip = c.local_addr().ok().map(|a| a.ip());
                                 let ctx = ctx.clone();
                                 let tag = tag.clone();
                                 let password = password.clone();
@@ -3199,6 +3200,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                                                 crate::stats::meter(io, email, level),
                                                 socks::Request { host, port, cmd: 1 },
                                                 tag,
+                                                (ss_local_ip, Some(ss_peer.ip())),
                                             )
                                             .await;
                                         }
@@ -3312,6 +3314,9 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                                         s,
                                         socks::Request { host, port, cmd: 1 },
                                         tag,
+                                        // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
+                                       // `origin` 在这种入站上退化为不绑源地址。
+                                        (None, Some(peer.ip())),
                                     )
                                     .await;
                                 }
@@ -3365,7 +3370,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                             if !g.contains_key(&key) {
                                 let opened = tokio::time::timeout(
                                     std::time::Duration::from_secs(10),
-                                    open_udp_outbound(&p, &host, port, &tag),
+                                    open_udp_outbound(&p, &host, port, &tag, None),
                                 )
                                 .await;
                                 match opened {
@@ -3646,6 +3651,7 @@ async fn dispatch_stream<C>(
     mut client: C,
     mut req: socks::Request,
     inbound_tag: String,
+    conn_ips: (Option<std::net::IpAddr>, Option<std::net::IpAddr>),
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -3664,14 +3670,14 @@ async fn dispatch_stream<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for("direct")).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1)).await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for(&tag)).await
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1)).await
         }
         Target::Misc(m) => handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver).await,
         Target::Proxy(p) => {
@@ -3695,7 +3701,7 @@ async fn dispatch_stream<C>(
                 p.ss_server.clone(),
                 p.vmess_security,
                 p.vmess_experiments.clone(),
-                ctx.via_for(&p.tag),
+                ctx.via_for_conn(&p.tag, conn_ips.0, conn_ips.1),
             )
             .await
         }
@@ -4477,10 +4483,13 @@ fn split_host_port(addr: &str) -> io::Result<(&str, u16)> {
 }
 
 /// Dial TCP + TLS/REALITY, then complete the h2 handshake.
-async fn dial_h2_conn(server: &str, ss: &StreamSettings) -> io::Result<std::sync::Arc<http2::H2Conn>> {
+async fn dial_h2_conn(
+    server: &str,
+    ss: &StreamSettings,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<std::sync::Arc<http2::H2Conn>> {
     let (host, port) = split_host_port(server)?;
-    // h2 连接池按 server 复用，暂不携带 `sendThrough`（KNOWN-DIFF #21）。
-    let tcp = sockopt::dial_tcp(host, port, ss, None).await?;
+    let tcp = sockopt::dial_tcp(host, port, ss, via).await?;
     tcp.set_nodelay(true).ok();
     let security = ss.security.clone().unwrap_or_default();
     let server_name = tls_server_name(server, ss);
@@ -4532,6 +4541,7 @@ enum DialSpec<'a> {
     H2 {
         server: &'a str,
         ss: &'a StreamSettings,
+        via: Option<std::net::IpAddr>,
     },
     H3 {
         addr: std::net::SocketAddr,
@@ -4543,7 +4553,9 @@ enum DialSpec<'a> {
 impl<'a> DialSpec<'a> {
     async fn dial(&self) -> io::Result<XmuxConn> {
         match self {
-            DialSpec::H2 { server, ss } => Ok(XmuxConn::H2(dial_h2_conn(server, ss).await?)),
+            DialSpec::H2 { server, ss, via } => {
+                Ok(XmuxConn::H2(dial_h2_conn(server, ss, *via).await?))
+            }
             DialSpec::H3 { addr, server_name, pin } => Ok(XmuxConn::H3(
                 http3::H3Conn::handshake(*addr, server_name, *pin).await?,
             )),
@@ -4675,14 +4687,16 @@ async fn open_xhttp_h2_xmux(
     xcfg: &xhttp::XhttpConfig,
     mode: &str,
     session: &str,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<Transport> {
     let xm = ss
         .xhttp_settings
         .as_ref()
         .and_then(|x| x.xmux.clone())
         .unwrap_or_default();
-    let key = format!("h2|{server}|{mode}|{:?}", ss);
-    open_xmux(key, DialSpec::H2 { server, ss }, &xm, xcfg, mode, session).await
+    // 连接池按 `server + 传输配置 + 源地址` 分桶，避免不同 `sendThrough` 复用同一条连接。
+    let key = format!("h2|{server}|{mode}|{:?}|via={via:?}", ss);
+    open_xmux(key, DialSpec::H2 { server, ss, via }, &xm, xcfg, mode, session).await
 }
 
 async fn open_xhttp_h3_xmux(
@@ -4898,7 +4912,7 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
                 && ss.xhttp_settings.as_ref().and_then(|x| x.xmux.as_ref()).is_some()
                 && matches!(mode.as_str(), "stream-one" | "packet-up");
             if use_xmux {
-                stream = open_xhttp_h2_xmux(server, ss, &xcfg, &mode, &session).await?;
+                stream = open_xhttp_h2_xmux(server, ss, &xcfg, &mode, &session, via).await?;
             }
             let h2stream = if use_xmux {
                 // already built above
@@ -5074,6 +5088,13 @@ async fn handle_udp(
         hysteria_settings: None,
         masque_settings: None,
     });
+    // UDP 关联同样按出站 `sendThrough` 选源地址：`origin`/`srcip` 取这条入站 TCP
+    // 连接的本地/对端地址（UDP 数据面本身没有连接语义，只能借用控制连接）。
+    let via = ctx.via_for_conn(
+        outbound_tag,
+        client.local_addr().ok().map(|a| a.ip()),
+        client.peer_addr().ok().map(|a| a.ip()),
+    );
     let socket = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
     let local = socket.local_addr()?;
     socks::reply_udp_bind(client, local).await?;
@@ -5107,7 +5128,7 @@ async fn handle_udp(
                     let reply_hdr = socks::udp_header(&host, port);
                     let c = if let Some((saddr, SsMethod::V2022(m), pw)) = ss_server.as_ref() {
                         let (mut relay, mut replies, _down) =
-                            ss2022_udp::spawn_client(saddr.clone(), *m, pw.clone()).await?;
+                            ss2022_udp::spawn_client(saddr.clone(), *m, pw.clone(), via).await?;
                         let s2 = socket.clone();
                         let peer2 = peer;
                         let hdr2 = reply_hdr.clone();
@@ -5135,7 +5156,7 @@ async fn handle_udp(
                         // One connected UDP socket to the server for this
                         // association (official `dialer.Dial(net_udp)`), replies
                         // demultiplexed by their address header.
-                        let cli = ss_udp::SsUdpClient::connect(saddr, *m, pw).await?;
+                        let cli = ss_udp::SsUdpClient::connect(saddr, *m, pw, via).await?;
                         let mut replies = cli.subscribe(&host, port).await;
                         let s2 = socket.clone();
                         let hdr2 = reply_hdr.clone();
@@ -5359,12 +5380,13 @@ async fn open_udp_outbound(
     host: &str,
     port: u16,
     inbound_tag: &str,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<OutUdp> {
     if let Some((saddr, m, pw)) = p.ss_server.clone() {
         match m {
             SsMethod::V2022(method) => {
                 let (mut relay, mut replies, _down) =
-                    ss2022_udp::spawn_client(saddr, method, pw).await?;
+                    ss2022_udp::spawn_client(saddr, method, pw, via).await?;
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                 let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                 let host2 = host.to_string();
@@ -5383,7 +5405,7 @@ async fn open_udp_outbound(
                 return Ok(OutUdp { tx, rx: rx_out });
             }
             SsMethod::Legacy(method) => {
-                let cli = ss_udp::SsUdpClient::connect(&saddr, method, &pw).await?;
+                let cli = ss_udp::SsUdpClient::connect(&saddr, method, &pw, via).await?;
                 let mut replies = cli.subscribe(host, port).await;
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                 let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -5646,6 +5668,23 @@ impl Ctx {
             .and_then(|s| s.resolve())
     }
 
+    /// `sendThrough: origin` / `srcip` 要拿**这条入站连接**的本地地址 / 客户端源地址，
+    /// 只能在每连接的调度入口算，`Ctx` 本身是共享的。
+    fn via_for_conn(
+        &self,
+        tag: &str,
+        local: Option<std::net::IpAddr>,
+        source: Option<std::net::IpAddr>,
+    ) -> Option<std::net::IpAddr> {
+        send_through::pick_via(
+            self.send_throughs
+                .get(tag)
+                .or_else(|| self.send_throughs.get(&self.default_tag)),
+            local,
+            source,
+        )
+    }
+
     /// Routing + domainStrategy, exactly as the SOCKS loop used to do inline.
     async fn resolve(&self, req: &mut socks::Request, inbound_tag: &str, network: &str) -> Target {
         self.resolve_inner(req, inbound_tag, network, 0).await
@@ -5818,6 +5857,9 @@ impl Ctx {
         reply: Reply,
         prelude: Vec<u8>,
     ) {
+        // `sendThrough: origin|srcip` 用的是这条入站连接的两端地址。
+        let local_ip = client.local_addr().ok().map(|a| a.ip());
+        let source_ip = client.peer_addr().ok().map(|a| a.ip());
         let ctx = self.clone();
         tokio::spawn(async move {
             // 官方 socks/mixed 入站默认不支持 UDP associate（`settings.udp` 必须是 true）。
@@ -5850,10 +5892,10 @@ impl Ctx {
                     return;
                 }
                 Target::Direct if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, ctx.via_for("direct")).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, ctx.via_for_conn("direct", local_ip, source_ip)).await
                 }
                 Target::DirectTag(tag) if udp => {
-                    let via = ctx.via_for(&tag);
+                    let via = ctx.via_for_conn(&tag, local_ip, source_ip);
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, None, via).await
                 }
                 Target::Direct => {
@@ -5862,17 +5904,17 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for("direct")).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip)).await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for(&tag)).await,
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip)).await,
                 Target::Misc(MiscOutbound::Wireguard(ob)) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for(&inbound_tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&inbound_tag, local_ip, source_ip)).await
                 }
                 Target::Misc(MiscOutbound::Masque(ob)) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for(&inbound_tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for_conn(&inbound_tag, local_ip, source_ip)).await
                 }
                 Target::Misc(MiscOutbound::Hysteria(ob)) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for(&inbound_tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&inbound_tag, local_ip, source_ip)).await
                 }
                 Target::Misc(m) => {
                     if udp {
@@ -5921,7 +5963,7 @@ impl Ctx {
                             p.ss_server.clone(),
                             p.vmess_security,
                             p.vmess_experiments.clone(),
-                            ctx.via_for(&p.tag),
+                            ctx.via_for_conn(&p.tag, local_ip, source_ip),
                         )
                         .await
                     }

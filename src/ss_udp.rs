@@ -85,13 +85,37 @@ pub struct SsUdpClient {
 }
 
 impl SsUdpClient {
-    pub async fn connect(server: &str, method: Method, password: &str) -> io::Result<Arc<Self>> {
-        // Bind the wildcard address, never `127.0.0.1`: a loopback-pinned
-        // socket sends with a 127.0.0.1 source, and a server on the same host
-        // answers from 127.0.0.1:<port>, which the connected socket then drops
-        // as a foreign peer. Official code lets the kernel pick the source.
-        let sock = UdpSocket::bind("0.0.0.0:0").await?;
-        sock.connect(server).await?;
+    /// 本端地址，用于断言 `sendThrough` 的绑源行为。
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.sock.local_addr()
+    }
+
+    pub async fn connect(
+        server: &str,
+        method: Method,
+        password: &str,
+        via: Option<std::net::IpAddr>,
+    ) -> io::Result<Arc<Self>> {
+        // 无 `sendThrough` 时绑通配地址，绝不绑 `127.0.0.1`：同机服务端会从
+        // `127.0.0.1:<port>` 回包，被 connected socket 当成外来 peer 丢弃。官方
+        // 由内核选源地址；`sendThrough` 给出固定地址时才绑它（族不匹配 bind 失败，
+        // 与 Go `UDPConn.LocalAddr` 一致）。
+        let sa: SocketAddr = server
+            .parse()
+            .or_else(|_| {
+                std::net::ToSocketAddrs::to_socket_addrs(server)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+                    .and_then(|mut it| {
+                        it.next()
+                            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ss udp: no address"))
+                    })
+            })?;
+        let bind = match via {
+            Some(ip) => SocketAddr::new(ip, 0),
+            None => crate::send_through::wildcard_for(sa),
+        };
+        let sock = UdpSocket::bind(bind).await?;
+        sock.connect(sa).await?;
         let client = Arc::new(Self {
             sock: Arc::new(sock),
             method,
@@ -371,10 +395,23 @@ mod tests {
 
     /// One connection must carry a burst of datagrams (one server-side peer),
     /// and every reply must come back with its address header stripped.
-    #[tokio::test]
+        #[tokio::test]
+    async fn connect_binds_send_through_src() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let cli = SsUdpClient::connect(&addr, Method::Aes128Gcm, "pw", Some("127.0.0.2".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(cli.local_addr().unwrap().ip().to_string(), "127.0.0.2");
+        // 不绑源时交给内核选源：connect 之后即显现为到服务端的那条路由源地址。
+        let cli = SsUdpClient::connect(&addr, Method::Aes128Gcm, "pw", None).await.unwrap();
+        assert_eq!(cli.local_addr().unwrap().ip().to_string(), "127.0.0.1");
+    }
+
+#[tokio::test]
     async fn client_burst_shares_one_socket() {
         let (server, peers) = spawn_echo_ss("pw").await;
-        let cli = SsUdpClient::connect(&server, Method::Aes128Gcm, "pw").await.unwrap();
+        let cli = SsUdpClient::connect(&server, Method::Aes128Gcm, "pw", None).await.unwrap();
         let mut rx = cli.subscribe("echo.test", 7000).await;
         for i in 0..20u8 {
             assert!(cli.send("echo.test", 7000, &[i, i]).await, "send {i}");
@@ -393,7 +430,7 @@ mod tests {
     #[tokio::test]
     async fn client_demuxes_by_target() {
         let (server, _) = spawn_echo_ss("pw").await;
-        let cli = SsUdpClient::connect(&server, Method::Aes128Gcm, "pw").await.unwrap();
+        let cli = SsUdpClient::connect(&server, Method::Aes128Gcm, "pw", None).await.unwrap();
         let mut a = cli.subscribe("a.test", 1).await;
         let mut b = cli.subscribe("b.test", 2).await;
         assert!(cli.send("a.test", 1, b"A").await);

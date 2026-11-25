@@ -74,6 +74,22 @@ pub fn random_in_cidr(base: IpAddr, prefix: u8) -> IpAddr {
 }
 
 /// 按目标地址族选 wildcard 源地址（官方 UDP 分支在 `src == nil` 时就是这么选的）。
+/// 按出站 `sendThrough` 的语义挑源地址：`origin` 用这条入站连接的本地地址，
+/// `srcip` 用客户端源地址，固定地址直接用自己的。官方在 `outbound.Handler` 的
+/// `pickIP` / `SetOriginAddr` 里做同样的事，取不到时退回不绑源地址。
+pub fn pick_via(
+    mode: Option<&SendThrough>,
+    local: Option<IpAddr>,
+    source: Option<IpAddr>,
+) -> Option<IpAddr> {
+    match mode {
+        Some(SendThrough::Origin) => local,
+        Some(SendThrough::SrcIp) => source,
+        Some(other) => other.resolve(),
+        None => None,
+    }
+}
+
 pub fn wildcard_for(remote: SocketAddr) -> SocketAddr {
     if remote.is_ipv4() {
         SocketAddr::from(([0, 0, 0, 0], 0))
@@ -169,6 +185,20 @@ mod tests {
         }
         assert_eq!(random_in_cidr("10.1.2.3".parse().unwrap(), 32), "10.1.2.3".parse::<IpAddr>().unwrap());
         assert_eq!(random_in_cidr("::1".parse().unwrap(), 128), "::1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn pick_via_semantics() {
+        let local: IpAddr = "169.254.125.226".parse().unwrap();
+        let source: IpAddr = "9.106.176.246".parse().unwrap();
+        let fixed: SendThrough = parse("192.168.1.7").unwrap();
+        assert_eq!(pick_via(Some(&SendThrough::Origin), Some(local), Some(source)), Some(local));
+        assert_eq!(pick_via(Some(&SendThrough::SrcIp), Some(local), Some(source)), Some(source));
+        assert_eq!(pick_via(Some(&fixed), Some(local), Some(source)), Some("192.168.1.7".parse().unwrap()));
+        assert_eq!(pick_via(None, Some(local), Some(source)), None);
+        // 入站拿不到地址（QUIC 入站）时 `origin` 退化为不绑，与官方取不到 OriginAddr 一致。
+        assert_eq!(pick_via(Some(&SendThrough::Origin), None, Some(source)), None);
+        assert_eq!(pick_via(Some(&SendThrough::SrcIp), Some(local), None), None);
     }
 
     #[test]
