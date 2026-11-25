@@ -447,6 +447,9 @@ pub struct BlackholeResponse {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct Fallback {
+    /// 官方 `VLessInboundFallback.Dest` 是 `json.RawMessage`：数字按端口处理并归一化成
+    /// `localhost:<port>`，字符串原样保留（`infra/conf/vless.go`）。
+    #[serde(deserialize_with = "de_fallback_dest")]
     pub dest: String,
     #[serde(default)]
     pub xver: u8,
@@ -456,6 +459,25 @@ pub struct Fallback {
     pub alpn: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+}
+
+fn de_fallback_dest<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .filter(|p| *p <= 65535)
+            .map(|p| format!("localhost:{p}"))
+            .ok_or_else(|| D::Error::custom("vless fallbacks: invalid dest port")),
+        serde_json::Value::String(s) => Ok(s),
+        _ => Err(D::Error::custom(
+            "vless fallbacks: dest must be a port number or an address string",
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -903,4 +925,21 @@ pub fn parse_reality_pubkey(s: &str) -> Result<[u8; 32], String> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&raw);
     Ok(out)
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    /// 官方 `VLessInboundFallback.Dest` 是 `json.RawMessage`：数字按端口处理。
+    #[test]
+    fn numeric_fallback_dest_becomes_localhost_port() {
+        let fb: Fallback = serde_json::from_str(r#"{"dest": 39451, "xver": 2}"#).unwrap();
+        assert_eq!(fb.dest, "localhost:39451");
+        assert_eq!(fb.xver, 2);
+        let fb: Fallback = serde_json::from_str(r#"{"dest": "127.0.0.1:39451"}"#).unwrap();
+        assert_eq!(fb.dest, "127.0.0.1:39451");
+        assert!(serde_json::from_str::<Fallback>(r#"{"dest": 70000}"#).is_err());
+        assert!(serde_json::from_str::<Fallback>(r#"{"dest": true}"#).is_err());
+    }
 }

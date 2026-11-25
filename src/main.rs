@@ -2378,6 +2378,39 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .as_ref()
         .map(|s| s.fallbacks.clone())
         .unwrap_or_default();
+    // 官方在配置加载期（`infra/conf/vless.go`）就拒绝这些非法 fallback 项。
+    for fb in &fallbacks {
+        if fb.xver > 2 {
+            return Err(format!(
+                "VLESS fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"
+            ));
+        }
+        if let Some(p) = fb.path.as_deref() {
+            if !p.is_empty() && !p.starts_with('/') {
+                return Err("VLESS fallbacks: \"path\" must be empty or start with \"/\"".to_string());
+            }
+        }
+        if fb.dest.is_empty() {
+            return Err("VLESS fallbacks: please fill in a valid value for every \"dest\"".to_string());
+        }
+        if fb.dest.starts_with('@') || fb.dest.starts_with('/') {
+            return Err(format!(
+                "VLESS fallbacks: unix domain socket dest {:?} not supported",
+                fb.dest
+            ));
+        }
+        let valid = fb
+            .dest
+            .rsplit_once(':')
+            .map(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
+            .unwrap_or(false);
+        if !valid {
+            return Err(format!(
+                "VLESS fallbacks: please fill in a valid value for every \"dest\" ({:?})",
+                fb.dest
+            ));
+        }
+    }
     let cert = Arc::new(crate::cert::RealityCert::generate()?);
     let params = Arc::new(tls13_server::RealityServerParams {
         private_key,
@@ -2534,6 +2567,8 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         let xhttp_hub = xhttp_hub.clone();
         let xhttp_cfg = xhttp_cfg.clone();
         let fallbacks = fallbacks.clone();
+        // 官方 PROXY 头用的是每条连接的 `LocalAddr()`，监听 0.0.0.0 时会落到真实本地地址。
+        let conn_local = socket.local_addr().ok().or(local);
         tokio::spawn(async move {
             if params.plain {
                 if params.xhttp {
@@ -2720,7 +2755,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                                 sni_of.as_deref(),
                                 alpn_of.as_deref(),
                                 Some(peer),
-                                local,
+                                conn_local,
                             )
                             .await
                         }
