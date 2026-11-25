@@ -116,6 +116,29 @@ fn parse_resolver_addr(raw: &str) -> Result<(ResolverKind, String), String> {
     Ok((kind, addr))
 }
 
+/// 官方 `net.ParseDestination("tcp:"+Addr)` 的地址段语义：`host:port`，端口缺省 53，
+/// IPv6 字面量加方括号（`net.JoinHostPort` 同款）。
+fn normalize_host_port(raw: &str) -> Result<String, String> {
+    let authority = raw.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = if let Some(h) = authority.strip_prefix('[') {
+        match h.split_once(']') {
+            Some((host, tail)) => (host.to_string(), tail.strip_prefix(':').unwrap_or("").to_string()),
+            None => (authority.to_string(), String::new()),
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() => (h.to_string(), p.to_string()),
+            _ => (authority.to_string(), String::new()),
+        }
+    };
+    let port = if port.is_empty() { "53".to_string() } else { port };
+    if host.is_empty() {
+        return Err("infra/conf: invalid protocol".to_string());
+    }
+    let addr = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    Ok(addr)
+}
+
 /// 等价 `XDNS.Build`：逐域名校验并打印 `[Info] infra/conf: <name> <cap>`，
 /// 逐 resolver 解析地址，最后校验 `extraPoll`。
 pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSettings, String> {
@@ -160,6 +183,24 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
         for r in list {
             let worker = r.get("worker").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let worker = if worker == 0 { 32 } else { worker };
+            // 官方 schema 是 `ResolverProto{type, addr, worker}`（`type` 默认 udp，
+            // `addr` 是裸 `host:port`）。本仓早期只认 `addrs` 数组前缀写法，两者都接。
+            if r.get("addr").is_some() || r.get("type").is_some() {
+                let kind = match r.get("type").and_then(|v| v.as_str()).unwrap_or("udp") {
+                    "tcp" => ResolverKind::Tcp,
+                    "udp" => ResolverKind::Udp,
+                    "https" => ResolverKind::Https,
+                    _ => return Err("infra/conf: invalid protocol".to_string()),
+                };
+                let raw = r.get("addr").and_then(|v| v.as_str()).unwrap_or("");
+                let addr = if kind == ResolverKind::Https {
+                    raw.to_string()
+                } else {
+                    normalize_host_port(raw)?
+                };
+                resolvers.push(ResolverCfg { kind, addr, worker });
+                continue;
+            }
             let addrs = r.get("addrs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             for a in addrs {
                 let raw = a.as_str().unwrap_or("");
@@ -182,6 +223,33 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 官方 `ResolverProto{type, addr}`：type 缺省 udp、addr 裸 host:port、端口缺省 53。
+    #[test]
+    fn parses_official_type_addr() {
+        let v = serde_json::json!({
+            "domains": [{"names": ["a.example.com"]}],
+            "resolvers": [
+                {"type": "tcp", "addr": "127.0.0.1:5353", "worker": 8},
+                {"addr": "9.9.9.9"},
+                {"type": "udp", "addr": "[::1]:5353"},
+            ]
+        });
+        let s = from_settings(Some(&v)).unwrap();
+        assert_eq!(s.resolvers.len(), 3);
+        assert_eq!(s.resolvers[0].kind, ResolverKind::Tcp);
+        assert_eq!(s.resolvers[0].addr, "127.0.0.1:5353");
+        assert_eq!(s.resolvers[0].worker, 8);
+        assert_eq!(s.resolvers[1].kind, ResolverKind::Udp);
+        assert_eq!(s.resolvers[1].addr, "9.9.9.9:53");
+        assert_eq!(s.resolvers[2].addr, "[::1]:5353");
+        // 未知 type 报官方 `invalid protocol`
+        let bad = from_settings(Some(&serde_json::json!({
+            "domains": [{"names": ["a.example.com"]}],
+            "resolvers": [{"type": "ftp", "addr": "127.0.0.1:53"}]
+        })));
+        assert_eq!(bad.unwrap_err(), "infra/conf: invalid protocol");
+    }
 
     #[test]
     fn parses_defaults_and_addrs() {
