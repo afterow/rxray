@@ -769,6 +769,23 @@ mod tests {
     }
 
     #[test]
+    fn hysteria_settings_validation_matches_official() {
+        use crate::config::HysteriaStreamSettings;
+        let hy = HysteriaStreamSettings { version: Some(1), ..Default::default() };
+        assert_eq!(hy.validate().unwrap_err(), "version != 2");
+        let hy = HysteriaStreamSettings { version: None, ..Default::default() };
+        assert_eq!(hy.validate().unwrap_err(), "version != 2");
+        let hy = HysteriaStreamSettings { version: Some(2), udp_idle_timeout: Some(1), ..Default::default() };
+        assert_eq!(hy.validate().unwrap_err(), "UdpIdleTimeout must be between 2 and 600");
+        let hy = HysteriaStreamSettings { version: Some(2), udp_idle_timeout: Some(601), ..Default::default() };
+        assert_eq!(hy.validate().unwrap_err(), "UdpIdleTimeout must be between 2 and 600");
+        for t in [0i64, 2, 600] {
+            let hy = HysteriaStreamSettings { version: Some(2), udp_idle_timeout: Some(t), ..Default::default() };
+            assert!(hy.validate().is_ok(), "udpIdleTimeout {t} should be accepted");
+        }
+    }
+
+    #[test]
     fn settings_require_version_2() {
         let st = crate::config::OutSettings {
             version: Some(1),

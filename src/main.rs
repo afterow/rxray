@@ -851,6 +851,11 @@ documentation before removal."
         if let Some(fm) = ss.finalmask.as_ref() {
             validate_finalmask(mask_prefix, fm)?;
         }
+        if let Some(hy) = ss.hysteria_settings.as_ref() {
+            hy.validate().map_err(|e| {
+                format!("{mask_prefix} > infra/conf: Failed to build Hysteria config. > infra/conf: {e}")
+            })?;
+        }
         if let Some(tcp) = ss.tcp_settings.as_ref() {
             if let Some(h) = tcp.header.as_ref() {
                 match h.kind.as_deref().unwrap_or("none") {
@@ -886,6 +891,13 @@ documentation before removal."
                         .any(|e| e.kind == "filter")
                 })
                 .unwrap_or(false);
+            // hysteria 入站传输（QUIC + HTTP/3 鉴权 + 自定义流）尚未实现，
+            // 不能让 `network: "hysteria"` 静默落到 TCP 监听（那等于假支持）。
+            if ss.network.as_deref() == Some("hysteria") {
+                return Err(format!(
+                    "{mask_prefix} > transport hysteria is not implemented for inbound (rxray only supports hysteria outbound)"
+                ));
+            }
             if has_filter {
                 let net = ss.network.clone().unwrap_or_else(|| "tcp".into());
                 let tcp_family = matches!(
