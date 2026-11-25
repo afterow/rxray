@@ -119,7 +119,7 @@ impl SalamanderMask {
 }
 /// 官方 `Int32Range.UnmarshalJSON` + `ensureOrder`：字符串 `"1-2"`/`"1"`/`""` 或整数，
 /// 其余（对象、数组、小数、超 i32）一律 `Invalid integer range`。
-fn int32_range(v: &serde_json::Value) -> Result<(i64, i64), String> {
+pub(crate) fn int32_range(v: &serde_json::Value) -> Result<(i64, i64), String> {
     const BAD: &str =
         "Invalid integer range, expected either string of form \"1-2\" or plain integer.";
     let bad = || BAD.to_string();
@@ -137,7 +137,7 @@ fn int32_range(v: &serde_json::Value) -> Result<(i64, i64), String> {
 }
 
 /// 官方 `ParseRangeString`：整串整数、空串、`"a-b"`、负数 `"-a-b"` / `"-a--b"`。
-fn parse_range_string(s: &str) -> Option<(i64, i64)> {
+pub(crate) fn parse_range_string(s: &str) -> Option<(i64, i64)> {
     if let Ok(v) = s.parse::<i64>() {
         return Some((v, v));
     }

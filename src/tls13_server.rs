@@ -21,7 +21,7 @@ use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -53,6 +53,8 @@ pub struct RealityServerParams {
     pub xhttp_h2: bool,
     /// `network: "grpc"`: gRPC bidirectional stream over HTTP/2.
     pub grpc: Option<String>,
+    /// `streamSettings.finalmask.tcp` 里的 `fragment`（服务端下行分片）。
+    pub fragment: Option<crate::fragment_stream::FragConfig>,
     /// `tlsSettings.alpn`: server-side preference list. The negotiated protocol is
     /// the first entry here that the client also offered, which is also what
     /// fallback `alpn` rules are matched against.
@@ -368,7 +370,11 @@ fn finished(kind: u8, suite: Suite, secret: &[u8], transcript: &[u8]) -> Vec<u8>
 }
 
 /// Splice a connection to `dest`, replaying the bytes already consumed.
-async fn fallback(mut client: TcpStream, dest: &str, replayed: &[u8]) -> io::Result<()> {
+async fn fallback<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
+    dest: &str,
+    replayed: &[u8],
+) -> io::Result<()> {
     let mut target = TcpStream::connect(dest).await?;
     target.write_all(replayed).await?;
     target.flush().await?;
@@ -376,7 +382,55 @@ async fn fallback(mut client: TcpStream, dest: &str, replayed: &[u8]) -> io::Res
     Ok(())
 }
 
-pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::Result<Accepted> {
+/// 把首条 record 的 body 与后续 record 拼成完整的 handshake 消息。
+///
+/// 返回 `None` 表示无法重组（读到非 handshake record、长度越界、EOF 等），调用方应
+/// 把已读到的字节（`replayed` 会被原地追加）原样转发给 fallback。
+async fn assemble_hello_across_records<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    mut hello_body: Vec<u8>,
+    replayed: &mut Vec<u8>,
+) -> Option<Vec<u8>> {
+    let mut records = 1usize;
+    loop {
+        if hello_body.len() >= 4 {
+            let need = 4 + u32::from_be_bytes([0, hello_body[1], hello_body[2], hello_body[3]]) as usize;
+            if hello_body.len() >= need {
+                hello_body.truncate(need);
+                return Some(hello_body);
+            }
+            if need > crate::tls13::MAX_PLAIN + 512 {
+                return None;
+            }
+        }
+        if records > 4096 {
+            return None;
+        }
+        let mut h2 = [0u8; 5];
+        stream.read_exact(&mut h2).await.ok()?;
+        if h2[0] != 22 || h2[1] != 0x03 {
+            return None;
+        }
+        let l2 = u16::from_be_bytes([h2[3], h2[4]]) as usize;
+        if l2 == 0 || l2 > crate::tls13::MAX_PLAIN + 512 {
+            return None;
+        }
+        let mut b2 = vec![0u8; l2];
+        stream.read_exact(&mut b2).await.ok()?;
+        replayed.extend_from_slice(&h2);
+        replayed.extend_from_slice(&b2);
+        hello_body.extend_from_slice(&b2);
+        records += 1;
+    }
+}
+
+pub async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    params: &RealityServerParams,
+) -> io::Result<Accepted> {
+    // `finalmask.tcp.fragment`：官方在 TCP 层包一层（`WrapConnServer`），服务端同样是
+    // **写侧分片**（`Splice()` 只在 server 上关掉 splice 优化，Write 逻辑一致）。
+    let mut stream = crate::fragment_stream::FragStream::new(stream, params.fragment.clone());
     // ---- record 1: ClientHello (plaintext handshake) ----------------------------
     // Anything that is not a TLS handshake (e.g. a plain HTTP request from a scanner)
     // is forwarded to `dest` verbatim, so the port keeps its camo behaviour.
@@ -399,7 +453,18 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
     replayed.extend_from_slice(&hdr);
     replayed.extend_from_slice(&body);
 
-    let hello = match parse_client_hello(&body) {
+    // `finalmask.tcp.fragment`（官方 `packets: "tlshello"`）会把 ClientHello 切成多条
+    // TLS record 写出，每条 record 只带一段 handshake 字节。TLS 允许 handshake 消息跨
+    // record 边界，所以这里按 handshake 头里的 3 字节长度继续读后续 record，直到拼满。
+    let hello_body = match assemble_hello_across_records(&mut stream, body, &mut replayed).await {
+        Some(b) => b,
+        None => {
+            fallback(stream, &params.dest, &replayed).await?;
+            return Ok(Accepted::Fallback);
+        }
+    };
+
+    let hello = match parse_client_hello(&hello_body) {
         Ok(h) => h,
         Err(_) => {
             fallback(stream, &params.dest, &replayed).await?;
@@ -613,7 +678,7 @@ pub async fn accept(mut stream: TcpStream, params: &RealityServerParams) -> io::
         eprintln!("SDBG handshake ok");
     }
     Ok(Accepted::Proxy(
-        Tls13Stream::new(
+        Tls13Stream::from_stream(
             stream,
             TrafficKeys::from_secret(suite, &client_app),
             TrafficKeys::from_secret(suite, &server_app),
@@ -664,6 +729,51 @@ mod tests {
         assert_eq!(h.session_id, [0u8; 32]);
         assert_eq!(h.cipher_suites, vec![0x1301]);
         assert_eq!(h.x25519_share.unwrap(), [7u8; 32]);
+    }
+
+    #[tokio::test]
+    async fn reassembles_client_hello_split_across_records() {
+        // 模拟 `finalmask.tcp.fragment`：把一条 ClientHello 拆成 3 条 TLS record。
+        let hello = client_hello_bytes();
+        let pieces = [&hello[..4], &hello[4..40], &hello[40..]];
+        let (mut first_hdr, mut first_body) = ([0u8; 5], Vec::new());
+        first_body.extend_from_slice(pieces[0]);
+        first_hdr[0] = 22;
+        first_hdr[1] = 3;
+        first_hdr[2] = 1;
+        first_hdr[3] = (pieces[0].len() >> 8) as u8;
+        first_hdr[4] = pieces[0].len() as u8;
+
+        let mut replayed = Vec::new();
+        replayed.extend_from_slice(&first_hdr);
+        replayed.extend_from_slice(&first_body);
+
+        let (mut client, mut peer) = tokio::io::duplex(4096);
+        for piece in &pieces[1..] {
+            let mut hdr = [22u8, 3, 1, (piece.len() >> 8) as u8, piece.len() as u8];
+            tokio::io::AsyncWriteExt::write_all(&mut peer, &hdr).await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut peer, piece).await.unwrap();
+        }
+
+        let out = assemble_hello_across_records(&mut client, first_body, &mut replayed)
+            .await
+            .expect("should reassemble");
+        assert_eq!(out, hello);
+        // fallback 需要原样重放的完整字节也在。
+        assert_eq!(replayed.len(), hello.len() + 3 * 5);
+    }
+
+    #[tokio::test]
+    async fn rejects_following_record_that_is_not_handshake() {
+        let hello = client_hello_bytes();
+        let (mut client, mut peer) = tokio::io::duplex(4096);
+        // 首片只给了 4 字节握手头，后续来了 application data record → 无法重组。
+        tokio::io::AsyncWriteExt::write_all(&mut peer, &[23u8, 3, 3, 0, 4, 1, 2, 3, 4])
+            .await
+            .unwrap();
+        let mut replayed = Vec::new();
+        let out = assemble_hello_across_records(&mut client, hello[..4].to_vec(), &mut replayed).await;
+        assert!(out.is_none());
     }
 
     #[test]
@@ -750,6 +860,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
+            fragment: None,
         };
         let pubk = h.x25519_share.expect("share");
         let ok = try_reality_auth(&h, &params, pubk).expect("must authenticate");
@@ -771,6 +882,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
+            fragment: None,
         };
         assert!(try_reality_auth(&h, &strict, h.x25519_share.expect("share")).is_none(), "wrong static key must fail");
 
@@ -790,6 +902,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
+            fragment: None,
         };
         assert!(try_reality_auth(&h, &wrong_sid, h.x25519_share.expect("share")).is_none());
     }

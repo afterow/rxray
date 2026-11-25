@@ -96,6 +96,43 @@ pub(crate) async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Resu
     Ok((hdr[0], hdr, body))
 }
 
+/// 读一条完整的 **明文 handshake 消息**，允许它跨多条 TLS record。
+///
+/// 对端可能配了 `finalmask.tcp.fragment`（服务端也做下行分片），ServerHello 会被拆成
+/// 多条 record，每条只带一段 handshake 字节；TLS 本身允许这种切法，所以这里按
+/// handshake 头里的 3 字节长度继续读，直到拼满（多余字节按不属于本条消息处理）。
+pub(crate) async fn read_handshake_assembled<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> io::Result<(u8, [u8; 5], Vec<u8>)> {
+    let (typ, hdr, body) = read_raw_record(r).await?;
+    if typ != 22 {
+        return Ok((typ, hdr, body));
+    }
+    let mut acc = body;
+    let mut records = 1usize;
+    loop {
+        if acc.len() >= 4 {
+            let need = 4 + u32::from_be_bytes([0, acc[1], acc[2], acc[3]]) as usize;
+            if acc.len() >= need {
+                acc.truncate(need);
+                return Ok((typ, hdr, acc));
+            }
+            if need > MAX_PLAIN + 512 || records > 4096 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: handshake too large"));
+            }
+        }
+        let (t2, _h2, b2) = read_raw_record(r).await?;
+        if t2 != 22 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "tls: handshake record interleaved with non-handshake record",
+            ));
+        }
+        acc.extend_from_slice(&b2);
+        records += 1;
+    }
+}
+
 pub(crate) async fn read_record<R: AsyncRead + Unpin>(r: &mut R, keys: &mut TrafficKeys) -> io::Result<(u8, Vec<u8>)> {
     loop {
         let (typ, hdr, body) = read_raw_record(r).await?;
@@ -200,8 +237,12 @@ impl Tls13Stream {
         self.alpn.as_deref()
     }
 
-    pub(crate) fn new(stream: TcpStream, mut read_keys: TrafficKeys, mut write_keys: TrafficKeys) -> Self {
-        let (mut rh, mut wh) = stream.into_split();
+    /// 任意可拆分的字节流（TcpStream 或 finalmask 的 fragment 包装层）。
+    pub(crate) fn from_stream<S>(stream: S, mut read_keys: TrafficKeys, mut write_keys: TrafficKeys) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut rh, mut wh) = tokio::io::split(stream);
         let (tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (out_tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let raw_read = Arc::new(AtomicBool::new(false));
@@ -577,14 +618,18 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
     Ok((cipher, group, data))
 }
 
-pub async fn connect(mut stream: TcpStream, sni: &str, reality: Option<RealityClient>) -> io::Result<Tls13Stream> {
+pub async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    sni: &str,
+    reality: Option<RealityClient>,
+) -> io::Result<Tls13Stream> {
     handshake(stream, sni, reality, None, false, &[], None).await
 }
 
 /// 官方 pcs/vcn 语义（`transport/internet/tls` 的 `verifyPeerCert`）：非空时由
 /// `crate::peer_verify` 统一校验，pcs 命中叶证书即放行、命中链上证书当锚点、vcn 逐名验。
-pub async fn connect_policy(
-    stream: TcpStream,
+pub async fn connect_policy<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
     sni: &str,
     reality: Option<RealityClient>,
     policy: &crate::peer_verify::TlsClientPolicy,
@@ -595,8 +640,8 @@ pub async fn connect_policy(
 
 /// 带 ALPN 的握手：`alpn` 为空时与 `connect` 完全一致（不下发 extension 16）。
 /// masque 的 HTTP/2 出站走这条路径，`alpn = ["h2"]`。
-pub async fn connect_with_alpn(
-    stream: TcpStream,
+pub async fn connect_with_alpn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
     sni: &str,
     reality: Option<RealityClient>,
     pin: Option<[u8; 32]>,
@@ -607,8 +652,8 @@ pub async fn connect_with_alpn(
 }
 
 /// 带 ALPN 的 policy 版握手：masque 的 h2 出站用 `alpn = ["h2"]`，证书校验走 pcs/vcn。
-pub async fn connect_with_alpn_policy(
-    stream: TcpStream,
+pub async fn connect_with_alpn_policy<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
     sni: &str,
     reality: Option<RealityClient>,
     policy: &crate::peer_verify::TlsClientPolicy,
@@ -619,8 +664,8 @@ pub async fn connect_with_alpn_policy(
 
 /// `insecure` skips certificate authentication entirely (official `allowInsecure`,
 /// useful for self-signed trojan/tls servers).
-pub async fn connect_insecure(
-    stream: TcpStream,
+pub async fn connect_insecure<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
     sni: &str,
     reality: Option<RealityClient>,
     pin: Option<[u8; 32]>,
@@ -629,15 +674,18 @@ pub async fn connect_insecure(
     handshake(stream, sni, reality, pin, insecure, &[], None).await
 }
 
-async fn handshake(
-    mut stream: TcpStream,
+async fn handshake<S>(
+    mut stream: S,
     sni: &str,
     reality: Option<RealityClient>,
     pin: Option<[u8; 32]>,
     insecure: bool,
     alpn: &[String],
     policy: Option<&crate::peer_verify::TlsClientPolicy>,
-) -> io::Result<Tls13Stream> {
+) -> io::Result<Tls13Stream>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut insecure = insecure;
     let mut rng = OsRng;
     let mut reality_auth_key = [0u8; 32];
@@ -685,7 +733,7 @@ async fn handshake(
 
     let mut transcript = hello.clone();
 
-    let (typ, _hdr, body) = read_raw_record(&mut stream).await?;
+    let (typ, _hdr, body) = read_handshake_assembled(&mut stream).await?;
     if typ != 22 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: expected server hello"));
     }
@@ -929,7 +977,7 @@ async fn handshake(
         eprintln!("CDBG client finished sent");
     }
 
-    Ok(Tls13Stream::new(
+    Ok(Tls13Stream::from_stream(
         stream,
         TrafficKeys::from_secret(suite, &server_app),
         TrafficKeys::from_secret(suite, &client_app),
