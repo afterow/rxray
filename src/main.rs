@@ -2007,19 +2007,26 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
     if !matches!(security.as_str(), "tls" | "none" | "reality") {
         return Err(format!("trojan inbound: security {security} not supported"));
     }
-    let passwords: Vec<String> = inbound
+    let passwords: Vec<trojan_server::TrojanUser> = inbound
         .settings
         .as_ref()
         .map(|s| {
             s.clients
                 .iter()
-                .filter_map(|c| c.password.clone().or_else(|| {
-                    if c.id.is_empty() {
-                        None
-                    } else {
-                        Some(c.id.clone())
-                    }
-                }))
+                .filter_map(|c| {
+                    let password = c.password.clone().or_else(|| {
+                        if c.id.is_empty() {
+                            None
+                        } else {
+                            Some(c.id.clone())
+                        }
+                    })?;
+                    Some(trojan_server::TrojanUser {
+                        password,
+                        email: c.email.clone().unwrap_or_default(),
+                        level: c.level.unwrap_or(0),
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -2132,8 +2139,8 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
             };
             let Some(stream) = stream else { return };
             let res = match stream {
-                SocketOrTls::Raw(s) => trojan_server::serve(s, &passwords).await,
-                SocketOrTls::Tls(s) => trojan_server::serve(*s, &passwords).await,
+                SocketOrTls::Raw(s) => trojan_server::serve(s, &passwords, Some(peer)).await,
+                SocketOrTls::Tls(s) => trojan_server::serve(*s, &passwords, Some(peer)).await,
             };
             if let Err(e) = res {
                 eprintln!("rxray: trojan error: {e}");
@@ -2230,10 +2237,7 @@ where
 {
     match kind {
         ProxyKind::Vless => vless_server::serve_with_peer(stream, users, peer).await,
-        ProxyKind::Vmess => {
-            let ids: Vec<[u8; 16]> = users.iter().map(|u| u.uuid).collect();
-            vmess_server::serve(stream, &ids).await
-        }
+        ProxyKind::Vmess => vmess_server::serve(stream, users, None).await,
     }
 }
 

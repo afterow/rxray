@@ -7,9 +7,18 @@ use sha2::{Digest, Sha224};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
 
+/// trojan 入站账号：官方 `protocol.MemoryUser` 以 password 认证，email/level 用于统计。
+#[derive(Clone, Debug)]
+pub struct TrojanUser {
+    pub password: String,
+    pub email: String,
+    pub level: u32,
+}
+
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
-    passwords: &[String],
+    users: &[TrojanUser],
+    peer: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
     // Read the 56-byte hex password, then CRLF.
     let mut pass = [0u8; 56];
@@ -20,14 +29,20 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: missing CRLF after password"));
     }
     let hex_pass = String::from_utf8_lossy(&pass).to_ascii_lowercase();
-    let ok = passwords.iter().any(|p| {
+    let account = users.iter().find(|p| {
         let mut h = Sha224::new();
-        h.update(p.as_bytes());
+        h.update(p.password.as_bytes());
         hex::encode(h.finalize()) == hex_pass
     });
-    if !ok {
+    let Some((email, level)) = account.map(|a| (a.email.clone(), a.level)) else {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "trojan: bad password"));
-    }
+    };
+    // `statsUserOnline`：与 vless/vmess 同口径。
+    let _online = if crate::stats::tracks_online(level) && !email.is_empty() {
+        crate::stats::OnlineGuard::new(&email, &peer.map(|p| p.to_string()).unwrap_or_default())
+    } else {
+        crate::stats::OnlineGuard::disabled()
+    };
 
     let mut cmd = [0u8; 1];
     stream.read_exact(&mut cmd).await?;
@@ -69,6 +84,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let mut up = TcpStream::connect(&addr).await?;
-    tokio::io::copy_bidirectional(&mut stream, &mut up).await?;
+    let mut stream = crate::stats::meter(stream, email, level);
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut up).await;
     Ok(())
 }
