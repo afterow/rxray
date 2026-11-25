@@ -140,6 +140,78 @@ where
     Ok(Client { tx, local })
 }
 
+/// 裸 payload 中继：与 `spawn_client` 同一条 framed 流，但不再拼 SOCKS5 UDP 头，
+/// 交给调用方按自己的封装（如 hysteria `UDPMessage`）回填。
+pub struct Raw {
+    pub(crate) tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    pub(crate) rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl Raw {
+    pub fn send(&self, data: Vec<u8>) {
+        let _ = self.tx.send(data);
+    }
+
+    /// 下一帧下行 payload；流关闭时返回 `None`。
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.rx.recv().await
+    }
+}
+
+/// 把 `stream` 当成 vless 形态的 framed UDP 通道，产出裸 payload 双向通道。
+pub async fn spawn_raw<S>(
+    stream: S,
+    inbound_tag: String,
+    outbound_tag: String,
+) -> io::Result<Raw>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (tx_up, mut rx_up) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx_down, rx_down) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    tokio::spawn(async move {
+        while let Some(data) = rx_up.recv().await {
+            if wr.write_all(&frame(&data)).await.is_err() {
+                break;
+            }
+            let _ = wr.flush().await;
+            crate::stats::add_inbound(&inbound_tag, data.len() as u64, 0);
+            crate::stats::add_outbound(&outbound_tag, data.len() as u64, 0);
+        }
+    });
+    tokio::spawn(async move {
+        let mut pend: Vec<u8> = Vec::new();
+        // 与 `spawn_client` 一致：downlink 首帧前有 2 字节头。
+        let mut hdr_left = 2usize;
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let n = match rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let mut body = &buf[..n];
+            if hdr_left > 0 {
+                let skip = hdr_left.min(body.len());
+                hdr_left -= skip;
+                body = &body[skip..];
+            }
+            if body.is_empty() {
+                continue;
+            }
+            pend.extend_from_slice(body);
+            while let Some(d) = take_frame(&mut pend) {
+                if tx_down.send(d).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
+    Ok(Raw { tx: tx_up, rx: rx_down })
+}
+
 impl Client {
     pub(crate) fn from_tx(tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>, local: SocketAddr) -> Self {
         Client { tx, local }
@@ -160,6 +232,26 @@ mod tests {
         let mut pend = f.clone();
         assert_eq!(take_frame(&mut pend).unwrap(), b"hello");
         assert!(pend.is_empty());
+    }
+
+    #[tokio::test]
+    async fn raw_relay_round_trip() {
+        use tokio::io::AsyncWriteExt;
+        let (a, b) = tokio::io::duplex(4096);
+        let raw = spawn_raw(a, "in".into(), "out".into()).await.unwrap();
+        raw.send(b"up".to_vec());
+        let mut server = b;
+        let mut head = [0u8; 2];
+        AsyncReadExt::read_exact(&mut server, &mut head).await.unwrap();
+        assert_eq!(head, [0, 2]);
+        let mut body = [0u8; 2];
+        AsyncReadExt::read_exact(&mut server, &mut body).await.unwrap();
+        assert_eq!(&body, b"up");
+        // 下行首帧前的 2 字节头与 `spawn_client` 保持一致。
+        server.write_all(&[0, 0]).await.unwrap();
+        server.write_all(&frame(b"hi")).await.unwrap();
+        let mut raw = raw;
+        assert_eq!(raw.recv().await.unwrap(), b"hi");
     }
 
     #[test]
