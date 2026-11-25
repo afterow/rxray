@@ -332,8 +332,8 @@ pub struct HysteriaSettings {
     pub policy: crate::peer_verify::TlsClientPolicy,
     /// `finalmask.udp.udphop`：非空时 QUIC 层走可迁移 socket。
     pub udp_hop: Option<crate::quinn_migrate::UdpHopSettings>,
-    /// `finalmask.udp.salamander` 的 PSK（非空时 QUIC socket 外再包一层包级混淆）。
-    pub salamander: Option<String>,
+    /// `finalmask.udp.salamander`（非空时 QUIC socket 外再包一层包级混淆）。
+    pub salamander: Option<crate::finalmask_udp::SalamanderMask>,
     /// `finalmask.quicParams` 落成的 quinn 控制器计划。
     pub cc: crate::quic_cc::CcPlan,
     /// 出站 `sendThrough`：QUIC endpoint 的本地绑定地址。
@@ -482,7 +482,7 @@ impl HysteriaOutbound {
         };
         // `finalmask.udp.salamander`：整条链的最外层（官方 `slices.Reverse` 后逐层 wrap）。
         let raw: Arc<dyn quinn::AsyncUdpSocket> = match self.cfg.salamander.as_ref() {
-            Some(pw) => crate::finalmask_udp::SalamanderSocket::new(raw, pw)
+            Some(mask) => crate::finalmask_udp::SalamanderSocket::new(raw, mask)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?,
             None => raw,
         };

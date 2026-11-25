@@ -7,6 +7,7 @@ use std::{
     fmt,
     io,
     net::SocketAddr,
+    time::Duration,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -78,11 +79,14 @@ impl Salamander {
         }
         body.len()
     }
-}
 
+}
 /// 官方 `Salamander.Build`：`packetSize.to > 0` 走 gecko，其余只带 password。
+#[derive(Debug, Clone)]
 pub struct SalamanderMask {
     pub password: String,
+    /// `packetSize` 命中 gecko 分支时的 `(From, To)`（分片 + 重组）。
+    pub gecko: Option<(u16, u16)>,
 }
 
 impl SalamanderMask {
@@ -101,12 +105,18 @@ impl SalamanderMask {
             if from <= 0 || to > 2048 {
                 return Err("gecko: invalid min/max packet size".to_string());
             }
-            return Err("finalmask salamander with packetSize (gecko) is not implemented".to_string());
+            return Ok(Self {
+                password,
+                gecko: Some((from as u16, to as u16)),
+            });
         }
-        Ok(Self { password })
+        Ok(Self {
+            password,
+            gecko: None,
+        })
     }
-}
 
+}
 /// 官方 `Int32Range.UnmarshalJSON` + `ensureOrder`：字符串 `"1-2"`/`"1"`/`""` 或整数，
 /// 其余（对象、数组、小数、超 i32）一律 `Invalid integer range`。
 fn int32_range(v: &serde_json::Value) -> Result<(i64, i64), String> {
@@ -167,14 +177,14 @@ impl PlainUdpSocket {
             state,
         }))
     }
-}
 
+}
 impl fmt::Debug for PlainUdpSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PlainUdpSocket").finish()
     }
-}
 
+}
 impl AsyncUdpSocket for PlainUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(PlainPoller { sock: self })
@@ -211,8 +221,8 @@ impl AsyncUdpSocket for PlainUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.io.local_addr()
     }
-}
 
+}
 struct PlainPoller {
     sock: Arc<PlainUdpSocket>,
 }
@@ -221,56 +231,52 @@ impl fmt::Debug for PlainPoller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PlainPoller").finish()
     }
-}
 
+}
 impl UdpPoller for PlainPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.sock.io.poll_send_ready(cx)
     }
-}
 
+}
 /// 从 `finalmask.udp` 链里取 salamander（返回 PSK）。多份 salamander 以最外层（首个）为准。
-pub fn from_mask_chain(chain: &[crate::config::MaskEntry]) -> Option<String> {
+pub fn from_mask_chain(chain: &[crate::config::MaskEntry]) -> Option<SalamanderMask> {
     chain
         .iter()
         .find(|e| e.kind == "salamander")
         .and_then(|e| SalamanderMask::from_settings(e.settings.as_ref()).ok())
-        .map(|m| m.password)
 }
 
-/// 包一层 salamander 混淆的 QUIC socket。
+/// 包一层 salamander 混淆的 QUIC socket（`packetSize` 命中时走 gecko 分片 + 重组）。
 pub struct SalamanderSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     ob: Salamander,
+    gecko: Option<GeckoState>,
 }
 
 impl fmt::Debug for SalamanderSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SalamanderSocket").finish()
     }
-}
 
+}
 impl SalamanderSocket {
-    pub fn new(
-        inner: Arc<dyn AsyncUdpSocket>,
-        password: &str,
-    ) -> io::Result<Arc<Self>> {
+    pub fn new(inner: Arc<dyn AsyncUdpSocket>, mask: &SalamanderMask) -> io::Result<Arc<Self>> {
+        let gecko = match mask.gecko {
+            None => None,
+            Some((from, to)) => Some(GeckoState::new(from, to)?),
+        };
         Ok(Arc::new(Self {
             inner,
-            ob: Salamander::new(password.as_bytes())?,
+            ob: Salamander::new(mask.password.as_bytes())?,
+            gecko,
         }))
     }
-}
 
-impl AsyncUdpSocket for SalamanderSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        let inner = self.inner.clone().create_io_poller();
-        Box::pin(InnerPoller { inner })
-    }
-
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let mut out = vec![0u8; transmit.contents.len() + SALT_LEN];
-        self.ob.obfuscate(transmit.contents, &mut out);
+    /// salamander 层：8B salt + 异或后交给内层 socket。
+    fn send_obfs(&self, transmit: &Transmit, contents: &[u8]) -> io::Result<()> {
+        let mut out = vec![0u8; contents.len() + SALT_LEN];
+        self.ob.obfuscate(contents, &mut out);
         let inner = Transmit {
             destination: transmit.destination,
             ecn: transmit.ecn,
@@ -281,35 +287,308 @@ impl AsyncUdpSocket for SalamanderSocket {
         self.inner.try_send(&inner)
     }
 
+}
+impl AsyncUdpSocket for SalamanderSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        let inner = self.inner.clone().create_io_poller();
+        Box::pin(InnerPoller { inner })
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        let Some(g) = self.gecko.as_ref() else {
+            return self.send_obfs(transmit, transmit.contents);
+        };
+        if transmit.contents.is_empty() {
+            return Ok(());
+        }
+        // 官方 `geckoConn.WriteTo`：QUIC long header（bit7 置位）才分片，短头直接混淆。
+        if transmit.contents[0] & 0x80 == 0 {
+            return self.send_obfs(transmit, transmit.contents);
+        }
+        let chunks = g.random_chunks();
+        let chunk_size = transmit.contents.len() / chunks;
+        let msg_id = g.next_msg_id();
+        for i in 0..chunks {
+            let start = i * chunk_size;
+            let end = if i + 1 < chunks {
+                start + chunk_size
+            } else {
+                transmit.contents.len()
+            };
+            let chunk = &transmit.contents[start..end];
+            let pad_len = g.random_pad_len(chunk.len());
+            let mut frame = vec![0u8; GECKO_HEADER + pad_len + chunk.len()];
+            frame[0] = GECKO_FLAG_FRAGMENT;
+            frame[1] = msg_id;
+            frame[2] = ((i as u8) << 4) | (chunks as u8 & 0x0f);
+            frame[3..5].copy_from_slice(&(pad_len as u16).to_be_bytes());
+            if pad_len > 0 {
+                use rand::RngCore as _;
+                rand::rngs::OsRng.fill_bytes(&mut frame[GECKO_HEADER..GECKO_HEADER + pad_len]);
+            }
+            frame[GECKO_HEADER + pad_len..].copy_from_slice(chunk);
+            self.send_obfs(transmit, &frame)?;
+        }
+        Ok(())
+    }
+
     fn poll_recv(
         &self,
         cx: &mut Context<'_>,
         bufs: &mut [std::io::IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let n = match std::task::ready!(self.inner.poll_recv(cx, bufs, meta)) {
-            Ok(n) => n,
-            Err(e) => return Poll::Ready(Err(e)),
-        };
-        for i in 0..n {
-            let len = meta[i].len;
-            if len <= SALT_LEN {
-                meta[i].len = 0;
+        for _ in 0..8 {
+            let n = match std::task::ready!(self.inner.poll_recv(cx, bufs, meta)) {
+                Ok(n) => n,
+                Err(e) => return Poll::Ready(Err(e)),
+            };
+            // 解 salt，再按 gecko 头决定「透传」还是「收进重组」。
+            let mut kept: Vec<(Vec<u8>, RecvMeta)> = Vec::new();
+            for i in 0..n {
+                let len = meta[i].len;
+                if len <= SALT_LEN {
+                    continue;
+                }
+                let raw = bufs[i][..len].to_vec();
+                let mut plain = vec![0u8; len - SALT_LEN];
+                let got = self.ob.deobfuscate(&raw, &mut plain);
+                if got == 0 {
+                    continue;
+                }
+                let Some(g) = self.gecko.as_ref() else {
+                    kept.push((plain, meta[i]));
+                    continue;
+                };
+                if plain[0] & GECKO_FLAG_FRAGMENT == 0 {
+                    kept.push((plain, meta[i]));
+                    continue;
+                }
+                let Some((hdr, payload)) = decode_frame(&plain) else {
+                    continue;
+                };
+                if let Some(out) = g.accept_chunk(meta[i].addr, hdr, payload) {
+                    kept.push((out, meta[i]));
+                }
+            }
+            if kept.is_empty() {
                 continue;
             }
-            // 就地解包：salt 在前 8 字节，解密结果整体前移。
-            let buf = &mut bufs[i];
-            let mut plain = vec![0u8; len - SALT_LEN];
-            let got = self.ob.deobfuscate(&buf[..len], &mut plain);
-            buf[..got].copy_from_slice(&plain[..got]);
-            meta[i].len = got;
+            for (j, (payload, src_meta)) in kept.iter().enumerate() {
+                let cap = bufs[j].len();
+                let len = payload.len().min(cap);
+                bufs[j][..len].copy_from_slice(&payload[..len]);
+                // 关键：压缩后要连 `addr`/`ecn`/`dst_ip` 一起搬，否则 quinn 会把包
+                // 记到错误的连接上（表现为握手成功后数据面全丢）。
+                meta[j] = *src_meta;
+                meta[j].len = len;
+                // 一个 buffer 只剩一个 datagram：stride 必须等于它的长度，
+                // 否则 quinn 会按 GRO 的旧分段（可能 527/1193 字节）切分我们重组出的包。
+                meta[j].stride = len;
+            }
+            return Poll::Ready(Ok(kept.len()));
         }
-        Poll::Ready(Ok(n))
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
+
+// ------------------------------------------------------- gecko 分片与重组
+
+}
+const GECKO_FLAG_FRAGMENT: u8 = 0x80;
+const GECKO_HEADER: usize = 5;
+const GECKO_MIN_CHUNKS: usize = 2;
+const GECKO_MAX_CHUNKS: usize = 8;
+const GECKO_DEFAULT_MIN_PKT: usize = 512;
+const GECKO_DEFAULT_MAX_PKT: usize = 1200;
+const GECKO_BUFFER_SIZE: usize = 2048;
+const GECKO_MAX_REASSEMBLY: usize = 4096;
+const GECKO_MAX_PER_SOURCE: usize = 8;
+const GECKO_REASSEMBLY_TTL: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone, Copy)]
+struct FrameHeader {
+    pad_len: u16,
+    msg_id: u8,
+    chunk_idx: u8,
+    total_chunks: u8,
+}
+
+struct GeckoEntry {
+    chunks: Vec<Option<Vec<u8>>>,
+    received: usize,
+    deadline: std::time::Instant,
+}
+
+struct GeckoInner {
+    entries: std::collections::HashMap<(SocketAddr, u8), GeckoEntry>,
+    per_source: std::collections::HashMap<SocketAddr, usize>,
+}
+
+/// 官方 `geckoConn` 的发送参数与重组表。
+struct GeckoState {
+    min_pkt: usize,
+    max_pkt: usize,
+    msg_id: std::sync::atomic::AtomicU8,
+    inner: std::sync::Mutex<GeckoInner>,
+}
+
+impl GeckoState {
+    /// 官方 `NewGeckoConnClient` 的运行期校验：0 → 默认值，再判 `min>0 && min<=max && max<=2048`。
+    fn new(from: u16, to: u16) -> io::Result<Self> {
+        let min_pkt = if from == 0 { GECKO_DEFAULT_MIN_PKT } else { from as usize };
+        let max_pkt = if to == 0 { GECKO_DEFAULT_MAX_PKT } else { to as usize };
+        if min_pkt == 0 || min_pkt > max_pkt || max_pkt > GECKO_BUFFER_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gecko: invalid min/max packet size",
+            ));
+        }
+        Ok(Self {
+            min_pkt,
+            max_pkt,
+            msg_id: std::sync::atomic::AtomicU8::new(0),
+            inner: std::sync::Mutex::new(GeckoInner {
+                entries: std::collections::HashMap::new(),
+                per_source: std::collections::HashMap::new(),
+            }),
+        })
+    }
+
+    fn next_msg_id(&self) -> u8 {
+        use std::sync::atomic::Ordering;
+        self.msg_id.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+
+    fn random_chunks(&self) -> usize {
+        GECKO_MIN_CHUNKS + rand_intn(GECKO_MAX_CHUNKS - GECKO_MIN_CHUNKS + 1)
+    }
+
+    /// 官方 `randomPadLen`：把分片补到 [max(minPkt, base), maxPkt] 的随机长度。
+    fn random_pad_len(&self, chunk_len: usize) -> usize {
+        let base = SALT_LEN + GECKO_HEADER + chunk_len;
+        let lo = self.min_pkt.max(base);
+        if lo > self.max_pkt {
+            return 0;
+        }
+        lo - base + rand_intn(self.max_pkt - lo + 1)
+    }
+
+    fn accept_chunk(
+        &self,
+        addr: SocketAddr,
+        h: FrameHeader,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        let mut inner = self.inner.lock().unwrap();
+        Self::gc_locked(&mut inner);
+        let key = (addr, h.msg_id);
+        let total = h.total_chunks as usize;
+        if !inner.entries.contains_key(&key) {
+            if inner.per_source.get(&addr).copied().unwrap_or(0) >= GECKO_MAX_PER_SOURCE {
+                return None;
+            }
+            if inner.entries.len() >= GECKO_MAX_REASSEMBLY {
+                // 官方按 deadline 淘汰最老的一组。
+                let oldest = inner
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.deadline)
+                    .map(|(k, _)| *k);
+                if let Some(k) = oldest {
+                    Self::drop_locked(&mut inner, k);
+                }
+            }
+            inner.entries.insert(
+                key,
+                GeckoEntry {
+                    chunks: vec![None; total],
+                    received: 0,
+                    deadline: std::time::Instant::now() + GECKO_REASSEMBLY_TTL,
+                },
+            );
+            *inner.per_source.entry(addr).or_insert(0) += 1;
+        }
+        let entry = inner.entries.get_mut(&key)?;
+        if entry.chunks.len() != total {
+            // 官方：同一 msgID 的分片数不一致时丢弃。
+            return None;
+        }
+        let idx = h.chunk_idx as usize;
+        if idx >= entry.chunks.len() || entry.chunks[idx].is_some() {
+            return None;
+        }
+        entry.chunks[idx] = Some(payload.to_vec());
+        entry.received += 1;
+        if entry.received < entry.chunks.len() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for c in entry.chunks.iter() {
+            out.extend_from_slice(c.as_deref().unwrap_or(&[]));
+        }
+        Self::drop_locked(&mut inner, key);
+        Some(out)
+    }
+
+    fn gc_locked(inner: &mut GeckoInner) {
+        let now = std::time::Instant::now();
+        let expired: Vec<(SocketAddr, u8)> = inner
+            .entries
+            .iter()
+            .filter(|(_, e)| now > e.deadline)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in expired {
+            Self::drop_locked(inner, k);
+        }
+    }
+
+    fn drop_locked(inner: &mut GeckoInner, key: (SocketAddr, u8)) {
+        if inner.entries.remove(&key).is_some() {
+            if let Some(c) = inner.per_source.get_mut(&key.0) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    inner.per_source.remove(&key.0);
+                }
+            }
+        }
+    }
+
+}
+/// 官方 `decodeFrame`：`0x80` 标志 + `msgID` + `chunkIdx:4|totalChunks:4` + padLen。
+fn decode_frame(data: &[u8]) -> Option<(FrameHeader, &[u8])> {
+    if data.len() < GECKO_HEADER || data[0] & GECKO_FLAG_FRAGMENT == 0 {
+        return None;
+    }
+    let h = FrameHeader {
+        msg_id: data[1],
+        chunk_idx: data[2] >> 4,
+        total_chunks: data[2] & 0x0f,
+        pad_len: u16::from_be_bytes([data[3], data[4]]),
+    };
+    let total = h.total_chunks as usize;
+    if total < GECKO_MIN_CHUNKS || total > GECKO_MAX_CHUNKS || h.chunk_idx as usize >= total {
+        return None;
+    }
+    let off = GECKO_HEADER + h.pad_len as usize;
+    if off > data.len() {
+        return None;
+    }
+    Some((h, &data[off..]))
+}
+
+fn rand_intn(n: usize) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    use rand::RngCore as _;
+    let mut b = [0u8; 4];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    (u32::from_be_bytes(b) as usize) % n
 }
 
 struct InnerPoller {
@@ -320,14 +599,14 @@ impl fmt::Debug for InnerPoller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InnerPoller").finish()
     }
-}
 
+}
 impl UdpPoller for InnerPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.get_mut().inner.as_mut().poll_writable(cx)
     }
-}
 
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,13 +651,10 @@ mod tests {
             err,
             "Invalid integer range, expected either string of form \"1-2\" or plain integer."
         );
-        // 字符串形式命中 gecko 分支：范围检查通过，但 rxray 未实现 gecko。
+        // 字符串形式命中 gecko 分支（`packetSize` 分片 + 重组）。
         let v: serde_json::Value = serde_json::json!({"password":"pw","packetSize":"512-1200"});
-        let err = match SalamanderMask::from_settings(Some(&v)) {
-            Err(e) => e,
-            Ok(_) => panic!("gecko must be rejected for now"),
-        };
-        assert!(err.contains("gecko"));
+        let m = SalamanderMask::from_settings(Some(&v)).unwrap();
+        assert_eq!(m.gecko, Some((512, 1200)));
         // `0-1200`：官方 Build 期 `gecko: invalid min/max packet size`。
         let v: serde_json::Value = serde_json::json!({"password":"pw","packetSize":"0-1200"});
         let err = match SalamanderMask::from_settings(Some(&v)) {
@@ -388,6 +664,65 @@ mod tests {
         assert_eq!(err, "gecko: invalid min/max packet size");
         // `1200-512` 会先排序再判断（From=512 / To=1200）。
         let v: serde_json::Value = serde_json::json!({"password":"pw","packetSize":"1200-512"});
-        assert!(SalamanderMask::from_settings(Some(&v)).is_err());
+        let m = SalamanderMask::from_settings(Some(&v)).unwrap();
+        assert_eq!(m.gecko, Some((512, 1200)));
+        // 整数 800：From = To = 800，也走 gecko。
+        let v: serde_json::Value = serde_json::json!({"password":"pw","packetSize":800});
+        let m = SalamanderMask::from_settings(Some(&v)).unwrap();
+        assert_eq!(m.gecko, Some((800, 800)));
+    }
+
+    #[test]
+    fn gecko_frame_codec_and_reassembly() {
+        // 编码 → 解码往返：`0x80` 标志、padLen 大端、chunkIdx|totalChunks 半字节。
+        let mut out = vec![0u8; GECKO_HEADER + 3 + 5];
+        let h = FrameHeader {
+            pad_len: 3,
+            msg_id: 7,
+            chunk_idx: 2,
+            total_chunks: 4,
+        };
+        out[0] = GECKO_FLAG_FRAGMENT;
+        out[1] = h.msg_id;
+        out[2] = (h.chunk_idx << 4) | (h.total_chunks & 0x0f);
+        out[3..5].copy_from_slice(&h.pad_len.to_be_bytes());
+        out[GECKO_HEADER + 3..].copy_from_slice(b"hello");
+        let (got, payload) = decode_frame(&out).unwrap();
+        assert_eq!(got.msg_id, 7);
+        assert_eq!(got.chunk_idx, 2);
+        assert_eq!(got.total_chunks, 4);
+        assert_eq!(got.pad_len, 3);
+        assert_eq!(payload, b"hello");
+        // 非法：chunkIdx 越界、分片数越界、长度不足。
+        let mut bad = out.clone();
+        bad[2] = (4 << 4) | 4;
+        assert!(decode_frame(&bad).is_none());
+        let mut bad2 = out.clone();
+        bad2[2] = (0 << 4) | 9;
+        assert!(decode_frame(&bad2).is_none());
+        assert!(decode_frame(&out[..GECKO_HEADER]).is_none());
+
+        // 重组：同一 msgID 的 3 片按序补齐后才交付整包。
+        let g = GeckoState::new(512, 1200).unwrap();
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let mk = |idx: u8, total: u8| FrameHeader {
+            pad_len: 0,
+            msg_id: 9,
+            chunk_idx: idx,
+            total_chunks: total,
+        };
+        assert!(g.accept_chunk(addr, mk(0, 3), b"aa").is_none());
+        assert!(g.accept_chunk(addr, mk(2, 3), b"cc").is_none());
+        let out = g.accept_chunk(addr, mk(1, 3), b"bb").unwrap();
+        assert_eq!(out, b"aabbcc");
+        // 重复分片与不一致的 totalChunks 均丢弃。
+        let g2 = GeckoState::new(512, 1200).unwrap();
+        assert!(g2.accept_chunk(addr, mk(0, 3), b"aa").is_none());
+        assert!(g2.accept_chunk(addr, mk(0, 3), b"aa").is_none());
+        assert!(g2.accept_chunk(addr, mk(0, 2), b"zz").is_none());
+        // 运行期范围校验（`min>0 && min<=max && max<=2048`）。
+        assert!(GeckoState::new(0, 1200).unwrap().min_pkt == 512);
+        assert!(GeckoState::new(700, 512).is_err());
+        assert!(GeckoState::new(100, 2049).is_err());
     }
 }

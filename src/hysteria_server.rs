@@ -45,8 +45,8 @@ pub struct HysteriaServerSettings {
     pub masquerade: crate::config::Masquerade,
     pub cert_file: String,
     pub key_file: String,
-    /// `finalmask.udp.salamander` 的 PSK（非空时 QUIC socket 外再包一层包级混淆）。
-    pub salamander: Option<String>,
+    /// `finalmask.udp.salamander`（非空时 QUIC socket 外再包一层包级混淆）。
+    pub salamander: Option<crate::finalmask_udp::SalamanderMask>,
     /// 官方 `finalmask.quicParams` 落成的 quinn 控制器计划。
     pub cc: crate::quic_cc::CcPlan,
 }
