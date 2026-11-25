@@ -130,6 +130,54 @@ async fn masq_response_async(m: &crate::config::Masquerade, req: &ReqInfo) -> Ma
     masq_response(m, &req.path)
 }
 
+/// 官方 `hysteria.Listen` 在构建 masqHandler 时的校验：未知 type / 未知 scheme
+/// 都是**启动期**失败（不是运行期 404），rxray 在建入站时同样报错。
+pub(crate) fn check_masquerade(m: &crate::config::Masquerade) -> Result<(), String> {
+    match m.kind.as_deref().unwrap_or("") {
+        "" | "404" | "file" | "string" => Ok(()),
+        "proxy" => {
+            let Some(url) = m.url.as_deref().filter(|u| !u.is_empty()) else {
+                return Err("masquerade proxy: missing url".to_string());
+            };
+            match parse_proxy_url(url) {
+                Some(ProxyDest::Http { scheme, .. }) => {
+                    if scheme == "http" || scheme == "https" {
+                        Ok(())
+                    } else {
+                        Err("unknown scheme".to_string())
+                    }
+                }
+                Some(ProxyDest::Unix { .. }) => Ok(()),
+                None => Err(format!("bad url {url}")),
+            }
+        }
+        other => Err(format!("unknown masq type {other}")),
+    }
+}
+
+/// `proxy` 上游地址：`http`/`https` 走 TCP，`unix`（含空 scheme）走本地 socket。
+enum ProxyDest {
+    Http { scheme: String, host: String, port: u16, base_path: String },
+    Unix { path: String },
+}
+
+/// 官方 `url.Parse(config.MasqUrl)` 的等价：`unix://` 与空 scheme 都取 `u.Path`
+/// （`unix://tmp/x` 的 Path 是 `/x`，与 Go 的解析一致）。
+fn parse_proxy_url(u: &str) -> Option<ProxyDest> {
+    if let Some(rest) = u.strip_prefix("unix://") {
+        let path = match rest.find('/') {
+            Some(i) => &rest[i..],
+            None => "/",
+        };
+        return Some(ProxyDest::Unix { path: path.to_string() });
+    }
+    if !u.contains("://") {
+        return Some(ProxyDest::Unix { path: u.to_string() });
+    }
+    let (scheme, host, port, base_path) = split_url(u)?;
+    Some(ProxyDest::Http { scheme, host, port, base_path })
+}
+
 fn split_url(u: &str) -> Option<(String, String, u16, String)> {
     let (scheme, rest) = u.split_once("://")?;
     let (authority, path) = match rest.find('/') {
@@ -161,18 +209,29 @@ async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResp
     let Some(url) = m.url.as_deref().filter(|u| !u.is_empty()) else {
         return bad("missing url");
     };
-    let (scheme, host, port, base_path) = match split_url(url) {
+    let dest = match parse_proxy_url(url) {
         Some(v) => v,
         None => return bad(&format!("bad url {url}")),
     };
-    if scheme != "http" && scheme != "https" {
-        return bad(&format!("unsupported scheme {scheme}"));
-    }
+    // unix 上游按官方改写为 `http://localhost`：路径拼接与 Host 都按 localhost 处理。
+    let (scheme, host, port, base_path) = match &dest {
+        ProxyDest::Http { scheme, host, port, base_path } => {
+            if scheme != "http" && scheme != "https" {
+                return bad(&format!("unsupported scheme {scheme}"));
+            }
+            (scheme.clone(), host.clone(), *port, base_path.clone())
+        }
+        ProxyDest::Unix { .. } => ("http".to_string(), "localhost".to_string(), 0u16, String::new()),
+    };
     let target_path = format!("{}{}", base_path.trim_end_matches('/'), req.path);
 
     // 与官方一致：`rewriteHost` 才改 Host 头，否则沿用客户端带来的 Host。
     let host_header = if m.rewrite_host.unwrap_or(false) {
-        if port == 80 || port == 443 { host.clone() } else { format!("{host}:{port}") }
+        if port == 0 || port == 80 || port == 443 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        }
     } else if req.host.is_empty() {
         host.clone()
     } else {
@@ -192,20 +251,32 @@ async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResp
     }
     head.push_str("\r\n");
 
+    let dial_target = match &dest {
+        ProxyDest::Http { .. } => format!("{host}:{port}"),
+        ProxyDest::Unix { path } => path.clone(),
+    };
     let dial = async {
-        let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
-        tcp.set_nodelay(true).ok();
-        if scheme == "https" {
-            let tls = crate::tls13::connect_insecure(tcp, &host, None, None, m.insecure.unwrap_or(false)).await?;
-            Ok::<_, std::io::Error>(Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>)
-        } else {
-            Ok::<_, std::io::Error>(Box::new(tcp) as Box<dyn AsyncReadWrite + Unpin + Send>)
+        match &dest {
+            ProxyDest::Unix { path } => {
+                let unix = tokio::net::UnixStream::connect(path).await?;
+                Ok::<_, std::io::Error>(Box::new(unix) as Box<dyn AsyncReadWrite + Unpin + Send>)
+            }
+            ProxyDest::Http { .. } => {
+                let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+                tcp.set_nodelay(true).ok();
+                if scheme == "https" {
+                    let tls = crate::tls13::connect_insecure(tcp, &host, None, None, m.insecure.unwrap_or(false)).await?;
+                    Ok::<_, std::io::Error>(Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>)
+                } else {
+                    Ok::<_, std::io::Error>(Box::new(tcp) as Box<dyn AsyncReadWrite + Unpin + Send>)
+                }
+            }
         }
     };
     let mut conn = match tokio::time::timeout(std::time::Duration::from_secs(5), dial).await {
         Ok(Ok(c)) => c,
-        Ok(Err(e)) => return bad(&format!("dial {host}:{port}: {e}")),
-        Err(_) => return bad(&format!("dial {host}:{port}: timeout")),
+        Ok(Err(e)) => return bad(&format!("dial {dial_target}: {e}")),
+        Err(_) => return bad(&format!("dial {dial_target}: timeout")),
     };
     let buf = head.into_bytes();
     if conn.write_all(&buf).await.is_err() {
@@ -875,6 +946,10 @@ pub async fn serve(
                             .cloned()
                             .collect(),
                     };
+                    crate::log_line(
+                        crate::LogLevel::Info,
+                        &format!("hysteria: masquerade {} {} host={host}", method, path),
+                    );
                     let masq = masq_response_async(&cfg.masquerade, &req_info).await;
                     let mut headers = vec![(":status".to_string(), masq.status.to_string())];
                     headers.push(("content-length".to_string(), masq.body.len().to_string()));
@@ -1086,6 +1161,64 @@ mod proxy_tests {
         let r = masq_response_async(&m, &proxy_req("/y")).await;
         assert_eq!(r.status, 200);
         assert_eq!(r.body, b"hello-rxray".to_vec());
+    }
+
+    #[tokio::test]
+    async fn parse_proxy_url_schemes() {
+        match parse_proxy_url("unix:///tmp/up.sock").unwrap() {
+            ProxyDest::Unix { path } => assert_eq!(path, "/tmp/up.sock"),
+            _ => panic!("unix:/// should be a unix path"),
+        }
+        // Go 的 `url.Parse("unix://tmp/x")` 得到 Host=tmp、Path=/x，官方只用 Path。
+        match parse_proxy_url("unix://tmp/x").unwrap() {
+            ProxyDest::Unix { path } => assert_eq!(path, "/x"),
+            _ => panic!("unix://tmp/x should be a unix path"),
+        }
+        // 空 scheme：整串就是 socket 路径。
+        match parse_proxy_url("/tmp/up.sock").unwrap() {
+            ProxyDest::Unix { path } => assert_eq!(path, "/tmp/up.sock"),
+            _ => panic!("empty scheme should be a unix path"),
+        }
+        match parse_proxy_url("https://example.com:8443/base").unwrap() {
+            ProxyDest::Http { scheme, host, port, base_path } => {
+                assert_eq!(scheme, "https");
+                assert_eq!(host, "example.com");
+                assert_eq!(port, 8443);
+                assert_eq!(base_path, "/base");
+            }
+            _ => panic!("https should stay tcp"),
+        }
+    }
+
+    /// unix 上游：请求行按客户端 path（官方把 URL 重写成 `http://localhost`），
+    /// Host 头默认沿用客户端（`rewriteHost` 未开）。
+    #[tokio::test]
+    async fn proxy_forward_unix_upstream() {
+        let dir = std::env::temp_dir().join(format!("rxray-masq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("up.sock");
+        let _ = std::fs::remove_file(&path);
+        let l = tokio::net::UnixListener::bind(&path).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (mut s2, _) = l.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s2.read(&mut buf).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nunix-body")
+                .await
+                .unwrap();
+        });
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("proxy".into());
+        m.url = Some(format!("unix://{}", path.display()));
+        let r = masq_response_async(&m, &proxy_req("/hello")).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"unix-body".to_vec());
+        let req = rx.recv().await.unwrap();
+        assert!(req.starts_with("GET /hello HTTP/1.1\r\n"), "{req}");
+        assert!(req.contains("Host: front.example"), "{req}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
