@@ -1,10 +1,11 @@
 //! `freedom` final-stage rules: the `settings.finalRules` list plus the built-in
-//! safety policy that blocks private/reserved targets for proxy inbounds.
+//! default rule that `proxy/freedom` derives from the inbound tag.
 //!
-//! Matching order and semantics follow `docs/xray-docs-next/docs/config/outbounds/freedom.md`:
-//! every present condition must match, the first matching rule wins, and when no
-//! explicit rule matches the fallback decides (private-reserved IPs are blocked
-//! for traffic that came from a proxy inbound).
+//! Matching order and semantics follow `proxy/freedom/freedom.go`: explicit rules
+//! win, then `getDefaultFinalRule(inbound)` decides — `vless-reverse` blocks
+//! everything, protocol-named tags (`vless`/`vmess`/`trojan`/`hysteria`/
+//! `wireguard`/`masque` and `shadowsocks*`) block private/reserved IPs, and any
+//! other tag gets no default rule at all.
 
 use crate::config::{FinalRule, PortSpec};
 use std::sync::OnceLock;
@@ -28,7 +29,26 @@ pub struct Decision {
 /// built-in "proxy inbounds may not reach private IPs" fallback.
 struct Policy {
     rules: RuleSet,
+    /// 配置里存在协议名（`vless`/`vmess`/`trojan`/`shadowsocks*` 等）tag 的入站时，
+    /// 与官方 `getDefaultFinalRule` 一样对私有/保留地址兜底阻断。
     block_private: bool,
+}
+
+/// 官方 `getDefaultFinalRule(inbound)`：默认规则完全取决于入站 tag。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultRule {
+    None,
+    BlockPrivate,
+    BlockAll,
+}
+
+pub fn default_rule_for_tag(tag: &str) -> DefaultRule {
+    match tag {
+        "vless-reverse" => DefaultRule::BlockAll,
+        "vless" | "vmess" | "trojan" | "hysteria" | "wireguard" | "masque" => DefaultRule::BlockPrivate,
+        t if t.starts_with("shadowsocks") => DefaultRule::BlockPrivate,
+        _ => DefaultRule::None,
+    }
 }
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
@@ -52,7 +72,7 @@ pub fn server_gate(network: &str, port: u16, ip: IpAddr) -> Option<Duration> {
         };
     }
     if policy.block_private && default_blocked(ip) {
-        eprintln!("rxray: freedom finalRules block {network} {ip}:{port} (default private-ip policy)");
+        eprintln!("rxray: freedom default rule block {network} {ip}:{port} (protocol-named inbound)");
         return Some(Duration::from_secs(60));
     }
     None
@@ -366,5 +386,18 @@ mod tests {
     fn geoip_entries_are_ignored() {
         let set = RuleSet::from_config(&rule(r#"[{"action":"block","ip":["geoip:cn"]}]"#));
         assert!(set.decide("tcp", 80, &[ip("1.1.1.1")]).is_none());
+    }
+
+    /// 官方 `getDefaultFinalRule` 按 `session.Inbound.Name`（各入站实现写入的协议名）
+    /// 选择默认规则：代理协议阻断私有地址，`socks`/`http`/`dokodemo-door`/`tun` 不阻断。
+    #[test]
+    fn default_rule_follows_inbound_protocol_name() {
+        for name in ["vless", "vmess", "trojan", "hysteria", "wireguard", "masque", "shadowsocks", "shadowsocks-2022"] {
+            assert_eq!(default_rule_for_tag(name), DefaultRule::BlockPrivate, "{name}");
+        }
+        assert_eq!(default_rule_for_tag("vless-reverse"), DefaultRule::BlockAll);
+        for name in ["socks", "http", "dokodemo-door", "tun", ""] {
+            assert_eq!(default_rule_for_tag(name), DefaultRule::None, "{name}");
+        }
     }
 }
