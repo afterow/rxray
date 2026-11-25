@@ -254,6 +254,9 @@ pub enum UdpLayer {
     Xdns(std::sync::Arc<crate::xdns::config::XdnsSettings>),
     /// `finalmask.udp.xicmp`：ICMP echo 隧道（`dgram` 决定非特权 ping socket / raw）。
     Xicmp(crate::xicmp::XicmpCfg),
+    /// `finalmask.udp.realm`：配置期产物。运行期（STUN/信令/打洞）尚未接线，
+    /// 见 KNOWN-DIFF；`wrap_layers` 里会显式拒绝。
+    Realm(std::sync::Arc<crate::realm::config::RealmCfg>),
 }
 
 /// 客户端侧的目标信息。`xicmp` 的 `ips` 为空时要拿目标的 IP；目标还是域名时
@@ -288,6 +291,12 @@ pub fn layers_from_chain(chain: &[crate::config::MaskEntry]) -> Result<Vec<UdpLa
             "xicmp" => out.push(UdpLayer::Xicmp(crate::xicmp::XicmpCfg::from_settings(
                 entry.settings.as_ref(),
             )?)),
+            // 批次 45 只做了 `realm` 的配置期与协议层（STUN 报文、打洞包编解码）。
+            // 与 xicmp 一致：这里只按配置建层（`-test` 需要能构建成功），
+            // 真正的运行期在 `wrap_layers` 里显式拒绝，避免静默裸 UDP 上线。
+            "realm" => out.push(UdpLayer::Realm(std::sync::Arc::new(
+                crate::realm::config::from_settings(entry.settings.as_ref())?,
+            ))),
             _ => {}
         }
     }
@@ -325,6 +334,15 @@ pub async fn wrap_layers(
                 } else {
                     crate::xicmp::XicmpServerSocket::new(cfg)?
                 }
+            }
+            UdpLayer::Realm(cfg) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "finalmask realm: 运行期（STUN 发现 + HTTP 信令 + UDP 打洞）尚未实现，仅配置期与协议层可用（relay {}://{}/{}）",
+                        cfg.scheme, cfg.host, cfg.id
+                    ),
+                ))
             }
             UdpLayer::HeaderCustom(cfg) => match cfg.mode {
                 crate::hdr_custom_conf::UdpMode::Prefix => HeaderCustomSocket::new(sock, cfg.clone(), is_client)?,
