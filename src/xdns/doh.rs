@@ -3,7 +3,7 @@
 //! 官方用 `http.Client`：`ForceAttemptHTTP2`（协商不到 h2 时回落到 HTTP/1.1），
 //! 或当 `tlsConfig.nextProtocol == ["h3"]` 时改用 `http3.Transport`；每个 `worker` 一条
 //! 协程从 `sendCh` 取查询做 POST。本仓 h2 / HTTP/1.1 / h3 三条路径都实现（h3 用仓内
-//! quinn + h3 栈，`http://` 仍显式拒绝，见 KNOWN-DIFF #44）。与官方一致的细节：
+//! quinn + h3 栈；官方允许明文 `http://`（走 HTTP/1.1，不做 TLS，批次 57 对齐）。
 //! `worker < 1` 报 `invalid worker`、缺 `tlsConfig` 报 `empty tls config`、
 //! `429` 按 `Retry-After` 冷却期间丢包、非 200 视为失败、应答体最多读 4096 字节。
 
@@ -68,19 +68,26 @@ impl DohResolver {
                 format!("xdns: bad DoH url {url}: {e}"),
             )
         })?;
-        if uri.scheme_str() != Some("https") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "xdns: DoH url must be https:// (rxray 不支持 http://，见 KNOWN-DIFF #44)",
-            ));
-        }
+        // 官方 `http.Client` 对 `http://` 的 DoH 地址会直接明文发送（Transport 走
+        // HTTP/1.1，`TLSClientConfig` 用不上），批次 57 起同样接受。
+        let plain = match uri.scheme_str() {
+            Some("https") => false,
+            Some("http") => true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "xdns: DoH url must be http:// or https://",
+                ));
+            }
+        };
         let host = uri
             .host()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "xdns: DoH url missing host"))?
             .to_string();
-        let port = uri.port_u16().unwrap_or(443);
+        let port = uri.port_u16().unwrap_or(if plain { 80 } else { 443 });
         // 官方只在 `nextProtocol == ["h3"]` 时才走 http3.Transport，其余走 h2 / h1.1。
-        let h3 = tls
+        let h3 = !plain
+            && tls
             .get("nextProtocol")
             .and_then(|v| v.as_array())
             .map(|np| {
@@ -118,7 +125,7 @@ impl DohResolver {
                 if h3 {
                     worker_loop_h3(uri, host, addr, policy, quic_params, retry_at, resp_tx, rx).await;
                 } else {
-                    worker_loop(uri, host, addr, policy, retry_at, resp_tx, rx).await;
+                    worker_loop(uri, host, addr, policy, plain, retry_at, resp_tx, rx).await;
                 }
             });
         }
@@ -155,6 +162,7 @@ async fn worker_loop(
     host: String,
     addr: SocketAddr,
     policy: TlsClientPolicy,
+    plain: bool,
     retry_at: Arc<Mutex<Instant>>,
     resp: mpsc::UnboundedSender<Vec<u8>>,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -166,7 +174,8 @@ async fn worker_loop(
     // 官方 `http.Transport` 对 h2/h1.1 都复用连接；这里 h1.1 也按 worker 保一条
     // keep-alive 连接，`Connection: close` 或应答被截断时丢弃重连（KNOWN-DIFF #44）。
     let mut h1: Option<H1Conn> = None;
-    let mut h1_mode = false;
+    // `http://` 官方只走 HTTP/1.1（明文没有 h2c 升级），直接进 h1 分支。
+    let mut h1_mode = plain;
     while let Some(p) = rx.recv().await {
         if cooling(&retry_at) {
             // 官方 `cooldown` 期间直接 `continue`（查询被丢掉）。
@@ -174,7 +183,7 @@ async fn worker_loop(
         }
         let body = if h1_mode {
             if h1.is_none() {
-                match dial_h1(&addr, &host, &policy).await {
+                match dial_h1(&addr, &host, &policy, plain).await {
                     Ok(conn) => h1 = Some(conn),
                     Err(_) => {
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -249,8 +258,10 @@ fn cooling(retry_at: &Arc<Mutex<Instant>>) -> bool {
         .unwrap_or(false)
 }
 
-/// h1.1 的连接：TLS 之上套一层缓冲读取，跨请求保留（keep-alive）。
-type H1Conn = BufReader<crate::tls13::Tls13Stream>;
+/// h1.1 的连接：可以是 TLS（https）或明文 TCP（http），套一层缓冲读取后跨请求保留。
+pub(crate) trait H1Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> H1Io for T {}
+type H1Conn = BufReader<Box<dyn H1Io>>;
 
 enum Dial {
     H2(h2::client::SendRequest<Bytes>),
@@ -275,7 +286,7 @@ async fn dial(
     )
     .await?;
     if tls.alpn() != Some("h2") {
-        return Ok(Dial::H1(BufReader::new(tls)));
+        return Ok(Dial::H1(BufReader::new(Box::new(tls))));
     }
     let (send, conn) = h2::client::handshake(tls)
         .await
@@ -287,12 +298,20 @@ async fn dial(
 }
 
 /// HTTP/1.1 回落路径的建连（TLS + ALPN `http/1.1`），连接由 worker 保留复用。
-async fn dial_h1(addr: &SocketAddr, host: &str, policy: &TlsClientPolicy) -> io::Result<H1Conn> {
+async fn dial_h1(
+    addr: &SocketAddr,
+    host: &str,
+    policy: &TlsClientPolicy,
+    plain: bool,
+) -> io::Result<H1Conn> {
     let tcp = tokio::net::TcpStream::connect(addr).await?;
     let _ = tcp.set_nodelay(true);
+    if plain {
+        return Ok(BufReader::new(Box::new(tcp)));
+    }
     let stream = crate::tls13::connect_policy(tcp, host, None, policy, vec!["http/1.1".to_string()])
         .await?;
-    Ok(BufReader::new(stream))
+    Ok(BufReader::new(Box::new(stream)))
 }
 
 /// 一次性 h1.1 请求（单测/兜底用）：建一条连接、发一次、按应答决定是否可复用。
@@ -305,7 +324,7 @@ async fn post_h1(
     p: &[u8],
     retry_at: &Arc<Mutex<Instant>>,
 ) -> io::Result<Vec<u8>> {
-    let mut conn = dial_h1(addr, host, policy).await?;
+    let mut conn = dial_h1(addr, host, policy, false).await?;
     let (body, _keep) = h1_exchange(&mut conn, host, uri, p, retry_at).await?;
     Ok(body)
 }
@@ -1245,12 +1264,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().starts_with("empty tls config"));
-        // `http://` 仍显式拒绝（官方只有 https 才有 TLS/h2/h3）。
+        // `http://` 现在按官方语义接受（明文 HTTP/1.1，跳过 TLS/h2/h3）。
         let tls = serde_json::json!({"pinnedPeerCertSha256": H3_PIN});
-        let err = DohResolver::connect("http://127.0.0.1/dns-query", Some(&tls), None, 4)
+        assert!(DohResolver::connect("http://127.0.0.1/dns-query", Some(&tls), None, 4)
+            .await
+            .is_ok());
+        // 其它 scheme 仍拒绝。
+        let err = DohResolver::connect("ftp://127.0.0.1/dns-query", Some(&tls), None, 4)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("https://"));
+        assert!(err.to_string().contains("http:// or https://"));
         // `nextProtocol == ["h3"]` 现在走 h3（连接懒建，这里只校验不再拒绝）。
         let tls = serde_json::json!({"nextProtocol": ["h3"], "pinnedPeerCertSha256": H3_PIN});
         assert!(DohResolver::connect("https://127.0.0.1/dns-query", Some(&tls), None, 4)
