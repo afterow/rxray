@@ -403,14 +403,63 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                     sys_stats_message(&mut msg);
                 }
                 "/xray.app.stats.command.StatsService/GetStatsOnline" => {
-                    let value = crate::stats::get(&name, false).unwrap_or(0);
-                    let stat = stat_message(&name, value);
-                    put_message(1, &stat, &mut msg);
+                    // 官方：`GetOnlineMap(name)` 为 nil → NotFound。名字形如
+                    // `user>>>email>>>online`，value 是在线 IP 数。
+                    match online_email_of(&name).and_then(|email| crate::stats::online_count(&email).map(|n| (email, n))) {
+                        Some((_, n)) => {
+                            let stat = stat_message(&name, n as u64);
+                            put_message(1, &stat, &mut msg);
+                        }
+                        None => {
+                            status = 5;
+                            err = format!("{name} not found.");
+                        }
+                    }
                 }
-                "/xray.app.stats.command.StatsService/GetStatsOnlineIpList"
-                | "/xray.app.stats.command.StatsService/GetUsersStats"
-                | "/xray.app.stats.command.StatsService/GetAllOnlineUsers"
-                | "/xray.app.log.command.LoggerService/RestartLogger" => {}
+                "/xray.app.stats.command.StatsService/GetStatsOnlineIpList" => {
+                    match online_email_of(&name).and_then(|email| crate::stats::online_ips(&email).map(|ips| (email, ips))) {
+                        Some((_, ips)) => {
+                            put_string(1, &name, &mut msg);
+                            for (ip, last_seen) in ips {
+                                // map<string,int64> 的每项是 `{ key = 1; value = 2; }`
+                                let mut entry = Vec::new();
+                                put_string(1, &ip, &mut entry);
+                                put_u64(2, last_seen as u64, &mut entry);
+                                put_message(2, &entry, &mut msg);
+                            }
+                        }
+                        None => {
+                            status = 5;
+                            err = format!("{name} not found.");
+                        }
+                    }
+                }
+                "/xray.app.stats.command.StatsService/GetAllOnlineUsers" => {
+                    for email in crate::stats::all_online_users() {
+                        put_string(1, &email, &mut msg);
+                    }
+                }
+                "/xray.app.stats.command.StatsService/GetUsersStats" => {
+                    let include_traffic = read_varint_field(payload, 1) == Some(1);
+                    for u in crate::stats::users_stats(include_traffic) {
+                        let mut body = Vec::new();
+                        put_string(1, &u.email, &mut body);
+                        for (ip, last_seen) in u.ips.iter() {
+                            let mut entry = Vec::new();
+                            put_string(1, ip, &mut entry);
+                            put_u64(2, *last_seen as u64, &mut entry);
+                            put_message(2, &entry, &mut body);
+                        }
+                        if include_traffic {
+                            let mut traffic = Vec::new();
+                            put_u64(1, u.uplink, &mut traffic);
+                            put_u64(2, u.downlink, &mut traffic);
+                            put_message(3, &traffic, &mut body);
+                        }
+                        put_message(1, &body, &mut msg);
+                    }
+                }
+                "/xray.app.log.command.LoggerService/RestartLogger" => {}
                 "/xray.app.proxyman.command.HandlerService/ListInbounds" => {
                     let only_tags = read_varint_field(payload, 1) == Some(1);
                     let items: Vec<Value> = {
@@ -880,6 +929,18 @@ fn encode_into(
             *err = e;
         }
     }
+}
+
+
+/// 从 `user>>>email>>>online` 里取 email；不是这张表的名字则返回 `None`
+/// （官方 `GetOnlineMap` 对其它前缀同样返回 nil）。
+fn online_email_of(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("user>>>")?;
+    let email = rest.strip_suffix(">>>online")?;
+    if email.is_empty() {
+        return None;
+    }
+    Some(email.to_string())
 }
 
 fn tag_of(v: &Value) -> String {

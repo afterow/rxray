@@ -2219,13 +2219,21 @@ enum ProxyKind {
     Vmess,
 }
 
-async fn proxy_serve<S>(kind: ProxyKind, stream: S, users: &[[u8; 16]]) -> io::Result<()>
+async fn proxy_serve<S>(
+    kind: ProxyKind,
+    stream: S,
+    users: &[vless_server::VlessUser],
+    peer: Option<std::net::SocketAddr>,
+) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     match kind {
-        ProxyKind::Vless => vless_server::serve(stream, users).await,
-        ProxyKind::Vmess => vmess_server::serve(stream, users).await,
+        ProxyKind::Vless => vless_server::serve_with_peer(stream, users, peer).await,
+        ProxyKind::Vmess => {
+            let ids: Vec<[u8; 16]> = users.iter().map(|u| u.uuid).collect();
+            vmess_server::serve(stream, &ids).await
+        }
     }
 }
 
@@ -2301,10 +2309,21 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         .or_else(|| inbound.settings.as_ref().and_then(|s| s.dest.clone()))
         .unwrap_or_else(|| "127.0.0.1:1".to_string());
 
-    let users: Vec<[u8; 16]> = inbound
+    let users: Vec<vless_server::VlessUser> = inbound
         .settings
         .as_ref()
-        .map(|s| s.clients.iter().filter_map(|c| parse_uuid(&c.id).ok()).collect())
+        .map(|s| {
+            s.clients
+                .iter()
+                .filter_map(|c| {
+                    parse_uuid(&c.id).ok().map(|uuid| vless_server::VlessUser {
+                        uuid,
+                        email: c.email.clone().unwrap_or_default(),
+                        level: c.level.unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
         .unwrap_or_default();
     if users.is_empty() {
         return Err("vless inbound: no valid clients".to_string());
@@ -2400,7 +2419,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             http3::serve_hub(addr, &cert_path, &key_path, hub, move |stream| {
                 let users = users.clone();
                 async move {
-                    if let Err(e) = proxy_serve(kind, stream, users.as_slice()).await {
+                    if let Err(e) = proxy_serve(kind, stream, users.as_slice(), None).await {
                         eprintln!("rxray: vless/xhttp-h3 error: {e}");
                     }
                 }
@@ -2412,7 +2431,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         http3::serve(addr, &cert_path, &key_path, move |stream| {
             let users = users.clone();
             async move {
-                if let Err(e) = proxy_serve(kind, stream, users.as_slice()).await {
+                if let Err(e) = proxy_serve(kind, stream, users.as_slice(), None).await {
                     eprintln!("rxray: vless/xhttp-h3 error: {e}");
                 }
             }
@@ -2432,7 +2451,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         return kcp::serve(addr, kcp_cfg_from(ss.kcp_settings.as_ref()), move |stream| {
             let users = users.clone();
             async move {
-                if let Err(e) = proxy_serve(kind, stream, users.as_slice()).await {
+                if let Err(e) = proxy_serve(kind, stream, users.as_slice(), None).await {
                     eprintln!("rxray: vless/kcp error: {e}");
                 }
             }
@@ -2483,7 +2502,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                     if let Some(hub) = xhttp_hub.clone() {
                         match hub.handle(socket).await {
                             Ok(Some(s)) => {
-                                if let Err(e) = proxy_serve(kind, s, &users).await {
+                                if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                     eprintln!("rxray: vless/xhttp error from {peer}: {e}");
                                 }
                             }
@@ -2497,7 +2516,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         if let Err(e) = http2::serve_streams(socket, move |s| {
                             let users = users.clone();
                             async move {
-                                if let Err(e) = proxy_serve(kind, s, &users).await {
+                                if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                     eprintln!("rxray: vless/xhttp error from {peer}: {e}");
                                 }
                             }
@@ -2511,7 +2530,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                     let accepted = xhttp::accept_cfg(socket, &xhttp_cfg).await;
                     match accepted {
                         Ok(s) => {
-                            if let Err(e) = proxy_serve(kind, s, &users).await {
+                            if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                 eprintln!("rxray: vless/xhttp error from {peer}: {e}");
                             }
                         }
@@ -2525,7 +2544,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                     if let Err(e) = grpc::serve_session(socket, service, move |s| {
                         let users = users.clone();
                         async move {
-                            if let Err(e) = proxy_serve(kind, s, &users).await {
+                            if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                 eprintln!("rxray: vless/grpc error: {e}");
                             }
                         }
@@ -2542,7 +2561,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                     match wcfg {
                         Some(_cfg) if upgrade => match ws::accept_httpupgrade(socket).await {
                             Ok(s) => {
-                                if let Err(e) = proxy_serve(kind, s, &users).await {
+                                if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                     eprintln!("rxray: vless error from {peer}: {e}");
                                 }
                             }
@@ -2550,14 +2569,14 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         },
                         Some(cfg) => match ws::accept(socket, &cfg).await {
                             Ok(s) => {
-                                if let Err(e) = proxy_serve(kind, s, &users).await {
+                                if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                     eprintln!("rxray: vless error from {peer}: {e}");
                                 }
                             }
                             Err(e) => eprintln!("rxray: ws handshake error from {peer}: {e}"),
                         },
                         None => {
-                            if let Err(e) = proxy_serve(kind, socket, &users).await {
+                            if let Err(e) = proxy_serve(kind, socket, &users, Some(peer)).await {
                                 eprintln!("rxray: vless error from {peer}: {e}");
                             }
                         }
@@ -2575,7 +2594,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                                 if let Err(e) = http2::serve_session(stream, hub, move |s| {
                                     let users = users_h2.clone();
                                     async move {
-                                        if let Err(e) = proxy_serve(kind, s, &users).await {
+                                        if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                             eprintln!("rxray: vless/xhttp error: {e}");
                                         }
                                      }
@@ -2587,7 +2606,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                             } else {
                                 match hub.handle(stream).await {
                                     Ok(Some(s)) => {
-                                        if let Err(e) = proxy_serve(kind, s, &users).await {
+                                        if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                             eprintln!("rxray: vless/xhttp error from {peer}: {e}");
                                         }
                                     }
@@ -2602,7 +2621,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         if let Err(e) = http2::serve_streams(stream, move |s| {
                             let users = users.clone();
                             async move {
-                                if let Err(e) = proxy_serve(kind, s, &users).await {
+                                if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                     eprintln!("rxray: vless/xhttp error from {peer}: {e}");
                                 }
                             }
@@ -2616,7 +2635,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         let accepted = xhttp::accept_cfg(stream, &xhttp_cfg).await;
                         match accepted {
                             Ok(s) => {
-                                if let Err(e) = proxy_serve(kind, s, &users).await {
+                                if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                     eprintln!("rxray: vless/xhttp error from {peer}: {e}");
                                 }
                             }
@@ -2630,7 +2649,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                         if let Err(e) = grpc::serve_session(stream, service, move |s| {
                             let users = users.clone();
                             async move {
-                                if let Err(e) = proxy_serve(kind, s, &users).await {
+                                if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                     eprintln!("rxray: vless/grpc error: {e}");
                                 }
                             }
@@ -2644,7 +2663,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                     if let Some(wcfg) = params.ws.clone() {
                         match ws::accept(stream, &wcfg).await {
                             Ok(s) => {
-                                if let Err(e) = proxy_serve(kind, s, &users).await {
+                                if let Err(e) = proxy_serve(kind, s, &users, None).await {
                                     eprintln!("rxray: vless error from {peer}: {e}");
                                 }
                             }
@@ -2667,7 +2686,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                             )
                             .await
                         }
-                        ProxyKind::Vmess => proxy_serve(kind, stream, &users).await,
+                        ProxyKind::Vmess => proxy_serve(kind, stream, &users, Some(peer)).await,
                     };
                     if let Err(e) = res {
                         eprintln!("rxray: proxy error from {peer}: {e}");
