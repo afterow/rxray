@@ -4547,6 +4547,7 @@ enum DialSpec<'a> {
         addr: std::net::SocketAddr,
         server_name: &'a str,
         pin: Option<&'a str>,
+        via: Option<std::net::IpAddr>,
     },
 }
 
@@ -4556,8 +4557,13 @@ impl<'a> DialSpec<'a> {
             DialSpec::H2 { server, ss, via } => {
                 Ok(XmuxConn::H2(dial_h2_conn(server, ss, *via).await?))
             }
-            DialSpec::H3 { addr, server_name, pin } => Ok(XmuxConn::H3(
-                http3::H3Conn::handshake(*addr, server_name, *pin).await?,
+            DialSpec::H3 {
+                addr,
+                server_name,
+                pin,
+                via,
+            } => Ok(XmuxConn::H3(
+                http3::H3Conn::handshake(*addr, server_name, *pin, *via).await?,
             )),
         }
     }
@@ -4707,16 +4713,23 @@ async fn open_xhttp_h3_xmux(
     xcfg: &xhttp::XhttpConfig,
     mode: &str,
     session: &str,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<Transport> {
     let xm = ss
         .xhttp_settings
         .as_ref()
         .and_then(|x| x.xmux.clone())
         .unwrap_or_default();
-    let key = format!("h3|{addr}|{server_name}|{mode}|{:?}", ss);
+    // 池 key 带上 `via`，不同 `sendThrough` 不共用 QUIC 连接。
+    let key = format!("h3|{addr}|{server_name}|{mode}|{:?}|via={via:?}", ss);
     open_xmux(
         key,
-        DialSpec::H3 { addr, server_name, pin },
+        DialSpec::H3 {
+            addr,
+            server_name,
+            pin,
+            via,
+        },
         &xm,
         xcfg,
         mode,
@@ -4725,8 +4738,8 @@ async fn open_xhttp_h3_xmux(
     .await
 }
 
-/// `via` 是出站 `sendThrough`：TCP 系传输在建连时把源地址绑到它；
-/// kcp / hysteria / h3 走各自 socket，暂未应用（见 KNOWN-DIFF #21）。
+/// `via` 是出站 `sendThrough`：TCP 系传输与 kcp / hysteria / h3 的 socket 建连时
+/// 都把源地址绑到它（`origin`/`srcip` 已由调用方按连接解析好）。
 async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net::IpAddr>) -> io::Result<Transport> {
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     // hysteria2 传输：QUIC 自带 TLS，外层不再套 TCP/TLS；拿到的是官方 `interConn` 语义的裸流
@@ -4757,6 +4770,7 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
                 .finalmask
                 .as_ref()
                 .and_then(|fm| quinn_migrate::from_mask_chain(&fm.udp).ok().flatten()),
+            via,
         };
         let ob = hysteria::HysteriaOutbound::new(cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria outbound: {e}")))?;
@@ -4814,7 +4828,9 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
         let addr: std::net::SocketAddr = server.parse().map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("bad server addr {server}: {e}"))
         })?;
-        Transport::Kcp(Box::new(kcp::connect(addr, kcp_cfg_from(ss.kcp_settings.as_ref())).await?))
+        Transport::Kcp(Box::new(
+            kcp::connect(addr, kcp_cfg_from(ss.kcp_settings.as_ref()), via).await?,
+        ))
     } else if use_h3 {
         let addr: std::net::SocketAddr = server.parse().map_err(|e| {
             io::Error::new(io::ErrorKind::InvalidInput, format!("bad server addr {server}: {e}"))
@@ -4827,16 +4843,17 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
         let h3_xmux = ss.xhttp_settings.as_ref().and_then(|x| x.xmux.as_ref()).is_some()
             && matches!(mode.as_str(), "stream-one" | "packet-up");
         if h3_xmux {
-            return open_xhttp_h3_xmux(addr, &server_name, pin.as_deref(), ss, &xcfg, &mode, &session).await;
+            return open_xhttp_h3_xmux(addr, &server_name, pin.as_deref(), ss, &xcfg, &mode, &session, via)
+                .await;
         }
         let s3 = match mode.as_str() {
             "packet-up" => {
-                http3::connect_packet_up(addr, &server_name, &xcfg, &session, pin.as_deref()).await?
+                http3::connect_packet_up(addr, &server_name, &xcfg, &session, pin.as_deref(), via).await?
             }
             "stream-up" => {
-                http3::connect_stream_up(addr, &server_name, &xcfg, &session, pin.as_deref()).await?
+                http3::connect_stream_up(addr, &server_name, &xcfg, &session, pin.as_deref(), via).await?
             }
-            _ => http3::connect(addr, &server_name, &xcfg, pin.as_deref()).await?,
+            _ => http3::connect(addr, &server_name, &xcfg, pin.as_deref(), via).await?,
         };
         Transport::H2(Box::new(s3))
     } else {
