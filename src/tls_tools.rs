@@ -8,7 +8,7 @@
 //!   NotBefore=now-1h、NotAfter=now+expire、KeyUsage/ExtKeyUsage/BasicConstraints/SAN
 //!   逐项照抄；私钥 PEM 标签官方硬编码为 `RSA PRIVATE KEY`（内容仍是 PKCS#8）。
 //!
-//! `ping`（uTLS 指纹拨号）与 `ech`（HPKE/ECH 配置）尚未实现。
+//! `ech`（HPKE/ECH 配置）已实现；`ping`（uTLS 指纹拨号）尚未实现。
 
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};

@@ -324,8 +324,8 @@ pub struct OutSettings {
     /// `dns` outbound：命中即结束会话的查询类型（数字，如 28 = AAAA）。
     #[serde(default, rename = "blockTypes")]
     pub block_types: Option<Vec<i32>>,
-    /// `dns` outbound 空闲超时（秒）；官方取 `policy.levels[*].connIdle`，
-    /// rxray 暂不支持 `policy.levels`，这里用扩展键，缺省 300s。
+    /// `dns` outbound 空闲超时（秒）；官方取 `policy.levels[*].connIdle`
+    /// （rxray 已在 9-13 支持 `policy.levels`），这里同时接受扩展键，缺省 300s。
     #[serde(default)]
     pub timeout: Option<u64>,
 
