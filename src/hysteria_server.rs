@@ -426,6 +426,22 @@ fn http_date(p: &std::path::Path) -> String {
     )
 }
 
+/// 标准 base64（`Proxy-Authorization: Basic` 用）。
+fn base64_std(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
 fn content_type(p: &std::path::Path) -> &'static str {
     match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" | "htm" => "text/html; charset=utf-8",
@@ -520,6 +536,125 @@ fn split_url(u: &str) -> Option<(String, String, u16, String)> {
 /// 官方 `Listen` 里 `proxy` 分支的语义：`httputil.ReverseProxy` + 三个开关
 /// （`rewriteHost` / `xForwarded` / `insecure`），`url` 支持 `http` / `https` / 空 scheme 与 `unix`。
 async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
+    proxy_forward_impl(m, req, true, None).await
+}
+
+/// 上游代理（Go `http.Transport.Proxy` / `ProxyFromEnvironment` 的等价物）。
+#[derive(Debug, Clone)]
+struct ProxyCfg {
+    scheme: String,
+    host: String,
+    port: u16,
+    /// `user:pass` 原文（写 `Proxy-Authorization: Basic base64`）。
+    auth: Option<String>,
+}
+
+fn parse_proxy_cfg(raw: &str) -> Option<ProxyCfg> {
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => ("http".to_string(), raw),
+    };
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let (auth, rest) = match rest.rsplit_once('@') {
+        Some((a, r)) => (Some(a.to_string()), r),
+        None => (None, rest),
+    };
+    let rest = rest.trim_end_matches('/');
+    // 默认端口：http 代理 80 / https 代理 443。
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !h.ends_with(']') => {
+            (h.to_string(), p.parse().ok()?)
+        }
+        _ => (rest.to_string(), if scheme == "https" { 443 } else { 80 }),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(ProxyCfg { scheme, host, port, auth })
+}
+
+/// `NO_PROXY` 匹配（Go `httpproxy` 的子集）：`*`、域名后缀（可带前导点）、IP、IPv4 CIDR、
+/// 可带 `:port` 限定。
+fn no_proxy_match(entries: &str, host: &str, port: u16) -> bool {
+    let host_l = host.to_ascii_lowercase();
+    for raw in entries.split(',') {
+        let e = raw.trim();
+        if e.is_empty() {
+            continue;
+        }
+        if e == "*" {
+            return true;
+        }
+        // `:port` 后缀（IPv6 不处理，masq 场景够用）。
+        let (pat, want_port) = match e.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') => {
+                (h, Some(p.parse::<u16>().ok()))
+            }
+            _ => (e, None),
+        };
+        if let Some(wp) = want_port {
+            if wp != Some(port) {
+                continue;
+            }
+        }
+        // 与 Go 一致：`*.foo.com` / `.foo.com` 只匹配子域，`foo.com` 同时匹配自身与子域。
+        let (star, rest) = match pat.strip_prefix("*.") {
+            Some(r) => (true, r),
+            None => (false, pat),
+        };
+        let (dotted, pat) = match rest.strip_prefix('.') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        let apex_ok = !star && !dotted;
+        // CIDR（Go 支持 IPv4/IPv6，这里只做 IPv4，IPv6 见 KNOWN-DIFF #45 备注）。
+        if let Some((net, bits)) = pat.split_once('/') {
+            let (Ok(ip), Ok(b)) = (net.parse::<std::net::Ipv4Addr>(), bits.parse::<u8>()) else {
+                continue;
+            };
+            if let Ok(h) = host_l.parse::<std::net::Ipv4Addr>() {
+                let mask = if b == 0 { 0u32 } else { u32::MAX << (32 - b.min(32)) };
+                if (u32::from(ip) & mask) == (u32::from(h) & mask) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if apex_ok && pat == host_l {
+            return true;
+        }
+        // 域名后缀匹配（`example.com` 也匹配 `a.example.com`，Go 同样是"点后缀"语义）。
+        if host_l.ends_with(&format!(".{pat}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 按 Go `ProxyFromEnvironment` 的规则选代理：http 目标读 `HTTP_PROXY`，https 目标读
+/// `HTTPS_PROXY`；`NO_PROXY` 命中则直连。
+fn proxy_from_env(scheme: &str, host: &str, port: u16) -> Option<ProxyCfg> {
+    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let no_proxy = get("NO_PROXY").or_else(|| get("no_proxy")).unwrap_or_default();
+    if !no_proxy.is_empty() && no_proxy_match(&no_proxy, host, port) {
+        return None;
+    }
+    let raw = if scheme == "https" {
+        get("HTTPS_PROXY").or_else(|| get("https_proxy"))
+    } else {
+        get("HTTP_PROXY").or_else(|| get("http_proxy"))
+    }?;
+    parse_proxy_cfg(raw.trim())
+}
+
+async fn proxy_forward_impl(
+    m: &crate::config::Masquerade,
+    req: &ReqInfo,
+    use_env: bool,
+    forced: Option<ProxyCfg>,
+) -> MasqResponse {
     let bad = |msg: &str| {
         crate::log_line(crate::LogLevel::Warning, &format!("hysteria masquerade proxy: {msg}"));
         MasqResponse { status: 502, headers: vec![], body: b"502 Bad Gateway\n".to_vec() }
@@ -542,6 +677,13 @@ async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResp
         ProxyDest::Unix { .. } => ("http".to_string(), "localhost".to_string(), 0u16, String::new()),
     };
     let target_path = format!("{}{}", base_path.trim_end_matches('/'), req.path);
+    // Go `http.Transport` 默认 `Proxy: ProxyFromEnvironment`（`http.DefaultTransport`）。
+    // unix 上游官方显式 `transport.Proxy = nil`，这里同样不读环境。
+    let proxy = if matches!(dest, ProxyDest::Unix { .. }) {
+        None
+    } else {
+        forced.or_else(|| if use_env { proxy_from_env(&scheme, &host, port) } else { None })
+    };
 
     // 与官方一致：`rewriteHost` 才改 Host 头，否则沿用客户端带来的 Host。
     let host_header = if m.rewrite_host.unwrap_or(false) {
@@ -555,7 +697,23 @@ async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResp
     } else {
         req.host.clone()
     };
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", req.method, target_path, host_header);
+    // 走 http 代理时请求行用绝对 URI（RFC 7230 5.3.2）；https 走 CONNECT 隧道再用 origin-form。
+    let request_target = if proxy.is_some() && scheme == "http" {
+        let authority = if port == 0 || port == 80 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        format!("http://{authority}{target_path}")
+    } else {
+        target_path.clone()
+    };
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", req.method, request_target, host_header);
+    if let Some(p) = &proxy {
+        if let Some(auth) = &p.auth {
+            head.push_str(&format!("Proxy-Authorization: Basic {}\r\n", base64_std(auth.as_bytes())));
+        }
+    }
     if m.x_forwarded.unwrap_or(false) {
         // 官方 ReverseProxy 追加 `X-Forwarded-For`。
         head.push_str("X-Forwarded-For: 127.0.0.1\r\n");
@@ -580,6 +738,55 @@ async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResp
     // 官方用 `http.DefaultTransport`（`ForceAttemptHTTP2: true`），https 上游会协商 h2；
     // 这里同样提 `h2` + `http/1.1`，按服务端选中的协议分流（KNOWN-DIFF #45 的前半段）。
     let dial = async {
+        // 有代理时：http 目标直写代理（绝对 URI），https 目标先 CONNECT 再在隧道上做 TLS。
+        if let Some(p) = &proxy {
+            let tcp = tokio::net::TcpStream::connect((p.host.as_str(), p.port)).await?;
+            tcp.set_nodelay(true).ok();
+            let mut stream: Box<dyn AsyncReadWrite + Unpin + Send> = if p.scheme == "https" {
+                Box::new(crate::tls13::connect_with_alpn(tcp, &p.host, None, None, false, vec![]).await?)
+            } else {
+                Box::new(tcp)
+            };
+            if scheme == "https" {
+                let authority = if port == 0 || port == 443 { host.clone() } else { format!("{host}:{port}") };
+                let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+                if let Some(auth) = &p.auth {
+                    req.push_str(&format!("Proxy-Authorization: Basic {}\r\n", base64_std(auth.as_bytes())));
+                }
+                req.push_str("\r\n");
+                stream.write_all(req.as_bytes()).await?;
+                // 读到 CONNECT 响应头（官方 `http.Transport` 只接受 200）。
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                while !buf.ends_with(b"\r\n\r\n") {
+                    if buf.len() > 16384 {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "CONNECT response too large"));
+                    }
+                    let n = stream.read(&mut byte).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "CONNECT eof"));
+                    }
+                    buf.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let first = text.lines().next().unwrap_or("");
+                if !first.contains(" 200 ") {
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("CONNECT rejected: {first}")));
+                }
+                let tls = crate::tls13::connect_with_alpn(
+                    stream,
+                    &host,
+                    None,
+                    None,
+                    m.insecure.unwrap_or(false),
+                    vec!["h2".to_string(), "http/1.1".to_string()],
+                )
+                .await?;
+                let is_h2 = tls.alpn() == Some("h2");
+                return Ok::<_, std::io::Error>((Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>, is_h2));
+            }
+            return Ok::<_, std::io::Error>((stream, false));
+        }
         match &dest {
             ProxyDest::Unix { path } => {
                 let unix = tokio::net::UnixStream::connect(path).await?;
@@ -1879,6 +2086,141 @@ mod proxy_tests {
 
     /// HTTPS 上游且服务端只给 h2（ALPN 选 `h2`）：走 `http2::H2Conn::request`。
     /// 官方 `http.DefaultTransport` 对 https 上游就是这样协商的（KNOWN-DIFF #45）。
+    #[test]
+    fn proxy_env_parsing_and_no_proxy() {
+        let p = parse_proxy_cfg("http://u:p@127.0.0.1:3128").unwrap();
+        assert_eq!((p.scheme.as_str(), p.host.as_str(), p.port), ("http", "127.0.0.1", 3128));
+        assert_eq!(p.auth.as_deref(), Some("u:p"));
+        let p = parse_proxy_cfg("127.0.0.1").unwrap();
+        assert_eq!(p.port, 80);
+        let p = parse_proxy_cfg("https://proxy.local/").unwrap();
+        assert_eq!(p.port, 443);
+        assert!(parse_proxy_cfg("socks5://127.0.0.1:1080").is_none(), "socks 代理不支持");
+        assert!(parse_proxy_cfg("").is_none());
+        assert!(no_proxy_match("*", "a.com", 80));
+        assert!(no_proxy_match("localhost,127.0.0.0/8", "127.0.0.1", 80));
+        assert!(no_proxy_match("example.com", "a.example.com", 80));
+        assert!(!no_proxy_match(".example.com", "example.com", 80), "前导点只匹配子域");
+        assert!(no_proxy_match(".example.com", "a.example.com", 80));
+        assert!(!no_proxy_match("*.example.com", "example.com", 80), "*. 只匹配子域");
+        assert!(no_proxy_match("*.example.com", "a.example.com", 80));
+        assert!(!no_proxy_match("example.com", "notexample.com", 80));
+        assert!(no_proxy_match("example.com:8080", "example.com", 8080));
+        assert!(!no_proxy_match("example.com:8080", "example.com", 80));
+        assert!(!no_proxy_match("", "a.com", 80));
+    }
+
+    #[tokio::test]
+    async fn proxy_forward_http_via_proxy() {
+        let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = up.accept().await;
+        });
+        let pr = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pr_addr = pr.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut tcp, _) = pr.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut b).await.unwrap();
+                if n == 0 { break; }
+                buf.push(b[0]);
+            }
+            let text = String::from_utf8_lossy(&buf).to_string();
+            let first = text.lines().next().unwrap_or("").to_string();
+            assert_eq!(first, format!("GET http://{up_addr}/p?q=1 HTTP/1.1"), "绝对 URI");
+            assert!(text.to_ascii_lowercase().contains("proxy-authorization: basic dtpw"), "Proxy-Authorization");
+            tokio::io::AsyncWriteExt::write_all(
+                &mut tcp,
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\nproxied!",
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("proxy".into());
+        m.url = Some(format!("http://{up_addr}"));
+        m.rewrite_host = Some(true);
+        let mut r = proxy_req("/p?q=1");
+        r.host = format!("{up_addr}");
+        let cfg = ProxyCfg { scheme: "http".into(), host: pr_addr.ip().to_string(), port: pr_addr.port(), auth: Some("u:p".into()) };
+        let resp = proxy_forward_impl(&m, &r, false, Some(cfg)).await;
+        assert_eq!(resp.status, 200, "proxy should answer 200");
+        assert_eq!(resp.body, b"proxied!".to_vec());
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_forward_https_connect_tunnel() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let provider = rustls::crypto::ring::default_provider();
+        let mut conf = rustls::ServerConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert.cert.der().to_vec())],
+                PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        conf.alpn_protocols = vec![b"h2".to_vec()];
+        let srv = Arc::new(conf);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = l.accept().await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(srv).accept(tcp).await.unwrap();
+            let mut conn = h2::server::handshake(tls).await.unwrap();
+            if let Some(Ok((req, mut respond))) = conn.accept().await {
+                assert_eq!(req.uri().path(), "/t", "隧道内 h2 :path");
+                let mut body = req.into_body();
+                while body.data().await.is_some() {}
+                let resp = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                send.send_data(bytes::Bytes::from_static(b"tunnel-h2"), true).unwrap();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while let Some(Ok(_)) = conn.accept().await {}
+                })
+                .await;
+            }
+        });
+
+        // 假代理：CONNECT 200 后把字节双向转给真实上游。
+        let pr = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pr_addr = pr.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut tcp, _) = pr.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut b).await.unwrap();
+                if n == 0 { break; }
+                buf.push(b[0]);
+            }
+            let text = String::from_utf8_lossy(&buf).to_string();
+            let first = text.lines().next().unwrap_or("").to_string();
+            assert_eq!(first, format!("CONNECT {up_addr} HTTP/1.1"), "CONNECT 目标");
+            tokio::io::AsyncWriteExt::write_all(&mut tcp, b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+            let mut up = tokio::net::TcpStream::connect(up_addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut up).await;
+        });
+
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("proxy".into());
+        m.url = Some(format!("https://{up_addr}"));
+        m.insecure = Some(true);
+        m.rewrite_host = Some(true);
+        let cfg = ProxyCfg { scheme: "http".into(), host: pr_addr.ip().to_string(), port: pr_addr.port(), auth: None };
+        let resp = proxy_forward_impl(&m, &proxy_req("/t"), false, Some(cfg)).await;
+        assert_eq!(resp.status, 200, "隧道内 h2 应回 200");
+        assert_eq!(resp.body, b"tunnel-h2".to_vec());
+        handle.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn proxy_forward_https_h2_upstream() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
