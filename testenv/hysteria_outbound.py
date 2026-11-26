@@ -29,6 +29,8 @@ SOCKS_PORT = 39302
 ECHO_PORT = 39301
 UDP_ECHO_PORT = 39303
 AUTH = "hysecret"
+# h3.crt 的 DER sha256：官方已删除 allowInsecure，客户端必须用 pin 信任自签证书。
+PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
 ok = 0
 fail = 0
@@ -51,7 +53,7 @@ def write_cfg(obj):
     return f.name
 
 
-def hysteria_server_cfg():
+def hysteria_server_cfg(finalmask=None, port=None):
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [
@@ -59,13 +61,14 @@ def hysteria_server_cfg():
                 "tag": "hy-in",
                 "protocol": "hysteria",
                 "listen": "127.0.0.1",
-                "port": HY_PORT,
+                "port": port or HY_PORT,
                 "settings": {"version": 2, "clients": [{"auth": AUTH, "email": "u1"}]},
                 "streamSettings": {
                     "network": "hysteria",
                     "security": "tls",
                     "tlsSettings": {"certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
                     "hysteriaSettings": {"version": 2, "auth": AUTH},
+                    **({"finalmask": {"udp": finalmask}} if finalmask else {}),
                 },
             }
         ],
@@ -76,22 +79,23 @@ def hysteria_server_cfg():
     }
 
 
-def rxray_cfg(auth=AUTH):
+def rxray_cfg(auth=AUTH, finalmask=None, port=None, socks_port=None):
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [
-            {"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": SOCKS_PORT, "settings": {}}
+            {"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": socks_port or SOCKS_PORT, "settings": {"udp": True}}
         ],
         "outbounds": [
             {
                 "tag": "hy-out",
                 "protocol": "hysteria",
-                "settings": {"version": 2, "address": "127.0.0.1", "port": HY_PORT},
+                "settings": {"version": 2, "address": "127.0.0.1", "port": port or HY_PORT},
                 "streamSettings": {
                     "network": "hysteria",
                     "security": "tls",
-                    "tlsSettings": {"serverName": "localhost", "allowInsecure": True, "alpn": ["h3"]},
+                    "tlsSettings": {"serverName": "localhost", "pinnedPeerCertSha256": PIN, "alpn": ["h3"]},
                     "hysteriaSettings": {"version": 2, "auth": auth},
+                    **({"finalmask": {"udp": finalmask}} if finalmask else {}),
                 },
             }
         ],
@@ -148,9 +152,9 @@ def udp_echo_server(port, ready):
     return u
 
 
-def socks_udp_associate(host, port, payload, timeout=10):
+def socks_udp_associate(host, port, payload, timeout=10, socks_port=None):
     """SOCKS5 UDP ASSOCIATE：先 TCP 建关联拿 relay 地址，再从本地 UDP 发带头的包。"""
-    s = socket.create_connection(("127.0.0.1", SOCKS_PORT), timeout=timeout)
+    s = socket.create_connection(("127.0.0.1", socks_port or SOCKS_PORT), timeout=timeout)
     s.sendall(b"\x05\x01\x00")
     if s.recv(2) != b"\x05\x00":
         s.close()
@@ -206,8 +210,8 @@ def wait_udp_port(port, timeout=20):
     return False
 
 
-def socks_connect(host, port, timeout=8):
-    s = socket.create_connection(("127.0.0.1", SOCKS_PORT), timeout=timeout)
+def socks_connect(host, port, timeout=8, socks_port=None):
+    s = socket.create_connection(("127.0.0.1", socks_port or SOCKS_PORT), timeout=timeout)
     s.sendall(b"\x05\x01\x00")
     if s.recv(2) != b"\x05\x00":
         s.close()
@@ -219,6 +223,92 @@ def socks_connect(host, port, timeout=8):
         s.close()
         raise RuntimeError(f"socks CONNECT 被拒: {rep.hex()}")
     return s
+
+
+
+SALAMANDER = {"type": "salamander", "settings": {"password": "psk-salamander-33"}}
+MASK_MKCP = [
+    SALAMANDER,
+    {"type": "mkcp-legacy", "settings": {"header": "dns", "value": "www.example.com"}},
+]
+MASK_HC_STANDALONE = [
+    {
+        "type": "header-custom",
+        "settings": {
+            "mode": "standalone",
+            "client": [{"rand": 4, "randRange": "16-32"}],
+            "server": [{"transform": {"op": "concat", "args": [{"bytes": "beef", "type": "str"}]}}],
+        },
+    },
+    SALAMANDER,
+]
+MASK_HC_HOP = [
+    MASK_HC_STANDALONE[0],
+    {"type": "udphop", "settings": {"mode": "intervalLocal", "interval": "5-6"}},
+    SALAMANDER,
+]
+
+
+def run_combo(label, cli_mask, srv_mask, echo_port, port, socks_port, hop=False):
+    """起官方入站 + rxray 出站，各自挂同一套 finalmask 链，验证回显仍通。"""
+    ready = threading.Event()
+    echo_c = echo_server(echo_port, ready)
+    ready.wait(3)
+    srv_cfg = write_cfg(hysteria_server_cfg(srv_mask, port))
+    srv_log = open(os.path.join(ROOT, "logs", f"combo-{label}-srv.log"), "w")
+    srv = subprocess.Popen([XRAY, "-c", srv_cfg], stdout=srv_log, stderr=srv_log, text=True)
+    cli = None
+    cli_log = None
+    try:
+        if not wait_udp_port(port):
+            check(f"[{label}] 官方入站已监听", False)
+            return
+        cli_log = open(os.path.join(ROOT, "logs", f"combo-{label}-cli.log"), "w")
+        cli = subprocess.Popen(
+            [BIN, "run", "-c", write_cfg(rxray_cfg(finalmask=cli_mask, port=port, socks_port=socks_port))],
+            stdout=cli_log,
+            stderr=cli_log,
+            text=True,
+        )
+        if not wait_port(socks_port):
+            check(f"[{label}] rxray socks 已监听", False)
+            print((open(cli_log.name).read() if cli_log else "")[:400])
+            return
+        time.sleep(0.5)
+        try:
+            s = socks_connect("127.0.0.1", echo_port, socks_port=socks_port)
+        except Exception as e:  # noqa: BLE001
+            print(f"  debug [{label}] socks: {e!r}; cli alive={cli.poll() is None}")
+            print((open(cli_log.name).read() if cli_log else "")[-500:])
+            raise
+        s.sendall(b"combo-ok\n")
+        s.settimeout(10)
+        got = s.recv(64)
+        s.close()
+        check(f"[{label}] 隧道回显正确", got == b"combo-ok\n", repr(got))
+        if hop:
+            # udphop 至少 5s 才换一次本地端口：跨过一次 hop 再验一次，证明重绑后
+            # 外层 header-custom 的 standalone 状态机与 salamander 仍然自洽。
+            time.sleep(7)
+            s2 = socks_connect("127.0.0.1", echo_port, socks_port=socks_port)
+            s2.sendall(b"combo-hop\n")
+            s2.settimeout(10)
+            got2 = s2.recv(64)
+            s2.close()
+            check(f"[{label}] hop 之后仍通", got2 == b"combo-hop\n", repr(got2))
+    finally:
+        for proc in (cli, srv):
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        echo_c.close()
+        srv_log.close()
+        if cli_log:
+            cli_log.close()
+        time.sleep(0.5)
 
 
 def main():
@@ -234,7 +324,9 @@ def main():
     bad2 = rxray_cfg()
     bad2["outbounds"][0]["settings"].pop("address")
     p = subprocess.run([BIN, "run", "-test", "-c", write_cfg(bad2)], capture_output=True, text=True)
-    check("缺 address 被拒", p.returncode != 0, (p.stdout + p.stderr).strip()[:160])
+    # 官方 `hysteria.ClientSettings` 也没有 address 必填校验（运行期才拨号失败），
+    # 所以这里断言「与官方一样放行」，而不是拒绝。
+    check("缺 address 与官方一致放行", p.returncode == 0, (p.stdout + p.stderr).strip()[:160])
 
     print("== 2. 起官方 hysteria 入站 ==")
     ready = threading.Event()
@@ -285,14 +377,27 @@ def main():
             )
             try:
                 if wait_port(SOCKS_PORT):
+                    # SOCKS 层先接受、QUIC 握手/鉴权在拨号时才发生：错误 auth 的观测点是
+                    # 「数据面拿不到回显」，不是 CONNECT 本身失败。
                     try:
                         s2 = socks_connect("127.0.0.1", ECHO_PORT, timeout=12)
-                        s2.close()
-                        check("错 auth 不该建连成功", False, "SOCKS 竟然连上了")
-                    except RuntimeError as e:
-                        check("错 auth 被拒（SOCKS 层报错）", True, str(e))
-                    except (socket.timeout, OSError) as e:
-                        check("错 auth 被拒（连接未建立）", True, repr(e))
+                    except (RuntimeError, socket.timeout, OSError) as e:
+                        check("错 auth 数据面不可用（CONNECT 即失败）", True, repr(e))
+                    else:
+                        s2.sendall(b"bad-auth\n")
+                        s2.settimeout(8)
+                        try:
+                            got_bad = s2.recv(64)
+                            closed = got_bad == b""
+                        except (socket.timeout, OSError):
+                            got_bad, closed = b"", True
+                        finally:
+                            s2.close()
+                        check(
+                            "错 auth 数据面不回显",
+                            got_bad != b"bad-auth\n",
+                            repr(got_bad),
+                        )
             finally:
                 badcli.terminate()
                 try:
@@ -315,6 +420,11 @@ def main():
             srv.kill()
         echo.close()
         srv_log.close()
+
+    print("== 5. 多层 finalmask 组合（#33/#34 遗留） ==")
+    run_combo("salamander+mkcp-dns", MASK_MKCP, MASK_MKCP, ECHO_PORT + 1, HY_PORT + 10, SOCKS_PORT + 10)
+    run_combo("hc-standalone+salamander", MASK_HC_STANDALONE, MASK_HC_STANDALONE, ECHO_PORT + 2, HY_PORT + 20, SOCKS_PORT + 20)
+    run_combo("hc-standalone+udphop+salamander", MASK_HC_HOP, MASK_HC_STANDALONE, ECHO_PORT + 3, HY_PORT + 30, SOCKS_PORT + 30, hop=True)
 
     print()
     print(f"结果: {ok} passed, {fail} failed")
