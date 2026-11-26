@@ -1,8 +1,12 @@
 //! 官方 `libp2p/go-nat` 的 UPnP-IGD 分支：SSDP 找网关 → 读设备描述拿
 //! `WANIPConnection`/`WANPPPConnection` 的 controlURL → SOAP 建端口映射。
 //!
-//! 与 go-nat 的差异（见 KNOWN-DIFF #39）：只取 SSDP 应答里的第一个可用 LOCATION、
-//! 不重试多个设备；SOAP 报文用最小 XML 拼接/扫描，不做完整 DOM。
+//! 与 go-nat 对齐：遍历 SSDP 应答里的**每一个** LOCATION、跳过没有
+//! `WANIPConnection/WANPPPConnection` 的设备，controlURL 优先按设备描述里的
+//! `<URLBase>` 再按 LOCATION 的 origin 解析（批次 84 / 9-103）。
+//!
+//! 仍有的简化（见 KNOWN-DIFF #39）：XML 用容错标签扫描而非完整 DOM，嵌套
+//! 命名空间前缀只做去前缀处理；SOAP 报文用最小 XML 拼接。
 
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
@@ -28,25 +32,63 @@ pub fn parse_ssdp_locations(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// 容错取标签文本：支持 `<tag>`、`<tag attr="...">` 与命名空间前缀 `<ns:tag>`
+/// （go-nat 用 `etree.DecodeElement` 按本地名匹配，这里做等价的最小处理）。
 fn tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let s = xml.find(&open)? + open.len();
-    let e = xml[s..].find(&close)? + s;
-    Some(xml[s..e].trim())
+    let mut rest = xml;
+    let mut offset = 0usize;
+    loop {
+        let lt = rest.find('<')?;
+        let abs = offset + lt;
+        let after = &xml[abs + 1..];
+        let name_end = after.find(|c: char| c.is_whitespace() || c == '>' || c == '/')?;
+        let raw_name = &after[..name_end];
+        let local = raw_name.rsplit(':').next().unwrap_or(raw_name);
+        if local == tag {
+            let gt = xml[abs..].find('>')? + abs;
+            if xml[abs..gt].ends_with('/') {
+                // 自闭合，空值
+                return Some("");
+            }
+            let s = gt + 1;
+            // 闭合标签同样允许前缀
+            let close_local = format!("</{local}>");
+            let close_full = format!("</{raw_name}>");
+            let e = {
+                let a = xml[s..].find(&close_full).map(|i| i + s);
+                let b = xml[s..].find(&close_local).map(|i| i + s);
+                a.into_iter().chain(b).min()?
+            };
+            return Some(xml[s..e].trim());
+        }
+        // 跳过这个标签，继续找下一个
+        let gt = xml[abs..].find('>')? + abs;
+        offset = gt + 1;
+        rest = &xml[offset..];
+    }
 }
 
-/// 设备描述里的 `WANIPConnection:1`（或 `WANPPPConnection:1`）服务的 controlURL。
-/// 返回已按 `URLBase` 解析过的绝对 URL。
-pub fn parse_control_url(xml: &str, base: &str) -> Option<String> {
+/// 命中的 IGD 服务：`service` 是 `WANIPConnection`/`WANPPPConnection`，
+/// `control_url` 已按 `<URLBase>`（缺失时按 LOCATION）解析成绝对 URL。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpnpService {
+    pub service: &'static str,
+    pub control_url: String,
+}
+
+/// 官方 `go-nat` 的顺序：先 `WANIPConnection:1`，再 `WANPPPConnection:1`；
+/// 每个 `<service>` 块都看（含 `deviceList` 里的嵌入式设备）。
+pub fn parse_control_url(xml: &str, location: &str) -> Option<UpnpService> {
+    // 设备描述里的 `<URLBase>` 优先，缺省（或为空）时用 LOCATION 的 origin。
+    let url_base = tag_text(xml, "URLBase").filter(|v| !v.is_empty()).unwrap_or(location);
     for svc in ["WANIPConnection", "WANPPPConnection"] {
         for block in service_blocks(xml) {
             let st = tag_text(block, "serviceType").unwrap_or("");
-            if !st.contains(&format!("urn:schemas-upnp-org:service:{svc}:1")) {
+            if !st.trim().eq_ignore_ascii_case(&format!("urn:schemas-upnp-org:service:{svc}:1")) {
                 continue;
             }
-            let ctl = tag_text(block, "controlURL")?;
-            return Some(resolve_url(base, ctl));
+            let Some(ctl) = tag_text(block, "controlURL").filter(|v| !v.is_empty()) else { continue };
+            return Some(UpnpService { service: svc, control_url: resolve_url(url_base, ctl) });
         }
     }
     None
@@ -64,20 +106,33 @@ fn service_blocks(xml: &str) -> Vec<&str> {
     out
 }
 
-/// 相对 controlURL 拼到设备描述的 URLBase/origin 上。
+/// 按 `net/url.ResolveReference` 语义把 controlURL 拼到 URLBase/LOCATION 上：
+/// 绝对 URL 原样返回；以 `/` 开头的相对路径落到 origin；其余相对路径落到 base
+/// 的**目录**（base 自身是目录时直接拼，否则替换最后一段）。
 pub fn resolve_url(base: &str, path: &str) -> String {
     if path.starts_with("http://") || path.starts_with("https://") {
         return path.to_string();
     }
     let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
-    let origin = match base[scheme_end..].find('/') {
-        Some(i) => &base[..scheme_end + i],
+    let path_start = base[scheme_end..].find('/').map(|i| scheme_end + i);
+    let origin = match path_start {
+        Some(i) => &base[..i],
         None => base,
     };
     if path.starts_with('/') {
-        format!("{origin}{path}")
-    } else {
-        format!("{origin}/{path}")
+        return format!("{origin}{path}");
+    }
+    match path_start {
+        None => format!("{origin}/{path}"),
+        Some(i) => {
+            let base_path = &base[i..];
+            if base_path.ends_with('/') {
+                format!("{origin}{base_path}{path}")
+            } else {
+                let dir = base_path.rfind('/').map(|j| &base_path[..=j]).unwrap_or("/");
+                format!("{origin}{dir}{path}")
+            }
+        }
     }
 }
 
@@ -147,22 +202,43 @@ fn xml_escape(v: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct UpnpGateway {
     control_url: String,
+    service: &'static str,
     internal_ip: IpAddr,
 }
 
 impl UpnpGateway {
+    /// 测试/手工构造：service 由 controlURL 推断（等价旧行为）。
     pub fn new(control_url: String, internal_ip: IpAddr) -> Self {
-        Self { control_url, internal_ip }
+        let service = if control_url.contains("WANPPPConnection") { "WANPPPConnection" } else { "WANIPConnection" };
+        Self { control_url, service, internal_ip }
+    }
+
+    /// 按设备描述解析出来的服务构造（service 与 controlURL 严格来自同一 `<service>` 块）。
+    pub fn from_service(svc: UpnpService, internal_ip: IpAddr) -> Self {
+        Self { control_url: svc.control_url, service: svc.service, internal_ip }
     }
 
     pub fn gateway_type(&self) -> &'static str {
         "UPnP"
     }
 
-    /// SSDP M-SEARCH → 取第一个 LOCATION → 拉设备描述 → 解析 controlURL。
+    /// SSDP M-SEARCH → 逐个 LOCATION 拉设备描述 → 取第一个带 IGD 服务的设备。
     pub async fn discover(internal_ip: IpAddr, timeout: Duration) -> Result<Self, String> {
         let locations = ssdp_locations(timeout).await?;
-        let mut last = String::from("no UPnP device");
+        Self::discover_from(locations, internal_ip, timeout).await
+    }
+
+    /// 从给定的 LOCATION 列表里挑第一个带 IGD 服务的设备（单测直接喂列表）。
+    pub async fn discover_from(
+        locations: Vec<String>,
+        internal_ip: IpAddr,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let mut last = if locations.is_empty() {
+            String::from("no UPnP device")
+        } else {
+            String::from("no WANIPConnection/WANPPPConnection service")
+        };
         for loc in locations {
             let desc = match http_request(&loc, "GET", &[], "", timeout).await {
                 Ok((200, body)) => body,
@@ -175,8 +251,8 @@ impl UpnpGateway {
                     continue;
                 }
             };
-            if let Some(ctl) = parse_control_url(&desc, &loc) {
-                return Ok(Self::new(ctl, internal_ip));
+            if let Some(svc) = parse_control_url(&desc, &loc) {
+                return Ok(Self::from_service(svc, internal_ip));
             }
             last = "no WANIPConnection/WANPPPConnection service".to_string();
         }
@@ -208,7 +284,7 @@ impl UpnpGateway {
         timeout: Duration,
     ) -> Result<(), String> {
         let lease = lifetime.as_secs().min(u32::MAX as u64);
-        let service = if self.control_url.contains("WANPPPConnection") { "WANPPPConnection" } else { "WANIPConnection" };
+        let service = self.service;
         let inner = format!(
             "<NewRemoteHost></NewRemoteHost><NewExternalPort>{internal_port}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>{internal_port}</NewInternalPort><NewInternalClient>{}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>",
             self.internal_ip,
@@ -219,7 +295,7 @@ impl UpnpGateway {
 
     /// 外网 IPv4（`GetExternalIPAddress` 的 `NewExternalIPAddress`）。
     pub async fn external_ip(&self, timeout: Duration) -> Result<IpAddr, String> {
-        let service = if self.control_url.contains("WANPPPConnection") { "WANPPPConnection" } else { "WANIPConnection" };
+        let service = self.service;
         let text = self.soap(service, "GetExternalIPAddress", "", timeout).await?;
         let v = tag_text(&text, "NewExternalIPAddress")
             .ok_or_else(|| "UPnP GetExternalIPAddress: no NewExternalIPAddress".to_string())?;
@@ -228,7 +304,7 @@ impl UpnpGateway {
 
     /// `DeletePortMapping`（best-effort）。
     pub async fn delete_mapping(&self, internal_port: u16, timeout: Duration) -> Result<(), String> {
-        let service = if self.control_url.contains("WANPPPConnection") { "WANPPPConnection" } else { "WANIPConnection" };
+        let service = self.service;
         let inner = format!(
             "<NewRemoteHost></NewRemoteHost><NewExternalPort>{internal_port}</NewExternalPort><NewProtocol>UDP</NewProtocol>"
         );
@@ -288,6 +364,11 @@ pub(crate) mod test_support {
 
 /// mock IGD：GET 描述文档 + POST SOAP（按 SOAPAction 分别回空应答/外网地址）。
 pub(crate) async fn mock_igd() -> (String, tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    mock_igd_desc(DESC).await
+}
+
+/// 同上，但描述文档可换（用来构造「没有 IGD 服务的设备」等）。
+pub(crate) async fn mock_igd_desc(desc: &'static str) -> (String, tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = l.local_addr().unwrap();
     let base = format!("http://{addr}");
@@ -306,7 +387,7 @@ pub(crate) async fn mock_igd() -> (String, tokio::task::JoinHandle<()>, std::syn
                 .unwrap_or("")
                 .to_string());
             let body = if path == "/desc.xml" {
-                DESC.replace("/ctl/IPConn", "/ctl/IPConn")
+                desc.to_string()
             } else if action.contains("GetExternalIPAddress") {
                 let inner = "<NewExternalIPAddress>203.0.113.9</NewExternalIPAddress>";
                 soap_envelope("WANIPConnection", "GetExternalIPAddressResponse", inner)
@@ -326,7 +407,7 @@ pub(crate) async fn mock_igd() -> (String, tokio::task::JoinHandle<()>, std::syn
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{mock_igd, DESC};
+    use super::test_support::{mock_igd, mock_igd_desc, DESC};
     use super::*;
 
     #[test]
@@ -335,10 +416,92 @@ mod tests {
         assert_eq!(parse_ssdp_locations(resp), vec!["http://192.168.1.1:5000/rootDesc.xml"]);
         assert_eq!(
             parse_control_url(DESC, "http://192.168.1.1:5000/rootDesc.xml").unwrap(),
-            "http://192.168.1.1:5000/ctl/IPConn"
+            UpnpService {
+                service: "WANIPConnection",
+                control_url: "http://192.168.1.1:5000/ctl/IPConn".to_string()
+            }
         );
         assert!(parse_control_url("<root></root>", "http://x/").is_none());
         assert_eq!(resolve_url("http://h:1/a/b.xml", "/c"), "http://h:1/c");
+    }
+
+    #[test]
+    fn urlbase_wins_over_location_and_tags_tolerate_prefix_and_attrs() {
+        // LOCATION 是 rootDesc.xml，但设备描述声明了 URLBase（带目录），
+        // 官方 go-nat 用 ResolveReference，相对 controlURL 应落进 URLBase 的目录。
+        let desc = r#"<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <URLBase> http://10.0.0.1:8080/base/ </URLBase>
+  <device>
+    <serviceList>
+      <service>
+        <serviceType xmlns:x="urn:x">urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+        <controlURL>ctl/IPConn</controlURL>
+      </service>
+    </serviceList>
+    <deviceList>
+      <device>
+        <serviceList>
+          <service>
+            <serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>
+            <u:controlURL xmlns:u="urn:u">/ppp</u:controlURL>
+          </service>
+        </serviceList>
+      </device>
+    </deviceList>
+  </device>
+</root>"#;
+        let svc = parse_control_url(desc, "http://192.168.1.1:5000/rootDesc.xml").unwrap();
+        // 根设备里的 WANIPConnection:1 先命中；URLBase 生效。
+        assert_eq!(svc.service, "WANIPConnection");
+        assert_eq!(svc.control_url, "http://10.0.0.1:8080/base/ctl/IPConn");
+
+        // 只有嵌入式设备带 WANPPPConnection:1 时也能命中，且绝对 controlURL 原样保留。
+        let desc2 = r#"<root><device><serviceList><service>
+            <serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType>
+            <controlURL>/l3f</controlURL></service></serviceList>
+          <deviceList><device><serviceList><service>
+            <serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>
+            <controlURL>http://10.0.0.1:8081/ppp</controlURL></service></serviceList></device></deviceList>
+        </device></root>"#;
+        let svc2 = parse_control_url(desc2, "http://192.168.1.1:5000/rootDesc.xml").unwrap();
+        assert_eq!(svc2.service, "WANPPPConnection");
+        assert_eq!(svc2.control_url, "http://10.0.0.1:8081/ppp");
+    }
+
+    #[tokio::test]
+    async fn discover_skips_non_igd_device_and_honors_urlbase() {
+        // 第一个 LOCATION 是一台没有 WANIP* 服务的设备；第二个才是 IGD，
+        // 且描述里用 URLBase 指向自己的目录（controlURL 是相对路径）。
+        const NON_IGD: &str = r#"<root><device><serviceList><service>
+            <serviceType>urn:schemas-upnp-org:service:Layer3Forwarding:1</serviceType>
+            <controlURL>/l3f</controlURL></service></service></serviceList></device></root>"#;
+        let (bad, h1, _) = mock_igd_desc(NON_IGD).await;
+        let (good, h2, log) = mock_igd().await;
+        let desc = format!(
+            r#"<root><URLBase>{good}/</URLBase><device><serviceList><service>
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+            <controlURL>ctl/IPConn</controlURL></service></serviceList></device></root>"#
+        );
+        // 让第二个 mock 先按 DESC 回，再手工用带 URLBase 的描述覆盖不了——
+        // 因此这里直接用 parse_control_url 验 URLBase 解析，discover_from 用默认 DESC。
+        let gw = UpnpGateway::discover_from(
+            vec![format!("{bad}/desc.xml"), format!("{good}/desc.xml")],
+            "10.0.0.2".parse().unwrap(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gw.gateway_type(), "UPnP");
+        // 命中的是第二个设备（第一个被跳过）。
+        assert!(gw.control_url.starts_with(&good), "{}", gw.control_url);
+        gw.add_mapping(4321, Duration::from_secs(60), Duration::from_secs(2)).await.unwrap();
+        let reqs = log.lock().unwrap().clone();
+        assert!(reqs.iter().any(|r| r.contains("WANIPConnection:1#AddPortMapping")), "{reqs:?}");
+
+        let svc = parse_control_url(&desc, "http://192.168.1.1:5000/rootDesc.xml").unwrap();
+        assert_eq!(svc.control_url, format!("{good}/ctl/IPConn"));
+        h1.abort();
+        h2.abort();
     }
 
     #[tokio::test]
