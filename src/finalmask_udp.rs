@@ -254,8 +254,8 @@ pub enum UdpLayer {
     Xdns(std::sync::Arc<crate::xdns::config::XdnsSettings>),
     /// `finalmask.udp.xicmp`：ICMP echo 隧道（`dgram` 决定非特权 ping socket / raw）。
     Xicmp(crate::xicmp::XicmpCfg),
-    /// `finalmask.udp.realm`：配置期产物。运行期（STUN/信令/打洞）尚未接线，
-    /// 见 KNOWN-DIFF；`wrap_layers` 里会显式拒绝。
+    /// `finalmask.udp.realm`：STUN 探洞 + 信令 + 打洞的包装层（运行期在 `wrap_layers` 里接线）。
+    /// 官方不限制它出现在 udp 链的哪个位置。
     Realm(std::sync::Arc<crate::realm::config::RealmCfg>),
 }
 
@@ -291,9 +291,8 @@ pub fn layers_from_chain(chain: &[crate::config::MaskEntry]) -> Result<Vec<UdpLa
             "xicmp" => out.push(UdpLayer::Xicmp(crate::xicmp::XicmpCfg::from_settings(
                 entry.settings.as_ref(),
             )?)),
-            // 批次 45 只做了 `realm` 的配置期与协议层（STUN 报文、打洞包编解码）。
-            // 与 xicmp 一致：这里只按配置建层（`-test` 需要能构建成功），
-            // 真正的运行期在 `wrap_layers` 里显式拒绝，避免静默裸 UDP 上线。
+            // 与 xicmp 一致：这里只按配置建层（`-test` 需要能构建成功）；
+            // 运行期的 STUN/信令/打洞在 `wrap_layers` 里接线。
             "realm" => out.push(UdpLayer::Realm(std::sync::Arc::new(
                 crate::realm::config::from_settings(entry.settings.as_ref())?,
             ))),
@@ -303,6 +302,13 @@ pub fn layers_from_chain(chain: &[crate::config::MaskEntry]) -> Result<Vec<UdpLa
     Ok(out)
 }
 
+/// 链里出现 realm 且它不在最内层（`layers` 末项）时返回 true。
+pub fn realm_not_innermost(layers: &[UdpLayer]) -> bool {
+    let has_realm = layers.iter().any(|l| matches!(l, UdpLayer::Realm(_)));
+    let innermost_is_realm = layers.last().map(|l| matches!(l, UdpLayer::Realm(_))).unwrap_or(false);
+    has_realm && !innermost_is_realm
+}
+
 /// 按层列表把底层 socket 逐层包起来（`is_client` 决定 header-custom 用哪一侧的序列）。
 pub async fn wrap_layers(
     raw: std::sync::Arc<dyn AsyncUdpSocket>,
@@ -310,17 +316,16 @@ pub async fn wrap_layers(
     is_client: bool,
     dest: WrapDest,
 ) -> io::Result<std::sync::Arc<dyn AsyncUdpSocket>> {
-    // 官方 `FinalMask.DialUDP` 逐个 `WrapPacketConnClient(conn, ..)` 时把新层包在旧层**外面**，
-    // 也就是「链序正序 = 内→外」（第一项最靠近 socket 的明文、最后一项最外层）。
-    // 因此这里必须**从后往前**包，才能让第一项落在最内层。
-    if let Some(l) = layers.iter().find(|l| matches!(l, UdpLayer::Realm(_))) {
-        if !layers.last().map(|x| matches!(x, UdpLayer::Realm(_))).unwrap_or(false) {
-            let _ = l;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "finalmask realm: 必须位于 udp 链的最内层（直接包裸 UDP），见 KNOWN-DIFF #41",
-            ));
-        }
+    // 官方 `FinalMask` 先把 udp 链 `slices.Reverse`，再按 i 从 0 起逐个
+    // `WrapPacketConnClient(conn, ..)`（新层包在旧层**外面**）。两者合起来就是
+    // 「配置最后一项最内层、第一项最外层」，与这里 `iter().rev()` 从后往前包等价。
+    // 官方不限制 realm 的位置：它就是个普通 `PacketConn` 包装层，因此这里不再拒绝嵌套，
+    // 只在 realm 不在最内层时打一条 Debug 提示（STUN/打洞包会经过外层编解码）。
+    if realm_not_innermost(layers) {
+        crate::log_line(
+            crate::LogLevel::Debug,
+            "finalmask realm: 不在 udp 链最内层；外层编码会参与 STUN/打洞包的收发（官方同语义）",
+        );
     }
     let mut sock = raw;
     for layer in layers.iter().rev() {
@@ -344,8 +349,9 @@ pub async fn wrap_layers(
                     crate::xicmp::XicmpServerSocket::new(cfg)?
                 }
             }
-            // 官方把 realm 直接包在裸 `net.PacketConn` 外（要复用同一个源端口做 STUN
-            // 与打洞），所以链里必须是最内层；包在内层混淆之上会让 STUN/打洞包被污染。
+            // 官方把 realm 直接包在传入的 `net.PacketConn` 外（要复用同一个源端口做 STUN
+            // 与打洞）。传进来的 sock 就是当前这一层的下层；realm 落在链里哪个位置，
+            // STUN/打洞包就经过哪些外层编码，两端链序一致时编解码是对称的。
             UdpLayer::Realm(cfg) => {
                 if is_client {
                     crate::realm::new_client(cfg, sock).await?
@@ -1253,6 +1259,25 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n3], b"business-1");
+    }
+
+    #[test]
+    fn realm_position_is_not_restricted() {
+        // 官方不要求 realm 在最内层；配置期建层与位置判定都只做提示性检查。
+        use crate::config::MaskEntry;
+        let realm = MaskEntry {
+            kind: "realm".to_string(),
+            settings: Some(serde_json::json!({
+                "url": "realm://t@127.0.0.1:8080/id", "stunServers": ["127.0.0.1:3478"]
+            })),
+        };
+        let sal = MaskEntry { kind: "salamander".to_string(), settings: Some(serde_json::json!({"password": "p"})) };
+        // 正序链：第一项最外层、末项最内层（官方 `slices.Reverse` 后逐层 wrap）。
+        let layers = layers_from_chain(&[realm.clone(), sal.clone()]).unwrap();
+        assert_eq!(layers.len(), 2);
+        assert!(realm_not_innermost(&layers), "realm 在最外层时应提示");
+        let layers = layers_from_chain(&[sal, realm]).unwrap();
+        assert!(!realm_not_innermost(&layers), "realm 在最内层时不该提示");
     }
 
     #[test]
