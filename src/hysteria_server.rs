@@ -51,6 +51,9 @@ pub struct HysteriaServerSettings {
     pub cc: crate::quic_cc::CcPlan,
     /// 同一份 `quicParams`：窗口/空闲超时/keep-alive 还在用。
     pub quic: Option<crate::config::QuicParams>,
+    /// 官方 `finalmask.filter` 在 hysteria（UDP 传输）上包的是 `ListenPacket`：
+    /// rxray 在 QUIC 连接建立后按来源地址丢连接（见 KNOWN-DIFF #48）。
+    pub filter: Option<std::sync::Arc<crate::maskfilter::MaskFilter>>,
 }
 
 /// 伪装响应结果（供 handler 写回）。
@@ -2009,6 +2012,15 @@ pub async fn prebuild_mask_socket(
     }
 }
 
+/// `finalmask.filter` 在 hysteria（UDP）上的等价判定：来源地址命中 blocked、或 allowed 非空
+/// 且不命中时丢掉这条 QUIC 连接（官方丢的是包，见 KNOWN-DIFF #48）。
+fn source_filtered(
+    filter: Option<&crate::maskfilter::MaskFilter>,
+    remote: std::net::SocketAddr,
+) -> bool {
+    filter.is_some_and(|f| f.rejects(remote.ip()))
+}
+
 pub async fn serve(
     addr: SocketAddr,
     cfg: Arc<HysteriaServerSettings>,
@@ -2113,6 +2125,15 @@ pub async fn serve_with_socket(
                 }
             };
             let remote = conn.remote_address();
+            if source_filtered(cfg.filter.as_deref(), remote) {
+                    // 官方在 `ListenPacket.ReadFrom` 就丢掉这个包，对端表现为握手后立刻被断。
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!("hysteria: filtered source {remote}"),
+                );
+                conn.close(0u32.into(), b"filtered");
+                return;
+            }
             let qpack = Arc::new(QpackCtx::new());
             // 本端作为 QPACK「解码器」要开一条 decoder 单向流（`stream type 0x3`）回反馈。
             {
@@ -2438,6 +2459,23 @@ mod tests {
         let mut m2 = masq("string");
         m2.content = Some("hi".into());
         assert_eq!(masq_response(&m2, "/").status, 200);
+    }
+
+    #[test]
+    fn hysteria_source_filter_matches_maskfilter() {
+        let f = crate::maskfilter::MaskFilter::from_settings(Some(&serde_json::json!({
+            "blockedSourceIPs": ["127.0.0.0/8"],
+            "allowedSourceIPs": ["10.0.0.0/8"]
+        })))
+        .unwrap()
+        .unwrap();
+        let f = Some(f);
+        assert!(source_filtered(f.as_ref(), "127.0.0.1:5000".parse().unwrap()));
+        // allowed 非空且不命中 → 同样丢。
+        assert!(source_filtered(f.as_ref(), "192.168.1.2:5000".parse().unwrap()));
+        // 命中 allowed → 放行。
+        assert!(!source_filtered(f.as_ref(), "10.1.2.3:5000".parse().unwrap()));
+        assert!(!source_filtered(None, "127.0.0.1:5000".parse().unwrap()));
     }
 
     #[test]
@@ -3541,6 +3579,7 @@ mod e2e_tests {
             udp_layers: Vec::new(),
             cc: Default::default(),
             quic: None,
+            filter: None,
         });
         let addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
         let cfg2 = cfg.clone();

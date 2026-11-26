@@ -1158,6 +1158,10 @@ fn check_inbound_filter(
             .as_ref()
             .map(|t| t.alpn.iter().any(|a| a == "h3"))
             .unwrap_or(false);
+    // hysteria 是 UDP 传输，官方 `filter` 包的是 `ListenPacket`：rxray 按来源地址丢连接。
+    if protocol == "hysteria" || net == "hysteria" {
+        return Ok(());
+    }
     let protocol_ok = matches!(protocol, "vless" | "vmess" | "trojan");
     if !protocol_ok || !tcp_family || h3 {
         return Err(format!(
@@ -4107,6 +4111,8 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         .map(|f| crate::finalmask_udp::layers_from_chain(&f.udp))
         .transpose()?
         .unwrap_or_default();
+    // 官方 hysteria 是 UDP 传输：`filter` 只可能出现在 `finalmask.udp` 链上。
+    let filter = maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new);
     Ok(hysteria_server::HysteriaServerSettings {
         auth: hs.auth.clone().unwrap_or_default(),
         users,
@@ -4118,6 +4124,7 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         udp_layers,
         cc,
         quic: quic_params,
+        filter,
     })
 }
 
@@ -4511,6 +4518,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
                 .unwrap_or_default(),
             quic: ss.finalmask.as_ref().and_then(|f| f.quic_params.clone()),
+            filter: maskfilter::from_inbound(inbound, false)?.map(std::sync::Arc::new),
         });
         // 同 `protocol: hysteria`：mask socket 在 listen 阶段建，失败照官方错误链退出。
         let prebuilt = match hysteria_server::prebuild_mask_socket(addr, &settings.udp_layers).await {
