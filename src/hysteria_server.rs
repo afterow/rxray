@@ -248,17 +248,18 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
                     if !ok {
                         return MasqResponse {
                             status: 412,
-                            headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
-                            body: b"412 precondition failed\n".to_vec(),
+                            headers: vec![("last-modified".into(), lm.clone())],
+                            body: vec![],
                         };
                     }
                 } else if let Some(ius) = get_hdr("if-unmodified-since") {
                     if let Some(t) = parse_http_date(&ius) {
                         if modtime > t {
+                            // Go：`setLastModified` 在 `checkPreconditions` 之前，412 仍带 Last-Modified。
                             return MasqResponse {
                                 status: 412,
-                                headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
-                                body: b"412 precondition failed\n".to_vec(),
+                                headers: vec![("last-modified".into(), lm.clone())],
+                                body: vec![],
                             };
                         }
                     }
@@ -280,7 +281,8 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
                     ("accept-ranges".into(), "bytes".into()),
                 ];
                 let mut out = body;
-                if let Some(range) = get_hdr("range") {
+                // Go：空文件带 Range 时 `errNoOverlap` 且 size==0 → 忽略 Range，直接 200。
+                if let Some(range) = get_hdr("range").filter(|_| !out.is_empty()) {
                     let if_range_ok = match get_hdr("if-range") {
                         None => true,
                         Some(ir) => match parse_http_date(&ir) {
@@ -328,9 +330,15 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
                             RangeSpec::NotSatisfiable => {
                                 return MasqResponse {
                                     status: 416,
+                                    // `http.Error`：text/plain + nosniff + 自动 Content-Length。
                                     headers: vec![
                                         ("content-range".into(), format!("bytes */{}", out.len())),
                                         ("content-type".into(), "text/plain; charset=utf-8".into()),
+                                        ("x-content-type-options".into(), "nosniff".into()),
+                                        (
+                                            "content-length".into(),
+                                            b"invalid range: failed to overlap\n".len().to_string(),
+                                        ),
                                     ],
                                     body: b"invalid range: failed to overlap\n".to_vec(),
                                 };
@@ -339,6 +347,8 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
                         }
                     }
                 }
+                // Go `serveContent`：总是 `Content-Length: sendSize`（HEAD 也要带）。
+                out_headers.push(("content-length".into(), out.len().to_string()));
                 if req.method.eq_ignore_ascii_case("HEAD") {
                     out.clear();
                 }
@@ -662,6 +672,7 @@ fn not_found_response() -> MasqResponse {
         headers: vec![
             ("content-type".into(), "text/plain; charset=utf-8".into()),
             ("x-content-type-options".into(), "nosniff".into()),
+            ("content-length".into(), b"404 page not found\n".len().to_string()),
         ],
         body: b"404 page not found\n".to_vec(),
     }
@@ -2394,7 +2405,15 @@ pub async fn serve_with_socket(
                     );
                     let masq = masq_response_async(&cfg.masquerade, &req_info).await;
                     let mut headers = vec![(":status".to_string(), masq.status.to_string())];
-                    headers.push(("content-length".to_string(), masq.body.len().to_string()));
+                    // masq 自带 content-length（HEAD / 404 / 416 由 `net/http` 语义决定）时以它为准，
+                    // 否则按 body 实际长度补（h3 没有 chunked，必须显式给）。
+                    if !masq
+                        .headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    {
+                        headers.push(("content-length".to_string(), masq.body.len().to_string()));
+                    }
                     for (k, v) in masq.headers {
                         headers.push((k.to_ascii_lowercase(), v));
                     }
@@ -3558,6 +3577,15 @@ mod e2e_tests {
         path: &str,
         extra_headers: Vec<(String, String)>,
     ) -> (String, Vec<(String, String)>, Vec<u8>) {
+        boot_and_http3_req_m(masq, "GET", path, extra_headers).await
+    }
+
+    async fn boot_and_http3_req_m(
+        masq: crate::config::Masquerade,
+        method: &str,
+        path: &str,
+        extra_headers: Vec<(String, String)>,
+    ) -> (String, Vec<(String, String)>, Vec<u8>) {
         let cert = rcgen::generate_simple_self_signed(vec!["example.com".to_string()]).unwrap();
         let dir = std::env::temp_dir().join(format!("rxray-hy-{}-{}", std::process::id(), free_udp_port()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3616,7 +3644,7 @@ mod e2e_tests {
 
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let mut fields = vec![
-            (":method".to_string(), "GET".to_string()),
+            (":method".to_string(), method.to_string()),
             (":path".to_string(), path.to_string()),
             (":authority".to_string(), "9.107.139.186".to_string()),
         ];
@@ -3665,6 +3693,65 @@ mod e2e_tests {
     }
 
     /// `masquerade.type: file` over HTTP/3：多段 Range、If-Match、目录重定向。
+    /// `HEAD` / 304 / 416 / 空文件 Range 的响应头与官方 `net/http` 对齐。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn masq_file_http3_head_and_precondition_headers() {
+        let dir = std::env::temp_dir().join(format!("rxray-masqhead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"abcdefghij").unwrap();
+        std::fs::write(dir.join("empty.bin"), b"").unwrap();
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("file".into());
+        m.dir = Some(dir.to_string_lossy().to_string());
+
+        // HEAD：带 content-length，body 为空。
+        let (status, headers, body) = boot_and_http3_req_m(m.clone(), "HEAD", "/a.txt", Vec::new()).await;
+        assert_eq!(status, "200");
+        assert!(body.is_empty(), "HEAD 不应带 body: {body:?}");
+        assert!(
+            headers.iter().any(|(k, v)| k == "content-length" && v == "10"),
+            "HEAD 必须带 content-length: {:?}",
+            headers
+        );
+
+        // 412：只带 last-modified（Go `setLastModified` 在前），无 body。
+        let (status, headers, body) = boot_and_http3_req_m(
+            m.clone(),
+            "GET",
+            "/a.txt",
+            vec![("if-match".into(), "\"x\"".into())],
+        )
+        .await;
+        assert_eq!(status, "412");
+        assert!(body.is_empty());
+        assert!(headers.iter().any(|(k, _)| k == "last-modified"), "{:?}", headers);
+        assert!(!headers.iter().any(|(k, _)| k == "content-type"), "{:?}", headers);
+
+        // 空文件 + Range：Go 忽略 Range 回 200。
+        let (status, headers, body) =
+            boot_and_http3_req_m(m.clone(), "GET", "/empty.bin", vec![("range".into(), "bytes=0-".into())])
+                .await;
+        assert_eq!(status, "200");
+        assert!(body.is_empty());
+        assert!(
+            headers.iter().any(|(k, v)| k == "content-length" && v == "0"),
+            "{:?}",
+            headers
+        );
+
+        // 416：text/plain + nosniff + content-length。
+        let (status, headers, body) =
+            boot_and_http3_req(m, "/a.txt", vec![("range".into(), "bytes=20-40".into())]).await;
+        assert_eq!(status, "416");
+        assert!(headers.iter().any(|(k, v)| k == "x-content-type-options" && v == "nosniff"), "{:?}", headers);
+        assert!(
+            headers.iter().any(|(k, v)| k == "content-length" && v == "33"),
+            "{:?}",
+            headers
+        );
+        assert_eq!(body, b"invalid range: failed to overlap\n");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn masq_file_over_http3_range_and_redirect() {
         let dir = std::env::temp_dir().join(format!("rxray-masqfile2-{}", std::process::id()));
