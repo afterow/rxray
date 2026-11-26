@@ -1263,6 +1263,7 @@ mod tests {
         let dbg = format!("{tc:?}");
         assert!(dbg.contains("stream_receive_window: 65536"), "{dbg}");
         assert!(dbg.contains("keep_alive_interval: Some(5s)"), "{dbg}");
+        assert!(dbg.contains("max_idle_timeout: Some(10000)"), "maxIdleTimeout 未落盘: {dbg}");
         assert!(dbg.contains("mtu_discovery_config: None"), "{dbg}");
         let (send, _conn, _endpoint) = dial_h3(&addr, "localhost", &policy, &quic).await.unwrap();
         let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
