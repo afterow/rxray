@@ -1163,7 +1163,10 @@ fn check_inbound_filter(
     if protocol == "hysteria" || net == "hysteria" {
         return Ok(());
     }
-    let protocol_ok = matches!(protocol, "vless" | "vmess" | "trojan" | "shadowsocks");
+    let protocol_ok = matches!(
+        protocol,
+        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http" | "mixed" | "dokodemo-door" | "tunnel"
+    );
     if !protocol_ok || !tcp_family || h3 {
         return Err(format!(
             "{mask_prefix} > finalmask filter is not implemented for inbound {tag} (rxray supports vless/vmess/trojan over tcp/ws/httpupgrade/grpc/h2/http/xhttp)"
@@ -3195,10 +3198,16 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     .unwrap_or_default();
                 // 官方 `inbound.Gateway` = 监听配置，CONNECT 成功响应直接回它（listen 缺省 0.0.0.0）。
                 let bnd = listen.parse::<std::net::SocketAddr>().ok();
+                // 官方 `filter` 包的是 tcp `Listener`：socks 入站同样适用。
+                let mask = maskfilter::from_inbound(inb, true)?;
                 let ctx = ctx.clone();
                 tasks.push(tokio::spawn(async move {
                     loop {
-                        match socks::accept_auth(&l, &accounts).await {
+                        let accepted = match maskfilter::accept_checked(&l, mask.as_ref()).await {
+                            Ok((c, _)) => socks::handshake(c, &accounts).await,
+                            Err(e) => Err(e),
+                        };
+                        match accepted {
                             Ok((c, r)) => {
                                 ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new())
                             }
@@ -3229,10 +3238,11 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                         .map_err(|e| format!("mixed http handler: {e}"))?,
                 );
                 let bnd = listen.parse::<std::net::SocketAddr>().ok();
+                let mask = maskfilter::from_inbound(inb, true)?;
                 let ctx = ctx.clone();
                 tasks.push(tokio::spawn(async move {
                     loop {
-                        match l.accept().await {
+                        match maskfilter::accept_checked(&l, mask.as_ref()).await {
                             Ok((s, _)) => {
                                 let ctx = ctx.clone();
                                 let tag = tag.clone();
@@ -3270,7 +3280,8 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 let h = std::sync::Arc::new(
                     httpin::Handler::bind(&listen, users)
                         .await
-                        .map_err(|e| format!("bind {listen}: {e}"))?,
+                        .map_err(|e| format!("bind {listen}: {e}"))?
+                        .with_filter(maskfilter::from_inbound(inb, true)?.map(std::sync::Arc::new)),
                 );
                 println!("rxray: http proxy listening on {listen}");
                 let ctx = ctx.clone();
@@ -3330,10 +3341,11 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                         .await
                         .map_err(|e| format!("bind {listen}: {e}"))?;
                     println!("rxray: {} tcp listening on {listen} -> {addr}:{port}", inb.protocol);
+                    let mask = maskfilter::from_inbound(inb, true)?;
                     let ctx = ctx.clone();
                     tasks.push(tokio::spawn(async move {
                         loop {
-                            match l.accept().await {
+                            match maskfilter::accept_checked(&l, mask.as_ref()).await {
                                 Ok((c, _)) => {
                                     let req = socks::Request { host: addr.clone(), port, cmd: 1 };
                                     ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new());

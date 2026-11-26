@@ -12,6 +12,8 @@ use crate::socks;
 pub struct Handler {
     listener: TcpListener,
     users: Vec<(String, String)>,
+    /// 官方 `finalmask.filter` 在 tcp 链上包 `Listener`：入站带 filter 时先看来源地址。
+    filter: Option<std::sync::Arc<crate::maskfilter::MaskFilter>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,22 +27,33 @@ pub enum Mode {
 impl Handler {
     /// `mixed` 入站用：listener 由调用方持有，这里只保留解析/认证逻辑。
     pub async fn detached(users: Vec<(String, String)>) -> io::Result<Handler> {
-        Ok(Handler { listener: TcpListener::bind("127.0.0.1:0").await?, users })
+        Ok(Handler { listener: TcpListener::bind("127.0.0.1:0").await?, users, filter: None })
     }
 
     pub async fn bind(listen: &str, users: Vec<(String, String)>) -> io::Result<Handler> {
         Ok(Handler {
             listener: TcpListener::bind(listen).await?,
             users,
+            filter: None,
         })
     }
 
     /// Accepts one client: returns the request target, how to answer it, and
     /// the raw bytes that must be replayed to the upstream (the head for
     /// absolute-form requests, empty for CONNECT).
+    /// 挂上 `filter`（入站 tcp 链里的 `filter` 项）。
+    pub fn with_filter(mut self, filter: Option<std::sync::Arc<crate::maskfilter::MaskFilter>>) -> Self {
+        self.filter = filter;
+        self
+    }
+
     pub async fn accept(&self) -> io::Result<(TcpStream, socks::Request, Mode, Vec<u8>)> {
         loop {
-            let (s, _) = self.listener.accept().await?;
+            let (s, peer) = self.listener.accept().await?;
+            if self.filter.as_ref().is_some_and(|f| f.rejects(peer.ip())) {
+                drop(s);
+                continue;
+            }
             if let Some(v) = self.handle_stream(s).await? {
                 return Ok(v);
             }
