@@ -100,6 +100,7 @@ const HTTP2_CONNECTION_WINDOW: u32 = 15 << 20;
 const HTTP2_MAX_HEADER_LIST: u32 = 256 << 10;
 const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 100;
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -454,6 +455,8 @@ async fn handle_stream(
 
     // 下行统一走 channel：多个转发的回包共用一个 SendStream。
     let (down_tx, mut down_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    // 一条隧道的 UDP 会话表（五元组 → 本机 socket 会话），等价于官方的 netstack UDP conn。
+    let udp_sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
     tokio::spawn(async move {
         while let Some(cap) = down_rx.recv().await {
             if send.send_data(Bytes::from(cap), false).is_err() {
@@ -567,8 +570,9 @@ async fn handle_stream(
                         }
                     } else {
                         let tx = down_tx.clone();
+                        let sess = Arc::clone(&udp_sessions);
                         tokio::spawn(async move {
-                            forward_ip_packet(&pkt, tx, mtu).await;
+                            forward_ip_packet(&pkt, tx, mtu, sess).await;
                         });
                     }
                 }
@@ -595,11 +599,12 @@ async fn forward_ip_packet(
     packet: &[u8],
     down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     mtu: u32,
+    sessions: UdpSessions,
 ) {
     if packet.len() >= 40 && packet[0] >> 4 == 6 {
         let proto = crate::masque_fragment::ipv6_upper_protocol(packet).unwrap_or(0);
         if proto == 17 {
-            return forward_ipv6_udp(packet, down, mtu).await;
+            return forward_ipv6_udp(packet, down, mtu, sessions).await;
         }
         // ICMPv6 echo request 真实透传（9-6c-6）；失败/无回显才落回不可达。
         if proto == 58 && forward_icmp_echo_v6(packet, &down, mtu).await {
@@ -630,32 +635,116 @@ async fn forward_ip_packet(
         eprintln!("rxray: masque datagram: 暂只支持 IPv4/IPv6 UDP/TCP（{}B, head={:02x?}）", packet.len(), head);
         return;
     };
-    let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-        Ok(s) => s,
+    let key: UdpKey = (4, pkt.src.clone(), pkt.dst.clone(), pkt.sport, pkt.dport);
+    udp_session_send(key, pkt.payload.clone(), down, mtu, sessions, UdpFamily::V4).await;
+}
+
+/// 一个 UDP 五元组会话（官方 netstack 的 UDP conn 等价物）。
+/// 每条会话独占一个本机 socket，回包直接封装成 DATAGRAM 写回隧道；空闲 `UDP_SESSION_IDLE` 退出。
+type UdpKey = (u8, Vec<u8>, Vec<u8>, u16, u16);
+type UdpSessions = Arc<Mutex<HashMap<UdpKey, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>;
+
+/// 官方 gVisor netstack 的 UDP 连接超时在分钟级；这里取 60s 作为会话空闲上限。
+const UDP_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+enum UdpFamily {
+    V4,
+    V6,
+}
+
+/// UDP 会话按五元组复用：表里有活会话就直接投递，没有就新建（内含读回包任务）。
+async fn udp_session_send(
+    key: UdpKey,
+    payload: Vec<u8>,
+    down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    mtu: u32,
+    sessions: UdpSessions,
+    family: UdpFamily,
+) {
+    let existing = {
+        let map = sessions.lock().unwrap();
+        map.get(&key).cloned()
+    };
+    if let Some(tx) = existing {
+        if tx.send(payload.clone()).is_ok() {
+            return;
+        }
+    }
+    let sock = match family {
+        UdpFamily::V4 => tokio::net::UdpSocket::bind("0.0.0.0:0").await,
+        UdpFamily::V6 => tokio::net::UdpSocket::bind("[::]:0").await,
+    };
+    let sock = match sock {
+        Ok(s) => Arc::new(s),
         Err(e) => {
             eprintln!("rxray: masque udp bind: {e}");
             return;
         }
     };
-    let dst = format!("{}:{}", fmt_ip(&pkt.dst), pkt.dport);
-    let _ = sock
-        .send_to(&pkt.payload, &dst)
-        .await
-        .map_err(|e| eprintln!("rxray: masque udp send {dst}: {e}"));
-    let mut rbuf = vec![0u8; 65535];
-    let reply = match tokio::time::timeout(std::time::Duration::from_secs(5), sock.recv_from(&mut rbuf)).await {
-        Ok(Ok((n, _))) => build_ipv4_udp(&pkt.dst, &pkt.src, pkt.dport, pkt.sport, &rbuf[..n]),
-        _ => return,
-    };
-    match compose_downlink(&reply, mtu) {
-        Ok(cap) => {
-            let _ = down.send(cap);
-        }
-        Err(e) => eprintln!("rxray: masque reply datagram: {e}"),
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    {
+        let mut map = sessions.lock().unwrap();
+        map.insert(key.clone(), tx.clone());
     }
+    if tx.send(payload).is_err() {
+        return;
+    }
+    let sessions_t = Arc::clone(&sessions);
+    tokio::spawn(async move {
+        let mut rbuf = vec![0u8; 65535];
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    let Some(p) = msg else { break };
+                    let send_res = match family {
+                        UdpFamily::V4 => {
+                            let dst = format!("{}:{}", fmt_ip(&key.2), key.4);
+                            sock.send_to(&p, &dst).await
+                        }
+                        UdpFamily::V6 => {
+                            match format!("[{}]:{}", fmt_ip6(&key.2), key.4).parse::<std::net::SocketAddr>() {
+                                Ok(dst) => sock.send_to(&p, dst).await,
+                                Err(_) => {
+                                    eprintln!("rxray: masque v6 dst 解析失败: {:?}", key.2);
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    if let Err(e) = send_res {
+                        eprintln!("rxray: masque udp send: {e}");
+                    }
+                }
+                r = sock.recv_from(&mut rbuf) => {
+                    match r {
+                        Ok((n, _)) => {
+                            let reply = match family {
+                                UdpFamily::V4 => build_ipv4_udp(&key.2, &key.1, key.4, key.3, &rbuf[..n]),
+                                UdpFamily::V6 => build_ipv6_udp(&key.2, &key.1, key.4, key.3, &rbuf[..n]),
+                            };
+                            match compose_downlink(&reply, mtu) {
+                                Ok(cap) => { let _ = down.send(cap); }
+                                Err(e) => eprintln!("rxray: masque reply datagram: {e}"),
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _ = tokio::time::sleep(UDP_SESSION_IDLE) => {
+                    // 只摘除「自己这把发送端」，避免误删后来居上的会话。
+                    let mut map = sessions_t.lock().unwrap();
+                    if let Some(cur) = map.get(&key) {
+                        if cur.same_channel(&tx) {
+                            map.remove(&key);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    });
 }
-
-
 
 fn fmt_ip(ip: &[u8]) -> String {
     ip.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(".")
@@ -666,43 +755,16 @@ async fn forward_ipv6_udp(
     packet: &[u8],
     down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     mtu: u32,
+    sessions: UdpSessions,
 ) {
     let Some(pkt) = parse_ipv6_udp(packet) else {
         eprintln!("rxray: masque datagram: 暂只支持 IPv4/IPv6 UDP（v6 {}B）", packet.len());
         return;
     };
-    let sock = match tokio::net::UdpSocket::bind("[::]:0").await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("rxray: masque udp6 bind: {e}");
-            return;
-        }
-    };
-    let Ok(dst): Result<std::net::SocketAddr, _> =
-        format!("[{}]:{}", fmt_ip6(&pkt.dst), pkt.dport).parse()
-    else {
-        eprintln!("rxray: masque v6 dst 解析失败: {:?}", pkt.dst);
-        return;
-    };
-    let _ = sock.send_to(&pkt.payload, dst).await;
-    let mut rbuf = vec![0u8; 65535];
-    let reply = match tokio::time::timeout(std::time::Duration::from_secs(5), sock.recv_from(&mut rbuf)).await {
-        Ok(Ok((n, _))) => build_ipv6_udp(&pkt.dst, &pkt.src, pkt.dport, pkt.sport, &rbuf[..n]),
-        _ => return,
-    };
-    if let Ok(cap) = compose_downlink(&reply, mtu) {
-        let _ = down.send(cap);
-    }
+    let key: UdpKey = (6, pkt.src.clone(), pkt.dst.clone(), pkt.sport, pkt.dport);
+    udp_session_send(key, pkt.payload.clone(), down, mtu, sessions, UdpFamily::V6).await;
 }
 
-
-
-
-
-/// `ADDRESS_REQUEST` 载荷 → `ADDRESS_ASSIGN` 条目：按请求里的族分配主机地址。
-/// 处理客户端的 `ADDRESS_REQUEST`：官方 `serveAddressRequests` 用这条隧道自己的地址
-/// 逐条应答——请求的族有未用地址就分配，没有就回「拒绝前缀」（`0.0.0.0/32` / `::/128`），
-/// 剩下的隧道地址作为 `additional`（requestID=0）一起下发。
 fn assign_addresses(payload: &[u8], tunnel_addrs: &[Vec<u8>]) -> Vec<AssignedAddress> {
     let reqs = match masque::parse_address_request(payload) {
         Ok(r) => r,
