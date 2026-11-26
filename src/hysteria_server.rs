@@ -685,10 +685,70 @@ pub struct Callbacks {
     pub on_udp: Option<UdpHandler>,
 }
 
+/// 入站 `listen` 阶段的 mask socket 预构建（官方在 inbound listen 时就 `NewServer`）。
+///
+/// 返回 `Ok(None)` 表示没有 udp mask（走 quinn 自建 socket）；`Err(inner)` 的字符串是官方
+/// 错误链的最后一段，主程序按 `Failed to start: app/proxyman/inbound: failed to listen TCP
+/// on <port> > transport/internet: failed to listen on address: <addr> > <inner>` 打印。
+/// 只有 `xicmp` 的失败文案需要照 Go `net.ListenPacket("ip4:icmp")` 的口径改写
+/// （见 `KNOWN-DIFF #36`），其余层沿用原始错误。
+pub async fn prebuild_mask_socket(
+    addr: SocketAddr,
+    layers: &[crate::finalmask_udp::UdpLayer],
+) -> Result<Option<std::sync::Arc<dyn quinn::AsyncUdpSocket>>, String> {
+    if layers.is_empty() {
+        return Ok(None);
+    }
+    let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
+        crate::finalmask_udp::PlainUdpSocket::bind(addr).map_err(|e| e.to_string())?;
+    let has_xicmp = layers
+        .iter()
+        .any(|l| matches!(l, crate::finalmask_udp::UdpLayer::Xicmp(_)));
+    let sock = crate::finalmask_udp::wrap_layers(
+        raw,
+        layers,
+        false,
+        crate::finalmask_udp::WrapDest::default(),
+    )
+    .await;
+    match sock {
+        Ok(s) => Ok(Some(s)),
+        Err(e) => {
+            if has_xicmp {
+                // xicmp 的建 socket 错误在层内可能被包过一层，`raw_os_error` 会丢；
+                // 直接按文案识别，命中就照 Go 的 `socket: operation not permitted` 输出。
+                let text = e.to_string();
+                let reason = if e.raw_os_error() == Some(1)
+                    || e.kind() == std::io::ErrorKind::PermissionDenied
+                    || text.to_lowercase().contains("operation not permitted")
+                {
+                    "operation not permitted".to_string()
+                } else {
+                    text
+                };
+                Err(format!("listen ip4:icmp 0.0.0.0: socket: {reason}"))
+            } else {
+                Err(e.to_string())
+            }
+        }
+    }
+}
+
 pub async fn serve(
     addr: SocketAddr,
     cfg: Arc<HysteriaServerSettings>,
     cb: Callbacks,
+) -> std::io::Result<()> {
+    serve_with_socket(addr, cfg, cb, None).await
+}
+
+/// 同 `serve`，但可带一个启动阶段就建好的 mask socket（见 `prebuild_mask_socket`），
+/// 避免 listen 阶段重复 bind。
+pub async fn serve_with_socket(
+    addr: SocketAddr,
+    cfg: Arc<HysteriaServerSettings>,
+    cb: Callbacks,
+    prebuilt: Option<std::sync::Arc<dyn quinn::AsyncUdpSocket>>,
 ) -> std::io::Result<()> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -732,7 +792,14 @@ pub async fn serve(
         ),
     );
     server_cfg.transport_config(Arc::new(transport));
-    let endpoint = if cfg.udp_layers.is_empty() {
+    let endpoint = if let Some(sock) = prebuilt {
+        quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server_cfg),
+            sock,
+            std::sync::Arc::new(quinn::TokioRuntime),
+        )?
+    } else if cfg.udp_layers.is_empty() {
         quinn::Endpoint::server(server_cfg, addr)?
     } else {
         let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
