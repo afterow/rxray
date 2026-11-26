@@ -117,41 +117,61 @@ where
     Ok(())
 }
 
+/// 官方 `connectip.ParseProxyRequest` 的状态码映射（`None` 表示通过）。
+fn request_reject_status(req: &http::Request<h2::RecvStream>) -> Option<u16> {
+    if req.method() != http::Method::CONNECT {
+        return Some(405);
+    }
+    let protocol = req
+        .extensions()
+        .get::<h2::ext::Protocol>()
+        .map(|p| p.as_str())
+        .unwrap_or_default();
+    if protocol != "connect-ip" {
+        return Some(501);
+    }
+    let capsule = req.headers().get("capsule-protocol").and_then(|v| v.to_str().ok());
+    match capsule {
+        // 官方 `isCapsuleProtocolEnabled`：`strings.Trim(join(values, ","), " ")`
+        // 等于 `?1` 或以 `?1;` 开头。
+        Some(v) => {
+            let v = v.trim_matches(' ');
+            if v == "?1" || v.starts_with("?1;") {
+                None
+            } else {
+                Some(400)
+            }
+        }
+        None => Some(400),
+    }
+}
+
 async fn handle_stream(
     req: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
     settings: Arc<MasqueServerSettings>,
     pool: Arc<MasquePool>,
 ) -> io::Result<()> {
-    // 扩展 CONNECT：h2 crate 把 `:protocol` 解到 extensions 里的 `Protocol`。
-    let protocol = req
-        .extensions()
-        .get::<h2::ext::Protocol>()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_default();
-    if protocol != "connect-ip" {
+    // 官方 `Listener.ServeHTTP` 第一步就比 `pathMatcher`，不匹配直接 404（空 body），
+    // 早于 `connectip.ParseProxyRequest` 的 400。
+    if !settings.path_matches(req.uri().path(), req.uri().query()) {
         let _ = respond.send_response(
-            http::Response::builder().status(400).body(()).unwrap_or_else(|_| http::Response::new(())),
+            http::Response::builder().status(404).body(()).unwrap_or_else(|_| http::Response::new(())),
             true,
         );
         return Ok(());
     }
 
-    // `capsule-protocol: ?1` 是 CONNECT-IP 的协商标记。
-    let capsule_ok = req
-        .headers()
-        .get("capsule-protocol")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim() == "?1")
-        .unwrap_or(false);
-    if !capsule_ok {
+    // 官方 `connectip.ParseProxyRequest` 的顺序与状态码：
+    //   方法不是 CONNECT → 405；`:protocol` 不是 connect-ip → 501；
+    //   缺 `Capsule-Protocol` → 400；值不合法 → 400。
+    if let Some(status) = request_reject_status(&req) {
         let _ = respond.send_response(
-            http::Response::builder().status(400).body(()).unwrap_or_else(|_| http::Response::new(())),
+            http::Response::builder().status(status).body(()).unwrap_or_else(|_| http::Response::new(())),
             true,
         );
         return Ok(());
     }
-
     // 官方 `validateBasicAuth`：Authorization: Basic base64(user:pass)。
     if !check_basic_auth(req.headers(), &settings.users) {
         let _ = respond.send_response(
