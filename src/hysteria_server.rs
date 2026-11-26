@@ -261,29 +261,80 @@ async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResp
         ProxyDest::Http { .. } => format!("{host}:{port}"),
         ProxyDest::Unix { path } => path.clone(),
     };
+    // 官方用 `http.DefaultTransport`（`ForceAttemptHTTP2: true`），https 上游会协商 h2；
+    // 这里同样提 `h2` + `http/1.1`，按服务端选中的协议分流（KNOWN-DIFF #45 的前半段）。
     let dial = async {
         match &dest {
             ProxyDest::Unix { path } => {
                 let unix = tokio::net::UnixStream::connect(path).await?;
-                Ok::<_, std::io::Error>(Box::new(unix) as Box<dyn AsyncReadWrite + Unpin + Send>)
+                Ok::<_, std::io::Error>((Box::new(unix) as Box<dyn AsyncReadWrite + Unpin + Send>, false))
             }
             ProxyDest::Http { .. } => {
                 let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
                 tcp.set_nodelay(true).ok();
                 if scheme == "https" {
-                    let tls = crate::tls13::connect_insecure(tcp, &host, None, None, m.insecure.unwrap_or(false)).await?;
-                    Ok::<_, std::io::Error>(Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>)
+                    let tls = crate::tls13::connect_with_alpn(
+                        tcp,
+                        &host,
+                        None,
+                        None,
+                        m.insecure.unwrap_or(false),
+                        vec!["h2".to_string(), "http/1.1".to_string()],
+                    )
+                    .await?;
+                    let is_h2 = tls.alpn() == Some("h2");
+                    Ok::<_, std::io::Error>((Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>, is_h2))
                 } else {
-                    Ok::<_, std::io::Error>(Box::new(tcp) as Box<dyn AsyncReadWrite + Unpin + Send>)
+                    Ok::<_, std::io::Error>((Box::new(tcp) as Box<dyn AsyncReadWrite + Unpin + Send>, false))
                 }
             }
         }
     };
-    let mut conn = match tokio::time::timeout(std::time::Duration::from_secs(5), dial).await {
+    let (mut conn, use_h2) = match tokio::time::timeout(std::time::Duration::from_secs(5), dial).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => return bad(&format!("dial {dial_target}: {e}")),
         Err(_) => return bad(&format!("dial {dial_target}: timeout")),
     };
+
+    if use_h2 {
+        let authority = if m.rewrite_host.unwrap_or(false) || req.host.is_empty() {
+            if port == 0 || port == 80 || port == 443 {
+                host.clone()
+            } else {
+                format!("{host}:{port}")
+            }
+        } else {
+            req.host.clone()
+        };
+        let uri = format!("{scheme}://{authority}{target_path}");
+        let mut h2_headers: Vec<(String, String)> = Vec::new();
+        if m.x_forwarded.unwrap_or(false) {
+            h2_headers.push(("x-forwarded-for".to_string(), "127.0.0.1".to_string()));
+        }
+        for (k, v) in &req.headers {
+            let lk = k.to_ascii_lowercase();
+            if matches!(lk.as_str(), "host" | "connection" | "content-length" | "transfer-encoding" | ":method" | ":path" | ":authority" | "hysteria-auth" | "hysteria-cc-rx" | "hysteria-padding") {
+                continue;
+            }
+            h2_headers.push((k.clone(), v.clone()));
+        }
+        let h2 = match crate::http2::H2Conn::handshake(conn).await {
+            Ok(c) => c,
+            Err(e) => return bad(&format!("h2 handshake {dial_target}: {e}")),
+        };
+        let resp = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            h2.request(&req.method, &uri, &h2_headers),
+        )
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return bad(&format!("h2 request {dial_target}: {e}")),
+            Err(_) => return bad(&format!("h2 request {dial_target}: timeout")),
+        };
+        let (status, headers, body) = resp;
+        return MasqResponse { status, headers, body };
+    }
     let buf = head.into_bytes();
     if conn.write_all(&buf).await.is_err() {
         return bad("write request");
@@ -1344,6 +1395,66 @@ mod proxy_tests {
         assert!(req.starts_with("GET /hello HTTP/1.1\r\n"), "{req}");
         assert!(req.contains("Host: front.example"), "{req}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// HTTPS 上游且服务端只给 h2（ALPN 选 `h2`）：走 `http2::H2Conn::request`。
+    /// 官方 `http.DefaultTransport` 对 https 上游就是这样协商的（KNOWN-DIFF #45）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_forward_https_h2_upstream() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let provider = rustls::crypto::ring::default_provider();
+        let srv = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert.cert.der().to_vec())],
+                    PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap(),
+                )
+                .unwrap(),
+        );
+        // 只接受 h2：客户端不提 h2 会握手失败，正好验证 ALPN 分流。
+        let mut srv_h2 = (*srv).clone();
+        srv_h2.alpn_protocols = vec![b"h2".to_vec()];
+        let srv = Arc::new(srv_h2);
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = l.accept().await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(srv).accept(tcp).await.unwrap();
+            let mut conn = h2::server::handshake(tls).await.unwrap();
+            if let Some(Ok((req, mut respond))) = conn.accept().await {
+                assert_eq!(req.uri().path(), "/x", "h2 :path");
+                assert_eq!(req.method(), http::Method::GET);
+                let mut body = req.into_body();
+                while body.data().await.is_some() {}
+                let resp = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/plain")
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                send.send_data(bytes::Bytes::from_static(b"h2-body"), true).unwrap();
+                // h2 服务端要一直驱动连接，否则任务结束时连接被 drop，客户端看到 broken pipe。
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while let Some(Ok(_)) = conn.accept().await {}
+                })
+                .await;
+            }
+        });
+
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("proxy".into());
+        m.url = Some(format!("https://{addr}"));
+        m.insecure = Some(true);
+        m.rewrite_host = Some(true);
+        let r = masq_response_async(&m, &proxy_req("/x")).await;
+        assert_eq!(r.status, 200, "h2 upstream should answer 200");
+        assert_eq!(r.body, b"h2-body".to_vec());
+        assert!(r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "text/plain"));
     }
 
     /// HTTPS 上游（`insecure: true` 时跳过校验）：官方 `http.Transport` 走 TLS，rxray 用

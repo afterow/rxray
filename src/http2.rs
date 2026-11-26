@@ -52,6 +52,49 @@ where
 }
 
 impl H2Conn {
+/// 通用 HTTP/2 单次请求（`masquerade.type: proxy` 的 https 上游走 h2 时用）。
+/// 只支持无请求体的 GET/HEAD 等幂等请求——masquerade 这一侧本来也只转头部。
+pub async fn request(
+    &self,
+    method: &str,
+    uri: &str,
+    headers: &[(String, String)],
+) -> io::Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+    let mut send_request = self.send.clone();
+    let mut b = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        b = b.header(k.as_str(), v.as_str());
+    }
+    let req = b
+        .body(())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h2: request: {e}")))?;
+    let (resp, mut body) = send_request
+        .send_request(req, true)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2: send: {e}")))?;
+    let resp = resp
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2: response: {e}")))?;
+    let status = resp.status().as_u16();
+    let hdrs: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let mut out = Vec::new();
+    let mut down = resp.into_body();
+    while let Some(chunk) = down.data().await {
+        match chunk {
+            Ok(data) => {
+                let len = data.len();
+                let _ = down.flow_control().release_capacity(len);
+                out.extend_from_slice(&data);
+            }
+            Err(e) => return Err(io::Error::new(io::ErrorKind::Other, format!("h2: body: {e}"))),
+        }
+    }
+    Ok((status, hdrs, out))
+}
+
 pub fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream> {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     let mut send_request = self.send.clone();
