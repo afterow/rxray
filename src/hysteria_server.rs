@@ -70,6 +70,8 @@ struct ReqInfo {
     method: String,
     path: String,
     host: String,
+    /// 对端地址（官方 `ProxyRequest.SetXForwarded` 用 `In.RemoteAddr` 填 `X-Forwarded-For`）。
+    remote: Option<std::net::SocketAddr>,
     headers: Vec<(String, String)>,
     /// 请求体（官方 `ReverseProxy` 会把 body 原样转给上游）。masq 侧上限 1 MiB。
     body: Vec<u8>,
@@ -1001,6 +1003,24 @@ async fn h2_forward(
     }
 }
 
+/// 官方 `httputil.ProxyRequest.SetXForwarded()` 的 For 段：入站已有值就追加 `, <ip>`。
+fn forwarded_for(req: &ReqInfo) -> String {
+    let client = req
+        .remote
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    match req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        Some(prev) => format!("{prev}, {client}"),
+        None => client,
+    }
+}
+
 async fn proxy_forward_impl(
     m: &crate::config::Masquerade,
     req: &ReqInfo,
@@ -1112,7 +1132,7 @@ async fn proxy_forward_impl(
     }
     if m.x_forwarded.unwrap_or(false) {
         // 官方 `ProxyRequest.SetXForwarded()`：For + Host + Proto（masq 走 QUIC/TLS，故 proto=https）。
-        head.push_str("X-Forwarded-For: 127.0.0.1\r\n");
+        head.push_str(&format!("X-Forwarded-For: {}\r\n", forwarded_for(req)));
         if !req.host.is_empty() {
             head.push_str(&format!("X-Forwarded-Host: {}\r\n", req.host));
         }
@@ -1122,6 +1142,9 @@ async fn proxy_forward_impl(
     for (k, v) in &req.headers {
         let lk = k.to_ascii_lowercase();
         if hop_by_hop(&lk, &named)
+            // `SetXForwarded` 会覆盖这三个头，别把入站的原值再透传一遍。
+            || (m.x_forwarded.unwrap_or(false)
+                && matches!(lk.as_str(), "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"))
             || matches!(lk.as_str(), ":method" | ":path" | ":authority" | "hysteria-auth" | "hysteria-cc-rx" | "hysteria-padding")
         {
             continue;
@@ -1260,7 +1283,7 @@ async fn proxy_forward_impl(
     let h2_uri = format!("{scheme}://{h2_authority}{target_path}");
     let mut h2_headers: Vec<(String, String)> = Vec::new();
     if m.x_forwarded.unwrap_or(false) {
-        h2_headers.push(("x-forwarded-for".to_string(), "127.0.0.1".to_string()));
+        h2_headers.push(("x-forwarded-for".to_string(), forwarded_for(req)));
         if !req.host.is_empty() {
             h2_headers.push(("x-forwarded-host".to_string(), req.host.clone()));
         }
@@ -1270,6 +1293,9 @@ async fn proxy_forward_impl(
     for (k, v) in &req.headers {
         let lk = k.to_ascii_lowercase();
         if hop_by_hop(&lk, &named)
+            // `SetXForwarded` 会覆盖这三个头，别把入站的原值再透传一遍。
+            || (m.x_forwarded.unwrap_or(false)
+                && matches!(lk.as_str(), "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"))
             || matches!(lk.as_str(), ":method" | ":path" | ":authority" | "hysteria-auth" | "hysteria-cc-rx" | "hysteria-padding")
         {
             continue;
@@ -2392,6 +2418,7 @@ pub async fn serve_with_socket(
                         method: method.clone(),
                         path: path.clone(),
                         host: host.clone(),
+                        remote: Some(remote),
                         headers: fields
                             .iter()
                             .filter(|(k, _)| !k.starts_with(':'))
@@ -2557,6 +2584,7 @@ mod tests {
         // 目录的 If-Modified-Since 命中 → 304（Go 对目录也 checkIfModifiedSince）。
         std::fs::create_dir_all(dir.join("sub2")).unwrap();
         let r2 = masq_response_req(&m, &ReqInfo {
+            remote: None,
             method: "GET".into(),
             path: "/sub2/".into(),
             host: String::new(),
@@ -2575,6 +2603,7 @@ mod tests {
         let mut m = masq("file");
         m.dir = Some(dir.to_string_lossy().to_string());
         let req = |method: &str, hs: Vec<(&str, &str)>| ReqInfo {
+            remote: None,
             method: method.to_string(),
             path: "/r.txt".to_string(),
             host: String::new(),
@@ -2824,6 +2853,7 @@ mod proxy_tests {
 
     fn proxy_req(path: &str) -> ReqInfo {
         ReqInfo {
+            remote: None,
             method: "GET".into(),
             path: path.into(),
             host: "front.example".into(),
@@ -3053,8 +3083,11 @@ mod proxy_tests {
             assert_eq!(first, format!("GET http://{up_addr}/p?q=1 HTTP/1.1"), "绝对 URI");
             assert!(text.to_ascii_lowercase().contains("proxy-authorization: basic dtpw"), "Proxy-Authorization");
             let low = text.to_ascii_lowercase();
-            assert!(low.contains("x-forwarded-for: 127.0.0.1"), "X-Forwarded-For");
+            // 官方 `SetXForwarded`：入站已有 X-Forwarded-For 就追加 `, <client ip>`，且覆盖而非重复。
+            assert!(low.contains("x-forwarded-for: 1.2.3.4, 10.0.0.7"), "X-Forwarded-For 追加");
+            assert_eq!(low.matches("x-forwarded-for:").count(), 1, "X-Forwarded-For 不能重复");
             assert!(low.contains("x-forwarded-host: client.example"), "X-Forwarded-Host");
+            assert_eq!(low.matches("x-forwarded-host:").count(), 1, "入站的 X-Forwarded-Host 应被覆盖");
             assert!(low.contains("x-forwarded-proto: https"), "X-Forwarded-Proto");
             assert!(!low.contains("x-drop:"), "Connection 点名的头必须删掉");
             assert!(!low.contains("proxy-connection:"), "Proxy-Connection 必须删掉");
@@ -3076,6 +3109,9 @@ mod proxy_tests {
         r.headers.push(("Connection".to_string(), "close, X-Drop".to_string()));
         r.headers.push(("X-Drop".to_string(), "1".to_string()));
         r.headers.push(("Proxy-Connection".to_string(), "keep-alive".to_string()));
+        r.remote = Some("10.0.0.7:1234".parse().unwrap());
+        r.headers.push(("X-Forwarded-For".to_string(), "1.2.3.4".to_string()));
+        r.headers.push(("X-Forwarded-Host".to_string(), "evil.example".to_string()));
         let cfg = ProxyCfg { scheme: "http".into(), host: pr_addr.ip().to_string(), port: pr_addr.port(), auth: Some("u:p".into()) };
         let resp = proxy_forward_impl(&m, &r, false, Some(cfg)).await;
         assert_eq!(resp.status, 200, "proxy should answer 200");
