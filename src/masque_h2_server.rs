@@ -455,50 +455,136 @@ async fn handle_stream(
 
     // 下行统一走 channel：多个转发的回包共用一个 SendStream。
     let (down_tx, mut down_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    // 一条隧道的 UDP 会话表（五元组 → 本机 socket 会话），等价于官方的 netstack UDP conn。
-    let udp_sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
+    {
+        let mut send = send;
+        tokio::spawn(async move {
+            while let Some(cap) = down_rx.recv().await {
+                if send.send_data(Bytes::from(cap), false).is_err() {
+                    return;
+                }
+            }
+            let _ = send.send_data(Bytes::new(), true);
+        });
+    }
+
+    // 隧道核心与 h2 之间的桥：胶囊直接写 SendStream；原始 IP 包在这里套 DATAGRAM capsule。
+    let (caps_out_tx, mut caps_out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (caps_in_tx, caps_in_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+    let (ips_out_tx, mut ips_out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (ips_in_tx, ips_in_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    {
+        let down = down_tx.clone();
+        tokio::spawn(async move {
+            while let Some(cap) = caps_out_rx.recv().await {
+                if down.send(cap).is_err() {
+                    return;
+                }
+            }
+        });
+        let down = down_tx.clone();
+        tokio::spawn(async move {
+            while let Some(p) = ips_out_rx.recv().await {
+                match masque::compose_datagram(&p) {
+                    Ok(cap) => {
+                        if down.send(cap).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => eprintln!("rxray: masque reply datagram: {e}"),
+                }
+            }
+        });
+    }
+    // body → capsule / IP 包：一次 DATA 里可能有多条 capsule，半条留到下一个 DATA。
     tokio::spawn(async move {
-        while let Some(cap) = down_rx.recv().await {
-            if send.send_data(Bytes::from(cap), false).is_err() {
-                return;
+        let mut body = req.into_body();
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let data = match chunk {
+                Ok(d) => d,
+                Err(_) => break,
+            };
+            let _ = body.flow_control().release_capacity(data.len());
+            buf.extend_from_slice(&data);
+            while let Some((type_id, payload, used)) = crate::masque_h2::take_capsule(&buf) {
+                buf.drain(..used);
+                if type_id == masque::CAPSULE_DATAGRAM {
+                    // DATAGRAM 载荷 = contextID(varint，通常 1 字节 0x00) + IP 包。
+                    let pkt = if payload.len() > 1 && (payload[1] >> 4 == 4 || payload[1] >> 4 == 6) {
+                        payload[1..].to_vec()
+                    } else {
+                        payload
+                    };
+                    if ips_in_tx.send(pkt).is_err() {
+                        return;
+                    }
+                } else if caps_in_tx.send((type_id, payload)).is_err() {
+                    return;
+                }
             }
         }
-        let _ = send.send_data(Bytes::new(), true);
+        // 对端结束请求流 → 关掉两条输入通道，核心循环自然退出。
     });
 
-    // 官方 `proxy/masque/server.go`：隧道建立后先 `AssignAddresses(t.addrs)`、再
-    // `AdvertiseRoute(fullRoutes(t.addrs))`——即把这条隧道自己的地址发一遍，
-    // 路由通告是整段 IPv4/IPv6 全范围（不是池前缀）。
+    run_tunnel(
+        Arc::clone(&settings),
+        Arc::clone(&pool),
+        tunnel_addrs,
+        TunnelChannels { caps_out: caps_out_tx, caps_in: caps_in_rx, ips_out: ips_out_tx, ips_in: ips_in_rx },
+    )
+    .await;
+    Ok(())
+}
+
+/// 传输无关的隧道通道：胶囊字节流 + 原始 IP 包流（h2 把 IP 包包成 DATAGRAM capsule，
+/// h3 走 QUIC DATAGRAM，两者在 core 里完全同口径）。
+pub struct TunnelChannels {
+    /// 发给对端的完整 capsule 字节（`type + len + payload`）。
+    pub caps_out: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    /// 从对端收到的 capsule（已拆成 type/payload）。
+    pub caps_in: tokio::sync::mpsc::UnboundedReceiver<(u64, Vec<u8>)>,
+    /// 发给对端的原始 IP 包（已做过 MTU/PTB）。
+    pub ips_out: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    /// 从对端收到的原始 IP 包（传输层已去掉 capsule / contextID）。
+    pub ips_in: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+/// 一条 CONNECT-IP 隧道的核心：地址下发、ADDRESS_REQUEST、分片重组、TTL 守卫、
+/// TCP→smoltcp、其余→UDP/ICMP 直转。h2/h3 只负责把字节搬进搬出。
+pub async fn run_tunnel(
+    settings: Arc<MasqueServerSettings>,
+    pool: Arc<MasquePool>,
+    tunnel_addrs: TunnelAddrs,
+    mut ch: TunnelChannels,
+) {
+    let mtu = settings.mtu;
+    // 官方 `Process`：Accept 之后先 `AssignAddresses(t.addrs)`，再 `AdvertiseRoute(fullRoutes(t.addrs))`。
     {
-        let tunnel_addrs = tunnel_addrs.as_slice();
-        let assigned: Vec<AssignedAddress> = tunnel_addrs
+        let addrs = tunnel_addrs.as_slice();
+        let assigned: Vec<AssignedAddress> = addrs
             .iter()
             .filter_map(|ip| {
                 let bits = if ip.len() == 4 { 32 } else { 128 };
                 IpPrefix::new(ip.clone(), bits).ok().map(|prefix| AssignedAddress { request_id: 0, prefix })
             })
             .collect();
-        if down_tx.send(masque::encode_address_assign(&assigned)).is_err() {
-            return Ok(());
+        if ch.caps_out.send(masque::encode_address_assign(&assigned)).is_err() {
+            return;
         }
-        if down_tx
-            .send(masque::encode_route_advertisement(&full_routes(&tunnel_addrs)))
-            .is_err()
-        {
-            return Ok(());
+        if ch.caps_out.send(masque::encode_route_advertisement(&full_routes(addrs))).is_err() {
+            return;
         }
     }
 
-    // TCP 走 smoltcp 用户态栈（AnyIP 透明代理）；回包同样经 down_tx 写回。
-    let mtu = settings.mtu;
+    // TCP 走 smoltcp 用户态栈（AnyIP 透明代理）；回包同样作为原始 IP 包交给传输层。
     let stack = pool.server_ipv4().map(|ip| {
         let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let down = down_tx.clone();
+        let ips = ch.ips_out.clone();
         tokio::spawn(async move {
             while let Some(pkt) = net_rx.recv().await {
-                match compose_downlink(&pkt, mtu) {
-                    Ok(cap) => {
-                        if down.send(cap).is_err() {
+                match mtu_adjust(&pkt, mtu) {
+                    Ok(p) => {
+                        if ips.send(p).is_err() {
                             return;
                         }
                     }
@@ -506,127 +592,99 @@ async fn handle_stream(
                 }
             }
         });
-        let ip6 = pool.server_ipv6().map(|v| {
-            smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v))
-        });
-        crate::masque_netstack::start(
-            smoltcp::wire::Ipv4Address::from(std::net::Ipv4Addr::from(ip)),
-            ip6,
-            net_tx,
-        )
+        let ip6 = pool.server_ipv6().map(|v| smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v)));
+        crate::masque_netstack::start(smoltcp::wire::Ipv4Address::from(std::net::Ipv4Addr::from(ip)), ip6, net_tx)
     });
 
-    let mut buf: Vec<u8> = Vec::new();
+    let udp_sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
     let mut fragments = crate::masque_fragment::FragmentReassembler::new();
-    let mut body = req.into_body();
-    while let Some(chunk) = body.data().await {
-        let data = match chunk {
-            Ok(d) => d,
-            Err(_) => break,
-        };
-        let _ = body.flow_control().release_capacity(data.len());
-        buf.extend_from_slice(&data);
 
-        // 一次 DATA 里可能有多条 capsule；半条留到下一个 DATA。
-        loop {
-            let Some((type_id, payload, used)) = crate::masque_h2::take_capsule(&buf) else {
-                break;
-            };
-            buf.drain(..used);
-            match type_id {
-                masque::CAPSULE_ADDRESS_REQUEST => {
+    loop {
+        tokio::select! {
+            cap = ch.caps_in.recv() => {
+                let Some((type_id, payload)) = cap else { break };
+                if type_id == masque::CAPSULE_ADDRESS_REQUEST {
                     let assigned = assign_addresses(&payload, tunnel_addrs.as_slice());
-                    let cap = masque::encode_address_assign(&assigned);
-                    if down_tx.send(cap).is_err() {
-                        return Ok(());
+                    if ch.caps_out.send(masque::encode_address_assign(&assigned)).is_err() {
+                        break;
                     }
                 }
-                // DATAGRAM：用户态数据面（9-6c-2）。目前只处理 IPv4 UDP。
-                masque::CAPSULE_DATAGRAM => {
-                    // DATAGRAM 载荷 = contextID(varint, 通常 1 字节 0x00) + IP 包。
-                    let pkt = if payload.len() > 1
-                        && (payload[1] >> 4 == 4 || payload[1] >> 4 == 6)
-                    {
-                        payload[1..].to_vec()
-                    } else {
-                        payload
-                    };
-                    let Some(pkt) = fragments.push(&pkt) else {
-                        // 分片尚未收齐；重组器按 (源/目的/ID/协议) 聚合，30 秒超时淘汰。
-                        continue;
-                    };
-                    if crate::masque_fragment::ttl_expired(&pkt) {
-                        // 与官方一致：TTL/Hop Limit <=1 的内层包静默丢弃。
-                        continue;
-                    }
-                    // 协议分流：TCP(6) 交给 smoltcp 栈，其余走 UDP/ICMP 直转。
-                    let v6_proto = crate::masque_fragment::ipv6_upper_protocol(&pkt).unwrap_or(0);
-                    let tcp = (pkt[0] >> 4 == 4 && pkt.len() >= 20 && pkt[9] == 6)
-                        || (pkt[0] >> 4 == 6 && v6_proto == 6);
-                    if tcp {
-                        match stack.as_ref() {
-                            Some(s) => s.push(pkt),
-                            None => eprintln!("rxray: masque tcp: 未配置 IPv4 地址池，丢弃"),
-                        }
-                    } else {
-                        let tx = down_tx.clone();
-                        let sess = Arc::clone(&udp_sessions);
-                        tokio::spawn(async move {
-                            forward_ip_packet(&pkt, tx, mtu, sess).await;
-                        });
-                    }
-                }
-                _ => {}
             }
+            pkt = ch.ips_in.recv() => {
+                let Some(pkt) = pkt else { break };
+                let Some(pkt) = fragments.push(&pkt) else { continue };
+                if crate::masque_fragment::ttl_expired(&pkt) { continue }
+                let v6_proto = crate::masque_fragment::ipv6_upper_protocol(&pkt).unwrap_or(0);
+                let tcp = (pkt[0] >> 4 == 4 && pkt.len() >= 20 && pkt[9] == 6)
+                    || (pkt[0] >> 4 == 6 && v6_proto == 6);
+                if tcp {
+                    match stack.as_ref() {
+                        Some(s) => s.push(pkt),
+                        None => eprintln!("rxray: masque tcp: 未配置 IPv4 地址池，丢弃"),
+                    }
+                } else {
+                    let ips = ch.ips_out.clone();
+                    let sess = Arc::clone(&udp_sessions);
+                    tokio::spawn(async move {
+                        forward_ip_packet(&pkt, ips, mtu, sess).await;
+                    });
+                }
+            }
+            else => break,
         }
     }
-    Ok(())
 }
 
-/// 下行包先过隧道 MTU；过大时按官方 connect-ip 的格式回 PTB，而不是把超大数据报塞进隧道。
-fn compose_downlink(packet: &[u8], configured_mtu: u32) -> Result<Vec<u8>, String> {
+/// 下行包先过隧道 MTU；过大时按官方 connect-ip 的格式回 PTB（返回的仍是 IP 包）。
+/// 与传输无关：h2 再包一层 DATAGRAM capsule，h3 直接用 QUIC DATAGRAM。
+pub fn mtu_adjust(packet: &[u8], configured_mtu: u32) -> Result<Vec<u8>, String> {
     let mtu = if configured_mtu == 0 { 1280 } else { configured_mtu as usize };
     if packet.len() > mtu {
         if let Some(ptb) = crate::masque_fragment::packet_too_big(packet, mtu) {
-            return masque::compose_datagram(&ptb);
+            return Ok(ptb);
         }
     }
-    masque::compose_datagram(packet)
+    Ok(packet.to_vec())
+}
+
+/// h2 的下行封装：MTU 处理后再套 DATAGRAM capsule。
+pub fn compose_downlink(packet: &[u8], configured_mtu: u32) -> Result<Vec<u8>, String> {
+    masque::compose_datagram(&mtu_adjust(packet, configured_mtu)?)
 }
 
 /// 一帧 DATAGRAM 里的 IP 包：UDP 走本机 socket 转发，回包封装成 DATAGRAM 写回。
 async fn forward_ip_packet(
     packet: &[u8],
-    down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ips: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     mtu: u32,
     sessions: UdpSessions,
 ) {
     if packet.len() >= 40 && packet[0] >> 4 == 6 {
         let proto = crate::masque_fragment::ipv6_upper_protocol(packet).unwrap_or(0);
         if proto == 17 {
-            return forward_ipv6_udp(packet, down, mtu, sessions).await;
+            return forward_ipv6_udp(packet, ips, mtu, sessions).await;
         }
         // ICMPv6 echo request 真实透传（9-6c-6）；失败/无回显才落回不可达。
-        if proto == 58 && forward_icmp_echo_v6(packet, &down, mtu).await {
+        if proto == 58 && forward_icmp_echo_v6(packet, &ips, mtu).await {
             return;
         }
         // 非 UDP：回 ICMPv6 目的不可达（code 4 端口不可达），避免客户端超时黑洞。
         if let Some(reply) = build_icmpv6_unreachable(packet) {
-            if let Ok(cap) = compose_downlink(&reply, mtu) {
-                let _ = down.send(cap);
+            if let Ok(p) = mtu_adjust(&reply, mtu) {
+                let _ = ips.send(p);
             }
         }
         return;
     }
     // ICMP echo request 真实透传（9-6c-6）；失败/无回显才落回不可达。
-    if packet.len() >= 20 && packet[9] == 1 && forward_icmp_echo_v4(packet, &down, mtu).await {
+    if packet.len() >= 20 && packet[9] == 1 && forward_icmp_echo_v4(packet, &ips, mtu).await {
         return;
     }
     let Some(pkt) = parse_ipv4_udp(packet) else {
         if packet.len() >= 20 && packet[9] != 17 {
             if let Some(reply) = build_icmp_unreachable_v4(packet) {
-                if let Ok(cap) = compose_downlink(&reply, mtu) {
-                    let _ = down.send(cap);
+                if let Ok(p) = mtu_adjust(&reply, mtu) {
+                    let _ = ips.send(p);
                 }
             }
             return;
@@ -636,7 +694,7 @@ async fn forward_ip_packet(
         return;
     };
     let key: UdpKey = (4, pkt.src.clone(), pkt.dst.clone(), pkt.sport, pkt.dport);
-    udp_session_send(key, pkt.payload.clone(), down, mtu, sessions, UdpFamily::V4).await;
+    udp_session_send(key, pkt.payload.clone(), ips, mtu, sessions, UdpFamily::V4).await;
 }
 
 /// 一个 UDP 五元组会话（官方 netstack 的 UDP conn 等价物）。
@@ -657,7 +715,7 @@ enum UdpFamily {
 async fn udp_session_send(
     key: UdpKey,
     payload: Vec<u8>,
-    down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ips: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     mtu: u32,
     sessions: UdpSessions,
     family: UdpFamily,
@@ -723,8 +781,8 @@ async fn udp_session_send(
                                 UdpFamily::V4 => build_ipv4_udp(&key.2, &key.1, key.4, key.3, &rbuf[..n]),
                                 UdpFamily::V6 => build_ipv6_udp(&key.2, &key.1, key.4, key.3, &rbuf[..n]),
                             };
-                            match compose_downlink(&reply, mtu) {
-                                Ok(cap) => { let _ = down.send(cap); }
+                            match mtu_adjust(&reply, mtu) {
+                                Ok(p) => { let _ = ips.send(p); }
                                 Err(e) => eprintln!("rxray: masque reply datagram: {e}"),
                             }
                         }
@@ -753,7 +811,7 @@ fn fmt_ip(ip: &[u8]) -> String {
 
 async fn forward_ipv6_udp(
     packet: &[u8],
-    down: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ips: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     mtu: u32,
     sessions: UdpSessions,
 ) {
@@ -762,7 +820,7 @@ async fn forward_ipv6_udp(
         return;
     };
     let key: UdpKey = (6, pkt.src.clone(), pkt.dst.clone(), pkt.sport, pkt.dport);
-    udp_session_send(key, pkt.payload.clone(), down, mtu, sessions, UdpFamily::V6).await;
+    udp_session_send(key, pkt.payload.clone(), ips, mtu, sessions, UdpFamily::V6).await;
 }
 
 fn assign_addresses(payload: &[u8], tunnel_addrs: &[Vec<u8>]) -> Vec<AssignedAddress> {
@@ -1229,7 +1287,7 @@ fn build_icmp_echo_reply_v6(orig: &[u8]) -> Option<Vec<u8>> {
 /// echo request 送到目标；成功拿到回显才写回隧道，失败返回 false 由调用方回不可达。
 async fn forward_icmp_echo_v4(
     packet: &[u8],
-    down: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ips: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     mtu: u32,
 ) -> bool {
     let Some(ihl) = ipv4_header_len(packet) else {
@@ -1262,8 +1320,8 @@ async fn forward_icmp_echo_v4(
     let Some(reply) = build_icmp_echo_reply_v4(packet) else {
         return false;
     };
-    if let Ok(cap) = compose_downlink(&reply, mtu) {
-        let _ = down.send(cap);
+    if let Ok(p) = mtu_adjust(&reply, mtu) {
+        let _ = ips.send(p);
         return true;
     }
     false
@@ -1271,7 +1329,7 @@ async fn forward_icmp_echo_v4(
 
 async fn forward_icmp_echo_v6(
     packet: &[u8],
-    down: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ips: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     mtu: u32,
 ) -> bool {
     if packet.len() < 48 || packet[0] >> 4 != 6 || packet[6] != 58 {
@@ -1304,8 +1362,8 @@ async fn forward_icmp_echo_v6(
     let Some(reply) = build_icmp_echo_reply_v6(packet) else {
         return false;
     };
-    if let Ok(cap) = compose_downlink(&reply, mtu) {
-        let _ = down.send(cap);
+    if let Ok(p) = mtu_adjust(&reply, mtu) {
+        let _ = ips.send(p);
         return true;
     }
     false
