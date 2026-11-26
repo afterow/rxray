@@ -26,10 +26,15 @@ pub struct MasqueH2 {
     driver: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
     reader: tokio::task::JoinHandle<()>,
+    /// 传输层关闭信号：`Tls13Stream` 的读写半端各跑独立任务，drop 不会关 socket，
+    /// 必须显式通知它退出，服务端才能看到 EOF 并回收隧道地址（官方 `conn.Close()`）。
+    closer: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for MasqueH2 {
     fn drop(&mut self) {
+        // `notify_one` 会留一个 permit，即使读侧此刻不在 select 里也能在下一轮立刻返回。
+        self.closer.notify_one();
         self.driver.abort();
         self.writer.abort();
         self.reader.abort();
@@ -42,7 +47,11 @@ impl MasqueH2 {
         let tcp = tokio::net::TcpStream::connect(&dest).await?;
         tcp.set_nodelay(true).ok();
         let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
-        let tls = if s.policy.is_empty() {
+        // 官方 masque 客户端没有 `allowSelfSigned` 字段（rxray 扩展，默认 true）：
+        // 只要没有显式的 pcs/vcn 规则，就按 `allowSelfSigned` 决定是否跳过链校验，
+        // 不能被「官方默认装系统根」的 policy 顶掉（否则自签名服务端永远握手失败）。
+        let use_policy = !s.policy.is_empty() && (!s.allow_self_signed || s.policy.has_explicit_rules());
+        let tls = if !use_policy {
             crate::tls13::connect_with_alpn(
                 tcp,
                 &sni,
@@ -62,6 +71,7 @@ impl MasqueH2 {
             }
         }
 
+        let closer = tls.closer();
         let (send, conn) = h2::client::handshake(tls)
             .await
             .map_err(|e| io::Error::other(format!("masque/h2: handshake: {e}")))?;
@@ -169,7 +179,7 @@ impl MasqueH2 {
             }
         });
 
-        Ok(Self { up_tx, local, routes, down, driver, writer, reader })
+        Ok(Self { up_tx, local, routes, down, driver, writer, reader, closer })
     }
 
     /// 已收到的 `ADDRESS_ASSIGN` 地址；空表示服务端还没分配。
