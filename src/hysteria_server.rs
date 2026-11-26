@@ -949,6 +949,35 @@ fn proxy_from_env(scheme: &str, host: &str, port: u16) -> Result<Option<ProxyCfg
     proxy_for(&ProxyEnv::from_process(), scheme, host, port)
 }
 
+/// h2 转发的收尾动作（从 `proxy_forward_impl` 里抽出来，复用连接重试落到 h2 时也用这一份）。
+async fn h2_forward(
+    conn: Box<dyn AsyncReadWrite + Unpin + Send>,
+    uri: &str,
+    headers: &[(String, String)],
+    method: &str,
+    body: &[u8],
+    dial_target: &str,
+) -> MasqResponse {
+    let bad = |msg: &str| {
+        crate::log_line(crate::LogLevel::Warning, &format!("hysteria masquerade proxy: {msg}"));
+        MasqResponse { status: 502, headers: vec![], body: b"502 Bad Gateway\n".to_vec() }
+    };
+    let h2 = match crate::http2::H2Conn::handshake(conn).await {
+        Ok(c) => c,
+        Err(e) => return bad(&format!("h2 handshake {dial_target}: {e}")),
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        h2.request(method, uri, headers, body),
+    )
+    .await
+    {
+        Ok(Ok((status, headers, body))) => MasqResponse { status, headers, body },
+        Ok(Err(e)) => bad(&format!("h2 request {dial_target}: {e}")),
+        Err(_) => bad(&format!("h2 request {dial_target}: timeout")),
+    }
+}
+
 async fn proxy_forward_impl(
     m: &crate::config::Masquerade,
     req: &ReqInfo,
@@ -1196,51 +1225,36 @@ async fn proxy_forward_impl(
     };
     let mut may_retry = was_reused && retryable;
 
-    if use_h2 {
-        let authority = if m.rewrite_host.unwrap_or(false) || req.host.is_empty() {
-            if port == 0 || port == 80 || port == 443 {
-                host.clone()
-            } else {
-                format!("{host}:{port}")
-            }
+    let h2_authority = if m.rewrite_host.unwrap_or(false) || req.host.is_empty() {
+        if port == 0 || port == 80 || port == 443 {
+            host.clone()
         } else {
-            req.host.clone()
-        };
-        let uri = format!("{scheme}://{authority}{target_path}");
-        let mut h2_headers: Vec<(String, String)> = Vec::new();
-        if m.x_forwarded.unwrap_or(false) {
-            h2_headers.push(("x-forwarded-for".to_string(), "127.0.0.1".to_string()));
-            if !req.host.is_empty() {
-                h2_headers.push(("x-forwarded-host".to_string(), req.host.clone()));
-            }
-            h2_headers.push(("x-forwarded-proto".to_string(), "https".to_string()));
+            format!("{host}:{port}")
         }
-        let named = conn_named_headers(&req.headers);
-        for (k, v) in &req.headers {
-            let lk = k.to_ascii_lowercase();
-            if hop_by_hop(&lk, &named)
-                || matches!(lk.as_str(), ":method" | ":path" | ":authority" | "hysteria-auth" | "hysteria-cc-rx" | "hysteria-padding")
-            {
-                continue;
-            }
-            h2_headers.push((k.clone(), v.clone()));
+    } else {
+        req.host.clone()
+    };
+    let h2_uri = format!("{scheme}://{h2_authority}{target_path}");
+    let mut h2_headers: Vec<(String, String)> = Vec::new();
+    if m.x_forwarded.unwrap_or(false) {
+        h2_headers.push(("x-forwarded-for".to_string(), "127.0.0.1".to_string()));
+        if !req.host.is_empty() {
+            h2_headers.push(("x-forwarded-host".to_string(), req.host.clone()));
         }
-        let h2 = match crate::http2::H2Conn::handshake(conn).await {
-            Ok(c) => c,
-            Err(e) => return bad(&format!("h2 handshake {dial_target}: {e}")),
-        };
-        let resp = match tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            h2.request(&req.method, &uri, &h2_headers, &req.body),
-        )
-        .await
+        h2_headers.push(("x-forwarded-proto".to_string(), "https".to_string()));
+    }
+    let named = conn_named_headers(&req.headers);
+    for (k, v) in &req.headers {
+        let lk = k.to_ascii_lowercase();
+        if hop_by_hop(&lk, &named)
+            || matches!(lk.as_str(), ":method" | ":path" | ":authority" | "hysteria-auth" | "hysteria-cc-rx" | "hysteria-padding")
         {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => return bad(&format!("h2 request {dial_target}: {e}")),
-            Err(_) => return bad(&format!("h2 request {dial_target}: timeout")),
-        };
-        let (status, headers, body) = resp;
-        return MasqResponse { status, headers, body };
+            continue;
+        }
+        h2_headers.push((k.clone(), v.clone()));
+    }
+    if use_h2 {
+        return h2_forward(conn, &h2_uri, &h2_headers, &req.method, &req.body, &dial_target).await;
     }
     let buf = head.into_bytes();
     let mut raw = Vec::new();
@@ -1264,6 +1278,10 @@ async fn proxy_forward_impl(
                 if may_retry {
                     may_retry = false;
                     match tokio::time::timeout(std::time::Duration::from_secs(5), dial()).await {
+                        Ok(Ok((c, true))) => {
+                            // 重试拿到的新连接协商成 h2：官方 `Transport` 也会照常用，直接走 h2。
+                            return h2_forward(c, &h2_uri, &h2_headers, &req.method, &req.body, &dial_target).await;
+                        }
                         Ok(Ok((c, false))) => {
                             conn = c;
                             continue;
@@ -1277,6 +1295,10 @@ async fn proxy_forward_impl(
                 if may_retry {
                     may_retry = false;
                     match tokio::time::timeout(std::time::Duration::from_secs(5), dial()).await {
+                        Ok(Ok((c, true))) => {
+                            // 重试拿到的新连接协商成 h2：官方 `Transport` 也会照常用，直接走 h2。
+                            return h2_forward(c, &h2_uri, &h2_headers, &req.method, &req.body, &dial_target).await;
+                        }
                         Ok(Ok((c, false))) => {
                             conn = c;
                             continue;
@@ -3330,6 +3352,76 @@ mod proxy_tests {
         assert_eq!(r.status, 200, "h2 upstream should answer 200");
         assert_eq!(r.body, b"h2-body".to_vec());
         assert!(r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "text/plain"));
+    }
+
+    /// 复用连接重试后协商成 h2：第 1 条（池里那条）是明文陈旧连接，服务端 TLS 握手失败即关；
+    /// 第 2 条重试握手成功并只接受 h2，正好走到 `h2_forward` 这条分支。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_forward_retry_lands_on_h2() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let provider = rustls::crypto::ring::default_provider();
+        let mut srv = rustls::ServerConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert.cert.der().to_vec())],
+                PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        srv.alpn_protocols = vec![b"h2".to_vec()];
+        let srv = Arc::new(srv);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let acc2 = accepts.clone();
+        tokio::spawn(async move {
+            // 第 1 条：池里的明文连接，TLS 握手必然失败 → 直接丢。
+            if let Ok((tcp, _)) = l.accept().await {
+                acc2.fetch_add(1, Ordering::SeqCst);
+                let _ = tokio_rustls::TlsAcceptor::from(srv.clone()).accept(tcp).await;
+            }
+            // 第 2 条：重试后的 TLS 连接，协商 h2 并应答。
+            let (tcp, _) = l.accept().await.unwrap();
+            acc2.fetch_add(1, Ordering::SeqCst);
+            let tls = tokio_rustls::TlsAcceptor::from(srv.clone()).accept(tcp).await.unwrap();
+            let mut conn = h2::server::handshake(tls).await.unwrap();
+            if let Some(Ok((req, mut respond))) = conn.accept().await {
+                assert_eq!(req.uri().path(), "/r2");
+                let mut body = req.into_body();
+                while body.data().await.is_some() {}
+                let resp = http::Response::builder().status(200).body(()).unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                send.send_data(bytes::Bytes::from_static(b"h2-retry"), true).unwrap();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while let Some(Ok(_)) = conn.accept().await {}
+                })
+                .await;
+            }
+        });
+
+        if let Ok(mut g) = h1_pool().lock() {
+            g.clear();
+        }
+        // 池里塞一条"看似活着"的明文连接（服务端还在 accept 队列里，1ms 探活能过）。
+        let stale = tokio::net::TcpStream::connect(addr).await.unwrap();
+        {
+            let mut g = h1_pool().lock().unwrap();
+            let key = format!("https|{}:{}|direct", addr.ip(), addr.port());
+            g.entry(key).or_default().push(PooledConn { conn: Box::new(stale), idle: std::time::Instant::now() });
+        }
+
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("proxy".into());
+        m.url = Some(format!("https://{addr}"));
+        m.insecure = Some(true);
+        m.rewrite_host = Some(true);
+        let r = proxy_forward_impl(&m, &proxy_req("/r2"), false, None).await;
+        assert_eq!(r.status, 200, "重试落到 h2 也要正常应答");
+        assert_eq!(r.body, b"h2-retry".to_vec());
+        assert_eq!(accepts.load(Ordering::SeqCst), 2, "应当只有两条连接");
     }
 
     /// HTTPS 上游（`insecure: true` 时跳过校验）：官方 `http.Transport` 走 TLS，rxray 用
