@@ -153,6 +153,10 @@ async fn send_to(inner: &Arc<dyn AsyncUdpSocket>, addr: SocketAddr, data: &[u8])
     }
 }
 
+/// 服务端共享的 STUN 应答通道：heartbeat 与 events 两侧都可能触发重新 discover，
+/// 官方两边各自 `getlocals`，这里用同一把锁串行化（见 KNOWN-DIFF #41）。
+type StunRx = Arc<tokio::sync::Mutex<mpsc::Receiver<([u8; stun::TRANSACTION_ID_SIZE], SocketAddr)>>>;
+
 /// 官方 `discover`：向所有 STUN 服务器发 Binding Request，按 txid 收集映射地址。
 async fn discover(
     inner: &Arc<dyn AsyncUdpSocket>,
@@ -489,7 +493,7 @@ struct LocalsCache {
 async fn get_locals(
     inner: &Arc<dyn AsyncUdpSocket>,
     ctrl: &Arc<Ctrl>,
-    stun_rx: &mut mpsc::Receiver<([u8; stun::TRANSACTION_ID_SIZE], SocketAddr)>,
+    stun_rx: &StunRx,
     cache: &Mutex<LocalsCache>,
     cfg: &RealmCfg,
     local_ip: IpAddr,
@@ -502,7 +506,8 @@ async fn get_locals(
     };
     if force || stale {
         let family = Family::from_ip_mode(&cfg.ip_mode);
-        let locals = discover(inner, ctrl, stun_rx, local_ip, &cfg.stun_servers, family).await;
+        let mut guard = stun_rx.lock().await;
+        let locals = discover(inner, ctrl, &mut guard, local_ip, &cfg.stun_servers, family).await;
         if !locals.is_empty() {
             c.value = locals;
             c.last = Some(Instant::now());
@@ -515,9 +520,10 @@ async fn server_run(
     cfg: &RealmCfg,
     inner: &Arc<dyn AsyncUdpSocket>,
     ctrl: &Arc<Ctrl>,
-    mut stun_rx: mpsc::Receiver<([u8; stun::TRANSACTION_ID_SIZE], SocketAddr)>,
+    stun_rx: mpsc::Receiver<([u8; stun::TRANSACTION_ID_SIZE], SocketAddr)>,
     local: SocketAddr,
 ) -> io::Result<()> {
+    let stun_rx: StunRx = Arc::new(tokio::sync::Mutex::new(stun_rx));
     let sig = SignalClient::new(cfg);
     let cache = Mutex::new(LocalsCache { value: Vec::new(), last: None });
     let mapper = start_port_mapping(cfg, local).await;
@@ -525,7 +531,7 @@ async fn server_run(
     let mut backoff = Duration::from_secs(1);
 
     loop {
-        let mut locals = get_locals(inner, ctrl, &mut stun_rx, &cache, cfg, local.ip(), false).await;
+        let mut locals = get_locals(inner, ctrl, &stun_rx, &cache, cfg, local.ip(), false).await;
         insert_mapped_addr(&mut locals, mapper.as_ref()).await;
         let reg = sig.register(&cfg.id, &stun::addr_port_strings(&locals)).await;
         let (sid, ttl) = match reg {
@@ -546,7 +552,15 @@ async fn server_run(
         // heartbeat 与 SSE 事件流并发；任一报“会话失效/丢失”就重注册。
         // 注意：`events_loop` 需要独占 `stun_rx` 与 `cache`，所以不 spawn、直接在
         // `select!` 里借用；heartbeat 不需要它们，可以独立 spawn。
-        let hb = tokio::spawn(heartbeat_loop(cfg.clone(), sid.clone(), ttl));
+        let hb = tokio::spawn(heartbeat_loop(
+            cfg.clone(),
+            sid.clone(),
+            ttl,
+            inner.clone(),
+            ctrl.clone(),
+            stun_rx.clone(),
+            local,
+        ));
         tokio::select! {
             _ = hb => {}
             _ = events_loop(
@@ -555,7 +569,7 @@ async fn server_run(
                 inner.clone(),
                 ctrl.clone(),
                 &cache,
-                &mut stun_rx,
+                &stun_rx,
                 local,
                 family,
             ) => {}
@@ -564,29 +578,67 @@ async fn server_run(
     }
 }
 
-// 说明：`discover` 需要独占 `stun_rx`，所以把「读 STUN 应答」集中在 events 侧；
-// heartbeat 只报「地址未变」的空请求，与官方的差异仅在于「地址变更上报的时延」
-// （记 KNOWN-DIFF #41）。
-async fn heartbeat_loop(cfg: RealmCfg, sid: String, mut ttl: i64) {
+/// 官方 `heartbeatLoop`：每个 tick 重新 `getlocals(false)`，**地址变化才随心跳上报**；
+/// 401/404 视为 session invalid 立即退出，其它错误累计到 ttl 才判 session lost。
+async fn heartbeat_loop(
+    cfg: RealmCfg,
+    sid: String,
+    mut ttl: i64,
+    inner: Arc<dyn AsyncUdpSocket>,
+    ctrl: Arc<Ctrl>,
+    stun_rx: StunRx,
+    local: SocketAddr,
+) {
     let sig = SignalClient::new(&cfg);
+    let cache = Mutex::new(LocalsCache { value: Vec::new(), last: None });
     let mut interval = if ttl > 0 {
         Duration::from_secs((ttl / 2).max(1) as u64)
     } else {
         HEARTBEAT_INTERVAL
     };
+    let mut cur: Vec<SocketAddr> =
+        get_locals(&inner, &ctrl, &stun_rx, &cache, &cfg, local.ip(), false).await;
+    let mut last_ok = Instant::now();
     loop {
         tokio::time::sleep(interval).await;
-        match sig.heartbeat(&cfg.id, &sid, None).await {
+        let new = get_locals(&inner, &ctrl, &stun_rx, &cache, &cfg, local.ip(), false).await;
+        let report = heartbeat_addresses(&new, &mut cur);
+        match sig.heartbeat(&cfg.id, &sid, report.as_deref()).await {
             Ok(v) => {
+                last_ok = Instant::now();
                 let new_ttl = v.get("ttl").and_then(|x| x.as_i64()).unwrap_or(0);
                 if new_ttl > 0 && new_ttl != ttl {
                     ttl = new_ttl;
                     interval = Duration::from_secs((ttl / 2).max(1) as u64);
                 }
             }
-            Err(_) => return,
+            Err(e) => {
+                let code = status_code(&e);
+                if matches!(code, Some(401) | Some(404)) {
+                    return;
+                }
+                if ttl > 0 && last_ok.elapsed() > Duration::from_secs(ttl as u64) {
+                    return;
+                }
+            }
         }
     }
+}
+
+/// 地址与上次不同才返回要上报的字符串列表（官方 `!slices.Equal(cur, new)`）。
+fn heartbeat_addresses(new: &[SocketAddr], cur: &mut Vec<SocketAddr>) -> Option<Vec<String>> {
+    if new == cur.as_slice() {
+        return None;
+    }
+    *cur = new.to_vec();
+    Some(stun::addr_port_strings(new))
+}
+
+/// 从 `realm server returned <code>: ...` 里取状态码。
+fn status_code(e: &io::Error) -> Option<u16> {
+    let t = e.to_string();
+    let rest = t.strip_prefix("realm server returned ")?;
+    rest.split(':').next()?.trim().parse().ok()
 }
 
 async fn events_loop(
@@ -595,7 +647,7 @@ async fn events_loop(
     inner: Arc<dyn AsyncUdpSocket>,
     ctrl: Arc<Ctrl>,
     cache: &Mutex<LocalsCache>,
-    stun_rx: &mut mpsc::Receiver<([u8; stun::TRANSACTION_ID_SIZE], SocketAddr)>,
+    stun_rx: &StunRx,
     local: SocketAddr,
     family: Family,
 ) {
@@ -699,6 +751,35 @@ mod tests {
             "stunServers": ["127.0.0.1:3478"]
         }));
         assert!(check_scheme(&cfg).is_ok());
+    }
+
+    #[test]
+    fn heartbeat_reports_only_on_change() {
+        let a: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:5001".parse().unwrap();
+        let mut cur: Vec<SocketAddr> = Vec::new();
+        // 首次 tick 发现地址即上报。
+        let first = heartbeat_addresses(&[a], &mut cur).unwrap();
+        assert_eq!(first, vec!["127.0.0.1:5000".to_string()]);
+        // 未变化则空请求。
+        assert!(heartbeat_addresses(&[a], &mut cur).is_none());
+        assert_eq!(cur, vec![a]);
+        // 变化后上报新集合，并更新基线。
+        let changed = heartbeat_addresses(&[a, b], &mut cur).unwrap();
+        assert_eq!(changed, vec!["127.0.0.1:5000".to_string(), "127.0.0.1:5001".to_string()]);
+        assert_eq!(cur, vec![a, b]);
+        // 回落为空集合也算变化（官方 slices.Equal 语义）。
+        assert_eq!(heartbeat_addresses(&[], &mut cur), Some(Vec::new()));
+    }
+
+    #[test]
+    fn heartbeat_status_code_from_io_error() {
+        let e = io::Error::other("realm server returned 401: unauthorized");
+        assert_eq!(status_code(&e), Some(401));
+        let e = io::Error::other("realm server returned 404: not found");
+        assert_eq!(status_code(&e), Some(404));
+        let e = io::Error::other("realm: connect refused");
+        assert_eq!(status_code(&e), None);
     }
 
     #[test]
