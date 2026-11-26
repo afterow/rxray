@@ -26,6 +26,9 @@ use crate::peer_verify::TlsClientPolicy;
 /// 官方 `pool4K`：单条应答体上限 4096。
 const MAX_BODY: usize = 4096;
 
+/// 官方 `http.Transport` 默认 `IdleConnTimeout`（90s）。
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// 一个 DoH resolver：把业务包 POST 到 `url`，把应答体交回客户端。
 /// 官方是「一条 `sendCh` + N 个 worker 抢」，这里等价地给每个 worker 一条队列并轮询投递。
 pub struct DohResolver {
@@ -123,9 +126,11 @@ impl DohResolver {
             let quic_params = quic_params.clone();
             tokio::spawn(async move {
                 if h3 {
-                    worker_loop_h3(uri, host, addr, policy, quic_params, retry_at, resp_tx, rx).await;
+                    worker_loop_h3(uri, host, addr, policy, quic_params, IDLE_TIMEOUT, retry_at, resp_tx, rx)
+                        .await;
                 } else {
-                    worker_loop(uri, host, addr, policy, plain, retry_at, resp_tx, rx).await;
+                    worker_loop(uri, host, addr, policy, plain, IDLE_TIMEOUT, retry_at, resp_tx, rx)
+                        .await;
                 }
             });
         }
@@ -163,6 +168,7 @@ async fn worker_loop(
     addr: SocketAddr,
     policy: TlsClientPolicy,
     plain: bool,
+    idle: Duration,
     retry_at: Arc<Mutex<Instant>>,
     resp: mpsc::UnboundedSender<Vec<u8>>,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
@@ -176,7 +182,21 @@ async fn worker_loop(
     let mut h1: Option<H1Conn> = None;
     // `http://` 官方只走 HTTP/1.1（明文没有 h2c 升级），直接进 h1 分支。
     let mut h1_mode = plain;
-    while let Some(p) = rx.recv().await {
+    loop {
+        // 官方 `http.Transport` 的连接池有 `IdleConnTimeout`（默认 90s）：空闲到点就关连接，
+        // 下一次查询重拨。这里在每个 worker 上等价实现（`KNOWN-DIFF #44`）。
+        let has_conn = h1.is_some() || session.is_some();
+        let p = tokio::select! {
+            p = rx.recv() => match p {
+                Some(p) => p,
+                None => return,
+            },
+            _ = tokio::time::sleep(idle), if has_conn => {
+                h1 = None;
+                session = None;
+                continue;
+            }
+        };
         if cooling(&retry_at) {
             // 官方 `cooldown` 期间直接 `continue`（查询被丢掉）。
             continue;
@@ -483,12 +503,24 @@ async fn worker_loop_h3(
     addr: SocketAddr,
     policy: TlsClientPolicy,
     quic: crate::config::QuicParams,
+    idle: Duration,
     retry_at: Arc<Mutex<Instant>>,
     resp: mpsc::UnboundedSender<Vec<u8>>,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
     let mut session: Option<(H3Send, quinn::Connection, quinn::Endpoint)> = None;
-    while let Some(p) = rx.recv().await {
+    loop {
+        let p = tokio::select! {
+            p = rx.recv() => match p {
+                Some(p) => p,
+                None => return,
+            },
+            _ = tokio::time::sleep(idle), if session.is_some() => {
+                // 官方 h3 传输同样受空闲回收约束：到点拆掉这条 QUIC 连接与 endpoint。
+                session = None;
+                continue;
+            }
+        };
         if cooling(&retry_at) {
             continue;
         }
@@ -1043,6 +1075,72 @@ mod tests {
         let d = doy - (153 * mp + 2) / 5 + 1;
         let m = if mp < 10 { mp + 3 } else { mp - 9 };
         (if m <= 2 { y + 1 } else { y }, m, d)
+    }
+
+    /// 空闲超时（官方 `IdleConnTimeout` 的等价）：空闲到点关连接，下一次查询必须重拨。
+    #[tokio::test]
+    async fn h1_idle_timeout_drops_and_redials() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let c2 = conns.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { return };
+                c2.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    loop {
+                        {
+                            let mut r = BufReader::new(&mut s);
+                            let mut line = String::new();
+                            loop {
+                                line.clear();
+                                if AsyncBufReadExt::read_line(&mut r, &mut line).await.is_err() {
+                                    return;
+                                }
+                                if line.trim().is_empty() {
+                                    break;
+                                }
+                            }
+                            if AsyncReadExt::read_exact(&mut r, &mut [0u8; 1]).await.is_err() {
+                                return;
+                            }
+                        }
+                        let resp = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                        if AsyncWriteExt::write_all(&mut s, resp).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let settings: crate::config::TlsSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        let policy = TlsClientPolicy::from_settings(&settings, Some("localhost")).unwrap();
+        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let uri: http::Uri = "http://localhost/dns-query".parse().unwrap();
+        let rt = Arc::new(Mutex::new(Instant::now()));
+        let h = tokio::spawn(worker_loop(
+            uri,
+            "localhost".to_string(),
+            addr,
+            policy,
+            true,
+            Duration::from_millis(120),
+            rt,
+            resp_tx,
+            rx,
+        ));
+        tx.send(b"x".to_vec()).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), resp_rx.recv()).await.unwrap().unwrap(), b"ok");
+        // 空闲超过 120ms → 连接被关。
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tx.send(b"x".to_vec()).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), resp_rx.recv()).await.unwrap().unwrap(), b"ok");
+        assert_eq!(conns.load(Ordering::SeqCst), 2, "idle 后应重拨一次");
+        h.abort();
     }
 
     /// h1.1 的 keep-alive：同一条连接上连发两个 DoH POST，服务端按 content-length 应答，
