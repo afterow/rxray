@@ -5284,6 +5284,9 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
                 .and_then(|fm| finalmask_udp::layers_from_chain(&fm.udp).ok())
                 .unwrap_or_default(),
             via,
+            filter: maskfilter::from_stream_settings(Some(ss), false)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                .map(std::sync::Arc::new),
         };
         let ob = hysteria::HysteriaOutbound::new(cfg)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria outbound: {e}")))?;

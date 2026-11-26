@@ -143,11 +143,15 @@ fn parse_list(
 /// 官方支持任意多条 mask 串联，本批只支持 `filter`，因此同一方向出现多条 `filter`
 /// 由配置校验直接拒绝（见 `main.rs::validate_finalmask`）。
 pub fn from_inbound(inbound: &crate::config::Inbound, tcp: bool) -> Result<Option<MaskFilter>, String> {
-    let Some(fm) = inbound
-        .stream_settings
-        .as_ref()
-        .and_then(|s| s.finalmask.as_ref())
-    else {
+    from_stream_settings(inbound.stream_settings.as_ref(), tcp)
+}
+
+/// 同一套规则，但只看 `streamSettings`（出站侧也用同一份配置结构）。
+pub fn from_stream_settings(
+    ss: Option<&crate::config::StreamSettings>,
+    tcp: bool,
+) -> Result<Option<MaskFilter>, String> {
+    let Some(fm) = ss.and_then(|s| s.finalmask.as_ref()) else {
         return Ok(None);
     };
     let entries: Vec<&crate::config::MaskEntry> = if tcp { fm.tcp.iter().collect() } else { fm.udp.iter().collect() };
