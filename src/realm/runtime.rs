@@ -562,7 +562,11 @@ async fn server_run(
             local,
         ));
         tokio::select! {
-            _ = hb => {}
+            res = hb => {
+                if let Ok(reason) = res {
+                    eprintln!("rxray: [realm] session {} end: {reason}", sid);
+                }
+            }
             _ = events_loop(
                 cfg,
                 &sid,
@@ -588,7 +592,7 @@ async fn heartbeat_loop(
     ctrl: Arc<Ctrl>,
     stun_rx: StunRx,
     local: SocketAddr,
-) {
+) -> &'static str {
     let sig = SignalClient::new(&cfg);
     let cache = Mutex::new(LocalsCache { value: Vec::new(), last: None });
     let mut interval = if ttl > 0 {
@@ -615,10 +619,10 @@ async fn heartbeat_loop(
             Err(e) => {
                 let code = status_code(&e);
                 if matches!(code, Some(401) | Some(404)) {
-                    return;
+                    return "session invalid";
                 }
                 if ttl > 0 && last_ok.elapsed() > Duration::from_secs(ttl as u64) {
-                    return;
+                    return "session lost";
                 }
             }
         }
@@ -751,6 +755,87 @@ mod tests {
             "stunServers": ["127.0.0.1:3478"]
         }));
         assert!(check_scheme(&cfg).is_ok());
+    }
+
+    /// 起一个最小的 STUN 应答器（Binding Request → XOR-MAPPED 127.0.0.1:45678），
+    /// 返回端口与请求计数，用来验证 `get_locals` 的 10s 缓存语义与官方一致。
+    async fn spawn_stun_mock() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        const MAGIC: u32 = 0x2112_A442;
+        const BINDING_SUCCESS: u16 = 0x0101;
+        const ATTR_XOR: u16 = 0x0020;
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = count.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            while let Ok((n, from)) = sock.recv_from(&mut buf).await {
+                if n < 20 {
+                    continue;
+                }
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut body = Vec::new();
+                body.extend_from_slice(&ATTR_XOR.to_be_bytes());
+                body.extend_from_slice(&8u16.to_be_bytes());
+                body.extend_from_slice(&[0u8, 0x01]);
+                let port: u16 = 45678;
+                body.extend_from_slice(&(port ^ ((MAGIC >> 16) as u16)).to_be_bytes());
+                let ip: [u8; 4] = [127, 0, 0, 1];
+                body.extend_from_slice(&[
+                    ip[0] ^ (MAGIC >> 24) as u8,
+                    ip[1] ^ (MAGIC >> 16) as u8,
+                    ip[2] ^ (MAGIC >> 8) as u8,
+                    ip[3] ^ MAGIC as u8,
+                ]);
+                let mut out = Vec::new();
+                out.extend_from_slice(&BINDING_SUCCESS.to_be_bytes());
+                out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                out.extend_from_slice(&MAGIC.to_be_bytes());
+                out.extend_from_slice(&buf[8..20]);
+                out.extend_from_slice(&body);
+                let _ = sock.send_to(&out, from).await;
+            }
+        });
+        (addr, count)
+    }
+
+    #[test]
+    fn get_locals_reuses_cache_within_ttl() {
+        use crate::finalmask_udp::PlainUdpSocket;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (stun_addr, count) = spawn_stun_mock().await;
+            let inner: Arc<dyn AsyncUdpSocket> =
+                PlainUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let (ctrl, stun_rx, _data_rx) = Ctrl::new();
+            let rx = Arc::new(tokio::sync::Mutex::new(stun_rx));
+            tokio::spawn(reader_loop(inner.clone(), ctrl.clone()));
+            let cfg = cfg_json(serde_json::json!({
+                "url": "realm://tok@127.0.0.1:9000/myid",
+                "stunServers": [format!("127.0.0.1:{}", stun_addr.port())]
+            }));
+            let cache = Mutex::new(LocalsCache { value: Vec::new(), last: None });
+            let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let locals = get_locals(&inner, &ctrl, &rx, &cache, &cfg, local.ip(), false).await;
+            assert_eq!(locals, vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]);
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // TTL 内直接复用缓存，不再发 STUN。
+            let locals = get_locals(&inner, &ctrl, &rx, &cache, &cfg, local.ip(), false).await;
+            assert_eq!(locals, vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]);
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            // 把 last 拨到 TTL 之外，触发重新 discover（官方 getlocals 同样逻辑）。
+            cache.lock().await.last = Some(Instant::now() - STUN_CACHE_TTL - Duration::from_secs(1));
+            let locals = get_locals(&inner, &ctrl, &rx, &cache, &cfg, local.ip(), false).await;
+            assert_eq!(locals, vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]);
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+            // force=true 无视 TTL。
+            let locals = get_locals(&inner, &ctrl, &rx, &cache, &cfg, local.ip(), true).await;
+            assert_eq!(locals, vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]);
+            assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        });
     }
 
     #[test]
