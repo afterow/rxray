@@ -52,13 +52,15 @@ pub struct TlsClientPolicy {
     pub vcn: Vec<String>,
     /// 用于「pin 到 CA 但没有 vcn」时需要校验的服务名。
     pub server_name: String,
-    /// 系统根证书池：pcs/vcn 都没配时按官方 `tlsConfig.GetTLSConfig()`（系统根）验链。
-    /// 只由 `with_system_roots*` 显式装填，默认 `None` 保持既有「不校验」路径不变。
+    /// 系统根证书池：官方 `TLSConfig.Build` 的 `RootCAs` 始终是系统根，pcs/vcn 都为空时
+    /// 用它走标准校验，vcn 没 pin 时拿它当 CAs。`with_system_roots*` 供测试注入。
     pub system_roots: Option<RootCertStore>,
 }
 
 impl TlsClientPolicy {
-    /// 官方 `TLSConfig.Build`：allowInsecure 直接拒绝，pcs/vcn 按逗号拆分并 trim。
+    /// 官方 `TLSConfig.Build`：allowInsecure 直接拒绝，pcs/vcn 按逗号拆分并 trim；
+    /// 两者都没配时走官方默认路径 —— `InsecureSkipVerify=false` + 系统根验链（这里装
+    /// `system_roots`，调用方据此装 verifier）。
     /// 返回的错误串已带包前缀（`common/errors:` / `infra/conf:` / `encoding/hex:`）。
     pub fn from_settings(
         ts: &crate::config::TlsSettings,
@@ -98,7 +100,10 @@ impl TlsClientPolicy {
             .map(|s| s.to_string())
             .or_else(|| ts.server_name.clone())
             .unwrap_or_default();
-        Ok(Self { pcs, vcn, server_name, system_roots: None })
+        // 官方 `config.go` 的 `RootCAs` 始终装系统根：pcs/vcn 都为空时走标准校验，
+        // vcn 没有 pin 时也拿它当 CAs 验链。
+        let system_roots = Some(system_roots());
+        Ok(Self { pcs, vcn, server_name, system_roots })
     }
 
     /// 没有任何校验手段（pcs / vcn / 系统根都没有）。调用方据此决定是否装 verifier。
@@ -232,7 +237,11 @@ impl ServerCertVerifier for PeerVerifier {
         }
 
         if !self.vcn.is_empty() {
-            let roots = pinned_ca.clone().unwrap_or_else(RootCertStore::empty);
+            // 官方 `config.go`：`CAs := r.RootCAs`（系统根），只有 pcs 命中链上证书时才换成 pinned 池。
+            let roots = pinned_ca
+                .clone()
+                .or_else(|| self.system_roots.clone())
+                .unwrap_or_else(RootCertStore::empty);
             if let Some(v) = self.webpki(roots) {
                 for name in &self.vcn {
                     let Ok(dns) = ServerName::try_from(name.as_str()) else {
@@ -394,6 +403,74 @@ mod tests {
 
     /// 系统根验链：同一条 CA 签出的叶证书应放行；换成无关 CA 必须拒绝。
     /// 用 rcgen 现造 CA + 叶证书，根池直接构造，不读系统文件。
+    #[test]
+    fn vcn_without_pin_uses_system_roots() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa};
+        use rustls::client::danger::ServerCertVerifier as _;
+
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_p = CertificateParams::new(vec![]).unwrap();
+        ca_p.distinguished_name.push(DnType::CommonName, "rxray-vcn-ca");
+        ca_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_p.self_signed(&ca_key).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &ca, &ca_key)
+            .unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let mut pol = TlsClientPolicy::with_system_roots_from("localhost", roots);
+        pol.vcn = vec!["localhost".to_string()];
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let name = ServerName::try_from("localhost").unwrap();
+        let leaf_der = leaf.der().clone();
+        let certs = [leaf_der.clone()];
+        pol.verifier(provider.clone())
+            .verify_server_cert(&leaf_der, &[], &name, &[], UnixTime::now())
+            .expect("vcn 无 pin 时应按系统根验链");
+
+        // 无关 CA：即便 vcn 名字对，也必须报「against root CAs and verifyPeerCertByName」。
+        let mut other_roots = RootCertStore::empty();
+        let other_key = rcgen::KeyPair::generate().unwrap();
+        other_roots.add(
+            CertificateParams::new(vec![])
+                .unwrap()
+                .self_signed(&other_key)
+                .unwrap()
+                .der()
+                .clone(),
+        )
+        .unwrap();
+        let pol = TlsClientPolicy::with_system_roots_from("localhost", other_roots);
+        let mut pol = pol;
+        pol.vcn = vec!["localhost".to_string()];
+        let err = pol
+            .verifier(provider)
+            .verify_server_cert(&certs[0], &[], &name, &[], UnixTime::now())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("against root CAs and verifyPeerCertByName"), "{err}");
+    }
+
+    #[test]
+    fn default_settings_get_system_roots() {
+        let p = TlsClientPolicy::from_settings(&ts(r#"{"serverName":"example.com"}"#), None).unwrap();
+        assert!(!p.is_empty(), "未配 pcs/vcn 时必须装系统根校验，而不是放行");
+        assert!(p.system_roots.is_some());
+        assert_eq!(p.server_name, "example.com");
+
+        // 配了 pcs 就走 pin 路径，不再叠加系统根（官方同：InsecureSkipVerify=true + 自定义校验）。
+        let p = TlsClientPolicy::from_settings(
+            &ts(r#"{"pinnedPeerCertSha256":"3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"}"#),
+            Some("localhost"),
+        )
+        .unwrap();
+        assert!(p.system_roots.is_some(), "官方 RootCAs 始终装系统根，pcs 只是额外覆盖");
+        assert!(!p.is_empty());
+    }
+
     #[test]
     fn system_roots_verify_chain_and_reject_unknown_ca() {
         use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
