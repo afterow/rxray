@@ -3633,14 +3633,21 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                                 local: c.local_addr().ok(),
                                 remote: c.peer_addr().ok(),
                             };
-                            match tls13_server::accept_with_addrs(c, &params, addrs).await {
-                                Ok(tls13_server::Accepted::Proxy(stream)) => {
-                                    if let Err(e) = masque_h2_server::serve(stream, settings, pool).await {
-                                        eprintln!("rxray: masque/h2: {e}");
-                                    }
-                                }
-                                Ok(tls13_server::Accepted::Fallback) => {}
-                                Err(e) => eprintln!("rxray: masque tls accept: {e}"),
+                            // 官方 `hub.go:206`：TLS 握手有 10s 上限，超时直接断开。
+                            let accepted = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                tls13_server::accept_with_addrs(c, &params, addrs),
+                            )
+                            .await;
+                            match accepted {
+                              Ok(Ok(tls13_server::Accepted::Proxy(stream))) => {
+                                  if let Err(e) = masque_h2_server::serve(stream, settings, pool).await {
+                                      eprintln!("rxray: masque/h2: {e}");
+                                  }
+                              }
+                              Ok(Ok(tls13_server::Accepted::Fallback)) => {}
+                              Ok(Err(e)) => eprintln!("rxray: masque tls accept: {e}"),
+                              Err(_) => eprintln!("rxray: masque tls handshake timed out (10s)"),
                             }
                         });
                     }
