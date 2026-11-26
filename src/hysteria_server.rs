@@ -803,7 +803,40 @@ async fn proxy_forward_impl(
     } else {
         target_path.clone()
     };
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", req.method, request_target, host_header);
+    // 连接池键：目标 + 代理（同一目标走不同代理不能混用连接）。
+    let pool_key = format!(
+        "{scheme}|{host}:{port}|{}",
+        match &proxy {
+            Some(p) => format!("{}://{}:{}", p.scheme, p.host, p.port),
+            None => "direct".to_string(),
+        }
+    );
+    // 先尝试复用池里的 h1.1 连接（Go `http.Transport` 的 idle 池）；池里的连接都探活过。
+    let mut reuse: Option<Box<dyn AsyncReadWrite + Unpin + Send>> = None;
+    let mut leftovers: Vec<PooledConn> = Vec::new();
+    if !matches!(dest, ProxyDest::Unix { .. }) {
+        let candidates = {
+            let mut g = match h1_pool().lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.remove(&pool_key).unwrap_or_default()
+        };
+        for c in candidates {
+            if c.idle.elapsed() >= H1_POOL_IDLE {
+                continue;
+            }
+            let mut c = c;
+            if h1_conn_alive(&mut *c.conn).await {
+                if reuse.is_none() {
+                    reuse = Some(c.conn);
+                } else {
+                    leftovers.push(PooledConn { conn: c.conn, idle: c.idle });
+                }
+            }
+        }
+    }
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n", req.method, request_target, host_header);
     if let Some(p) = &proxy {
         if let Some(auth) = &p.auth {
             head.push_str(&format!("Proxy-Authorization: Basic {}\r\n", base64_std(auth.as_bytes())));
@@ -908,10 +941,13 @@ async fn proxy_forward_impl(
             }
         }
     };
-    let (mut conn, use_h2) = match tokio::time::timeout(std::time::Duration::from_secs(5), dial).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => return bad(&format!("dial {dial_target}: {e}")),
-        Err(_) => return bad(&format!("dial {dial_target}: timeout")),
+    let (mut conn, use_h2) = match reuse {
+        Some(c) => (c, false),
+        None => match tokio::time::timeout(std::time::Duration::from_secs(5), dial).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return bad(&format!("dial {dial_target}: {e}")),
+            Err(_) => return bad(&format!("dial {dial_target}: timeout")),
+        },
     };
 
     if use_h2 {
@@ -961,11 +997,28 @@ async fn proxy_forward_impl(
         return bad("write request body");
     }
     let mut raw = Vec::new();
-    let read = tokio::time::timeout(std::time::Duration::from_secs(10), conn.read_to_end(&mut raw)).await;
-    match read {
-        Ok(Ok(_)) => {}
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        h1_read_response(&mut *conn, &mut raw),
+    )
+    .await;
+    let keep_alive = match read {
+        Ok(Ok(keep)) => keep,
         Ok(Err(e)) => return bad(&format!("read response: {e}")),
         Err(_) => return bad("read response: timeout"),
+    };
+    // 响应读完就能确定连接是否可复用：放回池（Go `MaxIdleConnsPerHost=2`）。
+    if keep_alive {
+        let mut g = match h1_pool().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let entry = g.entry(pool_key.clone()).or_default();
+        entry.push(PooledConn { conn, idle: std::time::Instant::now() });
+        entry.extend(leftovers.drain(..));
+        if entry.len() > H1_POOL_MAX_PER_KEY {
+            entry.truncate(H1_POOL_MAX_PER_KEY);
+        }
     }
     let Some((head_raw, body_raw)) = split_http_response(&raw) else {
         return bad("malformed response");
@@ -1033,6 +1086,155 @@ fn dechunk(raw: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// 上游 h1.1 连接（Go `http.Transport` 的 idle 连接池对应物）。
+struct PooledConn {
+    conn: Box<dyn AsyncReadWrite + Unpin + Send>,
+    idle: std::time::Instant,
+}
+
+fn h1_pool() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<PooledConn>>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<PooledConn>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Go `DefaultTransport` 的 `IdleConnTimeout` = 90s，`MaxIdleConnsPerHost` = 2。
+const H1_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(90);
+const H1_POOL_MAX_PER_KEY: usize = 2;
+
+/// 复用前探活：可读即刻返回说明连接已关（或收到不该有的数据），一律丢弃。
+async fn h1_conn_alive(conn: &mut (dyn AsyncReadWrite + Unpin + Send)) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 1];
+    match tokio::time::timeout(std::time::Duration::from_millis(1), conn.read(&mut buf)).await {
+        Err(_) => true,           // 1ms 内没有可读数据 = 连接还活着
+        Ok(Ok(0)) | Ok(Err(_)) => false,
+        Ok(Ok(_)) => false,       // 有污数据，不能复用
+    }
+}
+
+/// 读一行（含 `\n`）追加到 `raw`。
+async fn h1_read_line(
+    conn: &mut (dyn AsyncReadWrite + Unpin + Send),
+    raw: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    loop {
+        if raw.len() > cap {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "header too large"));
+        }
+        let mut b = [0u8; 1];
+        let n = conn.read(&mut b).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+        }
+        raw.push(b[0]);
+        if b[0] == b'\n' {
+            return Ok(());
+        }
+    }
+}
+
+/// 读完整响应（头 + 按 `Content-Length` / chunked 定界的体）。返回 `(raw, keep_alive)`。
+/// 无定界信息（既无 CL 也不 chunked）时读到 EOF，并且不可复用连接。
+async fn h1_read_response(
+    conn: &mut (dyn AsyncReadWrite + Unpin + Send),
+    raw: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    use tokio::io::AsyncReadExt;
+    const CAP: usize = 64 * 1024;
+    // 头：读到空行为止。
+    loop {
+        h1_read_line(conn, raw, 16 * 1024).await?;
+        if raw.ends_with(b"\r\n\r\n") || raw.ends_with(b"\n\n") {
+            break;
+        }
+    }
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut conn_close = false;
+    for line in raw.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(pos) = line.iter().position(|b| *b == b':') {
+            let k = String::from_utf8_lossy(&line[..pos]).trim().to_ascii_lowercase();
+            let v = String::from_utf8_lossy(&line[pos + 1..]).trim().to_string();
+            match k.as_str() {
+                "content-length" => content_length = v.parse::<usize>().ok(),
+                "transfer-encoding" if v.to_ascii_lowercase().contains("chunked") => chunked = true,
+                "connection" if v.eq_ignore_ascii_case("close") => conn_close = true,
+                _ => {}
+            }
+        }
+    }
+    if chunked {
+        loop {
+            let mark = raw.len();
+            h1_read_line(conn, raw, CAP).await?;
+            let line = &raw[mark..];
+            let size_str = String::from_utf8_lossy(line);
+            let size_str = size_str.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_str, 16).unwrap_or(usize::MAX);
+            if size == usize::MAX {
+                return Ok(false);
+            }
+            if size == 0 {
+                // trailer 直到空行
+                loop {
+                    let m = raw.len();
+                    h1_read_line(conn, raw, CAP).await?;
+                    let l = &raw[m..];
+                    if l == b"\r\n" || l == b"\n" {
+                        break;
+                    }
+                }
+                return Ok(!conn_close);
+            }
+            let mut left = size;
+            while left > 0 {
+                let mut buf = vec![0u8; left.min(64 * 1024)];
+                let n = conn.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                raw.extend_from_slice(&buf[..n]);
+                left -= n;
+            }
+            // 块尾 CRLF
+            let mut crlf = [0u8; 2];
+            let mut got = 0;
+            while got < 2 {
+                let n = conn.read(&mut crlf[got..]).await?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                got += n;
+            }
+        }
+    }
+    if let Some(n) = content_length {
+        let mut left = n;
+        while left > 0 {
+            let mut buf = vec![0u8; left.min(64 * 1024)];
+            let got = conn.read(&mut buf).await?;
+            if got == 0 {
+                return Ok(false);
+            }
+            raw.extend_from_slice(&buf[..got]);
+            left -= got;
+        }
+        return Ok(!conn_close);
+    }
+    // 无定界：读到 EOF（Go 也把这种响应视为不可复用）。
+    let mut buf = Vec::new();
+    let _ = conn.read_to_end(&mut buf).await?;
+    raw.extend_from_slice(&buf);
+    Ok(false)
 }
 
 trait AsyncReadWrite: tokio::io::AsyncRead + tokio::io::AsyncWrite {}
@@ -2372,6 +2574,67 @@ mod proxy_tests {
         assert_eq!(resp.status, 200, "隧道内 h2 应回 200");
         assert_eq!(resp.body, b"tunnel-h2".to_vec());
         handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_forward_h1_keepalive_pool_reuse() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // 假上游：计 accept 次数；每条连接上可连续应答多个请求（Content-Length 定界）。
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
+        let (a, sv) = (accepts.clone(), served.clone());
+        tokio::spawn(async move {
+            while sv.load(Ordering::SeqCst) < 2 {
+                let Ok((mut tcp, _)) = l.accept().await else { return };
+                a.fetch_add(1, Ordering::SeqCst);
+                let sv = sv.clone();
+                tokio::spawn(async move {
+                    while sv.load(Ordering::SeqCst) < 2 {
+                        let mut head = Vec::new();
+                        loop {
+                            let mut b = [0u8; 1];
+                            let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut b).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            head.push(b[0]);
+                            if head.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        sv.fetch_add(1, Ordering::SeqCst);
+                        if tokio::io::AsyncWriteExt::write_all(
+                            &mut tcp,
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                });
+            }
+        });
+        // 清掉可能残留的池，保证本用例从零开始。
+        if let Ok(mut g) = h1_pool().lock() {
+            g.clear();
+        }
+
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("proxy".into());
+        m.url = Some(format!("http://{addr}"));
+        let r1 = proxy_forward_impl(&m, &proxy_req("/a"), false, None).await;
+        assert_eq!(r1.status, 200);
+        assert_eq!(r1.body, b"ok".to_vec());
+        let r2 = proxy_forward_impl(&m, &proxy_req("/b"), false, None).await;
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.body, b"ok".to_vec());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "两次请求应复用同一条 TCP 连接");
     }
 
     #[tokio::test(flavor = "multi_thread")]
