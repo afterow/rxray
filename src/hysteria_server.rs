@@ -1014,7 +1014,7 @@ async fn proxy_forward_impl(
     };
     // 官方用 `http.DefaultTransport`（`ForceAttemptHTTP2: true`），https 上游会协商 h2；
     // 这里同样提 `h2` + `http/1.1`，按服务端选中的协议分流（KNOWN-DIFF #45 的前半段）。
-    let dial = async {
+    let dial = || async {
         // 有代理时：http 目标直写代理（绝对 URI），https 目标先 CONNECT 再在隧道上做 TLS。
         if let Some(p) = &proxy {
             let tcp = tokio::net::TcpStream::connect((p.host.as_str(), p.port)).await?;
@@ -1109,14 +1109,18 @@ async fn proxy_forward_impl(
             }
         }
     };
+    // Go `Transport` 对幂等请求会在复用连接失败时重试一次。
+    let retryable = matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD") && req.body.is_empty();
+    let was_reused = reuse.is_some();
     let (mut conn, use_h2) = match reuse {
         Some(c) => (c, false),
-        None => match tokio::time::timeout(std::time::Duration::from_secs(5), dial).await {
+        None => match tokio::time::timeout(std::time::Duration::from_secs(5), dial()).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => return bad(&format!("dial {dial_target}: {e}")),
             Err(_) => return bad(&format!("dial {dial_target}: timeout")),
         },
     };
+    let mut may_retry = was_reused && retryable;
 
     if use_h2 {
         let authority = if m.rewrite_host.unwrap_or(false) || req.host.is_empty() {
@@ -1158,23 +1162,51 @@ async fn proxy_forward_impl(
         return MasqResponse { status, headers, body };
     }
     let buf = head.into_bytes();
-    if conn.write_all(&buf).await.is_err() {
-        return bad("write request");
-    }
-    if !req.body.is_empty() && conn.write_all(&req.body).await.is_err() {
-        return bad("write request body");
-    }
     let mut raw = Vec::new();
-    let read = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        h1_read_response(&mut *conn, &mut raw),
-    )
-    .await;
-    let keep_alive = match read {
-        Ok(Ok(keep)) => keep,
-        Ok(Err(e)) => return bad(&format!("read response: {e}")),
-        Err(_) => return bad("read response: timeout"),
-    };
+    let mut keep_alive = false;
+    loop {
+        raw.clear();
+        let body = &req.body;
+        let attempt = async {
+            conn.write_all(&buf).await?;
+            if !body.is_empty() {
+                conn.write_all(body).await?;
+            }
+            h1_read_response(&mut *conn, &mut raw).await
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(10), attempt).await {
+            Ok(Ok(k)) => {
+                keep_alive = k;
+                break;
+            }
+            Ok(Err(e)) => {
+                if may_retry {
+                    may_retry = false;
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), dial()).await {
+                        Ok(Ok((c, false))) => {
+                            conn = c;
+                            continue;
+                        }
+                        _ => return bad(&format!("retry dial {dial_target}: failed")),
+                    }
+                }
+                return bad(&format!("h1 exchange: {e}"));
+            }
+            Err(_) => {
+                if may_retry {
+                    may_retry = false;
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), dial()).await {
+                        Ok(Ok((c, false))) => {
+                            conn = c;
+                            continue;
+                        }
+                        _ => return bad(&format!("retry dial {dial_target}: failed")),
+                    }
+                }
+                return bad("read response: timeout");
+            }
+        }
+    }
     // 响应读完就能确定连接是否可复用：放回池（Go `MaxIdleConnsPerHost=2`）。
     if keep_alive {
         let mut g = match h1_pool().lock() {
@@ -2987,6 +3019,64 @@ mod proxy_tests {
         assert!(proxy_for(&ProxyEnv::default(), "http", "example.com", 80).is_none());
         // 大小写两套变量：ProxyEnv::from_process() 自己兜底，这里只校验 no_proxy 的空白容忍。
         assert!(proxy_for(&ProxyEnv { http: "".into(), https: "".into(), no_proxy: "  ".into() }, "http", "a.com", 80).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_forward_retries_once_on_stale_pooled_conn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            // 第 1 条连接：读完请求就关（模拟被上游回收的陈旧连接）。
+            let (mut stale, _) = l.accept().await.unwrap();
+            let mut buf = Vec::new();
+            loop {
+                let mut b = [0u8; 1];
+                let n = stale.read(&mut b).await.unwrap_or(0);
+                if n == 0 { break; }
+                buf.push(b[0]);
+                if buf.ends_with(b"\r\n\r\n") { break; }
+            }
+            drop(stale);
+            // 第 2 条连接：正常应答。
+            let (mut ok, _) = l.accept().await.unwrap();
+            let mut buf = Vec::new();
+            loop {
+                let mut b = [0u8; 1];
+                let n = ok.read(&mut b).await.unwrap_or(0);
+                if n == 0 { break; }
+                buf.push(b[0]);
+                if buf.ends_with(b"\r\n\r\n") { break; }
+            }
+            tokio::io::AsyncWriteExt::write_all(
+                &mut ok,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nretry-ok",
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        });
+
+        // 预置一条"看似活着"的陈旧连接到池里（服务端还没关，1ms 探活能过）。
+        if let Ok(mut g) = h1_pool().lock() {
+            g.clear();
+        }
+        let stale = tokio::net::TcpStream::connect(addr).await.unwrap();
+        {
+            let mut g = h1_pool().lock().unwrap();
+            let key = format!("http|{}:{}|direct", addr.ip(), addr.port());
+            g.entry(key).or_default().push(PooledConn {
+                conn: Box::new(stale),
+                idle: std::time::Instant::now(),
+            });
+        }
+
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("proxy".into());
+        m.url = Some(format!("http://{addr}"));
+        let r = proxy_forward_impl(&m, &proxy_req("/r"), false, None).await;
+        assert_eq!(r.status, 200, "复用失败后应重试一次");
+        assert_eq!(r.body, b"retry-ok".to_vec());
     }
 
     #[tokio::test(flavor = "multi_thread")]
