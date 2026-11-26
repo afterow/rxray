@@ -297,12 +297,19 @@ impl MasqueH2 {
     /// capsule，IP 包走 QUIC DATAGRAM。对齐官方 `dialer.go` 的 h3 分支。
     pub async fn dial_h3(s: &MasqueClientSettings) -> io::Result<Self> {
         let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
+        // 官方 h3：`quicParams.keepAlivePeriod` → `config.keepAlivePeriod()` → quic-go 缺省 10s；
+        // 显式 0 也回落 10s，负数表示关闭。
+        let h3_keep = match s.keep_alive_raw {
+            None | Some(0) => Some(std::time::Duration::from_secs(10)),
+            Some(v) if v > 0 => Some(std::time::Duration::from_secs(v as u64)),
+            Some(_) => None,
+        };
         let cfg = crate::http3::masque_client_config(
             s.pin,
             &s.policy,
             &sni,
             s.allow_self_signed,
-            s.keep_alive,
+            h3_keep,
         )?;
         let dest: std::net::SocketAddr = match format!("{}:{}", s.address, s.port).parse() {
             Ok(a) => a,
@@ -349,20 +356,7 @@ impl MasqueH2 {
             .await
             .map_err(|e| io::Error::other(format!("masque/h3: request stream: {e}")))?;
         let authority = s.host.clone().unwrap_or_else(|| s.address.clone());
-        let mut fields = vec![
-            crate::h3_qpack::HeaderField::new(":method", b"CONNECT".to_vec()),
-            crate::h3_qpack::HeaderField::new(":protocol", b"connect-ip".to_vec()),
-            crate::h3_qpack::HeaderField::new(":scheme", b"https".to_vec()),
-            crate::h3_qpack::HeaderField::new(":path", s.path.as_bytes().to_vec()),
-            crate::h3_qpack::HeaderField::new(":authority", authority.as_bytes().to_vec()),
-            crate::h3_qpack::HeaderField::new("capsule-protocol", b"?1".to_vec()),
-            crate::h3_qpack::HeaderField::new("user-agent", b"Go-http-client/3.0".to_vec()),
-        ];
-        for (k, v) in &s.headers {
-            if !k.starts_with(':') {
-                fields.push(crate::h3_qpack::HeaderField::new(k.as_str(), v.as_bytes().to_vec()));
-            }
-        }
+        let fields = h3_request_fields(s, &authority);
         let mut block = Vec::new();
         crate::h3_qpack::encode_stateless(&mut block, &fields)
             .map_err(|e| io::Error::other(format!("masque/h3: qpack: {e:?}")))?;
@@ -1369,6 +1363,33 @@ mod tests {
     }
 }
 
+
+/// extended CONNECT 的请求头：`:path`/`:scheme`/`:authority` 三者 quic-go 服务端都要求非空，
+/// 额外头一律转小写（官方 h2 分支同样 `strings.ToLower`，大写字段名会被判 MESSAGE_ERROR）。
+fn h3_request_fields(
+    s: &MasqueClientSettings,
+    authority: &str,
+) -> Vec<crate::h3_qpack::HeaderField> {
+    let mut fields = vec![
+        crate::h3_qpack::HeaderField::new(":method", b"CONNECT".to_vec()),
+        crate::h3_qpack::HeaderField::new(":authority", authority.as_bytes().to_vec()),
+        crate::h3_qpack::HeaderField::new(":path", s.path.as_bytes().to_vec()),
+        crate::h3_qpack::HeaderField::new(":scheme", b"https".to_vec()),
+        crate::h3_qpack::HeaderField::new(":protocol", b"connect-ip".to_vec()),
+        crate::h3_qpack::HeaderField::new("capsule-protocol", b"?1".to_vec()),
+        crate::h3_qpack::HeaderField::new("user-agent", b"Go-http-client/3.0".to_vec()),
+    ];
+    for (k, v) in &s.headers {
+        if !k.starts_with(':') {
+            fields.push(crate::h3_qpack::HeaderField::new(
+                k.to_ascii_lowercase(),
+                v.as_bytes().to_vec(),
+            ));
+        }
+    }
+    fields
+}
+
 const STREAM_TYPE_CONTROL: u64 = 0x0;
 const FRAME_DATA: u64 = 0x0;
 const FRAME_HEADERS: u64 = 0x1;
@@ -1542,6 +1563,21 @@ mod h3_client_tests {
         assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 41000, "回程目的端口应是我们");
         let body = &reply[28..];
         assert_eq!(body, b"echo:hi-out-h3");
+    }
+
+    /// h3 请求头：三个必需伪头齐全，额外头全部小写（大写会被 quic-go 判 H3_MESSAGE_ERROR）。
+    #[test]
+    fn h3_request_fields_are_lowercase_and_complete() {
+        let mut s = client_settings(1);
+        s.headers.insert("Authorization".into(), "Basic dTE6cDE=".into());
+        let fields = h3_request_fields(&s, "localhost");
+        let names: Vec<String> =
+            fields.iter().map(|f| String::from_utf8_lossy(&f.name).to_string()).collect();
+        for need in [":method", ":authority", ":path", ":scheme", ":protocol"] {
+            assert!(names.contains(&need.to_string()), "缺少 {need}");
+        }
+        assert!(names.contains(&"authorization".to_string()));
+        assert!(names.iter().all(|n| !n.chars().any(|c| c.is_ascii_uppercase())));
     }
 
     /// 官方 `usesHTTP2`：ALPN 含 h2 且不含 h3 才算 h2，其余一律 h3。

@@ -701,6 +701,8 @@ pub struct MasqueClientSettings {
     pub policy: crate::peer_verify::TlsClientPolicy,
     /// h2 保活周期（官方 `xmux.hKeepAlivePeriod`，0/缺省 → 45s，负数 → 关闭）。
     pub keep_alive: Option<std::time::Duration>,
+    /// `xmux.hKeepAlivePeriod` 的原始秒数（未配置为 `None`）：h3 的 KeepAlivePeriod 直接用它。
+    pub keep_alive_raw: Option<i64>,
     /// `tlsSettings.alpn`：官方 `usesHTTP2` 据此选择 h2 / h3。
     pub alpn: Vec<String>,
 }
@@ -791,6 +793,7 @@ impl MasqueClientSettings {
                 }
                 if let Some(x) = ms.xmux.as_ref() {
                     if let Some(v) = x.h_keep_alive_period {
+                        out.keep_alive_raw = Some(v);
                         out.keep_alive = if v > 0 {
                             Some(std::time::Duration::from_secs(v as u64))
                         } else if v == 0 {
