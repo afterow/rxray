@@ -719,6 +719,10 @@ pub async fn serve(
     // 官方 `quicParams` 的窗口/空闲超时/keep-alive（缺省 8 MiB / 20 MiB / 30s）。
     // quinn 的窗口是固定值，取官方 `Max*` 作为上限近似，见 KNOWN-DIFF #44。
     crate::quic_params::apply(cfg.quic.as_ref(), &mut transport);
+    // 官方 `quic.Transport{DisableGSO}` 的服务端等价（见 hysteria.rs 注释）。
+    if cfg.quic.as_ref().and_then(|q| q.disable_gso).unwrap_or(false) {
+        transport.enable_segmentation_offload(false);
+    }
     crate::log_line(
         crate::LogLevel::Info,
         &format!(
