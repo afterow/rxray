@@ -3563,6 +3563,22 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     .ok_or_else(|| "masque inbound: keyFile required".to_string())?;
                 let tls_cert =
                     tls_cert::ServerCert::load(&cert_file, &key_file).map_err(|e| e.to_string())?;
+                // 官方 `hub.go` 的 `serverVersions`：`h2 = alpn 含 h2`，`h3 = alpn 含 h3 || !h2`
+                // （也就是说「没写 alpn」默认只开 h3）。
+                let alpn: Vec<String> = ss
+                    .tls_settings
+                    .as_ref()
+                    .map(|t| t.alpn.iter().map(|a| a.to_ascii_lowercase()).collect())
+                    .unwrap_or_default();
+                let (_h2, h3) = masque::server_versions(&alpn);
+                if h3 {
+                    // 官方会同时/单独开 QUIC(h3) 监听；rxray 目前只有 h2 分支，避免「静默只服务 h2」。
+                    return Err(
+                        "main: failed to create server > proxy/masque: http/3 (QUIC) transport is not implemented yet \
+(rxray supports alpn h2 only)"
+                            .to_string(),
+                    );
+                }
                 // 官方 `hub.go` 的 serverVersions：alpn 含 h2 才开 TCP/h2 监听。
                 let params = std::sync::Arc::new(tls13_server::RealityServerParams {
                     private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),

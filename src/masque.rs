@@ -391,6 +391,14 @@ pub struct MasqueServerAddress {
     pub server: Vec<u8>,
 }
 
+/// 官方 `transport/internet/masque/hub.go` 的 `serverVersions`：
+/// `h2 = alpn 含 h2`，`h3 = alpn 含 h3 || !h2`（没写 alpn 时默认只开 h3）。
+pub fn server_versions(alpn: &[String]) -> (bool, bool) {
+    let h2 = alpn.iter().any(|a| a.eq_ignore_ascii_case("h2"));
+    let h3 = alpn.iter().any(|a| a.eq_ignore_ascii_case("h3")) || !h2;
+    (h2, h3)
+}
+
 impl MasqueServerSettings {
     /// 按官方 `infra/conf/masque.go` 的 `Build` 顺序逐条校验，报错措辞尽量保持官方原文。
     pub fn from_in(
@@ -894,6 +902,15 @@ mod tests {
         let settings = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
         let err = settings.validate_host_addrs().unwrap_err();
         assert!(err.contains("is not a host address"), "{err}");
+    }
+
+    #[test]
+    fn server_versions_match_official() {
+        assert_eq!(server_versions(&[]), (false, true), "没写 alpn 默认 h3-only");
+        assert_eq!(server_versions(&["h2".into()]), (true, false));
+        assert_eq!(server_versions(&["h3".into()]), (false, true));
+        assert_eq!(server_versions(&["h2".into(), "h3".into()]), (true, true));
+        assert_eq!(server_versions(&["H2".into()]), (true, false), "大小写不敏感");
     }
 
     #[test]
