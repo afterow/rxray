@@ -116,12 +116,16 @@ fn client_tls(ca_path: Option<&str>, pin: Option<&str>) -> io::Result<rustls::Cl
 }
 
 
-async fn quic_client_config(ca: Option<&str>, pin: Option<&str>) -> io::Result<quinn::ClientConfig> {
+pub(crate) async fn quic_client_config(ca: Option<&str>, pin: Option<&str>) -> io::Result<quinn::ClientConfig> {
     let tls = client_tls(ca, pin)?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
-    cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
+    let mut transport = quinn::TransportConfig::default();
+    // HTTP/3 DATAGRAM（RFC 9221）：masque 的 IP 包就走这条通道。
+    transport.datagram_receive_buffer_size(Some(1 << 20));
+    transport.datagram_send_buffer_size(1 << 20);
+    cfg.transport_config(Arc::new(transport));
     Ok(cfg)
 }
 
@@ -598,11 +602,8 @@ pub async fn connect_stream_up(
         .await
 }
 
-fn build_server_endpoint(
-    addr: SocketAddr,
-    cert_path: &str,
-    key_path: &str,
-) -> io::Result<quinn::Endpoint> {
+/// QUIC 服务端配置（TLS1.3 + 指定 ALPN）。masque 的 h3 分支也复用这一份。
+pub(crate) fn server_config(cert_path: &str, key_path: &str, alpn: &[&str]) -> io::Result<quinn::ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -610,11 +611,20 @@ fn build_server_endpoint(
         .with_no_client_auth()
         .with_single_cert(load_cert(cert_path)?, load_key(key_path)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: cert/key: {e}")))?;
-    tls.alpn_protocols = vec![b"h3".to_vec()];
+    tls.alpn_protocols = alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     server_cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
+    Ok(server_cfg)
+}
+
+fn build_server_endpoint(
+    addr: SocketAddr,
+    cert_path: &str,
+    key_path: &str,
+) -> io::Result<quinn::Endpoint> {
+    let server_cfg = server_config(cert_path, key_path, &["h3"])?;
     quinn::Endpoint::server(server_cfg, addr)
 }
 

@@ -234,8 +234,8 @@ impl MasquePool {
 /// 一条隧道持有的地址集合（官方 `serverTunnel.addrs`）：`Drop` 时归还地址池，
 /// 保证流结束/连接断开后地址能被下一条隧道复用。
 pub struct TunnelAddrs {
-    pool: Arc<MasquePool>,
-    addrs: Vec<Vec<u8>>,
+    pub pool: Arc<MasquePool>,
+    pub addrs: Vec<Vec<u8>>,
 }
 
 impl TunnelAddrs {
@@ -577,11 +577,19 @@ pub async fn run_tunnel(
     }
 
     // TCP 走 smoltcp 用户态栈（AnyIP 透明代理）；回包同样作为原始 IP 包交给传输层。
+    let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let stack = pool.server_ipv4().map(|ip| {
-        let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let ip6 = pool.server_ipv6().map(|v| smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v)));
+        crate::masque_netstack::start(smoltcp::wire::Ipv4Address::from(std::net::Ipv4Addr::from(ip)), ip6, net_tx)
+    });
+    {
         let ips = ch.ips_out.clone();
+        let spoof_stack = stack.clone();
         tokio::spawn(async move {
-            while let Some(pkt) = net_rx.recv().await {
+            while let Some(mut pkt) = net_rx.recv().await {
+                if let Some(st) = spoof_stack.as_ref() {
+                    st.rewrite_source(&mut pkt);
+                }
                 match mtu_adjust(&pkt, mtu) {
                     Ok(p) => {
                         if ips.send(p).is_err() {
@@ -592,9 +600,7 @@ pub async fn run_tunnel(
                 }
             }
         });
-        let ip6 = pool.server_ipv6().map(|v| smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v)));
-        crate::masque_netstack::start(smoltcp::wire::Ipv4Address::from(std::net::Ipv4Addr::from(ip)), ip6, net_tx)
-    });
+    }
 
     let udp_sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
     let mut fragments = crate::masque_fragment::FragmentReassembler::new();
@@ -937,7 +943,7 @@ fn mask_prefix(ip: &[u8], bits: u8) -> Vec<u8> {
     out
 }
 
-fn check_basic_auth(headers: &http::HeaderMap, users: &[MasqueServerUser]) -> bool {
+pub(crate) fn check_basic_auth(headers: &http::HeaderMap, users: &[MasqueServerUser]) -> bool {
     use base64::Engine;
     let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
