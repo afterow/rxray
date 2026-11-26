@@ -475,6 +475,9 @@ impl MasqueServerSettings {
         if mtu != 0 && !(1280..=65535).contains(&mtu) {
             return Err(r#"MASQUE: "mtu" must be between 1280 and 65535"#.to_string());
         }
+        // 官方 `proxy/masque.NewServer`：`mtu == 0` 时回落到 `masque.MinPacketSize`（1280）。
+        // 配置构建期不报错（`-test` 对 mtu=0 仍是 `Configuration OK.`），运行时才取默认值。
+        let mtu = if mtu == 0 { MIN_PACKET_SIZE as u32 } else { mtu };
         Ok(Self { users, path, path_query, address: prefixes, mtu })
     }
 
@@ -1040,6 +1043,19 @@ mod tests {
         assert_eq!(server_versions(&["h3".into()]), (false, true));
         assert_eq!(server_versions(&["h2".into(), "h3".into()]), (true, true));
         assert_eq!(server_versions(&["H2".into()]), (true, false), "大小写不敏感");
+    }
+
+    #[test]
+    fn mtu_zero_defaults_to_min_packet_size() {
+        let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("u1", "p1")]);
+        let cfg = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
+        assert_eq!(cfg.mtu, MIN_PACKET_SIZE as u32, "缺省 mtu 必须是官方 MinPacketSize");
+        let s = in_cfg(Some(&["10.0.0.1/24"]), Some(0), vec![user("u1", "p1")]);
+        let cfg = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
+        assert_eq!(cfg.mtu, MIN_PACKET_SIZE as u32, "显式 mtu=0 同样回落");
+        let s = in_cfg(Some(&["10.0.0.1/24"]), Some(1400), vec![user("u1", "p1")]);
+        let cfg = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
+        assert_eq!(cfg.mtu, 1400);
     }
 
     #[test]
