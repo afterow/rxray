@@ -3660,13 +3660,34 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 let addr: std::net::SocketAddr = listen
                     .parse()
                     .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
+                // 官方在 inbound `listen` 阶段就构建 mask socket（`finalmask.NewServer`），
+                // 失败时错误链直接以 `Failed to start:` 终止启动。这里提前建，文案见
+                // `hysteria_server::prebuild_mask_socket` 与 KNOWN-DIFF #36。
+                let prebuilt = match hysteria_server::prebuild_mask_socket(
+                    addr,
+                    &settings.udp_layers,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(inner) => {
+                        eprintln!(
+                            "Failed to start: app/proxyman/inbound: failed to listen TCP on {} > \
+transport/internet: failed to listen on address: {addr} > {inner}",
+                            addr.port()
+                        );
+                        // 官方这里是致命错误（整个进程不启动），且实测退出码是 255
+                        // （`os.Exit(-1)`），这里逐一对照。
+                        std::process::exit(255);
+                    }
+                };
                 println!("rxray: hysteria listening on udp {listen}");
                 tasks.push(tokio::spawn(async move {
                     if let Err(e) =
-                        hysteria_server::serve(addr, settings, hysteria_server::Callbacks {
+                        hysteria_server::serve_with_socket(addr, settings, hysteria_server::Callbacks {
                             on_tcp: Some(on_tcp),
                             on_udp: Some(on_udp),
-                        })
+                        }, prebuilt)
                         .await
                     {
                         eprintln!("rxray: hysteria serve {addr}: {e}");
@@ -4439,7 +4460,6 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         let addr: std::net::SocketAddr = listen
             .parse()
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
-        println!("rxray: vless+hysteria listening on udp {listen}");
         let settings = Arc::new(hysteria_server::HysteriaServerSettings {
             auth: hs.auth.clone().unwrap_or_default(),
             users: Vec::new(),
@@ -4458,6 +4478,19 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                 .unwrap_or_default(),
             quic: ss.finalmask.as_ref().and_then(|f| f.quic_params.clone()),
         });
+        // 同 `protocol: hysteria`：mask socket 在 listen 阶段建，失败照官方错误链退出。
+        let prebuilt = match hysteria_server::prebuild_mask_socket(addr, &settings.udp_layers).await {
+            Ok(s) => s,
+            Err(inner) => {
+                eprintln!(
+                    "Failed to start: app/proxyman/inbound: failed to listen TCP on {} > \
+transport/internet: failed to listen on address: {addr} > {inner}",
+                    addr.port()
+                );
+                std::process::exit(255);
+            }
+        };
+        println!("rxray: vless+hysteria listening on udp {listen}");
         let users = Arc::new(users);
         let on_tcp = {
             let users = users.clone();
@@ -4470,10 +4503,11 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                 });
             }) as Arc<dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr) + Send + Sync>
         };
-        return hysteria_server::serve(
+        return hysteria_server::serve_with_socket(
             addr,
             settings,
             hysteria_server::Callbacks { on_tcp: Some(on_tcp), on_udp: None },
+            prebuilt,
         )
         .await
         .map_err(|e| format!("hysteria serve {listen}: {e}"));
