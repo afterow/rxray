@@ -680,7 +680,7 @@ fn parse_proxy_cfg(raw: &str) -> Option<ProxyCfg> {
 /// `NO_PROXY` 匹配（Go `httpproxy` 的子集）：`*`、域名后缀（可带前导点）、IP、IPv4 CIDR、
 /// 可带 `:port` 限定。
 fn no_proxy_match(entries: &str, host: &str, port: u16) -> bool {
-    let host_l = host.to_ascii_lowercase();
+    let host_l = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
     for raw in entries.split(',') {
         let e = raw.trim();
         if e.is_empty() {
@@ -689,66 +689,111 @@ fn no_proxy_match(entries: &str, host: &str, port: u16) -> bool {
         if e == "*" {
             return true;
         }
-        // `:port` 后缀（IPv6 不处理，masq 场景够用）。
-        let (pat, want_port) = match e.rsplit_once(':') {
-            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') => {
-                (h, Some(p.parse::<u16>().ok()))
+        // `host:port` / `[IPv6]:port` —— 取主机部分与端口约束。
+        let (pat, want_port) = match e.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            Some((h, rest)) => {
+                let wp = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+                (h.to_string(), wp)
             }
-            _ => (e, None),
+            None => match e.rsplit_once(':') {
+                Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') => {
+                    (h.to_string(), p.parse::<u16>().ok())
+                }
+                _ => (e.to_string(), None),
+            },
         };
         if let Some(wp) = want_port {
-            if wp != Some(port) {
+            if wp != port {
                 continue;
             }
         }
-        // 与 Go 一致：`*.foo.com` / `.foo.com` 只匹配子域，`foo.com` 同时匹配自身与子域。
-        let (star, rest) = match pat.strip_prefix("*.") {
-            Some(r) => (true, r),
-            None => (false, pat),
-        };
-        let (dotted, pat) = match rest.strip_prefix('.') {
-            Some(r) => (true, r),
-            None => (false, rest),
-        };
-        let apex_ok = !star && !dotted;
-        // CIDR（Go 支持 IPv4/IPv6，这里只做 IPv4，IPv6 见 KNOWN-DIFF #45 备注）。
-        if let Some((net, bits)) = pat.split_once('/') {
-            let (Ok(ip), Ok(b)) = (net.parse::<std::net::Ipv4Addr>(), bits.parse::<u8>()) else {
-                continue;
-            };
-            if let Ok(h) = host_l.parse::<std::net::Ipv4Addr>() {
-                let mask = if b == 0 { 0u32 } else { u32::MAX << (32 - b.min(32)) };
-                if (u32::from(ip) & mask) == (u32::from(h) & mask) {
+        let pat_l = pat.to_ascii_lowercase();
+        // IP 字面量（v4/v6）精确匹配。
+        if let (Ok(a), Ok(b)) = (pat_l.parse::<std::net::IpAddr>(), host_l.parse::<std::net::IpAddr>()) {
+            if a == b {
+                return true;
+            }
+            continue;
+        }
+        // CIDR（Go 支持 IPv4/IPv6）。
+        if let Some((net, bits)) = pat_l.split_once('/') {
+            let Ok(bits) = bits.parse::<u8>() else { continue };
+            if let (Ok(net_ip), Ok(host_ip)) = (net.parse::<std::net::IpAddr>(), host_l.parse::<std::net::IpAddr>()) {
+                let matched = match (net_ip, host_ip) {
+                    (std::net::IpAddr::V4(n), std::net::IpAddr::V4(h)) => {
+                        let mask = if bits == 0 { 0u32 } else { u32::MAX << (32 - bits.min(32)) };
+                        (u32::from(n) & mask) == (u32::from(h) & mask)
+                    }
+                    (std::net::IpAddr::V6(n), std::net::IpAddr::V6(h)) => {
+                        let mask = if bits == 0 { 0u128 } else { u128::MAX << (128 - bits.min(128)) };
+                        (u128::from(n) & mask) == (u128::from(h) & mask)
+                    }
+                    _ => false,
+                };
+                if matched {
                     return true;
                 }
             }
             continue;
         }
-        if apex_ok && pat == host_l {
+        // 与 Go 一致：`*.foo.com` / `.foo.com` 只匹配子域，`foo.com` 同时匹配自身与子域。
+        let (star, rest) = match pat_l.strip_prefix("*.") {
+            Some(r) => (true, r),
+            None => (false, pat_l.as_str()),
+        };
+        let (dotted, pat2) = match rest.strip_prefix('.') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        let apex_ok = !star && !dotted;
+        if pat2.is_empty() {
+            continue;
+        }
+        if apex_ok && pat2 == host_l {
             return true;
         }
         // 域名后缀匹配（`example.com` 也匹配 `a.example.com`，Go 同样是"点后缀"语义）。
-        if host_l.ends_with(&format!(".{pat}")) {
+        if host_l.ends_with(&format!(".{pat2}")) {
             return true;
         }
     }
     false
 }
 
+/// 环境变量快照（GO `httpproxy.Config` 的对应物；抽出来是为了可单测，不碰进程环境）。
+#[derive(Debug, Default, Clone)]
+struct ProxyEnv {
+    http: String,
+    https: String,
+    no_proxy: String,
+}
+
+impl ProxyEnv {
+    fn from_process() -> ProxyEnv {
+        let get = |a: &str, b: &str| std::env::var(a).ok().or_else(|| std::env::var(b).ok()).unwrap_or_default();
+        ProxyEnv {
+            http: get("HTTP_PROXY", "http_proxy"),
+            https: get("HTTPS_PROXY", "https_proxy"),
+            no_proxy: get("NO_PROXY", "no_proxy"),
+        }
+    }
+}
+
 /// 按 Go `ProxyFromEnvironment` 的规则选代理：http 目标读 `HTTP_PROXY`，https 目标读
 /// `HTTPS_PROXY`；`NO_PROXY` 命中则直连。
-fn proxy_from_env(scheme: &str, host: &str, port: u16) -> Option<ProxyCfg> {
-    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    let no_proxy = get("NO_PROXY").or_else(|| get("no_proxy")).unwrap_or_default();
-    if !no_proxy.is_empty() && no_proxy_match(&no_proxy, host, port) {
+fn proxy_for(env: &ProxyEnv, scheme: &str, host: &str, port: u16) -> Option<ProxyCfg> {
+    if !env.no_proxy.trim().is_empty() && no_proxy_match(&env.no_proxy, host, port) {
         return None;
     }
-    let raw = if scheme == "https" {
-        get("HTTPS_PROXY").or_else(|| get("https_proxy"))
-    } else {
-        get("HTTP_PROXY").or_else(|| get("http_proxy"))
-    }?;
-    parse_proxy_cfg(raw.trim())
+    let raw = if scheme == "https" { env.https.trim() } else { env.http.trim() };
+    if raw.is_empty() {
+        return None;
+    }
+    parse_proxy_cfg(raw)
+}
+
+fn proxy_from_env(scheme: &str, host: &str, port: u16) -> Option<ProxyCfg> {
+    proxy_for(&ProxyEnv::from_process(), scheme, host, port)
 }
 
 async fn proxy_forward_impl(
@@ -2584,6 +2629,14 @@ mod proxy_tests {
         assert!(no_proxy_match("example.com:8080", "example.com", 8080));
         assert!(!no_proxy_match("example.com:8080", "example.com", 80));
         assert!(!no_proxy_match("", "a.com", 80));
+        // IPv6 字面量、方括号 + 端口、IPv6 CIDR。
+        assert!(no_proxy_match("::1", "::1", 80));
+        assert!(no_proxy_match("[::1]:8080", "::1", 8080));
+        assert!(!no_proxy_match("[::1]:8080", "::1", 80));
+        assert!(no_proxy_match("2001:db8::/32", "2001:db8::1", 443));
+        assert!(!no_proxy_match("2001:db8::/32", "2001:db9::1", 443));
+        assert!(no_proxy_match("::1/128", "::1", 80));
+        assert!(!no_proxy_match("::2/128", "::1", 80));
     }
 
     #[tokio::test]
@@ -2764,6 +2817,28 @@ mod proxy_tests {
         assert_eq!(r.status, 200, "socks5 隧道内应 200");
         assert_eq!(r.body, b"socks!".to_vec());
         handle.abort();
+    }
+
+    #[test]
+    fn proxy_env_choice_no_proxy_then_proxy() {
+        let env = ProxyEnv {
+            http: "http://127.0.0.1:3128".into(),
+            https: "http://127.0.0.1:3129".into(),
+            no_proxy: "127.0.0.0/8,[::1]:8080".into(),
+        };
+        // 命中 NO_PROXY → 直连（None）。
+        assert!(proxy_for(&env, "http", "127.0.0.1", 80).is_none());
+        assert!(proxy_for(&env, "https", "::1", 8080).is_none());
+        assert!(proxy_for(&env, "https", "::2", 8080).is_some(), "端口不符应走代理");
+        // 不命中 → 按 scheme 选代理。
+        let p = proxy_for(&env, "http", "example.com", 80).unwrap();
+        assert_eq!(p.port, 3128);
+        let p = proxy_for(&env, "https", "example.com", 443).unwrap();
+        assert_eq!(p.port, 3129);
+        // 环境为空 → 直连。
+        assert!(proxy_for(&ProxyEnv::default(), "http", "example.com", 80).is_none());
+        // 大小写两套变量：ProxyEnv::from_process() 自己兜底，这里只校验 no_proxy 的空白容忍。
+        assert!(proxy_for(&ProxyEnv { http: "".into(), https: "".into(), no_proxy: "  ".into() }, "http", "a.com", 80).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
