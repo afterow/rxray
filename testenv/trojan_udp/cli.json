@@ -1,0 +1,30 @@
+{
+  "log": {
+    "loglevel": "info"
+  },
+  "inbounds": [
+    {
+      "protocol": "socks",
+      "listen": "127.0.0.1",
+      "port": 24822,
+      "settings": {
+        "udp": true
+      },
+      "tag": "s"
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "trojan",
+      "settings": {
+        "servers": [
+          {
+            "address": "127.0.0.1",
+            "port": 24443,
+            "password": "sekret"
+          }
+        ]
+      }
+    }
+  ]
+}
