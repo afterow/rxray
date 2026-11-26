@@ -444,14 +444,6 @@ impl MasqueServerSettings {
             if (prefix.is_v4() && v4) || (!prefix.is_v4() && v6) {
                 return Err(r#"MASQUE: "address" takes at most one IPv4 and one IPv6 prefix"#.to_string());
             }
-            // 官方 `newAddressPool`：服务端地址必须是前缀内的可用主机地址（不能是网络地址/广播地址）。
-            let is_bcast = prefix.is_v4() && last_addr(&masked, bits) == server;
-            if masked == server || is_bcast {
-                return Err(format!(
-                    "MASQUE: address {}/{bits} is not a host address",
-                    format_addr(&server)
-                ));
-            }
             v4 |= prefix.is_v4();
             v6 |= !prefix.is_v4();
             prefixes.push(MasqueServerAddress { prefix, server });
@@ -461,6 +453,24 @@ impl MasqueServerSettings {
             return Err(r#"MASQUE: "mtu" must be between 1280 and 65535"#.to_string());
         }
         Ok(Self { users, address: prefixes, mtu })
+    }
+
+    /// 官方在 `proxy/masque.NewServer` 里才检查「前缀内必须是可用主机地址」
+    /// （不是网络地址/广播地址），因此错误链挂在服务创建期而不是配置构建期。
+    pub fn validate_host_addrs(&self) -> Result<(), String> {
+        for a in &self.address {
+            let masked = a.prefix.ip.clone();
+            let bits = a.prefix.bits;
+            let server = &a.server;
+            let is_bcast = a.prefix.is_v4() && last_addr(&masked, bits) == *server;
+            if masked == *server || is_bcast {
+                return Err(format!(
+                    "address {}/{bits} is not a host address",
+                    format_addr(server)
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -875,11 +885,14 @@ mod tests {
 
     #[test]
     fn server_settings_reject_network_and_broadcast_addresses() {
+        // 官方把这条校验放在服务创建期（`proxy/masque.NewServer`），配置构建期只解析前缀。
         let s = in_cfg(Some(&["10.0.0.0/24"]), None, vec![user("u1", "p1")]);
-        let err = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap_err();
+        let settings = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
+        let err = settings.validate_host_addrs().unwrap_err();
         assert!(err.contains("is not a host address"), "{err}");
         let s = in_cfg(Some(&["10.0.0.255/24"]), None, vec![user("u1", "p1")]);
-        let err = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap_err();
+        let settings = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
+        let err = settings.validate_host_addrs().unwrap_err();
         assert!(err.contains("is not a host address"), "{err}");
     }
 

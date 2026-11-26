@@ -1176,6 +1176,21 @@ fn check_inbound_filter(
     Ok(())
 }
 
+/// 官方 `proxy/masque.NewServer` 里的地址池校验：`-test` 也会走到「创建服务」这一步。
+fn check_masque_servers(cfg: &Config) -> Result<(), String> {
+    for inb in cfg.inbounds.iter().filter(|i| i.protocol == "masque") {
+        let settings = masque::MasqueServerSettings::from_in(
+            inb.settings.as_ref().unwrap_or(&Default::default()),
+            inb.stream_settings.as_ref(),
+        )
+        .map_err(|e| format!("masque inbound: {e}"))?;
+        settings
+            .validate_host_addrs()
+            .map_err(|e| format!("main: failed to create server > proxy/masque: {e}"))?;
+    }
+    Ok(())
+}
+
 /// 官方 `common/uuid.ParseString`：长度 <32 或 >36 时，空串、超长（>30）报
 /// `invalid UUID: <str>`，其余 1..=30 用 SHA1 派生（合法）；32..=36 按
 /// 8-4-4-4-12 分组做 hex 解码，解码失败直接透出 `encoding/hex: invalid byte: …`。
@@ -2389,6 +2404,11 @@ async fn main() {
                     flush_create_phase_warnings();
                     flush_pending_warnings();
                     log_line(LogLevel::Debug, "app/log: Logger started");
+                    if let Err(e) = check_masque_servers(&cfg) {
+                        flush_pending_warnings();
+                        println!("Failed to start: {e}");
+                        std::process::exit(23);
+                    }
                     println!("Configuration OK.");
                 }
                 Err(e) => {
@@ -3520,6 +3540,10 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     )
                     .map_err(|e| format!("masque inbound: {e}"))?,
                 );
+                // 官方在 `proxy/masque.NewServer` 才检查「前缀内可用主机地址」，错误链挂创建期。
+                settings
+                    .validate_host_addrs()
+                    .map_err(|e| format!("main: failed to create server > proxy/masque: {e}"))?;
                 let ss = inb
                     .stream_settings
                     .as_ref()
