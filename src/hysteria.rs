@@ -515,8 +515,9 @@ impl HysteriaOutbound {
         // 官方 `quicParams` 的窗口/空闲超时/keep-alive（缺省 8 MiB / 20 MiB / 30s）。
         // quinn 的窗口是固定值，取官方 `Max*` 作为上限近似，见 KNOWN-DIFF #44。
         crate::quic_params::apply(self.cfg.quic.as_ref(), &mut transport);
-        // quinn 只能在建连前定 CC；官方是拿服务端响应头的 `Hysteria-CC-RX` 再切，
-        // 这里按本地 `brutalUp/Down` 取 min 决定（见 KNOWN-DIFF #8b）。
+        // 握手期的初始 CC 用本地 `brutalUp/Down`（官方握手期也是默认 CC）；
+        // 官方在鉴权通过后按对端 `Hysteria-CC-RX` 重定，见下方 `plan_with_peer` +
+        // `set_congestion_controller_factory`（本地补丁 quinn）。
         transport.congestion_controller_factory(self.cfg.cc.factory());
         crate::log_line(
             crate::LogLevel::Info,
@@ -545,7 +546,7 @@ impl HysteriaOutbound {
         // `RXRAY_H3_DYNAMIC_TABLE=1` 时改走 h3_min 的**动态表**编码路径，用于
         // 验证对端（rxray 服务端）的 QPACK 动态表解码——官方客户端不会触发这条路径。
         let dyn_probe = std::env::var("RXRAY_H3_DYNAMIC_TABLE").is_ok();
-        let (status, udp_header, h3_keep) = if dyn_probe {
+        let (status, udp_header, cc_rx, h3_keep) = if dyn_probe {
             let fields = vec![
                 (":method".to_string(), "POST".to_string()),
                 (":scheme".to_string(), "https".to_string()),
@@ -564,7 +565,13 @@ impl HysteriaOutbound {
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(HEADER_UDP))
                 .map(|(_, v)| v.clone());
-            (resp.status, udp, None)
+            // 官方 `dialer.go:204`：服务端在鉴权响应里回自己的 `BrutalDown`。
+            let cc_rx = resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(HEADER_CC_RX))
+                .and_then(|(_, v)| v.trim().parse::<u64>().ok());
+            (resp.status, udp, cc_rx, None)
         } else {
             let h3conn_obj = h3_quinn::Connection::new(conn.clone());
             let (mut driver, mut send_request) = h3::client::new(h3conn_obj)
@@ -595,7 +602,12 @@ impl HysteriaOutbound {
                 .get(HEADER_UDP)
                 .and_then(|v| v.to_str().ok())
                 .map(|v| v.to_string());
-            (status, udp, Some(send_request))
+            let cc_rx = resp
+                .headers()
+                .get(HEADER_CC_RX)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            (status, udp, cc_rx, Some(send_request))
         };
         if status != STATUS_AUTH_OK {
             let _ = conn.close(0x101u32.into(), b"auth failed");
@@ -603,6 +615,23 @@ impl HysteriaOutbound {
                 io::ErrorKind::PermissionDenied,
                 format!("hysteria auth failed: status {status}"),
             ));
+        }
+        // 官方 `dialer.go:206-216`：鉴权后才定最终 CC —— 对端 `BrutalDown` 参与
+        // `min(BrutalUp, 对端 down)`。quinn 侧用本地补丁的
+        // `Connection::set_congestion_controller_factory` 在同一连接上重建控制器。
+        let effective = crate::quic_cc::plan_with_peer(self.cfg.quic.as_ref(), cc_rx.unwrap_or(0))
+            .unwrap_or_else(|_| self.cfg.cc.clone());
+        if effective != self.cfg.cc {
+            conn.set_congestion_controller_factory(effective.factory());
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!(
+                    "hysteria: cc switch {} -> {} (Hysteria-CC-RX: {})",
+                    self.cfg.cc.describe(),
+                    effective.describe(),
+                    cc_rx.unwrap_or(0)
+                ),
+            );
         }
         let udp_enabled = udp_header
             .as_deref()

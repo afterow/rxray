@@ -103,6 +103,39 @@ pub fn plan(q: Option<&QuicParams>) -> Result<CcPlan, String> {
     }
 }
 
+/// 官方 `dialer.go:206-216`：鉴权通过后拿服务端响应头 `Hysteria-CC-RX`（服务端
+/// `BrutalDown`，字节/秒）重建计划 —— 与配置期 `plan()` 的唯一差别是 `"" | "brutal"`
+/// 一档的带宽取 `min(local BrutalUp, 对端 down)`，而不是本地 `min(up, down)`。
+pub fn plan_with_peer(q: Option<&QuicParams>, peer_down: u64) -> Result<CcPlan, String> {
+    let Some(q) = q else {
+        return Ok(CcPlan::Bbr(BbrProfile::Standard));
+    };
+    let profile = bbr_profile(q.bbr_profile.as_deref().unwrap_or(""))?;
+    let up = parse_bandwidth(q.brutal_up.as_deref().unwrap_or(""))?;
+    let disable = q.brutal_disable_loss_compensation.unwrap_or(false);
+    let congestion = q.congestion.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    match congestion.as_str() {
+        "" | "brutal" => {
+            if up == 0 || peer_down == 0 {
+                Ok(CcPlan::Bbr(profile))
+            } else {
+                Ok(CcPlan::Brutal {
+                    rate: up.min(peer_down).max(MIN_BRUTAL_BPS),
+                    disable_loss_compensation: disable,
+                })
+            }
+        }
+        "force-brutal" => {
+            if up == 0 {
+                return Err("force-brutal requires up".to_string());
+            }
+            Ok(CcPlan::Brutal { rate: up, disable_loss_compensation: disable })
+        }
+        // reno/bbr 与配置期一致，直接复用。
+        _ => plan(Some(q)),
+    }
+}
+
 impl Default for CcPlan {
     fn default() -> Self {
         // 官方无 quicParams 时的等价档：BBR(standard)。
@@ -406,5 +439,31 @@ mod tests {
         );
         assert_eq!(c.window(), w0, "brutal must not back off on loss");
         assert!(c.initial_window() >= 2 * 1200);
+    }
+
+    #[test]
+    fn peer_down_drives_brutal_rate() {
+        let q = q(r#"{"congestion":"brutal","brutalUp":"10 mbps","brutalDown":"20 mbps"}"#);
+        // 对端只通告 5 mbps → 取 min(10, 5)
+        assert_eq!(
+            plan_with_peer(Some(&q), 5 * 1024 * 1024 / 8).unwrap(),
+            CcPlan::Brutal { rate: 5 * 1024 * 1024 / 8, disable_loss_compensation: false }
+        );
+        // 对端没开 brutal（down=0）→ 落 BBR
+        assert_eq!(plan_with_peer(Some(&q), 0).unwrap(), CcPlan::Bbr(BbrProfile::Standard));
+        // 对端更高 → 仍受本地 BrutalUp 限制
+        assert_eq!(
+            plan_with_peer(Some(&q), 100 * 1024 * 1024).unwrap(),
+            CcPlan::Brutal { rate: 10 * 1024 * 1024 / 8, disable_loss_compensation: false }
+        );
+    }
+
+    #[test]
+    fn peer_down_ignored_by_force_brutal() {
+        let q = q(r#"{"congestion":"force-brutal","brutalUp":"3 mbps"}"#);
+        assert_eq!(
+            plan_with_peer(Some(&q), 0).unwrap(),
+            CcPlan::Brutal { rate: 3 * 1024 * 1024 / 8, disable_loss_compensation: false }
+        );
     }
 }
