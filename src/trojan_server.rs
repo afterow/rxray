@@ -2,9 +2,10 @@
 //! then the payload; replies are raw bytes (no acknowledgement header).
 
 use std::io;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha224};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// trojan 入站账号：官方 `protocol.MemoryUser` 以 password 认证，email/level 用于统计。
@@ -46,8 +47,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
     let mut cmd = [0u8; 1];
     stream.read_exact(&mut cmd).await?;
-    if cmd[0] != 1 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "trojan: only CONNECT"));
+    if cmd[0] != 1 && cmd[0] != 3 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "trojan: only CONNECT/UDP ASSOCIATE"));
     }
     let mut atyp = [0u8; 1];
     stream.read_exact(&mut atyp).await?;
@@ -77,6 +78,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream.read_exact(&mut crlf2).await?;
 
     let addr = format!("{target}:{}", u16::from_be_bytes(port));
+    if cmd[0] == 3 {
+        // 官方 `Server.handleUDPPayload`：整条 TCP 连接按包收发，每包自带目标地址；
+        // 服务端按目标各开一条 UDP socket，回包再用 PacketWriter 封帧写回。
+        return serve_udp(stream, peer, email, level).await;
+    }
     if let Ok(ip) = target.parse::<std::net::IpAddr>() {
         if let Some(delay) = crate::finalrule::server_gate("tcp", u16::from_be_bytes(port), ip) {
             tokio::time::sleep(delay).await;
@@ -87,4 +93,67 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut stream = crate::stats::meter(stream, email, level);
     let _ = tokio::io::copy_bidirectional(&mut stream, &mut up).await;
     Ok(())
+}
+
+/// trojan 入站的 UDP 分支（命令 0x03）。`stream` 的请求头已由调用方读完，
+/// 这里只处理后续的 `addr|port|len|CRLF|payload` 帧。
+async fn serve_udp<S>(stream: S, peer: Option<std::net::SocketAddr>, email: String, level: u32) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use std::collections::HashMap;
+    let stream = crate::stats::meter(stream, email, level);
+    let (mut rd, wr) = tokio::io::split(stream);
+    let wr = Arc::new(tokio::sync::Mutex::new(wr));
+    let mut sessions: HashMap<(String, u16), tokio::sync::mpsc::UnboundedSender<Vec<u8>>> =
+        HashMap::new();
+    loop {
+        let (host, port, payload) = match crate::trojan::read_packet(&mut rd).await {
+            Ok(v) => v,
+            Err(_) => return Ok(()),
+        };
+        let key = (host.clone(), port);
+        if !sessions.contains_key(&key) {
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                if let Some(delay) = crate::finalrule::server_gate("udp", port, ip) {
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            sock.connect((host.as_str(), port)).await?;
+            let sock = Arc::new(sock);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            let wr2 = wr.clone();
+            let host2 = host.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    tokio::select! {
+                        maybe = rx.recv() => {
+                            let Some(p) = maybe else { return };
+                            if sock.send(&p).await.is_err() {
+                                return;
+                            }
+                        }
+                        r = sock.recv(&mut buf) => {
+                            let Ok(n) = r else { return };
+                            let mut g = wr2.lock().await;
+                            if crate::trojan::write_packet(&mut *g, &host2, port, &buf[..n]).await.is_err() {
+                                return;
+                            }
+                            let _ = g.flush().await;
+                        }
+                    }
+                }
+            });
+            sessions.insert(key.clone(), tx);
+        }
+        if let Some(tx) = sessions.get(&key) {
+            if tx.send(payload).is_err() {
+                sessions.remove(&key);
+            }
+        }
+        let _ = peer; // 官方只把来源写进 access log，这里不额外使用。
+    }
 }
