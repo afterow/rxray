@@ -3369,7 +3369,14 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 }
                 let network = settings.network.clone().unwrap_or_else(|| "tcp".into());
                 if network.contains("udp") {
-                    spawn_dokodemo_udp(ctx.clone(), listen.clone(), (addr.clone(), port), tag.clone());
+                    let udp_mask = maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new);
+                    spawn_dokodemo_udp(
+                        ctx.clone(),
+                        listen.clone(),
+                        (addr.clone(), port),
+                        tag.clone(),
+                        udp_mask,
+                    );
                     println!("rxray: {} udp listening on {listen} -> {addr}:{port}", inb.protocol);
                 }
                 if network.contains("tcp") || network.is_empty() {
@@ -4353,6 +4360,28 @@ fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> 
 async fn run_server(cfg: &Config) -> Result<(), String> {
     // `finalrule` policy is installed in `run()` for every server-style config
     // (including pure shadowsocks / dokodemo), so it is already in place here.
+    // 服务器模式只绑定「代理入站」那一个；同一份 config 里的其它入站会被忽略。
+    // 官方会把所有入站都起起来，这里必须显式告警，不能静默丢配置。
+    let served = if cfg.trojan_inbound().is_some() {
+        "trojan"
+    } else if cfg.vmess_inbound().is_some() {
+        "vmess"
+    } else {
+        "vless"
+    };
+    for i in &cfg.inbounds {
+        if i.protocol != served {
+            log_line(
+                LogLevel::Warning,
+                &format!(
+                    "inbound {} ({}) is not started: server mode only serves the {} inbound in this config",
+                    i.tag.clone().unwrap_or_else(|| "in".into()),
+                    i.protocol,
+                    served
+                ),
+            );
+        }
+    }
     if let Some(inbound) = cfg.trojan_inbound() {
         return run_trojan_server(cfg, inbound).await;
     }
@@ -6160,6 +6189,7 @@ fn spawn_dokodemo_udp(
     listen: String,
     dest: (String, u16),
     inbound_tag: String,
+    filter: Option<std::sync::Arc<maskfilter::MaskFilter>>,
 ) {
     tokio::spawn(async move {
         let socket = match tokio::net::UdpSocket::bind(&listen).await {
@@ -6181,6 +6211,13 @@ fn spawn_dokodemo_udp(
                     continue;
                 }
             };
+            // 官方 `filter` 包的 `PacketConn.ReadFrom` 会按来源直接丢包；
+            // dokodemo UDP 在数据面同样先过一遍，丢弃的报文连会话都不建。
+            if let Some(f) = filter.as_ref() {
+                if f.rejects(peer.ip()) {
+                    continue;
+                }
+            }
             if !sessions.contains_key(&peer) {
                 // dokodemo UDP runs in proxy mode: the fixed target is sent to
                 // the first vless outbound (routing rules still apply to TCP).
