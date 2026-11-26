@@ -336,6 +336,8 @@ pub struct HysteriaSettings {
     pub udp_layers: Vec<crate::finalmask_udp::UdpLayer>,
     /// `finalmask.quicParams` 落成的 quinn 控制器计划。
     pub cc: crate::quic_cc::CcPlan,
+    /// 客户端侧的 `finalmask.filter`（官方同样包 `PacketConn`：丢掉来自被拒来源的包）。
+    pub filter: Option<std::sync::Arc<crate::maskfilter::MaskFilter>>,
     /// 同一份 `finalmask.quicParams`：窗口/空闲超时/keep-alive 还在用。
     pub quic: Option<crate::config::QuicParams>,
     /// 出站 `sendThrough`：QUIC endpoint 的本地绑定地址。
@@ -382,6 +384,7 @@ impl HysteriaSettings {
             .map(|fm| crate::finalmask_udp::layers_from_chain(&fm.udp))
             .transpose()?
             .unwrap_or_default();
+        let filter = crate::maskfilter::from_stream_settings(ss, false)?.map(std::sync::Arc::new);
         let quic = ss
             .and_then(|s| s.finalmask.as_ref())
             .and_then(|fm| fm.quic_params.as_ref())
@@ -397,6 +400,7 @@ impl HysteriaSettings {
             udp_hop,
             udp_layers,
             cc,
+            filter,
             quic,
             via: None,
         })
@@ -495,6 +499,10 @@ impl HysteriaOutbound {
         let raw: Arc<dyn quinn::AsyncUdpSocket> =
             crate::finalmask_udp::wrap_layers(raw, &self.cfg.udp_layers, true, dest).await
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        let raw = match self.cfg.filter.clone() {
+            Some(f) => crate::udp_filter::FilteredSocket::new(raw, f) as Arc<dyn quinn::AsyncUdpSocket>,
+            None => raw,
+        };
         // 官方默认开 `ChromeParrot`（`disableChromeParrot` 未置位时）：客户端源 CID 全部零长度。
         let mut endpoint_config = quinn::EndpointConfig::default();
         crate::quic_params::apply_chrome_parrot(self.cfg.quic.as_ref(), &mut endpoint_config);

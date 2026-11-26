@@ -69,7 +69,7 @@ def server_cfg(port, filter_settings):
     }
 
 
-def client_cfg(port, socks_port):
+def client_cfg(port, socks_port, client_filter=None):
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [
@@ -85,6 +85,7 @@ def client_cfg(port, socks_port):
                     "security": "tls",
                     "tlsSettings": {"serverName": "localhost", "pinnedPeerCertSha256": PIN, "alpn": ["h3"]},
                     "hysteriaSettings": {"version": 2, "auth": AUTH},
+                    **({"finalmask": {"udp": [{"type": "filter", "settings": client_filter}]}} if client_filter else {}),
                 },
             }
         ],
@@ -159,7 +160,7 @@ def socks_connect(host, port, timeout=8, socks_port=0):
     return s
 
 
-def run_case(label, port, socks_port, echo_port, filter_settings, expect_blocked):
+def run_case(label, port, socks_port, echo_port, filter_settings, expect_blocked, client_filter=None):
     ready = threading.Event()
     echo = echo_server(echo_port, ready)
     ready.wait(3)
@@ -172,7 +173,7 @@ def run_case(label, port, socks_port, echo_port, filter_settings, expect_blocked
         if not wait_udp_port(port):
             check(f"[{label}] 服务端已监听", False)
             return
-        cli = subprocess.Popen([BIN, "run", "-c", write_cfg(client_cfg(port, socks_port))],
+        cli = subprocess.Popen([BIN, "run", "-c", write_cfg(client_cfg(port, socks_port, client_filter))],
                                stdout=cli_log, stderr=cli_log, text=True)
         if not wait_port(socks_port):
             check(f"[{label}] 客户端 socks 已监听", False)
@@ -220,6 +221,8 @@ def main():
     run_case("blocked", 39380, 39381, 39382, {"blockedSourceIPs": ["127.0.0.0/8"]}, True)
     print("== 2. allowedSourceIPs 只放 127.0.0.0/8 → 正常 ==")
     run_case("allowed", 39383, 39384, 39385, {"allowedSourceIPs": ["127.0.0.0/8"]}, False)
+    print("== 3. 客户端侧 filter 丢掉服务端来源 → 建不起隧道 ==")
+    run_case("cli-blocked", 39386, 39387, 39388, {}, True, client_filter={"blockedSourceIPs": ["127.0.0.0/8"]})
     print(f"SUMMARY: {ok} ok / {fail} err")
     return 1 if fail else 0
 
