@@ -336,6 +336,8 @@ pub struct HysteriaSettings {
     pub udp_layers: Vec<crate::finalmask_udp::UdpLayer>,
     /// `finalmask.quicParams` 落成的 quinn 控制器计划。
     pub cc: crate::quic_cc::CcPlan,
+    /// 同一份 `finalmask.quicParams`：窗口/空闲超时/keep-alive 还在用。
+    pub quic: Option<crate::config::QuicParams>,
     /// 出站 `sendThrough`：QUIC endpoint 的本地绑定地址。
     pub via: Option<std::net::IpAddr>,
 }
@@ -380,10 +382,11 @@ impl HysteriaSettings {
             .map(|fm| crate::finalmask_udp::layers_from_chain(&fm.udp))
             .transpose()?
             .unwrap_or_default();
-        let cc = crate::quic_cc::plan(
-            ss.and_then(|s| s.finalmask.as_ref())
-                .and_then(|fm| fm.quic_params.as_ref()),
-        )?;
+        let quic = ss
+            .and_then(|s| s.finalmask.as_ref())
+            .and_then(|fm| fm.quic_params.as_ref())
+            .cloned();
+        let cc = crate::quic_cc::plan(quic.as_ref())?;
         Ok(HysteriaSettings {
             address,
             port,
@@ -394,6 +397,7 @@ impl HysteriaSettings {
             udp_hop,
             udp_layers,
             cc,
+            quic,
             via: None,
         })
     }
@@ -503,10 +507,11 @@ impl HysteriaOutbound {
         let mut transport = quinn::TransportConfig::default();
         transport
             .max_concurrent_bidi_streams(256u32.into())
-            .max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()))
-            .keep_alive_interval(Some(Duration::from_secs(10)))
             .datagram_receive_buffer_size(Some(1 << 20))
             .datagram_send_buffer_size(1 << 20);
+        // 官方 `quicParams` 的窗口/空闲超时/keep-alive（缺省 8 MiB / 20 MiB / 30s）。
+        // quinn 的窗口是固定值，取官方 `Max*` 作为上限近似，见 KNOWN-DIFF #44。
+        crate::quic_params::apply(self.cfg.quic.as_ref(), &mut transport);
         // quinn 只能在建连前定 CC；官方是拿服务端响应头的 `Hysteria-CC-RX` 再切，
         // 这里按本地 `brutalUp/Down` 取 min 决定（见 KNOWN-DIFF #8b）。
         transport.congestion_controller_factory(self.cfg.cc.factory());

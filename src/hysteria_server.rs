@@ -49,6 +49,8 @@ pub struct HysteriaServerSettings {
     pub udp_layers: Vec<crate::finalmask_udp::UdpLayer>,
     /// 官方 `finalmask.quicParams` 落成的 quinn 控制器计划。
     pub cc: crate::quic_cc::CcPlan,
+    /// 同一份 `quicParams`：窗口/空闲超时/keep-alive 还在用。
+    pub quic: Option<crate::config::QuicParams>,
 }
 
 /// 伪装响应结果（供 handler 写回）。
@@ -712,6 +714,9 @@ pub async fn serve(
     transport.datagram_send_buffer_size(1024 * 1024);
     // 官方在连接建立后按协商结果切 CC；quinn 只能在建连前指定，按本地配置取。
     transport.congestion_controller_factory(cfg.cc.factory());
+    // 官方 `quicParams` 的窗口/空闲超时/keep-alive（缺省 8 MiB / 20 MiB / 30s）。
+    // quinn 的窗口是固定值，取官方 `Max*` 作为上限近似，见 KNOWN-DIFF #44。
+    crate::quic_params::apply(cfg.quic.as_ref(), &mut transport);
     crate::log_line(
         crate::LogLevel::Info,
         &format!(
@@ -1319,6 +1324,7 @@ mod e2e_tests {
             key_file: key_file.to_string_lossy().to_string(),
             udp_layers: Vec::new(),
             cc: Default::default(),
+            quic: None,
         });
         let addr: SocketAddr = format!("127.0.0.1:{}", free_udp_port()).parse().unwrap();
         let cfg2 = cfg.clone();
