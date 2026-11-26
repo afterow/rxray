@@ -706,7 +706,9 @@ pub async fn serve(
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
     // 官方 `MaxDatagramFrameSize: 1200` + `EnableDatagrams: true`。
-    transport.max_concurrent_bidi_streams(1024u32.into());
+    // 官方 hub 缺省 1024，`quicParams.maxIncomingStreams` 给了 ≥8 时以配置为准。
+    let max_in = crate::quic_params::max_incoming_streams(cfg.quic.as_ref(), 1024);
+    transport.max_concurrent_bidi_streams((max_in as u32).into());
     transport.max_concurrent_uni_streams(1024u32.into());
     // 官方 `MaxDatagramFrameSize: 1200` + `EnableDatagrams: true`。datagram 只有在
     // 客户端收到 `Hysteria-UDP: true` 后才会使用，开启协商本身不影响 vless-over-hysteria。

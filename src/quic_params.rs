@@ -73,6 +73,15 @@ pub fn resolve(q: Option<&QuicParams>) -> QuicParamsResolved {
     out
 }
 
+/// 官方两个端口的 `MaxIncomingStreams` 缺省不同：客户端（quic-go 缺省）100、
+/// hysteria/doh 服务端写死 1024（`hub.go:317`）。配置给了 ≥8 的值时两端都用它。
+pub fn max_incoming_streams(q: Option<&QuicParams>, default: u64) -> u64 {
+    q.and_then(|q| q.max_incoming_streams)
+        .filter(|v| *v >= 8)
+        .map(|v| v as u64)
+        .unwrap_or(default)
+}
+
 /// 应用到 quinn 的 `TransportConfig`（窗口 + 空闲超时 + keep-alive）。
 pub fn apply(q: Option<&QuicParams>, tc: &mut quinn::TransportConfig) {
     let r = resolve(q);
@@ -217,5 +226,19 @@ mod cid_tests {
         assert_eq!(ra.idle_timeout, Duration::from_secs(30));
         let mut tc = quinn::TransportConfig::default();
         apply(Some(&on), &mut tc);
+    }
+
+    #[test]
+    fn max_incoming_streams_defaults_per_role() {
+        let none: Option<&QuicParams> = None;
+        assert_eq!(max_incoming_streams(none, 100), 100);
+        assert_eq!(max_incoming_streams(none, 1024), 1024);
+        let big: QuicParams = serde_json::from_str(r#"{"maxIncomingStreams":2048}"#).unwrap();
+        assert_eq!(max_incoming_streams(Some(&big), 100), 2048);
+        // 低于官方下限的值不生效（配置期已报错，运行期再兜一层）。
+        let small: QuicParams = serde_json::from_str(r#"{"maxIncomingStreams":4}"#).unwrap();
+        assert_eq!(max_incoming_streams(Some(&small), 1024), 1024);
+        let zero: QuicParams = serde_json::from_str(r#"{"maxIncomingStreams":0}"#).unwrap();
+        assert_eq!(max_incoming_streams(Some(&zero), 1024), 1024);
     }
 }

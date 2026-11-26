@@ -508,8 +508,10 @@ impl HysteriaOutbound {
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria quic tls: {e}")))?;
         let mut transport = quinn::TransportConfig::default();
+        // 官方客户端是 quic-go 缺省 100；`quicParams.maxIncomingStreams` 给了 ≥8 时以配置为准。
+        let max_in = crate::quic_params::max_incoming_streams(self.cfg.quic.as_ref(), 100);
         transport
-            .max_concurrent_bidi_streams(256u32.into())
+            .max_concurrent_bidi_streams((max_in as u32).into())
             .datagram_receive_buffer_size(Some(1 << 20))
             .datagram_send_buffer_size(1 << 20);
         // 官方 `quicParams` 的窗口/空闲超时/keep-alive（缺省 8 MiB / 20 MiB / 30s）。
