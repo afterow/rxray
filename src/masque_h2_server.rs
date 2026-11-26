@@ -727,9 +727,9 @@ fn assign_addresses(payload: &[u8], tunnel_addrs: &[Vec<u8>]) -> Vec<AssignedAdd
         let prefix = match chosen {
             Some(ip) => {
                 let bits = if want_v4 { 32 } else { 128 };
-                IpPrefix::new(ip, bits).unwrap_or_else(|_| rejected_prefix(want_v4))
+                IpPrefix::new(ip, bits).unwrap_or_else(|_| masque::rejected_prefix(want_v4))
             }
-            None => rejected_prefix(want_v4),
+            None => masque::rejected_prefix(want_v4),
         };
         out.push(AssignedAddress { request_id, prefix });
     }
@@ -743,15 +743,6 @@ fn assign_addresses(payload: &[u8], tunnel_addrs: &[Vec<u8>]) -> Vec<AssignedAdd
         }
     }
     out
-}
-
-/// 官方 `rejectedIPv4Prefix` / `rejectedIPv6Prefix`。
-fn rejected_prefix(v4: bool) -> IpPrefix {
-    if v4 {
-        IpPrefix::new(vec![0, 0, 0, 0], 32).unwrap()
-    } else {
-        IpPrefix::new(vec![0; 16], 128).unwrap()
-    }
 }
 
 /// 官方 `fullRoutes`：有 v4 地址就通告 0.0.0.0/0（起止写成全 0 与全 1），v6 同理。
