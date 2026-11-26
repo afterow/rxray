@@ -3615,87 +3615,91 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     .map(|t| t.alpn.iter().map(|a| a.to_ascii_lowercase()).collect())
                     .unwrap_or_default();
                 let (h2, h3) = masque::server_versions(&alpn);
-                if h3 && !h2 {
-                    // 官方会同时/单独开 QUIC(h3) 监听；rxray 目前只有 h2 分支，避免「静默只服务 h2」。
-                    return Err(
-                        "main: failed to create server > proxy/masque: http/3 (QUIC) transport is not implemented yet \
-(rxray supports alpn h2 only)"
-                            .to_string(),
-                    );
+                // 官方 `hub.go`：`h2` 开 TCP/h2 监听，`h3` 开 QUIC 监听（同一地址端口，UDP）。
+                let pool = std::sync::Arc::new(masque_h2_server::MasquePool::new(&settings.address));
+                // h3 分支要用的副本必须先取，h2 分支会把 settings/pool 移进监听任务。
+                let settings_h3 = settings.clone();
+                let pool_h3 = pool.clone();
+                let cert_h3 = cert_file.clone();
+                let key_h3 = key_file.clone();
+                if h2 {
+                    // 官方 `hub.go` 的 serverVersions：alpn 含 h2 才开 TCP/h2 监听。
+                    let params = std::sync::Arc::new(tls13_server::RealityServerParams {
+                        private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
+                        short_ids: Vec::new(),
+                        server_names: Vec::new(),
+                        dest: "127.0.0.1:1".to_string(),
+                        max_time_diff_secs: 0,
+                        cert: std::sync::Arc::new(
+                            crate::cert::RealityCert::generate().map_err(|e| e.to_string())?,
+                        ),
+                        tls_cert: Some(tls_cert),
+                        plain: false,
+                        ws: None,
+                        httpupgrade: false,
+                        xhttp: false,
+                        xhttp_h2: false,
+                        grpc: None,
+                        tcp_masks: tls13_server::tcp_mask_steps(
+                        ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+                    )
+                    .map_err(|e| format!("infra/conf: {e}"))?,
+                        alpn: vec!["h2".to_string()],
+                    });
+                    let l = TcpListener::bind(&listen)
+                        .await
+                        .map_err(|e| format!("bind {listen}: {e}"))?;
+                    // 官方 `filter` 包 tcp `Listener`：masque 入站（h2 over TLS）同样适用。
+                    let mask = maskfilter::from_inbound(inb, true)?;
+                    println!("rxray: masque inbound listening on {listen} (h2 CONNECT-IP)");
+                    tasks.push(tokio::spawn(async move {
+                        loop {
+                            let (c, _) = match maskfilter::accept_checked(&l, mask.as_ref()).await {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    eprintln!("rxray: masque accept error: {e}");
+                                    continue;
+                                }
+                            };
+                            let params = params.clone();
+                            let settings = settings.clone();
+                            let pool = pool.clone();
+                            tokio::spawn(async move {
+                                let addrs = tls13_server::MaskAddrs {
+                                    local: c.local_addr().ok(),
+                                    remote: c.peer_addr().ok(),
+                                };
+                                // 官方 `hub.go:206`：TLS 握手有 10s 上限，超时直接断开。
+                                let accepted = tokio::time::timeout(
+                                    std::time::Duration::from_secs(10),
+                                    tls13_server::accept_with_addrs(c, &params, addrs),
+                                )
+                                .await;
+                                match accepted {
+                                  Ok(Ok(tls13_server::Accepted::Proxy(stream))) => {
+                                      if let Err(e) = masque_h2_server::serve(stream, settings, pool).await {
+                                          eprintln!("rxray: masque/h2: {e}");
+                                      }
+                                  }
+                                  Ok(Ok(tls13_server::Accepted::Fallback)) => {}
+                                  Ok(Err(e)) => eprintln!("rxray: masque tls accept: {e}"),
+                                  Err(_) => eprintln!("rxray: masque tls handshake timed out (10s)"),
+                                }
+                            });
+                        }
+                    }));
                 }
                 if h3 {
-                    // `h2 + h3` 的配置官方会两套监听都开；rxray 只有 h2 分支，至少把 h2 服务好并明确告警。
-                    crate::log_line(
-                        crate::LogLevel::Warning,
-                        "masque: http/3 (QUIC) listener is not implemented yet; serving alpn h2 only",
-                    );
+                    let addr: std::net::SocketAddr = listen
+                        .parse()
+                        .map_err(|e| format!("masque h3 listen {listen}: {e}"))?;
+                    println!("rxray: masque inbound listening on {listen} (h3 CONNECT-IP / QUIC)");
+                    tasks.push(tokio::spawn(async move {
+                        if let Err(e) = masque_h3::serve(addr, &cert_h3, &key_h3, settings_h3, pool_h3).await {
+                            eprintln!("rxray: masque/h3: {e}");
+                        }
+                    }));
                 }
-                // 官方 `hub.go` 的 serverVersions：alpn 含 h2 才开 TCP/h2 监听。
-                let params = std::sync::Arc::new(tls13_server::RealityServerParams {
-                    private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
-                    short_ids: Vec::new(),
-                    server_names: Vec::new(),
-                    dest: "127.0.0.1:1".to_string(),
-                    max_time_diff_secs: 0,
-                    cert: std::sync::Arc::new(
-                        crate::cert::RealityCert::generate().map_err(|e| e.to_string())?,
-                    ),
-                    tls_cert: Some(tls_cert),
-                    plain: false,
-                    ws: None,
-                    httpupgrade: false,
-                    xhttp: false,
-                    xhttp_h2: false,
-                    grpc: None,
-                    tcp_masks: tls13_server::tcp_mask_steps(
-                    ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
-                )
-                .map_err(|e| format!("infra/conf: {e}"))?,
-                    alpn: vec!["h2".to_string()],
-                });
-                let pool = std::sync::Arc::new(masque_h2_server::MasquePool::new(&settings.address));
-                let l = TcpListener::bind(&listen)
-                    .await
-                    .map_err(|e| format!("bind {listen}: {e}"))?;
-                // 官方 `filter` 包 tcp `Listener`：masque 入站（h2 over TLS）同样适用。
-                let mask = maskfilter::from_inbound(inb, true)?;
-                println!("rxray: masque inbound listening on {listen} (h2 CONNECT-IP)");
-                tasks.push(tokio::spawn(async move {
-                    loop {
-                        let (c, _) = match maskfilter::accept_checked(&l, mask.as_ref()).await {
-                            Ok(v) => v,
-                            Err(e) => {
-                                eprintln!("rxray: masque accept error: {e}");
-                                continue;
-                            }
-                        };
-                        let params = params.clone();
-                        let settings = settings.clone();
-                        let pool = pool.clone();
-                        tokio::spawn(async move {
-                            let addrs = tls13_server::MaskAddrs {
-                                local: c.local_addr().ok(),
-                                remote: c.peer_addr().ok(),
-                            };
-                            // 官方 `hub.go:206`：TLS 握手有 10s 上限，超时直接断开。
-                            let accepted = tokio::time::timeout(
-                                std::time::Duration::from_secs(10),
-                                tls13_server::accept_with_addrs(c, &params, addrs),
-                            )
-                            .await;
-                            match accepted {
-                              Ok(Ok(tls13_server::Accepted::Proxy(stream))) => {
-                                  if let Err(e) = masque_h2_server::serve(stream, settings, pool).await {
-                                      eprintln!("rxray: masque/h2: {e}");
-                                  }
-                              }
-                              Ok(Ok(tls13_server::Accepted::Fallback)) => {}
-                              Ok(Err(e)) => eprintln!("rxray: masque tls accept: {e}"),
-                              Err(_) => eprintln!("rxray: masque tls handshake timed out (10s)"),
-                            }
-                        });
-                    }
-                }));
             }
             // `protocol: hysteria`（官方 `proxy/hysteria` 协议 + `network: hysteria` 传输）。
             "hysteria" => {

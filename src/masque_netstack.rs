@@ -72,6 +72,20 @@ impl Device for Dev {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
+        // 官方 gVisor 的隧道设备对「非 bare」端开启了校验和卸载（TX 不写校验和、RX 不做校验），
+        // 所以官方客户端送来的 TCP/UDP 校验和可能是坏的。这里设成只算不收：
+        // 收包放行（与官方服务端一致），回包仍由我们算好校验和。
+        caps.checksum.ipv4 = smoltcp::phy::Checksum::Tx;
+        caps.checksum.tcp = smoltcp::phy::Checksum::Tx;
+        caps.checksum.udp = smoltcp::phy::Checksum::Tx;
+        #[cfg(feature = "proto-ipv4")]
+        {
+            caps.checksum.icmpv4 = smoltcp::phy::Checksum::Tx;
+        }
+        #[cfg(feature = "proto-ipv6")]
+        {
+            caps.checksum.icmpv6 = smoltcp::phy::Checksum::Tx;
+        }
         caps
     }
 }
@@ -84,14 +98,27 @@ struct Core {
     ports: HashMap<u16, SocketHandle>,
     /// 已经开始 splice 的端口
     flowing: HashMap<u16, bool>,
+    /// 端口 → SYN 目的地址（客户端视角的目标）
+    spoof: Arc<Mutex<HashMap<u16, std::net::SocketAddr>>>,
 }
 
 /// 一条 CONNECT-IP 流上的用户态栈句柄。
+#[derive(Clone)]
 pub struct NetStack {
     rx: mpsc::UnboundedSender<Vec<u8>>,
+    /// 端口 → 客户端真正想连的目标（= SYN 的目的地址）。smoltcp 只能按端口监听，
+    /// 回包源地址会是接口地址（10.0.0.x），必须改写成客户端期望的地址。
+    spoof: Arc<Mutex<HashMap<u16, std::net::SocketAddr>>>,
 }
 
 impl NetStack {
+    /// 把 smoltcp 产出的回包改写成人眼里的「目标主机回包」：
+    /// 源 IP 从接口地址改成 SYN 的目的地址（官方 gVisor 转发器同样是 spoof 语义），
+    /// 并重算 IPv4 头校验和与 TCP 校验和。
+    pub fn rewrite_source(&self, pkt: &mut [u8]) {
+        rewrite_source(pkt, &self.spoof);
+    }
+
     /// 把一帧 IP 包放进栈（调用方已剥掉 DATAGRAM 的 contextID）。
     pub fn push(&self, pkt: Vec<u8>) {
         let _ = self.rx.send(pkt);
@@ -105,7 +132,8 @@ pub fn start(
     reply: mpsc::UnboundedSender<Vec<u8>>,
 ) -> NetStack {
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let core = Arc::new(Mutex::new(Core::new(local_ip, local_ip6)));
+    let spoof: Arc<Mutex<HashMap<u16, std::net::SocketAddr>>> = Arc::new(Mutex::new(HashMap::new()));
+    let core = Arc::new(Mutex::new(Core::new(local_ip, local_ip6, spoof.clone())));
 
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(5));
@@ -140,11 +168,15 @@ pub fn start(
         }
     });
 
-    NetStack { rx: in_tx }
+    NetStack { rx: in_tx, spoof }
 }
 
 impl Core {
-    fn new(local_ip: Ipv4Address, local_ip6: Option<smoltcp::wire::Ipv6Address>) -> Self {
+    fn new(
+        local_ip: Ipv4Address,
+        local_ip6: Option<smoltcp::wire::Ipv6Address>,
+        spoof: Arc<Mutex<HashMap<u16, std::net::SocketAddr>>>,
+    ) -> Self {
         let mut cfg = Config::new(HardwareAddress::Ip);
         cfg.random_seed = 0x5eed_1234;
         let mut dev = Dev { rx: VecDeque::new(), tx: VecDeque::new(), mtu: MTU };
@@ -168,6 +200,7 @@ impl Core {
             dev,
             ports: HashMap::new(),
             flowing: HashMap::new(),
+            spoof,
         }
     }
 
@@ -178,6 +211,9 @@ impl Core {
     /// 看到 TCP SYN 就为该目标端口建监听 socket（AnyIP 下可接任意 dst）。
     fn ensure_port(&mut self, pkt: &[u8]) {
         let Some(port) = tcp_syn_dport(pkt) else { return };
+        if let Some(dst) = tcp_syn_dst(pkt) {
+            self.spoof.lock().unwrap().entry(port).or_insert(dst);
+        }
         if self.ports.contains_key(&port) {
             return;
         }
@@ -208,7 +244,13 @@ impl Core {
             let (Some(local), Some(_remote)) = (s.local_endpoint(), s.remote_endpoint()) else {
                 continue;
             };
-            let dst = std::net::SocketAddr::new(to_std_ip(local.addr), local.port);
+            let dst = self
+                .spoof
+                .lock()
+                .unwrap()
+                .get(port)
+                .copied()
+                .unwrap_or_else(|| std::net::SocketAddr::new(to_std_ip(local.addr), local.port));
             self.flowing.insert(*port, true);
             out.push((*port, *h, dst));
         }
@@ -320,9 +362,123 @@ fn ip_total_len(pkt: &[u8]) -> usize {
     pkt.len()
 }
 
+fn tcp_syn_dst(pkt: &[u8]) -> Option<std::net::SocketAddr> {
+    let ihl = match pkt.first().map(|b| b >> 4) {
+        Some(4) => ((pkt.get(0)? & 0x0f) as usize) << 2,
+        _ => return None,
+    };
+    if pkt.len() < ihl + 20 || pkt.get(9)? != &6 {
+        return None;
+    }
+    let dport = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+    match pkt[0] >> 4 {
+        4 => {
+            let ip = std::net::Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+            Some(std::net::SocketAddr::new(std::net::IpAddr::V4(ip), dport))
+        }
+        _ => None,
+    }
+}
+
+fn inet_csum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u32::from_be_bytes([0, 0, data[i], data[i + 1]]);
+        i += 2;
+    }
+    if i < data.len() {
+        sum += u32::from_be_bytes([0, 0, data[i], 0]);
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// 见 `NetStack::rewrite_source`。
+fn rewrite_source(pkt: &mut [u8], spoof: &Arc<Mutex<HashMap<u16, std::net::SocketAddr>>>) {
+    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
+        return;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) << 2;
+    let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    if ihl < 20 || total < ihl + 20 || total > pkt.len() {
+        return;
+    }
+    let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+    let Some(dst) = spoof.lock().unwrap().get(&sport).copied() else { return };
+    let std::net::IpAddr::V4(target) = dst.ip() else { return };
+    let cur = std::net::Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+    if cur == target {
+        return;
+    }
+    pkt[12..16].copy_from_slice(&target.octets());
+    // IPv4 头校验和
+    pkt[10] = 0;
+    pkt[11] = 0;
+    let sum = inet_csum(&pkt[..ihl]);
+    pkt[10..12].copy_from_slice(&sum.to_be_bytes());
+    // TCP 校验和（伪首部 + TCP 段）
+    pkt[ihl + 16] = 0;
+    pkt[ihl + 17] = 0;
+    let mut buf = Vec::with_capacity(12 + total - ihl);
+    buf.extend_from_slice(&pkt[12..20]);
+    buf.push(0);
+    buf.push(6);
+    buf.extend_from_slice(&((total - ihl) as u16).to_be_bytes());
+    buf.extend_from_slice(&pkt[ihl..total]);
+    let sum = inet_csum(&buf);
+    pkt[ihl + 16..ihl + 18].copy_from_slice(&sum.to_be_bytes());
+}
+
 fn to_std_ip(ip: IpAddress) -> std::net::IpAddr {
     match ip {
         IpAddress::Ipv4(v4) => std::net::IpAddr::V4(std::net::Ipv4Addr::from(v4.0)),
         IpAddress::Ipv6(v6) => std::net::IpAddr::V6(std::net::Ipv6Addr::from(v6.0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 官方客户端（gVisor TX 校验和卸载）送来的 SYN：TCP 校验和可能是坏的。
+    /// 我们用「只算不收」的能力设置，仍要能回 SYN-ACK。
+    /// 官方客户端（gVisor 开着 TX 校验和卸载）送来的 SYN：TCP 校验和是坏的。
+    /// rxray 用「只算不收」的设备能力，仍要能回 SYN-ACK。
+    #[test]
+    fn syn_with_bad_tcp_checksum_gets_syn_ack() {
+        let spoof: Arc<Mutex<HashMap<u16, std::net::SocketAddr>>> = Arc::new(Mutex::new(HashMap::new()));
+        let mut c = Core::new(Ipv4Address::new(10, 0, 0, 1), None, spoof.clone());
+        let syn = official_syn();
+        c.ensure_port(&syn);
+        c.dev.rx.push_back(syn);
+        c.poll();
+        let mut out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        assert!(!out.is_empty(), "SYN 之后应当有 SYN-ACK，实际没有回包");
+        let st = &mut out[0];
+        rewrite_source(st, &spoof);
+        assert_eq!(&st[12..16], &[127, 0, 0, 1], "回包源地址应改写成客户端想连的目标");
+        assert_eq!(st[9], 6);
+        assert_eq!(u16::from_be_bytes([st[20], st[21]]), 39687);
+        // IPv4 头校验和、TCP 校验和都必须有效
+        assert_eq!(inet_csum(&st[..20]), 0, "IPv4 头校验和应当有效");
+        let total = u16::from_be_bytes([st[2], st[3]]) as usize;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&st[12..20]);
+        buf.extend_from_slice(&[0, 6]);
+        buf.extend_from_slice(&((total - 20) as u16).to_be_bytes());
+        buf.extend_from_slice(&st[20..total]);
+        assert_eq!(inet_csum(&buf), 0, "TCP 校验和应当有效");
+    }
+
+    /// 官方客户端发来的 SYN（10.0.0.2:48266 → 127.0.0.1:39687），TCP 校验和故意是坏的。
+    fn official_syn() -> Vec<u8> {
+        let mut p = Vec::new();
+        for b in "45 00 00 40 00 00 40 00 3f 06 b2 b5 0a 00 00 02 7f 00 00 01 bc 0a 9b 07 44 6f 36 b3 00 00 00 00 b0 02 ff ff 4b cb 00 00 01 01 08 0a bc 97 d2 50 00 00 00 00 02 04 04 d8 01 01 04 02 01 03 03 05".split(' ') {
+            p.push(u8::from_str_radix(b, 16).unwrap());
+        }
+        p
     }
 }
