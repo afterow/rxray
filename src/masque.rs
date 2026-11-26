@@ -383,7 +383,9 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
 
 /// 组装一条 datagram capsule：`contextID(0) | IPv4/IPv6 包`，
 /// 并按官方 `composeDatagram` 递减 TTL / HopLimit 后重算 IPv4 头校验和。
-pub fn compose_datagram(packet: &[u8]) -> Result<Vec<u8>, String> {
+/// 只做「TTL-1 + IPv4 头校验和重算」，返回可直接塞进 DATAGRAM 的 IP 包。
+/// h2 还要再包一层 capsule（`compose_datagram`），h3 直接发 QUIC DATAGRAM。
+pub fn compose_ip_packet(packet: &[u8]) -> Result<Vec<u8>, String> {
     if packet.is_empty() {
         return Err("empty IP packet".to_string());
     }
@@ -423,6 +425,12 @@ pub fn compose_datagram(packet: &[u8]) -> Result<Vec<u8>, String> {
         }
         other => return Err(format!("connect-ip: unknown IP versions: {other}")),
     }
+    Ok(body)
+}
+
+/// h2 的 DATAGRAM capsule：`type=0 + len + [contextID 0][IP 包]`。
+pub fn compose_datagram(packet: &[u8]) -> Result<Vec<u8>, String> {
+    let body = compose_ip_packet(packet)?;
     let mut payload = vec![0u8]; // contextID = 0
     payload.extend_from_slice(&body);
     Ok(encode_capsule(CAPSULE_DATAGRAM, &payload))
@@ -693,6 +701,8 @@ pub struct MasqueClientSettings {
     pub policy: crate::peer_verify::TlsClientPolicy,
     /// h2 保活周期（官方 `xmux.hKeepAlivePeriod`，0/缺省 → 45s，负数 → 关闭）。
     pub keep_alive: Option<std::time::Duration>,
+    /// `tlsSettings.alpn`：官方 `usesHTTP2` 据此选择 h2 / h3。
+    pub alpn: Vec<String>,
 }
 
 /// 官方 path 模板只允许 `{target}` / `{ipproto}` 两个变量，其余花括号直接报错。
@@ -711,6 +721,11 @@ fn normalize_path(path: &str) -> Result<String, String> {
 }
 
 impl MasqueClientSettings {
+    /// 官方 `usesHTTP2`：ALPN 含 `h2` 且不含 `h3` 时走 HTTP/2，否则（含未配置）走 h3。
+    pub fn uses_http2(&self) -> bool {
+        self.alpn.iter().any(|a| a == "h2") && !self.alpn.iter().any(|a| a == "h3")
+    }
+
     pub fn from_out(settings: &OutSettings, stream: Option<&StreamSettings>) -> Result<Self, String> {
         let address = settings
             .address
@@ -751,6 +766,7 @@ impl MasqueClientSettings {
                 out.policy =
                     crate::peer_verify::TlsClientPolicy::from_settings(ts, out.sni.as_deref())
                         .map_err(|e| format!("{e}"))?;
+                out.alpn = ts.alpn.clone();
             }
             if let Some(ms) = st.masque_settings.as_ref() {
                 if let Some(v) = ms.allow_self_signed {

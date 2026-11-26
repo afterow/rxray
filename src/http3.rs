@@ -116,6 +116,96 @@ fn client_tls(ca_path: Option<&str>, pin: Option<&str>) -> io::Result<rustls::Cl
 }
 
 
+/// 接受任意证书（对应 masque 客户端的 `allowSelfSigned` 扩展语义）。
+#[derive(Debug)]
+struct AnyCertVerifier {
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for AnyCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// masque 出站 h3 的 QUIC 客户端配置：pin / pcs·vcn 策略 / allowSelfSigned 三选一，
+/// 判定顺序与 h2 分支的 `use_policy` 一致；ALPN 固定 `h3`，DATAGRAM 双向缓冲必开。
+pub(crate) fn masque_client_config(
+    pin: Option<[u8; 32]>,
+    policy: &crate::peer_verify::TlsClientPolicy,
+    sni: &str,
+    allow_self_signed: bool,
+    keep_alive: Option<std::time::Duration>,
+) -> io::Result<quinn::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let use_policy = !policy.is_empty() && (!allow_self_signed || policy.has_explicit_rules());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::other(format!("masque/h3: tls: {e}")))?;
+    let mut cfg = builder
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let verifier: Arc<dyn ServerCertVerifier> = if let Some(pin) = pin {
+        Arc::new(PinnedCertVerifier { pin, algs: provider.signature_verification_algorithms })
+    } else if use_policy {
+        policy.verifier(provider.clone())
+    } else if allow_self_signed {
+        Arc::new(AnyCertVerifier { algs: provider.signature_verification_algorithms })
+    } else {
+        let p = crate::peer_verify::TlsClientPolicy::with_system_roots(sni);
+        p.verifier(provider.clone())
+    };
+    cfg.dangerous().set_certificate_verifier(verifier);
+    cfg.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(cfg).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("masque/h3: quic tls: {e}"))
+    })?;
+    let mut client = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(1 << 20));
+    transport.datagram_send_buffer_size(1 << 20);
+    // 官方 h3：`MaxIdleTimeout` 缺省 30s，`KeepAlivePeriod` 取 quicParams / 客户端缺省。
+    transport.max_idle_timeout(Some(
+        std::time::Duration::from_secs(30).try_into().unwrap(),
+    ));
+    if let Some(p) = keep_alive.filter(|p| !p.is_zero()) {
+        transport.keep_alive_interval(Some(p));
+    } else {
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+    }
+    client.transport_config(Arc::new(transport));
+    Ok(client)
+}
+
 pub(crate) async fn quic_client_config(ca: Option<&str>, pin: Option<&str>) -> io::Result<quinn::ClientConfig> {
     let tls = client_tls(ca, pin)?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
