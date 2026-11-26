@@ -7,6 +7,93 @@
 //!
 //! 本模块只覆盖 h2 路径；h3（QUIC DATAGRAM）留待后续小步。
 
+/// 官方 `http2IdleTimeout`：收到最后一帧后 30s 无新帧就断开。
+const HTTP2_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const HTTP2_KEEPALIVE_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 记录「最后一次收到客户端字节（≈ 最后一帧）」的时间，用来近似官方 `lastFrame`。
+#[derive(Debug)]
+pub struct Activity {
+    last: Mutex<std::time::Instant>,
+}
+
+impl Activity {
+    pub fn new() -> Self {
+        Self { last: Mutex::new(std::time::Instant::now()) }
+    }
+
+    fn touch(&self) {
+        if let Ok(mut l) = self.last.lock() {
+            *l = std::time::Instant::now();
+        }
+    }
+
+    pub fn idle(&self) -> std::time::Duration {
+        match self.last.lock() {
+            Ok(l) => l.elapsed(),
+            Err(p) => p.into_inner().elapsed(),
+        }
+    }
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 把底层 socket 包一层，读到数据就刷新 `Activity`。
+pub struct ActivityStream<S> {
+    inner: S,
+    activity: Arc<Activity>,
+}
+
+impl<S> ActivityStream<S> {
+    pub fn new(inner: S, activity: Arc<Activity>) -> Self {
+        Self { inner, activity }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let me = self.as_mut().get_mut();
+        let filled = buf.filled().len();
+        let r = std::pin::Pin::new(&mut me.inner).poll_read(cx, buf);
+        if matches!(r, std::task::Poll::Ready(Ok(()))) && buf.filled().len() > filled {
+            me.activity.touch();
+        }
+        r
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.as_mut().get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.as_mut().get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.as_mut().get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 /// 官方 `transport/internet/masque/http2.go` 的常量（服务端 SETTINGS / header 上限）。
 const HTTP2_STREAM_WINDOW: u32 = 6 << 20;
 const HTTP2_CONNECTION_WINDOW: u32 = 15 << 20;
@@ -89,13 +176,11 @@ impl MasquePool {
 }
 
 /// 入站路径：接受 h2 连接上的每个 CONNECT-IP 流。
-pub async fn serve<S>(
-    stream: S,
+pub async fn serve(
+    stream: crate::tls13::Tls13Stream,
     settings: Arc<MasqueServerSettings>,
     pool: Arc<MasquePool>,
 ) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     // RFC 8441：协商扩展 CONNECT 必须在 SETTINGS 里声明 ENABLE_CONNECT_PROTOCOL，
     // 否则客户端带 `:protocol` 的 HEADERS 会被 h2 层直接判为协议错误。
@@ -108,42 +193,68 @@ where
         .initial_connection_window_size(HTTP2_CONNECTION_WINDOW)
         .max_header_list_size(HTTP2_MAX_HEADER_LIST)
         .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS);
+    let activity = Arc::new(Activity::new());
+    let closer = stream.closer();
+    let stream = ActivityStream::new(stream, activity.clone());
     let mut conn = builder
         .handshake(stream)
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("masque/h2: handshake: {e}")))?;
-    // 官方 `keepAlive`：空闲 10s 发 PING、空闲 30s 断开。h2 crate 不提供服务端空闲计时，
-    // 这里用「每 10s 一次 PING，20s 内收不到 PONG 就关连接」近似同一条时间线；
-    // CONNECT-IP 有数据在跑时 PONG 正常，30s 静默连接会被关掉。
-    let mut shutdown = None;
-    if let Some(mut ponger) = conn.ping_pong() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        shutdown = Some(rx);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    // 官方 `keepAlive`：每 10s 检查一次 `lastFrame`——空闲超过 30s 直接断开，空闲超过 10s 发 PING。
+    // 这里用 `ActivityStream` 记录「最后一次读到客户端数据」近似 `lastFrame`（h2 crate 不暴露帧级活跃度）。
+    let (idle_tx, mut idle_rx) = tokio::sync::oneshot::channel::<()>();
+    let ponger = conn.ping_pong();
+    let activity = activity.clone();
+    tokio::spawn(async move {
+        let mut ponger = ponger;
+        let mut tick = tokio::time::interval(HTTP2_KEEPALIVE_PERIOD);
+        tick.tick().await;
+        loop {
             tick.tick().await;
-            loop {
-                tick.tick().await;
-                match tokio::time::timeout(std::time::Duration::from_secs(20), ponger.ping(h2::Ping::opaque())).await {
-                    Ok(Ok(_)) => {}
-                    _ => {
-                        let _ = tx.send(());
+            let idle = activity.idle();
+            if std::env::var_os("RXRAY_DBG_MASQUE").is_some() {
+                eprintln!("MDBG tick idle={idle:?}");
+            }
+            if idle >= HTTP2_IDLE_TIMEOUT {
+                let _ = idle_tx.send(());
+                return;
+            }
+            // 空闲 ≥10s 才发 PING；官方同样只在「久无帧」时试探，正常有数据流时不打扰。
+            if idle >= HTTP2_KEEPALIVE_PERIOD {
+                if let Some(p) = ponger.as_mut() {
+                    let sent = tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        p.ping(h2::Ping::opaque()),
+                    )
+                    .await;
+                    let dead = match sent {
+                        Ok(Ok(_)) => false,
+                        Ok(Err(_)) => true,
+                        Err(_) => true,
+                    };
+                    if std::env::var_os("RXRAY_DBG_MASQUE").is_some() {
+                        eprintln!("MDBG ping done dead={dead}");
+                    }
+                    if dead {
+                        let _ = idle_tx.send(());
                         return;
                     }
                 }
             }
-        });
-    }
+        }
+    });
 
     loop {
-        let accepted = match shutdown.as_mut() {
-            Some(rx) => tokio::select! {
-                a = conn.accept() => a,
-                _ = &mut *rx => break,
-            },
-            None => conn.accept().await,
+        let accepted = tokio::select! {
+            a = conn.accept() => a,
+            _ = &mut idle_rx => break,
         };
-        let Some(accepted) = accepted else { break };
+        let Some(accepted) = accepted else {
+            if std::env::var_os("RXRAY_DBG_MASQUE").is_some() {
+                eprintln!("MDBG accept returned None");
+            }
+            break
+        };
         let (req, respond) = match accepted {
             Ok(v) => v,
             Err(e) => {
@@ -158,6 +269,12 @@ where
                 eprintln!("rxray: masque/h2 stream: {e}");
             }
         });
+    }
+    // 空闲关闭（或 h2 连接已断）时主动让 TLS 读侧任务退出，否则读半端会把 TCP 一直留在
+    // ESTABLISHED（Tls13Stream 的读/写半端跑在独立任务里，drop 流本身并不关 socket）。
+    closer.notify_waiters();
+    if std::env::var_os("RXRAY_DBG_MASQUE").is_some() {
+        eprintln!("MDBG serve end (closer notified)");
     }
     Ok(())
 }
