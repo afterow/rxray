@@ -1,0 +1,6 @@
+{
+  "log": {"loglevel": "info"},
+  "inbounds": [{"tag": "in", "listen": "127.0.0.1", "port": 24444, "protocol": "trojan",
+                "settings": {"clients": [{"password": "sekret", "email": "t@u"}]}}],
+  "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "port": "39191"}]}}]
+}
