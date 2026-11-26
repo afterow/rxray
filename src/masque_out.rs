@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
@@ -168,6 +168,8 @@ struct Tunnel {
     local_ip: [u8; 4],
     /// 隧道内本端 v6 地址（没有 v6 分配时为 None）。
     local_ip6: Option<[u8; 16]>,
+    /// 隧道是否还活着：读/写失败或连接被对端关掉时由泵任务置 false。
+    alive: Arc<AtomicBool>,
 }
 
 /// 一条隧道内的 UDP 会话（一个目标一条）。
@@ -225,7 +227,9 @@ impl Drop for UdpTunnel {
 /// masque 出站（一条隧道复用到所有会话）。
 pub struct MasqueOutbound {
     settings: MasqueClientSettings,
-    tunnel: tokio::sync::OnceCell<Arc<Tunnel>>,
+    /// 隧道是懒建的，但**不能**用 `OnceCell` 永久缓存：隧道被空闲关掉、对端重启或链路中断后
+    /// 必须能重拨，否则出站在第一次断链之后就永久不可用。
+    tunnel: tokio::sync::Mutex<Option<Arc<Tunnel>>>,
 }
 
 impl std::fmt::Debug for MasqueOutbound {
@@ -266,13 +270,28 @@ mod tests {
 }
 
 impl MasqueOutbound {
+    /// 取一条可用隧道：缓存里那条还活着就直接复用，否则丢掉重拨。
+    async fn tunnel(&self) -> std::io::Result<Arc<Tunnel>> {
+        let mut guard = self.tunnel.lock().await;
+        if let Some(t) = guard.as_ref() {
+            if t.is_alive() {
+                return Ok(t.clone());
+            }
+            // 旧隧道已经断了：先置空（Drop 里会 close 连接），再重拨。
+            *guard = None;
+        }
+        let t = Tunnel::start(&self.settings).await?;
+        *guard = Some(t.clone());
+        Ok(t)
+    }
+
     pub fn new(settings: MasqueClientSettings) -> Self {
-        MasqueOutbound { settings, tunnel: tokio::sync::OnceCell::new() }
+        MasqueOutbound { settings, tunnel: tokio::sync::Mutex::new(None) }
     }
 
     /// 拨一个 UDP 目标：返回隧道会话，`send` 走隧道、`recv` 收回包。
     pub async fn connect_udp(&self, dst: SocketAddr) -> std::io::Result<UdpTunnel> {
-        let t = self.tunnel.get_or_try_init(|| Tunnel::start(&self.settings)).await?.clone();
+        let t = self.tunnel().await?;
         if dst.is_ipv6() && t.local_ip6.is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -296,7 +315,7 @@ impl MasqueOutbound {
 
     /// 拨一个目标：返回一条本机 TCP 流，数据由隧道承载。
     pub async fn connect(&self, dst: SocketAddr) -> std::io::Result<TcpStream> {
-        let t = self.tunnel.get_or_try_init(|| Tunnel::start(&self.settings)).await?.clone();
+        let t = self.tunnel().await?;
         if dst.is_ipv6() && t.local_ip6.is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -324,6 +343,10 @@ impl MasqueOutbound {
 }
 
 impl Tunnel {
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
     async fn start(settings: &MasqueClientSettings) -> std::io::Result<Arc<Tunnel>> {
         let mut tun = if settings.uses_http2() {
             MasqueH2::dial(settings).await?
@@ -361,27 +384,37 @@ impl Tunnel {
         let pump_core = core.clone();
         let (tx, mut tx_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let tx_keep = tx.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_pump = alive.clone();
         let udp_sessions: Arc<Mutex<std::collections::HashMap<u16, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
         let udp_for_rx = udp_sessions.clone();
         tokio::spawn(async move {
-            loop {
+            'outer: loop {
                 while let Ok(p) = tx_rx.try_recv() {
                     if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
                         eprintln!("[dbg] send {}B head={:02x?}", p.len(), &p[..p.len().min(12)]);
                     }
                     if let Err(e) = tun.send_ip(&p).await {
                         eprintln!("rxray: masque 出站隧道写失败: {e}");
-                        return;
+                        break 'outer;
                     }
                 }
                 let pkt = match tokio::time::timeout(std::time::Duration::from_millis(20), tun.recv_ip()).await {
                     Ok(Ok(p)) => p,
                     Ok(Err(e)) => {
                         eprintln!("rxray: masque 出站隧道读失败: {e}");
-                        return;
+                        break 'outer;
                     }
-                    Err(_) => continue,
+                    Err(_) => {
+                        // 没有数据不代表隧道还活着：对端关掉 h2 流 / QUIC 连接后 recv 可能一直
+                        // 拿不到东西，必须主动问一下传输层。
+                        if !tun.is_alive() {
+                            eprintln!("rxray: masque 出站隧道已关闭");
+                            break 'outer;
+                        }
+                        continue;
+                    }
                 };
                 let body = if pkt.len() > 1 && (pkt[1] >> 4 == 4 || pkt[1] >> 4 == 6) {
                     &pkt[1..]
@@ -419,10 +452,11 @@ impl Tunnel {
                 for p in out {
                     if let Err(e) = tx_keep.send(p) {
                         eprintln!("rxray: masque 出站队列关闭: {e}");
-                        return;
+                        break 'outer;
                     }
                 }
             }
+            alive_pump.store(false, Ordering::Relaxed);
         });
 
         // 本机中转：读 6 字节目标头 → 建 socket → 对拷
@@ -541,6 +575,7 @@ impl Tunnel {
             next_lport: next_port3,
             local_ip: local_octets,
             local_ip6: local6,
+            alive,
         }))
     }
 }
