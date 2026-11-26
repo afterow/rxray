@@ -10,6 +10,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use bytes::Bytes;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -22,6 +23,12 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 pub trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
 pub type Conn = Box<dyn Duplex>;
+
+/// 信令通道：HTTP/1.1 的裸连接，或已握完 h2 preface 的请求发送端。
+enum Transport {
+    H1(Conn),
+    H2(h2::client::SendRequest<Bytes>),
+}
 
 #[derive(Clone, Debug)]
 pub struct SignalClient {
@@ -111,7 +118,9 @@ impl SignalClient {
         })
     }
 
-    async fn open(&self) -> io::Result<Conn> {
+    /// 打开一条信令通道。https 按官方 `ForceAttemptHTTP2` 的语义先协商 ALPN：
+    /// 服务端选 `h2` 就走 HTTP/2，否则回落到 HTTP/1.1（两个分支在同一个 TLS 会话里选）。
+    async fn open(&self) -> io::Result<Transport> {
         if self.scheme != "http" && self.scheme != "https" {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -125,11 +134,26 @@ impl SignalClient {
         let _ = conn.set_nodelay(true);
         if self.scheme == "https" {
             let policy = self.policy()?;
-            let tls = crate::tls13::connect_policy(conn, &self.host, None, &policy, Vec::new())
-                .await?;
-            return Ok(Box::new(tls));
+            let tls = crate::tls13::connect_policy(
+                conn,
+                &self.host,
+                None,
+                &policy,
+                vec!["h2".to_string(), "http/1.1".to_string()],
+            )
+            .await?;
+            if tls.alpn() == Some("h2") {
+                let (send, h2_conn) = h2::client::handshake(tls)
+                    .await
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("realm/h2: handshake: {e}")))?;
+                tokio::spawn(async move {
+                    let _ = h2_conn.await;
+                });
+                return Ok(Transport::H2(send));
+            }
+            return Ok(Transport::H1(Box::new(tls)));
         }
-        Ok(Box::new(conn))
+        Ok(Transport::H1(Box::new(conn)))
     }
 
     /// 官方 `joinURLPath("v1", PathEscape(realmID), subPath)`：空片段跳过，结果以 `/` 开头。
@@ -207,8 +231,35 @@ impl SignalClient {
 
     /// 官方 `Events`：200 时返回 SSE 流，否则按 `StatusError` 报错。
     pub async fn events(&self, realm_id: &str, session_id: &str) -> io::Result<EventStream> {
-        let mut conn = self.open().await?;
         let path = self.path(realm_id, "events");
+        let mut conn = match self.open().await? {
+            Transport::H1(c) => c,
+            Transport::H2(mut send) => {
+                let uri = self.uri(&path);
+                let mut rb = http::Request::builder()
+                    .method("GET")
+                    .uri(uri.clone())
+                    .header("authorization", format!("Bearer {session_id}"))
+                    .header("accept", "text/event-stream");
+                if let Some(host) = uri_authority(&uri) {
+                    rb = rb.header("host", host);
+                }
+                let req = rb.body(()).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("realm/h2: events: {e}"))
+                })?;
+                let (resp, _) = send.send_request(req, true).map_err(h2_send_err)?;
+                let resp = tokio::time::timeout(TIMEOUT, resp)
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "realm/h2: events timeout"))?
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("realm/h2: events: {e}")))?;
+                let status = resp.status().as_u16();
+                if status != 200 {
+                    let body = read_h2_body(resp.into_body(), MAX_ERROR_BODY).await;
+                    return Err(status_error(status, &body));
+                }
+                return Ok(EventStream { src: SseSource::H2 { body: resp.into_body(), buf: Vec::new() } });
+            }
+        };
         conn.write_all(
             format!(
                 "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {session_id}\r\nAccept: text/event-stream\r\n\r\n",
@@ -222,10 +273,10 @@ impl SignalClient {
         if status != 200 {
             let mut reader = reader;
             let mut buf = Vec::new();
-            let _ = read_body_limited(&mut reader, &mut buf, MAX_ERROR_BODY, false).await;
+            let _ = read_body_limited(&mut reader, &mut buf, MAX_ERROR_BODY, false, None).await;
             return Err(status_error(status, &buf));
         }
-        Ok(EventStream { lines: reader.lines() })
+        Ok(EventStream { src: SseSource::H1(reader.lines()) })
     }
 
     async fn do_json(
@@ -237,8 +288,15 @@ impl SignalClient {
         body: Option<Vec<u8>>,
         expect: u16,
     ) -> io::Result<Value> {
-        let mut conn = self.open().await?;
         let path = self.path(realm_id, sub_path);
+        let mut conn = match self.open().await? {
+            Transport::H1(c) => c,
+            Transport::H2(send) => {
+                return self
+                    .do_json_h2(send, method, &path, token, body, expect)
+                    .await
+            }
+        };
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
             self.hostport()
@@ -261,21 +319,110 @@ impl SignalClient {
         let chunked = headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"));
+        // 官方 `net/http` 默认 keep-alive：有 `Content-Length` 就按它精确读，
+        // 不能等到 EOF（对端不关连接时永远等不到）。
+        let content_len: Option<usize> = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse().ok());
         let mut buf = Vec::new();
         if status != expect {
-            let _ = read_body_limited(&mut reader, &mut buf, MAX_ERROR_BODY, chunked).await;
+            let _ = read_body_limited(&mut reader, &mut buf, MAX_ERROR_BODY, chunked, content_len).await;
             return Err(status_error(status, &buf));
         }
         if expect == 204 {
             return Ok(Value::Null);
         }
-        read_body_limited(&mut reader, &mut buf, 16 * 1024 * 1024, chunked).await?;
+        read_body_limited(&mut reader, &mut buf, 16 * 1024 * 1024, chunked, content_len).await?;
         if buf.is_empty() {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
     }
+
+    fn uri(&self, path: &str) -> String {
+        format!("{}://{}{}", self.scheme, self.hostport(), path)
+    }
+
+    /// HTTP/2 版本的 `do_json`：一次请求一条 stream（官方 net/http 在 h2 上默认单 stream 请求）。
+    async fn do_json_h2(
+        &self,
+        mut send: h2::client::SendRequest<Bytes>,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<Vec<u8>>,
+        expect: u16,
+    ) -> io::Result<Value> {
+        let uri = self.uri(path);
+        let mut rb = http::Request::builder().method(method).uri(uri.clone());
+        if let Some(auth) = uri_authority(&uri) {
+            rb = rb.header("host", auth);
+        }
+        if !token.is_empty() {
+            rb = rb.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(b) = body.as_ref() {
+            rb = rb
+                .header("content-type", "application/json")
+                .header("content-length", b.len());
+        }
+        let (end_of_stream, payload) = match body.as_ref() {
+            None => (true, Bytes::new()),
+            Some(b) => (false, Bytes::from(b.clone())),
+        };
+        let req = rb.body(()).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("realm/h2: {method} {path}: {e}"))
+        })?;
+        let (resp, mut body_send) = send.send_request(req, end_of_stream).map_err(h2_send_err)?;
+        if !end_of_stream {
+            body_send.send_data(payload, true).map_err(h2_send_err)?;
+        }
+        let resp = tokio::time::timeout(TIMEOUT, resp)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "realm/h2: response timeout"))?
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("realm/h2: {method} {path}: {e}")))?;
+        let status = resp.status().as_u16();
+        if status != expect {
+            let body = read_h2_body(resp.into_body(), MAX_ERROR_BODY).await;
+            return Err(status_error(status, &body));
+        }
+        if expect == 204 {
+            return Ok(Value::Null);
+        }
+        let buf = read_h2_body(resp.into_body(), 16 * 1024 * 1024).await;
+        if buf.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+}
+
+fn h2_send_err(e: h2::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, format!("realm/h2: {e}"))
+}
+
+/// h2 请求的 `:authority`（`scheme://host:port/path` 里的 host:port）。
+fn uri_authority(uri: &str) -> Option<String> {
+    let rest = uri.split_once("://")?.1;
+    let auth = rest.split('/').next()?.to_string();
+    (!auth.is_empty()).then_some(auth)
+}
+
+/// 读完一条 h2 响应体的全部 DATA 帧（超过 `limit` 的部分丢弃，与 h1 的限额语义一致）。
+async fn read_h2_body(mut body: h2::RecvStream, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let Ok(d) = chunk else { break };
+        let n = d.len().min(limit.saturating_sub(out.len()));
+        out.extend_from_slice(&d[..n]);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
 }
 
 /// 官方 `addressRequest{Addresses}` / `ConnectResponseRequest{Addresses}` 的 JSON：
@@ -331,6 +478,7 @@ async fn read_body_limited(
     out: &mut Vec<u8>,
     limit: usize,
     chunked: bool,
+    content_len: Option<usize>,
 ) -> io::Result<()> {
     if chunked {
         loop {
@@ -352,6 +500,19 @@ async fn read_body_limited(
         }
         return Ok(());
     }
+    if let Some(total) = content_len {
+        let mut rest = total.min(limit);
+        let mut buf = [0u8; 8192];
+        while rest > 0 {
+            let n = reader.read(&mut buf[..rest.min(8192)]).await?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            rest -= n;
+        }
+        return Ok(());
+    }
     let mut buf = [0u8; 8192];
     loop {
         let n = reader.read(&mut buf).await?;
@@ -368,9 +529,45 @@ async fn read_body_limited(
     Ok(())
 }
 
-/// SSE 行流（官方 `EventStream`）。
+/// SSE 行流（官方 `EventStream`）：h1 直接按行读，h2 从 DATA 帧里切行。
 pub struct EventStream {
-    lines: tokio::io::Lines<BufReader<Conn>>,
+    src: SseSource,
+}
+
+enum SseSource {
+    H1(tokio::io::Lines<BufReader<Conn>>),
+    H2 { body: h2::RecvStream, buf: Vec<u8> },
+}
+
+impl SseSource {
+    async fn next_line(&mut self) -> io::Result<Option<String>> {
+        match self {
+            SseSource::H1(lines) => lines.next_line().await,
+            SseSource::H2 { body, buf } => loop {
+                if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    let mut line: Vec<u8> = buf.drain(..=pos).collect();
+                    line.pop();
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                }
+                match body.data().await {
+                    Some(Ok(d)) => buf.extend_from_slice(&d),
+                    Some(Err(e)) => {
+                        return Err(io::Error::new(io::ErrorKind::Other, format!("realm/h2 sse: {e}")))
+                    }
+                    None => {
+                        if buf.is_empty() {
+                            return Ok(None);
+                        }
+                        let line = std::mem::take(buf);
+                        return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                    }
+                }
+            },
+        }
+    }
 }
 
 impl EventStream {
@@ -380,7 +577,7 @@ impl EventStream {
         let mut event_name = String::new();
         let mut data = String::new();
         loop {
-            let Some(line) = self.lines.next_line().await? else {
+            let Some(line) = self.src.next_line().await? else {
                 return Ok(None);
             };
             if line.is_empty() {
@@ -477,5 +674,201 @@ mod tests {
             StatusError { status: 500, error: "x".into(), message: String::new() }.to_string(),
             "realm server returned 500: x: "
         );
+    }
+
+    /// https + h2：自签证书 + `pinnedPeerCertSha256`，服务端只开 h2（`allowHTTP1=false` 等价），
+    /// 覆盖注册 / `connects/<nonce>` 204 / SSE 事件三条路径。
+    #[tokio::test]
+    async fn https_h2_negotiates_and_serves_sse() {
+        use crate::tls_cert::ServerCert;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.distinguished_name.push(rcgen::DnType::CommonName, "localhost");
+        let cert = params.self_signed(&key).unwrap();
+        let der = cert.der().to_vec();
+        let pin = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&der))
+        };
+        let dir = std::env::temp_dir().join(format!("rxray-realm-h2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crt = dir.join("t.crt");
+        let keyf = dir.join("t.key");
+        std::fs::write(&crt, cert.pem()).unwrap();
+        std::fs::write(&keyf, key.serialize_pem()).unwrap();
+        let server_cert = ServerCert::load(crt.to_str().unwrap(), keyf.to_str().unwrap()).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let auth = crate::tls13_server::RealityServerParams {
+            private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
+            short_ids: vec![],
+            server_names: vec![],
+            dest: "127.0.0.1:1".into(),
+            max_time_diff_secs: 60,
+            cert: std::sync::Arc::new(crate::cert::RealityCert::generate().unwrap()),
+            tls_cert: Some(server_cert),
+            ws: None,
+            plain: false,
+            httpupgrade: false,
+            xhttp: false,
+            xhttp_h2: false,
+            grpc: None,
+            alpn: vec!["h2".into()],
+            tcp_masks: Vec::new(),
+        };
+        let auth = std::sync::Arc::new(auth);
+        tokio::spawn(async move {
+          loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let auth = auth.clone();
+            tokio::spawn(async move {
+            let crate::tls13_server::Accepted::Proxy(tls) =
+                crate::tls13_server::accept(sock, auth.as_ref()).await.unwrap()
+            else {
+                panic!("realm/h2 test: TLS handshake failed");
+            };
+            let mut conn = h2::server::handshake(tls).await.unwrap();
+            // SSE 流要一直挂着：把 SendStream 存起来，别在循环末尾 drop（drop 会 RST_STREAM）。
+            let mut sse_keepalive: Vec<h2::SendStream<Bytes>> = Vec::new();
+            while let Some(Ok((req, mut respond))) = conn.accept().await {
+                let method = req.method().as_str().to_string();
+                let path = req.uri().path().to_string();
+                if path.ends_with("/events") {
+                    assert_eq!(path, "/v1/r1/events");
+                    let mut send = respond
+                        .send_response(
+                            http::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/event-stream")
+                                .body(())
+                                .unwrap(),
+                            false,
+                        )
+                        .unwrap();
+                    let frame = b"event: punch\ndata: {\"nonce\":\"aa\",\"address\":\"1.2.3.4:5\",\"obfs\":\"bb\"}\n\n";
+                    send.send_data(Bytes::from_static(&frame[..]) as Bytes, false).unwrap();
+                    sse_keepalive.push(send);
+                    continue;
+                }
+                let (status, body) = if method == "POST" && path == "/v1/r1" {
+                    (200, "{\"sessionId\":\"s1\"}".to_string())
+                } else if method == "POST" && path.starts_with("/v1/r1/connects/") {
+                    (204, String::new())
+                } else {
+                    (404, "{\"error\":\"not_found\"}".to_string())
+                };
+                let mut send = respond
+                    .send_response(
+                        http::Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json")
+                            .body(())
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                send.send_data(Bytes::from(body), true).unwrap();
+            }
+            });
+          }
+        });
+
+        let ts: crate::config::TlsSettings = serde_json::from_value(serde_json::json!({
+            "pinnedPeerCertSha256": pin,
+        }))
+        .unwrap();
+        let c = SignalClient {
+            scheme: "https".into(),
+            host: "localhost".into(),
+            port: port.to_string(),
+            token: "tok".into(),
+            tls: Some(ts),
+        };
+        let reg = c.register("r1", &[]).await.expect("h2 register");
+        assert_eq!(reg.get("sessionId").and_then(|v| v.as_str()), Some("s1"));
+        c.connect_response("r1", "s1", "abc", &[]).await.expect("h2 204");
+        let mut events = c.events("r1", "s1").await.expect("h2 sse");
+        let ev = events.next().await.expect("sse read").expect("one event");
+        assert_eq!(ev.get("nonce").and_then(|v| v.as_str()), Some("aa"));
+    }
+
+    /// https 但 relay 只支持 HTTP/1.1 时必须回落（官方 `AttemptHTTP2` 允许 h1 服务端）。
+    #[tokio::test]
+    async fn https_falls_back_to_h1_when_alpn_has_no_h2() {
+        use crate::tls_cert::ServerCert;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let pin = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(cert.der()))
+        };
+        let dir = std::env::temp_dir().join(format!("rxray-realm-h1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crt = dir.join("t.crt");
+        let keyf = dir.join("t.key");
+        std::fs::write(&crt, cert.pem()).unwrap();
+        std::fs::write(&keyf, key.serialize_pem()).unwrap();
+        let server_cert = ServerCert::load(crt.to_str().unwrap(), keyf.to_str().unwrap()).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let auth = std::sync::Arc::new(crate::tls13_server::RealityServerParams {
+            private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
+            short_ids: vec![],
+            server_names: vec![],
+            dest: "127.0.0.1:1".into(),
+            max_time_diff_secs: 60,
+            cert: std::sync::Arc::new(crate::cert::RealityCert::generate().unwrap()),
+            tls_cert: Some(server_cert),
+            ws: None,
+            plain: false,
+            httpupgrade: false,
+            xhttp: false,
+            xhttp_h2: false,
+            grpc: None,
+            alpn: vec!["http/1.1".into()],
+            tcp_masks: Vec::new(),
+        });
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let crate::tls13_server::Accepted::Proxy(mut tls) =
+                crate::tls13_server::accept(sock, auth.as_ref()).await.unwrap()
+            else {
+                panic!("realm/h1 test: TLS handshake failed");
+            };
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                tls.read_exact(&mut b).await.unwrap();
+                head.push(b[0]);
+            }
+            let text = String::from_utf8_lossy(&head).to_string();
+            assert!(text.starts_with("POST /v1/r1 HTTP/1.1"), "{text}");
+            let body = b"{\"ok\":true}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            tls.write_all(body).await.unwrap();
+            tls.flush().await.unwrap();
+        });
+
+        let ts: crate::config::TlsSettings =
+            serde_json::from_value(serde_json::json!({ "pinnedPeerCertSha256": pin })).unwrap();
+        let c = SignalClient {
+            scheme: "https".into(),
+            host: "localhost".into(),
+            port: port.to_string(),
+            token: "tok".into(),
+            tls: Some(ts),
+        };
+        let v = c.register("r1", &[]).await.expect("h1 fallback register");
+        assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
     }
 }
