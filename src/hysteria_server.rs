@@ -721,6 +721,33 @@ fn split_url(u: &str) -> Option<(String, String, u16, String)> {
     ))
 }
 
+/// 官方 `ReverseProxy` 转发前删除 hop-by-hop 头（`hopHeaders` + `Connection` 里点名的头）。
+fn hop_by_hop(lk: &str, conn_named: &[String]) -> bool {
+    matches!(
+        lk,
+        "host"
+            | "connection"
+            | "proxy-connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "content-length"
+            | "transfer-encoding"
+    ) || conn_named.iter().any(|n| n == lk)
+}
+
+/// 从请求的 `Connection` 头里取出被点名的头名（小写）。
+fn conn_named_headers(h: &[(String, String)]) -> Vec<String> {
+    h.iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(',').map(|t| t.trim().to_ascii_lowercase()))
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
 /// 官方 `Listen` 里 `proxy` 分支的语义：`httputil.ReverseProxy` + 三个开关
 /// （`rewriteHost` / `xForwarded` / `insecure`），`url` 支持 `http` / `https` / 空 scheme 与 `unix`。
 async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
@@ -1007,12 +1034,19 @@ async fn proxy_forward_impl(
         }
     }
     if m.x_forwarded.unwrap_or(false) {
-        // 官方 ReverseProxy 追加 `X-Forwarded-For`。
+        // 官方 `ProxyRequest.SetXForwarded()`：For + Host + Proto（masq 走 QUIC/TLS，故 proto=https）。
         head.push_str("X-Forwarded-For: 127.0.0.1\r\n");
+        if !req.host.is_empty() {
+            head.push_str(&format!("X-Forwarded-Host: {}\r\n", req.host));
+        }
+        head.push_str("X-Forwarded-Proto: https\r\n");
     }
+    let named = conn_named_headers(&req.headers);
     for (k, v) in &req.headers {
         let lk = k.to_ascii_lowercase();
-        if matches!(lk.as_str(), "host" | "connection" | "content-length" | "transfer-encoding" | ":method" | ":path" | ":authority" | "hysteria-auth" | "hysteria-cc-rx" | "hysteria-padding") {
+        if hop_by_hop(&lk, &named)
+            || matches!(lk.as_str(), ":method" | ":path" | ":authority" | "hysteria-auth" | "hysteria-cc-rx" | "hysteria-padding")
+        {
             continue;
         }
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -1151,10 +1185,17 @@ async fn proxy_forward_impl(
         let mut h2_headers: Vec<(String, String)> = Vec::new();
         if m.x_forwarded.unwrap_or(false) {
             h2_headers.push(("x-forwarded-for".to_string(), "127.0.0.1".to_string()));
+            if !req.host.is_empty() {
+                h2_headers.push(("x-forwarded-host".to_string(), req.host.clone()));
+            }
+            h2_headers.push(("x-forwarded-proto".to_string(), "https".to_string()));
         }
+        let named = conn_named_headers(&req.headers);
         for (k, v) in &req.headers {
             let lk = k.to_ascii_lowercase();
-            if matches!(lk.as_str(), "host" | "connection" | "content-length" | "transfer-encoding" | ":method" | ":path" | ":authority" | "hysteria-auth" | "hysteria-cc-rx" | "hysteria-padding") {
+            if hop_by_hop(&lk, &named)
+                || matches!(lk.as_str(), ":method" | ":path" | ":authority" | "hysteria-auth" | "hysteria-cc-rx" | "hysteria-padding")
+            {
                 continue;
             }
             h2_headers.push((k.clone(), v.clone()));
@@ -2869,6 +2910,12 @@ mod proxy_tests {
             let first = text.lines().next().unwrap_or("").to_string();
             assert_eq!(first, format!("GET http://{up_addr}/p?q=1 HTTP/1.1"), "绝对 URI");
             assert!(text.to_ascii_lowercase().contains("proxy-authorization: basic dtpw"), "Proxy-Authorization");
+            let low = text.to_ascii_lowercase();
+            assert!(low.contains("x-forwarded-for: 127.0.0.1"), "X-Forwarded-For");
+            assert!(low.contains("x-forwarded-host: client.example"), "X-Forwarded-Host");
+            assert!(low.contains("x-forwarded-proto: https"), "X-Forwarded-Proto");
+            assert!(!low.contains("x-drop:"), "Connection 点名的头必须删掉");
+            assert!(!low.contains("proxy-connection:"), "Proxy-Connection 必须删掉");
             tokio::io::AsyncWriteExt::write_all(
                 &mut tcp,
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\nproxied!",
@@ -2881,8 +2928,12 @@ mod proxy_tests {
         m.kind = Some("proxy".into());
         m.url = Some(format!("http://{up_addr}"));
         m.rewrite_host = Some(true);
+        m.x_forwarded = Some(true);
         let mut r = proxy_req("/p?q=1");
-        r.host = format!("{up_addr}");
+        r.host = "client.example".to_string();
+        r.headers.push(("Connection".to_string(), "close, X-Drop".to_string()));
+        r.headers.push(("X-Drop".to_string(), "1".to_string()));
+        r.headers.push(("Proxy-Connection".to_string(), "keep-alive".to_string()));
         let cfg = ProxyCfg { scheme: "http".into(), host: pr_addr.ip().to_string(), port: pr_addr.port(), auth: Some("u:p".into()) };
         let resp = proxy_forward_impl(&m, &r, false, Some(cfg)).await;
         assert_eq!(resp.status, 200, "proxy should answer 200");
