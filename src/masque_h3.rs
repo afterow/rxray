@@ -295,6 +295,9 @@ async fn handle_request(
         return Ok(());
     }
     respond_status(&mut send, 200).await?;
+    if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
+        eprintln!("rxray: masque tunnel addrs {:?}", tunnel_addrs.addrs.as_slice());
+    }
 
     let context_id = VarInt::from_u64(recv.id().index()).unwrap_or(VarInt::from_u32(0));
 

@@ -64,6 +64,16 @@ enum Link {
     },
 }
 
+impl MasqueH2 {
+    /// 传输层是否还活着：h2 看 reader 任务是否已结束，h3 看 QUIC 连接有没有关闭原因。
+    pub fn is_alive(&self) -> bool {
+        match &self.link {
+            Link::H2 { reader, .. } => !reader.is_finished(),
+            Link::H3 { conn, .. } => conn.close_reason().is_none(),
+        }
+    }
+}
+
 pub struct MasqueH2 {
     link: Link,
     local: Arc<Mutex<Vec<IpPrefix>>>,
