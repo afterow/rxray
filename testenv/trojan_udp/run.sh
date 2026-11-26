@@ -48,3 +48,15 @@ sleep 1.4
 echo -n "官方 cli -> 官方 srv(routing): 39191 "; $PROBE 24827 127.0.0.1 39191
 echo -n "官方 cli -> 官方 srv(routing): 39193 "; python3 "$ROOT/testenv/udp_probe.py" socks-block 24827 127.0.0.1 39193
 kill $C 2>/dev/null || true
+
+# --- 入站 UDP 判给 proxy 出站：trojan 服务端 routing 指向 vless 出站，UDP 真转发 ---
+"$OFFICIAL" run -c "$D/vl_srv.json" > /tmp/vl_srv.log 2>&1 & OS3=$!
+"$RXRAY" run -c "$D/rx_srv_fwd.json" > /tmp/rx_trojan_srv_fwd.log 2>&1 & RS3=$!
+trap 'kill $OS $RS $OS2 $RS2 $OS3 $RS3 $ECHO $ECHO2 2>/dev/null || true' EXIT
+sleep 1.4
+
+"$RXRAY" run -c "$D/rx_cli_fwd.json" > /tmp/rx_trojan_cli_fwd.log 2>&1 & C=$!
+sleep 1.2
+echo -n "rxray cli -> rxray srv(fwd→vless): 39191(direct) "; $PROBE 24828 127.0.0.1 39191
+echo -n "rxray cli -> rxray srv(fwd→vless): 39193(vless)  "; $PROBE 24828 127.0.0.1 39193
+kill $C 2>/dev/null || true

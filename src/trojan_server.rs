@@ -117,6 +117,8 @@ where
     let mut sessions: HashMap<(String, u16), tokio::sync::mpsc::UnboundedSender<Vec<u8>>> =
         HashMap::new();
     let mut proxy_warned: std::collections::HashSet<(String, u16)> = std::collections::HashSet::new();
+    // 走 proxy 出站的会话：目标 -> 出站 UDP 通道（官方 dispatcher 的 `Link` 等价物）。
+    let mut forwarded: HashMap<(String, u16), Arc<tokio::sync::Mutex<crate::OutUdp>>> = HashMap::new();
     loop {
         let (host, port, payload) = match crate::trojan::read_packet(&mut rd).await {
             Ok(v) => v,
@@ -124,29 +126,80 @@ where
         };
         // 官方 trojan 入站 UDP 走 `udp.NewDispatcher` 全量路由；这里至少让 `routing`
         // 的 block / direct 判定生效（proxy 转发在服务端路径未接线，见 KNOWN-DIFF #15）。
-        if let verdict @ UdpVerdict::Drop(_) = udp_route(router.as_deref(), &host, port, inbound_tag) {
-            if let UdpVerdict::Drop(tag) = verdict {
-                let key = (host.clone(), port);
-                if !proxy_warned.contains(&key) {
-                    proxy_warned.insert(key);
-                    crate::log_line(
-                        crate::LogLevel::Info,
-                        &format!(
-                            "rxray: trojan udp {host}:{port} -> outbound {tag} not supported in server path, dropped"
-                        ),
-                    );
-                }
+        let verdict = udp_route(router.as_deref(), &host, port, inbound_tag);
+        if let UdpVerdict::Drop(tag) = verdict {
+            let key = (host.clone(), port);
+            if proxy_warned.insert(key) {
+                crate::log_line(
+                    crate::LogLevel::Info,
+                    &format!(
+                        "rxray: trojan udp {host}:{port} -> outbound {tag} not supported in server path, dropped"
+                    ),
+                );
             }
             continue;
         }
         let key = (host.clone(), port);
-        if !sessions.contains_key(&key) {
-            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                if let Some(delay) = crate::finalrule::server_gate("udp", port, ip) {
-                    tokio::time::sleep(delay).await;
-                    continue;
+        if let UdpVerdict::Forward(p) = verdict {
+            if !forwarded.contains_key(&key) {
+                let opened = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    crate::open_udp_outbound(&p, &host, port, inbound_tag, None),
+                )
+                .await;
+                match opened {
+                    Ok(Ok(c)) => {
+                        crate::log_line(
+                            crate::LogLevel::Info,
+                            &format!(
+                                "rxray: trojan udp {host}:{port} via outbound {}",
+                                p.tag
+                            ),
+                        );
+                        forwarded.insert(key.clone(), Arc::new(tokio::sync::Mutex::new(c)));
+                    }
+                    Ok(Err(e)) => {
+                        crate::log_line(
+                            crate::LogLevel::Warning,
+                            &format!("rxray: trojan udp forward {host}:{port}: {e}"),
+                        );
+                        continue;
+                    }
+                    Err(_) => {
+                        crate::log_line(
+                            crate::LogLevel::Warning,
+                            &format!("rxray: trojan udp forward {host}:{port}: timed out"),
+                        );
+                        continue;
+                    }
                 }
             }
+            let Some(sess) = forwarded.get(&key).cloned() else { continue };
+            let reply = {
+                let mut g = sess.lock().await;
+                g.send(payload);
+                tokio::time::timeout(std::time::Duration::from_secs(10), g.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            if let Some(d) = reply {
+                let mut g = wr.lock().await;
+                if crate::trojan::write_packet(&mut *g, &host, port, &d).await.is_err() {
+                    return Ok(());
+                }
+                let _ = g.flush().await;
+            }
+            continue;
+        }
+        // 直连：仍先过 freedom `finalRules` 的服务端门禁，再按目标建会话。
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if let Some(delay) = crate::finalrule::server_gate("udp", port, ip) {
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+        }
+        if !sessions.contains_key(&key) {
             let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
             sock.connect((host.as_str(), port)).await?;
             let sock = Arc::new(sock);
@@ -191,32 +244,45 @@ pub struct UdpRouter {
     pub router: crate::route::Router,
     /// `protocol == "freedom"` 的出站 tag（含缺省 `direct`），这些目标仍可直连。
     pub direct_tags: Vec<String>,
+    /// 已构建的 vless/vmess/trojan/shadowsocks 出站，按 tag 匹配后真转发 UDP。
+    pub proxies: Vec<std::sync::Arc<crate::ProxyOut>>,
 }
 
 pub enum UdpVerdict {
     Direct,
+    /// 判给某个可转发的出站（官方 `udp.NewDispatcher` 的 proxy 分支）。
+    Forward(std::sync::Arc<crate::ProxyOut>),
     Drop(String),
 }
 
 impl UdpRouter {
+    /// freedom 出站（含缺省 `direct`）仍走直连；已构建的 proxy 出站交给转发；
+    /// 其余（协议不支持 / 未构建）返回 `Drop(tag)` 供调用方记账。
+    fn by_tag(&self, tag: &str) -> UdpVerdict {
+        if self.direct_tags.iter().any(|t| t == tag) {
+            return UdpVerdict::Direct;
+        }
+        match self.proxies.iter().find(|p| p.tag == tag) {
+            Some(p) => UdpVerdict::Forward(p.clone()),
+            None => UdpVerdict::Drop(tag.to_string()),
+        }
+    }
+
     fn decide(&self, host: &str, port: u16, inbound_tag: &str) -> UdpVerdict {
         match self.router.route(host, port, "udp", inbound_tag) {
             crate::route::Action::Direct => UdpVerdict::Direct,
             crate::route::Action::Block => UdpVerdict::Drop("block".into()),
-            crate::route::Action::Proxy(tag) => {
-                if self.direct_tags.iter().any(|t| t == &tag) {
-                    UdpVerdict::Direct
-                } else {
-                    UdpVerdict::Drop(tag)
-                }
-            }
+            crate::route::Action::Proxy(tag) => self.by_tag(&tag),
             crate::route::Action::Balancer(tag) => {
+                // 官方 balancer 每次挑一个成员；这里按 selector 顺序取第一个可用的。
                 let (cands, _) = self.router.balancer_candidates(&tag);
-                if cands.iter().any(|c| self.direct_tags.iter().any(|t| t == c)) {
-                    UdpVerdict::Direct
-                } else {
-                    UdpVerdict::Drop(tag)
+                for c in cands {
+                    match self.by_tag(&c) {
+                        UdpVerdict::Drop(_) => continue,
+                        hit => return hit,
+                    }
                 }
+                UdpVerdict::Drop(tag)
             }
         }
     }
@@ -256,9 +322,46 @@ mod route_tests {
             "routing":{"rules":[{"type":"field","inboundTag":["trojan-in"],"domain":["domain:blocked.example"],"outboundTag":"block"}]}
         }"#);
         let r = crate::route::Router::from_config(&c).unwrap();
-        let u = UdpRouter { router: r, direct_tags: vec!["direct".into()] };
+        let u = UdpRouter { router: r, direct_tags: vec!["direct".into()], proxies: Vec::new() };
         assert!(matches!(udp_route(Some(&u), "blocked.example", 53, "trojan-in"), UdpVerdict::Drop(_)));
         // freedom 出站（缺省 tag=direct）仍可直连
         assert!(matches!(udp_route(Some(&u), "ok.example", 53, "trojan-in"), UdpVerdict::Direct));
+    }
+    fn proxy(tag: &str) -> std::sync::Arc<crate::ProxyOut> {
+        std::sync::Arc::new(crate::ProxyOut {
+            tag: tag.to_string(),
+            vnexts: Vec::new(),
+            ss: None,
+            mux_enabled: false,
+            mux_concurrency: 8,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            trojan_password: None,
+            ss_server: None,
+            vmess_security: None,
+            vmess_experiments: None,
+        })
+    }
+
+    /// 判给已构建的 proxy 出站时必须返回 `Forward`（9-84 起真转发），
+    /// 判给未构建的 tag 仍然 `Drop` 并在日志里点名。
+    #[test]
+    fn proxy_and_balancer_resolution() {
+        let c = cfg(r#"{
+            "inbounds":[{"protocol":"trojan","port":24447,"tag":"in","settings":{"clients":[{"password":"sekret"}]}}],
+            "outbounds":[{"tag":"direct","protocol":"freedom"},
+                         {"tag":"vl","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":1,"users":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}]}]}},
+                         {"tag":"orphan","protocol":"vless"}],
+            "routing":{"balancers":[{"tag":"lb","selector":["direct","vl"],"strategy":{"type":"random"}}],
+                       "rules":[{"type":"field","inboundTag":["in"],"port":"39193","outboundTag":"vl"},
+                                {"type":"field","inboundTag":["in"],"port":"39194","outboundTag":"orphan"},
+                                {"type":"field","inboundTag":["in"],"port":"39195","balancerTag":"lb"}]}
+        }"#);
+        let r = crate::route::Router::from_config(&c).unwrap();
+        let u = UdpRouter { router: r, direct_tags: vec!["direct".into()], proxies: vec![proxy("vl")] };
+        assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39193, "in"), UdpVerdict::Forward(_)));
+        assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39194, "in"), UdpVerdict::Drop(_)));
+        // selector 里第一个可用成员是 freedom → 直连
+        assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39195, "in"), UdpVerdict::Direct));
     }
 }
