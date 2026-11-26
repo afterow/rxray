@@ -68,6 +68,8 @@ struct ReqInfo {
     path: String,
     host: String,
     headers: Vec<(String, String)>,
+    /// 请求体（官方 `ReverseProxy` 会把 body 原样转给上游）。masq 侧上限 1 MiB。
+    body: Vec<u8>,
 }
 
 fn masq_response(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
@@ -565,6 +567,10 @@ async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResp
         }
         head.push_str(&format!("{k}: {v}\r\n"));
     }
+    if !req.body.is_empty() {
+        // 官方 `ReverseProxy` 会转发请求体；这里一次性写（masq body 上限 1 MiB）。
+        head.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
+    }
     head.push_str("\r\n");
 
     let dial_target = match &dest {
@@ -634,7 +640,7 @@ async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResp
         };
         let resp = match tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            h2.request(&req.method, &uri, &h2_headers),
+            h2.request(&req.method, &uri, &h2_headers, &req.body),
         )
         .await
         {
@@ -648,6 +654,9 @@ async fn proxy_forward(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResp
     let buf = head.into_bytes();
     if conn.write_all(&buf).await.is_err() {
         return bad("write request");
+    }
+    if !req.body.is_empty() && conn.write_all(&req.body).await.is_err() {
+        return bad("write request body");
     }
     let mut raw = Vec::new();
     let read = tokio::time::timeout(std::time::Duration::from_secs(10), conn.read_to_end(&mut raw)).await;
@@ -1421,7 +1430,26 @@ pub async fn serve_with_socket(
                         let _ = send.finish();
                         return;
                     }
-                    // 伪装响应。
+                    // 伪装响应。官方 `ReverseProxy` 会把请求体转给上游；HTTP/3 侧 body 是
+                    // 后续 DATA 帧，流结束由 QUIC FIN 表示（读不到帧即 FIN）。
+                    let mut req_body = Vec::new();
+                    let mut body_overflow = false;
+                    loop {
+                        match read_frame(&mut recv).await {
+                            Ok((0x0, payload)) => {
+                                req_body.extend_from_slice(&payload);
+                                if req_body.len() > 1024 * 1024 {
+                                    body_overflow = true;
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if body_overflow {
+                        let _ = send.finish();
+                        return;
+                    }
                     let req_info = ReqInfo {
                         method: method.clone(),
                         path: path.clone(),
@@ -1431,6 +1459,7 @@ pub async fn serve_with_socket(
                             .filter(|(k, _)| !k.starts_with(':'))
                             .cloned()
                             .collect(),
+                        body: req_body,
                     };
                     crate::log_line(
                         crate::LogLevel::Info,
@@ -1690,7 +1719,13 @@ mod proxy_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn proxy_req(path: &str) -> ReqInfo {
-        ReqInfo { method: "GET".into(), path: path.into(), host: "front.example".into(), headers: vec![] }
+        ReqInfo {
+            method: "GET".into(),
+            path: path.into(),
+            host: "front.example".into(),
+            headers: vec![],
+            body: vec![],
+        }
     }
 
     async fn upstream(resp: &'static str) -> std::net::SocketAddr {
@@ -1786,6 +1821,60 @@ mod proxy_tests {
         assert!(req.starts_with("GET /hello HTTP/1.1\r\n"), "{req}");
         assert!(req.contains("Host: front.example"), "{req}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// POST 请求体：官方 `ReverseProxy` 会把 body 原样转给上游，rxray 现在补 `Content-Length`
+    /// 再写 body（masq 侧上限 1 MiB）。
+    #[tokio::test]
+    async fn proxy_forward_post_body_to_h1_upstream() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            // 读到头部 + 声明的 body 长度为止。
+            loop {
+                let n = s.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    let cl = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(buf);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nbody-ok")
+                .await
+                .unwrap();
+            s.shutdown().await.ok();
+        });
+
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("proxy".into());
+        m.url = Some(format!("http://{addr}"));
+        let mut req = proxy_req("/form");
+        req.method = "POST".into();
+        req.headers = vec![("content-type".into(), "application/x-www-form-urlencoded".into())];
+        req.body = b"a=1&b=2".to_vec();
+        let r = masq_response_async(&m, &req).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"body-ok".to_vec());
+
+        let seen = rx.recv().await.unwrap();
+        let text = String::from_utf8_lossy(&seen).to_string();
+        assert!(text.starts_with("POST /form HTTP/1.1\r\n"), "{text}");
+        assert!(text.contains("Content-Length: 7\r\n"), "{text}");
+        assert!(text.ends_with("a=1&b=2"), "body must be forwarded: {text}");
     }
 
     /// HTTPS 上游且服务端只给 h2（ALPN 选 `h2`）：走 `http2::H2Conn::request`。
@@ -1989,6 +2078,8 @@ mod e2e_tests {
         head.extend_from_slice(&block);
         send.write_all(&head).await.unwrap();
         send.flush().await.unwrap();
+        // 官方客户端在 GET 无 body 时直接 FIN；服务端现在要读到流结束才回 masq 响应。
+        send.finish().ok();
 
         let (kind, payload) = read_frame(&mut recv).await.unwrap();
         assert_eq!(kind, 0x1, "first response frame must be HEADERS");
