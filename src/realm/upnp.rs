@@ -32,42 +32,10 @@ pub fn parse_ssdp_locations(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// 容错取标签文本：支持 `<tag>`、`<tag attr="...">` 与命名空间前缀 `<ns:tag>`
-/// （go-nat 用 `etree.DecodeElement` 按本地名匹配，这里做等价的最小处理）。
-fn tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let mut rest = xml;
-    let mut offset = 0usize;
-    loop {
-        let lt = rest.find('<')?;
-        let abs = offset + lt;
-        let after = &xml[abs + 1..];
-        let name_end = after.find(|c: char| c.is_whitespace() || c == '>' || c == '/')?;
-        let raw_name = &after[..name_end];
-        let local = raw_name.rsplit(':').next().unwrap_or(raw_name);
-        if local == tag {
-            let gt = xml[abs..].find('>')? + abs;
-            if xml[abs..gt].ends_with('/') {
-                // 自闭合，空值
-                return Some("");
-            }
-            let s = gt + 1;
-            // 闭合标签同样允许前缀
-            let close_local = format!("</{local}>");
-            let close_full = format!("</{raw_name}>");
-            let e = {
-                let a = xml[s..].find(&close_full).map(|i| i + s);
-                let b = xml[s..].find(&close_local).map(|i| i + s);
-                a.into_iter().chain(b).min()?
-            };
-            return Some(xml[s..e].trim());
-        }
-        // 跳过这个标签，继续找下一个
-        let gt = xml[abs..].find('>')? + abs;
-        offset = gt + 1;
-        rest = &xml[offset..];
-    }
-}
-
+/// 官方 `go-nat` 的顺序：先 `WANIPConnection:1`，再 `WANPPPConnection:1`；
+/// 每个 `<service>` 块都看（含 `deviceList` 里的嵌入式设备）。
+///
+/// 解析走 `src/realm/xmldom.rs` 的元素树（本地名匹配、实体解码），不再扫字符串。
 /// 命中的 IGD 服务：`service` 是 `WANIPConnection`/`WANPPPConnection`，
 /// `control_url` 已按 `<URLBase>`（缺失时按 LOCATION）解析成绝对 URL。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,32 +46,30 @@ pub struct UpnpService {
 
 /// 官方 `go-nat` 的顺序：先 `WANIPConnection:1`，再 `WANPPPConnection:1`；
 /// 每个 `<service>` 块都看（含 `deviceList` 里的嵌入式设备）。
+///
+/// 解析走 `src/realm/xmldom.rs` 的元素树（本地名匹配、实体解码），不再扫字符串。
 pub fn parse_control_url(xml: &str, location: &str) -> Option<UpnpService> {
+    let root = super::xmldom::parse(xml)?;
     // 设备描述里的 `<URLBase>` 优先，缺省（或为空）时用 LOCATION 的 origin。
-    let url_base = tag_text(xml, "URLBase").filter(|v| !v.is_empty()).unwrap_or(location);
+    let url_base = root
+        .find("URLBase")
+        .map(|e| e.text.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| location.to_string());
+    let mut services: Vec<&super::xmldom::Element> = Vec::new();
+    root.find_all("service", &mut services);
     for svc in ["WANIPConnection", "WANPPPConnection"] {
-        for block in service_blocks(xml) {
-            let st = tag_text(block, "serviceType").unwrap_or("");
-            if !st.trim().eq_ignore_ascii_case(&format!("urn:schemas-upnp-org:service:{svc}:1")) {
+        let want = format!("urn:schemas-upnp-org:service:{svc}:1");
+        for block in &services {
+            let st = block.text_of("serviceType").unwrap_or("");
+            if !st.trim().eq_ignore_ascii_case(&want) {
                 continue;
             }
-            let Some(ctl) = tag_text(block, "controlURL").filter(|v| !v.is_empty()) else { continue };
-            return Some(UpnpService { service: svc, control_url: resolve_url(url_base, ctl) });
+            let Some(ctl) = block.text_of("controlURL") else { continue };
+            return Some(UpnpService { service: svc, control_url: resolve_url(&url_base, ctl) });
         }
     }
     None
-}
-
-fn service_blocks(xml: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(s) = rest.find("<service>") {
-        let after = &rest[s..];
-        let Some(e) = after.find("</service>") else { break };
-        out.push(&after[..e]);
-        rest = &after[e + "</service>".len()..];
-    }
-    out
 }
 
 /// 按 `net/url.ResolveReference` 语义把 controlURL 拼到 URLBase/LOCATION 上：
@@ -297,9 +263,13 @@ impl UpnpGateway {
     pub async fn external_ip(&self, timeout: Duration) -> Result<IpAddr, String> {
         let service = self.service;
         let text = self.soap(service, "GetExternalIPAddress", "", timeout).await?;
-        let v = tag_text(&text, "NewExternalIPAddress")
+        let root = super::xmldom::parse(&text)
+            .ok_or_else(|| "UPnP GetExternalIPAddress: bad xml".to_string())?;
+        let v = root
+            .text_of("NewExternalIPAddress")
             .ok_or_else(|| "UPnP GetExternalIPAddress: no NewExternalIPAddress".to_string())?;
-        v.parse::<IpAddr>().map_err(|_| format!("UPnP GetExternalIPAddress: bad address {v}"))
+        v.parse::<IpAddr>()
+            .map_err(|_| format!("UPnP GetExternalIPAddress: bad address {v}"))
     }
 
     /// `DeletePortMapping`（best-effort）。
@@ -466,6 +436,18 @@ mod tests {
         let svc2 = parse_control_url(desc2, "http://192.168.1.1:5000/rootDesc.xml").unwrap();
         assert_eq!(svc2.service, "WANPPPConnection");
         assert_eq!(svc2.control_url, "http://10.0.0.1:8081/ppp");
+    }
+
+    #[test]
+    fn entities_decode_and_malformed_docs_are_rejected() {
+        let xml = r#"<root><URLBase>http://gw:8080/base/</URLBase><device><serviceList><service>
+            <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+            <controlURL>ctl/IP?x=1&amp;y=2</controlURL></service></serviceList></device></root>"#;
+        let svc = parse_control_url(xml, "http://192.168.1.1:5000/rootDesc.xml").unwrap();
+        assert_eq!(svc.control_url, "http://gw:8080/base/ctl/IP?x=1&y=2");
+        // 没有 service 块（含被截断的畸形文档）→ None，不 panic。
+        assert!(parse_control_url("<root><device>", "http://x/").is_none());
+        assert!(parse_control_url("", "http://x/").is_none());
     }
 
     #[tokio::test]
