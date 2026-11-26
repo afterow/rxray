@@ -116,6 +116,9 @@ use crate::masque::{
 pub struct MasquePool {
     addrs: Vec<MasqueServerAddress>,
     cursors: Mutex<Vec<Vec<u8>>>,
+    /// 被释放回来的地址（官方 `release` → `pool.release(addr)`）：隧道结束时归还，
+    /// 下次分配优先进这里，避免长跑后地址池只增不减。
+    freed: Mutex<Vec<Vec<u8>>>,
 }
 
 impl MasquePool {
@@ -124,6 +127,7 @@ impl MasquePool {
         Self {
             addrs: addrs.to_vec(),
             cursors: Mutex::new(cursors),
+            freed: Mutex::new(Vec::new()),
         }
     }
 
@@ -165,8 +169,29 @@ impl MasquePool {
         out
     }
 
+    /// 归还一个隧道地址（对应官方 `Server.release` 里的 `pool.release(addr)`）。
+    pub fn release(&self, ip: &[u8]) {
+        let mut freed = match self.freed.lock() {
+            Ok(f) => f,
+            Err(p) => p.into_inner(),
+        };
+        if freed.iter().any(|f| f.as_slice() == ip) {
+            return;
+        }
+        freed.push(ip.to_vec());
+    }
+
     /// 分配一个与 `want_v4` 同族的可用主机地址；跳过网络地址与 server 自身地址。
     pub fn alloc(&self, want_v4: bool) -> Option<Vec<u8>> {
+        {
+            let mut freed = match self.freed.lock() {
+                Ok(f) => f,
+                Err(p) => p.into_inner(),
+            };
+            if let Some(pos) = freed.iter().position(|ip| ip.len() == if want_v4 { 4 } else { 16 }) {
+                return Some(freed.remove(pos));
+            }
+        }
         let mut cursors = match self.cursors.lock() {
             Ok(c) => c,
             Err(p) => p.into_inner(),
@@ -190,6 +215,34 @@ impl MasquePool {
             }
         }
         None
+    }
+}
+
+/// 一条隧道持有的地址集合（官方 `serverTunnel.addrs`）：`Drop` 时归还地址池，
+/// 保证流结束/连接断开后地址能被下一条隧道复用。
+pub struct TunnelAddrs {
+    pool: Arc<MasquePool>,
+    addrs: Vec<Vec<u8>>,
+}
+
+impl TunnelAddrs {
+    pub fn as_slice(&self) -> &[Vec<u8>] {
+        &self.addrs
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.addrs.is_empty()
+    }
+}
+
+impl Drop for TunnelAddrs {
+    fn drop(&mut self) {
+        if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
+            eprintln!("rxray: masque tunnel close, release {:?}", self.addrs);
+        }
+        for ip in &self.addrs {
+            self.pool.release(ip);
+        }
     }
 }
 
@@ -365,6 +418,20 @@ async fn handle_stream(
         return Ok(());
     }
 
+    // 官方 `server.go:297-302`：地址池分配不出任何地址时回 **503 ServiceUnavailable**
+    // （"MASQUE: no address left to assign"），这种情况在认证之后、200 之前判断。
+    let tunnel_addrs = TunnelAddrs { pool: pool.clone(), addrs: pool.tunnel_addrs() };
+    if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
+        eprintln!("rxray: masque tunnel addrs {:?}", tunnel_addrs.as_slice());
+    }
+    if tunnel_addrs.is_empty() {
+        let _ = respond.send_response(
+            http::Response::builder().status(503).body(()).unwrap_or_else(|_| http::Response::new(())),
+            true,
+        );
+        return Ok(());
+    }
+
     let mut send = match respond.send_response(
         http::Response::builder().status(200).body(()).unwrap_or_else(|_| http::Response::new(())),
         false,
@@ -387,8 +454,8 @@ async fn handle_stream(
     // 官方 `proxy/masque/server.go`：隧道建立后先 `AssignAddresses(t.addrs)`、再
     // `AdvertiseRoute(fullRoutes(t.addrs))`——即把这条隧道自己的地址发一遍，
     // 路由通告是整段 IPv4/IPv6 全范围（不是池前缀）。
-    let tunnel_addrs = pool.tunnel_addrs();
     {
+        let tunnel_addrs = tunnel_addrs.as_slice();
         let assigned: Vec<AssignedAddress> = tunnel_addrs
             .iter()
             .filter_map(|ip| {
@@ -453,7 +520,7 @@ async fn handle_stream(
             buf.drain(..used);
             match type_id {
                 masque::CAPSULE_ADDRESS_REQUEST => {
-                    let assigned = assign_addresses(&payload, &tunnel_addrs);
+                    let assigned = assign_addresses(&payload, tunnel_addrs.as_slice());
                     let cap = masque::encode_address_assign(&assigned);
                     if down_tx.send(cap).is_err() {
                         return Ok(());
@@ -892,6 +959,31 @@ mod tests {
         assert_eq!(both[1].end, vec![255; 16]);
         assert!(full_routes(&[]).is_empty());
     }
+    #[test]
+    fn released_address_is_reusable() {
+        let pool = MasquePool::new(&[MasqueServerAddress {
+            prefix: IpPrefix::new(vec![10, 0, 0, 0], 30).unwrap(),
+            server: vec![10, 0, 0, 1],
+        }]);
+        let a = pool.alloc(true).expect("first");
+        let b = pool.alloc(true).expect("second");
+        assert_ne!(a, b);
+        assert!(pool.alloc(true).is_none(), "只有 2 个可用主机地址");
+        pool.release(&a);
+        let c = pool.alloc(true).expect("reuse");
+        assert_eq!(c, a, "释放回来的地址应优先复用");
+    }
+
+    #[test]
+    fn exhausted_pool_yields_empty_tunnel_addrs_503() {
+        // `/32` 时唯一地址就是 server 自己：分配不出隧道地址 → `handle_stream` 回 503。
+        let pool = MasquePool::new(&[MasqueServerAddress {
+            prefix: IpPrefix::new(vec![10, 0, 0, 1], 32).unwrap(),
+            server: vec![10, 0, 0, 1],
+        }]);
+        assert!(pool.tunnel_addrs().is_empty());
+    }
+
     #[test]
     fn route_covers_whole_prefix() {
         let p = pool_v4();

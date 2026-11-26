@@ -106,6 +106,11 @@ impl TlsClientPolicy {
         Ok(Self { pcs, vcn, server_name, system_roots })
     }
 
+    /// 是否有显式的校验规则（pin 或 verifyPeerCertByName）；系统根是官方默认装的，不算。
+    pub fn has_explicit_rules(&self) -> bool {
+        !self.pcs.is_empty() || !self.vcn.is_empty()
+    }
+
     /// 没有任何校验手段（pcs / vcn / 系统根都没有）。调用方据此决定是否装 verifier。
     pub fn is_empty(&self) -> bool {
         self.pcs.is_empty() && self.vcn.is_empty() && self.system_roots.is_none()
@@ -514,4 +519,12 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    #[test]
+    fn system_roots_are_not_explicit_rules() {
+        let p = TlsClientPolicy::with_system_roots("localhost");
+        assert!(!p.is_empty(), "系统根仍然是一个 verifier");
+        assert!(!p.has_explicit_rules(), "系统根不算显式规则，allowSelfSigned 应能跳过它");
+    }
 }
+
