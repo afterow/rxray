@@ -1,0 +1,6 @@
+{
+  "log": {"loglevel": "info"},
+  "inbounds": [{"tag": "vl-in", "listen": "127.0.0.1", "port": 24501, "protocol": "vless",
+                "settings": {"clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}], "decryption": "none"}}],
+  "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "port": "39193"}]}}]
+}

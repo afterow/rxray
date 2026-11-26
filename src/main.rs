@@ -2436,7 +2436,7 @@ struct VnextClient {
 
 /// One vless outbound: a tag, its (possibly several) vnext entries, and the
 /// stream/mux settings shared by all of them.
-struct ProxyOut {
+pub(crate) struct ProxyOut {
     tag: String,
     vnexts: Vec<VnextClient>,
     ss: Option<StreamSettings>,
@@ -2891,136 +2891,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         .first()
         .cloned()
         .ok_or_else(|| "no inbound in config".to_string())?;
-    // Build every vless outbound; routing picks among them by tag.
-    let mut proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
-    for ob in &cfg.outbounds {
-        let is_trojan = ob.protocol == "trojan";
-        let is_ss = ob.protocol == "shadowsocks";
-        let is_vmess = ob.protocol == "vmess";
-        let is_vless = ob.protocol == "vless";
-        if ob.protocol != "vless" && !is_trojan && !is_ss && !is_vmess {
-            continue;
-        }
-        let tag = ob.tag.clone().unwrap_or_else(|| format!("proxy{}", proxies.len()));
-        let mut vnexts = Vec::new();
-        let mut trojan_password = None;
-        let mut ss_server = None;
-        if is_ss {
-            let st = ob.settings.clone().unwrap_or_default();
-            let srv = out_servers(&st)
-                .into_iter()
-                .next()
-                .ok_or_else(|| format!("outbound {tag}: shadowsocks needs settings.servers"))?;
-            let method = srv
-                .method
-                .as_deref()
-                .and_then(SsMethod::parse)
-                .ok_or_else(|| format!("outbound {tag}: unsupported shadowsocks method"))?;
-            ss_server = Some((
-                format!("{}:{}", srv.address.clone().unwrap_or_default(), srv.port.unwrap_or(0)),
-                method,
-                srv.password.clone().unwrap_or_default(),
-            ));
-        }
-        let mut vmess_security = None;
-        let mut vmess_experiments: Option<String> = None;
-        if is_vmess {
-            vmess_experiments = ob
-                .settings
-                .as_ref()
-                .and_then(|s| s.vnext.as_ref())
-                .and_then(|l| l.first())
-                .and_then(|v| v.users.first())
-                .and_then(|u| u.experiments.clone());
-            let security = ob
-                .settings
-                .as_ref()
-                .and_then(|s| s.vnext.as_ref())
-                .and_then(|l| l.first())
-                .and_then(|v| v.users.first())
-                .and_then(|u| u.security.as_deref())
-                .unwrap_or("auto");
-            vmess_security = Some(match security {
-                // xray >= 26.x removed NONE/ZERO from the wire enum and upgrades
-                // `none` to aes-128-gcm; mirror that behaviour.
-                "none" | "zero" | "auto" => crate::vmess::SEC_AES128_GCM,
-                "aes-128-gcm" => crate::vmess::SEC_AES128_GCM,
-                "chacha20-poly1305" => crate::vmess::SEC_CHACHA20,
-                _ => crate::vmess::SEC_AES128_GCM,
-            });
-        }
-        if is_trojan {
-            for srv in out_servers(&ob.settings.clone().unwrap_or_default()) {
-                vnexts.push(VnextClient {
-                    server: format!("{}:{}", srv.address.clone().unwrap_or_default(), srv.port.unwrap_or(0)),
-                    uuid: [0u8; 16],
-                    flow: String::new(),
-                });
-                trojan_password = Some(srv.password.clone().unwrap_or_default());
-            }
-        }
-        let vnext_list = ob.settings.as_ref().and_then(|s| s.vnext.as_ref());
-        if let Some(list) = vnext_list {
-            for vnext in list {
-                let Some(user) = vnext.users.first() else { continue };
-                let uuid = parse_uuid(&user.id)?;
-                vnexts.push(VnextClient {
-                    server: format!("{}:{}", vnext.address.clone().unwrap_or_default(), vnext.port),
-                    uuid,
-                    flow: user.flow.clone(),
-                });
-            }
-        }
-        // 官方 vless/vmess outbound 也接受扁平写法（v2rayN 生成的就是扁平形态），
-        // `settings.address/port/id` 等价于单条 vnext + 单用户。
-        if vnexts.is_empty() && (is_vless || is_vmess) {
-            if let (Some(addr), Some(p), Some(id)) = (
-                ob.settings.as_ref().and_then(|s| s.address.as_ref().and_then(|a| a.text())),
-                ob.settings.as_ref().and_then(|s| s.port),
-                ob.settings.as_ref().and_then(|s| s.id.clone()),
-            ) {
-                let flow = ob.settings.as_ref().and_then(|s| s.flow.clone()).unwrap_or_default();
-                vnexts.push(VnextClient {
-                    server: format!("{addr}:{p}"),
-                    uuid: parse_uuid(&id)?,
-                    flow,
-                });
-                if is_vmess {
-                    vmess_security = Some(crate::vmess::SEC_AES128_GCM);
-                }
-            }
-        }
-        if vnexts.is_empty() && ss_server.is_none() {
-            return Err(format!("outbound {tag}: missing settings.vnext/servers"));
-        }
-        let stream_settings = ob.stream_settings.clone();
-        if let Some(x) = stream_settings
-            .as_ref()
-            .and_then(|s| s.xhttp_settings.as_ref())
-            .and_then(|x| x.xmux.as_ref())
-        {
-            if x.max_connections.unwrap_or(0) > 0 && x.max_concurrency.unwrap_or(0) > 0 {
-                return Err("xhttp: maxConnections cannot be specified together with maxConcurrency".to_string());
-            }
-        }
-        // 官方 `MuxConfig.Build`：Concurrency < 0 完全关闭 mux；0 视作默认 8。
-        let mux_concurrency_raw = ob.mux.as_ref().and_then(|m| m.concurrency).unwrap_or(8);
-        let mux_enabled = ob.mux.as_ref().map(|m| m.enabled).unwrap_or(false) && mux_concurrency_raw > 0;
-        let mux_concurrency = if mux_concurrency_raw > 0 { mux_concurrency_raw as usize } else { 8 };
-        proxies.push(std::sync::Arc::new(ProxyOut {
-            tag,
-            vnexts,
-            ss: stream_settings,
-            mux_enabled,
-            mux_concurrency,
-            next: std::sync::atomic::AtomicUsize::new(0),
-            inflight: std::sync::atomic::AtomicUsize::new(0),
-            trojan_password,
-            ss_server,
-            vmess_security,
-            vmess_experiments,
-        }));
-    }
+    let proxies = build_proxies(&cfg)?;
     // A config without vless outbounds is still valid (freedom-only, e.g. a
     // redirect/blackhole box); proxy actions then fail per-connection.
     let freedom_tags: Vec<String> = cfg
@@ -3824,6 +3695,7 @@ mod client_tests {
 /// `<hex sha224(password)>\r\n` header from `src/trojan_server.rs`.
 async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<(), String> {
     // trojan 入站 UDP 的目标判定复用 `routing`（block/direct 生效）；proxy 分支未接线。
+    let proxies = build_proxies(cfg)?;
     let router = route::Router::from_config(cfg).map(|r| {
         std::sync::Arc::new(trojan_server::UdpRouter {
             router: r,
@@ -3833,6 +3705,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
                 .filter(|o| o.protocol == "freedom")
                 .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
                 .collect(),
+            proxies: proxies.clone(),
         })
     });
     let served_tag = inbound.tag.clone().unwrap_or_else(|| "trojan".to_string());
@@ -4157,6 +4030,141 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         udp_layers,
         cc,
     })
+}
+
+/// 构建 vless/vmess/trojan/shadowsocks 出站；客户端路径与 trojan 服务端 UDP 转发共用。
+fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> {
+    let mut proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
+    let mut proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
+    for ob in &cfg.outbounds {
+        let is_trojan = ob.protocol == "trojan";
+        let is_ss = ob.protocol == "shadowsocks";
+        let is_vmess = ob.protocol == "vmess";
+        let is_vless = ob.protocol == "vless";
+        if ob.protocol != "vless" && !is_trojan && !is_ss && !is_vmess {
+            continue;
+        }
+        let tag = ob.tag.clone().unwrap_or_else(|| format!("proxy{}", proxies.len()));
+        let mut vnexts = Vec::new();
+        let mut trojan_password = None;
+        let mut ss_server = None;
+        if is_ss {
+            let st = ob.settings.clone().unwrap_or_default();
+            let srv = out_servers(&st)
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("outbound {tag}: shadowsocks needs settings.servers"))?;
+            let method = srv
+                .method
+                .as_deref()
+                .and_then(SsMethod::parse)
+                .ok_or_else(|| format!("outbound {tag}: unsupported shadowsocks method"))?;
+            ss_server = Some((
+                format!("{}:{}", srv.address.clone().unwrap_or_default(), srv.port.unwrap_or(0)),
+                method,
+                srv.password.clone().unwrap_or_default(),
+            ));
+        }
+        let mut vmess_security = None;
+        let mut vmess_experiments: Option<String> = None;
+        if is_vmess {
+            vmess_experiments = ob
+                .settings
+                .as_ref()
+                .and_then(|s| s.vnext.as_ref())
+                .and_then(|l| l.first())
+                .and_then(|v| v.users.first())
+                .and_then(|u| u.experiments.clone());
+            let security = ob
+                .settings
+                .as_ref()
+                .and_then(|s| s.vnext.as_ref())
+                .and_then(|l| l.first())
+                .and_then(|v| v.users.first())
+                .and_then(|u| u.security.as_deref())
+                .unwrap_or("auto");
+            vmess_security = Some(match security {
+                // xray >= 26.x removed NONE/ZERO from the wire enum and upgrades
+                // `none` to aes-128-gcm; mirror that behaviour.
+                "none" | "zero" | "auto" => crate::vmess::SEC_AES128_GCM,
+                "aes-128-gcm" => crate::vmess::SEC_AES128_GCM,
+                "chacha20-poly1305" => crate::vmess::SEC_CHACHA20,
+                _ => crate::vmess::SEC_AES128_GCM,
+            });
+        }
+        if is_trojan {
+            for srv in out_servers(&ob.settings.clone().unwrap_or_default()) {
+                vnexts.push(VnextClient {
+                    server: format!("{}:{}", srv.address.clone().unwrap_or_default(), srv.port.unwrap_or(0)),
+                    uuid: [0u8; 16],
+                    flow: String::new(),
+                });
+                trojan_password = Some(srv.password.clone().unwrap_or_default());
+            }
+        }
+        let vnext_list = ob.settings.as_ref().and_then(|s| s.vnext.as_ref());
+        if let Some(list) = vnext_list {
+            for vnext in list {
+                let Some(user) = vnext.users.first() else { continue };
+                let uuid = parse_uuid(&user.id)?;
+                vnexts.push(VnextClient {
+                    server: format!("{}:{}", vnext.address.clone().unwrap_or_default(), vnext.port),
+                    uuid,
+                    flow: user.flow.clone(),
+                });
+            }
+        }
+        // 官方 vless/vmess outbound 也接受扁平写法（v2rayN 生成的就是扁平形态），
+        // `settings.address/port/id` 等价于单条 vnext + 单用户。
+        if vnexts.is_empty() && (is_vless || is_vmess) {
+            if let (Some(addr), Some(p), Some(id)) = (
+                ob.settings.as_ref().and_then(|s| s.address.as_ref().and_then(|a| a.text())),
+                ob.settings.as_ref().and_then(|s| s.port),
+                ob.settings.as_ref().and_then(|s| s.id.clone()),
+            ) {
+                let flow = ob.settings.as_ref().and_then(|s| s.flow.clone()).unwrap_or_default();
+                vnexts.push(VnextClient {
+                    server: format!("{addr}:{p}"),
+                    uuid: parse_uuid(&id)?,
+                    flow,
+                });
+                if is_vmess {
+                    vmess_security = Some(crate::vmess::SEC_AES128_GCM);
+                }
+            }
+        }
+        if vnexts.is_empty() && ss_server.is_none() {
+            return Err(format!("outbound {tag}: missing settings.vnext/servers"));
+        }
+        let stream_settings = ob.stream_settings.clone();
+        if let Some(x) = stream_settings
+            .as_ref()
+            .and_then(|s| s.xhttp_settings.as_ref())
+            .and_then(|x| x.xmux.as_ref())
+        {
+            if x.max_connections.unwrap_or(0) > 0 && x.max_concurrency.unwrap_or(0) > 0 {
+                return Err("xhttp: maxConnections cannot be specified together with maxConcurrency".to_string());
+            }
+        }
+        // 官方 `MuxConfig.Build`：Concurrency < 0 完全关闭 mux；0 视作默认 8。
+        let mux_concurrency_raw = ob.mux.as_ref().and_then(|m| m.concurrency).unwrap_or(8);
+        let mux_enabled = ob.mux.as_ref().map(|m| m.enabled).unwrap_or(false) && mux_concurrency_raw > 0;
+        let mux_concurrency = if mux_concurrency_raw > 0 { mux_concurrency_raw as usize } else { 8 };
+        proxies.push(std::sync::Arc::new(ProxyOut {
+            tag,
+            vnexts,
+            ss: stream_settings,
+            mux_enabled,
+            mux_concurrency,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            trojan_password,
+            ss_server,
+            vmess_security,
+            vmess_experiments,
+        }));
+    }
+    Ok(proxies)
 }
 
 async fn run_server(cfg: &Config) -> Result<(), String> {
@@ -5809,17 +5817,17 @@ async fn spawn_vmess_udp_client(
 }
 
 /// hysteria UDP 会话被 routing 判给 proxy 出站时的裸 payload 双向通道。
-struct OutUdp {
+pub(crate) struct OutUdp {
     tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
 impl OutUdp {
-    fn send(&self, data: Vec<u8>) {
+    pub(crate) fn send(&self, data: Vec<u8>) {
         let _ = self.tx.send(data);
     }
 
-    async fn recv(&mut self) -> Option<Vec<u8>> {
+    pub(crate) async fn recv(&mut self) -> Option<Vec<u8>> {
         self.rx.recv().await
     }
 }
@@ -5828,7 +5836,7 @@ impl OutUdp {
 ///
 /// 官方 hysteria 服务端把每个 datagram 交给 `dispatcher` 后的 outbound UDP 处理，
 /// 因此这里同样按出站种类选择协议，而不是直连目标。
-async fn open_udp_outbound(
+pub(crate) async fn open_udp_outbound(
     p: &ProxyOut,
     host: &str,
     port: u16,
