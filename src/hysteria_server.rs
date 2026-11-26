@@ -108,7 +108,15 @@ fn masq_response_req(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqRespon
 /// - 目录但 URL 不以 `/` 结尾 → 301 到 `<path>/`；
 /// - 目录优先 `index.html`，没有则按 Go 的 `dirList` 输出目录列表。
 fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
-    let path = req.path.as_str();
+    // 官方按 `URL.Path` 匹配文件，`URL.RawQuery` 只在 `localRedirect` 里被原样带回。
+    let (path, raw_query) = match req.path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (req.path.as_str(), None),
+    };
+    let with_q = |loc: String| match raw_query {
+        Some(q) if !q.is_empty() => format!("{loc}?{q}"),
+        _ => loc,
+    };
     let not_found = || MasqResponse {
         status: 404,
         headers: vec![],
@@ -125,10 +133,11 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
     }
     // Go `serveFile`：任何 `.../index.html` 先重定向到 `./`（Location 是相对路径）。
     if decoded.ends_with("/index.html") {
+        let loc = with_q("./".to_string());
         return MasqResponse {
             status: 301,
-            headers: vec![("location".into(), "./".into()), ("content-type".into(), "text/html; charset=utf-8".into())],
-            body: b"<a href=\"./\">Moved Permanently</a>.\n\n".to_vec(),
+            headers: vec![("location".into(), loc.clone()), ("content-type".into(), "text/html; charset=utf-8".into())],
+            body: format!("<a href=\"{loc}\">Moved Permanently</a>.\n\n").into_bytes(),
         };
     }
     let clean = decoded.trim_start_matches('/').to_string();
@@ -144,11 +153,11 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
             if !decoded.ends_with('/') {
                 // Go 的 `localRedirect(w, r, path.Base(url)+"/")`：Location 是**相对**路径。
                 let base_name = decoded.rsplit('/').next().unwrap_or("");
-                let loc = format!("{base_name}/");
+                let loc = with_q(format!("{base_name}/"));
                 return MasqResponse {
                     status: 301,
-                    headers: vec![("location".into(), loc), ("content-type".into(), "text/html; charset=utf-8".into())],
-                    body: format!("<a href=\"{decoded}/\">Moved Permanently</a>.\n\n").into_bytes(),
+                    headers: vec![("location".into(), loc.clone()), ("content-type".into(), "text/html; charset=utf-8".into())],
+                    body: format!("<a href=\"{loc}\">Moved Permanently</a>.\n\n").into_bytes(),
                 };
             }
             let index = target.join("index.html");
@@ -194,10 +203,11 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
         Ok(md) if md.is_file() => {
             if decoded.ends_with('/') {
                 let base_name = decoded.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                let loc = with_q(format!("../{base_name}"));
                 return MasqResponse {
                     status: 301,
-                    headers: vec![("location".into(), format!("../{base_name}")), ("content-type".into(), "text/html; charset=utf-8".into())],
-                    body: b"<a href=\"../\">Moved Permanently</a>.\n\n".to_vec(),
+                    headers: vec![("location".into(), loc.clone()), ("content-type".into(), "text/html; charset=utf-8".into())],
+                    body: format!("<a href=\"{loc}\">Moved Permanently</a>.\n\n").into_bytes(),
                 };
             }
             match std::fs::read(&target) {
@@ -417,12 +427,27 @@ enum RangeSpec {
 
 /// 官方 `http.parseRange` 的单段子集：`bytes=a-b` / `bytes=a-` / `bytes=-n`。
 /// `multipart/byteranges` 的 boundary（Go 用随机十六进制；这里用进程号 + 时间，够唯一）。
+/// Go `multipart.NewWriter` 的 boundary：`fmt.Sprintf("%x", 30 字节随机)`，即 60 个十六进制字符。
+/// 离线环境没有 `rand` crate，直接读 `/dev/urandom`；读不到就退化成 pid + 纳秒（格式仍是 60 hex）。
 fn multipart_boundary() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 30];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return buf.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("rxray{:x}{:x}", std::process::id(), nanos)
+    let seed = format!("{:x}{:x}", std::process::id(), nanos);
+    let mut out = String::new();
+    for i in 0..30usize {
+        let b = seed.as_bytes().get(i % seed.len()).copied().unwrap_or(0);
+        out.push_str(&format!("{:02x}", b.wrapping_mul(7).wrapping_add(i as u8)));
+    }
+    out
 }
 
 /// Go `parseRange` 的多段版本：返回可满足段的列表。
@@ -2400,6 +2425,21 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "./"));
         }
+        // `localRedirect` 保留 `?RawQuery`（Go：`if q := req.URL.RawQuery; q != "" { newPath += "?" + q }`）。
+        for (path, want) in [("/index.html?a=1", "./?a=1"), ("/sub?x=1&y=2", "sub/?x=1&y=2")] {
+            let r = masq_response(&m, path);
+            assert_eq!(r.status, 301, "{path}");
+            assert!(
+                r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("location") && v == want),
+                "{path} 的 Location 应为 {want}：{:?}",
+                r.headers
+            );
+        }
+        // 带 query 的文件请求按 URL.Path 命中（query 不参与文件匹配）。
+        std::fs::write(dir.join("q.txt"), b"qbody").unwrap();
+        let r = masq_response(&m, "/q.txt?z=9");
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"qbody");
         // 文件后面多写 `/` → 301 `../base`。
         std::fs::write(dir.join("f.txt"), b"x").unwrap();
         let r = masq_response(&m, "/f.txt/");
@@ -2461,6 +2501,13 @@ mod tests {
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
         assert!(ct.starts_with("multipart/byteranges; boundary="), "{ct}");
+        // 官方 `multipart.NewWriter` 的 boundary = 30 字节随机值的 60 位十六进制。
+        let boundary = ct.rsplit("boundary=").next().unwrap_or("").trim();
+        assert_eq!(boundary.len(), 60, "boundary 长度：{boundary}");
+        assert!(
+            boundary.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            "boundary 应为小写十六进制：{boundary}"
+        );
         let boundary = ct.split("boundary=").nth(1).unwrap().to_string();
         let body = String::from_utf8_lossy(&r.body).to_string();
         assert!(body.starts_with(&format!("--{boundary}\r\n")), "{body}");
