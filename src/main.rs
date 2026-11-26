@@ -1163,7 +1163,7 @@ fn check_inbound_filter(
     if protocol == "hysteria" || net == "hysteria" {
         return Ok(());
     }
-    let protocol_ok = matches!(protocol, "vless" | "vmess" | "trojan");
+    let protocol_ok = matches!(protocol, "vless" | "vmess" | "trojan" | "shadowsocks");
     if !protocol_ok || !tcp_family || h3 {
         return Err(format!(
             "{mask_prefix} > finalmask filter is not implemented for inbound {tag} (rxray supports vless/vmess/trojan over tcp/ws/httpupgrade/grpc/h2/http/xhttp)"
@@ -3399,11 +3399,13 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 let l = TcpListener::bind(&listen)
                     .await
                     .map_err(|e| format!("bind {listen}: {e}"))?;
+                // 官方 `filter` 在 tcp 链上包 `Listener`：shadowsocks 走 tcp 传输，同样适用。
+                let mask = maskfilter::from_inbound(inb, true)?;
                 println!("rxray: shadowsocks listening on {listen}");
                 let ctx = ctx.clone();
                 tasks.push(tokio::spawn(async move {
                     loop {
-                        match l.accept().await {
+                        match maskfilter::accept_checked(&l, mask.as_ref()).await {
                             Ok((c, ss_peer)) => {
                                 c.set_nodelay(true).ok();
                                 let ss_local_ip = c.local_addr().ok().map(|a| a.ip());
