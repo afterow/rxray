@@ -2456,7 +2456,7 @@ pub(crate) struct ProxyOut {
 }
 
 /// Keeps the balancer's `leastLoad` accounting honest for a tunnel's lifetime.
-struct InflightGuard(std::sync::Arc<ProxyOut>);
+pub(crate) struct InflightGuard(std::sync::Arc<ProxyOut>);
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
@@ -2466,6 +2466,17 @@ impl Drop for InflightGuard {
 
 
 impl ProxyOut {
+    /// 当前在途会话数（`balancerTag` + `leastLoad` 用；UDP 服务端路径也会挂 guard）。
+    pub(crate) fn inflight_count(&self) -> usize {
+        self.inflight.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 把一次会话记成 in-flight，`Drop` 时自动减回去。
+    pub(crate) fn inflight_guard(self: &std::sync::Arc<Self>) -> InflightGuard {
+        self.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        InflightGuard(self.clone())
+    }
+
     /// Round-robin over vnext entries (xray's balancer does the same by default).
     fn pick(&self) -> VnextClient {
         if self.vnexts.is_empty() {

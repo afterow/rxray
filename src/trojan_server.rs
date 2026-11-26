@@ -161,7 +161,10 @@ where
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                     let wr_task = wr.clone();
                     let host_task = host.clone();
+                    let outbound = p.clone();
                     tokio::spawn(async move {
+                        // 服务端 UDP 会话也计入 in-flight，balancer 的 leastLoad 才能看到它。
+                        let _inflight = outbound.inflight_guard();
                         let mut out = c;
                         loop {
                             tokio::select! {
@@ -289,15 +292,29 @@ impl UdpRouter {
             crate::route::Action::Block => UdpVerdict::Drop("block".into()),
             crate::route::Action::Proxy(tag) => self.by_tag(&tag),
             crate::route::Action::Balancer(tag) => {
-                // 官方 balancer 每次挑一个成员；这里按 selector 顺序取第一个可用的。
+                // 官方 balancer 的 `leastLoad` 按成员在途会话数挑最闲的；这里对已构建的
+                // proxy 出站同样比 `inflight`，freedom 成员仍按「直连」优先返回。
                 let (cands, _) = self.router.balancer_candidates(&tag);
+                let mut best: Option<std::sync::Arc<crate::ProxyOut>> = None;
                 for c in cands {
                     match self.by_tag(&c) {
                         UdpVerdict::Drop(_) => continue,
-                        hit => return hit,
+                        UdpVerdict::Direct => return UdpVerdict::Direct,
+                        UdpVerdict::Forward(p) => {
+                            let better = best
+                                .as_ref()
+                                .map(|cur| p.inflight_count() < cur.inflight_count())
+                                .unwrap_or(true);
+                            if better {
+                                best = Some(p);
+                            }
+                        }
                     }
                 }
-                UdpVerdict::Drop(tag)
+                match best {
+                    Some(p) => UdpVerdict::Forward(p),
+                    None => UdpVerdict::Drop(tag),
+                }
             }
         }
     }
@@ -356,6 +373,43 @@ mod route_tests {
             vmess_security: None,
             vmess_experiments: None,
         })
+    }
+
+    #[test]
+    fn balancer_least_load_picks_idle_udp_outbound() {
+        let c = cfg(r#"{
+            "inbounds":[{"protocol":"trojan","port":24447,"tag":"in","settings":{"clients":[{"password":"sekret"}]}}],
+            "outbounds":[{"tag":"vl1","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":1,"users":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}]}]}},
+                         {"tag":"vl2","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":1,"users":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}]}]}}],
+            "routing":{"balancers":[{"tag":"lb","selector":["vl1","vl2"],"strategy":{"type":"leastLoad"}}],
+                       "rules":[{"type":"field","inboundTag":["in"],"port":"39195","balancerTag":"lb"}]}
+        }"#);
+        let r = crate::route::Router::from_config(&c).unwrap();
+        let a = proxy("vl1");
+        let b = proxy("vl2");
+        let u = UdpRouter {
+            router: r,
+            direct_tags: Vec::new(),
+            proxies: vec![a.clone(), b.clone()],
+        };
+
+        // 两个都空闲时按 selector 顺序取第一个。
+        let first = match udp_route(Some(&u), "127.0.0.1", 39195, "in") {
+            UdpVerdict::Forward(p) => p.tag.clone(),
+            _ => panic!("expect forward verdict"),
+        };
+        assert_eq!(first, "vl1");
+
+        // vl1 挂一个在途会话后应改挑 vl2；guard drop 之后计数回到 0。
+        let g = a.inflight_guard();
+        assert_eq!(a.inflight_count(), 1);
+        let second = match udp_route(Some(&u), "127.0.0.1", 39195, "in") {
+            UdpVerdict::Forward(p) => p.tag.clone(),
+            _ => panic!("expect forward verdict"),
+        };
+        assert_eq!(second, "vl2");
+        drop(g);
+        assert_eq!(a.inflight_count(), 0);
     }
 
     /// 判给已构建的 proxy 出站时必须返回 `Forward`（9-84 起真转发），
