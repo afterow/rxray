@@ -94,21 +94,35 @@ struct Core {
     iface: Interface,
     sockets: SocketSet<'static>,
     dev: Dev,
-    /// 目标端口 → 已为该端口建的监听 socket
+    /// 合成端口 → 该连接专用的监听 socket
     ports: HashMap<u16, SocketHandle>,
-    /// 已经开始 splice 的端口
+    /// 已经开始 splice 的合成端口
     flowing: HashMap<u16, bool>,
-    /// 端口 → SYN 目的地址（客户端视角的目标）
-    spoof: Arc<Mutex<HashMap<u16, std::net::SocketAddr>>>,
+    /// 连接级 NAT 表（按客户端 4 元组分配合成端口）
+    nat: Arc<Mutex<NatTable>>,
+    next_synth: u16,
+}
+
+/// 连接级 NAT：客户端每条 TCP 连接（源端口不同）都换成一个独立的合成端口，
+/// 这样同一个目标端口上的并发连接不会共用一个 listen socket。
+///
+/// smoltcp 的 `listen(port)` 只能按本地端口匹配，一条 listen socket 同时只能承载一条连接；
+/// 浏览器对同一站点会并行开多条连接，所以必须按连接做端口映射（官方 gVisor 天然支持）。
+struct NatTable {
+    /// 合成端口 → 客户端眼里的目标地址:端口
+    dst: HashMap<u16, std::net::SocketAddr>,
+    /// 合成端口 → (客户端源端口, 客户端目标端口)
+    origin: HashMap<u16, (u16, u16)>,
+    /// (客户端源端口, 客户端目标端口) → 合成端口
+    forward: HashMap<(u16, u16), u16>,
 }
 
 /// 一条 CONNECT-IP 流上的用户态栈句柄。
 #[derive(Clone)]
 pub struct NetStack {
     rx: mpsc::UnboundedSender<Vec<u8>>,
-    /// 端口 → 客户端真正想连的目标（= SYN 的目的地址）。smoltcp 只能按端口监听，
-    /// 回包源地址会是接口地址（10.0.0.x），必须改写成客户端期望的地址。
-    spoof: Arc<Mutex<HashMap<u16, std::net::SocketAddr>>>,
+    /// 连接级 NAT：回包时把「合成端口 + 接口地址」改回「客户端目标端口 + 目标地址」。
+    nat: Arc<Mutex<NatTable>>,
 }
 
 impl NetStack {
@@ -116,7 +130,7 @@ impl NetStack {
     /// 源 IP 从接口地址改成 SYN 的目的地址（官方 gVisor 转发器同样是 spoof 语义），
     /// 并重算 IPv4 头校验和与 TCP 校验和。
     pub fn rewrite_source(&self, pkt: &mut [u8]) {
-        rewrite_source(pkt, &self.spoof);
+        rewrite_source(pkt, &self.nat);
     }
 
     /// 把一帧 IP 包放进栈（调用方已剥掉 DATAGRAM 的 contextID）。
@@ -132,21 +146,27 @@ pub fn start(
     reply: mpsc::UnboundedSender<Vec<u8>>,
 ) -> NetStack {
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let spoof: Arc<Mutex<HashMap<u16, std::net::SocketAddr>>> = Arc::new(Mutex::new(HashMap::new()));
-    let core = Arc::new(Mutex::new(Core::new(local_ip, local_ip6, spoof.clone())));
+    let nat = Arc::new(Mutex::new(NatTable {
+        dst: HashMap::new(),
+        origin: HashMap::new(),
+        forward: HashMap::new(),
+    }));
+    let core = Arc::new(Mutex::new(Core::new(local_ip, local_ip6, nat.clone())));
 
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(5));
         loop {
             tick.tick().await;
-            while let Ok(pkt) = in_rx.try_recv() {
+            while let Ok(mut pkt) = in_rx.try_recv() {
                 let mut c = core.lock().unwrap();
-                c.ensure_port(&pkt);
-                c.dev.rx.push_back(pkt);
+                if c.prepare(&mut pkt) {
+                    c.dev.rx.push_back(pkt);
+                }
             }
             let out: Vec<Vec<u8>> = {
                 let mut c = core.lock().unwrap();
                 c.poll();
+                c.gc_closed();
                 c.dev.tx.drain(..).collect()
             };
             for pkt in out {
@@ -168,14 +188,14 @@ pub fn start(
         }
     });
 
-    NetStack { rx: in_tx, spoof }
+    NetStack { rx: in_tx, nat }
 }
 
 impl Core {
     fn new(
         local_ip: Ipv4Address,
         local_ip6: Option<smoltcp::wire::Ipv6Address>,
-        spoof: Arc<Mutex<HashMap<u16, std::net::SocketAddr>>>,
+        nat: Arc<Mutex<NatTable>>,
     ) -> Self {
         let mut cfg = Config::new(HardwareAddress::Ip);
         cfg.random_seed = 0x5eed_1234;
@@ -200,7 +220,8 @@ impl Core {
             dev,
             ports: HashMap::new(),
             flowing: HashMap::new(),
-            spoof,
+            nat,
+            next_synth: 20000,
         }
     }
 
@@ -208,12 +229,66 @@ impl Core {
         let _ = self.iface.poll(Instant::now(), &mut self.dev, &mut self.sockets);
     }
 
-    /// 看到 TCP SYN 就为该目标端口建监听 socket（AnyIP 下可接任意 dst）。
-    fn ensure_port(&mut self, pkt: &[u8]) {
-        let Some(port) = tcp_syn_dport(pkt) else { return };
-        if let Some(dst) = tcp_syn_dst(pkt) {
-            self.spoof.lock().unwrap().entry(port).or_insert(dst);
+    /// 回收状态到 Closed 的连接 socket 及其 NAT 映射。
+    /// 不回收会一直占着端口，且同一目标端口的后续连接会撞上已关闭的 listen socket（RST）。
+    fn gc_closed(&mut self) {
+        let dead: Vec<(u16, SocketHandle)> = self
+            .ports
+            .iter()
+            .filter(|(_, h)| self.sockets.get::<tcp::Socket>(**h).state() == tcp::State::Closed)
+            .map(|(p, h)| (*p, *h))
+            .collect();
+        for (port, h) in dead {
+            self.ports.remove(&port);
+            self.flowing.remove(&port);
+            self.sockets.remove(h);
+            let mut n = self.nat.lock().unwrap();
+            if let Some(k) = n.origin.remove(&port) {
+                n.forward.remove(&k);
+            }
+            n.dst.remove(&port);
         }
+    }
+
+    /// 每条客户端 TCP 连接映射到一个合成端口，并确保该端口上有 listen socket。
+    /// 返回 false 表示这包不归我们处理（非 IPv4/TCP、或没有对应映射）。
+    fn prepare(&mut self, pkt: &mut [u8]) -> bool {
+        let Some((sport, dport, is_syn, dst)) = tcp_tuple(pkt) else { return true };
+        let key = (sport, dport);
+        let synth = {
+            let mut n = self.nat.lock().unwrap();
+            match n.forward.get(&key).copied() {
+                Some(s) => s,
+                None => {
+                    if !is_syn {
+                        // 没见过这条连接的 SYN，直接丢给栈也没用。
+                        return false;
+                    }
+                    let mut s = self.next_synth;
+                    let mut guard = 0;
+                    while n.dst.contains_key(&s) {
+                        s = if s >= 40000 { 20000 } else { s + 1 };
+                        guard += 1;
+                        if guard > 20000 {
+                            return false;
+                        }
+                    }
+                    self.next_synth = if s >= 40000 { 20000 } else { s + 1 };
+                    n.forward.insert(key, s);
+                    n.origin.insert(s, (sport, dport));
+                    n.dst.insert(s, dst);
+                    s
+                }
+            }
+        };
+
+        rewrite_dport(pkt, synth);
+        self.ensure_port(synth);
+        true
+    }
+
+    /// 为合成端口建 listen socket（AnyIP 下可接任意 dst）。
+    fn ensure_port(&mut self, port: u16) {
         if self.ports.contains_key(&port) {
             return;
         }
@@ -245,9 +320,10 @@ impl Core {
                 continue;
             };
             let dst = self
-                .spoof
+                .nat
                 .lock()
                 .unwrap()
+                .dst
                 .get(port)
                 .copied()
                 .unwrap_or_else(|| std::net::SocketAddr::new(to_std_ip(local.addr), local.port));
@@ -332,6 +408,9 @@ async fn splice_flow(
     }
     let mut c = core.lock().unwrap();
     c.flowing.remove(&port);
+    // 不主动关隧道侧的 TCP：目标先关连接时，客户端可能还在这个连接上发下一个请求
+    // （HTTP/1.0 目标也是这种情形）。保留 socket 让下一次 take_ready_flows 重新拨目标即可；
+    // 只有客户端自己关了连接，socket 才会走到 Closed，由 gc_closed 回收。
     Ok(())
 }
 
@@ -396,8 +475,27 @@ fn inet_csum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// 见 `NetStack::rewrite_source`。
-fn rewrite_source(pkt: &mut [u8], spoof: &Arc<Mutex<HashMap<u16, std::net::SocketAddr>>>) {
+/// 取 IPv4/TCP 的 (源端口, 目的端口, 是否裸 SYN, 目标地址)。
+fn tcp_tuple(pkt: &[u8]) -> Option<(u16, u16, bool, std::net::SocketAddr)> {
+    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
+        return None;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) << 2;
+    let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    if ihl < 20 || total < ihl + 20 || total > pkt.len() {
+        return None;
+    }
+    let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+    let dport = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+    let flags = pkt[ihl + 13];
+    let syn = flags & 0x02 != 0 && flags & 0x10 == 0;
+    let ip = std::net::Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+    Some((sport, dport, syn, std::net::SocketAddr::new(std::net::IpAddr::V4(ip), dport)))
+}
+
+/// 重算 IPv4 + TCP 校验和（改过端口之后必须重算；客户端送来的包头校验和可能是坏的，
+/// 设备能力是「只算不收」，所以这里只需要保证我们发出去/塞进栈的包是对的）。
+fn fix_v4_tcp_checksum(pkt: &mut [u8]) {
     if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
         return;
     }
@@ -406,20 +504,10 @@ fn rewrite_source(pkt: &mut [u8], spoof: &Arc<Mutex<HashMap<u16, std::net::Socke
     if ihl < 20 || total < ihl + 20 || total > pkt.len() {
         return;
     }
-    let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
-    let Some(dst) = spoof.lock().unwrap().get(&sport).copied() else { return };
-    let std::net::IpAddr::V4(target) = dst.ip() else { return };
-    let cur = std::net::Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
-    if cur == target {
-        return;
-    }
-    pkt[12..16].copy_from_slice(&target.octets());
-    // IPv4 头校验和
     pkt[10] = 0;
     pkt[11] = 0;
     let sum = inet_csum(&pkt[..ihl]);
     pkt[10..12].copy_from_slice(&sum.to_be_bytes());
-    // TCP 校验和（伪首部 + TCP 段）
     pkt[ihl + 16] = 0;
     pkt[ihl + 17] = 0;
     let mut buf = Vec::with_capacity(12 + total - ihl);
@@ -430,6 +518,49 @@ fn rewrite_source(pkt: &mut [u8], spoof: &Arc<Mutex<HashMap<u16, std::net::Socke
     buf.extend_from_slice(&pkt[ihl..total]);
     let sum = inet_csum(&buf);
     pkt[ihl + 16..ihl + 18].copy_from_slice(&sum.to_be_bytes());
+}
+
+/// 客户端包进栈前把目的端口改写成该连接的合成端口。
+fn rewrite_dport(pkt: &mut [u8], synth: u16) {
+    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
+        return;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) << 2;
+    if ihl < 20 || pkt.len() < ihl + 20 {
+        return;
+    }
+    pkt[ihl + 2..ihl + 4].copy_from_slice(&synth.to_be_bytes());
+    fix_v4_tcp_checksum(pkt);
+}
+
+/// 见 `NetStack::rewrite_source`。
+fn rewrite_source(pkt: &mut [u8], nat: &Arc<Mutex<NatTable>>) {
+    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
+        return;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) << 2;
+    let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    if ihl < 20 || total < ihl + 20 || total > pkt.len() {
+        return;
+    }
+    let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+    let (client_dport, dst) = {
+        let n = nat.lock().unwrap();
+        let Some((_, cd)) = n.origin.get(&sport).copied() else {
+            return
+        };
+        (cd, n.dst.get(&sport).copied())
+    };
+    let Some(dst) = dst else { return };
+    let std::net::IpAddr::V4(target) = dst.ip() else { return };
+    // 源端口：合成端口 → 客户端原本想连的目标端口。
+    pkt[ihl..ihl + 2].copy_from_slice(&client_dport.to_be_bytes());
+    // 源地址：接口地址 → 客户端想连的目标地址。
+    let cur = std::net::Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+    if cur != target {
+        pkt[12..16].copy_from_slice(&target.octets());
+    }
+    fix_v4_tcp_checksum(pkt);
 }
 
 fn to_std_ip(ip: IpAddress) -> std::net::IpAddr {
@@ -449,16 +580,20 @@ mod tests {
     /// rxray 用「只算不收」的设备能力，仍要能回 SYN-ACK。
     #[test]
     fn syn_with_bad_tcp_checksum_gets_syn_ack() {
-        let spoof: Arc<Mutex<HashMap<u16, std::net::SocketAddr>>> = Arc::new(Mutex::new(HashMap::new()));
-        let mut c = Core::new(Ipv4Address::new(10, 0, 0, 1), None, spoof.clone());
-        let syn = official_syn();
-        c.ensure_port(&syn);
+        let nat = Arc::new(Mutex::new(NatTable {
+            dst: HashMap::new(),
+            origin: HashMap::new(),
+            forward: HashMap::new(),
+        }));
+        let mut c = Core::new(Ipv4Address::new(10, 0, 0, 1), None, nat.clone());
+        let mut syn = official_syn();
+        assert!(c.prepare(&mut syn), "SYN 应被接受");
         c.dev.rx.push_back(syn);
         c.poll();
         let mut out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
         assert!(!out.is_empty(), "SYN 之后应当有 SYN-ACK，实际没有回包");
         let st = &mut out[0];
-        rewrite_source(st, &spoof);
+        rewrite_source(st, &nat);
         assert_eq!(&st[12..16], &[127, 0, 0, 1], "回包源地址应改写成客户端想连的目标");
         assert_eq!(st[9], 6);
         assert_eq!(u16::from_be_bytes([st[20], st[21]]), 39687);
@@ -471,6 +606,40 @@ mod tests {
         buf.extend_from_slice(&((total - 20) as u16).to_be_bytes());
         buf.extend_from_slice(&st[20..total]);
         assert_eq!(inet_csum(&buf), 0, "TCP 校验和应当有效");
+    }
+
+    /// 同一个目标端口上的两条连接（客户端源端口不同）必须分到两个合成端口，
+    /// 否则它们会共用一个 listen socket，第二条连接被 RST。
+    #[test]
+    fn concurrent_connections_to_same_dport_get_distinct_synth_ports() {
+        let nat = Arc::new(Mutex::new(NatTable {
+            dst: HashMap::new(),
+            origin: HashMap::new(),
+            forward: HashMap::new(),
+        }));
+        let mut c = Core::new(Ipv4Address::new(10, 0, 0, 1), None, nat.clone());
+        for sport in [40000u16, 40001] {
+            let mut pkt = official_syn();
+            pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+            assert!(c.prepare(&mut pkt), "SYN 应被接受");
+            c.dev.rx.push_back(pkt);
+        }
+        c.poll();
+        let mut out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        assert_eq!(out.len(), 2, "两条 SYN 都应有 SYN-ACK");
+        let n = nat.lock().unwrap();
+        let a = n.forward[&(40000, 39687)];
+        let b = n.forward[&(40001, 39687)];
+        assert_ne!(a, b, "两条连接必须分到不同合成端口");
+        assert_eq!(n.origin[&a].0, 40000);
+        assert_eq!(n.origin[&b].0, 40001);
+        drop(n);
+        // 回包方向：源端口都改回客户端期望的目标端口 39687。
+        for pkt in out.iter_mut() {
+            rewrite_source(pkt, &nat);
+            assert_eq!(u16::from_be_bytes([pkt[20], pkt[21]]), 39687);
+            assert_eq!(&pkt[12..16], &[127, 0, 0, 1]);
+        }
     }
 
     /// 官方客户端发来的 SYN（10.0.0.2:48266 → 127.0.0.1:39687），TCP 校验和故意是坏的。
