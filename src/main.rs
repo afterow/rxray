@@ -3570,13 +3570,20 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     .as_ref()
                     .map(|t| t.alpn.iter().map(|a| a.to_ascii_lowercase()).collect())
                     .unwrap_or_default();
-                let (_h2, h3) = masque::server_versions(&alpn);
-                if h3 {
+                let (h2, h3) = masque::server_versions(&alpn);
+                if h3 && !h2 {
                     // 官方会同时/单独开 QUIC(h3) 监听；rxray 目前只有 h2 分支，避免「静默只服务 h2」。
                     return Err(
                         "main: failed to create server > proxy/masque: http/3 (QUIC) transport is not implemented yet \
 (rxray supports alpn h2 only)"
                             .to_string(),
+                    );
+                }
+                if h3 {
+                    // `h2 + h3` 的配置官方会两套监听都开；rxray 只有 h2 分支，至少把 h2 服务好并明确告警。
+                    crate::log_line(
+                        crate::LogLevel::Warning,
+                        "masque: http/3 (QUIC) listener is not implemented yet; serving alpn h2 only",
                     );
                 }
                 // 官方 `hub.go` 的 serverVersions：alpn 含 h2 才开 TCP/h2 监听。
