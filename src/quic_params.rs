@@ -131,3 +131,67 @@ mod tests {
         assert_eq!(r.conn_window, 33554432);
     }
 }
+
+/// 官方 `quic.Transport.ConnectionIDGenerator = quic.ZeroLengthConnectionIDGenerator{}`
+/// 的等价实现：本端生成的源连接 ID 全部为零长度。
+///
+/// 官方在 `!quicParams.DisableChromeParrot`（**默认**）时启用，用来模仿 Chrome 的
+/// QUIC 指纹（源 CID 不带任何可关联字节）。quinn 没内置这个生成器，但
+/// `TransportConfig::cid_generator`（`quinn_proto` 直接 re-export）可以挂自定义实现。
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ZeroLengthCid;
+
+impl quinn_proto::ConnectionIdGenerator for ZeroLengthCid {
+    fn generate_cid(&mut self) -> quinn_proto::ConnectionId {
+        // 零长度：`ConnectionId::new(&[])`。
+        quinn_proto::ConnectionId::new(&[])
+    }
+
+    fn cid_len(&self) -> usize {
+        0
+    }
+
+    fn cid_lifetime(&self) -> Option<std::time::Duration> {
+        None
+    }
+}
+
+/// 官方 `ChromeParrot: !quicParams.DisableChromeParrot`（缺省为 true）。
+pub fn chrome_parrot(q: Option<&QuicParams>) -> bool {
+    !q.and_then(|q| q.disable_chrome_parrot).unwrap_or(false)
+}
+
+/// 按官方口径给客户端 **Endpoint** 挂上零长度源 CID 生成器。
+///
+/// 官方改的是 `quic.Transport.ConnectionIDGenerator`（拨号侧的 Transport 对象），
+/// 在 quinn 里对应 `EndpointConfig::cid_generator`（作用于该 endpoint 上所有本地 CID）。
+/// 服务端不这么做。
+pub fn apply_chrome_parrot(q: Option<&QuicParams>, ep: &mut quinn::EndpointConfig) {
+    if chrome_parrot(q) {
+        ep.cid_generator(|| Box::new(ZeroLengthCid));
+    }
+}
+
+#[cfg(test)]
+mod cid_tests {
+    use super::*;
+    use quinn_proto::ConnectionIdGenerator as _;
+
+    #[test]
+    fn zero_length_cid_matches_chrome_parrot() {
+        let mut g = ZeroLengthCid;
+        let cid = g.generate_cid();
+        assert_eq!(cid.len(), 0, "CID 必须是零长度");
+        assert_eq!(g.cid_len(), 0);
+        assert!(g.cid_lifetime().is_none());
+    }
+
+    #[test]
+    fn chrome_parrot_defaults_on() {
+        assert!(chrome_parrot(None));
+        let off: QuicParams = serde_json::from_str(r#"{"disableChromeParrot": true}"#).unwrap();
+        assert!(!chrome_parrot(Some(&off)));
+        let on: QuicParams = serde_json::from_str(r#"{"disableChromeParrot": false}"#).unwrap();
+        assert!(chrome_parrot(Some(&on)));
+    }
+}

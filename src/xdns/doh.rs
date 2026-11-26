@@ -582,7 +582,17 @@ async fn dial_h3(
     } else {
         "0.0.0.0:0".parse().expect("v4 bind")
     };
-    let mut endpoint = quinn::Endpoint::client(bind)?;
+    // 官方 `resolver_doh.go` 也按 `!DisableChromeParrot` 挂零长度源 CID；quinn 的
+    // `Endpoint::client` 不给 EndpointConfig，这里改走 `Endpoint::new`。
+    let mut ep_config = quinn::EndpointConfig::default();
+    crate::quic_params::apply_chrome_parrot(Some(quic), &mut ep_config);
+    let sock = std::net::UdpSocket::bind(bind)?;
+    let mut endpoint = quinn::Endpoint::new(
+        ep_config,
+        None,
+        sock,
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )?;
     endpoint.set_default_client_config(cfg);
     let conn = endpoint
         .connect(*addr, host)
