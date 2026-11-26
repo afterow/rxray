@@ -473,9 +473,24 @@ pub type MaskedStream = Box<dyn AsyncReadWrite + Send>;
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
 
+/// 入站连接的地址对，供 `header-custom` 的 `local_*` / `remote_*` 元数据使用。
+#[derive(Clone, Copy, Default)]
+pub struct MaskAddrs {
+    pub local: Option<std::net::SocketAddr>,
+    pub remote: Option<std::net::SocketAddr>,
+}
+
 pub async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     params: &RealityServerParams,
+) -> io::Result<Accepted> {
+    accept_with_addrs(stream, params, MaskAddrs::default()).await
+}
+
+pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    params: &RealityServerParams,
+    addrs: MaskAddrs,
 ) -> io::Result<Accepted> {
     // `finalmask.tcp`：官方在 TCP 层包好整条链（`WrapConnServer`）。服务端的
     // `fragment` 同样是**写侧分片**（`Splice()` 只关掉 splice 优化，Write 逻辑一致），
@@ -496,9 +511,17 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
             InMaskStep::HeaderCustom(cfg) => {
                 let mut ctx = crate::hdr_custom::Ctx::new();
+                // 官方 `tcpCustomServerConn.Handshake` 用 `newEvalContextWithAddrs(c.LocalAddr(),
+                // c.RemoteAddr())`，并在同一对地址的 state 里缓存 5s 内抓到的变量。
+                let key = crate::hdr_custom::state_key(addrs.local, addrs.remote);
+                if let Some(vars) = crate::hdr_custom::state_get(&key) {
+                    ctx.vars.extend(vars);
+                }
+                crate::hdr_custom::load_metadata(&mut ctx, addrs.local, addrs.remote);
                 crate::hdr_custom::server_handshake(&mut stream, cfg.as_ref(), &mut ctx).await.map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidInput, format!("header-custom finalmask: {e}"))
                 })?;
+                crate::hdr_custom::state_set(&key, ctx.vars.clone());
                 stream
             }
         };

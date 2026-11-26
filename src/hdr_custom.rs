@@ -864,4 +864,68 @@ mod tests {
             assert!(!srv.await.unwrap());
         });
     }
+
+    fn expr_be16_metadata(name: &str) -> Expr {
+        Expr { op: "be16".to_string(), args: vec![ExprArg::Metadata(name.to_string())] }
+    }
+
+    #[test]
+    fn tcp_handshake_sees_local_and_remote_metadata() {
+        // 官方 `tcpCustomClientConn.Wrap` / `tcpCustomServerConn.Handshake` 都用
+        // `newEvalContextWithAddrs(LocalAddr(), RemoteAddr())` 建 ctx，所以
+        // `be16(remote_port)` 在客户端写、`be16(local_port)` 在服务端读必须得到同一串字节。
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cfg = HdrCustomCfg {
+                clients: vec![Sequence { items: vec![Item { expr: Some(expr_be16_metadata("remote_port")), ..Default::default() }] }],
+                servers: vec![Sequence { items: vec![Item { packet: b"pong".to_vec(), ..Default::default() }] }],
+                errors: vec![],
+            };
+            let (mut a, mut b) = tokio::io::duplex(4096);
+            let cfg2 = cfg.clone();
+            let srv_cfg = HdrCustomCfg {
+                clients: vec![Sequence { items: vec![Item { expr: Some(expr_be16_metadata("local_port")), ..Default::default() }] }],
+                servers: cfg.servers.clone(),
+                errors: vec![],
+            };
+            let srv = tokio::spawn(async move {
+                let mut ctx = Ctx::new();
+                load_metadata(&mut ctx, "127.0.0.1:12345".parse().ok(), "127.0.0.1:50413".parse().ok());
+                server_handshake(&mut b, &srv_cfg, &mut ctx).await
+            });
+            let mut ctx = Ctx::new();
+            load_metadata(&mut ctx, "127.0.0.1:50413".parse().ok(), "127.0.0.1:12345".parse().ok());
+            // `servers` 序列在握手阶段就被读掉（官方 `client_handshake` 同款），
+            // 所以这里只要两侧都成功即说明 2 字节头部按 metadata 对齐了。
+            client_handshake(&mut a, &cfg2, &mut ctx).await.unwrap();
+            srv.await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn metadata_aliases_match_official_direction() {
+        // local → dst_*、remote → src_*（官方 `loadIPPortMetadata` 的别名方向）。
+        let mut ctx = Ctx::new();
+        load_metadata(&mut ctx, "10.0.0.1:1111".parse().ok(), "10.0.0.2:2222".parse().ok());
+        assert_eq!(ctx.metadata.get("dst_port_u16"), Some(&Val::U64(1111)));
+        assert_eq!(ctx.metadata.get("src_port_u16"), Some(&Val::U64(2222)));
+        assert_eq!(ctx.metadata.get("local_ip4_u32").and_then(|v| v.as_u64().ok()), Some(0x0a00_0001));
+        assert_eq!(ctx.metadata.get("dst_ip4_u32").and_then(|v| v.as_u64().ok()), Some(0x0a00_0001));
+        assert_eq!(ctx.metadata.get("remote_ip4_u32").and_then(|v| v.as_u64().ok()), Some(0x0a00_0002));
+        assert_eq!(ctx.metadata.get("src_ip4_u32").and_then(|v| v.as_u64().ok()), Some(0x0a00_0002));
+    }
+
+    #[test]
+    fn measure_rejects_metadata_like_official() {
+        // 官方 `measureExprArg` 对 metadata 直接报错（metadata 是运行期量）。
+        // 静态定长 op（`be16` 等）官方不查参数，只有 `concat` 这类才会落到
+        // `measureExprArg`，metadata 在那里报错。
+        let expr = Expr {
+            op: "concat".to_string(),
+            args: vec![ExprArg::Metadata("remote_port".to_string())],
+        };
+        let mut sizes = HashMap::new();
+        let err = measure_expr(&expr, &mut sizes).unwrap_err();
+        assert_eq!(err, "metadata not implemented: remote_port");
+    }
 }
