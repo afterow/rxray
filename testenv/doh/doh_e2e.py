@@ -140,8 +140,38 @@ def run(label, cli_mask_, srv_mask_=None, env_extra=None, check=None, probes=1, 
     time.sleep(0.4)
     return res
 
+MOCK_PROCS = []
+
+
+def start_mocks():
+    """默认自带四个 mock（无 `DOH_NO_MOCK=1` 时），让这套 e2e 自洽：
+    8443 h2 / 8444 h1.1 / 8445 明文 http（node 脚本），8446 h3（仓内 example 二进制）。
+    """
+    if os.environ.get("DOH_NO_MOCK") == "1":
+        return
+    here = os.path.join(ROOT, "testenv/doh")
+    node = os.environ.get("NODE_BIN", "node")
+    for script, port in (("mock_doh.js", 8443), ("mock_doh_h1.js", 8444), ("mock_doh_http.js", 8445)):
+        # node 脚本的 DNS_UDP 只吃端口号（`Number(...)`），h3 mock 才吃 host:port。
+        env = dict(os.environ, DOH_PORT=str(port), TLS_CRT=CERT, TLS_KEY=KEY,
+                   DNS_UDP=str(PORT_SRV), DOH_LOG=os.path.join(WORK, f"mock_{port}.log"))
+        log = open(os.path.join(WORK, f"mock_{port}.log"), "w")
+        MOCK_PROCS.append(subprocess.Popen([node, os.path.join(here, script)], env=env,
+                                           stdout=log, stderr=subprocess.STDOUT))
+        if not wait_port(port):
+            print(f"  WARN mock {port} 未就绪", flush=True)
+    h3 = os.path.join(ROOT, "target/debug/examples/doh_h3_mock")
+    if os.path.exists(h3):
+        env = dict(os.environ, DOH_PORT="8446", DNS_UDP=f"127.0.0.1:{PORT_SRV}")
+        log = open(os.path.join(WORK, "mock_8446.log"), "w")
+        MOCK_PROCS.append(subprocess.Popen([h3], env=env, stdout=log, stderr=subprocess.STDOUT))
+    else:
+        print("  WARN 缺 target/debug/examples/doh_h3_mock（cargo build --offline --example doh_h3_mock）", flush=True)
+
+
 if __name__ == "__main__":
     echo_server(ECHO)
+    start_mocks()
     only = os.environ.get("ONLY")
     cases = {
         "1": ("doh single-domain", lambda: cli_mask()),
@@ -164,3 +194,10 @@ if __name__ == "__main__":
         if only and k != only: continue
         results.append(run(f"{k}. {entry[0]}", entry[1]()))
     print("SUMMARY:", results)
+    for p in MOCK_PROCS:
+        p.terminate()
+    for p in MOCK_PROCS:
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            p.kill()
