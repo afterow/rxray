@@ -1151,7 +1151,7 @@ fn check_inbound_filter(
     let net = ss.network.clone().unwrap_or_else(|| "tcp".into());
     let tcp_family = matches!(
         net.as_str(),
-        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp"
+        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp" | "masque"
     );
     let h3 = net == "xhttp"
         && ss
@@ -1166,6 +1166,7 @@ fn check_inbound_filter(
     let protocol_ok = matches!(
         protocol,
         "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http" | "mixed" | "dokodemo-door" | "tunnel"
+            | "masque"
     );
     if !protocol_ok || !tcp_family || h3 {
         return Err(format!(
@@ -3565,10 +3566,12 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 let l = TcpListener::bind(&listen)
                     .await
                     .map_err(|e| format!("bind {listen}: {e}"))?;
+                // 官方 `filter` 包 tcp `Listener`：masque 入站（h2 over TLS）同样适用。
+                let mask = maskfilter::from_inbound(inb, true)?;
                 println!("rxray: masque inbound listening on {listen} (h2 CONNECT-IP)");
                 tasks.push(tokio::spawn(async move {
                     loop {
-                        let (c, _) = match l.accept().await {
+                        let (c, _) = match maskfilter::accept_checked(&l, mask.as_ref()).await {
                             Ok(v) => v,
                             Err(e) => {
                                 eprintln!("rxray: masque accept error: {e}");
