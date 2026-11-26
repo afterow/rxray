@@ -8,10 +8,11 @@ RXRAY=${RXRAY_BIN:-$ROOT/target/debug/rxray}
 D=$(dirname "$0")
 PROBE="python3 $ROOT/testenv/udp_probe.py socks"
 
-python3 "$ROOT/testenv/udp_echo.py" 127.0.0.1 & ECHO=$!
+python3 "$ROOT/testenv/udp_echo.py" 127.0.0.1 39191 & ECHO=$!
+python3 "$ROOT/testenv/udp_echo.py" 127.0.0.1 39193 & ECHO2=$!
 "$OFFICIAL" run -c "$D/srv.json" > /tmp/trojan_srv.log 2>&1 & OS=$!
 "$RXRAY" run -c "$D/rx_srv.json" > /tmp/rx_trojan_srv.log 2>&1 & RS=$!
-trap 'kill $OS $RS $ECHO 2>/dev/null || true' EXIT
+trap 'kill $OS $RS $ECHO $ECHO2 2>/dev/null || true' EXIT
 sleep 1.4
 
 "$RXRAY" run -c "$D/cli.json" > /tmp/trojan_cli.log 2>&1 & C=$!
@@ -28,4 +29,22 @@ kill $C 2>/dev/null || true
 
 "$OFFICIAL" run -c "$D/off_cli.json" > /tmp/off_trojan_cli.log 2>&1 & C=$!
 sleep 1.4; echo -n "官方 cli -> rxray srv      : "; $PROBE 24825 127.0.0.1 39191
+kill $C 2>/dev/null || true
+
+# --- 入站 UDP 目标接 routing：block 规则对 trojan UDP 生效（rxray 与官方对齐） ---
+"$RXRAY" run -c "$D/rx_srv_routed.json" > /tmp/rx_trojan_srv_routed.log 2>&1 & RS2=$!
+"$OFFICIAL" run -c "$D/srv_routed.json" > /tmp/trojan_srv_routed.log 2>&1 & OS2=$!
+trap 'kill $OS $RS $OS2 $RS2 $ECHO $ECHO2 2>/dev/null || true' EXIT
+sleep 1.4
+
+"$RXRAY" run -c "$D/rx_cli_routed.json" > /tmp/rx_trojan_cli_routed.log 2>&1 & C=$!
+sleep 1.2
+echo -n "rxray cli -> rxray srv(routing): 39191 "; $PROBE 24826 127.0.0.1 39191
+echo -n "rxray cli -> rxray srv(routing): 39193 "; python3 "$ROOT/testenv/udp_probe.py" socks-block 24826 127.0.0.1 39193
+kill $C 2>/dev/null || true
+
+"$OFFICIAL" run -c "$D/off_cli_routed.json" > /tmp/off_trojan_cli_routed.log 2>&1 & C=$!
+sleep 1.4
+echo -n "官方 cli -> 官方 srv(routing): 39191 "; $PROBE 24827 127.0.0.1 39191
+echo -n "官方 cli -> 官方 srv(routing): 39193 "; python3 "$ROOT/testenv/udp_probe.py" socks-block 24827 127.0.0.1 39193
 kill $C 2>/dev/null || true

@@ -3823,6 +3823,19 @@ mod client_tests {
 /// Trojan inbound: TLS (configured certificate) or plain TCP, then the
 /// `<hex sha224(password)>\r\n` header from `src/trojan_server.rs`.
 async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<(), String> {
+    // trojan 入站 UDP 的目标判定复用 `routing`（block/direct 生效）；proxy 分支未接线。
+    let router = route::Router::from_config(cfg).map(|r| {
+        std::sync::Arc::new(trojan_server::UdpRouter {
+            router: r,
+            direct_tags: cfg
+                .outbounds
+                .iter()
+                .filter(|o| o.protocol == "freedom")
+                .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
+                .collect(),
+        })
+    });
+    let served_tag = inbound.tag.clone().unwrap_or_else(|| "trojan".to_string());
     // 官方 `InboundDetourConfig.Build` 允许缺省 `streamSettings`（等价 tcp + 无传输安全）。
     let default_ss = config::StreamSettings::default();
     let ss = inbound.stream_settings.as_ref().unwrap_or(&default_ss);
@@ -3959,6 +3972,8 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
         }
         let passwords = passwords.clone();
         let params = params.clone();
+        let router = router.clone();
+        let served_tag = served_tag.clone();
         tokio::spawn(async move {
             let stream = match params.as_ref() {
                 None => Some(SocketOrTls::Raw(socket)),
@@ -3973,8 +3988,12 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
             };
             let Some(stream) = stream else { return };
             let res = match stream {
-                SocketOrTls::Raw(s) => trojan_server::serve(s, &passwords, Some(peer)).await,
-                SocketOrTls::Tls(s) => trojan_server::serve(*s, &passwords, Some(peer)).await,
+                SocketOrTls::Raw(s) => {
+                    trojan_server::serve(s, &passwords, Some(peer), router.clone(), &served_tag).await
+                }
+                SocketOrTls::Tls(s) => {
+                    trojan_server::serve(*s, &passwords, Some(peer), router.clone(), &served_tag).await
+                }
             };
             if let Err(e) = res {
                 eprintln!("rxray: trojan error: {e}");

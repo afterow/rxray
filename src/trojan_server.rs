@@ -20,6 +20,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     users: &[TrojanUser],
     peer: Option<std::net::SocketAddr>,
+    router: Option<std::sync::Arc<UdpRouter>>,
+    inbound_tag: &str,
 ) -> io::Result<()> {
     // Read the 56-byte hex password, then CRLF.
     let mut pass = [0u8; 56];
@@ -81,7 +83,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     if cmd[0] == 3 {
         // 官方 `Server.handleUDPPayload`：整条 TCP 连接按包收发，每包自带目标地址；
         // 服务端按目标各开一条 UDP socket，回包再用 PacketWriter 封帧写回。
-        return serve_udp(stream, peer, email, level).await;
+        return serve_udp(stream, peer, email, level, router, inbound_tag).await;
     }
     if let Ok(ip) = target.parse::<std::net::IpAddr>() {
         if let Some(delay) = crate::finalrule::server_gate("tcp", u16::from_be_bytes(port), ip) {
@@ -97,7 +99,14 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
 /// trojan 入站的 UDP 分支（命令 0x03）。`stream` 的请求头已由调用方读完，
 /// 这里只处理后续的 `addr|port|len|CRLF|payload` 帧。
-async fn serve_udp<S>(stream: S, peer: Option<std::net::SocketAddr>, email: String, level: u32) -> io::Result<()>
+async fn serve_udp<S>(
+    stream: S,
+    peer: Option<std::net::SocketAddr>,
+    email: String,
+    level: u32,
+    router: Option<std::sync::Arc<UdpRouter>>,
+    inbound_tag: &str,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -107,11 +116,29 @@ where
     let wr = Arc::new(tokio::sync::Mutex::new(wr));
     let mut sessions: HashMap<(String, u16), tokio::sync::mpsc::UnboundedSender<Vec<u8>>> =
         HashMap::new();
+    let mut proxy_warned: std::collections::HashSet<(String, u16)> = std::collections::HashSet::new();
     loop {
         let (host, port, payload) = match crate::trojan::read_packet(&mut rd).await {
             Ok(v) => v,
             Err(_) => return Ok(()),
         };
+        // 官方 trojan 入站 UDP 走 `udp.NewDispatcher` 全量路由；这里至少让 `routing`
+        // 的 block / direct 判定生效（proxy 转发在服务端路径未接线，见 KNOWN-DIFF #15）。
+        if let verdict @ UdpVerdict::Drop(_) = udp_route(router.as_deref(), &host, port, inbound_tag) {
+            if let UdpVerdict::Drop(tag) = verdict {
+                let key = (host.clone(), port);
+                if !proxy_warned.contains(&key) {
+                    proxy_warned.insert(key);
+                    crate::log_line(
+                        crate::LogLevel::Info,
+                        &format!(
+                            "rxray: trojan udp {host}:{port} -> outbound {tag} not supported in server path, dropped"
+                        ),
+                    );
+                }
+            }
+            continue;
+        }
         let key = (host.clone(), port);
         if !sessions.contains_key(&key) {
             if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -155,5 +182,83 @@ where
             }
         }
         let _ = peer; // 官方只把来源写进 access log，这里不额外使用。
+    }
+}
+
+/// 服务端路径的 UDP 路由：`routing` 决定 block / direct；freedom 出站按直连处理，
+/// 其余出站（vless/vmess/trojan/...）在服务端路径未接线，返回 `Drop(tag)`。
+pub struct UdpRouter {
+    pub router: crate::route::Router,
+    /// `protocol == "freedom"` 的出站 tag（含缺省 `direct`），这些目标仍可直连。
+    pub direct_tags: Vec<String>,
+}
+
+pub enum UdpVerdict {
+    Direct,
+    Drop(String),
+}
+
+impl UdpRouter {
+    fn decide(&self, host: &str, port: u16, inbound_tag: &str) -> UdpVerdict {
+        match self.router.route(host, port, "udp", inbound_tag) {
+            crate::route::Action::Direct => UdpVerdict::Direct,
+            crate::route::Action::Block => UdpVerdict::Drop("block".into()),
+            crate::route::Action::Proxy(tag) => {
+                if self.direct_tags.iter().any(|t| t == &tag) {
+                    UdpVerdict::Direct
+                } else {
+                    UdpVerdict::Drop(tag)
+                }
+            }
+            crate::route::Action::Balancer(tag) => {
+                let (cands, _) = self.router.balancer_candidates(&tag);
+                if cands.iter().any(|c| self.direct_tags.iter().any(|t| t == c)) {
+                    UdpVerdict::Direct
+                } else {
+                    UdpVerdict::Drop(tag)
+                }
+            }
+        }
+    }
+}
+
+/// 没有 `routing` 时按直连处理（保持 rxray 既有的 server 路径语义）。
+fn udp_route(
+    router: Option<&UdpRouter>,
+    host: &str,
+    port: u16,
+    inbound_tag: &str,
+) -> UdpVerdict {
+    match router {
+        Some(r) => r.decide(host, port, inbound_tag),
+        None => UdpVerdict::Direct,
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    fn cfg(json: &str) -> crate::config::Config {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn no_router_is_direct() {
+        assert!(matches!(udp_route(None, "1.1.1.1", 53, "trojan-in"), UdpVerdict::Direct));
+    }
+
+    #[test]
+    fn block_rule_drops_udp_target() {
+        let c = cfg(r#"{
+            "inbounds":[{"protocol":"trojan","port":24444,"tag":"trojan-in","settings":{"clients":[{"password":"sekret"}]}}],
+            "outbounds":[{"protocol":"freedom","tag":"direct"}],
+            "routing":{"rules":[{"type":"field","inboundTag":["trojan-in"],"domain":["domain:blocked.example"],"outboundTag":"block"}]}
+        }"#);
+        let r = crate::route::Router::from_config(&c).unwrap();
+        let u = UdpRouter { router: r, direct_tags: vec!["direct".into()] };
+        assert!(matches!(udp_route(Some(&u), "blocked.example", 53, "trojan-in"), UdpVerdict::Drop(_)));
+        // freedom 出站（缺省 tag=direct）仍可直连
+        assert!(matches!(udp_route(Some(&u), "ok.example", 53, "trojan-in"), UdpVerdict::Direct));
     }
 }

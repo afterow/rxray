@@ -30,10 +30,21 @@ def main():
         u.sendto(b"PING", ("127.0.0.1", proxy))
         d = u.recvfrom(8192)[0]
     else:
+        expect_block = mode == "socks-block"
+        if expect_block:
+            u.settimeout(3.0)
         host, port = sys.argv[3], int(sys.argv[4])
         c, bind = socks_associate()
         hdr = b"\x00\x00\x00\x01" + socket.inet_aton(host) + struct.pack("!H", port)
         u.sendto(hdr + b"PING", bind)
+        if expect_block:
+            try:
+                u.recvfrom(8192)
+                print("NOT-BLOCKED")
+            except socket.timeout:
+                print("BLOCKED")
+            c.close()
+            return
         d = u.recvfrom(8192)[0]
         d = d[4 + 4 + 2:]
         c.close()
