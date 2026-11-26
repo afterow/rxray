@@ -123,6 +123,14 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
     if decoded.split('/').any(|seg| seg == "..") {
         return not_found();
     }
+    // Go `serveFile`：任何 `.../index.html` 先重定向到 `./`（Location 是相对路径）。
+    if decoded.ends_with("/index.html") {
+        return MasqResponse {
+            status: 301,
+            headers: vec![("location".into(), "./".into()), ("content-type".into(), "text/html; charset=utf-8".into())],
+            body: b"<a href=\"./\">Moved Permanently</a>.\n\n".to_vec(),
+        };
+    }
     let clean = decoded.trim_start_matches('/').to_string();
     let base = std::path::Path::new(&dir);
     let target = if clean.is_empty() {
@@ -134,8 +142,9 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
     match meta {
         Ok(md) if md.is_dir() => {
             if !decoded.ends_with('/') {
-                // Go 的 `localRedirect`：Location 是请求路径 + "/"（保留查询串在上层处理）。
-                let loc = format!("{decoded}/");
+                // Go 的 `localRedirect(w, r, path.Base(url)+"/")`：Location 是**相对**路径。
+                let base_name = decoded.rsplit('/').next().unwrap_or("");
+                let loc = format!("{base_name}/");
                 return MasqResponse {
                     status: 301,
                     headers: vec![("location".into(), loc), ("content-type".into(), "text/html; charset=utf-8".into())],
@@ -156,9 +165,42 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
                     Err(_) => not_found(),
                 };
             }
-            return dir_list(&target, &decoded);
+            // Go 对目录也走 `checkIfModifiedSince` + `setLastModified`。
+            let dm = std::fs::metadata(&target)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            let dlm = http_date(&target);
+            if let (Some(since), Some(dm)) = (
+                req.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("if-modified-since"))
+                    .and_then(|(_, v)| parse_http_date(v)),
+                dm,
+            ) {
+                if dm <= since {
+                    return MasqResponse {
+                        status: 304,
+                        headers: vec![("last-modified".into(), dlm)],
+                        body: vec![],
+                    };
+                }
+            }
+            let mut r = dir_list(&target, &decoded);
+            r.headers.push(("last-modified".into(), dlm));
+            return r;
         }
-        Ok(md) if md.is_file() => match std::fs::read(&target) {
+        Ok(md) if md.is_file() => {
+            if decoded.ends_with('/') {
+                let base_name = decoded.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                return MasqResponse {
+                    status: 301,
+                    headers: vec![("location".into(), format!("../{base_name}")), ("content-type".into(), "text/html; charset=utf-8".into())],
+                    body: b"<a href=\"../\">Moved Permanently</a>.\n\n".to_vec(),
+                };
+            }
+            match std::fs::read(&target) {
             Ok(body) => {
                 let modtime = std::fs::metadata(&target)
                     .and_then(|m| m.modified())
@@ -293,8 +335,9 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
                 }
                 MasqResponse { status, headers: out_headers, body: out }
             }
-            Err(_) => not_found(),
-        },
+                Err(_) => not_found(),
+            }
+        }
         _ => not_found(),
     }
 }
@@ -446,7 +489,45 @@ fn parse_byte_range(v: &str, size: usize) -> RangeSpec {
 
 /// 解析 HTTP 日期（只认 `http.TimeFormat` 的 RFC1123 形式，够 masq 用）。
 fn parse_http_date(s: &str) -> Option<u64> {
-    // "Sun, 06 Nov 1994 08:49:37 GMT"
+    // Go `ParseTime` 认三种格式：RFC1123 `Sun, 06 Nov 1994 08:49:37 GMT`、
+    // RFC850 `Sunday, 06-Nov-94 08:49:37 GMT`、ANSIC `Sun Nov  6 08:49:37 1994`。
+    let s = s.trim();
+    // ANSI C：无逗号、日期/时间/年份三段。
+    if !s.contains(',') {
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        if parts.len() == 5 {
+            let day = parts[2].parse::<u64>().ok()?;
+            let hms: Vec<&str> = parts[3].split(':').collect();
+            if hms.len() != 3 {
+                return None;
+            }
+            let year = parts[4].parse::<u64>().ok()?;
+            let (h, m, sec) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
+            return unix_from_parts(year, mon_index(&parts[1])?, day, h, m, sec);
+        }
+        return None;
+    }
+    // RFC850：日期在逗号后是 `06-Nov-94`（两位年，>68 → 19xx，否则 20xx）。
+    let after = s.split_once(',').map(|(_, r)| r.trim()).unwrap_or("");
+    if after.contains('-') {
+        let parts: Vec<&str> = after.split_whitespace().collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let huh: Vec<&str> = parts[0].split('-').collect();
+        if huh.len() != 3 {
+            return None;
+        }
+        let day = huh[0].parse::<u64>().ok()?;
+        let yy = huh[2].parse::<u64>().ok()?;
+        let year = if yy < 69 { 2000 + yy } else { 1900 + yy };
+        let hms: Vec<&str> = parts[1].split(':').collect();
+        if hms.len() != 3 {
+            return None;
+        }
+        let (h, m, sec) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
+        return unix_from_parts(year, mon_index(huh[1])?, day, h, m, sec);
+    }
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() != 6 || parts[5] != "GMT" {
         return None;
@@ -463,6 +544,18 @@ fn parse_http_date(s: &str) -> Option<u64> {
         return None;
     }
     let (h, m, sec): (u64, u64, u64) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
+    unix_from_parts(year, mon, day, h, m, sec)
+}
+
+fn mon_index(m: &str) -> Option<u64> {
+    Some(match m {
+        "Jan" => 0, "Feb" => 1, "Mar" => 2, "Apr" => 3, "May" => 4, "Jun" => 5,
+        "Jul" => 6, "Aug" => 7, "Sep" => 8, "Oct" => 9, "Nov" => 10, "Dec" => 11,
+        _ => return None,
+    })
+}
+
+fn unix_from_parts(year: u64, mon: u64, day: u64, h: u64, m: u64, sec: u64) -> Option<u64> {
     // 1970-01-01 起的天数。
     let mut days: u64 = 0;
     let mut y = 1970u64;
@@ -474,9 +567,9 @@ fn parse_http_date(s: &str) -> Option<u64> {
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
     let md = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     for mth in 0..mon {
-        days += md[mth];
+        days += md[mth as usize];
     }
-    Some(days * 86400 + (day - 1) * 86400 + h * 3600 + m * 60 + sec)
+    Some(days * 86400 + (day.max(1) - 1) * 86400 + h * 3600 + m * 60 + sec)
 }
 
 /// `Last-Modified` 用 HTTP 时间格式（Go `http.TimeFormat`）。
@@ -2202,6 +2295,60 @@ mod tests {
     }
 
     #[test]
+    fn masq_file_index_redirect_and_date_formats() {
+        let dir = std::env::temp_dir().join(format!("rxray-masq-idx-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("index.html"), b"root-index").unwrap();
+        std::fs::write(dir.join("sub/index.html"), b"sub-index").unwrap();
+        let mut m = masq("file");
+        m.dir = Some(dir.to_string_lossy().to_string());
+
+        // `.../index.html` → 301 Location "./"（官方 serveFile 最前面的特判）。
+        for path in ["/index.html", "/sub/index.html"] {
+            let r = masq_response(&m, path);
+            assert_eq!(r.status, 301, "{path}");
+            assert!(r
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "./"));
+        }
+        // 文件后面多写 `/` → 301 `../base`。
+        std::fs::write(dir.join("f.txt"), b"x").unwrap();
+        let r = masq_response(&m, "/f.txt/");
+        assert_eq!(r.status, 301);
+        assert!(r
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "../f.txt"));
+        // 目录仍走 index.html（`/sub/` 不重定向）。
+        assert_eq!(masq_response(&m, "/sub/").body, b"sub-index".to_vec());
+
+        // 三种 HTTP 日期都能解析（Go ParseTime）。
+        assert!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").is_some());
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"),
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            "RFC850 两位年"
+        );
+        assert_eq!(
+            parse_http_date("Sun Nov  6 08:49:37 1994"),
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            "ANSI C"
+        );
+        // 目录的 If-Modified-Since 命中 → 304（Go 对目录也 checkIfModifiedSince）。
+        std::fs::create_dir_all(dir.join("sub2")).unwrap();
+        let r2 = masq_response_req(&m, &ReqInfo {
+            method: "GET".into(),
+            path: "/sub2/".into(),
+            host: String::new(),
+            headers: vec![("If-Modified-Since".into(), http_date(&dir.join("sub2")))],
+            body: vec![],
+        });
+        assert_eq!(r2.status, 304, "目录条件请求");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn masq_file_multi_range_and_preconditions() {
         let dir = std::env::temp_dir().join(format!("rxray-masq-mr-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2277,7 +2424,8 @@ mod tests {
         assert!(r
             .headers
             .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "/sub/"));
+            .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "sub/"),
+            "官方 localRedirect 用 path.Base + \"/\"（相对路径）");
         // 子目录没有 index.html：按 Go `dirList` 输出目录列表。
         std::fs::write(dir.join("sub/b.txt"), b"bbb").unwrap();
         let r = masq_response(&m, "/sub/");
