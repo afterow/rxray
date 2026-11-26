@@ -59,6 +59,7 @@ pub async fn request(
     method: &str,
     uri: &str,
     headers: &[(String, String)],
+    req_body: &[u8],
 ) -> io::Result<(u16, Vec<(String, String)>, Vec<u8>)> {
     let mut send_request = self.send.clone();
     let mut b = Request::builder().method(method).uri(uri);
@@ -69,8 +70,12 @@ pub async fn request(
         .body(())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h2: request: {e}")))?;
     let (resp, mut body) = send_request
-        .send_request(req, true)
+        .send_request(req, req_body.is_empty())
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2: send: {e}")))?;
+    if !req_body.is_empty() {
+        body.send_data(Bytes::copy_from_slice(req_body), true)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2: body: {e}")))?;
+    }
     let resp = resp
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2: response: {e}")))?;
