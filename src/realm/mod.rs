@@ -10,6 +10,7 @@ pub mod portmap;
 pub mod punch;
 pub mod runtime;
 pub mod upnp;
+pub mod xmldom;
 pub mod signal;
 pub mod stun;
 
