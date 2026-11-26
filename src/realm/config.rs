@@ -196,49 +196,241 @@ fn parse_int64(v: Option<&Value>, key: &str) -> Result<i64, String> {
     }
 }
 
-/// 官方 `TLSConfig.Build()` 在配置期会读证书文件并解析。这里只做「文件可读 +
-/// PEM 能解析」这一层：realm 的 tlsConfig 用法与 mux/transport 一致，但报错文案属于
-/// TLS 层（本批不做逐字对齐，见 KNOWN-DIFF #38）。
+/// 官方 `conf.TLSConfig.Build()`（`infra/conf/transport_security.go`）：逐字段做
+/// Go json 反序列化的类型校验，再按 `Build` 的顺序校验 allowInsecure / fingerprint /
+/// pcs / vcn / alpn(fromMitm) / ECH，最后对 `certificates[]` 调 `TLSCertConfig.Build()`。
+/// 后者**只读文件字节**（不解析 PEM、不验配对；配对失败在运行期只是 warning）。
 fn validate_tls_config(tc: &Value) -> Result<(), String> {
-    let obj = tc
-        .as_object()
-        .ok_or_else(|| "json: cannot unmarshal value into Go struct field Realm.tlsConfig of type conf.TLSConfig".to_string())?;
-    if let Some(certs) = obj.get("certificates") {
-        if !certs.is_null() {
-            let arr = certs.as_array().ok_or_else(|| {
-                "json: cannot unmarshal value into Go struct field TLSConfig.certificates of type []*Certificate".to_string()
-            })?;
-            for c in arr {
-                let co = c.as_object().ok_or_else(|| {
-                    "json: cannot unmarshal value into Go struct field Certificate.certificate of type string".to_string()
-                })?;
-                for key in ["certificateFile", "keyFile"] {
-                    if let Some(f) = co.get(key) {
-                        let path = f.as_str().ok_or_else(|| {
-                            format!("json: cannot unmarshal {} into Go struct field Certificate.{key} of type string", json_kind(f))
-                        })?;
-                        if path.is_empty() {
-                            continue;
+    let obj = tc.as_object().ok_or_else(|| {
+        format!(
+            "json: cannot unmarshal {} into Go struct field Realm.tlsConfig of type conf.TLSConfig",
+            json_kind(tc)
+        )
+    })?;
+
+    let field_err = |key: &str, ty: &str, v: &Value| -> String {
+        format!(
+            "json: cannot unmarshal {} into Go struct field Realm.tlsConfig.{key} of type {ty}",
+            json_kind(v)
+        )
+    };
+    let as_bool = |key: &str| -> Result<bool, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(other) => Err(field_err(key, "bool", other)),
+        }
+    };
+    let as_str = |key: &str| -> Result<String, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(String::new()),
+            Some(Value::String(s)) => Ok(s.clone()),
+            Some(other) => Err(field_err(key, "string", other)),
+        }
+    };
+
+    // 1) 类型校验：Go 先整树 unmarshal，任何一个字段类型不对都先报这个。
+    let mut allow_insecure = false;
+    for key in [
+        "allowInsecure",
+        "enableSessionResumption",
+        "disableSystemRoot",
+        "rejectUnknownSni",
+        "useSystemCA",
+    ] {
+        let v = as_bool(key)?;
+        if key == "allowInsecure" {
+            allow_insecure = v;
+        }
+    }
+    let mut texts = Vec::new();
+    for key in [
+        "serverName",
+        "minVersion",
+        "maxVersion",
+        "cipherSuites",
+        "fingerprint",
+        "masterKeyLog",
+        "pinnedPeerCertSha256",
+        "verifyPeerCertByName",
+        "echServerKeys",
+        "echConfigList",
+    ] {
+        texts.push((key, as_str(key)?));
+    }
+    // `StringList` 是自定义 unmarshal：只接受字符串数组（或单字符串）。
+    let mut alpn_values: Vec<String> = Vec::new();
+    for key in ["alpn", "curvePreferences"] {
+        match obj.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for it in items {
+                    match it {
+                        Value::String(s) => {
+                            if key == "alpn" {
+                                alpn_values.push(s.clone());
+                            }
                         }
-                        let body = std::fs::read(path)
-                            .map_err(|e| format!("failed to load certificate: {e}"))?;
-                        if key == "certificateFile" {
-                            rustls_pemfile::certs(&mut std::io::Cursor::new(body))
-                                .next()
-                                .transpose()
-                                .map_err(|e| format!("failed to load certificate: {e}"))?
-                                .ok_or_else(|| "failed to load certificate: no PEM certificate found".to_string())?;
-                        } else {
-                            rustls_pemfile::private_key(&mut std::io::Cursor::new(body))
-                                .map_err(|e| format!("failed to load key: {e}"))?
-                                .ok_or_else(|| "failed to load key: no PEM private key found".to_string())?;
+                        other => {
+                            return Err(format!(
+                                "infra/conf: unknown format of a string list: {}",
+                                serde_json::to_string(other).unwrap_or_default()
+                            ))
                         }
                     }
                 }
             }
+            Some(Value::String(s)) => {
+                if key == "alpn" {
+                    alpn_values.push(s.clone());
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "infra/conf: unknown format of a string list: {}",
+                    serde_json::to_string(other).unwrap_or_default()
+                ))
+            }
+        }
+    }
+    // certificates：[]*conf.TLSCertConfig
+    let certs = match obj.get("certificates") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::new();
+            for (idx, item) in items.iter().enumerate() {
+                let co = item.as_object().ok_or_else(|| {
+                    format!(
+                        "json: cannot unmarshal {} into Realm.tlsConfig.certificates.{idx} of type conf.TLSCertConfig",
+                        json_kind(item)
+                    )
+                })?;
+                let mut fields = std::collections::HashMap::new();
+                for key in ["certificateFile", "keyFile", "usage"] {
+                    match co.get(key) {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(s)) => {
+                            fields.insert(key.to_string(), s.clone());
+                        }
+                        Some(other) => {
+                            return Err(format!(
+                                "json: cannot unmarshal {} into Go struct field Realm.tlsConfig.certificates.{idx}.{key} of type string",
+                                json_kind(other)
+                            ))
+                        }
+                    }
+                }
+                out.push(fields);
+            }
+            out
+        }
+        Some(other) => {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go struct field Realm.tlsConfig.certificates of type []*conf.TLSCertConfig",
+                json_kind(other)
+            ))
+        }
+    };
+    if let Some(other) = obj.get("echSockopt").filter(|v| !v.is_null()) {
+        if !other.is_object() {
+            return Err(field_err("echSockopt", "conf.SocketConfig", other));
+        }
+    }
+
+    // 2) Build 期校验（顺序与官方一致）。
+    if allow_insecure {
+        return Err(crate::peer_verify::REMOVED_ALLOW_INSECURE.to_string());
+    }
+    let fingerprint = texts
+        .iter()
+        .find(|(k, _)| *k == "fingerprint")
+        .map(|(_, v)| v.to_lowercase())
+        .unwrap_or_default();
+    if !fingerprint.is_empty()
+        && fingerprint != "unsafe"
+        && !crate::confpb::known_fingerprint(&fingerprint)
+    {
+        return Err(format!("infra/conf: unknown \"fingerprint\": {fingerprint}"));
+    }
+    let pcs = texts
+        .iter()
+        .find(|(k, _)| *k == "pinnedPeerCertSha256")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    for item in pcs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let decoded = crate::peer_verify::decode_hex_go(&item.replace(':', ""))?;
+        if decoded.len() != 32 {
+            return Err(format!("infra/conf: incorrect pinnedPeerCertSha256 length: {item}"));
+        }
+    }
+    // alpn 里带 fromMitm 时只允许一个元素。
+    if alpn_values.len() > 1 && alpn_values.iter().any(|p| p.to_lowercase() == "frommitm") {
+        return Err(
+            "infra/conf: only one element is allowed in \"alpn\" when using \"fromMitm\" in it"
+                .to_string(),
+        );
+    }
+    let ech_keys = texts
+        .iter()
+        .find(|(k, _)| *k == "echServerKeys")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    if !ech_keys.is_empty() {
+        use base64::Engine;
+        if base64::engine::general_purpose::STANDARD
+            .decode(&ech_keys)
+            .is_err()
+        {
+            return Err(format!("infra/conf: invalid ECH Config{ech_keys}"));
+        }
+    }
+
+    // 3) certificates[] 的 TLSCertConfig.Build：只读文件字节。
+    for fields in certs {
+        let cert_file = fields.get("certificateFile").cloned().unwrap_or_default();
+        if cert_file.is_empty() {
+            return Err(
+                "infra/conf: failed to parse certificate > infra/conf: both file and bytes are empty."
+                    .to_string(),
+            );
+        }
+        read_cert_file(&cert_file)
+            .map_err(|e| format!("infra/conf: failed to parse certificate > {e}"))?;
+        let key_file = fields.get("keyFile").cloned().unwrap_or_default();
+        if !key_file.is_empty() {
+            read_cert_file(&key_file)
+                .map_err(|e| format!("infra/conf: failed to parse key > {e}"))?;
         }
     }
     Ok(())
+}
+
+/// 官方 `filesystem.ReadCert`：绝对路径直接用，相对路径按 `xray.location.cert`
+/// （缺省为可执行文件目录）拼接。错误文案复刻 Go `os.Open`。
+fn read_cert_file(file: &str) -> Result<Vec<u8>, String> {
+    let path = if std::path::Path::new(file).is_absolute() {
+        std::path::PathBuf::from(file)
+    } else {
+        let dir = std::env::var("XRAY_LOCATION_CERT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|p| p.to_string_lossy().into_owned()))
+            })
+            .unwrap_or_default();
+        std::path::Path::new(&dir).join(file)
+    };
+    std::fs::read(&path).map_err(|e| {
+        let shown = path.to_string_lossy();
+        match e.raw_os_error() {
+            Some(2) => format!("open {shown}: no such file or directory"),
+            Some(13) => format!("open {shown}: permission denied"),
+            Some(21) => format!("open {shown}: is a directory"),
+            _ => format!("open {shown}: {}", e.to_string().to_lowercase()),
+        }
+    })
 }
 
 fn json_kind(v: &Value) -> &'static str {
@@ -462,6 +654,108 @@ mod tests {
         let (name, j) = &cases[0];
         let err = cfg(j.clone()).map(|_| ()).unwrap_err();
         assert_eq!(err, expect, "{name}");
+    }
+
+    /// 官方 `conf.TLSConfig.Build()` 的错误文案（批次 74 / 9-93）。
+    #[test]
+    fn tls_config_validation_matches_official() {
+        let base = |tls: serde_json::Value| {
+            serde_json::json!({
+                "url": "realm://tok@example.com/myid",
+                "stunServers": ["stun.example.com:3478"],
+                "tlsConfig": tls
+            })
+        };
+        let err = |tls: serde_json::Value| cfg(base(tls)).map(|_| ()).unwrap_err();
+
+        assert_eq!(
+            err(serde_json::json!({"allowInsecure": true})),
+            crate::peer_verify::REMOVED_ALLOW_INSECURE
+        );
+        assert_eq!(
+            err(serde_json::json!({"pinnedPeerCertSha256": "zz"})),
+            "encoding/hex: invalid byte: U+007A 'z'"
+        );
+        assert_eq!(
+            err(serde_json::json!({"pinnedPeerCertSha256": "abc"})),
+            "encoding/hex: odd length hex string"
+        );
+        assert_eq!(
+            err(serde_json::json!({"pinnedPeerCertSha256": "abcd"})),
+            "infra/conf: incorrect pinnedPeerCertSha256 length: abcd"
+        );
+        assert_eq!(
+            err(serde_json::json!({"fingerprint": "BogusFP"})),
+            "infra/conf: unknown \"fingerprint\": bogusfp"
+        );
+        assert_eq!(
+            err(serde_json::json!({"echServerKeys": "!!"})),
+            "infra/conf: invalid ECH Config!!"
+        );
+        assert_eq!(
+            err(serde_json::json!({"alpn": ["fromMitm", "fromMitm"]})),
+            "infra/conf: only one element is allowed in \"alpn\" when using \"fromMitm\" in it"
+        );
+        assert_eq!(
+            err(serde_json::json!({"serverName": 1})),
+            "json: cannot unmarshal number into Go struct field Realm.tlsConfig.serverName of type string"
+        );
+        assert_eq!(
+            err(serde_json::json!({"pinnedPeerCertSha256": 123})),
+            "json: cannot unmarshal number into Go struct field Realm.tlsConfig.pinnedPeerCertSha256 of type string"
+        );
+        assert_eq!(
+            err(serde_json::json!({"certificates": "nope"})),
+            "json: cannot unmarshal string into Go struct field Realm.tlsConfig.certificates of type []*conf.TLSCertConfig"
+        );
+        assert_eq!(
+            err(serde_json::json!({"certificates": ["abc"]})),
+            "json: cannot unmarshal string into Realm.tlsConfig.certificates.0 of type conf.TLSCertConfig"
+        );
+        assert_eq!(
+            err(serde_json::json!({"certificates": [{"usage": 5}]})),
+            "json: cannot unmarshal number into Go struct field Realm.tlsConfig.certificates.0.usage of type string"
+        );
+        assert_eq!(
+            err(serde_json::json!({"certificates": [{}]})),
+            "infra/conf: failed to parse certificate > infra/conf: both file and bytes are empty."
+        );
+        assert_eq!(
+            err(serde_json::json!({"certificates": [{"certificateFile": "/tmp/rxray-nope-cert.pem"}]})),
+            "infra/conf: failed to parse certificate > open /tmp/rxray-nope-cert.pem: no such file or directory"
+        );
+
+        // 合法 / 无差异项：空 pin、字符串形式 alpn、未知字段、乱码证书内容都不报错
+        // （官方 Build 只读字节，PEM 解析在运行期，失败只是 warning）。
+        for ok in [
+            serde_json::json!({}),
+            serde_json::json!({"pinnedPeerCertSha256": ""}),
+            serde_json::json!({"alpn": "h2"}),
+            serde_json::json!({"bogusKey": 1}),
+            serde_json::json!({"fingerprint": "chrome"}),
+        ] {
+            assert!(cfg(base(ok.clone())).is_ok(), "{ok}");
+        }
+    }
+
+    /// 证书内容不被解析：任意字节只要文件存在就放行。
+    #[test]
+    fn tls_config_cert_bytes_are_not_parsed() {
+        let dir = std::env::temp_dir().join("rxray-realm-garbage");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("g.pem");
+        std::fs::write(&cert, b"garbage\n").unwrap();
+        let key = dir.join("g.key");
+        std::fs::write(&key, b"garbage\n").unwrap();
+        cfg(serde_json::json!({
+            "url": "realm://tok@example.com/myid",
+            "stunServers": ["stun.example.com:3478"],
+            "tlsConfig": {"certificates": [{
+                "certificateFile": cert.to_string_lossy(),
+                "keyFile": key.to_string_lossy()
+            }]}
+        }))
+        .unwrap();
     }
 
     #[test]
