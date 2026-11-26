@@ -3414,13 +3414,15 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 let network = settings.network.clone().unwrap_or_else(|| "tcp".into());
                 if network.contains("udp") {
                     let udp_mask = maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new);
-                    spawn_dokodemo_udp(
+                    // 必须把 handle 收进 tasks：否则 `run()` 在 tasks 为空时立即返回，
+                    // 运行时销毁，这个 UDP 监听连 bind 都来不及做（KNOWN-DIFF #54 的根因）。
+                    tasks.push(spawn_dokodemo_udp(
                         ctx.clone(),
                         listen.clone(),
                         (addr.clone(), port),
                         tag.clone(),
                         udp_mask,
-                    );
+                    ));
                     println!("rxray: {} udp listening on {listen} -> {addr}:{port}", inb.protocol);
                 }
                 if network.contains("tcp") || network.is_empty() {
@@ -3875,11 +3877,16 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             other => eprintln!("rxray: inbound protocol '{other}' not implemented, skip {listen}"),
         }
     }
+    let had_tasks = !tasks.is_empty();
     for t in tasks {
         let _ = t.await;
     }
     if let Some(t) = server_task {
         let _ = t.await;
+    }
+    if !had_tasks {
+        // 没有任何监听任务可 await 时，官方进程仍然是常驻的；直接 return 会让运行时销毁。
+        std::future::pending::<()>().await;
     }
     Ok(())
 }
@@ -6209,13 +6216,30 @@ pub(crate) async fn open_udp_outbound(
 
 /// dokodemo-door UDP: every client peer gets a VLESS UDP tunnel to the fixed
 /// target, and replies come straight back to that peer (no SOCKS header).
+/// dokodemo-door UDP 的每来源会话：proxy 走 vless 隧道，direct 直接发 UDP 报文。
+enum DokoSession {
+    Proxy(udp::Client),
+    Direct(tokio::sync::mpsc::UnboundedSender<Vec<u8>>),
+}
+
+impl DokoSession {
+    fn send(&self, d: Vec<u8>) {
+        match self {
+            Self::Proxy(c) => c.send(d),
+            Self::Direct(tx) => {
+                let _ = tx.send(d);
+            }
+        }
+    }
+}
+
 fn spawn_dokodemo_udp(
     ctx: std::sync::Arc<Ctx>,
     listen: String,
     dest: (String, u16),
     inbound_tag: String,
     filter: Option<std::sync::Arc<maskfilter::MaskFilter>>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let socket = match tokio::net::UdpSocket::bind(&listen).await {
             Ok(s) => std::sync::Arc::new(s),
@@ -6225,7 +6249,7 @@ fn spawn_dokodemo_udp(
             }
         };
         let local = socket.local_addr().ok();
-        let mut sessions: std::collections::HashMap<std::net::SocketAddr, udp::Client> =
+        let mut sessions: std::collections::HashMap<std::net::SocketAddr, DokoSession> =
             std::collections::HashMap::new();
         let mut buf = vec![0u8; 65536];
         loop {
@@ -6244,9 +6268,74 @@ fn spawn_dokodemo_udp(
                 }
             }
             if !sessions.contains_key(&peer) {
-                // dokodemo UDP runs in proxy mode: the fixed target is sent to
-                // the first vless outbound (routing rules still apply to TCP).
-                let Some(p) = ctx.proxies.first().cloned() else { continue };
+                // 官方 dokodemo-door 的 UDP 也走 routing：命中 direct/freedom 就自己发包，
+                // 命中代理出站才交给 vless 的 XUDP 隧道。
+                let mut req = socks::Request { host: dest.0.clone(), port: dest.1, cmd: 3 };
+                let target = ctx.resolve(&mut req, &inbound_tag, "udp").await;
+                if matches!(target, Target::Block | Target::BlockDelay(_)) {
+                    continue;
+                }
+                if matches!(target, Target::Direct | Target::DirectTag(_)) {
+                    let ip = match ctx.screen_ips(&req.host).await.and_then(|v| v.into_iter().next()) {
+                        Some(ip) => ip,
+                        None => match ctx.resolver.lookup(&req.host).await.and_then(|v| v.into_iter().next()) {
+                            Some(ip) => ip,
+                            None => {
+                                eprintln!("rxray: dokodemo udp resolve {} failed", req.host);
+                                continue;
+                            }
+                        },
+                    };
+                    let dest_addr = std::net::SocketAddr::new(ip, req.port);
+                    let local_bind: std::net::SocketAddr = if ip.is_ipv4() {
+                        "0.0.0.0:0".parse().unwrap()
+                    } else {
+                        "[::]:0".parse().unwrap()
+                    };
+                    let sock = match tokio::net::UdpSocket::bind(local_bind).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("rxray: dokodemo udp direct bind {local_bind}: {e}");
+                            continue;
+                        }
+                    };
+                    if let Err(e) = sock.connect(dest_addr).await {
+                        eprintln!("rxray: dokodemo udp direct connect {dest_addr}: {e}");
+                        continue;
+                    }
+                    let sock = std::sync::Arc::new(sock);
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    let up_sock = sock.clone();
+                    let down_sock = sock.clone();
+                    let tag = inbound_tag.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65536];
+                        loop {
+                            tokio::select! {
+                                up = rx.recv() => {
+                                    let Some(d) = up else { break };
+                                    let _ = up_sock.send(&d).await;
+                                    crate::stats::add_inbound(&tag, d.len() as u64, 0);
+                                }
+                                down = down_sock.recv(&mut buf) => {
+                                    let n = match down {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => n,
+                                    };
+                                    let _ = down_sock.send_to(&buf[..n], peer).await;
+                                    crate::stats::add_inbound(&tag, 0, n as u64);
+                                }
+                            }
+                        }
+                    });
+                    sessions.insert(peer, DokoSession::Direct(tx));
+                    if let Some(c) = sessions.get(&peer) {
+                        c.send(buf[..n].to_vec());
+                    }
+                    continue;
+                }
+                // 代理出站：把固定目标交给第一个 vless 出站的 XUDP 隧道。
+                let Target::Proxy(p) = target else { continue };
                 let chosen = p.pick();
                 let ss = p.ss.clone().unwrap_or(StreamSettings {
                     network: Some("tcp".into()),
@@ -6290,7 +6379,7 @@ fn spawn_dokodemo_udp(
                 .await
                 {
                     Ok(c) => {
-                        sessions.insert(peer, c);
+                        sessions.insert(peer, DokoSession::Proxy(c));
                     }
                     Err(e) => eprintln!("rxray: dokodemo udp session: {e}"),
                 }
@@ -6299,7 +6388,7 @@ fn spawn_dokodemo_udp(
                 c.send(buf[..n].to_vec());
             }
         }
-    });
+    })
 }
 
 /// 官方在握手阶段就写成功响应（`proxy/socks/protocol.go` 的 `handshake5`：先
