@@ -517,6 +517,11 @@ impl HysteriaOutbound {
         // 官方 `quicParams` 的窗口/空闲超时/keep-alive（缺省 8 MiB / 20 MiB / 30s）。
         // quinn 的窗口是固定值，取官方 `Max*` 作为上限近似，见 KNOWN-DIFF #44。
         crate::quic_params::apply(self.cfg.quic.as_ref(), &mut transport);
+        // 官方给 `quic.Transport{DisableGSO}`（发送端批量发送）；quinn 的等价开关在
+        // `TransportConfig::enable_segmentation_offload` 上，语义一致（关掉后每包一次 write）。
+        if self.cfg.quic.as_ref().and_then(|q| q.disable_gso).unwrap_or(false) {
+            transport.enable_segmentation_offload(false);
+        }
         // 握手期的初始 CC 用本地 `brutalUp/Down`（官方握手期也是默认 CC）；
         // 官方在鉴权通过后按对端 `Hysteria-CC-RX` 重定，见下方 `plan_with_peer` +
         // `set_congestion_controller_factory`（本地补丁 quinn）。
