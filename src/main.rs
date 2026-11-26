@@ -2967,8 +2967,48 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         finalrule::install(finalrule::RuleSet::from_config(&rules), block_private);
     }
 
+    // 代理入站（vless/vmess/trojan）跑在独立任务里，最后要和其它入站一起 await，
+    // 否则 `run()` 提前返回会让整个进程退出。
+    let mut server_task: Option<tokio::task::JoinHandle<()>> = None;
     if cfg.vless_inbound().is_some() || cfg.trojan_inbound().is_some() || cfg.vmess_inbound().is_some() {
-        return run_server(&cfg).await;
+        // 官方会起全部入站；rxray 的代理入站（vless/vmess/trojan）由 `run_server` 单独服务，
+        // 它内部是 accept 死循环，因此放进独立任务，让下面的循环继续绑定其它入站。
+        let served = if cfg.trojan_inbound().is_some() {
+            "trojan"
+        } else if cfg.vmess_inbound().is_some() {
+            "vmess"
+        } else {
+            "vless"
+        };
+        for i in &cfg.inbounds {
+            if !matches!(i.protocol.as_str(), "vless" | "vmess" | "trojan") {
+                log_line(
+                    LogLevel::Warning,
+                    &format!(
+                        "inbound {} ({}) starts alongside the {} proxy inbound",
+                        i.tag.clone().unwrap_or_else(|| "in".into()),
+                        i.protocol,
+                        served
+                    ),
+                );
+            } else if i.protocol != served {
+                log_line(
+                    LogLevel::Warning,
+                    &format!(
+                        "inbound {} ({}) is not started: this config runs the {} proxy inbound only",
+                        i.tag.clone().unwrap_or_else(|| "in".into()),
+                        i.protocol,
+                        served
+                    ),
+                );
+            }
+        }
+        let server_cfg = cfg.clone();
+        server_task = Some(tokio::spawn(async move {
+            if let Err(e) = run_server(&server_cfg).await {
+                eprintln!("rxray: server: {e}");
+            }
+        }));
     }
 
     // Client side: socks and http inbounds are both served below; only their
@@ -3218,6 +3258,10 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
     // One listener per inbound; both socks and http share the same dispatcher.
     let mut tasks = Vec::new();
     for inb in &cfg.inbounds {
+        // vless/vmess/trojan 入站由 `run_server`（独立任务）负责，这里不能重复绑端口。
+        if matches!(inb.protocol.as_str(), "vless" | "vmess" | "trojan") {
+            continue;
+        }
         let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
         let listen = format!("{host}:{}", inb.port);
         let tag = inb.tag.clone().unwrap_or_else(|| "in".to_string());
@@ -3834,6 +3878,9 @@ transport/internet: failed to listen on address: {addr} > {inner}",
     for t in tasks {
         let _ = t.await;
     }
+    if let Some(t) = server_task {
+        let _ = t.await;
+    }
     Ok(())
 }
 
@@ -4360,28 +4407,6 @@ fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> 
 async fn run_server(cfg: &Config) -> Result<(), String> {
     // `finalrule` policy is installed in `run()` for every server-style config
     // (including pure shadowsocks / dokodemo), so it is already in place here.
-    // 服务器模式只绑定「代理入站」那一个；同一份 config 里的其它入站会被忽略。
-    // 官方会把所有入站都起起来，这里必须显式告警，不能静默丢配置。
-    let served = if cfg.trojan_inbound().is_some() {
-        "trojan"
-    } else if cfg.vmess_inbound().is_some() {
-        "vmess"
-    } else {
-        "vless"
-    };
-    for i in &cfg.inbounds {
-        if i.protocol != served {
-            log_line(
-                LogLevel::Warning,
-                &format!(
-                    "inbound {} ({}) is not started: server mode only serves the {} inbound in this config",
-                    i.tag.clone().unwrap_or_else(|| "in".into()),
-                    i.protocol,
-                    served
-                ),
-            );
-        }
-    }
     if let Some(inbound) = cfg.trojan_inbound() {
         return run_trojan_server(cfg, inbound).await;
     }
