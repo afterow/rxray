@@ -680,6 +680,16 @@ pub struct MasqueStreamSettings {
     /// 显式写 `"allowSelfSigned": false` 时按 `pinnedPeerCertSha256` 校验，缺 pin 就拒绝。
     #[serde(default, rename = "allowSelfSigned")]
     pub allow_self_signed: Option<bool>,
+    /// 官方 `transport/internet/masque.Config.xmux`（只有 `hKeepAlivePeriod` 对 h2 生效）。
+    #[serde(default)]
+    pub xmux: Option<MasqueXmuxSettings>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct MasqueXmuxSettings {
+    /// h2 保活周期（秒）。官方语义：0/缺省 → 默认 45s；正数 → 该值；负数 → 关闭保活。
+    #[serde(default, rename = "hKeepAlivePeriod")]
+    pub h_keep_alive_period: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

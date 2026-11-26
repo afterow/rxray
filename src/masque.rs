@@ -614,6 +614,8 @@ pub struct MasqueClientSettings {
     pub pin: Option<[u8; 32]>,
     /// `tlsSettings` 的 pcs/vcn 校验策略；非空时优先于 `allowSelfSigned`。
     pub policy: crate::peer_verify::TlsClientPolicy,
+    /// h2 保活周期（官方 `xmux.hKeepAlivePeriod`，0/缺省 → 45s，负数 → 关闭）。
+    pub keep_alive: Option<std::time::Duration>,
 }
 
 /// 官方 path 模板只允许 `{target}` / `{ipproto}` 两个变量，其余花括号直接报错。
@@ -645,6 +647,7 @@ impl MasqueClientSettings {
             remote_dns: settings.remote_dns.clone().unwrap_or_default(),
             path: DEFAULT_PATH.to_string(),
             allow_self_signed: true,
+            keep_alive: Some(std::time::Duration::from_secs(45)),
             ..Default::default()
         };
         for s in &out.remote_dns.clone() {
@@ -692,6 +695,17 @@ impl MasqueClientSettings {
                         ));
                     }
                     return Err("\"warp\" is not implemented yet".to_string());
+                }
+                if let Some(x) = ms.xmux.as_ref() {
+                    if let Some(v) = x.h_keep_alive_period {
+                        out.keep_alive = if v > 0 {
+                            Some(std::time::Duration::from_secs(v as u64))
+                        } else if v == 0 {
+                            Some(std::time::Duration::from_secs(45))
+                        } else {
+                            None
+                        };
+                    }
                 }
                 if let Some(h) = ms.host.as_ref() {
                     out.host = Some(h.clone());
@@ -1075,6 +1089,35 @@ mod tests {
         let s = out_with(Some(MasqueStreamSettings::default()), None);
         assert!(s.allow_self_signed);
         assert!(s.pin.is_none());
+    }
+
+    #[test]
+    fn xmux_keep_alive_period_defaults_and_overrides() {
+        use std::time::Duration;
+        // 缺省（没有 xmux）→ 官方默认 45s
+        let s = out_with(Some(MasqueStreamSettings::default()), None);
+        assert_eq!(s.keep_alive, Some(Duration::from_secs(45)));
+        // hKeepAlivePeriod: 0 也回落到 45s
+        let ms = MasqueStreamSettings {
+            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(0) }),
+            ..Default::default()
+        };
+        let s = out_with(Some(ms), None);
+        assert_eq!(s.keep_alive, Some(Duration::from_secs(45)));
+        // 正数按秒
+        let ms = MasqueStreamSettings {
+            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(20) }),
+            ..Default::default()
+        };
+        let s = out_with(Some(ms), None);
+        assert_eq!(s.keep_alive, Some(Duration::from_secs(20)));
+        // 负数关闭（官方 `keepAlivePeriod <= 0` 不起保活任务）
+        let ms = MasqueStreamSettings {
+            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(-1) }),
+            ..Default::default()
+        };
+        let s = out_with(Some(ms), None);
+        assert_eq!(s.keep_alive, None);
     }
 
     #[test]

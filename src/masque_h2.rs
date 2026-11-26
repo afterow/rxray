@@ -18,6 +18,23 @@ const CAPSULE_DATAGRAM: u64 = 0;
 const CAPSULE_ADDRESS_ASSIGN: u64 = 1;
 const CAPSULE_ROUTE_ADVERTISEMENT: u64 = 3;
 
+/// 客户端最近一次收到帧的时间（官方 `http2ClientConn.lastFrame`）。
+struct LastFrame {
+    base: std::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl LastFrame {
+    fn new() -> Self {
+        Self { base: std::time::Instant::now(), last_ms: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    fn refresh(&self) {
+        let ms = self.base.elapsed().as_millis() as u64;
+        self.last_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub struct MasqueH2 {
     up_tx: mpsc::UnboundedSender<Vec<u8>>,
     local: Arc<Mutex<Vec<IpPrefix>>>,
@@ -26,6 +43,7 @@ pub struct MasqueH2 {
     driver: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
     reader: tokio::task::JoinHandle<()>,
+    keepalive: Option<tokio::task::JoinHandle<()>>,
     /// 传输层关闭信号：`Tls13Stream` 的读写半端各跑独立任务，drop 不会关 socket，
     /// 必须显式通知它退出，服务端才能看到 EOF 并回收隧道地址（官方 `conn.Close()`）。
     closer: Arc<tokio::sync::Notify>,
@@ -33,6 +51,9 @@ pub struct MasqueH2 {
 
 impl Drop for MasqueH2 {
     fn drop(&mut self) {
+        if let Some(k) = self.keepalive.take() {
+            k.abort();
+        }
         // `notify_one` 会留一个 permit，即使读侧此刻不在 select 里也能在下一轮立刻返回。
         self.closer.notify_one();
         self.driver.abort();
@@ -72,9 +93,50 @@ impl MasqueH2 {
         }
 
         let closer = tls.closer();
-        let (send, conn) = h2::client::handshake(tls)
+        let (send, mut conn) = h2::client::handshake(tls)
             .await
             .map_err(|e| io::Error::other(format!("masque/h2: handshake: {e}")))?;
+        // 官方 `http2ClientConn.keepAlive`：默认 45s（`xmux.hKeepAlivePeriod` 可改），
+        // tick = max(min(period,15s)/3, 1s)；空闲超过 period 发 PING，PING 后 15s 无帧则判死。
+        let ponger = conn.ping_pong();
+        let activity = Arc::new(LastFrame::new());
+        let keepalive = match s.keep_alive.filter(|p| !p.is_zero()) {
+            Some(period) => {
+                let act = activity.clone();
+                let close = closer.clone();
+                let tick = std::cmp::max(
+                    std::cmp::min(period, std::time::Duration::from_secs(15)) / 3,
+                    std::time::Duration::from_secs(1),
+                );
+                let mut ponger = ponger;
+                Some(tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(tick);
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        let now_ms = act.base.elapsed().as_millis() as u64;
+                        let last = act.last_ms.load(std::sync::atomic::Ordering::Relaxed);
+                        if now_ms.saturating_sub(last) < period.as_millis() as u64 {
+                            continue;
+                        }
+                        let Some(p) = ponger.as_mut() else { return };
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            p.ping(h2::Ping::opaque()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => act.refresh(),
+                            _ => {
+                                close.notify_one();
+                                return;
+                            }
+                        }
+                    }
+                }))
+            }
+            None => None,
+        };
         let driver = tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -140,6 +202,7 @@ impl MasqueH2 {
         let (down_tx, down) = mpsc::unbounded_channel();
         let local_r = Arc::clone(&local);
         let routes_r = Arc::clone(&routes);
+        let act = activity.clone();
         let reader = tokio::spawn(async move {
             let mut buf: Vec<u8> = Vec::new();
             loop {
@@ -148,6 +211,7 @@ impl MasqueH2 {
                     Some(Err(_)) | None => break,
                 };
                 buf.extend_from_slice(&chunk);
+                act.refresh();
                 while let Some((type_id, payload, used)) = take_capsule(&buf) {
                     buf.drain(..used);
                     match type_id {
@@ -179,7 +243,7 @@ impl MasqueH2 {
             }
         });
 
-        Ok(Self { up_tx, local, routes, down, driver, writer, reader, closer })
+        Ok(Self { up_tx, local, routes, down, driver, writer, reader, keepalive, closer })
     }
 
     /// 已收到的 `ADDRESS_ASSIGN` 地址；空表示服务端还没分配。
