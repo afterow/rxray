@@ -2079,34 +2079,35 @@ pub async fn serve_with_socket(
         ),
     );
     server_cfg.transport_config(Arc::new(transport));
-    let endpoint = if let Some(sock) = prebuilt {
-        quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(server_cfg),
-            sock,
-            std::sync::Arc::new(quinn::TokioRuntime),
-        )?
+    // 先把底层 socket 建好（预建的 mask socket / 无 mask 的裸 socket / 打了 udp 层的 socket），
+    // 再按需套上 `finalmask.filter` 的包级过滤层。
+    let base_sock: std::sync::Arc<dyn quinn::AsyncUdpSocket> = if let Some(sock) = prebuilt {
+        sock
     } else if cfg.udp_layers.is_empty() {
-        quinn::Endpoint::server(server_cfg, addr)?
+        crate::finalmask_udp::PlainUdpSocket::bind(addr)?
     } else {
         let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
             crate::finalmask_udp::PlainUdpSocket::bind(addr)?;
         // 与客户端同一套层序（链序正序 = 内→外），方向取服务端。
-        let sock = crate::finalmask_udp::wrap_layers(
+        crate::finalmask_udp::wrap_layers(
             raw,
             &cfg.udp_layers,
             false,
             crate::finalmask_udp::WrapDest::default(),
         )
         .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-        quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(server_cfg),
-            sock,
-            std::sync::Arc::new(quinn::TokioRuntime),
-        )?
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
     };
+    let sock = match cfg.filter.clone() {
+        Some(f) => crate::udp_filter::FilteredSocket::new(base_sock, f) as std::sync::Arc<dyn quinn::AsyncUdpSocket>,
+        None => base_sock,
+    };
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(server_cfg),
+        sock,
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )?;
     let cb = Arc::new(cb);
     loop {
         let Some(connecting) = endpoint.accept().await else { break };
