@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""finalmask.filter 在 tcp 传输入站（shadowsocks）上的端到端验证。
+"""finalmask.filter 在 tcp 传输入站（shadowsocks / socks / http）上的端到端验证。
 
 链路：rxray socks -> rxray shadowsocks 出站 -> rxray shadowsocks 入站(filter) -> echo。
 断言：
@@ -41,16 +41,25 @@ def write_cfg(obj):
     return f.name
 
 
-def server_cfg(port, filter_settings):
+def server_cfg(port, filter_settings, proto="shadowsocks"):
+    if proto == "shadowsocks":
+        settings: dict = {"method": "aes-256-gcm", "password": PW}
+        tag = "ss-in"
+    elif proto == "socks":
+        settings = {"udp": False}
+        tag = "socks-in"
+    else:
+        settings = {}
+        tag = "http-in"
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [
             {
-                "tag": "ss-in",
-                "protocol": "shadowsocks",
+                "tag": tag,
+                "protocol": proto,
                 "listen": "127.0.0.1",
                 "port": port,
-                "settings": {"method": "aes-256-gcm", "password": PW},
+                "settings": settings,
                 "streamSettings": {
                     "network": "tcp",
                     "finalmask": {"tcp": [{"type": "filter", "settings": filter_settings}]},
@@ -63,19 +72,21 @@ def server_cfg(port, filter_settings):
     }
 
 
-def client_cfg(port, socks_port):
+def client_cfg(port, socks_port, proto="shadowsocks"):
+    if proto == "shadowsocks":
+        out = {
+            "tag": "ss-out",
+            "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": port, "method": "aes-256-gcm", "password": PW}]},
+        }
+    else:
+        out = {"tag": f"{proto}-out", "protocol": proto, "settings": {"address": "127.0.0.1", "port": port}}
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [
             {"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": socks_port, "settings": {}}
         ],
-        "outbounds": [
-            {
-                "tag": "ss-out",
-                "protocol": "shadowsocks",
-                "settings": {"servers": [{"address": "127.0.0.1", "port": port, "method": "aes-256-gcm", "password": PW}]},
-            }
-        ],
+        "outbounds": [out],
     }
 
 
@@ -134,20 +145,20 @@ def socks_connect(host, port, timeout=8, socks_port=0):
     return s
 
 
-def run_case(label, port, socks_port, echo_port, filter_settings, expect_blocked):
+def run_case(label, port, socks_port, echo_port, filter_settings, expect_blocked, proto="shadowsocks"):
     ready = threading.Event()
     echo = echo_server(echo_port, ready)
     ready.wait(3)
     srv_log = open(os.path.join(ROOT, "logs", f"tcpfilter-{label}-srv.log"), "w")
     cli_log = open(os.path.join(ROOT, "logs", f"tcpfilter-{label}-cli.log"), "w")
-    srv = subprocess.Popen([BIN, "run", "-c", write_cfg(server_cfg(port, filter_settings))],
+    srv = subprocess.Popen([BIN, "run", "-c", write_cfg(server_cfg(port, filter_settings, proto))],
                            stdout=srv_log, stderr=srv_log, text=True)
     cli = None
     try:
         if not wait_port(port):
             check(f"[{label}] 服务端已监听", False)
             return
-        cli = subprocess.Popen([BIN, "run", "-c", write_cfg(client_cfg(port, socks_port))],
+        cli = subprocess.Popen([BIN, "run", "-c", write_cfg(client_cfg(port, socks_port, proto))],
                                stdout=cli_log, stderr=cli_log, text=True)
         if not wait_port(socks_port):
             check(f"[{label}] 客户端 socks 已监听", False)
@@ -194,6 +205,14 @@ def main():
     run_case("blocked", 39390, 39391, 39392, {"blockedSourceIPs": ["127.0.0.0/8"]}, True)
     print("== 2. shadowsocks 入站 allowed 放行本机来源 ==")
     run_case("allowed", 39393, 39394, 39395, {"allowedSourceIPs": ["127.0.0.0/8"]}, False)
+    print("== 3. socks 入站 blocked 命中本机来源 ==")
+    run_case("socks-blocked", 39396, 39397, 39398, {"blockedSourceIPs": ["127.0.0.0/8"]}, True, "socks")
+    print("== 4. socks 入站 allowed 放行本机来源 ==")
+    run_case("socks-allowed", 39403, 39404, 39405, {"allowedSourceIPs": ["127.0.0.0/8"]}, False, "socks")
+    print("== 5. http 入站 blocked 命中本机来源 ==")
+    run_case("http-blocked", 39406, 39407, 39408, {"blockedSourceIPs": ["127.0.0.0/8"]}, True, "http")
+    print("== 6. http 入站 allowed 放行本机来源 ==")
+    run_case("http-allowed", 39409, 39410, 39411, {"allowedSourceIPs": ["127.0.0.0/8"]}, False, "http")
     print(f"SUMMARY: {ok} ok / {fail} err")
     return 1 if fail else 0
 
