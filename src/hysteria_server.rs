@@ -82,26 +82,7 @@ fn masq_response(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
                 .unwrap_or_default(),
             body: m.content.clone().unwrap_or_default().into_bytes(),
         },
-        "file" => {
-            let dir = m.dir.clone().unwrap_or_default();
-            // 官方 `http.FileServer(http.Dir(dir))`：路径映射、目录回 index.html。
-            let mut rel = path.trim_start_matches('/').to_string();
-            if rel.is_empty() {
-                rel = "index.html".into();
-            }
-            if rel.ends_with('/') {
-                rel.push_str("index.html");
-            }
-            let target = std::path::Path::new(&dir).join(&rel);
-            match std::fs::read(&target) {
-                Ok(body) => MasqResponse {
-                    status: 200,
-                    headers: vec![("content-type".into(), content_type(&target).into())],
-                    body,
-                },
-                Err(_) => MasqResponse { status: 404, headers: vec![], body: b"404 page not found\n".to_vec() },
-            }
-        }
+        "file" => masq_file(m, path),
         // `proxy` 需要 I/O，交给 `masq_response_async`；同步路径只在单测里出现。
         "proxy" => MasqResponse { status: 502, headers: vec![], body: b"502 Bad Gateway\n".to_vec() },
         other => {
@@ -112,6 +93,185 @@ fn masq_response(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
             MasqResponse { status: 404, headers: vec![], body: b"404 page not found\n".to_vec() }
         }
     }
+}
+
+/// 官方 `http.FileServer(http.Dir(dir))` 的路径语义：
+/// - `path.Clean` + 拒绝含 `..` 元素的路径（`http.Dir.Open` 的 `containsDotDot`）→ 404；
+/// - 目录但 URL 不以 `/` 结尾 → 301 到 `<path>/`；
+/// - 目录优先 `index.html`，没有则按 Go 的 `dirList` 输出目录列表。
+fn masq_file(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
+    let not_found = || MasqResponse {
+        status: 404,
+        headers: vec![],
+        body: b"404 page not found\n".to_vec(),
+    };
+    let dir = m.dir.clone().unwrap_or_default();
+    if dir.is_empty() {
+        return not_found();
+    }
+    // 官方 net/http 在路由前已经把 `%xx` 解码；这里同样先解码再做路径判定。
+    let decoded = percent_decode(path);
+    if decoded.split('/').any(|seg| seg == "..") {
+        return not_found();
+    }
+    let clean = decoded.trim_start_matches('/').to_string();
+    let base = std::path::Path::new(&dir);
+    let target = if clean.is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(clean.trim_end_matches('/'))
+    };
+    let meta = std::fs::metadata(&target);
+    match meta {
+        Ok(md) if md.is_dir() => {
+            if !decoded.ends_with('/') {
+                // Go 的 `localRedirect`：Location 是请求路径 + "/"（保留查询串在上层处理）。
+                let loc = format!("{decoded}/");
+                return MasqResponse {
+                    status: 301,
+                    headers: vec![("location".into(), loc), ("content-type".into(), "text/html; charset=utf-8".into())],
+                    body: format!("<a href=\"{decoded}/\">Moved Permanently</a>.\n\n").into_bytes(),
+                };
+            }
+            let index = target.join("index.html");
+            if index.is_file() {
+                return match std::fs::read(&index) {
+                    Ok(body) => MasqResponse {
+                        status: 200,
+                        headers: vec![
+                            ("content-type".into(), "text/html; charset=utf-8".into()),
+                            ("last-modified".into(), http_date(&index)),
+                        ],
+                        body,
+                    },
+                    Err(_) => not_found(),
+                };
+            }
+            return dir_list(&target, &decoded);
+        }
+        Ok(md) if md.is_file() => match std::fs::read(&target) {
+            Ok(body) => MasqResponse {
+                status: 200,
+                headers: vec![
+                    ("content-type".into(), content_type(&target).into()),
+                    ("last-modified".into(), http_date(&target)),
+                ],
+                body,
+            },
+            Err(_) => not_found(),
+        },
+        _ => not_found(),
+    }
+}
+
+/// Go `net/http` 的 `dirList` 输出（`<!doctype html>` + `<pre>` + `<a href>` 列表）。
+fn dir_list(dir: &std::path::Path, url_path: &str) -> MasqResponse {
+    let mut names: Vec<(String, bool)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            names.push((e.file_name().to_string_lossy().to_string(), is_dir));
+        }
+    }
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut body = String::from(
+        "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n",
+    );
+    for (name, is_dir) in names {
+        let mut disp = name.clone();
+        if is_dir {
+            disp.push('/');
+        }
+        body.push_str(&format!(
+            "<a href=\"{}\">{}</a>\n",
+            url_escape_path(&disp),
+            html_escape(&disp)
+        ));
+    }
+    body.push_str("</pre>\n");
+    let _ = url_path;
+    MasqResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+        body: body.into_bytes(),
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hi = (b[i + 1] as char).to_digit(16);
+            let lo = (b[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn url_escape_path(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~' | '/' => out.push(c),
+            _ => out.push_str(&format!("%{:02X}", c as u32)),
+        }
+    }
+    out
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&#34;").replace('\'', "&#39;")
+}
+
+/// `Last-Modified` 用 HTTP 时间格式（Go `http.TimeFormat`）。
+fn http_date(p: &std::path::Path) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // 1970-01-01 起算的天数与 UTC 秒数拆分，避免引入 chrono。
+    let days = (secs / 86400) as i64;
+    let mut y = 1970i64;
+    let mut d = days;
+    loop {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let n = if leap { 366 } else { 365 };
+        if d < n {
+            break;
+        }
+        d -= n;
+        y += 1;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let md = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut mo = 0usize;
+    while mo < 12 && d >= md[mo] {
+        d -= md[mo];
+        mo += 1;
+    }
+    let wday = ((days + 4) % 7) as usize;
+    let sec = secs % 86400;
+    let w = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][wday];
+    let mn = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][mo];
+    format!(
+        "{w}, {:02} {mn} {y} {:02}:{:02}:{:02} GMT",
+        d + 1,
+        sec / 3600,
+        (sec % 3600) / 60,
+        sec % 60
+    )
 }
 
 fn content_type(p: &std::path::Path) -> &'static str {
@@ -1206,8 +1366,29 @@ mod tests {
         assert_eq!(masq_response(&m, "/").body, b"<h1>root</h1>".to_vec());
         assert_eq!(masq_response(&m, "/a.txt").body, b"aaa".to_vec());
         assert_eq!(masq_response(&m, "/missing").status, 404);
-        // 目录请求补 index.html；子目录没有 index 时 404
-        assert_eq!(masq_response(&m, "/sub/").status, 404);
+        // 目录但 URL 没有结尾 `/`：官方 `localRedirect` 回 301。
+        let r = masq_response(&m, "/sub");
+        assert_eq!(r.status, 301);
+        assert!(r
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "/sub/"));
+        // 子目录没有 index.html：按 Go `dirList` 输出目录列表。
+        std::fs::write(dir.join("sub/b.txt"), b"bbb").unwrap();
+        let r = masq_response(&m, "/sub/");
+        assert_eq!(r.status, 200);
+        let body = String::from_utf8_lossy(&r.body).to_string();
+        assert!(body.contains("<a href=\"b.txt\">b.txt</a>"), "{body}");
+        assert!(body.starts_with("<!doctype html>"), "{body}");
+        // 路径穿越（含 `%2e%2e`）：官方 `http.Dir` 的 `containsDotDot` 直接 404。
+        assert_eq!(masq_response(&m, "/../Cargo.toml").status, 404);
+        assert_eq!(masq_response(&m, "/%2e%2e/Cargo.toml").status, 404);
+        // 普通文件的 `Last-Modified` 用 HTTP 时间格式。
+        let r = masq_response(&m, "/a.txt");
+        assert!(r
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("last-modified") && v.ends_with(" GMT")));
         std::fs::remove_dir_all(&dir).ok();
     }
 
