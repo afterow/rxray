@@ -117,8 +117,10 @@ where
     let mut sessions: HashMap<(String, u16), tokio::sync::mpsc::UnboundedSender<Vec<u8>>> =
         HashMap::new();
     let mut proxy_warned: std::collections::HashSet<(String, u16)> = std::collections::HashSet::new();
-    // 走 proxy 出站的会话：目标 -> 出站 UDP 通道（官方 dispatcher 的 `Link` 等价物）。
-    let mut forwarded: HashMap<(String, u16), Arc<tokio::sync::Mutex<crate::OutUdp>>> = HashMap::new();
+    // 走 proxy 出站的会话：目标 -> 该会话的入包队列。每个会话独立一个任务，
+    // 内部 `select!` 同时收发，等价官方 dispatcher 的全异步 `Link`（不再是「一包一往返」）。
+    let mut forwarded: HashMap<(String, u16), tokio::sync::mpsc::UnboundedSender<Vec<u8>>> =
+        HashMap::new();
     loop {
         let (host, port, payload) = match crate::trojan::read_packet(&mut rd).await {
             Ok(v) => v,
@@ -141,56 +143,69 @@ where
         }
         let key = (host.clone(), port);
         if let UdpVerdict::Forward(p) = verdict {
-            if !forwarded.contains_key(&key) {
-                let opened = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    crate::open_udp_outbound(&p, &host, port, inbound_tag, None),
-                )
-                .await;
-                match opened {
-                    Ok(Ok(c)) => {
-                        crate::log_line(
-                            crate::LogLevel::Info,
-                            &format!(
-                                "rxray: trojan udp {host}:{port} via outbound {}",
-                                p.tag
-                            ),
-                        );
-                        forwarded.insert(key.clone(), Arc::new(tokio::sync::Mutex::new(c)));
+            if let Some(tx) = forwarded.get(&key) {
+                let _ = tx.send(payload);
+                continue;
+            }
+            let opened = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                crate::open_udp_outbound(&p, &host, port, inbound_tag, None),
+            )
+            .await;
+            match opened {
+                Ok(Ok(c)) => {
+                    crate::log_line(
+                        crate::LogLevel::Info,
+                        &format!("rxray: trojan udp {host}:{port} via outbound {}", p.tag),
+                    );
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    let wr_task = wr.clone();
+                    let host_task = host.clone();
+                    tokio::spawn(async move {
+                        let mut out = c;
+                        loop {
+                            tokio::select! {
+                                d = rx.recv() => match d {
+                                    Some(bytes) => out.send(bytes),
+                                    None => break,
+                                },
+                                r = out.recv() => match r {
+                                    Some(bytes) => {
+                                        let mut g = wr_task.lock().await;
+                                        if crate::trojan::write_packet(&mut *g, &host_task, port, &bytes)
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        let _ = g.flush().await;
+                                    }
+                                    None => break,
+                                },
+                            }
+                        }
+                    });
+                    forwarded.insert(key.clone(), tx);
+                    if let Some(tx) = forwarded.get(&key) {
+                        let _ = tx.send(payload);
                     }
-                    Ok(Err(e)) => {
-                        crate::log_line(
-                            crate::LogLevel::Warning,
-                            &format!("rxray: trojan udp forward {host}:{port}: {e}"),
-                        );
-                        continue;
-                    }
-                    Err(_) => {
-                        crate::log_line(
-                            crate::LogLevel::Warning,
-                            &format!("rxray: trojan udp forward {host}:{port}: timed out"),
-                        );
-                        continue;
-                    }
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    crate::log_line(
+                        crate::LogLevel::Warning,
+                        &format!("rxray: trojan udp forward {host}:{port}: {e}"),
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    crate::log_line(
+                        crate::LogLevel::Warning,
+                        &format!("rxray: trojan udp forward {host}:{port}: timed out"),
+                    );
+                    continue;
                 }
             }
-            let Some(sess) = forwarded.get(&key).cloned() else { continue };
-            let reply = {
-                let mut g = sess.lock().await;
-                g.send(payload);
-                tokio::time::timeout(std::time::Duration::from_secs(10), g.recv())
-                    .await
-                    .ok()
-                    .flatten()
-            };
-            if let Some(d) = reply {
-                let mut g = wr.lock().await;
-                if crate::trojan::write_packet(&mut *g, &host, port, &d).await.is_err() {
-                    return Ok(());
-                }
-                let _ = g.flush().await;
-            }
-            continue;
         }
         // 直连：仍先过 freedom `finalRules` 的服务端门禁，再按目标建会话。
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {

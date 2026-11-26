@@ -9,7 +9,7 @@ D=$(dirname "$0")
 PROBE="python3 $ROOT/testenv/udp_probe.py socks"
 
 python3 "$ROOT/testenv/udp_echo.py" 127.0.0.1 39191 & ECHO=$!
-python3 "$ROOT/testenv/udp_echo.py" 127.0.0.1 39193 & ECHO2=$!
+python3 "$ROOT/testenv/udp_echo_delay.py" 127.0.0.1 39193 0.12 & ECHO2=$!
 "$OFFICIAL" run -c "$D/srv.json" > /tmp/trojan_srv.log 2>&1 & OS=$!
 "$RXRAY" run -c "$D/rx_srv.json" > /tmp/rx_trojan_srv.log 2>&1 & RS=$!
 trap 'kill $OS $RS $ECHO $ECHO2 2>/dev/null || true' EXIT
@@ -59,4 +59,5 @@ sleep 1.4
 sleep 1.2
 echo -n "rxray cli -> rxray srv(fwd→vless): 39191(direct) "; $PROBE 24828 127.0.0.1 39191
 echo -n "rxray cli -> rxray srv(fwd→vless): 39193(vless)  "; $PROBE 24828 127.0.0.1 39193
+echo -n "rxray srv(fwd→vless) 4-packet burst (per-session async): "; python3 "$ROOT/testenv/trojan_udp/udp_burst.py" 24828 127.0.0.1 39193 4 400
 kill $C 2>/dev/null || true
