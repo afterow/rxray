@@ -1341,6 +1341,7 @@ mod e2e_tests {
             pcs: vec![pin],
             vcn: Vec::new(),
             server_name: "example.com".to_string(),
+            system_roots: None,
         };
         let tls = crate::hysteria::client_tls("example.com", &policy, &[]).unwrap();
         let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
