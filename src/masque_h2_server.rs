@@ -11,6 +11,7 @@
 const HTTP2_STREAM_WINDOW: u32 = 6 << 20;
 const HTTP2_CONNECTION_WINDOW: u32 = 15 << 20;
 const HTTP2_MAX_HEADER_LIST: u32 = 256 << 10;
+const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 100;
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -105,7 +106,8 @@ where
         .enable_connect_protocol()
         .initial_window_size(HTTP2_STREAM_WINDOW)
         .initial_connection_window_size(HTTP2_CONNECTION_WINDOW)
-        .max_header_list_size(HTTP2_MAX_HEADER_LIST);
+        .max_header_list_size(HTTP2_MAX_HEADER_LIST)
+        .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS);
     let mut conn = builder
         .handshake(stream)
         .await
@@ -220,7 +222,7 @@ async fn handle_stream(
         let _ = respond.send_response(
             http::Response::builder()
                 .status(401)
-                .header("www-authenticate", "Basic realm=\"masque\"")
+                .header("www-authenticate", "Basic realm=\"masque\", charset=\"UTF-8\"")
                 .body(())
                 .unwrap_or_else(|_| http::Response::new(())),
             true,
@@ -545,10 +547,13 @@ fn check_basic_auth(headers: &http::HeaderMap, users: &[MasqueServerUser]) -> bo
     let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let Some(b64) = value.strip_prefix("Basic ").or_else(|| value.strip_prefix("basic ")) else {
+    // 官方 `net/http` 的 `parseBasicAuth`：前缀按 `ascii.EqualFold("Basic ")` 比（大小写不敏感、
+    // 长度必须 ≥ 6），剩余部分**原样**做 `base64.StdEncoding`（不 trim，带空格就解码失败）。
+    let bytes = value.as_bytes();
+    if bytes.len() < 6 || !value[..6].eq_ignore_ascii_case("Basic ") {
         return false;
-    };
-    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+    }
+    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&value[6..]) else {
         return false;
     };
     let Ok(text) = String::from_utf8(raw) else {
@@ -563,6 +568,38 @@ fn check_basic_auth(headers: &http::HeaderMap, users: &[MasqueServerUser]) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basic_auth_matches_go_semantics() {
+        use base64::Engine;
+        let users = vec![crate::masque::MasqueServerUser {
+            email: "u1".into(),
+            pass: "p1".into(),
+            level: 0,
+        }];
+        let hdr = |v: &str| {
+            let mut m = http::HeaderMap::new();
+            m.insert("authorization", v.parse().unwrap());
+            m
+        };
+        let good = base64::engine::general_purpose::STANDARD.encode("u1:p1");
+        assert!(check_basic_auth(&hdr(&format!("Basic {good}")), &users));
+        // scheme 大小写不敏感（ascii.EqualFold）
+        assert!(check_basic_auth(&hdr(&format!("BASIC {good}")), &users));
+        assert!(check_basic_auth(&hdr(&format!("bAsIc {good}")), &users));
+        // 官方不 trim：前缀后多一个空格就解码失败
+        assert!(!check_basic_auth(&hdr(&format!("Basic  {good}")), &users));
+        // 末尾空格同理
+        assert!(!check_basic_auth(&hdr(&format!("Basic {good} ")), &users));
+        // 长度不足 / 无冒号 / 密码错
+        assert!(!check_basic_auth(&hdr("Basic"), &users));
+        let nocolon = base64::engine::general_purpose::STANDARD.encode("u1p1");
+        assert!(!check_basic_auth(&hdr(&format!("Basic {nocolon}")), &users));
+        let bad = base64::engine::general_purpose::STANDARD.encode("u1:p2");
+        assert!(!check_basic_auth(&hdr(&format!("Basic {bad}")), &users));
+        // 无 Authorization 头
+        assert!(!check_basic_auth(&http::HeaderMap::new(), &users));
+    }
 
     fn pool_v4() -> MasquePool {
         MasquePool::new(&[MasqueServerAddress {
