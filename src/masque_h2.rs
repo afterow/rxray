@@ -51,6 +51,10 @@ enum Link {
     H3 {
         conn: quinn::Connection,
         down: mpsc::UnboundedReceiver<Vec<u8>>,
+        /// 注入本地栈的回程通道（datagram 超 MTU 时用来送 ICMP PTB）。
+        down_tx: mpsc::UnboundedSender<Vec<u8>>,
+        /// 单包上限：`quinn max_datagram_size - (quarter varint + 1)`（官方 `MaxPacketSize`）。
+        max_packet: usize,
         tasks: Vec<tokio::task::JoinHandle<()>>,
         ctrl: Option<quinn::SendStream>,
         /// 请求流的上行半端：必须一直持有，drop 会发 FIN 让服务端提前关隧道。
@@ -405,6 +409,10 @@ impl MasqueH2 {
             .map_err(|e| io::Error::other(format!("masque/h3: address request: {e}")))?;
 
         let ctx = send.id().index() / 4;
+        let max_datagram = conn
+            .max_datagram_size()
+            .ok_or_else(|| io::Error::other("the tunnel can only carry 0-byte packets, less than 1280"))?;
+        let max_packet = h3_max_packet_size(max_datagram, ctx)?;
         let local = Arc::new(Mutex::new(Vec::<IpPrefix>::new()));
         let routes = Arc::new(Mutex::new(Vec::<masque::IpRoute>::new()));
         let (down_tx, down) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -486,7 +494,16 @@ impl MasqueH2 {
         }));
 
         Ok(Self {
-            link: Link::H3 { conn, down, tasks, ctrl: Some(ctrl), send: Some(send), ctx },
+            link: Link::H3 {
+                conn,
+                down,
+                down_tx,
+                max_packet,
+                tasks,
+                ctrl: Some(ctrl),
+                send: Some(send),
+                ctx,
+            },
             local,
             routes,
         })
@@ -510,10 +527,17 @@ impl MasqueH2 {
                     .map_err(|e| io::Error::other(format!("masque/h2: datagram: {e}")))?;
                 up_tx.send(cap).map_err(|_| io::Error::other("masque/h2: tunnel closed"))
             }
-            Link::H3 { conn, ctx, .. } => {
+            Link::H3 { conn, ctx, down_tx, max_packet, .. } => {
                 // h3 DATAGRAM 载荷：`[quarter-stream-id varint][context id 0][IP 包]`。
                 let ip = masque::compose_ip_packet(packet)
                     .map_err(|e| io::Error::other(format!("masque/h3: datagram: {e}")))?;
+                // 官方 `composeDatagram`：超过 `MaxPacketSize` 时不发，改回 ICMP PTB 让本地栈降 MSS。
+                if ip.len() > *max_packet {
+                    if let Some(ptb) = crate::masque_fragment::packet_too_big(&ip, *max_packet) {
+                        let _ = down_tx.send(ptb);
+                    }
+                    return Ok(());
+                }
                 let mut payload = Vec::with_capacity(ip.len() + 9);
                 put_varint(&mut payload, *ctx);
                 payload.push(0);
@@ -1390,6 +1414,33 @@ fn h3_request_fields(
     fields
 }
 
+
+fn varint_len(v: u64) -> usize {
+    if v < 64 {
+        1
+    } else if v < 16384 {
+        2
+    } else if v < 1 << 30 {
+        4
+    } else {
+        8
+    }
+}
+
+/// 官方 h3：`MaxPacketSize = MaxDatagramPayloadSize - (quicvarint.Len(StreamID()/4) + 1)`，
+/// 建隧道时小于 1280 直接报 `the tunnel can only carry %d-byte packets, less than 1280`。
+fn h3_max_packet_size(max_datagram: usize, ctx: u64) -> io::Result<usize> {
+    let overhead = varint_len(ctx) + 1;
+    let n = max_datagram.saturating_sub(overhead);
+    if n < crate::masque::MIN_PACKET_SIZE {
+        return Err(io::Error::other(format!(
+            "the tunnel can only carry {n}-byte packets, less than {}",
+            crate::masque::MIN_PACKET_SIZE
+        )));
+    }
+    Ok(n)
+}
+
 const STREAM_TYPE_CONTROL: u64 = 0x0;
 const FRAME_DATA: u64 = 0x0;
 const FRAME_HEADERS: u64 = 0x1;
@@ -1563,6 +1614,21 @@ mod h3_client_tests {
         assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 41000, "回程目的端口应是我们");
         let body = &reply[28..];
         assert_eq!(body, b"echo:hi-out-h3");
+    }
+
+    #[test]
+    fn h3_max_packet_size_rule() {
+        // ctx=0 时开销 2 字节：quinn 的 1300 字节 DATAGRAM 能带 1298 字节 IP 包。
+        assert_eq!(h3_max_packet_size(1300, 0).unwrap(), 1298);
+        // ctx=1000 是 2 字节 varint，开销 3。
+        assert_eq!(h3_max_packet_size(1300, 1000).unwrap(), 1297);
+        // ctx=20000 需要 4 字节 varint + 1，开销 5。
+        assert_eq!(h3_max_packet_size(1300, 20000).unwrap(), 1295);
+        let err = h3_max_packet_size(1200, 0).unwrap_err().to_string();
+        assert!(err.contains("less than 1280"), "{err}");
+        // 刚过线：1282 - 2 = 1280 合法，1281 - 2 = 1279 拒绝。
+        assert_eq!(h3_max_packet_size(1282, 0).unwrap(), 1280);
+        assert!(h3_max_packet_size(1281, 0).is_err());
     }
 
     /// h3 请求头：三个必需伪头齐全，额外头全部小写（大写会被 quic-go 判 H3_MESSAGE_ERROR）。

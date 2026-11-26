@@ -428,8 +428,9 @@ impl Tunnel {
         // 本机中转：读 6 字节目标头 → 建 socket → 对拷
         let core2 = core.clone();
         let tx2 = tx.clone();
+        let next_port = Arc::new(AtomicU16::new(0));
+        let next_port3 = next_port.clone();
         tokio::spawn(async move {
-            let next_port = Arc::new(AtomicU16::new(0));
             loop {
                 let (mut real, _) = match l.accept().await {
                     Ok(v) => v,
@@ -476,19 +477,30 @@ impl Tunnel {
                             return;
                         }
                     };
-                    let lport = 40000 + (next_port.fetch_add(1, Ordering::Relaxed) % 20000);
-                    let (h, out) = {
+                    // 源端口必须每条连接都换：同一条隧道里复用同一 src port 会和上一条
+                    // 连接的 TIME_WAIT 撞车，第二次 CONNECT 直接被 RST（表现为 tcp Closed）。
+                    let mut lport = 40000 + (next_port.fetch_add(1, Ordering::Relaxed) % 20000);
+                    let mut h_opt = None;
+                    let mut out = Vec::new();
+                    for _ in 0..64 {
                         let mut c = core.lock().unwrap();
-                        let h = c.connect(dst, lport);
-                        if h.is_some() {
-                            c.poll();
+                        match c.connect(dst, lport) {
+                            Some(h) => {
+                                c.poll();
+                                h_opt = Some(h);
+                                out = c.drain_tx();
+                                break;
+                            }
+                            None => {
+                                out = c.drain_tx();
+                                lport = 40000 + (next_port.fetch_add(1, Ordering::Relaxed) % 20000);
+                            }
                         }
-                        (h, c.drain_tx())
-                    };
+                    }
                     for p in out {
                         let _ = tx.send(p);
                     }
-                    let Some(h) = h else {
+                    let Some(h) = h_opt else {
                         eprintln!("rxray: masque 出站无法建 socket: {dst}");
                         return;
                     };
@@ -526,7 +538,7 @@ impl Tunnel {
             relay,
             tx,
             udp: udp_sessions,
-            next_lport: Arc::new(AtomicU16::new(0)),
+            next_lport: next_port3,
             local_ip: local_octets,
             local_ip6: local6,
         }))
