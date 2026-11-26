@@ -803,8 +803,10 @@ fn validate_finalmask(mask_prefix: &str, fm: &config::FinalMaskSettings) -> Resu
             ));
         }
     }
-    if let Some(q) = fm.quic_params.as_ref() {
-        crate::quic_cc::plan(Some(q)).map_err(|e| format!("{mask_prefix} > infra/conf: {e}"))?;
+    if fm.quic_params.is_some() {
+        // 官方 `QuicParamsConfig.Build` 的全部校验（拥塞档 + 窗口/超时/流数边界）。
+        crate::quic_cc::validate(fm.quic_params.as_ref())
+            .map_err(|e| format!("{mask_prefix} > infra/conf: {e}"))?;
     }
     Ok(())
 }

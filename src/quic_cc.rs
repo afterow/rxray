@@ -103,6 +103,37 @@ pub fn plan(q: Option<&QuicParams>) -> Result<CcPlan, String> {
     }
 }
 
+/// 官方 `QuicParamsConfig.Build` 的**全部**配置期校验（`transport_finalmask.go:1218-1276`）：
+/// 先 `bbr profile`/带宽单位/下限、再 `congestion` 取值，最后是窗口/超时/流数边界。
+/// 错误文案逐字对齐，顺序也一致（多个字段同时非法时先报先出现的那条）。
+pub fn validate(q: Option<&QuicParams>) -> Result<(), String> {
+    plan(q)?;
+    let Some(q) = q else { return Ok(()) };
+    for (v, name) in [
+        (q.init_stream_receive_window.unwrap_or(0), "InitStreamReceiveWindow"),
+        (q.max_stream_receive_window.unwrap_or(0), "MaxStreamReceiveWindow"),
+        (q.init_conn_receive_window.unwrap_or(0), "InitConnectionReceiveWindow"),
+        (q.max_conn_receive_window.unwrap_or(0), "MaxConnectionReceiveWindow"),
+    ] {
+        if v > 0 && v < 16384 {
+            return Err(format!("{name} must be at least 16384"));
+        }
+    }
+    let idle = q.max_idle_timeout.unwrap_or(0);
+    if idle != 0 && !(4..=120).contains(&idle) {
+        return Err("MaxIdleTimeout must be between 4 and 120".to_string());
+    }
+    let ka = q.keep_alive_period.unwrap_or(0);
+    if ka != 0 && !(2..=60).contains(&ka) {
+        return Err("KeepAlivePeriod must be between 2 and 60".to_string());
+    }
+    let mis = q.max_incoming_streams.unwrap_or(0);
+    if mis != 0 && mis < 8 {
+        return Err("MaxIncomingStreams must be at least 8".to_string());
+    }
+    Ok(())
+}
+
 /// 官方 `dialer.go:206-216`：鉴权通过后拿服务端响应头 `Hysteria-CC-RX`（服务端
 /// `BrutalDown`，字节/秒）重建计划 —— 与配置期 `plan()` 的唯一差别是 `"" | "brutal"`
 /// 一档的带宽取 `min(local BrutalUp, 对端 down)`，而不是本地 `min(up, down)`。
@@ -464,6 +495,38 @@ mod tests {
         assert_eq!(
             plan_with_peer(Some(&q), 0).unwrap(),
             CcPlan::Brutal { rate: 3 * 1024 * 1024 / 8, disable_loss_compensation: false }
+        );
+    }
+
+    #[test]
+    fn validate_reports_official_bounds_in_order() {
+        // 窗口下限 16384（每项各一例，文案逐字对齐）
+        for (json, msg) in [
+            (r#"{"initStreamReceiveWindow":8192}"#, "InitStreamReceiveWindow must be at least 16384"),
+            (r#"{"maxStreamReceiveWindow":10000}"#, "MaxStreamReceiveWindow must be at least 16384"),
+            (r#"{"initConnectionReceiveWindow":8000}"#, "InitConnectionReceiveWindow must be at least 16384"),
+            (r#"{"maxConnectionReceiveWindow":16000}"#, "MaxConnectionReceiveWindow must be at least 16384"),
+            (r#"{"maxIdleTimeout":3}"#, "MaxIdleTimeout must be between 4 and 120"),
+            (r#"{"maxIdleTimeout":121}"#, "MaxIdleTimeout must be between 4 and 120"),
+            (r#"{"keepAlivePeriod":1}"#, "KeepAlivePeriod must be between 2 and 60"),
+            (r#"{"keepAlivePeriod":61}"#, "KeepAlivePeriod must be between 2 and 60"),
+            (r#"{"maxIncomingStreams":7}"#, "MaxIncomingStreams must be at least 8"),
+        ] {
+            let qq = q(json);
+            assert_eq!(validate(Some(&qq)).unwrap_err(), msg, "{json}");
+        }
+        // 边界值本身合法。
+        let ok = q(r#"{"initStreamReceiveWindow":16384,"maxStreamReceiveWindow":16384,"initConnectionReceiveWindow":16384,"maxConnectionReceiveWindow":16384,"maxIdleTimeout":4,"keepAlivePeriod":60,"maxIncomingStreams":8}"#);
+        assert!(validate(Some(&ok)).is_ok());
+        // 0 表示「用官方缺省」，不校验。
+        let zeros = q(r#"{"initStreamReceiveWindow":0,"maxIdleTimeout":0,"keepAlivePeriod":0,"maxIncomingStreams":0}"#);
+        assert!(validate(Some(&zeros)).is_ok());
+        assert!(validate(None).is_ok());
+        // 拥塞档的错误先报（与官方 Build 的顺序一致）。
+        let both = q(r#"{"congestion":"cubic","maxIdleTimeout":3}"#);
+        assert_eq!(
+            validate(Some(&both)).unwrap_err(),
+            "unknown congestion control: cubic, valid values: reno, bbr, brutal, force-brutal"
         );
     }
 }
