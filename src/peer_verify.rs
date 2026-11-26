@@ -52,6 +52,9 @@ pub struct TlsClientPolicy {
     pub vcn: Vec<String>,
     /// 用于「pin 到 CA 但没有 vcn」时需要校验的服务名。
     pub server_name: String,
+    /// 系统根证书池：pcs/vcn 都没配时按官方 `tlsConfig.GetTLSConfig()`（系统根）验链。
+    /// 只由 `with_system_roots*` 显式装填，默认 `None` 保持既有「不校验」路径不变。
+    pub system_roots: Option<RootCertStore>,
 }
 
 impl TlsClientPolicy {
@@ -95,11 +98,32 @@ impl TlsClientPolicy {
             .map(|s| s.to_string())
             .or_else(|| ts.server_name.clone())
             .unwrap_or_default();
-        Ok(Self { pcs, vcn, server_name })
+        Ok(Self { pcs, vcn, server_name, system_roots: None })
     }
 
+    /// 没有任何校验手段（pcs / vcn / 系统根都没有）。调用方据此决定是否装 verifier。
     pub fn is_empty(&self) -> bool {
-        self.pcs.is_empty() && self.vcn.is_empty()
+        self.pcs.is_empty() && self.vcn.is_empty() && self.system_roots.is_none()
+    }
+
+    /// 官方 `GetTLSConfig()` 的系统根路径：pcs/vcn 都缺失时用系统根验链 + SNI。
+    pub fn with_system_roots(server_name: &str) -> Self {
+        Self {
+            pcs: Vec::new(),
+            vcn: Vec::new(),
+            server_name: server_name.to_string(),
+            system_roots: Some(system_roots()),
+        }
+    }
+
+    /// 测试用：指定根证书池，不碰系统文件。
+    pub fn with_system_roots_from(server_name: &str, roots: RootCertStore) -> Self {
+        Self {
+            pcs: Vec::new(),
+            vcn: Vec::new(),
+            server_name: server_name.to_string(),
+            system_roots: Some(roots),
+        }
     }
 
     pub fn verifier(&self, provider: Arc<CryptoProvider>) -> Arc<dyn ServerCertVerifier> {
@@ -108,8 +132,33 @@ impl TlsClientPolicy {
             pcs: self.pcs.clone(),
             vcn: self.vcn.clone(),
             server_name: self.server_name.clone(),
+            system_roots: self.system_roots.clone(),
         })
     }
+}
+
+/// 官方 Go 在 Linux 上读 `SSL_CERT_FILE`，否则用发行版默认 CA bundle。
+/// 解析失败只返回空池（后续校验会报 `peer cert is invalid (against root CAs)`）。
+pub fn system_roots() -> RootCertStore {
+    let mut store = RootCertStore::empty();
+    let candidates: Vec<String> = match std::env::var("SSL_CERT_FILE") {
+        Ok(f) if !f.is_empty() => vec![f],
+        _ => vec![
+            "/etc/ssl/certs/ca-certificates.crt".to_string(),
+            "/etc/pki/tls/certs/ca-bundle.crt".to_string(),
+            "/etc/ssl/cert.pem".to_string(),
+        ],
+    };
+    for path in candidates {
+        let Ok(data) = std::fs::read(&path) else { continue };
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut std::io::Cursor::new(data)).flatten().collect();
+        if !certs.is_empty() {
+            let _ = store.add_parsable_certificates(certs);
+            break;
+        }
+    }
+    store
 }
 
 fn sha256_der(der: &CertificateDer<'_>) -> [u8; 32] {
@@ -123,6 +172,7 @@ struct PeerVerifier {
     pcs: Vec<[u8; 32]>,
     vcn: Vec<String>,
     server_name: String,
+    system_roots: Option<RootCertStore>,
 }
 
 impl std::fmt::Debug for PeerVerifier {
@@ -130,6 +180,7 @@ impl std::fmt::Debug for PeerVerifier {
         f.debug_struct("PeerVerifier")
             .field("pcs", &self.pcs.len())
             .field("vcn", &self.vcn)
+            .field("system_roots", &self.system_roots.is_some())
             .finish()
     }
 }
@@ -224,7 +275,28 @@ impl ServerCertVerifier for PeerVerifier {
             ));
         }
 
-        // 走到这里说明 pcs/vcn 都为空，调用方不该装这个 verifier。
+        if let Some(roots) = self.system_roots.clone() {
+            // 官方在 pcs/vcn 都为空时走系统根 + SNI 校验。
+            let name = if self.server_name.is_empty() {
+                server_name.to_owned()
+            } else if let Ok(n) = ServerName::try_from(self.server_name.as_str()) {
+                n
+            } else {
+                server_name.to_owned()
+            };
+            if let Some(v) = self.webpki(roots) {
+                if v.verify_server_cert(end_entity, intermediates, &name, ocsp_response, now)
+                    .is_ok()
+                {
+                    return Ok(ServerCertVerified::assertion());
+                }
+            }
+            return Err(TlsError::General(
+                "peer cert is invalid (against root CAs)".to_string(),
+            ));
+        }
+
+        // 走到这里说明 pcs/vcn/系统根都没有，调用方不该装这个 verifier。
         Ok(ServerCertVerified::assertion())
     }
 
@@ -318,5 +390,51 @@ mod tests {
         assert!(p.pcs.is_empty());
         assert!(!p.is_empty());
         assert_eq!(p.server_name, "hysteria");
+    }
+
+    /// 系统根验链：同一条 CA 签出的叶证书应放行；换成无关 CA 必须拒绝。
+    /// 用 rcgen 现造 CA + 叶证书，根池直接构造，不读系统文件。
+    #[test]
+    fn system_roots_verify_chain_and_reject_unknown_ca() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+        fn make_ca(cn: &str) -> (KeyPair, rcgen::Certificate) {
+            let key = KeyPair::generate().unwrap();
+            let mut p = CertificateParams::new(vec![]).unwrap();
+            p.distinguished_name.push(DnType::CommonName, cn);
+            p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let cert = p.self_signed(&key).unwrap();
+            (key, cert)
+        }
+        fn make_leaf(ca_key: &KeyPair, ca: &rcgen::Certificate, name: &str) -> rcgen::Certificate {
+            let key = KeyPair::generate().unwrap();
+            let mut p = CertificateParams::new(vec![name.to_string()]).unwrap();
+            p.distinguished_name.push(DnType::CommonName, name);
+            p.signed_by(&key, ca, ca_key).unwrap()
+        }
+
+        // 这里用 `_unchecked` 版本的 sig 参数说明见 rcgen 0.13：`signed_by(&key, issuer, issuer_key)`
+        let (ca_key, ca) = make_ca("rxray-test-ca");
+        let leaf = make_leaf(&ca_key, &ca, "localhost");
+        let (other_key, other) = make_ca("rxray-other-ca");
+        let other_leaf = make_leaf(&other_key, &other, "localhost");
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let pol = TlsClientPolicy::with_system_roots_from("localhost", roots);
+        let provider = rustls::crypto::ring::default_provider().into();
+        let v = pol.verifier(provider);
+        let dns = ServerName::try_from("localhost").unwrap();
+        let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_700_000_000));
+        assert!(
+            v.verify_server_cert(leaf.der(), &[], &dns, &[], now).is_ok(),
+            "system roots should trust the CA-signed leaf"
+        );
+        let err = v
+            .verify_server_cert(other_leaf.der(), &[], &dns, &[], now)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("peer cert is invalid (against root CAs)"),
+            "unexpected error: {err}"
+        );
     }
 }

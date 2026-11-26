@@ -90,13 +90,11 @@ impl SignalClient {
                 "realm: https 需要 tlsConfig 提供 pinnedPeerCertSha256 或 verifyPeerCertByName（rxray 未实现系统根校验，见 KNOWN-DIFF #40）",
             )
         })?;
-        let pol = crate::peer_verify::TlsClientPolicy::from_settings(ts, Some(&self.host))
+        let mut pol = crate::peer_verify::TlsClientPolicy::from_settings(ts, Some(&self.host))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // 官方 `GetTLSConfig()`：pcs/vcn 都不配时用系统根 + SNI 验链。
         if pol.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "realm: https 需要 tlsConfig 提供 pinnedPeerCertSha256 或 verifyPeerCertByName（rxray 未实现系统根校验，见 KNOWN-DIFF #40）",
-            ));
+            pol = crate::peer_verify::TlsClientPolicy::with_system_roots(&self.host);
         }
         Ok(pol)
     }
@@ -870,5 +868,79 @@ mod tests {
         };
         let v = c.register("r1", &[]).await.expect("h1 fallback register");
         assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
+    }
+
+    /// 官方 `GetTLSConfig()`：realm 的 https 在没配 pcs/vcn 时用**系统根**验链。
+    /// 这里直接验 TLS 层：CA 一致握手成功、换一条无关 CA 必须失败。
+    #[tokio::test]
+    async fn https_uses_system_roots_when_no_pin() {
+        use crate::tls_cert::ServerCert;
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa};
+        fn make_ca(cn: &str) -> (rcgen::KeyPair, rcgen::Certificate) {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut p = CertificateParams::new(vec![]).unwrap();
+            p.distinguished_name.push(DnType::CommonName, cn);
+            p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let cert = p.self_signed(&key).unwrap();
+            (key, cert)
+        }
+        let (ca_key, ca) = make_ca("rxray-realm-ca");
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&leaf_key, &ca, &ca_key)
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("rxray-realm-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crt = dir.join("leaf.crt");
+        let keyf = dir.join("leaf.key");
+        std::fs::write(&crt, leaf.pem()).unwrap();
+        std::fs::write(&keyf, leaf_key.serialize_pem()).unwrap();
+        let server_cert = ServerCert::load(crt.to_str().unwrap(), keyf.to_str().unwrap()).unwrap();
+
+        for (idx, trust_own_ca) in [true, false].into_iter().enumerate() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let auth = std::sync::Arc::new(crate::tls13_server::RealityServerParams {
+                private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
+                short_ids: vec![],
+                server_names: vec![],
+                dest: "127.0.0.1:1".into(),
+                max_time_diff_secs: 60,
+                cert: std::sync::Arc::new(crate::cert::RealityCert::generate().unwrap()),
+                tls_cert: Some(server_cert.clone()),
+                ws: None,
+                plain: false,
+                httpupgrade: false,
+                xhttp: false,
+                xhttp_h2: false,
+                grpc: None,
+                alpn: vec![],
+                tcp_masks: Vec::new(),
+            });
+            tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let _ = crate::tls13_server::accept(sock, auth.as_ref()).await;
+            });
+
+            let mut roots = rustls::RootCertStore::empty();
+            let trust = if trust_own_ca {
+                ca.der().clone()
+            } else {
+                let (_, other) = make_ca(&format!("rxray-other-{idx}"));
+                other.der().clone()
+            };
+            roots.add(trust).unwrap();
+            let pol = crate::peer_verify::TlsClientPolicy::with_system_roots_from("localhost", roots);
+            let sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let res = crate::tls13::connect_policy(sock, "localhost", None, &pol, vec![]).await;
+            if trust_own_ca {
+                res.expect("CA-signed leaf must pass system-root verification");
+            } else {
+                let err = res.err().expect("unknown CA must be rejected").to_string();
+                assert!(err.contains("peer cert is invalid (against root CAs)"), "{err}");
+            }
+        }
     }
 }
