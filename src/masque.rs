@@ -77,7 +77,7 @@ fn mask_prefix(ip: &[u8], bits: u8) -> Vec<u8> {
 }
 
 /// 前缀内最后一个地址（IPv4 广播地址判定用）。
-fn last_addr(ip: &[u8], bits: u8) -> Vec<u8> {
+pub(crate) fn last_addr(ip: &[u8], bits: u8) -> Vec<u8> {
     let mut out = ip.to_vec();
     for (i, b) in out.iter_mut().enumerate() {
         let keep = (bits as usize).saturating_sub(i * 8);
