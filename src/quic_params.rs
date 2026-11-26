@@ -1,0 +1,133 @@
+//! `finalmask.quicParams` 的接收窗口 / 空闲超时映射到 quinn `TransportConfig`。
+//!
+//! 官方（`transport/internet/hysteria/{dialer,hub}.go`）把 `quicParams` 直接塞进
+//! quic-go 的 `quic.Config`：
+//!
+//! - `InitialStreamReceiveWindow` 缺省 8 MiB、`MaxStreamReceiveWindow` 缺省 8 MiB；
+//! - `InitialConnectionReceiveWindow` 缺省 8 MiB × 5/2 = 20 MiB、`MaxConnectionReceiveWindow`
+//!   同名缺省；
+//! - `MaxIdleTimeout` 缺省 30s；`KeepAlivePeriod` 官方默认不设（注释掉了）。
+//!
+//! quic-go 的窗口是**自增长上限**（从 Initial 涨到 Max），quinn 的
+//! `stream_receive_window` / `receive_window` 是**固定值**、没有自动调谐。这里取
+//! 官方 `Max*`（默认值同样是 8 MiB / 20 MiB）作为固定值：等价于官方长连接
+//! 稳态下的上限，比取 Initial 更接近官方吞吐；代价是内存占用按上限预留，
+//! 且不会像 quic-go 那样在小流量时收缩。差异记在 KNOWN-DIFF #44。
+
+use std::time::Duration;
+
+use crate::config::QuicParams;
+
+/// 官方缺省值。
+pub const DEFAULT_STREAM_WINDOW: u64 = 8 << 20; // 8388608
+pub const DEFAULT_CONN_WINDOW: u64 = DEFAULT_STREAM_WINDOW * 5 / 2; // 20971520
+
+/// 一份解析好的窗口/超时参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicParamsResolved {
+    pub stream_window: u64,
+    pub conn_window: u64,
+    pub idle_timeout: Duration,
+    /// 官方默认不设 keep-alive（`dialer.go` 里那段被注释掉了）。
+    pub keep_alive: Option<Duration>,
+}
+
+impl Default for QuicParamsResolved {
+    fn default() -> Self {
+        Self {
+            stream_window: DEFAULT_STREAM_WINDOW,
+            conn_window: DEFAULT_CONN_WINDOW,
+            idle_timeout: Duration::from_secs(30),
+            keep_alive: None,
+        }
+    }
+}
+
+/// 把 `quicParams` 归一成具体数值（`0`/缺省按官方缺省处理）。
+pub fn resolve(q: Option<&QuicParams>) -> QuicParamsResolved {
+    let mut out = QuicParamsResolved::default();
+    if let Some(q) = q {
+        if let Some(v) = q.max_stream_receive_window.filter(|v| *v > 0) {
+            out.stream_window = v;
+        } else if let Some(v) = q.init_stream_receive_window.filter(|v| *v > 0) {
+            // 只给了 Initial：官方此时 Max 仍是缺省 8 MiB；取二者较大值更贴近上限语义。
+            out.stream_window = v.max(DEFAULT_STREAM_WINDOW);
+        }
+        if let Some(v) = q.max_conn_receive_window.filter(|v| *v > 0) {
+            out.conn_window = v;
+        } else if let Some(v) = q.init_conn_receive_window.filter(|v| *v > 0) {
+            out.conn_window = v.max(DEFAULT_CONN_WINDOW);
+        }
+        if let Some(secs) = q.max_idle_timeout.filter(|v| *v > 0) {
+            out.idle_timeout = Duration::from_secs(secs as u64);
+        }
+        if let Some(secs) = q.keep_alive_period.filter(|v| *v > 0) {
+            out.keep_alive = Some(Duration::from_secs(secs as u64));
+        }
+    }
+    out
+}
+
+/// 应用到 quinn 的 `TransportConfig`（窗口 + 空闲超时 + keep-alive）。
+pub fn apply(q: Option<&QuicParams>, tc: &mut quinn::TransportConfig) {
+    let r = resolve(q);
+    if let Ok(v) = quinn::VarInt::from_u64(r.stream_window) {
+        tc.stream_receive_window(v);
+    }
+    if let Ok(v) = quinn::VarInt::from_u64(r.conn_window) {
+        tc.receive_window(v);
+    }
+    if let Ok(t) = quinn::IdleTimeout::try_from(r.idle_timeout) {
+        tc.max_idle_timeout(Some(t));
+    }
+    if let Some(ka) = r.keep_alive {
+        tc.keep_alive_interval(Some(ka));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn q(json: &str) -> QuicParams {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn defaults_match_official() {
+        let r = resolve(None);
+        assert_eq!(r.stream_window, 8388608);
+        assert_eq!(r.conn_window, 20971520);
+        assert_eq!(r.idle_timeout, Duration::from_secs(30));
+        assert_eq!(r.keep_alive, None);
+    }
+
+    #[test]
+    fn max_wins_over_init() {
+        // 官方把 Initial/Max 分别塞进 quic.Config；quinn 只有一个固定值，取 Max。
+        let r = resolve(Some(&q(
+            r#"{"initStreamReceiveWindow": 1000000, "maxStreamReceiveWindow": 4000000,
+                "initConnectionReceiveWindow": 2000000, "maxConnectionReceiveWindow": 5000000,
+                "maxIdleTimeout": 12, "keepAlivePeriod": 7}"#,
+        )));
+        assert_eq!(r.stream_window, 4000000);
+        assert_eq!(r.conn_window, 5000000);
+        assert_eq!(r.idle_timeout, Duration::from_secs(12));
+        assert_eq!(r.keep_alive, Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn init_only_keeps_official_max_floor() {
+        // 只给 Initial 时，官方 Max 仍缺省 8 MiB / 20 MiB；取较大值。
+        let r = resolve(Some(&q(
+            r#"{"initStreamReceiveWindow": 1048576, "initConnectionReceiveWindow": 4194304}"#,
+        )));
+        assert_eq!(r.stream_window, DEFAULT_STREAM_WINDOW);
+        assert_eq!(r.conn_window, DEFAULT_CONN_WINDOW);
+        let r = resolve(Some(&q(
+            r#"{"initStreamReceiveWindow": 16777216, "initConnectionReceiveWindow": 33554432}"#,
+        )));
+        assert_eq!(r.stream_window, 16777216);
+        assert_eq!(r.conn_window, 33554432);
+    }
+}

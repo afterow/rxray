@@ -65,6 +65,7 @@ mod masque_h3;
 mod peer_verify;
 mod realm;
 mod quic_cc;
+mod quic_params;
 mod masque_out;
 mod masque_netstack;
 mod stats;
@@ -4042,6 +4043,7 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         })
         .unwrap_or_default();
     let cc = crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))?;
+    let quic_params = ss.finalmask.as_ref().and_then(|f| f.quic_params.clone());
     let udp_layers = ss
         .finalmask
         .as_ref()
@@ -4058,6 +4060,7 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         key_file,
         udp_layers,
         cc,
+        quic: quic_params,
     })
 }
 
@@ -4451,6 +4454,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                 .unwrap_or_default(),
             cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
                 .unwrap_or_default(),
+            quic: ss.finalmask.as_ref().and_then(|f| f.quic_params.clone()),
         });
         let users = Arc::new(users);
         let on_tcp = {
@@ -5188,6 +5192,7 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
             policy,
             cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("finalmask.quicParams: {e}")))?,
+            quic: ss.finalmask.as_ref().and_then(|f| f.quic_params.clone()),
             udp_hop: ss
                 .finalmask
                 .as_ref()

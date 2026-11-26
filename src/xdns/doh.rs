@@ -687,24 +687,10 @@ fn h3_transport_config(quic: &crate::config::QuicParams) -> quinn::TransportConf
     let mut tc = quinn::TransportConfig::default();
     let cc = h3_cc_plan(quic);
     tc.congestion_controller_factory(cc.factory());
-    if let Some(v) = quic.init_stream_receive_window.filter(|v| *v > 0) {
-        if let Ok(v) = VarInt::from_u64(v) {
-            tc.stream_receive_window(v);
-        }
-    }
-    if let Some(v) = quic.init_conn_receive_window.filter(|v| *v > 0) {
-        if let Ok(v) = VarInt::from_u64(v) {
-            tc.receive_window(v);
-        }
-    }
-    if let Some(secs) = quic.max_idle_timeout.filter(|v| *v > 0) {
-        if let Ok(t) = quinn::IdleTimeout::try_from(Duration::from_secs(secs as u64)) {
-            tc.max_idle_timeout(Some(t));
-        }
-    }
-    if let Some(secs) = quic.keep_alive_period.filter(|v| *v > 0) {
-        tc.keep_alive_interval(Some(Duration::from_secs(secs as u64)));
-    }
+    // 窗口/空闲超时/keep-alive 与 hysteria 共用同一套 `quicParams` 归一（官方
+    // DoH h3 也是把 `quicParams` 直接塞进 `quic.Config`）。quinn 的窗口是固定值，
+    // 取官方 `Max*` 作为上限近似，见 KNOWN-DIFF #44。
+    crate::quic_params::apply(Some(quic), &mut tc);
     if quic.disable_path_mtu_discovery.unwrap_or(false) {
         tc.mtu_discovery_config(None);
     }
@@ -1261,7 +1247,10 @@ mod tests {
         .unwrap();
         let tc = h3_transport_config(&quic);
         let dbg = format!("{tc:?}");
-        assert!(dbg.contains("stream_receive_window: 65536"), "{dbg}");
+        // quinn 只有固定窗口：取官方 `Max*`（131072 / 262144）作为上限近似，
+        // 见 `quic_params` 模块注释与 KNOWN-DIFF #44。
+        assert!(dbg.contains("stream_receive_window: 131072"), "{dbg}");
+        assert!(dbg.contains("receive_window: 262144"), "{dbg}");
         assert!(dbg.contains("keep_alive_interval: Some(5s)"), "{dbg}");
         assert!(dbg.contains("max_idle_timeout: Some(10000)"), "maxIdleTimeout 未落盘: {dbg}");
         assert!(dbg.contains("mtu_discovery_config: None"), "{dbg}");
