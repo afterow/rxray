@@ -1346,6 +1346,53 @@ mod proxy_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// HTTPS 上游（`insecure: true` 时跳过校验）：官方 `http.Transport` 走 TLS，rxray 用
+    /// `tls13::connect_insecure`。这里只验证 TLS 通道 + HTTP/1.1 往返（ALPN/h2 差异见 KNOWN-DIFF #45）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_forward_https_insecure() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let provider = rustls::crypto::ring::default_provider();
+        let srv = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert.cert.der().to_vec())],
+                    PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap(),
+                )
+                .unwrap(),
+        );
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (tcp, _) = l.accept().unwrap();
+            let conn = rustls::ServerConnection::new(srv).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 4096];
+            let n = tls.read(&mut buf).unwrap();
+            assert!(
+                String::from_utf8_lossy(&buf[..n]).starts_with("GET /x HTTP/1.1\r\n"),
+                "request line: {}",
+                String::from_utf8_lossy(&buf[..n])
+            );
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nsecure-body")
+                .unwrap();
+            tls.flush().ok();
+        });
+
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("proxy".into());
+        m.url = Some(format!("https://{addr}"));
+        m.insecure = Some(true);
+        m.rewrite_host = Some(true);
+        let r = masq_response_async(&m, &proxy_req("/x")).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"secure-body".to_vec());
+    }
+
     #[tokio::test]
     async fn proxy_unreachable_is_502() {
         let mut m = crate::config::Masquerade::default();
