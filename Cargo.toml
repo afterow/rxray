@@ -64,3 +64,8 @@ strip = "symbols"
 # 本地补丁：h3 0.0.8 的 ext::Protocol 是封闭枚举，没有 connect-ip，MASQUE CONNECT-IP 无法构造请求。
 # 只改 ext.rs 增加 CONNECT_IP 变体，其余保持上游实现。
 h3 = { path = "vendor/h3" }
+# 本地补丁：quinn / quinn-proto 都没开放「运行期切拥塞控制器」的 API（quic-go 有
+# `congestion.UseX`），hysteria 的 `Hysteria-CC-RX` 协商需要它。只加一个
+# `set_congestion_controller_factory` 透传方法，其余保持上游实现。
+quinn = { path = "vendor/quinn" }
+quinn-proto = { path = "vendor/quinn-proto" }
