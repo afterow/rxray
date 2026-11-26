@@ -1,0 +1,46 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "in",
+      "listen": "127.0.0.1",
+      "port": 24671,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "b2c3d4e5-6789-4abc-8def-0123456789ab"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "localhost",
+          "certificates": [
+            {
+              "certificateFile": "/home/user/rxray/testenv/certs/h3.crt",
+              "keyFile": "/home/user/rxray/testenv/certs/h3.key"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "protocol": "freedom",
+      "settings": {
+        "finalRules": [
+          {
+            "action": "allow",
+            "port": "8089"
+          }
+        ]
+      }
+    }
+  ]
+}

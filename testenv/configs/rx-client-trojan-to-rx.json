@@ -28,7 +28,7 @@
         "security": "tls",
         "tlsSettings": {
           "serverName": "localhost",
-          "allowInsecure": true
+          "pinnedPeerCertSha256": "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
         }
       }
     }
