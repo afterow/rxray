@@ -77,48 +77,102 @@ impl XdnsSettings {
     }
 }
 
-/// 解析 resolver 地址（官方 `Build` 里的 `url.Parse` + `JoinHostPort`）。
+/// 官方 `Build` 的 resolver 地址走 `url.Parse`（无 `://` 时先补 `udp://`），
+/// 再按 scheme 分派；这里连同 `net/url` 的报错文案一起复刻。
 fn parse_resolver_addr(raw: &str) -> Result<(ResolverKind, String), String> {
-    let (scheme, rest) = match raw.split_once("://") {
-        Some((s, r)) => (s.to_string(), r.to_string()),
-        None => ("udp".to_string(), raw.to_string()),
-    };
-    let kind = match scheme.as_str() {
+    let full = if raw.contains("://") { raw.to_string() } else { format!("udp://{raw}") };
+    let u = go_parse_url(&full)?;
+    let kind = match u.scheme.as_str() {
         "tcp" => ResolverKind::Tcp,
         "udp" => ResolverKind::Udp,
         "https" => ResolverKind::Https,
         _ => return Err("invalid protocol".to_string()),
     };
     if kind == ResolverKind::Https {
-        return Ok((kind, raw.to_string()));
+        // 官方 `addr = u.String()`：scheme 已被 url.Parse 归一成小写，其余原样。
+        let rest = &full[u.scheme.len()..];
+        return Ok((kind, format!("{}{}", u.scheme, rest)));
     }
-    // 取 authority 段（去掉 path/query）
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let (host, port) = if let Some(h) = authority.strip_prefix('[') {
-        // IPv6：[::1]:53
-        match h.split_once(']') {
-            Some((host, tail)) => {
-                let port = tail.strip_prefix(':').unwrap_or("");
-                (host.to_string(), port.to_string())
-            }
-            None => (authority.to_string(), String::new()),
-        }
-    } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) if !h.is_empty() => (h.to_string(), p.to_string()),
-            _ => (authority.to_string(), String::new()),
-        }
-    };
-    let port = if port.is_empty() { "53".to_string() } else { port };
-    if host.is_empty() {
-        return Err("invalid protocol".to_string());
-    }
-    let addr = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
+    let port = if u.port.is_empty() { "53".to_string() } else { u.port.clone() };
+    // `net.JoinHostPort`：IPv6 字面量补方括号；空 host 时是 `:53`（官方放行）。
+    let addr = if u.host.contains(':') { format!("[{}]:{port}", u.host) } else { format!("{}:{port}", u.host) };
     Ok((kind, addr))
+}
+
+/// Go `strconv.Quote` 的最小复刻，只覆盖 URL 里可能出现的可打印字符与控制字符。
+fn go_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+struct GoUrl {
+    scheme: String,
+    host: String,
+    port: String,
+}
+
+/// `net/url.Parse` 的最小复刻：scheme 小写、host/port 拆分，以及差分里真正会出现的那几类报错。
+fn go_parse_url(full: &str) -> Result<GoUrl, String> {
+    // 官方用 `url.Error.Error()`，URL 走 Go `%q` 风格引用（控制字符转义成 `\t` 等）。
+    let fail = |msg: String| Err(format!("parse {}: {msg}", go_quote(full)));
+    if full.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+        return fail("net/url: invalid control character in URL".to_string());
+    }
+    // 百分号转义：`%` 后必须跟两个十六进制位，报错时回显 `%` 起最多 3 个字符。
+    let bytes = full.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let ok = i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit();
+            if !ok {
+                let end = (i + 3).min(bytes.len());
+                return fail(format!("invalid URL escape \"{}\"", &full[i..end]));
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    let Some((scheme_raw, rest)) = full.split_once("://") else {
+        return fail("missing protocol scheme".to_string());
+    };
+    if scheme_raw.is_empty() {
+        return fail("missing protocol scheme".to_string());
+    }
+    let scheme = scheme_raw.to_ascii_lowercase();
+    // authority 段：到第一个 `/`、`?` 或 `#` 为止；`@` 前是 userinfo，丢弃。
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let (host, port) = if let Some(h) = hostport.strip_prefix('[') {
+        let Some((host, tail)) = h.split_once(']') else {
+            return fail("missing ']' in host".to_string());
+        };
+        (host.to_string(), tail.strip_prefix(':').unwrap_or("").to_string())
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.to_string()),
+            None => (hostport.to_string(), String::new()),
+        }
+    };
+    if let Some(c) = host.chars().find(|c| *c == ' ' || *c == '<' || *c == '>' || *c == '"') {
+        return fail(format!("invalid character \"{c}\" in host name"));
+    }
+    Ok(GoUrl { scheme, host, port })
 }
 
 /// 官方 `net.ParseDestination("tcp:"+Addr)` 的地址段语义：`host:port`，端口缺省 53，
@@ -211,7 +265,15 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
             let addrs = r.get("addrs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             for a in addrs {
                 let raw = a.as_str().unwrap_or("");
-                let (kind, addr) = parse_resolver_addr(raw).map_err(|e| format!("infra/conf: {e}"))?;
+                // `url.Parse` 错误是裸 `*url.Error`（官方链路里没有 `infra/conf:` 前缀），
+                // 只有 `errors.New("invalid protocol")` 才带包名。
+                let (kind, addr) = parse_resolver_addr(raw).map_err(|e| {
+                    if e == "invalid protocol" {
+                        format!("infra/conf: {e}")
+                    } else {
+                        e
+                    }
+                })?;
                 resolvers.push(ResolverCfg { kind, addr, worker, tls: None, quic: None });
             }
         }
@@ -275,6 +337,53 @@ mod tests {
         assert_eq!(s.resolvers[3].kind, ResolverKind::Https);
         assert_eq!(s.resolvers[3].addr, "https://dns.google/dns-query");
         assert_eq!(s.resolvers[3].worker, 32);
+    }
+
+    #[test]
+    fn resolver_urls_follow_go_net_url() {
+        // scheme 大小写：官方 `url.Parse` 会把 scheme 归一成小写，`HTTPS://` 合法。
+        let v = serde_json::json!({
+            "domains": [{"names": ["a.example.com"]}],
+            "resolvers": [{"addrs": ["HTTPS://Example.COM:8443/dns-query?x=1#f", "TCP://8.8.8.8"]}]
+        });
+        let s = from_settings(Some(&v)).unwrap();
+        assert_eq!(s.resolvers[0].kind, ResolverKind::Https);
+        assert_eq!(s.resolvers[0].addr, "https://Example.COM:8443/dns-query?x=1#f");
+        assert_eq!(s.resolvers[1].kind, ResolverKind::Tcp);
+        assert_eq!(s.resolvers[1].addr, "8.8.8.8:53");
+
+        // 空 host 官方放行（`JoinHostPort("", "53")` → `:53`）。
+        let empty = from_settings(Some(&serde_json::json!({
+            "domains": [{"names": ["a.example.com"]}],
+            "resolvers": [{"addrs": [""]}]
+        })))
+        .unwrap();
+        assert_eq!(empty.resolvers[0].addr, ":53");
+    }
+
+    #[test]
+    fn resolver_url_errors_match_go() {
+        let bad = |addr: &str| {
+            from_settings(Some(&serde_json::json!({
+                "domains": [{"names": ["a.example.com"]}],
+                "resolvers": [{"addrs": [addr]}]
+            })))
+            .unwrap_err()
+        };
+        // 都是 `url.Parse` 的裸 `*url.Error`，链路里没有 `infra/conf:` 前缀。
+        assert_eq!(bad("udp://%zz"), "parse \"udp://%zz\": invalid URL escape \"%zz\"");
+        assert_eq!(
+            bad("1.1.1.1 53"),
+            "parse \"udp://1.1.1.1 53\": invalid character \" \" in host name"
+        );
+        assert_eq!(bad("://1.1.1.1"), "parse \"://1.1.1.1\": missing protocol scheme");
+        assert_eq!(bad("[::1"), "parse \"udp://[::1\": missing ']' in host");
+        assert_eq!(
+            bad("1.1.1.1\t53"),
+            "parse \"udp://1.1.1.1\\t53\": net/url: invalid control character in URL"
+        );
+        // scheme 不合法仍是 Build 自己的 `invalid protocol`（带包名）。
+        assert_eq!(bad("FTP://1.1.1.1"), "infra/conf: invalid protocol");
     }
 
     #[test]
