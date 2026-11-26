@@ -3212,7 +3212,10 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         .iter()
         .filter(|i| matches!(i.protocol.as_str(), "socks" | "mixed"))
         .filter(|i| i.settings.as_ref().and_then(|s| s.udp).unwrap_or(false))
-        .map(|i| i.tag.clone().unwrap_or_else(|| i.protocol.clone()))
+        // tag 缺省值必须和监听器实际使用的 tag 一致（`for inb in &cfg.inbounds` 分支
+        // 里缺省是 `in`），否则「写了 `settings.udp: true` 却没给 tag」的配置会对
+        // UDP associate 回 0x07（官方按入站对象判断，不看 tag）。
+        .map(|i| i.tag.clone().unwrap_or_else(|| "in".to_string()))
         .collect();
     // 官方 `SenderConfig.Via`：出站级源地址。`origin` / `srcip` 需要入站上下文，
     // 本批先只支持 IP 与 `IP/前缀`（登记 KNOWN-DIFF #21）。
@@ -5461,6 +5464,7 @@ async fn handle_udp(
     vmess_security: Option<u8>,
     vmess_experiments: Option<String>,
     ss_server: Option<(String, SsMethod, String)>,
+    trojan_password: Option<String>,
     inbound_tag: &str,
     outbound_tag: &str,
 ) -> io::Result<()> {
@@ -5572,6 +5576,41 @@ async fn handle_udp(
                         tokio::spawn(async move {
                             while let Some(data) = rx.recv().await {
                                 if !cli.send(&host2, port, &data).await {
+                                    break;
+                                }
+                            }
+                        });
+                        udp::Client::from_tx(tx, local)
+                    } else if let Some(pw) = trojan_password.as_ref() {
+                        // trojan 的 UDP 走 `UDP ASSOCIATE`：一条 TCP 连接承载所有目标，
+                        // 每包自带地址（`src/trojan.rs` 的 write_packet/read_packet）。
+                        let mut st = open_transport(server, &ss, via).await?;
+                        trojan::write_request_udp(&mut st, pw, &host, port).await?;
+                        let (mut rd, mut wr) = tokio::io::split(st);
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        let s2 = socket.clone();
+                        let hdr2 = reply_hdr.clone();
+                        let peer2 = peer;
+                        let itag = inbound_tag.to_string();
+                        let otag = outbound_tag.to_string();
+                        tokio::spawn(async move {
+                            loop {
+                                match trojan::read_packet(&mut rd).await {
+                                    Ok((_h, _p, payload)) => {
+                                        crate::stats::add_inbound(&itag, 0, payload.len() as u64);
+                                        crate::stats::add_outbound(&otag, 0, payload.len() as u64);
+                                        let mut out = hdr2.clone();
+                                        out.extend_from_slice(&payload);
+                                        let _ = s2.send_to(&out, peer2).await;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        });
+                        let host2 = host.clone();
+                        tokio::spawn(async move {
+                            while let Some(data) = rx.recv().await {
+                                if trojan::write_packet(&mut wr, &host2, port, &data).await.is_err() {
                                     break;
                                 }
                             }
@@ -5823,13 +5862,37 @@ async fn open_udp_outbound(
             }
         }
     }
-    // trojan 出站的 UDP（官方 `trojan` 的 UDP ASSOCIATE）尚未实现：宁可不发，也不按
-    // vless 协议误发（KNOWN-DIFF #15 的注记）。
-    if p.trojan_password.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "trojan udp outbound not implemented",
-        ));
+    // trojan 出站的 UDP：官方 `trojan.Client` 用 `UDP ASSOCIATE`（命令 0x03）在**同一条**
+    // TCP 连接上收发，每包自带目标地址（`addr|port|len|CRLF|payload`），见 `src/trojan.rs`。
+    if let Some(password) = p.trojan_password.clone() {
+        let chosen = p.pick();
+        let ss = p.ss.clone().unwrap_or_default();
+        let mut stream = open_transport(&chosen.server, &ss, via).await?;
+        trojan::write_request_udp(&mut stream, &password, host, port).await?;
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            loop {
+                match trojan::read_packet(&mut rd).await {
+                    Ok((_h, _p, payload)) => {
+                        if tx_out.send(payload).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let host_tx = host.to_string();
+        tokio::spawn(async move {
+            while let Some(data) = rx.recv().await {
+                if trojan::write_packet(&mut wr, &host_tx, port, &data).await.is_err() {
+                    break;
+                }
+            }
+        });
+        return Ok(OutUdp { tx, rx: rx_out });
     }
     let chosen = p.pick();
     if let Some(security) = p.vmess_security {
@@ -6339,6 +6402,7 @@ impl Ctx {
                             p.vmess_security,
                             p.vmess_experiments.clone(),
                             p.ss_server.clone(),
+                            p.trojan_password.clone(),
                             &inbound_tag,
                             &p.tag,
                         )
