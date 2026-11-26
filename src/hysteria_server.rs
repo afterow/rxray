@@ -80,7 +80,7 @@ fn masq_response(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
 fn masq_response_req(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
     let path = req.path.as_str();
     match m.kind.as_deref().unwrap_or("") {
-        "" | "404" => MasqResponse { status: 404, headers: vec![], body: b"404 page not found\n".to_vec() },
+        "" | "404" => not_found_response(),
         "string" => MasqResponse {
             status: m.status_code.map(|s| s as u16).unwrap_or(200),
             headers: m
@@ -92,13 +92,13 @@ fn masq_response_req(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqRespon
         },
         "file" => masq_file(m, req),
         // `proxy` 需要 I/O，交给 `masq_response_async`；同步路径只在单测里出现。
-        "proxy" => MasqResponse { status: 502, headers: vec![], body: b"502 Bad Gateway\n".to_vec() },
+        "proxy" => MasqResponse { status: 502, headers: vec![], body: Vec::new() },
         other => {
             crate::log_line(
                 crate::LogLevel::Warning,
                 &format!("hysteria masquerade: unknown type {other:?} (returning 404)"),
             );
-            MasqResponse { status: 404, headers: vec![], body: b"404 page not found\n".to_vec() }
+            not_found_response()
         }
     }
 }
@@ -117,11 +117,7 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
         Some(q) if !q.is_empty() => format!("{loc}?{q}"),
         _ => loc,
     };
-    let not_found = || MasqResponse {
-        status: 404,
-        headers: vec![],
-        body: b"404 page not found\n".to_vec(),
-    };
+    let not_found = not_found_response;
     let dir = m.dir.clone().unwrap_or_default();
     if dir.is_empty() {
         return not_found();
@@ -655,6 +651,19 @@ fn base64_std(b: &[u8]) -> String {
     out
 }
 
+/// 官方 `http.NotFound` 的响应：`http.Error` 会带 `Content-Type: text/plain; charset=utf-8`
+/// 与 `X-Content-Type-Options: nosniff`。
+fn not_found_response() -> MasqResponse {
+    MasqResponse {
+        status: 404,
+        headers: vec![
+            ("content-type".into(), "text/plain; charset=utf-8".into()),
+            ("x-content-type-options".into(), "nosniff".into()),
+        ],
+        body: b"404 page not found\n".to_vec(),
+    }
+}
+
 fn content_type(p: &std::path::Path) -> &'static str {
     match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
         "html" | "htm" => "text/html; charset=utf-8",
@@ -960,7 +969,7 @@ async fn h2_forward(
 ) -> MasqResponse {
     let bad = |msg: &str| {
         crate::log_line(crate::LogLevel::Warning, &format!("hysteria masquerade proxy: {msg}"));
-        MasqResponse { status: 502, headers: vec![], body: b"502 Bad Gateway\n".to_vec() }
+        MasqResponse { status: 502, headers: vec![], body: Vec::new() }
     };
     let h2 = match crate::http2::H2Conn::handshake(conn).await {
         Ok(c) => c,
@@ -986,7 +995,7 @@ async fn proxy_forward_impl(
 ) -> MasqResponse {
     let bad = |msg: &str| {
         crate::log_line(crate::LogLevel::Warning, &format!("hysteria masquerade proxy: {msg}"));
-        MasqResponse { status: 502, headers: vec![], body: b"502 Bad Gateway\n".to_vec() }
+        MasqResponse { status: 502, headers: vec![], body: Vec::new() }
     };
     let Some(url) = m.url.as_deref().filter(|u| !u.is_empty()) else {
         return bad("missing url");
@@ -2409,6 +2418,8 @@ mod tests {
         let r = masq_response(&Masquerade::default(), "/");
         assert_eq!(r.status, 404);
         assert_eq!(r.body, b"404 page not found\n".to_vec());
+        assert!(r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "text/plain; charset=utf-8"), "{:?}", r.headers);
+        assert!(r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-content-type-options") && v == "nosniff"), "{:?}", r.headers);
         let r = masq_response(&masq("404"), "/x");
         assert_eq!(r.status, 404);
     }
@@ -2666,7 +2677,11 @@ mod tests {
     fn masq_proxy_is_explicit_502() {
         let mut m = masq("proxy");
         m.url = Some("http://127.0.0.1:1".into());
-        assert_eq!(masq_response(&m, "/").status, 502);
+        let r = masq_response(&m, "/");
+        assert_eq!(r.status, 502);
+        // 官方 `ErrorHandler` 只 `WriteHeader(502)`：没有 body，也没有自定义头。
+        assert!(r.body.is_empty(), "502 不应带 body：{:?}", r.body);
+        assert!(r.headers.is_empty(), "502 不应带头：{:?}", r.headers);
     }
 
     #[test]
@@ -3670,7 +3685,11 @@ mod e2e_tests {
         let mut miss = crate::config::Masquerade::default();
         miss.kind = Some("file".into());
         miss.dir = Some(dir.to_string_lossy().to_string());
-        let (status3, _) = boot_and_http3_get(miss, "/nope.txt").await;
+        let (status3, headers3, body3) = boot_and_http3_req(miss, "/nope.txt", Vec::new()).await;
+        // 官方 `http.NotFound` 的 404 头：text/plain + nosniff（over H3 也要带）。
+        assert!(headers3.iter().any(|(k, v)| k == "x-content-type-options" && v == "nosniff"), "{headers3:?}");
+        assert!(headers3.iter().any(|(k, v)| k == "content-type" && v == "text/plain; charset=utf-8"), "{headers3:?}");
+        assert_eq!(body3, b"404 page not found\n".to_vec());
         assert_eq!(status3, "404");
 
         std::fs::remove_dir_all(&dir).ok();
