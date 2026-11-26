@@ -2967,48 +2967,39 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         finalrule::install(finalrule::RuleSet::from_config(&rules), block_private);
     }
 
-    // 代理入站（vless/vmess/trojan）跑在独立任务里，最后要和其它入站一起 await，
-    // 否则 `run()` 提前返回会让整个进程退出。
-    let mut server_task: Option<tokio::task::JoinHandle<()>> = None;
-    if cfg.vless_inbound().is_some() || cfg.trojan_inbound().is_some() || cfg.vmess_inbound().is_some() {
-        // 官方会起全部入站；rxray 的代理入站（vless/vmess/trojan）由 `run_server` 单独服务，
-        // 它内部是 accept 死循环，因此放进独立任务，让下面的循环继续绑定其它入站。
-        let served = if cfg.trojan_inbound().is_some() {
-            "trojan"
-        } else if cfg.vmess_inbound().is_some() {
-            "vmess"
-        } else {
-            "vless"
-        };
+    // 代理入站（vless/vmess/trojan）各自跑在独立任务里，最后要和其它入站一起 await，
+    // 否则 `run()` 提前返回会让整个进程退出。官方是一个 config 起全部入站，这里同样
+    // 按「一个代理入站一个任务」拆开，vless + vmess + trojan 可以同时监听。
+    let mut server_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let proxy_inbounds: Vec<crate::config::Inbound> = cfg
+        .inbounds
+        .iter()
+        .filter(|i| matches!(i.protocol.as_str(), "vless" | "vmess" | "trojan"))
+        .cloned()
+        .collect();
+    if !proxy_inbounds.is_empty() {
         for i in &cfg.inbounds {
             if !matches!(i.protocol.as_str(), "vless" | "vmess" | "trojan") {
                 log_line(
                     LogLevel::Warning,
                     &format!(
-                        "inbound {} ({}) starts alongside the {} proxy inbound",
+                        "inbound {} ({}) starts alongside the proxy inbound(s)",
                         i.tag.clone().unwrap_or_else(|| "in".into()),
-                        i.protocol,
-                        served
-                    ),
-                );
-            } else if i.protocol != served {
-                log_line(
-                    LogLevel::Warning,
-                    &format!(
-                        "inbound {} ({}) is not started: this config runs the {} proxy inbound only",
-                        i.tag.clone().unwrap_or_else(|| "in".into()),
-                        i.protocol,
-                        served
+                        i.protocol
                     ),
                 );
             }
         }
-        let server_cfg = cfg.clone();
-        server_task = Some(tokio::spawn(async move {
-            if let Err(e) = run_server(&server_cfg).await {
-                eprintln!("rxray: server: {e}");
-            }
-        }));
+        for pi in proxy_inbounds {
+            // `run_server` 只服务 config 里第一个代理入站，所以按入站拆出子 config。
+            let mut sub = cfg.clone();
+            sub.inbounds = vec![pi.clone()];
+            server_tasks.push(tokio::spawn(async move {
+                if let Err(e) = run_server(&sub).await {
+                    eprintln!("rxray: server: {e}");
+                }
+            }));
+        }
     }
 
     // Client side: socks and http inbounds are both served below; only their
@@ -3881,7 +3872,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
     for t in tasks {
         let _ = t.await;
     }
-    if let Some(t) = server_task {
+    for t in server_tasks {
         let _ = t.await;
     }
     if !had_tasks {
@@ -4725,7 +4716,11 @@ transport/internet: failed to listen on address: {addr} > {inner}",
     let listener = TcpListener::bind(&listen)
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
-    println!("rxray: vless+reality listening on {listen}, fallback dest {dest}");
+    let kind_label = match kind {
+        ProxyKind::Vless => "vless",
+        ProxyKind::Vmess => "vmess",
+    };
+    println!("rxray: {kind_label}+reality listening on {listen}, fallback dest {dest}");
     let local = listener.local_addr().ok();
     let accept_proxy = inbound
         .stream_settings
