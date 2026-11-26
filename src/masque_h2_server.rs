@@ -147,6 +147,24 @@ impl MasquePool {
             .map(|a| [a.server[0], a.server[1], a.server[2], a.server[3]])
     }
 
+    /// 这条隧道自己的地址集合：每个配置前缀各分配一个（与官方 `t.addrs` 对齐）。
+    pub fn tunnel_addrs(&self) -> Vec<Vec<u8>> {
+        let has_v4 = self.addrs.iter().any(|a| a.prefix.is_v4());
+        let has_v6 = self.addrs.iter().any(|a| !a.prefix.is_v4());
+        let mut out = Vec::new();
+        if has_v4 {
+            if let Some(ip) = self.alloc(true) {
+                out.push(ip);
+            }
+        }
+        if has_v6 {
+            if let Some(ip) = self.alloc(false) {
+                out.push(ip);
+            }
+        }
+        out
+    }
+
     /// 分配一个与 `want_v4` 同族的可用主机地址；跳过网络地址与 server 自身地址。
     pub fn alloc(&self, want_v4: bool) -> Option<Vec<u8>> {
         let mut cursors = match self.cursors.lock() {
@@ -366,6 +384,29 @@ async fn handle_stream(
         let _ = send.send_data(Bytes::new(), true);
     });
 
+    // 官方 `proxy/masque/server.go`：隧道建立后先 `AssignAddresses(t.addrs)`、再
+    // `AdvertiseRoute(fullRoutes(t.addrs))`——即把这条隧道自己的地址发一遍，
+    // 路由通告是整段 IPv4/IPv6 全范围（不是池前缀）。
+    let tunnel_addrs = pool.tunnel_addrs();
+    {
+        let assigned: Vec<AssignedAddress> = tunnel_addrs
+            .iter()
+            .filter_map(|ip| {
+                let bits = if ip.len() == 4 { 32 } else { 128 };
+                IpPrefix::new(ip.clone(), bits).ok().map(|prefix| AssignedAddress { request_id: 0, prefix })
+            })
+            .collect();
+        if down_tx.send(masque::encode_address_assign(&assigned)).is_err() {
+            return Ok(());
+        }
+        if down_tx
+            .send(masque::encode_route_advertisement(&full_routes(&tunnel_addrs)))
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
+
     // TCP 走 smoltcp 用户态栈（AnyIP 透明代理）；回包同样经 down_tx 写回。
     let mtu = settings.mtu;
     let stack = pool.server_ipv4().map(|ip| {
@@ -412,12 +453,8 @@ async fn handle_stream(
             buf.drain(..used);
             match type_id {
                 masque::CAPSULE_ADDRESS_REQUEST => {
-                    let assigned = assign_addresses(&payload, &pool);
+                    let assigned = assign_addresses(&payload, &tunnel_addrs);
                     let cap = masque::encode_address_assign(&assigned);
-                    if down_tx.send(cap).is_err() {
-                        return Ok(());
-                    }
-                    let cap = masque::encode_route_advertisement(&pool_routes(&pool));
                     if down_tx.send(cap).is_err() {
                         return Ok(());
                     }
@@ -584,7 +621,10 @@ async fn forward_ipv6_udp(
 
 
 /// `ADDRESS_REQUEST` 载荷 → `ADDRESS_ASSIGN` 条目：按请求里的族分配主机地址。
-fn assign_addresses(payload: &[u8], pool: &MasquePool) -> Vec<AssignedAddress> {
+/// 处理客户端的 `ADDRESS_REQUEST`：官方 `serveAddressRequests` 用这条隧道自己的地址
+/// 逐条应答——请求的族有未用地址就分配，没有就回「拒绝前缀」（`0.0.0.0/32` / `::/128`），
+/// 剩下的隧道地址作为 `additional`（requestID=0）一起下发。
+fn assign_addresses(payload: &[u8], tunnel_addrs: &[Vec<u8>]) -> Vec<AssignedAddress> {
     let reqs = match masque::parse_address_request(payload) {
         Ok(r) => r,
         Err(e) => {
@@ -592,24 +632,72 @@ fn assign_addresses(payload: &[u8], pool: &MasquePool) -> Vec<AssignedAddress> {
             return Vec::new();
         }
     };
+    let mut used = vec![false; tunnel_addrs.len()];
     let mut out = Vec::new();
     for (request_id, wanted) in reqs {
-        // 请求里是 `0.0.0.0/32` / `::/128` 这类裸族标记，按族分配。
         let want_v4 = wanted.is_v4();
-        match pool.alloc(want_v4) {
+        let mut chosen = None;
+        for (i, ip) in tunnel_addrs.iter().enumerate() {
+            if used[i] || ip.len() != wanted.ip.len() {
+                continue;
+            }
+            used[i] = true;
+            chosen = Some(ip.clone());
+            break;
+        }
+        let prefix = match chosen {
             Some(ip) => {
                 let bits = if want_v4 { 32 } else { 128 };
-                if let Ok(prefix) = IpPrefix::new(ip, bits) {
-                    out.push(AssignedAddress { request_id, prefix });
-                }
+                IpPrefix::new(ip, bits).unwrap_or_else(|_| rejected_prefix(want_v4))
             }
-            None => eprintln!("rxray: masque pool exhausted for v4={want_v4}"),
+            None => rejected_prefix(want_v4),
+        };
+        out.push(AssignedAddress { request_id, prefix });
+    }
+    for (i, ip) in tunnel_addrs.iter().enumerate() {
+        if used[i] {
+            continue;
+        }
+        let bits = if ip.len() == 4 { 32 } else { 128 };
+        if let Ok(prefix) = IpPrefix::new(ip.clone(), bits) {
+            out.push(AssignedAddress { request_id: 0, prefix });
         }
     }
     out
 }
 
+/// 官方 `rejectedIPv4Prefix` / `rejectedIPv6Prefix`。
+fn rejected_prefix(v4: bool) -> IpPrefix {
+    if v4 {
+        IpPrefix::new(vec![0, 0, 0, 0], 32).unwrap()
+    } else {
+        IpPrefix::new(vec![0; 16], 128).unwrap()
+    }
+}
+
+/// 官方 `fullRoutes`：有 v4 地址就通告 0.0.0.0/0（起止写成全 0 与全 1），v6 同理。
+fn full_routes(addrs: &[Vec<u8>]) -> Vec<IpRoute> {
+    let mut routes = Vec::new();
+    if addrs.iter().any(|a| a.len() == 4) {
+        routes.push(IpRoute {
+            start: vec![0, 0, 0, 0],
+            end: vec![255, 255, 255, 255],
+            ip_protocol: 0,
+        });
+    }
+    if addrs.iter().any(|a| a.len() == 16) {
+        routes.push(IpRoute {
+            start: vec![0; 16],
+            end: vec![255; 16],
+            ip_protocol: 0,
+        });
+    }
+    routes
+}
+
 /// 下发的路由通告：每个池前缀一条，`ipProtocol` 0 表示全部协议。
+/// 运行期已改用官方的 `full_routes`（全地址空间），此函数仅供单测对照旧行为。
+#[allow(dead_code)]
 fn pool_routes(pool: &MasquePool) -> Vec<IpRoute> {
     pool.addrs
         .iter()
@@ -745,6 +833,65 @@ mod tests {
         assert!(p.alloc(true).is_none(), "前缀耗尽后不应越界分配");
     }
 
+    fn request_payload(reqs: &[(u64, Vec<u8>, u8)]) -> Vec<u8> {
+        let list: Vec<(u64, IpPrefix)> = reqs
+            .iter()
+            .map(|(id, ip, bits)| (*id, IpPrefix::new(ip.clone(), *bits).unwrap()))
+            .collect();
+        let cap = masque::encode_address_request(&list);
+        masque::parse_capsules(&cap).unwrap()[0].payload.clone()
+    }
+
+    #[test]
+    fn address_request_answers_with_tunnel_addrs() {
+        let tunnel = vec![vec![10, 0, 0, 2], {
+            let mut v6 = vec![0u8; 16];
+            v6[0] = 0x20;
+            v6[1] = 0x01;
+            v6[3] = 0xb8;
+            v6[15] = 2;
+            v6
+        }];
+        let payload = request_payload(&[(1, vec![0, 0, 0, 0], 32), (2, vec![0; 16], 128)]);
+        let out = assign_addresses(&payload, &tunnel);
+        assert_eq!(out.len(), 2, "add: {out:?}");
+        assert_eq!(out[0].request_id, 1);
+        assert_eq!(out[0].prefix.ip, vec![10, 0, 0, 2]);
+        assert_eq!(out[0].prefix.bits, 32);
+        assert_eq!(out[1].request_id, 2);
+        assert_eq!(out[1].prefix.bits, 128);
+        // 两个地址都被请求走了，不应再有 additional。
+        assert!(out.iter().all(|a| a.request_id != 0));
+    }
+
+    #[test]
+    fn address_request_rejects_unavailable_family() {
+        let tunnel = vec![vec![10, 0, 0, 2]];
+        // 只请求 IPv6，但这条隧道没有 v6 地址：官方回「拒绝前缀」::/128，
+        // 并把没被请求走的 v4 地址作为 additional（requestID=0）下发。
+        let payload = request_payload(&[(7, vec![0; 16], 128)]);
+        let out = assign_addresses(&payload, &tunnel);
+        assert_eq!(out.len(), 2, "add: {out:?}");
+        assert_eq!(out[0].request_id, 7);
+        assert_eq!(out[0].prefix.bits, 128);
+        assert!(out[0].prefix.ip.iter().all(|b| *b == 0));
+        assert_eq!(out[1].request_id, 0);
+        assert_eq!(out[1].prefix.ip, vec![10, 0, 0, 2]);
+    }
+
+    #[test]
+    fn full_routes_cover_whole_family() {
+        let v4 = full_routes(&[vec![10, 0, 0, 2]]);
+        assert_eq!(v4.len(), 1);
+        assert_eq!(v4[0].start, vec![0, 0, 0, 0]);
+        assert_eq!(v4[0].end, vec![255, 255, 255, 255]);
+        assert_eq!(v4[0].ip_protocol, 0);
+        let both = full_routes(&[vec![10, 0, 0, 2], vec![0; 16][..].to_vec()]);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[1].start, vec![0; 16]);
+        assert_eq!(both[1].end, vec![255; 16]);
+        assert!(full_routes(&[]).is_empty());
+    }
     #[test]
     fn route_covers_whole_prefix() {
         let p = pool_v4();
@@ -768,13 +915,10 @@ mod tests {
                 server: vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
             },
         ]);
-        let reqs = masque::default_address_requests();
-        let payload: Vec<u8> = {
-            // 直接复用编码器，再取 payload 段
-            let cap = masque::encode_address_request(&reqs);
-            cap[2..].to_vec()
-        };
-        let assigned = assign_addresses(&payload, &pool);
+        let tunnel = pool.tunnel_addrs();
+        assert_eq!(tunnel.len(), 2, "每个配置前缀都要分到一个隧道地址");
+        let payload = request_payload(&[(1, vec![0, 0, 0, 0], 32), (2, vec![0; 16], 128)]);
+        let assigned = assign_addresses(&payload, &tunnel);
         assert_eq!(assigned.len(), 2);
         assert!(assigned[0].prefix.is_v4());
         assert!(!assigned[1].prefix.is_v4());
@@ -1133,4 +1277,5 @@ mod icmp_tests {
         o6[40] = 1;
         assert!(build_icmp_echo_reply_v6(&o6).is_none());
     }
+
 }
