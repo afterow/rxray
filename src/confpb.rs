@@ -3217,7 +3217,7 @@ const FINGERPRINTS: &[&str] = &[
     "hellochrome_120_pq",
 ];
 
-fn known_fingerprint(name: &str) -> bool {
+pub(crate) fn known_fingerprint(name: &str) -> bool {
     FINGERPRINTS.contains(&name)
 }
 
