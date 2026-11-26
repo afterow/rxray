@@ -97,17 +97,39 @@ def probe():
     except Exception as e:
         return f"err {e}"
 
-def run(label, cli_mask_, srv_mask_=None):
+def h3_conns():
+    f = os.path.join(WORK, "h3_conns")
+    try:
+        return int(open(f).read().strip() or 0)
+    except Exception:
+        return 0
+
+def CASE15(label, mask):
+    """h3 空闲回收：`RXRAY_DOH_IDLE_MS=300`，mock 数 QUIC 连接，探针 3 次 ping 跨空闲点 → 必须重拨。"""
+    def check(r):
+        n = h3_conns()
+        return r if (r == "ok" and n >= 2) else f"{r} conns={n}"
+    return run(label, mask, env_extra={"RXRAY_DOH_IDLE_MS": "300"}, check=check)
+
+def run(label, cli_mask_, srv_mask_=None, env_extra=None, check=None, probes=1, gap=0.6):
     cs, cc = os.path.join(WORK, "doh_srv.json"), os.path.join(WORK, "doh_cli.json")
     json.dump(srv_cfg(srv_mask_ or srv_mask()), open(cs, "w"))
     json.dump(cli_cfg(cli_mask_), open(cc, "w"))
     f1 = open(os.path.join(WORK, "o_srv.log"), "w"); f2 = open(os.path.join(WORK, "o_cli.log"), "w")
     ps = subprocess.Popen([RXRAY, "run", "-c", cs], env=ENV, stdout=f1, stderr=subprocess.STDOUT, text=True)
     time.sleep(1.4)
-    pc = subprocess.Popen([RXRAY, "run", "-c", cc], env=ENV, stdout=f2, stderr=subprocess.STDOUT, text=True)
+    pc = subprocess.Popen([RXRAY, "run", "-c", cc], env=dict(ENV, **(env_extra or {})), stdout=f2, stderr=subprocess.STDOUT, text=True)
     ready = wait_port(PORT_SOCKS)
     time.sleep(0.8)
     res = probe()
+    for _ in range(probes - 1):
+        time.sleep(gap)
+        r2 = probe()
+        if r2 != "ok":
+            res = r2
+            break
+    if check:
+        res = check(res)
     ps.terminate(); pc.terminate()
     try: ps.wait(timeout=3); pc.wait(timeout=3)
     except Exception: ps.kill(); pc.kill()
@@ -126,7 +148,7 @@ if __name__ == "__main__":
         "2": ("doh worker=2 + multi-domain", lambda: cli_mask(("a.example.com", "b.example.com"), worker=2)),
         "3": ("doh extraPoll=2", lambda: cli_mask(extra={"extraPoll": 2})),
         "4": ("doh 无 tlsConfig（负例）", lambda: cli_mask(tls=False)),
-        "5": ("doh nextProtocol=[h3]（本环境无 h3 服务端，预期失败但不拒绝）", lambda: cli_mask(nextproto=["h3"])),
+        "5": ("doh nextProtocol=[h3]（8446 无服务端时的负例）", lambda: cli_mask(nextproto=["h3"])),
         "10": ("doh h1.1-only mock（回落）", lambda: cli_mask(url="https://localhost:8444/dns-query")),
         "11": ("doh h1.1-only mock worker=4", lambda: cli_mask(worker=4, url="https://localhost:8444/dns-query")),
         "7": ("doh worker=8 + multi-domain", lambda: cli_mask(("a.example.com", "b.example.com"), worker=8)),
@@ -138,7 +160,7 @@ if __name__ == "__main__":
         "6": ("doh url=ftp://（非 http/https，负例）", lambda: cli_mask(url="ftp://localhost:8443/dns-query")),
     }
     results = []
-    for k, (label, fn) in cases.items():
+    for k, entry in cases.items():
         if only and k != only: continue
-        results.append(run(f"{k}. {label}", fn()))
+        results.append(run(f"{k}. {entry[0]}", entry[1]()))
     print("SUMMARY:", results)

@@ -56,6 +56,17 @@ impl DohResolver {
         quic: Option<&serde_json::Value>,
         worker: i32,
     ) -> io::Result<Self> {
+        Self::connect_inner(url, tls, quic, worker, IDLE_TIMEOUT).await
+    }
+
+    /// `idle` 可注入版本（单测用短值，见 b60 的 h3 空闲回收）。
+    pub(crate) async fn connect_inner(
+        url: &str,
+        tls: Option<&serde_json::Value>,
+        quic: Option<&serde_json::Value>,
+        worker: i32,
+        idle: Duration,
+    ) -> io::Result<Self> {
         if worker < 1 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid worker"));
         }
@@ -126,10 +137,10 @@ impl DohResolver {
             let quic_params = quic_params.clone();
             tokio::spawn(async move {
                 if h3 {
-                    worker_loop_h3(uri, host, addr, policy, quic_params, IDLE_TIMEOUT, retry_at, resp_tx, rx)
+                    worker_loop_h3(uri, host, addr, policy, quic_params, idle, retry_at, resp_tx, rx)
                         .await;
                 } else {
-                    worker_loop(uri, host, addr, policy, plain, IDLE_TIMEOUT, retry_at, resp_tx, rx)
+                    worker_loop(uri, host, addr, policy, plain, idle, retry_at, resp_tx, rx)
                         .await;
                 }
             });
@@ -970,7 +981,8 @@ mod tests {
     const H3_PIN: &str = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be";
 
     /// 进程内 HTTP/3 DoH 服务端：收请求体、原样回写（等价真实 DoH 的 h3 端点）。
-    async fn h3_echo_server() -> SocketAddr {
+    async fn h3_echo_server() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -987,8 +999,11 @@ mod tests {
         cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
         let endpoint = quinn::Endpoint::server(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = endpoint.local_addr().unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let c2 = conns.clone();
         tokio::spawn(async move {
             while let Some(connecting) = endpoint.accept().await {
+                c2.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let Ok(conn) = connecting.await else { return };
                     let Ok(mut h3) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
@@ -1022,7 +1037,7 @@ mod tests {
                 });
             }
         });
-        addr
+        (addr, conns)
     }
 
     #[test]
@@ -1229,7 +1244,7 @@ mod tests {
     #[tokio::test]
     async fn h3_uses_quic_params() {
         // 官方 h3 分支把 quicConfig 直接塞进 quic.Config；这里验证窗口/超时都能落地且不影响回环。
-        let addr = h3_echo_server().await;
+        let (addr, _conns) = h3_echo_server().await;
         let tls = serde_json::json!({"serverName": "localhost", "pinnedPeerCertSha256": H3_PIN});
         let settings: crate::config::TlsSettings = serde_json::from_value(tls).unwrap();
         let policy = TlsClientPolicy::from_settings(&settings, Some("localhost")).unwrap();
@@ -1280,7 +1295,7 @@ mod tests {
 
     #[tokio::test]
     async fn h3_post_round_trips_dns_message() {
-        let addr = h3_echo_server().await;
+        let (addr, _conns) = h3_echo_server().await;
         let tls = serde_json::json!({
             "serverName": "localhost",
             "pinnedPeerCertSha256": H3_PIN,
@@ -1294,6 +1309,33 @@ mod tests {
         let query = vec![0u8, 1, 2, 3, 4, 5, 6, 7];
         let body = post_h3(send, &uri, &query, &retry_at).await.unwrap();
         assert_eq!(body, query);
+    }
+
+    /// h3 的空闲回收：空闲到点要把 QUIC 连接连同 endpoint 丢掉，下一次查询必须重拨。
+    #[tokio::test]
+    async fn h3_idle_timeout_drops_and_redials() {
+        use std::sync::atomic::Ordering;
+        let (addr, conns) = h3_echo_server().await;
+        let tls = serde_json::json!({
+            "serverName": "localhost",
+            "pinnedPeerCertSha256": H3_PIN,
+            "nextProtocol": ["h3"],
+        });
+        let url = format!("https://localhost:{}/dns-query", addr.port());
+        let r = DohResolver::connect_inner(&url, Some(&tls), None, 1, Duration::from_millis(200))
+            .await
+            .unwrap();
+        r.send(&[1, 2, 3]);
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), r.recv(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], &[1, 2, 3]);
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+        // 空闲超过 200ms → QUIC 连接被丢。
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        r.send(&[4, 5]);
+        let n = tokio::time::timeout(Duration::from_secs(2), r.recv(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], &[4, 5]);
+        assert_eq!(conns.load(Ordering::SeqCst), 2, "h3 空闲后应重拨一次");
     }
 
     #[tokio::test]
