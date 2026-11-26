@@ -71,6 +71,12 @@ struct ReqInfo {
 }
 
 fn masq_response(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
+    let req = ReqInfo { method: "GET".to_string(), path: path.to_string(), ..Default::default() };
+    masq_response_req(m, &req)
+}
+
+fn masq_response_req(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
+    let path = req.path.as_str();
     match m.kind.as_deref().unwrap_or("") {
         "" | "404" => MasqResponse { status: 404, headers: vec![], body: b"404 page not found\n".to_vec() },
         "string" => MasqResponse {
@@ -82,7 +88,7 @@ fn masq_response(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
                 .unwrap_or_default(),
             body: m.content.clone().unwrap_or_default().into_bytes(),
         },
-        "file" => masq_file(m, path),
+        "file" => masq_file(m, req),
         // `proxy` 需要 I/O，交给 `masq_response_async`；同步路径只在单测里出现。
         "proxy" => MasqResponse { status: 502, headers: vec![], body: b"502 Bad Gateway\n".to_vec() },
         other => {
@@ -99,7 +105,8 @@ fn masq_response(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
 /// - `path.Clean` + 拒绝含 `..` 元素的路径（`http.Dir.Open` 的 `containsDotDot`）→ 404；
 /// - 目录但 URL 不以 `/` 结尾 → 301 到 `<path>/`；
 /// - 目录优先 `index.html`，没有则按 Go 的 `dirList` 输出目录列表。
-fn masq_file(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
+fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
+    let path = req.path.as_str();
     let not_found = || MasqResponse {
         status: 404,
         headers: vec![],
@@ -150,14 +157,83 @@ fn masq_file(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
             return dir_list(&target, &decoded);
         }
         Ok(md) if md.is_file() => match std::fs::read(&target) {
-            Ok(body) => MasqResponse {
-                status: 200,
-                headers: vec![
+            Ok(body) => {
+                let modtime = std::fs::metadata(&target)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let lm = http_date(&target);
+                let get_hdr = |n: &str| {
+                    req.headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(n))
+                        .map(|(_, v)| v.clone())
+                };
+                let is_get = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
+                // 官方 `ServeContent` 先在 `checkPreconditions` 里处理 If-Modified-Since
+                // （只对 GET/HEAD 生效），命中回 304 且不带 body。
+                if is_get {
+                    if let Some(ims) = get_hdr("if-modified-since") {
+                        if let Some(since) = parse_http_date(&ims) {
+                            if modtime <= since {
+                                return MasqResponse {
+                                    status: 304,
+                                    headers: vec![("last-modified".into(), lm)],
+                                    body: vec![],
+                                };
+                            }
+                        }
+                    }
+                }
+                // Range：官方 `parseRange` + `If-Range`。masq 这边只支持单段。
+                let mut status = 200u16;
+                let mut out_headers = vec![
                     ("content-type".into(), content_type(&target).into()),
-                    ("last-modified".into(), http_date(&target)),
-                ],
-                body,
-            },
+                    ("last-modified".into(), lm),
+                    ("accept-ranges".into(), "bytes".into()),
+                ];
+                let mut out = body;
+                if let Some(range) = get_hdr("range") {
+                    let if_range_ok = match get_hdr("if-range") {
+                        None => true,
+                        Some(ir) => match parse_http_date(&ir) {
+                            Some(t) => t == modtime,
+                            None => false,
+                        },
+                    };
+                    if if_range_ok {
+                        match parse_byte_range(&range, out.len()) {
+                            RangeSpec::Satisfiable { start, end } => {
+                                let total = out.len();
+                                let slice = out[start..=end].to_vec();
+                                status = 206;
+                                out_headers.push((
+                                    "content-range".into(),
+                                    format!("bytes {start}-{end}/{total}"),
+                                ));
+                                out = slice;
+                            }
+                            RangeSpec::NotSatisfiable => {
+                                return MasqResponse {
+                                    status: 416,
+                                    headers: vec![
+                                        ("content-range".into(), format!("bytes */{}", out.len())),
+                                        ("content-type".into(), "text/plain; charset=utf-8".into()),
+                                    ],
+                                    body: b"invalid range: failed to overlap\n".to_vec(),
+                                };
+                            }
+                            RangeSpec::Ignore => {}
+                        }
+                    }
+                }
+                if req.method.eq_ignore_ascii_case("HEAD") {
+                    out.clear();
+                }
+                MasqResponse { status, headers: out_headers, body: out }
+            }
             Err(_) => not_found(),
         },
         _ => not_found(),
@@ -174,9 +250,7 @@ fn dir_list(dir: &std::path::Path, url_path: &str) -> MasqResponse {
         }
     }
     names.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut body = String::from(
-        "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n",
-    );
+    let mut body = String::from("<pre>\n");
     for (name, is_dir) in names {
         let mut disp = name.clone();
         if is_dir {
@@ -230,6 +304,82 @@ fn url_escape_path(s: &str) -> String {
 
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&#34;").replace('\'', "&#39;")
+}
+
+enum RangeSpec {
+    Satisfiable { start: usize, end: usize },
+    NotSatisfiable,
+    Ignore,
+}
+
+/// 官方 `http.parseRange` 的单段子集：`bytes=a-b` / `bytes=a-` / `bytes=-n`。
+fn parse_byte_range(v: &str, size: usize) -> RangeSpec {
+    let Some(rest) = v.trim().strip_prefix("bytes=") else { return RangeSpec::Ignore };
+    // 多段 Range 需要 multipart 响应，masq 不支持：按官方「忽略 Range」处理。
+    if rest.contains(',') {
+        return RangeSpec::Ignore;
+    }
+    let Some((a, b)) = rest.split_once('-') else { return RangeSpec::Ignore };
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() {
+        // `bytes=-N`：最后 N 字节。
+        let Ok(n) = b.parse::<usize>() else { return RangeSpec::Ignore };
+        if n == 0 || size == 0 {
+            return RangeSpec::NotSatisfiable;
+        }
+        let start = size.saturating_sub(n);
+        return RangeSpec::Satisfiable { start, end: size - 1 };
+    }
+    let Ok(start) = a.parse::<usize>() else { return RangeSpec::Ignore };
+    if start >= size {
+        return RangeSpec::NotSatisfiable;
+    }
+    let end = if b.is_empty() {
+        size - 1
+    } else {
+        match b.parse::<usize>() {
+            Ok(e) if e >= start => e.min(size - 1),
+            Ok(_) => return RangeSpec::Ignore,
+            Err(_) => return RangeSpec::Ignore,
+        }
+    };
+    RangeSpec::Satisfiable { start, end }
+}
+
+/// 解析 HTTP 日期（只认 `http.TimeFormat` 的 RFC1123 形式，够 masq 用）。
+fn parse_http_date(s: &str) -> Option<u64> {
+    // "Sun, 06 Nov 1994 08:49:37 GMT"
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    let day: u64 = parts[1].parse().ok()?;
+    let mon = match parts[2] {
+        "Jan" => 0, "Feb" => 1, "Mar" => 2, "Apr" => 3, "May" => 4, "Jun" => 5,
+        "Jul" => 6, "Aug" => 7, "Sep" => 8, "Oct" => 9, "Nov" => 10, "Dec" => 11,
+        _ => return None,
+    };
+    let year: u64 = parts[3].parse().ok()?;
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let (h, m, sec): (u64, u64, u64) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
+    // 1970-01-01 起的天数。
+    let mut days: u64 = 0;
+    let mut y = 1970u64;
+    while y < year {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        days += if leap { 366 } else { 365 };
+        y += 1;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let md = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    for mth in 0..mon {
+        days += md[mth];
+    }
+    Some(days * 86400 + (day - 1) * 86400 + h * 3600 + m * 60 + sec)
 }
 
 /// `Last-Modified` 用 HTTP 时间格式（Go `http.TimeFormat`）。
@@ -293,7 +443,7 @@ async fn masq_response_async(m: &crate::config::Masquerade, req: &ReqInfo) -> Ma
     if m.kind.as_deref() == Some("proxy") {
         return proxy_forward(m, req).await;
     }
-    masq_response(m, &req.path)
+    masq_response_req(m, req)
 }
 
 /// 官方 `hysteria.Listen` 在构建 masqHandler 时的校验：未知 type / 未知 scheme
@@ -1379,7 +1529,7 @@ mod tests {
         assert_eq!(r.status, 200);
         let body = String::from_utf8_lossy(&r.body).to_string();
         assert!(body.contains("<a href=\"b.txt\">b.txt</a>"), "{body}");
-        assert!(body.starts_with("<!doctype html>"), "{body}");
+        assert!(body.starts_with("<pre>\n"), "{body}");
         // 路径穿越（含 `%2e%2e`）：官方 `http.Dir` 的 `containsDotDot` 直接 404。
         assert_eq!(masq_response(&m, "/../Cargo.toml").status, 404);
         assert_eq!(masq_response(&m, "/%2e%2e/Cargo.toml").status, 404);
@@ -1389,6 +1539,66 @@ mod tests {
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("last-modified") && v.ends_with(" GMT")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn masq_file_conditionals_and_range() {
+        let dir = std::env::temp_dir().join(format!("rxray-masq-cr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"abcdef").unwrap();
+        let mut m = masq("file");
+        m.dir = Some(dir.to_string_lossy().to_string());
+
+        let lm = {
+            let r = masq_response(&m, "/a.txt");
+            r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("last-modified")).unwrap().1.clone()
+        };
+        // If-Modified-Since == Last-Modified → 304，无 body。
+        let req = ReqInfo {
+            method: "GET".into(),
+            path: "/a.txt".into(),
+            headers: vec![("if-modified-since".into(), lm.clone())],
+            ..Default::default()
+        };
+        let r = masq_response_req(&m, &req);
+        assert_eq!(r.status, 304);
+        assert!(r.body.is_empty());
+
+        // 单段 Range → 206 + Content-Range。
+        let req = ReqInfo {
+            method: "GET".into(),
+            path: "/a.txt".into(),
+            headers: vec![("range".into(), "bytes=1-3".into())],
+            ..Default::default()
+        };
+        let r = masq_response_req(&m, &req);
+        assert_eq!(r.status, 206);
+        assert_eq!(r.body, b"bcd".to_vec());
+        assert!(r
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-range") && v == "bytes 1-3/6"));
+
+        // 越界 → 416 + `bytes */6`。
+        let req = ReqInfo {
+            method: "GET".into(),
+            path: "/a.txt".into(),
+            headers: vec![("range".into(), "bytes=9-".into())],
+            ..Default::default()
+        };
+        let r = masq_response_req(&m, &req);
+        assert_eq!(r.status, 416);
+        assert!(r
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-range") && v == "bytes */6"));
+
+        // HEAD：同状态码但无 body。
+        let req = ReqInfo { method: "HEAD".into(), path: "/a.txt".into(), ..Default::default() };
+        let r = masq_response_req(&m, &req);
+        assert_eq!(r.status, 200);
+        assert!(r.body.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
