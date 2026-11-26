@@ -495,8 +495,11 @@ impl HysteriaOutbound {
         let raw: Arc<dyn quinn::AsyncUdpSocket> =
             crate::finalmask_udp::wrap_layers(raw, &self.cfg.udp_layers, true, dest).await
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        // 官方默认开 `ChromeParrot`（`disableChromeParrot` 未置位时）：客户端源 CID 全部零长度。
+        let mut endpoint_config = quinn::EndpointConfig::default();
+        crate::quic_params::apply_chrome_parrot(self.cfg.quic.as_ref(), &mut endpoint_config);
         let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+            endpoint_config,
             None,
             raw,
             Arc::new(quinn::TokioRuntime),
