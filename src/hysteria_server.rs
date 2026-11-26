@@ -1366,15 +1366,14 @@ mod e2e_tests {
         s.local_addr().unwrap().port()
     }
 
-    /// 端到端：自签证书 + 自研 HTTP/3 客户端发 `GET /`，服务端按 masquerade `string` 回 200 与内容。
-    /// 同时覆盖 HEADERS 帧编解码（QPACK 静态表）与 auth 失败走 masq 的官方语义。
-    // 进程内 quinn 客户端与本层握手在本容器里跑不通（客户端 `Connecting` 30s 超时才失败，
-    // 服务端无握手日志），进程级验证改用官方客户端；masq 内容由上面的纯函数测试覆盖。
-    #[ignore = "quinn in-process client cannot complete handshake in this container; verified out-of-process instead"]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn masq_string_over_http3() {
+    /// 起一个 hysteria 服务端（给定 masquerade），再用进程内 quinn 客户端发一次 HTTP/3 `GET`。
+    /// 返回 `(:status, body)`。
+    async fn boot_and_http3_get(
+        masq: crate::config::Masquerade,
+        path: &str,
+    ) -> (String, Vec<u8>) {
         let cert = rcgen::generate_simple_self_signed(vec!["example.com".to_string()]).unwrap();
-        let dir = std::env::temp_dir().join(format!("rxray-hy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rxray-hy-{}-{}", std::process::id(), free_udp_port()));
         std::fs::create_dir_all(&dir).unwrap();
         let cert_file = dir.join("c.pem");
         let key_file = dir.join("k.pem");
@@ -1384,15 +1383,12 @@ mod e2e_tests {
             .write_all(cert.key_pair.serialize_pem().as_bytes())
             .unwrap();
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("string".into());
-        m.content = Some("hello-masq".into());
         let cfg = Arc::new(HysteriaServerSettings {
             users: Vec::new(),
             protocol_mode: false,
             udp_idle: 60,
             auth: "sekret".into(),
-            masquerade: m,
+            masquerade: masq,
             cert_file: cert_file.to_string_lossy().to_string(),
             key_file: key_file.to_string_lossy().to_string(),
             udp_layers: Vec::new(),
@@ -1407,7 +1403,6 @@ mod e2e_tests {
             }
         });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        // 端口确实被服务端占用，否则说明 bind 失败。
         assert!(
             std::net::UdpSocket::bind(addr).is_err(),
             "hysteria server did not bind {addr}"
@@ -1435,7 +1430,7 @@ mod e2e_tests {
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let fields = vec![
             (":method".to_string(), "GET".to_string()),
-            (":path".to_string(), "/".to_string()),
+            (":path".to_string(), path.to_string()),
             (":authority".to_string(), "9.107.139.186".to_string()),
         ];
         let block = qpack_encode(&fields);
@@ -1454,11 +1449,54 @@ mod e2e_tests {
             .find(|(k, _)| k == ":status")
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
-        assert_eq!(status, "200");
-        let (kind, body) = read_frame(&mut recv).await.unwrap();
-        assert_eq!(kind, 0x0, "body must arrive as DATA");
-        assert_eq!(body, b"hello-masq".to_vec());
+        let body = if status == "200" {
+            let (kind, body) = read_frame(&mut recv).await.unwrap();
+            assert_eq!(kind, 0x0, "body must arrive as DATA");
+            body
+        } else {
+            Vec::new()
+        };
         conn.close(0u32.into(), b"");
+        std::fs::remove_dir_all(&dir).ok();
+        (status, body)
+    }
+
+    /// `masquerade.type: string`：200 + 固定内容（auth 失败也走 masq 的官方语义）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn masq_string_over_http3() {
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("string".into());
+        m.content = Some("hello-masq".into());
+        let (status, body) = boot_and_http3_get(m, "/").await;
+        assert_eq!(status, "200");
+        assert_eq!(body, b"hello-masq".to_vec());
+    }
+
+    /// `masquerade.type: file`：命中文件回 200 + 内容；未命中按官方回 404。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn masq_file_over_http3() {
+        let dir = std::env::temp_dir().join(format!("rxray-masqfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), b"<h1>rxray-masq</h1>").unwrap();
+        std::fs::write(dir.join("a.txt"), b"plain").unwrap();
+
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("file".into());
+        m.dir = Some(dir.to_string_lossy().to_string());
+        let (status, body) = boot_and_http3_get(m.clone(), "/").await;
+        assert_eq!(status, "200");
+        assert_eq!(body, b"<h1>rxray-masq</h1>".to_vec());
+
+        let (status2, body2) = boot_and_http3_get(m, "/a.txt").await;
+        assert_eq!(status2, "200");
+        assert_eq!(body2, b"plain".to_vec());
+
+        let mut miss = crate::config::Masquerade::default();
+        miss.kind = Some("file".into());
+        miss.dir = Some(dir.to_string_lossy().to_string());
+        let (status3, _) = boot_and_http3_get(miss, "/nope.txt").await;
+        assert_eq!(status3, "404");
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }
