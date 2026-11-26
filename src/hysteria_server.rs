@@ -649,7 +649,7 @@ fn parse_proxy_cfg(raw: &str) -> Option<ProxyCfg> {
         Some((s, r)) => (s.to_ascii_lowercase(), r),
         None => ("http".to_string(), raw),
     };
-    if scheme != "http" && scheme != "https" {
+    if scheme != "http" && scheme != "https" && scheme != "socks5" {
         return None;
     }
     let (auth, rest) = match rest.rsplit_once('@') {
@@ -662,7 +662,14 @@ fn parse_proxy_cfg(raw: &str) -> Option<ProxyCfg> {
         Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !h.ends_with(']') => {
             (h.to_string(), p.parse().ok()?)
         }
-        _ => (rest.to_string(), if scheme == "https" { 443 } else { 80 }),
+        _ => (
+            rest.to_string(),
+            match scheme.as_str() {
+                "https" => 443,
+                "socks5" => 1080,
+                _ => 80,
+            },
+        ),
     };
     if host.is_empty() {
         return None;
@@ -793,7 +800,11 @@ async fn proxy_forward_impl(
         req.host.clone()
     };
     // 走 http 代理时请求行用绝对 URI（RFC 7230 5.3.2）；https 走 CONNECT 隧道再用 origin-form。
-    let request_target = if proxy.is_some() && scheme == "http" {
+    let via_http_proxy = proxy
+        .as_ref()
+        .map(|p| p.scheme == "http" || p.scheme == "https")
+        .unwrap_or(false);
+    let request_target = if via_http_proxy && scheme == "http" {
         let authority = if port == 0 || port == 80 {
             host.clone()
         } else {
@@ -870,6 +881,25 @@ async fn proxy_forward_impl(
         if let Some(p) = &proxy {
             let tcp = tokio::net::TcpStream::connect((p.host.as_str(), p.port)).await?;
             tcp.set_nodelay(true).ok();
+            if p.scheme == "socks5" {
+                // Go `Transport` 对 socks5 代理也走 CONNECT（RFC 1928 + 可选 RFC 1929）。
+                let mut stream: Box<dyn AsyncReadWrite + Unpin + Send> = Box::new(tcp);
+                socks5_tunnel(&mut *stream, &host, port, p.auth.as_deref()).await?;
+                if scheme == "https" {
+                    let tls = crate::tls13::connect_with_alpn(
+                        stream,
+                        &host,
+                        None,
+                        None,
+                        m.insecure.unwrap_or(false),
+                        vec!["h2".to_string(), "http/1.1".to_string()],
+                    )
+                    .await?;
+                    let is_h2 = tls.alpn() == Some("h2");
+                    return Ok::<_, std::io::Error>((Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>, is_h2));
+                }
+                return Ok::<_, std::io::Error>((stream, false));
+            }
             let mut stream: Box<dyn AsyncReadWrite + Unpin + Send> = if p.scheme == "https" {
                 Box::new(crate::tls13::connect_with_alpn(tcp, &p.host, None, None, false, vec![]).await?)
             } else {
@@ -1113,6 +1143,95 @@ async fn h1_conn_alive(conn: &mut (dyn AsyncReadWrite + Unpin + Send)) -> bool {
         Ok(Ok(0)) | Ok(Err(_)) => false,
         Ok(Ok(_)) => false,       // 有污数据，不能复用
     }
+}
+
+/// SOCKS5 客户端隧道（RFC 1928；`auth` 形如 `user:pass` 时用 RFC 1929）。
+async fn socks5_tunnel(
+    conn: &mut (dyn AsyncReadWrite + Unpin + Send),
+    host: &str,
+    port: u16,
+    auth: Option<&str>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let has_auth = auth.is_some();
+    // 问候：版本 5 + 方法（0x00 无认证 / 0x02 用户名密码）。
+    let greeting: &[u8] = if has_auth { &[0x05, 0x02, 0x00, 0x02] } else { &[0x05, 0x01, 0x00] };
+    conn.write_all(greeting).await?;
+    let mut rep = [0u8; 2];
+    conn.read_exact(&mut rep).await?;
+    if rep[0] != 0x05 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "socks5: bad version"));
+    }
+    match rep[1] {
+        0x00 => {}
+        0x02 if has_auth => {
+            let (u, p) = auth.unwrap_or("").split_once(':').unwrap_or((auth.unwrap_or(""), ""));
+            let mut m = vec![0x01, u.len() as u8];
+            m.extend_from_slice(u.as_bytes());
+            m.push(p.len() as u8);
+            m.extend_from_slice(p.as_bytes());
+            conn.write_all(&m).await?;
+            let mut r = [0u8; 2];
+            conn.read_exact(&mut r).await?;
+            if r[1] != 0x00 {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "socks5: auth failed"));
+            }
+        }
+        m => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("socks5: no acceptable auth method ({m:#04x})"),
+            ))
+        }
+    }
+    // CONNECT：优先域名（ATYP=3），IP 字面量用 ATYP=1/4。
+    let mut req = vec![0x05, 0x01, 0x00];
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            req.push(0x03);
+            req.push(host.len() as u8);
+            req.extend_from_slice(host.as_bytes());
+        }
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+    conn.write_all(&req).await?;
+    let mut rep = [0u8; 4];
+    conn.read_exact(&mut rep).await?;
+    if rep[1] != 0x00 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("socks5: connect failed (rep={:#04x})", rep[1]),
+        ));
+    }
+    // 跳过 BND.ADDR
+    match rep[3] {
+        0x01 => {
+            let mut a = [0u8; 4];
+            conn.read_exact(&mut a).await?;
+        }
+        0x04 => {
+            let mut a = [0u8; 16];
+            conn.read_exact(&mut a).await?;
+        }
+        0x03 => {
+            let mut l = [0u8; 1];
+            conn.read_exact(&mut l).await?;
+            let mut a = vec![0u8; l[0] as usize];
+            conn.read_exact(&mut a).await?;
+        }
+        _ => {}
+    }
+    let mut p = [0u8; 2];
+    conn.read_exact(&mut p).await?;
+    Ok(())
 }
 
 /// 读一行（含 `\n`）追加到 `raw`。
@@ -2450,7 +2569,9 @@ mod proxy_tests {
         assert_eq!(p.port, 80);
         let p = parse_proxy_cfg("https://proxy.local/").unwrap();
         assert_eq!(p.port, 443);
-        assert!(parse_proxy_cfg("socks5://127.0.0.1:1080").is_none(), "socks 代理不支持");
+        let p = parse_proxy_cfg("socks5://127.0.0.1:1080").unwrap();
+        assert_eq!((p.scheme.as_str(), p.port), ("socks5", 1080));
+        assert_eq!(parse_proxy_cfg("socks5://127.0.0.1").unwrap().port, 1080);
         assert!(parse_proxy_cfg("").is_none());
         assert!(no_proxy_match("*", "a.com", 80));
         assert!(no_proxy_match("localhost,127.0.0.0/8", "127.0.0.1", 80));
@@ -2573,6 +2694,75 @@ mod proxy_tests {
         let resp = proxy_forward_impl(&m, &proxy_req("/t"), false, Some(cfg)).await;
         assert_eq!(resp.status, 200, "隧道内 h2 应回 200");
         assert_eq!(resp.body, b"tunnel-h2".to_vec());
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proxy_forward_via_socks5_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 目标地址（只用来拼 url，不会真被连；隧道由假 socks 服务端冒充目标）。
+        let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up.local_addr().unwrap();
+        let socks = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut tcp, _) = socks.accept().await.unwrap();
+            // 问候
+            let mut g = [0u8; 3];
+            tcp.read_exact(&mut g).await.unwrap();
+            assert_eq!(g, [0x05, 0x01, 0x00], "greeting");
+            tcp.write_all(&[0x05, 0x00]).await.unwrap();
+            // CONNECT 请求
+            let mut h = [0u8; 4];
+            tcp.read_exact(&mut h).await.unwrap();
+            assert_eq!(&h[..3], &[0x05, 0x01, 0x00], "connect header");
+            let mut port = [0u8; 2];
+            match h[3] {
+                0x01 => {
+                    let mut a = [0u8; 4];
+                    tcp.read_exact(&mut a).await.unwrap();
+                    tcp.read_exact(&mut port).await.unwrap();
+                    assert_eq!(std::net::Ipv4Addr::from(a), up_addr.ip());
+                }
+                0x03 => {
+                    let mut l = [0u8; 1];
+                    tcp.read_exact(&mut l).await.unwrap();
+                    let mut a = vec![0u8; l[0] as usize];
+                    tcp.read_exact(&mut a).await.unwrap();
+                    tcp.read_exact(&mut port).await.unwrap();
+                }
+                v => panic!("unexpected atyp {v}"),
+            }
+            assert_eq!(u16::from_be_bytes(port), up_addr.port());
+            tcp.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            // 冒充 HTTP 上游：请求行必须是 origin-form（socks5 是隧道，不是 http 代理）。
+            let mut head = Vec::new();
+            loop {
+                let mut b = [0u8; 1];
+                let n = tcp.read(&mut b).await.unwrap();
+                assert!(n > 0, "eof");
+                head.push(b[0]);
+                if head.ends_with(b"\r\n\r\n") { break; }
+            }
+            let text = String::from_utf8_lossy(&head).to_string();
+            assert_eq!(text.lines().next().unwrap_or(""), "GET /s HTTP/1.1");
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsocks!").await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("proxy".into());
+        m.url = Some(format!("http://{up_addr}"));
+        m.rewrite_host = Some(true);
+        let cfg = ProxyCfg {
+            scheme: "socks5".into(),
+            host: socks_addr.ip().to_string(),
+            port: socks_addr.port(),
+            auth: None,
+        };
+        let r = proxy_forward_impl(&m, &proxy_req("/s"), false, Some(cfg)).await;
+        assert_eq!(r.status, 200, "socks5 隧道内应 200");
+        assert_eq!(r.body, b"socks!".to_vec());
         handle.abort();
     }
 
