@@ -2414,6 +2414,15 @@ async fn main() {
             print_serial_log(&path);
             flush_create_phase_warnings();
             flush_pending_warnings();
+            // 官方在入站 handler 构建阶段（`Xray started` 之前）就校验 masquerade，
+            // 失败按监听错误链打到 stderr 并以 255 退出（实测）。
+            if let Some((port, addr, inner)) = masq_startup_failure(&cfg) {
+                eprintln!(
+                    "Failed to start: app/proxyman/inbound: failed to listen TCP on {port} > \
+transport/internet: failed to listen on address: {addr} > {inner}"
+                );
+                std::process::exit(255);
+            }
             log_line(LogLevel::Debug, "app/log: Logger started");
             emit_inbound_debug(&cfg);
             log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
@@ -2424,6 +2433,33 @@ async fn main() {
             }
         }
     }
+}
+
+/// 启动前校验 hysteria 入站的 `masquerade`（官方在 `Listen` 里做，config 期不管）。
+/// 返回 `(port, addr, inner)`，`inner` 已带官方包前缀。
+fn masq_startup_failure(cfg: &Config) -> Option<(u16, String, String)> {
+    for inb in &cfg.inbounds {
+        let Some(ss) = inb.stream_settings.as_ref() else { continue };
+        let is_hysteria = inb.protocol == "hysteria"
+            || (inb.protocol == "vless" && ss.network.as_deref() == Some("hysteria"));
+        if !is_hysteria {
+            continue;
+        }
+        let masq = ss
+            .hysteria_settings
+            .as_ref()
+            .and_then(|h| h.masquerade.clone())
+            .unwrap_or_default();
+        if let Err(inner) = crate::hysteria_server::check_masquerade(&masq) {
+            let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
+            return Some((
+                inb.port,
+                format!("{host}:{}", inb.port),
+                format!("transport/internet/hysteria: {inner}"),
+            ));
+        }
+    }
+    None
 }
 
 fn parse_dns_server(addr: &str) -> Option<dns::DnsServer> {
@@ -4048,8 +4084,6 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].keyFile required".to_string())?;
     let hs = ss.hysteria_settings.clone().unwrap_or_default();
     let masq = hs.masquerade.clone().unwrap_or_default();
-    hysteria_server::check_masquerade(&masq)
-        .map_err(|e| format!("main: failed to create server > proxy/hysteria: {e}"))?;
     let users: Vec<hysteria_server::HysteriaUser> = inb
         .settings
         .as_ref()

@@ -580,7 +580,7 @@ pub(crate) fn check_masquerade(m: &crate::config::Masquerade) -> Result<(), Stri
                 None => Err(format!("bad url {url}")),
             }
         }
-        other => Err(format!("unknown masq type {other}")),
+        _ => Err("unknown masq type".to_string()),
     }
 }
 
