@@ -189,7 +189,39 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
                         }
                     }
                 }
-                // Range：官方 `parseRange` + `If-Range`。masq 这边只支持单段。
+                // 官方 `ServeContent` 的 `checkPreconditions`（RFC 7232 §6）：If-Match →
+                // If-Unmodified-Since → If-None-Match → If-Modified-Since。masq 从不设 ETag，
+                // 所以任何非 `*` 的 If-Match/If-None-Match 都匹配失败。
+                if let Some(im) = get_hdr("if-match") {
+                    let ok = im.split(',').any(|t| t.trim() == "*");
+                    if !ok {
+                        return MasqResponse {
+                            status: 412,
+                            headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
+                            body: b"412 precondition failed\n".to_vec(),
+                        };
+                    }
+                } else if let Some(ius) = get_hdr("if-unmodified-since") {
+                    if let Some(t) = parse_http_date(&ius) {
+                        if modtime > t {
+                            return MasqResponse {
+                                status: 412,
+                                headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
+                                body: b"412 precondition failed\n".to_vec(),
+                            };
+                        }
+                    }
+                }
+                if let Some(inm) = get_hdr("if-none-match") {
+                    if inm.split(',').any(|t| t.trim() == "*") {
+                        return MasqResponse {
+                            status: if is_get { 304 } else { 412 },
+                            headers: vec![("last-modified".into(), lm)],
+                            body: vec![],
+                        };
+                    }
+                }
+                // Range：官方 `parseRange` + `If-Range`，含多段 multipart/byteranges。
                 let mut status = 200u16;
                 let mut out_headers = vec![
                     ("content-type".into(), content_type(&target).into()),
@@ -206,7 +238,7 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
                         },
                     };
                     if if_range_ok {
-                        match parse_byte_range(&range, out.len()) {
+                        match parse_byte_ranges(&range, out.len()) {
                             RangeSpec::Satisfiable { start, end } => {
                                 let total = out.len();
                                 let slice = out[start..=end].to_vec();
@@ -216,6 +248,31 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
                                     format!("bytes {start}-{end}/{total}"),
                                 ));
                                 out = slice;
+                            }
+                            RangeSpec::Multipart(parts) => {
+                                let total = out.len();
+                                let ctype = content_type(&target).to_string();
+                                // Go `multipart.NewWriter` 的 boundary：随机十六进制串。
+                                let boundary = multipart_boundary();
+                                out_headers.retain(|(k, _): &(String, String)| !k.eq_ignore_ascii_case("content-type"));
+                                out_headers.push((
+                                    "content-type".into(),
+                                    format!("multipart/byteranges; boundary={boundary}"),
+                                ));
+                                let mut body = Vec::new();
+                                for (start, end) in parts {
+                                    body.extend_from_slice(
+                                        format!(
+                                            "--{boundary}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: {ctype}\r\n\r\n"
+                                        )
+                                        .as_bytes(),
+                                    );
+                                    body.extend_from_slice(&out[start..=end]);
+                                    body.extend_from_slice(b"\r\n");
+                                }
+                                body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+                                status = 206;
+                                out = body;
                             }
                             RangeSpec::NotSatisfiable => {
                                 return MasqResponse {
@@ -310,17 +367,55 @@ fn html_escape(s: &str) -> String {
 
 enum RangeSpec {
     Satisfiable { start: usize, end: usize },
+    Multipart(Vec<(usize, usize)>),
     NotSatisfiable,
     Ignore,
 }
 
 /// 官方 `http.parseRange` 的单段子集：`bytes=a-b` / `bytes=a-` / `bytes=-n`。
-fn parse_byte_range(v: &str, size: usize) -> RangeSpec {
+/// `multipart/byteranges` 的 boundary（Go 用随机十六进制；这里用进程号 + 时间，够唯一）。
+fn multipart_boundary() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("rxray{:x}{:x}", std::process::id(), nanos)
+}
+
+/// Go `parseRange` 的多段版本：返回可满足段的列表。
+fn parse_byte_ranges(v: &str, size: usize) -> RangeSpec {
     let Some(rest) = v.trim().strip_prefix("bytes=") else { return RangeSpec::Ignore };
-    // 多段 Range 需要 multipart 响应，masq 不支持：按官方「忽略 Range」处理。
-    if rest.contains(',') {
+    if !rest.contains(',') {
+        return parse_byte_range(v, size);
+    }
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut any_ok = false;
+    for spec in rest.split(',') {
+        match parse_byte_range(&format!("bytes={}", spec.trim()), size) {
+            RangeSpec::Satisfiable { start, end } => {
+                any_ok = true;
+                parts.push((start, end));
+            }
+            RangeSpec::NotSatisfiable => {}
+            RangeSpec::Multipart(_) | RangeSpec::Ignore => {}
+        }
+    }
+    if !any_ok {
+        return RangeSpec::NotSatisfiable;
+    }
+    // Go：所有段字节数之和超过文件大小就整体忽略 Range（防攻击/防傻客户端）。
+    let sum: usize = parts.iter().map(|(a, b)| b - a + 1).sum();
+    if sum > size {
         return RangeSpec::Ignore;
     }
+    if parts.len() == 1 {
+        return RangeSpec::Satisfiable { start: parts[0].0, end: parts[0].1 };
+    }
+    RangeSpec::Multipart(parts)
+}
+
+fn parse_byte_range(v: &str, size: usize) -> RangeSpec {
+    let Some(rest) = v.trim().strip_prefix("bytes=") else { return RangeSpec::Ignore };
     let Some((a, b)) = rest.split_once('-') else { return RangeSpec::Ignore };
     let a = a.trim();
     let b = b.trim();
@@ -1738,6 +1833,64 @@ mod tests {
         let mut m2 = masq("string");
         m2.content = Some("hi".into());
         assert_eq!(masq_response(&m2, "/").status, 200);
+    }
+
+    #[test]
+    fn masq_file_multi_range_and_preconditions() {
+        let dir = std::env::temp_dir().join(format!("rxray-masq-mr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("r.txt"), b"abcdefghij").unwrap();
+        let mut m = masq("file");
+        m.dir = Some(dir.to_string_lossy().to_string());
+        let req = |method: &str, hs: Vec<(&str, &str)>| ReqInfo {
+            method: method.to_string(),
+            path: "/r.txt".to_string(),
+            host: String::new(),
+            headers: hs.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: vec![],
+        };
+
+        // 多段 Range → 206 + multipart/byteranges。
+        let r = masq_response_req(&m, &req("GET", vec![("Range", "bytes=0-1,5-6")]));
+        assert_eq!(r.status, 206);
+        let ct = r
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        assert!(ct.starts_with("multipart/byteranges; boundary="), "{ct}");
+        let boundary = ct.split("boundary=").nth(1).unwrap().to_string();
+        let body = String::from_utf8_lossy(&r.body).to_string();
+        assert!(body.starts_with(&format!("--{boundary}\r\n")), "{body}");
+        assert!(body.contains("Content-Range: bytes 0-1/10"), "{body}");
+        assert!(body.contains("Content-Range: bytes 5-6/10"), "{body}");
+        assert!(body.contains("\r\n\r\nab\r\n"), "第一段内容");
+        assert!(body.contains("\r\n\r\nfg\r\n"), "第二段内容");
+        assert!(body.ends_with(&format!("--{boundary}--\r\n")), "{body}");
+
+        // 段总长超过文件大小 → 官方忽略 Range 回 200 全文。
+        let r = masq_response_req(&m, &req("GET", vec![("Range", "bytes=0-9,0-9")]));
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"abcdefghij".to_vec());
+
+        // If-Match：`*` 通过；具体 ETag 因官方不设 ETag 必失败 → 412。
+        assert_eq!(masq_response_req(&m, &req("GET", vec![("If-Match", "*")])).status, 200);
+        assert_eq!(masq_response_req(&m, &req("GET", vec![("If-Match", "\"abc\"" )])).status, 412);
+        // If-Unmodified-Since：未来通过，1994 年 412。
+        assert_eq!(
+            masq_response_req(&m, &req("GET", vec![("If-Unmodified-Since", "Wed, 21 Oct 2099 07:28:00 GMT")])).status,
+            200
+        );
+        assert_eq!(
+            masq_response_req(&m, &req("GET", vec![("If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT")])).status,
+            412
+        );
+        // If-None-Match `*`：GET 回 304。
+        let r = masq_response_req(&m, &req("GET", vec![("If-None-Match", "*")]));
+        assert_eq!(r.status, 304);
+        assert!(r.body.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
