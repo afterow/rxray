@@ -205,6 +205,8 @@ pub struct Tls13Stream {
     sni: Option<String>,
     /// First ALPN protocol offered by the peer (the server echoes that one).
     alpn: Option<String>,
+    /// 主动关闭信号：通知读侧任务放弃 socket（否则读半端会让 TCP 一直 ESTABLISHED）。
+    close: Arc<tokio::sync::Notify>,
 }
 
 impl Tls13Stream {
@@ -247,6 +249,8 @@ impl Tls13Stream {
         let (out_tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let raw_read = Arc::new(AtomicBool::new(false));
         let raw_flag = raw_read.clone();
+        let close = Arc::new(tokio::sync::Notify::new());
+        let close_r = close.clone();
         let vision_uuid = Arc::new(std::sync::Mutex::new(None));
         let uuid_flag = vision_uuid.clone();
 
@@ -256,7 +260,11 @@ impl Tls13Stream {
                     // Vision direct copy: the peer no longer wraps the inner TLS in
                     // the outer record layer, so pass bytes through untouched.
                     let mut buf = vec![0u8; 64 * 1024];
-                    match rh.read(&mut buf).await {
+                    let read = tokio::select! {
+                        r = rh.read(&mut buf) => r,
+                        _ = close_r.notified() => break,
+                    };
+                    match read {
                         Ok(0) => break,
                         Ok(n) => {
                             if out_tx.send(buf[..n].to_vec()).is_err() {
@@ -267,7 +275,11 @@ impl Tls13Stream {
                         Err(_) => break,
                     }
                 }
-                match read_record(&mut rh, &mut read_keys).await {
+                let rec = tokio::select! {
+                    r = read_record(&mut rh, &mut read_keys) => r,
+                    _ = close_r.notified() => break,
+                };
+                match rec {
                     Ok((23, p)) => {
                         let uuid = *uuid_flag.lock().unwrap();
                         if crate::vision::payload_has_direct(&p, uuid.as_ref()) {
@@ -322,7 +334,13 @@ impl Tls13Stream {
             vision_uuid,
             sni: None,
             alpn: None,
+            close,
         }
+    }
+
+    /// 主动关闭：让读侧任务退出，从而释放底层 socket。
+    pub(crate) fn closer(&self) -> Arc<tokio::sync::Notify> {
+        self.close.clone()
     }
 }
 
