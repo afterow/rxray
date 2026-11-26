@@ -2626,6 +2626,10 @@ async fn handle_udp_direct(
             }
             r = socks_sock.recv_from(&mut buf) => {
                 let (n, peer) = r?;
+                // 官方 `filter.packetConn.ReadFrom`：被拒来源的包在读出来时静默丢弃。
+                if ctx.udp_filters.get(inbound_tag).is_some_and(|f| f.rejects(peer.ip())) {
+                    continue;
+                }
                 *client_peer.lock().unwrap() = Some(peer);
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 let key = (host.clone(), port);
@@ -3161,6 +3165,16 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             Some((tag, send_through::parse(raw)?))
         })
         .collect();
+    // 官方 `filter` 在 udp 链上包 `PacketConn`：socks/mixed 的 UDP associate 一样要看来源地址。
+    let udp_filters: std::collections::HashMap<String, std::sync::Arc<maskfilter::MaskFilter>> = cfg
+        .inbounds
+        .iter()
+        .filter(|i| matches!(i.protocol.as_str(), "socks" | "mixed"))
+        .filter_map(|i| {
+            let f = maskfilter::from_inbound(i, false).ok().flatten()?;
+            Some((i.tag.clone().unwrap_or_else(|| "in".to_string()), std::sync::Arc::new(f)))
+        })
+        .collect();
     let ctx = std::sync::Arc::new(Ctx {
         proxies,
         misc,
@@ -3168,6 +3182,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         fragments,
         noises,
         udp_tags,
+        udp_filters,
         send_throughs,
         freedom_tags,
         first_outbound,
@@ -6215,6 +6230,8 @@ struct Ctx {
     noises: Vec<freedom_noise::NoiseCfg>,
     /// socks/mixed 入站里显式打开 `settings.udp` 的 tag（官方默认 false，关掉 UDP associate）。
     udp_tags: Vec<String>,
+    /// socks/mixed 入站 UDP associate 的 `finalmask.filter`（udp 链），按 tag 索引。
+    udp_filters: std::collections::HashMap<String, std::sync::Arc<maskfilter::MaskFilter>>,
     /// 出站 `sendThrough`（tag → 源地址规则），见 `send_through` 模块。
     send_throughs: std::collections::HashMap<String, send_through::SendThrough>,
     /// Inbound tags whose protocol is a proxy (vless/vmess/trojan/ss/…);
