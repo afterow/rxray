@@ -380,6 +380,11 @@ pub struct MasqueServerUser {
 #[derive(Debug, Clone, Default)]
 pub struct MasqueServerSettings {
     pub users: Vec<MasqueServerUser>,
+    /// 官方 `pathMatcher`：`masqueSettings.path` 模板（`{target}`/`{ipproto}` 已替换成 `*`）
+    /// 解析出的路径部分（已做 percent 解码，对齐 Go `url.URL.Path`）。
+    pub path: String,
+    /// 模板里的查询参数（键、值都已解码），比较时按键集合 + 值序列逐项相等。
+    pub path_query: Vec<(String, Vec<String>)>,
     /// 每个地址族一项：`prefix` 是官方 `Masked()` 后的池前缀，`server` 是配置里写的主机地址。
     pub address: Vec<MasqueServerAddress>,
     pub mtu: u32,
@@ -456,15 +461,53 @@ impl MasqueServerSettings {
             v6 |= !prefix.is_v4();
             prefixes.push(MasqueServerAddress { prefix, server });
         }
+        // 官方 `newPathMatcher(config.Path)`：`url.ParseRequestURI` 后必须有 `/` 开头的 Path；
+        // 模板变量已在 `infra/conf` 里换成 `*`（batch 77 起由 `normalize_path` 复刻）。
+        let raw_path = stream
+            .and_then(|st| st.masque_settings.as_ref())
+            .and_then(|ms| ms.path.clone())
+            .filter(|p| !p.is_empty())
+            .map(|p| normalize_path(&p))
+            .transpose()?
+            .unwrap_or_else(|| DEFAULT_PATH.to_string());
+        let (path, path_query) = split_path_and_query(&raw_path);
         let mtu = s.mtu.unwrap_or(0);
         if mtu != 0 && !(1280..=65535).contains(&mtu) {
             return Err(r#"MASQUE: "mtu" must be between 1280 and 65535"#.to_string());
         }
-        Ok(Self { users, address: prefixes, mtu })
+        Ok(Self { users, path, path_query, address: prefixes, mtu })
     }
 
     /// 官方在 `proxy/masque.NewServer` 里才检查「前缀内必须是可用主机地址」
     /// （不是网络地址/广播地址），因此错误链挂在服务创建期而不是配置构建期。
+    /// 官方 `pathMatcher.match`：`u.Path == m.path && maps.EqualFunc(u.Query(), m.query, slices.Equal)`。
+    /// `uri_path` / `query` 传请求 URI 里的原始片段（内部做 percent 解码）。
+    pub fn path_matches(&self, uri_path: &str, query: Option<&str>) -> bool {
+        if percent_decode(uri_path) != self.path {
+            return false;
+        }
+        let mut got: Vec<(String, Vec<String>)> = Vec::new();
+        for pair in query.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = percent_decode(&k.replace('+', " "));
+            let v = percent_decode(&v.replace('+', " "));
+            match got.iter_mut().find(|(ek, _)| *ek == k) {
+                Some((_, vals)) => vals.push(v),
+                None => got.push((k, vec![v])),
+            }
+        }
+        if got.len() != self.path_query.len() {
+            return false;
+        }
+        got.iter().all(|(k, vals)| {
+            self.path_query
+                .iter()
+                .find(|(ek, _)| ek == k)
+                .map(|(_, want)| want == vals)
+                .unwrap_or(false)
+        })
+    }
+
     pub fn validate_host_addrs(&self) -> Result<(), String> {
         for a in &self.address {
             let masked = a.prefix.ip.clone();
@@ -480,6 +523,50 @@ impl MasqueServerSettings {
         }
         Ok(())
     }
+}
+
+/// Go `url.Parse` 的 percent 解码（`%XX` 失败时原样保留，与 Go 的宽松行为近似）。
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push((h * 16 + l) as char);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 把 `path?query` 拆成「路径 + 查询项列表」，供 `pathMatcher` 比较用。
+pub fn split_path_and_query(raw: &str) -> (String, Vec<(String, Vec<String>)>) {
+    let (path, query) = raw.split_once('?').unwrap_or((raw, ""));
+    let mut list: Vec<(String, Vec<String>)> = Vec::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = percent_decode(k);
+        let v = percent_decode(v);
+        match list.iter_mut().find(|(ek, _)| *ek == k) {
+            Some((_, vals)) => vals.push(v),
+            None => list.push((k, vec![v])),
+        }
+    }
+    (percent_decode(path), list)
 }
 
 /// 解析 `a.b.c.d/n` 或 `[::]/n` 为「主机地址 + 前缀长度」，不要求低位全零。
@@ -902,6 +989,34 @@ mod tests {
         let settings = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
         let err = settings.validate_host_addrs().unwrap_err();
         assert!(err.contains("is not a host address"), "{err}");
+    }
+
+    #[test]
+    fn path_matcher_matches_official() {
+        // 缺省模板 `/.well-known/masque/ip/*/*/` 只匹配「路径逐字相等且无查询」。
+        let (path, q) = split_path_and_query(DEFAULT_PATH);
+        assert_eq!(path, "/.well-known/masque/ip/*/*/");
+        assert!(q.is_empty());
+        let m = MasqueServerSettings { path, path_query: q, ..Default::default() };
+        assert!(m.path_matches("/.well-known/masque/ip/*/*/", None));
+        assert!(m.path_matches("/.well-known/masque/ip/*/*/", Some("")));
+        assert!(!m.path_matches("/.well-known/masque/ip/*/*", None), "少一个斜杠不匹配");
+        assert!(!m.path_matches("/.well-known/masque/ip/*/*/", Some("a=1")), "多带查询不匹配");
+
+        // 带查询的模板：键集合一致、值逐项相等才算命中（顺序无关，值顺序有关）。
+        let (path, q) = split_path_and_query("/masque/ip?target=*&ipproto=*");
+        let m = MasqueServerSettings { path, path_query: q, ..Default::default() };
+        assert!(m.path_matches("/masque/ip", Some("target=*&ipproto=*")));
+        assert!(m.path_matches("/masque/ip", Some("ipproto=*&target=*")));
+        assert!(!m.path_matches("/masque/ip", Some("target=*")));
+        assert!(!m.path_matches("/masque/ip", Some("target=*&ipproto=v4")));
+        assert!(!m.path_matches("/masque/ip/", Some("target=*&ipproto=*")));
+
+        // percent 解码对齐 Go `url.Path`。
+        let (path, q) = split_path_and_query("/a%20b");
+        let m = MasqueServerSettings { path, path_query: q, ..Default::default() };
+        assert!(m.path_matches("/a%20b", None));
+        assert!(m.path_matches("/a b", None));
     }
 
     #[test]
