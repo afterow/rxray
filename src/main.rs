@@ -815,6 +815,7 @@ async fn wrap_tcp_mask_chain(
     chain: &[config::MaskEntry],
     host: &str,
     port: u16,
+    addrs: (Option<std::net::SocketAddr>, Option<std::net::SocketAddr>),
 ) -> Result<Transport, String> {
     for entry in chain.iter().rev() {
         match entry.kind.as_str() {
@@ -845,13 +846,16 @@ async fn wrap_tcp_mask_chain(
                 // 官方在首次 Write 时才跑 clients/servers 序列（握手完才放行业务字节）；
                 // 这里在建立连接时提前完成，效果等价且能立即暴露不匹配。
                 let mut ctx = hdr_custom::Ctx::new();
-                let remote = format!("{host}:{port}").parse::<std::net::SocketAddr>().ok();
-                let key = hdr_custom::state_key(None, remote);
+                // 官方 `tcpCustomClientConn.Wrap` 用 `newEvalContextWithAddrs(c.LocalAddr(),
+                // c.RemoteAddr())`：local 是本地临时端口，remote 是对端。
+                let local = addrs.0.or_else(|| None);
+                let remote = addrs.1.or_else(|| format!("{host}:{port}").parse::<std::net::SocketAddr>().ok());
+                let key = hdr_custom::state_key(local, remote);
                 // 官方 `stateStore`：同一对地址 5 秒内抓到的变量会喂给下一次握手。
                 if let Some(vars) = hdr_custom::state_get(&key) {
                     ctx.vars.extend(vars);
                 }
-                hdr_custom::load_metadata(&mut ctx, None, remote);
+                hdr_custom::load_metadata(&mut ctx, local, remote);
                 hdr_custom::client_handshake(&mut base, &cfg, &mut ctx)
                     .await
                     .map_err(|e| format!("header-custom finalmask: {e}"))?;
@@ -3502,7 +3506,11 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                         let settings = settings.clone();
                         let pool = pool.clone();
                         tokio::spawn(async move {
-                            match tls13_server::accept(c, &params).await {
+                            let addrs = tls13_server::MaskAddrs {
+                                local: c.local_addr().ok(),
+                                remote: c.peer_addr().ok(),
+                            };
+                            match tls13_server::accept_with_addrs(c, &params, addrs).await {
                                 Ok(tls13_server::Accepted::Proxy(stream)) => {
                                     if let Err(e) = masque_h2_server::serve(stream, settings, pool).await {
                                         eprintln!("rxray: masque/h2: {e}");
@@ -3859,9 +3867,19 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
         let router = router.clone();
         let served_tag = served_tag.clone();
         tokio::spawn(async move {
+            let addrs = tls13_server::MaskAddrs {
+                local: socket.local_addr().ok(),
+                remote: socket.peer_addr().ok(),
+            };
             let stream = match params.as_ref() {
                 None => Some(SocketOrTls::Raw(socket)),
-                Some(p) => match tls13_server::accept(socket, p).await {
+                Some(p) => match tls13_server::accept_with_addrs(
+                    socket,
+                    p,
+                    addrs,
+                )
+                .await
+                {
                     Ok(tls13_server::Accepted::Proxy(s)) => Some(SocketOrTls::Tls(Box::new(s))),
                     Ok(tls13_server::Accepted::Fallback) => None,
                     Err(e) => {
@@ -4601,7 +4619,11 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
                 serve_raw(socket, wcfg).await;
                 return;
             }
-            match tls13_server::accept(socket, &params).await {
+            let addrs = tls13_server::MaskAddrs {
+                local: socket.local_addr().ok(),
+                remote: socket.peer_addr().ok(),
+            };
+            match tls13_server::accept_with_addrs(socket, &params, addrs).await {
                 Ok(tls13_server::Accepted::Proxy(stream)) => {
                     if params.xhttp {
                         if let Some(hub) = xhttp_hub.clone() {
@@ -5265,6 +5287,7 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
         let tcp = tcp.expect("tcp socket for non-h3 transports");
         // `finalmask.tcp.fragment` 作用在 TCP 连接本身（TLS/ws 都在它上层），
         // 与官方 `transport/internet/finalmask` 的 wrap 位置一致。
+        let addrs = (tcp.local_addr().ok(), tcp.peer_addr().ok());
         let base: Transport = Transport::Tcp(tcp);
         // `finalmask.tcp` 的整条链在这里一次性包好：官方 `NewFinalMask` 把配置里的
         // 第一项当最外层（`slices.Reverse` 后从内到外 wrap），所以从链尾往前包。
@@ -5274,6 +5297,7 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
             ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
             &host_part,
             port_part,
+            addrs,
         )
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
