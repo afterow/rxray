@@ -199,8 +199,6 @@ pub(crate) fn masque_client_config(
     ));
     if let Some(p) = keep_alive.filter(|p| !p.is_zero()) {
         transport.keep_alive_interval(Some(p));
-    } else {
-        transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
     }
     client.transport_config(Arc::new(transport));
     Ok(client)
