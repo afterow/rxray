@@ -116,9 +116,9 @@ use crate::masque::{
 pub struct MasquePool {
     addrs: Vec<MasqueServerAddress>,
     cursors: Mutex<Vec<Vec<u8>>>,
-    /// 被释放回来的地址（官方 `release` → `pool.release(addr)`）：隧道结束时归还，
-    /// 下次分配优先进这里，避免长跑后地址池只增不减。
-    freed: Mutex<Vec<Vec<u8>>>,
+    /// 已分配出去的地址（官方 `addressPool.used`）：游标会回绕，必须靠它判占用；
+    /// 隧道结束时 `release` 从这里删除，地址即可再次分配。
+    used: Mutex<Vec<Vec<u8>>>,
 }
 
 impl MasquePool {
@@ -127,7 +127,7 @@ impl MasquePool {
         Self {
             addrs: addrs.to_vec(),
             cursors: Mutex::new(cursors),
-            freed: Mutex::new(Vec::new()),
+            used: Mutex::new(Vec::new()),
         }
     }
 
@@ -171,48 +171,60 @@ impl MasquePool {
 
     /// 归还一个隧道地址（对应官方 `Server.release` 里的 `pool.release(addr)`）。
     pub fn release(&self, ip: &[u8]) {
-        let mut freed = match self.freed.lock() {
-            Ok(f) => f,
+        let mut used = match self.used.lock() {
+            Ok(u) => u,
             Err(p) => p.into_inner(),
         };
-        if freed.iter().any(|f| f.as_slice() == ip) {
-            return;
-        }
-        freed.push(ip.to_vec());
+        used.retain(|u| u.as_slice() != ip);
     }
 
-    /// 分配一个与 `want_v4` 同族的可用主机地址；跳过网络地址与 server 自身地址。
+    /// 分配一个与 `want_v4` 同族的可用主机地址。
+    ///
+    /// 对齐官方 `proxy/masque/pool.go` 的 `addressPool.allocate`：候选范围是
+    /// `prefix.Addr().Next()`（v4 再排除广播地址）到该前缀末尾，跳过 server 与已分配地址，
+    /// 走到末尾后回绕到第一个主机地址；整圈都被占则返回 `None`。
     pub fn alloc(&self, want_v4: bool) -> Option<Vec<u8>> {
-        {
-            let mut freed = match self.freed.lock() {
-                Ok(f) => f,
-                Err(p) => p.into_inner(),
-            };
-            if let Some(pos) = freed.iter().position(|ip| ip.len() == if want_v4 { 4 } else { 16 }) {
-                return Some(freed.remove(pos));
-            }
-        }
         let mut cursors = match self.cursors.lock() {
             Ok(c) => c,
+            Err(p) => p.into_inner(),
+        };
+        let mut used = match self.used.lock() {
+            Ok(u) => u,
             Err(p) => p.into_inner(),
         };
         for (i, a) in self.addrs.iter().enumerate() {
             if a.prefix.is_v4() != want_v4 {
                 continue;
             }
+            let total_bits = (a.prefix.ip.len() * 8) as u8;
+            if a.prefix.bits >= total_bits {
+                continue;
+            }
+            let host_bits = (total_bits - a.prefix.bits) as u32;
+            let cap: u64 = 1u64 << host_bits.min(32);
+            let broadcast = if a.prefix.is_v4() {
+                Some(masque::last_addr(&a.prefix.ip, a.prefix.bits))
+            } else {
+                None
+            };
+            let first = masque::next_addr(&a.prefix.ip);
             let mut cand = cursors[i].clone();
-            // 前缀最多 2^n 个地址；这里按「逐个 next」推进，超出前缀就跳过该池。
-            for _ in 0..(1u32 << 8) {
+            for _ in 0..cap {
                 cand = masque::next_addr(&cand);
                 if !prefix_contains(&a.prefix, &cand) {
-                    break;
+                    cand = first.clone();
                 }
-                if cand == a.server {
+                if cand == a.server || Some(&cand) == broadcast.as_ref() {
                     continue;
                 }
+                if used.iter().any(|u| u.as_slice() == cand.as_slice()) {
+                    continue;
+                }
+                used.push(cand.clone());
                 cursors[i] = cand.clone();
                 return Some(cand);
             }
+            cursors[i] = first;
         }
         None
     }
@@ -896,8 +908,7 @@ mod tests {
             server: vec![10, 0, 0, 1],
         }]);
         assert_eq!(p.alloc(true).unwrap(), vec![10, 0, 0, 2]);
-        assert_eq!(p.alloc(true).unwrap(), vec![10, 0, 0, 3]);
-        assert!(p.alloc(true).is_none(), "前缀耗尽后不应越界分配");
+        assert!(p.alloc(true).is_none(), "/30 只剩 .2 一个主机地址（.3 是广播）");
     }
 
     fn request_payload(reqs: &[(u64, Vec<u8>, u8)]) -> Vec<u8> {
@@ -961,27 +972,51 @@ mod tests {
     }
     #[test]
     fn released_address_is_reusable() {
+        // 官方 `/30`：first=.1，last=broadcast(.3).Prev()=.2；server=.1 →
+        // 整池只剩 10.0.0.2 一个可分配地址。
         let pool = MasquePool::new(&[MasqueServerAddress {
             prefix: IpPrefix::new(vec![10, 0, 0, 0], 30).unwrap(),
             server: vec![10, 0, 0, 1],
         }]);
         let a = pool.alloc(true).expect("first");
-        let b = pool.alloc(true).expect("second");
-        assert_ne!(a, b);
-        assert!(pool.alloc(true).is_none(), "只有 2 个可用主机地址");
+        assert_eq!(a, vec![10, 0, 0, 2]);
+        assert!(pool.alloc(true).is_none(), "/30 只有一个主机地址");
         pool.release(&a);
-        let c = pool.alloc(true).expect("reuse");
-        assert_eq!(c, a, "释放回来的地址应优先复用");
+        assert_eq!(pool.alloc(true).expect("reuse"), a, "释放回来的地址应能复用");
     }
 
     #[test]
-    fn exhausted_pool_yields_empty_tunnel_addrs_503() {
-        // `/32` 时唯一地址就是 server 自己：分配不出隧道地址 → `handle_stream` 回 503。
+    fn alloc_wraps_and_skips_broadcast() {
+        // `/29`：可用 .2 ~ .6（.1 是 server、.7 是广播、.0 是网络）。
         let pool = MasquePool::new(&[MasqueServerAddress {
-            prefix: IpPrefix::new(vec![10, 0, 0, 1], 32).unwrap(),
+            prefix: IpPrefix::new(vec![10, 0, 0, 0], 29).unwrap(),
             server: vec![10, 0, 0, 1],
         }]);
-        assert!(pool.tunnel_addrs().is_empty());
+        let mut got = Vec::new();
+        while let Some(ip) = pool.alloc(true) {
+            got.push(ip);
+            assert!(got.len() <= 8);
+        }
+        assert_eq!(got.len(), 5, "got {got:?}");
+        assert!(!got.contains(&vec![10, 0, 0, 1]), "server 自身不能分配");
+        assert!(!got.contains(&vec![10, 0, 0, 7]), "广播地址不能分配");
+        // 释放第一个后游标已回绕，仍应能在整圈里找到它
+        pool.release(&got[0]);
+        assert_eq!(pool.alloc(true).expect("after release"), got[0]);
+    }
+
+    #[test]
+    fn alloc_scans_beyond_256_hosts() {
+        // `/16`（65534 个主机地址）：早期实现只扫 256 个候选，第 257 次就会假性耗尽。
+        let pool = MasquePool::new(&[MasqueServerAddress {
+            prefix: IpPrefix::new(vec![10, 0, 0, 0], 16).unwrap(),
+            server: vec![10, 0, 0, 1],
+        }]);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..300 {
+            let ip = pool.alloc(true).expect("still has addresses");
+            assert!(seen.insert(ip), "地址不能重复");
+        }
     }
 
     #[test]

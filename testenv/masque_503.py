@@ -8,10 +8,11 @@
 rxray 对应 `handle_stream` 里 `TunnelAddrs::is_empty()` → 503，和 `TunnelAddrs::drop` → `release`。
 注意 `/32` 与 `/31` 在官方就被拒（`server == prefix.Addr()` / 广播地址），最小可用是 `/30`（2 个主机地址）。
 
-用例（服务端 `10.0.0.1/30`，只有 10.0.0.2、10.0.0.3 可分配）：
-  1. 前两条隧道各自占一个地址 → 正常建连；
-  2. 第三条 → 客户端日志 `CONNECT-IP request failed: HTTP 503`；
-  3. 关掉第一条隧道后再连 → 地址已归还，建连成功。
+用例（服务端 `10.0.0.1/30`：官方池口径 first=.1、last=广播(.3).Prev()=.2，server=.1 →
+整池只有 10.0.0.2 一个可分配地址）：
+  1. 第一条隧道占住 10.0.0.2 → 正常建连；
+  2. 第二条 → 客户端日志 `CONNECT-IP request failed: HTTP 503`；
+  3. 结束占用者进程（等价官方 `conn.Close()`）后再连 → 地址已归还，建连成功。
 """
 
 import json
@@ -29,7 +30,7 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 MPORT = 39660
 WEB = 39661
-UP = [39662, 39663, 39664]
+UP = [39662, 39663]
 
 ok = 0
 fail = 0
@@ -141,26 +142,27 @@ def main():
             check(f"client {up} listen", wait_port(up))
 
         h0 = open_tunnel(UP[0])
-        h1 = open_tunnel(UP[1])
-        check("第 1/2 条隧道建连（占用 10.0.0.2/3）", bool(h0) and bool(h1))
-        holds += [h0, h1]
+        check("第 1 条隧道建连（占用 10.0.0.2）", bool(h0))
+        if h0:
+            holds.append(h0)
 
-        h2 = open_tunnel(UP[2])
-        check("第 3 条隧道被 503 拒绝", h2 is None)
+        h1 = open_tunnel(UP[1])
+        check("第 2 条隧道被 503 拒绝", h1 is None)
         time.sleep(0.3)
         for l in logs:
             l.flush()
-        log2 = open(os.path.join(d, f"client_{UP[2]}.log")).read()
-        check("第 3 条隧道日志含 HTTP 503", "CONNECT-IP request failed: HTTP 503" in log2, "log 里没有 503")
+        log2 = open(os.path.join(d, f"client_{UP[1]}.log")).read()
+        check("第 2 条隧道日志含 HTTP 503", "CONNECT-IP request failed: HTTP 503" in log2, "log 里没有 503")
 
         # 关掉第一条隧道 → 地址归还，第三条应能建连。
         # rxray 的 masque 出站按 outbound 复用一条隧道（池化），只关 socks 连接不会立刻拆隧道，
         # 所以这里把占用者进程整个结束掉，等价于官方客户端 `conn.Close()`。
-        h0.close()
-        holds.remove(h0)
+        if h0:
+            h0.close()
+            holds.remove(h0)
         clis[0].kill(); clis[0].wait()
         time.sleep(0.8)
-        h3 = open_tunnel(UP[2])
+        h3 = open_tunnel(UP[1])
         check("释放地址后重连成功", bool(h3))
         if h3:
             holds.append(h3)
