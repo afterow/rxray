@@ -3303,10 +3303,17 @@ mod e2e_tests {
 
     /// 起一个 hysteria 服务端（给定 masquerade），再用进程内 quinn 客户端发一次 HTTP/3 `GET`。
     /// 返回 `(:status, body)`。
-    async fn boot_and_http3_get(
+    async fn boot_and_http3_get(masq: crate::config::Masquerade, path: &str) -> (String, Vec<u8>) {
+        let (s, _h, b) = boot_and_http3_req(masq, path, Vec::new()).await;
+        (s, b)
+    }
+
+    /// 同 `boot_and_http3_get`，但可带请求头并返回响应头。
+    async fn boot_and_http3_req(
         masq: crate::config::Masquerade,
         path: &str,
-    ) -> (String, Vec<u8>) {
+        extra_headers: Vec<(String, String)>,
+    ) -> (String, Vec<(String, String)>, Vec<u8>) {
         let cert = rcgen::generate_simple_self_signed(vec!["example.com".to_string()]).unwrap();
         let dir = std::env::temp_dir().join(format!("rxray-hy-{}-{}", std::process::id(), free_udp_port()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3363,11 +3370,14 @@ mod e2e_tests {
         let conn = ep.connect(addr, "example.com").unwrap().await.unwrap();
 
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        let fields = vec![
+        let mut fields = vec![
             (":method".to_string(), "GET".to_string()),
             (":path".to_string(), path.to_string()),
             (":authority".to_string(), "9.107.139.186".to_string()),
         ];
+        for (k, v) in extra_headers {
+            fields.push((k.to_ascii_lowercase(), v));
+        }
         let block = qpack_encode(&fields);
         let mut head = Vec::new();
         varint_put(&mut head, 0x1);
@@ -3386,16 +3396,16 @@ mod e2e_tests {
             .find(|(k, _)| k == ":status")
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
-        let body = if status == "200" {
-            let (kind, body) = read_frame(&mut recv).await.unwrap();
-            assert_eq!(kind, 0x0, "body must arrive as DATA");
-            body
-        } else {
-            Vec::new()
-        };
+        // 读到流结束，累计所有 DATA（206 multipart / 200 / 空 body 都走这条）。
+        let mut body = Vec::new();
+        while let Ok((kind, payload)) = read_frame(&mut recv).await {
+            if kind == 0x0 {
+                body.extend_from_slice(&payload);
+            }
+        }
         conn.close(0u32.into(), b"");
         std::fs::remove_dir_all(&dir).ok();
-        (status, body)
+        (status, resp, body)
     }
 
     /// `masquerade.type: string`：200 + 固定内容（auth 失败也走 masq 的官方语义）。
@@ -3407,6 +3417,45 @@ mod e2e_tests {
         let (status, body) = boot_and_http3_get(m, "/").await;
         assert_eq!(status, "200");
         assert_eq!(body, b"hello-masq".to_vec());
+    }
+
+    /// `masquerade.type: file` over HTTP/3：多段 Range、If-Match、目录重定向。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn masq_file_over_http3_range_and_redirect() {
+        let dir = std::env::temp_dir().join(format!("rxray-masqfile2-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"abcdefghij").unwrap();
+        let mut m = crate::config::Masquerade::default();
+        m.kind = Some("file".into());
+        m.dir = Some(dir.to_string_lossy().to_string());
+
+        // 多段 Range → 206 + multipart/byteranges。
+        let (status, headers, body) = boot_and_http3_req(
+            m.clone(),
+            "/a.txt",
+            vec![("Range".into(), "bytes=0-1,5-6".into())],
+        )
+        .await;
+        assert_eq!(status, "206");
+        let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default();
+        assert!(ct.starts_with("multipart/byteranges; boundary="), "{ct}");
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!(text.contains("Content-Range: bytes 0-1/10"), "{text}");
+        assert!(text.contains("\r\n\r\nab\r\n"), "第一段内容");
+
+        // If-Match 非 `*` → 412（官方不设 ETag）。
+        let (status, _h, _b) =
+            boot_and_http3_req(m.clone(), "/a.txt", vec![("If-Match".into(), "\"x\"".into())]).await;
+        assert_eq!(status, "412");
+
+        // 目录缺尾斜杠 → 301 Location sub/。
+        let (status, headers, _b) = boot_and_http3_req(m, "/sub", Vec::new()).await;
+        assert_eq!(status, "301");
+        assert!(
+            headers.iter().any(|(k, v)| k == "location" && v == "sub/"),
+            "{headers:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `masquerade.type: file`：命中文件回 200 + 内容；未命中按官方回 404。
