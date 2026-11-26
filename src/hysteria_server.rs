@@ -859,6 +859,8 @@ struct ProxyEnv {
     http: String,
     https: String,
     no_proxy: String,
+    /// Go 在 CGI 环境下（`REQUEST_METHOD` 非空）拒绝使用 `HTTP_PROXY`，防止客户端注入该变量。
+    cgi: bool,
 }
 
 impl ProxyEnv {
@@ -868,24 +870,30 @@ impl ProxyEnv {
             http: get("HTTP_PROXY", "http_proxy"),
             https: get("HTTPS_PROXY", "https_proxy"),
             no_proxy: get("NO_PROXY", "no_proxy"),
+            cgi: std::env::var("REQUEST_METHOD").map(|v| !v.is_empty()).unwrap_or(false),
         }
     }
 }
 
 /// 按 Go `ProxyFromEnvironment` 的规则选代理：http 目标读 `HTTP_PROXY`，https 目标读
 /// `HTTPS_PROXY`；`NO_PROXY` 命中则直连。
-fn proxy_for(env: &ProxyEnv, scheme: &str, host: &str, port: u16) -> Option<ProxyCfg> {
+fn proxy_for(env: &ProxyEnv, scheme: &str, host: &str, port: u16) -> Result<Option<ProxyCfg>, String> {
     if !env.no_proxy.trim().is_empty() && no_proxy_match(&env.no_proxy, host, port) {
-        return None;
+        return Ok(None);
     }
     let raw = if scheme == "https" { env.https.trim() } else { env.http.trim() };
     if raw.is_empty() {
-        return None;
+        return Ok(None);
+    }
+    if env.cgi {
+        return Err("refusing to use HTTP_PROXY value in CGI environment".to_string());
     }
     parse_proxy_cfg(raw)
+        .map(Some)
+        .ok_or_else(|| format!("bad proxy url {raw}"))
 }
 
-fn proxy_from_env(scheme: &str, host: &str, port: u16) -> Option<ProxyCfg> {
+fn proxy_from_env(scheme: &str, host: &str, port: u16) -> Result<Option<ProxyCfg>, String> {
     proxy_for(&ProxyEnv::from_process(), scheme, host, port)
 }
 
@@ -921,8 +929,15 @@ async fn proxy_forward_impl(
     // unix 上游官方显式 `transport.Proxy = nil`，这里同样不读环境。
     let proxy = if matches!(dest, ProxyDest::Unix { .. }) {
         None
+    } else if let Some(p) = forced {
+        Some(p)
+    } else if use_env {
+        match proxy_from_env(&scheme, &host, port) {
+            Ok(p) => p,
+            Err(e) => return bad(&e),
+        }
     } else {
-        forced.or_else(|| if use_env { proxy_from_env(&scheme, &host, port) } else { None })
+        None
     };
 
     // 与官方一致：`rewriteHost` 才改 Host 头，否则沿用客户端带来的 Host。
@@ -2817,6 +2832,19 @@ mod proxy_tests {
         assert!(!no_proxy_match("2001:db8::/32", "2001:db9::1", 443));
         assert!(no_proxy_match("::1/128", "::1", 80));
         assert!(!no_proxy_match("::2/128", "::1", 80));
+
+        // CGI 环境（REQUEST_METHOD 存在）下 Go 拒绝走 HTTP_PROXY；NO_PROXY 命中则照常直连。
+        let cgi = ProxyEnv {
+            http: "http://127.0.0.1:3128".into(),
+            https: "http://127.0.0.1:3128".into(),
+            no_proxy: "127.0.0.1".into(),
+            cgi: true,
+        };
+        assert_eq!(
+            proxy_for(&cgi, "http", "example.com", 80).unwrap_err(),
+            "refusing to use HTTP_PROXY value in CGI environment"
+        );
+        assert!(proxy_for(&cgi, "http", "127.0.0.1", 80).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -3005,20 +3033,28 @@ mod proxy_tests {
             http: "http://127.0.0.1:3128".into(),
             https: "http://127.0.0.1:3129".into(),
             no_proxy: "127.0.0.0/8,[::1]:8080".into(),
+            cgi: false,
         };
         // 命中 NO_PROXY → 直连（None）。
-        assert!(proxy_for(&env, "http", "127.0.0.1", 80).is_none());
-        assert!(proxy_for(&env, "https", "::1", 8080).is_none());
-        assert!(proxy_for(&env, "https", "::2", 8080).is_some(), "端口不符应走代理");
+        assert!(proxy_for(&env, "http", "127.0.0.1", 80).unwrap().is_none());
+        assert!(proxy_for(&env, "https", "::1", 8080).unwrap().is_none());
+        assert!(proxy_for(&env, "https", "::2", 8080).unwrap().is_some(), "端口不符应走代理");
         // 不命中 → 按 scheme 选代理。
-        let p = proxy_for(&env, "http", "example.com", 80).unwrap();
+        let p = proxy_for(&env, "http", "example.com", 80).unwrap().unwrap();
         assert_eq!(p.port, 3128);
-        let p = proxy_for(&env, "https", "example.com", 443).unwrap();
+        let p = proxy_for(&env, "https", "example.com", 443).unwrap().unwrap();
         assert_eq!(p.port, 3129);
         // 环境为空 → 直连。
-        assert!(proxy_for(&ProxyEnv::default(), "http", "example.com", 80).is_none());
+        assert!(proxy_for(&ProxyEnv::default(), "http", "example.com", 80).unwrap().is_none());
         // 大小写两套变量：ProxyEnv::from_process() 自己兜底，这里只校验 no_proxy 的空白容忍。
-        assert!(proxy_for(&ProxyEnv { http: "".into(), https: "".into(), no_proxy: "  ".into() }, "http", "a.com", 80).is_none());
+        assert!(proxy_for(
+            &ProxyEnv { http: "".into(), https: "".into(), no_proxy: "  ".into(), cgi: false },
+            "http",
+            "a.com",
+            80
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
