@@ -31,8 +31,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let endpoint = quinn::Endpoint::server(server_cfg, ([127, 0, 0, 1], port).into())?;
     println!("[h3doh] listening udp 127.0.0.1:{port} -> {dns_udp}");
+    let conn_file = std::env::var("H3_CONN_FILE").ok();
+    let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     while let Some(connecting) = endpoint.accept().await {
+        let n = conns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        println!("[h3doh] conn {n}");
+        if let Some(f) = &conn_file {
+            let _ = std::fs::write(f, n.to_string());
+        }
         let dns_udp = dns_udp.clone();
         tokio::spawn(async move {
             let Ok(conn) = connecting.await else { return };
