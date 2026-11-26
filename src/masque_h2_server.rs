@@ -7,6 +7,11 @@
 //!
 //! 本模块只覆盖 h2 路径；h3（QUIC DATAGRAM）留待后续小步。
 
+/// 官方 `transport/internet/masque/http2.go` 的常量（服务端 SETTINGS / header 上限）。
+const HTTP2_STREAM_WINDOW: u32 = 6 << 20;
+const HTTP2_CONNECTION_WINDOW: u32 = 15 << 20;
+const HTTP2_MAX_HEADER_LIST: u32 = 256 << 10;
+
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -93,12 +98,50 @@ where
 {
     // RFC 8441：协商扩展 CONNECT 必须在 SETTINGS 里声明 ENABLE_CONNECT_PROTOCOL，
     // 否则客户端带 `:protocol` 的 HEADERS 会被 h2 层直接判为协议错误。
-    let mut conn = h2::server::Builder::new()
+    // 官方自研 h2 栈的参数：SETTINGS 里 initial window 6 MiB、连接窗口 15 MiB、
+    // header list 上限 256 KiB；h2 crate 用同名 setter 直接对齐。
+    let mut builder = h2::server::Builder::new();
+    builder
         .enable_connect_protocol()
+        .initial_window_size(HTTP2_STREAM_WINDOW)
+        .initial_connection_window_size(HTTP2_CONNECTION_WINDOW)
+        .max_header_list_size(HTTP2_MAX_HEADER_LIST);
+    let mut conn = builder
         .handshake(stream)
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("masque/h2: handshake: {e}")))?;
-    while let Some(accepted) = conn.accept().await {
+    // 官方 `keepAlive`：空闲 10s 发 PING、空闲 30s 断开。h2 crate 不提供服务端空闲计时，
+    // 这里用「每 10s 一次 PING，20s 内收不到 PONG 就关连接」近似同一条时间线；
+    // CONNECT-IP 有数据在跑时 PONG 正常，30s 静默连接会被关掉。
+    let mut shutdown = None;
+    if let Some(mut ponger) = conn.ping_pong() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        shutdown = Some(rx);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                match tokio::time::timeout(std::time::Duration::from_secs(20), ponger.ping(h2::Ping::opaque())).await {
+                    Ok(Ok(_)) => {}
+                    _ => {
+                        let _ = tx.send(());
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    loop {
+        let accepted = match shutdown.as_mut() {
+            Some(rx) => tokio::select! {
+                a = conn.accept() => a,
+                _ = &mut *rx => break,
+            },
+            None => conn.accept().await,
+        };
+        let Some(accepted) = accepted else { break };
         let (req, respond) = match accepted {
             Ok(v) => v,
             Err(e) => {
