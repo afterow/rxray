@@ -253,7 +253,7 @@ impl Core {
     /// 每条客户端 TCP 连接映射到一个合成端口，并确保该端口上有 listen socket。
     /// 返回 false 表示这包不归我们处理（非 IPv4/TCP、或没有对应映射）。
     fn prepare(&mut self, pkt: &mut [u8]) -> bool {
-        let Some((sport, dport, is_syn, dst)) = tcp_tuple(pkt) else { return true };
+        let Some((sport, dport, is_syn, dst)) = tcp_parts(pkt).map(|(s, d, y, a, _)| (s, d, y, a)) else { return true };
         let key = (sport, dport);
         let synth = {
             let mut n = self.nat.lock().unwrap();
@@ -414,23 +414,6 @@ async fn splice_flow(
     Ok(())
 }
 
-/// 从 IP 包里取 TCP SYN 的目的端口（只认 IPv4/TCP，SYN 且无 ACK）。
-fn tcp_syn_dport(pkt: &[u8]) -> Option<u16> {
-    let ihl = match pkt.first().map(|b| b >> 4) {
-        Some(4) => ((pkt[0] & 0x0f) as usize) << 2,
-        Some(6) => 40,
-        _ => return None,
-    };
-    if pkt.len() < ihl + 20 || pkt[9] != 6 {
-        return None;
-    }
-    let flags = pkt[ihl + 13];
-    if flags & 0x02 == 0 || flags & 0x10 != 0 {
-        return None;
-    }
-    Some(u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]))
-}
-
 fn ip_total_len(pkt: &[u8]) -> usize {
     if pkt.len() >= 4 && pkt[0] >> 4 == 4 {
         let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
@@ -438,25 +421,13 @@ fn ip_total_len(pkt: &[u8]) -> usize {
             return total;
         }
     }
-    pkt.len()
-}
-
-fn tcp_syn_dst(pkt: &[u8]) -> Option<std::net::SocketAddr> {
-    let ihl = match pkt.first().map(|b| b >> 4) {
-        Some(4) => ((pkt.get(0)? & 0x0f) as usize) << 2,
-        _ => return None,
-    };
-    if pkt.len() < ihl + 20 || pkt.get(9)? != &6 {
-        return None;
-    }
-    let dport = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
-    match pkt[0] >> 4 {
-        4 => {
-            let ip = std::net::Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-            Some(std::net::SocketAddr::new(std::net::IpAddr::V4(ip), dport))
+    if pkt.len() >= 40 && pkt[0] >> 4 == 6 {
+        let total = 40 + u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+        if total <= pkt.len() {
+            return total;
         }
-        _ => None,
     }
+    pkt.len()
 }
 
 fn inet_csum(data: &[u8]) -> u16 {
@@ -475,92 +446,116 @@ fn inet_csum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// 取 IPv4/TCP 的 (源端口, 目的端口, 是否裸 SYN, 目标地址)。
-fn tcp_tuple(pkt: &[u8]) -> Option<(u16, u16, bool, std::net::SocketAddr)> {
-    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
+/// 解析 IP/TCP 头：返回 (源端口, 目的端口, 是否裸 SYN, 目标地址) 与 TCP 段起始偏移。
+/// 只认 v4（无选项以外的扩展）与 v6（无扩展头链路）。
+fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, std::net::SocketAddr, usize)> {
+    // 注意：v4 的协议号在 9 号字节，v6 的 Next Header 在 6 号字节，不能共用同一个偏移。
+    let (l4, dst_ip) = match pkt.first().map(|b| b >> 4) {
+        Some(4) if pkt.len() >= 40 && pkt[9] == 6 => {
+            let ihl = ((pkt[0] & 0x0f) as usize) << 2;
+            if ihl < 20 || pkt.len() < ihl + 20 {
+                return None;
+            }
+            (
+                ihl,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19])),
+            )
+        }
+        // v6 只认「Next Header = TCP 且无扩展头」这条链路（上层是本地内核协议栈，不会带扩展头）。
+        Some(6) if pkt.len() >= 60 && pkt[6] == 6 => {
+            let mut ip = [0u8; 16];
+            ip.copy_from_slice(&pkt[24..40]);
+            (40, std::net::IpAddr::V6(std::net::Ipv6Addr::from(ip)))
+        }
+        _ => return None,
+    };
+    if pkt.len() < l4 + 20 {
         return None;
     }
-    let ihl = ((pkt[0] & 0x0f) as usize) << 2;
-    let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-    if ihl < 20 || total < ihl + 20 || total > pkt.len() {
-        return None;
-    }
-    let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
-    let dport = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
-    let flags = pkt[ihl + 13];
+    let sport = u16::from_be_bytes([pkt[l4], pkt[l4 + 1]]);
+    let dport = u16::from_be_bytes([pkt[l4 + 2], pkt[l4 + 3]]);
+    let flags = pkt[l4 + 13];
     let syn = flags & 0x02 != 0 && flags & 0x10 == 0;
-    let ip = std::net::Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-    Some((sport, dport, syn, std::net::SocketAddr::new(std::net::IpAddr::V4(ip), dport)))
+    Some((sport, dport, syn, std::net::SocketAddr::new(dst_ip, dport), l4))
 }
 
-/// 重算 IPv4 + TCP 校验和（改过端口之后必须重算；客户端送来的包头校验和可能是坏的，
-/// 设备能力是「只算不收」，所以这里只需要保证我们发出去/塞进栈的包是对的）。
-fn fix_v4_tcp_checksum(pkt: &mut [u8]) {
-    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
+/// 重算 IP(v4 头) 与 TCP 校验和。客户端送来的校验和可能是坏的（官方 gVisor 开 TX 卸载），
+/// 我们改成「只算不收」，所以改过端口/地址之后必须自己算对。
+fn fix_tcp_checksum(pkt: &mut [u8]) {
+    let Some((_, _, _, _, l4)) = tcp_parts(pkt) else { return };
+    match pkt[0] >> 4 {
+        4 => {
+            pkt[10] = 0;
+            pkt[11] = 0;
+            let sum = inet_csum(&pkt[..l4]);
+            pkt[10..12].copy_from_slice(&sum.to_be_bytes());
+        }
+        6 => {
+            // v6 的 payload length 不随端口改写变化，不动。
+        }
+        _ => return,
+    }
+    let total = ip_total_len(pkt);
+    if total < l4 + 20 {
         return;
     }
-    let ihl = ((pkt[0] & 0x0f) as usize) << 2;
-    let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-    if ihl < 20 || total < ihl + 20 || total > pkt.len() {
-        return;
+    pkt[l4 + 16] = 0;
+    pkt[l4 + 17] = 0;
+    let mut buf = Vec::with_capacity(40 + total - l4);
+    if pkt[0] >> 4 == 4 {
+        buf.extend_from_slice(&pkt[12..20]);
+        buf.push(0);
+        buf.push(6);
+        buf.extend_from_slice(&((total - l4) as u16).to_be_bytes());
+    } else {
+        buf.extend_from_slice(&pkt[8..40]);
+        buf.extend_from_slice(&((total - l4) as u32).to_be_bytes());
+        buf.extend_from_slice(&[0, 0, 0, 6]);
     }
-    pkt[10] = 0;
-    pkt[11] = 0;
-    let sum = inet_csum(&pkt[..ihl]);
-    pkt[10..12].copy_from_slice(&sum.to_be_bytes());
-    pkt[ihl + 16] = 0;
-    pkt[ihl + 17] = 0;
-    let mut buf = Vec::with_capacity(12 + total - ihl);
-    buf.extend_from_slice(&pkt[12..20]);
-    buf.push(0);
-    buf.push(6);
-    buf.extend_from_slice(&((total - ihl) as u16).to_be_bytes());
-    buf.extend_from_slice(&pkt[ihl..total]);
+    buf.extend_from_slice(&pkt[l4..total]);
     let sum = inet_csum(&buf);
-    pkt[ihl + 16..ihl + 18].copy_from_slice(&sum.to_be_bytes());
+    pkt[l4 + 16..l4 + 18].copy_from_slice(&sum.to_be_bytes());
 }
 
 /// 客户端包进栈前把目的端口改写成该连接的合成端口。
 fn rewrite_dport(pkt: &mut [u8], synth: u16) {
-    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
-        return;
-    }
-    let ihl = ((pkt[0] & 0x0f) as usize) << 2;
-    if ihl < 20 || pkt.len() < ihl + 20 {
-        return;
-    }
-    pkt[ihl + 2..ihl + 4].copy_from_slice(&synth.to_be_bytes());
-    fix_v4_tcp_checksum(pkt);
+    let Some((_, _, _, _, l4)) = tcp_parts(pkt) else { return };
+    pkt[l4 + 2..l4 + 4].copy_from_slice(&synth.to_be_bytes());
+    fix_tcp_checksum(pkt);
 }
 
 /// 见 `NetStack::rewrite_source`。
 fn rewrite_source(pkt: &mut [u8], nat: &Arc<Mutex<NatTable>>) {
-    if pkt.len() < 40 || pkt[0] >> 4 != 4 || pkt[9] != 6 {
-        return;
-    }
-    let ihl = ((pkt[0] & 0x0f) as usize) << 2;
-    let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-    if ihl < 20 || total < ihl + 20 || total > pkt.len() {
-        return;
-    }
-    let sport = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+    let Some((sport, _, _, _, l4)) = tcp_parts(pkt) else { return };
     let (client_dport, dst) = {
         let n = nat.lock().unwrap();
-        let Some((_, cd)) = n.origin.get(&sport).copied() else {
-            return
-        };
+        let Some((_, cd)) = n.origin.get(&sport).copied() else { return };
         (cd, n.dst.get(&sport).copied())
     };
     let Some(dst) = dst else { return };
-    let std::net::IpAddr::V4(target) = dst.ip() else { return };
     // 源端口：合成端口 → 客户端原本想连的目标端口。
-    pkt[ihl..ihl + 2].copy_from_slice(&client_dport.to_be_bytes());
+    pkt[l4..l4 + 2].copy_from_slice(&client_dport.to_be_bytes());
     // 源地址：接口地址 → 客户端想连的目标地址。
-    let cur = std::net::Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
-    if cur != target {
-        pkt[12..16].copy_from_slice(&target.octets());
+    match (pkt[0] >> 4, dst.ip()) {
+        (4, std::net::IpAddr::V4(target)) => {
+            let cur = std::net::Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+            if cur != target {
+                pkt[12..16].copy_from_slice(&target.octets());
+            }
+        }
+        (6, std::net::IpAddr::V6(target)) => {
+            let cur = {
+                let mut v = [0u8; 16];
+                v.copy_from_slice(&pkt[8..24]);
+                std::net::Ipv6Addr::from(v)
+            };
+            if cur != target {
+                pkt[8..24].copy_from_slice(&target.octets());
+            }
+        }
+        _ => return,
     }
-    fix_v4_tcp_checksum(pkt);
+    fix_tcp_checksum(pkt);
 }
 
 fn to_std_ip(ip: IpAddress) -> std::net::IpAddr {
@@ -568,6 +563,25 @@ fn to_std_ip(ip: IpAddress) -> std::net::IpAddr {
         IpAddress::Ipv4(v4) => std::net::IpAddr::V4(std::net::Ipv4Addr::from(v4.0)),
         IpAddress::Ipv6(v6) => std::net::IpAddr::V6(std::net::Ipv6Addr::from(v6.0)),
     }
+}
+
+/// 造一个 v6 裸 SYN：fd00::2:40000 → ::1:39752。
+#[cfg(test)]
+fn v6_syn() -> Vec<u8> {
+    let mut p = vec![0u8; 60];
+    p[0] = 0x60;
+    p[4..6].copy_from_slice(&20u16.to_be_bytes());
+    p[6] = 6;
+    p[7] = 64;
+    p[8..24].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    p[24..40].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    p[40..42].copy_from_slice(&40000u16.to_be_bytes());
+    p[42..44].copy_from_slice(&39752u16.to_be_bytes());
+    p[44..48].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    p[52] = 0x50;
+    p[53] = 0x02;
+    p[54..56].copy_from_slice(&4096u16.to_be_bytes());
+    p
 }
 
 #[cfg(test)]
@@ -606,6 +620,40 @@ mod tests {
         buf.extend_from_slice(&((total - 20) as u16).to_be_bytes());
         buf.extend_from_slice(&st[20..total]);
         assert_eq!(inet_csum(&buf), 0, "TCP 校验和应当有效");
+    }
+
+    /// IPv6 目标：v6 的 Next Header 在 6 号字节（v4 的协议号在 9 号字节），
+    /// 伪首部是 40 字节 + 32 位长度，源地址改写取 8..24。
+    #[test]
+    fn ipv6_syn_gets_syn_ack_and_valid_checksum() {
+        let nat = Arc::new(Mutex::new(NatTable {
+            dst: HashMap::new(),
+            origin: HashMap::new(),
+            forward: HashMap::new(),
+        }));
+        let v6 = smoltcp::wire::Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let mut c = Core::new(Ipv4Address::new(10, 0, 0, 1), Some(v6), nat.clone());
+        let mut syn = v6_syn();
+        assert!(c.prepare(&mut syn), "v6 SYN 应被接受");
+        c.dev.rx.push_back(syn);
+        c.poll();
+        let mut out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        assert!(!out.is_empty(), "v6 SYN 之后应当有 SYN-ACK，实际没有回包");
+        let st = &mut out[0];
+        assert_eq!(st[0] >> 4, 6);
+        assert_eq!(st[6], 6, "Next Header 应为 TCP");
+        rewrite_source(st, &nat);
+        assert_eq!(&st[8..24], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                   "回包源地址应改写成客户端想连的 ::1");
+        assert_eq!(u16::from_be_bytes([st[40], st[41]]), 39752, "源端口应改回目标端口");
+        let payload = u16::from_be_bytes([st[4], st[5]]) as usize;
+        assert_eq!(payload + 40, st.len());
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&st[8..40]);
+        buf.extend_from_slice(&(payload as u32).to_be_bytes());
+        buf.extend_from_slice(&[0, 0, 0, 6]);
+        buf.extend_from_slice(&st[40..]);
+        assert_eq!(inet_csum(&buf), 0, "v6 TCP 校验和应当有效");
     }
 
     /// 同一个目标端口上的两条连接（客户端源端口不同）必须分到两个合成端口，
