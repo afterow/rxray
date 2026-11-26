@@ -325,7 +325,11 @@ impl MasqueOutbound {
 
 impl Tunnel {
     async fn start(settings: &MasqueClientSettings) -> std::io::Result<Arc<Tunnel>> {
-        let mut tun = MasqueH2::dial(settings).await?;
+        let mut tun = if settings.uses_http2() {
+            MasqueH2::dial(settings).await?
+        } else {
+            MasqueH2::dial_h3(settings).await?
+        };
         // ADDRESS_ASSIGN 在 200 之后异步到达，等一小会儿再取。
         let mut local = None;
         for _ in 0..30 {
