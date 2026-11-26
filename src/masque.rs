@@ -22,6 +22,9 @@ pub const CAPSULE_ADDRESS_ASSIGN: u64 = 1;
 pub const CAPSULE_ADDRESS_REQUEST: u64 = 2;
 pub const CAPSULE_ROUTE_ADVERTISEMENT: u64 = 3;
 
+/// 官方 `connectip.errCapsuleLimit` 的文案前缀（`capsule 数量超上限` 错误都以它开头）。
+pub const CAPSULE_LIMIT: &str = "connect-ip: capsule limit exceeded";
+
 /// 一个 IP 前缀（`ip` 是 4 或 16 字节）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpPrefix {
@@ -217,7 +220,7 @@ pub fn parse_address_request(payload: &[u8]) -> Result<Vec<(u64, IpPrefix)>, Str
     let mut out = Vec::new();
     while pos < payload.len() {
         if out.len() >= 8192 {
-            return Err("ADDRESS_REQUEST capsule contains too many addresses".to_string());
+            return Err(CAPSULE_LIMIT.to_string() + ": ADDRESS_REQUEST capsule contains too many addresses (maximum 8192)");
         }
         let (id, prefix) = parse_addr_entry(payload, &mut pos)?;
         if id == 0 {
@@ -241,7 +244,7 @@ pub fn parse_address_assign(payload: &[u8]) -> Result<Vec<AssignedAddress>, Stri
     let mut out = Vec::new();
     while pos < payload.len() {
         if out.len() >= 8192 {
-            return Err("ADDRESS_ASSIGN capsule contains too many addresses".to_string());
+            return Err(CAPSULE_LIMIT.to_string() + ": ADDRESS_ASSIGN capsule contains too many addresses (maximum 8192)");
         }
         let (request_id, prefix) = parse_addr_entry(payload, &mut pos)?;
         out.push(AssignedAddress { request_id, prefix });
@@ -265,7 +268,7 @@ pub fn parse_route_advertisement(payload: &[u8]) -> Result<Vec<IpRoute>, String>
     let mut out = Vec::new();
     while pos < payload.len() {
         if out.len() >= 8192 {
-            return Err("ROUTE_ADVERTISEMENT capsule contains too many routes".to_string());
+            return Err(CAPSULE_LIMIT.to_string() + ": ROUTE_ADVERTISEMENT capsule contains too many routes (maximum 8192)");
         }
         let ver = payload[pos];
         pos += 1;
@@ -284,11 +287,82 @@ pub fn parse_route_advertisement(payload: &[u8]) -> Result<Vec<IpRoute>, String>
         let ip_protocol = payload[pos];
         pos += 1;
         if start > end {
-            return Err(format!("start IP {} is greater than end IP {}", format_addr(&start), format_addr(&end)));
+            return Err("start IP is greater than end IP".to_string());
+        }
+        if let Some(prev) = out.last() {
+            check_route_order(prev, &IpRoute { start: start.clone(), end: end.clone(), ip_protocol })?;
         }
         out.push(IpRoute { start, end, ip_protocol });
     }
     Ok(out)
+}
+
+/// `ROUTE_ADVERTISEMENT` 相邻两段的顺序校验（官方 `checkRouteOrder`）：
+/// 先按地址族（位宽）再按 `ipProtocol` 升序；同族同协议时要求前段 `end` 严格小于后段 `start`。
+fn check_route_order(prev: &IpRoute, next: &IpRoute) -> Result<(), String> {
+    let prev_family = prev.start.len();
+    let next_family = next.start.len();
+    let cmp = prev_family.cmp(&next_family).then(prev.ip_protocol.cmp(&next.ip_protocol));
+    match cmp {
+        std::cmp::Ordering::Greater => Err(format!(
+            "routes are not ordered by IP version and IP protocol: {}-{} (protocol {}) precedes {}-{} (protocol {})",
+            format_addr(&prev.start),
+            format_addr(&prev.end),
+            prev.ip_protocol,
+            format_addr(&next.start),
+            format_addr(&next.end),
+            next.ip_protocol
+        )),
+        std::cmp::Ordering::Equal => {
+            if prev.end >= next.start {
+                return Err(format!(
+                    "IP address ranges {}-{} and {}-{} (protocol {}) overlap or are not in ascending order",
+                    format_addr(&prev.start),
+                    format_addr(&prev.end),
+                    format_addr(&next.start),
+                    format_addr(&next.end),
+                    next.ip_protocol
+                ));
+            }
+            Ok(())
+        }
+        std::cmp::Ordering::Less => Ok(()),
+    }
+}
+
+/// 某个地址是否落在前缀内（官方 `netip.Prefix.Contains`，要求地址族一致）。
+pub fn prefix_contains(prefix: &IpPrefix, addr: &[u8]) -> bool {
+    if prefix.ip.len() != addr.len() {
+        return false;
+    }
+    mask_prefix(addr, prefix.bits) == prefix.ip
+}
+
+/// 官方 `connectip` 的两个拒绝前缀：`0.0.0.0/32`（v4）/ `::/128`（v6）。
+pub fn rejected_prefix(v4: bool) -> IpPrefix {
+    if v4 {
+        IpPrefix::new(vec![0; 4], 32).expect("0.0.0.0/32")
+    } else {
+        IpPrefix::new(vec![0; 16], 128).expect("::/128")
+    }
+}
+
+/// 官方 `connectip.AssignedAddress.Rejected()`：`0.0.0.0/32` 与 `::/128` 表示「拒绝了该请求」。
+pub fn is_rejected(prefix: &IpPrefix) -> bool {
+    (prefix.ip.len() == 4 && prefix.ip == [0u8; 4] && prefix.bits == 32)
+        || (prefix.ip.len() == 16 && prefix.ip == [0u8; 16] && prefix.bits == 128)
+}
+
+/// 官方 `transport/internet/masque.Conn.serveAddressAssignments` 的核心判定：
+/// 收到新 `ADDRESS_ASSIGN` 后，只要本地某个地址不再被任何「非拒绝」前缀覆盖，
+/// 就说明代理撤回了地址 → 隧道必须关闭。
+pub fn withdrawn_local(local: &[IpPrefix], assigned: &[AssignedAddress]) -> Option<IpPrefix> {
+    local.iter().find(|p| {
+        let addr = p.local_addr();
+        !assigned
+            .iter()
+            .any(|a| !is_rejected(&a.prefix) && prefix_contains(&a.prefix, &addr))
+    }).cloned()
 }
 
 fn ipv4_checksum(header: &[u8]) -> u16 {
@@ -861,6 +935,102 @@ mod tests {
         let caps = parse_capsules(&buf).unwrap();
         assert_eq!(caps[0].type_id, CAPSULE_ROUTE_ADVERTISEMENT);
         assert_eq!(parse_route_advertisement(&caps[0].payload).unwrap(), routes);
+    }
+
+    #[test]
+    fn route_advertisement_order_and_overlap() {
+        let v4 = |a: [u8; 4], b: [u8; 4], p: u8| IpRoute {
+            start: a.to_vec(),
+            end: b.to_vec(),
+            ip_protocol: p,
+        };
+        let payload = |routes: &[IpRoute]| {
+            let buf = encode_route_advertisement(routes);
+            let caps = parse_capsules(&buf).unwrap();
+            caps[0].payload.clone()
+        };
+        // 重叠（前段 end >= 后段 start）
+        let err = parse_route_advertisement(&payload(&[
+            v4([10, 0, 0, 0], [10, 0, 0, 255], 0),
+            v4([10, 0, 0, 128], [10, 0, 1, 255], 0),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("overlap or are not in ascending order"), "{err}");
+        // 协议降序
+        let err = parse_route_advertisement(&payload(&[
+            v4([10, 0, 0, 0], [10, 0, 0, 255], 6),
+            v4([10, 0, 1, 0], [10, 0, 1, 255], 0),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("not ordered by IP version and IP protocol"), "{err}");
+        // v6 在 v4 之后
+        let err = parse_route_advertisement(&payload(&[
+            IpRoute { start: vec![0xfd; 16], end: vec![0xff; 16], ip_protocol: 0 },
+            v4([10, 0, 0, 0], [10, 0, 0, 255], 0),
+        ]))
+        .unwrap_err();
+        assert!(err.contains("not ordered by IP version and IP protocol"), "{err}");
+        // 合法：v4 两段升序、再 v6
+        let ok = vec![
+            v4([10, 0, 0, 0], [10, 0, 0, 255], 0),
+            v4([10, 0, 1, 0], [10, 0, 1, 255], 0),
+            IpRoute { start: vec![0xfd; 16], end: vec![0xff; 16], ip_protocol: 0 },
+        ];
+        assert_eq!(parse_route_advertisement(&payload(&ok)).unwrap(), ok);
+    }
+
+    #[test]
+    fn capsule_limit_errors_carry_official_prefix() {
+        // ADDRESS_ASSIGN：8193 条即超上限
+        let mut payload = Vec::new();
+        for i in 0..8193u64 {
+            encode_addr_entry(i + 1, &IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(), &mut payload);
+        }
+        let err = parse_address_assign(&payload).unwrap_err();
+        assert_eq!(
+            err,
+            "connect-ip: capsule limit exceeded: ADDRESS_ASSIGN capsule contains too many addresses (maximum 8192)"
+        );
+        let err = parse_address_request(&payload).unwrap_err();
+        assert!(
+            err.starts_with("connect-ip: capsule limit exceeded: ADDRESS_REQUEST")
+                && err.ends_with("(maximum 8192)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn assigned_address_withdrawal_closes_tunnel() {
+        let local = vec![
+            IpPrefix::new(vec![10, 0, 0, 2], 32).unwrap(),
+            IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 128).unwrap(),
+        ];
+        let kept = vec![
+            AssignedAddress { request_id: 0, prefix: IpPrefix::new(vec![10, 0, 0, 2], 32).unwrap() },
+            AssignedAddress {
+                request_id: 0,
+                prefix: IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 128).unwrap(),
+            },
+        ];
+        assert!(withdrawn_local(&local, &kept).is_none());
+        // 只留下 v4：v6 地址被撤回
+        let v4_only = vec![
+            AssignedAddress { request_id: 0, prefix: IpPrefix::new(vec![10, 0, 0, 2], 32).unwrap() },
+        ];
+        let gone = withdrawn_local(&local, &v4_only).expect("v6 withdrawal");
+        assert_eq!(gone.local_addr().len(), 16);
+        // 拒绝前缀不算覆盖
+        let rejected = vec![AssignedAddress { request_id: 1, prefix: rejected_prefix(false) }];
+        assert!(withdrawn_local(&local, &rejected).is_some());
+        // 前缀覆盖地址（而非等于地址）
+        let via_prefix = vec![
+            AssignedAddress { request_id: 1, prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap() },
+            AssignedAddress { request_id: 1, prefix: IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 64).unwrap() },
+        ];
+        assert!(withdrawn_local(&local, &via_prefix).is_none());
+        assert!(prefix_contains(&IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(), &[10, 0, 0, 2]));
+        assert!(!prefix_contains(&IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(), &[10, 0, 1, 2]));
+        assert!(is_rejected(&rejected_prefix(true)));
     }
 
     #[test]

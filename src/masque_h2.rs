@@ -203,6 +203,7 @@ impl MasqueH2 {
         let local_r = Arc::clone(&local);
         let routes_r = Arc::clone(&routes);
         let act = activity.clone();
+        let close_r = closer.clone();
         let reader = tokio::spawn(async move {
             let mut buf: Vec<u8> = Vec::new();
             loop {
@@ -217,6 +218,19 @@ impl MasqueH2 {
                     match type_id {
                         CAPSULE_ADDRESS_ASSIGN => {
                             if let Ok(list) = masque::parse_address_assign(&payload) {
+                                // 官方 `serveAddressAssignments`：本地地址被撤回就关隧道，
+                                // 不能带着失效地址继续发包。
+                                let snapshot = local_r.lock().unwrap().clone();
+                                if let Some(withdrawn) = masque::withdrawn_local(&snapshot, &list) {
+                                    if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
+                                        eprintln!(
+                                            "masque client: proxy withdrew {}, closing tunnel",
+                                            withdrawn.to_string()
+                                        );
+                                    }
+                                    close_r.notify_one();
+                                    break;
+                                }
                                 let mut g = local_r.lock().unwrap();
                                 for a in list {
                                     if !g.iter().any(|p| p.to_string() == a.prefix.to_string()) {
