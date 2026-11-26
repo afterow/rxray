@@ -30,6 +30,9 @@ pub struct QuicParamsResolved {
     pub idle_timeout: Duration,
     /// 官方默认不设 keep-alive（`dialer.go` 里那段被注释掉了）。
     pub keep_alive: Option<Duration>,
+    /// 官方 `DisablePathMTUDiscovery`：quic-go 关掉 DPLPMTUD；quinn 对应
+    /// `mtu_discovery_config(None)`（UDP 载荷固定在下限 MTU 上）。
+    pub disable_path_mtu: bool,
 }
 
 impl Default for QuicParamsResolved {
@@ -39,6 +42,7 @@ impl Default for QuicParamsResolved {
             conn_window: DEFAULT_CONN_WINDOW,
             idle_timeout: Duration::from_secs(30),
             keep_alive: None,
+            disable_path_mtu: false,
         }
     }
 }
@@ -64,6 +68,7 @@ pub fn resolve(q: Option<&QuicParams>) -> QuicParamsResolved {
         if let Some(secs) = q.keep_alive_period.filter(|v| *v > 0) {
             out.keep_alive = Some(Duration::from_secs(secs as u64));
         }
+        out.disable_path_mtu = q.disable_path_mtu_discovery.unwrap_or(false);
     }
     out
 }
@@ -82,6 +87,10 @@ pub fn apply(q: Option<&QuicParams>, tc: &mut quinn::TransportConfig) {
     }
     if let Some(ka) = r.keep_alive {
         tc.keep_alive_interval(Some(ka));
+    }
+    if r.disable_path_mtu {
+        // quinn 的 MTU 发现是「从下限开始向上探」，关掉即固定在下限。
+        tc.mtu_discovery_config(None);
     }
 }
 
@@ -193,5 +202,20 @@ mod cid_tests {
         assert!(!chrome_parrot(Some(&off)));
         let on: QuicParams = serde_json::from_str(r#"{"disableChromeParrot": false}"#).unwrap();
         assert!(chrome_parrot(Some(&on)));
+    }
+
+    #[test]
+    fn disable_path_mtu_toggle_keeps_official_defaults() {
+        let on: QuicParams = serde_json::from_str(r#"{"disablePathMTUDiscovery": true}"#).unwrap();
+        let off: QuicParams = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(resolve(Some(&on)).disable_path_mtu);
+        assert!(!resolve(Some(&off)).disable_path_mtu);
+        // 该开关不影响窗口/超时缺省。
+        let ra = resolve(Some(&on));
+        assert_eq!(ra.stream_window, DEFAULT_STREAM_WINDOW);
+        assert_eq!(ra.conn_window, DEFAULT_CONN_WINDOW);
+        assert_eq!(ra.idle_timeout, Duration::from_secs(30));
+        let mut tc = quinn::TransportConfig::default();
+        apply(Some(&on), &mut tc);
     }
 }
