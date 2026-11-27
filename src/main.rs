@@ -4869,7 +4869,13 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         let users = Arc::new(users);
         if let Some(hub) = xhttp_hub.clone() {
             let users = Arc::new(users);
-            http3::serve_hub(addr, &cert_path, &key_path, hub, move |stream, peer| {
+            let trusted = Arc::new(
+                ss.sockopt
+                    .as_ref()
+                    .map(|s| s.trusted_x_forwarded_for.clone())
+                    .unwrap_or_default(),
+            );
+            http3::serve_hub(addr, &cert_path, &key_path, hub, trusted, move |stream, peer| {
                 let users = users.clone();
                 async move {
                     if let Err(e) = proxy_serve(kind, stream, users.as_slice(), peer).await {
