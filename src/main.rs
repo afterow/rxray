@@ -3668,21 +3668,49 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     .map_err(|e| format!("infra/conf: {e}"))?,
                         alpn: vec!["h2".to_string()],
                     });
-                    let l = TcpListener::bind(&listen)
-                        .await
+                    // 官方 `hub.go` 的 h2 监听走 `internet.ListenTCP(ctx, addr, listen, SocketSettings)`：
+                    // listener 本身也要吃 `sockopt`（mark / interface），interface 失败整体失败。
+                    let listen_addr: std::net::SocketAddr = listen
+                        .parse()
+                        .map_err(|e| format!("masque inbound: bad listen {listen}: {e}"))?;
+                    let std_l = crate::sockopt::bind_tcp_listener(
+                        listen_addr,
+                        ss.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
+                    )
+                    .map_err(|e| format!("bind {listen}: {e}"))?;
+                    let l = TcpListener::from_std(std_l)
                         .map_err(|e| format!("bind {listen}: {e}"))?;
+                    // 官方对 inbound 的统一包装：`sockopt.acceptProxyProtocol` 时先吃掉 PROXY 头，
+                    // 再交给 TLS 层（masque h2 同样适用）。
+                    let accept_proxy = ss
+                        .sockopt
+                        .as_ref()
+                        .and_then(|o| o.accept_proxy_protocol)
+                        .unwrap_or(false);
                     // 官方 `filter` 包 tcp `Listener`：masque 入站（h2 over TLS）同样适用。
                     let mask = maskfilter::from_inbound(inb, true)?;
                     println!("rxray: masque inbound listening on {listen} (h2 CONNECT-IP)");
                     tasks.push(tokio::spawn(async move {
                         loop {
-                            let (c, _) = match maskfilter::accept_checked(&l, mask.as_ref()).await {
+                            let (mut c, peer) = match maskfilter::accept_checked(&l, mask.as_ref()).await {
                                 Ok(v) => v,
                                 Err(e) => {
                                     eprintln!("rxray: masque accept error: {e}");
                                     continue;
                                 }
                             };
+                            if accept_proxy {
+                                match sockopt::accept_proxy_header(&mut c, true).await {
+                                    Ok(Some(real)) => {
+                                        eprintln!("rxray: masque PROXY src {real} (peer {peer})")
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        eprintln!("rxray: masque bad PROXY header from {peer}: {e}");
+                                        continue;
+                                    }
+                                }
+                            }
                             let params = params.clone();
                             let settings = settings.clone();
                             let pool = pool.clone();
