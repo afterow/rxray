@@ -16,6 +16,7 @@ mod mkcp_legacy;
 mod xdns;
 mod xicmp;
 mod hdr_custom_conf;
+mod noise_mask;
 mod xmc_conf;
 mod xmc_crypto;
 mod xmc_padding;
@@ -784,6 +785,7 @@ const SUPPORTED_MASK_KINDS: &[&str] = &[
     "xdns",
     "xicmp",
     "realm",
+    "noise",
 ];
 
 /// `finalmask` 分级校验：官方 schema 里认识的类型 → 逐条编译；rxray 未实现的类型显式拒绝；
@@ -981,6 +983,26 @@ fn validate_mask_chain(
             if !is_udp {
                 fragment_stream::FragConfig::from_settings(entry.settings.as_ref()).map_err(|e| {
                     format!("{mask_prefix} > infra/conf: failed to build mask with type fragment > infra/conf: {e}")
+                })?;
+                continue;
+            }
+        }
+        if entry.kind == "noise" {
+            // 官方 `udpmaskLoader` 只在 udp 链注册 noise；`NoiseMask.Build` 期就校验
+            // reset/rand/randRange/packet 编码/exp 表达式。`script` 分支要 Lua 运行时，
+            // 这里显式拒绝（KNOWN-DIFF #4 只剩这一条）。
+            if is_udp {
+                crate::noise_mask::NoiseCfg::from_settings(entry.settings.as_ref()).map_err(|e| {
+                    // 官方 `PraseByteSlice` 的 hex/base64 报错是裸错误（没有 `infra/conf:` 前缀）。
+                    let inner = if e.starts_with("encoding/")
+                        || e.starts_with("illegal base64")
+                        || e.starts_with("json: ")
+                    {
+                        e
+                    } else {
+                        format!("infra/conf: {e}")
+                    };
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type noise > {inner}")
                 })?;
                 continue;
             }
@@ -7729,12 +7751,12 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
     fn validation_rejects_unimplemented_features_explicitly() {
         let cases = [
             (
-                "finalmask-noise",
-                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"udp":[{"type":"noise","settings":{}}]}}}]}"#,
+                "finalmask-noise-script",
+                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"udp":[{"type":"noise","settings":{"script":"noise.lua"}}]}}}]}"#,
                 "infra/conf: failed to build outbound config with tag direct > \
 infra/conf: failed to build stream settings for outbound detour > \
 infra/conf: failed to build mask with type noise > \
-finalmask noise is not implemented (rxray supports: filter,header-custom,mkcp-legacy,sudoku,udphop,salamander,xdns,xicmp,realm)",
+infra/conf: failed to compile the noise script > rxray has no Lua runtime (KNOWN-DIFF #4)",
             ),
             (
                 "masque-warp",
