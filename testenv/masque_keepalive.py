@@ -107,7 +107,14 @@ def run_case(d, period, expect_alive, slog_path):
         check(f"period={period} 首请求 200", b" 200 " in first.split(b"\r\n", 1)[0], f"first={first[:40]!r}")
         print("  ... 空闲 40s（服务端 idle 超时是 30s）")
         time.sleep(40)
+        # 目标每回完一条就关（服务端会把 FIN 传给客户端），所以空闲后重新开一条 socks 连接，
+        # 而不是复用已经收到 EOF 的那条：这里要验的是「隧道还活着」，不是连接复用。
         try:
+            s.close()
+        except OSError:
+            pass
+        try:
+            s = socks_connect(up)
             second = get(s)
         except OSError as e:
             second = b""

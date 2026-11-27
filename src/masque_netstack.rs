@@ -456,8 +456,16 @@ async fn splice_flow(
         // 真实目标 → 客户端
         match tokio::time::timeout(std::time::Duration::from_millis(20), r.read(&mut back_buf)).await {
             Ok(Ok(0)) => {
-                // 真实目标也关了：把 FIN 发给隧道这一侧，再收尾。
+                // 真实目标关了：把 FIN 传给隧道侧（先送达前面已经写进栈的数据，FIN 排在后面），
+                // 客户端靠这个 EOF 判断响应结束。之前的做法是保留 socket 等「下一个请求」，
+                // 结果 HTTP/1.0 这类靠 EOF 收尾的客户端永远等不到结束（官方这里直接 RST 且丢数据，
+                // 我们选择先送达再 FIN）。
                 let _ = w.shutdown().await;
+                {
+                    let mut c = core.lock().unwrap();
+                    c.flowing.remove(&port);
+                    c.close_socket(h);
+                }
                 break;
             }
             Ok(Ok(n)) => {
