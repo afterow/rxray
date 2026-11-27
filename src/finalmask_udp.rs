@@ -180,6 +180,20 @@ impl PlainUdpSocket {
         local: SocketAddr,
         opts: &crate::config::Sockopt,
     ) -> io::Result<Arc<Self>> {
+        Self::bind_with_opts_via(local, opts, None)
+    }
+
+    /// 同上，外加出站 `sendThrough`：官方把它当 `LocalAddr`（`resolveSrcAddr`），
+    /// 给出了就先绑到 `via:0`，否则用调用方给的 `local`（通常是通配地址）。
+    pub fn bind_with_opts_via(
+        local: SocketAddr,
+        opts: &crate::config::Sockopt,
+        via: Option<std::net::IpAddr>,
+    ) -> io::Result<Arc<Self>> {
+        let local = match via {
+            Some(ip) => SocketAddr::new(ip, 0),
+            None => local,
+        };
         let std_sock = crate::sockopt::bind_udp(local, opts)?;
         std_sock.set_nonblocking(true)?;
         let state = quinn::udp::UdpSocketState::new(quinn::udp::UdpSockRef::from(&std_sock))?;

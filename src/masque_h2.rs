@@ -105,14 +105,14 @@ impl Drop for MasqueH2 {
 }
 
 impl MasqueH2 {
-    pub async fn dial(s: &MasqueClientSettings) -> io::Result<Self> {
+    pub async fn dial(s: &MasqueClientSettings, via: Option<std::net::IpAddr>) -> io::Result<Self> {
         // 官方 `masque/dialer.go` 的 h2 分支走 `DialSystem(ctx, dest, SocketSettings)`：
         // sockopt 的 mark/interface/tcpFastOpen 必须落在底层 socket 上，这里不再裸 connect。
         let tcp = crate::sockopt::dial_tcp_opts(
             &s.address,
             s.port,
             s.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
-            None,
+            via,
         )
         .await?;
         let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
@@ -335,7 +335,7 @@ impl MasqueH2 {
     /// masque 出站 h3：QUIC（ALPN `h3`）→ 控制流 SETTINGS（必须声明 extended CONNECT 与
     /// DATAGRAM）→ 单条 extended CONNECT 请求（`:protocol: connect-ip`）→ 请求流 DATA 帧上跑
     /// capsule，IP 包走 QUIC DATAGRAM。对齐官方 `dialer.go` 的 h3 分支。
-    pub async fn dial_h3(s: &MasqueClientSettings) -> io::Result<Self> {
+    pub async fn dial_h3(s: &MasqueClientSettings, via: Option<std::net::IpAddr>) -> io::Result<Self> {
         let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
         // 官方 h3：`quicParams.keepAlivePeriod` → `config.keepAlivePeriod()` → quic-go 缺省 10s；
         // 显式 0 也回落 10s，负数表示关闭。
@@ -352,7 +352,7 @@ impl MasqueH2 {
             h3_keep,
             s.quic.as_ref(),
             // 挂了 finalmask / sockopt 的 QUIC socket 拿不到真实 MTU，这里显式抬初始 MTU。
-            if s.udp_layers.is_empty() && !s.sockopt_active() { None } else { Some(1500) },
+            if s.udp_layers.is_empty() && !s.sockopt_active() && via.is_none() { None } else { Some(1500) },
         )?;
         let dest: std::net::SocketAddr = match format!("{}:{}", s.address, s.port).parse() {
             Ok(a) => a,
@@ -370,14 +370,15 @@ impl MasqueH2 {
         // 所以 salamander / noise / sudoku 这些 udp 链层对 masque 的 QUIC 同样生效。
         // 没有 udp 链时仍走原生 `Endpoint::client`：真 socket 才能做 DPLPMTUD，
         // 换成 `AsyncUdpSocket` 包装后 quinn 探不到 MTU，会退到 1280 让隧道包长不足。
-        let custom = !s.udp_layers.is_empty() || s.sockopt_active();
+        let custom = !s.udp_layers.is_empty() || s.sockopt_active() || via.is_some();
         let mut ep = if !custom {
             quinn::Endpoint::client(bind)?
         } else {
             let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
-                crate::finalmask_udp::PlainUdpSocket::bind_with_opts(
+                crate::finalmask_udp::PlainUdpSocket::bind_with_opts_via(
                     bind,
                     s.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
+                    via,
                 )?;
             if !s.udp_layers.is_empty() {
                 crate::log_line(
@@ -765,7 +766,7 @@ mod tests {
             ..Default::default()
         };
         s.path = "/.well-known/masque/ip/*/*/".into();
-        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut tun = MasqueH2::dial(&s, None).await.expect("dial");
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
@@ -812,7 +813,7 @@ mod tests {
             ..Default::default()
         };
         s.path = "/.well-known/masque/ip/*/*/".into();
-        let tun = MasqueH2::dial(&s).await.expect("dial");
+        let tun = MasqueH2::dial(&s, None).await.expect("dial");
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
@@ -848,7 +849,7 @@ mod tests {
             ..Default::default()
         };
         s.path = "/.well-known/masque/ip/*/*/".into();
-        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut tun = MasqueH2::dial(&s, None).await.expect("dial");
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
@@ -894,7 +895,7 @@ mod tests {
             ..Default::default()
         };
         s.path = "/.well-known/masque/ip/*/*/".into();
-        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut tun = MasqueH2::dial(&s, None).await.expect("dial");
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
@@ -949,7 +950,7 @@ mod tests {
             ..Default::default()
         };
         s.path = "/.well-known/masque/ip/*/*/".into();
-        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut tun = MasqueH2::dial(&s, None).await.expect("dial");
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
@@ -1015,7 +1016,7 @@ mod tests {
             ..Default::default()
         };
         s.path = "/.well-known/masque/ip/*/*/".into();
-        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut tun = MasqueH2::dial(&s, None).await.expect("dial");
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
@@ -1061,7 +1062,7 @@ mod tests {
             ..Default::default()
         };
         s.path = "/.well-known/masque/ip/*/*/".into();
-        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut tun = MasqueH2::dial(&s, None).await.expect("dial");
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
@@ -1124,7 +1125,7 @@ mod tests {
             ..Default::default()
         };
         s.path = "/.well-known/masque/ip/*/*/".into();
-        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut tun = MasqueH2::dial(&s, None).await.expect("dial");
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
@@ -1207,7 +1208,7 @@ mod tests {
             ..Default::default()
         };
         s.path = "/.well-known/masque/ip/*/*/".into();
-        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut tun = MasqueH2::dial(&s, None).await.expect("dial");
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
@@ -1256,7 +1257,7 @@ mod tests {
             ..Default::default()
         };
         s.path = "/.well-known/masque/ip/*/*/".into();
-        let mut tun = MasqueH2::dial(&s).await.expect("dial");
+        let mut tun = MasqueH2::dial(&s, None).await.expect("dial");
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
@@ -1663,7 +1664,7 @@ mod h3_client_tests {
         });
 
         let cs = client_settings(addr.port());
-        let mut tun = MasqueH2::dial_h3(&cs).await.expect("h3 拨号");
+        let mut tun = MasqueH2::dial_h3(&cs, None).await.expect("h3 拨号");
         let mut local = None;
         for _ in 0..50 {
             if let Some(p) = tun.local_addresses().into_iter().find(|p| p.is_v4()) {

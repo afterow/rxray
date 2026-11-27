@@ -174,6 +174,8 @@ struct Tunnel {
     local_ip6: Option<[u8; 16]>,
     /// 隧道是否还活着：读/写失败或连接被对端关掉时由泵任务置 false。
     alive: Arc<AtomicBool>,
+    /// 建这条隧道时用的源地址（`sendThrough`），用来判断缓存能不能复用。
+    via: Option<std::net::IpAddr>,
 }
 
 /// 一条隧道内的 UDP 会话（一个目标一条）。
@@ -274,17 +276,19 @@ mod tests {
 }
 
 impl MasqueOutbound {
-    /// 取一条可用隧道：缓存里那条还活着就直接复用，否则丢掉重拨。
-    async fn tunnel(&self) -> std::io::Result<Arc<Tunnel>> {
+    /// 取一条可用隧道：缓存里那条还活着**且源地址相同**就直接复用，否则丢掉重拨。
+    /// 官方每次 `Dial` 都把 `Outbound.Gateway`（`sendThrough`）交给系统拨号器，
+    /// 所以 `origin` / `srcip` 这类随连接变化的源地址会自然换绑；缓存隧道也必须跟着换。
+    async fn tunnel(&self, via: Option<std::net::IpAddr>) -> std::io::Result<Arc<Tunnel>> {
         let mut guard = self.tunnel.lock().await;
         if let Some(t) = guard.as_ref() {
-            if t.is_alive() {
+            if t.is_alive() && t.via == via {
                 return Ok(t.clone());
             }
-            // 旧隧道已经断了：先置空（Drop 里会 close 连接），再重拨。
+            // 旧隧道已经断了或源地址变了：先置空（Drop 里会 close 连接），再重拨。
             *guard = None;
         }
-        let t = Tunnel::start(&self.settings).await?;
+        let t = Tunnel::start(&self.settings, via).await?;
         *guard = Some(t.clone());
         Ok(t)
     }
@@ -294,8 +298,8 @@ impl MasqueOutbound {
     }
 
     /// 拨一个 UDP 目标：返回隧道会话，`send` 走隧道、`recv` 收回包。
-    pub async fn connect_udp(&self, dst: SocketAddr) -> std::io::Result<UdpTunnel> {
-        let t = self.tunnel().await?;
+    pub async fn connect_udp(&self, dst: SocketAddr, via: Option<std::net::IpAddr>) -> std::io::Result<UdpTunnel> {
+        let t = self.tunnel(via).await?;
         if dst.is_ipv6() && t.local_ip6.is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -318,8 +322,8 @@ impl MasqueOutbound {
     }
 
     /// 拨一个目标：返回一条本机 TCP 流，数据由隧道承载。
-    pub async fn connect(&self, dst: SocketAddr) -> std::io::Result<TcpStream> {
-        let t = self.tunnel().await?;
+    pub async fn connect(&self, dst: SocketAddr, via: Option<std::net::IpAddr>) -> std::io::Result<TcpStream> {
+        let t = self.tunnel(via).await?;
         if dst.is_ipv6() && t.local_ip6.is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -351,11 +355,11 @@ impl Tunnel {
         self.alive.load(Ordering::Relaxed)
     }
 
-    async fn start(settings: &MasqueClientSettings) -> std::io::Result<Arc<Tunnel>> {
+    async fn start(settings: &MasqueClientSettings, via: Option<std::net::IpAddr>) -> std::io::Result<Arc<Tunnel>> {
         let mut tun = if settings.uses_http2() {
-            MasqueH2::dial(settings).await?
+            MasqueH2::dial(settings, via).await?
         } else {
-            MasqueH2::dial_h3(settings).await?
+            MasqueH2::dial_h3(settings, via).await?
         };
         // ADDRESS_ASSIGN 在 200 之后异步到达，等一小会儿再取。
         let mut local = None;
@@ -582,6 +586,7 @@ impl Tunnel {
             local_ip: local_octets,
             local_ip6: local6,
             alive,
+            via,
         }))
     }
 }
