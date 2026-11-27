@@ -881,6 +881,23 @@ pub struct MaskEntry {
     pub settings: Option<serde_json::Value>,
 }
 
+/// 官方 `customSockopt`（原样透传 `setsockopt(level, opt, value)`，`infra/conf/transport_sockopt.go:12-18`）。
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct CustomSockopt {
+    #[serde(default)]
+    pub system: String,
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub opt: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct Sockopt {
     #[serde(default, rename = "tcpFastOpen")]
@@ -911,6 +928,8 @@ pub struct Sockopt {
     pub dialer_proxy: Option<String>,
     #[serde(default, rename = "domainStrategy")]
     pub domain_strategy: Option<String>,
+    #[serde(default, rename = "customSockopt")]
+    pub custom_sockopt: Vec<CustomSockopt>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -1261,5 +1280,15 @@ mod xmux_tests {
         // 小写写法官方同样认（Go json 大小写不敏感），rxray 用 alias 收下
         let b: super::Sockopt = serde_json::from_str(r#"{"tcpcongestion":"cubic"}"#).unwrap();
         assert_eq!(b.tcp_congestion.as_deref(), Some("cubic"));
+
+        // customSockopt（`type` 是 Rust 关键字，靠 rename 收）
+        let c: super::Sockopt = serde_json::from_str(
+            r#"{"customSockopt":[{"system":"linux","network":"tcp","level":"6","opt":"42","value":"7","type":"int"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(c.custom_sockopt.len(), 1);
+        assert_eq!(c.custom_sockopt[0].kind, "int");
+        assert_eq!(c.custom_sockopt[0].level, "6");
+        assert_eq!(c.custom_sockopt[0].opt, "42");
     }
 }

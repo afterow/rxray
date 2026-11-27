@@ -26,6 +26,77 @@ async fn resolve(host: &str, port: u16, strategy: Option<&str>) -> io::Result<Ve
     Ok(addrs)
 }
 
+/// 官方 `customSockopt`：按 `system` / `network`（前缀匹配）筛过后原样 `setsockopt`。
+/// 出站与入站都是**非致命**：出站只有 `*BindError`（`interface`）才让拨号失败，
+/// 其它 socket 选项错误一律 `LogInfoInner` 后继续（`system_dialer.go`）。
+#[cfg(target_os = "linux")]
+fn apply_custom_sockopt(sock: &socket2::Socket, network: &str, opts: &Sockopt) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = sock.as_raw_fd();
+    for c in &opts.custom_sockopt {
+        if !c.system.is_empty() && c.system != std::env::consts::OS {
+            continue;
+        }
+        if !network.starts_with(c.network.as_str()) {
+            continue;
+        }
+        if c.opt.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "customSockopt: no opt"));
+        }
+        let level: i32 = if c.level.is_empty() {
+            6 // 官方默认 TCP
+        } else {
+            c.level.parse().unwrap_or(0)
+        };
+        let opt: i32 = c.opt.parse().unwrap_or(0);
+        match c.kind.as_str() {
+            "int" => {
+                let v: i32 = c.value.parse().unwrap_or(0);
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        level,
+                        opt,
+                        &v as *const i32 as *const libc::c_void,
+                        std::mem::size_of::<i32>() as libc::c_uint,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::new(
+                        io::Error::last_os_error().kind(),
+                        format!("failed to set CustomSockoptInt {opt} {v}: {}", io::Error::last_os_error()),
+                    ));
+                }
+            }
+            "str" => {
+                let bytes = c.value.as_bytes();
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        level,
+                        opt,
+                        bytes.as_ptr() as *const libc::c_void,
+                        bytes.len() as libc::c_uint,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::new(
+                        io::Error::last_os_error().kind(),
+                        format!("failed to set CustomSockoptString {opt} {}: {}", c.value, io::Error::last_os_error()),
+                    ));
+                }
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown CustomSockopt type: {other}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -99,6 +170,11 @@ fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
             }
         }
     }
+    // 官方 `system_dialer.go`：`applyOutboundSocketOptions` 出错只有 `*BindError`（interface）
+    // 才让拨号失败，其余（含 customSockopt）都只 `LogInfoInner` 后继续拨。
+    if let Err(e) = apply_custom_sockopt(sock, "tcp", opts) {
+        eprintln!("rxray: sockopt customSockopt: {e}");
+    }
     apply_mark_and_dev(sock, opts)?;
     Ok(())
 }
@@ -154,6 +230,11 @@ fn apply_mark_and_dev(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> 
 /// udp socket 只吃 `mark` / `interface`（tcp 专属项在 dgram socket 上设会 ENOPROTOOPT）。
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_udp_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
+    // UDP 这条路径同时被出站 h3 和入站 quic listener 使用，没法区分两套致命语义；
+    // 按官方 inbound 的宽松口径处理（失败只记日志），避免坏选项把监听/拨号直接打死。
+    if let Err(e) = apply_custom_sockopt(sock, "udp", opts) {
+        eprintln!("rxray: sockopt customSockopt(udp): {e}");
+    }
     apply_mark_and_dev(sock, opts)
 }
 
@@ -281,6 +362,10 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
             if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, clamp as i32) {
                 eprintln!("rxray: sockopt tcpWindowClamp: {e}");
             }
+        }
+        // 官方 inbound 的 `customSockopt` 同样只记日志（`getControlFunc` 非致命）。
+        if let Err(e) = apply_custom_sockopt(sock, "tcp", opts) {
+            eprintln!("rxray: sockopt customSockopt: {e}");
         }
         Ok(())
     }
