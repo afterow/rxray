@@ -634,6 +634,39 @@ mod tests {
         assert_eq!(addrs[0].prefix.ip, vec![10, 0, 0, 2]);
         assert_eq!(addrs[0].prefix.bits, 32);
 
+        // ADDRESS_REQUEST：h3 入站与 h2 共用 run_tunnel 的地址申请循环，但 capsule 要走
+        // 请求流的 DATA 帧、回程走 caps_out 通道，这里的往返必须单独验证。
+        let ask = masque::encode_address_request(&[
+            (9, IpPrefix::new(vec![0, 0, 0, 0], 0).unwrap()),
+        ]);
+        let mut ask_frame = Vec::new();
+        put_varint(&mut ask_frame, FRAME_DATA);
+        put_varint(&mut ask_frame, ask.len() as u64);
+        ask_frame.extend_from_slice(&ask);
+        send.write_all(&ask_frame).await.unwrap();
+        let mut got_assign = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && got_assign.is_none() {
+            let Some((ty, payload)) = read_frame(&mut recv, &mut buf).await else { continue };
+            if ty != FRAME_DATA {
+                continue;
+            }
+            let Ok(parsed) = masque::parse_capsules(&payload) else { continue };
+            for c in parsed {
+                if c.type_id != masque::CAPSULE_ADDRESS_ASSIGN {
+                    continue;
+                }
+                if let Ok(list) = masque::parse_address_assign(&c.payload) {
+                    if let Some(a) = list.iter().find(|a| a.request_id == 9) {
+                        got_assign = Some(a.prefix.clone());
+                    }
+                }
+            }
+        }
+        let got = got_assign.expect("ADDRESS_REQUEST 之后应当收到 request_id=9 的 ADDRESS_ASSIGN");
+        assert_eq!(got.ip, vec![10, 0, 0, 2], "同一隧道内重复申请应返回已分配的 v4 地址");
+        assert_eq!(got.bits, 32);
+
         // QUIC DATAGRAM：context id（quarter stream id）+ connect-ip 的 0x00 头 + IP 包
         let ctx = send.id().index();
         let pkt = udp_packet(echo_addr.ip().to_string().parse().unwrap(), echo_addr.port(), b"hi-h3");
