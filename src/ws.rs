@@ -138,6 +138,94 @@ fn header_value(head: &str, name: &str) -> Option<String> {
     })
 }
 
+/// 官方 `common/protocol/http.ApplyTrustedXForwardedFor`：只有配置了
+/// `sockopt.trustedXForwardedFor` 且这些头**真的出现**时，才采信 `X-Forwarded-For` 的
+/// 第一段 IP（端口填 0）；否则保持真实 peer，并打与官方同款的 warning / error 文案。
+pub fn trusted_xff_addr(
+    head: &str,
+    trusted: &[String],
+    remote: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    let Some(value) = header_value(head, "X-Forwarded-For") else {
+        return remote;
+    };
+    if value.is_empty() {
+        return remote;
+    }
+    for t in trusted {
+        if header_value(head, t).is_some() {
+            let first = match value.find(',') {
+                Some(idx) => &value[..idx],
+                None => value.as_str(),
+            };
+            if let Ok(ip) = first.parse::<std::net::IpAddr>() {
+                return std::net::SocketAddr::new(ip, 0);
+            }
+            return remote;
+        }
+    }
+    if trusted.is_empty() {
+        eprintln!(
+            "received \"X-Forwarded-For\" from {remote} but \"sockopt.trustedXForwardedFor\" is not configured; ignoring it and using the real remote address"
+        );
+    } else {
+        eprintln!(
+            "ignored potentially forged \"X-Forwarded-For\" from {remote}: {value}"
+        );
+    }
+    remote
+}
+
+/// `accept` + `sockopt.trustedXForwardedFor`：握手时读到的来源被 CDN 上报覆盖时一并返回。
+pub async fn accept_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    cfg: &WsConfig,
+    trusted: &[String],
+    remote: std::net::SocketAddr,
+) -> io::Result<(WsStream<S>, std::net::SocketAddr)> {
+    let head = read_http_head(&mut stream).await?;
+    let peer = trusted_xff_addr(&head, trusted, remote);
+    let key = header_value(&head, "sec-websocket-key").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "ws: request without key")
+    })?;
+    let upgrade = header_value(&head, "upgrade").unwrap_or_default();
+    if !upgrade.eq_ignore_ascii_case("websocket") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ws: not an upgrade request",
+        ));
+    }
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        accept_key(&key)
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await?;
+    Ok((WsStream::new(stream, false), peer))
+}
+
+/// `accept_httpupgrade` + `sockopt.trustedXForwardedFor`。
+pub async fn accept_httpupgrade_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    trusted: &[String],
+    remote: std::net::SocketAddr,
+) -> io::Result<(S, std::net::SocketAddr)> {
+    let head = read_http_head(&mut stream).await?;
+    let peer = trusted_xff_addr(&head, trusted, remote);
+    let upgrade = header_value(&head, "upgrade").unwrap_or_default();
+    if !upgrade.eq_ignore_ascii_case("websocket") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "httpupgrade: not an upgrade request",
+        ));
+    }
+    stream
+        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+        .await?;
+    stream.flush().await?;
+    Ok((stream, peer))
+}
+
 /// Perform the client-side Upgrade on an already-established (possibly TLS) stream.
 pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
@@ -522,6 +610,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_xff_honors_configured_header() {
+        let remote: std::net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let head = "GET /ws HTTP/1.1\r\nHost: x\r\nX-Forwarded-For: 203.0.113.7, 10.0.0.1\r\n\r\n";
+        let got = trusted_xff_addr(head, &["X-Forwarded-For".to_string()], remote);
+        assert_eq!(got.ip().to_string(), "203.0.113.7");
+        assert_eq!(got.port(), 0);
+        // 没配信任头 / 配了别的头：官方都不采信，保持真实来源。
+        assert_eq!(trusted_xff_addr(head, &[], remote), remote);
+        assert_eq!(trusted_xff_addr(head, &["X-Real-IP".to_string()], remote), remote);
+        // 头不存在时也保持真实来源。
+        assert_eq!(
+            trusted_xff_addr("GET /ws HTTP/1.1\r\nHost: x\r\n\r\n", &["X-Forwarded-For".to_string()], remote),
+            remote
+        );
+    }
 
     #[test]
     fn accept_key_matches_rfc_example() {

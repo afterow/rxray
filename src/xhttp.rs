@@ -955,7 +955,25 @@ pub async fn accept_cfg<S>(stream: S, cfg: &XhttpConfig) -> io::Result<XhttpStre
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    accept_cfg_with_xff(stream, cfg, &[], std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
+        .await
+        .map(|(s, _)| s)
+}
+
+/// `accept_cfg` + `sockopt.trustedXForwardedFor`（官方 splithttp/hub.go 同口径：
+/// 只有配置的信任头出现时才采信 `X-Forwarded-For` 的首段 IP，端口 0）。
+pub async fn accept_cfg_with_xff<S>(
+    stream: S,
+    cfg: &XhttpConfig,
+    trusted: &[String],
+    remote: std::net::SocketAddr,
+) -> io::Result<(XhttpStream, std::net::SocketAddr)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let budget = cfg.header_budget();
+    let mut xff_value: Option<String> = None;
+    let mut trusted_hit = false;
     let (mut rd, mut wr) = tokio::io::split(stream);
     let request_line = read_line(&mut rd).await?;
     let mut used = request_line.len() + 2;
@@ -984,6 +1002,15 @@ where
         let lower = line.to_ascii_lowercase();
         if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
             chunked = true;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let name = k.trim();
+            if name.eq_ignore_ascii_case("X-Forwarded-For") {
+                xff_value = Some(v.trim().to_string());
+            }
+            if trusted.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+                trusted_hit = true;
+            }
         }
     }
     if !chunked {
@@ -1033,7 +1060,28 @@ where
         let _ = reader.await;
     });
 
-    Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: Some(writer), pool_slot: None, flow: None })
+    // 官方 `ApplyTrustedXForwardedFor` 的同一套判定与文案。
+    let mut peer = remote;
+    if let Some(value) = xff_value {
+        if !value.is_empty() {
+            if trusted_hit {
+                let first = match value.find(',') {
+                    Some(idx) => &value[..idx],
+                    None => value.as_str(),
+                };
+                if let Ok(ip) = first.parse::<std::net::IpAddr>() {
+                    peer = std::net::SocketAddr::new(ip, 0);
+                }
+            } else if trusted.is_empty() {
+                eprintln!(
+                    "received \"X-Forwarded-For\" from {remote} but \"sockopt.trustedXForwardedFor\" is not configured; ignoring it and using the real remote address"
+                );
+            } else {
+                eprintln!("ignored potentially forged \"X-Forwarded-For\" from {remote}: {value}");
+            }
+        }
+    }
+    Ok((XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: Some(writer), pool_slot: None, flow: None }, peer))
 }
 
 

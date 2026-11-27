@@ -3799,6 +3799,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                         httpupgrade: false,
                         xhttp: false,
                         xhttp_h2: false,
+                        trusted_xff: Vec::new(),
                         grpc: None,
                         tcp_masks: tls13_server::tcp_mask_steps(
                         ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
@@ -4236,6 +4237,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
             httpupgrade: false,
             xhttp: false,
             xhttp_h2: false,
+            trusted_xff: Vec::new(),
             grpc: None,
             tcp_masks: tls13_server::tcp_mask_steps(
                     ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
@@ -4264,7 +4266,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
         .and_then(|s| s.accept_proxy_protocol)
         .unwrap_or(false);
     loop {
-        let (mut socket, peer) = match maskfilter::accept_checked(&listener, mask.as_ref()).await {
+        let (mut socket, mut peer) = match maskfilter::accept_checked(&listener, mask.as_ref()).await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("rxray: trojan accept error: {e}");
@@ -4748,6 +4750,11 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         },
         httpupgrade: ss.network.as_deref() == Some("httpupgrade"),
         xhttp: ss.network.as_deref() == Some("xhttp"),
+        trusted_xff: ss
+            .sockopt
+            .as_ref()
+            .map(|s| s.trusted_x_forwarded_for.clone())
+            .unwrap_or_default(),
         xhttp_h2: ss.network.as_deref() == Some("xhttp")
             && match ss.xhttp_settings.as_ref().and_then(|x| x.http_version.as_deref()) {
                 Some(v) => v == "2",
@@ -4958,7 +4965,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         .unwrap_or(false);
 
     loop {
-        let (mut socket, peer) = match maskfilter::accept_checked(&listener, mask.as_ref()).await {
+        let (mut socket, mut peer) = match maskfilter::accept_checked(&listener, mask.as_ref()).await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("rxray: accept error: {e}");
@@ -5014,9 +5021,11 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         }
                         return;
                     }
-                    let accepted = xhttp::accept_cfg(socket, &xhttp_cfg).await;
+                    let accepted =
+                        xhttp::accept_cfg_with_xff(socket, &xhttp_cfg, &params.trusted_xff, peer).await;
                     match accepted {
-                        Ok(s) => {
+                        Ok((s, p)) => {
+                            peer = p;
                             if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
                                 eprintln!("rxray: vless/xhttp error from {peer}: {e}");
                             }
@@ -5046,21 +5055,27 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                 let upgrade = params.httpupgrade;
                 let serve_raw = |socket: TcpStream, wcfg: Option<ws::WsConfig>| async move {
                     match wcfg {
-                        Some(_cfg) if upgrade => match ws::accept_httpupgrade(socket).await {
-                            Ok(s) => {
-                                if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
-                                    eprintln!("rxray: vless error from {peer}: {e}");
+                        Some(_cfg) if upgrade => {
+                            match ws::accept_httpupgrade_with_xff(socket, &params.trusted_xff, peer).await {
+                                Ok((s, p)) => {
+                                    peer = p;
+                                    if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
+                                        eprintln!("rxray: vless error from {peer}: {e}");
+                                    }
                                 }
+                                Err(e) => eprintln!("rxray: httpupgrade error from {peer}: {e}"),
                             }
-                            Err(e) => eprintln!("rxray: httpupgrade error from {peer}: {e}"),
-                        },
-                        Some(cfg) => match ws::accept(socket, &cfg).await {
-                            Ok(s) => {
-                                if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
-                                    eprintln!("rxray: vless error from {peer}: {e}");
+                        }
+                        Some(cfg) => {
+                            match ws::accept_with_xff(socket, &cfg, &params.trusted_xff, peer).await {
+                                Ok((s, p)) => {
+                                    peer = p;
+                                    if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
+                                        eprintln!("rxray: vless error from {peer}: {e}");
+                                    }
                                 }
+                                Err(e) => eprintln!("rxray: ws handshake error from {peer}: {e}"),
                             }
-                            Err(e) => eprintln!("rxray: ws handshake error from {peer}: {e}"),
                         },
                         None => {
                             if let Err(e) = proxy_serve(kind, socket, &users, Some(peer)).await {
@@ -5123,9 +5138,11 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         }
                         return;
                     }
-                        let accepted = xhttp::accept_cfg(stream, &xhttp_cfg).await;
+                        let accepted =
+                            xhttp::accept_cfg_with_xff(stream, &xhttp_cfg, &params.trusted_xff, peer).await;
                         match accepted {
-                            Ok(s) => {
+                            Ok((s, p)) => {
+                                peer = p;
                                 if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
                                     eprintln!("rxray: vless/xhttp error from {peer}: {e}");
                                 }
@@ -5152,8 +5169,9 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         return;
                     }
                     if let Some(wcfg) = params.ws.clone() {
-                        match ws::accept(stream, &wcfg).await {
-                            Ok(s) => {
+                        match ws::accept_with_xff(stream, &wcfg, &params.trusted_xff, peer).await {
+                            Ok((s, p)) => {
+                                peer = p;
                                 if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
                                     eprintln!("rxray: vless error from {peer}: {e}");
                                 }

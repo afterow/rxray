@@ -713,6 +713,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec!["h2".into()],
+            trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         };
         let auth = std::sync::Arc::new(auth);
@@ -830,6 +831,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec!["http/1.1".into()],
+            trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         });
         tokio::spawn(async move {
@@ -917,6 +919,7 @@ mod tests {
                 xhttp_h2: false,
                 grpc: None,
                 alpn: vec![],
+                trusted_xff: Vec::new(),
                 tcp_masks: Vec::new(),
             });
             tokio::spawn(async move {
