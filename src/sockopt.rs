@@ -2,17 +2,57 @@
 //! dials, resolve the target with `sockopt.domainStrategy`, and read the
 //! optional PROXY protocol header on inbound accepts.
 
-use crate::config::{Sockopt, StreamSettings};
+use crate::config::{HappyEyeballs, Sockopt, StreamSettings};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::net::TcpStream;
+
+/// 进程级的配置解析器。官方 `DialSystem` 走的是 xray 自己的 dns client
+/// （`dns.servers` / `dns.hosts`），不是系统解析器；`sockopt.domainStrategy`
+/// 的解析结果必须与官方一致，所以这里在启动时把 `Ctx.resolver` 挂上来。
+static GLOBAL_RESOLVER: std::sync::Mutex<Option<std::sync::Arc<crate::dns::Resolver>>> =
+    std::sync::Mutex::new(None);
+
+pub fn set_resolver(r: std::sync::Arc<crate::dns::Resolver>) {
+    if let Ok(mut g) = GLOBAL_RESOLVER.lock() {
+        *g = Some(r);
+    }
+}
+
+/// 用配置里的 DNS 解析；`strategy` 决定要哪些地址族（与官方 `LookupForIP` 一致：
+/// `UseIPv4` 只要 A，`UseIPv6` 只要 AAAA，其余两者都要）。没有配置 `dns.servers`
+/// 时返回 `None`，调用方退回系统解析器。
+async fn resolve_with_config(host: &str, strategy: &str) -> Option<Vec<IpAddr>> {
+    let resolver = GLOBAL_RESOLVER.lock().ok().and_then(|g| g.clone())?;
+    let want4 = strategy != "UseIPv6";
+    let want6 = strategy != "UseIPv4";
+    let mut ips: Vec<IpAddr> = Vec::new();
+    if want4 {
+        if let Some(v) = resolver.lookup_type(host, 1).await {
+            ips.extend(v.into_iter().filter(|ip| ip.is_ipv4()));
+        }
+    }
+    if want6 {
+        if let Some(v) = resolver.lookup_type(host, 28).await {
+            ips.extend(v.into_iter().filter(|ip| ip.is_ipv6()));
+        }
+    }
+    if ips.is_empty() {
+        None
+    } else {
+        Some(ips)
+    }
+}
 
 /// Resolve `host:port` honouring `sockopt.domainStrategy`.
 async fn resolve(host: &str, port: u16, strategy: Option<&str>) -> io::Result<Vec<SocketAddr>> {
     let strategy = strategy.unwrap_or("AsIs");
     if host.parse::<IpAddr>().is_ok() || strategy == "AsIs" {
         return Ok(vec![]);
+    }
+    if let Some(ips) = resolve_with_config(host, strategy).await {
+        return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
     }
     let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
@@ -24,6 +64,166 @@ async fn resolve(host: &str, port: u16, strategy: Option<&str>) -> io::Result<Ve
         _ => {}
     }
     Ok(addrs)
+}
+
+/// 官方 `sortIPs`（RFC 8305）：v4/v6 交替穿插，`prioritizeIPv6` 决定谁先；
+/// 只有一种地址族时原样返回。
+pub fn sort_ips(ips: Vec<IpAddr>, prioritize_ipv6: bool, interleave: u32) -> Vec<IpAddr> {
+    let (ip4, ip6): (Vec<IpAddr>, Vec<IpAddr>) = ips
+        .iter()
+        .cloned()
+        .partition(|ip| ip.is_ipv4());
+    if ip4.is_empty() || ip6.is_empty() {
+        return ips;
+    }
+    let interleave = interleave.max(1) as usize;
+    let mut out: Vec<IpAddr> = Vec::with_capacity(ips.len());
+    let (mut i4, mut i6) = (0usize, 0usize);
+    let mut take4 = !prioritize_ipv6;
+    let mut turn = 0usize;
+    loop {
+        if take4 {
+            if i4 == ip4.len() {
+                out.extend(ip6[i6..].iter().cloned());
+                break;
+            }
+            out.push(ip4[i4]);
+            i4 += 1;
+        } else {
+            if i6 == ip6.len() {
+                out.extend(ip4[i4..].iter().cloned());
+                break;
+            }
+            out.push(ip6[i6]);
+            i6 += 1;
+        }
+        turn += 1;
+        if turn == interleave {
+            turn = 0;
+            take4 = !take4;
+        }
+    }
+    out
+}
+
+/// 官方 `tcpTryDial`：一个目标 IP 的一次连接尝试（含出站 socket 选项与 `sendThrough`）。
+fn tcp_try_dial(addr: SocketAddr, opts: &Sockopt, via: Option<IpAddr>) -> io::Result<std::net::TcpStream> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    apply_options(&sock, opts)?;
+    if let Some(ip) = via {
+        sock.bind(&SocketAddr::new(ip, 0).into())?;
+    }
+    sock.connect(&addr.into())?;
+    sock.set_nonblocking(true)?;
+    let std_stream: std::net::TcpStream = sock.into();
+    std_stream.set_nodelay(true).ok();
+    Ok(std_stream)
+}
+
+/// 官方 `TcpRaceDial`：按 `tryDelayMs` 错峰起拨，最多 `maxConcurrentTry` 条并发，
+/// 先连上的胜出，其余（含还在连的）丢弃。返回胜出的**已就绪**连接。
+fn race_dial_blocking(
+    host: &str,
+    addrs: Vec<SocketAddr>,
+    opts: &Sockopt,
+    via: Option<IpAddr>,
+    he: &HappyEyeballs,
+) -> io::Result<std::net::TcpStream> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    let ips = sort_ips(
+        addrs.iter().map(|a| a.ip()).collect(),
+        he.prioritize_ipv6,
+        he.interleave,
+    );
+    let sorted: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(*ip, addrs[0].port())).collect();
+    eprintln!(
+        "rxray: happy eyeballs racing dial for {host} with IPs [{}]",
+        sorted.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+    );
+
+    let (tx, rx) = mpsc::channel::<(usize, io::Result<std::net::TcpStream>)>();
+    let done = Arc::new(AtomicBool::new(false));
+    let delay = Duration::from_millis(he.try_delay_ms);
+    let max_try = he.max_concurrent_try.max(1) as usize;
+    let mut next = 0usize;
+    let mut active = 0usize;
+    let mut last_start = std::time::Instant::now();
+    let mut winner: Option<std::net::TcpStream> = None;
+    let mut last_err: Option<io::Error> = None;
+
+    loop {
+        // 起拨：还有目标、有并发空位、且距离上次起拨已过 tryDelayMs。
+        if winner.is_none() && next < sorted.len() && active < max_try && (active == 0 || last_start.elapsed() >= delay) {
+            let addr = sorted[next];
+            let idx = next;
+            next += 1;
+            active += 1;
+            last_start = std::time::Instant::now();
+            let tx = tx.clone();
+            let done = done.clone();
+            let opts = opts.clone();
+            std::thread::spawn(move || {
+                let r = tcp_try_dial(addr, &opts, via);
+                if done.load(Ordering::Relaxed) {
+                    drop(r);
+                    return;
+                }
+                let _ = tx.send((idx, r));
+            });
+            if active < max_try && next < sorted.len() {
+                std::thread::sleep(delay.min(Duration::from_millis(50)));
+            }
+            continue;
+        }
+
+        let wait = if winner.is_some() {
+            Duration::from_millis(20)
+        } else if next < sorted.len() && active < max_try {
+            delay
+        } else {
+            Duration::from_millis(200)
+        };
+        match rx.recv_timeout(wait) {
+            Ok((idx, Ok(conn))) => {
+                active -= 1;
+                if winner.is_none() {
+                    eprintln!(
+                        "rxray: happy eyeballs established connection for {host} with IP {}",
+                        sorted[idx].ip()
+                    );
+                    winner = Some(conn);
+                    done.store(true, Ordering::Relaxed);
+                }
+            }
+            Ok((_, Err(e))) => {
+                active -= 1;
+                last_err = Some(e);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if winner.is_some() && active == 0 {
+            break;
+        }
+        if winner.is_none() && next >= sorted.len() && active == 0 {
+            break;
+        }
+    }
+
+    match winner {
+        Some(c) => Ok(c),
+        None => {
+            eprintln!("rxray: happy eyeballs no connection established for {host}");
+            Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "happy eyeballs: no connection")))
+        }
+    }
 }
 
 /// 官方 `customSockopt`：按 `system` / `network`（前缀匹配）筛过后原样 `setsockopt`。
@@ -456,6 +656,19 @@ pub async fn dial_tcp_opts(
     if opts.domain_strategy.as_deref().unwrap_or("AsIs") != "AsIs" {
         match resolve(host, port, opts.domain_strategy.as_deref()).await {
             Ok(addrs) => {
+                let he = opts.happy_eyeballs.clone().filter(|h| h.races());
+                // 官方只在 TCP、无 dialerProxy、≥2 个 IP 时竞速。
+                if let Some(he) = he.filter(|_| addrs.len() >= 2 && opts.dialer_proxy.as_deref().unwrap_or("").is_empty()) {
+                    let via = via;
+                    let host_s = host.to_string();
+                    let opts_c = opts.clone();
+                    let stream = tokio::task::spawn_blocking(move || {
+                        race_dial_blocking(&host_s, addrs, &opts_c, via, &he)
+                    })
+                    .await
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("happy eyeballs: {e}")))??;
+                    return TcpStream::from_std(stream);
+                }
                 if let Some(a) = addrs.first() {
                     eprintln!("rxray: sockopt domainStrategy {}: {host} -> {a}", opts.domain_strategy.as_deref().unwrap_or(""));
                     target = a.to_string();
@@ -587,6 +800,33 @@ pub async fn accept_proxy_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_ips_interleaves_v4_and_v6() {
+        let v4a: IpAddr = "192.0.2.1".parse().unwrap();
+        let v4b: IpAddr = "192.0.2.2".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        // RFC 8305：v4 起头、interleave=1 交替，v6 用完后续接剩余 v4。
+        assert_eq!(sort_ips(vec![v4a, v4b, v6], false, 1), vec![v4a, v6, v4b]);
+        assert_eq!(sort_ips(vec![v4a, v4b, v6], true, 1), vec![v6, v4a, v4b]);
+        // interleave=2：v4 连出两个再换 v6。
+        assert_eq!(sort_ips(vec![v4a, v4b, v6], false, 2), vec![v4a, v4b, v6]);
+        // 单一地址族原样返回。
+        assert_eq!(sort_ips(vec![v4a, v4b], false, 1), vec![v4a, v4b]);
+    }
+
+    #[test]
+    fn happy_eyeballs_defaults_match_official() {
+        let he: crate::config::HappyEyeballs = serde_json::from_str("{}").unwrap();
+        assert_eq!(he.interleave, 1);
+        assert_eq!(he.max_concurrent_try, 4);
+        assert_eq!(he.try_delay_ms, 0);
+        assert!(!he.races(), "tryDelayMs=0 时官方不竞速");
+        let he: crate::config::HappyEyeballs =
+            serde_json::from_str(r#"{"tryDelayMs":100,"maxConcurrentTry":2,"prioritizeIPv6":true}"#).unwrap();
+        assert!(he.races());
+        assert!(he.prioritize_ipv6);
+    }
 
     #[test]
     fn v1_ipv4() {

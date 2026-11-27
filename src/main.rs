@@ -2593,6 +2593,7 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     prelude: &[u8],
     frag: Option<freedom_fragment::FragmentCfg>,
     via: Option<std::net::IpAddr>,
+    opts: Option<&config::Sockopt>,
 ) -> io::Result<()> {
     let addr = format!("{}:{}", req.host, req.port);
     // 官方在握手阶段就写成功响应（`protocol.go` 的 `handshake5`：先 `writeSocks5Response`
@@ -2608,7 +2609,18 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         Reply::Silent => {}
     }
     // 出站 `sendThrough`：拨号前把源地址绑到 `Via`（官方 `SenderConfig.Via`）。
-    let mut up = send_through::tcp_connect_timeout(&addr, via, std::time::Duration::from_secs(10)).await?;
+    // freedom 出站带 `streamSettings.sockopt` 时，官方是在 `DialSystem` 里应用这些
+    // 选项（mark/interface/tcp*/domainStrategy/happyEyeballs/customSockopt），所以这条
+    // 直连必须走 `sockopt::dial_tcp_opts`，不能再绕开它自己拨。
+    let mut up = match opts {
+        Some(o) => tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sockopt::dial_tcp_opts(&req.host, req.port, o, via),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr} timed out")))??,
+        None => send_through::tcp_connect_timeout(&addr, via, std::time::Duration::from_secs(10)).await?,
+    };
     // freedom `fragment`：只作用于上行写；下行读直通。
     if let Some(cfg) = frag {
         let mut frag_up = freedom_fragment::FragmentWriter::new(up, cfg);
@@ -3059,13 +3071,24 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 .iter()
                 .filter_map(|v| match v {
                     serde_json::Value::String(s) => parse_dns_server(s),
-                    serde_json::Value::Object(o) => o.get("address").and_then(|a| a.as_str()).map(parse_dns_server).flatten(),
+                    // 官方的对象写法是 `{"address":"1.2.3.4","port":5353}`（`port` 缺省 0 →
+                    // 走地址里的端口/默认 53）；早先 rxray 只读 `address`，`port` 被丢掉。
+                    serde_json::Value::Object(o) => {
+                        let base = o.get("address").and_then(|a| a.as_str())?;
+                        match o.get("port").and_then(|p| p.as_u64()) {
+                            Some(p) if p > 0 && !base.contains(':') => parse_dns_server(&format!("{base}:{p}")),
+                            _ => parse_dns_server(base),
+                        }
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     let resolver = std::sync::Arc::new(dns::Resolver::new(dns_servers));
+    // `sockopt.domainStrategy` 与 `happyEyeballs` 的解析必须走配置里的 DNS
+    // （官方 `DialSystem` 用的就是 xray dns client，而不是系统解析器）。
+    crate::sockopt::set_resolver(resolver.clone());
     // freedom `finalRules` see the same order as the config, merged across
     // freedom outbounds (routing keeps no per-outbound tag for `direct` here).
     let final_rules = finalrule::RuleSet::from_config(
@@ -3243,6 +3266,20 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             Some((tag, send_through::parse(raw)?))
         })
         .collect();
+    // 官方 freedom 出站把 `streamSettings.sockopt` 交给 `DialSystem`，因此
+    // `mark` / `interface` / `tcp*` / `domainStrategy` / `happyEyeballs` / `customSockopt`
+    // 在 freedom 上都真的生效；按 tag 取出来供 `handle_direct` 使用。
+    let freedom_sockopts: std::collections::HashMap<String, config::Sockopt> = cfg
+        .outbounds
+        .iter()
+        .filter(|o| o.protocol == "freedom")
+        .filter_map(|o| {
+            let st = o.stream_settings.as_ref()?;
+            let opts = st.sockopt.clone()?;
+            let tag = o.tag.clone().unwrap_or_else(|| o.protocol.clone());
+            Some((tag, opts))
+        })
+        .collect();
     // 官方 `filter` 在 udp 链上包 `PacketConn`：socks/mixed 的 UDP associate 一样要看来源地址。
     let udp_filters: std::collections::HashMap<String, std::sync::Arc<maskfilter::MaskFilter>> = cfg
         .inbounds
@@ -3262,6 +3299,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         udp_tags,
         udp_filters,
         send_throughs,
+        freedom_sockopts,
         freedom_tags,
         first_outbound,
         default_tag,
@@ -4222,14 +4260,14 @@ async fn dispatch_stream<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1)).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct")).await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1)).await
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag)).await
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
@@ -6509,6 +6547,13 @@ enum Reply {
 }
 
 /// Everything the per-connection dispatcher needs; shared by every inbound.
+impl Ctx {
+    /// freedom 出站 tag 对应的 `streamSettings.sockopt`；`"direct"`（无出站归属）没有。
+    fn freedom_sockopt(&self, tag: &str) -> Option<&config::Sockopt> {
+        self.freedom_sockopts.get(tag)
+    }
+}
+
 struct Ctx {
     proxies: Vec<std::sync::Arc<ProxyOut>>,
     misc: Vec<(String, MiscOutbound)>,
@@ -6533,6 +6578,10 @@ struct Ctx {
     udp_filters: std::collections::HashMap<String, std::sync::Arc<maskfilter::MaskFilter>>,
     /// 出站 `sendThrough`（tag → 源地址规则），见 `send_through` 模块。
     send_throughs: std::collections::HashMap<String, send_through::SendThrough>,
+    /// freedom 出站的 `streamSettings.sockopt`（tag → 选项）。官方 freedom 拿
+    /// `session.StreamSettings.SocketSettings` 交给 `DialSystem`，所以 freedom 的
+    /// mark/interface/domainStrategy/happyEyeballs 都是真的会生效的。
+    freedom_sockopts: std::collections::HashMap<String, config::Sockopt>,
     /// Inbound tags whose protocol is a proxy (vless/vmess/trojan/ss/…);
     /// freedom's default policy only blocks private IPs for these.
     proxy_inbound_tags: Vec<String>,
@@ -6848,9 +6897,9 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip)).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct")).await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip)).await,
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag)).await,
                 Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip)).await
                 }

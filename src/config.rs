@@ -933,6 +933,33 @@ pub struct Sockopt {
     /// 官方 `v6only`，只在**入站**生效（`applyInboundSocketOptions` 设 `IPV6_V6ONLY`）。
     #[serde(default)]
     pub v6only: Option<bool>,
+    /// 官方 `happyEyeballs`：目标是域名且解析出 ≥2 个 IP 时并发竞速拨号（RFC 8305）。
+    #[serde(default, rename = "happyEyeballs")]
+    pub happy_eyeballs: Option<HappyEyeballs>,
+}
+
+/// 官方 `infra/conf/transport_sockopt.go` 的缺省值：`interleave=1`、
+/// `maxConcurrentTry=4`、`tryDelayMs=0`（`tryDelayMs == 0` 表示不竞速）。
+#[derive(Debug, Deserialize, Clone)]
+pub struct HappyEyeballs {
+    #[serde(default, rename = "prioritizeIPv6", alias = "prioritizeIpv6")]
+    pub prioritize_ipv6: bool,
+    #[serde(default = "he_interleave", rename = "interleave")]
+    pub interleave: u32,
+    #[serde(default, rename = "tryDelayMs", alias = "try_delay_ms")]
+    pub try_delay_ms: u64,
+    #[serde(default = "he_max_try", rename = "maxConcurrentTry", alias = "max_concurrent_try")]
+    pub max_concurrent_try: u32,
+}
+
+fn he_interleave() -> u32 { 1 }
+fn he_max_try() -> u32 { 4 }
+
+impl HappyEyeballs {
+    /// 官方只在 `tryDelayMs != 0 && maxConcurrentTry != 0` 时走 `TcpRaceDial`。
+    pub fn races(&self) -> bool {
+        self.try_delay_ms != 0 && self.max_concurrent_try != 0
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
