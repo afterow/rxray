@@ -936,6 +936,10 @@ pub struct Sockopt {
     /// 官方 `happyEyeballs`：目标是域名且解析出 ≥2 个 IP 时并发竞速拨号（RFC 8305）。
     #[serde(default, rename = "happyEyeballs")]
     pub happy_eyeballs: Option<HappyEyeballs>,
+    /// 官方 `addressPortStrategy`：按 SRV/TXT 记录改写目标地址/端口。rxray 只做配置期校验，
+    /// 运行期不实现（官方用的是**系统解析器**，本环境改不了 resolv.conf）。
+    #[serde(default, rename = "addressPortStrategy", alias = "address_port_strategy")]
+    pub address_port_strategy: Option<String>,
     /// 官方 `trustedXForwardedFor`：只有在这些头**确实出现**时才采信 `X-Forwarded-For`，
     /// 用于 ws / httpupgrade / splithttp 入站把真实来源改写成 CDN 上报的地址。
     /// 注意官方内部字段名是 socket 设置里的 `TrustedXForwardedFor`，JSON 是驼峰写法。

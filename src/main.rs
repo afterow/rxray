@@ -2190,6 +2190,36 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
         // 官方 `OutboundDetourConfig.Build` 顺序：proxySettings → targetStrategy → sendThrough →
         // streamSettings → mux → protocol。
         validate_out_detour(o)?;
+        // 官方 `infra/conf/transport_sockopt.go`：`addressPortStrategy` 只认这七个值
+        // （大小写不敏感），其余报 `unsupported address and port strategy: <原值>`；
+        // 另外 `infra/conf/xray.go` 额外禁止 freedom 出站使用它。
+        if let Some(v) = o
+            .stream_settings
+            .as_ref()
+            .and_then(|s| s.sockopt.as_ref())
+            .and_then(|s| s.address_port_strategy.as_deref())
+        {
+            let lower = v.to_ascii_lowercase();
+            let known = [
+                "", "none", "srvportonly", "srvaddressonly", "srvportandaddress", "txtportonly",
+                "txtaddressonly", "txtportandaddress",
+            ];
+            let tag = o.tag.clone().unwrap_or_default();
+            if !known.contains(&lower.as_str()) {
+                return Err(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build sockopt. > \
+infra/conf: unsupported address and port strategy: {v}"
+                ));
+            }
+            if o.protocol == "freedom" && lower != "none" && !lower.is_empty() {
+                return Err(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: freedom outbound does not support \"sockopt.addressPortStrategy\""
+                ));
+            }
+        }
         // 官方 `OutboundDetourConfig.Build` 顺序：sendThrough → streamSettings → mux → protocol。
         if let Some(ss) = o.stream_settings.as_ref() {
             let who = format!("outbound {}", o.tag.clone().unwrap_or_else(|| o.protocol.clone()));
