@@ -970,6 +970,44 @@ pub(crate) fn check_basic_auth(headers: &http::HeaderMap, users: &[MasqueServerU
 mod tests {
     use super::*;
 
+    /// h3 入站复用这条共享 `run_tunnel`，所以 ADDRESS_REQUEST 的两条语义要单独钉住：
+    /// 已经给过同类地址就返回已分配的，多余的地址作为 additional 一并下发。
+    #[test]
+    fn address_request_assigns_tunnel_addrs_and_returns_leftovers() {
+        let addrs = vec![vec![10, 0, 0, 2], { let mut v = vec![0u8; 16]; v[0] = 0xfd; v[15] = 2; v }];
+        let cap = masque::encode_address_request(&[
+            (7, IpPrefix::new(vec![0, 0, 0, 0], 0).unwrap()),
+        ]);
+        // run_tunnel 拿到的是已剥掉 capsule 头部的 payload，这里同样先剥离。
+        let parsed = masque::parse_capsules(&cap).unwrap();
+        let out = assign_addresses(&parsed[0].payload, &addrs);
+        let asked = out.iter().find(|a| a.request_id == 7).expect("应当回 request_id=7 的地址");
+        assert_eq!(asked.prefix.ip, vec![10, 0, 0, 2], "v4 请求应拿到隧道的 v4 地址");
+        assert_eq!(asked.prefix.bits, 32);
+        assert!(out.iter().any(|a| a.request_id == 0 && a.prefix.ip.len() == 16), "剩余的 v6 应作为 additional 下发");
+    }
+
+    #[test]
+    fn address_request_beyond_supply_is_rejected() {
+        let addrs = vec![vec![10, 0, 0, 2]];
+        let cap = masque::encode_address_request(&[
+            (7, IpPrefix::new(vec![0, 0, 0, 0], 0).unwrap()),
+            (8, IpPrefix::new(vec![0, 0, 0, 0], 0).unwrap()),
+        ]);
+        let parsed = masque::parse_capsules(&cap).unwrap();
+        let out = assign_addresses(&parsed[0].payload, &addrs);
+        let a7 = out.iter().find(|a| a.request_id == 7).unwrap();
+        let a8 = out.iter().find(|a| a.request_id == 8).unwrap();
+        assert_eq!(a7.prefix.ip, vec![10, 0, 0, 2]);
+        assert!(masque::is_rejected(&a8.prefix), "地址池不够时第二条必须按 rejected 返回");
+        assert_eq!(out.len(), 2, "都被请求占满后不应再有 additional");
+    }
+
+    #[test]
+    fn address_request_empty_payload_is_ignored() {
+        assert!(assign_addresses(&[], &[vec![10, 0, 0, 2]]).is_empty());
+    }
+
     #[test]
     fn basic_auth_matches_go_semantics() {
         use base64::Engine;
