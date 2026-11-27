@@ -110,6 +110,26 @@ impl MasqueH2 {
         let tcp = tokio::net::TcpStream::connect(&dest).await?;
         tcp.set_nodelay(true).ok();
         let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
+        // 官方 `masque/dialer.go`：`FinalMask.DialTCP(ctx, ...)` —— h2 的 TCP 连接先过
+        // `finalmask.tcp` 链（fragment / sudoku / xmc / header-custom），TLS 与 h2 帧都在包里跑。
+        let tcp = if s.tcp_masks.is_empty() {
+            crate::Transport::Tcp(tcp)
+        } else {
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!("masque h2 出站: finalmask tcp 链 {} 层", s.tcp_masks.len()),
+            );
+            let addrs = (tcp.local_addr().ok(), tcp.peer_addr().ok());
+            crate::wrap_tcp_mask_chain(
+                crate::Transport::Tcp(tcp),
+                &s.tcp_masks,
+                &s.address,
+                s.port,
+                addrs,
+            )
+            .await
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("masque/h2: {e}")))?
+        };
         // 官方 masque 客户端没有 `allowSelfSigned` 字段（rxray 扩展，默认 true）：
         // 只要没有显式的 pcs/vcn 规则，就按 `allowSelfSigned` 决定是否跳过链校验，
         // 不能被「官方默认装系统根」的 policy 顶掉（否则自签名服务端永远握手失败）。

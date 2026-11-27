@@ -8,7 +8,8 @@ hysteria 上接了这条链，masque 上是「配置期通过、运行期裸连�
 用例（两端都用 rxray；官方 h3 masque 与 rxray 的互通本仓库尚未打通，见 KNOWN-DIFF #60）：
 A. 无 mask 基线：证明改动没破坏原路径；
 B. 两端 salamander → TCP 正文 + UDP datagram 往返；
-C. 两端 noise → TCP 正文（证明 noise 也能挂在 masque 的 QUIC socket 上）。
+C. 两端 noise → TCP 正文（证明 noise 也能挂在 masque 的 QUIC socket 上）；
+D. h2（TCP）两端 `fragment` → TCP 正文（官方 `FinalMask.DialTCP` 那条链）。
 """
 
 import functools
@@ -38,6 +39,8 @@ UP_OFF = 38844
 M_NOISE = 38845
 UP_NOISE = 38846
 UECHO = 38847
+M_H2 = 38848
+UP_H2 = 38849
 
 ok = 0
 fail = 0
@@ -72,7 +75,7 @@ def write_cfg(obj):
     return f.name
 
 
-def server_cfg(port, mask):
+def server_cfg(port, mask, alpn="h3", tcp_mask=None):
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [{
@@ -80,16 +83,16 @@ def server_cfg(port, mask):
             "settings": {"address": ["10.0.0.1/24"], "users": [{"email": "u1", "pass": "p1"}], "mtu": 1280},
             "streamSettings": {
                 "network": "masque", "security": "tls",
-                "tlsSettings": {"alpn": ["h3"], "certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
+                "tlsSettings": {"alpn": [alpn], "certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
                 "masqueSettings": {},
-                "finalmask": {"udp": mask},
+                "finalmask": {"udp": mask, "tcp": tcp_mask or []},
             },
         }],
         "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
     }
 
 
-def rxray_client_cfg(uport, mport, mask):
+def rxray_client_cfg(uport, mport, mask, alpn="h3", tcp_mask=None):
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": uport, "protocol": "socks",
@@ -98,10 +101,10 @@ def rxray_client_cfg(uport, mport, mask):
                        "settings": {"address": "127.0.0.1", "port": mport, "host": "localhost",
                                     "path": "/.well-known/masque/ip/*/*/"},
                        "streamSettings": {"network": "masque", "security": "tls",
-                                          "tlsSettings": {"alpn": ["h3"],
+                                          "tlsSettings": {"alpn": [alpn],
                                                           "pinnedPeerCertSha256": PIN},
                                           "masqueSettings": {"allowSelfSigned": True, "user": "u1", "pass": "p1"},
-                                          "finalmask": {"udp": mask}}}],
+                                          "finalmask": {"udp": mask, "tcp": tcp_mask or []}}}],
     }
 
 
@@ -179,14 +182,17 @@ def udp_echo(socks_port, dport, payload):
     return data
 
 
+FRAGMENT = [{"type": "fragment", "settings": {"lengths": ["10-20"], "interval": "1-1", "maxSplit": "2-1"}}]
 SALAMANDER = [{"type": "salamander", "settings": {"password": "masque-psk-9"}}]
 NOISE = [{"type": "noise", "settings": {"reset": "1-1", "noise": [{"type": "hex", "packet": "abababababababab", "delay": "0-0"}]}}]
 
 
-def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, needle, needle_file, udp=False):
-    srv = subprocess.Popen([srv_exe, "run", "-c", write_cfg(server_cfg(srv_port, mask_srv))],
+def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, needle, needle_file,
+             udp=False, alpn="h3", tcp_srv=None, tcp_cli=None):
+    srv = subprocess.Popen([srv_exe, "run", "-c", write_cfg(server_cfg(srv_port, mask_srv, alpn, tcp_srv))],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    cli = subprocess.Popen([cli_exe, "run", "-c", write_cfg(rxray_client_cfg(cli_socks, srv_port, mask_cli))],
+    cli = subprocess.Popen([cli_exe, "run", "-c", write_cfg(
+        rxray_client_cfg(cli_socks, srv_port, mask_cli, alpn, tcp_cli))],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         if not wait_port(cli_socks):
@@ -236,6 +242,9 @@ def main():
         run_pair("B", BIN, BIN, M_RX, UP_OFF, SALAMANDER, SALAMANDER, b"salamander", b"masque-finalmask-probe", udp=True)
         print("== C. 两端 noise ==")
         run_pair("C", BIN, BIN, M_NOISE, UP_NOISE, NOISE, NOISE, b"noise", b"masque-finalmask-probe")
+        print("== D. h2 两端 fragment（tcp 链） ==")
+        run_pair("D", BIN, BIN, M_H2, UP_H2, [], [], b"fragment", b"masque-finalmask-probe",
+                 alpn="h2", tcp_srv=FRAGMENT, tcp_cli=FRAGMENT)
     finally:
         jet.shutdown()
         echo.close()
