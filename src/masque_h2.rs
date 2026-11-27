@@ -108,13 +108,31 @@ impl MasqueH2 {
     pub async fn dial(s: &MasqueClientSettings, via: Option<std::net::IpAddr>) -> io::Result<Self> {
         // 官方 `masque/dialer.go` 的 h2 分支走 `DialSystem(ctx, dest, SocketSettings)`：
         // sockopt 的 mark/interface/tcpFastOpen 必须落在底层 socket 上，这里不再裸 connect。
-        let tcp = crate::sockopt::dial_tcp_opts(
-            &s.address,
-            s.port,
-            s.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
-            via,
-        )
-        .await?;
+        // 官方 `redirect()`：`sockopt.dialerProxy` 非空时整条链路打到那个 outbound 上，
+        // 目标由它代发（连 mark/interface 也由它负责）。
+        let tcp = match s.dialer_proxy_tag.as_deref() {
+            Some(tag) => {
+                let hop = s.dialer_hop.as_ref().ok_or_else(|| {
+                    io::Error::other(format!(
+                        "there is no outbound handler for dialerProxy \"{tag}\""
+                    ))
+                })?;
+                crate::log_line(
+                    crate::LogLevel::Info,
+                    &format!("redirecting request {}:{} to {tag}", s.address, s.port),
+                );
+                crate::dial_via_dialer_hop(hop, &s.address, s.port).await?
+            }
+            None => {
+                crate::sockopt::dial_tcp_opts(
+                    &s.address,
+                    s.port,
+                    s.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
+                    via,
+                )
+                .await?
+            }
+        };
         let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
         // 官方 `masque/dialer.go`：`FinalMask.DialTCP(ctx, ...)` —— h2 的 TCP 连接先过
         // `finalmask.tcp` 链（fragment / sudoku / xmc / header-custom），TLS 与 h2 帧都在包里跑。
@@ -336,6 +354,13 @@ impl MasqueH2 {
     /// DATAGRAM）→ 单条 extended CONNECT 请求（`:protocol: connect-ip`）→ 请求流 DATA 帧上跑
     /// capsule，IP 包走 QUIC DATAGRAM。对齐官方 `dialer.go` 的 h3 分支。
     pub async fn dial_h3(s: &MasqueClientSettings, via: Option<std::net::IpAddr>) -> io::Result<Self> {
+        // 官方 `redirect()` 对 UDP 也成立（走 `ConnectionOutputMultiUDP`）；rxray 的 h3
+        // 目前只支持直拨，链式 UDP 还没接，明确报错而不是静默忽略。
+        if let Some(tag) = s.dialer_proxy_tag.as_deref() {
+            return Err(io::Error::other(format!(
+                "masque/h3: dialerProxy \"{tag}\" is not supported yet"
+            )));
+        }
         let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
         // 官方 h3：`quicParams.keepAlivePeriod` → `config.keepAlivePeriod()` → quic-go 缺省 10s；
         // 显式 0 也回落 10s，负数表示关闭。

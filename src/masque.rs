@@ -737,6 +737,10 @@ pub struct MasqueClientSettings {
     /// `streamSettings.sockopt`：官方 `dialer.go` 的 `DialSystem(ctx, dest, SocketSettings)`
     /// 会把 mark/interface/tcpFastOpen 等设到底层 socket 上，h2 的 TCP 与 h3 的 UDP 都吃。
     pub sockopt: Option<crate::config::Sockopt>,
+    /// `sockopt.dialerProxy` 的 tag（官方 `redirect()` 用）。
+    pub dialer_proxy_tag: Option<String>,
+    /// 解析好的中转出站；`None` 表示 tag 不存在或不是可用的明文代理。
+    pub dialer_hop: Option<crate::sockopt::DialerHop>,
 }
 
 /// 官方 path 模板只允许 `{target}` / `{ipproto}` 两个变量，其余花括号直接报错。
@@ -796,6 +800,10 @@ impl MasqueClientSettings {
             port,
             remote_dns: settings.remote_dns.clone().unwrap_or_default(),
             path: DEFAULT_PATH.to_string(),
+            dialer_proxy_tag: stream
+                .and_then(|s| s.sockopt.as_ref())
+                .and_then(|so| so.dialer_proxy.clone())
+                .filter(|t| !t.is_empty()),
             allow_self_signed: true,
             keep_alive: Some(std::time::Duration::from_secs(45)),
             ..Default::default()
