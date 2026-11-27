@@ -2104,6 +2104,23 @@ infra/conf: unsupported address and port strategy: {v}",
                 &mask_prefix,
             )?;
         }
+        // 官方 `SniffingConfig.Build`：`destOverride` 只认固定几个名字（大小写不敏感），
+        // 且这段在 streamSettings 之后、协议 handler 之前跑。
+        if let Some(sn) = i.sniffing.as_ref() {
+            for p in &sn.dest_override {
+                let ok = matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "http" | "tls" | "https" | "ssl" | "quic" | "fakedns" | "fakedns+others"
+                );
+                if !ok {
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: failed to build sniffing config > infra/conf: unknown protocol: {p}",
+                        i.tag.clone().unwrap_or_default()
+                    ));
+                }
+            }
+        }
         // 官方 VLESS 入站在 Build 期就校验 fallbacks，错误链带三层包装。
         if i.protocol == "vless" {
             let tag = i.tag.clone().unwrap_or_default();
