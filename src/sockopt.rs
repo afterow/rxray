@@ -155,6 +155,64 @@ pub(crate) fn apply_udp_options(_sock: &socket2::Socket, _opts: &Sockopt) -> io:
     Ok(())
 }
 
+/// 按 `sockopt` 建监听 socket（官方 `ListenSystem` 的 `tcp` 分支）。
+/// 注意 inbound 与 outbound 的选项集**不一样**（`applyInboundSocketOptions`）：
+/// listener 上只设 `mark`（失败致命）、`tcpFastOpen` 等，**不设 `interface`**——
+/// 官方给 listener 绑网卡这件事根本不存在，写了也只会被忽略。
+pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::net::TcpListener> {
+    #[cfg(target_os = "linux")]
+    fn apply_inbound(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if let Some(mark) = opts.mark {
+            let v: u32 = mark;
+            let rc = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_MARK,
+                    &v as *const u32 as *const libc::c_void,
+                    std::mem::size_of::<u32>() as libc::c_uint,
+                )
+            };
+            if rc != 0 {
+                // 官方 `getControlFunc`：inbound 的 socket 选项失败只 `LogInfoInner`，监听照常起来。
+                let e = io::Error::last_os_error();
+                eprintln!("rxray: sockopt mark {mark}: {e} (needs CAP_NET_ADMIN)");
+            }
+        }
+        if opts.tcp_fast_open == Some(true) {
+            // 官方 `TCP_FASTOPEN`（监听侧的队列长度，布尔真值按 1 传）。
+            let v: i32 = 1;
+            let rc = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_FASTOPEN,
+                    &v as *const i32 as *const libc::c_void,
+                    std::mem::size_of::<i32>() as libc::c_uint,
+                )
+            };
+            if rc != 0 {
+                let e = io::Error::last_os_error();
+                eprintln!("rxray: sockopt tcpFastOpen: {e}");
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn apply_inbound(_sock: &socket2::Socket, _opts: &Sockopt) -> io::Result<()> {
+        Ok(())
+    }
+    let domain = if addr.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    apply_inbound(&sock, opts)?;
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    sock.set_nonblocking(true)?;
+    Ok(sock.into())
+}
+
 /// 按 `sockopt` 建一个已绑定的 udp socket（非阻塞），供 quinn 的抽象 socket 使用。
 pub(crate) fn bind_udp(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::net::UdpSocket> {
     let domain = if addr.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
@@ -370,6 +428,20 @@ mod tests {
         let bad = crate::config::Sockopt { interface: Some("definitely-no-such-if0".into()), ..Default::default() };
         let e = bind_udp("127.0.0.1:0".parse().unwrap(), &bad).unwrap_err();
         assert!(e.to_string().contains("sockopt interface"), "未知网卡应报 interface 失败（官方 BindError 等价）：{e}");
+    }
+
+    #[test]
+    fn tcp_listener_ignores_interface_and_survives_mark_failure() {
+        // 官方 `applyInboundSocketOptions` 不设 interface，且失败只记日志：
+        // 写个不存在的网卡、再在无 CAP_NET_ADMIN 的环境里写 mark，监听都必须照样起得来。
+        let o = crate::config::Sockopt {
+            mark: Some(1234),
+            interface: Some("rxray-no-such-if0".into()),
+            tcp_fast_open: Some(true),
+            ..Default::default()
+        };
+        let l = bind_tcp_listener("127.0.0.1:0".parse().unwrap(), &o).expect("listener");
+        assert_ne!(l.local_addr().unwrap().port(), 0);
     }
 
     #[test]
