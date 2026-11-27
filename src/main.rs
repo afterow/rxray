@@ -2469,6 +2469,41 @@ documentation before removal."
         }
     }
     if let Some(routing) = cfg.routing.as_ref() {
+        // 官方 `infra/conf/routing.go`：规则必须至少有一个目标，否则加载期就报。
+        for rule in &routing.rules {
+            let has_target = rule.outbound_tag.as_deref().map(|t| !t.is_empty()).unwrap_or(false)
+                || rule.balancer_tag.as_deref().map(|t| !t.is_empty()).unwrap_or(false);
+            if !has_target {
+                return Err(
+                    "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > \
+infra/conf: neither outboundTag nor balancerTag is specified in routing rule"
+                        .to_string(),
+                );
+            }
+        }
+        // 官方 `app/router` 建 server 期：规则必须至少有一个「匹配字段」，balancerTag 必须存在。
+        let balancer_tags: Vec<String> = routing.balancers.iter().map(|b| b.tag.clone()).collect();
+        for rule in &routing.rules {
+            let has_field = !rule.domain.is_empty()
+                || !rule.ip.is_empty()
+                || rule.port.is_some()
+                || rule.network.is_some()
+                || rule.inbound_tag.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+            if !has_field {
+                return Err(
+                    "CREATE_RAW:main: failed to create server > app/router: this rule has no effective fields"
+                        .to_string(),
+                );
+            }
+            if let Some(bal) = rule.balancer_tag.as_deref().filter(|b| !b.is_empty()) {
+                if !balancer_tags.iter().any(|t| t == bal) {
+                    return Err(format!(
+                        "CREATE_RAW:main: failed to create server > app/router: balancer {bal} not found"
+                    ));
+                }
+            }
+        }
         for rule in &routing.rules {
             if let Some(target) = rule.outbound_tag.as_ref() {
                 // `block` is the routing-level blackhole alias (see route.rs)
@@ -8100,7 +8135,7 @@ mod cli_tests {
             r#"{
                 "inbounds": [{"protocol": "socks", "port": 10808, "tag": "in"}],
                 "outbounds": [{"protocol": "freedom", "tag": "direct"}],
-                "routing": {"rules": [{"type": "field", "outboundTag": "ghost"}]}
+                "routing": {"rules": [{"type": "field", "domain": ["a.com"], "outboundTag": "ghost"}]}
             }"#,
         )
         .unwrap();
