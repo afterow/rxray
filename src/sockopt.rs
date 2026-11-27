@@ -75,7 +75,14 @@ fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
             eprintln!("rxray: sockopt tcpMaxSeg: {e}");
         }
     }
-    if let Some(cong) = opts.tcpcongestion.as_deref() {
+    if let Some(clamp) = opts.tcp_window_clamp {
+        // 官方 `applyOptions` 也设 `TCP_WINDOW_CLAMP`（收窄接收窗口，省内存）。
+        let v: i32 = clamp as i32;
+        if let Err(e) = unsafe { set(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, &v) } {
+            eprintln!("rxray: sockopt tcpWindowClamp: {e}");
+        }
+    }
+    if let Some(cong) = opts.tcp_congestion.as_deref() {
         if !cong.is_empty() {
             let bytes = cong.as_bytes();
             let rc = unsafe {
@@ -88,7 +95,7 @@ fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
                 )
             };
             if rc != 0 {
-                eprintln!("rxray: sockopt tcpcongestion {}: {}", cong, io::Error::last_os_error());
+                eprintln!("rxray: sockopt tcpCongestion {}: {}", cong, io::Error::last_os_error());
             }
         }
     }
@@ -195,6 +202,84 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
             if rc != 0 {
                 let e = io::Error::last_os_error();
                 eprintln!("rxray: sockopt tcpFastOpen: {e}");
+            }
+        }
+        // 官方 `applyInboundSocketOptions` 的 TCP 项：keepalive / congestion / window clamp /
+        // user timeout / max seg，且**全部失败只记日志**（监听照常起来）。
+        fn set_i32(fd: i32, level: i32, name: i32, v: i32) -> io::Result<()> {
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    level,
+                    name,
+                    &v as *const i32 as *const libc::c_void,
+                    std::mem::size_of::<i32>() as libc::c_uint,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        let fd = sock.as_raw_fd();
+        let keepalive = opts.tcp_keep_alive == Some(true)
+            || opts.tcp_keep_alive_idle.is_some()
+            || opts.tcp_keep_alive_interval.is_some();
+        if keepalive {
+            if let Some(idle) = opts.tcp_keep_alive_idle {
+                if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle.max(1) as i32) {
+                    eprintln!("rxray: sockopt tcpKeepAliveIdle: {e}");
+                }
+            }
+            if let Some(interval) = opts.tcp_keep_alive_interval {
+                if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, interval.max(1) as i32) {
+                    eprintln!("rxray: sockopt tcpKeepAliveInterval: {e}");
+                }
+            }
+            if let Err(e) = set_i32(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1) {
+                eprintln!("rxray: sockopt tcpKeepAlive: {e}");
+            }
+        }
+        if let Some(ms) = opts.tcp_user_timeout {
+            let v: u32 = ms;
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT,
+                    &v as *const u32 as *const libc::c_void,
+                    std::mem::size_of::<u32>() as libc::c_uint,
+                )
+            };
+            if rc != 0 {
+                eprintln!("rxray: sockopt tcpUserTimeout: {}", io::Error::last_os_error());
+            }
+        }
+        if let Some(mss) = opts.tcp_max_seg {
+            if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_MAXSEG, mss as i32) {
+                eprintln!("rxray: sockopt tcpMaxSeg: {e}");
+            }
+        }
+        if let Some(cong) = opts.tcp_congestion.as_deref() {
+            if !cong.is_empty() {
+                let bytes = cong.as_bytes();
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_TCP,
+                        libc::TCP_CONGESTION,
+                        bytes.as_ptr() as *const libc::c_void,
+                        bytes.len() as libc::c_uint,
+                    )
+                };
+                if rc != 0 {
+                    eprintln!("rxray: sockopt tcpCongestion {}: {}", cong, io::Error::last_os_error());
+                }
+            }
+        }
+        if let Some(clamp) = opts.tcp_window_clamp {
+            if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_WINDOW_CLAMP, clamp as i32) {
+                eprintln!("rxray: sockopt tcpWindowClamp: {e}");
             }
         }
         Ok(())
