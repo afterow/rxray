@@ -3109,6 +3109,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         });
     // Outbounds that plug into routing without a proxy handshake.
     let mut misc: Vec<(String, MiscOutbound)> = Vec::new();
+    let dialer_cfg = &cfg;
     for ob in &cfg.outbounds {
         let tag = ob.tag.clone().unwrap_or_else(|| ob.protocol.clone());
         let st = ob.settings.clone().unwrap_or_default();
@@ -3186,7 +3187,10 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 misc.push((tag, MiscOutbound::Wireguard(std::sync::Arc::new(ob))));
             }
             "masque" => {
-                let cfg = masque::MasqueClientSettings::from_out(&st, ob.stream_settings.as_ref())?;
+                let mut cfg = masque::MasqueClientSettings::from_out(&st, ob.stream_settings.as_ref())?;
+                if let Some(dp) = cfg.dialer_proxy_tag.clone() {
+                    cfg.dialer_hop = resolve_dialer_hop(&dialer_cfg, &dp);
+                }
                 misc.push((tag, MiscOutbound::Masque(std::sync::Arc::new(masque_out::MasqueOutbound::new(cfg)))));
             }
             _ => {}
@@ -7098,6 +7102,73 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
 }
 
+/// 按 `sockopt.dialerProxy` 的 tag 找中转出站（官方 `obm.GetHandler(tag)`）。
+/// 只认能直接承载 TCP 的明文代理；找不到返回 `None`，由调用方按官方文案报错。
+fn resolve_dialer_hop(cfg: &config::Config, tag: &str) -> Option<crate::sockopt::DialerHop> {
+    let ob = cfg.outbounds.iter().find(|o| {
+        o.tag.as_deref().unwrap_or(o.protocol.as_str()) == tag
+    })?;
+    let st = ob.settings.clone().unwrap_or_default();
+    let a = st.address.as_ref().and_then(|a| a.text())?;
+    let p = st.port?;
+    let kind = match ob.protocol.as_str() {
+        "socks" => crate::sockopt::DialerHopKind::Socks,
+        "http" => crate::sockopt::DialerHopKind::Http,
+        _ => return None,
+    };
+    Some(crate::sockopt::DialerHop {
+        kind,
+        addr: crate::sockopt::join_host_port(&a, p),
+        user: st.user.clone(),
+        pass: st.pass.clone(),
+    })
+}
+
+/// 通过 `dialerProxy` 指定的中转出站拨到 `host:port`（TCP）。对应官方
+/// `redirect()`：连接打在 outbound 上，目标串由它代发。
+async fn dial_via_dialer_hop(
+    hop: &crate::sockopt::DialerHop,
+    host: &str,
+    port: u16,
+) -> io::Result<TcpStream> {
+    let mut tcp = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&hop.addr))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("dialerProxy: {} timed out", hop.addr)))??;
+    tcp.set_nodelay(true).ok();
+    match hop.kind {
+        crate::sockopt::DialerHopKind::Socks => {
+            let req = socks::Request { host: host.to_string(), port, cmd: 1 };
+            socks_out_handshake(&mut tcp, &req, hop.user.as_deref(), hop.pass.as_deref()).await?;
+        }
+        crate::sockopt::DialerHopKind::Http => {
+            let mut head = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+            if let Some(u) = hop.user.as_deref() {
+                let token = base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    format!("{}:{}", u, hop.pass.as_deref().unwrap_or("")),
+                );
+                head.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+            }
+            head.push_str("\r\n");
+            tcp.write_all(head.as_bytes()).await?;
+            tcp.flush().await?;
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") && buf.len() < 8192 {
+                if tcp.read(&mut b).await? == 0 {
+                    break;
+                }
+                buf.push(b[0]);
+            }
+            let status = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string();
+            if !status.contains(" 200") {
+                return Err(io::Error::other(format!("dialerProxy: proxy answered {status}")));
+            }
+        }
+    }
+    Ok(tcp)
+}
+
 /// Minimal SOCKS5 client: greeting (with optional user/pass), CONNECT, reply.
 async fn socks_out_handshake(
     tcp: &mut TcpStream,
@@ -8283,5 +8354,22 @@ mod transport_security_tests {
             e,
             "P > infra/conf: Failed to build REALITY config. > infra/conf: empty \"password\""
         );
+    }
+}
+
+#[cfg(test)]
+mod dialer_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_dialer_hop_finds_socks_outbound() {
+        let cfg: config::Config = serde_json::from_str(
+            r#"{"outbounds":[{"tag":"hop","protocol":"socks","settings":{"address":"127.0.0.1","port":39901}}]}"#,
+        )
+        .unwrap();
+        let hop = resolve_dialer_hop(&cfg, "hop").expect("hop 应能解析");
+        assert_eq!(hop.addr, "127.0.0.1:39901");
+        assert_eq!(hop.kind, crate::sockopt::DialerHopKind::Socks);
+        assert!(resolve_dialer_hop(&cfg, "ghost").is_none());
     }
 }
