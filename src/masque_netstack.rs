@@ -90,6 +90,9 @@ impl Device for Dev {
     }
 }
 
+/// 同时搬运的 TCP 连接上限（默认 512）。
+const DEFAULT_MAX_FLOWS: usize = 512;
+
 struct Core {
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -103,6 +106,9 @@ struct Core {
     next_synth: u16,
     /// 接口的 v6 地址：v6 目标要先把目的地址改写成它才能被 smoltcp 接住（v6 没有 AnyIP）。
     local6: Option<smoltcp::wire::Ipv6Address>,
+    /// 同时搬运的连接上限：每条活跃连接都要拨一次真实目标（占一个 fd），不封顶会被
+    /// 客户端用并发连接把服务端的 fd/任务数拉爆。到顶就暂时不取新连接（socket 留在栈里等）。
+    max_flows: usize,
 }
 
 /// 连接级 NAT：客户端每条 TCP 连接（源端口不同）都换成一个独立的合成端口，
@@ -231,7 +237,14 @@ impl Core {
             nat,
             next_synth: 20000,
             local6: local_ip6,
+            max_flows: DEFAULT_MAX_FLOWS,
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_flows(mut self, n: usize) -> Self {
+        self.max_flows = n;
+        self
     }
 
     fn poll(&mut self) {
@@ -326,6 +339,9 @@ impl Core {
     fn take_ready_flows(&mut self) -> Vec<(u16, SocketHandle, std::net::SocketAddr)> {
         let mut out = Vec::new();
         for (port, h) in self.ports.iter() {
+            if out.len() + self.flowing.len() >= self.max_flows {
+                break;
+            }
             if self.flowing.get(port).copied().unwrap_or(false) {
                 continue;
             }
@@ -866,6 +882,46 @@ mod tests {
         assert!(c.peer_half_closed_and_drained(h), "数据搬空后应允许向目标 shutdown");
     }
 
+
+
+    /// 并发连接上限：到顶之后不再从栈里取新连接，socket 留在栈里等空位（不拨目标、不占 fd）。
+    #[test]
+    fn take_ready_flows_honors_max_flows() {
+        let nat = Arc::new(Mutex::new(NatTable {
+            dst: HashMap::new(),
+            origin: HashMap::new(),
+            forward: HashMap::new(),
+        }));
+        let mut c = Core::new(Some(Ipv4Address::new(10, 0, 0, 1)), None, nat.clone()).with_max_flows(1);
+        let mut synths = Vec::new();
+        for sport in [40010u16, 40011] {
+            let mut syn = official_syn();
+            syn[20..22].copy_from_slice(&sport.to_be_bytes());
+            assert!(c.prepare(&mut syn), "SYN 应被接受");
+            c.dev.rx.push_back(syn);
+            c.poll();
+            let synack: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+            assert_eq!(synack.len(), 1, "应有 SYN-ACK");
+            let srv_seq = u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
+            let cli_seq = u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
+            let synth = u16::from_be_bytes([synack[0][20], synack[0][21]]);
+            let mut ack = official_tcp(cli_seq, srv_seq.wrapping_add(1), 0x18, 39687, b"x");
+            ack[20..22].copy_from_slice(&sport.to_be_bytes());
+            assert!(c.prepare(&mut ack), "ACK 应被接受");
+            c.dev.rx.push_back(ack);
+            c.poll();
+            synths.push(synth);
+        }
+        let first = c.take_ready_flows();
+        assert_eq!(first.len(), 1, "上限=1 时只取一条，实际 {first:?}");
+        let second = c.take_ready_flows();
+        assert!(second.is_empty(), "已在上限时不取新连接，实际 {second:?}");
+        assert_eq!(c.flowing.len(), 1);
+        // 第二条连接的 socket 仍在栈里（Established），只是没被取走。
+        let h = *c.ports.get(&synths[1]).expect("第二条 socket 应保留");
+        assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::Established);
+        assert!(!c.flowing.contains_key(&synths[1]));
+    }
 
 
     /// 同一个四元组在旧连接刚关（Closed / TimeWait）时重开：端口表里还留着旧 socket，
