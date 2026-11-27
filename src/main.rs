@@ -2505,7 +2505,7 @@ fn masq_startup_failure(cfg: &Config) -> Option<(u16, String, String)> {
             let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
             return Some((
                 inb.port,
-                format!("{host}:{}", inb.port),
+                crate::sockopt::join_host_port(&host, inb.port),
                 format!("transport/internet/hysteria: {inner}"),
             ));
         }
@@ -3276,7 +3276,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             continue;
         }
         let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
-        let listen = format!("{host}:{}", inb.port);
+        let listen = crate::sockopt::join_host_port(&host, inb.port);
         let tag = inb.tag.clone().unwrap_or_else(|| "in".to_string());
         match inb.protocol.as_str() {
             "socks" => {

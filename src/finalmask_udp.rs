@@ -183,6 +183,21 @@ impl PlainUdpSocket {
         Self::bind_with_opts_via(local, opts, None)
     }
 
+    /// 入站语义：官方 `ListenSystemPacket` 的 listener 会吃 `sockopt.v6only`（先设再 bind），
+    /// 出站不设。masque h3 入站用这个入口。
+    pub fn bind_with_opts_inbound(
+        local: SocketAddr,
+        opts: &crate::config::Sockopt,
+    ) -> io::Result<Arc<Self>> {
+        let std_sock = crate::sockopt::bind_udp_inbound(local, opts)?;
+        std_sock.set_nonblocking(true)?;
+        let state = quinn::udp::UdpSocketState::new(quinn::udp::UdpSockRef::from(&std_sock))?;
+        Ok(Arc::new(Self {
+            io: tokio::net::UdpSocket::from_std(std_sock)?,
+            state,
+        }))
+    }
+
     /// 同上，外加出站 `sendThrough`：官方把它当 `LocalAddr`（`resolveSrcAddr`），
     /// 给出了就先绑到 `via:0`，否则用调用方给的 `local`（通常是通配地址）。
     pub fn bind_with_opts_via(

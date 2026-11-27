@@ -765,6 +765,25 @@ impl MasqueClientSettings {
         self.alpn.iter().any(|a| a == "h2") && !self.alpn.iter().any(|a| a == "h3")
     }
 
+    /// 官方 `masque/dialer.go` 的 `authority(config, serverName, port)`：
+    /// 配了 `host`（`masqueSettings.host`）就直接用它；否则拿 TLS serverName 去掉方括号，
+    /// 443 端口裸主机名（IPv6 补方括号），其它端口 `JoinHostPort`。少这一步，
+    /// `address` 写成裸 IPv6 时 `https://::1/...` 会被 `http::Uri` 判成非法 authority。
+    pub fn authority(&self) -> String {
+        if let Some(h) = self.host.as_ref().filter(|h| !h.is_empty()) {
+            return h.clone();
+        }
+        let server_name = self.sni.clone().unwrap_or_else(|| self.address.clone());
+        let name = server_name.trim_start_matches('[').trim_end_matches(']').to_string();
+        if self.port == 443 {
+            if name.parse::<std::net::Ipv6Addr>().is_ok() {
+                return format!("[{name}]");
+            }
+            return name;
+        }
+        crate::sockopt::join_host_port(&name, self.port)
+    }
+
     pub fn from_out(settings: &OutSettings, stream: Option<&StreamSettings>) -> Result<Self, String> {
         let address = settings
             .address
@@ -959,6 +978,23 @@ pub fn default_address_requests() -> Vec<(u64, IpPrefix)> {
 mod tests {
     use super::*;
     use crate::config::{MasqueStreamSettings, TlsSettings};
+
+    #[test]
+    fn authority_matches_official_rules() {
+        let base = MasqueClientSettings { address: "example.com".into(), port: 443, ..Default::default() };
+        assert_eq!(base.authority(), "example.com");
+        let with_host = MasqueClientSettings { host: Some("cdn.example".into()), ..base.clone() };
+        assert_eq!(with_host.authority(), "cdn.example");
+        let v6 = MasqueClientSettings { address: "::1".into(), ..base.clone() };
+        assert_eq!(v6.authority(), "[::1]");
+        let v6_port = MasqueClientSettings { address: "::1".into(), port: 8443, ..base.clone() };
+        assert_eq!(v6_port.authority(), "[::1]:8443");
+        let v4_port = MasqueClientSettings { address: "127.0.0.1".into(), port: 8080, ..base };
+        assert_eq!(v4_port.authority(), "127.0.0.1:8080");
+        // 显式 `serverName` 带方括号时按官方去括号后再拼
+        let sni = MasqueClientSettings { sni: Some("[2001:db8::1]".into()), port: 8443, ..Default::default() };
+        assert_eq!(sni.authority(), "[2001:db8::1]:8443");
+    }
 
     #[test]
     fn address_assign_roundtrip() {

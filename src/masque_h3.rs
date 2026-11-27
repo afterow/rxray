@@ -126,7 +126,7 @@ pub(crate) async fn endpoint_with_masks(
     // 隧道包长不足 1280。这里显式给 1500 作为初始 MTU。
     let server_cfg = h3_server_config_with_mtu(cert_path, key_path, quic, Some(1500))?;
     let mut raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
-        crate::finalmask_udp::PlainUdpSocket::bind_with_opts(addr, opts)?;
+        crate::finalmask_udp::PlainUdpSocket::bind_with_opts_inbound(addr, opts)?;
     if let Some(f) = filter {
         // 与官方 `filter.packetConn.ReadFrom` 同语义：被拒来源的包直接丢，QUIC 层无感。
         raw = crate::udp_filter::FilteredSocket::new(raw, f) as std::sync::Arc<dyn quinn::AsyncUdpSocket>;

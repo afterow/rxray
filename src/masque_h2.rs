@@ -209,7 +209,7 @@ impl MasqueH2 {
             let _ = conn.await;
         });
 
-        let authority = s.host.clone().unwrap_or_else(|| s.address.clone());
+        let authority = s.authority();
         let uri = format!("https://{authority}{}", s.path);
         let mut req = http::Request::builder()
             .method(http::Method::CONNECT)
@@ -428,7 +428,7 @@ impl MasqueH2 {
             .open_bi()
             .await
             .map_err(|e| io::Error::other(format!("masque/h3: request stream: {e}")))?;
-        let authority = s.host.clone().unwrap_or_else(|| s.address.clone());
+        let authority = s.authority();
         let fields = h3_request_fields(s, &authority);
         let mut block = Vec::new();
         crate::h3_qpack::encode_stateless(&mut block, &fields)
