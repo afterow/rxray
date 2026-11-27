@@ -5,14 +5,15 @@
 - `xhttpSettings` 与 `splithttpSettings` 是同一个 `SplitHTTPConfig`；
 - `tcpSettings` 与 `rawSettings` 是同一个 `TCPConfig`；
 - `finalmask` 里任何 tcp/udp mask（fragment / header-* / noise / salamander / sudoku /
-  xdns / xicmp / mkcp-*）以及 `quicParams` 都还没实现 → 必须报错，不能静默忽略。
+  xdns / xicmp / mkcp-*）都还没实现 → 必须报错，不能静默忽略；
+- 但 `finalmask.quicParams` 已经实现（批次 164），官方 `-test` 也接受它 → 这里要求通过。
 
 用例：
 1. 客户端用 `splithttpSettings` 写 xhttp，跑通 socks → vless(xhttp) → 本地 HTTP 源 200；
 2. `finalmask.tcp[0].type=fragment` → `-test` 失败且报文含 finalmask；
 3. `rawSettings.header.type=http` → `-test` 失败且报文含 header；
 4. `rawSettings.header.type=none` → `-test` 通过（合法空配置）；
-5. `finalmask.quicParams` → `-test` 失败。
+5. `finalmask.quicParams` → `-test` 通过（官方同样接受，对应 quicParams 已实现）。
 
 用法：python3 testenv/transport_alias.py
 端口：rx 服务端 39096、rx 客户端 socks 39097、本地源 39098。
@@ -180,8 +181,9 @@ def main():
     cfg = client_config("xhttpSettings")
     cfg["outbounds"][0]["streamSettings"]["finalmask"] = {"tcp": [], "udp": [], "quicParams": {"congestion": "brutal"}}
     p = run_test_cfg(cfg, workdir, "quicparams.json")
-    check("finalmask.quicParams rejected by -test",
-          p.returncode != 0 and "quicParams" in (p.stdout + p.stderr), "")
+    check("finalmask.quicParams accepted by -test",
+          p.returncode == 0 and "Configuration OK." in (p.stdout + p.stderr),
+          (p.stdout + p.stderr).strip().splitlines()[-1][:100] if (p.stdout + p.stderr).strip() else "")
 
     # 4) rawSettings.header.type=http（官方 http 混淆头）显式拒绝
     cfg = server_config()
