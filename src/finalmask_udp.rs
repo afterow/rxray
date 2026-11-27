@@ -171,7 +171,16 @@ pub struct PlainUdpSocket {
 
 impl PlainUdpSocket {
     pub fn bind(local: SocketAddr) -> io::Result<Arc<Self>> {
-        let std_sock = std::net::UdpSocket::bind(local)?;
+        Self::bind_with_opts(local, &crate::config::Sockopt::default())
+    }
+
+    /// 按 `streamSettings.sockopt` 建 socket（`mark` / `interface`）。
+    /// 官方 `internet.DialSystem / ListenSystemPacket` 对 udp 同样走 `SocketSettings` 的 `Control`。
+    pub fn bind_with_opts(
+        local: SocketAddr,
+        opts: &crate::config::Sockopt,
+    ) -> io::Result<Arc<Self>> {
+        let std_sock = crate::sockopt::bind_udp(local, opts)?;
         std_sock.set_nonblocking(true)?;
         let state = quinn::udp::UdpSocketState::new(quinn::udp::UdpSockRef::from(&std_sock))?;
         Ok(Arc::new(Self {

@@ -73,17 +73,22 @@ pub async fn serve(
     filter: Option<Arc<crate::maskfilter::MaskFilter>>,
 ) -> io::Result<()> {
     let layers = settings.udp_layers.clone();
+    let opts = settings.sockopt.clone().unwrap_or_default();
+    let has_opts = settings.sockopt_active();
     // 官方 `hub.go`：`finalmask` 的 `filter` 与其它 udp 层走同一个 `ListenPacket` 包装链，
-    // 被拒来源的 QUIC 包在读出来时就被丢掉。只要带链或带 filter，都必须换成自建 socket。
-    let endpoint = if layers.is_empty() && filter.is_none() {
+    // 被拒来源的 QUIC 包在读出来时就被丢掉；`ListenSystemPacket` 还会先套 `sockopt`
+    // （mark/interface）。三者任一存在，都必须换成自建 socket。
+    let endpoint = if layers.is_empty() && filter.is_none() && !has_opts {
         endpoint_with_quic(addr, cert_path, key_path, quic)?
     } else {
-        // 官方 `masque/hub.go`：`FinalMask.ListenPacket` 包住入站的 QUIC socket。
-        crate::log_line(
-            crate::LogLevel::Info,
-            &format!("masque h3 入站: finalmask udp 链 {} 层", layers.len()),
-        );
-        endpoint_with_masks(addr, cert_path, key_path, quic, &layers, filter).await?
+        if !layers.is_empty() {
+            // 官方 `masque/hub.go`：`FinalMask.ListenPacket` 包住入站的 QUIC socket。
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!("masque h3 入站: finalmask udp 链 {} 层", layers.len()),
+            );
+        }
+        endpoint_with_masks(addr, cert_path, key_path, quic, &layers, filter, &opts).await?
     };
     serve_endpoint(endpoint, settings, pool).await
 }
@@ -114,13 +119,14 @@ pub(crate) async fn endpoint_with_masks(
     quic: Option<&crate::config::QuicParams>,
     layers: &[crate::finalmask_udp::UdpLayer],
     filter: Option<Arc<crate::maskfilter::MaskFilter>>,
+    opts: &crate::config::Sockopt,
 ) -> io::Result<Endpoint> {
     // 包了 finalmask 之后 quinn 的 PLPMTUD 拿不到「底层真实 MTU」（线程/探测都经过包装层），
     // 会退化成初始 MTU，于是对端看到的 `max_datagram_frame_size` 掉到 1200 出头、
     // 隧道包长不足 1280。这里显式给 1500 作为初始 MTU。
     let server_cfg = h3_server_config_with_mtu(cert_path, key_path, quic, Some(1500))?;
     let mut raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
-        crate::finalmask_udp::PlainUdpSocket::bind(addr)?;
+        crate::finalmask_udp::PlainUdpSocket::bind_with_opts(addr, opts)?;
     if let Some(f) = filter {
         // 与官方 `filter.packetConn.ReadFrom` 同语义：被拒来源的包直接丢，QUIC 层无感。
         raw = crate::udp_filter::FilteredSocket::new(raw, f) as std::sync::Arc<dyn quinn::AsyncUdpSocket>;
@@ -583,6 +589,7 @@ mod tests {
                 server: vec![10, 0, 0, 1],
             }],
             mtu: 1280,
+            sockopt: None,
         })
     }
 

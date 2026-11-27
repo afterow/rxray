@@ -106,9 +106,15 @@ impl Drop for MasqueH2 {
 
 impl MasqueH2 {
     pub async fn dial(s: &MasqueClientSettings) -> io::Result<Self> {
-        let dest = format!("{}:{}", s.address, s.port);
-        let tcp = tokio::net::TcpStream::connect(&dest).await?;
-        tcp.set_nodelay(true).ok();
+        // 官方 `masque/dialer.go` 的 h2 分支走 `DialSystem(ctx, dest, SocketSettings)`：
+        // sockopt 的 mark/interface/tcpFastOpen 必须落在底层 socket 上，这里不再裸 connect。
+        let tcp = crate::sockopt::dial_tcp_opts(
+            &s.address,
+            s.port,
+            s.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
+            None,
+        )
+        .await?;
         let sni = s.sni.clone().unwrap_or_else(|| s.address.clone());
         // 官方 `masque/dialer.go`：`FinalMask.DialTCP(ctx, ...)` —— h2 的 TCP 连接先过
         // `finalmask.tcp` 链（fragment / sudoku / xmc / header-custom），TLS 与 h2 帧都在包里跑。
@@ -345,8 +351,8 @@ impl MasqueH2 {
             s.allow_self_signed,
             h3_keep,
             s.quic.as_ref(),
-            // 挂了 finalmask 的 QUIC socket 拿不到真实 MTU，这里显式抬初始 MTU。
-            if s.udp_layers.is_empty() { None } else { Some(1500) },
+            // 挂了 finalmask / sockopt 的 QUIC socket 拿不到真实 MTU，这里显式抬初始 MTU。
+            if s.udp_layers.is_empty() && !s.sockopt_active() { None } else { Some(1500) },
         )?;
         let dest: std::net::SocketAddr = match format!("{}:{}", s.address, s.port).parse() {
             Ok(a) => a,
@@ -364,15 +370,21 @@ impl MasqueH2 {
         // 所以 salamander / noise / sudoku 这些 udp 链层对 masque 的 QUIC 同样生效。
         // 没有 udp 链时仍走原生 `Endpoint::client`：真 socket 才能做 DPLPMTUD，
         // 换成 `AsyncUdpSocket` 包装后 quinn 探不到 MTU，会退到 1280 让隧道包长不足。
-        let mut ep = if s.udp_layers.is_empty() {
+        let custom = !s.udp_layers.is_empty() || s.sockopt_active();
+        let mut ep = if !custom {
             quinn::Endpoint::client(bind)?
         } else {
             let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
-                crate::finalmask_udp::PlainUdpSocket::bind(bind)?;
-            crate::log_line(
-                crate::LogLevel::Info,
-                &format!("masque h3 出站: finalmask udp 链 {} 层", s.udp_layers.len()),
-            );
+                crate::finalmask_udp::PlainUdpSocket::bind_with_opts(
+                    bind,
+                    s.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
+                )?;
+            if !s.udp_layers.is_empty() {
+                crate::log_line(
+                    crate::LogLevel::Info,
+                    &format!("masque h3 出站: finalmask udp 链 {} 层", s.udp_layers.len()),
+                );
+            }
             let dest_info = crate::finalmask_udp::WrapDest { ip: Some(dest.ip()), is_domain: false };
             let raw = crate::finalmask_udp::wrap_layers(raw, &s.udp_layers, true, dest_info)
                 .await
@@ -1574,6 +1586,7 @@ mod h3_client_tests {
                 server: vec![10, 0, 0, 1],
             }],
             mtu: 1280,
+            sockopt: None,
         })
     }
 
