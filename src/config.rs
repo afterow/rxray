@@ -689,11 +689,59 @@ pub struct MasqueStreamSettings {
     pub xmux: Option<MasqueXmuxSettings>,
 }
 
+/// 官方 `Int32Range` 的 JSON 写法：`123` 或字符串 `"100-200"`（`infra/conf/common.go:316-332`）。
+/// 官方**不接受** `{from,to}` 对象，这里也不接受，避免配置期口径漂移。
+#[derive(Debug, Clone, Copy)]
+pub struct XmuxIntRange {
+    pub from: i64,
+    pub to: i64,
+}
+
+impl<'de> serde::Deserialize<'de> for XmuxIntRange {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = XmuxIntRange;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("plain integer or \"from-to\" string")
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(XmuxIntRange { from: v, to: v })
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                self.visit_i64(v as i64)
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let (a, b) = v
+                    .split_once('-')
+                    .ok_or_else(|| E::custom(format!("invalid integer range {v:?}")))?;
+                let a: i64 = a.trim().parse().map_err(|_| E::custom(format!("invalid integer range {v:?}")))?;
+                let b: i64 = b.trim().parse().map_err(|_| E::custom(format!("invalid integer range {v:?}")))?;
+                Ok(XmuxIntRange { from: a.min(b), to: a.max(b) })
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl XmuxIntRange {
+    pub fn bounds(&self, _def_from: i64, _def_to: i64) -> Result<(i64, i64), String> {
+        let (a, b) = (self.from, self.to);
+        Ok((a.min(b), a.max(b)))
+    }
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct MasqueXmuxSettings {
     /// h2 保活周期（秒）。官方语义：0/缺省 → 默认 45s；正数 → 该值；负数 → 关闭保活。
     #[serde(default, rename = "hKeepAlivePeriod")]
     pub h_keep_alive_period: Option<i64>,
+    /// 官方 `xmux.hMaxRequestTimes`（默认 600–900）：一条 h2 连接最多承载多少次请求。
+    #[serde(default, rename = "hMaxRequestTimes")]
+    pub h_max_request_times: Option<XmuxIntRange>,
+    /// 官方 `xmux.hMaxReusableSecs`（默认 1800–3000）：一条 h2 连接最长可复用多少秒。
+    #[serde(default, rename = "hMaxReusableSecs")]
+    pub h_max_reusable_secs: Option<XmuxIntRange>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -1163,5 +1211,34 @@ mod fallback_tests {
         assert_eq!(fb.dest, "127.0.0.1:39451");
         assert!(serde_json::from_str::<Fallback>(r#"{"dest": 70000}"#).is_err());
         assert!(serde_json::from_str::<Fallback>(r#"{"dest": true}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod xmux_tests {
+    use super::{MasqueXmuxSettings, XmuxIntRange};
+
+    fn parse(s: &str) -> Result<MasqueXmuxSettings, serde_json::Error> {
+        serde_json::from_str::<MasqueXmuxSettings>(s)
+    }
+
+    #[test]
+    fn xmux_range_accepts_official_forms_only() {
+        // 整数写法（官方 `Int32Range` 两边都取该值）
+        let a = parse(r#"{"hMaxRequestTimes": 7}"#).unwrap();
+        let v = a.h_max_request_times.as_ref().unwrap();
+        assert_eq!(v.bounds(600, 900).unwrap(), (7, 7));
+
+        // 字符串 "a-b" 写法，且倒序也被摆正
+        let b = parse(r#"{"hMaxReusableSecs": "30-10"}"#).unwrap();
+        let v = b.h_max_reusable_secs.as_ref().unwrap();
+        assert_eq!(v.bounds(1800, 3000).unwrap(), (10, 30));
+
+        // 官方不接受 {from,to} 对象，这里也必须拒绝
+        assert!(parse(r#"{"hMaxRequestTimes": {"from": 1, "to": 1}}"#).is_err());
+        // 非法字符串同样在配置期报错
+        assert!(parse(r#"{"hMaxRequestTimes": "abc"}"#).is_err());
+        // 单端点字符串（"5"）在官方也解析失败
+        assert!(parse(r#"{"hMaxRequestTimes": "5"}"#).is_err());
     }
 }

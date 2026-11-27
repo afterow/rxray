@@ -831,6 +831,15 @@ impl MasqueClientSettings {
                     return Err("\"warp\" is not implemented yet".to_string());
                 }
                 if let Some(x) = ms.xmux.as_ref() {
+                    // 官方 masque 只把 `xmux.hKeepAlivePeriod` 接进运行期（`masque/config.go:15-18`），
+                    // `hMaxRequestTimes` / `hMaxReusableSecs` 配了也只是解析、不生效（那套
+                    // `XmuxManager` 只在 splithttp 里用）。这里同样只校验写法合法、不当运行期参数。
+                    if let Some(v) = x.h_max_request_times.as_ref() {
+                        v.bounds(600, 900).map_err(|e| format!("MASQUE: {e}"))?;
+                    }
+                    if let Some(v) = x.h_max_reusable_secs.as_ref() {
+                        v.bounds(1800, 3000).map_err(|e| format!("MASQUE: {e}"))?;
+                    }
                     if let Some(v) = x.h_keep_alive_period {
                         out.keep_alive_raw = Some(v);
                         out.keep_alive = if v > 0 {
@@ -1353,21 +1362,21 @@ mod tests {
         assert_eq!(s.keep_alive, Some(Duration::from_secs(45)));
         // hKeepAlivePeriod: 0 也回落到 45s
         let ms = MasqueStreamSettings {
-            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(0) }),
+            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(0), ..Default::default() }),
             ..Default::default()
         };
         let s = out_with(Some(ms), None);
         assert_eq!(s.keep_alive, Some(Duration::from_secs(45)));
         // 正数按秒
         let ms = MasqueStreamSettings {
-            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(20) }),
+            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(20), ..Default::default() }),
             ..Default::default()
         };
         let s = out_with(Some(ms), None);
         assert_eq!(s.keep_alive, Some(Duration::from_secs(20)));
         // 负数关闭（官方 `keepAlivePeriod <= 0` 不起保活任务）
         let ms = MasqueStreamSettings {
-            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(-1) }),
+            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(-1), ..Default::default() }),
             ..Default::default()
         };
         let s = out_with(Some(ms), None);
