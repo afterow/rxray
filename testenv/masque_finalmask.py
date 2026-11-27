@@ -5,7 +5,8 @@
 所以 salamander / noise 这类 udp 链层对 masque 的 QUIC 一样生效。此前 rxray 只在
 hysteria 上接了这条链，masque 上是「配置期通过、运行期裸连」。
 
-用例（两端都用 rxray；官方 h3 masque 与 rxray 的互通本仓库尚未打通，见 KNOWN-DIFF #60）：
+用例（两端都用 rxray，走 loopback 目标；官方↔rxray 的互通另见 masque_official_interop.py——那边必须用
+非 loopback 目标，否则官方服务端 netstack 会把 loopback 目标丢掉）：
 A. 无 mask 基线：证明改动没破坏原路径；
 B. 两端 salamander → TCP 正文 + UDP datagram 往返；
 C. 两端 noise → TCP 正文（证明 noise 也能挂在 masque 的 QUIC socket 上）；
