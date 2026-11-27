@@ -33,6 +33,12 @@ UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 BAD_UUID = "11111111-2222-3333-4444-555555555555"
 XFF_IP = "203.0.113.7"
 
+class ReuseServer(http.server.HTTPServer):
+    """全量轮里上一轮残留的监听会让 bind 直接 EADDRINUSE，这里允许复用地址。"""
+
+    allow_reuse_address = True
+
+
 ok = 0
 fail = 0
 procs = []
@@ -198,7 +204,7 @@ def run_case(srv_port, socks_port, trusted, xff):
 
 
 def run_case_with_data(srv_port, socks_port, trusted, xff, uuid):
-    web = http.server.HTTPServer(
+    web = ReuseServer(
         ("127.0.0.1", 39996), functools.partial(http.server.SimpleHTTPRequestHandler, directory=os.getcwd())
     )
     threading.Thread(target=web.serve_forever, daemon=True).start()

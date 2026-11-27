@@ -814,6 +814,7 @@ pub async fn serve_hub<F, Fut>(
     cert_path: &str,
     key_path: &str,
     hub: Arc<crate::xhttp::XhttpHub>,
+    trusted: Arc<Vec<String>>,
     handler: F,
 ) -> io::Result<()>
 where
@@ -824,6 +825,7 @@ where
     loop {
         let Some(connecting) = endpoint.accept().await else { break };
         let hub = hub.clone();
+        let trusted = trusted.clone();
         let handler = handler.clone();
         tokio::spawn(async move {
             let Ok(conn) = connecting.await else { return };
@@ -841,10 +843,11 @@ where
                     Err(_) => break,
                 };
                 let hub = hub.clone();
+                let trusted = trusted.clone();
                 let handler = handler.clone();
                 let remote = remote;
                 tokio::spawn(async move {
-                    dispatch(req, stream, hub, handler, Some(remote)).await;
+                    dispatch(req, stream, hub, trusted, handler, Some(remote)).await;
                 });
             }
         });
@@ -856,6 +859,7 @@ async fn dispatch<F, Fut>(
     req: http::Request<()>,
     stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     hub: Arc<crate::xhttp::XhttpHub>,
+    trusted: Arc<Vec<String>>,
     handler: F,
     remote: Option<SocketAddr>,
 ) where
@@ -877,6 +881,11 @@ async fn dispatch<F, Fut>(
     if dbg {
         eprintln!("H3DBG server {method} {target}");
     }
+    // 官方 splithttp 在 h3 上同样按每个请求的 header 改写来源。
+    let remote = match remote {
+        Some(r) => Some(crate::xhttp::xff_from_header_map(&headers, &trusted, r)),
+        None => None,
+    };
 
     let (mut send, mut recv) = stream.split();
     let status = |code: u16| {
