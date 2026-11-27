@@ -214,6 +214,13 @@ pub(crate) fn masque_client_config(
         // 官方 `disablePathMTUDiscovery` → 关掉 DPLPMTUD，MTU 就钉在 `initial_mtu`。
         transport.mtu_discovery_config(None);
     }
+    if let Some(cc) = plan.cc {
+        transport.congestion_controller_factory(cc.factory());
+        crate::log_line(
+            crate::LogLevel::Info,
+            &format!("masque h3 出站: 拥塞控制 {}", cc.describe()),
+        );
+    }
     client.transport_config(Arc::new(transport));
     Ok(client)
 }
@@ -224,6 +231,8 @@ pub(crate) struct MasqueQuicPlan {
     pub stream_window: Option<u64>,
     pub conn_window: Option<u64>,
     pub no_mtu_discovery: bool,
+    /// `finalmask.quicParams.congestion` 的运行期落地（reno/bbr/brutal）。
+    pub cc: Option<crate::quic_cc::CcPlan>,
 }
 
 /// 官方语义：`maxIdleTimeout` 缺省/0 → 30s，正数 → 该秒数，负数 → 不设空闲超时（关掉 idle 判死）。
@@ -235,6 +244,8 @@ pub(crate) fn masque_quic_plan(quic: Option<&crate::config::QuicParams>) -> Masq
             stream_window: None,
             conn_window: None,
             no_mtu_discovery: false,
+            // 不配 quicParams 时保持 quinn 默认（new_reno，等价 quic-go 缺省 cubic 档）。
+            cc: None,
         };
     };
     let idle_timeout = match q.max_idle_timeout.unwrap_or(0) {
@@ -250,6 +261,11 @@ pub(crate) fn masque_quic_plan(quic: Option<&crate::config::QuicParams>) -> Masq
         stream_window: pick(q.max_stream_receive_window, q.init_stream_receive_window),
         conn_window: pick(q.max_conn_receive_window, q.init_conn_receive_window),
         no_mtu_discovery: q.disable_path_mtu_discovery.unwrap_or(false),
+        // 只有显式写了 congestion 才切控制器；空值保持 quinn 缺省（等价 quic-go 的 cubic）。
+        cc: match q.congestion.as_deref().map(|v| v.trim().to_ascii_lowercase()) {
+            Some(v) if !v.is_empty() => crate::quic_cc::plan(Some(q)).ok(),
+            _ => None,
+        },
     }
 }
 

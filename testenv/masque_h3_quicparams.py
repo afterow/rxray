@@ -82,20 +82,21 @@ def main():
     d = tempfile.mkdtemp()
     open(os.path.join(d, "index.html"), "w").write("h3-quicparams-probe\n")
     server = {
-        "log": {"loglevel": "warning"},
+        "log": {"loglevel": "info"},
         "inbounds": [{
             "tag": "m-in", "protocol": "masque", "listen": "127.0.0.1", "port": MPORT,
             "settings": {"address": ["10.0.0.1/24"], "users": [{"email": "u1", "pass": "p1"}], "mtu": 1280},
             "streamSettings": {
                 "network": "masque", "security": "tls",
                 "tlsSettings": {"alpn": ["h3"], "certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
+                "quicParams": {"congestion": "bbr"},
                 "masqueSettings": {},
             },
         }],
         "outbounds": [{"protocol": "freedom"}],
     }
     client = {
-        "log": {"loglevel": "warning"},
+        "log": {"loglevel": "info"},
         "inbounds": [{"listen": "127.0.0.1", "port": UP, "protocol": "socks",
                       "settings": {"auth": "noauth", "udp": True}}],
         "outbounds": [{"tag": "m", "protocol": "masque",
@@ -103,7 +104,7 @@ def main():
                                     "path": "/.well-known/masque/ip/*/*/"},
                        "streamSettings": {"network": "masque", "security": "tls",
                                           "tlsSettings": {"alpn": ["h3"]},
-                                          "quicParams": {"maxIdleTimeout": 2, "keepAlivePeriod": -1},
+                                          "quicParams": {"maxIdleTimeout": 2, "keepAlivePeriod": -1, "congestion": "bbr"},
                                           "masqueSettings": {"allowSelfSigned": True, "user": "u1", "pass": "p1"}}}],
     }
     sp = os.path.join(d, "server.json"); json.dump(server, open(sp, "w"))
@@ -117,7 +118,9 @@ def main():
     slog = open(slog_path, "w")
     srv = subprocess.Popen([BIN, "run", "-c", sp], stdout=slog, stderr=subprocess.STDOUT,
                            env=dict(os.environ, RXRAY_MASQUE_DEBUG="1"))
-    cli = subprocess.Popen([BIN, "run", "-c", cp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    clog_path = os.path.join(d, "client.log")
+    clog = open(clog_path, "w")
+    cli = subprocess.Popen([BIN, "run", "-c", cp], stdout=clog, stderr=subprocess.STDOUT)
     try:
         # 服务端是纯 UDP（QUIC），TCP wait_port 探不到，只等 socks 入站再补一点时间。
         if not wait_port(UP):
@@ -132,10 +135,16 @@ def main():
         check("空闲 6s 后自动重拨仍可用", b"h3-quicparams-probe" in data, f"data={data[:80]!r}")
         assigned = open(slog_path).read().count("masque tunnel addrs")
         check("服务端隧道计数>=2（确实重拨）", assigned >= 2, f"count={assigned}")
+        # quicParams.congestion=bbr 在两端都要真的落到 quinn 上（不是只过配置期校验）。
+        slog_text = open(slog_path).read()
+        clog_text = open(clog_path).read()
+        check("入站 h3 落地 bbr", "masque h3 入站: 拥塞控制 bbr" in slog_text, f"log={slog_text[-60:]!r}")
+        check("出站 h3 落地 bbr", "masque h3 出站: 拥塞控制 bbr" in clog_text, f"log={clog_text[-60:]!r}")
     finally:
         cli.kill(); cli.wait()
         srv.kill(); srv.wait()
         slog.close()
+        clog.close()
         jet.shutdown()
     print(f"SUMMARY: {ok} ok / {fail} err")
     return 0 if fail == 0 else 1
