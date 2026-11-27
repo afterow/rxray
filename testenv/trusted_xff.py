@@ -101,6 +101,16 @@ def client_cfg(socks_port, srv_port, uuid, xff=None):
     }
 
 
+def curl_via_socks(socks_port, url, timeout=8):
+    """真实数据面：curl 走 socks5 打源站，返回 (http_code, stderr)。"""
+    r = subprocess.run(
+        ["curl", "-sS", "-m", str(timeout), "--socks5-hostname", f"127.0.0.1:{socks_port}",
+         "-o", "/dev/null", "-w", "%{http_code}", url],
+        capture_output=True, text=True,
+    )
+    return r.stdout.strip(), r.stderr.strip()
+
+
 def raw_ws_handshake(port, xff=None, timeout=8):
     """直接发一次 WebSocket 升级请求（不跑数据面），用服务端日志验证来源改写。"""
     try:
@@ -187,6 +197,32 @@ def run_case(srv_port, socks_port, trusted, xff):
     return head, open(log).read()
 
 
+def run_case_with_data(srv_port, socks_port, trusted, xff, uuid):
+    web = http.server.HTTPServer(
+        ("127.0.0.1", 39996), functools.partial(http.server.SimpleHTTPRequestHandler, directory=os.getcwd())
+    )
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    log = tempfile.NamedTemporaryFile("w", delete=False).name
+    spawn(server_cfg(srv_port, trusted), log)
+    wait_port(srv_port)
+    spawn(client_cfg(socks_port, srv_port, uuid, xff), log)
+    wait_port(socks_port)
+    time.sleep(0.5)
+    code, err = curl_via_socks(socks_port, "http://127.0.0.1:39996/")
+    time.sleep(0.3)
+    for p in procs:
+        p.terminate()
+    for p in procs:
+        try:
+            p.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    procs.clear()
+    web.shutdown()
+    web.server_close()
+    return code, open(log).read()
+
+
 def is_rxray():
     return "target/debug/rxray" in os.path.abspath(BIN)
 
@@ -209,6 +245,10 @@ def main():
         _, log = run_case(39994, 39995, ["X-Forwarded-For"], None)
         check("[xff-absent] 无 XFF 时不报 not-configured / forged",
               "not configured" not in log and "forged" not in log, log[-400:])
+
+        print("== E. 真实数据面：配信任头 + 客户端 ws 头带 XFF → 仍拿到 200 ==")
+        head, log = run_case_with_data(39988, 39989, ["X-Forwarded-For"], XFF_IP, UUID)
+        check("[xff-data] 带 XFF 时真实流量仍是 200", head == "200", f"code={head}")
 
         print("== D. 信任头配成 X-Real-IP + 只发 XFF（伪造判定） ==")
         _, log = run_case(39997, 39998, ["X-Real-IP"], XFF_IP)
