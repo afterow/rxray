@@ -705,6 +705,8 @@ pub struct MasqueClientSettings {
     pub keep_alive_raw: Option<i64>,
     /// `tlsSettings.alpn`：官方 `usesHTTP2` 据此选择 h2 / h3。
     pub alpn: Vec<String>,
+    /// 官方 `streamSettings.quicParams`（masque h3 的 idle/窗口/MTU 参数）。
+    pub quic: Option<crate::config::QuicParams>,
 }
 
 /// 官方 path 模板只允许 `{target}` / `{ipproto}` 两个变量，其余花括号直接报错。
@@ -770,6 +772,7 @@ impl MasqueClientSettings {
                         .map_err(|e| format!("{e}"))?;
                 out.alpn = ts.alpn.clone();
             }
+            out.quic = st.quic_params.clone();
             if let Some(ms) = st.masque_settings.as_ref() {
                 if let Some(v) = ms.allow_self_signed {
                     out.allow_self_signed = v;

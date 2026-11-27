@@ -324,6 +324,7 @@ impl MasqueH2 {
             &sni,
             s.allow_self_signed,
             h3_keep,
+            s.quic.as_ref(),
         )?;
         let dest: std::net::SocketAddr = match format!("{}:{}", s.address, s.port).parse() {
             Ok(a) => a,
