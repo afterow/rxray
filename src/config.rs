@@ -152,10 +152,29 @@ pub struct RoutingRule {
     pub balancer_tag: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct SniffingCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, rename = "destOverride")]
+    pub dest_override: Vec<String>,
+    #[serde(default, rename = "domainsExcluded")]
+    pub domains_excluded: Vec<String>,
+    #[serde(default, rename = "ipsExcluded")]
+    pub ips_excluded: Vec<String>,
+    #[serde(default, rename = "metadataOnly")]
+    pub metadata_only: bool,
+    #[serde(default, rename = "routeOnly")]
+    pub route_only: bool,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct Inbound {
     #[serde(default)]
     pub tag: Option<String>,
+    /// 官方 `SniffingConfig`：当前 rxray 只做配置期校验，嗅探本身未实现。
+    #[serde(default)]
+    pub sniffing: Option<SniffingCfg>,
     pub protocol: String,
     pub listen: Option<String>,
     /// `tun` 入站没有端口（官方 Config 里也没有），故缺省 0。
