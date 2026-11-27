@@ -1307,6 +1307,38 @@ impl Session {
 /// Server-side hub for XHTTP `packet-up` / `stream-up` over HTTP/1.1.
 /// Each request arrives on its own TCP connection, so the session id in the
 /// path is what glues the uplink POST(s) and the downlink GET together.
+/// 与 `ws::trusted_xff_addr` 同口径，输入是已小写化的 header map。
+fn xff_from_header_map(
+    headers: &HashMap<String, String>,
+    trusted: &[String],
+    remote: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    let Some(value) = headers.get("x-forwarded-for") else {
+        return remote;
+    };
+    if value.is_empty() {
+        return remote;
+    }
+    if trusted.iter().any(|t| headers.contains_key(&t.to_ascii_lowercase())) {
+        let first = match value.find(',') {
+            Some(idx) => &value[..idx],
+            None => value.as_str(),
+        };
+        if let Ok(ip) = first.parse::<std::net::IpAddr>() {
+            return std::net::SocketAddr::new(ip, 0);
+        }
+        return remote;
+    }
+    if trusted.is_empty() {
+        eprintln!(
+            "received \"X-Forwarded-For\" from {remote} but \"sockopt.trustedXForwardedFor\" is not configured; ignoring it and using the real remote address"
+        );
+    } else {
+        eprintln!("ignored potentially forged \"X-Forwarded-For\" from {remote}: {value}");
+    }
+    remote
+}
+
 pub struct XhttpHub {
     cfg: XhttpConfig,
     sessions: AsyncMutex<HashMap<String, Arc<Session>>>,
@@ -1338,7 +1370,16 @@ impl XhttpHub {
 
     /// Handle one HTTP/1.1 request. Returns the duplex stream when the request
     /// was the downlink GET; uplink posts are fully handled in place.
-    pub async fn handle<S>(&self, stream: S) -> io::Result<Option<XhttpStream>>
+    /// `trusted`/`remote`/`peer_slot`：`sockopt.trustedXForwardedFor` 的来源改写
+    /// （官方 splithttp/hub.go 对每个请求都做一次 `ApplyTrustedXForwardedFor`）。
+    /// 改写结果写进 `peer_slot`，调用方在拿到 stream 后用它去打日志与接 proxy。
+    pub async fn handle<S>(
+        &self,
+        stream: S,
+        trusted: &[String],
+        remote: std::net::SocketAddr,
+        peer_slot: &std::sync::Arc<std::sync::Mutex<std::net::SocketAddr>>,
+    ) -> io::Result<Option<XhttpStream>>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -1376,6 +1417,7 @@ impl XhttpHub {
         if std::env::var_os("RXRAY_DBG").is_some() {
             eprintln!("XDBG srv {method} {target} hdrs={headers:?}");
         }
+        *peer_slot.lock().unwrap() = xff_from_header_map(&headers, trusted, remote);
 
         // Padding validation + session/seq extraction (`xPadding*` config).
         let (session_id, seq, _padding) = match self.cfg.extract_meta(&headers, &target) {
@@ -1664,13 +1706,30 @@ mod tests {
         assert!(f.try_acquire(), "slot is reusable after the writer drains");
     }
 
+    #[test]
+    fn hub_xff_matches_ws_semantics() {
+        let remote: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let mut h: HashMap<String, String> = HashMap::new();
+        h.insert("x-forwarded-for".into(), "203.0.113.9, 10.0.0.1".into());
+        let trusted = vec!["X-Forwarded-For".to_string()];
+        let got = xff_from_header_map(&h, &trusted, remote);
+        assert_eq!(got.ip().to_string(), "203.0.113.9");
+        assert_eq!(got.port(), 0);
+        assert_eq!(xff_from_header_map(&h, &[], remote), remote);
+        assert_eq!(xff_from_header_map(&h, &["X-Real-IP".to_string()], remote), remote);
+        assert_eq!(xff_from_header_map(&HashMap::new(), &trusted, remote), remote);
+    }
+
     #[tokio::test]
     async fn server_max_header_bytes_rejects_oversized_head() {
         let cfg = XhttpConfig { path: "/x".into(), server_max_header_bytes: 64, ..Default::default() };
         let (a, mut cli) = tokio::io::duplex(4096);
         let hub = std::sync::Arc::new(XhttpHub::new(cfg));
         tokio::spawn(async move {
-            let _ = hub.handle(a).await;
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            ));
+            let _ = hub.handle(a, &[], std::net::SocketAddr::from(([127, 0, 0, 1], 0)), &slot).await;
         });
         let big = format!("X-Big: {}\r\n", "a".repeat(200));
         let req = format!("POST /x/abc HTTP/1.1\r\nHost: h\r\n{big}Transfer-Encoding: chunked\r\n\r\n");
