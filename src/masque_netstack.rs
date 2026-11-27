@@ -365,6 +365,12 @@ impl Core {
         self.peer_half_closed(h) && !self.sockets.get::<tcp::Socket>(h).can_recv()
     }
 
+    /// socket 还挂在这张表上吗？RST 之后 `gc_closed` 会把 handle 回收，
+    /// 搬运任务手里的 handle 就成了野指针（再访问会 panic）。
+    fn has_port(&self, port: u16) -> bool {
+        self.ports.contains_key(&port)
+    }
+
     fn close_socket(&mut self, h: SocketHandle) {
         self.sockets.get_mut::<tcp::Socket>(h).close();
     }
@@ -406,6 +412,10 @@ async fn splice_flow(
     let mut sent_fin = false;
 
     loop {
+        // 目标 RST 之后 gc_closed 会回收 socket，手里的 handle 不能再碰。
+        if !core.lock().unwrap().has_port(port) {
+            break;
+        }
         // 客户端 → 真实目标
         let mut progressed = false;
         loop {
