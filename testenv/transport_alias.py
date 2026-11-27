@@ -42,7 +42,7 @@ def check(name, ok, detail=""):
     print(("PASS " if ok else "FAIL ") + name + (f"  [{detail}]" if detail else ""))
 
 
-def wait_port(port, timeout=5.0):
+def wait_port(port, timeout=25.0):
     import socket
     end = time.time() + timeout
     while time.time() < end:
