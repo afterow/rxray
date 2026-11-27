@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""9-204 masque 的 QUIC socket 挂 `finalmask.udp`（官方 `FinalMask.DialUDP` / `ListenPacket`）。
+
+官方在 masque 的 dialer（出站）与 hub（入站）里都会用 finalmask 包住底层 socket，
+所以 salamander / noise 这类 udp 链层对 masque 的 QUIC 一样生效。此前 rxray 只在
+hysteria 上接了这条链，masque 上是「配置期通过、运行期裸连」。
+
+用例（两端都用 rxray；官方 h3 masque 与 rxray 的互通本仓库尚未打通，见 KNOWN-DIFF #60）：
+A. 无 mask 基线：证明改动没破坏原路径；
+B. 两端 salamander → TCP 正文 + UDP datagram 往返；
+C. 两端 noise → TCP 正文（证明 noise 也能挂在 masque 的 QUIC socket 上）。
+"""
+
+import functools
+import http.server
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+BIN = os.path.join(ROOT, "..", "target", "debug", "rxray")
+XRAY = os.path.join(ROOT, "bin", "xray")
+CERT = os.path.join(ROOT, "certs", "h3.crt")
+KEY = os.path.join(ROOT, "certs", "h3.key")
+PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
+
+M_IN = 38840
+UP_RX = 38841
+WEB = 38842
+M_RX = 38843
+UP_OFF = 38844
+M_NOISE = 38845
+UP_NOISE = 38846
+UECHO = 38847
+
+ok = 0
+fail = 0
+
+
+def check(name, cond, detail=""):
+    global ok, fail
+    if cond:
+        ok += 1
+        print(f"  PASS {name}")
+    else:
+        fail += 1
+        print(f"  FAIL {name} {detail}")
+
+
+def wait_port(port, timeout=25):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=0.4)
+            s.close()
+            return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
+def write_cfg(obj):
+    f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+    json.dump(obj, f, indent=2)
+    f.close()
+    return f.name
+
+
+def server_cfg(port, mask):
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "tag": "m-in", "protocol": "masque", "listen": "127.0.0.1", "port": port,
+            "settings": {"address": ["10.0.0.1/24"], "users": [{"email": "u1", "pass": "p1"}], "mtu": 1280},
+            "streamSettings": {
+                "network": "masque", "security": "tls",
+                "tlsSettings": {"alpn": ["h3"], "certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
+                "masqueSettings": {},
+                "finalmask": {"udp": mask},
+            },
+        }],
+        "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+    }
+
+
+def rxray_client_cfg(uport, mport, mask):
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"listen": "127.0.0.1", "port": uport, "protocol": "socks",
+                      "settings": {"auth": "noauth", "udp": True}}],
+        "outbounds": [{"tag": "m", "protocol": "masque",
+                       "settings": {"address": "127.0.0.1", "port": mport, "host": "localhost",
+                                    "path": "/.well-known/masque/ip/*/*/"},
+                       "streamSettings": {"network": "masque", "security": "tls",
+                                          "tlsSettings": {"alpn": ["h3"],
+                                                          "pinnedPeerCertSha256": PIN},
+                                          "masqueSettings": {"allowSelfSigned": True, "user": "u1", "pass": "p1"},
+                                          "finalmask": {"udp": mask}}}],
+    }
+
+
+def official_client_cfg(uport, mport, mask):
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"listen": "127.0.0.1", "port": uport, "protocol": "socks",
+                      "settings": {"auth": "noauth", "udp": True}}],
+        "outbounds": [{"tag": "m", "protocol": "masque",
+                       "settings": {"address": "127.0.0.1", "port": mport, "host": "localhost",
+                                    "path": "/.well-known/masque/ip/*/*/"},
+                       "streamSettings": {"network": "masque", "security": "tls",
+                                          "tlsSettings": {"alpn": ["h3"],
+                                                          "pinnedPeerCertSha256": PIN},
+                                          "masqueSettings": {"allowSelfSigned": True, "user": "u1", "pass": "p1"},
+                                          "finalmask": {"udp": mask}}}],
+    }
+
+
+def socks_connect(socks_port, host, port):
+    s = socket.create_connection(("127.0.0.1", socks_port), timeout=20)
+    s.sendall(b"\x05\x01\x00")
+    if s.recv(2) != b"\x05\x00":
+        raise RuntimeError("socks noauth failed")
+    s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(host) + port.to_bytes(2, "big"))
+    rep = s.recv(10)
+    if len(rep) < 2 or rep[1] != 0:
+        raise RuntimeError(f"socks reply {rep}")
+    return s
+
+
+def fetch(socks_port, host, port, needle, tries=3):
+    last = b""
+    for _ in range(tries):
+        try:
+            s = socks_connect(socks_port, host, port)
+            s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            data = b""
+            s.settimeout(12)
+            while True:
+                try:
+                    chunk = s.recv(4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+            s.close()
+            last = data
+            if needle in data:
+                return data
+        except Exception:
+            time.sleep(0.5)
+    return last
+
+
+def udp_echo(socks_port, dport, payload):
+    t = socket.create_connection(("127.0.0.1", socks_port), timeout=12)
+    t.sendall(b"\x05\x01\x00")
+    if t.recv(2) != b"\x05\x00":
+        raise RuntimeError("noauth")
+    t.sendall(b"\x05\x03\x00\x01" + b"\x00\x00\x00\x00" + struct.pack("!H", 0))
+    rep = t.recv(10)
+    if rep[0] != 5 or rep[1] != 0:
+        raise RuntimeError(f"UDP ASSOCIATE {rep}")
+    relay = (struct.unpack("!H", rep[8:10])[0], socket.inet_ntoa(rep[4:8]))
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.settimeout(10)
+    if relay[1] == "0.0.0.0":
+        relay = ("127.0.0.1", relay[0])
+    u.sendto(b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", dport) + payload,
+             (relay[1], relay[0]))
+    data, _ = u.recvfrom(65535)
+    t.close()
+    return data
+
+
+SALAMANDER = [{"type": "salamander", "settings": {"password": "masque-psk-9"}}]
+NOISE = [{"type": "noise", "settings": {"reset": "1-1", "noise": [{"type": "hex", "packet": "abababababababab", "delay": "0-0"}]}}]
+
+
+def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, needle, needle_file, udp=False):
+    srv = subprocess.Popen([srv_exe, "run", "-c", write_cfg(server_cfg(srv_port, mask_srv))],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    cli = subprocess.Popen([cli_exe, "run", "-c", write_cfg(rxray_client_cfg(cli_socks, srv_port, mask_cli))],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        if not wait_port(cli_socks):
+            check(f"[{name}] client socks 监听", False)
+            return
+        time.sleep(1.0)
+        data = fetch(cli_socks, "127.0.0.1", WEB, needle_file)
+        check(f"[{name}] 经 finalmask 的 masque 取回正文", needle_file in data, f"data={data[:80]!r}")
+        if udp:
+            try:
+                reply = udp_echo(cli_socks, UECHO, needle)
+                check(f"[{name}] UDP datagram 往返", reply.endswith(needle), f"reply={reply[:40]!r}")
+            except Exception as e:  # noqa: BLE001
+                check(f"[{name}] UDP datagram 往返", False, repr(e))
+    finally:
+        for proc in (cli, srv):
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        time.sleep(0.3)
+
+
+def main():
+    d = tempfile.mkdtemp()
+    open(os.path.join(d, "index.html"), "w").write("masque-finalmask-probe\n")
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=d)
+    jet = http.server.ThreadingHTTPServer(("127.0.0.1", WEB), handler)
+    threading.Thread(target=jet.serve_forever, daemon=True).start()
+    echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    echo.bind(("127.0.0.1", UECHO))
+
+    def serve():
+        while True:
+            try:
+                data, addr = echo.recvfrom(65535)
+            except OSError:
+                return
+            echo.sendto(data, addr)
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        print("== A. 无 mask 基线 ==")
+        run_pair("A", BIN, BIN, M_IN, UP_RX, [], [], b"plain", b"masque-finalmask-probe", udp=True)
+        print("== B. 两端 salamander ==")
+        run_pair("B", BIN, BIN, M_RX, UP_OFF, SALAMANDER, SALAMANDER, b"salamander", b"masque-finalmask-probe", udp=True)
+        print("== C. 两端 noise ==")
+        run_pair("C", BIN, BIN, M_NOISE, UP_NOISE, NOISE, NOISE, b"noise", b"masque-finalmask-probe")
+    finally:
+        jet.shutdown()
+        echo.close()
+    print(f"RESULT ok={ok} fail={fail}")
+    return 0 if fail == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

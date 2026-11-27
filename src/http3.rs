@@ -166,6 +166,7 @@ pub(crate) fn masque_client_config(
     allow_self_signed: bool,
     keep_alive: Option<std::time::Duration>,
     quic: Option<&crate::config::QuicParams>,
+    initial_mtu: Option<u16>,
 ) -> io::Result<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let use_policy = !policy.is_empty() && (!allow_self_signed || policy.has_explicit_rules());
@@ -209,6 +210,12 @@ pub(crate) fn masque_client_config(
         if let Ok(v) = quinn::VarInt::try_from(n) {
             transport.receive_window(v);
         }
+    }
+    if let Some(m) = initial_mtu {
+        // 底层 socket 挂了 finalmask 包装层时，quinn 的 DPLPMTUD 探不到真实 MTU，
+        // 会钉在 1280 的初始值上，`max_datagram_size` 掉到 1200 出头、隧道包长不足。
+        // 显式抬初始 MTU（半开区间里的保守值 1500），可覆盖默认 1280 的隧道包长。
+        transport.initial_mtu(m);
     }
     if plan.no_mtu_discovery {
         // 官方 `disablePathMTUDiscovery` → 关掉 DPLPMTUD，MTU 就钉在 `initial_mtu`。

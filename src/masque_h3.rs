@@ -71,7 +71,17 @@ pub async fn serve(
     pool: Arc<MasquePool>,
     quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<()> {
-    let endpoint = endpoint_with_quic(addr, cert_path, key_path, quic)?;
+    let layers = settings.udp_layers.clone();
+    let endpoint = if layers.is_empty() {
+        endpoint_with_quic(addr, cert_path, key_path, quic)?
+    } else {
+        // 官方 `masque/hub.go`：`FinalMask.ListenPacket` 包住入站的 QUIC socket。
+        crate::log_line(
+            crate::LogLevel::Info,
+            &format!("masque h3 入站: finalmask udp 链 {} 层", layers.len()),
+        );
+        endpoint_with_layers(addr, cert_path, key_path, quic, &layers).await?
+    };
     serve_endpoint(endpoint, settings, pool).await
 }
 
@@ -88,11 +98,62 @@ pub(crate) fn endpoint_with_quic(
     key_path: &str,
     quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<Endpoint> {
+    let server_cfg = h3_server_config(cert_path, key_path, quic)?;
+    Endpoint::server(server_cfg, addr)
+}
+
+/// 挂了 `finalmask.udp` 链的入站端点：与 `endpoint_with_quic` 相比只换了底层 socket
+/// （自己 bind → 逐层包裹 → `Endpoint::new_with_abstract_socket`）。
+pub(crate) async fn endpoint_with_layers(
+    addr: SocketAddr,
+    cert_path: &str,
+    key_path: &str,
+    quic: Option<&crate::config::QuicParams>,
+    layers: &[crate::finalmask_udp::UdpLayer],
+) -> io::Result<Endpoint> {
+    // 包了 finalmask 之后 quinn 的 PLPMTUD 拿不到「底层真实 MTU」（线程/探测都经过包装层），
+    // 会退化成初始 MTU，于是对端看到的 `max_datagram_frame_size` 掉到 1200 出头、
+    // 隧道包长不足 1280。这里显式给 1500 作为初始 MTU。
+    let server_cfg = h3_server_config_with_mtu(cert_path, key_path, quic, Some(1500))?;
+    let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> = crate::finalmask_udp::PlainUdpSocket::bind(addr)?;
+    let sock = crate::finalmask_udp::wrap_layers(
+        raw,
+        layers,
+        false,
+        crate::finalmask_udp::WrapDest::default(),
+    )
+    .await
+    .map_err(|e| io::Error::other(format!("masque/h3: finalmask: {e}")))?;
+    Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(server_cfg),
+        sock,
+        std::sync::Arc::new(quinn::TokioRuntime),
+    )
+}
+
+fn h3_server_config(
+    cert_path: &str,
+    key_path: &str,
+    quic: Option<&crate::config::QuicParams>,
+) -> io::Result<quinn::ServerConfig> {
+    h3_server_config_with_mtu(cert_path, key_path, quic, None)
+}
+
+fn h3_server_config_with_mtu(
+    cert_path: &str,
+    key_path: &str,
+    quic: Option<&crate::config::QuicParams>,
+    initial_mtu: Option<u16>,
+) -> io::Result<quinn::ServerConfig> {
     let mut server_cfg = crate::http3::server_config(cert_path, key_path, &["h3"])?;
     let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
+    if let Some(m) = initial_mtu {
+        transport.initial_mtu(m);
+    }
     let cc = crate::http3::masque_quic_plan(quic).cc;
     if let Some(cc) = cc {
         transport.congestion_controller_factory(cc.factory());
@@ -102,7 +163,7 @@ pub(crate) fn endpoint_with_quic(
         );
     }
     server_cfg.transport_config(Arc::new(transport));
-    Endpoint::server(server_cfg, addr)
+    Ok(server_cfg)
 }
 
 pub(crate) async fn serve_endpoint(
@@ -488,6 +549,7 @@ mod tests {
             users: vec![MasqueServerUser { email: "u1".into(), pass: "p1".into(), level: 0 }],
             path: "/.well-known/masque/ip/*/*/".into(),
             path_query: Vec::new(),
+            udp_layers: Vec::new(),
             address: vec![MasqueServerAddress {
                 prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(),
                 server: vec![10, 0, 0, 1],
