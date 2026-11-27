@@ -5024,7 +5024,11 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             if params.plain {
                 if params.xhttp {
                     if let Some(hub) = xhttp_hub.clone() {
-                        match hub.handle(socket).await {
+                        let peer_slot = Arc::new(std::sync::Mutex::new(peer));
+                        let slot = Arc::clone(&peer_slot);
+                        let res = hub.handle(socket, &params.trusted_xff, peer, &slot).await;
+                        peer = *peer_slot.lock().unwrap();
+                        match res {
                             Ok(Some(s)) => {
                                 if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
                                     eprintln!("rxray: vless/xhttp error from {peer}: {e}");
@@ -5140,7 +5144,11 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                     eprintln!("rxray: xhttp/h2 dispatcher error from {peer}: {e}");
                                 }
                             } else {
-                                match hub.handle(stream).await {
+                                let peer_slot = Arc::new(std::sync::Mutex::new(peer));
+                                let slot = Arc::clone(&peer_slot);
+                                let res = hub.handle(stream, &params.trusted_xff, peer, &slot).await;
+                                peer = *peer_slot.lock().unwrap();
+                                match res {
                                     Ok(Some(s)) => {
                                         if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
                                             eprintln!("rxray: vless/xhttp error from {peer}: {e}");
