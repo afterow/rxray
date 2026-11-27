@@ -644,6 +644,20 @@ pub async fn dial_tcp(
     dial_tcp_opts(host, port, &opts, via).await
 }
 
+/// 直连目标解析：`sockopt.domainStrategy` 非 AsIs 时走配置解析器，否则退回系统解析。
+/// 官方 UDP 与 TCP 共用 `DialSystem`，两边都按 `DialSystem` 的解析路径走。
+pub async fn resolve_direct_addr(host: &str, port: u16, opts: &Sockopt) -> io::Result<SocketAddr> {
+    if opts.domain_strategy.as_deref().unwrap_or("AsIs") != "AsIs" {
+        let addrs = resolve(host, port, opts.domain_strategy.as_deref()).await?;
+        if let Some(a) = addrs.first() {
+            return Ok(*a);
+        }
+    }
+    let mut it = tokio::net::lookup_host(join_host_port(host, port)).await?;
+    it.next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}:{port}")))
+}
+
 /// 只要一份 `sockopt` 的版本：masque 这类传输自己保存了 `streamSettings.sockopt`，
 /// 没有整份 `StreamSettings` 可用（官方 `masque/dialer.go` 走的是 `DialSystem(ctx, dest, SocketSettings)`）。
 pub async fn dial_tcp_opts(
