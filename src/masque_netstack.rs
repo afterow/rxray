@@ -113,10 +113,12 @@ struct Core {
 struct NatTable {
     /// 合成端口 → 客户端眼里的目标地址:端口
     dst: HashMap<u16, std::net::SocketAddr>,
-    /// 合成端口 → (客户端源端口, 客户端目标端口)
-    origin: HashMap<u16, (u16, u16)>,
-    /// (客户端源端口, 客户端目标端口) → 合成端口
-    forward: HashMap<(u16, u16), u16>,
+    /// 合成端口 → (客户端源端口, 客户端目标端口, 目标 IP)
+    origin: HashMap<u16, (u16, u16, std::net::IpAddr)>,
+    /// (客户端源端口, 客户端目标端口, 目标 IP) → 合成端口。
+    /// 目标 IP 必须进键：客户端栈可能把同一个源端口复用给「同端口、不同站点」的新连接
+    /// （浏览器的 443 就是这样），只按端口做键会把新连接错接到老目标上。
+    forward: HashMap<(u16, u16, std::net::IpAddr), u16>,
 }
 
 /// 一条 CONNECT-IP 流上的用户态栈句柄。
@@ -261,7 +263,7 @@ impl Core {
     /// 返回 false 表示这包不归我们处理（非 IPv4/TCP、或没有对应映射）。
     fn prepare(&mut self, pkt: &mut [u8]) -> bool {
         let Some((sport, dport, is_syn, dst)) = tcp_parts(pkt).map(|(s, d, y, a, _)| (s, d, y, a)) else { return true };
-        let key = (sport, dport);
+        let key = (sport, dport, dst.ip());
         let synth = {
             let mut n = self.nat.lock().unwrap();
             match n.forward.get(&key).copied() {
@@ -282,7 +284,7 @@ impl Core {
                     }
                     self.next_synth = if s >= 40000 { 20000 } else { s + 1 };
                     n.forward.insert(key, s);
-                    n.origin.insert(s, (sport, dport));
+                    n.origin.insert(s, key);
                     n.dst.insert(s, dst);
                     s
                 }
@@ -544,7 +546,7 @@ fn rewrite_source(pkt: &mut [u8], nat: &Arc<Mutex<NatTable>>) {
     let Some((sport, _, _, _, l4)) = tcp_parts(pkt) else { return };
     let (client_dport, dst) = {
         let n = nat.lock().unwrap();
-        let Some((_, cd)) = n.origin.get(&sport).copied() else { return };
+        let Some((_, cd, _)) = n.origin.get(&sport).copied() else { return };
         (cd, n.dst.get(&sport).copied())
     };
     let Some(dst) = dst else { return };
@@ -703,6 +705,42 @@ mod tests {
         assert_eq!(inet_csum(&buf), 0, "v6 TCP 校验和应当有效");
     }
 
+    /// 同一个源端口 + 同端口、不同目标 IP：客户端栈会把源端口复用给新站点（浏览器的 443 场景），
+    /// NAT 键必须带目标 IP，否则新连接会被错接到老目标上。
+    #[test]
+    fn same_sport_but_different_dst_ip_gets_own_synth_port() {
+        let nat = Arc::new(Mutex::new(NatTable {
+            dst: HashMap::new(),
+            origin: HashMap::new(),
+            forward: HashMap::new(),
+        }));
+        let mut c = Core::new(Some(Ipv4Address::new(10, 0, 0, 1)), None, nat.clone());
+        let mut a = official_syn();
+        let mut b = official_syn();
+        b[16..20].copy_from_slice(&[127, 0, 0, 2]);
+        assert!(c.prepare(&mut a), "第一条 SYN 应被接受");
+        assert!(c.prepare(&mut b), "第二条 SYN（同源端口、不同目标 IP）应被接受");
+        let ip1 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
+        let ip2 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let s1 = { let n = nat.lock().unwrap(); n.forward[&(48138, 39687, ip1)] };
+        let s2 = { let n = nat.lock().unwrap(); n.forward[&(48138, 39687, ip2)] };
+        assert_ne!(s1, s2, "不同目标 IP 必须分到不同合成端口");
+
+        // 两条都进栈，各自回 SYN-ACK，出栈后源地址分别是各自的目标。
+        c.dev.rx.push_back(a);
+        c.dev.rx.push_back(b);
+        c.poll();
+        let mut out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        assert_eq!(out.len(), 2, "两条连接都应有 SYN-ACK");
+        let mut srcs = Vec::new();
+        for st in out.iter_mut() {
+            rewrite_source(st, &nat);
+            srcs.push([st[12], st[13], st[14], st[15]]);
+        }
+        srcs.sort();
+        assert_eq!(srcs, vec![[127, 0, 0, 1], [127, 0, 0, 2]], "回包源地址必须各自对应自己的目标");
+    }
+
     /// 同一个目标端口上的两条连接（客户端源端口不同）必须分到两个合成端口，
     /// 否则它们会共用一个 listen socket，第二条连接被 RST。
     #[test]
@@ -723,8 +761,9 @@ mod tests {
         let mut out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
         assert_eq!(out.len(), 2, "两条 SYN 都应有 SYN-ACK");
         let n = nat.lock().unwrap();
-        let a = n.forward[&(40000, 39687)];
-        let b = n.forward[&(40001, 39687)];
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
+        let a = n.forward[&(40000, 39687, ip)];
+        let b = n.forward[&(40001, 39687, ip)];
         assert_ne!(a, b, "两条连接必须分到不同合成端口");
         assert_eq!(n.origin[&a].0, 40000);
         assert_eq!(n.origin[&b].0, 40001);
