@@ -3770,6 +3770,13 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             // `protocol: hysteria`（官方 `proxy/hysteria` 协议 + `network: hysteria` 传输）。
             "hysteria" => {
                 let settings = Arc::new(hysteria_inbound_settings(inb)?);
+                // 官方 `proxy/hysteria` 的 UDP listener 走 `ListenSystemPacket(ctx, addr, listen, SocketSettings)`：
+                // `streamSettings.sockopt` 的 v6only / mark / interface 都要落在监听 socket 上。
+                let hy_opts = inb
+                    .stream_settings
+                    .as_ref()
+                    .and_then(|s| s.sockopt.clone())
+                    .unwrap_or_default();
                 // 官方 `proxy/hysteria` 在回成功响应后走 `dispatcher.DispatchLink`，
                 // 因此这里的 TCP 会话必须交给 routing（含出站选择与 freedom finalRules），
                 // 不能直连。
@@ -3907,6 +3914,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                 let prebuilt = match hysteria_server::prebuild_mask_socket(
                     addr,
                     &settings.udp_layers,
+                    &hy_opts,
                 )
                 .await
                 {
@@ -3923,12 +3931,13 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                     }
                 };
                 println!("rxray: hysteria listening on udp {listen}");
+                let hy_opts = hy_opts.clone();
                 tasks.push(tokio::spawn(async move {
                     if let Err(e) =
                         hysteria_server::serve_with_socket(addr, settings, hysteria_server::Callbacks {
                             on_tcp: Some(on_tcp),
                             on_udp: Some(on_udp),
-                        }, prebuilt)
+                        }, prebuilt, &hy_opts)
                         .await
                     {
                         eprintln!("rxray: hysteria serve {addr}: {e}");
@@ -4734,7 +4743,13 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             filter: maskfilter::from_inbound(inbound, false)?.map(std::sync::Arc::new),
         });
         // 同 `protocol: hysteria`：mask socket 在 listen 阶段建，失败照官方错误链退出。
-        let prebuilt = match hysteria_server::prebuild_mask_socket(addr, &settings.udp_layers).await {
+        let prebuilt = match hysteria_server::prebuild_mask_socket(
+            addr,
+            &settings.udp_layers,
+            ss.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
+        )
+        .await
+        {
             Ok(s) => s,
             Err(inner) => {
                 eprintln!(
@@ -4763,6 +4778,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             settings,
             hysteria_server::Callbacks { on_tcp: Some(on_tcp), on_udp: None },
             prebuilt,
+            ss.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
         )
         .await
         .map_err(|e| format!("hysteria serve {listen}: {e}"));

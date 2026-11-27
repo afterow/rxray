@@ -466,10 +466,11 @@ impl HysteriaOutbound {
     }
 
     async fn dial_and_auth(&self) -> io::Result<Conn> {
-        let addr: std::net::SocketAddr = format!("{}:{}", self.cfg.address, self.cfg.port)
+        let hp = crate::sockopt::join_host_port(&self.cfg.address, self.cfg.port);
+        let addr: std::net::SocketAddr = hp
             .parse()
             .or_else(|_| {
-                std::net::ToSocketAddrs::to_socket_addrs(&format!("{}:{}", self.cfg.address, self.cfg.port))
+                std::net::ToSocketAddrs::to_socket_addrs(&hp)
                     .map(|mut it| it.next().unwrap_or_else(|| "0.0.0.0:0".parse().unwrap()))
             })
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria address: {e}")))?;

@@ -2010,12 +2010,14 @@ pub struct Callbacks {
 pub async fn prebuild_mask_socket(
     addr: SocketAddr,
     layers: &[crate::finalmask_udp::UdpLayer],
+    opts: &crate::config::Sockopt,
 ) -> Result<Option<std::sync::Arc<dyn quinn::AsyncUdpSocket>>, String> {
     if layers.is_empty() {
         return Ok(None);
     }
     let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
-        crate::finalmask_udp::PlainUdpSocket::bind(addr).map_err(|e| e.to_string())?;
+        crate::finalmask_udp::PlainUdpSocket::bind_with_opts_inbound(addr, opts)
+            .map_err(|e| e.to_string())?;
     let has_xicmp = layers
         .iter()
         .any(|l| matches!(l, crate::finalmask_udp::UdpLayer::Xicmp(_)));
@@ -2063,7 +2065,7 @@ pub async fn serve(
     cfg: Arc<HysteriaServerSettings>,
     cb: Callbacks,
 ) -> std::io::Result<()> {
-    serve_with_socket(addr, cfg, cb, None).await
+    serve_with_socket(addr, cfg, cb, None, &crate::config::Sockopt::default()).await
 }
 
 /// 同 `serve`，但可带一个启动阶段就建好的 mask socket（见 `prebuild_mask_socket`），
@@ -2073,6 +2075,7 @@ pub async fn serve_with_socket(
     cfg: Arc<HysteriaServerSettings>,
     cb: Callbacks,
     prebuilt: Option<std::sync::Arc<dyn quinn::AsyncUdpSocket>>,
+    opts: &crate::config::Sockopt,
 ) -> std::io::Result<()> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -2121,10 +2124,10 @@ pub async fn serve_with_socket(
     let base_sock: std::sync::Arc<dyn quinn::AsyncUdpSocket> = if let Some(sock) = prebuilt {
         sock
     } else if cfg.udp_layers.is_empty() {
-        crate::finalmask_udp::PlainUdpSocket::bind(addr)?
+        crate::finalmask_udp::PlainUdpSocket::bind_with_opts_inbound(addr, opts)?
     } else {
         let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
-            crate::finalmask_udp::PlainUdpSocket::bind(addr)?;
+            crate::finalmask_udp::PlainUdpSocket::bind_with_opts_inbound(addr, opts)?;
         // 与客户端同一套层序（链序正序 = 内→外），方向取服务端。
         crate::finalmask_udp::wrap_layers(
             raw,
