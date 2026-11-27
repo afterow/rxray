@@ -202,17 +202,17 @@ def run_case(label, port, socks_port, echo_port, filter_settings, expect_blocked
 
 def main():
     print("== 1. shadowsocks 入站 blocked 命中本机来源 ==")
-    run_case("blocked", 39390, 39391, 39392, {"blockedSourceIPs": ["127.0.0.0/8"]}, True)
+    run_case("blocked", 38900, 38901, 38902, {"blockedSourceIPs": ["127.0.0.0/8"]}, True)
     print("== 2. shadowsocks 入站 allowed 放行本机来源 ==")
-    run_case("allowed", 39393, 39394, 39395, {"allowedSourceIPs": ["127.0.0.0/8"]}, False)
+    run_case("allowed", 38903, 38904, 38905, {"allowedSourceIPs": ["127.0.0.0/8"]}, False)
     print("== 3. socks 入站 blocked 命中本机来源 ==")
-    run_case("socks-blocked", 39396, 39397, 39398, {"blockedSourceIPs": ["127.0.0.0/8"]}, True, "socks")
+    run_case("socks-blocked", 38906, 38907, 38908, {"blockedSourceIPs": ["127.0.0.0/8"]}, True, "socks")
     print("== 4. socks 入站 allowed 放行本机来源 ==")
-    run_case("socks-allowed", 39403, 39404, 39405, {"allowedSourceIPs": ["127.0.0.0/8"]}, False, "socks")
+    run_case("socks-allowed", 38913, 38914, 38915, {"allowedSourceIPs": ["127.0.0.0/8"]}, False, "socks")
     print("== 5. http 入站 blocked 命中本机来源 ==")
-    run_case("http-blocked", 39406, 39407, 39408, {"blockedSourceIPs": ["127.0.0.0/8"]}, True, "http")
+    run_case("http-blocked", 38916, 38917, 38918, {"blockedSourceIPs": ["127.0.0.0/8"]}, True, "http")
     print("== 6. http 入站 allowed 放行本机来源 ==")
-    run_case("http-allowed", 39409, 39410, 39411, {"allowedSourceIPs": ["127.0.0.0/8"]}, False, "http")
+    run_case("http-allowed", 38919, 38920, 38921, {"allowedSourceIPs": ["127.0.0.0/8"]}, False, "http")
     print(f"SUMMARY: {ok} ok / {fail} err")
     return 1 if fail else 0
 
