@@ -866,6 +866,101 @@ mod tests {
         assert!(c.peer_half_closed_and_drained(h), "数据搬空后应允许向目标 shutdown");
     }
 
+
+
+    /// 同一个四元组在旧连接刚关（Closed / TimeWait）时重开：端口表里还留着旧 socket，
+    /// `ensure_port` 认为「端口已存在」不再建 listen，新 SYN 就被丢掉了。
+    #[test]
+    fn new_syn_on_reused_tuple_rebuilds_socket() {
+        let nat = Arc::new(Mutex::new(NatTable {
+            dst: HashMap::new(),
+            origin: HashMap::new(),
+            forward: HashMap::new(),
+        }));
+        let mut c = Core::new(Some(Ipv4Address::new(10, 0, 0, 1)), None, nat.clone());
+        let mut syn = official_syn();
+        assert!(c.prepare(&mut syn), "SYN 应被接受");
+        c.dev.rx.push_back(syn);
+        c.poll();
+        let synack: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        let srv_seq = u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
+        let cli_seq = u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
+        let synth = u16::from_be_bytes([synack[0][20], synack[0][21]]);
+        let mut ack = official_tcp(cli_seq, srv_seq.wrapping_add(1), 0x10, 39687, b"");
+        assert!(c.prepare(&mut ack)); c.dev.rx.push_back(ack); c.poll();
+        // 客户端半关：FIN，之后我们这边关掉 → LastAck，客户端再 ACK → Closed。
+        let mut fin = official_tcp(cli_seq, srv_seq.wrapping_add(1), 0x11, 39687, b"");
+        assert!(c.prepare(&mut fin)); c.dev.rx.push_back(fin); c.poll();
+        {
+            let h = *c.ports.get(&synth).unwrap();
+            assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::CloseWait);
+            c.close_socket(h);
+        }
+        c.poll();
+        let mut finack = official_tcp(cli_seq.wrapping_add(1), srv_seq.wrapping_add(2), 0x10, 39687, b"");
+        assert!(c.prepare(&mut finack)); c.dev.rx.push_back(finack); c.poll();
+        {
+            let h = *c.ports.get(&synth).unwrap();
+            assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::Closed, "旧连接应已关闭");
+        }
+
+        // 同一个四元组立刻重开（浏览器/连接池会这么干）。
+        let mut syn2 = official_syn();
+        assert!(c.prepare(&mut syn2), "重开的 SYN 应被接受");
+        c.dev.rx.push_back(syn2);
+        c.poll();
+        let out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        assert!(!out.is_empty(), "重开的 SYN 必须拿到新的 SYN-ACK，实际没回包");
+    }
+
+    /// 客户端 RST 之后 socket 走到 `Closed`，`gc_closed` 必须把 NAT 三张表和端口表一起清掉，
+    /// 否则长时间跑的隧道会慢慢漏合成端口（每次连接都占一个，20000 个之后就没得用了）。
+    #[test]
+    fn gc_closed_releases_nat_entries() {
+        let nat = Arc::new(Mutex::new(NatTable {
+            dst: HashMap::new(),
+            origin: HashMap::new(),
+            forward: HashMap::new(),
+        }));
+        let mut c = Core::new(Some(Ipv4Address::new(10, 0, 0, 1)), None, nat.clone());
+        let mut syn = official_syn();
+        assert!(c.prepare(&mut syn), "SYN 应被接受");
+        c.dev.rx.push_back(syn);
+        c.poll();
+        let synack: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        assert_eq!(synack.len(), 1);
+        let srv_seq = u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
+        let cli_seq = u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
+        let synth = u16::from_be_bytes([synack[0][20], synack[0][21]]);
+
+        // 先完成三次握手，socket 才会走到 Established（否则 RST 只会落回 Listen）。
+        let mut ack = official_tcp(cli_seq, srv_seq.wrapping_add(1), 0x10, 39687, b"");
+        assert!(c.prepare(&mut ack), "ACK 应被接受");
+        c.dev.rx.push_back(ack);
+        c.poll();
+        {
+            let h = *c.ports.get(&synth).unwrap();
+            assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::Established);
+        }
+        // RST：客户端直接重置，socket 立刻 Closed。
+        let mut rst = official_tcp(cli_seq, srv_seq.wrapping_add(1), 0x04, 39687, b"");
+        assert!(c.prepare(&mut rst), "RST 应被接受");
+        c.dev.rx.push_back(rst);
+        c.poll();
+        {
+            let h = *c.ports.get(&synth).expect("合始端口仍应在表里，等 GC 处理");
+            assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::Closed, "RST 之后应为 Closed");
+        }
+        c.gc_closed();
+        assert!(!c.ports.contains_key(&synth), "端口表应清掉");
+        assert!(!c.flowing.contains_key(&synth), "搬运标记应清掉");
+        let n = nat.lock().unwrap();
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
+        assert!(!n.forward.contains_key(&(48138, 39687, ip)), "forward 表应清掉");
+        assert!(!n.origin.contains_key(&synth), "origin 表应清掉");
+        assert!(!n.dst.contains_key(&synth), "dst 表应清掉");
+    }
+
     /// 按官方客户端的地址/端口造一个 TCP 包（校验和交给设备，这里填 0）。
     fn official_tcp(seq: u32, ack: u32, flags: u8, dport: u16, payload: &[u8]) -> Vec<u8> {
         let total = 40 + payload.len();
