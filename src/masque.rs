@@ -473,6 +473,9 @@ pub struct MasqueServerSettings {
     /// 官方 `transport/internet/masque/hub.go` 的 `FinalMask.ListenPacket`：
     /// 入站的 QUIC socket 同样要过 `finalmask.udp` 链。
     pub udp_layers: Vec<crate::finalmask_udp::UdpLayer>,
+    /// `streamSettings.sockopt`：官方 `hub.go` 的 `ListenSystemPacket(..., SocketSettings)`
+    /// 对入站 UDP socket 同样设 mark/interface。
+    pub sockopt: Option<crate::config::Sockopt>,
 }
 
 #[derive(Debug, Clone)]
@@ -490,6 +493,10 @@ pub fn server_versions(alpn: &[String]) -> (bool, bool) {
 }
 
 impl MasqueServerSettings {
+    pub fn sockopt_active(&self) -> bool {
+        self.sockopt.as_ref().is_some_and(sockopt_is_active)
+    }
+
     /// 按官方 `infra/conf/masque.go` 的 `Build` 顺序逐条校验，报错措辞尽量保持官方原文。
     pub fn from_in(
         s: &crate::config::InSettings,
@@ -568,7 +575,8 @@ impl MasqueServerSettings {
             .map(|fm| crate::finalmask_udp::layers_from_chain(&fm.udp))
             .transpose()?
             .unwrap_or_default();
-        Ok(Self { users, path, path_query, address: prefixes, mtu, udp_layers })
+        let sockopt = stream.and_then(|st| st.sockopt.clone());
+        Ok(Self { users, path, path_query, address: prefixes, mtu, udp_layers, sockopt })
     }
 
     /// 官方在 `proxy/masque.NewServer` 里才检查「前缀内必须是可用主机地址」
@@ -683,6 +691,11 @@ pub fn parse_server_addr(s: &str) -> Result<(Vec<u8>, u8), String> {
     Ok((bytes, bits))
 }
 
+/// `mark` / `interface` 必须落在 socket 上（官方 `SocketSettings` 的 `Control`）。
+pub fn sockopt_is_active(o: &crate::config::Sockopt) -> bool {
+    o.mark.is_some() || o.interface.as_deref().is_some_and(|d| !d.is_empty())
+}
+
 /// 解析 `a.b.c.d/n` 或 `[::]/n`：与官方 `netip.ParsePrefix` 的 `Masked()` 要求一致。
 pub fn parse_prefix(s: &str) -> Result<IpPrefix, String> {
     let (server, bits) = parse_server_addr(s)?;
@@ -721,6 +734,9 @@ pub struct MasqueClientSettings {
     /// **tcp** 链（h2 分支）：官方 `FinalMask.DialTCP` 包住 h2 的 TCP 连接，
     /// TLS 握手与 HTTP/2 帧都走包好之后的流。
     pub tcp_masks: Vec<crate::config::MaskEntry>,
+    /// `streamSettings.sockopt`：官方 `dialer.go` 的 `DialSystem(ctx, dest, SocketSettings)`
+    /// 会把 mark/interface/tcpFastOpen 等设到底层 socket 上，h2 的 TCP 与 h3 的 UDP 都吃。
+    pub sockopt: Option<crate::config::Sockopt>,
 }
 
 /// 官方 path 模板只允许 `{target}` / `{ipproto}` 两个变量，其余花括号直接报错。
@@ -739,6 +755,11 @@ fn normalize_path(path: &str) -> Result<String, String> {
 }
 
 impl MasqueClientSettings {
+    /// `sockopt` 里有没有「必须在 bind 前设下去」的项（mark / interface）。
+    pub fn sockopt_active(&self) -> bool {
+        self.sockopt.as_ref().is_some_and(sockopt_is_active)
+    }
+
     /// 官方 `usesHTTP2`：ALPN 含 `h2` 且不含 `h3` 时走 HTTP/2，否则（含未配置）走 h3。
     pub fn uses_http2(&self) -> bool {
         self.alpn.iter().any(|a| a == "h2") && !self.alpn.iter().any(|a| a == "h3")
@@ -787,6 +808,7 @@ impl MasqueClientSettings {
                 out.alpn = ts.alpn.clone();
             }
             out.quic = st.quic_params.clone();
+            out.sockopt = st.sockopt.clone();
             if let Some(ms) = st.masque_settings.as_ref() {
                 if let Some(v) = ms.allow_self_signed {
                     out.allow_self_signed = v;

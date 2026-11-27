@@ -92,13 +92,40 @@ fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
             }
         }
     }
+    apply_mark_and_dev(sock, opts)?;
+    Ok(())
+}
+
+/// `mark` / `interface` 是 tcp 与 udp 共用的两项（官方对两种 socket 都设），失败语义按官方
+/// `system_dialer.go:73-100`：`interface` 失败包成 `BindError` 让拨号整体失败（否则配置写了
+/// 个不存在的网卡会静默走默认路由），`mark` 失败只记日志。
+#[cfg(target_os = "linux")]
+fn apply_mark_and_dev(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = sock.as_raw_fd();
+    unsafe fn set<T>(fd: i32, level: i32, name: i32, value: &T) -> io::Result<()> {
+        let rc = libc::setsockopt(
+            fd,
+            level,
+            name,
+            value as *const T as *const libc::c_void,
+            std::mem::size_of::<T>() as libc::c_uint,
+        );
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
     if let Some(mark) = opts.mark {
         let v: u32 = mark;
+        // 官方 `applyOutboundSocketOptions` 对 mark 失败只 `LogInfoInner`（非致命），
+        // 只有 interface 的失败被包成 `BindError` 让拨号整体失败——这里照同一口径。
         if let Err(e) = unsafe { set(fd, libc::SOL_SOCKET, libc::SO_MARK, &v) } {
             eprintln!("rxray: sockopt mark {mark}: {e} (needs CAP_NET_ADMIN)");
         }
     }
-    if let Some(dev) = opts.interface.as_deref() {
+    if let Some(dev) = opts.interface.as_deref().filter(|d| !d.is_empty()) {
         let bytes = dev.as_bytes();
         let rc = unsafe {
             libc::setsockopt(
@@ -110,10 +137,32 @@ fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
             )
         };
         if rc != 0 {
-            eprintln!("rxray: sockopt interface {dev}: {} (needs CAP_NET_ADMIN)", io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            return Err(io::Error::new(e.kind(), format!("sockopt interface {dev}: {e} (needs CAP_NET_ADMIN)")));
         }
     }
     Ok(())
+}
+
+/// udp socket 只吃 `mark` / `interface`（tcp 专属项在 dgram socket 上设会 ENOPROTOOPT）。
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_udp_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
+    apply_mark_and_dev(sock, opts)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn apply_udp_options(_sock: &socket2::Socket, _opts: &Sockopt) -> io::Result<()> {
+    Ok(())
+}
+
+/// 按 `sockopt` 建一个已绑定的 udp socket（非阻塞），供 quinn 的抽象 socket 使用。
+pub(crate) fn bind_udp(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::net::UdpSocket> {
+    let domain = if addr.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    apply_udp_options(&sock, opts)?;
+    sock.bind(&addr.into())?;
+    sock.set_nonblocking(true)?;
+    Ok(sock.into())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -130,6 +179,17 @@ pub async fn dial_tcp(
     via: Option<std::net::IpAddr>,
 ) -> io::Result<TcpStream> {
     let opts = ss.sockopt.clone().unwrap_or_default();
+    dial_tcp_opts(host, port, &opts, via).await
+}
+
+/// 只要一份 `sockopt` 的版本：masque 这类传输自己保存了 `streamSettings.sockopt`，
+/// 没有整份 `StreamSettings` 可用（官方 `masque/dialer.go` 走的是 `DialSystem(ctx, dest, SocketSettings)`）。
+pub async fn dial_tcp_opts(
+    host: &str,
+    port: u16,
+    opts: &Sockopt,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<TcpStream> {
     let mut target = format!("{host}:{port}");
     if opts.domain_strategy.as_deref().unwrap_or("AsIs") != "AsIs" {
         match resolve(host, port, opts.domain_strategy.as_deref()).await {
@@ -152,7 +212,7 @@ pub async fn dial_tcp(
         socket2::Domain::IPV6
     };
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
-    apply_options(&sock, &opts)?;
+    apply_options(&sock, opts)?;
     if let Some(ip) = via {
         sock.bind(&SocketAddr::new(ip, 0).into())?;
     }
@@ -301,5 +361,24 @@ mod tests {
             assert!(!addrs.is_empty());
         });
     }
-}
 
+    #[test]
+    fn udp_bind_honours_interface_and_mark_is_nonfatal() {
+        // 官方口径：interface 失败让拨号整体失败；mark 失败只记日志。
+        let o = crate::config::Sockopt { mark: Some(1234), interface: Some("lo".into()), ..Default::default() };
+        assert!(bind_udp("127.0.0.1:0".parse().unwrap(), &o).is_ok(), "interface=lo 应能绑定（mark 无权限时只告警）");
+        let bad = crate::config::Sockopt { interface: Some("definitely-no-such-if0".into()), ..Default::default() };
+        let e = bind_udp("127.0.0.1:0".parse().unwrap(), &bad).unwrap_err();
+        assert!(e.to_string().contains("sockopt interface"), "未知网卡应报 interface 失败（官方 BindError 等价）：{e}");
+    }
+
+    #[test]
+    fn sockopt_is_active_only_counts_mark_and_interface() {
+        let empty = crate::config::Sockopt::default();
+        assert!(!crate::masque::sockopt_is_active(&empty));
+        let blank = crate::config::Sockopt { interface: Some(String::new()), ..Default::default() };
+        assert!(!crate::masque::sockopt_is_active(&blank));
+        let mk = crate::config::Sockopt { mark: Some(7), ..Default::default() };
+        assert!(crate::masque::sockopt_is_active(&mk));
+    }
+}
