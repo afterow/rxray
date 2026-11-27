@@ -325,6 +325,8 @@ impl MasqueH2 {
             s.allow_self_signed,
             h3_keep,
             s.quic.as_ref(),
+            // 挂了 finalmask 的 QUIC socket 拿不到真实 MTU，这里显式抬初始 MTU。
+            if s.udp_layers.is_empty() { None } else { Some(1500) },
         )?;
         let dest: std::net::SocketAddr = match format!("{}:{}", s.address, s.port).parse() {
             Ok(a) => a,
@@ -338,7 +340,30 @@ impl MasqueH2 {
         } else {
             "0.0.0.0:0".parse().unwrap()
         };
-        let mut ep = quinn::Endpoint::client(bind)?;
+        // 官方 `masque/dialer.go`：`FinalMask.DialUDP` 包住 QUIC 的底层 socket，
+        // 所以 salamander / noise / sudoku 这些 udp 链层对 masque 的 QUIC 同样生效。
+        // 没有 udp 链时仍走原生 `Endpoint::client`：真 socket 才能做 DPLPMTUD，
+        // 换成 `AsyncUdpSocket` 包装后 quinn 探不到 MTU，会退到 1280 让隧道包长不足。
+        let mut ep = if s.udp_layers.is_empty() {
+            quinn::Endpoint::client(bind)?
+        } else {
+            let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
+                crate::finalmask_udp::PlainUdpSocket::bind(bind)?;
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!("masque h3 出站: finalmask udp 链 {} 层", s.udp_layers.len()),
+            );
+            let dest_info = crate::finalmask_udp::WrapDest { ip: Some(dest.ip()), is_domain: false };
+            let raw = crate::finalmask_udp::wrap_layers(raw, &s.udp_layers, true, dest_info)
+                .await
+                .map_err(|e| io::Error::other(format!("masque/h3: finalmask: {e}")))?;
+            quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                None,
+                raw,
+                std::sync::Arc::new(quinn::TokioRuntime),
+            )?
+        };
         ep.set_default_client_config(cfg);
         let conn = ep
             .connect(dest, &sni)
@@ -1523,6 +1548,7 @@ mod h3_client_tests {
             users: vec![MasqueServerUser { email: "u1".into(), pass: "p1".into(), level: 0 }],
             path: "/.well-known/masque/ip/*/*/".into(),
             path_query: Vec::new(),
+            udp_layers: Vec::new(),
             address: vec![MasqueServerAddress {
                 prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(),
                 server: vec![10, 0, 0, 1],

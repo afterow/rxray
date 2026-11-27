@@ -470,6 +470,9 @@ pub struct MasqueServerSettings {
     /// 每个地址族一项：`prefix` 是官方 `Masked()` 后的池前缀，`server` 是配置里写的主机地址。
     pub address: Vec<MasqueServerAddress>,
     pub mtu: u32,
+    /// 官方 `transport/internet/masque/hub.go` 的 `FinalMask.ListenPacket`：
+    /// 入站的 QUIC socket 同样要过 `finalmask.udp` 链。
+    pub udp_layers: Vec<crate::finalmask_udp::UdpLayer>,
 }
 
 #[derive(Debug, Clone)]
@@ -560,7 +563,12 @@ impl MasqueServerSettings {
         // 官方 `proxy/masque.NewServer`：`mtu == 0` 时回落到 `masque.MinPacketSize`（1280）。
         // 配置构建期不报错（`-test` 对 mtu=0 仍是 `Configuration OK.`），运行时才取默认值。
         let mtu = if mtu == 0 { MIN_PACKET_SIZE as u32 } else { mtu };
-        Ok(Self { users, path, path_query, address: prefixes, mtu })
+        let udp_layers = stream
+            .and_then(|st| st.finalmask.as_ref())
+            .map(|fm| crate::finalmask_udp::layers_from_chain(&fm.udp))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self { users, path, path_query, address: prefixes, mtu, udp_layers })
     }
 
     /// 官方在 `proxy/masque.NewServer` 里才检查「前缀内必须是可用主机地址」
@@ -707,6 +715,9 @@ pub struct MasqueClientSettings {
     pub alpn: Vec<String>,
     /// 官方 `streamSettings.quicParams`（masque h3 的 idle/窗口/MTU 参数）。
     pub quic: Option<crate::config::QuicParams>,
+    /// 官方 `streamSettings.finalmask` 的 **udp** 链：masque 的 QUIC socket 也要过这层
+    /// （`transport/internet/masque/dialer.go` 里 `FinalMask.DialUDP`）。
+    pub udp_layers: Vec<crate::finalmask_udp::UdpLayer>,
 }
 
 /// 官方 path 模板只允许 `{target}` / `{ipproto}` 两个变量，其余花括号直接报错。
@@ -841,6 +852,14 @@ impl MasqueClientSettings {
                     );
                 }
             }
+            // 官方 `masque/dialer.go`：`FinalMask.DialUDP(ctx, dest)` —— 出站的 QUIC
+            // socket 也要过 udp 链（这里只建层；真正包 socket 在 dial_h3 里）。
+            out.udp_layers = st
+                .finalmask
+                .as_ref()
+                .map(|fm| crate::finalmask_udp::layers_from_chain(&fm.udp))
+                .transpose()?
+                .unwrap_or_default();
         }
         Ok(out)
     }
@@ -1568,4 +1587,38 @@ pub(crate) fn fmt_ip6(ip: &[u8]) -> String {
         parts.push(format!("{:x}", u16::from_be_bytes([c[0], c[1]])));
     }
     parts.join(":")
+}
+
+#[cfg(test)]
+mod masque_finalmask_tests {
+    use super::*;
+    use crate::config::{OutSettings, StreamSettings};
+
+    #[test]
+    fn masque_stream_finalmask_udp_layers() {
+        // 官方 `masque` 的 streamSettings 也吃 `finalmask.udp`：出站/入站各建一条链，
+        // 真正包 QUIC socket 的动作在 dial_h3 / endpoint_with_layers 里。
+        let st: StreamSettings = serde_json::from_str(
+            r#"{"network":"masque","security":"tls","finalmask":{"udp":[{"type":"salamander","settings":{"password":"psk"}}]}}"#,
+        )
+        .unwrap();
+        let out_settings: OutSettings =
+            serde_json::from_str(r#"{"address":"127.0.0.1","port":1}"#).unwrap();
+        let cli = MasqueClientSettings::from_out(&out_settings, Some(&st)).unwrap();
+        assert_eq!(cli.udp_layers.len(), 1);
+        assert!(matches!(cli.udp_layers[0], crate::finalmask_udp::UdpLayer::Salamander { .. }));
+
+        // 空 / 缺省 finalmask：一条链都不建，运行期就走原生 socket（保留 DPLPMTUD）。
+        let st2: StreamSettings = serde_json::from_str(r#"{"network":"masque","security":"tls"}"#).unwrap();
+        let cli2 = MasqueClientSettings::from_out(&out_settings, Some(&st2)).unwrap();
+        assert!(cli2.udp_layers.is_empty());
+
+        // TCP 链不进 udp 槽位（masque 的 h3 只认 udp 链）。
+        let st3: StreamSettings = serde_json::from_str(
+            r#"{"network":"masque","security":"tls","finalmask":{"tcp":[{"type":"noise"}]}}"#,
+        )
+        .unwrap();
+        let cli3 = MasqueClientSettings::from_out(&out_settings, Some(&st3)).unwrap();
+        assert!(cli3.udp_layers.is_empty());
+    }
 }
