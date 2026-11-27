@@ -3694,8 +3694,9 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                         .parse()
                         .map_err(|e| format!("masque h3 listen {listen}: {e}"))?;
                     println!("rxray: masque inbound listening on {listen} (h3 CONNECT-IP / QUIC)");
+                    let quic_h3 = inb.stream_settings.as_ref().and_then(|s| s.quic_params.clone());
                     tasks.push(tokio::spawn(async move {
-                        if let Err(e) = masque_h3::serve(addr, &cert_h3, &key_h3, settings_h3, pool_h3).await {
+                        if let Err(e) = masque_h3::serve(addr, &cert_h3, &key_h3, settings_h3, pool_h3, quic_h3.as_ref()).await {
                             eprintln!("rxray: masque/h3: {e}");
                         }
                     }));

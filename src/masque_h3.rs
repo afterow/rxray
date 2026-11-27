@@ -69,18 +69,38 @@ pub async fn serve(
     key_path: &str,
     settings: Arc<MasqueServerSettings>,
     pool: Arc<MasquePool>,
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<()> {
-    let endpoint = endpoint(addr, cert_path, key_path)?;
+    let endpoint = endpoint_with_quic(addr, cert_path, key_path, quic)?;
     serve_endpoint(endpoint, settings, pool).await
 }
 
 /// 建 h3 监听端点（QUIC + DATAGRAM 缓冲）。单测复用它拿 ephemeral 端口。
 pub(crate) fn endpoint(addr: SocketAddr, cert_path: &str, key_path: &str) -> io::Result<Endpoint> {
+    endpoint_with_quic(addr, cert_path, key_path, None)
+}
+
+/// 入站 h3 的拥塞控制：官方 `quicParams.congestion` 对服务端同样生效（quic-go 允许在
+/// `quic.Config` 里指定，影响所有连接）。只有显式配置才切控制器。
+pub(crate) fn endpoint_with_quic(
+    addr: SocketAddr,
+    cert_path: &str,
+    key_path: &str,
+    quic: Option<&crate::config::QuicParams>,
+) -> io::Result<Endpoint> {
     let mut server_cfg = crate::http3::server_config(cert_path, key_path, &["h3"])?;
     let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
+    let cc = crate::http3::masque_quic_plan(quic).cc;
+    if let Some(cc) = cc {
+        transport.congestion_controller_factory(cc.factory());
+        crate::log_line(
+            crate::LogLevel::Info,
+            &format!("masque h3 入站: 拥塞控制 {}", cc.describe()),
+        );
+    }
     server_cfg.transport_config(Arc::new(transport));
     Endpoint::server(server_cfg, addr)
 }
