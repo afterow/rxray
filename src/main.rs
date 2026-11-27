@@ -2129,6 +2129,15 @@ infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}
                 }
             }
             for u in st.users.iter().chain(st.clients.iter()) {
+                if u.id.is_empty() {
+                    // 官方这条不带 `infra/conf: ` 前缀（uuid 包的错误直接冒上来），
+                    // 且把空串接在冒号后面（`invalid UUID: `）。
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol vless > common/uuid: invalid UUID: {}",
+                        u.id
+                    ));
+                }
                 if u.flow.is_empty() || u.flow == "xtls-rprx-vision" {
                 } else {
                     return Err(handler_err(&format!(
@@ -2196,6 +2205,21 @@ infra/conf: failed to build inbound handler for protocol shadowsocks > infra/con
                     && crate::shadowsocks::Method::parse(&method).is_none()
                 {
                     return Err(handler_err(&format!("unknown cipher method: {method}")));
+                }
+            }
+            // SS2022 的 PSK 是 base64 后的 16/32 字节；长度不符时官方在建 server 期报 `bad key`。
+            if let Some(m) = crate::ss2022::Method::parse(&st.method.clone().unwrap_or_default()) {
+                let bad = pass_list.iter().any(|pass| {
+                    pass.split(':')
+                        .any(|part| crate::ss2022::decode_psk(part).map(|b| b.len()).unwrap_or(0) != m.key_len())
+                });
+                if bad {
+                    // 官方在建 server 之前已经由 `Build` 打过弃用提示，这里补上同一行。
+                    crate::warn_protocol("shadowsocks");
+                    return Err(
+                        "CREATE_RAW:main: failed to create server > proxy/shadowsocks_2022: bad key"
+                            .to_string(),
+                    );
                 }
             }
         }
