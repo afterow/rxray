@@ -249,7 +249,7 @@ pub(crate) fn apply_udp_options(_sock: &socket2::Socket, _opts: &Sockopt) -> io:
 /// 官方给 listener 绑网卡这件事根本不存在，写了也只会被忽略。
 pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::net::TcpListener> {
     #[cfg(target_os = "linux")]
-    fn apply_inbound(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
+    fn apply_inbound(sock: &socket2::Socket, opts: &Sockopt, addr: SocketAddr) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         if let Some(mark) = opts.mark {
             let v: u32 = mark;
@@ -367,26 +367,60 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
         if let Err(e) = apply_custom_sockopt(sock, "tcp", opts) {
             eprintln!("rxray: sockopt customSockopt: {e}");
         }
+        // `v6only` 只在入站（`applyInboundSocketOptions` 的 `V6Only`）设置；仅对 IPv6 socket 有意义。
+        if opts.v6only == Some(true) && addr.is_ipv6() {
+            if let Err(e) = set_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1) {
+                eprintln!("rxray: sockopt v6only: {e}");
+            }
+        }
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
-    fn apply_inbound(_sock: &socket2::Socket, _opts: &Sockopt) -> io::Result<()> {
+    fn apply_inbound(_sock: &socket2::Socket, _opts: &Sockopt, _addr: SocketAddr) -> io::Result<()> {
         Ok(())
     }
     let domain = if addr.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     sock.set_reuse_address(true)?;
-    apply_inbound(&sock, opts)?;
+    apply_inbound(&sock, opts, addr)?;
     sock.bind(&addr.into())?;
     sock.listen(1024)?;
     sock.set_nonblocking(true)?;
     Ok(sock.into())
 }
 
+/// 入站语义的 UDP 绑定：比 `bind_udp` 多一个 `v6only`（官方只在 `applyInboundSocketOptions`
+/// 设 `IPV6_V6ONLY`，出站不设）。`IPV6_V6ONLY` 必须在 `bind` 之前设，所以走同一个内部函数。
+pub(crate) fn bind_udp_inbound(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::net::UdpSocket> {
+    bind_udp_impl(addr, opts, true)
+}
+
 /// 按 `sockopt` 建一个已绑定的 udp socket（非阻塞），供 quinn 的抽象 socket 使用。
 pub(crate) fn bind_udp(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::net::UdpSocket> {
+    bind_udp_impl(addr, opts, false)
+}
+
+fn bind_udp_impl(addr: SocketAddr, opts: &Sockopt, inbound: bool) -> io::Result<std::net::UdpSocket> {
     let domain = if addr.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    #[cfg(target_os = "linux")]
+    if inbound && opts.v6only == Some(true) && addr.is_ipv6() {
+        use std::os::fd::AsRawFd;
+        let v: i32 = 1;
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                &v as *const i32 as *const libc::c_void,
+                std::mem::size_of::<i32>() as libc::c_uint,
+            )
+        };
+        if rc != 0 {
+            eprintln!("rxray: sockopt v6only(udp): {}", io::Error::last_os_error());
+        }
+    }
+    let _ = inbound;
     apply_udp_options(&sock, opts)?;
     sock.bind(&addr.into())?;
     sock.set_nonblocking(true)?;
@@ -418,7 +452,7 @@ pub async fn dial_tcp_opts(
     opts: &Sockopt,
     via: Option<std::net::IpAddr>,
 ) -> io::Result<TcpStream> {
-    let mut target = format!("{host}:{port}");
+    let mut target = join_host_port(host, port);
     if opts.domain_strategy.as_deref().unwrap_or("AsIs") != "AsIs" {
         match resolve(host, port, opts.domain_strategy.as_deref()).await {
             Ok(addrs) => {
@@ -631,5 +665,34 @@ mod tests {
         assert!(!crate::masque::sockopt_is_active(&blank));
         let mk = crate::config::Sockopt { mark: Some(7), ..Default::default() };
         assert!(crate::masque::sockopt_is_active(&mk));
+    }
+
+    #[test]
+    fn join_host_port_brackets_bare_ipv6_only() {
+        assert_eq!(join_host_port("::", 8080), "[::]:8080");
+        assert_eq!(join_host_port("::1", 8080), "[::1]:8080");
+        assert_eq!(join_host_port("[::1]", 8080), "[::1]:8080");
+        assert_eq!(join_host_port("127.0.0.1", 8080), "127.0.0.1:8080");
+        assert_eq!(join_host_port("example.com", 443), "example.com:443");
+    }
+
+    #[test]
+    fn v6only_is_parsed_from_json() {
+        let opts: crate::config::Sockopt = serde_json::from_str(r#"{"v6only":true}"#).unwrap();
+        assert_eq!(opts.v6only, Some(true));
+        let opts: crate::config::Sockopt = serde_json::from_str(r#"{"v6only":false}"#).unwrap();
+        assert_eq!(opts.v6only, Some(false));
+        let opts: crate::config::Sockopt = serde_json::from_str("{}").unwrap();
+        assert_eq!(opts.v6only, None);
+    }
+}
+
+/// 官方的 `net.JoinHostPort`：裸 IPv6 字面量（`::` / `2001:db8::1`）要加方括号，
+/// 否则 `:::8080` 不是合法 `SocketAddr`。
+pub(crate) fn join_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }

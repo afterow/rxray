@@ -930,6 +930,9 @@ pub struct Sockopt {
     pub domain_strategy: Option<String>,
     #[serde(default, rename = "customSockopt")]
     pub custom_sockopt: Vec<CustomSockopt>,
+    /// 官方 `v6only`，只在**入站**生效（`applyInboundSocketOptions` 设 `IPV6_V6ONLY`）。
+    #[serde(default)]
+    pub v6only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
