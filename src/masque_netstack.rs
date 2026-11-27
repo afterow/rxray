@@ -257,7 +257,15 @@ impl Core {
         let dead: Vec<(u16, SocketHandle)> = self
             .ports
             .iter()
-            .filter(|(_, h)| self.sockets.get::<tcp::Socket>(**h).state() == tcp::State::Closed)
+            .filter(|(_, h)| {
+                // Closed 之外还要收 TimeWait：目标先关、我们发完 FIN 之后，客户端 ACK 就进
+                // TimeWait，smoltcp 自己要等满 2MSL 才回 Closed；这段时间合成端口一直占着，
+                // 高并发「一问一答」场景会把 20000 个合成端口耗光。
+                matches!(
+                    self.sockets.get::<tcp::Socket>(**h).state(),
+                    tcp::State::Closed | tcp::State::TimeWait
+                )
+            })
             .map(|(p, h)| (*p, *h))
             .collect();
         for (port, h) in dead {
@@ -890,6 +898,58 @@ mod tests {
         assert!(c.peer_half_closed_and_drained(h), "数据搬空后应允许向目标 shutdown");
     }
 
+
+
+    /// TimeWait 也要被 `gc_closed` 回收：目标先关、我们发完 FIN，客户端 ACK+FIN 之后
+    /// 连接进 TimeWait，合成端口不能继续被占着（否则高并发短连接会耗尽 20000 个端口）。
+    #[test]
+    fn gc_closed_reclaims_time_wait() {
+        let nat = Arc::new(Mutex::new(NatTable {
+            dst: HashMap::new(),
+            origin: HashMap::new(),
+            forward: HashMap::new(),
+        }));
+        let mut c = Core::new(Some(Ipv4Address::new(10, 0, 0, 1)), None, nat.clone());
+        let mut syn = official_syn();
+        assert!(c.prepare(&mut syn), "SYN 应被接受");
+        c.dev.rx.push_back(syn);
+        c.poll();
+        let synack: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        let srv_seq = u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
+        let cli_seq = u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
+        let synth = u16::from_be_bytes([synack[0][20], synack[0][21]]);
+
+        // 握手完成（客户端只发数据、不发 FIN）。
+        let mut ack = official_tcp(cli_seq, srv_seq.wrapping_add(1), 0x18, 39687, b"hi");
+        assert!(c.prepare(&mut ack));
+        c.dev.rx.push_back(ack);
+        c.poll();
+        let _: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+
+        // 目标先关 → 我们发 FIN，进 FinWait1。
+        let h = *c.ports.get(&synth).expect("合成端口应已建 socket");
+        c.close_socket(h);
+        c.poll();
+        let fin_pkts: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        let fin_seq = fin_pkts
+            .iter()
+            .map(|p| u32::from_be_bytes([p[24], p[25], p[26], p[27]]))
+            .next()
+            .expect("close 之后应发出 FIN");
+        assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::FinWait1);
+
+        // 客户端 ACK 我们的 FIN 并自己 FIN → TimeWait。
+        let mut fin = official_tcp(cli_seq.wrapping_add(2), fin_seq.wrapping_add(1), 0x11, 39687, b"");
+        assert!(c.prepare(&mut fin));
+        c.dev.rx.push_back(fin);
+        c.poll();
+        let h = *c.ports.get(&synth).unwrap();
+        assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::TimeWait, "应为 TimeWait");
+        c.gc_closed();
+        assert!(!c.ports.contains_key(&synth), "TimeWait 的合成端口应被回收");
+        let n = nat.lock().unwrap();
+        assert!(!n.dst.contains_key(&synth));
+    }
 
 
     /// 并发连接上限：到顶之后不再从栈里取新连接，socket 留在栈里等空位（不拨目标、不占 fd）。
