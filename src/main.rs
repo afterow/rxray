@@ -2658,6 +2658,7 @@ async fn handle_udp_direct(
     inbound_tag: &str,
     via: Option<UdpVia>,
     via_ip: Option<std::net::IpAddr>,
+    opts: Option<&config::Sockopt>,
 ) -> io::Result<()> {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -2881,8 +2882,22 @@ async fn handle_udp_direct(
                         _ => {}
                     }
                     let target = format!("{host}:{port}");
-                    let Ok(resolved) = tokio::net::lookup_host(&target).await else { continue };
-                    let Some(addr) = resolved.into_iter().next() else { continue };
+                    // freedom 出站带 sockopt 时，目标解析与 socket 选项都按官方
+                    // `DialSystem` 的口径走（区配 `domainStrategy` 解析器、mark/interface）。
+                    let addr = match opts {
+                        Some(o) => match crate::sockopt::resolve_direct_addr(&host, port, o).await {
+                            Ok(a) => a,
+                            Err(e) => {
+                                eprintln!("rxray: freedom udp resolve {target}: {e}");
+                                continue;
+                            }
+                        },
+                        None => {
+                            let Ok(resolved) = tokio::net::lookup_host(&target).await else { continue };
+                            let Some(a) = resolved.into_iter().next() else { continue };
+                            a
+                        }
+                    };
                     // freedom finalRules / default private-IP policy also cover
                     // relayed UDP: drop the packet instead of dialing the target.
                     if let Some(d) = ctx.final_rules.decide("udp", port, &[addr.ip()]) {
@@ -2902,7 +2917,22 @@ async fn handle_udp_direct(
                         Some(ip) => std::net::SocketAddr::new(ip, 0),
                         None => send_through::wildcard_for(addr),
                     };
-                    let Ok(sock) = tokio::net::UdpSocket::bind(local).await else { continue };
+                    let sock = match opts {
+                        Some(o) => match crate::sockopt::bind_udp(local, o)
+                            .and_then(tokio::net::UdpSocket::from_std)
+                        {
+                            Ok(s) => s,
+                            Err(e) => {
+                                // 官方 `*BindError`（interface 失败）让拨号整体失败，其余只记日志。
+                                eprintln!("rxray: freedom udp sockopt {target}: {e}");
+                                continue;
+                            }
+                        },
+                        None => match tokio::net::UdpSocket::bind(local).await {
+                            Ok(s) => s,
+                            Err(_) => continue,
+                        },
+                    };
                     if sock.connect(addr).await.is_err() { continue; }
                     // freedom `noises`：新目标的第一个真实包之前先发噪声（官方对 DNS 53 端口跳过）。
                     if port != 53 {
@@ -6885,11 +6915,11 @@ impl Ctx {
                     return;
                 }
                 Target::Direct if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, ctx.via_for_conn("direct", local_ip, source_ip)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct")).await
                 }
                 Target::DirectTag(tag) if udp => {
                     let via = ctx.via_for_conn(&tag, local_ip, source_ip);
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, via).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, via, ctx.freedom_sockopt(&tag)).await
                 }
                 Target::Direct => {
                     let mut req = req;
@@ -6901,13 +6931,13 @@ impl Ctx {
                 }
                 Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag)).await,
                 Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag)).await
                 }
                 Target::Misc(MiscOutbound::Masque(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for_conn(&tag, local_ip, source_ip)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag)).await
                 }
                 Target::Misc(MiscOutbound::Hysteria(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&tag, local_ip, source_ip)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag)).await
                 }
                 Target::Misc(m, tag) => {
                     if udp {

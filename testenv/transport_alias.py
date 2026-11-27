@@ -139,6 +139,12 @@ def main():
         [sys.executable, "-m", "http.server", str(ORIGIN_PORT), "--bind", "127.0.0.1"],
         cwd=workdir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    # 源站是 python 起的，绑端口要一会儿；不等它就先跑 curl 会撞上
+    # 「服务端回连 39098 被拒」，而 socks 连接还挂着 → curl 只能等到超时。
+    if not wait_port(ORIGIN_PORT, 5.0):
+        print("origin http server did not come up")
+        origin.kill()
+        return 2
     scfg = os.path.join(workdir, "server.json")
     with open(scfg, "w") as f:
         json.dump(server_config(), f)
