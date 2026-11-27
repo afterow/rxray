@@ -4420,6 +4420,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         return Err("no vless/vmess/trojan inbound in config".to_string());
     };
     let default_ss = StreamSettings {
+        quic_params: None,
         network: Some("tcp".into()),
         security: None,
         reality_settings: None,
@@ -5767,6 +5768,7 @@ async fn handle_udp(
         return Err(io::Error::new(io::ErrorKind::Unsupported, "vision does not support UDP"));
     }
     let ss = ss.unwrap_or(StreamSettings {
+        quic_params: None,
         network: Some("tcp".into()),
         security: None,
         reality_settings: None,
@@ -6337,6 +6339,7 @@ fn spawn_dokodemo_udp(
                 let Target::Proxy(p) = target else { continue };
                 let chosen = p.pick();
                 let ss = p.ss.clone().unwrap_or(StreamSettings {
+                    quic_params: None,
                     network: Some("tcp".into()),
                     security: None,
                     reality_settings: None,
@@ -7098,6 +7101,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     via: Option<std::net::IpAddr>,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
+        quic_params: None,
         network: Some("tcp".into()),
         security: None,
         reality_settings: None,

@@ -627,6 +627,10 @@ pub struct User {
 pub struct StreamSettings {
     pub network: Option<String>,
     pub security: Option<String>,
+    /// 官方 `internet.StreamConfig.QuicParams`：masque（h3）等 QUIC 传输的参数。
+    /// 与 `finalmask.quicParams` 是两个不同的位置，官方 masque dialer 读的是这里。
+    #[serde(default, rename = "quicParams")]
+    pub quic_params: Option<QuicParams>,
     #[serde(rename = "realitySettings")]
     pub reality_settings: Option<RealitySettings>,
     #[serde(rename = "tlsSettings")]

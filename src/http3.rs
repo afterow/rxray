@@ -165,6 +165,7 @@ pub(crate) fn masque_client_config(
     sni: &str,
     allow_self_signed: bool,
     keep_alive: Option<std::time::Duration>,
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let use_policy = !policy.is_empty() && (!allow_self_signed || policy.has_explicit_rules());
@@ -194,14 +195,62 @@ pub(crate) fn masque_client_config(
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
     // 官方 h3：`MaxIdleTimeout` 缺省 30s，`KeepAlivePeriod` 取 quicParams / 客户端缺省。
-    transport.max_idle_timeout(Some(
-        std::time::Duration::from_secs(30).try_into().unwrap(),
-    ));
+    let plan = masque_quic_plan(quic);
+    transport.max_idle_timeout(plan.idle_timeout.and_then(|t| t.try_into().ok()));
     if let Some(p) = keep_alive.filter(|p| !p.is_zero()) {
         transport.keep_alive_interval(Some(p));
     }
+    if let Some(n) = plan.stream_window {
+        if let Ok(v) = quinn::VarInt::try_from(n) {
+            transport.stream_receive_window(v);
+        }
+    }
+    if let Some(n) = plan.conn_window {
+        if let Ok(v) = quinn::VarInt::try_from(n) {
+            transport.receive_window(v);
+        }
+    }
+    if plan.no_mtu_discovery {
+        // 官方 `disablePathMTUDiscovery` → 关掉 DPLPMTUD，MTU 就钉在 `initial_mtu`。
+        transport.mtu_discovery_config(None);
+    }
     client.transport_config(Arc::new(transport));
     Ok(client)
+}
+
+/// masque h3 出站要落地的 QUIC 参数（官方 `dialer.go` 的 quicConfig 映射）。
+pub(crate) struct MasqueQuicPlan {
+    pub idle_timeout: Option<std::time::Duration>,
+    pub stream_window: Option<u64>,
+    pub conn_window: Option<u64>,
+    pub no_mtu_discovery: bool,
+}
+
+/// 官方语义：`maxIdleTimeout` 缺省/0 → 30s，正数 → 该秒数，负数 → 不设空闲超时（关掉 idle 判死）。
+/// 窗口两档（init / max）在 quinn 里只有单一值，取 max，未配再用 init。
+pub(crate) fn masque_quic_plan(quic: Option<&crate::config::QuicParams>) -> MasqueQuicPlan {
+    let Some(q) = quic else {
+        return MasqueQuicPlan {
+            idle_timeout: Some(std::time::Duration::from_secs(30)),
+            stream_window: None,
+            conn_window: None,
+            no_mtu_discovery: false,
+        };
+    };
+    let idle_timeout = match q.max_idle_timeout.unwrap_or(0) {
+        0 => Some(std::time::Duration::from_secs(30)),
+        v if v > 0 => Some(std::time::Duration::from_secs(v as u64)),
+        _ => None,
+    };
+    let pick = |max: Option<u64>, init: Option<u64>| {
+        max.filter(|v| *v > 0).or(init.filter(|v| *v > 0))
+    };
+    MasqueQuicPlan {
+        idle_timeout,
+        stream_window: pick(q.max_stream_receive_window, q.init_stream_receive_window),
+        conn_window: pick(q.max_conn_receive_window, q.init_conn_receive_window),
+        no_mtu_discovery: q.disable_path_mtu_discovery.unwrap_or(false),
+    }
 }
 
 pub(crate) async fn quic_client_config(ca: Option<&str>, pin: Option<&str>) -> io::Result<quinn::ClientConfig> {
@@ -892,4 +941,44 @@ async fn dispatch<F, Fut>(
 
     let _ = send.send_response(status(405)).await;
     let _ = send.finish().await;
+}
+
+#[cfg(test)]
+mod masque_quic_tests {
+    use super::*;
+    use crate::config::QuicParams;
+
+    fn q() -> QuicParams {
+        QuicParams::default()
+    }
+
+    #[test]
+    fn masque_quic_plan_defaults_and_overrides() {
+        // 未配置：idle 30s、窗口用 quinn 缺省、MTU 发现保持开启（对齐官方 quic-go 缺省）。
+        let p = masque_quic_plan(None);
+        assert_eq!(p.idle_timeout, Some(std::time::Duration::from_secs(30)));
+        assert!(p.stream_window.is_none() && p.conn_window.is_none());
+        assert!(!p.no_mtu_discovery);
+
+        let mut a = q();
+        a.max_idle_timeout = Some(5);
+        a.max_stream_receive_window = Some(20 * 1024 * 1024);
+        a.init_stream_receive_window = Some(8 * 1024 * 1024);
+        a.init_conn_receive_window = Some(16 * 1024 * 1024);
+        a.disable_path_mtu_discovery = Some(true);
+        let p = masque_quic_plan(Some(&a));
+        assert_eq!(p.idle_timeout, Some(std::time::Duration::from_secs(5)));
+        assert_eq!(p.stream_window, Some(20 * 1024 * 1024), "窗口取 max");
+        assert_eq!(p.conn_window, Some(16 * 1024 * 1024), "缺 max 时取 init");
+        assert!(p.no_mtu_discovery);
+
+        let mut b = q();
+        b.max_idle_timeout = Some(0);
+        assert_eq!(masque_quic_plan(Some(&b)).idle_timeout, Some(std::time::Duration::from_secs(30)));
+        b.max_idle_timeout = Some(-1);
+        assert_eq!(masque_quic_plan(Some(&b)).idle_timeout, None, "负数关掉空闲超时");
+        b.max_idle_timeout = Some(-1);
+        b.keep_alive_period = Some(-1);
+        assert!(masque_quic_plan(Some(&b)).stream_window.is_none());
+    }
 }
