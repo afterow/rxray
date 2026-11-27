@@ -168,6 +168,9 @@ pub struct Inbound {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct InSettings {
+    /// VLESS 入站的 `settings.decryption`（官方要求 `none`，或 `mlkem768x25519plus.` 串）。
+    #[serde(default)]
+    pub decryption: Option<String>,
     /// `protocol: hysteria` 入站：官方 `HysteriaServerConfig.version`（只认 2）。
     #[serde(default)]
     pub version: Option<i32>,
