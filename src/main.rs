@@ -4887,7 +4887,13 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             .map_err(|e| format!("h3 serve {listen}: {e}"))?;
             return Ok(());
         }
-        http3::serve(addr, &cert_path, &key_path, move |stream, peer| {
+        let trusted = Arc::new(
+            ss.sockopt
+                .as_ref()
+                .map(|s| s.trusted_x_forwarded_for.clone())
+                .unwrap_or_default(),
+        );
+        http3::serve(addr, &cert_path, &key_path, trusted, move |stream, peer| {
             let users = users.clone();
             async move {
                 if let Err(e) = proxy_serve(kind, stream, users.as_slice(), peer).await {

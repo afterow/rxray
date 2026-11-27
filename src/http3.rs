@@ -399,7 +399,13 @@ pub async fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream
 }
 }
 
-pub async fn serve<F, Fut>(addr: SocketAddr, cert_path: &str, key_path: &str, handler: F) -> io::Result<()>
+pub async fn serve<F, Fut>(
+    addr: SocketAddr,
+    cert_path: &str,
+    key_path: &str,
+    trusted: Arc<Vec<String>>,
+    handler: F,
+) -> io::Result<()>
 where
     F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -421,6 +427,7 @@ where
     loop {
         let Some(connecting) = endpoint.accept().await else { break };
         let handler = handler.clone();
+        let trusted = trusted.clone();
         tokio::spawn(async move {
             let Ok(conn) = connecting.await else { return };
             let remote = conn.remote_address();
@@ -438,6 +445,12 @@ where
             if stream.send_response(resp).await.is_err() {
                 return;
             }
+            // stream-one 语义：同样按请求头做来源改写（与 hub 路径口径一致）。
+            let mut headers = std::collections::HashMap::new();
+            for (k, v) in req.headers() {
+                headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
+            }
+            let remote = crate::xhttp::xff_from_header_map(&headers, &trusted, remote);
             handler(server_stream(stream), Some(remote)).await;
         });
     }
