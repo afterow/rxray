@@ -2737,7 +2737,7 @@ async fn handle_udp_direct(
                         if !wg_sessions.contains_key(&key) {
                             let dst = std::net::SocketAddr::new(ip, port);
                             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
-                            let mut udp = match ob.connect_udp(dst).await {
+                            let mut udp = match ob.connect_udp(dst, via_ip).await {
                                 Ok(u) => u,
                                 Err(e) => {
                                     eprintln!("rxray: masque udp {dst}: {e}");
@@ -2849,7 +2849,7 @@ async fn handle_udp_direct(
                             eprintln!("rxray: route block udp {host}:{port}");
                             continue;
                         }
-                        Target::Misc(MiscOutbound::Dns(d)) => {
+                        Target::Misc(MiscOutbound::Dns(d), _) => {
                             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
                             match d.route(&host, port).await {
                                 Ok(route) => {
@@ -3788,7 +3788,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                             Target::Block => hysteria_proxy::UdpVerdict::Deny,
                             Target::BlockDelay(d) => hysteria_proxy::UdpVerdict::DenyDelay(d),
                             // `outboundTag` 指向 blackhole 出站时也是阻断（官方同义）。
-                            Target::Misc(MiscOutbound::Blackhole { .. }) => {
+                            Target::Misc(MiscOutbound::Blackhole { .. }, _) => {
                                 hysteria_proxy::UdpVerdict::Deny
                             }
                             // proxy 出站：交给 outbound 的 UDP 处理（官方 DispatchLink 语义）。
@@ -4190,7 +4190,10 @@ async fn dispatch_stream<C>(
             }
             handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1)).await
         }
-        Target::Misc(m) => handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver).await,
+        Target::Misc(m, tag) => {
+            let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
+            handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver, via).await
+        }
         Target::Proxy(p) => {
             p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _guard = InflightGuard(p.clone());
@@ -6492,6 +6495,7 @@ struct Ctx {
 /// `outbound -> loopback -> same outbound` cycles.
 async fn target_of_misc(
     ctx: &Ctx,
+    tag: &str,
     m: &MiscOutbound,
     req: &mut socks::Request,
     network: &str,
@@ -6502,7 +6506,9 @@ async fn target_of_misc(
             ctx.resolve_inner(req, inbound, network, depth + 1).await
         }
         MiscOutbound::Loopback { .. } => Target::Block,
-        other => Target::Misc(other.clone()),
+        // tag 要一路带到拨号点：官方 `sendThrough` 是**每个出站**一份
+        // （`OutboundDetourConfig.Build` → `SenderConfig.Via`），而不是按入站算。
+        other => Target::Misc(other.clone(), tag.to_string()),
     }
 }
 
@@ -6515,7 +6521,8 @@ enum Target {
     /// 这里必须按 tag 记，否则 v2rayN 的 `proxy` 桶永远是 0。
     DirectTag(String),
     Proxy(std::sync::Arc<ProxyOut>),
-    Misc(MiscOutbound),
+    /// 非代理出站 + 它自己的 tag（`sendThrough` 与 per-tag 统计都要按 tag 取）。
+    Misc(MiscOutbound, String),
 }
 
 /// Non-proxy outbounds that still take part in routing.
@@ -6590,8 +6597,8 @@ impl Ctx {
         let Some(r) = self.router.as_ref() else {
             // No `routing` section: xray sends everything to the first outbound.
             if let Some(tag) = self.first_outbound.as_deref() {
-                if let Some((_, m)) = self.misc.iter().find(|(t, _)| t == tag) {
-                    return target_of_misc(self, m, req, network, depth).await;
+                if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == tag) {
+                    return target_of_misc(self, t, m, req, network, depth).await;
                 }
                 if let Some(p) = self.proxies.iter().find(|p| p.tag == tag) {
                     return Target::Proxy(p.clone());
@@ -6602,8 +6609,8 @@ impl Ctx {
                     return self.direct_target(&h, p, network, inbound_tag, Some(&t)).await;
                 }
             }
-            if let Some((_, m)) = self.misc.first() {
-                return target_of_misc(self, m, req, network, depth).await;
+            if let Some((t, m)) = self.misc.first() {
+                return target_of_misc(self, t, m, req, network, depth).await;
             }
             return match self.proxies.first() {
                 Some(p) => Target::Proxy(p.clone()),
@@ -6665,8 +6672,8 @@ impl Ctx {
                 Target::Proxy(cands[idx].clone())
             }
             route::Action::Proxy(tag) => {
-                if let Some((_, m)) = self.misc.iter().find(|(t, _)| t == &tag) {
-                    return target_of_misc(self, m, req, network, depth).await;
+                if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == &tag) {
+                    return target_of_misc(self, t, m, req, network, depth).await;
                 }
                 if self.freedom_tags.iter().any(|t| t == &tag) {
                     let (h, p) = (req.host.clone(), req.port);
@@ -6796,16 +6803,16 @@ impl Ctx {
                     handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip)).await
                 }
                 Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip)).await,
-                Target::Misc(MiscOutbound::Wireguard(ob)) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&inbound_tag, local_ip, source_ip)).await
+                Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip)).await
                 }
-                Target::Misc(MiscOutbound::Masque(ob)) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for_conn(&inbound_tag, local_ip, source_ip)).await
+                Target::Misc(MiscOutbound::Masque(ob), tag) if udp => {
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for_conn(&tag, local_ip, source_ip)).await
                 }
-                Target::Misc(MiscOutbound::Hysteria(ob)) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&inbound_tag, local_ip, source_ip)).await
+                Target::Misc(MiscOutbound::Hysteria(ob), tag) if udp => {
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&tag, local_ip, source_ip)).await
                 }
-                Target::Misc(m) => {
+                Target::Misc(m, tag) => {
                     if udp {
                         use tokio::io::AsyncWriteExt as _;
                         // socks/http outbounds have no UDP relay here; report
@@ -6813,7 +6820,8 @@ impl Ctx {
                         let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
                         return;
                     }
-                    handle_misc(&mut client, m, req, reply, &prelude, &ctx.resolver).await
+                    let via = ctx.via_for_conn(&tag, local_ip, source_ip);
+                    handle_misc(&mut client, m, req, reply, &prelude, &ctx.resolver, via).await
                 }
                 Target::Proxy(p) => {
                     p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6874,6 +6882,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     reply: Reply,
     prelude: &[u8],
     resolver: &std::sync::Arc<dns::Resolver>,
+    via: Option<std::net::IpAddr>,
 ) -> io::Result<()> {
     use base64::Engine as _;
     use tokio::io::AsyncWriteExt as _;
@@ -6939,7 +6948,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     std::net::SocketAddr::new(pick, req.port)
                 }
             };
-            let mut t = ob.connect(dst).await?;
+            let mut t = ob.connect(dst, via).await?;
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,

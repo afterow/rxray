@@ -373,6 +373,15 @@ mod tests {
     }
 
     #[test]
+    fn udp_bind_can_be_pinned_to_a_source_address() {
+        // `sendThrough` 走的就是这条：把 `via` 直接当本地地址绑（官方 `resolveSrcAddr`）。
+        let o = crate::config::Sockopt::default();
+        let s = bind_udp("127.0.0.2:0".parse().unwrap(), &o).expect("bind 127.0.0.2");
+        assert_eq!(s.local_addr().unwrap().ip().to_string(), "127.0.0.2");
+        assert_ne!(s.local_addr().unwrap().port(), 0);
+    }
+
+    #[test]
     fn sockopt_is_active_only_counts_mark_and_interface() {
         let empty = crate::config::Sockopt::default();
         assert!(!crate::masque::sockopt_is_active(&empty));
