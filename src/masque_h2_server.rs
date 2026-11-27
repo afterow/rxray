@@ -720,6 +720,10 @@ type UdpSessions = Arc<Mutex<HashMap<UdpKey, tokio::sync::mpsc::UnboundedSender<
 
 /// 官方 gVisor netstack 的 UDP 连接超时在分钟级；这里取 60s 作为会话空闲上限。
 const UDP_SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+/// 一条隧道里同时存活的 UDP 会话上限。每条会话独占一个本机 socket，不封顶的话
+/// 一个客户端狂造四元组就能把服务端 fd/内存吃干净（官方 gVisor 侧也是按需建 endpoint，
+/// 但不会无限留）；到上限后新会话直接丢包，老会话照常收尾。
+const UDP_SESSION_MAX: usize = 256;
 
 #[derive(Clone, Copy)]
 enum UdpFamily {
@@ -759,6 +763,10 @@ async fn udp_session_send(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     {
         let mut map = sessions.lock().unwrap();
+        if map.len() >= UDP_SESSION_MAX {
+            eprintln!("rxray: masque udp 会话数已达上限（{UDP_SESSION_MAX}），丢弃新会话");
+            return;
+        }
         map.insert(key.clone(), tx.clone());
     }
     if tx.send(payload).is_err() {
