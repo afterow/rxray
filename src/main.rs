@@ -2068,6 +2068,27 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
         if !known_in.contains(&i.protocol.as_str()) {
             return Err(format!("unknown inbound protocol: {}", i.protocol));
         }
+        // 官方同样校验入站的 `sockopt.addressPortStrategy`，错误链比出站少一层
+        // （`failed to build inbound config with tag X > infra/conf: Failed to build sockopt. > ...`）。
+        if let Some(v) = i
+            .stream_settings
+            .as_ref()
+            .and_then(|s| s.sockopt.as_ref())
+            .and_then(|s| s.address_port_strategy.as_deref())
+        {
+            let known = [
+                "", "none", "srvportonly", "srvaddressonly", "srvportandaddress", "txtportonly",
+                "txtaddressonly", "txtportandaddress",
+            ];
+            if !known.contains(&v.to_ascii_lowercase().as_str()) {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: Failed to build sockopt. > \
+infra/conf: unsupported address and port strategy: {v}",
+                    i.tag.clone().unwrap_or_default()
+                ));
+            }
+        }
         // 官方 `InboundDetourConfig.Build` 先建 streamSettings，再建协议 handler。
         if let Some(ss) = i.stream_settings.as_ref() {
             let who = format!("inbound {}", i.tag.clone().unwrap_or_else(|| i.protocol.clone()));
