@@ -2112,6 +2112,37 @@ infra/conf: unsupported address and port strategy: {v}",
                 .as_ref()
                 .map(|s| s.fallbacks.clone())
                 .unwrap_or_default();
+            // 官方 `proxy/vless` 的 `Build`：先逐用户拒绝 `encryption`，再校验 `decryption`，
+            // 最后才校验 fallback 项本身。
+            let st = i.settings.clone().unwrap_or_default();
+            let handler_err = |e: &str| {
+                format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}"
+                )
+            };
+            for u in st.users.iter().chain(st.clients.iter()) {
+                if u.encryption.as_deref().unwrap_or("").is_empty() {
+                    continue;
+                }
+                return Err(handler_err(
+                    "VLESS users: \"encryption\" should not be in inbound settings",
+                ));
+            }
+            let dec = st.decryption.clone().unwrap_or_default();
+            if crate::confpb::parse_mlkem(&dec, true).is_none() && dec != "none" {
+                let e = if dec.is_empty() {
+                    "VLESS settings: please add/set \"decryption\":\"none\" to every settings".to_string()
+                } else {
+                    format!("VLESS settings: unsupported \"decryption\": {dec}")
+                };
+                return Err(handler_err(&e));
+            }
+            if dec != "none" && !st.fallbacks.is_empty() {
+                return Err(handler_err(
+                    "VLESS settings: \"fallbacks\" can not be used together with \"decryption\"",
+                ));
+            }
             validate_fallbacks(&fallbacks).map_err(|e| {
                 format!(
                     "infra/conf: failed to build inbound config with tag {tag} > \

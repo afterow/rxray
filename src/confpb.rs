@@ -647,7 +647,7 @@ fn b64_url_raw_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 /// 复刻 `mlkem768x25519plus` 串解析（入站 decryption / 出站 encryption 两套长度规则）。
-struct MlkemParts {
+pub(crate) struct MlkemParts {
     xor_mode: u32,
     seconds: u32,
     seconds_from: i64,
@@ -656,7 +656,7 @@ struct MlkemParts {
     tail: String,
 }
 
-fn parse_mlkem(text: &str, inbound: bool) -> Option<MlkemParts> {
+pub(crate) fn parse_mlkem(text: &str, inbound: bool) -> Option<MlkemParts> {
     let parts: Vec<&str> = text.split('.').collect();
     if parts.len() < 4 || parts[0] != "mlkem768x25519plus" {
         return None;
