@@ -12,6 +12,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use std::collections::HashMap;
+
 use bytes::{Buf, Bytes};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -169,11 +171,59 @@ async fn handle_connection(
         }
     });
 
-    // 请求流：masque 只用一条 CONNECT-IP，处理完这条连接就随隧道结束。
-    match conn.accept_bi().await {
-        Ok((send, recv)) => handle_request(conn, send, recv, settings, pool).await,
-        Err(e) => Err(io::Error::other(format!("accept request: {e}"))),
+    // 一条 QUIC 连接可以承载多条 CONNECT-IP 请求流（官方 h3 服务端也是这样）。
+    // DATAGRAM 必须由**连接级唯一的一个读循环**分发：每条隧道按 quarter stream id（context id）
+    // 注册自己的投递通道，否则两条隧道会互相抢包。
+    let dg_routes: DgRoutes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    {
+        let conn_r = conn.clone();
+        let routes = Arc::clone(&dg_routes);
+        tokio::spawn(async move {
+            loop {
+                let dg = match conn_r.read_datagram().await {
+                    Ok(d) => d,
+                    Err(_) => return,
+                };
+                let bytes = dg.to_vec();
+                let Some((cid, used)) = read_varint(&bytes) else { continue };
+                // h3 datagram = [Quarter Stream ID varint][connect-ip context id (0x00)][IP 包]。
+                let Some((ctx, ctx_used)) = read_varint(&bytes[used..]) else { continue };
+                if ctx != 0 {
+                    continue;
+                }
+                let payload = bytes[used + ctx_used..].to_vec();
+                let tx = routes.lock().ok().and_then(|m| m.get(&cid).cloned());
+                match tx {
+                    Some(tx) => {
+                        if tx.send(payload).is_err() {
+                            if let Ok(mut m) = routes.lock() {
+                                m.remove(&cid);
+                            }
+                        }
+                    }
+                    // 还没建隧道（或隧道已结束）的 context id：丢弃。
+                    None => {}
+                }
+            }
+        });
     }
+
+    loop {
+        let (send, recv) = match conn.accept_bi().await {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let conn2 = conn.clone();
+        let s = Arc::clone(&settings);
+        let p = Arc::clone(&pool);
+        let r = Arc::clone(&dg_routes);
+        tokio::spawn(async move {
+            if let Err(e) = handle_request(conn2, send, recv, s, p, r).await {
+                eprintln!("rxray: masque h3 request: {e}");
+            }
+        });
+    }
+    Ok(())
 }
 
 struct RequestHead {
@@ -231,12 +281,15 @@ async fn read_frame_head(recv: &mut RecvStream) -> io::Result<Option<(u64, usize
     }
 }
 
+type DgRoutes = Arc<std::sync::Mutex<HashMap<u64, UnboundedSender<Vec<u8>>>>>;
+
 async fn handle_request(
     conn: Connection,
     mut send: SendStream,
     mut recv: RecvStream,
     settings: Arc<MasqueServerSettings>,
     pool: Arc<MasquePool>,
+    dg_routes: DgRoutes,
 ) -> io::Result<()> {
     // HEADERS 帧：type=1，随后是 QPACK 编码的头部块。
     let Some((ty, len)) = read_frame_head(&mut recv).await? else {
@@ -299,7 +352,8 @@ async fn handle_request(
         eprintln!("rxray: masque tunnel addrs {:?}", tunnel_addrs.addrs.as_slice());
     }
 
-    let context_id = VarInt::from_u64(recv.id().index()).unwrap_or(VarInt::from_u32(0));
+    let cid_u = recv.id().index();
+    let context_id = VarInt::from_u64(cid_u).unwrap_or(VarInt::from_u32(0));
 
     // ---- 请求流 ⇄ capsule 通道 ----
     let (caps_out_tx, mut caps_out_rx) = unbounded_channel::<Vec<u8>>();
@@ -369,30 +423,10 @@ async fn handle_request(
                 }
             }
         });
-        let conn_r = conn.clone();
-        tokio::spawn(async move {
-            loop {
-                let dg = match conn_r.read_datagram().await {
-                    Ok(d) => d,
-                    Err(_) => return,
-                };
-                let bytes = dg.to_vec();
-                let Some((cid, used)) = read_varint(&bytes) else { continue };
-                if cid != context_id.into_inner() {
-                    continue;
-                }
-                // h3 datagram = [Quarter Stream ID varint][connect-ip context id (0x00)][IP 包]，
-                // 两个前缀都要剥掉（官方 conn.go 用 contextIDZero 作 payload 头）。
-                let Some((ctx, ctx_used)) = read_varint(&bytes[used..]) else { continue };
-                if ctx != 0 {
-                    continue;
-                }
-                let payload = bytes[used + ctx_used..].to_vec();
-                if ips_in_tx.send(payload).is_err() {
-                    return;
-                }
-            }
-        });
+        // 回程 DATAGRAM 由连接级分发器按 context id 投进来，这里只登记通道。
+        if let Ok(mut m) = dg_routes.lock() {
+            m.insert(cid_u, ips_in_tx);
+        }
     }
 
     masque_h2_server::run_tunnel(
@@ -402,6 +436,9 @@ async fn handle_request(
         TunnelChannels { caps_out: caps_out_tx, caps_in: caps_in_rx, ips_out: ips_out_tx, ips_in: ips_in_rx },
     )
     .await;
+    if let Ok(mut m) = dg_routes.lock() {
+        m.remove(&cid_u);
+    }
     Ok(())
 }
 
@@ -544,6 +581,129 @@ mod tests {
         });
         assert_eq!(status_for(addr, "/nope/", Some("?1")).await.as_deref(), Some("404"));
         assert_eq!(status_for(addr, "/.well-known/masque/ip/*/*/", None).await.as_deref(), Some("400"));
+    }
+
+    /// 一条 QUIC 连接上两条 CONNECT-IP 请求流：各自建隧道、各自的 DATAGRAM 按 context id
+    /// 分发，互不抢包（官方 h3 服务端同样支持多流）。
+    #[tokio::test]
+    async fn h3_two_request_streams_one_connection() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = vec![0u8; 2048];
+            loop {
+                let Ok((n, peer)) = echo.recv_from(&mut b).await else { return };
+                let mut out = b"echo:".to_vec();
+                out.extend_from_slice(&b[..n]);
+                let _ = echo.send_to(&out, peer).await;
+            }
+        });
+
+        let endpoint = endpoint("127.0.0.1:0".parse().unwrap(), CERT, KEY).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_endpoint(endpoint, settings(), Arc::new(MasquePool::new(&settings().address))).await;
+        });
+
+        let cfg = crate::http3::quic_client_config(None, Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"))
+            .await
+            .unwrap();
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client.set_default_client_config(cfg);
+        let conn = client.connect(addr, "localhost").unwrap().await.expect("QUIC 握手");
+
+        // 控制流：SETTINGS（enable-connect + h3-datagram）
+        let mut ctrl = conn.open_uni().await.unwrap();
+        let mut body = Vec::new();
+        put_varint(&mut body, STREAM_TYPE_CONTROL);
+        put_varint(&mut body, FRAME_SETTINGS);
+        put_varint(&mut body, 4);
+        put_varint(&mut body, SETTINGS_ENABLE_CONNECT_PROTOCOL);
+        put_varint(&mut body, 1);
+        put_varint(&mut body, SETTINGS_H3_DATAGRAM);
+        put_varint(&mut body, 1);
+        ctrl.write_all(&body).await.unwrap();
+        tokio::spawn(async move {
+            let _hold = ctrl;
+            std::future::pending::<()>().await;
+        });
+
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let fields = vec![
+                HeaderField::new(b":method".to_vec(), b"CONNECT".to_vec()),
+                HeaderField::new(b":protocol".to_vec(), b"connect-ip".to_vec()),
+                HeaderField::new(b":path".to_vec(), b"/.well-known/masque/ip/*/*/".to_vec()),
+                HeaderField::new(b"capsule-protocol".to_vec(), b"?1".to_vec()),
+                HeaderField::new(b"authorization".to_vec(), b"Basic dTE6cDE=".to_vec()),
+            ];
+            let mut block = Vec::new();
+            crate::h3_qpack::encode_stateless(&mut block, &fields).unwrap();
+            let mut frame = Vec::new();
+            put_varint(&mut frame, FRAME_HEADERS);
+            put_varint(&mut frame, block.len() as u64);
+            frame.extend_from_slice(&block);
+            send.write_all(&frame).await.unwrap();
+            let mut buf = Vec::new();
+            let (ty, payload) = read_frame(&mut recv, &mut buf).await.expect("响应头");
+            assert_eq!(ty, FRAME_HEADERS);
+            assert_eq!(status_of(&payload).as_deref(), Some("200"), "两条请求流都应当 200");
+            let mut caps = Vec::new();
+            while caps.len() < 2 {
+                let (ty, payload) = read_frame(&mut recv, &mut buf).await.expect("capsule 帧");
+                if ty == FRAME_DATA {
+                    caps.push(payload);
+                }
+            }
+            let parsed = masque::parse_capsules(&caps.concat()).expect("capsule 解析");
+            assert!(parsed.iter().any(|c| c.type_id == masque::CAPSULE_ADDRESS_ASSIGN), "每条流都要有自己的 ADDRESS_ASSIGN");
+            streams.push((send, recv));
+        }
+
+        // 两条流各自发一个 UDP 往返，payload 不同，用来判断回包有没有串流。
+        for (i, (send, _)) in streams.iter().enumerate() {
+            let ctx = send.id().index();
+            let tag = if i == 0 { b"first".to_vec() } else { b"second".to_vec() };
+            let pkt = udp_packet(echo_addr.ip().to_string().parse().unwrap(), echo_addr.port(), &tag);
+            let mut dg = Vec::new();
+            put_varint(&mut dg, ctx);
+            put_varint(&mut dg, 0);
+            dg.extend_from_slice(&pkt);
+            conn.send_datagram(Bytes::from(dg)).expect("发 datagram");
+        }
+
+        let mut cids: Vec<u64> = Vec::new();
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while seen.len() < 2 && tokio::time::Instant::now() < deadline {
+            let Ok(d) = tokio::time::timeout(std::time::Duration::from_millis(500), conn.read_datagram()).await else {
+                continue;
+            };
+            let Ok(bytes) = d else { continue };
+            let bytes = bytes.to_vec();
+            let Some((cid, n1)) = read_varint(&bytes) else { continue };
+            let Some((c, n2)) = read_varint(&bytes[n1..]) else { continue };
+            if c != 0 {
+                continue;
+            }
+            let payload = bytes[n1 + n2..].to_vec();
+            if !cids.contains(&cid) {
+                cids.push(cid);
+            }
+            seen.push(payload);
+        }
+        assert_eq!(seen.len(), 2, "两条流都应当收到回程 IP 包");
+        assert_eq!(cids.len(), 2, "回程 context id 应当有两条（各流独立）");
+        let mut echoed: Vec<Vec<u8>> = seen
+            .iter()
+            .map(|p| p[28..].to_vec())
+            .filter(|p| p.starts_with(b"echo:"))
+            .collect();
+        echoed.sort();
+        let mut want = vec![b"echo:first".to_vec(), b"echo:second".to_vec()];
+        want.sort();
+        assert_eq!(echoed, want, "每条流只应收到自己那一路的回包，不能串流");
     }
 
     /// h3 入站数据面：extended CONNECT → 200 → ADDRESS_ASSIGN → QUIC DATAGRAM 里跑一个 UDP 往返。
