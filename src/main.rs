@@ -2594,6 +2594,8 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     frag: Option<freedom_fragment::FragmentCfg>,
     via: Option<std::net::IpAddr>,
     opts: Option<&config::Sockopt>,
+    hop: Option<&crate::sockopt::DialerHop>,
+    dialer_tag: Option<&str>,
 ) -> io::Result<()> {
     let addr = format!("{}:{}", req.host, req.port);
     // 官方在握手阶段就写成功响应（`protocol.go` 的 `handshake5`：先 `writeSocks5Response`
@@ -2612,7 +2614,27 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     // freedom 出站带 `streamSettings.sockopt` 时，官方是在 `DialSystem` 里应用这些
     // 选项（mark/interface/tcp*/domainStrategy/happyEyeballs/customSockopt），所以这条
     // 直连必须走 `sockopt::dial_tcp_opts`，不能再绕开它自己拨。
-    let mut up = match opts {
+    let mut up = if let Some(tag) = dialer_tag {
+        // 官方 `dialer.go`：`redirect()` 会把 `redirecting request <dest> to <tag>` 打出来。
+        match hop {
+            Some(h) => {
+                eprintln!("rxray: redirecting request {addr} to {tag}");
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    dial_via_dialer_hop(h, &req.host, req.port),
+                )
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("dialerProxy {tag}: {addr} timed out")))?? 
+            }
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "there is no outbound handler for dialerProxy",
+                ))
+            }
+        }
+    } else {
+        match opts {
         Some(o) => tokio::time::timeout(
             std::time::Duration::from_secs(10),
             sockopt::dial_tcp_opts(&req.host, req.port, o, via),
@@ -2620,6 +2642,7 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr} timed out")))??,
         None => send_through::tcp_connect_timeout(&addr, via, std::time::Duration::from_secs(10)).await?,
+        }
     };
     // freedom `fragment`：只作用于上行写；下行读直通。
     if let Some(cfg) = frag {
@@ -2659,6 +2682,8 @@ async fn handle_udp_direct(
     via: Option<UdpVia>,
     via_ip: Option<std::net::IpAddr>,
     opts: Option<&config::Sockopt>,
+    hop: Option<&crate::sockopt::DialerHop>,
+    dialer_tag: Option<&str>,
 ) -> io::Result<()> {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -2882,6 +2907,14 @@ async fn handle_udp_direct(
                         _ => {}
                     }
                     let target = format!("{host}:{port}");
+                    // 官方把 UDP 也交给 dialerProxy 出站（`ConnectionOutputMultiUDP`）；
+                    // rxray 的 UDP 链还没接，先明确报不静默直拨。
+                    if let Some(o) = opts {
+                        if o.dialer_proxy.as_deref().unwrap_or("").is_empty() == false {
+                            eprintln!("rxray: freedom udp: dialerProxy is not supported for UDP yet, dropping {target}");
+                            continue;
+                        }
+                    }
                     // freedom 出站带 sockopt 时，目标解析与 socket 选项都按官方
                     // `DialSystem` 的口径走（区配 `domainStrategy` 解析器、mark/interface）。
                     let addr = match opts {
@@ -3121,10 +3154,41 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
     crate::sockopt::set_resolver(resolver.clone());
     // freedom `finalRules` see the same order as the config, merged across
     // freedom outbounds (routing keeps no per-outbound tag for `direct` here).
+    // 官方 freedom：`sockopt.dialerProxy` 非空时它「不是最后一个出站」，自己的
+    // `finalRules` 一律不建（有配置才打一条 warning）。这里按 tag 收集，后面
+    // `direct_target` 会对这些出站跳过全部 finalRules / 默认私有地址策略。
+    let mut freedom_dialers: std::collections::HashMap<String, Option<crate::sockopt::DialerHop>> =
+        std::collections::HashMap::new();
+    let mut freedom_dialer_tags: Vec<String> = Vec::new();
+    for o in cfg.outbounds.iter().filter(|o| o.protocol == "freedom") {
+        let proxy = o
+            .stream_settings
+            .as_ref()
+            .and_then(|st| st.sockopt.as_ref())
+            .and_then(|so| so.dialer_proxy.clone())
+            .filter(|p| !p.is_empty());
+        let Some(proxy) = proxy else { continue };
+        let tag = o.tag.clone().unwrap_or_else(|| o.protocol.clone());
+        let hop = resolve_dialer_hop(&cfg, &proxy);
+        if hop.is_some() {
+            eprintln!("rxray: redirecting dials of outbound {tag} to {proxy}");
+        }
+        if o.settings.as_ref().and_then(|s| s.final_rules.as_ref()).is_some_and(|r| !r.is_empty()) {
+            eprintln!(
+                "rxray: The \"finalRules\" setting is ignored when \"sockopt.dialerProxy\" is set, since freedom is not the final outbound."
+            );
+        }
+        freedom_dialers.insert(tag.clone(), hop);
+        freedom_dialer_tags.push(tag);
+    }
     let final_rules = finalrule::RuleSet::from_config(
         &cfg.outbounds
             .iter()
             .filter(|o| o.protocol == "freedom")
+            .filter(|o| {
+                let tag = o.tag.clone().unwrap_or_else(|| o.protocol.clone());
+                !freedom_dialer_tags.contains(&tag)
+            })
             .flat_map(|o| {
                 o.settings
                     .as_ref()
@@ -3330,6 +3394,8 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         udp_filters,
         send_throughs,
         freedom_sockopts,
+        freedom_dialers,
+        freedom_dialer_tags,
         freedom_tags,
         first_outbound,
         default_tag,
@@ -4290,14 +4356,14 @@ async fn dispatch_stream<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct")).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct")).await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag)).await
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
@@ -6582,6 +6648,18 @@ impl Ctx {
     fn freedom_sockopt(&self, tag: &str) -> Option<&config::Sockopt> {
         self.freedom_sockopts.get(tag)
     }
+
+    fn freedom_hop(&self, tag: &str) -> Option<&crate::sockopt::DialerHop> {
+        self.freedom_dialers.get(tag).and_then(|h| h.as_ref())
+    }
+
+    fn freedom_dialer_tag<'a>(&'a self, tag: &'a str) -> Option<&'a str> {
+        if self.freedom_dialer_tags.iter().any(|t| t == tag) {
+            Some(tag)
+        } else {
+            None
+        }
+    }
 }
 
 struct Ctx {
@@ -6612,6 +6690,9 @@ struct Ctx {
     /// `session.StreamSettings.SocketSettings` 交给 `DialSystem`，所以 freedom 的
     /// mark/interface/domainStrategy/happyEyeballs 都是真的会生效的。
     freedom_sockopts: std::collections::HashMap<String, config::Sockopt>,
+    /// freedom 出站里写了 `sockopt.dialerProxy` 的 tag → 解析好的跳板（`None` = tag 找不到）。
+    freedom_dialers: std::collections::HashMap<String, Option<crate::sockopt::DialerHop>>,
+    freedom_dialer_tags: Vec<String>,
     /// Inbound tags whose protocol is a proxy (vless/vmess/trojan/ss/…);
     /// freedom's default policy only blocks private IPs for these.
     proxy_inbound_tags: Vec<String>,
@@ -6915,11 +6996,11 @@ impl Ctx {
                     return;
                 }
                 Target::Direct if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct")).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct")).await
                 }
                 Target::DirectTag(tag) if udp => {
                     let via = ctx.via_for_conn(&tag, local_ip, source_ip);
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, via, ctx.freedom_sockopt(&tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, via, ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
                 }
                 Target::Direct => {
                     let mut req = req;
@@ -6927,17 +7008,17 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct")).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct")).await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag)).await,
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await,
                 Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
                 }
                 Target::Misc(MiscOutbound::Masque(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
                 }
                 Target::Misc(MiscOutbound::Hysteria(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
                 }
                 Target::Misc(m, tag) => {
                     if udp {
