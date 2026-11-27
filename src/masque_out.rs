@@ -126,6 +126,10 @@ impl Core {
         Some(self.sockets.add(s))
     }
 
+    fn can_recv(&self, h: SocketHandle) -> bool {
+        self.sockets.get::<tcp::Socket>(h).can_recv()
+    }
+
     fn state(&self, h: SocketHandle) -> tcp::State {
         self.sockets.get::<tcp::Socket>(h).state()
     }
@@ -616,7 +620,7 @@ async fn pump(
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        let (out, closed, st, tx_pkts) = {
+        let (out, closed, st, tx_pkts, peer_fin) = {
             let mut c = core.lock().unwrap();
             c.poll();
             if !pending.is_empty() {
@@ -630,7 +634,11 @@ async fn pump(
             let mut out = Vec::new();
             c.recv(h, 8192, &mut out);
             let st = c.state(h);
-            (out, matches!(st, tcp::State::Closed | tcp::State::TimeWait), st, c.drain_tx())
+            // 对端（服务端）已经关了读方向：栈里再也不会来数据，本机这一侧要跟着收尾，
+            // 否则 socks 客户端永远等不到 EOF（目标先关的典型场景）。
+            let peer_fin = matches!(st, tcp::State::CloseWait | tcp::State::LastAck
+                | tcp::State::Closing | tcp::State::Closed | tcp::State::TimeWait) && out.is_empty();
+            (out, matches!(st, tcp::State::Closed | tcp::State::TimeWait), st, c.drain_tx(), peer_fin)
         };
         for p in tx_pkts {
             let _ = tx.send(p);
@@ -641,6 +649,10 @@ async fn pump(
         // 半关之后对端也关了（FIN-WAIT-2 / TIME-WAIT）：本侧数据已写回，可以收尾。
         let half_done = sent_fin && matches!(st, tcp::State::Closing | tcp::State::LastAck);
         if (closed || half_done) && pending.is_empty() {
+            break;
+        }
+        // 服务端发来 FIN 且本地数据都推完了：收尾，让本地连接看到 EOF。
+        if peer_fin && pending.is_empty() {
             break;
         }
         // 半关后对端一直不收尾时兜底退出，别把任务挂在隧道里。
