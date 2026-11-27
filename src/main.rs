@@ -5074,11 +5074,12 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                     }
                     if params.xhttp_h2 {
                         let users = Arc::new(users.clone());
-                        if let Err(e) = http2::serve_streams(socket, move |s| {
+                        let trusted = Arc::new(params.trusted_xff.clone());
+                        if let Err(e) = http2::serve_streams(socket, trusted, peer, move |s, p| {
                             let users = users.clone();
                             async move {
-                                if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
-                                    eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                                if let Err(e) = proxy_serve(kind, s, &users, Some(p)).await {
+                                    eprintln!("rxray: vless/xhttp error from {p}: {e}");
                                 }
                             }
                         })
@@ -5196,11 +5197,12 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         }
                         if params.xhttp_h2 {
                         let users = Arc::new(users.clone());
-                        if let Err(e) = http2::serve_streams(stream, move |s| {
+                        let trusted = Arc::new(params.trusted_xff.clone());
+                        if let Err(e) = http2::serve_streams(stream, trusted, peer, move |s, p| {
                             let users = users.clone();
                             async move {
-                                if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
-                                    eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                                if let Err(e) = proxy_serve(kind, s, &users, Some(p)).await {
+                                    eprintln!("rxray: vless/xhttp error from {p}: {e}");
                                 }
                             }
                         })

@@ -206,9 +206,11 @@ pub fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream> {
 async fn stream_one_stream<F, Fut>(
     req: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
+    trusted: &[String],
+    remote: std::net::SocketAddr,
     handler: F,
 ) where
-    F: Fn(XhttpStream) -> Fut + Send + 'static,
+    F: Fn(XhttpStream, std::net::SocketAddr) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     if req.method() != http::Method::POST {
@@ -241,6 +243,13 @@ async fn stream_one_stream<F, Fut>(
         let _ = body.send_data(Bytes::new(), true);
     });
 
+    // stream-one 每条 h2 stream 一个请求，来源按本 stream 的 header 改写（同 serve_session 口径）。
+    let mut headers = std::collections::HashMap::new();
+    for (k, v) in req.headers() {
+        headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
+    }
+    let peer = crate::xhttp::xff_from_header_map(&headers, trusted, remote);
+
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
     let mut req_body = req.into_body();
     tokio::spawn(async move {
@@ -259,15 +268,20 @@ async fn stream_one_stream<F, Fut>(
     });
 
     let stream = XhttpStream::from_parts(Some(up_tx), down_rx, None);
-    handler(stream).await;
+    handler(stream, peer).await;
 }
 
 /// h2 server for `stream-one`: every stream on the connection is its own tunnel
 /// (the official client reuses one h2 session for many tunnels).
-pub async fn serve_streams<S, F, Fut>(stream: S, handler: F) -> io::Result<()>
+pub async fn serve_streams<S, F, Fut>(
+    stream: S,
+    trusted: std::sync::Arc<Vec<String>>,
+    remote: std::net::SocketAddr,
+    handler: F,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: Fn(XhttpStream) -> Fut + Clone + Send + 'static,
+    F: Fn(XhttpStream, std::net::SocketAddr) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
@@ -283,8 +297,9 @@ where
             eprintln!("H2DBG server stream {} {}", req.method(), req.uri().path());
         }
         let handler = handler.clone();
+        let trusted = trusted.clone();
         tokio::spawn(async move {
-            stream_one_stream(req, respond, handler).await;
+            stream_one_stream(req, respond, &trusted, remote, handler).await;
         });
     }
     Ok(())
@@ -666,7 +681,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            let _ = serve_streams(sock, |mut s: XhttpStream| async move {
+            let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+            let _ = serve_streams(sock, std::sync::Arc::new(Vec::new()), peer, |mut s: XhttpStream, _p| async move {
                 let mut buf = [0u8; 32];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let back = format!("echo:{}", String::from_utf8_lossy(&buf[..n]));
