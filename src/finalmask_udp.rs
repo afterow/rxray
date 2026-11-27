@@ -257,6 +257,8 @@ pub enum UdpLayer {
     /// `finalmask.udp.realm`：STUN 探洞 + 信令 + 打洞的包装层（运行期在 `wrap_layers` 里接线）。
     /// 官方不限制它出现在 udp 链的哪个位置。
     Realm(std::sync::Arc<crate::realm::config::RealmCfg>),
+    /// `finalmask.udp.noise`：发真实数据前先往同一目标灌一段噪音（无 `script` 形态）。
+    Noise(std::sync::Arc<crate::noise_mask::NoiseCfg>),
 }
 
 /// 客户端侧的目标信息。`xicmp` 的 `ips` 为空时要拿目标的 IP；目标还是域名时
@@ -295,6 +297,11 @@ pub fn layers_from_chain(chain: &[crate::config::MaskEntry]) -> Result<Vec<UdpLa
             // 运行期的 STUN/信令/打洞在 `wrap_layers` 里接线。
             "realm" => out.push(UdpLayer::Realm(std::sync::Arc::new(
                 crate::realm::config::from_settings(entry.settings.as_ref())?,
+            ))),
+            // `noise` 的 `script` 分支需要 Lua 运行时（配置期已在 `NoiseCfg::from_settings`
+            // 里显式报错），`noise` 数组分支这里能完整建层。
+            "noise" => out.push(UdpLayer::Noise(std::sync::Arc::new(
+                crate::noise_mask::NoiseCfg::from_settings(entry.settings.as_ref())?,
             ))),
             _ => {}
         }
@@ -359,6 +366,7 @@ pub async fn wrap_layers(
                     crate::realm::new_server(cfg, sock).await?
                 }
             }
+            UdpLayer::Noise(cfg) => crate::noise_mask::NoiseSocket::new(sock, cfg.clone()),
             UdpLayer::HeaderCustom(cfg) => match cfg.mode {
                 crate::hdr_custom_conf::UdpMode::Prefix => HeaderCustomSocket::new(sock, cfg.clone(), is_client)?,
                 crate::hdr_custom_conf::UdpMode::Standalone => {
@@ -712,8 +720,8 @@ fn rand_intn(n: usize) -> usize {
     (u32::from_be_bytes(b) as usize) % n
 }
 
-struct InnerPoller {
-    inner: Pin<Box<dyn UdpPoller>>,
+pub(crate) struct InnerPoller {
+    pub(crate) inner: Pin<Box<dyn UdpPoller>>,
 }
 
 impl fmt::Debug for InnerPoller {
