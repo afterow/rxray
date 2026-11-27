@@ -5152,10 +5152,11 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         if let Some(hub) = xhttp_hub.clone() {
                             if params.xhttp_h2 {
                                 let users_h2 = users.clone();
-                                if let Err(e) = http2::serve_session(stream, hub, move |s| {
+                                let trusted = Arc::new(params.trusted_xff.clone());
+                                if let Err(e) = http2::serve_session(stream, hub, trusted, peer, move |s, p| {
                                     let users = users_h2.clone();
                                     async move {
-                                        if let Err(e) = proxy_serve(kind, s, &users, Some(peer)).await {
+                                        if let Err(e) = proxy_serve(kind, s, &users, Some(p)).await {
                                             eprintln!("rxray: vless/xhttp error: {e}");
                                         }
                                      }

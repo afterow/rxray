@@ -1308,7 +1308,7 @@ impl Session {
 /// Each request arrives on its own TCP connection, so the session id in the
 /// path is what glues the uplink POST(s) and the downlink GET together.
 /// 与 `ws::trusted_xff_addr` 同口径，输入是已小写化的 header map。
-fn xff_from_header_map(
+pub(crate) fn xff_from_header_map(
     headers: &HashMap<String, String>,
     trusted: &[String],
     remote: std::net::SocketAddr,

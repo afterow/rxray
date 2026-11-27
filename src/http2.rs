@@ -295,10 +295,16 @@ where
 /// Multi-stream h2 server for XHTTP `packet-up` / `stream-up`: every request
 /// gets its own task, sessions are keyed by the path, and the downlink GET
 /// turns into the VLESS duplex stream.
-pub async fn serve_session<S, F, Fut>(stream: S, hub: std::sync::Arc<crate::xhttp::XhttpHub>, serve: F) -> io::Result<()>
+pub async fn serve_session<S, F, Fut>(
+    stream: S,
+    hub: std::sync::Arc<crate::xhttp::XhttpHub>,
+    trusted: std::sync::Arc<Vec<String>>,
+    remote: std::net::SocketAddr,
+    serve: F,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    F: Fn(XhttpStream) -> Fut + Clone + Send + 'static,
+    F: Fn(XhttpStream, std::net::SocketAddr) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
@@ -312,9 +318,10 @@ where
             Err(_) => break,
         };
         let hub = hub.clone();
+        let trusted = trusted.clone();
         let serve = serve.clone();
         tokio::spawn(async move {
-            dispatch(req, respond, hub, serve, dbg).await;
+            dispatch(req, respond, hub, trusted, remote, serve, dbg).await;
         });
     }
     Ok(())
@@ -324,10 +331,12 @@ async fn dispatch<F, Fut>(
     req: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
     hub: std::sync::Arc<crate::xhttp::XhttpHub>,
+    trusted: std::sync::Arc<Vec<String>>,
+    remote: std::net::SocketAddr,
     serve: F,
     dbg: bool,
 ) where
-    F: Fn(XhttpStream) -> Fut + Send + 'static,
+    F: Fn(XhttpStream, std::net::SocketAddr) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let method = req.method().clone();
@@ -343,6 +352,8 @@ async fn dispatch<F, Fut>(
     if dbg {
         eprintln!("H2DBG server {method} {target}");
     }
+    // 官方 splithttp/hub.go 对每个 h2 stream 的请求头都做一次来源改写。
+    let peer = crate::xhttp::xff_from_header_map(&headers, &trusted, remote);
 
     let reply = |status: u16| {
         http::Response::builder()
@@ -439,7 +450,7 @@ async fn dispatch<F, Fut>(
             let _ = send.send_data(Bytes::new(), true);
         });
         let stream = XhttpStream::from_parts(Some(down_tx), up_rx, None);
-        tokio::spawn(serve(stream));
+        tokio::spawn(serve(stream, peer));
         return;
     }
 
