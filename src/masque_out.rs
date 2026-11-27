@@ -464,6 +464,7 @@ impl Tunnel {
         let tx2 = tx.clone();
         let next_port = Arc::new(AtomicU16::new(0));
         let next_port3 = next_port.clone();
+        let alive3 = alive.clone();
         tokio::spawn(async move {
             loop {
                 let (mut real, _) = match l.accept().await {
@@ -477,6 +478,7 @@ impl Tunnel {
                 real.set_nodelay(true).ok();
                 let core = core2.clone();
                 let tx = tx2.clone();
+                let alive_for_conn = alive3.clone();
                 let next_port = next_port.clone();
                 tokio::spawn(async move {
                     let mut fam = [0u8; 1];
@@ -563,7 +565,7 @@ impl Tunnel {
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }
-                    pump(&core, &tx, h, &mut real).await;
+                    pump(&core, &tx, h, &mut real, &alive_for_conn).await;
                 });
             }
         });
@@ -585,6 +587,7 @@ async fn pump(
     tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     h: SocketHandle,
     real: &mut TcpStream,
+    alive: &Arc<AtomicBool>,
 ) {
     let mut pending: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 4096];
@@ -595,6 +598,11 @@ async fn pump(
     let mut sent_fin = false;
     let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3600);
     loop {
+        // 隧道已经没了（对端关流 / QUIC 连接结束）：这条连接不用再等 60s 兜底，
+        // 立刻收尾，让本地这一侧看到 EOF，而不是挂在半关状态上。
+        if !alive.load(Ordering::Relaxed) {
+            break;
+        }
         if !eof {
             match tokio::time::timeout(std::time::Duration::from_millis(5), real.read(&mut buf)).await {
                 Ok(Ok(0)) => {
