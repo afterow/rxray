@@ -157,13 +157,32 @@ fn h3_server_config_with_mtu(
 ) -> io::Result<quinn::ServerConfig> {
     let mut server_cfg = crate::http3::server_config(cert_path, key_path, &["h3"])?;
     let mut transport = TransportConfig::default();
-    transport.max_idle_timeout(Some(VarInt::from_u32(30_000).into()));
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
     if let Some(m) = initial_mtu {
         transport.initial_mtu(m);
     }
-    let cc = crate::http3::masque_quic_plan(quic).cc;
+    // 官方 `hub.go:96-113`：入站 h3 的 quic.Config 与出站同源（同一份 quicParams）——
+    // 空闲超时、保活周期、收发窗口、最大入站流都要落到 quinn 上，否则就是「配置期通过、运行期缺省」。
+    let plan = crate::http3::masque_quic_plan(quic);
+    transport.max_idle_timeout(plan.idle_timeout.and_then(|t| t.try_into().ok()));
+    if let Some(Some(ka)) = plan.keep_alive {
+        transport.keep_alive_interval(Some(ka));
+    }
+    if let Some(n) = plan.stream_window {
+        if let Ok(v) = VarInt::try_from(n) {
+            transport.stream_receive_window(v);
+        }
+    }
+    if let Some(n) = plan.conn_window {
+        if let Ok(v) = VarInt::try_from(n) {
+            transport.receive_window(v);
+        }
+    }
+    // 官方 hub 传给 quic-go 的是 `quicParams.MaxIncomingStreams`（0 → quic-go 缺省 100）。
+    let max_in = crate::quic_params::max_incoming_streams(quic, 100).min(u32::MAX as u64) as u32;
+    transport.max_concurrent_bidi_streams(max_in.into());
+    let cc = plan.cc;
     if let Some(cc) = cc {
         transport.congestion_controller_factory(cc.factory());
         crate::log_line(

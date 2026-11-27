@@ -198,7 +198,13 @@ pub(crate) fn masque_client_config(
     // 官方 h3：`MaxIdleTimeout` 缺省 30s，`KeepAlivePeriod` 取 quicParams / 客户端缺省。
     let plan = masque_quic_plan(quic);
     transport.max_idle_timeout(plan.idle_timeout.and_then(|t| t.try_into().ok()));
-    if let Some(p) = keep_alive.filter(|p| !p.is_zero()) {
+    // 官方 `dialer.go:74-79`：`quicParams.keepAlivePeriod` 优先；为 0 时才回落到
+    // `masqueSettings` 的 `hKeepAlivePeriod`（0 → quic-go H3 缺省 10s，负数 → 关闭）。
+    let ka = match plan.keep_alive {
+        Some(v) => v,
+        None => keep_alive.filter(|p| !p.is_zero()),
+    };
+    if let Some(p) = ka {
         transport.keep_alive_interval(Some(p));
     }
     if let Some(n) = plan.stream_window {
@@ -238,6 +244,10 @@ pub(crate) struct MasqueQuicPlan {
     pub stream_window: Option<u64>,
     pub conn_window: Option<u64>,
     pub no_mtu_discovery: bool,
+    /// `quicParams.keepAlivePeriod`：`>0` → 该周期，`<0` → 显式关闭，`None` → 未配置（调用方回落）。
+    pub keep_alive: Option<Option<std::time::Duration>>,
+    /// `quicParams.maxIncomingStreams`：官方服务端缺省 100（quic-go），客户端强制 -1（不限）。
+    pub max_incoming: Option<u64>,
     /// `finalmask.quicParams.congestion` 的运行期落地（reno/bbr/brutal）。
     pub cc: Option<crate::quic_cc::CcPlan>,
 }
@@ -251,6 +261,8 @@ pub(crate) fn masque_quic_plan(quic: Option<&crate::config::QuicParams>) -> Masq
             stream_window: None,
             conn_window: None,
             no_mtu_discovery: false,
+            keep_alive: None,
+            max_incoming: None,
             // 不配 quicParams 时保持 quinn 默认（new_reno，等价 quic-go 缺省 cubic 档）。
             cc: None,
         };
@@ -268,6 +280,13 @@ pub(crate) fn masque_quic_plan(quic: Option<&crate::config::QuicParams>) -> Masq
         stream_window: pick(q.max_stream_receive_window, q.init_stream_receive_window),
         conn_window: pick(q.max_conn_receive_window, q.init_conn_receive_window),
         no_mtu_discovery: q.disable_path_mtu_discovery.unwrap_or(false),
+        // 官方 `dialer.go:74-79` / `hub.go:109`：两端都读这个字段；0 表示「没配」。
+        keep_alive: match q.keep_alive_period.unwrap_or(0) {
+            0 => None,
+            v if v > 0 => Some(Some(std::time::Duration::from_secs(v as u64))),
+            _ => Some(None),
+        },
+        max_incoming: q.max_incoming_streams.filter(|v| *v >= 8).map(|v| v as u64),
         // 只有显式写了 congestion 才切控制器；空值保持 quinn 缺省（等价 quic-go 的 cubic）。
         cc: match q.congestion.as_deref().map(|v| v.trim().to_ascii_lowercase()) {
             Some(v) if !v.is_empty() => crate::quic_cc::plan(Some(q)).ok(),
@@ -1003,5 +1022,31 @@ mod masque_quic_tests {
         b.max_idle_timeout = Some(-1);
         b.keep_alive_period = Some(-1);
         assert!(masque_quic_plan(Some(&b)).stream_window.is_none());
+    }
+
+    #[test]
+    fn masque_quic_plan_keepalive_and_max_incoming() {
+        // 官方 `dialer.go:74-79`：`keepAlivePeriod` 0 = 没配（回落 xmux/10s），正数 = 该周期，负数 = 关闭。
+        let p = masque_quic_plan(None);
+        assert_eq!(p.keep_alive, None, "未配置时交给调用方回落");
+        assert_eq!(p.max_incoming, None);
+
+        let mut a = q();
+        a.keep_alive_period = Some(0);
+        assert_eq!(masque_quic_plan(Some(&a)).keep_alive, None);
+        a.keep_alive_period = Some(7);
+        assert_eq!(
+            masque_quic_plan(Some(&a)).keep_alive,
+            Some(Some(std::time::Duration::from_secs(7)))
+        );
+        a.keep_alive_period = Some(-1);
+        assert_eq!(masque_quic_plan(Some(&a)).keep_alive, Some(None), "负数显式关闭");
+
+        // `maxIncomingStreams` 与 hysteria 同口径：< 8 视为没配（官方 quic-go 缺省 100）。
+        let mut b = q();
+        b.max_incoming_streams = Some(4);
+        assert_eq!(masque_quic_plan(Some(&b)).max_incoming, None);
+        b.max_incoming_streams = Some(512);
+        assert_eq!(masque_quic_plan(Some(&b)).max_incoming, Some(512));
     }
 }
