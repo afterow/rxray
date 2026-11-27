@@ -3089,7 +3089,33 @@ async fn handle_udp_direct(
     }
 }
 
+/// 配置期官方接受 `decryption` 为 `mlkem768x25519plus.` 串，但 rxray 没有这套数据面。
+/// 加载期保持与官方一致（`-test` 仍报 OK），真正 `run` 时明确拒绝，避免静默握手失败。
+fn vless_encryption_unimplemented(cfg: &Config) -> Option<String> {
+    for i in &cfg.inbounds {
+        if i.protocol != "vless" {
+            continue;
+        }
+        let dec = i
+            .settings
+            .as_ref()
+            .and_then(|s| s.decryption.clone())
+            .unwrap_or_default();
+        if dec != "none" && crate::confpb::parse_mlkem(&dec, true).is_some() {
+            return Some(format!(
+                "vless 入站 {} 的 decryption 是 VLESS Encryption 串，rxray 尚未实现该数据面；\
+请改用 \"decryption\":\"none\"",
+                i.tag.clone().unwrap_or_default()
+            ));
+        }
+    }
+    None
+}
+
 async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), String> {
+    if let Some(e) = vless_encryption_unimplemented(&cfg) {
+        return Err(e);
+    }
     stats::configure(&cfg);
     // `/debug/vars` (v2rayN's traffic display) is served for both client and
     // server configs, so start it before any branch below.
@@ -8440,6 +8466,31 @@ mod fallback_validate_tests {
             assert_eq!(e, "VLESS fallbacks: please fill in a valid value for every \"dest\"");
         }
         assert!(validate_fallbacks(&[fb("localhost:39502", 0, None)]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod vless_enc_guard_tests {
+    use super::*;
+
+    fn cfg(dec: Option<&str>) -> Config {
+        let d = dec.map(|v| format!(r#","decryption":"{v}""#)).unwrap_or_default();
+        let json = format!(
+            "{{\"inbounds\":[{{\"protocol\":\"vless\",\"tag\":\"s\",\"settings\":{{\"clients\":[]{d}}}}}],\"outbounds\":[{{\"protocol\":\"freedom\"}}]}}"
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn guard_only_trips_for_mlkem_string() {
+        assert!(vless_encryption_unimplemented(&cfg(Some("none"))).is_none());
+        assert!(vless_encryption_unimplemented(&cfg(None)).is_none());
+        let e = vless_encryption_unimplemented(&cfg(Some(
+            "mlkem768x25519plus.native.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )))
+        .unwrap();
+        assert!(e.contains("vless 入站 s"), "{e}");
+        assert!(e.contains("尚未实现该数据面"), "{e}");
     }
 }
 
