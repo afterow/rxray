@@ -588,23 +588,41 @@ async fn pump(
 ) {
     let mut pending: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 4096];
+    // 本机这一侧半关（读到 EOF）不能直接结束：要先把手里的数据推完，再给隧道发 FIN，
+    // 之后继续只读隧道方向，直到对端也关。否则「客户端 shutdown(SHUT_WR)」永远不会
+    // 变成真实目标的 EOF（HTTP/1.0、部分 RPC 依赖它，见 KNOWN-DIFF #56）。
+    let mut eof = false;
+    let mut sent_fin = false;
+    let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3600);
     loop {
-        match tokio::time::timeout(std::time::Duration::from_millis(5), real.read(&mut buf)).await {
-            Ok(Ok(0)) => break,
-            Ok(Ok(n)) => pending.extend_from_slice(&buf[..n]),
-            Ok(Err(_)) => break,
-            Err(_) => {}
+        if !eof {
+            match tokio::time::timeout(std::time::Duration::from_millis(5), real.read(&mut buf)).await {
+                Ok(Ok(0)) => {
+                    eof = true;
+                    deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+                }
+                Ok(Ok(n)) => pending.extend_from_slice(&buf[..n]),
+                Ok(Err(_)) => break,
+                Err(_) => {}
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        let (out, closed, tx_pkts) = {
+        let (out, closed, st, tx_pkts) = {
             let mut c = core.lock().unwrap();
             c.poll();
             if !pending.is_empty() {
                 let n = c.send(h, &pending);
                 pending.drain(..n);
             }
+            if eof && !sent_fin && pending.is_empty() {
+                c.close(h);
+                sent_fin = true;
+            }
             let mut out = Vec::new();
             c.recv(h, 8192, &mut out);
-            (out, matches!(c.state(h), tcp::State::Closed), c.drain_tx())
+            let st = c.state(h);
+            (out, matches!(st, tcp::State::Closed | tcp::State::TimeWait), st, c.drain_tx())
         };
         for p in tx_pkts {
             let _ = tx.send(p);
@@ -612,7 +630,13 @@ async fn pump(
         if !out.is_empty() && real.write_all(&out).await.is_err() {
             break;
         }
-        if closed && pending.is_empty() {
+        // 半关之后对端也关了（FIN-WAIT-2 / TIME-WAIT）：本侧数据已写回，可以收尾。
+        let half_done = sent_fin && matches!(st, tcp::State::Closing | tcp::State::LastAck);
+        if (closed || half_done) && pending.is_empty() {
+            break;
+        }
+        // 半关后对端一直不收尾时兜底退出，别把任务挂在隧道里。
+        if eof && sent_fin && out.is_empty() && tokio::time::Instant::now() > deadline {
             break;
         }
     }

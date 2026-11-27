@@ -330,7 +330,9 @@ impl Core {
                 continue;
             }
             let s = self.sockets.get_mut::<tcp::Socket>(*h);
-            if s.state() != tcp::State::Established {
+            // CloseWait 也要收：客户端把「数据 + FIN」几乎同时发完时，握手完成后的状态
+            // 已经是 CloseWait，只认 Established 会把这条连接永久跳过。
+            if !matches!(s.state(), tcp::State::Established | tcp::State::CloseWait) {
                 continue;
             }
             let (Some(local), Some(_remote)) = (s.local_endpoint(), s.remote_endpoint()) else {
@@ -348,6 +350,23 @@ impl Core {
             out.push((*port, *h, dst));
         }
         out
+    }
+
+    /// 隧道这一侧已经发出 FIN（CloseWait / Closing / LastAck / Closed）。
+    fn peer_half_closed(&self, h: SocketHandle) -> bool {
+        matches!(
+            self.sockets.get::<tcp::Socket>(h).state(),
+            tcp::State::CloseWait | tcp::State::Closing | tcp::State::LastAck | tcp::State::Closed
+        )
+    }
+
+    /// 隧道侧已 FIN 且栈里没有待搬给目标的数据。
+    fn peer_half_closed_and_drained(&self, h: SocketHandle) -> bool {
+        self.peer_half_closed(h) && !self.sockets.get::<tcp::Socket>(h).can_recv()
+    }
+
+    fn close_socket(&mut self, h: SocketHandle) {
+        self.sockets.get_mut::<tcp::Socket>(h).close();
     }
 
     fn recv_from_client(&mut self, h: SocketHandle, max: usize) -> Option<Vec<u8>> {
@@ -378,9 +397,13 @@ async fn splice_flow(
     h: SocketHandle,
     dst: std::net::SocketAddr,
 ) -> std::io::Result<()> {
+    if std::env::var_os("RXRAY_MASQUE_DEBUG").is_some() {
+        eprintln!("rxray: masque tcp flow start -> {dst}");
+    }
     let mut real = tokio::net::TcpStream::connect(dst).await?;
     let (mut r, mut w) = real.split();
     let mut back_buf = vec![0u8; 4096];
+    let mut sent_fin = false;
 
     loop {
         // 客户端 → 真实目标
@@ -398,9 +421,19 @@ async fn splice_flow(
                 None => break,
             }
         }
+        // 客户端半关后把 FIN 也交给真实目标，否则「读到 EOF 才回包」的协议永远等不到。
+        // 必须等栈里的数据都搬完再 shutdown，否则目标先看到 EOF、数据却还没到。
+        if !sent_fin && core.lock().unwrap().peer_half_closed_and_drained(h) {
+            let _ = w.shutdown().await;
+            sent_fin = true;
+        }
         // 真实目标 → 客户端
         match tokio::time::timeout(std::time::Duration::from_millis(20), r.read(&mut back_buf)).await {
-            Ok(Ok(0)) => break,
+            Ok(Ok(0)) => {
+                // 真实目标也关了：把 FIN 发给隧道这一侧，再收尾。
+                let _ = w.shutdown().await;
+                break;
+            }
             Ok(Ok(n)) => {
                 let mut off = 0;
                 while off < n {
@@ -425,6 +458,11 @@ async fn splice_flow(
     }
     let mut c = core.lock().unwrap();
     c.flowing.remove(&port);
+    // 客户端已经半关过（CloseWait/LastAck）：这条连接不会再有新请求，该给隧道侧发 FIN，
+    // 否则 take_ready_flows 会把它当成「待搬运」反复重新拨目标。
+    if c.peer_half_closed(h) {
+        c.close_socket(h);
+    }
     // 不主动关隧道侧的 TCP：目标先关连接时，客户端可能还在这个连接上发下一个请求
     // （HTTP/1.0 目标也是这种情形）。保留 socket 让下一次 take_ready_flows 重新拨目标即可；
     // 只有客户端自己关了连接，socket 才会走到 Closed，由 gc_closed 回收。
