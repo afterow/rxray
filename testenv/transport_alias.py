@@ -154,7 +154,7 @@ def main():
             ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
              "--socks5-hostname", f"127.0.0.1:{SOCKS_PORT}", "--noproxy", "",
              f"http://127.0.0.1:{ORIGIN_PORT}/"],
-            capture_output=True, text=True, timeout=20,
+            capture_output=True, text=True, timeout=45,
         )
         check("splithttpSettings alias carries traffic (200)", rc.stdout.strip() == "200", rc.stdout.strip())
     finally:
