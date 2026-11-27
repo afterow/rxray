@@ -101,6 +101,8 @@ struct Core {
     /// 连接级 NAT 表（按客户端 4 元组分配合成端口）
     nat: Arc<Mutex<NatTable>>,
     next_synth: u16,
+    /// 接口的 v6 地址：v6 目标要先把目的地址改写成它才能被 smoltcp 接住（v6 没有 AnyIP）。
+    local6: Option<smoltcp::wire::Ipv6Address>,
 }
 
 /// 连接级 NAT：客户端每条 TCP 连接（源端口不同）都换成一个独立的合成端口，
@@ -141,7 +143,7 @@ impl NetStack {
 
 /// 起一条栈：`reply` 收到的是要回给客户端的完整 IP 包。
 pub fn start(
-    local_ip: Ipv4Address,
+    local_ip: Option<Ipv4Address>,
     local_ip6: Option<smoltcp::wire::Ipv6Address>,
     reply: mpsc::UnboundedSender<Vec<u8>>,
 ) -> NetStack {
@@ -193,7 +195,7 @@ pub fn start(
 
 impl Core {
     fn new(
-        local_ip: Ipv4Address,
+        local_ip: Option<Ipv4Address>,
         local_ip6: Option<smoltcp::wire::Ipv6Address>,
         nat: Arc<Mutex<NatTable>>,
     ) -> Self {
@@ -202,7 +204,9 @@ impl Core {
         let mut dev = Dev { rx: VecDeque::new(), tx: VecDeque::new(), mtu: MTU };
         let mut iface = Interface::new(cfg, &mut dev, Instant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
-            addrs.push(IpCidr::new(IpAddress::Ipv4(local_ip), 24)).unwrap();
+            if let Some(v4) = local_ip {
+                addrs.push(IpCidr::new(IpAddress::Ipv4(v4), 24)).unwrap();
+            }
             if let Some(v6) = local_ip6 {
                 addrs.push(IpCidr::new(IpAddress::Ipv6(v6), 64)).unwrap();
             }
@@ -210,7 +214,9 @@ impl Core {
         // 透明代理的关键：接住任意目标地址的包。
         // smoltcp 的 AnyIP 还要求「目标地址能被路由到本机」，所以再挂一条默认路由指向自己。
         iface.set_any_ip(true);
-        let _ = iface.routes_mut().add_default_ipv4_route(local_ip);
+        if let Some(v4) = local_ip {
+            let _ = iface.routes_mut().add_default_ipv4_route(v4);
+        }
         if let Some(v6) = local_ip6 {
             let _ = iface.routes_mut().add_default_ipv6_route(v6);
         }
@@ -222,6 +228,7 @@ impl Core {
             flowing: HashMap::new(),
             nat,
             next_synth: 20000,
+            local6: local_ip6,
         }
     }
 
@@ -283,6 +290,14 @@ impl Core {
         };
 
         rewrite_dport(pkt, synth);
+        if pkt[0] >> 4 == 6 {
+            if let Some(v6) = self.local6 {
+                if pkt[24..40] != v6.0 {
+                    pkt[24..40].copy_from_slice(&v6.0);
+                    fix_tcp_checksum(pkt);
+                }
+            }
+        }
         self.ensure_port(synth);
         true
     }
@@ -567,6 +582,13 @@ fn to_std_ip(ip: IpAddress) -> std::net::IpAddr {
 
 /// 造一个 v6 裸 SYN：fd00::2:40000 → ::1:39752。
 #[cfg(test)]
+fn v6_syn_to(dst: [u8; 16]) -> Vec<u8> {
+    let mut p = v6_syn();
+    p[24..40].copy_from_slice(&dst);
+    p
+}
+
+#[cfg(test)]
 fn v6_syn() -> Vec<u8> {
     let mut p = vec![0u8; 60];
     p[0] = 0x60;
@@ -599,7 +621,7 @@ mod tests {
             origin: HashMap::new(),
             forward: HashMap::new(),
         }));
-        let mut c = Core::new(Ipv4Address::new(10, 0, 0, 1), None, nat.clone());
+        let mut c = Core::new(Some(Ipv4Address::new(10, 0, 0, 1)), None, nat.clone());
         let mut syn = official_syn();
         assert!(c.prepare(&mut syn), "SYN 应被接受");
         c.dev.rx.push_back(syn);
@@ -622,6 +644,31 @@ mod tests {
         assert_eq!(inet_csum(&buf), 0, "TCP 校验和应当有效");
     }
 
+    /// v6-only 地址池 + 任意 v6 目标：smoltcp 的 AnyIP 只管 v4，所以进栈前必须把目的地址
+    /// 改写成接口自己的 v6 地址，出栈再由 NAT 改回真实目标。
+    #[test]
+    fn v6_only_pool_accepts_arbitrary_v6_target() {
+        let nat = Arc::new(Mutex::new(NatTable {
+            dst: HashMap::new(),
+            origin: HashMap::new(),
+            forward: HashMap::new(),
+        }));
+        let local6 = smoltcp::wire::Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let mut c = Core::new(None, Some(local6), nat.clone());
+        let target: [u8; 16] = [0x26, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let mut syn = v6_syn_to(target);
+        assert!(c.prepare(&mut syn), "v6 SYN 应被接受");
+        assert_eq!(&syn[24..40], &local6.0, "进栈前目的地址应改写成接口 v6 地址");
+        c.dev.rx.push_back(syn);
+        c.poll();
+        let mut out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
+        assert!(!out.is_empty(), "应当回 SYN-ACK");
+        let st = &mut out[0];
+        rewrite_source(st, &nat);
+        assert_eq!(&st[8..24], &target, "回包源地址应改回客户端想连的 v6 目标");
+        assert_eq!(u16::from_be_bytes([st[40], st[41]]), 39752);
+    }
+
     /// IPv6 目标：v6 的 Next Header 在 6 号字节（v4 的协议号在 9 号字节），
     /// 伪首部是 40 字节 + 32 位长度，源地址改写取 8..24。
     #[test]
@@ -632,7 +679,7 @@ mod tests {
             forward: HashMap::new(),
         }));
         let v6 = smoltcp::wire::Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
-        let mut c = Core::new(Ipv4Address::new(10, 0, 0, 1), Some(v6), nat.clone());
+        let mut c = Core::new(Some(Ipv4Address::new(10, 0, 0, 1)), Some(v6), nat.clone());
         let mut syn = v6_syn();
         assert!(c.prepare(&mut syn), "v6 SYN 应被接受");
         c.dev.rx.push_back(syn);
@@ -665,7 +712,7 @@ mod tests {
             origin: HashMap::new(),
             forward: HashMap::new(),
         }));
-        let mut c = Core::new(Ipv4Address::new(10, 0, 0, 1), None, nat.clone());
+        let mut c = Core::new(Some(Ipv4Address::new(10, 0, 0, 1)), None, nat.clone());
         for sport in [40000u16, 40001] {
             let mut pkt = official_syn();
             pkt[20..22].copy_from_slice(&sport.to_be_bytes());

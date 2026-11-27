@@ -578,10 +578,20 @@ pub async fn run_tunnel(
 
     // TCP 走 smoltcp 用户态栈（AnyIP 透明代理）；回包同样作为原始 IP 包交给传输层。
     let (net_tx, mut net_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let stack = pool.server_ipv4().map(|ip| {
+    // 双栈：v4 / v6 任一侧有地址就能起栈（官方 gVisor 也允许只配 `fd00::1/64` 这种 v6-only 池）。
+    let stack = {
+        let v4 = pool.server_ipv4();
         let ip6 = pool.server_ipv6().map(|v| smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v)));
-        crate::masque_netstack::start(smoltcp::wire::Ipv4Address::from(std::net::Ipv4Addr::from(ip)), ip6, net_tx)
-    });
+        if v4.is_none() && ip6.is_none() {
+            None
+        } else {
+            Some(crate::masque_netstack::start(
+                v4.map(|ip| smoltcp::wire::Ipv4Address::from(std::net::Ipv4Addr::from(ip))),
+                ip6,
+                net_tx,
+            ))
+        }
+    };
     {
         let ips = ch.ips_out.clone();
         let spoof_stack = stack.clone();
@@ -626,7 +636,7 @@ pub async fn run_tunnel(
                 if tcp {
                     match stack.as_ref() {
                         Some(s) => s.push(pkt),
-                        None => eprintln!("rxray: masque tcp: 未配置 IPv4 地址池，丢弃"),
+                        None => eprintln!("rxray: masque tcp: 入站未配置可用地址池，丢弃"),
                     }
                 } else {
                     let ips = ch.ips_out.clone();
