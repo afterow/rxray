@@ -1602,7 +1602,7 @@ mod masque_finalmask_tests {
     #[test]
     fn masque_stream_finalmask_udp_layers() {
         // 官方 `masque` 的 streamSettings 也吃 `finalmask.udp`：出站/入站各建一条链，
-        // 真正包 QUIC socket 的动作在 dial_h3 / endpoint_with_layers 里。
+        // 真正包 QUIC socket 的动作在 dial_h3 / endpoint_with_masks 里。
         let st: StreamSettings = serde_json::from_str(
             r#"{"network":"masque","security":"tls","finalmask":{"udp":[{"type":"salamander","settings":{"password":"psk"}}]}}"#,
         )

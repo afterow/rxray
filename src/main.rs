@@ -3717,8 +3717,23 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                         .map_err(|e| format!("masque h3 listen {listen}: {e}"))?;
                     println!("rxray: masque inbound listening on {listen} (h3 CONNECT-IP / QUIC)");
                     let quic_h3 = inb.stream_settings.as_ref().and_then(|s| s.quic_params.clone());
+                    // 官方 `hub.go` 的 `finalmask.filter` 包的是 `ListenPacket`，h3（QUIC）同样生效；
+                    // 早先这里只给 h2 的 TCP 监听挂了 filter，h3 上「配置期通过、运行期不生效」。
+                    let filter_h3 = maskfilter::from_inbound(inb, false)
+                        .map_err(|e| format!("infra/conf: {e}"))?
+                        .map(std::sync::Arc::new);
                     tasks.push(tokio::spawn(async move {
-                        if let Err(e) = masque_h3::serve(addr, &cert_h3, &key_h3, settings_h3, pool_h3, quic_h3.as_ref()).await {
+                        if let Err(e) = masque_h3::serve(
+                            addr,
+                            &cert_h3,
+                            &key_h3,
+                            settings_h3,
+                            pool_h3,
+                            quic_h3.as_ref(),
+                            filter_h3,
+                        )
+                        .await
+                        {
                             eprintln!("rxray: masque/h3: {e}");
                         }
                     }));
