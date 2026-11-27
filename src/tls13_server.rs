@@ -98,6 +98,9 @@ pub struct RealityServerParams {
     pub grpc: Option<String>,
     /// `streamSettings.finalmask.tcp` 的整条链（配置第一项在最外层）。
     pub tcp_masks: Vec<InMaskStep>,
+    /// `sockopt.trustedXForwardedFor`：ws / httpupgrade / splithttp 入站握手时用它判定是否
+    /// 采信 `X-Forwarded-For`（官方 `common/protocol/http.ApplyTrustedXForwardedFor`）。
+    pub trusted_xff: Vec<String>,
     /// `tlsSettings.alpn`: server-side preference list. The negotiated protocol is
     /// the first entry here that the client also offered, which is also what
     /// fallback `alpn` rules are matched against.
@@ -955,6 +958,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
+            trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         };
         let pubk = h.x25519_share.expect("share");
@@ -977,6 +981,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
+            trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         };
         assert!(try_reality_auth(&h, &strict, h.x25519_share.expect("share")).is_none(), "wrong static key must fail");
@@ -997,6 +1002,7 @@ mod tests {
             xhttp_h2: false,
             grpc: None,
             alpn: vec![],
+            trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         };
         assert!(try_reality_auth(&h, &wrong_sid, h.x25519_share.expect("share")).is_none());
