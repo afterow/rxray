@@ -168,6 +168,9 @@ pub struct Inbound {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct InSettings {
+    /// VLESS 入站的 `settings.flow`（官方只认 `""` 与 `xtls-rprx-vision`）。
+    #[serde(default)]
+    pub flow: Option<String>,
     /// VLESS 入站的 `settings.decryption`（官方要求 `none`，或 `mlkem768x25519plus.` 串）。
     #[serde(default)]
     pub decryption: Option<String>,

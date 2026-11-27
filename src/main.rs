@@ -2121,7 +2121,21 @@ infra/conf: unsupported address and port strategy: {v}",
 infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}"
                 )
             };
+            if let Some(f) = st.flow.as_deref().filter(|f| !f.is_empty()) {
+                if f != "xtls-rprx-vision" {
+                    return Err(handler_err(&format!(
+                        "VLESS \"settings.flow\" doesn't support \"{f}\" in this version"
+                    )));
+                }
+            }
             for u in st.users.iter().chain(st.clients.iter()) {
+                if u.flow.is_empty() || u.flow == "xtls-rprx-vision" {
+                } else {
+                    return Err(handler_err(&format!(
+                        "VLESS users: \"flow\" doesn't support \"{}\" in this version",
+                        u.flow
+                    )));
+                }
                 if u.encryption.as_deref().unwrap_or("").is_empty() {
                     continue;
                 }
@@ -2149,6 +2163,41 @@ infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}
 infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}"
                 )
             })?;
+        }
+        // shadowsocks 入站：官方 `inboundConfigurationWithPassword` 先校验口令非空，再校验
+        // `method`（`unknown cipher method: <method>`）。
+        if i.protocol == "shadowsocks" {
+            let tag = i.tag.clone().unwrap_or_default();
+            let st = i.settings.clone().unwrap_or_default();
+            let handler_err = |e: &str| {
+                format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol shadowsocks > infra/conf: {e}"
+                )
+            };
+            // 多用户形态（SS2022）：rxray 只认 `clients[].password` 作为 PSK，逐个校验非空；
+            // 单密码形态再校验 `method`。
+            let user_form = !st.clients.is_empty() || !st.users.is_empty();
+            let pass_list: Vec<String> = if !st.clients.is_empty() {
+                st.clients.iter().filter_map(|u| u.password.clone()).collect()
+            } else if !st.users.is_empty() {
+                st.users.iter().filter_map(|u| u.password.clone()).collect()
+            } else {
+                vec![st.password.clone().unwrap_or_default()]
+            };
+            for pass in &pass_list {
+                if pass.is_empty() {
+                    return Err(handler_err("Shadowsocks password is not specified."));
+                }
+            }
+            if !user_form {
+                let method = st.method.clone().unwrap_or_default();
+                if crate::ss2022::Method::parse(&method).is_none()
+                    && crate::shadowsocks::Method::parse(&method).is_none()
+                {
+                    return Err(handler_err(&format!("unknown cipher method: {method}")));
+                }
+            }
         }
         // `protocol: hysteria`（官方 `proxy/hysteria`）：Build 期先校验 version，再校验
         // `hysteriaSettings`；错误链与官方 `-test` 逐字一致。
