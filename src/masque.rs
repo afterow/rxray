@@ -718,6 +718,9 @@ pub struct MasqueClientSettings {
     /// 官方 `streamSettings.finalmask` 的 **udp** 链：masque 的 QUIC socket 也要过这层
     /// （`transport/internet/masque/dialer.go` 里 `FinalMask.DialUDP`）。
     pub udp_layers: Vec<crate::finalmask_udp::UdpLayer>,
+    /// **tcp** 链（h2 分支）：官方 `FinalMask.DialTCP` 包住 h2 的 TCP 连接，
+    /// TLS 握手与 HTTP/2 帧都走包好之后的流。
+    pub tcp_masks: Vec<crate::config::MaskEntry>,
 }
 
 /// 官方 path 模板只允许 `{target}` / `{ipproto}` 两个变量，其余花括号直接报错。
@@ -860,6 +863,8 @@ impl MasqueClientSettings {
                 .map(|fm| crate::finalmask_udp::layers_from_chain(&fm.udp))
                 .transpose()?
                 .unwrap_or_default();
+            // 官方 `masque/dialer.go`：`FinalMask.DialTCP` —— h2 分支的 TCP 连接同样过链。
+            out.tcp_masks = st.finalmask.as_ref().map(|fm| fm.tcp.clone()).unwrap_or_default();
         }
         Ok(out)
     }
@@ -1613,12 +1618,14 @@ mod masque_finalmask_tests {
         let cli2 = MasqueClientSettings::from_out(&out_settings, Some(&st2)).unwrap();
         assert!(cli2.udp_layers.is_empty());
 
-        // TCP 链不进 udp 槽位（masque 的 h3 只认 udp 链）。
+        // TCP 链不进 udp 槽位（masque 的 h3 只认 udp 链），但要进 tcp_masks（h2 用）。
         let st3: StreamSettings = serde_json::from_str(
-            r#"{"network":"masque","security":"tls","finalmask":{"tcp":[{"type":"noise"}]}}"#,
+            r#"{"network":"masque","security":"tls","finalmask":{"tcp":[{"type":"fragment"}]}}"#,
         )
         .unwrap();
         let cli3 = MasqueClientSettings::from_out(&out_settings, Some(&st3)).unwrap();
         assert!(cli3.udp_layers.is_empty());
+        assert_eq!(cli3.tcp_masks.len(), 1);
+        assert_eq!(cli3.tcp_masks[0].kind, "fragment");
     }
 }

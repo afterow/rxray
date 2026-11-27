@@ -985,10 +985,14 @@ mod tests {
         let second = c.take_ready_flows();
         assert!(second.is_empty(), "已在上限时不取新连接，实际 {second:?}");
         assert_eq!(c.flowing.len(), 1);
-        // 第二条连接的 socket 仍在栈里（Established），只是没被取走。
-        let h = *c.ports.get(&synths[1]).expect("第二条 socket 应保留");
+        // `ports` 是 HashMap，`take_ready_flows` 取到哪一条不确定（早先这里写死了
+        // `synths[1]`，于是 1/5 的概率翻车）。按「实际取走哪条」推剩下的那条。
+        let taken = first[0].0;
+        let left = if taken == synths[0] { synths[1] } else { synths[0] };
+        // 剩下的那条 socket 仍在栈里（Established），只是没被取走。
+        let h = *c.ports.get(&left).expect("未取走的 socket 应保留");
         assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::Established);
-        assert!(!c.flowing.contains_key(&synths[1]));
+        assert!(!c.flowing.contains_key(&left));
     }
 
 
