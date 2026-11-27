@@ -11,7 +11,10 @@ B. 入站 `sockopt.mark=1234`（容器无 `CAP_NET_ADMIN`）→ 监听照常起�
    的 socket 选项失败只记日志（非致命）——和 outbound 的 mark 口径一致，但和「listener 完全忽略选项」不同；
    判别靠 rxray 侧日志里出现 `sockopt mark 1234`（官方 Info 级默认不打，该断言只对本地二进制生效）；
 C. 入站 `acceptProxyProtocol=true`，客户端经「先说 PROXY v1 再转发」的旁路 → 通；
-D. 同 C 但服务端不开 acceptProxyProtocol → 必须失败（反证 C 不是白过）。
+D. 同 C 但服务端不开 acceptProxyProtocol → 必须失败（反证 C 不是白过）；
+E. 入站把 `applyInboundSocketOptions` 的其余 TCP 项全写一遍（keepalive idle/interval、
+   `tcpCongestion`（故意写成不存在的算法）、`tcpWindowClamp`、`tcpUserTimeout`、`tcpMaxSeg`）
+   → 监听照常、数据面通，说明这些失败都非致命；日志里能看到 `tcpCongestion` 那一行。
 `RXRAY_BIN=testenv/bin/xray` 可用官方二进制做同口径对照。
 """
 
@@ -39,6 +42,7 @@ SRV_C = 39703
 SHIM_C = 39704
 SRV_D = 39705
 SHIM_D = 39706
+SRV_E = 39707
 HOST = [a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
         if not a.startswith("127.")]
 HOST = HOST[0] if HOST else "127.0.0.1"
@@ -244,6 +248,21 @@ def main():
         print("== C. 入站 acceptProxyProtocol=true，客户端经 PROXY v1 旁路 ==")
         data, _ = start(SRV_C, {"acceptProxyProtocol": True}, 39712, SRV_C, shim_port=SHIM_C)
         check("[in-proxy] 吃掉 PROXY 头后数据面通", b"200 OK" in data, f"data={data[:120]!r}")
+
+        print("== E. 入站其余 TCP 项（含一个必然失败的 congestion 值） ==")
+        data, log = start(SRV_E, {
+            "tcpKeepAliveIdle": 30,
+            "tcpKeepAliveInterval": 10,
+            "tcpCongestion": "rxray-no-such-cong",
+            "tcpWindowClamp": 65535,
+            "tcpUserTimeout": 60000,
+            "tcpMaxSeg": 1400,
+        }, 39714, SRV_E)
+        check("[in-tcp-opts] 选项失败不影响监听与数据面", b"200 OK" in data, f"data={data[:120]!r}")
+        if "target/debug/rxray" in os.path.abspath(BIN):
+            text = open(log).read()
+            check("[in-tcp-opts] 日志里能看到 congestion 设置失败", "sockopt tcpCongestion rxray-no-such-cong" in text,
+                  f"log={text[-200:]!r}")
 
         print("== D. 同 C 但服务端不开 acceptProxyProtocol（应失败） ==")
         data, _ = start(SRV_D, {}, 39713, SRV_D, shim_port=SHIM_D)

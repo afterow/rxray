@@ -895,8 +895,12 @@ pub struct Sockopt {
     pub tcp_user_timeout: Option<u32>,
     #[serde(default, rename = "tcpMaxSeg")]
     pub tcp_max_seg: Option<u32>,
-    #[serde(default)]
-    pub tcpcongestion: Option<String>,
+    /// 官方 JSON 名是 `tcpCongestion`；Go 的 encoding/json 大小写不敏感，所以小写
+    /// `tcpcongestion` 官方也认，这里用 alias 同时收下。
+    #[serde(default, rename = "tcpCongestion", alias = "tcpcongestion", alias = "tcp_congestion")]
+    pub tcp_congestion: Option<String>,
+    #[serde(default, rename = "tcpWindowClamp", alias = "tcp_window_clamp")]
+    pub tcp_window_clamp: Option<u32>,
     #[serde(default)]
     pub mark: Option<u32>,
     #[serde(default)]
@@ -1240,5 +1244,22 @@ mod xmux_tests {
         assert!(parse(r#"{"hMaxRequestTimes": "abc"}"#).is_err());
         // 单端点字符串（"5"）在官方也解析失败
         assert!(parse(r#"{"hMaxRequestTimes": "5"}"#).is_err());
+    }
+
+    #[test]
+    fn sockopt_tcp_names_accept_official_and_lowercase() {
+        // 官方 JSON 名 `tcpCongestion` / `tcpWindowClamp`
+        let a: super::Sockopt = serde_json::from_str(
+            r#"{"tcpCongestion":"bbr","tcpWindowClamp":65535,"tcpUserTimeout":60000,"tcpMaxSeg":1400}"#,
+        )
+        .unwrap();
+        assert_eq!(a.tcp_congestion.as_deref(), Some("bbr"));
+        assert_eq!(a.tcp_window_clamp, Some(65535));
+        assert_eq!(a.tcp_user_timeout, Some(60000));
+        assert_eq!(a.tcp_max_seg, Some(1400));
+
+        // 小写写法官方同样认（Go json 大小写不敏感），rxray 用 alias 收下
+        let b: super::Sockopt = serde_json::from_str(r#"{"tcpcongestion":"cubic"}"#).unwrap();
+        assert_eq!(b.tcp_congestion.as_deref(), Some("cubic"));
     }
 }
