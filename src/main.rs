@@ -68,6 +68,7 @@ mod masque_fragment;
 mod masque_h2_server;
 mod masque_h3;
 mod peer_verify;
+mod raw_http_obfs;
 mod realm;
 mod quic_cc;
 mod quic_params;
@@ -113,6 +114,8 @@ enum Transport {
     Frag(Box<fragment_stream::FragStream<Transport>>),
     /// `finalmask.tcp.sudoku`：TCP 侧的 classic（上行）/ packed（下行）编解码。
     Sudoku(Box<sudoku_stream::SudokuStream<Transport>>),
+    /// RAW `tcpSettings.header.type=http`：客户端首包加 HTTP 请求头、服务端剥头。
+    Obfs(Box<raw_http_obfs::HttpObfsStream<Transport>>),
     /// `finalmask.tcp.xmc`：Minecraft 伪装握手 + configuration payload 通道。
     /// 握手在内层完成，这里持有的是桥接出来的明文 duplex。
     Xmc(tokio::io::DuplexStream),
@@ -132,6 +135,7 @@ impl AsyncRead for Transport {
             Transport::Hyst(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Frag(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Sudoku(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Obfs(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Xmc(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
@@ -151,6 +155,7 @@ impl AsyncWrite for Transport {
             Transport::Hyst(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Frag(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Sudoku(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Obfs(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Xmc(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
@@ -168,6 +173,7 @@ impl AsyncWrite for Transport {
             Transport::Hyst(s) => Pin::new(s).poll_flush(cx),
             Transport::Frag(s) => Pin::new(s).poll_flush(cx),
             Transport::Sudoku(s) => Pin::new(s).poll_flush(cx),
+            Transport::Obfs(s) => Pin::new(s).poll_flush(cx),
             Transport::Xmc(s) => Pin::new(s).poll_flush(cx),
         }
     }
@@ -185,6 +191,7 @@ impl AsyncWrite for Transport {
             Transport::Hyst(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Frag(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Sudoku(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Obfs(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Xmc(s) => Pin::new(s).poll_shutdown(cx),
         }
     }

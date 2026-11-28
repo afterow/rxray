@@ -41,6 +41,8 @@ pub enum InMaskStep {
     Xmc(std::sync::Arc<crate::xmc_stream::XmcConfig>),
     /// `header-custom`：建连后先按 clients/servers 序列读应答，之后才是明文。
     HeaderCustom(std::sync::Arc<crate::hdr_custom::HdrCustomCfg>),
+    /// RAW `tcpSettings.header.type=http`：读出并丢弃 HTTP 请求头（批次 259）。
+    Obfs,
 }
 
 /// 把 `finalmask.tcp` 链翻成「从内往外」的包装步骤（配置第一项在最外层）。
@@ -511,6 +513,11 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
                     .await
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("minecraft finalmask: {e}")))?;
                 Box::new(conn)
+            }
+            InMaskStep::Obfs => {
+                let mut ob = crate::raw_http_obfs::HttpObfsStream::new(stream, false);
+                ob.strip_head().await?;
+                Box::new(ob)
             }
             InMaskStep::HeaderCustom(cfg) => {
                 let mut ctx = crate::hdr_custom::Ctx::new();
