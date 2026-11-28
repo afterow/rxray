@@ -268,6 +268,84 @@ fn type_err_raw(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, St
 }
 
 
+
+/// `log` / `api` / `stats` / `policy.system` / `burstObservatory` 的解码期类型错误（批次 250）。
+pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let Some(root) = parse(raw) else {
+        return out;
+    };
+    if let Some(log) = field(&root, "log").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        for (k, gotype, expect) in [
+            ("access", "string", "string"),
+            ("error", "string", "string"),
+            ("maskAddress", "string", "string"),
+            ("dnsLog", "bool", "bool"),
+        ] {
+            if let Some(f) = field(log, k).filter(|f| !is_null(f)) {
+                if !kind_matches(raw, f, expect) {
+                    out.push(type_err_raw(raw, f, &format!("Config.log.{k}"), gotype));
+                }
+            }
+        }
+    }
+    if let Some(api) = field(&root, "api").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        if let Some(f) = field(api, "tag").filter(|f| !is_null(f)) {
+            if !matches!(f.kind, Kind::Leaf("string")) {
+                out.push(type_err_raw(raw, f, "Config.api.tag", "string"));
+            }
+        }
+        if let Some(f) = field(api, "services").filter(|f| !is_null(f)) {
+            match &f.kind {
+                Kind::Array(items) => {
+                    for (i, it) in items.iter().enumerate() {
+                        if is_null(it) || matches!(it.kind, Kind::Leaf("string")) {
+                            continue;
+                        }
+                        out.push((
+                            err_offset(it),
+                            format!(
+                                "json: cannot unmarshal {} into Config.api.services.{i} of type string",
+                                kind_name(&it.kind)
+                            ),
+                        ));
+                    }
+                }
+                _ => out.push(type_err_raw(raw, f, "Config.api.services", "[]string")),
+            }
+        }
+    }
+    if let Some(f) = field(&root, "stats").filter(|f| !is_null(f)) {
+        if !matches!(f.kind, Kind::Object(_)) {
+            out.push(type_err_raw(raw, f, "Config.stats", "conf.StatsConfig"));
+        }
+    }
+    if let Some(p) = field(&root, "policy").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        if let Some(f) = field(p, "system").filter(|f| !is_null(f)) {
+            if !matches!(f.kind, Kind::Object(_)) {
+                out.push(type_err_raw(raw, f, "Config.policy.system", "conf.SystemPolicy"));
+            }
+        }
+    }
+    if let Some(b) = field(&root, "burstObservatory").filter(|f| !is_null(f)) {
+        if !matches!(b.kind, Kind::Object(_)) {
+            out.push(type_err_raw(raw, b, "Config.burstObservatory", "conf.BurstObservatoryConfig"));
+        } else if let Kind::Object(bf) = &b.kind {
+            if let Some(f) = bf.iter().find(|f| f.key == "pingConfig").filter(|f| !is_null(&f.value)) {
+                if !matches!(f.value.kind, Kind::Object(_)) {
+                    out.push(type_err_raw(
+                        raw,
+                        &f.value,
+                        "Config.burstObservatory.pingConfig",
+                        "conf.HealthCheckSettings",
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// `dns` 顶层字段与 `routing.balancers` 的解码期错误（批次 249）。
 /// 返回 (pos, char_override, use_doc, msg)，交由 `Config::load` 统一取最小位置。
 pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, String)> {
@@ -2740,5 +2818,38 @@ mod dns_routing_tests {
             balancer_build_error(r#"{"routing":{"balancers":[{"selector":["a"]}]}}"#).unwrap(),
             "infra/conf: failed to build routing configuration > infra/conf: empty balancer tag"
         );
+    }
+}
+
+
+#[cfg(test)]
+mod misc_tests {
+    use super::*;
+
+    #[test]
+    fn log_and_api_types() {
+        let got = misc_decode_error(r#"{"log":{"access":5,"dnsLog":"x","maskAddress":5},"api":{"tag":5,"services":[5]}}"#);
+        let msgs: Vec<String> = got.iter().map(|(_, m)| m.clone()).collect();
+        assert!(msgs.iter().any(|m| m.contains("Config.log.access of type string")));
+        assert!(msgs.iter().any(|m| m.contains("Config.log.dnsLog of type bool")));
+        assert!(msgs.iter().any(|m| m.contains("Config.log.maskAddress of type string")));
+        assert!(msgs.iter().any(|m| m.contains("Config.api.tag of type string")));
+        assert!(msgs.iter().any(|m| m.contains("Config.api.services.0 of type string")));
+    }
+
+    #[test]
+    fn stats_policy_burst() {
+        let got = misc_decode_error(
+            r#"{"stats":5,"policy":{"system":5},"burstObservatory":{"pingConfig":"x"}}"#,
+        );
+        let msgs: Vec<String> = got.iter().map(|(_, m)| m.clone()).collect();
+        assert!(msgs.iter().any(|m| m.contains("Config.stats of type conf.StatsConfig")));
+        assert!(msgs.iter().any(|m| m.contains("Config.policy.system of type conf.SystemPolicy")));
+        assert!(msgs.iter().any(|m| m.contains("Config.burstObservatory.pingConfig of type conf.HealthCheckSettings")));
+    }
+
+    #[test]
+    fn misc_ok_configs() {
+        assert!(misc_decode_error(r#"{"api":{"tag":"a","services":["StatsService"]},"stats":{}}"#).is_empty());
     }
 }
