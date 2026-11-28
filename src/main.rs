@@ -5085,6 +5085,19 @@ where
         // 余下字节（`carry`）由包装流原样回放给上层。
         let mut ob = raw_http_obfs::HttpObfsStream::new(stream, false);
         ob.strip_head().await?;
+        // 官方 `tcpHeaderReader`：vless 首字节必须是 0x00（version），否则直接回
+        // 一个固定的 400 伪装响应再关连接；vmess 实测不触发该分支。
+        if matches!(kind, ProxyKind::Vless) {
+            match ob.peek_first().await? {
+                Some(0) => {}
+                Some(b) => {
+                    let _ = b;
+                    ob.write_bytes(&raw_http_obfs::bad_request_response()).await?;
+                    return Ok(());
+                }
+                None => return Ok(()),
+            }
+        }
         return match kind {
             ProxyKind::Vless => vless_server::serve_with_peer(ob, users, peer, udp_ctx).await,
             ProxyKind::Vmess => vmess_server::serve(ob, users, None, udp_ctx).await,
