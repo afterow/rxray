@@ -137,6 +137,10 @@ pub struct Balancer {
 pub struct BalancerStrategy {
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
+    /// `leastLoad` 的参数，官方按 `strategyLeastLoadConfig` 结构体逐字段解码，
+    /// 错误串里带 `strategyLeastLoadConfig.<字段>` 路径，所以原样保留。
+    #[serde(default)]
+    pub settings: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
