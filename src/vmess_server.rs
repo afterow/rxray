@@ -19,6 +19,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     users: &[crate::stats::InboundUser],
     peer: Option<std::net::SocketAddr>,
+    udp_ctx: Option<crate::trojan_server::UdpRouteCtx>,
 ) -> io::Result<()> {
     let mut auth = [0u8; 16];
     stream.read_exact(&mut auth).await?;
@@ -139,11 +140,62 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 let _ = a;
                 let _ = b;
             });
-            return crate::mux::serve(ours).await;
+            return crate::mux::serve(ours, udp_ctx).await;
         }
         vmess::CMD_UDP => {
+            // 官方 VMess 入站的 UDP 同样进 `dispatcher`（`routing` 决定 block / direct / 出站转发）。
+            let host = header.host.clone();
+            let port = header.port;
+            if let Some((router, tag)) = udp_ctx.as_ref() {
+                match crate::trojan_server::udp_route(Some(router.as_ref()), &host, port, tag) {
+                    crate::trojan_server::UdpVerdict::Drop(out) if out == "block" => return Ok(()),
+                    crate::trojan_server::UdpVerdict::Drop(out) => {
+                        crate::log_line(
+                            crate::LogLevel::Warning,
+                            &format!("rxray: vmess udp {host}:{port} -> outbound {out} not supported in server path, dropped"),
+                        );
+                        return Ok(());
+                    }
+                    crate::trojan_server::UdpVerdict::Forward(p) => {
+                        let opened = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            crate::open_udp_outbound(&p, &host, port, tag, None),
+                        )
+                        .await;
+                        let conn = match opened {
+                            Ok(Ok(c)) => c,
+                            Ok(Err(e)) => {
+                                crate::log_line(
+                                    crate::LogLevel::Warning,
+                                    &format!("rxray: vmess udp forward {host}:{port}: {e}"),
+                                );
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                crate::log_line(
+                                    crate::LogLevel::Warning,
+                                    &format!("rxray: vmess udp forward {host}:{port}: timed out"),
+                                );
+                                return Ok(());
+                            }
+                        };
+                        crate::log_line(
+                            crate::LogLevel::Info,
+                            &format!("rxray: vmess udp {host}:{port} via outbound {}", p.tag),
+                        );
+                        let _inflight = p.inflight_guard();
+                        return serve_udp_forward(&mut reader, &mut sr, &mut writer, &mut sw, conn).await;
+                    }
+                    crate::trojan_server::UdpVerdict::Direct => {}
+                }
+            }
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                if crate::finalrule::server_gate("udp", port, ip).is_some() {
+                    return Ok(());
+                }
+            }
             // One datagram per chunk body, no length prefix (xray `buf.Copy`).
-            let addr = format!("{}:{}", header.host, header.port);
+            let addr = format!("{}:{}", host, port);
             let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
             sock.connect(&addr).await?;
             let sock = std::sync::Arc::new(sock);
@@ -221,4 +273,37 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     a?;
     b?;
     Ok(())
+}
+
+/// VMess UDP 走代理出站：一条 datagram 对应一个 chunk body（无长度前缀），
+/// 回包同样按 chunk 写回，等价官方 `dispatcher` 的 `Link` 全异步收发。
+async fn serve_udp_forward<RS, SW>(
+    reader: &mut BodyReader,
+    sr: &mut RS,
+    writer: &mut BodyWriter,
+    sw: &mut SW,
+    mut conn: crate::OutUdp,
+) -> io::Result<()>
+where
+    RS: AsyncRead + Unpin,
+    SW: AsyncWrite + Unpin,
+{
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    loop {
+        tokio::select! {
+            r = reader.read_chunk(sr, &mut buf) => {
+                let more = r?;
+                if !more {
+                    return Ok(());
+                }
+                let d = std::mem::replace(&mut buf, Vec::with_capacity(8192));
+                conn.send(d);
+            }
+            r = conn.recv() => {
+                let Some(d) = r else { return Ok(()) };
+                writer.write_chunk(sw, &d).await?;
+                sw.flush().await?;
+            }
+        }
+    }
 }

@@ -187,7 +187,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     users: &[VlessUser],
 ) -> io::Result<()> {
-    serve_with_peer(stream, users, None).await
+    serve_with_peer(stream, users, None, None).await
 }
 
 /// 带对端地址的入口：`statsUserOnline` 打开时用它登记在线 IP。
@@ -195,13 +195,14 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     stream: S,
     users: &[VlessUser],
     peer: Option<SocketAddr>,
+    udp: Option<crate::trojan_server::UdpRouteCtx>,
 ) -> io::Result<()> {
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG serve start");
     }
     let mut stream = stream;
     let req = read_request(&mut stream, users).await?;
-    handle_request(stream, req, peer).await
+    handle_request(stream, req, peer, udp).await
 }
 
 /// A VLESS inbound with `settings.fallbacks`: a plain TLS client that speaks
@@ -216,12 +217,13 @@ pub async fn serve_with_fallback<S>(
     alpn: Option<&str>,
     peer: Option<SocketAddr>,
     local: Option<SocketAddr>,
+    udp: Option<crate::trojan_server::UdpRouteCtx>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if fallbacks.is_empty() {
-        return serve_with_peer(stream, users, peer).await;
+        return serve_with_peer(stream, users, peer, udp).await;
     }
     let mut tee = Tee { inner: &mut stream, log: Vec::new() };
     match read_request(&mut tee, users).await {
@@ -231,7 +233,7 @@ where
             if std::env::var_os("RXRAY_DBG").is_some() {
                 eprintln!("SDBG vless ok after {} fallback probe bytes", captured.len());
             }
-            handle_request(stream, req, peer).await
+            handle_request(stream, req, peer, udp).await
         }
         Err(e) => {
             let captured = tee.log.clone();
@@ -429,6 +431,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     req: Request,
     peer: Option<SocketAddr>,
+    udp: Option<crate::trojan_server::UdpRouteCtx>,
 ) -> io::Result<()> {
     // `statsUserOnline`：连上即登记该 IP，连接结束（任何路径返回）时移除。
     let _online = if crate::stats::tracks_online(req.level) && !req.email.is_empty() {
@@ -448,22 +451,73 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     };
 
     if req.udp {
-        let addr: SocketAddr = format!("{}:{}", req.target, req.port)
-            .parse()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vless: bad udp target: {e}")))?;
+        // 官方 VLESS 入站的 UDP（`Command.UDP`）同样进 `dispatcher`：目标先按 `routing`
+        // 判定 block / direct / 交给某个出站，域名再交给解析器；rxray 原先只做直拨。
+        let host = req.target.clone();
+        let port = req.port;
         stream.write_all(&[0u8, 0u8]).await?;
-        if crate::finalrule::server_gate("udp", addr.port(), addr.ip()).is_some() {
-            stream.flush().await?;
-            return Ok(());
+        if let Some((router, tag)) = udp.as_ref() {
+            match crate::trojan_server::udp_route(Some(router.as_ref()), &host, port, tag) {
+                crate::trojan_server::UdpVerdict::Drop(out) if out == "block" => {
+                    stream.flush().await?;
+                    return Ok(());
+                }
+                crate::trojan_server::UdpVerdict::Drop(out) => {
+                    crate::log_line(
+                        crate::LogLevel::Warning,
+                        &format!("rxray: vless udp {host}:{port} -> outbound {out} not supported in server path, dropped"),
+                    );
+                    stream.flush().await?;
+                    return Ok(());
+                }
+                crate::trojan_server::UdpVerdict::Forward(p) => {
+                    stream.flush().await?;
+                    let opened = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        crate::open_udp_outbound(&p, &host, port, tag, None),
+                    )
+                    .await;
+                    let conn = match opened {
+                        Ok(Ok(c)) => c,
+                        Ok(Err(e)) => {
+                            crate::log_line(
+                                crate::LogLevel::Warning,
+                                &format!("rxray: vless udp forward {host}:{port}: {e}"),
+                            );
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            crate::log_line(
+                                crate::LogLevel::Warning,
+                                &format!("rxray: vless udp forward {host}:{port}: timed out"),
+                            );
+                            return Ok(());
+                        }
+                    };
+                    crate::log_line(
+                        crate::LogLevel::Info,
+                        &format!("rxray: vless udp {host}:{port} via outbound {}", p.tag),
+                    );
+                    let _inflight = p.inflight_guard();
+                    return crate::udp::serve_forward(stream, conn).await;
+                }
+                crate::trojan_server::UdpVerdict::Direct => {}
+            }
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if crate::finalrule::server_gate("udp", port, ip).is_some() {
+                stream.flush().await?;
+                return Ok(());
+            }
         }
         stream.flush().await?;
-        return crate::udp::serve(stream, addr).await;
+        return crate::udp::serve_host(stream, host, port).await;
     }
 
     if req.target == crate::mux::MUX_COOL_HOST {
         stream.write_all(&[0u8, 0u8]).await?;
         stream.flush().await?;
-        return crate::mux::serve(stream).await;
+        return crate::mux::serve(stream, udp).await;
     }
 
     let addr: SocketAddr = format!("{}:{}", req.target, req.port)

@@ -320,8 +320,11 @@ impl UdpRouter {
     }
 }
 
+/// 入站侧 UDP 路由上下文：`routing` 判定器 + 本入站的 tag（access/routing 归因用）。
+pub type UdpRouteCtx = (std::sync::Arc<UdpRouter>, String);
+
 /// 没有 `routing` 时按直连处理（保持 rxray 既有的 server 路径语义）。
-fn udp_route(
+pub(crate) fn udp_route(
     router: Option<&UdpRouter>,
     host: &str,
     port: u16,
