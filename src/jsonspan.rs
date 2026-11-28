@@ -1725,7 +1725,88 @@ infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {} into Go v
                     else {
                         continue;
                     };
-                    if matches!(st.value.kind, Kind::Object(_)) {
+                    if let Kind::Object(sf) = &st.value.kind {
+                        // settings 内部字段（批次 252）：各 mask 的 unmarshal 层类型错误。
+                        let sub = |k: &str| sf.iter().find(|f| f.key == k).filter(|f| !is_null(&f.value));
+                        match ty.as_str() {
+                            "fragment" => {
+                                if let Some(f) = sub("lengths") {
+                                    if !matches!(f.value.kind, Kind::Array(_)) {
+                                        return Some(format!(
+                                            "{mask_head}json: cannot unmarshal {} into Go struct field FragmentMask.lengths of type []conf.Int32Range",
+                                            kind_name(&f.value.kind)
+                                        ));
+                                    }
+                                    if let Kind::Array(items) = &f.value.kind {
+                                        for it in items {
+                                            let ok = matches!(
+                                                it.kind,
+                                                Kind::Leaf("string") | Kind::Leaf("number")
+                                            );
+                                            if !ok {
+                                                return Some(format!(
+                                                    "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(f) = sub("maxSplit") {
+                                    let txt = node_str(raw, &f.value).unwrap_or_default();
+                                    let ok = matches!(f.value.kind, Kind::Leaf("string") | Kind::Leaf("number"))
+                                        && is_int_text(txt.as_str());
+                                    if !ok {
+                                        return Some(format!(
+                                            "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                                        ));
+                                    }
+                                }
+                            }
+                            "sudoku" => {
+                                if let Some(f) = sub("password") {
+                                    if !matches!(f.value.kind, Kind::Leaf("string")) {
+                                        return Some(format!(
+                                            "{mask_head}json: cannot unmarshal {} into Go struct field Sudoku.password of type string",
+                                            kind_name(&f.value.kind)
+                                        ));
+                                    }
+                                }
+                            }
+                            "salamander" => {
+                                if let Some(f) = sub("password") {
+                                    if !matches!(f.value.kind, Kind::Leaf("string")) {
+                                        return Some(format!(
+                                            "{mask_head}json: cannot unmarshal {} into Go struct field Salamander.password of type string",
+                                            kind_name(&f.value.kind)
+                                        ));
+                                    }
+                                }
+                            }
+                            "xdns" => {
+                                if let Some(f) = sub("domains") {
+                                    match &f.value.kind {
+                                        Kind::Array(items) => {
+                                            for (i, it) in items.iter().enumerate() {
+                                                if is_null(it) || matches!(it.kind, Kind::Object(_)) {
+                                                    continue;
+                                                }
+                                                return Some(format!(
+                                                    "{mask_head}json: cannot unmarshal {} into XDNS.domains.{i} of type conf.XDNSDomain",
+                                                    kind_name(&it.kind)
+                                                ));
+                                            }
+                                        }
+                                        _ => {
+                                            return Some(format!(
+                                                "{mask_head}json: cannot unmarshal {} into Go struct field XDNS.domains of type []conf.XDNSDomain",
+                                                kind_name(&f.value.kind)
+                                            ))
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                         continue;
                     }
                     let Some(go) = table.iter().find(|(t, _)| *t == ty).map(|(_, g)| *g) else {
@@ -2946,5 +3027,40 @@ mod observatory_tests {
             r#"{"observatory":{"subjectSelector":["a"],"probeUrl":"https://x","enableConcurrency":true}}"#
         )
         .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod mask_settings_tests {
+    use super::*;
+    fn tcp(s: &str) -> String {
+        format!(
+            r#"{{"inbounds":[{{"port":10000,"protocol":"dokodemo-door","settings":{{}},"streamSettings":{{"finalmask":{{"tcp":[{{"type":"fragment","settings":{s}}}]}}}}}}]}}"#
+        )
+    }
+    fn udp(t: &str, s: &str) -> String {
+        format!(
+            r#"{{"inbounds":[{{"port":10000,"protocol":"dokodemo-door","settings":{{"network":"udp"}},"streamSettings":{{"finalmask":{{"udp":[{{"type":"{t}","settings":{s}}}]}}}}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn fragment_settings() {
+        let got = inbound_build_error(&tcp(r#"{"lengths":"1-3"}"#)).unwrap_or_default();
+        assert!(got.ends_with("cannot unmarshal string into Go struct field FragmentMask.lengths of type []conf.Int32Range"));
+        // maxSplit 的 RangeConfig 文案由 fragment 构建链（fragment_stream）负责，差分用例覆盖。
+    }
+
+    #[test]
+    fn sudoku_salamander_xdns() {
+        assert!(inbound_build_error(&udp("sudoku", r#"{"password":5}"#))
+            .unwrap_or_default()
+            .ends_with("into Go struct field Sudoku.password of type string"));
+        assert!(inbound_build_error(&udp("salamander", r#"{"password":5}"#))
+            .unwrap_or_default()
+            .ends_with("into Go struct field Salamander.password of type string"));
+        assert!(inbound_build_error(&udp("xdns", r#"{"domains":[5]}"#))
+            .unwrap_or_default()
+            .ends_with("into XDNS.domains.0 of type conf.XDNSDomain"));
     }
 }

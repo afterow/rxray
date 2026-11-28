@@ -83,6 +83,11 @@ impl FragConfig {
                 None => (0, 0),
             });
         }
+        // 官方在 unmarshal 阶段先解析 maxSplit（RangeConfig），早于 lengths 的语义校验。
+        let max_split = match obj.get("maxSplit") {
+            Some(v) => crate::finalmask_udp::int32_range(v)?,
+            None => (0, 0),
+        };
         if lengths.last().map(|r| r.0) == Some(0) {
             return Err("last lengths entry min can't be 0".to_string());
         }
@@ -98,11 +103,6 @@ impl FragConfig {
                 None => (0, 0),
             });
         }
-
-        let max_split = match obj.get("maxSplit") {
-            Some(v) => crate::finalmask_udp::int32_range(v)?,
-            None => (0, 0),
-        };
 
         Ok(Self {
             packets_from,
