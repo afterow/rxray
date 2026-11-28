@@ -337,7 +337,10 @@ async fn resolve(target: &Target) -> Option<std::net::SocketAddr> {
 }
 
 /// Serve one mux connection over any duplex stream.
-pub async fn serve<S>(stream: S) -> io::Result<()>
+///
+/// `udp` 是入站侧的 `routing` 上下文：官方的 xudp 子流与普通 TCP 子流一样都过
+/// `dispatcher`，block / direct / 交给某个出站三种判定都要生效。
+pub async fn serve<S>(stream: S, udp: Option<crate::trojan_server::UdpRouteCtx>) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -363,6 +366,103 @@ where
                         Some(t) => t,
                         None => continue,
                     };
+                    // 官方 xudp 子流也走 `routing`（`app/dispatcher` 的 UDP 分支）：
+                    // block 直接 END，判给 proxy 出站则按出站转发，其余仍直连。
+                    let verdict = match udp.as_ref() {
+                        Some((router, tag)) => crate::trojan_server::udp_route(
+                            Some(router.as_ref()),
+                            &target.host,
+                            target.port,
+                            tag,
+                        ),
+                        None => crate::trojan_server::UdpVerdict::Direct,
+                    };
+                    match &verdict {
+                        crate::trojan_server::UdpVerdict::Drop(out) => {
+                            if out != "block" {
+                                crate::log_line(
+                                    crate::LogLevel::Warning,
+                                    &format!(
+                                        "rxray: mux udp {}:{} -> outbound {out} not supported in server path, dropped",
+                                        target.host, target.port
+                                    ),
+                                );
+                            }
+                            let f = encode_frame(frame.session, STATUS_END, 0, None, None);
+                            let _ = writer.lock().await.write_all(&f).await;
+                            continue;
+                        }
+                        crate::trojan_server::UdpVerdict::Forward(p) => {
+                            let opened = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                crate::open_udp_outbound(
+                                    &p,
+                                    &target.host,
+                                    target.port,
+                                    udp.as_ref().map(|(_, t)| t.as_str()).unwrap_or(""),
+                                    None,
+                                ),
+                            )
+                            .await;
+                            let mut conn = match opened {
+                                Ok(Ok(c)) => c,
+                                Ok(Err(e)) => {
+                                    crate::log_line(
+                                        crate::LogLevel::Warning,
+                                        &format!(
+                                            "rxray: mux udp forward {}:{}: {e}",
+                                            target.host, target.port
+                                        ),
+                                    );
+                                    let f = encode_frame(frame.session, STATUS_END, 0, None, None);
+                                    let _ = writer.lock().await.write_all(&f).await;
+                                    continue;
+                                }
+                                Err(_) => {
+                                    let f = encode_frame(frame.session, STATUS_END, 0, None, None);
+                                    let _ = writer.lock().await.write_all(&f).await;
+                                    continue;
+                                }
+                            };
+                            crate::log_line(
+                                crate::LogLevel::Info,
+                                &format!(
+                                    "rxray: mux udp {}:{} via outbound {}",
+                                    target.host, target.port, p.tag
+                                ),
+                            );
+                            let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                            let w_down = writer.clone();
+                            let sess = frame.session;
+                            let guard = p.inflight_guard();
+                            tokio::spawn(async move {
+                                let _guard = guard;
+                                loop {
+                                    tokio::select! {
+                                        d = up_rx.recv() => match d {
+                                            Some(bytes) => conn.send(bytes),
+                                            None => break,
+                                        },
+                                        r = conn.recv() => match r {
+                                            Some(bytes) => {
+                                                let f = encode_frame(sess, STATUS_KEEP, 0, None, Some(&bytes));
+                                                if w_down.lock().await.write_all(&f).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            None => break,
+                                        },
+                                    }
+                                }
+                            });
+                            sessions.insert(frame.session, Session { up: up_tx.clone() });
+                            if let Some(data) = frame.data {
+                                let _ = up_tx.send(data);
+                            }
+                            continue;
+                        }
+                        crate::trojan_server::UdpVerdict::Direct => {}
+                    }
                     let sock = match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
                         Ok(s) => s,
                         Err(_) => continue,

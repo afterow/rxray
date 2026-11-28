@@ -39,6 +39,52 @@ where
 {
     let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     sock.connect(dest).await?;
+    serve_socket(stream, sock).await
+}
+
+/// 同 `serve`，但目标按字符串给出：域名交给 `connect` 解析（官方 dispatcher 先解析再拨号）。
+pub async fn serve_host<S>(stream: S, host: String, port: u16) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    sock.connect((host.as_str(), port)).await?;
+    serve_socket(stream, sock).await
+}
+
+/// 走代理出站的 UDP 隧道：framed 流 <-> `OutUdp` 双向桥接，不再是「一包一往返」。
+pub async fn serve_forward<S>(stream: S, mut conn: crate::OutUdp) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let mut pend: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 8192];
+    loop {
+        tokio::select! {
+            n = rd.read(&mut buf) => {
+                let n = n?;
+                if n == 0 {
+                    return Ok(());
+                }
+                pend.extend_from_slice(&buf[..n]);
+                while let Some(d) = take_frame(&mut pend) {
+                    conn.send(d);
+                }
+            }
+            r = conn.recv() => {
+                let Some(d) = r else { return Ok(()) };
+                wr.write_all(&frame(&d)).await?;
+                wr.flush().await?;
+            }
+        }
+    }
+}
+
+async fn serve_socket<S>(stream: S, sock: Arc<UdpSocket>) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut rd, wr) = tokio::io::split(stream);
     let writer: Arc<Mutex<tokio::io::WriteHalf<S>>> = Arc::new(Mutex::new(wr));
 
