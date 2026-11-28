@@ -1,0 +1,299 @@
+//! 复刻 Go `time.ParseDuration` 的解析与报错文案。
+//!
+//! 官方 `infra/conf/cfgcommon/duration.Duration` 的 `UnmarshalJSON` 对字符串直接调
+//! `time.ParseDuration`，错误串原样进配置加载链；对非字符串返回 `invalid duration: <%v>`。
+//! 所以这里逐字对齐三类错误：
+//!   `time: invalid duration "..."`
+//!   `time: missing unit in duration "..."`
+//!   `time: unknown unit "u" in duration "..."`
+
+use serde_json::Value;
+
+fn quote(s: &str) -> String {
+    // Go 的 %q：双引号包裹，内部转义用反斜杠转义常见字符。duration 原文一般只有
+    // 可见 ASCII，这里把引号、反斜杠与控制字符按 Go 规则转义。
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn unit_map(u: &str) -> Option<u64> {
+    Some(match u {
+        "ns" => 1,
+        "us" | "\u{00b5}s" | "\u{03bc}s" => 1_000,
+        "ms" => 1_000_000,
+        "s" => 1_000_000_000,
+        "m" => 60 * 1_000_000_000,
+        "h" => 3_600 * 1_000_000_000,
+        _ => return None,
+    })
+}
+
+/// Go `leadingInt`：返回 (值, 剩余)；溢出时 Err。
+fn leading_int(s: &str) -> Result<(u64, &str), ()> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut x: u64 = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if !c.is_ascii_digit() {
+            break;
+        }
+        if x > u64::MAX / 10 {
+            return Err(());
+        }
+        let d = c - b'0';
+        x = x * 10 + d as u64;
+        if x > u64::MAX {
+            return Err(());
+        }
+        i += 1;
+    }
+    Ok((x, &s[i..]))
+}
+
+/// Go `leadingFraction`：返回 (小数值 f, scale, 剩余)。溢出时 f 截断。
+fn leading_fraction(s: &str) -> (u64, f64, &str) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut f: u64 = 0;
+    let mut scale: f64 = 1.0;
+    let mut overflow = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if !c.is_ascii_digit() {
+            break;
+        }
+        if overflow {
+            i += 1;
+            continue;
+        }
+        if f > u64::MAX / 10 {
+            overflow = true;
+            i += 1;
+            continue;
+        }
+        let d = (c - b'0') as u64;
+        let n = f * 10;
+        if n > u64::MAX - d {
+            overflow = true;
+            i += 1;
+            continue;
+        }
+        f = n + d;
+        scale *= 10.0;
+        i += 1;
+    }
+    (f, scale, &s[i..])
+}
+
+/// 复刻 Go `time.ParseDuration`，返回纳秒。错误串与 Go 逐字一致。
+pub fn parse_duration(orig: &str) -> Result<i64, String> {
+    let invalid = || format!("time: invalid duration {}", quote(orig));
+    let mut s = orig;
+    let mut neg = false;
+    if !s.is_empty() {
+        let first = s.as_bytes()[0];
+        if first == b'-' || first == b'+' {
+            neg = first == b'-';
+            s = &s[1..];
+        }
+    }
+    if s == "0" {
+        return Ok(0);
+    }
+    if s.is_empty() {
+        return Err(invalid());
+    }
+    let mut d: u64 = 0;
+    while !s.is_empty() {
+        let bytes = s.as_bytes();
+        let c = bytes[0];
+        if !(c == b'.' || c.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let (v, rest) = leading_int(s).map_err(|_| invalid())?;
+        let pre = rest.len() != s.len();
+        let mut s2 = rest;
+        let mut f: u64 = 0;
+        let mut scale: f64 = 1.0;
+        let mut post = false;
+        if !s2.is_empty() && s2.as_bytes()[0] == b'.' {
+            s2 = &s2[1..];
+            let pl = s2.len();
+            let (ff, ss, rest2) = leading_fraction(s2);
+            f = ff;
+            scale = ss;
+            s2 = rest2;
+            post = pl != s2.len();
+        }
+        if !pre && !post {
+            return Err(invalid());
+        }
+        let mut i = 0usize;
+        let b2 = s2.as_bytes();
+        while i < b2.len() {
+            let ch = b2[i];
+            if ch == b'.' || ch.is_ascii_digit() {
+                break;
+            }
+            i += 1;
+        }
+        if i == 0 {
+            return Err(format!("time: missing unit in duration {}", quote(orig)));
+        }
+        let u = &s2[..i];
+        s = &s2[i..];
+        let unit = match unit_map(u) {
+            Some(x) => x,
+            None => {
+                return Err(format!(
+                    "time: unknown unit {} in duration {}",
+                    quote(u),
+                    quote(orig)
+                ))
+            }
+        };
+        if v > (1u64 << 63) / unit {
+            return Err(invalid());
+        }
+        let mut vv = v.wrapping_mul(unit);
+        if f > 0 {
+            vv = vv.wrapping_add((f as f64 * (unit as f64 / scale)) as u64);
+            if vv > (1u64 << 63) {
+                return Err(invalid());
+            }
+        }
+        d = d.wrapping_add(vv);
+        if d > (1u64 << 63) {
+            return Err(invalid());
+        }
+    }
+    if neg {
+        return Ok(-(d as i64));
+    }
+    if d > (1u64 << 63) - 1 {
+        return Err(invalid());
+    }
+    Ok(d as i64)
+}
+
+/// Go `fmt` 对 `interface{}` 的 `%v` 渲染（官方 `invalid duration: %v` 用这个）。
+/// JSON 解出来的类型只有 nil / bool / float64 / string / []any / map[string]any。
+pub fn format_value(v: &Value) -> String {
+    match v {
+        Value::Null => "<nil>".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => {
+            // Go 把 JSON 数字解成 float64；%v 打印最短表示，整数不带小数点。
+            if let Some(i) = n.as_i64() {
+                if i as f64 == i as f64 && n.to_string().parse::<f64>().map(|f| f == i as f64).unwrap_or(false) {
+                    return i.to_string();
+                }
+            }
+            if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
+                    return format!("{}", f as i64);
+                }
+                return format_go_float(f);
+            }
+            n.to_string()
+        }
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(format_value).collect();
+            format!("[{}]", inner.join(" "))
+        }
+        Value::Object(map) => {
+            // Go map 打印按键排序（fmt 对 map 值按 key 排序输出）。
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let inner: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", k, format_value(&map[k])))
+                .collect();
+            format!("map[{}]", inner.join(" "))
+        }
+    }
+}
+
+fn format_go_float(f: f64) -> String {
+    // Go %v 用 %g 风格；这里覆盖常见量级即可。
+    let s = format!("{}", f);
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_go_durations() {
+        assert_eq!(parse_duration("0").unwrap(), 0);
+        assert_eq!(parse_duration("30s").unwrap(), 30_000_000_000);
+        assert_eq!(parse_duration("1h30m").unwrap(), 5_400_000_000_000);
+        assert_eq!(parse_duration("1.5s").unwrap(), 1_500_000_000);
+        assert_eq!(parse_duration("-30s").unwrap(), -30_000_000_000);
+        assert_eq!(parse_duration("0s").unwrap(), 0);
+    }
+
+    #[test]
+    fn matches_go_errors() {
+        assert_eq!(parse_duration(""), Err("time: invalid duration \"\"".to_string()));
+        assert_eq!(
+            parse_duration("30x"),
+            Err("time: unknown unit \"x\" in duration \"30x\"".to_string())
+        );
+        assert_eq!(
+            parse_duration("30"),
+            Err("time: missing unit in duration \"30\"".to_string())
+        );
+        assert_eq!(
+            parse_duration("-1"),
+            Err("time: missing unit in duration \"-1\"".to_string())
+        );
+        assert_eq!(
+            parse_duration("10000000h"),
+            Err("time: invalid duration \"10000000h\"".to_string())
+        );
+        assert_eq!(
+            parse_duration(" 30s"),
+            Err("time: invalid duration \" 30s\"".to_string())
+        );
+        assert_eq!(
+            parse_duration("30s5"),
+            Err("time: missing unit in duration \"30s5\"".to_string())
+        );
+        // Go 对 `1..5s`：小数位后没有数字但整数位有，接着在单位扫描处撞上 `.` → missing unit。
+        assert_eq!(
+            parse_duration("1..5s"),
+            Err("time: missing unit in duration \"1..5s\"".to_string())
+        );
+        assert_eq!(
+            parse_duration(".s"),
+            Err("time: invalid duration \".s\"".to_string())
+        );
+    }
+
+    #[test]
+    fn formats_values_like_go() {
+        assert_eq!(format_value(&serde_json::json!(0)), "0");
+        assert_eq!(format_value(&serde_json::json!(5)), "5");
+        assert_eq!(format_value(&serde_json::json!(1.5)), "1.5");
+        assert_eq!(format_value(&serde_json::json!(true)), "true");
+        assert_eq!(format_value(&Value::Null), "<nil>");
+        assert_eq!(format_value(&serde_json::json!([1, 2])), "[1 2]");
+        assert_eq!(format_value(&serde_json::json!({"a": 1})), "map[a:1]");
+    }
+}
