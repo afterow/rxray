@@ -1751,6 +1751,27 @@ infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {} into Go v
                                         }
                                     }
                                 }
+                                if let Some(f) = sub("delays") {
+                                    if !matches!(f.value.kind, Kind::Array(_)) {
+                                        return Some(format!(
+                                            "{mask_head}json: cannot unmarshal {} into Go struct field FragmentMask.delays of type []conf.Int32Range",
+                                            kind_name(&f.value.kind)
+                                        ));
+                                    }
+                                    if let Kind::Array(items) = &f.value.kind {
+                                        for it in items {
+                                            let ok = matches!(
+                                                it.kind,
+                                                Kind::Leaf("string") | Kind::Leaf("number")
+                                            );
+                                            if !ok {
+                                                return Some(format!(
+                                                    "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
                                 if let Some(f) = sub("maxSplit") {
                                     let txt = node_str(raw, &f.value).unwrap_or_default();
                                     let ok = matches!(f.value.kind, Kind::Leaf("string") | Kind::Leaf("number"))
@@ -3079,6 +3100,9 @@ mod mask_settings_tests {
         assert!(inbound_build_error(&udp("salamander", r#"{"password":5}"#))
             .unwrap_or_default()
             .ends_with("into Go struct field Salamander.password of type string"));
+        assert!(inbound_build_error(&tcp(r#"{"lengths":["1-3"],"delays":"x"}"#))
+            .unwrap_or_default()
+            .ends_with("into Go struct field FragmentMask.delays of type []conf.Int32Range"));
         assert!(inbound_build_error(&udp("mkcp-legacy", r#"{"header":5}"#))
             .unwrap_or_default()
             .ends_with("into Go struct field MkcpLegacy.header of type string"));
