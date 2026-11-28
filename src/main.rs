@@ -6,6 +6,7 @@ mod config;
 mod godur;
 mod tls_tools;
 mod gencmd;
+mod jsonspan;
 mod pbjson;
 mod configfmt;
 mod confpb;
@@ -2223,11 +2224,25 @@ strategyLeastLoadConfig.tolerance of type float64",
     Ok(())
 }
 
+/// 官方 `strategyEmptyConfig`：空结构体，settings 写成非对象（且非 null）时
+/// `json.Unmarshal` 报类型错误；对象里的未知字段被忽略。
+fn validate_empty_strategy_settings(settings: Option<&serde_json::Value>) -> Result<(), String> {
+    match settings {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Object(_)) => Ok(()),
+        Some(v) => Err(strategy_parse_err(&format!(
+            "json: cannot unmarshal {} into Go value of type conf.strategyEmptyConfig",
+            go_json_kind(v)
+        ))),
+    }
+}
+
 fn validate_balancer_strategy(st: &crate::config::BalancerStrategy) -> Result<(), String> {
     let kind = st.kind.clone().unwrap_or_default().to_ascii_lowercase();
     match kind.as_str() {
-        // 空 type（没写或用空串）官方连 settings 都不解析。
-        "" | "random" | "leastping" | "roundrobin" => Ok(()),
+        // 空 type 在建配置时被改写成 random，settings 仍按 `strategyEmptyConfig` 解码。
+        "" | "random" | "leastping" | "roundrobin" => {
+            validate_empty_strategy_settings(st.settings.as_ref())
+        }
         "leastload" => validate_least_load_settings(st.settings.as_ref()),
         other => Err(format!(
             "infra/conf: failed to build routing configuration > \

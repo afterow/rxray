@@ -1289,6 +1289,21 @@ fn observatory_decode_error(root: &serde_json::Value) -> Option<String> {
 impl Config {
     pub fn load(path: &str) -> Result<Self, String> {
         let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+        // `routing.balancers[].strategy` / `.strategy.type` 的 Go 类型错误发生在
+        // `serial.DecodeJSONConfig` 的解码期，必须带 `at line L char C`（批次 236）。
+        if let Some((pos, msg)) = crate::jsonspan::balancer_strategy_decode_error(&text) {
+            let format = {
+                let f = crate::pbjson::format_of(path);
+                if f.is_empty() { "json" } else { f }
+            };
+            let at = crate::jsonspan::line_char(&text, pos)
+                .map(|(l, c)| format!("at line {l} char {c} "))
+                .unwrap_or_default();
+            return Err(format!(
+                "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
+infra/conf/serial: failed to read config file {at}> {msg}"
+            ));
+        }
         let value: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))?;
         // 官方在 `serial.LoadConfig` 反序列化阶段就会撞上 `duration.Duration` 的
