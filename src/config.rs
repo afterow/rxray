@@ -38,6 +38,10 @@ pub struct Config {
     /// `"reverse": {...}` — 已移除特性，只要出现（含空对象）就报错。
     #[serde(default)]
     pub reverse: Option<serde_json::Value>,
+    /// `"transport": {...}` — 全局传输配置已移除（官方判据是 `len(Transport) > 0`，
+    /// 即空对象放行、有任何键就报）。
+    #[serde(default)]
+    pub transport: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
