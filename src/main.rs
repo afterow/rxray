@@ -4195,9 +4195,12 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                             )
                         });
                     let udp_ctx_child = udp_ctx.clone();
+                    let udp_ctx_2022 = udp_ctx.clone();
                     match method {
                         SsMethod::V2022(m) => {
-                            if let Err(e) = ss2022_udp::serve(listen.clone(), m, password.clone()) {
+                            if let Err(e) =
+                                ss2022_udp::serve(listen.clone(), m, password.clone(), udp_ctx_2022)
+                            {
                                 eprintln!("rxray: shadowsocks-2022 udp {listen}: {e}");
                             }
                         }
@@ -7005,6 +7008,11 @@ impl OutUdp {
 
     pub(crate) async fn recv(&mut self) -> Option<Vec<u8>> {
         self.rx.recv().await
+    }
+
+    /// 发送侧的克隆句柄，供需要长期持有通道的会话（ss2022 入站 UDP 转发）使用。
+    pub(crate) fn sender(&self) -> tokio::sync::mpsc::UnboundedSender<Vec<u8>> {
+        self.tx.clone()
     }
 }
 
