@@ -3,6 +3,7 @@ mod cmdhelp;
 mod cmdhelp_api;
 mod api_cli;
 mod config;
+mod godur;
 mod tls_tools;
 mod gencmd;
 mod pbjson;
@@ -2551,6 +2552,19 @@ infra/conf: empty selector list"
                     return Err(format!("rule references unknown outbound tag: {target}"));
                 }
             }
+        }
+    }
+    // 官方 `BurstObservatoryConfig.Build`：没有 `pingConfig`（或为 null）直接报。
+    if let Some(bo) = cfg.burst_observatory.as_ref() {
+        let has_ping = bo
+            .as_object()
+            .and_then(|o| o.get("pingConfig"))
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        if !has_ping {
+            return Err("infra/conf: failed to build burst observatory configuration > \
+infra/conf: BurstObservatory requires a valid pingConfig"
+                .to_string());
         }
     }
     Ok(())

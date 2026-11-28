@@ -28,6 +28,13 @@ pub struct Config {
     /// 这些字段不校验也不落盘，保持兼容即可）。
     #[serde(default)]
     pub log: Option<LogSettings>,
+    /// `"observatory": {...}` — 官方在建 app 时 `Build` 不报错，但 `probeInterval` 是
+    /// `duration.Duration`，解码期就走 `time.ParseDuration`；保留原始 JSON 好在解码期对齐。
+    #[serde(default)]
+    pub observatory: Option<serde_json::Value>,
+    /// `"burstObservatory": {...}` — `pingConfig` 缺失是 Build 期错误，其余字段同 observatory。
+    #[serde(default, rename = "burstObservatory")]
+    pub burst_observatory: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -1216,10 +1223,74 @@ pub struct TlsCertificate {
     pub key_file: Option<String>,
 }
 
+/// 官方 `duration.Duration.UnmarshalJSON`：字符串走 `time.ParseDuration`，其余类型报
+/// `invalid duration: <%v>`。只覆盖 observatory / burstObservatory 里的 interval 类字段。
+fn duration_field(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    for (k, v) in obj {
+        if !matches!(k.as_str(), "probeInterval" | "interval" | "timeout") {
+            continue;
+        }
+        match v.as_str() {
+            Some(s) => {
+                if let Err(e) = crate::godur::parse_duration(s) {
+                    return Some(e);
+                }
+            }
+            None => {
+                return Some(format!("invalid duration: {}", crate::godur::format_value(v)))
+            }
+        }
+    }
+    None
+}
+
+/// 解码期检查：按文档顺序遍历顶层键，碰到 observatory / burstObservatory 就按
+/// Go 的字段解码顺序（文档顺序）检查 duration 字段。返回第一条错误文案。
+fn observatory_decode_error(root: &serde_json::Value) -> Option<String> {
+    let obj = root.as_object()?;
+    for (k, v) in obj {
+        match k.as_str() {
+            "observatory" => {
+                if let Some(o) = v.as_object() {
+                    if let Some(e) = duration_field(o) {
+                        return Some(e);
+                    }
+                }
+            }
+            "burstObservatory" => {
+                if let Some(o) = v.as_object() {
+                    if let Some(pc) = o.get("pingConfig").and_then(|x| x.as_object()) {
+                        if let Some(e) = duration_field(pc) {
+                            return Some(e);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 impl Config {
     pub fn load(path: &str) -> Result<Self, String> {
         let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-        serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))?;
+        // 官方在 `serial.LoadConfig` 反序列化阶段就会撞上 `duration.Duration` 的
+        // `UnmarshalJSON`（observatory / burstObservatory 的 interval 类字段），
+        // 报错链是 `failed to decode config: &{Name:x Format:json} > failed to read config file > …`。
+        if let Some(err) = observatory_decode_error(&value) {
+            let format = {
+                let f = crate::pbjson::format_of(path);
+                if f.is_empty() { "json" } else { f }
+            };
+            return Err(format!(
+                "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
+infra/conf/serial: failed to read config file > {err}"
+            ));
+        }
+        serde_json::from_value(value).map_err(|e| format!("parse {path}: {e}"))
     }
 
     pub fn socks_inbound(&self) -> Option<&Inbound> {
