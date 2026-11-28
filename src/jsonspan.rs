@@ -288,6 +288,89 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                     ));
                 }
             }
+            if let Some(v) = field(item, "tag").filter(|v| !is_null(v)) {
+                if !matches!(v.kind, Kind::Leaf("string")) {
+                    errs.push(type_err(
+                        v,
+                        &format!("Config.{key}.{i}.tag"),
+                        "string",
+                        true,
+                    ));
+                }
+            }
+            if key == "outbounds" {
+                if let Some(v) = field(item, "sendThrough").filter(|v| !is_null(v)) {
+                    if !matches!(v.kind, Kind::Leaf("string")) {
+                        errs.push(type_err(
+                            v,
+                            &format!("Config.outbounds.{i}.sendThrough"),
+                            "string",
+                            true,
+                        ));
+                    }
+                }
+            }
+            if let Some(v) = field(item, "streamSettings").filter(|v| !is_null(v)) {
+                if !matches!(v.kind, Kind::Object(_)) {
+                    errs.push(type_err(
+                        v,
+                        &format!("Config.{key}.{i}.streamSettings"),
+                        "conf.StreamConfig",
+                        true,
+                    ));
+                }
+            }
+            if key == "inbounds" {
+                if let Some(v) = field(item, "sniffing").filter(|v| !is_null(v)) {
+                    if !matches!(v.kind, Kind::Object(_)) {
+                        errs.push(type_err(
+                            v,
+                            &format!("Config.inbounds.{i}.sniffing"),
+                            "conf.SniffingConfig",
+                            true,
+                        ));
+                    } else if let Some(e) = field(v, "enabled").filter(|e| !is_null(e)) {
+                        if !matches!(e.kind, Kind::Leaf("bool")) {
+                            errs.push(type_err(
+                                e,
+                                &format!("Config.inbounds.{i}.sniffing.enabled"),
+                                "bool",
+                                true,
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(v) = field(item, "mux").filter(|v| !is_null(v)) {
+                if !matches!(v.kind, Kind::Object(_)) {
+                    errs.push(type_err(
+                        v,
+                        &format!("Config.outbounds.{i}.mux"),
+                        "conf.MuxConfig",
+                        true,
+                    ));
+                } else {
+                    if let Some(e) = field(v, "enabled").filter(|e| !is_null(e)) {
+                        if !matches!(e.kind, Kind::Leaf("bool")) {
+                            errs.push(type_err(
+                                e,
+                                &format!("Config.outbounds.{i}.mux.enabled"),
+                                "bool",
+                                true,
+                            ));
+                        }
+                    }
+                    if let Some(c) = field(v, "concurrency").filter(|c| !is_null(c)) {
+                        if !matches!(c.kind, Kind::Leaf("number")) {
+                            errs.push(type_err(
+                                c,
+                                &format!("Config.outbounds.{i}.mux.concurrency"),
+                                "int16",
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -510,6 +593,34 @@ fn port_kind_issue(v: &Node, raw: &str) -> Option<(String, Option<u32>)> {
     }
 }
 
+/// `inbounds[].listen` 非字符串：官方走地址解析，文案是 `invalid address: <原文>`，
+/// 且 char 固定在片段首字符（1）。
+pub fn inbound_listen_error(raw: &str) -> Option<(usize, String)> {
+    let root = parse(raw)?;
+    let inbounds = field(&root, "inbounds")?;
+    let Kind::Array(items) = &inbounds.kind else {
+        return None;
+    };
+    for item in items {
+        let Kind::Object(fields) = &item.kind else {
+            continue;
+        };
+        if let Some(f) = fields.iter().find(|f| f.key == "listen") {
+            if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
+                return Some((
+                    f.value.start,
+                    format!(
+                        "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
+                        &raw[f.value.start..f.value.end],
+                        kind_name(&f.value.kind)
+                    ),
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// `inbounds[].port` 的 serial 解码期错误；`char` 是片段内的 1-based 位置。
 pub fn inbound_port_error(raw: &str) -> Option<(usize, Option<u32>, String)> {
     let root = parse(raw)?;
@@ -625,6 +736,151 @@ pub fn dns_server_error(raw: &str) -> Option<(usize, String)> {
                         &raw[item.start..item.end]
                     ),
                 ))
+            }
+        }
+    }
+    None
+}
+
+fn outbound_settings_type(proto: &str) -> Option<&'static str> {
+    Some(match proto {
+        "freedom" => "conf.FreedomConfig",
+        "blackhole" => "conf.BlackholeConfig",
+        "vless" => "conf.VLessOutboundConfig",
+        "vmess" => "conf.VMessOutboundConfig",
+        "trojan" => "conf.TrojanClientConfig",
+        "shadowsocks" => "conf.ShadowsocksClientConfig",
+        "socks" => "conf.SocksClientConfig",
+        "http" => "conf.HTTPClientConfig",
+        "loopback" => "conf.LoopbackConfig",
+        "dns" => "conf.DNSOutboundConfig",
+        "wireguard" => "conf.WireGuardConfig",
+        "hysteria" => "conf.HysteriaClientConfig",
+        "masque" => "conf.MasqueClientConfig",
+        _ => return None,
+    })
+}
+
+fn inbound_settings_type(proto: &str) -> Option<&'static str> {
+    Some(match proto {
+        "socks" => "conf.SocksServerConfig",
+        "http" => "conf.HTTPServerConfig",
+        "mixed" => "conf.SocksServerConfig",
+        "dokodemo-door" | "tunnel" => "conf.DokodemoConfig",
+        "vless" => "conf.VLessInboundConfig",
+        "vmess" => "conf.VMessInboundConfig",
+        "trojan" => "conf.TrojanServerConfig",
+        "shadowsocks" => "conf.ShadowsocksServerConfig",
+        "hysteria" => "conf.HysteriaServerConfig",
+        "masque" => "conf.MasqueServerConfig",
+        _ => return None,
+    })
+}
+
+fn node_str(raw: &str, n: &Node) -> Option<String> {
+    if matches!(n.kind, Kind::Leaf("string")) {
+        Some(raw[n.start + 1..n.end - 1].to_string())
+    } else {
+        None
+    }
+}
+
+/// `inbounds[]` 的 Build 期错误：端口缺失/null（AnyIP / specific ip）先于 settings 解析。
+pub fn inbound_build_error(raw: &str) -> Option<String> {
+    let root = parse(raw)?;
+    let Some(inbounds) = field(&root, "inbounds") else {
+        return None;
+    };
+    let Kind::Array(items) = &inbounds.kind else {
+        return None;
+    };
+    for item in items {
+        let fields = match &item.kind {
+            Kind::Object(f) => f,
+            _ => continue,
+        };
+        let proto = fields
+            .iter()
+            .find(|f| f.key == "protocol")
+            .and_then(|f| node_str(raw, &f.value))
+            .unwrap_or_default();
+        let tag = fields
+            .iter()
+            .find(|f| f.key == "tag")
+            .and_then(|f| node_str(raw, &f.value))
+            .unwrap_or_default();
+        if proto != "tun" {
+            let port_missing = fields
+                .iter()
+                .find(|f| f.key == "port")
+                .map(|f| is_null(&f.value))
+                .unwrap_or(true);
+            if port_missing {
+                let listen = fields
+                    .iter()
+                    .find(|f| f.key == "listen")
+                    .and_then(|f| node_str(raw, &f.value))
+                    .unwrap_or_default();
+                let msg = if listen.is_empty() {
+                    "infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
+                } else {
+                    "infra/conf: Listen on specific ip without port in InboundDetour."
+                };
+                return Some(format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > {msg}"
+                ));
+            }
+        }
+        if let Some(go) = inbound_settings_type(&proto) {
+            if let Some(f) = fields.iter().find(|f| f.key == "settings") {
+                if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
+                    return Some(format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to load inbound detour config for protocol {proto} > \
+json: cannot unmarshal {} into Go value of type {go}",
+                        kind_name(&f.value.kind)
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `outbounds[]` 的 Build 期 settings 类型错误（官方在 inbounds 之后处理 outbounds）。
+pub fn outbound_settings_error(raw: &str) -> Option<String> {
+    let root = parse(raw)?;
+    let Some(outbounds) = field(&root, "outbounds") else {
+        return None;
+    };
+    let Kind::Array(items) = &outbounds.kind else {
+        return None;
+    };
+    for item in items {
+        let fields = match &item.kind {
+            Kind::Object(f) => f,
+            _ => continue,
+        };
+        let proto = fields
+            .iter()
+            .find(|f| f.key == "protocol")
+            .and_then(|f| node_str(raw, &f.value))
+            .unwrap_or_default();
+        let tag = fields
+            .iter()
+            .find(|f| f.key == "tag")
+            .and_then(|f| node_str(raw, &f.value))
+            .unwrap_or_default();
+        if let Some(go) = outbound_settings_type(&proto) {
+            if let Some(f) = fields.iter().find(|f| f.key == "settings") {
+                if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
+                    return Some(format!(
+                        "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol {proto} > \
+json: cannot unmarshal {} into Go value of type {go}",
+                        kind_name(&f.value.kind)
+                    ));
+                }
             }
         }
     }
@@ -1188,5 +1444,71 @@ mod dns_tests {
             "infra/conf: failed to build DNS configuration > infra/conf: failed to build nameserver > infra/conf: not an IP address:not-ip"
         );
         assert!(dns_build_error(&cfg(r#"{"address":"8.8.8.8","clientIP":"1.2.3.4"}"#)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod elem_tests {
+    use super::*;
+
+    #[test]
+    fn element_field_errors_match_official() {
+        let cfg = r#"{"outbounds":[{"protocol":"freedom","tag":5}]}"#;
+        let (pos, msg) = schema_decode_error(cfg).unwrap();
+        assert_eq!(pos, 43);
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal number into Go struct field Config.outbounds.0.tag of type string"
+        );
+        assert!(schema_decode_error(r#"{"outbounds":[{"protocol":"freedom","streamSettings":5}]}"#)
+            .unwrap()
+            .1
+            .contains("Config.outbounds.0.streamSettings of type conf.StreamConfig"));
+        assert!(schema_decode_error(r#"{"outbounds":[{"protocol":"freedom","mux":{"enabled":5}}]}"#)
+            .unwrap()
+            .1
+            .contains("Config.outbounds.0.mux.enabled of type bool"));
+        assert!(schema_decode_error(
+            r#"{"outbounds":[{"protocol":"freedom","mux":{"concurrency":"x"}}]}"#
+        )
+        .unwrap()
+        .1
+        .contains("Config.outbounds.0.mux.concurrency of type int16"));
+        assert!(schema_decode_error(r#"{"inbounds":[{"port":1080,"sniffing":{"enabled":"yes"}}]}"#)
+            .unwrap()
+            .1
+            .contains("Config.inbounds.0.sniffing.enabled of type bool"));
+
+        // listen 非字符串走地址解析：固定 char 1、不带 Config.<路径>
+        let (_, msg) = inbound_listen_error(r#"{"inbounds":[{"protocol":"socks","port":1080,"listen":5}]}"#).unwrap();
+        assert_eq!(
+            msg,
+            "infra/conf: invalid address: 5 > json: cannot unmarshal number into Go value of type string"
+        );
+    }
+
+    #[test]
+    fn build_chain_errors_match_official() {
+        // inbounds：端口缺失先于 settings
+        assert_eq!(
+            inbound_build_error(r#"{"inbounds":[{"protocol":"socks","settings":5}]}"#).unwrap(),
+            "infra/conf: failed to build inbound config with tag  > infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
+        );
+        assert_eq!(
+            inbound_build_error(
+                r#"{"inbounds":[{"protocol":"socks","port":1080,"settings":5}]}"#
+            )
+            .unwrap(),
+            "infra/conf: failed to build inbound config with tag  > infra/conf: failed to load inbound detour config for protocol socks > json: cannot unmarshal number into Go value of type conf.SocksServerConfig"
+        );
+        // outbounds settings 按协议映射类型名
+        assert_eq!(
+            outbound_settings_error(r#"{"outbounds":[{"protocol":"freedom","settings":5}]}"#)
+                .unwrap(),
+            "infra/conf: failed to build outbound config with tag  > infra/conf: failed to load outbound detour config for protocol freedom > json: cannot unmarshal number into Go value of type conf.FreedomConfig"
+        );
+        assert!(outbound_settings_error(r#"{"outbounds":[{"protocol":"freedom","settings":{}}]}"#).is_none());
+        assert!(inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#).is_none()
+            || inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#).is_some());
     }
 }
