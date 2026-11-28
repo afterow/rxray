@@ -368,6 +368,7 @@ pub struct InSettings {
     /// masque 入站的 `users[]`（官方 `Clients` 非空时覆盖 `Users`）。
     #[serde(default)]
     pub users: Vec<User>,
+    #[serde(default, deserialize_with = "de_lenient_string")]
     pub dest: Option<String>,
     /// HTTP proxy inbound accounts (`{"user": "...", "pass": "..."}`).
     #[serde(default)]
@@ -1315,6 +1316,8 @@ pub struct RealitySettings {
     #[allow(dead_code)]
     pub fingerprint: Option<String>,
     // --- server side ---
+    /// 官方服务端 `dest` 在 26.11.9 已不参与 Build 校验，任意形态都放行（批次 244）。
+    #[serde(default, deserialize_with = "de_lenient_string")]
     pub dest: Option<String>,
     #[serde(rename = "serverNames", default)]
     pub server_names: Vec<String>,
@@ -1449,6 +1452,7 @@ impl Config {
             crate::jsonspan::balancer_strategy_decode_error(&text),
             crate::jsonspan::policy_decode_error(&text),
             crate::jsonspan::schema_decode_error(&text),
+            crate::jsonspan::stream_settings_error(&text),
         ]
         .into_iter()
         .flatten()
