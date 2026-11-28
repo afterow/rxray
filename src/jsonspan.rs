@@ -1782,6 +1782,26 @@ infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {} into Go v
                                     }
                                 }
                             }
+                            "mkcp-legacy" => {
+                                if let Some(f) = sub("header") {
+                                    if !matches!(f.value.kind, Kind::Leaf("string")) {
+                                        return Some(format!(
+                                            "{mask_head}json: cannot unmarshal {} into Go struct field MkcpLegacy.header of type string",
+                                            kind_name(&f.value.kind)
+                                        ));
+                                    }
+                                    let v = node_str(raw, &f.value).unwrap_or_default();
+                                    let lv = v.to_ascii_lowercase();
+                                    let ok = lv.is_empty()
+                                        || matches!(
+                                            lv.as_str(),
+                                            "srtp" | "dtls" | "utp" | "wireguard" | "dns" | "wechat"
+                                        );
+                                    if !ok {
+                                        return Some(format!("{mask_head}infra/conf: invalid header {v}"));
+                                    }
+                                }
+                            }
                             "xdns" => {
                                 if let Some(f) = sub("domains") {
                                     match &f.value.kind {
@@ -3059,6 +3079,12 @@ mod mask_settings_tests {
         assert!(inbound_build_error(&udp("salamander", r#"{"password":5}"#))
             .unwrap_or_default()
             .ends_with("into Go struct field Salamander.password of type string"));
+        assert!(inbound_build_error(&udp("mkcp-legacy", r#"{"header":5}"#))
+            .unwrap_or_default()
+            .ends_with("into Go struct field MkcpLegacy.header of type string"));
+        assert!(inbound_build_error(&udp("mkcp-legacy", r#"{"header":"wechat-video"}"#))
+            .unwrap_or_default()
+            .ends_with("infra/conf: invalid header wechat-video"));
         assert!(inbound_build_error(&udp("xdns", r#"{"domains":[5]}"#))
             .unwrap_or_default()
             .ends_with("into XDNS.domains.0 of type conf.XDNSDomain"));
