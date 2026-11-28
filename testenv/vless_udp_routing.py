@@ -13,7 +13,10 @@
 
 用法：python3 testenv/vless_udp_routing.py
 端口：vless 39951、vmess 39952、UDP echo 39953、被 block 的 UDP 端口 39954、TCP echo 39955、
-    官方 vmess 客户端的 socks 39956。
+    官方 vmess 客户端的 socks 39956、下游 vless 39957、走 proxy 出站的 UDP 目标端口 39958。
+
+另外验证 `Forward` 分支：`routing` 把 `network: udp` + 端口 39958 判给一个 `vless` 出站
+（下游是官方 vless 服务端，直连自由度），命令 0x02 与 mux/xudp 两条路径都应拿到回声。
 """
 import json
 import os
@@ -34,6 +37,8 @@ UDP_ECHO = 39953
 UDP_BLOCKED = 39954
 TCP_ECHO = 39955
 SOCKS_CLIENT = 39956
+DOWNSTREAM = 39957
+UDP_VIA_OUT = 39958
 
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 # vless/vmess 入站按官方 `getDefaultFinalRule` 兜底阻断私有地址，回声服务因此绑在
@@ -243,7 +248,34 @@ def start_vmess_client(bin_path, socks_port, cfg_dir):
     return p
 
 
-def run_case(bin_path, tag):
+def start_downstream(cfg_dir):
+    """下游 vless 服务端（官方二进制），供 Forward 分支的出站指向它。"""
+    official = os.path.join(ROOT, "bin", "xray")
+    if not os.path.exists(official):
+        return False
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [
+            {
+                "listen": "127.0.0.1",
+                "port": DOWNSTREAM,
+                "protocol": "vless",
+                "settings": {"clients": [{"id": UUID}], "decryption": "none"},
+            }
+        ],
+        "outbounds": [{"protocol": "freedom"}],
+    }
+    path = os.path.join(cfg_dir, "downstream.json")
+    with open(path, "w") as f:
+        json.dump(cfg, f)
+    p = subprocess.Popen(
+        [official, "-c", path], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+    )
+    procs.append(p)
+    return wait_port(DOWNSTREAM)
+
+
+def run_case(bin_path, tag, downstream_ok):
     start_procs = len(procs)
     cfg = {
         "log": {"loglevel": "warning"},
@@ -269,6 +301,19 @@ def run_case(bin_path, tag):
         "outbounds": [
             {"tag": "direct", "protocol": "freedom"},
             {"tag": "block", "protocol": "blackhole"},
+            {
+                "tag": "vl",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [
+                        {
+                            "address": "127.0.0.1",
+                            "port": DOWNSTREAM,
+                            "users": [{"id": UUID, "encryption": "none"}],
+                        }
+                    ]
+                },
+            },
         ],
         "routing": {
             "domainStrategy": "AsIs",
@@ -278,7 +323,13 @@ def run_case(bin_path, tag):
                     "network": "udp",
                     "port": str(UDP_BLOCKED),
                     "outboundTag": "block",
-                }
+                },
+                {
+                    "type": "field",
+                    "network": "udp",
+                    "port": str(UDP_VIA_OUT),
+                    "outboundTag": "vl",
+                },
             ],
         },
     }
@@ -305,6 +356,12 @@ def run_case(bin_path, tag):
     got = vless_tcp(TARGET_IP, TCP_ECHO, b"hi")
     check(f"{tag}: vless TCP 不受影响", got == b"echo:hi", f"got={got!r}")
 
+    if downstream_ok:
+        got = vless_udp(TARGET_IP, UDP_VIA_OUT, b"hi", wait=3.0)
+        check(f"{tag}: vless UDP 判给 vless 出站后回包", got == b"echo:hi", f"got={got!r}")
+    else:
+        print(f"  SKIP {tag}: 下游服务端起不来，跳过 Forward 断言")
+
     # vmess 客户端用官方二进制（socks -> vmess），服务端仍是待测二进制。
     client_bin = os.path.join(ROOT, "bin", "xray")
     if os.path.exists(client_bin):
@@ -314,6 +371,9 @@ def run_case(bin_path, tag):
             check(f"{tag}: vmess UDP 命中 block 丢包", got is None, f"got={got!r}")
             got = socks_udp(SOCKS_CLIENT, TARGET_IP, UDP_ECHO, b"hi")
             check(f"{tag}: vmess UDP 直连回声", got == b"echo:hi", f"got={got!r}")
+            if downstream_ok:
+                got = socks_udp(SOCKS_CLIENT, TARGET_IP, UDP_VIA_OUT, b"hi", wait=3.0)
+                check(f"{tag}: mux/xudp 判给 vless 出站后回包", got == b"echo:hi", f"got={got!r}")
         else:
             check(f"{tag}: vmess 客户端监听", False)
     else:
@@ -330,12 +390,18 @@ def run_case(bin_path, tag):
 
 
 def main():
-    socks = [udp_echo(UDP_ECHO), udp_echo(UDP_BLOCKED), tcp_echo(TCP_ECHO)]
+    socks = [
+        udp_echo(UDP_ECHO),
+        udp_echo(UDP_BLOCKED),
+        udp_echo(UDP_VIA_OUT),
+        tcp_echo(TCP_ECHO),
+    ]
+    downstream_ok = start_downstream(tempfile.mkdtemp())
     try:
-        run_case(BIN, "target")
+        run_case(BIN, "target", downstream_ok)
         official = os.path.join(ROOT, "bin", "xray")
         if os.path.exists(official) and os.environ.get("SKIP_OFFICIAL") != "1":
-            run_case(official, "official")
+            run_case(official, "official", downstream_ok)
     finally:
         for s in socks:
             s.close()
