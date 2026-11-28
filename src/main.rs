@@ -58,6 +58,7 @@ mod hysteria_server;
 mod masque;
 mod masque_h2;
 mod fragment_stream;
+mod sniff;
 mod freedom_fragment;
 mod go_rand;
 mod freedom_noise;
@@ -3917,6 +3918,17 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             Some((i.tag.clone().unwrap_or_else(|| "in".to_string()), std::sync::Arc::new(f)))
         })
         .collect();
+    let sniffings: std::collections::HashMap<String, sniff::SniffCfg> = cfg
+        .inbounds
+        .iter()
+        .filter_map(|i| {
+            let sn = sniff::SniffCfg::from_cfg(i.sniffing.as_ref()?);
+            if !sn.enabled {
+                return None;
+            }
+            Some((i.tag.clone().unwrap_or_else(|| i.protocol.clone()), sn))
+        })
+        .collect();
     let ctx = std::sync::Arc::new(Ctx {
         proxies,
         misc,
@@ -3936,6 +3948,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         resolver,
         domain_strategy,
         final_rules,
+        sniffings,
         proxy_inbound_tags,
     });
 
@@ -4876,7 +4889,52 @@ async fn dispatch_stream<C>(
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    // 官方 `app/dispatcher` 的 sniffer：TCP 连接在分发前先 Peek 首包嗅探目标域名，
+    // 再按 `destOverride` 决定是否覆盖路由用的目标。这里把已经读掉的字节用
+    // `sniff::Prefixed` 补回去，后续读写与原连接等价。
+    if req.cmd == 1 {
+        if let Some(sn) = ctx.sniffing_for(&inbound_tag).cloned() {
+            let peeked = sniff::peek(&mut client, 4096, std::time::Duration::from_millis(300)).await;
+            let hit = sniff::detect(&peeked, &sn)
+                .filter(|d| !sniff::excluded(d, &req.host, &sn));
+            let original = req.host.clone();
+            match hit {
+                Some(d) if sn.route_only => {
+                    // 只改路由：拨号目标仍是客户端原始请求的那个。
+                    let mut route_req = req.clone();
+                    route_req.host = d.domain;
+                    let target = ctx.resolve(&mut route_req, &inbound_tag, "tcp").await;
+                    let client = sniff::Prefixed::new(client, peeked);
+                    return dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips)
+                        .await;
+                }
+                Some(d) => {
+                    req.host = d.domain;
+                }
+                None => {
+                    let _ = original;
+                }
+            }
+            let target = ctx.resolve(&mut req, &inbound_tag, "tcp").await;
+            let client = sniff::Prefixed::new(client, peeked);
+            return dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips).await;
+        }
+    }
     let target = ctx.resolve(&mut req, &inbound_tag, "tcp").await;
+    dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips).await
+}
+
+/// `dispatch_stream` 的后半段：路由结果已定，只负责把流交给对应出站。
+async fn dispatch_stream_resolved<C>(
+    ctx: std::sync::Arc<Ctx>,
+    mut client: C,
+    mut req: socks::Request,
+    target: Target,
+    inbound_tag: String,
+    conn_ips: (Option<std::net::IpAddr>, Option<std::net::IpAddr>),
+) where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     // ss / trojan 入站解出来的流没有 SOCKS 层，不需要成功响应（各分支一律 `Reply::Silent`）。
     let res = match target {
         Target::Block => Ok(()),
@@ -7267,6 +7325,8 @@ struct Ctx {
     /// freedom 出站里写了 `sockopt.dialerProxy` 的 tag → 解析好的跳板（`None` = tag 找不到）。
     freedom_dialers: std::collections::HashMap<String, Option<crate::sockopt::DialerHop>>,
     freedom_dialer_tags: Vec<String>,
+    /// 入站 tag → sniffing 运行期配置（`enabled` 为 false 的不放进来）。
+    sniffings: std::collections::HashMap<String, sniff::SniffCfg>,
     /// Inbound tags whose protocol is a proxy (vless/vmess/trojan/ss/…);
     /// freedom's default policy only blocks private IPs for these.
     proxy_inbound_tags: Vec<String>,
@@ -7329,6 +7389,11 @@ enum MiscOutbound {
 }
 
 impl Ctx {
+    /// 入站的 sniffing 配置（未开 `enabled` 的入站没有条目）。
+    fn sniffing_for(&self, tag: &str) -> Option<&sniff::SniffCfg> {
+        self.sniffings.get(tag)
+    }
+
     /// 该直连出站是否有 freedom `fragment`；`direct`（未命名的默认出站）回落到默认 tag。
     fn fragment_for(&self, tag: &str) -> Option<freedom_fragment::FragmentCfg> {
         self.fragments
@@ -7547,6 +7612,53 @@ impl Ctx {
                 return;
             }
             let network = if req.cmd == 3 { "udp" } else { "tcp" };
+            // 官方 sniffer：socks/http/dokodemo 也是「先 Peek 首包再分发」。
+            // socks 与 http 隧道模式必须先回握手响应——客户端收到响应才会发 TLS/HTTP 首包，
+            // 所以嗅探要排在回复之后；dokodemo / plain-http 没有握手层，直接 Peek。
+            if req.cmd == 1 {
+                if let Some(sn) = ctx.sniffing_for(&inbound_tag).cloned() {
+                    if !matches!(reply, Reply::Silent) {
+                        let _ = write_conn_reply(&mut client, reply).await;
+                    }
+                    let reply = Reply::Silent;
+                    let peeked =
+                        sniff::peek(&mut client, 4096, std::time::Duration::from_millis(300)).await;
+                    let hit = sniff::detect(&peeked, &sn)
+                        .filter(|d| !sniff::excluded(d, &req.host, &sn));
+                    if let Some(d) = hit {
+                        if sn.route_only {
+                            // 只改路由：拨号目标仍是客户端原始请求。
+                            let mut probe = req.clone();
+                            probe.host = d.domain;
+                            let target = ctx.resolve(&mut probe, &inbound_tag, "tcp").await;
+                            let client = sniff::Prefixed::new(client, peeked);
+                            dispatch_stream_resolved(
+                                ctx,
+                                client,
+                                req,
+                                target,
+                                inbound_tag,
+                                (local_ip, source_ip),
+                            )
+                            .await;
+                            return;
+                        }
+                        req.host = d.domain;
+                    }
+                    let target = ctx.resolve(&mut req, &inbound_tag, "tcp").await;
+                    let client = sniff::Prefixed::new(client, peeked);
+                    dispatch_stream_resolved(
+                        ctx,
+                        client,
+                        req,
+                        target,
+                        inbound_tag,
+                        (local_ip, source_ip),
+                    )
+                    .await;
+                    return;
+                }
+            }
             let target = ctx.resolve(&mut req, &inbound_tag, network).await;
             let udp = req.cmd == 3;
             // `Block` 自己回 0x02，`BlockDelay` 刻意不回；其余 TCP 目标在这里先回复。
