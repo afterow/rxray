@@ -265,6 +265,24 @@ where
 
 /// 任意 JSON → `Option<String>`：字符串保留，`null` 与其它类型都当缺省（官方在解码期
 /// 对 `null` 就是零值，非字符串则另有 Build 期校验，见 `jsonspan::rules_build_error`）。
+fn de_lenient_any<'de, D>(d: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(serde_json::Value::deserialize(d)?))
+}
+
+fn de_lenient_bool<'de, D>(d: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Bool(b) => Some(b),
+        serde_json::Value::Number(_) => Some(true),
+        _ => None,
+    })
+}
+
 fn de_lenient_string<'de, D>(d: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1082,7 +1100,7 @@ pub struct CustomSockopt {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct Sockopt {
-    #[serde(default, rename = "tcpFastOpen")]
+    #[serde(default, rename = "tcpFastOpen", deserialize_with = "de_lenient_bool")]
     pub tcp_fast_open: Option<bool>,
     #[serde(default, rename = "tcpKeepAlive")]
     pub tcp_keep_alive: Option<bool>,
@@ -1179,8 +1197,10 @@ pub struct KcpSettings {
     #[serde(rename = "cwndMultiplier")]
     pub cwnd_multiplier: Option<u32>,
     pub congestion: Option<bool>,
+    /// 官方对 `header` 不做形态校验（任意值都 Configuration OK，批次 245）。
     #[allow(dead_code)]
-    pub header: Option<KcpHeaderConfig>,
+    #[serde(default, deserialize_with = "de_lenient_any")]
+    pub header: Option<serde_json::Value>,
     #[allow(dead_code)]
     pub seed: Option<String>,
 }
@@ -1271,6 +1291,9 @@ pub struct XhttpSettings {
     pub x_padding_obfs_mode: Option<bool>,
     #[serde(default, rename = "xmux", alias = "XmuxConfig")]
     pub xmux: Option<XmuxSettings>,
+    /// 官方 `extra` 会二次反序列化成 `conf.SplitHTTPConfig`；rxray 只保留原值。
+    #[serde(default)]
+    pub extra: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -1458,7 +1481,9 @@ impl Config {
         .flatten()
         {
             if span_err.as_ref().map_or(true, |s| pos < s.0) {
-                span_err = Some((pos, None, true, msg));
+                // `alpn` 的 string-list 错误文案不带 `at line/char`（批次 245）。
+                let use_doc = !msg.starts_with("infra/conf: unknown format of a string list");
+                span_err = Some((pos, None, use_doc, msg));
             }
         }
         if let Some((pos, char_override, use_doc, msg)) = span_err {

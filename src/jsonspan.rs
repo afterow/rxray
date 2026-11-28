@@ -227,6 +227,46 @@ fn type_err(node: &Node, path: &str, go_type: &str, struct_prefix: bool) -> (usi
     )
 }
 
+/// 数字字面量是否整型（Go 对 `5.5` 这类浮点会报 `number 5.5`）。
+fn is_int_text(t: &str) -> bool {
+    !t.contains('.') && !t.contains('e') && !t.contains('E')
+}
+
+fn kind_matches(raw: &str, n: &Node, expect: &str) -> bool {
+    match expect {
+        "string" => matches!(n.kind, Kind::Leaf("string")),
+        "bool" => matches!(n.kind, Kind::Leaf("bool")),
+        "array" => matches!(n.kind, Kind::Array(_)),
+        "map" => matches!(n.kind, Kind::Object(_)),
+        "int32" | "uint32" => match n.kind {
+            Kind::Leaf("number") => is_int_text(&raw[n.start..n.end]),
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
+/// 与 `kind_name` 相同，但浮点数字带上字面量（`number 5.5`）。
+fn type_err_raw(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, String) {
+    let kind = match node.kind {
+        Kind::Leaf("number") => {
+            let t = &raw[node.start..node.end];
+            if is_int_text(t) {
+                "number".to_string()
+            } else {
+                format!("number {t}")
+            }
+        }
+        _ => kind_name(&node.kind).to_string(),
+    };
+    (
+        err_offset(node),
+        format!(
+            "json: cannot unmarshal {kind} into Go struct field {path} of type {go_type}"
+        ),
+    )
+}
+
 /// `Config` 顶层与常见子字段的解码期类型错误（官方 `serial.DecodeJSONConfig` 的
 /// `json.UnmarshalTypeError`）。前缀口径与实测一致：
 /// - 顶层/嵌套 struct 字段：`Go struct field Config.<path>`；
@@ -804,6 +844,51 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
         ("kcpSettings", "conf.KCPConfig"),
         ("finalmask", "conf.FinalMask"),
     ];
+    // 子对象字段（批次 245）：(子对象, 字段, Go 类型, 期望形态)。
+    // 期望形态：string / bool / array / map / int32 / uint32。
+    const DEEP: &[(&str, &[(&str, &str, &str)])] = &[
+        (
+            "tlsSettings",
+            &[
+                ("serverName", "string", "string"),
+                ("alpn", "[]string", "list"),
+                ("allowInsecure", "bool", "bool"),
+                ("fingerprint", "string", "string"),
+                ("enableSessionResumption", "bool", "bool"),
+                ("certificates", "[]*conf.TLSCertConfig", "array"),
+            ],
+        ),
+        (
+            "wsSettings",
+            &[("path", "string", "string"), ("headers", "map[string]string", "map")],
+        ),
+        (
+            "grpcSettings",
+            &[("serviceName", "string", "string"), ("multiMode", "bool", "bool")],
+        ),
+        ("tcpSettings", &[("acceptProxyProtocol", "bool", "bool")]),
+        (
+            "xhttpSettings",
+            &[("path", "string", "string"), ("mode", "string", "string")],
+        ),
+        (
+            "splithttpSettings",
+            &[("path", "string", "string"), ("mode", "string", "string")],
+        ),
+        (
+            "kcpSettings",
+            &[("mtu", "uint32", "uint32"), ("tti", "uint32", "uint32")],
+        ),
+        (
+            "sockopt",
+            &[
+                ("mark", "int32", "int32"),
+                ("tcpMptcp", "bool", "bool"),
+                ("domainStrategy", "string", "string"),
+                ("dialerProxy", "string", "string"),
+            ],
+        ),
+    ];
     for (key, prefix) in [("inbounds", "Config.inbounds"), ("outbounds", "Config.outbounds")] {
         let Some(n) = field(&root, key).filter(|n| !is_null(n)) else {
             continue;
@@ -845,39 +930,49 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     ));
                 }
             }
-            if let Some(tls) = ss_fields.iter().find(|f| f.key == "tlsSettings") {
-                if let Kind::Object(tls_fields) = &tls.value.kind {
-                    if let Some(v) = tls_fields
-                        .iter()
-                        .find(|f| f.key == "serverName")
-                        .filter(|f| !is_null(&f.value))
-                    {
-                        if !matches!(v.value.kind, Kind::Leaf("string")) {
-                            errs.push(type_err(
-                                &v.value,
-                                &format!("{prefix}.{i}.streamSettings.tlsSettings.serverName"),
-                                "string",
-                                true,
-                            ));
-                        }
-                    }
+            for (sub, fields) in DEEP {
+                let Some(obj) = ss_fields.iter().find(|f| f.key == *sub) else {
+                    continue;
+                };
+                if !matches!(obj.value.kind, Kind::Object(_)) {
+                    continue;
                 }
-            }
-            if let Some(so) = ss_fields.iter().find(|f| f.key == "sockopt") {
-                if let Kind::Object(so_fields) = &so.value.kind {
-                    if let Some(v) = so_fields
-                        .iter()
-                        .find(|f| f.key == "mark")
-                        .filter(|f| !is_null(&f.value))
-                    {
-                        if !matches!(v.value.kind, Kind::Leaf("number")) {
-                            errs.push(type_err(
-                                &v.value,
-                                &format!("{prefix}.{i}.streamSettings.sockopt.mark"),
-                                "int32",
-                                true,
+                let Kind::Object(sub_fields) = &obj.value.kind else {
+                    unreachable!()
+                };
+                for (fname, gotype, expect) in *fields {
+                    let Some(f) = sub_fields.iter().find(|f| f.key == *fname) else {
+                        continue;
+                    };
+                    if is_null(&f.value) {
+                        continue;
+                    }
+                    // `alpn` 走官方 `parseStringList`，错误文案不带 `at`/`Config` 路径。
+                    if *expect == "list" {
+                        let ok = match &f.value.kind {
+                            Kind::Array(items) => items
+                                .iter()
+                                .all(|x| matches!(x.kind, Kind::Leaf("string"))),
+                            _ => false,
+                        };
+                        if !ok {
+                            errs.push((
+                                err_offset(&f.value),
+                                format!(
+                                    "infra/conf: unknown format of a string list: {}",
+                                    &raw[f.value.start..f.value.end]
+                                ),
                             ));
                         }
+                        continue;
+                    }
+                    if !kind_matches(raw, &f.value, expect) {
+                        errs.push(type_err_raw(
+                            raw,
+                            &f.value,
+                            &format!("{prefix}.{i}.streamSettings.{sub}.{fname}"),
+                            gotype,
+                        ));
                     }
                 }
             }
@@ -887,6 +982,71 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
 }
 
 /// `inbounds[]` 的 Build 期错误：端口缺失/null（AnyIP / specific ip）先于 settings 解析。
+
+/// `streamSettings` 的 **Build 期**三项校验（批次 245）。官方顺序：
+/// 入站「端口/listen → streamSettings → 协议 → settings」，出站「streamSettings → 协议 settings」，
+/// stream 内部顺序 `tcpSettings.header`(RAW) → `xhttpSettings.extra`(XHTTP) → `sockopt.tcpFastOpen`。
+fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Option<String> {
+    let ss = fields.iter().find(|f| f.key == "streamSettings")?;
+    let Kind::Object(ss_fields) = &ss.value.kind else {
+        return None;
+    };
+    let head = if inbound {
+        format!("infra/conf: failed to build inbound config with tag {tag} > ")
+    } else {
+        format!(
+            "infra/conf: failed to build outbound config with tag {tag} > infra/conf: failed to build stream settings for outbound detour > "
+        )
+    };
+    if let Some(obj) = ss_fields.iter().find(|f| f.key == "tcpSettings") {
+        if let Kind::Object(tf) = &obj.value.kind {
+            if let Some(h) = tf.iter().find(|f| f.key == "header") {
+                if is_null(&h.value) {
+                    return Some(format!(
+                        "{head}infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > infra/conf: type not found in JSON context"
+                    ));
+                }
+                if !matches!(h.value.kind, Kind::Object(_)) {
+                    return Some(format!(
+                        "{head}infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > json: cannot unmarshal {} into Go value of type map[string]jsontext.Value",
+                        kind_name(&h.value.kind)
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(obj) = ss_fields.iter().find(|f| f.key == "xhttpSettings") {
+        if let Kind::Object(tf) = &obj.value.kind {
+            if let Some(e) = tf.iter().find(|f| f.key == "extra") {
+                if !is_null(&e.value) && !matches!(e.value.kind, Kind::Object(_)) {
+                    return Some(format!(
+                        "{head}infra/conf: Failed to build XHTTP config. > \
+infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {} into Go value of type conf.SplitHTTPConfig",
+                        kind_name(&e.value.kind)
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(obj) = ss_fields.iter().find(|f| f.key == "sockopt") {
+        if let Kind::Object(tf) = &obj.value.kind {
+            if let Some(t) = tf.iter().find(|f| f.key == "tcpFastOpen") {
+                let ok = matches!(
+                    t.value.kind,
+                    Kind::Leaf("bool") | Kind::Leaf("number")
+                ) || is_null(&t.value);
+                if !ok {
+                    return Some(format!(
+                        "{head}infra/conf: Failed to build sockopt. > infra/conf: tcpFastOpen: only boolean and integer value is acceptable"
+                    ));
+                }
+            }
+        }
+    }
+    let _ = raw;
+    None
+}
+
 pub fn inbound_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let Some(inbounds) = field(&root, "inbounds") else {
@@ -932,6 +1092,9 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
                 ));
             }
         }
+        if let Some(msg) = stream_build_for(raw, fields, &tag, true) {
+            return Some(msg);
+        }
         if let Some(go) = inbound_settings_type(&proto) {
             if let Some(f) = fields.iter().find(|f| f.key == "settings") {
                 if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
@@ -972,6 +1135,9 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
             .find(|f| f.key == "tag")
             .and_then(|f| node_str(raw, &f.value))
             .unwrap_or_default();
+        if let Some(msg) = stream_build_for(raw, fields, &tag, false) {
+            return Some(msg);
+        }
         if let Some(go) = outbound_settings_type(&proto) {
             if let Some(f) = fields.iter().find(|f| f.key == "settings") {
                 if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
@@ -1651,5 +1817,83 @@ mod stream_tests {
         assert!(e(r#"{"network":"tcp"}"#).is_empty());
         assert!(e(r#"{"network":null,"tlsSettings":null}"#).is_empty());
         assert!(e(r#"{"httpSettings":5}"#).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod deep_stream_tests {
+    use super::*;
+    fn d(c: &str) -> String {
+        let (pos, msg) = stream_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{c}}}]}}"#
+        ))
+        .unwrap();
+        let _ = pos;
+        msg
+    }
+
+    #[test]
+    fn deep_stream_fields_match_official() {
+        assert!(d(r#"{"tlsSettings":{"allowInsecure":"x"}}"#)
+            .ends_with("streamSettings.tlsSettings.allowInsecure of type bool"));
+        assert!(d(r#"{"tlsSettings":{"fingerprint":5}}"#)
+            .ends_with("streamSettings.tlsSettings.fingerprint of type string"));
+        assert!(d(r#"{"tlsSettings":{"enableSessionResumption":"x"}}"#)
+            .ends_with("streamSettings.tlsSettings.enableSessionResumption of type bool"));
+        assert!(d(r#"{"tlsSettings":{"certificates":"x"}}"#)
+            .ends_with("streamSettings.tlsSettings.certificates of type []*conf.TLSCertConfig"));
+        assert!(d(r#"{"wsSettings":{"path":5}}"#)
+            .ends_with("streamSettings.wsSettings.path of type string"));
+        assert!(d(r#"{"wsSettings":{"headers":"x"}}"#)
+            .ends_with("streamSettings.wsSettings.headers of type map[string]string"));
+        assert!(d(r#"{"grpcSettings":{"multiMode":"x"}}"#)
+            .ends_with("streamSettings.grpcSettings.multiMode of type bool"));
+        assert!(d(r#"{"tcpSettings":{"acceptProxyProtocol":"x"}}"#)
+            .ends_with("streamSettings.tcpSettings.acceptProxyProtocol of type bool"));
+        assert!(d(r#"{"xhttpSettings":{"mode":5}}"#)
+            .ends_with("streamSettings.xhttpSettings.mode of type string"));
+        assert!(d(r#"{"kcpSettings":{"mtu":"x"}}"#)
+            .ends_with("streamSettings.kcpSettings.mtu of type uint32"));
+        assert!(d(r#"{"sockopt":{"domainStrategy":5}}"#)
+            .ends_with("streamSettings.sockopt.domainStrategy of type string"));
+        // 浮点到 int32 保留字面量
+        assert!(d(r#"{"sockopt":{"mark":5.5}}"#)
+            .ends_with("Go struct field Config.outbounds.0.streamSettings.sockopt.mark of type int32")
+            && d(r#"{"sockopt":{"mark":5.5}}"#).contains("number 5.5"));
+        // alpn 走 string list 文案（无 at / 无 Config 路径）
+        assert_eq!(
+            d(r#"{"tlsSettings":{"alpn":5}}"#),
+            "infra/conf: unknown format of a string list: 5"
+        );
+        // 放行
+        assert!(stream_settings_error(r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"kcpSettings":{"header":"x"},"tlsSettings":{"verifyServerCertificate":"x"}}}]}"#).is_none());
+    }
+
+    #[test]
+    fn stream_build_order_matches_official() {
+        let e = |c: &str| {
+            inbound_build_error(&format!(
+                r#"{{"inbounds":[{{"port":10000,"protocol":"zzz","streamSettings":{c}}}]}}"#
+            ))
+            .unwrap_or_default()
+        };
+        assert!(e(r#"{"tcpSettings":{"header":"x"}}"#).ends_with(
+            "infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > \
+json: cannot unmarshal string into Go value of type map[string]jsontext.Value"
+        ));
+        assert!(e(r#"{"tcpSettings":{"header":null}}"#)
+            .ends_with("infra/conf: type not found in JSON context"));
+        assert!(e(r#"{"xhttpSettings":{"extra":[]}}"#).ends_with(
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to unmarshal \"extra\". > \
+json: cannot unmarshal array into Go value of type conf.SplitHTTPConfig"
+        ));
+        assert!(e(r#"{"sockopt":{"tcpFastOpen":"x"}}"#).ends_with(
+            "infra/conf: Failed to build sockopt. > infra/conf: tcpFastOpen: only boolean and integer value is acceptable"
+        ));
+        // 入站无 detour 中间层；出站有
+        let o = outbound_settings_error(r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"tcpSettings":{"header":"x"}}}]}"#).unwrap();
+        assert!(o.contains("failed to build stream settings for outbound detour"));
+        assert!(!e(r#"{"tcpSettings":{"header":"x"}}"#)
+            .contains("failed to build stream settings for outbound detour"));
     }
 }
