@@ -204,22 +204,87 @@ pub struct BalancerStrategy {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct RoutingRule {
-    #[serde(default, rename = "type")]
+    /// 官方 `RouterRule.Type` 是 string，但 rules 在官方是 `[]jsontext.Value`：
+    /// 非字符串的 `type` 只是「无效类型」，不报解码错误，最终走 `no effective fields`。
+    #[serde(default, rename = "type", deserialize_with = "de_lenient_string")]
     pub kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_list")]
     pub domain: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_list")]
     pub ip: Vec<String>,
-    #[serde(default)]
+    /// 官方 `PortRange`：数字或 `"a-b"` 字符串都合法。
+    #[serde(default, deserialize_with = "de_port_range")]
     pub port: Option<String>,
-    #[serde(default)]
-    pub network: Option<String>,
-    #[serde(default, rename = "inboundTag")]
+    /// 官方 `*StringList`：字符串或字符串数组，多个网络按「任一命中」匹配。
+    #[serde(default, deserialize_with = "de_string_list")]
+    pub network: Vec<String>,
+    #[serde(default, rename = "inboundTag", deserialize_with = "de_opt_string_list")]
     pub inbound_tag: Option<Vec<String>>,
-    #[serde(default, rename = "outboundTag")]
+    /// 非字符串的 tag 由 `rules_build_error` 在解码前按官方 `invalid router rule` 报；
+    /// 走到 serde 时一律当缺省（避免 Rust 侧文案泄漏）。
+    #[serde(default, rename = "outboundTag", deserialize_with = "de_lenient_string")]
     pub outbound_tag: Option<String>,
-    #[serde(default, rename = "balancerTag")]
+    #[serde(default, rename = "balancerTag", deserialize_with = "de_lenient_string")]
     pub balancer_tag: Option<String>,
+}
+
+/// 官方的「string list」字段：单个字符串或字符串数组都合法（`domain`/`ip`/`network`）。
+fn de_string_list<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum List {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<List>::deserialize(d)? {
+        None => Vec::new(),
+        Some(List::One(s)) => vec![s],
+        Some(List::Many(v)) => v,
+    })
+}
+
+fn de_opt_string_list<'de, D>(d: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum List {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<List>::deserialize(d)? {
+        None => None,
+        Some(List::One(s)) => Some(vec![s]),
+        Some(List::Many(v)) => Some(v),
+    })
+}
+
+/// 任意 JSON → `Option<String>`：字符串保留，`null` 与其它类型都当缺省（官方在解码期
+/// 对 `null` 就是零值，非字符串则另有 Build 期校验，见 `jsonspan::rules_build_error`）。
+fn de_lenient_string<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
+}
+
+/// 官方 `PortRange`：`53`、`"53"`、`"1000-2000"` 都合法，数字转成十进制字符串。
+fn de_port_range<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -1363,6 +1428,11 @@ impl Config {
                 "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
 infra/conf/serial: failed to read config file {at}> {msg}"
             ));
+        }
+        // 官方 `routing.rules` 的元素是 `[]jsontext.Value`，元素字段错误发生在 Build 期，
+        // 错误链不带 `at line/char`（批次 240）。
+        if let Some(msg) = crate::jsonspan::rules_build_error(&text) {
+            return Err(msg);
         }
         let value: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))?;

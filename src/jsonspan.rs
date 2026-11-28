@@ -319,6 +319,65 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
     errs.into_iter().min_by_key(|(pos, _)| *pos)
 }
 
+/// `routing.rules[]` 的 Build 期字段错误（官方 rules 是 `[]jsontext.Value`，元素在
+/// `infra/conf/routing.go` 里逐条解析）。顺序按官方：先 tag 字段，再 string list 字段。
+/// 这些错误**没有** `at line L char C`。
+pub fn rules_build_error(raw: &str) -> Option<String> {
+    let root = parse(raw)?;
+    let Some(routing) = field(&root, "routing") else {
+        return None;
+    };
+    if !matches!(routing.kind, Kind::Object(_)) {
+        return None;
+    }
+    let Some(rules) = field(routing, "rules") else {
+        return None;
+    };
+    let Kind::Array(items) = &rules.kind else {
+        return None;
+    };
+    for item in items {
+        let Kind::Object(fields) = &item.kind else {
+            continue;
+        };
+        for f in fields {
+            if (f.key == "outboundTag" || f.key == "balancerTag")
+                && !is_null(&f.value)
+                && !matches!(f.value.kind, Kind::Leaf("string"))
+            {
+                return Some(format!(
+                    "infra/conf: failed to build routing configuration > \
+infra/conf: invalid router rule > json: cannot unmarshal {} into Go struct field \
+RouterRule.{} of type string",
+                    kind_name(&f.value.kind),
+                    f.key
+                ));
+            }
+        }
+        for f in fields {
+            if matches!(f.key.as_str(), "domain" | "ip" | "network" | "inboundTag")
+                && !is_null(&f.value)
+            {
+                let ok = match &f.value.kind {
+                    Kind::Leaf("string") => true,
+                    Kind::Array(items) => items
+                        .iter()
+                        .all(|x| matches!(x.kind, Kind::Leaf("string"))),
+                    _ => false,
+                };
+                if !ok {
+                    return Some(format!(
+                        "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > infra/conf: unknown format of a string list: {}",
+                        &raw[f.value.start..f.value.end]
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 反序列化期 `strategy` / `strategy.type` 的类型错误（官方
 /// `Config.routing.balancers.N.strategy`，`type` 报 `conf.StrategyConfig` / `string`）。
 /// 返回 `(偏移, 官方报错正文)`。
@@ -639,5 +698,38 @@ Config.routing.balancers.0.strategy.type of type string"
         ] {
             assert!(schema_decode_error(raw).is_none(), "raw={raw}");
         }
+    }
+}
+
+#[cfg(test)]
+mod rules_tests {
+    use super::*;
+
+    fn err(rule: &str) -> String {
+        rules_build_error(&format!(r#"{{"routing":{{"rules":[{rule}]}}}}"#)).unwrap_or_default()
+    }
+
+    #[test]
+    fn rules_build_errors_match_official() {
+        assert!(err(r#"{"outboundTag": 5}"#).ends_with(
+            "infra/conf: failed to build routing configuration > infra/conf: invalid router rule > \
+json: cannot unmarshal number into Go struct field RouterRule.outboundTag of type string"
+        ));
+        assert!(err(r#"{"balancerTag": {}}"#)
+            .contains("RouterRule.balancerTag of type string"));
+        assert!(err(r#"{"domain": 5}"#).ends_with(
+            "infra/conf: invalid field rule > infra/conf: unknown format of a string list: 5"
+        ));
+        assert!(err(r#"{"domain": ["x", 5]}"#)
+            .ends_with("unknown format of a string list: [\"x\", 5]"));
+        // tag 字段整体先于 string list
+        assert!(err(r#"{"domain": 5, "outboundTag": 5}"#).contains("invalid router rule"));
+        // 多个字段违规时按文档顺序取首个
+        assert!(err(r#"{"ip": [1], "domain": [5]}"#).ends_with("a string list: [1]"));
+        // 非字符串 type 与数字 port 都放行；null tag 交给 Build 期「neither」逻辑
+        assert!(err(r#"{"type": 5, "domain": ["x"], "outboundTag": "proxy"}"#).is_empty());
+        assert!(err(r#"{"port": 5, "outboundTag": "proxy"}"#).is_empty());
+        assert!(err(r#"{"outboundTag": null}"#).is_empty());
+        assert!(err(r#"{"network": ["tcp", "udp"], "outboundTag": "proxy"}"#).is_empty());
     }
 }
