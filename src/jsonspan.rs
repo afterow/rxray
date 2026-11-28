@@ -238,7 +238,7 @@ fn kind_matches(raw: &str, n: &Node, expect: &str) -> bool {
         "bool" => matches!(n.kind, Kind::Leaf("bool")),
         "array" => matches!(n.kind, Kind::Array(_)),
         "map" => matches!(n.kind, Kind::Object(_)),
-        "int32" | "uint32" => match n.kind {
+        "int32" | "uint32" | "uint64" => match n.kind {
             Kind::Leaf("number") => is_int_text(&raw[n.start..n.end]),
             _ => false,
         },
@@ -860,7 +860,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
         ),
         (
             "wsSettings",
-            &[("path", "string", "string"), ("headers", "map[string]string", "map")],
+            &[("path", "string", "string"), ("headers", "map[string]string", "mapstr")],
         ),
         (
             "grpcSettings",
@@ -869,11 +869,46 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
         ("tcpSettings", &[("acceptProxyProtocol", "bool", "bool")]),
         (
             "xhttpSettings",
-            &[("path", "string", "string"), ("mode", "string", "string")],
+            &[
+                ("path", "string", "string"),
+                ("mode", "string", "string"),
+                ("host", "string", "string"),
+                ("headers", "map[string]string", "mapstr"),
+                ("noGRPCHeader", "bool", "bool"),
+                ("scMaxEachPostBytes", "conf.RangeConfig", "range"),
+                ("scMinPostsIntervalMs", "conf.RangeConfig", "range"),
+                ("scStreamUpServerSecs", "conf.RangeConfig", "range"),
+                ("uplinkChunkSize", "conf.RangeConfig", "range"),
+                ("xPaddingBytes", "conf.RangeConfig", "range"),
+            ],
         ),
         (
             "splithttpSettings",
-            &[("path", "string", "string"), ("mode", "string", "string")],
+            &[
+                ("path", "string", "string"),
+                ("mode", "string", "string"),
+                ("host", "string", "string"),
+                ("headers", "map[string]string", "mapstr"),
+                ("noGRPCHeader", "bool", "bool"),
+                ("scMaxEachPostBytes", "conf.RangeConfig", "range"),
+                ("scMinPostsIntervalMs", "conf.RangeConfig", "range"),
+                ("scStreamUpServerSecs", "conf.RangeConfig", "range"),
+                ("uplinkChunkSize", "conf.RangeConfig", "range"),
+                ("xPaddingBytes", "conf.RangeConfig", "range"),
+            ],
+        ),
+        (
+            "realitySettings",
+            &[
+                ("serverName", "string", "string"),
+                ("publicKey", "string", "string"),
+                ("shortId", "string", "string"),
+                ("spiderX", "string", "string"),
+                ("fingerprint", "string", "string"),
+                ("privateKey", "string", "string"),
+                ("mldsa65Verify", "string", "string"),
+                ("maxTimeDiff", "uint64", "uint64"),
+            ],
         ),
         (
             "kcpSettings",
@@ -947,6 +982,53 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     if is_null(&f.value) {
                         continue;
                     }
+                    // RangeConfig：合法是整数或 "a-b"/"a" 形式的字符串，错误文案不带 `at`。
+                    if *expect == "range" {
+                        let ok = match &f.value.kind {
+                            Kind::Leaf("number") => true,
+                            Kind::Leaf("string") => {
+                                let t = &raw[f.value.start..f.value.end];
+                                let t = t.trim_matches('"');
+                                t.split('-')
+                                    .all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()))
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            errs.push((
+                                err_offset(&f.value),
+                                "infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                                    .to_string(),
+                            ));
+                        }
+                        continue;
+                    }
+                    // `headers` 这类 map：除对象本身，还要校验每个值的类型（路径带 key）。
+                    if *expect == "mapstr" {
+                        if !matches!(f.value.kind, Kind::Object(_)) {
+                            errs.push(type_err_raw(
+                                raw,
+                                &f.value,
+                                &format!("{prefix}.{i}.streamSettings.{sub}.{fname}"),
+                                gotype,
+                            ));
+                            continue;
+                        }
+                        if let Kind::Object(entries) = &f.value.kind {
+                            for ent in entries {
+                                if matches!(ent.value.kind, Kind::Leaf("string")) || is_null(&ent.value) {
+                                    continue;
+                                }
+                                errs.push(type_err_raw(
+                                    raw,
+                                    &ent.value,
+                                    &format!("{prefix}.{i}.streamSettings.{sub}.{fname}.{}", ent.key),
+                                    "string",
+                                ));
+                            }
+                        }
+                        continue;
+                    }
                     // `alpn` 走官方 `parseStringList`，错误文案不带 `at`/`Config` 路径。
                     if *expect == "list" {
                         let ok = match &f.value.kind {
@@ -1001,21 +1083,97 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
     if let Some(obj) = ss_fields.iter().find(|f| f.key == "tcpSettings") {
         if let Kind::Object(tf) = &obj.value.kind {
             if let Some(h) = tf.iter().find(|f| f.key == "header") {
+                let raw_tcp = format!("{head}infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > ");
                 if is_null(&h.value) {
-                    return Some(format!(
-                        "{head}infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > infra/conf: type not found in JSON context"
-                    ));
+                    return Some(format!("{raw_tcp}infra/conf: type not found in JSON context"));
                 }
-                if !matches!(h.value.kind, Kind::Object(_)) {
+                let Kind::Object(hf) = &h.value.kind else {
                     return Some(format!(
-                        "{head}infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > json: cannot unmarshal {} into Go value of type map[string]jsontext.Value",
+                        "{raw_tcp}json: cannot unmarshal {} into Go value of type map[string]jsontext.Value",
                         kind_name(&h.value.kind)
                     ));
+                };
+                let Some(t) = hf.iter().find(|f| f.key == "type") else {
+                    return Some(format!("{raw_tcp}infra/conf: type not found in JSON context"));
+                };
+                if is_null(&t.value) {
+                    return Some(format!("{raw_tcp}infra/conf: unknown config id: "));
+                }
+                if !matches!(t.value.kind, Kind::Leaf("string")) {
+                    return Some(format!(
+                        "{raw_tcp}json: cannot unmarshal {} into Go value of type string",
+                        kind_name(&t.value.kind)
+                    ));
+                }
+                let kind = &raw[t.value.start..t.value.end];
+                let kind = kind.trim_matches('"');
+                match kind {
+                    "none" => {}
+                    "http" => {
+                        if let Some(req) = hf
+                            .iter()
+                            .find(|f| f.key == "request")
+                            .filter(|f| !is_null(&f.value))
+                        {
+                            let Kind::Object(rf) = &req.value.kind else {
+                                return Some(format!(
+                                    "{raw_tcp}json: cannot unmarshal {} into Go struct field Authenticator.request of type conf.AuthenticatorRequest",
+                                    kind_name(&req.value.kind)
+                                ));
+                            };
+                            for (fname, gotype) in
+                                [("method", "string"), ("version", "string")]
+                            {
+                                if let Some(f) = rf.iter().find(|f| f.key == fname) {
+                                    if !is_null(&f.value)
+                                        && !matches!(f.value.kind, Kind::Leaf("string"))
+                                    {
+                                        return Some(format!(
+                                            "{raw_tcp}json: cannot unmarshal {} into Go struct field Authenticator.request.{fname} of type {gotype}",
+                                            kind_name(&f.value.kind)
+                                        ));
+                                    }
+                                }
+                            }
+                            if let Some(f) = rf.iter().find(|f| f.key == "headers") {
+                                if !is_null(&f.value)
+                                    && !matches!(f.value.kind, Kind::Object(_))
+                                {
+                                    return Some(format!(
+                                        "{raw_tcp}json: cannot unmarshal {} into Go struct field Authenticator.request.headers of type map[string]*conf.StringList",
+                                        kind_name(&f.value.kind)
+                                    ));
+                                }
+                            }
+                            if let Some(f) = rf.iter()
+                                .find(|f| f.key == "path")
+                                .filter(|f| !is_null(&f.value))
+                            {
+                                let ok = match &f.value.kind {
+                                    Kind::Leaf("string") => true,
+                                    Kind::Array(items) => items
+                                        .iter()
+                                        .all(|x| matches!(x.kind, Kind::Leaf("string"))),
+                                    _ => false,
+                                };
+                                if !ok {
+                                    return Some(format!(
+                                        "{raw_tcp}infra/conf: unknown format of a string list: {}",
+                                        &raw[f.value.start..f.value.end]
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        return Some(format!("{raw_tcp}infra/conf: unknown config id: {other}"))
+                    }
                 }
             }
         }
     }
-    if let Some(obj) = ss_fields.iter().find(|f| f.key == "xhttpSettings") {
+    for key in ["xhttpSettings", "splithttpSettings"] {
+    if let Some(obj) = ss_fields.iter().find(|f| f.key == key) {
         if let Kind::Object(tf) = &obj.value.kind {
             if let Some(e) = tf.iter().find(|f| f.key == "extra") {
                 if !is_null(&e.value) && !matches!(e.value.kind, Kind::Object(_)) {
@@ -1027,6 +1185,7 @@ infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {} into Go v
                 }
             }
         }
+    }
     }
     if let Some(obj) = ss_fields.iter().find(|f| f.key == "sockopt") {
         if let Kind::Object(tf) = &obj.value.kind {
@@ -1895,5 +2054,78 @@ json: cannot unmarshal array into Go value of type conf.SplitHTTPConfig"
         assert!(o.contains("failed to build stream settings for outbound detour"));
         assert!(!e(r#"{"tcpSettings":{"header":"x"}}"#)
             .contains("failed to build stream settings for outbound detour"));
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+    fn b(c: &str) -> String {
+        outbound_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{c}}}]}}"#
+        ))
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn tcp_header_and_split_http_match_official() {
+        // type 缺失 / null / 非字符串 / 未知
+        assert!(b(r#"{"tcpSettings":{"header":{}}}"#)
+            .ends_with("infra/conf: invalid TCP header config > infra/conf: type not found in JSON context"));
+        assert!(b(r#"{"tcpSettings":{"header":{"type":null}}}"#)
+            .ends_with("infra/conf: unknown config id: "));
+        assert!(b(r#"{"tcpSettings":{"header":{"type":5}}}"#)
+            .ends_with("cannot unmarshal number into Go value of type string"));
+        assert!(b(r#"{"tcpSettings":{"header":{"type":"srtp"}}}"#)
+            .ends_with("infra/conf: unknown config id: srtp"));
+        assert!(b(r#"{"tcpSettings":{"header":{"type":"http"}}}"#).is_empty());
+        // http 分支 request
+        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":5}}}"#)
+            .ends_with("Go struct field Authenticator.request of type conf.AuthenticatorRequest"));
+        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":{"method":5}}}}"#)
+            .ends_with("Go struct field Authenticator.request.method of type string"));
+        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":{"headers":"x"}}}}"#)
+            .ends_with("Go struct field Authenticator.request.headers of type map[string]*conf.StringList"));
+        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":{"path":5}}}}"#)
+            .ends_with("infra/conf: unknown format of a string list: 5"));
+        // splithttp 的 extra 与 xhttp 同链路
+        assert!(b(r#"{"splithttpSettings":{"extra":"x"}}"#)
+            .ends_with("infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal string into Go value of type conf.SplitHTTPConfig"));
+        // RangeConfig 文案无 at
+        assert_eq!(
+            stream_settings_error(&format!(
+                r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"splithttpSettings":{{"scMaxEachPostBytes":"x"}}}}}}]}}"#
+            ))
+            .unwrap()
+            .1,
+            "infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+        );
+        assert!(stream_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"splithttpSettings":{{"scMaxEachPostBytes":"1-100"}}}}}}]}}"#
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn map_values_and_reality_fields() {
+        let d = |c: &str| {
+            stream_settings_error(&format!(
+                r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{c}}}]}}"#
+            ))
+            .map(|(_, m)| m)
+            .unwrap_or_default()
+        };
+        assert!(d(r#"{"splithttpSettings":{"headers":{"Host":5}}}"#)
+            .ends_with("streamSettings.splithttpSettings.headers.Host of type string"));
+        assert!(d(r#"{"xhttpSettings":{"headers":{"Host":5}}}"#)
+            .ends_with("streamSettings.xhttpSettings.headers.Host of type string"));
+        assert!(d(r#"{"realitySettings":{"maxTimeDiff":"x"}}"#)
+            .ends_with("streamSettings.realitySettings.maxTimeDiff of type uint64"));
+        assert!(d(r#"{"realitySettings":{"spiderX":5}}"#)
+            .ends_with("streamSettings.realitySettings.spiderX of type string"));
+        assert!(stream_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"realitySettings":{{"dest":5,"maxTimeDiff":5}}}}}}]}}"#
+        ))
+        .is_none());
     }
 }

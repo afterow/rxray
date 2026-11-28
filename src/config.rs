@@ -1482,7 +1482,8 @@ impl Config {
         {
             if span_err.as_ref().map_or(true, |s| pos < s.0) {
                 // `alpn` 的 string-list 错误文案不带 `at line/char`（批次 245）。
-                let use_doc = !msg.starts_with("infra/conf: unknown format of a string list");
+                let use_doc = !(msg.starts_with("infra/conf: unknown format of a string list")
+                    || msg.starts_with("infra/conf: Invalid integer range"));
                 span_err = Some((pos, None, use_doc, msg));
             }
         }
