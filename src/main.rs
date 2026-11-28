@@ -2066,7 +2066,14 @@ fn validate_config(cfg: &Config) -> Result<(), String> {
     let mut tags: Vec<String> = Vec::new();
     for i in &cfg.inbounds {
         if !known_in.contains(&i.protocol.as_str()) {
-            return Err(format!("unknown inbound protocol: {}", i.protocol));
+            return Err(format!(
+                "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: failed to load inbound detour config for protocol {} > \
+infra/conf: unknown config id: {}",
+                i.tag.clone().unwrap_or_default(),
+                i.protocol,
+                i.protocol
+            ));
         }
         // 官方同样校验入站的 `sockopt.addressPortStrategy`，错误链比出站少一层
         // （`failed to build inbound config with tag X > infra/conf: Failed to build sockopt. > ...`）。
@@ -2464,7 +2471,9 @@ documentation before removal."
         }
         if let Some(tag) = o.tag.clone() {
             if otags.contains(&tag) {
-                return Err(format!("duplicate outbound tag: {tag}"));
+                return Err(format!(
+                    "CREATE_RAW:main: failed to create server > app/proxyman/outbound: existing tag found: {tag}"
+                ));
             }
             otags.push(tag);
         }
@@ -2495,6 +2504,16 @@ documentation before removal."
                     "infra/conf: failed to build routing configuration > \
 infra/conf: invalid field rule > \
 infra/conf: neither outboundTag nor balancerTag is specified in routing rule"
+                        .to_string(),
+                );
+            }
+        }
+        // 官方 `infra/conf`：balancer 的 selector 不能为空（在规则校验之后）。
+        for b in &routing.balancers {
+            if b.selector.is_empty() {
+                return Err(
+                    "infra/conf: failed to build routing configuration > \
+infra/conf: empty selector list"
                         .to_string(),
                 );
             }

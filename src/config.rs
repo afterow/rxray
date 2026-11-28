@@ -175,6 +175,7 @@ pub struct Inbound {
     /// 官方 `SniffingConfig`：当前 rxray 只做配置期校验，嗅探本身未实现。
     #[serde(default)]
     pub sniffing: Option<SniffingCfg>,
+    #[serde(default)]
     pub protocol: String,
     pub listen: Option<String>,
     /// `tun` 入站没有端口（官方 Config 里也没有），故缺省 0。
