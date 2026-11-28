@@ -2057,6 +2057,156 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
     Ok(())
 }
 
+/// Go `encoding/json` 报错里的「值的 JSON 类型」措辞。
+fn go_json_kind(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// 反序列化期数值字面量（Go 报错里带原样数字，例如 `number 1.5`）。
+fn go_json_number(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn strategy_parse_err(msg: &str) -> String {
+    format!(
+        "infra/conf: failed to build routing configuration > \
+infra/conf: failed to parse to strategy config. > {msg}"
+    )
+}
+
+/// 官方 `duration.Duration` 的两条路：字符串走 `time.ParseDuration`，其余报
+/// `invalid duration: <%v>`。
+fn go_duration_field(v: &serde_json::Value) -> Result<(), String> {
+    match v.as_str() {
+        Some(s) => crate::godur::parse_duration(s).map(|_| ()),
+        None => Err(format!("invalid duration: {}", crate::godur::format_value(v))),
+    }
+}
+
+/// 复刻 `strategyLeastLoadConfig` 的 JSON 解码错误（字段路径 + Go 类型名）。
+fn validate_least_load_settings(settings: Option<&serde_json::Value>) -> Result<(), String> {
+    let Some(v) = settings else {
+        return Ok(());
+    };
+    if v.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = v.as_object() else {
+        return Err(strategy_parse_err(&format!(
+            "json: cannot unmarshal {} into Go value of type conf.strategyLeastLoadConfig",
+            go_json_kind(v)
+        )));
+    };
+    for (k, val) in obj {
+        match k.as_str() {
+            "costs" => {
+                let Some(arr) = val.as_array() else {
+                    return Err(strategy_parse_err(&format!(
+                        "json: cannot unmarshal {} into Go struct field \
+strategyLeastLoadConfig.costs of type []*router.StrategyWeight",
+                        go_json_kind(val)
+                    )));
+                };
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(cost) = item.as_object() else {
+                        return Err(strategy_parse_err(&format!(
+                            "json: cannot unmarshal {} into strategyLeastLoadConfig.costs.{i} of type router.StrategyWeight",
+                            go_json_kind(item)
+                        )));
+                    };
+                    for (ck, cv) in cost {
+                        let ty = match ck.as_str() {
+                            "regexp" => "bool",
+                            "match" => "string",
+                            "value" => "float32",
+                            _ => continue,
+                        };
+                        let ok = match ck.as_str() {
+                            "regexp" => cv.is_boolean(),
+                            "match" => cv.is_string(),
+                            "value" => cv.is_number(),
+                            _ => true,
+                        };
+                        if !ok {
+                            return Err(strategy_parse_err(&format!(
+                                "json: cannot unmarshal {} into Go struct field \
+strategyLeastLoadConfig.costs.{i}.{ck} of type {ty}",
+                                go_json_kind(cv)
+                            )));
+                        }
+                    }
+                }
+            }
+            "baselines" => {
+                let Some(arr) = val.as_array() else {
+                    return Err(strategy_parse_err(&format!(
+                        "json: cannot unmarshal {} into Go struct field \
+strategyLeastLoadConfig.baselines of type []duration.Duration",
+                        go_json_kind(val)
+                    )));
+                };
+                for item in arr {
+                    go_duration_field(item).map_err(|e| strategy_parse_err(&e))?;
+                }
+            }
+            "maxRTT" => go_duration_field(val).map_err(|e| strategy_parse_err(&e))?,
+            "expected" => {
+                let bad = match val {
+                    serde_json::Value::Number(n) => {
+                        n.as_i64().map(|i| i < i32::MIN as i64 || i > i32::MAX as i64).unwrap_or(true)
+                    }
+                    _ => true,
+                };
+                if bad {
+                    let lit = go_json_number(val);
+                    let what = match lit {
+                        Some(l) => format!("number {l}"),
+                        None => go_json_kind(val).to_string(),
+                    };
+                    return Err(strategy_parse_err(&format!(
+                        "json: cannot unmarshal {what} into Go struct field \
+strategyLeastLoadConfig.expected of type int32"
+                    )));
+                }
+            }
+            "tolerance" => {
+                if !val.is_number() {
+                    return Err(strategy_parse_err(&format!(
+                        "json: cannot unmarshal {} into Go struct field \
+strategyLeastLoadConfig.tolerance of type float64",
+                        go_json_kind(val)
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_balancer_strategy(st: &crate::config::BalancerStrategy) -> Result<(), String> {
+    let kind = st.kind.clone().unwrap_or_default().to_ascii_lowercase();
+    match kind.as_str() {
+        // 空 type（没写或用空串）官方连 settings 都不解析。
+        "" | "random" | "leastping" | "roundrobin" => Ok(()),
+        "leastload" => validate_least_load_settings(st.settings.as_ref()),
+        other => Err(format!(
+            "infra/conf: failed to build routing configuration > \
+infra/conf: unknown balancing strategy: {other}"
+        )),
+    }
+}
+
 fn validate_config(cfg: &Config) -> Result<(), String> {
     // 官方 `-test` 允许「只有出站」的配置（构建完出站就报 Configuration OK），
     // 所以这里不再要求至少一个入站；`run` 阶段另有检查。
@@ -2519,6 +2669,30 @@ infra/conf: empty selector list"
                 );
             }
         }
+        // 官方 `infra/conf`：balancer 的 `strategy` 走 `strategyConfigLoader`，
+        // 未识别的 type 报 `unknown balancing strategy`；`leastLoad` 的 settings
+        // 按 `strategyLeastLoadConfig` 解码，错误再加一层 `failed to parse to strategy config.`。
+        for b in &routing.balancers {
+            if let Some(st) = b.strategy.as_ref() {
+                validate_balancer_strategy(st)?;
+            }
+        }
+        // 官方 `app/router` 里 `leastLoad`/`leastPing` 策略依赖 observatory 或
+        // burstObservatory（`core: not all dependencies are resolved.`，建 server 期）。
+        let needs_obs = routing.balancers.iter().any(|b| {
+            matches!(
+                b.strategy
+                    .as_ref()
+                    .and_then(|s| s.kind.clone())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "leastload" | "leastping"
+            )
+        });
+        if needs_obs && cfg.observatory.is_none() && cfg.burst_observatory.is_none() {
+            return Err("CREATE_ANY:core: not all dependencies are resolved.".to_string());
+        }
         // 官方 `app/router` 建 server 期：规则必须至少有一个「匹配字段」，balancerTag 必须存在。
         let balancer_tags: Vec<String> = routing.balancers.iter().map(|b| b.tag.clone()).collect();
         for rule in &routing.rules {
@@ -2579,6 +2753,9 @@ fn load_checked(path: &str) -> Result<Config, String> {
         // 官方把「创建 handler 期」的错误另起一条链，不带 load config 前缀。
         if let Some(rest) = e.strip_prefix("CREATE_RAW:") {
             rest.to_string()
+        } else if let Some(rest) = e.strip_prefix("CREATE_ANY:") {
+            // 只带 `main: failed to create server >` 前缀，不走 proxy/masque 那条。
+            format!("main: failed to create server > {rest}")
         } else if let Some(rest) = e.strip_prefix("CREATE:") {
             format!("main: failed to create server > proxy/masque: {rest}")
         } else {
