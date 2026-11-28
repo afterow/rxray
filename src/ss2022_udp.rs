@@ -333,15 +333,28 @@ struct ServerSession {
 }
 
 /// Server side: one UDP listener, one outgoing socket per client session.
-pub fn serve(listen: String, method: Method, password: String) -> io::Result<()> {
+pub fn serve(
+    listen: String,
+    method: Method,
+    password: String,
+    udp: Option<crate::trojan_server::UdpRouteCtx>,
+) -> io::Result<()> {
     let psk = Arc::new(psk_of(&password)?);
     let sock = std::net::UdpSocket::bind(&listen)?;
     sock.set_nonblocking(true)?;
     let sock = UdpSocket::from_std(sock)?;
     println!("rxray: shadowsocks-2022 udp listening on {listen}");
+    // 判给 proxy 出站的固定目标：每 (会话, 目标) 一条出站通道，回包由独立任务按
+    // ss2022 的 server 包格式（client_sid + 递增 pakcet id）回封。
+    type FwdEntry = (
+        tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        Arc<std::sync::Mutex<SocketAddr>>,
+        Instant,
+    );
     tokio::spawn(async move {
         let sock = Arc::new(sock);
         let mut sessions: HashMap<[u8; 8], ServerSession> = HashMap::new();
+        let mut fwd: HashMap<([u8; 8], String, u16), FwdEntry> = HashMap::new();
         let mut buf = vec![0u8; 65536];
         loop {
             let (n, peer) = match sock.recv_from(&mut buf).await {
@@ -415,6 +428,79 @@ pub fn serve(listen: String, method: Method, password: String) -> io::Result<()>
             }
             *entry.client.lock().unwrap() = peer;
             entry.last = Instant::now();
+            // routing 先于直连（批次 235，与 vless/vmess/trojan/legacy ss 同一条判定链）。
+            let verdict = crate::trojan_server::udp_route(
+                udp.as_ref().map(|(r, _)| r.as_ref()),
+                &host,
+                port,
+                udp.as_ref().map(|(_, t)| t.as_str()).unwrap_or(""),
+            );
+            let crate::trojan_server::UdpVerdict::Direct = verdict else {
+                match verdict {
+                    crate::trojan_server::UdpVerdict::Drop(_) => {}
+                    crate::trojan_server::UdpVerdict::Forward(p) => {
+                        let key = (sid, host.clone(), port);
+                        if let Some((tx, dest, last)) = fwd.get_mut(&key) {
+                            *dest.lock().unwrap() = peer;
+                            *last = Instant::now();
+                            tx.send(payload.clone());
+                        } else {
+                            let opened = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                crate::open_udp_outbound(&p, &host, port, "", None),
+                            )
+                            .await;
+                            let mut conn = match opened {
+                                Ok(Ok(c)) => c,
+                                Ok(Err(e)) => {
+                                    crate::log_line(
+                                        crate::LogLevel::Warning,
+                                        &format!(
+                                            "rxray: shadowsocks-2022 udp forward {host}:{port}: {e}"
+                        ),
+                                    );
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            };
+                            let tx = conn.sender();
+                            let mut server_sid = [0u8; 8];
+                            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut server_sid);
+                            let reply_sock = sock.clone();
+                            let dest = Arc::new(std::sync::Mutex::new(peer));
+                            let dest2 = dest.clone();
+                            let psk = psk.clone();
+                            let host2 = host.clone();
+                            let client_sid = sid;
+                            let _guard = p.inflight_guard();
+                            tokio::spawn(async move {
+                                let _guard = _guard;
+                                let mut counter = 0u64;
+                                while let Some(data) = conn.recv().await {
+                                    counter += 1;
+                                    let body =
+                                        server_body(client_sid, &host2, port, &data);
+                                    let pkt = seal_packet(
+                                        method,
+                                        psk.as_slice(),
+                                        server_sid,
+                                        counter,
+                                        &body,
+                                    );
+                                    let to = *dest2.lock().unwrap();
+                                    let _ = reply_sock.send_to(&pkt, to).await;
+                                }
+                            });
+                            tx.send(payload.clone());
+                            fwd.insert(key, (tx, dest, Instant::now()));
+                        }
+                    }
+                    crate::trojan_server::UdpVerdict::Direct => {}
+                }
+                fwd.retain(|_, (_, _, last)| last.elapsed() < SESSION_IDLE);
+                sessions.retain(|_, s| s.last.elapsed() < SESSION_IDLE);
+                continue;
+            };
             // 与 legacy ss 一致：每个数据报都复检 finalRules（roadmap 7-g-3）。
             if let Some((host_ip, _)) = resolve_target(&host, port).await {
                 if let Some(delay) = crate::finalrule::server_gate("udp", port, host_ip) {
