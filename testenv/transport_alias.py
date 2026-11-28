@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""阶段 9-2 验收：transport 别名与 finalmask / rawSettings 的显式拒绝。
+"""阶段 9-2 验收：transport 别名与 finalmask 的显式拒绝、rawSettings.header 的官方语义。
 
 对应官方 `infra/conf/transport_internet.go`：
 - `xhttpSettings` 与 `splithttpSettings` 是同一个 `SplitHTTPConfig`；
@@ -11,7 +11,7 @@
 用例：
 1. 客户端用 `splithttpSettings` 写 xhttp，跑通 socks → vless(xhttp) → 本地 HTTP 源 200；
 2. `finalmask.tcp[0].type=fragment` → `-test` 失败且报文含 finalmask；
-3. `rawSettings.header.type=http` → `-test` 失败且报文含 header；
+3. `rawSettings.header.type=http` → `-test` **通过**（官方 26.11.9 实测 Configuration OK，批次 246）；
 4. `rawSettings.header.type=none` → `-test` 通过（合法空配置）；
 5. `finalmask.quicParams` → `-test` 通过（官方同样接受，对应 quicParams 已实现）。
 
@@ -191,12 +191,12 @@ def main():
           p.returncode == 0 and "Configuration OK." in (p.stdout + p.stderr),
           (p.stdout + p.stderr).strip().splitlines()[-1][:100] if (p.stdout + p.stderr).strip() else "")
 
-    # 4) rawSettings.header.type=http（官方 http 混淆头）显式拒绝
+    # 4) rawSettings.header.type=http：官方 26.11.9 接受（Configuration OK），rxray 同样放行
     cfg = server_config()
     cfg["inbounds"][0]["streamSettings"] = {"network": "tcp", "rawSettings": {"header": {"type": "http", "request": {"path": ["/"]}}}}
     p = run_test_cfg(cfg, workdir, "raw-http.json")
-    check("rawSettings.header.type=http rejected by -test",
-          p.returncode != 0 and "header" in (p.stdout + p.stderr), "")
+    check("rawSettings.header.type=http accepted by -test",
+          p.returncode == 0 and "Configuration OK." in (p.stdout + p.stderr), "")
 
     # 5) rawSettings.header.type=none 合法
     cfg = server_config()

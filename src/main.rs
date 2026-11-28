@@ -1156,18 +1156,6 @@ fn check_stream(who: &str, mask_prefix: &str, ss: &config::StreamSettings) -> Re
             format!("{mask_prefix} > infra/conf: Failed to build Hysteria config. > infra/conf: {e}")
         })?;
     }
-    if let Some(tcp) = ss.tcp_settings.as_ref() {
-        if let Some(h) = tcp.header.as_ref() {
-            match h.kind.as_deref().unwrap_or("none") {
-                "none" => {}
-                other => {
-                    return Err(format!(
-                        "{who}: tcpSettings.header.type={other} is not implemented (only none)"
-                    ))
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -9156,22 +9144,30 @@ infra/conf: failed to build outbound handler for protocol trojan > infra/conf: {
     }
 
     /// 官方构建顺序：`streamSettings` 先于协议 handler，所以 stream 的错要先报。
+    /// `type: "http"` 在 26.11.9 是合法的（Configuration OK，批次 246），
+    /// 这里改用官方会拒绝的未知 header 类型来验顺序。
     #[test]
     fn validation_reports_stream_errors_before_protocol_errors() {
-        let cfg: Config = serde_json::from_str(
+        let p = std::env::temp_dir().join("rxray_stream_order_246.json");
+        std::fs::write(
+            &p,
             r#"{
                 "inbounds": [{"protocol": "socks", "port": 10808, "tag": "socks-in"}],
                 "outbounds": [{
                     "protocol": "shadowsocks",
                     "tag": "proxy",
-                    "streamSettings": {"tcpSettings": {"header": {"type": "http"}}},
+                    "streamSettings": {"tcpSettings": {"header": {"type": "srtp"}}},
                     "settings": {"servers": []}
                 }]
             }"#,
         )
         .unwrap();
-        let err = validate_config(&cfg).unwrap_err();
-        assert!(err.contains("tcpSettings.header.type=http"), "{err}");
+        let err = Config::load(p.to_str().unwrap()).unwrap_err();
+        let _ = std::fs::remove_file(&p);
+        assert!(
+            err.contains("infra/conf: unknown config id: srtp"),
+            "{err}"
+        );
     }
 
     #[test]
