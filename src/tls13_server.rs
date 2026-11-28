@@ -100,6 +100,8 @@ pub struct RealityServerParams {
     pub grpc: Option<String>,
     /// `streamSettings.finalmask.tcp` 的整条链（配置第一项在最外层）。
     pub tcp_masks: Vec<InMaskStep>,
+    /// RAW `tcpSettings.header.type=http`：入站先剥掉客户端写的 HTTP 请求头。
+    pub http_obfs: bool,
     /// `sockopt.trustedXForwardedFor`：ws / httpupgrade / splithttp 入站握手时用它判定是否
     /// 采信 `X-Forwarded-For`（官方 `common/protocol/http.ApplyTrustedXForwardedFor`）。
     pub trusted_xff: Vec<String>,
@@ -951,6 +953,7 @@ mod tests {
 
         let h = parse_client_hello(&hello).unwrap();
         let params = RealityServerParams {
+        http_obfs: false,
             private_key: server_priv,
             short_ids: vec![vec![0xaa, 0xbb, 0xcc, 0xdd]],
             server_names: vec![],
@@ -974,6 +977,7 @@ mod tests {
 
         // a server with a different shortId must reject the same hello
         let strict = RealityServerParams {
+        http_obfs: false,
             private_key: StaticSecret::random_from_rng(OsRng),
             short_ids: params.short_ids.clone(),
             server_names: vec![],
@@ -995,6 +999,7 @@ mod tests {
 
         // same static key but unknown shortId
         let wrong_sid = RealityServerParams {
+        http_obfs: false,
             private_key: StaticSecret::random_from_rng(OsRng),
             short_ids: vec![vec![0x11, 0x22, 0x33, 0x44]],
             server_names: vec![],
