@@ -6495,7 +6495,22 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
         // `finalmask.tcp.fragment` 作用在 TCP 连接本身（TLS/ws 都在它上层），
         // 与官方 `transport/internet/finalmask` 的 wrap 位置一致。
         let addrs = (tcp.local_addr().ok(), tcp.peer_addr().ok());
-        let base: Transport = Transport::Tcp(tcp);
+        // `tcpSettings.header.type=http`：官方由 `transport/internet/tcp` 的 Dialer 在
+        // 建连后、finalmask 之下包一层（首个 payload 时写出伪装请求头）。
+        let base: Transport = if http_obfs_enabled(ss) {
+            let req = ss
+                .tcp_settings
+                .as_ref()
+                .and_then(|t| t.header.as_ref())
+                .and_then(|h| h.request.as_ref());
+            Transport::Obfs(Box::new(raw_http_obfs::HttpObfsStream::with_request(
+                Transport::Tcp(tcp),
+                true,
+                req,
+            )))
+        } else {
+            Transport::Tcp(tcp)
+        };
         // `finalmask.tcp` 的整条链在这里一次性包好：官方 `NewFinalMask` 把配置里的
         // 第一项当最外层（`slices.Reverse` 后从内到外 wrap），所以从链尾往前包。
         let (host_part, port_part) = split_host_port(server)?;
