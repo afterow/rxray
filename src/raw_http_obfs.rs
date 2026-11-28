@@ -11,25 +11,84 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// 默认请求头（Host 在 baidu / bing 之间随机，与官方样本一致）。
+/// 默认请求头（Host 在 baidu / bing、`Sec-Fetch-Mode` 在 cors / same-origin / no-cors
+/// 之间随机，与官方实测样本一致）。
 pub fn default_request_head() -> Vec<u8> {
-    let host = if rand_bool() { "www.baidu.com" } else { "www.bing.com" };
+    head_from_request(None)
+}
+
+/// 官方 `tcpSettings.header.request` 的线格式（批次 260 实测）：
+/// - `headers` **非空**时完全替换内置模板（不合并、不补默认）；键按字母序、多值只取第一个；
+/// - `headers` 缺失或空对象时用内置模板，仅 `version`/`method`/`path` 生效；
+/// - `method` 缺省 `GET`、`version` 缺省 `1.1`、`path` 缺失或空数组视为 `/`；
+/// - 头部一行一个，`\r\n\r\n` 收尾；未配 `Host` 就不写 Host 行。
+pub fn head_from_request(req: Option<&serde_json::Value>) -> Vec<u8> {
+    let method = req
+        .and_then(|r| r.get("method"))
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("GET");
+    let version = req
+        .and_then(|r| r.get("version"))
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("1.1");
+    let path = req
+        .and_then(|r| r.get("path"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .unwrap_or("/");
+    let headers = req.and_then(|r| r.get("headers")).and_then(|v| v.as_object());
     let mut s = String::new();
-    s.push_str("GET / HTTP/1.1\r\n");
-    s.push_str(&format!("Host: {host}\r\n"));
-    s.push_str("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36\r\n");
-    s.push_str("Sec-CH-UA: \"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\"\r\n");
-    s.push_str("Sec-CH-UA-Mobile: ?0\r\n");
-    s.push_str("Sec-CH-UA-Platform: Windows\r\n");
-    s.push_str("Sec-Fetch-Mode: same-origin\r\n");
-    s.push_str("Sec-Fetch-Dest: empty\r\n");
-    s.push_str("Sec-Fetch-Site: none\r\n");
-    s.push_str("Sec-Fetch-User: ?1\r\n");
-    s.push_str("Accept-Encoding: gzip, deflate\r\n");
-    s.push_str("Connection: keep-alive\r\n");
-    s.push_str("Pragma: no-cache\r\n");
+    s.push_str(&format!("{method} {path} HTTP/{version}\r\n"));
+    match headers.filter(|h| !h.is_empty()) {
+        Some(h) => {
+            // Go `http.Header.write` 按 key 字典序输出。
+            let mut keys: Vec<&String> = h.keys().collect();
+            keys.sort();
+            for k in keys {
+                if let Some(first) = h[k].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) {
+                    s.push_str(&format!("{k}: {first}\r\n"));
+                }
+            }
+        }
+        None => {
+            let host = if rand_bool() { "www.baidu.com" } else { "www.bing.com" };
+            let mode = match rand_u8() % 3 {
+                0 => "cors",
+                1 => "same-origin",
+                _ => "no-cors",
+            };
+            s.push_str(&format!("Host: {host}\r\n"));
+            s.push_str("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36\r\n");
+            s.push_str("Sec-CH-UA: \"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\"\r\n");
+            s.push_str("Sec-CH-UA-Mobile: ?0\r\n");
+            s.push_str("Sec-CH-UA-Platform: Windows\r\n");
+            s.push_str(&format!("Sec-Fetch-Mode: {mode}\r\n"));
+            s.push_str("Sec-Fetch-Dest: empty\r\n");
+            s.push_str("Sec-Fetch-Site: none\r\n");
+            s.push_str("Sec-Fetch-User: ?1\r\n");
+            s.push_str("Accept-Encoding: gzip, deflate\r\n");
+            s.push_str("Connection: keep-alive\r\n");
+            s.push_str("Pragma: no-cache\r\n");
+        }
+    }
     s.push_str("\r\n");
     s.into_bytes()
+}
+
+fn rand_u8() -> u8 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() >> 8) as u8)
+        .unwrap_or(0)
+}
+
+fn legacy_default_head() -> Vec<u8> {
+    head_from_request(None)
 }
 
 fn rand_bool() -> bool {
@@ -54,10 +113,15 @@ pub struct HttpObfsStream<S> {
 
 impl<S: AsyncRead + Unpin> HttpObfsStream<S> {
     pub fn new(inner: S, client: bool) -> Self {
+        Self::with_request(inner, client, None)
+    }
+
+    /// `req` 为 `tcpSettings.header.request` 原值；服务端忽略它。
+    pub fn with_request(inner: S, client: bool, req: Option<&serde_json::Value>) -> Self {
         Self {
             inner,
             client,
-            pending_head: if client { Some(default_request_head()) } else { None },
+            pending_head: if client { Some(head_from_request(req)) } else { None },
             stripped: !client,
             carry: Vec::new(),
         }
@@ -164,6 +228,41 @@ mod tests {
         assert!(s.starts_with("GET / HTTP/1.1\r\nHost: www."));
         assert!(s.contains("Sec-CH-UA-Mobile: ?0\r\n"));
         assert!(s.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn request_custom_matches_official() {
+        // 官方实测（批次 260，POST /abc/def + 3 个头）
+        let req = serde_json::json!({
+            "version": "1.1",
+            "method": "POST",
+            "path": ["/abc/def"],
+            "headers": {"Host": ["x.example.com"], "X-Test": ["1", "2"], "Accept-Encoding": ["identity"]}
+        });
+        let got = head_from_request(Some(&req));
+        assert_eq!(
+            got,
+            b"POST /abc/def HTTP/1.1\r\nAccept-Encoding: identity\r\nHost: x.example.com\r\nX-Test: 1\r\n\r\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn request_without_host() {
+        let req = serde_json::json!({"method": "PUT", "path": ["/p"], "headers": {"X-A": ["v"]}});
+        assert_eq!(
+            head_from_request(Some(&req)),
+            b"PUT /p HTTP/1.1\r\nX-A: v\r\n\r\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn request_empty_headers_falls_back() {
+        let req = serde_json::json!({"version": "1.0", "headers": {}});
+        let got = head_from_request(Some(&req));
+        let t = String::from_utf8(got).unwrap();
+        assert!(t.starts_with("GET / HTTP/1.0\r\n"));
+        assert!(t.contains("User-Agent: Mozilla/5.0"));
+        assert!(t.ends_with("Pragma: no-cache\r\n\r\n"));
     }
 
     #[test]
