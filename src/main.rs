@@ -2292,6 +2292,31 @@ infra/conf: BurstObservatory requires a valid pingConfig"
     ];
     let mut tags: Vec<String> = Vec::new();
     for i in &cfg.inbounds {
+        // 官方 Build 顺序实测：端口/listen 校验先于协议识别（`inbounds:[null]` 报的是
+        // Listen on AnyIP，不是 unknown config id）。
+        if i.protocol != "tun" {
+            let tag0 = i.tag.clone().unwrap_or_default();
+            if i.port.is_none() {
+                let msg = if i.listen.as_deref().unwrap_or("").is_empty() {
+                    "infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
+                } else {
+                    "infra/conf: Listen on specific ip without port in InboundDetour."
+                };
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag0} > {msg}"
+                ));
+            }
+            let listen = i.listen.as_deref().unwrap_or("");
+            if !listen.is_empty()
+                && listen != "localhost"
+                && listen.parse::<std::net::IpAddr>().is_err()
+            {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag0} > \
+infra/conf: unable to listen on domain address: {listen}"
+                ));
+            }
+        }
         if !known_in.contains(&i.protocol.as_str()) {
             return Err(format!(
                 "infra/conf: failed to build inbound config with tag {} > \
@@ -2559,19 +2584,6 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
                     )
                 })?;
         }
-        // `tun` 没有端口概念（官方 Config 里也没有 port 字段）；`port: null` 是 nil，
-        // 官方在 AnyIP 上直接报 Build 期错误（批次 241）。
-        if i.port.is_none() && i.protocol != "tun" {
-            let tag = i.tag.clone().unwrap_or_default();
-            let msg = if i.listen.as_deref().unwrap_or("").is_empty() {
-                "infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
-            } else {
-                "infra/conf: Listen on specific ip without port in InboundDetour."
-            };
-            return Err(format!(
-                "infra/conf: failed to build inbound config with tag {tag} > {msg}"
-            ));
-        }
         let tag = i.tag.clone().unwrap_or_else(|| format!("{}-in", i.protocol));
         if tags.contains(&tag) {
             return Err(format!("duplicate inbound tag: {tag}"));
@@ -2589,7 +2601,12 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
     let mut otags: Vec<String> = Vec::new();
     for o in &cfg.outbounds {
         if !known_out.contains(&o.protocol.as_str()) {
-            return Err(format!("unknown outbound protocol: {}", o.protocol));
+            let tag = o.tag.clone().unwrap_or_default();
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol {} > infra/conf: unknown config id: ",
+                o.protocol
+            ));
         }
         // 官方 `OutboundDetourConfig.Build` 顺序：proxySettings → targetStrategy → sendThrough →
         // streamSettings → mux → protocol。
