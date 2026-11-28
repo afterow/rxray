@@ -2794,7 +2794,7 @@ infra/conf: empty selector list"
             let has_field = !rule.domain.is_empty()
                 || !rule.ip.is_empty()
                 || rule.port.is_some()
-                || rule.network.is_some()
+                || !rule.network.is_empty()
                 || rule.inbound_tag.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
             if !has_field {
                 return Err(

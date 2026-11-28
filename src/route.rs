@@ -71,7 +71,7 @@ struct Rule {
     nets: Vec<(std::net::IpAddr, u8)>,
     ips: Vec<std::net::IpAddr>,
     ports: Vec<(u16, u16)>,
-    network: Option<String>,
+    network: Vec<String>,
     inbound_tags: Vec<String>,
     outbound: String,
 }
@@ -148,10 +148,8 @@ impl Router {
             if !rule.inbound_tags.is_empty() && !rule.inbound_tags.iter().any(|t| t == inbound_tag) {
                 continue;
             }
-            if let Some(n) = &rule.network {
-                if n != network {
-                    continue;
-                }
+            if !rule.network.is_empty() && !rule.network.iter().any(|n| n == network) {
+                continue;
             }
             if !rule.ports.is_empty() && !rule.ports.iter().any(|(lo, hi)| port >= *lo && port <= *hi) {
                 continue;
@@ -314,7 +312,7 @@ mod tests {
                 nets: vec![],
                 ips: vec![],
                 ports: vec![],
-                network: None,
+                network: Vec::new(),
                 inbound_tags: vec![],
                 outbound: "block".into(),
             }],
