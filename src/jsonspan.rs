@@ -238,7 +238,7 @@ fn kind_matches(raw: &str, n: &Node, expect: &str) -> bool {
         "bool" => matches!(n.kind, Kind::Leaf("bool")),
         "array" => matches!(n.kind, Kind::Array(_)),
         "map" => matches!(n.kind, Kind::Object(_)),
-        "int32" | "uint32" | "uint64" => match n.kind {
+        "int32" | "int64" | "uint32" | "uint64" => match n.kind {
             Kind::Leaf("number") => is_int_text(&raw[n.start..n.end]),
             _ => false,
         },
@@ -875,6 +875,19 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("host", "string", "string"),
                 ("headers", "map[string]string", "mapstr"),
                 ("noGRPCHeader", "bool", "bool"),
+                ("noSSEHeader", "bool", "bool"),
+                ("seqPlacement", "string", "string"),
+                ("seqKey", "string", "string"),
+                ("uplinkDataPlacement", "string", "string"),
+                ("uplinkDataKey", "string", "string"),
+                ("uplinkHTTPMethod", "string", "string"),
+                ("xPaddingPlacement", "string", "string"),
+                ("xPaddingKey", "string", "string"),
+                ("xPaddingHeader", "string", "string"),
+                ("xPaddingMethod", "string", "string"),
+                ("xPaddingObfsMode", "bool", "bool"),
+                ("serverMaxHeaderBytes", "int32", "int32"),
+                ("scMaxBufferedPosts", "int64", "int64"),
                 ("scMaxEachPostBytes", "conf.RangeConfig", "range"),
                 ("scMinPostsIntervalMs", "conf.RangeConfig", "range"),
                 ("scStreamUpServerSecs", "conf.RangeConfig", "range"),
@@ -890,6 +903,19 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("host", "string", "string"),
                 ("headers", "map[string]string", "mapstr"),
                 ("noGRPCHeader", "bool", "bool"),
+                ("noSSEHeader", "bool", "bool"),
+                ("seqPlacement", "string", "string"),
+                ("seqKey", "string", "string"),
+                ("uplinkDataPlacement", "string", "string"),
+                ("uplinkDataKey", "string", "string"),
+                ("uplinkHTTPMethod", "string", "string"),
+                ("xPaddingPlacement", "string", "string"),
+                ("xPaddingKey", "string", "string"),
+                ("xPaddingHeader", "string", "string"),
+                ("xPaddingMethod", "string", "string"),
+                ("xPaddingObfsMode", "bool", "bool"),
+                ("serverMaxHeaderBytes", "int32", "int32"),
+                ("scMaxBufferedPosts", "int64", "int64"),
                 ("scMaxEachPostBytes", "conf.RangeConfig", "range"),
                 ("scMinPostsIntervalMs", "conf.RangeConfig", "range"),
                 ("scStreamUpServerSecs", "conf.RangeConfig", "range"),
@@ -1055,6 +1081,126 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                             &format!("{prefix}.{i}.streamSettings.{sub}.{fname}"),
                             gotype,
                         ));
+                    }
+                }
+            }
+            // `xmux` 是 xhttp 下的第二层对象（批次 247）。
+            for key in ["xhttpSettings", "splithttpSettings"] {
+                let Some(obj) = ss_fields.iter().find(|f| f.key == key) else {
+                    continue;
+                };
+                let Kind::Object(sub_fields) = &obj.value.kind else {
+                    continue;
+                };
+                let Some(xm) = sub_fields.iter().find(|f| f.key == "xmux") else {
+                    continue;
+                };
+                if is_null(&xm.value) {
+                    continue;
+                }
+                if !matches!(xm.value.kind, Kind::Object(_)) {
+                    errs.push(type_err_raw(
+                        raw,
+                        &xm.value,
+                        &format!("{prefix}.{i}.streamSettings.{key}.xmux"),
+                        "conf.XmuxConfig",
+                    ));
+                    continue;
+                }
+                let Kind::Object(xf) = &xm.value.kind else {
+                    unreachable!()
+                };
+                for (fname, gotype, expect) in [
+                    ("maxConcurrency", "conf.RangeConfig", "range"),
+                    ("maxConnections", "conf.RangeConfig", "range"),
+                    ("cMaxReuseTimes", "conf.RangeConfig", "range"),
+                    ("hMaxRequestTimes", "conf.RangeConfig", "range"),
+                    ("hMaxReusableSecs", "conf.RangeConfig", "range"),
+                    ("hKeepAlivePeriod", "int64", "int64"),
+                ] {
+                    let Some(f) = xf.iter().find(|f| f.key == fname) else {
+                        continue;
+                    };
+                    if is_null(&f.value) {
+                        continue;
+                    }
+                    if expect == "range" {
+                        let ok = match &f.value.kind {
+                            Kind::Leaf("number") => true,
+                            Kind::Leaf("string") => {
+                                let t = &raw[f.value.start..f.value.end];
+                                let t = t.trim_matches('"');
+                                t.split('-')
+                                    .all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()))
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            errs.push((
+                                err_offset(&f.value),
+                                "infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                                    .to_string(),
+                            ));
+                        }
+                    } else if !kind_matches(raw, &f.value, expect) {
+                        errs.push(type_err_raw(
+                            raw,
+                            &f.value,
+                            &format!("{prefix}.{i}.streamSettings.{key}.xmux.{fname}"),
+                            gotype,
+                        ));
+                    }
+                }
+            }
+            // `finalmask.tcp` / `.udp` 是 `[]conf.Mask`，元素错误路径不带 `Go struct field `。
+            if let Some(fm) = ss_fields
+                .iter()
+                .find(|f| f.key == "finalmask")
+                .filter(|f| matches!(f.value.kind, Kind::Object(_)))
+            {
+                if let Kind::Object(ff) = &fm.value.kind {
+                    for (fname, gotype) in [("tcp", "[]conf.Mask"), ("udp", "[]conf.Mask")] {
+                        let Some(f) = ff.iter().find(|f| f.key == fname) else {
+                            continue;
+                        };
+                        if is_null(&f.value) {
+                            continue;
+                        }
+                        let Kind::Array(items) = &f.value.kind else {
+                            errs.push(type_err_raw(
+                                raw,
+                                &f.value,
+                                &format!("{prefix}.{i}.streamSettings.finalmask.{fname}"),
+                                gotype,
+                            ));
+                            continue;
+                        };
+                        for (j, item) in items.iter().enumerate() {
+                            if matches!(item.kind, Kind::Object(_)) || is_null(item) {
+                                continue;
+                            }
+                            errs.push((
+                                err_offset(item),
+                                format!(
+                                    "json: cannot unmarshal {} into {prefix}.{i}.streamSettings.finalmask.{fname}.{j} of type conf.Mask",
+                                    kind_name(&item.kind)
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(f) = ff
+                        .iter()
+                        .find(|f| f.key == "quicParams")
+                        .filter(|f| !is_null(&f.value))
+                    {
+                        if !matches!(f.value.kind, Kind::Object(_)) {
+                            errs.push(type_err_raw(
+                                raw,
+                                &f.value,
+                                &format!("{prefix}.{i}.streamSettings.finalmask.quicParams"),
+                                "conf.QuicParamsConfig",
+                            ));
+                        }
                     }
                 }
             }
@@ -2125,6 +2271,69 @@ mod header_tests {
             .ends_with("streamSettings.realitySettings.spiderX of type string"));
         assert!(stream_settings_error(&format!(
             r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"realitySettings":{{"dest":5,"maxTimeDiff":5}}}}}}]}}"#
+        ))
+        .is_none());
+    }
+}
+
+#[cfg(test)]
+mod xhttp_finalmask_tests {
+    use super::*;
+    fn d(c: &str) -> String {
+        stream_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{c}}}]}}"#
+        ))
+        .map(|(_, m)| m)
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn xhttp_session_and_xmux_match_official() {
+        assert!(d(r#"{"xhttpSettings":{"seqPlacement":5}}"#)
+            .ends_with("streamSettings.xhttpSettings.seqPlacement of type string"));
+        assert!(d(r#"{"xhttpSettings":{"uplinkDataKey":5}}"#)
+            .ends_with("streamSettings.xhttpSettings.uplinkDataKey of type string"));
+        assert!(d(r#"{"xhttpSettings":{"xPaddingHeader":5}}"#)
+            .ends_with("streamSettings.xhttpSettings.xPaddingHeader of type string"));
+        assert!(d(r#"{"xhttpSettings":{"xPaddingObfsMode":5}}"#)
+            .ends_with("streamSettings.xhttpSettings.xPaddingObfsMode of type bool"));
+        assert!(d(r#"{"xhttpSettings":{"serverMaxHeaderBytes":"x"}}"#)
+            .ends_with("streamSettings.xhttpSettings.serverMaxHeaderBytes of type int32"));
+        assert!(d(r#"{"xhttpSettings":{"scMaxBufferedPosts":"x"}}"#)
+            .ends_with("streamSettings.xhttpSettings.scMaxBufferedPosts of type int64"));
+        assert!(d(r#"{"xhttpSettings":{"xmux":5}}"#)
+            .ends_with("streamSettings.xhttpSettings.xmux of type conf.XmuxConfig"));
+        assert!(d(r#"{"xhttpSettings":{"xmux":{"hKeepAlivePeriod":"x"}}}"#)
+            .ends_with("streamSettings.xhttpSettings.xmux.hKeepAlivePeriod of type int64"));
+        assert_eq!(
+            d(r#"{"xhttpSettings":{"xmux":{"maxConcurrency":"x"}}}"#),
+            "infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+        );
+        // 官方放行：sessionPlacement / sessionKey / httpVersion 任意形态
+        assert!(stream_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"xhttpSettings":{{"sessionPlacement":5,"sessionKey":5,"httpVersion":5}}}}}}]}}"#
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn finalmask_mask_arrays_match_official() {
+        let path = "Config.outbounds.0.streamSettings.finalmask";
+        assert_eq!(
+            d(r#"{"finalmask":{"tcp":5}}"#),
+            format!("json: cannot unmarshal number into Go struct field {path}.tcp of type []conf.Mask")
+        );
+        // 元素：路径不带 `Go struct field `
+        assert_eq!(
+            d(r#"{"finalmask":{"tcp":[5]}}"#),
+            format!("json: cannot unmarshal number into {path}.tcp.0 of type conf.Mask")
+        );
+        assert!(d(r#"{"finalmask":{"udp":5}}"#)
+            .ends_with("streamSettings.finalmask.udp of type []conf.Mask"));
+        assert!(d(r#"{"finalmask":{"quicParams":5}}"#)
+            .ends_with("streamSettings.finalmask.quicParams of type conf.QuicParamsConfig"));
+        assert!(stream_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"finalmask":{{"quicParams":{{}},"zzz":5}}}}}}]}}"#
         ))
         .is_none());
     }

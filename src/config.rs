@@ -1259,11 +1259,11 @@ pub struct XhttpSettings {
     pub path: Option<String>,
     pub host: Option<String>,
     pub mode: Option<String>,
-    #[serde(rename = "httpVersion")]
+    #[serde(default, rename = "httpVersion", deserialize_with = "de_lenient_string")]
     pub http_version: Option<String>,
-    #[serde(rename = "sessionPlacement", alias = "sessionIDPlacement")]
+    #[serde(default, rename = "sessionPlacement", alias = "sessionIDPlacement", deserialize_with = "de_lenient_string")]
     pub session_placement: Option<String>,
-    #[serde(rename = "sessionKey", alias = "sessionIDKey")]
+    #[serde(default, rename = "sessionKey", alias = "sessionIDKey", deserialize_with = "de_lenient_string")]
     pub session_key: Option<String>,
     #[serde(rename = "seqPlacement")]
     pub seq_placement: Option<String>,
