@@ -785,6 +785,107 @@ fn node_str(raw: &str, n: &Node) -> Option<String> {
     }
 }
 
+/// `streamSettings` 及其子对象的解码期类型错误（官方 StreamConfig 字段）。
+pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
+    let root = parse(raw)?;
+    let mut errs: Vec<(usize, String)> = Vec::new();
+    const FIELDS: &[(&str, &str)] = &[
+        ("network", "conf.TransportProtocol"),
+        ("security", "string"),
+        ("tlsSettings", "conf.TLSConfig"),
+        ("realitySettings", "conf.REALITYConfig"),
+        ("sockopt", "conf.SocketConfig"),
+        ("wsSettings", "conf.WebSocketConfig"),
+        ("httpupgradeSettings", "conf.HttpUpgradeConfig"),
+        ("grpcSettings", "conf.GRPCConfig"),
+        ("tcpSettings", "conf.TCPConfig"),
+        ("xhttpSettings", "conf.SplitHTTPConfig"),
+        ("splithttpSettings", "conf.SplitHTTPConfig"),
+        ("kcpSettings", "conf.KCPConfig"),
+        ("finalmask", "conf.FinalMask"),
+    ];
+    for (key, prefix) in [("inbounds", "Config.inbounds"), ("outbounds", "Config.outbounds")] {
+        let Some(n) = field(&root, key).filter(|n| !is_null(n)) else {
+            continue;
+        };
+        let Kind::Array(items) = &n.kind else {
+            continue;
+        };
+        for (i, item) in items.iter().enumerate() {
+            let Kind::Object(fields) = &item.kind else {
+                continue;
+            };
+            let Some(ss) = fields.iter().find(|f| f.key == "streamSettings") else {
+                continue;
+            };
+            if !matches!(ss.value.kind, Kind::Object(_)) {
+                continue;
+            }
+            let Kind::Object(ss_fields) = &ss.value.kind else {
+                unreachable!()
+            };
+            for (fname, gotype) in FIELDS {
+                let Some(f) = ss_fields.iter().find(|f| f.key == *fname) else {
+                    continue;
+                };
+                if is_null(&f.value) {
+                    continue;
+                }
+                let ok = if *gotype == "string" || *gotype == "conf.TransportProtocol" {
+                    matches!(f.value.kind, Kind::Leaf("string"))
+                } else {
+                    matches!(f.value.kind, Kind::Object(_))
+                };
+                if !ok {
+                    errs.push(type_err(
+                        &f.value,
+                        &format!("{prefix}.{i}.streamSettings.{fname}"),
+                        gotype,
+                        true,
+                    ));
+                }
+            }
+            if let Some(tls) = ss_fields.iter().find(|f| f.key == "tlsSettings") {
+                if let Kind::Object(tls_fields) = &tls.value.kind {
+                    if let Some(v) = tls_fields
+                        .iter()
+                        .find(|f| f.key == "serverName")
+                        .filter(|f| !is_null(&f.value))
+                    {
+                        if !matches!(v.value.kind, Kind::Leaf("string")) {
+                            errs.push(type_err(
+                                &v.value,
+                                &format!("{prefix}.{i}.streamSettings.tlsSettings.serverName"),
+                                "string",
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(so) = ss_fields.iter().find(|f| f.key == "sockopt") {
+                if let Kind::Object(so_fields) = &so.value.kind {
+                    if let Some(v) = so_fields
+                        .iter()
+                        .find(|f| f.key == "mark")
+                        .filter(|f| !is_null(&f.value))
+                    {
+                        if !matches!(v.value.kind, Kind::Leaf("number")) {
+                            errs.push(type_err(
+                                &v.value,
+                                &format!("{prefix}.{i}.streamSettings.sockopt.mark"),
+                                "int32",
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    errs.into_iter().min_by_key(|(pos, _)| *pos)
+}
+
 /// `inbounds[]` 的 Build 期错误：端口缺失/null（AnyIP / specific ip）先于 settings 解析。
 pub fn inbound_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
@@ -1510,5 +1611,45 @@ mod elem_tests {
         assert!(outbound_settings_error(r#"{"outbounds":[{"protocol":"freedom","settings":{}}]}"#).is_none());
         assert!(inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#).is_none()
             || inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#).is_some());
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    fn e(ss: &str) -> String {
+        stream_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{ss}}}]}}"#
+        ))
+        .map(|(_, m)| m)
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn stream_settings_errors_match_official() {
+        assert_eq!(
+            e(r#"{"network":5}"#),
+            "json: cannot unmarshal number into Go struct field Config.outbounds.0.streamSettings.network of type conf.TransportProtocol"
+        );
+        assert!(e(r#"{"security":5}"#)
+            .ends_with("Config.outbounds.0.streamSettings.security of type string"));
+        assert!(e(r#"{"tlsSettings":5}"#)
+            .ends_with("Config.outbounds.0.streamSettings.tlsSettings of type conf.TLSConfig"));
+        assert!(e(r#"{"sockopt":5}"#)
+            .ends_with("Config.outbounds.0.streamSettings.sockopt of type conf.SocketConfig"));
+        assert!(e(r#"{"xhttpSettings":5}"#)
+            .ends_with("Config.outbounds.0.streamSettings.xhttpSettings of type conf.SplitHTTPConfig"));
+        assert!(e(r#"{"finalmask":5}"#)
+            .ends_with("Config.outbounds.0.streamSettings.finalmask of type conf.FinalMask"));
+        assert!(e(r#"{"tlsSettings":{"serverName":5}}"#)
+            .ends_with("Config.outbounds.0.streamSettings.tlsSettings.serverName of type string"));
+        assert!(e(r#"{"httpupgradeSettings":5}"#)
+            .ends_with("Config.outbounds.0.streamSettings.httpupgradeSettings of type conf.HttpUpgradeConfig"));
+        assert!(e(r#"{"sockopt":{"mark":"x"}}"#)
+            .ends_with("Config.outbounds.0.streamSettings.sockopt.mark of type int32"));
+        // 放行：字符串 network、null、httpSettings 未知字段
+        assert!(e(r#"{"network":"tcp"}"#).is_empty());
+        assert!(e(r#"{"network":null,"tlsSettings":null}"#).is_empty());
+        assert!(e(r#"{"httpSettings":5}"#).is_empty());
     }
 }
