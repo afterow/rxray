@@ -1176,16 +1176,34 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                             continue;
                         };
                         for (j, item) in items.iter().enumerate() {
-                            if matches!(item.kind, Kind::Object(_)) || is_null(item) {
+                            if is_null(item) {
                                 continue;
                             }
-                            errs.push((
-                                err_offset(item),
-                                format!(
-                                    "json: cannot unmarshal {} into {prefix}.{i}.streamSettings.finalmask.{fname}.{j} of type conf.Mask",
-                                    kind_name(&item.kind)
-                                ),
-                            ));
+                            let Kind::Object(ef) = &item.kind else {
+                                errs.push((
+                                    err_offset(item),
+                                    format!(
+                                        "json: cannot unmarshal {} into {prefix}.{i}.streamSettings.finalmask.{fname}.{j} of type conf.Mask",
+                                        kind_name(&item.kind)
+                                    ),
+                                ));
+                                continue;
+                            };
+                            // 元素内的 `type` 是普通 struct 字段（带 Go struct field 前缀）。
+                            if let Some(t) = ef.iter().find(|f| f.key == "type") {
+                                if !is_null(&t.value)
+                                    && !matches!(t.value.kind, Kind::Leaf("string"))
+                                {
+                                    errs.push(type_err_raw(
+                                        raw,
+                                        &t.value,
+                                        &format!(
+                                            "{prefix}.{i}.streamSettings.finalmask.{fname}.{j}.type"
+                                        ),
+                                        "string",
+                                    ));
+                                }
+                            }
                         }
                     }
                     if let Some(f) = ff
@@ -1200,6 +1218,30 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 &format!("{prefix}.{i}.streamSettings.finalmask.quicParams"),
                                 "conf.QuicParamsConfig",
                             ));
+                        } else if let Kind::Object(qp) = &f.value.kind {
+                            for (fname, gotype, expect) in [
+                                ("congestion", "string", "string"),
+                                ("bbrProfile", "string", "string"),
+                                ("maxIdleTimeout", "int64", "int64"),
+                                ("debug", "bool", "bool"),
+                            ] {
+                                let Some(v) = qp.iter().find(|x| x.key == fname) else {
+                                    continue;
+                                };
+                                if is_null(&v.value) {
+                                    continue;
+                                }
+                                if !kind_matches(raw, &v.value, expect) {
+                                    errs.push(type_err_raw(
+                                        raw,
+                                        &v.value,
+                                        &format!(
+                                            "{prefix}.{i}.streamSettings.finalmask.quicParams.{fname}"
+                                        ),
+                                        gotype,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -1343,6 +1385,81 @@ infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {} into Go v
                 if !ok {
                     return Some(format!(
                         "{head}infra/conf: Failed to build sockopt. > infra/conf: tcpFastOpen: only boolean and integer value is acceptable"
+                    ));
+                }
+            }
+        }
+    }
+    // finalmask 的 mask 构建在 sockopt 之后（实测顺序）。
+    if let Some(fm) = ss_fields.iter().find(|f| f.key == "finalmask") {
+        if let Kind::Object(ff) = &fm.value.kind {
+            for (fname, table) in [
+                (
+                    "tcp",
+                    &[
+                        ("fragment", "conf.FragmentMask"),
+                        ("sudoku", "conf.Sudoku"),
+                        ("header-custom", "conf.HeaderCustomTCP"),
+                        ("filter", "conf.Filter"),
+                        ("xmc", "conf.XMC"),
+                    ][..],
+                ),
+                (
+                    "udp",
+                    &[
+                        ("noise", "conf.NoiseMask"),
+                        ("sudoku", "conf.Sudoku"),
+                        ("xdns", "conf.XDNS"),
+                        ("header-custom", "conf.HeaderCustomUDP"),
+                        ("mkcp-legacy", "conf.MkcpLegacy"),
+                        ("realm", "conf.Realm"),
+                        ("salamander", "conf.Salamander"),
+                        ("xicmp", "conf.Xicmp"),
+                        ("filter", "conf.Filter"),
+                    ][..],
+                ),
+            ] {
+                let Some(arr) = ff.iter().find(|f| f.key == fname) else {
+                    continue;
+                };
+                let Kind::Array(items) = &arr.value.kind else {
+                    continue;
+                };
+                for item in items {
+                    let Kind::Object(ef) = &item.kind else {
+                        continue;
+                    };
+                    let ty = ef
+                        .iter()
+                        .find(|f| f.key == "type")
+                        .filter(|f| !is_null(&f.value))
+                        .and_then(|f| node_str(raw, &f.value))
+                        .unwrap_or_default();
+                    let mask_head = format!(
+                        "{head}infra/conf: failed to build mask with type {ty} > "
+                    );
+                    // type 缺失/null：官方一律 `unknown config id:`（尾空格）。
+                    if ty.is_empty() {
+                        return Some(format!("{mask_head}infra/conf: unknown config id: "));
+                    }
+                    // settings 是对象/缺失时交给协议侧的 mask 构建逻辑（filter/xmc/mkcp 等内部校验在那里）；
+                    // 只有 settings 形态非法时，官方才在反序列化这一步失败。
+                    let Some(st) = ef
+                        .iter()
+                        .find(|f| f.key == "settings")
+                        .filter(|f| !is_null(&f.value))
+                    else {
+                        continue;
+                    };
+                    if matches!(st.value.kind, Kind::Object(_)) {
+                        continue;
+                    }
+                    let Some(go) = table.iter().find(|(t, _)| *t == ty).map(|(_, g)| *g) else {
+                        return Some(format!("{mask_head}infra/conf: unknown config id: {ty}"));
+                    };
+                    return Some(format!(
+                        "{mask_head}json: cannot unmarshal {} into Go value of type {go}",
+                        kind_name(&st.value.kind)
                     ));
                 }
             }
@@ -2334,6 +2451,66 @@ mod xhttp_finalmask_tests {
             .ends_with("streamSettings.finalmask.quicParams of type conf.QuicParamsConfig"));
         assert!(stream_settings_error(&format!(
             r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"finalmask":{{"quicParams":{{}},"zzz":5}}}}}}]}}"#
+        ))
+        .is_none());
+    }
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+    fn d(c: &str) -> String {
+        stream_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{c}}}]}}"#
+        ))
+        .map(|(_, m)| m)
+        .unwrap_or_default()
+    }
+    fn b(c: &str) -> String {
+        outbound_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{c}}}]}}"#
+        ))
+        .unwrap_or_default()
+    }
+
+    #[test]
+    fn mask_fields_match_official() {
+        assert!(d(r#"{"finalmask":{"tcp":[{"type":5}]}}"#)
+            .ends_with("streamSettings.finalmask.tcp.0.type of type string"));
+        assert!(d(r#"{"finalmask":{"udp":[{"type":5}]}}"#)
+            .ends_with("streamSettings.finalmask.udp.0.type of type string"));
+        // type 缺失/null → Build 期 unknown config id（尾空格）
+        assert!(b(r#"{"finalmask":{"tcp":[{"type":null}]}}"#)
+            .ends_with("infra/conf: failed to build mask with type  > infra/conf: unknown config id: "));
+        assert!(b(r#"{"finalmask":{"tcp":[{}]}}"#)
+            .ends_with("infra/conf: failed to build mask with type  > infra/conf: unknown config id: "));
+        // settings 非对象：按类型表映射到 conf.<X>
+        assert!(b(r#"{"finalmask":{"tcp":[{"type":"fragment","settings":"x"}]}}"#)
+            .ends_with("failed to build mask with type fragment > json: cannot unmarshal string into Go value of type conf.FragmentMask"));
+        assert!(b(r#"{"finalmask":{"udp":[{"type":"xdns","settings":"x"}]}}"#)
+            .ends_with("of type conf.XDNS"));
+        assert!(b(r#"{"finalmask":{"udp":[{"type":"mkcp-legacy","settings":"x"}]}}"#)
+            .ends_with("of type conf.MkcpLegacy"));
+        assert!(b(r#"{"finalmask":{"tcp":[{"type":"filter","settings":"x"}]}}"#)
+            .ends_with("of type conf.Filter"));
+        assert!(b(r#"{"finalmask":{"tcp":[{"type":"sni","settings":"x"}]}}"#)
+            .ends_with("failed to build mask with type sni > infra/conf: unknown config id: sni"));
+        // settings 是对象：不在这里抢跑内部校验
+        assert!(b(r#"{"finalmask":{"tcp":[{"type":"filter","settings":{}}]}}"#).is_empty());
+    }
+
+    #[test]
+    fn quic_params_fields_match_official() {
+        assert!(d(r#"{"finalmask":{"quicParams":{"congestion":5}}}"#)
+            .ends_with("streamSettings.finalmask.quicParams.congestion of type string"));
+        assert!(d(r#"{"finalmask":{"quicParams":{"bbrProfile":5}}}"#)
+            .ends_with("streamSettings.finalmask.quicParams.bbrProfile of type string"));
+        assert!(d(r#"{"finalmask":{"quicParams":{"maxIdleTimeout":"x"}}}"#)
+            .ends_with("streamSettings.finalmask.quicParams.maxIdleTimeout of type int64"));
+        assert!(d(r#"{"finalmask":{"quicParams":{"debug":"x"}}}"#)
+            .ends_with("streamSettings.finalmask.quicParams.debug of type bool"));
+        assert!(stream_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"finalmask":{{"quicParams":{{"handshakeTimeout":"x","zzz":5}}}}}}}}]}}"#
         ))
         .is_none());
     }
