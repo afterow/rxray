@@ -3367,7 +3367,21 @@ async fn handle_udp_direct(
                     continue;
                 }
                 if !sessions.contains_key(&key) {
-                    let mut probe = socks::Request { host: host.clone(), port, cmd: 3 };
+                    // 官方 UDP 侧嗅探（QUIC）：首个报文就能拿到 SNI，之后按
+                    // `destOverride: ["quic"]` + `routeOnly` 决定是只改路由还是连目标一起改。
+                    let mut route_host = host.clone();
+                    let mut dial_host = host.clone();
+                    if let Some(sn) = ctx.sniffing_for(inbound_tag) {
+                        if let Some(d) = sniff::detect_udp(&payload, sn)
+                            .filter(|d| !sniff::excluded(d, &host, sn))
+                        {
+                            route_host = d.domain.clone();
+                            if !sn.route_only {
+                                dial_host = d.domain;
+                            }
+                        }
+                    }
+                    let mut probe = socks::Request { host: route_host, port, cmd: 3 };
                     match ctx.resolve(&mut probe, inbound_tag, "udp").await {
                         Target::Block | Target::BlockDelay(_) => {
                             eprintln!("rxray: route block udp {host}:{port}");
@@ -3392,7 +3406,7 @@ async fn handle_udp_direct(
                         }
                         _ => {}
                     }
-                    let target = format!("{host}:{port}");
+                    let target = format!("{dial_host}:{port}");
                     // 官方把 UDP 也交给 dialerProxy 出站（`ConnectionOutputMultiUDP`）；
                     // rxray 的 UDP 链还没接，先明确报不静默直拨。
                     if let Some(h) = hop {
@@ -3426,7 +3440,7 @@ async fn handle_udp_direct(
                     // freedom 出站带 sockopt 时，目标解析与 socket 选项都按官方
                     // `DialSystem` 的口径走（区配 `domainStrategy` 解析器、mark/interface）。
                     let addr = match opts {
-                        Some(o) => match crate::sockopt::resolve_direct_addr(&host, port, o).await {
+                        Some(o) => match crate::sockopt::resolve_direct_addr(&dial_host, port, o).await {
                             Ok(a) => a,
                             Err(e) => {
                                 eprintln!("rxray: freedom udp resolve {target}: {e}");
