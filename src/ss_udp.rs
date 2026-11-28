@@ -306,7 +306,12 @@ impl Sessions {
 }
 
 /// Server side: decrypt each datagram, relay it to the target, encrypt the reply.
-pub async fn serve(listen: String, method: Method, password: String) -> io::Result<()> {
+pub async fn serve(
+    listen: String,
+    method: Method,
+    password: String,
+    udp: Option<crate::trojan_server::UdpRouteCtx>,
+) -> io::Result<()> {
     let sock = Arc::new(UdpSocket::bind(&listen).await?);
     println!("rxray: shadowsocks udp listening on {listen}");
     let sessions = Arc::new(Sessions::new());
@@ -324,6 +329,7 @@ pub async fn serve(listen: String, method: Method, password: String) -> io::Resu
         let sock = Arc::clone(&sock);
         let password = password.clone();
         let sessions = Arc::clone(&sessions);
+        let udp = udp.clone();
         tokio::spawn(async move {
             let Some(plain) = open_udp(method, &password, &packet) else {
                 eprintln!("rxray: shadowsocks udp: bad packet from {peer}");
@@ -334,6 +340,19 @@ pub async fn serve(listen: String, method: Method, password: String) -> io::Resu
                 return;
             };
             let payload = &plain[off..];
+            // 官方 shadowsocks 入站的 UDP 同样过 `dispatcher`：`routing` 的 block /
+            // direct / 出站转发三态都要生效（此前只做了 freedom `finalRules` 门禁）。
+            if let Some((router, tag)) = udp.as_ref() {
+                match crate::trojan_server::udp_route(Some(router.as_ref()), &host, port, tag) {
+                    crate::trojan_server::UdpVerdict::Drop(_) => return,
+                    crate::trojan_server::UdpVerdict::Forward(p) => {
+                        forward_via_outbound(&sock, peer, &host, port, payload, method, &password, &p)
+                            .await;
+                        return;
+                    }
+                    crate::trojan_server::UdpVerdict::Direct => {}
+                }
+            }
             // Per-packet finalRules check (roadmap 7-g-3): re-evaluated on every
             // datagram, not once per session.
             if let Some((host_ip, _)) = resolve_target(&host, port).await {
@@ -347,6 +366,51 @@ pub async fn serve(listen: String, method: Method, password: String) -> io::Resu
                 .await;
         });
     }
+}
+
+/// 判给 proxy 出站的 datagram：按出站开通道 → 发一包 → 收一包 → 用 ss 头回封给客户端。
+async fn forward_via_outbound(
+    server: &Arc<UdpSocket>,
+    peer: SocketAddr,
+    host: &str,
+    port: u16,
+    payload: &[u8],
+    method: Method,
+    password: &str,
+    p: &std::sync::Arc<crate::ProxyOut>,
+) {
+    let opened = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::open_udp_outbound(p, host, port, "", None),
+    )
+    .await;
+    let mut conn = match opened {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            crate::log_line(
+                crate::LogLevel::Warning,
+                &format!("rxray: shadowsocks udp forward {host}:{port}: {e}"),
+            );
+            return;
+        }
+        Err(_) => {
+            crate::log_line(
+                crate::LogLevel::Warning,
+                &format!("rxray: shadowsocks udp forward {host}:{port}: timed out"),
+            );
+            return;
+        }
+    };
+    let _guard = p.inflight_guard();
+    conn.send(payload.to_vec());
+    let reply = tokio::time::timeout(Duration::from_secs(3), conn.recv()).await;
+    let Some(Some(data)) = reply.ok() else {
+        return;
+    };
+    let mut out = encode_addr(host, port);
+    out.extend_from_slice(&data);
+    let sealed = seal_udp(method, password, &out);
+    let _ = server.send_to(&sealed, peer).await;
 }
 
 async fn resolve_target(host: &str, port: u16) -> Option<(std::net::IpAddr, u16)> {

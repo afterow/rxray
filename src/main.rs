@@ -4182,6 +4182,19 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     .map(|n| n.split(',').any(|x| x.trim() == "udp"))
                     .unwrap_or(false);
                 if wants_udp {
+                    // 入站 UDP 的 routing 上下文（与 vless/vmess/trojan 共用同一个判定器）。
+                    let udp_ctx: Option<trojan_server::UdpRouteCtx> =
+                        route::Router::from_config(&cfg).map(|r| {
+                            (
+                                std::sync::Arc::new(trojan_server::UdpRouter {
+                                    router: r,
+                                    direct_tags: ctx.freedom_tags.clone(),
+                                    proxies: ctx.proxies.clone(),
+                                }),
+                                tag.clone(),
+                            )
+                        });
+                    let udp_ctx_child = udp_ctx.clone();
                     match method {
                         SsMethod::V2022(m) => {
                             if let Err(e) = ss2022_udp::serve(listen.clone(), m, password.clone()) {
@@ -4192,7 +4205,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                             let listen2 = listen.clone();
                             let password2 = password.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = ss_udp::serve(listen2, m, password2).await {
+                                if let Err(e) = ss_udp::serve(listen2, m, password2, udp_ctx_child).await {
                                     eprintln!("rxray: shadowsocks udp: {e}");
                                 }
                             });
@@ -4687,7 +4700,7 @@ mod client_tests {
 async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<(), String> {
     // trojan 入站 UDP 的目标判定复用 `routing`（block/direct 生效）；proxy 分支未接线。
     let proxies = build_proxies(cfg)?;
-    let router = route::Router::from_config(cfg).map(|r| {
+    let router = route::Router::from_config(&cfg).map(|r| {
         std::sync::Arc::new(trojan_server::UdpRouter {
             router: r,
             direct_tags: cfg
@@ -5238,7 +5251,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
     let udp_ctx: Option<trojan_server::UdpRouteCtx> = {
         let inbound_tag = inbound.tag.clone().unwrap_or_default();
         let proxies = build_proxies(cfg)?;
-        route::Router::from_config(cfg).map(|r| {
+        route::Router::from_config(&cfg).map(|r| {
             (
                 std::sync::Arc::new(trojan_server::UdpRouter {
                     router: r,
