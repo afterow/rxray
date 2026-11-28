@@ -699,6 +699,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let auth = crate::tls13_server::RealityServerParams {
+        http_obfs: false,
             private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
             short_ids: vec![],
             server_names: vec![],
@@ -817,6 +818,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let auth = std::sync::Arc::new(crate::tls13_server::RealityServerParams {
+        http_obfs: false,
             private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
             short_ids: vec![],
             server_names: vec![],
@@ -905,6 +907,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let auth = std::sync::Arc::new(crate::tls13_server::RealityServerParams {
+        http_obfs: false,
                 private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
                 short_ids: vec![],
                 server_names: vec![],
