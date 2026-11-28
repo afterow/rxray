@@ -269,6 +269,30 @@ fn type_err_raw(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, St
 
 
 
+
+fn string_list_field(raw: &str, parent: &Node, key: &str, path: &str, out: &mut Vec<(usize, String)>) {
+    let Some(f) = field(parent, key).filter(|f| !is_null(f)) else {
+        return;
+    };
+    match &f.kind {
+        Kind::Array(items) => {
+            for (i, it) in items.iter().enumerate() {
+                if is_null(it) || matches!(it.kind, Kind::Leaf("string")) {
+                    continue;
+                }
+                out.push((
+                    err_offset(it),
+                    format!(
+                        "json: cannot unmarshal {} into {path}.{i} of type string",
+                        kind_name(&it.kind)
+                    ),
+                ));
+            }
+        }
+        _ => out.push(type_err_raw(raw, f, path, "[]string")),
+    }
+}
+
 /// `log` / `api` / `stats` / `policy.system` / `burstObservatory` 的解码期类型错误（批次 250）。
 pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
     let mut out: Vec<(usize, String)> = Vec::new();
@@ -330,15 +354,51 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
     if let Some(b) = field(&root, "burstObservatory").filter(|f| !is_null(f)) {
         if !matches!(b.kind, Kind::Object(_)) {
             out.push(type_err_raw(raw, b, "Config.burstObservatory", "conf.BurstObservatoryConfig"));
-        } else if let Kind::Object(bf) = &b.kind {
-            if let Some(f) = bf.iter().find(|f| f.key == "pingConfig").filter(|f| !is_null(&f.value)) {
-                if !matches!(f.value.kind, Kind::Object(_)) {
-                    out.push(type_err_raw(
-                        raw,
-                        &f.value,
-                        "Config.burstObservatory.pingConfig",
-                        "conf.HealthCheckSettings",
-                    ));
+        } else {
+            string_list_field(raw, b, "subjectSelector", "Config.burstObservatory.subjectSelector", &mut out);
+            if let Kind::Object(bf) = &b.kind {
+                if let Some(f) = bf.iter().find(|f| f.key == "pingConfig").filter(|f| !is_null(&f.value)) {
+                    match &f.value.kind {
+                        Kind::Object(inner) => {
+                            for (k, go) in [("destination", "string")] {
+                                if let Some(g) = inner.iter().find(|g| g.key == k).filter(|g| !is_null(&g.value)) {
+                                    if !matches!(g.value.kind, Kind::Leaf("string")) {
+                                        out.push(type_err_raw(
+                                            raw,
+                                            &g.value,
+                                            &format!("Config.burstObservatory.pingConfig.{k}"),
+                                            go,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        _ => out.push(type_err_raw(
+                            raw,
+                            &f.value,
+                            "Config.burstObservatory.pingConfig",
+                            "conf.HealthCheckSettings",
+                        )),
+                    }
+                }
+            }
+        }
+    }
+    if let Some(o) = field(&root, "observatory").filter(|f| !is_null(f)) {
+        if !matches!(o.kind, Kind::Object(_)) {
+            out.push(type_err_raw(raw, o, "Config.observatory", "conf.ObservatoryConfig"));
+        } else {
+            string_list_field(raw, o, "subjectSelector", "Config.observatory.subjectSelector", &mut out);
+            for (k, go, is_str) in [("probeUrl", "string", true), ("enableConcurrency", "bool", false)] {
+                if let Some(f) = field(o, k).filter(|f| !is_null(f)) {
+                    let ok = if is_str {
+                        matches!(f.kind, Kind::Leaf("string"))
+                    } else {
+                        matches!(f.kind, Kind::Leaf("bool"))
+                    };
+                    if !ok {
+                        out.push(type_err_raw(raw, f, &format!("Config.observatory.{k}"), go));
+                    }
                 }
             }
         }
@@ -2851,5 +2911,40 @@ mod misc_tests {
     #[test]
     fn misc_ok_configs() {
         assert!(misc_decode_error(r#"{"api":{"tag":"a","services":["StatsService"]},"stats":{}}"#).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod observatory_tests {
+    use super::*;
+
+    #[test]
+    fn burst_observatory_fields() {
+        let got = misc_decode_error(
+            r#"{"burstObservatory":{"subjectSelector":5,"pingConfig":{"destination":5}}}"#,
+        );
+        let msgs: Vec<String> = got.iter().map(|(_, m)| m.clone()).collect();
+        assert!(msgs.iter().any(|m| m.contains("Config.burstObservatory.subjectSelector of type []string")));
+        assert!(msgs.iter().any(|m| m.contains("Config.burstObservatory.pingConfig.destination of type string")));
+    }
+
+    #[test]
+    fn observatory_fields() {
+        let got = misc_decode_error(
+            r#"{"observatory":{"subjectSelector":[5],"probeUrl":5,"enableConcurrency":"x"}}"#,
+        );
+        let msgs: Vec<String> = got.iter().map(|(_, m)| m.clone()).collect();
+        assert!(msgs.iter().any(|m| m.contains("Config.observatory.subjectSelector.0 of type string")));
+        assert!(msgs.iter().any(|m| m.contains("Config.observatory.probeUrl of type string")));
+        assert!(msgs.iter().any(|m| m.contains("Config.observatory.enableConcurrency of type bool")));
+        assert!(!msgs.iter().any(|m| m.contains("Go struct field") && m.contains("subjectSelector.0")));
+    }
+
+    #[test]
+    fn observatory_ok() {
+        assert!(misc_decode_error(
+            r#"{"observatory":{"subjectSelector":["a"],"probeUrl":"https://x","enableConcurrency":true}}"#
+        )
+        .is_empty());
     }
 }
