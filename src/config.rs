@@ -4,9 +4,9 @@ use std::fs;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec_inbounds")]
     pub inbounds: Vec<Inbound>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec_outbounds")]
     pub outbounds: Vec<Outbound>,
     #[serde(default)]
     pub routing: Option<RoutingSettings>,
@@ -42,6 +42,45 @@ pub struct Config {
     /// 即空对象放行、有任何键就报）。
     #[serde(default)]
     pub transport: Option<serde_json::Value>,
+}
+
+/// 官方 `[]conf.InboundDetourConfig` 等切片字段：`null` 解成 nil slice（空列表），
+/// serde 默认会把 `null` 当类型错误，这里统一放行（批次 239）。
+fn de_null_vec_inbounds<'de, D>(d: D) -> Result<Vec<Inbound>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // 元素写成 `null` 时官方是 nil 指针（零值），同样放行。
+    let v: Option<Vec<Option<Inbound>>> = Option::deserialize(d)?;
+    Ok(v.unwrap_or_default()
+        .into_iter()
+        .map(|x| x.unwrap_or_default())
+        .collect())
+}
+
+fn de_null_vec_outbounds<'de, D>(d: D) -> Result<Vec<Outbound>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: Option<Vec<Option<Outbound>>> = Option::deserialize(d)?;
+    Ok(v.unwrap_or_default()
+        .into_iter()
+        .map(|x| x.unwrap_or_default())
+        .collect())
+}
+
+fn de_null_vec_rules<'de, D>(d: D) -> Result<Vec<RoutingRule>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<RoutingRule>>::deserialize(d)?.unwrap_or_default())
+}
+
+fn de_null_vec_servers<'de, D>(d: D) -> Result<Vec<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<serde_json::Value>>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -125,7 +164,7 @@ pub struct ApiSettings {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct DnsSettings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec_servers")]
     pub servers: Vec<serde_json::Value>,
     #[serde(default, rename = "queryStrategy")]
     pub query_strategy: Option<String>,
@@ -135,7 +174,7 @@ pub struct DnsSettings {
 pub struct RoutingSettings {
     #[serde(default, rename = "domainStrategy")]
     pub domain_strategy: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec_rules")]
     pub rules: Vec<RoutingRule>,
     #[serde(default)]
     pub balancers: Vec<Balancer>,
@@ -199,7 +238,7 @@ pub struct SniffingCfg {
     pub route_only: bool,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct Inbound {
     #[serde(default)]
     pub tag: Option<String>,
@@ -310,7 +349,7 @@ pub struct Account {
     pub pass: String,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Default)]
 pub struct Outbound {
     #[serde(default)]
     pub tag: Option<String>,
@@ -1304,8 +1343,11 @@ impl Config {
         let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
         // `routing.balancers[].strategy` / `.strategy.type` 的 Go 类型错误发生在
         // `serial.DecodeJSONConfig` 的解码期，必须带 `at line L char C`（批次 236）。
-        let span_err = [crate::jsonspan::balancer_strategy_decode_error(&text),
-            crate::jsonspan::policy_decode_error(&text)]
+        let span_err = [
+            crate::jsonspan::balancer_strategy_decode_error(&text),
+            crate::jsonspan::policy_decode_error(&text),
+            crate::jsonspan::schema_decode_error(&text),
+        ]
         .into_iter()
         .flatten()
         .min_by_key(|(pos, _)| *pos);
@@ -1507,5 +1549,21 @@ mod policy_tests {
     fn non_object_levels_rejected_by_serde() {
         assert!(parse(r#"{"policy":{"levels":[]}}"#).is_err());
         assert!(parse(r#"{"policy":{"levels":{"0":5}}}"#).is_err());
+    }
+
+    /// 切片字段的 `null` 在官方是 nil slice（空列表），rxray 也必须放行（批次 239）。
+    #[test]
+    fn null_slices_decode_as_empty() {
+        let a = parse(r#"{"inbounds":null,"outbounds":null}"#).unwrap();
+        assert!(a.inbounds.is_empty() && a.outbounds.is_empty());
+
+        let b = parse(r#"{"routing":{"rules":null},"dns":{"servers":null}}"#).unwrap();
+        assert!(b.routing.unwrap().rules.is_empty());
+        assert!(b.dns.unwrap().servers.is_empty());
+
+        // 元素为 null 仍是合法零值（Go 里是 nil 指针/零值结构），不能当错误。
+        let c = parse(r#"{"inbounds":[null],"outbounds":[null]}"#).unwrap();
+        assert_eq!(c.inbounds.len(), 1);
+        assert_eq!(c.outbounds.len(), 1);
     }
 }
