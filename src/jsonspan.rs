@@ -319,6 +319,240 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
     errs.into_iter().min_by_key(|(pos, _)| *pos)
 }
 
+enum TErr {
+    /// Go json 包的错误：文本 + 片段内 1-based 字节位置
+    Json(String, u32),
+    /// common/net 的范围错误：只有 token
+    Range(String),
+}
+
+fn scan_number(seg: &str) -> Result<u64, TErr> {
+    let b = seg.as_bytes();
+    if b.is_empty() {
+        return Ok(0);
+    }
+    let mut i = 0usize;
+    let neg = b[0] == b'-';
+    if neg {
+        i += 1;
+        if i >= b.len() {
+            return Err(TErr::Json(
+                "invalid character '-' looking for beginning of value".into(),
+                i as u32,
+            ));
+        }
+    }
+    if !b[i].is_ascii_digit() {
+        return Err(TErr::Json(
+            format!(
+                "invalid character '{}' looking for beginning of value",
+                b[i] as char
+            ),
+            (i + 1) as u32,
+        ));
+    }
+    if b[i] == b'0' && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+        return Err(TErr::Json(
+            format!(
+                "invalid character '{}' after top-level value",
+                b[i + 1] as char
+            ),
+            (i + 2) as u32,
+        ));
+    }
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut float = false;
+    if i < b.len() && b[i] == b'.' {
+        float = true;
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        float = true;
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < b.len() {
+        return Err(TErr::Json(
+            format!(
+                "invalid character '{}' after top-level value",
+                b[i] as char
+            ),
+            (i + 1) as u32,
+        ));
+    }
+    if float || neg {
+        return Err(TErr::Json(
+            format!(
+                "json: cannot unmarshal number {seg} into Go value of type uint32"
+            ),
+            i as u32,
+        ));
+    }
+    let n: u64 = seg.parse().unwrap_or(u64::MAX);
+    if n > u32::MAX as u64 {
+        return Err(TErr::Json(
+            format!("json: cannot unmarshal number {seg} into Go value of type uint32"),
+            i as u32,
+        ));
+    }
+    Ok(n)
+}
+
+/// 单段（不含逗号）的 PortRange 解析，返回官方外层文案 + 内层文案 + 可选 char。
+fn parse_port_seg(seg: &str) -> Result<(), (String, String, Option<u32>)> {
+    if seg.is_empty() {
+        return Ok(());
+    }
+    if seg.contains('-') {
+        let mut it = seg.splitn(2, '-');
+        let a = it.next().unwrap_or("");
+        let b = it.next().unwrap_or("");
+        for part in [a, b] {
+            if part.is_empty() {
+                return Err((
+                    format!("invalid port range: {seg}"),
+                    "common/net: invalid port range: ".into(),
+                    None,
+                ));
+            }
+            match scan_number(part) {
+                Ok(n) if n <= 65535 => {}
+                Ok(n) => {
+                    return Err((
+                        format!("invalid port range: {seg}"),
+                        format!("common/net: invalid port range: {n}"),
+                        None,
+                    ))
+                }
+                Err(TErr::Json(_, _)) => {
+                    return Err((
+                        format!("invalid port range: {seg}"),
+                        format!("common/net: invalid port range: {part}"),
+                        None,
+                    ))
+                }
+                Err(TErr::Range(_)) => unreachable!(),
+            }
+        }
+        return Ok(());
+    }
+    match scan_number(seg) {
+        Ok(n) if n <= 65535 => Ok(()),
+        Ok(n) => Err((
+            format!("invalid port: {seg}"),
+            format!("common/net: invalid port range: {n}"),
+            None,
+        )),
+        Err(TErr::Json(msg, c)) => Err((format!("invalid port: {seg}"), msg, Some(c))),
+        Err(TErr::Range(_)) => unreachable!(),
+    }
+}
+
+/// 官方 `PortList` 的字符串形态：逗号分隔多段，逐段解析。
+fn parse_port_string(s: &str) -> Result<(), (String, String, Option<u32>)> {
+    for part in s.split(',') {
+        parse_port_seg(part)?;
+    }
+    if s.is_empty() {
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn port_kind_issue(v: &Node, raw: &str) -> Option<(String, Option<u32>)> {
+    match &v.kind {
+        Kind::Leaf("null") => None,
+        Kind::Leaf("string") => None,
+        Kind::Leaf("bool") => Some((
+            "json: cannot unmarshal bool into Go value of type uint32".into(),
+            Some(4),
+        )),
+        Kind::Array(_) => Some((
+            "json: cannot unmarshal array into Go value of type uint32".into(),
+            Some(1),
+        )),
+        Kind::Object(_) => Some((
+            "json: cannot unmarshal object into Go value of type uint32".into(),
+            Some(1),
+        )),
+        Kind::Leaf(other) => {
+            let raw = &raw[v.start..v.end];
+            if other.starts_with("number") {
+                // 官方 `PortList` 对数字不做 65535 上限校验（`65536` 也 Configuration OK）
+                if raw.trim_start().starts_with('-') || raw.contains('.') || raw.contains('e') || raw.contains('E')
+                {
+                    Some((
+                        format!("json: cannot unmarshal number {raw} into Go value of type uint32"),
+                        Some(raw.len() as u32),
+                    ))
+                } else if raw.parse::<u64>().map(|n| n > u32::MAX as u64).unwrap_or(true) {
+                    Some((
+                        format!("json: cannot unmarshal number {raw} into Go value of type uint32"),
+                        Some(raw.len() as u32),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// `inbounds[].port` 的 serial 解码期错误；`char` 是片段内的 1-based 位置。
+pub fn inbound_port_error(raw: &str) -> Option<(usize, Option<u32>, String)> {
+    let root = parse(raw)?;
+    let Some(inbounds) = field(&root, "inbounds") else {
+        return None;
+    };
+    let Kind::Array(items) = &inbounds.kind else {
+        return None;
+    };
+    for item in items {
+        let Kind::Object(fields) = &item.kind else {
+            continue;
+        };
+        let Some(f) = fields.iter().find(|f| f.key == "port") else {
+            continue;
+        };
+        match &f.value.kind {
+            Kind::Leaf("string") => {
+                let s = raw[f.value.start + 1..f.value.end - 1].to_string();
+                if let Err((outer, inner, c)) = parse_port_string(&s) {
+                    return Some((
+                        f.value.start,
+                        c,
+                        format!("infra/conf: {outer} > {inner}"),
+                    ));
+                }
+            }
+            Kind::Leaf("null") => {}
+            _ => {
+                if let Some((inner, c)) = port_kind_issue(&f.value, raw) {
+                    let rawv = &raw[f.value.start..f.value.end];
+                    return Some((
+                        f.value.start,
+                        c,
+                        format!("infra/conf: invalid port: {rawv} > {inner}"),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// `routing.rules[]` 的 Build 期字段错误（官方 rules 是 `[]jsontext.Value`，元素在
 /// `infra/conf/routing.go` 里逐条解析）。顺序按官方：先 tag 字段，再 string list 字段。
 /// 这些错误**没有** `at line L char C`。
@@ -351,6 +585,25 @@ infra/conf: invalid router rule > json: cannot unmarshal {} into Go struct field
 RouterRule.{} of type string",
                     kind_name(&f.value.kind),
                     f.key
+                ));
+            }
+        }
+        if let Some(f) = fields.iter().find(|f| f.key == "port") {
+            let msg = match &f.value.kind {
+                Kind::Leaf("null") => None,
+                Kind::Leaf("string") => {
+                    let sv = raw[f.value.start + 1..f.value.end - 1].to_string();
+                    parse_port_string(&sv)
+                        .err()
+                        .map(|(outer, inner, _)| format!("infra/conf: {outer} > {inner}"))
+                }
+                _ => port_kind_issue(&f.value, raw)
+                    .map(|(inner, _)| format!("infra/conf: invalid port: {} > {inner}", &raw[f.value.start..f.value.end])),
+            };
+            if let Some(m) = msg {
+                return Some(format!(
+                    "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > {m}"
                 ));
             }
         }
@@ -731,5 +984,63 @@ json: cannot unmarshal number into Go struct field RouterRule.outboundTag of typ
         assert!(err(r#"{"port": 5, "outboundTag": "proxy"}"#).is_empty());
         assert!(err(r#"{"outboundTag": null}"#).is_empty());
         assert!(err(r#"{"network": ["tcp", "udp"], "outboundTag": "proxy"}"#).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    fn e(cfg: &str) -> String {
+        inbound_port_error(cfg)
+            .map(|(_, c, m)| match c {
+                Some(ch) => format!("[char {ch}] {m}"),
+                None => format!("[nochar] {m}"),
+            })
+            .unwrap_or_default()
+    }
+
+    fn inbound(port: &str) -> String {
+        format!(r#"{{"inbounds":[{{"port":{port},"protocol":"socks"}}]}}"#)
+    }
+
+    #[test]
+    fn inbound_port_errors_match_official() {
+        assert_eq!(
+            e(&inbound(r#""x""#)),
+            r#"[char 1] infra/conf: invalid port: x > invalid character 'x' looking for beginning of value"#
+        );
+        assert_eq!(
+            e(&inbound(r#""53.5""#)),
+            r#"[char 4] infra/conf: invalid port: 53.5 > json: cannot unmarshal number 53.5 into Go value of type uint32"#
+        );
+        assert_eq!(
+            e(&inbound(r#""01""#)),
+            r#"[char 2] infra/conf: invalid port: 01 > invalid character '1' after top-level value"#
+        );
+        assert_eq!(
+            e(&inbound(r#""65536""#)),
+            "[nochar] infra/conf: invalid port: 65536 > common/net: invalid port range: 65536"
+        );
+        assert_eq!(
+            e(&inbound(r#""-1""#)),
+            "[nochar] infra/conf: invalid port range: -1 > common/net: invalid port range: "
+        );
+        assert_eq!(
+            e(&inbound(r#""1 - 2""#)),
+            "[nochar] infra/conf: invalid port range: 1 - 2 > common/net: invalid port range: 1 "
+        );
+        assert_eq!(
+            e(&inbound(r#"[53]"#)),
+            r#"[char 1] infra/conf: invalid port: [53] > json: cannot unmarshal array into Go value of type uint32"#
+        );
+        // 合法形态
+        assert!(e(&inbound(r#""53""#)).is_empty());
+        assert!(e(&inbound(r#""1000-2000""#)).is_empty());
+        assert!(e(&inbound(r#""2000-1000""#)).is_empty());
+        assert!(e(&inbound(r#""1,2-3""#)).is_empty());
+        assert!(e(&inbound(r#""0""#)).is_empty());
+        assert!(e(&inbound(r#"""#)).is_empty());
+        assert!(e(&inbound("65536")).is_empty());
     }
 }

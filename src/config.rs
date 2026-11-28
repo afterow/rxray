@@ -275,6 +275,22 @@ where
     })
 }
 
+/// 入站端口的宽松解码：取首段首端口，非法形态已在 `inbound_port_error` 拦截。
+fn de_opt_inbound_port<'de, D>(d: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => None,
+        serde_json::Value::Number(n) => Some(n.as_u64().map(|v| v.min(65535) as u16).unwrap_or(0)),
+        serde_json::Value::String(s) => {
+            let seg = s.split(',').next().unwrap_or("");
+            Some(seg.split('-').next().unwrap_or("").parse::<u16>().unwrap_or(0))
+        }
+        _ => None,
+    })
+}
+
 /// 官方 `PortRange`：`53`、`"53"`、`"1000-2000"` 都合法，数字转成十进制字符串。
 fn de_port_range<'de, D>(d: D) -> Result<Option<String>, D::Error>
 where
@@ -313,9 +329,10 @@ pub struct Inbound {
     #[serde(default)]
     pub protocol: String,
     pub listen: Option<String>,
-    /// `tun` 入站没有端口（官方 Config 里也没有），故缺省 0。
-    #[serde(default)]
-    pub port: u16,
+    /// 官方 `*PortList`：数字 / `"53"` / `"1000-2000,3000"` 都合法，`null` 是 nil。
+    /// 非法形态由 `jsonspan::inbound_port_error` 在解码前按官方文案拦截，这里只兜底。
+    #[serde(default, deserialize_with = "de_opt_inbound_port")]
+    pub port: Option<u16>,
     pub settings: Option<InSettings>,
     #[serde(rename = "streamSettings")]
     pub stream_settings: Option<StreamSettings>,
@@ -1408,26 +1425,49 @@ impl Config {
         let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
         // `routing.balancers[].strategy` / `.strategy.type` 的 Go 类型错误发生在
         // `serial.DecodeJSONConfig` 的解码期，必须带 `at line L char C`（批次 236）。
-        let span_err = [
+        // `inbounds[].port` 的 `PortList` 解码期错误；`null` 那条属于 Build 期，单独走。
+        let inbound_port = crate::jsonspan::inbound_port_error(&text);
+        let build_only = inbound_port
+            .as_ref()
+            .filter(|(_, _, m)| m.starts_with("infra/conf: failed to build inbound config"))
+            .cloned();
+        let port_err = inbound_port
+            .filter(|(_, _, m)| !m.starts_with("infra/conf: failed to build inbound config"));
+        let mut span_err: Option<(usize, Option<u32>, bool, String)> =
+            port_err.map(|(p, c, m)| (p, c, false, m));
+        for (pos, msg) in [
             crate::jsonspan::balancer_strategy_decode_error(&text),
             crate::jsonspan::policy_decode_error(&text),
             crate::jsonspan::schema_decode_error(&text),
         ]
         .into_iter()
         .flatten()
-        .min_by_key(|(pos, _)| *pos);
-        if let Some((pos, msg)) = span_err {
+        {
+            if span_err.as_ref().map_or(true, |s| pos < s.0) {
+                span_err = Some((pos, None, true, msg));
+            }
+        }
+        if let Some((pos, char_override, use_doc, msg)) = span_err {
             let format = {
                 let f = crate::pbjson::format_of(path);
                 if f.is_empty() { "json" } else { f }
             };
-            let at = crate::jsonspan::line_char(&text, pos)
-                .map(|(l, c)| format!("at line {l} char {c} "))
-                .unwrap_or_default();
+            let at = if use_doc {
+                crate::jsonspan::line_char(&text, pos)
+                    .map(|(l, c)| format!("at line {l} char {c} "))
+                    .unwrap_or_default()
+            } else {
+                char_override
+                    .map(|c| format!("at line 1 char {c} "))
+                    .unwrap_or_default()
+            };
             return Err(format!(
                 "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
 infra/conf/serial: failed to read config file {at}> {msg}"
             ));
+        }
+        if let Some((_, _, msg)) = build_only {
+            return Err(msg);
         }
         // 官方 `routing.rules` 的元素是 `[]jsontext.Value`，元素字段错误发生在 Build 期，
         // 错误链不带 `at line/char`（批次 240）。
