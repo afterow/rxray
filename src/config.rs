@@ -1478,6 +1478,11 @@ impl Config {
                 span_err = Some((pos, char_override, use_doc, msg));
             }
         }
+        for (pos, msg) in crate::jsonspan::misc_decode_error(&text) {
+            if span_err.as_ref().map_or(true, |s| pos < s.0) {
+                span_err = Some((pos, None, true, msg));
+            }
+        }
         for (pos, msg) in [
             crate::jsonspan::balancer_strategy_decode_error(&text),
             crate::jsonspan::policy_decode_error(&text),
