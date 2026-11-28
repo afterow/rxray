@@ -553,6 +553,113 @@ pub fn inbound_port_error(raw: &str) -> Option<(usize, Option<u32>, String)> {
     None
 }
 
+fn string_like(n: &Node) -> bool {
+    matches!(n.kind, Kind::Leaf("string") | Kind::Leaf("null"))
+}
+
+fn string_list_like(n: &Node) -> bool {
+    match &n.kind {
+        Kind::Leaf("string") | Kind::Leaf("null") => true,
+        Kind::Array(items) => items.iter().all(|x| matches!(x.kind, Kind::Leaf("string"))),
+        _ => false,
+    }
+}
+
+fn port_number_like(n: &Node, raw: &str) -> bool {
+    match n.kind {
+        Kind::Leaf("null") => true,
+        Kind::Leaf("number") => {
+            let t = &raw[n.start..n.end];
+            !t.contains('.')
+                && !t.contains('e')
+                && !t.contains('E')
+                && !t.starts_with('-')
+                && t.parse::<u64>().map(|v| v <= 65535).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// `dns.servers[]` 元素在官方是「未类型化」解析：任何字段形态不对都只报
+/// `infra/conf: failed to parse name server: <元素原文>`（serial 解码期，无 line/char）。
+pub fn dns_server_error(raw: &str) -> Option<(usize, String)> {
+    let root = parse(raw)?;
+    let dns = field(&root, "dns")?;
+    let Some(servers) = field(dns, "servers") else {
+        return None;
+    };
+    let Kind::Array(items) = &servers.kind else {
+        return None;
+    };
+    for item in items {
+        match &item.kind {
+            // 字符串地址、`null`（官方此处 nil 解引用 panic，rxray 放行）都不报
+            Kind::Leaf("string") | Kind::Leaf("null") => {}
+            Kind::Object(fields) => {
+                let bad = fields.iter().any(|f| {
+                    let ok = match f.key.as_str() {
+                        "address" => string_like(&f.value),
+                        "port" => port_number_like(&f.value, raw),
+                        "domains" | "expectIPs" => string_list_like(&f.value),
+                        "skipFallback" => matches!(f.value.kind, Kind::Leaf("bool")),
+                        "clientIP" | "queryStrategy" | "tag" => string_like(&f.value),
+                        _ => true,
+                    };
+                    !ok
+                });
+                if bad {
+                    return Some((
+                        item.start,
+                        format!(
+                            "infra/conf: failed to parse name server: {}",
+                            &raw[item.start..item.end]
+                        ),
+                    ));
+                }
+            }
+            _ => {
+                return Some((
+                    item.start,
+                    format!(
+                        "infra/conf: failed to parse name server: {}",
+                        &raw[item.start..item.end]
+                    ),
+                ))
+            }
+        }
+    }
+    None
+}
+
+/// `dns.servers[].clientIP` 是非法 IP 时的 Build 期错误（无 line/char）。
+pub fn dns_build_error(raw: &str) -> Option<String> {
+    let root = parse(raw)?;
+    let dns = field(&root, "dns")?;
+    let servers = field(dns, "servers")?;
+    let Kind::Array(items) = &servers.kind else {
+        return None;
+    };
+    for item in items {
+        let Kind::Object(fields) = &item.kind else {
+            continue;
+        };
+        let Some(f) = fields.iter().find(|f| f.key == "clientIP") else {
+            continue;
+        };
+        let Kind::Leaf("string") = f.value.kind else {
+            continue;
+        };
+        let ip = raw[f.value.start + 1..f.value.end - 1].to_string();
+        if ip.parse::<std::net::IpAddr>().is_err() {
+            return Some(format!(
+                "infra/conf: failed to build DNS configuration > \
+infra/conf: failed to build nameserver > infra/conf: not an IP address:{ip}"
+            ));
+        }
+    }
+    None
+}
+
 /// `routing.rules[]` 的 Build 期字段错误（官方 rules 是 `[]jsontext.Value`，元素在
 /// `infra/conf/routing.go` 里逐条解析）。顺序按官方：先 tag 字段，再 string list 字段。
 /// 这些错误**没有** `at line L char C`。
@@ -1042,5 +1149,44 @@ mod port_tests {
         assert!(e(&inbound(r#""0""#)).is_empty());
         assert!(e(&inbound(r#"""#)).is_empty());
         assert!(e(&inbound("65536")).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+
+    fn cfg(s: &str) -> String {
+        format!(r#"{{"dns":{{"servers":[{s}]}},"outbounds":[{{"protocol":"freedom"}}]}}"#)
+    }
+
+    #[test]
+    fn dns_server_errors_match_official() {
+        // 原文整段保留（含内部空格），无 at
+        let (_, m) = dns_server_error(&cfg(r#"{"address":"8.8.8.8",  "port":"53"}"#)).unwrap();
+        assert_eq!(
+            m,
+            r#"infra/conf: failed to parse name server: {"address":"8.8.8.8",  "port":"53"}"#
+        );
+        assert!(dns_server_error(&cfg(r#"{"address":5}"#)).is_some());
+        assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","port":65536}"#)).is_some());
+        assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","domains":[5]}"#)).is_some());
+        assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","expectIPs":{"a":1}}"#)).is_some());
+        assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","skipFallback":"yes"}"#)).is_some());
+        assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","tag":5}"#)).is_some());
+        assert!(dns_server_error(&cfg("5")).is_some());
+        assert!(dns_server_error(&cfg("true")).is_some());
+        // 放行：字符串地址、合法字段、未知字段、null 元素
+        assert!(dns_server_error(&cfg(r#""8.8.8.8""#)).is_none());
+        assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","port":53,"port":0}"#)).is_none());
+        assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","domains":"example.com"}"#)).is_none());
+        assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","unknownX":1}"#)).is_none());
+        assert!(dns_server_error(&cfg("null")).is_none());
+        // clientIP 非法 IP 是 Build 期错误
+        assert_eq!(
+            dns_build_error(&cfg(r#"{"address":"8.8.8.8","clientIP":"not-ip"}"#)).unwrap(),
+            "infra/conf: failed to build DNS configuration > infra/conf: failed to build nameserver > infra/conf: not an IP address:not-ip"
+        );
+        assert!(dns_build_error(&cfg(r#"{"address":"8.8.8.8","clientIP":"1.2.3.4"}"#)).is_none());
     }
 }

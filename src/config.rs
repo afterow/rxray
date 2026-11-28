@@ -1435,6 +1435,11 @@ impl Config {
             .filter(|(_, _, m)| !m.starts_with("infra/conf: failed to build inbound config"));
         let mut span_err: Option<(usize, Option<u32>, bool, String)> =
             port_err.map(|(p, c, m)| (p, c, false, m));
+        if let Some((pos, msg)) = crate::jsonspan::dns_server_error(&text) {
+            if span_err.as_ref().map_or(true, |s| pos < s.0) {
+                span_err = Some((pos, None, false, msg));
+            }
+        }
         for (pos, msg) in [
             crate::jsonspan::balancer_strategy_decode_error(&text),
             crate::jsonspan::policy_decode_error(&text),
@@ -1472,6 +1477,10 @@ infra/conf/serial: failed to read config file {at}> {msg}"
         // 官方 `routing.rules` 的元素是 `[]jsontext.Value`，元素字段错误发生在 Build 期，
         // 错误链不带 `at line/char`（批次 240）。
         if let Some(msg) = crate::jsonspan::rules_build_error(&text) {
+            return Err(msg);
+        }
+        // 官方 Build 顺序实测：routing → dns → inbounds。
+        if let Some(msg) = crate::jsonspan::dns_build_error(&text) {
             return Err(msg);
         }
         let value: serde_json::Value =
