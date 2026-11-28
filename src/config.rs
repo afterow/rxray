@@ -74,8 +74,21 @@ pub struct PolicySettings {
     #[serde(default)]
     pub system: Option<SystemPolicySettings>,
     /// `policy.levels."0"`：官方按用户 level 决定是否统计 user 流量/在线。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_nullable_levels")]
     pub levels: HashMap<String, LevelPolicySettings>,
+}
+
+/// 官方 `map[uint32]*Policy`：map 本身写成 `null` 时是 nil map（等同于没有 levels），
+/// 值写成 `null` 时解码成 nil 指针，等同于该层「没有策略」。
+fn de_nullable_levels<'de, D>(d: D) -> Result<HashMap<String, LevelPolicySettings>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let m: Option<HashMap<String, Option<LevelPolicySettings>>> = Option::deserialize(d)?;
+    Ok(m.unwrap_or_default()
+        .into_iter()
+        .map(|(k, v)| (k, v.unwrap_or_default()))
+        .collect())
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -1291,7 +1304,12 @@ impl Config {
         let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
         // `routing.balancers[].strategy` / `.strategy.type` 的 Go 类型错误发生在
         // `serial.DecodeJSONConfig` 的解码期，必须带 `at line L char C`（批次 236）。
-        if let Some((pos, msg)) = crate::jsonspan::balancer_strategy_decode_error(&text) {
+        let span_err = [crate::jsonspan::balancer_strategy_decode_error(&text),
+            crate::jsonspan::policy_decode_error(&text)]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(pos, _)| *pos);
+        if let Some((pos, msg)) = span_err {
             let format = {
                 let f = crate::pbjson::format_of(path);
                 if f.is_empty() { "json" } else { f }
@@ -1455,5 +1473,39 @@ mod xmux_tests {
         assert_eq!(c.custom_sockopt[0].kind, "int");
         assert_eq!(c.custom_sockopt[0].level, "6");
         assert_eq!(c.custom_sockopt[0].opt, "42");
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    fn parse(raw: &str) -> Result<Config, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+
+    /// 官方 `map[uint32]*conf.Policy`：`levels` 自身 `null`（nil map）与某层值 `null`
+    /// （nil 指针）都合法，解码后等同于「没有策略」（批次 238）。
+    #[test]
+    fn null_levels_and_null_entry_decode() {
+        let a = parse(r#"{"policy":{"levels":null}}"#).unwrap();
+        assert!(a.policy.unwrap().levels.is_empty());
+
+        let b = parse(r#"{"policy":{"levels":{"0":null,"2":{"statsUserUplink":true}}}}"#).unwrap();
+        let levels = b.policy.unwrap().levels;
+        assert_eq!(levels.len(), 2);
+        assert!(!levels["0"].stats_user_uplink);
+        assert!(levels["2"].stats_user_uplink);
+
+        let c = parse(r#"{"policy":null}"#).unwrap();
+        assert!(c.policy.is_none());
+    }
+
+    /// 非对象的 `levels` / 非对象的层级值在 serde 层仍然拒绝（`-test` 的官方文案
+    /// 由 `jsonspan::policy_decode_error` 在解码前产出，见 src/jsonspan.rs）。
+    #[test]
+    fn non_object_levels_rejected_by_serde() {
+        assert!(parse(r#"{"policy":{"levels":[]}}"#).is_err());
+        assert!(parse(r#"{"policy":{"levels":{"0":5}}}"#).is_err());
     }
 }

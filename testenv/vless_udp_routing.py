@@ -126,6 +126,22 @@ def wait_port(port, timeout=8.0):
     return False
 
 
+def wait_free(port, timeout=10.0):
+    """等固定端口从上一个用例/上一次运行里释放出来（关掉监听后 TIME_WAIT 也要等）。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            time.sleep(0.2)
+        finally:
+            s.close()
+    return False
+
+
 def uuid_bytes(u):
     h = u.replace("-", "")
     return bytes.fromhex(h)
@@ -241,9 +257,14 @@ def start_vmess_client(bin_path, socks_port, cfg_dir):
     path = os.path.join(cfg_dir, "client.json")
     with open(path, "w") as f:
         json.dump(cfg, f)
+    # stderr 落文件而不是 PIPE：全量 e2e 里如果 xray 打得多，未读的 PIPE 会堵住子进程；
+    # 失败时还能把原因打出来（端口冲突 / 配置错误都能看见）。
+    log_path = os.path.join(cfg_dir, "client.log")
+    err = open(log_path, "wb")
     p = subprocess.Popen(
-        [bin_path, "-c", path], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        [bin_path, "-c", path], stdout=subprocess.DEVNULL, stderr=err
     )
+    p.rxray_client_log = log_path
     procs.append(p)
     return p
 
@@ -365,8 +386,8 @@ def run_case(bin_path, tag, downstream_ok):
     # vmess 客户端用官方二进制（socks -> vmess），服务端仍是待测二进制。
     client_bin = os.path.join(ROOT, "bin", "xray")
     if os.path.exists(client_bin):
-        start_vmess_client(client_bin, SOCKS_CLIENT, os.path.dirname(path))
-        if wait_port(SOCKS_CLIENT):
+        client = start_vmess_client(client_bin, SOCKS_CLIENT, os.path.dirname(path))
+        if wait_port(SOCKS_CLIENT, 15.0):
             got = socks_udp(SOCKS_CLIENT, TARGET_IP, UDP_BLOCKED, b"hi")
             check(f"{tag}: vmess UDP 命中 block 丢包", got is None, f"got={got!r}")
             got = socks_udp(SOCKS_CLIENT, TARGET_IP, UDP_ECHO, b"hi")
@@ -375,7 +396,12 @@ def run_case(bin_path, tag, downstream_ok):
                 got = socks_udp(SOCKS_CLIENT, TARGET_IP, UDP_VIA_OUT, b"hi", wait=3.0)
                 check(f"{tag}: mux/xudp 判给 vless 出站后回包", got == b"echo:hi", f"got={got!r}")
         else:
-            check(f"{tag}: vmess 客户端监听", False)
+            try:
+                with open(client.rxray_client_log, "rb") as f:
+                    tail = f.read().decode("utf-8", "replace")[-400:]
+            except OSError:
+                tail = ""
+            check(f"{tag}: vmess 客户端监听", False, f"rc={client.poll()} log_tail={tail!r}")
     else:
         print(f"  SKIP {tag}: 无官方客户端，跳过 vmess 断言")
 
@@ -390,6 +416,10 @@ def run_case(bin_path, tag, downstream_ok):
 
 
 def main():
+    # 全量 e2e 会顺序跑很多用例，固定端口可能还没从上一个里释放；
+    # 先等 TCP 端口空出来，否则 vmess 客户端启动时 bind 失败、等 8 秒后误报 FAIL。
+    for port in (VLESS_PORT, VMESS_PORT, SOCKS_CLIENT, DOWNSTREAM):
+        wait_free(port)
     socks = [
         udp_echo(UDP_ECHO),
         udp_echo(UDP_BLOCKED),
@@ -408,6 +438,17 @@ def main():
         for p in procs:
             if p.poll() is None:
                 p.terminate()
+        # 等子进程真正退出再返回：全量 e2e 的失败重试在 2 秒后重跑同一脚本，
+        # 只 terminate 不 wait 会让固定端口（39956 等）在下一次启动时仍被占用。
+        for p in procs:
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                try:
+                    p.wait(1)
+                except subprocess.TimeoutExpired:
+                    pass
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1
 

@@ -13,8 +13,15 @@ pub struct Node {
     pub end: usize,
 }
 
+pub struct Field {
+    pub key: String,
+    /// 键的字符串 token 结束偏移（含结尾引号之后），官方 map key 报错用这个位置。
+    pub key_end: usize,
+    pub value: Node,
+}
+
 pub enum Kind {
-    Object(Vec<(String, Node)>),
+    Object(Vec<Field>),
     Array(Vec<Node>),
     /// `null` / `true` / `false` / 数字 / 字符串，附 Go 的类型名。
     Leaf(&'static str),
@@ -66,14 +73,15 @@ impl<'a> Parser<'a> {
                     }
                     let start = self.i;
                     self.string_end()?;
+                    let key_end = self.i;
                     let key = String::from_utf8_lossy(&self.b[start + 1..self.i - 1]).into_owned();
                     self.ws();
                     if self.b.get(self.i) != Some(&b':') {
                         return None;
                     }
                     self.i += 1;
-                    let v = self.value()?;
-                    fields.push((key, v));
+                    let value = self.value()?;
+                    fields.push(Field { key, key_end, value });
                     self.ws();
                     match self.b.get(self.i) {
                         Some(b',') => self.i += 1,
@@ -199,7 +207,7 @@ fn field<'n>(node: &'n Node, key: &str) -> Option<&'n Node> {
     let Kind::Object(fields) = &node.kind else {
         return None;
     };
-    fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    fields.iter().find(|f| f.key == key).map(|f| &f.value)
 }
 
 /// 反序列化期 `strategy` / `strategy.type` 的类型错误（官方
@@ -219,7 +227,8 @@ pub fn balancer_strategy_decode_error(raw: &str) -> Option<(usize, String)> {
         match &st.kind {
             Kind::Leaf("null") => {}
             Kind::Object(fields) => {
-                if let Some((_, ty)) = fields.iter().find(|(k, _)| k == "type") {
+                if let Some(f) = fields.iter().find(|f| f.key == "type") {
+                    let ty = &f.value;
                     if !matches!(ty.kind, Kind::Leaf("string") | Kind::Leaf("null")) {
                         return Some((
                             err_offset(ty),
@@ -239,6 +248,74 @@ Config.routing.balancers.{idx}.strategy.type of type string",
                         "json: cannot unmarshal {} into Go struct field \
 Config.routing.balancers.{idx}.strategy of type conf.StrategyConfig",
                         kind_name(other)
+                    ),
+                ))
+            }
+        }
+    }
+    None
+}
+
+/// `policy.levels` 相关类型错误。官方口径：
+/// - `policy` / `policy.levels` 非对象 → `Go struct field Config.policy[.levels]`；
+/// - 每个 level 的值非对象（null 允许）→ `into Config.policy.levels.N of type conf.Policy`（**没有** `Go struct field`）；
+/// - 键不是 uint32 → `cannot unmarshal number KEY into … of type uint32`，位置取键 token 的结尾。
+pub fn policy_decode_error(raw: &str) -> Option<(usize, String)> {
+    let root = parse(raw)?;
+    let Some(policy) = field(&root, "policy") else {
+        return None;
+    };
+    match &policy.kind {
+        Kind::Leaf("null") => return None,
+        Kind::Object(_) => {}
+        other => {
+            return Some((
+                err_offset(policy),
+                format!(
+                    "json: cannot unmarshal {} into Go struct field Config.policy of type conf.PolicyConfig",
+                    kind_name(other)
+                ),
+            ))
+        }
+    }
+    let Some(levels) = field(policy, "levels") else {
+        return None;
+    };
+    let Kind::Object(entries) = &levels.kind else {
+        if matches!(levels.kind, Kind::Leaf("null")) {
+            return None;
+        }
+        return Some((
+            err_offset(levels),
+            format!(
+                "json: cannot unmarshal {} into Go struct field Config.policy.levels of type map[uint32]*conf.Policy",
+                kind_name(&levels.kind)
+            ),
+        ));
+    };
+    for e in entries {
+        if e.key.parse::<u32>().is_err() {
+            let digits = e.key.chars().all(|c| c.is_ascii_digit()) && !e.key.is_empty();
+            // 官方实测：纯数字但超 uint32 上限、以及带小数点（如 "1.5"）的键，
+            // 报错不带 `Go struct field ` 前缀；非数字键（"abc"、"‑1"）则带。
+            let prefix = if digits || e.key.contains('.') { "" } else { "Go struct field " };
+            return Some((
+                e.key_end,
+                format!(
+                    "json: cannot unmarshal number {} into {prefix}Config.policy.levels.{} of type uint32",
+                    e.key, e.key
+                ),
+            ));
+        }
+        match &e.value.kind {
+            Kind::Leaf("null") | Kind::Object(_) => {}
+            other => {
+                return Some((
+                    err_offset(&e.value),
+                    format!(
+                        "json: cannot unmarshal {} into Config.policy.levels.{} of type conf.Policy",
+                        kind_name(other),
+                        e.key
                     ),
                 ))
             }
@@ -291,5 +368,69 @@ Config.routing.balancers.0.strategy.type of type string"
         assert_eq!(msg, "json: cannot unmarshal array into Go struct field Config.routing.balancers.1.strategy of type conf.StrategyConfig");
         let (_l, _c) = line_char(e, end).unwrap();
         assert!(msg.contains("balancers.1"));
+    }
+
+    /// `policy` 解码期类型错误：文案与 `line/char` 都按录制用例的官方真值钉住
+    /// （差分 `policy-decode-*`，批次 238）。
+    #[test]
+    fn policy_decode_errors_match_official() {
+        const HEAD: &str = r#"{"log":{"loglevel":"warning"},"outbounds":[{"protocol":"freedom","tag":"proxy"}],"#;
+        let cases: [(&str, usize, &str); 7] = [
+            (
+                r#""policy":5}"#,
+                91,
+                "json: cannot unmarshal number into Go struct field Config.policy of type conf.PolicyConfig",
+            ),
+            (
+                r#""policy":{"levels":7}}"#,
+                101,
+                "json: cannot unmarshal number into Go struct field Config.policy.levels of type map[uint32]*conf.Policy",
+            ),
+            (
+                r#""policy":{"levels":{"0":5}}}"#,
+                106,
+                "json: cannot unmarshal number into Config.policy.levels.0 of type conf.Policy",
+            ),
+            (
+                r#""policy":{"levels":{"abc":{}}}}"#,
+                106,
+                "json: cannot unmarshal number abc into Go struct field Config.policy.levels.abc of type uint32",
+            ),
+            (
+                r#""policy":{"levels":{"-1":{}}}}"#,
+                105,
+                "json: cannot unmarshal number -1 into Go struct field Config.policy.levels.-1 of type uint32",
+            ),
+            (
+                r#""policy":{"levels":{"1.5":{}}}}"#,
+                106,
+                "json: cannot unmarshal number 1.5 into Config.policy.levels.1.5 of type uint32",
+            ),
+            (
+                r#""policy":{"levels":{"4294967296":{}}}}"#,
+                113,
+                "json: cannot unmarshal number 4294967296 into Config.policy.levels.4294967296 of type uint32",
+            ),
+        ];
+        for (tail, char_col, want) in cases {
+            let raw = format!("{HEAD}{tail}");
+            let (end, msg) = policy_decode_error(&raw).unwrap();
+            assert_eq!(line_char(&raw, end), Some((1, char_col)), "tail={tail}");
+            assert_eq!(msg, want, "tail={tail}");
+        }
+    }
+
+    /// `null` 与合法形态都放行：map 值 `null`、`levels` 自身 `null`、`policy` 自身 `null`。
+    #[test]
+    fn policy_null_forms_pass() {
+        for raw in [
+            r#"{"policy":{"levels":{"0":null}}}"#,
+            r#"{"policy":{"levels":null}}"#,
+            r#"{"policy":null}"#,
+            r#"{"policy":{"levels":{"0":{"statsUserUplink":true}}}}"#,
+            r#"{"policy":{}}"#,
+        ] {
+            assert!(policy_decode_error(raw).is_none(), "raw={raw}");
+        }
     }
 }
