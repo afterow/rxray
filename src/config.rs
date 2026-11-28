@@ -1470,9 +1470,9 @@ impl Config {
             .filter(|(_, _, m)| !m.starts_with("infra/conf: failed to build inbound config"));
         let mut span_err: Option<(usize, Option<u32>, bool, String)> =
             port_err.map(|(p, c, m)| (p, c, false, m));
-        if let Some((pos, msg)) = crate::jsonspan::inbound_listen_error(&text) {
+        if let Some((pos, ch, msg)) = crate::jsonspan::inbound_listen_error(&text) {
             if span_err.as_ref().map_or(true, |s| pos < s.0) {
-                span_err = Some((pos, Some(1), false, msg));
+                span_err = Some((pos, Some(ch), false, msg));
             }
         }
         if let Some((pos, msg)) = crate::jsonspan::dns_server_error(&text) {

@@ -436,7 +436,7 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
             if !matches!(f.kind, Kind::Leaf("string")) {
                 out.push((
                     0,
-                    Some(1),
+                    Some(addr_char(raw, f)),
                     false,
                     format!(
                         "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
@@ -920,7 +920,7 @@ fn port_kind_issue(v: &Node, raw: &str) -> Option<(String, Option<u32>)> {
 
 /// `inbounds[].listen` 非字符串：官方走地址解析，文案是 `invalid address: <原文>`，
 /// 且 char 固定在片段首字符（1）。
-pub fn inbound_listen_error(raw: &str) -> Option<(usize, String)> {
+pub fn inbound_listen_error(raw: &str) -> Option<(usize, u32, String)> {
     let root = parse(raw)?;
     let inbounds = field(&root, "inbounds")?;
     let Kind::Array(items) = &inbounds.kind else {
@@ -934,6 +934,7 @@ pub fn inbound_listen_error(raw: &str) -> Option<(usize, String)> {
             if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
                 return Some((
                     f.value.start,
+                    addr_char(raw, &f.value),
                     format!(
                         "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
                         &raw[f.value.start..f.value.end],
@@ -1107,6 +1108,14 @@ fn node_str(raw: &str, n: &Node) -> Option<String> {
         Some(raw[n.start + 1..n.end - 1].to_string())
     } else {
         None
+    }
+}
+
+/// 地址解析特例的 `char`：官方取**值文本长度**（容器固定 1）。
+fn addr_char(raw: &str, n: &Node) -> u32 {
+    match n.kind {
+        Kind::Object(_) | Kind::Array(_) => 1,
+        _ => raw[n.start..n.end].chars().count() as u32,
     }
 }
 
@@ -1948,6 +1957,24 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
         if let Some(msg) = stream_build_for(raw, fields, &tag, true) {
             return Some(msg);
         }
+        // 批次 257：xdrive / masque transport 的协议限制（Build 期，紧跟 stream 构建之后）。
+        if let Some(ss) = fields.iter().find(|f| f.key == "streamSettings") {
+            if let Kind::Object(sf) = &ss.value.kind {
+                if let Some(n) = sf.iter().find(|f| f.key == "network").and_then(|f| node_str(raw, &f.value)) {
+                    let nw = n.to_ascii_lowercase();
+                    if nw == "xdrive" && proto != "vless" {
+                        return Some(format!(
+                            "infra/conf: failed to build inbound config with tag {tag} > infra/conf: the xdrive transport can only be used by VLESS"
+                        ));
+                    }
+                    if nw == "masque" && proto != "masque" {
+                        return Some(format!(
+                            "infra/conf: failed to build inbound config with tag {tag} > infra/conf: the masque transport can only be used by the masque inbound"
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(go) = inbound_settings_type(&proto) {
             if let Some(f) = fields.iter().find(|f| f.key == "settings") {
                 if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
@@ -2650,7 +2677,7 @@ mod elem_tests {
             .contains("Config.inbounds.0.sniffing.enabled of type bool"));
 
         // listen 非字符串走地址解析：固定 char 1、不带 Config.<路径>
-        let (_, msg) = inbound_listen_error(r#"{"inbounds":[{"protocol":"socks","port":1080,"listen":5}]}"#).unwrap();
+        let (_, _, msg) = inbound_listen_error(r#"{"inbounds":[{"protocol":"socks","port":1080,"listen":5}]}"#).unwrap();
         assert_eq!(
             msg,
             "infra/conf: invalid address: 5 > json: cannot unmarshal number into Go value of type string"
@@ -3129,6 +3156,14 @@ mod mask_settings_tests {
         format!(
             r#"{{"inbounds":[{{"port":10000,"protocol":"dokodemo-door","settings":{{"network":"udp"}},"streamSettings":{{"finalmask":{{"udp":[{{"type":"{t}","settings":{s}}}]}}}}}}]}}"#
         )
+    }
+
+    #[test]
+    fn addr_char_is_value_len() {
+        let (_, ch, _) = inbound_listen_error(r#"{"inbounds":[{"port":1,"protocol":"dokodemo-door","settings":{},"listen":true}]}"#).unwrap();
+        assert_eq!(ch, 4);
+        let (_, ch2, _) = inbound_listen_error(r#"{"inbounds":[{"port":1,"protocol":"dokodemo-door","settings":{},"listen":123}]}"#).unwrap();
+        assert_eq!(ch2, 3);
     }
 
     #[test]

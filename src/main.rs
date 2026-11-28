@@ -2592,7 +2592,7 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
             let tag = o.tag.clone().unwrap_or_default();
             return Err(format!(
                 "infra/conf: failed to build outbound config with tag {tag} > \
-infra/conf: failed to load outbound detour config for protocol {} > infra/conf: unknown config id: ",
+infra/conf: failed to load outbound detour config for protocol {0} > infra/conf: unknown config id: {0}",
                 o.protocol
             ));
         }
