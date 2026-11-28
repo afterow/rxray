@@ -2236,6 +2236,38 @@ infra/conf: unknown balancing strategy: {other}"
 }
 
 fn validate_config(cfg: &Config) -> Result<(), String> {
+    // 官方 `Config.Build` 的检查顺序（26.11.9 xray.go）：`reverse`(673) →
+    // `observatory`(689) → `burstObservatory`(697) → `Global transport`(730) →
+    // 入站构建(735)。前面任何一条命中都会盖住后面入站/路由的错误，所以这些
+    // 「配置段整体被移除/缺必填」的检查必须放在函数最前面，不能跟着入站循环走。
+    if cfg.reverse.is_some() {
+        return Err(
+            "common/errors: The feature \"legacy reverse\" has been removed and migrated to \"VLESS Reverse Proxy\". Please update your config(s) according to release note and documentation."
+                .to_string(),
+        );
+    }
+    // 官方 `BurstObservatoryConfig.Build`：没有 `pingConfig`（或为 null）直接报。
+    if let Some(bo) = cfg.burst_observatory.as_ref() {
+        let has_ping = bo
+            .as_object()
+            .and_then(|o| o.get("pingConfig"))
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        if !has_ping {
+            return Err("infra/conf: failed to build burst observatory configuration > \
+infra/conf: BurstObservatory requires a valid pingConfig"
+                .to_string());
+        }
+    }
+    // 官方 `Config.Build`：`len(c.Transport) > 0` 即报全局传输配置已移除。
+    if let Some(t) = cfg.transport.as_ref() {
+        if t.as_object().is_some_and(|o| !o.is_empty()) {
+            return Err(
+                "common/errors: The feature Global transport config has been removed and migrated to streamSettings in inbounds and outbounds. Please update your config(s) according to release note and documentation."
+                    .to_string(),
+            );
+        }
+    }
     // 官方 `-test` 允许「只有出站」的配置（构建完出站就报 Configuration OK），
     // 所以这里不再要求至少一个入站；`run` 阶段另有检查。
     let known_in = [
@@ -2773,26 +2805,6 @@ infra/conf: empty selector list"
                     return Err(format!("rule references unknown outbound tag: {target}"));
                 }
             }
-        }
-    }
-    // 官方 `Config.Build`：`reverse` 是已移除特性，只要出现就报（空对象也算）。
-    if cfg.reverse.is_some() {
-        return Err(
-            "common/errors: The feature \"legacy reverse\" has been removed and migrated to \"VLESS Reverse Proxy\". Please update your config(s) according to release note and documentation."
-                .to_string(),
-        );
-    }
-    // 官方 `BurstObservatoryConfig.Build`：没有 `pingConfig`（或为 null）直接报。
-    if let Some(bo) = cfg.burst_observatory.as_ref() {
-        let has_ping = bo
-            .as_object()
-            .and_then(|o| o.get("pingConfig"))
-            .map(|v| !v.is_null())
-            .unwrap_or(false);
-        if !has_ping {
-            return Err("infra/conf: failed to build burst observatory configuration > \
-infra/conf: BurstObservatory requires a valid pingConfig"
-                .to_string());
         }
     }
     Ok(())
