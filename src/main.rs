@@ -2795,18 +2795,9 @@ infra/conf: empty selector list"
                 }
             }
         }
-        for rule in &routing.rules {
-            if let Some(target) = rule.outbound_tag.as_ref() {
-                // `block` is the routing-level blackhole alias (see route.rs)
-                // and needs no matching outbound.
-                if target == "block" || target == "blocked" {
-                    continue;
-                }
-                if !otags.contains(target) {
-                    return Err(format!("rule references unknown outbound tag: {target}"));
-                }
-            }
-        }
+        // 官方 `app/router` 不在加载期校验 `rule.outboundTag` 是否存在（`-test` 放行），
+        // 缺 tag 只在运行期 `routedDispatch` 里 `non existing outTag` 并关掉这条 link，
+        // 因为 tag 可能是「稍后才出现的」反向代理出站。
     }
     Ok(())
 }
@@ -7541,11 +7532,13 @@ impl Ctx {
                     let t = tag.clone();
                     self.direct_target(&h, p, network, inbound_tag, Some(&t)).await
                 } else {
-                    match self.proxies.iter().find(|p| p.tag == tag).cloned().or_else(|| self.proxies.first().cloned()) {
+                    match self.proxies.iter().find(|p| p.tag == tag).cloned() {
                         Some(p) => Target::Proxy(p),
                         None => {
-                            let (h, p) = (req.host.clone(), req.port);
-                            self.direct_target(&h, p, network, inbound_tag, None).await
+                            // 官方 `app/dispatcher: non existing outTag: <tag>`（Warning），
+                            // 然后关闭 link；不会退回第一个出站。
+                            eprintln!("[Warning] app/dispatcher: non existing outTag: {tag}");
+                            Target::Block
                         }
                     }
                 }
@@ -7673,20 +7666,30 @@ impl Ctx {
                     return;
                 }
             }
-            let target = ctx.resolve(&mut req, &inbound_tag, network).await;
+            // 官方 socks 的握手成功响应在 `ServerSession.Handshake` 里就写给了客户端，
+            // 早于 `DispatchLink`；被路由拦截时客户端看到的是「成功 + 立即断开」，
+            // 而不是 `0x02 connection not allowed`。所以这里先回成功再决策。
             let udp = req.cmd == 3;
-            // `Block` 自己回 0x02，`BlockDelay` 刻意不回；其余 TCP 目标在这里先回复。
-            let reply = if !udp && !matches!(&target, Target::Block | Target::BlockDelay(_)) {
+            // UDP associate 的成功响应必须带上**真实 relay 端口**（`reply_udp_bind`），
+            // 这一条由 `handle_udp_direct` 在绑好 socket 之后自己回；TCP 的成功响应
+            // 则是握手层的事，先回再 `resolve`。
+            if !udp && !matches!(reply, Reply::Silent) {
                 let _ = write_conn_reply(&mut client, reply).await;
-                Reply::Silent
-            } else {
-                reply
-            };
+            }
+            let reply = Reply::Silent;
+            let target = ctx.resolve(&mut req, &inbound_tag, network).await;
             let res = match target {
                 Target::Block => {
-                    use tokio::io::AsyncWriteExt as _;
-                    // xray answers "connection not allowed by ruleset" (0x02).
-                    let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                    if udp {
+                        // 官方 associate 已经回过成功（带 relay 端口），被拦的包静默丢弃。
+                        if let Ok(s) = tokio::net::UdpSocket::bind("127.0.0.1:0").await {
+                            if let Ok(local) = s.local_addr() {
+                                let _ = socks::reply_udp_bind(&mut client, local).await;
+                            }
+                        }
+                    }
+                    // 官方 dispatcher 只是在 `routedDispatch` 里把 link 关掉，
+                    // socks 层已经回过成功，这里直接断开即可。
                     return;
                 }
                 Target::BlockDelay(d) => {
@@ -7722,10 +7725,9 @@ impl Ctx {
                 }
                 Target::Misc(m, tag) => {
                     if udp {
-                        use tokio::io::AsyncWriteExt as _;
-                        // socks/http outbounds have no UDP relay here; report
-                        // "connection not allowed" like a blocked route.
-                        let _ = client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                        // 官方 socks/http 出站不支持 UDP，会在出站层报错；
+                        // 客户端侧已经回过成功响应，这里只能把连接关掉。
+                        eprintln!("rxray: udp via {tag}: UDP is not supported");
                         return;
                     }
                     let via = ctx.via_for_conn(&tag, local_ip, source_ip);
@@ -8681,7 +8683,7 @@ mod cli_tests {
     }
 
     #[test]
-    fn validation_rejects_dangling_outbound_tag() {
+    fn validation_accepts_dangling_outbound_tag() {
         let cfg: Config = serde_json::from_str(
             r#"{
                 "inbounds": [{"protocol": "socks", "port": 10808, "tag": "in"}],
@@ -8690,8 +8692,8 @@ mod cli_tests {
             }"#,
         )
         .unwrap();
-        let err = validate_config(&cfg).unwrap_err();
-        assert!(err.contains("unknown outbound tag"), "{err}");
+        // 官方 `-test` 放行未知 outboundTag，留给运行期报 `non existing outTag`。
+        validate_config(&cfg).unwrap();
     }
 
     #[test]
