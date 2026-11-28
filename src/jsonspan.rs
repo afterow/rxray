@@ -210,6 +210,115 @@ fn field<'n>(node: &'n Node, key: &str) -> Option<&'n Node> {
     fields.iter().find(|f| f.key == key).map(|f| &f.value)
 }
 
+fn is_null(n: &Node) -> bool {
+    matches!(n.kind, Kind::Leaf("null"))
+}
+
+fn type_err(node: &Node, path: &str, go_type: &str, struct_prefix: bool) -> (usize, String) {
+    (
+        err_offset(node),
+        format!(
+            "json: cannot unmarshal {} into {}{} of type {}",
+            kind_name(&node.kind),
+            if struct_prefix { "Go struct field " } else { "" },
+            path,
+            go_type
+        ),
+    )
+}
+
+/// `Config` 顶层与常见子字段的解码期类型错误（官方 `serial.DecodeJSONConfig` 的
+/// `json.UnmarshalTypeError`）。前缀口径与实测一致：
+/// - 顶层/嵌套 struct 字段：`Go struct field Config.<path>`；
+/// - 数组元素：`Config.inbounds.0`（**没有** `Go struct field `）；
+/// - `null` 一律放行（Go 零值 / nil slice）。
+pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
+    let root = parse(raw)?;
+    if !matches!(root.kind, Kind::Object(_)) {
+        return None;
+    }
+    let mut errs: Vec<(usize, String)> = Vec::new();
+
+    if let Some(n) = field(&root, "log").filter(|n| !is_null(n)) {
+        if !matches!(n.kind, Kind::Object(_)) {
+            errs.push(type_err(n, "Config.log", "conf.LogConfig", true));
+        } else if let Some(v) = field(n, "loglevel").filter(|v| !is_null(v)) {
+            if !matches!(v.kind, Kind::Leaf("string")) {
+                errs.push(type_err(v, "Config.log.loglevel", "string", true));
+            }
+        }
+    }
+
+    for (key, go_elem) in [
+        ("inbounds", "conf.InboundDetourConfig"),
+        ("outbounds", "conf.OutboundDetourConfig"),
+    ] {
+        let Some(n) = field(&root, key).filter(|n| !is_null(n)) else {
+            continue;
+        };
+        let slice_type = if key == "inbounds" {
+            "[]conf.InboundDetourConfig"
+        } else {
+            "[]conf.OutboundDetourConfig"
+        };
+        let Kind::Array(items) = &n.kind else {
+            errs.push(type_err(n, &format!("Config.{key}"), slice_type, true));
+            continue;
+        };
+        for (i, item) in items.iter().enumerate() {
+            if is_null(item) {
+                continue;
+            }
+            if !matches!(item.kind, Kind::Object(_)) {
+                errs.push(type_err(
+                    item,
+                    &format!("Config.{key}.{i}"),
+                    go_elem,
+                    false,
+                ));
+                continue;
+            }
+            if let Some(p) = field(item, "protocol").filter(|p| !is_null(p)) {
+                if !matches!(p.kind, Kind::Leaf("string")) {
+                    errs.push(type_err(
+                        p,
+                        &format!("Config.{key}.{i}.protocol"),
+                        "string",
+                        true,
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(n) = field(&root, "routing").filter(|n| !is_null(n)) {
+        if !matches!(n.kind, Kind::Object(_)) {
+            errs.push(type_err(n, "Config.routing", "conf.RouterConfig", true));
+        } else if let Some(v) = field(n, "rules").filter(|v| !is_null(v)) {
+            if !matches!(v.kind, Kind::Array(_)) {
+                errs.push(type_err(v, "Config.routing.rules", "[]jsontext.Value", true));
+            }
+        }
+    }
+
+    if let Some(n) = field(&root, "dns").filter(|n| !is_null(n)) {
+        if !matches!(n.kind, Kind::Object(_)) {
+            errs.push(type_err(n, "Config.dns", "conf.DNSConfig", true));
+        } else if let Some(v) = field(n, "servers").filter(|v| !is_null(v)) {
+            if !matches!(v.kind, Kind::Array(_)) {
+                errs.push(type_err(
+                    v,
+                    "Config.dns.servers",
+                    "[]*conf.NameServerConfig",
+                    true,
+                ));
+            }
+        }
+    }
+
+    errs.into_iter().min_by_key(|(pos, _)| *pos)
+}
+
 /// 反序列化期 `strategy` / `strategy.type` 的类型错误（官方
 /// `Config.routing.balancers.N.strategy`，`type` 报 `conf.StrategyConfig` / `string`）。
 /// 返回 `(偏移, 官方报错正文)`。
@@ -431,6 +540,104 @@ Config.routing.balancers.0.strategy.type of type string"
             r#"{"policy":{}}"#,
         ] {
             assert!(policy_decode_error(raw).is_none(), "raw={raw}");
+        }
+    }
+
+    /// 顶层字段的解码期类型错误：文案与 `line/char` 按 `decode-*` 差分用例的官方真值钉住
+    /// （批次 239）。数组元素（`Config.inbounds.0`）不带 `Go struct field ` 前缀。
+    #[test]
+    fn schema_decode_errors_match_official() {
+        let cases: [(&str, usize, &str); 13] = [
+            (
+                r#"{"log":5,"outbounds":[{"protocol":"freedom"}]}"#,
+                8,
+                "json: cannot unmarshal number into Go struct field Config.log of type conf.LogConfig",
+            ),
+            (
+                r#"{"log":{"loglevel":5},"outbounds":[{"protocol":"freedom"}]}"#,
+                20,
+                "json: cannot unmarshal number into Go struct field Config.log.loglevel of type string",
+            ),
+            (
+                r#"{"inbounds":{},"outbounds":[{"protocol":"freedom"}]}"#,
+                13,
+                "json: cannot unmarshal object into Go struct field Config.inbounds of type []conf.InboundDetourConfig",
+            ),
+            (
+                r#"{"inbounds":[5],"outbounds":[{"protocol":"freedom"}]}"#,
+                14,
+                "json: cannot unmarshal number into Config.inbounds.0 of type conf.InboundDetourConfig",
+            ),
+            (
+                r#"{"inbounds":[{"listen":"127.0.0.1","port":1,"protocol":5}],"outbounds":[{"protocol":"freedom"}]}"#,
+                56,
+                "json: cannot unmarshal number into Go struct field Config.inbounds.0.protocol of type string",
+            ),
+            (
+                r#"{"inbounds":[{"port":1,"protocol":true}],"outbounds":[{"protocol":"freedom"}]}"#,
+                38,
+                "json: cannot unmarshal bool into Go struct field Config.inbounds.0.protocol of type string",
+            ),
+            (
+                r#"{"outbounds":"x"}"#,
+                16,
+                "json: cannot unmarshal string into Go struct field Config.outbounds of type []conf.OutboundDetourConfig",
+            ),
+            (
+                r#"{"outbounds":[5]}"#,
+                15,
+                "json: cannot unmarshal number into Config.outbounds.0 of type conf.OutboundDetourConfig",
+            ),
+            (
+                r#"{"outbounds":[{"protocol":5}]}"#,
+                27,
+                "json: cannot unmarshal number into Go struct field Config.outbounds.0.protocol of type string",
+            ),
+            (
+                r#"{"outbounds":[{"protocol":"freedom"}],"routing":5}"#,
+                49,
+                "json: cannot unmarshal number into Go struct field Config.routing of type conf.RouterConfig",
+            ),
+            (
+                r#"{"outbounds":[{"protocol":"freedom"}],"routing":{"rules":{}}}"#,
+                58,
+                "json: cannot unmarshal object into Go struct field Config.routing.rules of type []jsontext.Value",
+            ),
+            (
+                r#"{"outbounds":[{"protocol":"freedom"}],"dns":5}"#,
+                45,
+                "json: cannot unmarshal number into Go struct field Config.dns of type conf.DNSConfig",
+            ),
+            (
+                r#"{"outbounds":[{"protocol":"freedom"}],"dns":{"servers":{}}}"#,
+                56,
+                "json: cannot unmarshal object into Go struct field Config.dns.servers of type []*conf.NameServerConfig",
+            ),
+        ];
+        for (raw, char_col, want) in cases {
+            let (end, msg) = schema_decode_error(raw).unwrap();
+            assert_eq!(line_char(raw, end), Some((1, char_col)), "raw={raw}");
+            assert_eq!(msg, want, "raw={raw}");
+        }
+        // 第一个错误优先：多个坏字段时取位置最靠前的那个。
+        let multi = r#"{"log":5,"inbounds":5}"#;
+        let (_, msg) = schema_decode_error(multi).unwrap();
+        assert!(msg.contains("Config.log"), "msg={msg}");
+    }
+
+    /// `null` 与合法形态放行：顶层 `log`/`inbounds`/`outbounds`/`routing`/`dns` 及子字段。
+    #[test]
+    fn schema_null_forms_pass() {
+        for raw in [
+            r#"{"log":null,"outbounds":null}"#,
+            r#"{"inbounds":null,"outbounds":null}"#,
+            r#"{"outbounds":[null,{"protocol":"freedom"}]}"#,
+            r#"{"routing":{"rules":null},"dns":{"servers":null}}"#,
+            r#"{"inbounds":[{"protocol":null}],"outbounds":[{"protocol":null}]}"#,
+            r#"{"log":{"loglevel":null}}"#,
+            r#"{"routing":null,"dns":null}"#,
+        ] {
+            assert!(schema_decode_error(raw).is_none(), "raw={raw}");
         }
     }
 }
