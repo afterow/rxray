@@ -35,6 +35,9 @@ pub struct Config {
     /// `"burstObservatory": {...}` — `pingConfig` 缺失是 Build 期错误，其余字段同 observatory。
     #[serde(default, rename = "burstObservatory")]
     pub burst_observatory: Option<serde_json::Value>,
+    /// `"reverse": {...}` — 已移除特性，只要出现（含空对象）就报错。
+    #[serde(default)]
+    pub reverse: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -612,6 +615,9 @@ pub struct TrojanServer {
     /// socks/http outbound 的 `servers[].users`（官方 `SocksRemoteConfig/HTTPRemoteConfig`）。
     #[serde(default)]
     pub users: Vec<User>,
+    /// trojan outbound：`flow` 在 26.11.9 已移除（官方报 `Flow for Trojan` removed）。
+    #[serde(default)]
+    pub flow: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

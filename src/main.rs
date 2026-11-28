@@ -1075,6 +1075,26 @@ fn check_stream(who: &str, mask_prefix: &str, ss: &config::StreamSettings) -> Re
     if let Some(fm) = ss.finalmask.as_ref() {
         validate_finalmask(mask_prefix, fm)?;
     }
+    // 官方 `TransportProtocol.Build` 的别名归一：`http`/`quic` 两个旧传输已移除，
+    // 而且这条校验在 `security` 分派**之前**（用「坏 network + 坏 security」探出的顺序）。
+    let net = ss
+        .network
+        .clone()
+        .unwrap_or_else(|| "tcp".into())
+        .to_ascii_lowercase();
+    match net.as_str() {
+        "http" => {
+            return Err(format!(
+                "{mask_prefix} > common/errors: The feature HTTP transport (without header padding, etc.) has been removed and migrated to XHTTP stream-one H2 & H3. Please update your config(s) according to release note and documentation."
+            ))
+        }
+        "quic" => {
+            return Err(format!(
+                "{mask_prefix} > common/errors: The feature QUIC transport (without web service, etc.) has been removed and migrated to XHTTP stream-one H3. Please update your config(s) according to release note and documentation."
+            ))
+        }
+        _ => {}
+    }
     // 官方 `StreamConfig.Build` 的 `security` 分派：空 / `none` / `tls` 之外只有 `reality`，
     // `xtls` 是已移除特性，其余一律 `Unknown security`。
     let security = ss.security.clone().unwrap_or_default();
@@ -1433,6 +1453,7 @@ fn out_servers(st: &config::OutSettings) -> Vec<config::TrojanServer> {
             } else {
                 Vec::new()
             },
+            flow: st.flow.clone(),
         }];
     }
     st.servers.clone().unwrap_or_default()
@@ -1767,6 +1788,13 @@ infra/conf: failed to build outbound handler for protocol {} > ",
             }
             if srv.password.clone().unwrap_or_default().is_empty() {
                 return Err(wrap("Trojan password is not specified.".into()));
+            }
+            // 官方 `TrojanClientConfig.Build`：password 之后才判 `flow`，且是已移除特性。
+            if srv.flow.as_deref().unwrap_or("").is_empty() == false {
+                return Err(wrap(
+                    "common/errors: The feature Flow for Trojan has been removed. Please update your config(s) according to release note and documentation."
+                        .to_string(),
+                ));
             }
         }
         "vmess" => {
@@ -2348,6 +2376,25 @@ infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}
                 )
             })?;
         }
+        // trojan 入站：官方 `TrojanServerConfig.Build` 先打弃用提示，再逐 client 拒 `flow`
+        // （`Flow for Trojan` 已移除），错误链只到 handler 层。
+        if i.protocol == "trojan" {
+            let tag = i.tag.clone().unwrap_or_default();
+            let st = i.settings.clone().unwrap_or_default();
+            let flow_bad = st
+                .clients
+                .iter()
+                .chain(st.users.iter())
+                .any(|u| !u.flow.is_empty());
+            if flow_bad {
+                warn_protocol("trojan");
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol trojan > \
+common/errors: The feature Flow for Trojan has been removed. Please update your config(s) according to release note and documentation."
+                ));
+            }
+        }
         // shadowsocks 入站：官方 `inboundConfigurationWithPassword` 先校验口令非空，再校验
         // `method`（`unknown cipher method: <method>`）。
         if i.protocol == "shadowsocks" {
@@ -2727,6 +2774,13 @@ infra/conf: empty selector list"
                 }
             }
         }
+    }
+    // 官方 `Config.Build`：`reverse` 是已移除特性，只要出现就报（空对象也算）。
+    if cfg.reverse.is_some() {
+        return Err(
+            "common/errors: The feature \"legacy reverse\" has been removed and migrated to \"VLESS Reverse Proxy\". Please update your config(s) according to release note and documentation."
+                .to_string(),
+        );
     }
     // 官方 `BurstObservatoryConfig.Build`：没有 `pingConfig`（或为 null）直接报。
     if let Some(bo) = cfg.burst_observatory.as_ref() {
