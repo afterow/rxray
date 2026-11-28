@@ -40,6 +40,7 @@ impl SniffCfg {
             Protocol::Http => p == "http",
             // 官方把 https/ssl 当成 tls 的别名（`SniffingConfig.Build` 归一化）。
             Protocol::Tls => p == "tls" || p == "https" || p == "ssl",
+            Protocol::Quic => p == "quic",
         })
     }
 }
@@ -48,6 +49,8 @@ impl SniffCfg {
 pub enum Protocol {
     Http,
     Tls,
+    /// 官方 `common/protocol/quic/sniff.go`：UDP 上解 QUIC Initial 的 CRYPTO 帧。
+    Quic,
 }
 
 /// 嗅探结果：协议 + 目标域名（官方 `SniffResult`）。
@@ -69,10 +72,20 @@ pub fn detect(buf: &[u8], cfg: &SniffCfg) -> Option<Sniffed> {
         let domain = match protocol {
             Protocol::Http => parse_http_host(buf)?,
             Protocol::Tls => parse_tls_sni(buf)?,
+            // TCP 数据集里没有 QUIC（QUIC 只走 `detect_udp`）。
+            Protocol::Quic => return None,
         };
         return Some(Sniffed { protocol, domain });
     }
     None
+}
+
+/// UDP 侧嗅探：官方 UDP 数据集只有 QUIC（BitTorrent/uTP 本仓未实现）。
+pub fn detect_udp(buf: &[u8], cfg: &SniffCfg) -> Option<Sniffed> {
+    if !cfg.enabled || cfg.metadata_only || !cfg.allows(Protocol::Quic) {
+        return None;
+    }
+    parse_quic_sni(buf).map(|domain| Sniffed { protocol: Protocol::Quic, domain })
 }
 
 /// `domainsExcluded` / `ipsExcluded`：命中就不改写目标（官方 `shouldOverride` 的语义）。
@@ -164,7 +177,11 @@ fn parse_client_hello(hs: &[u8]) -> Option<String> {
         return None;
     }
     let body_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | hs[3] as usize;
-    let body = hs.get(4..4 + body_len)?;
+    parse_client_hello_body(hs.get(4..4 + body_len)?)
+}
+
+/// ClientHello 的主体（不含 handshake 头）：TLS record 路径与 QUIC `CRYPTO` 帧共用。
+fn parse_client_hello_body(body: &[u8]) -> Option<String> {
     // version(2) + random(32)
     let mut pos = 34usize;
     // session_id
@@ -219,6 +236,242 @@ fn parse_client_hello(hs: &[u8]) -> Option<String> {
         pos = data_end;
     }
     None
+}
+
+// ------------------------------------------------------------------ QUIC
+
+struct QuicVersion {
+    ver: u32,
+    initial_type: u8,
+    salt: [u8; 20],
+    label: &'static str,
+}
+
+const QUIC_VERSIONS: [QuicVersion; 3] = [
+    QuicVersion {
+        ver: 0xff00_001d,
+        initial_type: 0,
+        salt: [
+            0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61, 0x11, 0xe0, 0x43,
+            0x90, 0xa8, 0x99,
+        ],
+        label: "quic",
+    },
+    QuicVersion {
+        ver: 0x0000_0001,
+        initial_type: 0,
+        salt: [
+            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb,
+            0x7f, 0x0a,
+        ],
+        label: "quic",
+    },
+    QuicVersion {
+        ver: 0x6b33_43cf,
+        initial_type: 1,
+        salt: [
+            0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd,
+            0x2e, 0xd9,
+        ],
+        label: "quicv2",
+    },
+];
+
+/// 官方 `readShortQUICVarint`：只处理 Initial 里的短量（>65535 视为非法）。
+fn quic_varint(b: &[u8], pos: &mut usize) -> Option<u32> {
+    let first = *b.get(*pos)? as usize;
+    let len = 1usize << (first >> 6);
+    if *pos + len > b.len() {
+        return None;
+    }
+    let head_mask = 0x3f >> (len - 1) * 0;
+    let mut v: u32 = (first as u32) & (0xff >> len);
+    let _ = head_mask;
+    for i in 1..len {
+        v = (v << 8) | b[*pos + i] as u32;
+    }
+    *pos += len;
+    if v > 65535 {
+        return None;
+    }
+    Some(v)
+}
+
+fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+    let (prk, _) = hkdf::Hkdf::<sha2::Sha256>::extract(Some(salt), ikm);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&prk[..32]);
+    out
+}
+
+/// TLS 1.3 `HKDF-Expand-Label`（官方同名函数）。
+fn hkdf_expand_label(secret: &[u8], label: &str, len: usize) -> Vec<u8> {
+    let mut info = Vec::with_capacity(2 + 1 + 6 + label.len() + 1);
+    info.extend_from_slice(&(len as u16).to_be_bytes());
+    info.push((6 + label.len()) as u8);
+    info.extend_from_slice(b"tls13 ");
+    info.extend_from_slice(label.as_bytes());
+    info.push(0); // context
+    let hk = hkdf::Hkdf::<sha2::Sha256>::from_prk(secret).expect("prk len 32");
+    let mut out = vec![0u8; len];
+    hk.expand(&info, &mut out).expect("hkdf expand");
+    out
+}
+
+/// 解一条 QUIC Initial（官方 `SniffQUIC` 的单包核心）：
+/// 头保护解掩码 → AEAD 开包 → 收集 `CRYPTO` 帧里的 ClientHello → SNI。
+fn quic_initial_sni(buf: &[u8]) -> Option<Vec<u8>> {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes_gcm::aead::{Aead as _, Payload};
+    use aes_gcm::{Aes128Gcm, KeyInit as _};
+
+    if buf.len() < 8 || buf[0] & 0x80 == 0 || buf[0] & 0x40 == 0 {
+        return None;
+    }
+    let version = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let spec = QUIC_VERSIONS.iter().find(|v| v.ver == version)?;
+
+    let mut pos = 5usize;
+    let dcid_len = *buf.get(pos)? as usize;
+    pos += 1;
+    let dcid = buf.get(pos..pos + dcid_len)?;
+    pos += dcid_len;
+    let scid_len = *buf.get(pos)? as usize;
+    pos += 1 + scid_len;
+    if pos > buf.len() {
+        return None;
+    }
+
+    let packet_type = (buf[0] & 0x30) >> 4;
+    let is_initial = packet_type == spec.initial_type;
+    if is_initial {
+        // Only Initial packets carry a token.
+        let token_len = quic_varint(buf, &mut pos)? as usize;
+        pos += token_len;
+        if pos > buf.len() {
+            return None;
+        }
+    }
+    let packet_len = quic_varint(buf, &mut pos)? as usize;
+    if packet_len < 4 {
+        return None;
+    }
+    let hdr_len = pos;
+    if buf.len() < hdr_len + packet_len {
+        return None;
+    }
+
+    if !is_initial {
+        return None;
+    }
+
+    // 由 DCID 派生 Initial 密钥（RFC 9001 §5.2）。
+    let initial_secret = hkdf_extract(&spec.salt, dcid);
+    let secret = hkdf_expand_label(&initial_secret, "client in", 32);
+    let hp_key = hkdf_expand_label(&secret, &format!("{} hp", spec.label), 16);
+    let key = hkdf_expand_label(&secret, &format!("{} key", spec.label), 16);
+    let iv = hkdf_expand_label(&secret, &format!("{} iv", spec.label), 12);
+
+    if buf.len() < hdr_len + 4 + 16 {
+        return None;
+    }
+    // 头保护：AES-ECB 加密 pn 后 16 字节样本得到掩码。
+    let hp = aes::Aes128::new_from_slice(&hp_key).ok()?;
+    let mut sample = [0u8; 16];
+    sample.copy_from_slice(&buf[hdr_len + 4..hdr_len + 4 + 16]);
+    hp.encrypt_block((&mut sample).into());
+    let pn_len = ((buf[0] ^ (sample[0] & 0x0f)) & 0x03) as usize + 1;
+    if buf.len() < hdr_len + pn_len {
+        return None;
+    }
+    let first = buf[0] ^ (sample[0] & 0x0f);
+    let mut pn = [0u8; 4];
+    for i in 0..pn_len {
+        pn[i] = buf[hdr_len + i] ^ sample[1 + i];
+    }
+
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&iv);
+    for i in 0..pn_len {
+        nonce[12 - pn_len + i] ^= pn[i];
+    }
+    // AAD = 未加掩码的头部（首字节低两位与 pn 已还原）。
+    let mut aad = buf[..hdr_len].to_vec();
+    aad[0] = first;
+    aad.extend_from_slice(&pn[..pn_len]);
+    let ct = &buf[hdr_len + pn_len..hdr_len + packet_len];
+
+    let cipher = Aes128Gcm::new_from_slice(&key).ok()?;
+    let plain = cipher
+        .decrypt(&nonce.into(), Payload { msg: ct, aad: &aad })
+        .ok()?;
+
+    // 帧解析：只认 Initial 允许的帧类型。
+    let mut p = 0usize;
+    let mut crypto = vec![0u8; 32767];
+    let mut crypto_len = 0usize;
+    while p < plain.len() {
+        let frame = plain[p];
+        p += 1;
+        match frame {
+            0x00 | 0x01 => {}
+            0x02 | 0x03 => {
+                quic_varint(&plain, &mut p)?; // Largest Acknowledged
+                quic_varint(&plain, &mut p)?; // ACK Delay
+                let ranges = quic_varint(&plain, &mut p)?; // ACK Range Count
+                quic_varint(&plain, &mut p)?; // First ACK Range
+                for _ in 0..ranges {
+                    quic_varint(&plain, &mut p)?;
+                    quic_varint(&plain, &mut p)?;
+                }
+                if frame == 0x03 {
+                    quic_varint(&plain, &mut p)?;
+                    quic_varint(&plain, &mut p)?;
+                    quic_varint(&plain, &mut p)?;
+                }
+            }
+            0x06 => {
+                let offset = quic_varint(&plain, &mut p)? as usize;
+                let len = quic_varint(&plain, &mut p)? as usize;
+                if p + len > plain.len() {
+                    return None;
+                }
+                let end = offset + len;
+                if end > crypto.len() {
+                    return None;
+                }
+                crypto[offset..end].copy_from_slice(&plain[p..p + len]);
+                crypto_len = crypto_len.max(end);
+                p += len;
+            }
+            0x1c => {
+                quic_varint(&plain, &mut p)?;
+                quic_varint(&plain, &mut p)?;
+                let len = quic_varint(&plain, &mut p)? as usize;
+                p += len;
+                if p > plain.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if crypto_len == 0 {
+        return None;
+    }
+    crypto.truncate(crypto_len);
+    Some(crypto)
+}
+
+/// QUIC 首包 → ClientHello SNI（官方 `SniffQUIC`；这里只处理单包，Datagram 合并留给上层）。
+pub fn parse_quic_sni(buf: &[u8]) -> Option<String> {
+    let crypto = quic_initial_sni(buf)?;
+    // CRYPTO 帧里是裸 handshake 消息（没有 TLS record 头）。
+    if crypto.len() < 4 || crypto[0] != 0x01 {
+        return None;
+    }
+    let body_len = ((crypto[1] as usize) << 16) | ((crypto[2] as usize) << 8) | crypto[3] as usize;
+    parse_client_hello_body(crypto.get(4..4 + body_len)?)
 }
 
 // ------------------------------------------------------------------ 缓冲包装
@@ -377,6 +630,49 @@ mod tests {
         let mut off = cfg(&["tls"]);
         off.enabled = false;
         assert!(detect(&tls, &off).is_none());
+    }
+
+    /// RFC 9001 A.1 的初始密钥向量：锁死盐、HKDF-Expand-Label 与 label 拼接。
+    #[test]
+    fn rfc9001_initial_keys() {
+        let dcid: Vec<u8> = vec![0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08];
+        let salt = [0x38,0x76,0x2c,0xf7,0xf5,0x59,0x34,0xb3,0x4d,0x17,0x9a,0xe6,0xa4,0xc8,0x0c,0xad,0xcc,0xbb,0x7f,0x0a];
+        let isec = hkdf_extract(&salt, &dcid);
+        let sec = hkdf_expand_label(&isec, "client in", 32);
+        let key = hkdf_expand_label(&sec, "quic key", 16);
+        let iv = hkdf_expand_label(&sec, "quic iv", 12);
+        let hp = hkdf_expand_label(&sec, "quic hp", 16);
+        assert_eq!(key, vec![0x1f,0x36,0x96,0x13,0xdd,0x76,0xd5,0x46,0x77,0x30,0xef,0xcb,0xe3,0xb1,0xa2,0x2d]);
+        assert_eq!(iv, vec![0xfa,0x04,0x4b,0x2f,0x42,0xa3,0xfd,0x3b,0x46,0xfb,0x25,0x5c]);
+        assert_eq!(hp, vec![0x9f,0x50,0x44,0x9e,0x04,0xa0,0xe8,0x10,0x28,0x3a,0x1e,0x99,0x33,0xad,0xed,0xd2]);
+    }
+
+    /// 真实构造的 QUIC v1 Initial（CRYPTO 帧里带 ClientHello，SNI=sniff.example.com）。
+    fn quic_sample() -> Vec<u8> {
+        vec![198,0,0,0,1,8,17,17,17,17,17,17,17,17,4,34,34,34,34,0,64,94,243,115,248,183,251,99,244,206,59,32,74,45,7,169,161,6,135,144,181,43,115,96,143,191,210,17,226,107,223,15,118,171,108,50,27,19,173,195,95,171,141,183,3,13,190,252,244,132,155,13,205,178,98,152,160,47,225,247,36,177,27,89,85,120,180,230,34,233,84,94,140,101,167,39,221,235,121,160,201,187,238,227,194,117,31,53,51,179,41,211,247,170,7,188]
+    }
+
+    /// 整包解析：CRYPTO 帧里的 ClientHello 取 SNI。
+    #[test]
+    fn quic_initial_sni_parsed() {
+        let pkt = quic_sample();
+        assert_eq!(parse_quic_sni(&pkt).as_deref(), Some("sniff.example.com"));
+        assert!(parse_quic_sni(b"\x00\x00\x00\x00").is_none());
+    }
+
+    #[test]
+    fn detect_udp_respects_dest_override() {
+        let pkt = quic_sample();
+        assert_eq!(detect_udp(&pkt, &cfg(&["quic"]))
+            .map(|d| d.domain)
+            .as_deref(), Some("sniff.example.com"));
+        // `destOverride` 不含 quic 时不改写
+        assert!(detect_udp(&pkt, &cfg(&["tls"])).is_none());
+        assert!(detect_udp(&pkt, &cfg(&[])).is_none());
+        // 老版本 UDP+TCP 嗅探共用开关：enabled:false 直接不嗅
+        let mut off = cfg(&["quic"]);
+        off.enabled = false;
+        assert!(detect_udp(&pkt, &off).is_none());
     }
 
     #[test]
