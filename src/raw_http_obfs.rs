@@ -122,7 +122,8 @@ impl<S: AsyncRead + Unpin> HttpObfsStream<S> {
             inner,
             client,
             pending_head: if client { Some(head_from_request(req)) } else { None },
-            stripped: !client,
+            // 服务端必须显式 `strip_head()`；客户端从不剥。
+            stripped: false,
             carry: Vec::new(),
         }
     }
@@ -133,6 +134,20 @@ impl<S: AsyncRead + Unpin> HttpObfsStream<S> {
 
     pub fn into_inner(self) -> S {
         self.inner
+    }
+
+    /// 读一个字节并留在 `carry` 里（不消费），用于判断内层协议首字节。
+    pub async fn peek_first(&mut self) -> io::Result<Option<u8>> {
+        use tokio::io::AsyncReadExt;
+        if self.carry.is_empty() {
+            let mut one = [0u8; 64];
+            let n = self.inner.read(&mut one).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            self.carry.extend_from_slice(&one[..n]);
+        }
+        Ok(self.carry.first().copied())
     }
 
     /// 服务端主动剥头（在把连接交给上层之前调用一次即可）。
@@ -167,8 +182,65 @@ impl<S: AsyncRead + Unpin> HttpObfsStream<S> {
     }
 }
 
+
+/// 官方 obfs 失败响应的固定头（`Date` 为当前 UTC，RFC1123 格式）。
+pub fn bad_request_response() -> Vec<u8> {
+    format!(
+        "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nCache-Control: private\r\nContent-Length: 0\r\nDate: {}\r\n\r\n",
+        now_http_date()
+    )
+    .into_bytes()
+}
+
+/// `Date:` 用 RFC1123 / GMT（例：`Sun, 29 Nov 2026 07:03:34 GMT`）。
+pub fn now_http_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    http_date_from_secs(secs)
+}
+
+/// 同 `now_http_date()`，但用给定 epoch 秒（便于单测）。
+pub fn http_date_from_secs(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // 1970-01-01 是周四。
+    let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
+    let (y, m, d) = civil_from_days(days);
+    let mon = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(m - 1) as usize];
+    format!("{wd}, {d:02} {mon} {y} {h:02}:{mi:02}:{s:02} GMT")
+}
+
+/// Howard Hinnant 的 `civil_from_days`：把 1970-01-01 起的天数还原成 (年, 月, 日)。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 fn find_head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> HttpObfsStream<S> {
+    /// 服务端直接写回一段字节（obfs 失败时的 400 响应）。
+    pub async fn write_bytes(&mut self, data: &[u8]) -> io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        self.inner.write_all(data).await?;
+        self.inner.flush().await
+    }
+
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for HttpObfsStream<S> {
@@ -263,6 +335,15 @@ mod tests {
         assert!(t.starts_with("GET / HTTP/1.0\r\n"));
         assert!(t.contains("User-Agent: Mozilla/5.0"));
         assert!(t.ends_with("Pragma: no-cache\r\n\r\n"));
+    }
+
+    #[test]
+    fn http_date_format() {
+        // 2026-11-29 07:03:34 UTC 是周日。
+        assert_eq!(civil_from_days(20_786), (2026, 11, 29));
+        assert_eq!(http_date_from_secs(1_795_935_814), "Sun, 29 Nov 2026 07:03:34 GMT");
+        // 闰年边界：2024-02-29 00:00:00 UTC
+        assert_eq!(http_date_from_secs(1_709_164_800), "Thu, 29 Feb 2024 00:00:00 GMT");
     }
 
     #[test]
