@@ -1542,6 +1542,30 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
             "infra/conf: failed to build outbound config with tag {tag} > infra/conf: failed to build stream settings for outbound detour > "
         )
     };
+    // 批次 255：network 值校验（官方在 Build 期，`infra/conf: failed to build ...` 之下、无 at）。
+    if let Some(f) = ss_fields.iter().find(|f| f.key == "network") {
+        if let Kind::Leaf("string") = f.value.kind {
+            let v = node_str(raw, &f.value).unwrap_or_default();
+            let lv = v.to_ascii_lowercase();
+            match lv.as_str() {
+                "raw" | "tcp" | "xhttp" | "splithttp" | "kcp" | "mkcp" | "grpc" | "ws"
+                | "websocket" | "httpupgrade" | "hysteria" | "masque" | "xdrive" => {}
+                "http" | "h2" => {
+                    return Some(format!(
+                        "{head}common/errors: The feature HTTP transport (without header padding, etc.) has been removed and migrated to XHTTP stream-one H2 & H3. Please update your config(s) according to release note and documentation."
+                    ))
+                }
+                "quic" => {
+                    return Some(format!(
+                        "{head}common/errors: The feature QUIC transport (without web service, etc.) has been removed and migrated to XHTTP stream-one H3. Please update your config(s) according to release note and documentation."
+                    ))
+                }
+                other => {
+                    return Some(format!("{head}infra/conf: Config: unknown transport protocol: {other}"))
+                }
+            }
+        }
+    }
     if let Some(obj) = ss_fields.iter().find(|f| f.key == "tcpSettings") {
         if let Kind::Object(tf) = &obj.value.kind {
             if let Some(h) = tf.iter().find(|f| f.key == "header") {
@@ -3083,6 +3107,16 @@ mod mask_settings_tests {
         format!(
             r#"{{"inbounds":[{{"port":10000,"protocol":"dokodemo-door","settings":{{"network":"udp"}},"streamSettings":{{"finalmask":{{"udp":[{{"type":"{t}","settings":{s}}}]}}}}}}]}}"#
         )
+    }
+
+    #[test]
+    fn network_value_whitelist() {
+        let cfg = r#"{"inbounds":[{"port":10000,"protocol":"dokodemo-door","settings":{},"streamSettings":{"network":"bogus"}}]}"#;
+        let got = inbound_build_error(cfg).unwrap_or_default();
+        assert!(got.contains("infra/conf: Config: unknown transport protocol: bogus"), "{}", got);
+        let cfg2 = r#"{"inbounds":[{"port":10000,"protocol":"dokodemo-door","settings":{},"streamSettings":{"network":"h2"}}]}"#;
+        let got2 = inbound_build_error(cfg2).unwrap_or_default();
+        assert!(got2.contains("has been removed and migrated to XHTTP stream-one H2 & H3"), "{}", got2);
     }
 
     #[test]
