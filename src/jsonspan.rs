@@ -418,6 +418,7 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
             ("tag", "string", "string"),
             ("disableCache", "bool", "bool"),
             ("disableFallback", "bool", "bool"),
+            ("queryStrategy", "string", "string"),
         ] {
             if let Some(f) = field(dns, k).filter(|f| !is_null(f)) {
                 if !kind_matches(raw, f, expect) {
@@ -482,6 +483,16 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
         }
     }
     if let Some(rt) = field(&root, "routing").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        if let Some(f) = field(rt, "domainStrategy").filter(|f| !is_null(f)) {
+            if !matches!(f.kind, Kind::Leaf("string")) {
+                out.push((
+                    err_offset(f),
+                    None,
+                    true,
+                    type_err_raw(raw, f, "Config.routing.domainStrategy", "string").1,
+                ));
+            }
+        }
         if let Some(f) = field(rt, "balancers").filter(|f| !is_null(f)) {
             match &f.kind {
                 Kind::Array(items) => {
@@ -2085,6 +2096,17 @@ pub fn rules_build_error(raw: &str) -> Option<String> {
         let Kind::Object(fields) = &item.kind else {
             continue;
         };
+        // 批次 256：`attrs` 是非对象时，官方在规则 unmarshal 阶段就报（文案无任何前缀、无 at）。
+        if let Some(f) = fields.iter().find(|f| f.key == "attrs").filter(|f| !is_null(&f.value)) {
+            if !matches!(f.value.kind, Kind::Object(_)) {
+                return Some(format!(
+                    "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > json: cannot unmarshal {} into Go struct field \
+RawFieldRule.attrs of type map[string]string",
+                    kind_name(&f.value.kind)
+                ));
+            }
+        }
         for f in fields {
             if (f.key == "outboundTag" || f.key == "balancerTag")
                 && !is_null(&f.value)
@@ -3107,6 +3129,16 @@ mod mask_settings_tests {
         format!(
             r#"{{"inbounds":[{{"port":10000,"protocol":"dokodemo-door","settings":{{"network":"udp"}},"streamSettings":{{"finalmask":{{"udp":[{{"type":"{t}","settings":{s}}}]}}}}}}]}}"#
         )
+    }
+
+    #[test]
+    fn attrs_and_strategy_fields() {
+        let e = rules_build_error(r#"{"routing":{"rules":[{"attrs":7}]}}"#).unwrap_or_default();
+        assert!(e.contains("infra/conf: invalid field rule > json: cannot unmarshal number into Go struct field RawFieldRule.attrs of type map[string]string"), "{}", e);
+        let d = dns_routing_decode_error(r#"{"dns":{"queryStrategy":7},"routing":{"domainStrategy":7}}"#);
+        let msgs: Vec<String> = d.into_iter().map(|(_,_,_,m)| m).collect();
+        assert!(msgs.iter().any(|m| m.contains("Config.dns.queryStrategy of type string")));
+        assert!(msgs.iter().any(|m| m.contains("Config.routing.domainStrategy of type string")));
     }
 
     #[test]

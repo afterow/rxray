@@ -1037,9 +1037,18 @@ pub struct FinalMaskSettings {
 
 /// 官方 `infra/conf.QuicParamsConfig`：只保留拥塞控制相关字段，其余（窗口/超时/
 /// GSO 等）官方也接受，rxray 暂不消费但必须能解析，否则会误判成未知字段。
+fn de_opt_string_lenient<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: serde_json::Value = serde::Deserialize::deserialize(d)?;
+    Ok(v.as_str().map(|s| s.to_string()))
+}
+
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct QuicParams {
-    #[serde(default)]
+    /// 官方对 `congestion` 不做形态校验（number/bool 一律放行，批次 256）。
+    #[serde(default, deserialize_with = "de_opt_string_lenient")]
     pub congestion: Option<String>,
     /// 官方 `QuicParamsConfig` 的窗口/超时字段（JSON 名与用户配置一致）。
     #[serde(default, rename = "initStreamReceiveWindow")]
