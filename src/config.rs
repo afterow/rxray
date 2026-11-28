@@ -186,7 +186,7 @@ pub struct RoutingSettings {
 pub struct Balancer {
     #[serde(default)]
     pub tag: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_list")]
     pub selector: Vec<String>,
     #[serde(default)]
     pub strategy: Option<BalancerStrategy>,
@@ -1471,6 +1471,13 @@ impl Config {
                 span_err = Some((pos, None, false, msg));
             }
         }
+        for (pos, char_override, use_doc, msg) in
+            crate::jsonspan::dns_routing_decode_error(&text)
+        {
+            if span_err.as_ref().map_or(true, |s| pos < s.0) {
+                span_err = Some((pos, char_override, use_doc, msg));
+            }
+        }
         for (pos, msg) in [
             crate::jsonspan::balancer_strategy_decode_error(&text),
             crate::jsonspan::policy_decode_error(&text),
@@ -1515,6 +1522,9 @@ infra/conf/serial: failed to read config file {at}> {msg}"
             return Err(msg);
         }
         // 官方 Build 顺序实测：routing → dns → inbounds。
+        if let Some(msg) = crate::jsonspan::balancer_build_error(&text) {
+            return Err(msg);
+        }
         if let Some(msg) = crate::jsonspan::dns_build_error(&text) {
             return Err(msg);
         }

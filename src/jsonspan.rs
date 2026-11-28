@@ -267,6 +267,142 @@ fn type_err_raw(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, St
     )
 }
 
+
+/// `dns` 顶层字段与 `routing.balancers` 的解码期错误（批次 249）。
+/// 返回 (pos, char_override, use_doc, msg)，交由 `Config::load` 统一取最小位置。
+pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, String)> {
+    let mut out: Vec<(usize, Option<u32>, bool, String)> = Vec::new();
+    let Some(root) = parse(raw) else {
+        return out;
+    };
+    if let Some(dns) = field(&root, "dns").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        for (k, gotype, expect) in [
+            ("tag", "string", "string"),
+            ("disableCache", "bool", "bool"),
+            ("disableFallback", "bool", "bool"),
+        ] {
+            if let Some(f) = field(dns, k).filter(|f| !is_null(f)) {
+                if !kind_matches(raw, f, expect) {
+                    out.push((
+                        err_offset(f),
+                        None,
+                        true,
+                        type_err_raw(raw, f, &format!("Config.dns.{k}"), gotype).1,
+                    ));
+                }
+            }
+        }
+        // `clientIP` 走地址解析：`at line 1 char 1` 固定，无 `Config` 路径。
+        if let Some(f) = field(dns, "clientIP").filter(|f| !is_null(f)) {
+            if !matches!(f.kind, Kind::Leaf("string")) {
+                out.push((
+                    0,
+                    Some(1),
+                    false,
+                    format!(
+                        "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
+                        &raw[f.start..f.end],
+                        kind_name(&f.kind)
+                    ),
+                ));
+            }
+        }
+        // `hosts`：非对象时 char 是字符串 3 / 其它 1；值非法时无 at。
+        if let Some(f) = field(dns, "hosts").filter(|f| !is_null(f)) {
+            if !matches!(f.kind, Kind::Object(_)) {
+                let c = if matches!(f.kind, Kind::Leaf("string")) { 3 } else { 1 };
+                out.push((
+                    0,
+                    Some(c),
+                    false,
+                    format!(
+                        "infra/conf: invalid DNS hosts > json: cannot unmarshal {} into Go value of type map[string]*conf.HostAddress",
+                        kind_name(&f.kind)
+                    ),
+                ));
+            } else if let Kind::Object(entries) = &f.kind {
+                for e in entries {
+                    let ok = match &e.value.kind {
+                        Kind::Leaf("string") => true,
+                        Kind::Array(it) => {
+                            it.iter().all(|x| matches!(x.kind, Kind::Leaf("string")))
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        out.push((
+                            0,
+                            None,
+                            false,
+                            "infra/conf: invalid DNS hosts > infra/conf: invalid address"
+                                .to_string(),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rt) = field(&root, "routing").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        if let Some(f) = field(rt, "balancers").filter(|f| !is_null(f)) {
+            match &f.kind {
+                Kind::Array(items) => {
+                    for (i, it) in items.iter().enumerate() {
+                        let Kind::Object(ef) = &it.kind else {
+                            continue;
+                        };
+                        if let Some(t) =
+                            ef.iter().find(|x| x.key == "tag").filter(|x| !is_null(&x.value))
+                        {
+                            if !matches!(t.value.kind, Kind::Leaf("string")) {
+                                out.push((
+                                    err_offset(&t.value),
+                                    None,
+                                    true,
+                                    type_err_raw(
+                                        raw,
+                                        &t.value,
+                                        &format!("Config.routing.balancers.{i}.tag"),
+                                        "string",
+                                    )
+                                    .1,
+                                ));
+                            }
+                        }
+                        if let Some(se) = ef
+                            .iter()
+                            .find(|x| x.key == "selector")
+                            .filter(|x| !is_null(&x.value))
+                        {
+                            let ok = matches!(se.value.kind, Kind::Leaf("string"))
+                                || matches!(&se.value.kind, Kind::Array(it)
+                                    if it.iter().all(|x| matches!(x.kind, Kind::Leaf("string"))));
+                            if !ok {
+                                out.push((
+                                    err_offset(&se.value),
+                                    None,
+                                    false,
+                                    format!(
+                                        "infra/conf: unknown format of a string list: {}",
+                                        &raw[se.value.start..se.value.end]
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => out.push((
+                    err_offset(f),
+                    None,
+                    true,
+                    type_err_raw(raw, f, "Config.routing.balancers", "[]*conf.BalancingRule").1,
+                )),
+            }
+        }
+    }
+    out
+}
+
 /// `Config` 顶层与常见子字段的解码期类型错误（官方 `serial.DecodeJSONConfig` 的
 /// `json.UnmarshalTypeError`）。前缀口径与实测一致：
 /// - 顶层/嵌套 struct 字段：`Go struct field Config.<path>`；
@@ -1577,9 +1713,48 @@ json: cannot unmarshal {} into Go value of type {go}",
 }
 
 /// `dns.servers[].clientIP` 是非法 IP 时的 Build 期错误（无 line/char）。
+
+/// `routing.balancers[]` 的 Build 期错误：tag 为空/缺失（批次 249）。
+pub fn balancer_build_error(raw: &str) -> Option<String> {
+    let root = parse(raw)?;
+    let rt = field(&root, "routing")?;
+    let b = field(rt, "balancers")?;
+    let Kind::Array(items) = &b.kind else {
+        return None;
+    };
+    for item in items {
+        let Kind::Object(fields) = &item.kind else {
+            continue;
+        };
+        let tag = fields
+            .iter()
+            .find(|f| f.key == "tag")
+            .and_then(|f| node_str(raw, &f.value))
+            .unwrap_or_default();
+        if tag.is_empty() {
+            return Some(
+                "infra/conf: failed to build routing configuration > infra/conf: empty balancer tag"
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+
 pub fn dns_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let dns = field(&root, "dns")?;
+    // 顶层 `clientIP` 同样走 IP 校验，但错误链少一层 nameserver（批次 249）。
+    if let Some(f) = field(dns, "clientIP") {
+        if let Kind::Leaf("string") = f.kind {
+            let ip = raw[f.start + 1..f.end - 1].to_string();
+            if ip.parse::<std::net::IpAddr>().is_err() {
+                return Some(format!(
+                    "infra/conf: failed to build DNS configuration > infra/conf: not an IP address:{ip}"
+                ));
+            }
+        }
+    }
     let servers = field(dns, "servers")?;
     let Kind::Array(items) = &servers.kind else {
         return None;
@@ -2513,5 +2688,57 @@ mod mask_tests {
             r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"finalmask":{{"quicParams":{{"handshakeTimeout":"x","zzz":5}}}}}}}}]}}"#
         ))
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod dns_routing_tests {
+    use super::*;
+    fn d(c: &str) -> Vec<String> {
+        dns_routing_decode_error(c).into_iter().map(|(_, _, _, m)| m).collect()
+    }
+
+    #[test]
+    fn dns_top_fields_match_official() {
+        assert!(d(r#"{"dns":{"tag":5}}"#)[0]
+            .ends_with("Go struct field Config.dns.tag of type string"));
+        assert!(d(r#"{"dns":{"disableCache":"x"}}"#)[0]
+            .ends_with("Go struct field Config.dns.disableCache of type bool"));
+        assert!(d(r#"{"dns":{"disableFallback":"x"}}"#)[0]
+            .ends_with("Go struct field Config.dns.disableFallback of type bool"));
+        assert_eq!(
+            d(r#"{"dns":{"clientIP":5}}"#)[0],
+            "infra/conf: invalid address: 5 > json: cannot unmarshal number into Go value of type string"
+        );
+        assert_eq!(
+            d(r#"{"dns":{"hosts":"x"}}"#)[0],
+            "infra/conf: invalid DNS hosts > json: cannot unmarshal string into Go value of type map[string]*conf.HostAddress"
+        );
+        assert_eq!(
+            d(r#"{"dns":{"hosts":{"a.com":5}}}"#)[0],
+            "infra/conf: invalid DNS hosts > infra/conf: invalid address"
+        );
+        assert!(d(r#"{"dns":{"hosts":{"a.com":["1.2.3.4"]}}}"#).is_empty());
+        assert!(d(r#"{"dns":{"hosts":null,"clientIP":null}}"#).is_empty());
+    }
+
+    #[test]
+    fn balancers_and_client_ip_build() {
+        assert!(d(r#"{"routing":{"balancers":"x"}}"#)[0]
+            .ends_with("Go struct field Config.routing.balancers of type []*conf.BalancingRule"));
+        assert!(d(r#"{"routing":{"balancers":[{"tag":5}]}}"#)[0]
+            .ends_with("Go struct field Config.routing.balancers.0.tag of type string"));
+        assert_eq!(
+            d(r#"{"routing":{"balancers":[{"selector":5}]}}"#)[0],
+            "infra/conf: unknown format of a string list: 5"
+        );
+        assert_eq!(
+            dns_build_error(r#"{"dns":{"clientIP":"abc"}}"#).unwrap(),
+            "infra/conf: failed to build DNS configuration > infra/conf: not an IP address:abc"
+        );
+        assert_eq!(
+            balancer_build_error(r#"{"routing":{"balancers":[{"selector":["a"]}]}}"#).unwrap(),
+            "infra/conf: failed to build routing configuration > infra/conf: empty balancer tag"
+        );
     }
 }
