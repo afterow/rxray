@@ -512,7 +512,7 @@ pub(crate) fn log_line_unfiltered(level: LogLevel, message: &str) {
 fn emit_inbound_debug(cfg: &Config) {
     for inbound in &cfg.inbounds {
         let listen = inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
-        let port = inbound.port;
+        let port = inbound.port.unwrap_or(0);
         log_line(
             LogLevel::Debug,
             &format!("app/proxyman/inbound: creating stream worker on {listen}:{port}"),
@@ -2559,9 +2559,18 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
                     )
                 })?;
         }
-        // `tun` 没有端口概念（官方 Config 里也没有 port 字段）。
-        if i.port == 0 && i.protocol != "tun" {
-            return Err(format!("inbound {}: port 0", i.tag.clone().unwrap_or_default()));
+        // `tun` 没有端口概念（官方 Config 里也没有 port 字段）；`port: null` 是 nil，
+        // 官方在 AnyIP 上直接报 Build 期错误（批次 241）。
+        if i.port.is_none() && i.protocol != "tun" {
+            let tag = i.tag.clone().unwrap_or_default();
+            let msg = if i.listen.as_deref().unwrap_or("").is_empty() {
+                "infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
+            } else {
+                "infra/conf: Listen on specific ip without port in InboundDetour."
+            };
+            return Err(format!(
+                "infra/conf: failed to build inbound config with tag {tag} > {msg}"
+            ));
         }
         let tag = i.tag.clone().unwrap_or_else(|| format!("{}-in", i.protocol));
         if tags.contains(&tag) {
@@ -2994,8 +3003,8 @@ fn masq_startup_failure(cfg: &Config) -> Option<(u16, String, String)> {
         if let Err(inner) = crate::hysteria_server::check_masquerade(&masq) {
             let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
             return Some((
-                inb.port,
-                crate::sockopt::join_host_port(&host, inb.port),
+                inb.port.unwrap_or(0),
+                crate::sockopt::join_host_port(&host, inb.port.unwrap_or(0)),
                 format!("transport/internet/hysteria: {inner}"),
             ));
         }
@@ -3980,7 +3989,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             continue;
         }
         let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
-        let listen = crate::sockopt::join_host_port(&host, inb.port);
+        let listen = crate::sockopt::join_host_port(&host, inb.port.unwrap_or(0));
         let tag = inb.tag.clone().unwrap_or_else(|| "in".to_string());
         match inb.protocol.as_str() {
             "socks" => {
@@ -4834,7 +4843,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
     let listen = format!(
         "{}:{}",
         inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
-        inbound.port
+        inbound.port.unwrap_or(0)
     );
     let mask = maskfilter::from_inbound(inbound, true)?;
     let listener = TcpListener::bind(&listen)
@@ -5428,7 +5437,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
     let listen = format!(
         "{}:{}",
         inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
-        inbound.port
+        inbound.port.unwrap_or(0)
     );
     let xhttp_cfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
     // packet-up / stream-up share one session id via the path, so they need a
