@@ -2,6 +2,7 @@ use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[derive(Clone, Debug)]
 pub struct Request {
     pub host: String,
     pub port: u16,
