@@ -5082,7 +5082,18 @@ async fn dispatch_stream_resolved<C>(
 }
 
 /// RAW `tcpSettings.header.type=http` 是否开启（大小写不敏感，与官方 Build 期一致）。
+///
+/// 官方把这一层挂在 `transport/internet/tcp` 的 Dialer 上，所以只有 `network` 为
+/// `tcp` / `raw`（或未填）时才生效；`ws` / `httpupgrade` / `grpc` / `xhttp` /
+/// `splithttp` 等走各自的 HTTP 传输层，**不会**再叠一层伪装头（批次 265 实测）。
 fn http_obfs_enabled(ss: &StreamSettings) -> bool {
+    let raw = match ss.network.as_deref() {
+        None | Some("") | Some("tcp") | Some("raw") => true,
+        _ => false,
+    };
+    if !raw {
+        return false;
+    }
     ss.tcp_settings
         .as_ref()
         .and_then(|t| t.header.as_ref())
@@ -9608,5 +9619,37 @@ mod dialer_proxy_tests {
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
         let e = socks_out_read_reply_addr(&mut c, "udp associate").await.unwrap_err();
         assert!(e.to_string().contains("udp associate failed"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod obfs_net_tests {
+    fn ss(net: Option<&str>) -> crate::config::StreamSettings {
+        let mut s = crate::config::StreamSettings::default();
+        s.network = net.map(|v| v.to_string());
+        s.tcp_settings = Some(crate::config::TcpSettings {
+            header: Some(crate::config::TcpHeader {
+                kind: Some("http".into()),
+                request: None,
+            }),
+        });
+        s
+    }
+
+    #[test]
+    fn obfs_only_for_raw_networks() {
+        for net in [None, Some(""), Some("tcp"), Some("raw")] {
+            assert!(super::http_obfs_enabled(&ss(net)), "{net:?}");
+        }
+        for net in [
+            Some("ws"),
+            Some("httpupgrade"),
+            Some("grpc"),
+            Some("xhttp"),
+            Some("splithttp"),
+            Some("kcp"),
+        ] {
+            assert!(!super::http_obfs_enabled(&ss(net)), "{net:?}");
+        }
     }
 }
