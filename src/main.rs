@@ -3154,6 +3154,9 @@ pub(crate) struct ProxyOut {
     vmess_security: Option<u8>,
     /// vmess `experiments` (official `TestsEnabled`), e.g. `AuthenticatedLength`.
     vmess_experiments: Option<String>,
+    /// 最近一次观测时延（毫秒；`u32::MAX` = 从未探测）。`observatory` 用
+    /// TCP connect 近似官方 ping，`leastPing` 据它择小（批次 296）。
+    rtt_ms: std::sync::atomic::AtomicU32,
 }
 
 /// Keeps the balancer's `leastLoad` accounting honest for a tunnel's lifetime.
@@ -4093,6 +4096,41 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         proxy_inbound_tags,
     });
 
+    // observatory / burstObservatory：周期观测成员时延，供 `leastPing` 择小（批次 296）。
+    {
+        fn sel_list(v: &serde_json::Value, key: &str) -> Vec<String> {
+            v.get(key)
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
+        }
+        fn interval_of(v: &serde_json::Value, path: &[&str]) -> std::time::Duration {
+            let mut cur = v;
+            for k in path {
+                match cur.get(*k) {
+                    Some(next) => cur = next,
+                    None => return std::time::Duration::from_secs(10),
+                }
+            }
+            cur.as_str()
+                .and_then(|s| crate::godur::parse_duration(s).ok())
+                .map(|ns| std::time::Duration::from_nanos(ns.max(1_000_000) as u64))
+                .unwrap_or(std::time::Duration::from_secs(10))
+        }
+        if let Some(obs) = cfg.observatory.as_ref() {
+            let ctx_obs = ctx.clone();
+            let sel = sel_list(obs, "subjectSelector");
+            let iv = interval_of(obs, &["probeInterval"]);
+            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv).await; });
+        }
+        if let Some(obs) = cfg.burst_observatory.as_ref() {
+            let ctx_obs = ctx.clone();
+            let sel = sel_list(obs, "subjectSelector");
+            let iv = interval_of(obs, &["pingConfig", "interval"]);
+            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv).await; });
+        }
+    }
+
     let mut server_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let proxy_inbounds: Vec<crate::config::Inbound> = cfg
         .inbounds
@@ -4857,6 +4895,7 @@ mod client_tests {
             mux_concurrency: 8,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
+            rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),
             trojan_password: None,
             ss_server: None,
             vmess_security: None,
@@ -5463,6 +5502,7 @@ fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> 
             mux_concurrency,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
+            rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),
             trojan_password,
             ss_server,
             vmess_security,
@@ -5470,6 +5510,42 @@ fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> 
         }));
     }
     Ok(proxies)
+}
+
+/// 周期观测各成员时延并写入 `ProxyOut.rtt_ms`（官方 `app/observatory` 的近似：
+/// 沙箱没有 raw ICMP 权限，用 TCP connect 时延代替官方 ping）。
+async fn observatory_loop(
+    ctx: std::sync::Arc<Ctx>,
+    selector: Vec<String>,
+    interval: std::time::Duration,
+) {
+    use std::sync::atomic::Ordering;
+    loop {
+        for p in ctx.proxies.iter() {
+            if !selector.is_empty() && !selector.iter().any(|s| s == &p.tag) {
+                continue;
+            }
+            let Some(addr) = p.vnexts.first().map(|v| v.server.clone()) else {
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let ok = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::net::TcpStream::connect(&addr),
+            )
+            .await;
+            let ms = if ok.is_ok() {
+                started
+                    .elapsed()
+                    .as_millis()
+                    .min(u32::MAX as u128 - 1) as u32
+            } else {
+                u32::MAX
+            };
+            p.rtt_ms.store(ms, Ordering::Relaxed);
+        }
+        tokio::time::sleep(interval).await;
+    }
 }
 
 async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String> {
@@ -8333,6 +8409,18 @@ impl Ctx {
                         .min_by_key(|(_, p)| p.inflight.load(std::sync::atomic::Ordering::Relaxed))
                         .map(|(i, _)| i)
                         .unwrap_or(0)
+                } else if strategy == "leastPing" {
+                    // 官方 `strategyLeastPing`：按 observatory 的时延挑最小，没有数据
+                    // （全部 u32::MAX）时退回随机，避免把「从未探测」当成 0ms。
+                    let best = cands
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, p)| p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed))
+                        .map(|(i, p)| (i, p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed)));
+                    match best {
+                        Some((i, ms)) if ms != u32::MAX => i,
+                        _ => rand::random::<usize>() % cands.len(),
+                    }
                 } else {
                     rand::random::<usize>() % cands.len()
                 };
