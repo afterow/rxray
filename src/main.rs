@@ -10429,3 +10429,42 @@ mod obfs_net_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod xdrive_checks {
+    use super::*;
+
+    fn ob(json: &str) -> config::Outbound {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn xdrive_out_requires_real_encryption() {
+        let e = validate_out_protocol(&ob(
+            r#"{"protocol":"vless","streamSettings":{"network":"xdrive"},"settings":{"vnext":[{"address":"a","port":1,"users":[{"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"none"}]}]}}"#,
+        ))
+        .unwrap_err();
+        assert!(e.contains("the xdrive transport needs VLESS \"encryption\""), "{e}");
+        assert!(e.starts_with("infra/conf: failed to build outbound config with tag  > infra/conf: "), "{e}");
+    }
+
+    #[test]
+    fn xdrive_out_accepts_vlessenc_but_needs_mux() {
+        let enc = "mlkem768x25519plus.native.0rtt.AAAA";
+        let json = format!(
+            r#"{{"protocol":"vless","streamSettings":{{"network":"xdrive"}},"settings":{{"vnext":[{{"address":"a","port":1,"users":[{{"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"{enc}"}}]}}]}}}}"#
+        );
+        let e = validate_out_protocol(&ob(&json)).unwrap_err();
+        assert!(e.contains("the xdrive transport needs \"mux\" enabled"), "{e}");
+    }
+
+    #[test]
+    fn xdrive_with_vlessenc_and_mux_is_rejected_not_silently_accepted() {
+        let enc = "mlkem768x25519plus.native.0rtt.AAAA";
+        let json = format!(
+            r#"{{"protocol":"vless","streamSettings":{{"network":"xdrive"}},"mux":{{"enabled":true,"concurrency":8}},"settings":{{"vnext":[{{"address":"a","port":1,"users":[{{"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"{enc}"}}]}}]}}}}"#
+        );
+        let e = validate_out_protocol(&ob(&json)).unwrap_err();
+        assert!(e.contains("data plane"), "{e}");
+    }
+}
