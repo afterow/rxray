@@ -3791,11 +3791,14 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
         None => {
             // 客户端分支。
             let fingerprint = lower(obj.get("fingerprint"));
-            if fingerprint == "unsafe" || fingerprint == "hellogolang" {
-                return Err(format!("invalid \"fingerprint\": {fingerprint}"));
-            }
-            if !known_fingerprint(&fingerprint) {
-                return Err(format!("unknown \"fingerprint\": {fingerprint}"));
+            // 官方客户端分支对空指纹直接跳过（不校验）。
+            if !fingerprint.is_empty() {
+                if fingerprint == "unsafe" || fingerprint == "hellogolang" {
+                    return Err(format!("invalid \"fingerprint\": {fingerprint}"));
+                }
+                if !known_fingerprint(&fingerprint) {
+                    return Err(format!("unknown \"fingerprint\": {fingerprint}"));
+                }
             }
             out.insert("Fingerprint".into(), json!(fingerprint));
             if !string_list(obj.get("serverNames")).is_empty() {
@@ -3815,6 +3818,10 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
             }
             if public_key.is_empty() {
                 return Err("empty \"password\"".into());
+            }
+            // 官方用 `base64.RawURLEncoding`：带 `=` 填充的写法直接判非法。
+            if public_key.contains('=') {
+                return Err(format!("invalid \"password\": {public_key}"));
             }
             let pk = b64_url_raw(&public_key)
                 .filter(|b| b.len() == 32)
