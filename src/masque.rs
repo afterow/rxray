@@ -847,16 +847,9 @@ impl MasqueClientSettings {
                         );
                     }
                 }
-                if let Some(w) = ms.warp.as_ref() {
-                    // 官方先把 warp 私钥按 PEM/base64 解析，失败即报错；真正 WARP 数据面未实现。
-                    let key = w.private_key.clone().unwrap_or_default();
-                    if let Some(pos) = base64_first_error(&key) {
-                        return Err(format!(
-                            "invalid \"privateKey\" in \"warp\" > infra/conf: neither PEM nor base64 > illegal base64 data at input byte {pos}"
-                        ));
-                    }
-                    return Err("\"warp\" is not implemented yet".to_string());
-                }
+                // `warp` 的配置校验一律由 main.rs 的 `check_masque_warp` 完成（顺序早于本函数），
+                // 校验通过的 warp 在运行期仍按主 masqueSettings 建隧道（WARP 数据面未接线）。
+                let _ = ms.warp.as_ref();
                 if let Some(x) = ms.xmux.as_ref() {
                     // 官方 masque 只把 `xmux.hKeepAlivePeriod` 接进运行期（`masque/config.go:15-18`），
                     // `hMaxRequestTimes` / `hMaxReusableSecs` 配了也只是解析、不生效（那套
