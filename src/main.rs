@@ -1189,6 +1189,8 @@ fn check_inbound_filter(
         return Ok(());
     }
     let net = ss.network.clone().unwrap_or_else(|| "tcp".into());
+    // `splithttp` 与 `xhttp` 同义（批次 268）。
+    let net = if net == "splithttp" { "xhttp".to_string() } else { net };
     let tcp_family = matches!(
         net.as_str(),
         "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp" | "masque"
@@ -5083,6 +5085,13 @@ async fn dispatch_stream_resolved<C>(
 
 /// RAW `tcpSettings.header.type=http` 是否开启（大小写不敏感，与官方 Build 期一致）。
 ///
+/// 官方 `TransportProtocol` 的别名归一：`splithttp` 是 `xhttp` 的旧名。批次 268 实测
+/// 官方 `network: "splithttp"` 与 `"xhttp"` 完全等价（同一份 `SplitHTTPConfig`）。
+fn net_is(ss: &StreamSettings, name: &str) -> bool {
+    let n = ss.network.as_deref().unwrap_or("tcp");
+    n == name || (name == "xhttp" && n == "splithttp")
+}
+
 /// 官方把这一层挂在 `transport/internet/tcp` 的 Dialer 上，所以只有 `network` 为
 /// `tcp` / `raw`（或未填）时才生效；`ws` / `httpupgrade` / `grpc` / `xhttp` /
 /// `splithttp` 等走各自的 HTTP 传输层，**不会**再叠一层伪装头（批次 265 实测）。
@@ -5423,7 +5432,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
     if let Some(net) = ss.network.as_deref() {
         if !matches!(
             net,
-            "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp" | "hysteria"
+            "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "splithttp" | "grpc" | "gun" | "kcp" | "hysteria"
         ) {
             return Err(format!("transport {net} not implemented"));
         }
@@ -5495,13 +5504,13 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         },
         httpupgrade: ss.network.as_deref() == Some("httpupgrade"),
         http_obfs: http_obfs_enabled(&ss),
-        xhttp: ss.network.as_deref() == Some("xhttp"),
+        xhttp: net_is(ss, "xhttp"),
         trusted_xff: ss
             .sockopt
             .as_ref()
             .map(|s| s.trusted_x_forwarded_for.clone())
             .unwrap_or_default(),
-        xhttp_h2: ss.network.as_deref() == Some("xhttp")
+        xhttp_h2: net_is(ss, "xhttp")
             && match ss.xhttp_settings.as_ref().and_then(|x| x.http_version.as_deref()) {
                 Some(v) => v == "2",
                 None => matches!(ss.security.as_deref(), Some("reality") | Some("tls")),
@@ -5531,7 +5540,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
     let xhttp_cfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
     // packet-up / stream-up share one session id via the path, so they need a
     // per-inbound hub. stream-one keeps the single-stream path.
-    let xhttp_hub = if ss.network.as_deref() == Some("xhttp")
+    let xhttp_hub = if net_is(ss, "xhttp")
         && matches!(xhttp_cfg.mode.as_str(), "packet-up" | "stream-up")
     {
         Some(Arc::new(xhttp::XhttpHub::new(xhttp_cfg.clone())))
@@ -5539,7 +5548,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         None
     };
     // XHTTP over HTTP/3: TLS lives inside QUIC, so the inbound listens on UDP.
-    let h3 = ss.network.as_deref() == Some("xhttp")
+    let h3 = net_is(ss, "xhttp")
         && ss
             .tls_settings
             .as_ref()
@@ -5995,7 +6004,46 @@ transport/internet: failed to listen on address: {addr} > {inner}",
 
 fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
     let d = config::XhttpSettings::default();
-    let s = s.unwrap_or(&d);
+    let outer = s.unwrap_or(&d);
+    // 官方 `extra` 语义（批次 268 抓包 D）：`extra` 非空即把它当成整份配置，
+    // 外层只有 `host` / `path` / `mode` 覆盖进去（外层没给就清空），
+    // 其余字段（`headers`、`xPadding*`、`sc*` 等）一律取 `extra` 的值。
+    let merged: config::XhttpSettings;
+    let s = match &outer.extra {
+        Some(serde_json::Value::Object(m)) => {
+            let mut m = m.clone();
+            m.remove("extra");
+            for (key, val) in [
+                ("host", outer.host.clone()),
+                ("path", outer.path.clone()),
+                ("mode", outer.mode.clone()),
+            ] {
+                match val {
+                    Some(v) => {
+                        m.insert(key.to_string(), serde_json::Value::String(v));
+                    }
+                    None => {
+                        m.remove(key);
+                    }
+                }
+            }
+            match serde_json::from_value::<config::XhttpSettings>(serde_json::Value::Object(m)) {
+                Ok(v) => {
+                    merged = v;
+                    &merged
+                }
+                Err(e) => {
+                    eprintln!("Failed to start: Failed to build XHTTP config. > Failed to unmarshal \"extra\". > {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(_) => {
+            eprintln!("Failed to start: Failed to build XHTTP config. > Failed to unmarshal \"extra\". > json: cannot unmarshal non-object into Go value of type conf.SplitHTTPConfig");
+            std::process::exit(1);
+        }
+        None => outer,
+    };
     let pad = s.x_padding_bytes.unwrap_or(config::RangeConfig { from: 0, to: 0 });
     xhttp::XhttpConfig {
         path: s.path.clone().unwrap_or_else(|| "/".to_string()),
@@ -6420,6 +6468,8 @@ async fn open_xhttp_h3_xmux(
 /// 都把源地址绑到它（`origin`/`srcip` 已由调用方按连接解析好）。
 async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net::IpAddr>) -> io::Result<Transport> {
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
+    // 官方把 `splithttp` 当 `xhttp` 的别名（批次 268 实测），归一再往下分派。
+    let network = if network == "splithttp" { "xhttp".to_string() } else { network };
     // hysteria2 传输：QUIC 自带 TLS，外层不再套 TCP/TLS；拿到的是官方 `interConn` 语义的裸流
     // （首块写入前由 `HystStream` 拼 `0x401`）。
     if network == "hysteria" {
@@ -6482,7 +6532,12 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
         .or_else(|| ss.tls_settings.as_ref().and_then(|t| t.server_name.clone()))
         .unwrap_or_else(|| server.split(':').next().unwrap_or("localhost").to_string());
 
-    let xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
+    let mut xcfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
+    // 官方 `host` 缺省时请求头的 `Host` 用拨号目标地址（批次 268 实测：外层 host 缺省
+    // 时官方发 `Host: 127.0.0.1`，而不是字面 `localhost`）。
+    if xcfg.host.as_deref().map(|h| h.is_empty()).unwrap_or(true) {
+        xcfg.host = Some(split_host_port(server).map(|(h, _)| h.to_string()).unwrap_or_else(|_| server.to_string()));
+    }
     // xray's `auto` mode: REALITY keeps `stream-one`, everything else
     // defaults to `packet-up`.
     let mode = if xcfg.mode.is_empty() || xcfg.mode == "auto" {
