@@ -857,7 +857,8 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                     let target = read_string_field(payload, 2).unwrap_or_default();
                     let mut d = state.data();
                     if d.balancers.iter().any(|(t, _)| *t == balancer_tag) {
-                        d.overrides.insert(balancer_tag, target);
+                        d.overrides.insert(balancer_tag.clone(), target.clone());
+                        crate::route::set_balancer_override(&balancer_tag, &target);
                     } else {
                         status = 2;
                         err = "app/router: cannot find tag".to_string();

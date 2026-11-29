@@ -8388,6 +8388,13 @@ impl Ctx {
                 self.direct_target(&h, p, network, inbound_tag, None).await
             }
             route::Action::Balancer(name) => {
+                // `xray api router bo` 的 override 优先于 selector/strategy（官方
+                // `balancer.override` 在 `SelectOutbound` 里最先被检查）。
+                if let Some(forced) = route::balancer_override(&name) {
+                    if let Some(p) = self.proxies.iter().find(|p| p.tag == forced).cloned() {
+                        return Target::Proxy(p);
+                    }
+                }
                 let (selector, strategy) = r.balancer_candidates(&name);
                 let mut cands: Vec<std::sync::Arc<ProxyOut>> = self
                     .proxies

@@ -91,6 +91,32 @@ pub struct RouteMeta {
     pub protocol: Option<String>,
 }
 
+/// `xray api router bo`（`OverrideBalancerTarget`）的运行期落点：官方把
+/// override 写进 balancer 的 `override` 字段，下一次选路直接用它（批次 297）。
+static BALANCER_OVERRIDES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+fn override_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    BALANCER_OVERRIDES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 记录/清除（空串即清除）某个 balancer 的强制成员。
+pub fn set_balancer_override(tag: &str, target: &str) {
+    let mut map = override_map().lock().unwrap_or_else(|e| e.into_inner());
+    if target.is_empty() {
+        map.remove(tag);
+    } else {
+        map.insert(tag.to_string(), target.to_string());
+    }
+}
+
+/// 当前生效的强制成员（没有则 `None`）。
+pub fn balancer_override(tag: &str) -> Option<String> {
+    let map = override_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(tag).cloned()
+}
+
 pub struct Router {
     rules: Vec<Rule>,
     default: String,
