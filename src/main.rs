@@ -6227,6 +6227,60 @@ fn check_xhttp_download_settings(ss: &config::StreamSettings) -> Result<(), Stri
             "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported mode: {mode_check}"
         ));
     }
+    // 官方 `SplitHTTPConfig.Build` 的枚举校验顺序：padding placement → padding method
+    // → uplinkDataPlacement → uplinkHTTPMethod → sessionIDPlacement → seqPlacement → downloadSettings。
+    let pad_place = xs.x_padding_placement.as_deref().unwrap_or("");
+    let pad_place = if pad_place.is_empty() { "queryInHeader" } else { pad_place };
+    if !matches!(pad_place, "cookie" | "header" | "query" | "queryInHeader") {
+        return Err(format!(
+            "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported padding placement: {pad_place}"
+        ));
+    }
+    let pad_method = xs.x_padding_method.as_deref().unwrap_or("");
+    let pad_method = if pad_method.is_empty() { "repeat-x" } else { pad_method };
+    if !matches!(pad_method, "repeat-x" | "tokenish") {
+        return Err(format!(
+            "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported padding method: {pad_method}"
+        ));
+    }
+    let uplink = xs.uplink_data_placement.as_deref().unwrap_or("");
+    let uplink = if uplink.is_empty() { "auto" } else { uplink };
+    match uplink {
+        "auto" | "body" => {}
+        "cookie" | "header" if mode_check == "packet-up" => {}
+        "cookie" | "header" => {
+            return Err(format!(
+                "infra/conf: Failed to build XHTTP config. > infra/conf: UplinkDataPlacement can be {uplink} only in packet-up mode"
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported uplink data placement: {uplink}"
+            ));
+        }
+    }
+    let method = xs.uplink_http_method.as_deref().unwrap_or("");
+    let method = if method.is_empty() { "POST".to_string() } else { method.to_uppercase() };
+    if method == "GET" && mode_check != "packet-up" {
+        return Err(
+            "infra/conf: Failed to build XHTTP config. > infra/conf: uplinkHTTPMethod can be GET only in packet-up mode"
+                .to_string(),
+        );
+    }
+    let sess = xs.session_placement.as_deref().unwrap_or("");
+    let sess = if sess.is_empty() { "path" } else { sess };
+    if !matches!(sess, "path" | "cookie" | "header" | "query") {
+        return Err(format!(
+            "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported session placement: {sess}"
+        ));
+    }
+    let seq = xs.seq_placement.as_deref().unwrap_or("");
+    let seq = if seq.is_empty() { "path" } else { seq };
+    if !matches!(seq, "path" | "cookie" | "header" | "query") {
+        return Err(format!(
+            "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported seq placement: {seq}"
+        ));
+    }
     if xs.download_settings.is_none() {
         return Ok(());
     }

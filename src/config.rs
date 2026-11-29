@@ -1270,9 +1270,11 @@ pub struct XhttpSettings {
     pub mode: Option<String>,
     #[serde(default, rename = "httpVersion", deserialize_with = "de_lenient_string")]
     pub http_version: Option<String>,
-    #[serde(default, rename = "sessionPlacement", alias = "sessionIDPlacement", deserialize_with = "de_lenient_string")]
+    /// 官方 26.11.9 只有 `sessionIDPlacement`；旧名 `sessionPlacement` 是未定义键（静默忽略）。
+    #[serde(default, rename = "sessionIDPlacement")]
     pub session_placement: Option<String>,
-    #[serde(default, rename = "sessionKey", alias = "sessionIDKey", deserialize_with = "de_lenient_string")]
+    /// 官方 26.11.9 只有 `sessionIDKey`；旧名 `sessionKey` 是未定义键（静默忽略）。
+    #[serde(default, rename = "sessionIDKey")]
     pub session_key: Option<String>,
     #[serde(rename = "seqPlacement")]
     pub seq_placement: Option<String>,
