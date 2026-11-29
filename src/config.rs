@@ -235,6 +235,18 @@ pub struct RoutingRule {
     pub outbound_tag: Option<String>,
     #[serde(default, rename = "balancerTag", deserialize_with = "de_lenient_string")]
     pub balancer_tag: Option<String>,
+    /// 官方 `RawFieldRule.Attrs`：`map[string]string`（值允许 null，视为空串；
+    /// 非字符串值由 `rules_build_error` 在解码前按 `invalid field rule` 报）。
+    #[serde(default, deserialize_with = "de_attrs")]
+    pub attrs: std::collections::BTreeMap<String, Option<String>>,
+}
+
+fn de_attrs<'de, D>(d: D) -> Result<std::collections::BTreeMap<String, Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<std::collections::BTreeMap<String, Option<String>>>::deserialize(d)?
+        .unwrap_or_default())
 }
 
 /// 官方的「string list」字段：单个字符串或字符串数组都合法（`domain`/`ip`/`network`）。

@@ -357,6 +357,24 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
         if let Some(f) = field(p, "system").filter(|f| !is_null(f)) {
             if !matches!(f.kind, Kind::Object(_)) {
                 out.push(type_err_raw(raw, f, "Config.policy.system", "conf.SystemPolicy"));
+            } else if let Kind::Object(sf) = &f.kind {
+                for k in [
+                    "statsInboundUplink",
+                    "statsInboundDownlink",
+                    "statsOutboundUplink",
+                    "statsOutboundDownlink",
+                ] {
+                    if let Some(g) = sf.iter().find(|g| g.key == k).filter(|g| !is_null(&g.value)) {
+                        if !kind_matches(raw, &g.value, "bool") {
+                            out.push(type_err_raw(
+                                raw,
+                                &g.value,
+                                &format!("Config.policy.system.{k}"),
+                                "bool",
+                            ));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2307,6 +2325,19 @@ infra/conf: invalid field rule > json: cannot unmarshal {} into Go struct field 
 RawFieldRule.attrs of type map[string]string",
                     kind_name(&f.value.kind)
                 ));
+            } else if let Kind::Object(inner) = &f.value.kind {
+                for g in inner {
+                    if is_null(&g.value) || matches!(g.value.kind, Kind::Leaf("string")) {
+                        continue;
+                    }
+                    return Some(format!(
+                        "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > json: cannot unmarshal {} into Go struct field \
+RawFieldRule.attrs.{} of type string",
+                        kind_name(&g.value.kind),
+                        g.key
+                    ));
+                }
             }
         }
         for f in fields {
