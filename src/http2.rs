@@ -486,7 +486,8 @@ pub fn open_packet_up(&self, cfg: &XhttpConfig, session: &str) -> io::Result<Xht
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     let mut send_request = self.send.clone();
 
-    let (get_uri, get_headers) = cfg.http_request(Some(session), None, &[]);
+    let dl = cfg.download.as_deref().unwrap_or(cfg);
+    let (get_uri, get_headers) = dl.http_request(Some(session), None, &[]);
     let mut gb = Request::builder().method("GET").uri(&get_uri);
     for (k, v) in &get_headers {
         gb = gb.header(k, v);
@@ -598,7 +599,8 @@ where
         let _ = conn.await;
     });
 
-    let (get_uri, get_headers) = cfg.http_request(Some(session), None, &[]);
+    let dl = cfg.download.as_deref().unwrap_or(cfg);
+    let (get_uri, get_headers) = dl.http_request(Some(session), None, &[]);
     let mut gb = Request::builder().method("GET").uri(&get_uri);
     for (k, v) in &get_headers {
         gb = gb.header(k, v);
