@@ -1448,6 +1448,7 @@ mod tests {
             pinned_peer_cert_sha256: Some(pin),
             verify_peer_cert_by_name: None,
             certificates: vec![],
+            fingerprint: None,
         };
         let ms = MasqueStreamSettings { allow_self_signed: Some(false), ..Default::default() };
         let s = out_with(Some(ms), Some(ts));
@@ -1465,6 +1466,7 @@ mod tests {
             pinned_peer_cert_sha256: Some("zz".into()),
             verify_peer_cert_by_name: None,
             certificates: vec![],
+            fingerprint: None,
         };
         let o = OutSettings {
             address: Some(crate::config::AddressValue::One("127.0.0.1".into())),

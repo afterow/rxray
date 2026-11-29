@@ -1154,6 +1154,9 @@ fn check_stream(who: &str, mask_prefix: &str, ss: &config::StreamSettings) -> Re
     }
     // 官方 TLSConfig.Build：allowInsecure 已删除、pcs/vcn 在这里解析。
     if let Some(ts) = ss.tls_settings.as_ref() {
+        if let Err(e) = check_out_tls_build(ts) {
+            return Err(format!("{mask_prefix} > infra/conf: Failed to build TLS config. > {e}"));
+        }
         crate::peer_verify::TlsClientPolicy::from_settings(ts, None).map_err(|e| {
             format!("{mask_prefix} > infra/conf: Failed to build TLS config. > {e}")
         })?;
@@ -6383,6 +6386,45 @@ fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
     }
 }
 
+
+/// 官方 `TLSConfig.Build` 在出站侧的两条检查（实测顺序：证书先于 fingerprint）：
+/// - 每个 `certificates` 条目必须给 `certificateFile` 或非空 `certificate`，否则
+///   `failed to parse certificate > infra/conf: both file and bytes are empty.`；给了文件但读不到则带 OS 错误；
+/// - `fingerprint` 必须属于已知集合（`unsafe`/`hellogolang` 也放行），否则 `unknown "fingerprint": <小写值>`。
+fn check_out_tls_build(ts: &config::TlsSettings) -> Result<(), String> {
+    for c in &ts.certificates {
+        let has_bytes = c.certificate.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
+        if !has_bytes {
+            let file = c.certificate_file.clone().unwrap_or_default();
+            if file.is_empty() {
+                return Err(
+                    "infra/conf: failed to parse certificate > infra/conf: both file and bytes are empty."
+                        .to_string(),
+                );
+            }
+            if let Err(e) = std::fs::read(&file) {
+                // Go 的 `os.ReadFile` 错误文本是 `open <path>: <原因>`，这里按 errno 映射常见两种。
+                let reason = match e.kind() {
+                    std::io::ErrorKind::NotFound => "no such file or directory".to_string(),
+                    std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+                    _ => e.to_string(),
+                };
+                return Err(format!("infra/conf: failed to parse certificate > open {file}: {reason}"));
+            }
+        }
+    }
+    if let Some(fp) = ts.fingerprint.as_deref() {
+        let fp = fp.to_lowercase();
+        if !fp.is_empty()
+            && fp != "unsafe"
+            && fp != "hellogolang"
+            && !crate::confpb::known_fingerprint(&fp)
+        {
+            return Err(format!("infra/conf: unknown \"fingerprint\": {fp}"));
+        }
+    }
+    Ok(())
+}
 fn kcp_cfg_from(s: Option<&config::KcpSettings>) -> kcp::KcpConfig {
     let mut cfg = kcp::KcpConfig::default();
     if let Some(s) = s {
