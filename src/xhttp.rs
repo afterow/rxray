@@ -836,40 +836,57 @@ fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str
         head.push_str(&t.query_string());
     }
     head.push_str(" HTTP/1.1\r\n");
-    // 官方 26.11.9 的 xhttp 请求头是一套浏览器指纹（与 ws 同源），批次 266 抓包。
+    // 官方 26.11.9 的 xhttp 请求头是一套浏览器指纹（与 ws 同源），批次 266 抓包；
+    // 顺序遵循 Go `Request.Write`：Host、User-Agent、Transfer-Encoding 在前，
+    // 其余按字典序，`Accept-Encoding` / `Connection` 收尾。
     let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
     head.push_str(&format!("Host: {host}\r\nUser-Agent: {ua}\r\n"));
+    let mut sorted: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut transfer: Option<String> = None;
     for (k, v) in crate::ws::browser_fingerprint_headers("cors", "") {
         if k.starts_with("Sec-WebSocket") {
             continue;
         }
-        head.push_str(&format!("{k}: {v}\r\n"));
+        sorted.insert(k.to_string(), v);
     }
-    head.push_str("Priority: u=1, i\r\n");
+    sorted.insert("Priority".into(), "u=1, i".into());
     let pad = 100 + (rand_u32() % 901) as usize;
-    let referer_path = format!("{}{}", t.path, if t.query.is_empty() { String::new() } else { format!("?{}", t.query_string()) });
-    head.push_str(&format!(
-        "Referer: http://{host}{referer_path}?x_padding={}\r\n",
-        "X".repeat(pad)
-    ));
-    head.push_str("Accept-Encoding: gzip\r\n");
+    let referer_path = format!(
+        "{}{}",
+        t.path,
+        if t.query.is_empty() { String::new() } else { format!("?{}", t.query_string()) }
+    );
+    sorted.insert(
+        "Referer".into(),
+        format!("http://{host}{referer_path}?x_padding={}", "X".repeat(pad)),
+    );
     for (k, v) in &cfg.extra_headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+        sorted.insert(k.clone(), v.clone());
     }
     for (k, v) in extra {
-        head.push_str(&format!("{k}: {v}\r\n"));
+        if k.eq_ignore_ascii_case("transfer-encoding") {
+            transfer = Some((*v).to_string());
+            continue;
+        }
+        sorted.insert((*k).to_string(), (*v).to_string());
     }
     for (k, v) in &t.headers {
         // Referer 统一由上面的 `x_padding` 模板产出（官方只用 http:// 一种写法）。
         if k.eq_ignore_ascii_case("referer") {
             continue;
         }
-        head.push_str(&format!("{k}: {v}\r\n"));
+        sorted.insert(k.clone(), v.clone());
     }
     if let Some(cookie) = t.cookie_header() {
-        head.push_str(&format!("Cookie: {cookie}\r\n"));
+        sorted.insert("Cookie".into(), cookie);
     }
-    head.push_str("Connection: close\r\n\r\n");
+    if let Some(v) = transfer {
+        head.push_str(&format!("Transfer-Encoding: {v}\r\n"));
+    }
+    for (k, v) in sorted {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("Accept-Encoding: gzip\r\nConnection: close\r\n\r\n");
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("XDBG head {method}: {}", head.lines().collect::<Vec<_>>().join(" | "));
     }
