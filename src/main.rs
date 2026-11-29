@@ -5603,6 +5603,8 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
         quic_params: None,
         network: Some("tcp".into()),
         security: None,
+        address: None,
+        port: None,
         reality_settings: None,
         tls_settings: None,
         ws_settings: None,
@@ -6704,6 +6706,7 @@ fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
         max_buffered_posts: s.sc_max_buffered_posts.max(0) as usize,
         stream_up_secs_from: s.sc_stream_up_server_secs.as_ref().map(|r| r.from).unwrap_or(0),
         stream_up_secs_to: s.sc_stream_up_server_secs.as_ref().map(|r| r.to).unwrap_or(0),
+        peer: None,
         download: match s.download_settings.as_deref() {
             // 官方 `DownloadSettings` 是一份完整 `StreamSettings`：其 `xhttpSettings`
             // 供下载方向（GET）使用；`network` 必须是 xhttp（空视为默认 xhttp）。
@@ -6713,6 +6716,13 @@ fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
                 let mut dl = xhttp_cfg_from_plain(ds.xhttp_settings.as_ref());
                 if dl.host.as_deref().map(|h| h.is_empty()).unwrap_or(true) {
                     dl.host = s.host.clone();
+                }
+                // 官方 `internet.StreamConfig.Address/Port`：下载流可以指向自己的
+                // 地址（`dest2`）；两个都给了才生效，否则沿用主 server。
+                if let (Some(a), Some(p)) = (ds.address.clone(), ds.port) {
+                    if !a.is_empty() {
+                        dl.peer = Some(format!("{a}:{p}"));
+                    }
                 }
                 Some(Box::new(dl))
             }
@@ -7572,6 +7582,8 @@ async fn handle_udp(
         quic_params: None,
         network: Some("tcp".into()),
         security: None,
+        address: None,
+        port: None,
         reality_settings: None,
         tls_settings: None,
         ws_settings: None,
@@ -8149,6 +8161,8 @@ fn spawn_dokodemo_udp(
                     quic_params: None,
                     network: Some("tcp".into()),
                     security: None,
+                    address: None,
+                    port: None,
                     reality_settings: None,
                     tls_settings: None,
                     ws_settings: None,
@@ -9230,6 +9244,8 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         quic_params: None,
         network: Some("tcp".into()),
         security: None,
+        address: None,
+        port: None,
         reality_settings: None,
         tls_settings: None,
         ws_settings: None,

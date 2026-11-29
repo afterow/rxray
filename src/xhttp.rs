@@ -79,6 +79,8 @@ pub struct XhttpConfig {
     /// 只有其中的 `xhttpSettings` 生效：下载方向（GET）用它的 path/host/`xPadding*`，
     /// 上行（POST）仍用本配置。`stream-one` 不允许携带它（批次 270 已对齐报错）。
     pub download: Option<Box<XhttpConfig>>,
+    /// 下载方向自己的对端地址（`downloadSettings.address:port`）；None 表示沿用主 server。
+    pub peer: Option<String>,
 }
 
 /// A concrete xhttp request target: path plus the query/header/cookie carry-ons
@@ -1319,7 +1321,8 @@ where
     // 的 path/host/`xPadding*` 取下载配置（`streamSettings.DownloadSettings`），
     // 上行 POST 仍用主配置；地址仍是同一个 outbound 的 server。
     let dl = cfg.download.as_deref().unwrap_or(cfg);
-    let mut down_stream = tokio::net::TcpStream::connect(server).await?;
+    let down_peer = dl.peer.as_deref().unwrap_or(server);
+    let mut down_stream = tokio::net::TcpStream::connect(down_peer).await?;
     down_stream.set_nodelay(true).ok();
     let get_head = h1_head(dl, "GET", &dl.build_target(Some(session), None), &[]);
     down_stream.write_all(get_head.as_bytes()).await?;

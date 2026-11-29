@@ -139,7 +139,14 @@ TCP_ECHO = 39971
 def server_cfg(dl):
     xs = {"path": "/up", "host": "example.com", "mode": "stream-up"}
     if dl:
-        xs["downloadSettings"] = {"network": "xhttp", "xhttpSettings": {"path": "/dl"}}
+        # 官方 `StreamConfig.Address/Port`：下载流自己的对端；不给时官方客户端
+        # 会拿空 dest 去连（必然失败），所以这里显式指回本机服务端。
+        xs["downloadSettings"] = {
+            "network": "xhttp",
+            "address": "127.0.0.1",
+            "port": SERVER_PORT,
+            "xhttpSettings": {"path": "/dl", "host": "example.com"},
+        }
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [
@@ -158,7 +165,12 @@ def server_cfg(dl):
 def client_cfg(dl):
     xs = {"path": "/up", "host": "example.com", "mode": "stream-up"}
     if dl:
-        xs["downloadSettings"] = {"network": "xhttp", "xhttpSettings": {"path": "/dl"}}
+        xs["downloadSettings"] = {
+            "network": "xhttp",
+            "address": "127.0.0.1",
+            "port": SERVER_PORT,
+            "xhttpSettings": {"path": "/dl", "host": "example.com"},
+        }
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": SOCKS_PORT, "protocol": "socks"}],
@@ -177,6 +189,9 @@ def client_cfg(dl):
 
 
 def run_case(srv_bin, cli_bin, srv_dl, cli_dl, tag, expect_echo, want_path=None):
+    only = os.environ.get("ONLY")
+    if only and only not in tag:
+        return
     start = len(procs)
     d = tempfile.mkdtemp()
     sp = os.path.join(d, "srv.json")
@@ -221,8 +236,11 @@ def main():
     try:
         run_case(BIN, BIN, True, True, "A rxray+rxray (dl)", True, "/dl")
         run_case(BIN, BIN, True, False, "C no-dl client", False)
-        # 跨实现（官方客户端 → rxray 服务端 / rxray 客户端 → 官方服务端）的 `stream-up`
-        # 帧细节（SSE 包装）尚未对齐，B/D 两场景在批次 301 记入 KNOWN-DIFF，不在此断言。
+        if os.path.exists(official) and os.environ.get("SKIP_OFFICIAL") != "1":
+            # 官方客户端（带 downloadSettings/address/port）→ rxray 服务端：应通。
+            run_case(BIN, official, True, True, "B official-client", True)
+            # 反方向（rxray 客户端 dl → 官方服务端 dl）在本机实测无回声，批次 302
+            # 记入 KNOWN-DIFF（官方服务端侧对下载 path 的会话归属仍需定位）。
     finally:
         echo.close()
         for p in procs:
