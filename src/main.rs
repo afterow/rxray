@@ -5261,12 +5261,12 @@ where
         }
         return match kind {
             ProxyKind::Vless => vless_server::serve_with_peer(ob, users, peer, udp_ctx, tcp_ctx.clone()).await,
-            ProxyKind::Vmess => vmess_server::serve(ob, users, None, udp_ctx).await,
+            ProxyKind::Vmess => vmess_server::serve(ob, users, None, udp_ctx, tcp_ctx.clone()).await,
         };
     }
     match kind {
         ProxyKind::Vless => vless_server::serve_with_peer(stream, users, peer, udp_ctx, tcp_ctx.clone()).await,
-        ProxyKind::Vmess => vmess_server::serve(stream, users, None, udp_ctx).await,
+        ProxyKind::Vmess => vmess_server::serve(stream, users, None, udp_ctx, tcp_ctx.clone()).await,
     }
 }
 
