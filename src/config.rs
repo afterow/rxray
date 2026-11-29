@@ -1389,10 +1389,10 @@ pub struct TlsSettings {
     pub allow_insecure: Option<bool>,
     #[serde(default)]
     pub alpn: Vec<String>,
-    #[serde(rename = "pinnedPeerCertSha256", default)]
+    #[serde(rename = "pinnedPeerCertSha256", default, deserialize_with = "de_lenient_string")]
     pub pinned_peer_cert_sha256: Option<String>,
     /// 官方 `verifyPeerCertByName`（vcn）：逗号分隔的证书名列表。
-    #[serde(rename = "verifyPeerCertByName", default)]
+    #[serde(rename = "verifyPeerCertByName", default, deserialize_with = "de_lenient_string")]
     pub verify_peer_cert_by_name: Option<String>,
     #[serde(default)]
     pub certificates: Vec<TlsCertificate>,
