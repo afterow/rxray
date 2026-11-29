@@ -3501,18 +3501,25 @@ async fn handle_udp_direct(
                     // `destOverride: ["quic"]` + `routeOnly` 决定是只改路由还是连目标一起改。
                     let mut route_host = host.clone();
                     let mut dial_host = host.clone();
+                    // 官方 UDP 侧同样把 `routing.Context` 带给规则：`source` 取 socks
+                    // 客户端的对端地址，`protocol` 取 QUIC 嗅探结果（批次 288）。
+                    let mut udp_meta = crate::route::RouteMeta {
+                        source: client_peer.lock().unwrap().as_ref().map(|p| p.ip()),
+                        ..Default::default()
+                    };
                     if let Some(sn) = ctx.sniffing_for(inbound_tag) {
                         if let Some(d) = sniff::detect_udp(&payload, sn)
                             .filter(|d| !sniff::excluded(d, &host, sn))
                         {
                             route_host = d.domain.clone();
+                            udp_meta.protocol = Some(d.protocol.as_str().to_string());
                             if !sn.route_only {
                                 dial_host = d.domain;
                             }
                         }
                     }
                     let mut probe = socks::Request { host: route_host, port, cmd: 3 };
-                    match ctx.resolve(&mut probe, inbound_tag, "udp").await {
+                    match ctx.resolve_meta(&mut probe, inbound_tag, "udp", &udp_meta).await {
                         Target::Block | Target::BlockDelay(_) => {
                             eprintln!("rxray: route block udp {host}:{port}");
                             continue;
