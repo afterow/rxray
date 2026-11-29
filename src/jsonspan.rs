@@ -238,8 +238,16 @@ fn kind_matches(raw: &str, n: &Node, expect: &str) -> bool {
         "bool" => matches!(n.kind, Kind::Leaf("bool")),
         "array" => matches!(n.kind, Kind::Array(_)),
         "map" => matches!(n.kind, Kind::Object(_)),
-        "int32" | "int64" | "uint32" | "uint64" => match n.kind {
+        "int32" | "int64" => match n.kind {
             Kind::Leaf("number") => is_int_text(&raw[n.start..n.end]),
+            _ => false,
+        },
+        // 无符号整数：负数在 Go 的 `json.Unmarshal` 里同样是类型错（批次 279）。
+        "uint32" | "uint64" => match n.kind {
+            Kind::Leaf("number") => {
+                let t = &raw[n.start..n.end];
+                is_int_text(t) && !t.starts_with('-')
+            }
             _ => false,
         },
         _ => true,
@@ -251,7 +259,8 @@ fn type_err_raw(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, St
     let kind = match node.kind {
         Kind::Leaf("number") => {
             let t = &raw[node.start..node.end];
-            if is_int_text(t) {
+            // 无符号整数溢出（含负数）：Go 的报错带字面量（批次 279）。
+            if is_int_text(t) && !go_type.starts_with("uint") {
                 "number".to_string()
             } else {
                 format!("number {t}")
@@ -1447,6 +1456,48 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                             &format!("{prefix}.{i}.streamSettings.{key}.xmux.{fname}"),
                             gotype,
                         ));
+                    }
+                }
+            }
+            // `realitySettings.limitFallbackUpload` / `.limitFallbackDownload`（`conf.LimitFallback`）：
+            // 三个字段都是 `uint64`，负数/字符串/浮点在解码期就被拒。
+            if let Some(obj) = ss_fields.iter().find(|f| f.key == "realitySettings") {
+                if let Kind::Object(rf) = &obj.value.kind {
+                    for lf in ["limitFallbackUpload", "limitFallbackDownload"] {
+                        let Some(f) = rf.iter().find(|f| f.key == lf) else {
+                            continue;
+                        };
+                        if is_null(&f.value) {
+                            continue;
+                        }
+                        if !matches!(f.value.kind, Kind::Object(_)) {
+                            errs.push(type_err_raw(
+                                raw,
+                                &f.value,
+                                &format!("{prefix}.{i}.streamSettings.realitySettings.{lf}"),
+                                "conf.LimitFallback",
+                            ));
+                            continue;
+                        }
+                        let Kind::Object(sub) = &f.value.kind else { unreachable!() };
+                        for name in ["afterBytes", "bytesPerSec", "burstBytesPerSec"] {
+                            let Some(x) = sub.iter().find(|x| x.key == name) else {
+                                continue;
+                            };
+                            if is_null(&x.value) {
+                                continue;
+                            }
+                            if !kind_matches(raw, &x.value, "uint64") {
+                                errs.push(type_err_raw(
+                                    raw,
+                                    &x.value,
+                                    &format!(
+                                        "{prefix}.{i}.streamSettings.realitySettings.{lf}.{name}"
+                                    ),
+                                    "uint64",
+                                ));
+                            }
+                        }
                     }
                 }
             }
