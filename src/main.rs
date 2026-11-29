@@ -5605,11 +5605,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
             .as_ref()
             .map(|s| s.trusted_x_forwarded_for.clone())
             .unwrap_or_default(),
-        xhttp_h2: net_is(ss, "xhttp")
-            && match ss.xhttp_settings.as_ref().and_then(|x| x.http_version.as_deref()) {
-                Some(v) => v == "2",
-                None => matches!(ss.security.as_deref(), Some("reality") | Some("tls")),
-            },
+        xhttp_h2: net_is(ss, "xhttp") && decide_xhttp_version(ss) != "1.1",
         grpc: match ss.network.as_deref() {
             Some("grpc") | Some("gun") => Some(
                 ss.grpc_settings
@@ -6909,6 +6905,28 @@ async fn finish_xmux_tunnel(
     Ok(Transport::H2(Box::new(stream.with_pool_slot(slot))))
 }
 
+/// 官方 `transport/internet/splithttp/dialer.go` 的 `decideHTTPVersion`（26.11.9）：
+/// REALITY 恒 `2`；没有 TLS 层走 `1.1`；有 TLS 时只有 alpn **恰好一个元素**才可能是 `http/1.1`/`h3`，
+/// 其余（含 alpn 为空、多元素、`h2`）都是 `2`。`xhttpSettings.httpVersion` 官方已删除并当未知键忽略。
+fn decide_xhttp_version(ss: &config::StreamSettings) -> &'static str {
+    match ss.security.as_deref() {
+        Some("reality") => "2",
+        Some("tls") => {
+            let alpn: Vec<&str> = ss
+                .tls_settings
+                .as_ref()
+                .map(|t| t.alpn.iter().map(|a| a.as_str()).collect())
+                .unwrap_or_default();
+            match alpn.as_slice() {
+                ["http/1.1"] => "1.1",
+                ["h3"] => "3",
+                _ => "2",
+            }
+        }
+        _ => "1.1",
+    }
+}
+
 async fn open_xhttp_h2_xmux(
     server: &str,
     ss: &StreamSettings,
@@ -7050,14 +7068,7 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
         xcfg.mode.clone()
     };
     // XHTTP over HTTP/3: QUIC owns TLS, so no outer TCP/TLS layer is used.
-    let use_h3 = network == "xhttp"
-        && (xcfg.http_version == "3"
-            || (xcfg.http_version.is_empty()
-                && ss
-                    .tls_settings
-                    .as_ref()
-                    .map(|t| t.alpn.iter().any(|a| a == "h3"))
-                    .unwrap_or(false)));
+    let use_h3 = network == "xhttp" && decide_xhttp_version(ss) == "3";
     let tcp = if use_h3 || network == "kcp" {
         None
     } else {
@@ -7195,9 +7206,7 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
         } else if network == "xhttp" {
             let session = xhttp::random_session();
             // HTTP/2 kicks in whenever the transport rides on TLS/REALITY.
-            let use_h2 = xcfg.http_version == "2"
-                || (xcfg.http_version.is_empty()
-                    && matches!(ss.security.as_deref(), Some("reality") | Some("tls")));
+            let use_h2 = decide_xhttp_version(ss) == "2";
             let use_xmux = use_h2
                 && ss.xhttp_settings.as_ref().and_then(|x| x.xmux.as_ref()).is_some()
                 && matches!(mode.as_str(), "stream-one" | "packet-up");
