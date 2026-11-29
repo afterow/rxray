@@ -1730,6 +1730,16 @@ fn is_private_domain(raw: &str) -> bool {
 fn validate_out_protocol(o: &config::Outbound) -> Result<(), String> {
     let st = o.settings.clone().unwrap_or_default();
     let tag = o.tag.clone().unwrap_or_default();
+    // 官方 `infra/conf` 的 xdrive transport 前置条件（批次 299）：只允许 VLESS、必须带
+    // 真实 `encryption`（`xray vlessenc` 生成）、必须启用 mux。这一组在协议 handler
+    // 之前完成，错误链因此只有 `failed to build outbound config with tag <tag>`。
+    if o.stream_settings.as_ref().and_then(|ss| ss.network.as_deref()) == Some("xdrive") {
+        if let Err(e) = check_xdrive_transport_out(o, &st) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > infra/conf: {e}"
+            ));
+        }
+    }
     let wrap = |e: String| {
         let head = format!(
             "infra/conf: failed to build outbound config with tag {tag} > \
@@ -2083,7 +2093,12 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                         "VLESS users: please add/set \"encryption\":\"none\" for every user".into(),
                     ));
                 }
-                return Err(wrap(format!("VLESS users: unsupported \"encryption\": {enc}")));
+                // VLESS Encryption（`xray vlessenc` 生成的 `mlkem768x25519plus.*`）
+                // 在 xdrive 下是合法值；数据面尚未实现，交由 `check_xdrive_transport_out`
+                // 在 xdrive 场景统一拒绝（批次 299）。
+                if !enc.starts_with("mlkem768x25519plus.") {
+                    return Err(wrap(format!("VLESS users: unsupported \"encryption\": {enc}")));
+                }
             }
         }
         _ => {}
@@ -6385,6 +6400,44 @@ fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), String> {
 }
 
 /// 官方 `xdrive.Config.Build`：按 `service` 分派校验（批次 282 实测顺序与文案）。
+/// 官方 xdrive transport 的出站前置条件（`transport/internet/xdrive` + `infra/conf`）。
+fn check_xdrive_transport_out(
+    o: &config::Outbound,
+    st: &config::OutSettings,
+) -> Result<(), String> {
+    if o.protocol != "vless" {
+        return Err("the xdrive transport can only be used by VLESS".into());
+    }
+    let vnexts = out_vnexts(st);
+    let enc = vnexts
+        .first()
+        .and_then(|v| v.users.first())
+        .map(|u| {
+            u.encryption
+                .clone()
+                .filter(|e| !e.is_empty())
+                .or_else(|| st.encryption.clone())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    if enc.is_empty() || enc == "none" {
+        return Err(
+            "the xdrive transport needs VLESS \"encryption\", run \"xray vlessenc\" to get one".into(),
+        );
+    }
+    let mux_ok = o
+        .mux
+        .as_ref()
+        .map(|m| m.enabled && m.concurrency.map(|c| c > 0).unwrap_or(true))
+        .unwrap_or(false);
+    if !mux_ok {
+        return Err(
+            "the xdrive transport needs \"mux\" enabled, with no negative \"concurrency\" or \"xudpConcurrency\" and no \"xudpProxyUDP443\":\"skip\"".into(),
+        );
+    }
+    Err("the xdrive transport data plane (VLESS Encryption) is not implemented in rxray yet".into())
+}
+
 fn check_xdrive_build(ss: &config::StreamSettings) -> Result<(), String> {
     let Some(x) = ss.xdrive_settings.as_ref() else {
         return Ok(());
