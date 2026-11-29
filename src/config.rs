@@ -1396,6 +1396,9 @@ pub struct TlsSettings {
     pub verify_peer_cert_by_name: Option<String>,
     #[serde(default)]
     pub certificates: Vec<TlsCertificate>,
+    /// 官方 `fingerprint`（uTLS 指纹名，出站构建期校验合法性）。
+    #[serde(default)]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1406,6 +1409,9 @@ pub struct GrpcSettings {
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct TlsCertificate {
+    /// 官方 `[]string`：证书/公钥的 base64 字节（与 `certificateFile` 二选一）。
+    #[serde(default)]
+    pub certificate: Option<Vec<String>>,
     #[serde(rename = "certificateFile")]
     pub certificate_file: Option<String>,
     #[serde(rename = "keyFile")]
