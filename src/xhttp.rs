@@ -75,6 +75,10 @@ pub struct XhttpConfig {
     /// means the official default range 20-80; the lower bound is enforced.
     pub stream_up_secs_from: i32,
     pub stream_up_secs_to: i32,
+    /// `downloadSettings` 派生出的下载方向配置（官方 `transportConfiguration.DownloadSettings`）。
+    /// 只有其中的 `xhttpSettings` 生效：下载方向（GET）用它的 path/host/`xPadding*`，
+    /// 上行（POST）仍用本配置。`stream-one` 不允许携带它（批次 270 已对齐报错）。
+    pub download: Option<Box<XhttpConfig>>,
 }
 
 /// A concrete xhttp request target: path plus the query/header/cookie carry-ons
@@ -1180,9 +1184,11 @@ pub async fn connect_packet_up<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let t = cfg.build_target(Some(session), None);
+    // 下载方向（GET 长连接）走 `downloadSettings`，上行 packet POST 仍用主配置。
+    let dl = cfg.download.as_deref().unwrap_or(cfg);
+    let t = dl.build_target(Some(session), None);
     let (rd, mut wr) = tokio::io::split(stream);
-    let head = h1_head(cfg, "GET", &t, &[]);
+    let head = h1_head(dl, "GET", &t, &[]);
     wr.write_all(head.as_bytes()).await?;
     wr.flush().await?;
 
@@ -1309,10 +1315,13 @@ where
         let _ = finish_body(&mut wr).await;
     });
 
-    // Downlink goes on a second connection.
+    // Downlink goes on a second connection. 官方 `downloadSettings` 存在时，下载方向
+    // 的 path/host/`xPadding*` 取下载配置（`streamSettings.DownloadSettings`），
+    // 上行 POST 仍用主配置；地址仍是同一个 outbound 的 server。
+    let dl = cfg.download.as_deref().unwrap_or(cfg);
     let mut down_stream = tokio::net::TcpStream::connect(server).await?;
     down_stream.set_nodelay(true).ok();
-    let get_head = h1_head(cfg, "GET", &cfg.build_target(Some(session), None), &[]);
+    let get_head = h1_head(dl, "GET", &dl.build_target(Some(session), None), &[]);
     down_stream.write_all(get_head.as_bytes()).await?;
     down_stream.flush().await?;
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
@@ -1465,7 +1474,14 @@ impl XhttpHub {
         *peer_slot.lock().unwrap() = xff_from_header_map(&headers, trusted, remote);
 
         // Padding validation + session/seq extraction (`xPadding*` config).
-        let (session_id, seq, _padding) = match self.cfg.extract_meta(&headers, &target) {
+        // 官方服务端：GET 属于下载方向，用 `downloadSettings` 那份 xhttp 配置解析
+        // （path 前缀/session placement 可能都与主配置不同）；POST 仍用主配置。
+        let meta_cfg: &XhttpConfig = if method == "GET" {
+            self.cfg.download.as_deref().unwrap_or(&self.cfg)
+        } else {
+            &self.cfg
+        };
+        let (session_id, seq, _padding) = match meta_cfg.extract_meta(&headers, &target) {
             Some(v) => v,
             None => {
                 wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
@@ -1553,7 +1569,7 @@ impl XhttpHub {
                     return Ok(None);
                 }
             };
-            let ct = if self.cfg.no_sse_header { "application/octet-stream" } else { "text/event-stream" };
+            let ct = if meta_cfg.no_sse_header { "application/octet-stream" } else { "text/event-stream" };
             wr.write_all(
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n"
