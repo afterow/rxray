@@ -20,6 +20,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     users: &[crate::stats::InboundUser],
     peer: Option<std::net::SocketAddr>,
     udp_ctx: Option<crate::trojan_server::UdpRouteCtx>,
+    tcp_ctx: Option<(std::sync::Arc<crate::Ctx>, String)>,
 ) -> io::Result<()> {
     let mut auth = [0u8; 16];
     stream.read_exact(&mut auth).await?;
@@ -230,6 +231,58 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             return Ok(());
         }
         _ => {}
+    }
+
+    // 官方 vmess 入站 TCP 走 `dispatcher.DispatchLink`。这里的 body 是 chunk 帧，
+    // 用一对 `duplex` 把它翻译成裸字节流（上行 `read -> write_chunk`，下行
+    // `read_chunk -> write`），再交给统一分发（batch 294）。
+    if let Some((ctx, tag)) = tcp_ctx {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let (mut br, mut bw) = tokio::io::split(b);
+        let email_pump = email.clone();
+        tokio::spawn(async move {
+            let uplink = async {
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    let n = match tokio::io::AsyncReadExt::read(&mut br, &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    crate::stats::add_user(&email_pump, level, n as u64, 0);
+                    if writer.write_chunk(&mut sw, &buf[..n]).await.is_err() {
+                        break;
+                    }
+                    let _ = sw.flush().await;
+                }
+                let _ = sw.flush().await;
+            };
+            let downlink = async {
+                loop {
+                    let mut chunk = Vec::new();
+                    match reader.read_chunk(&mut sr, &mut chunk).await {
+                        Ok(false) | Err(_) => break,
+                        Ok(true) => {
+                            if bw.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                            crate::stats::add_user(&email_pump, level, 0, chunk.len() as u64);
+                        }
+                    }
+                }
+                let _ = bw.shutdown().await;
+            };
+            tokio::join!(uplink, downlink);
+        });
+        crate::dispatch_stream(
+            ctx,
+            a,
+            crate::socks::Request { host: header.host.clone(), port: header.port, cmd: 1 },
+            tag,
+            (None, peer.map(|p| p.ip())),
+            if email.is_empty() { None } else { Some(email.clone()) },
+        )
+        .await;
+        return Ok(());
     }
 
     let addr = format!("{}:{}", header.host, header.port);
