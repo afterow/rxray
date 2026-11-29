@@ -1280,14 +1280,16 @@ async fn post_packet(
 
 /// `stream-up`: uplink is one POST with a chunked body, downlink is one GET,
 /// both keyed by the session id in the path.
-pub async fn connect_stream_up<S>(
+pub async fn connect_stream_up<S, D>(
     stream: S,
     cfg: &XhttpConfig,
     session: &str,
     server: &str,
+    down: Option<D>,
 ) -> io::Result<XhttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let t = cfg.build_target(Some(session), None);
     let (_rd, mut wr) = tokio::io::split(stream);
@@ -1321,14 +1323,25 @@ where
     // 的 path/host/`xPadding*` 取下载配置（`streamSettings.DownloadSettings`），
     // 上行 POST 仍用主配置；地址仍是同一个 outbound 的 server。
     let dl = cfg.download.as_deref().unwrap_or(cfg);
-    let down_peer = dl.peer.as_deref().unwrap_or(server);
-    let mut down_stream = tokio::net::TcpStream::connect(down_peer).await?;
-    down_stream.set_nodelay(true).ok();
     let get_head = h1_head(dl, "GET", &dl.build_target(Some(session), None), &[]);
-    down_stream.write_all(get_head.as_bytes()).await?;
-    down_stream.flush().await?;
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
-    let reader = spawn_get_reader(down_stream, down_tx).await;
+    // 下行连接：调用方给了「同配置安全层」的现成流（TLS/REALITY 下的 stream-up 必须
+    // 重新握手一条，不能像明文那样直接裸 TCP 连 server），否则按裸 TCP 拨。
+    let reader = match down {
+        Some(mut d) => {
+            d.write_all(get_head.as_bytes()).await?;
+            d.flush().await?;
+            spawn_get_reader(d, down_tx).await
+        }
+        None => {
+            let down_peer = dl.peer.as_deref().unwrap_or(server);
+            let mut down_stream = tokio::net::TcpStream::connect(down_peer).await?;
+            down_stream.set_nodelay(true).ok();
+            down_stream.write_all(get_head.as_bytes()).await?;
+            down_stream.flush().await?;
+            spawn_get_reader(down_stream, down_tx).await
+        }
+    };
 
     Ok(XhttpStream {
         tx: Some(up_tx),

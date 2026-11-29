@@ -7182,6 +7182,82 @@ async fn open_xhttp_h3_xmux(
 
 /// `via` 是出站 `sendThrough`：TCP 系传输与 kcp / hysteria / h3 的 socket 建连时
 /// 都把源地址绑到它（`origin`/`srcip` 已由调用方按连接解析好）。
+/// xhttp `stream-up` 下行连接的「同配置再拨一条」：只做到安全层（TCP + finalmask +
+/// TLS/REALITY）为止，交给 `xhttp::connect_stream_up` 去发 GET。明文场景不需要它。
+/// 逻辑与 `open_transport` 里 `network` 分派之前的 tcp/security 段保持一致。
+async fn open_xhttp_down(
+    server: &str,
+    ss: &StreamSettings,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<Transport> {
+    let security = ss.security.clone().unwrap_or_default();
+    let server_name = ss
+        .reality_settings
+        .as_ref()
+        .and_then(|r| r.server_name.clone())
+        .or_else(|| ss.tls_settings.as_ref().and_then(|t| t.server_name.clone()))
+        .unwrap_or_else(|| server.split(':').next().unwrap_or("localhost").to_string());
+    let (host, port) = split_host_port(server)?;
+    let tcp = sockopt::dial_tcp(host, port, ss, via).await?;
+    tcp.set_nodelay(true).ok();
+    let addrs = (tcp.local_addr().ok(), tcp.peer_addr().ok());
+    let base: Transport = if http_obfs_enabled(ss) {
+        let req = ss
+            .tcp_settings
+            .as_ref()
+            .and_then(|t| t.header.as_ref())
+            .and_then(|h| h.request.as_ref());
+        Transport::Obfs(Box::new(raw_http_obfs::HttpObfsStream::with_request(
+            Transport::Tcp(tcp),
+            true,
+            req,
+        )))
+    } else {
+        Transport::Tcp(tcp)
+    };
+    let base = wrap_tcp_mask_chain(
+        base,
+        ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+        host,
+        port,
+        addrs,
+    )
+    .await
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    match security.as_str() {
+        "reality" => {
+            let rs = ss
+                .reality_settings
+                .as_ref()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing realitySettings"))?;
+            let pubkey = parse_reality_pubkey(
+                rs.public_key
+                    .as_deref()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing reality publicKey"))?,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let short_id = hex::decode(rs.short_id.clone().unwrap_or_default()).unwrap_or_default();
+            let tls = tls13::connect(
+                base,
+                &server_name,
+                Some(tls13::RealityClient { server_pub: pubkey, short_id }),
+            )
+            .await?;
+            Ok(Transport::Tls(tls))
+        }
+        "tls" => {
+            let policy = match ss.tls_settings.as_ref() {
+                Some(t) => crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                None => Default::default(),
+            };
+            let tls = tls13::connect_policy(base, &server_name, None, &policy, Vec::new()).await?;
+            Ok(Transport::Tls(tls))
+        }
+        _ => Ok(base),
+    }
+}
+
 async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net::IpAddr>) -> io::Result<Transport> {
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     // 官方把 `splithttp` 当 `xhttp` 的别名（批次 268 实测），归一再往下分派。
@@ -7428,7 +7504,16 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
                 ("packet-up", true) => http2::connect_packet_up(stream, &xcfg, &session).await?,
                 ("stream-up", true) => http2::connect_stream_up(stream, &xcfg, &session).await?,
                 ("packet-up", false) => xhttp::connect_packet_up(stream, &xcfg, &session, server).await?,
-                ("stream-up", false) => xhttp::connect_stream_up(stream, &xcfg, &session, server).await?,
+                ("stream-up", false) => {
+                    // TLS/REALITY 下 stream-up 的下行是一条独立连接，必须重新握手
+                    // 同一份安全层（官方的 `httpClient2` 也是新建传输）。
+                    let down: Option<Transport> = if matches!(security.as_str(), "tls" | "reality") {
+                        Some(open_xhttp_down(server, ss, via).await?)
+                    } else {
+                        None
+                    };
+                    xhttp::connect_stream_up(stream, &xcfg, &session, server, down).await?
+                }
                 _ if use_h2 => http2::connect(stream, &xcfg).await?,
                 _ => xhttp::connect(stream, &xcfg, &session).await?,
             }
