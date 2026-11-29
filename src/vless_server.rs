@@ -187,7 +187,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     users: &[VlessUser],
 ) -> io::Result<()> {
-    serve_with_peer(stream, users, None, None).await
+    serve_with_peer(stream, users, None, None, None).await
 }
 
 /// 带对端地址的入口：`statsUserOnline` 打开时用它登记在线 IP。
@@ -196,13 +196,14 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     users: &[VlessUser],
     peer: Option<SocketAddr>,
     udp: Option<crate::trojan_server::UdpRouteCtx>,
+    tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
 ) -> io::Result<()> {
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG serve start");
     }
     let mut stream = stream;
     let req = read_request(&mut stream, users).await?;
-    handle_request(stream, req, peer, udp).await
+    handle_request(stream, req, peer, udp, tcp).await
 }
 
 /// A VLESS inbound with `settings.fallbacks`: a plain TLS client that speaks
@@ -218,12 +219,13 @@ pub async fn serve_with_fallback<S>(
     peer: Option<SocketAddr>,
     local: Option<SocketAddr>,
     udp: Option<crate::trojan_server::UdpRouteCtx>,
+    tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if fallbacks.is_empty() {
-        return serve_with_peer(stream, users, peer, udp).await;
+        return serve_with_peer(stream, users, peer, udp, tcp).await;
     }
     let mut tee = Tee { inner: &mut stream, log: Vec::new() };
     match read_request(&mut tee, users).await {
@@ -233,7 +235,7 @@ where
             if std::env::var_os("RXRAY_DBG").is_some() {
                 eprintln!("SDBG vless ok after {} fallback probe bytes", captured.len());
             }
-            handle_request(stream, req, peer, udp).await
+            handle_request(stream, req, peer, udp, tcp).await
         }
         Err(e) => {
             let captured = tee.log.clone();
@@ -432,6 +434,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     req: Request,
     peer: Option<SocketAddr>,
     udp: Option<crate::trojan_server::UdpRouteCtx>,
+    tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
 ) -> io::Result<()> {
     // `statsUserOnline`：连上即登记该 IP，连接结束（任何路径返回）时移除。
     let _online = if crate::stats::tracks_online(req.level) && !req.email.is_empty() {
@@ -525,22 +528,21 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         return crate::mux::serve(stream, udp).await;
     }
 
-    // 官方 vless 入站 TCP 同样把 `routing.Context`（source/user/protocol）交给规则；
-    // 这里先做 `block` 判定（转发到非 freedom 出站仍未接线，见 KNOWN-DIFF 批次 289 段）。
-    if let Some((r, tag)) = udp.as_ref() {
-        let meta = crate::route::RouteMeta {
-            source: peer.map(|p| p.ip()),
-            user: if req.email.is_empty() { None } else { Some(req.email.clone()) },
-            protocol: None,
-        };
-        if matches!(
-            r.router.route_with(&req.target, req.port, "tcp", tag, &meta),
-            crate::route::Action::Block
-        ) {
-            stream.write_all(&[0u8, 0u8]).await?;
-            stream.flush().await?;
-            return Ok(());
-        }
+    // 官方 vless 入站 TCP 走 `dispatcher.DispatchLink`：整条流交给统一分发
+    // （routing.Context 的 source/user/protocol、嗅探、出站转发都在那里）。
+    if let Some((ctx, tag)) = tcp {
+        stream.write_all(&[0u8, 0u8]).await?;
+        stream.flush().await?;
+        crate::dispatch_stream(
+            ctx,
+            crate::stats::meter(stream, req.email.clone(), req.level),
+            crate::socks::Request { host: req.target.clone(), port: req.port, cmd: 1 },
+            tag,
+            (None, peer.map(|p| p.ip())),
+            if req.email.is_empty() { None } else { Some(req.email.clone()) },
+        )
+        .await;
+        return Ok(());
     }
 
     let addr: SocketAddr = format!("{}:{}", req.target, req.port)

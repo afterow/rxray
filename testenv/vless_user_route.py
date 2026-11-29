@@ -13,6 +13,7 @@ C/D 同 A/B，用官方二进制对照。
 """
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -43,11 +44,9 @@ def check(name, cond, detail=""):
 
 
 def local_ip():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.connect(("1.1.1.1", 80))
-    ip = s.getsockname()[0]
-    s.close()
-    return ip
+    out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "eth0"]).decode()
+    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+    return m.group(1)
 
 
 IP = local_ip()
