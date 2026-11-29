@@ -53,6 +53,17 @@ pub enum Protocol {
     Quic,
 }
 
+impl Protocol {
+    /// 官方 sniffer 写进 `routing.Context` 的协议字符串，供 `Rule.Protocol` 前缀匹配。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Protocol::Http => "http",
+            Protocol::Tls => "tls",
+            Protocol::Quic => "quic",
+        }
+    }
+}
+
 /// 嗅探结果：协议 + 目标域名（官方 `SniffResult`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sniffed {
