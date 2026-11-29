@@ -3961,7 +3961,8 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             if !h.kind.as_deref().map(|k| k.eq_ignore_ascii_case("http")).unwrap_or(false) {
                 return None;
             }
-            let tag = o.tag.clone().unwrap_or_else(|| o.protocol.clone());
+            // 无 tag 的出站由路由默认落 `"direct"`，与 `handle_direct` 的入参一致。
+            let tag = o.tag.clone().unwrap_or_else(|| "direct".to_string());
             Some((tag, h.request.clone()))
         })
         .collect();
