@@ -2324,6 +2324,16 @@ infra/conf: unable to listen on domain address: {listen}"
                 ));
             }
         }
+        // 官方入站 `StreamSettings.Build` 同样做 `downloadSettings` 校验，错误链是
+        // `failed to build inbound config with tag`（批次 271 实测）。
+        if let Some(iss) = i.stream_settings.as_ref() {
+            if let Err(e) = check_xhttp_download_settings(iss) {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {} > {e}",
+                    i.tag.clone().unwrap_or_default()
+                ));
+            }
+        }
         if !known_in.contains(&i.protocol.as_str()) {
             return Err(format!(
                 "infra/conf: failed to build inbound config with tag {} > \
