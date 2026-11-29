@@ -1303,6 +1303,10 @@ pub struct XhttpSettings {
     /// 官方 `extra` 会二次反序列化成 `conf.SplitHTTPConfig`；rxray 只保留原值。
     #[serde(default)]
     pub extra: Option<serde_json::Value>,
+    /// 官方 `SplitHTTPConfig.downloadSettings`：下载方向的独立 `StreamSettings`。
+    /// `stream-one` 模式下用它会直接报错（批次 270 实测）。
+    #[serde(default, rename = "downloadSettings")]
+    pub download_settings: Option<Box<StreamSettings>>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
