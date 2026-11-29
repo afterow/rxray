@@ -609,6 +609,9 @@ pub struct MuxSettings {
     /// 官方是 `int16`：负数（v2rayN 写 -1）表示「完全关闭 mux」，0 表示用默认 8。
     #[serde(default)]
     pub concurrency: Option<i32>,
+    /// 官方 `xudpProxyUDP443`：`reject`/`skip`/`allow` 三选一（大小写敏感，批次 283）。
+    #[serde(default, rename = "xudpProxyUDP443", deserialize_with = "de_lenient_string")]
+    pub xudp_proxy_udp_443: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
