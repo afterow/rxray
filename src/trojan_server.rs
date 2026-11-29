@@ -434,6 +434,7 @@ mod route_tests {
             mux_concurrency: 8,
             next: std::sync::atomic::AtomicUsize::new(0),
             inflight: std::sync::atomic::AtomicUsize::new(0),
+            rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),
             trojan_password: None,
             ss_server: None,
             vmess_security: None,
