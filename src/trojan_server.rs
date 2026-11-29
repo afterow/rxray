@@ -22,6 +22,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     peer: Option<std::net::SocketAddr>,
     router: Option<std::sync::Arc<UdpRouter>>,
     inbound_tag: &str,
+    tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
 ) -> io::Result<()> {
     // Read the 56-byte hex password, then CRLF.
     let mut pass = [0u8; 56];
@@ -84,6 +85,20 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         // 官方 `Server.handleUDPPayload`：整条 TCP 连接按包收发，每包自带目标地址；
         // 服务端按目标各开一条 UDP socket，回包再用 PacketWriter 封帧写回。
         return serve_udp(stream, peer, email, level, router, inbound_tag).await;
+    }
+    // 官方 trojan 入站 TCP 走 `dispatcher.DispatchLink`：整条流交给统一分发
+    // （`routing.Context` 的 source/user、嗅探与出站转发都在那里，批次 293）。
+    if let Some((ctx, tag)) = tcp {
+        crate::dispatch_stream(
+            ctx,
+            crate::stats::meter(stream, email.clone(), level),
+            crate::socks::Request { host: target.clone(), port: u16::from_be_bytes(port), cmd: 1 },
+            tag,
+            (None, peer.map(|p| p.ip())),
+            if email.is_empty() { None } else { Some(email.clone()) },
+        )
+        .await;
+        return Ok(());
     }
     if let Ok(ip) = target.parse::<std::net::IpAddr>() {
         if let Some(delay) = crate::finalrule::server_gate("tcp", u16::from_be_bytes(port), ip) {
