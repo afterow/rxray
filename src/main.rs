@@ -10510,3 +10510,43 @@ mod xdrive_checks {
         assert!(e.contains("data plane"), "{e}");
     }
 }
+
+#[cfg(test)]
+mod xhttp_dl_checks {
+    use super::*;
+
+    fn xs(json: &str) -> xhttp::XhttpConfig {
+        let s: config::XhttpSettings = serde_json::from_str(json).unwrap();
+        xhttp_cfg_from(Some(&s))
+    }
+
+    #[test]
+    fn download_settings_derives_path_host_and_peer() {
+        let c = xs(
+            r#"{"path":"/up","host":"example.com","mode":"stream-up","downloadSettings":{"network":"xhttp","address":"1.2.3.4","port":8443,"xhttpSettings":{"path":"/dl"}}}"#,
+        );
+        let dl = c.download.as_deref().expect("download");
+        assert_eq!(dl.path, "/dl");
+        // 下载配置没给 host 时回落主配置（官方 `requestURL2.Host` 的回落顺序）。
+        assert_eq!(dl.host.as_deref(), Some("example.com"));
+        assert_eq!(dl.peer.as_deref(), Some("1.2.3.4:8443"));
+        // 只认一层：内层再出现 downloadSettings 不再派生。
+        assert!(dl.download.is_none());
+    }
+
+    #[test]
+    fn download_settings_without_address_keeps_main_server() {
+        let c = xs(
+            r#"{"path":"/up","host":"example.com","downloadSettings":{"network":"xhttp","xhttpSettings":{"path":"/dl"}}}"#,
+        );
+        assert!(c.download.as_deref().unwrap().peer.is_none());
+    }
+
+    #[test]
+    fn non_xhttp_download_network_is_ignored() {
+        let c = xs(
+            r#"{"path":"/up","downloadSettings":{"network":"ws","xhttpSettings":{"path":"/dl"}}}"#,
+        );
+        assert!(c.download.is_none());
+    }
+}
