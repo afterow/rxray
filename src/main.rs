@@ -6218,6 +6218,15 @@ fn check_xhttp_download_settings(ss: &config::StreamSettings) -> Result<(), Stri
     let Some(xs) = ss.xhttp_settings.as_ref() else {
         return Ok(());
     };
+    // 官方 `SplitHTTPConfig.Build` 的校验顺序：先 `mode`，再 `stream-one + downloadSettings`。
+    let mode_check = xs.mode.clone().unwrap_or_default();
+    if !(mode_check.is_empty()
+        || matches!(mode_check.as_str(), "auto" | "packet-up" | "stream-up" | "stream-one"))
+    {
+        return Err(format!(
+            "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported mode: {mode_check}"
+        ));
+    }
     if xs.download_settings.is_none() {
         return Ok(());
     }
