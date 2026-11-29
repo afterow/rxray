@@ -220,6 +220,15 @@ pub struct RoutingRule {
     pub network: Vec<String>,
     #[serde(default, rename = "inboundTag", deserialize_with = "de_opt_string_list")]
     pub inbound_tag: Option<Vec<String>>,
+    /// 官方 `RawFieldRule.Source`：string list（批次 285 补齐，此前未建模导致 `no effective fields` 误报）。
+    #[serde(default, deserialize_with = "de_string_list")]
+    pub source: Vec<String>,
+    /// 官方 `RawFieldRule.User`：string list（按 email 匹配）。
+    #[serde(default, deserialize_with = "de_string_list")]
+    pub user: Vec<String>,
+    /// 官方 `RawFieldRule.Protocol`：string list（入站协议名匹配）。
+    #[serde(default, deserialize_with = "de_string_list")]
+    pub protocol: Vec<String>,
     /// 非字符串的 tag 由 `rules_build_error` 在解码前按官方 `invalid router rule` 报；
     /// 走到 serde 时一律当缺省（避免 Rust 侧文案泄漏）。
     #[serde(default, rename = "outboundTag", deserialize_with = "de_lenient_string")]
