@@ -507,10 +507,6 @@ impl MasqueServerSettings {
         if network != "masque" {
             return Err("not masque transport".to_string());
         }
-        let security = stream.and_then(|st| st.security.clone()).unwrap_or_default();
-        if security != "tls" {
-            return Err(r#"MASQUE requires "security": "tls""#.to_string());
-        }
         let mut users = Vec::new();
         let mut emails: Vec<String> = Vec::new();
         // 官方 `Build`：`clients` 非空时覆盖 `users`。
@@ -552,6 +548,11 @@ impl MasqueServerSettings {
             v4 |= prefix.is_v4();
             v6 |= !prefix.is_v4();
             prefixes.push(MasqueServerAddress { prefix, server });
+        }
+        // 官方顺序实测：`users`/`email` 与 `address` 都先于 `security: "tls"`（批次 282）。
+        let security = stream.and_then(|st| st.security.clone()).unwrap_or_default();
+        if security != "tls" {
+            return Err(r#"MASQUE requires "security": "tls""#.to_string());
         }
         // 官方 `newPathMatcher(config.Path)`：`url.ParseRequestURI` 后必须有 `/` 开头的 Path；
         // 模板变量已在 `infra/conf` 里换成 `*`（batch 77 起由 `normalize_path` 复刻）。

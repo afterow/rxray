@@ -663,14 +663,43 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                             "conf.SniffingConfig",
                             true,
                         ));
-                    } else if let Some(e) = field(v, "enabled").filter(|e| !is_null(e)) {
-                        if !matches!(e.kind, Kind::Leaf("bool")) {
-                            errs.push(type_err(
-                                e,
-                                &format!("Config.inbounds.{i}.sniffing.enabled"),
-                                "bool",
-                                true,
-                            ));
+                    } else {
+                        if let Some(e) = field(v, "enabled").filter(|e| !is_null(e)) {
+                            if !matches!(e.kind, Kind::Leaf("bool")) {
+                                errs.push(type_err(
+                                    e,
+                                    &format!("Config.inbounds.{i}.sniffing.enabled"),
+                                    "bool",
+                                    true,
+                                ));
+                            }
+                        }
+                        for k in ["destOverride", "domainsExcluded", "ipsExcluded"] {
+                            if let Some(f) = field(v, k).filter(|f| !is_null(f)) {
+                                let ok = matches!(&f.kind, Kind::Array(items)
+                                    if items.iter().all(|x| matches!(x.kind, Kind::Leaf("string"))));
+                                if !ok {
+                                    errs.push((
+                                        err_offset(f),
+                                        format!(
+                                            "infra/conf: unknown format of a string list: {}",
+                                            &raw[f.start..f.end]
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        for k in ["metadataOnly", "routeOnly"] {
+                            if let Some(f) = field(v, k).filter(|f| !is_null(f)) {
+                                if !matches!(f.kind, Kind::Leaf("bool")) {
+                                    errs.push(type_err(
+                                        f,
+                                        &format!("Config.inbounds.{i}.sniffing.{k}"),
+                                        "bool",
+                                        true,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -1277,6 +1306,18 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("uplinkCapacity", "uint32", "uint32"),
                 ("downlinkCapacity", "uint32", "uint32"),
             ],
+        ),
+        (
+            "hysteriaSettings",
+            &[
+                ("version", "int32", "int32"),
+                ("auth", "string", "string"),
+                ("udpIdleTimeout", "int64", "int64"),
+            ],
+        ),
+        (
+            "masqueSettings",
+            &[("warp", "conf.MasqueWarpConfig", "map")],
         ),
         (
             "sockopt",
