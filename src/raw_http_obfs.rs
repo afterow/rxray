@@ -234,6 +234,29 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> HttpObfsStream<S> {
+    /// 读够 `n` 字节并存进 `carry`（不消费）；返回 `false` 表示对端在补齐前关闭。
+    pub async fn fill_carry(&mut self, n: usize) -> io::Result<bool> {
+        use tokio::io::AsyncReadExt;
+        const MAX: usize = 4096;
+        if n > MAX {
+            return Ok(false);
+        }
+        while self.carry.len() < n {
+            let mut chunk = [0u8; 512];
+            let k = self.inner.read(&mut chunk).await?;
+            if k == 0 {
+                return Ok(false);
+            }
+            self.carry.extend_from_slice(&chunk[..k]);
+        }
+        Ok(true)
+    }
+
+    /// 已缓冲的字节（`fill_carry` 之后可安全读取）。
+    pub fn carry_ref(&self) -> &[u8] {
+        &self.carry
+    }
+
     /// 服务端直接写回一段字节（obfs 失败时的 400 响应）。
     pub async fn write_bytes(&mut self, data: &[u8]) -> io::Result<()> {
         use tokio::io::AsyncWriteExt;
