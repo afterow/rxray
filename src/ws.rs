@@ -226,23 +226,61 @@ pub async fn accept_httpupgrade_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
     Ok((stream, peer))
 }
 
+
+/// 官方 26.11.9 的浏览器指纹头模板（ws / httpupgrade / xhttp 共用，批次 266 抓包）。
+/// `mode` 是 `Sec-Fetch-Mode` 的值：ws 用 `websocket`、xhttp 用 `cors`。
+pub fn browser_fingerprint_headers(mode: &str, key: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("Accept", "*/*".to_string()),
+        ("Accept-Language", "en-US,en;q=0.9".to_string()),
+        ("Cache-Control", "no-cache".to_string()),
+        ("DNT", "1".to_string()),
+        ("Pragma", "no-cache".to_string()),
+        ("Sec-CH-UA", "\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\"".to_string()),
+        ("Sec-CH-UA-Mobile", "?0".to_string()),
+        ("Sec-CH-UA-Platform", "\"Windows\"".to_string()),
+        ("Sec-Fetch-Dest", "empty".to_string()),
+        ("Sec-Fetch-Mode", mode.to_string()),
+        ("Sec-Fetch-Site", "same-origin".to_string()),
+        ("Sec-WebSocket-Key", key.to_string()),
+        ("Sec-WebSocket-Version", "13".to_string()),
+    ]
+}
+
+/// 按 Go `http.Header` 的字典序写下这些头（Host 单独一行，不参与排序）。
+pub fn write_sorted_headers(buf: &mut String, headers: &[(&'static str, String)], overrides: &std::collections::BTreeMap<String, String>) {
+    let mut map: std::collections::BTreeMap<String, String> = headers
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    for (k, v) in overrides {
+        map.insert(k.clone(), v.clone());
+    }
+    for (k, v) in map {
+        buf.push_str(&format!("{k}: {v}\r\n"));
+    }
+}
+
 /// Perform the client-side Upgrade on an already-established (possibly TLS) stream.
 pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     cfg: &WsConfig,
 ) -> io::Result<WsStream<S>> {
     let key = rand_key();
-    let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
+    let mut overrides: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (k, v) in &cfg.headers {
+        overrides.insert(k.clone(), v.clone());
+    }
+    let host = overrides
+        .remove("Host")
+        .or_else(|| cfg.host.clone())
+        .unwrap_or_else(|| "localhost".to_string());
+    overrides.insert("Connection".into(), "Upgrade".into());
+    overrides.insert("Upgrade".into(), "websocket".into());
     let mut req = String::new();
     req.push_str(&format!("GET {} HTTP/1.1\r\n", cfg.path_or_default()));
     req.push_str(&format!("Host: {host}\r\n"));
-    req.push_str("Upgrade: websocket\r\n");
-    req.push_str("Connection: Upgrade\r\n");
-    req.push_str(&format!("Sec-WebSocket-Key: {key}\r\n"));
-    req.push_str("Sec-WebSocket-Version: 13\r\n");
-    for (k, v) in &cfg.headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
+    write_sorted_headers(&mut req, &browser_fingerprint_headers("websocket", &key), &overrides);
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;

@@ -820,6 +820,14 @@ impl AsyncWrite for XhttpStream {
 }
 
 
+fn rand_u32() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0)
+}
+
 fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str)]) -> String {
     let host = cfg.host.clone().unwrap_or_else(|| "localhost".to_string());
     let mut head = format!("{method} {}", t.path);
@@ -828,7 +836,23 @@ fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str
         head.push_str(&t.query_string());
     }
     head.push_str(" HTTP/1.1\r\n");
-    head.push_str(&format!("Host: {host}\r\nUser-Agent: rxray\r\nAccept: */*\r\n"));
+    // 官方 26.11.9 的 xhttp 请求头是一套浏览器指纹（与 ws 同源），批次 266 抓包。
+    let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
+    head.push_str(&format!("Host: {host}\r\nUser-Agent: {ua}\r\n"));
+    for (k, v) in crate::ws::browser_fingerprint_headers("cors", "") {
+        if k.starts_with("Sec-WebSocket") {
+            continue;
+        }
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("Priority: u=1, i\r\n");
+    let pad = 100 + (rand_u32() % 901) as usize;
+    let referer_path = format!("{}{}", t.path, if t.query.is_empty() { String::new() } else { format!("?{}", t.query_string()) });
+    head.push_str(&format!(
+        "Referer: http://{host}{referer_path}?x_padding={}\r\n",
+        "X".repeat(pad)
+    ));
+    head.push_str("Accept-Encoding: gzip\r\n");
     for (k, v) in &cfg.extra_headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -836,6 +860,10 @@ fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     for (k, v) in &t.headers {
+        // Referer 统一由上面的 `x_padding` 模板产出（官方只用 http:// 一种写法）。
+        if k.eq_ignore_ascii_case("referer") {
+            continue;
+        }
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     if let Some(cookie) = t.cookie_header() {
