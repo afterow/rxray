@@ -1087,8 +1087,10 @@ pub fn dns_server_error(raw: &str) -> Option<(usize, String)> {
                     let ok = match f.key.as_str() {
                         "address" => string_like(&f.value),
                         "port" => port_number_like(&f.value, raw),
-                        "domains" | "expectIPs" => string_list_like(&f.value),
-                        "skipFallback" => matches!(f.value.kind, Kind::Leaf("bool")),
+                        "domains" | "expectIPs" | "expectedIPs" => string_list_like(&f.value),
+                        "skipFallback" | "disableCache" | "finalQuery" => {
+                            matches!(f.value.kind, Kind::Leaf("bool") | Kind::Leaf("null"))
+                        }
                         "clientIP" | "queryStrategy" | "tag" => string_like(&f.value),
                         _ => true,
                     };
@@ -2308,7 +2310,7 @@ RawFieldRule.attrs of type map[string]string",
             }
         }
         for f in fields {
-            if (f.key == "outboundTag" || f.key == "balancerTag")
+            if (f.key == "outboundTag" || f.key == "balancerTag" || f.key == "ruleTag")
                 && !is_null(&f.value)
                 && !matches!(f.value.kind, Kind::Leaf("string"))
             {
@@ -2341,7 +2343,10 @@ infra/conf: invalid field rule > {m}"
             }
         }
         for f in fields {
-            if matches!(f.key.as_str(), "domain" | "ip" | "network" | "inboundTag")
+            if matches!(
+                f.key.as_str(),
+                "domain" | "ip" | "network" | "inboundTag" | "source" | "user" | "protocol"
+            )
                 && !is_null(&f.value)
             {
                 let ok = match &f.value.kind {
