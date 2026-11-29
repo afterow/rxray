@@ -983,6 +983,12 @@ pub struct User {
 pub struct StreamSettings {
     pub network: Option<String>,
     pub security: Option<String>,
+    /// 官方 `internet.StreamConfig.Address/Port`：只有 `downloadSettings` 这类
+    /// 「独立下载方向」场景会用到，用来指定下载流自己的对端地址。
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
     /// 官方 `internet.StreamConfig.QuicParams`：masque（h3）等 QUIC 传输的参数。
     /// 与 `finalmask.quicParams` 是两个不同的位置，官方 masque dialer 读的是这里。
     #[serde(default, rename = "quicParams")]
