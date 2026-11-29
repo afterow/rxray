@@ -1170,11 +1170,29 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
         ),
         (
             "wsSettings",
-            &[("path", "string", "string"), ("headers", "map[string]string", "mapstr")],
+            &[
+                ("path", "string", "string"),
+                ("host", "string", "string"),
+                ("headers", "map[string]string", "mapstr"),
+            ],
+        ),
+        (
+            "httpupgradeSettings",
+            &[
+                ("path", "string", "string"),
+                ("host", "string", "string"),
+                ("headers", "map[string]string", "mapstr"),
+            ],
         ),
         (
             "grpcSettings",
-            &[("serviceName", "string", "string"), ("multiMode", "bool", "bool")],
+            &[
+                ("serviceName", "string", "string"),
+                ("multiMode", "bool", "bool"),
+                ("permit_without_stream", "bool", "bool"),
+                ("user_agent", "string", "string"),
+                ("initial_windows_size", "int32", "int32"),
+            ],
         ),
         ("tcpSettings", &[("acceptProxyProtocol", "bool", "bool")]),
         (
@@ -1252,7 +1270,13 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
         ),
         (
             "kcpSettings",
-            &[("mtu", "uint32", "uint32"), ("tti", "uint32", "uint32")],
+            &[
+                ("mtu", "uint32", "uint32"),
+                ("tti", "uint32", "uint32"),
+                ("seed", "string", "string"),
+                ("uplinkCapacity", "uint32", "uint32"),
+                ("downlinkCapacity", "uint32", "uint32"),
+            ],
         ),
         (
             "sockopt",
@@ -1261,6 +1285,15 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("tcpMptcp", "bool", "bool"),
                 ("domainStrategy", "string", "string"),
                 ("dialerProxy", "string", "string"),
+                ("interface", "string", "string"),
+                ("tcpCongestion", "string", "string"),
+                ("tproxy", "string", "string"),
+                ("v6only", "bool", "bool"),
+                ("trustedXForwardedFor", "[]string", "array"),
+                ("tcpKeepAliveIdle", "int32", "int32"),
+                ("tcpUserTimeout", "int32", "int32"),
+                ("tcpWindowClamp", "int32", "int32"),
+                ("customSockopt", "[]*conf.CustomSockoptConfig", "array"),
             ],
         ),
     ];
@@ -1505,6 +1538,31 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 ));
                             }
                         }
+                    }
+                }
+            }
+            // `sockopt.happyEyeballs` 是匿名结构体，Go 的错误文案直接把 struct 打印在
+            // `Go value of type` 后、且不带 `Go struct field `；`at line/char` 是 char 1。
+            if let Some(obj) = ss_fields.iter().find(|f| f.key == "sockopt") {
+                if let Kind::Object(sf) = &obj.value.kind {
+                    if let Some(he) = sf
+                        .iter()
+                        .find(|f| f.key == "happyEyeballs")
+                        .filter(|f| !is_null(&f.value))
+                        .filter(|f| !matches!(f.value.kind, Kind::Object(_)))
+                    {
+                        let ch = if matches!(he.value.kind, Kind::Array(_)) {
+                            1
+                        } else {
+                            raw[he.value.start..he.value.end].len()
+                        };
+                        errs.push((
+                            ch,
+                            format!(
+                                "json: cannot unmarshal {} into Go value of type struct {{ PrioritizeIPv6 bool \"json:\\\"prioritizeIPv6\\\"\"; TryDelayMs uint64 \"json:\\\"tryDelayMs\\\"\"; Interleave uint32 \"json:\\\"interleave\\\"\"; MaxConcurrentTry uint32 \"json:\\\"maxConcurrentTry\\\"\" }}",
+                                kind_name(&he.value.kind)
+                            ),
+                        ));
                     }
                 }
             }

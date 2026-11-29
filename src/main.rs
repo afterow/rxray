@@ -1756,6 +1756,12 @@ infra/conf: failed to build outbound handler for protocol {} > ",
 infra/conf: failed to build stream settings for outbound detour > {e}"
             ));
         }
+        if let Err(e) = check_kcp_build(ss) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > {e}"
+            ));
+        }
         if let Err(e) = check_masque_warp(ss) {
             return Err(format!(
                 "infra/conf: failed to build outbound config with tag {tag} > \
@@ -2337,6 +2343,12 @@ infra/conf: unable to listen on domain address: {listen}"
         // `failed to build inbound config with tag`（批次 271 实测）。
         if let Some(iss) = i.stream_settings.as_ref() {
             if let Err(e) = check_xhttp_download_settings(iss) {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {} > {e}",
+                    i.tag.clone().unwrap_or_default()
+                ));
+            }
+            if let Err(e) = check_kcp_build(iss) {
                 return Err(format!(
                     "infra/conf: failed to build inbound config with tag {} > {e}",
                     i.tag.clone().unwrap_or_default()
@@ -5476,6 +5488,9 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         if matches!(net, "xhttp" | "splithttp") {
             check_xhttp_download_settings(ss)?;
         }
+        if net == "kcp" {
+            check_kcp_build(ss)?;
+        }
     }
 
     let rs = ss.reality_settings.as_ref();
@@ -6212,6 +6227,41 @@ fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), String> {
             }
             v6 = true;
         }
+    }
+    Ok(())
+}
+
+/// 官方 `kcp.Config.Build` 的四条校验（顺序：mtu → tti → cwnd → window）。
+fn check_kcp_build(ss: &config::StreamSettings) -> Result<(), String> {
+    let Some(k) = ss.kcp_settings.as_ref() else {
+        return Ok(());
+    };
+    let mtu = k.mtu.unwrap_or(1350);
+    if mtu < 21 {
+        return Err(
+            "infra/conf: Failed to build mKCP config. > infra/conf: MTU must be at least 21"
+                .to_string(),
+        );
+    }
+    let tti = k.tti.unwrap_or(50);
+    if !(10..=1000).contains(&tti) {
+        return Err(
+            "infra/conf: Failed to build mKCP config. > infra/conf: TTI must be between 10 and 1000"
+                .to_string(),
+        );
+    }
+    let cwnd = k.cwnd_multiplier.unwrap_or(1);
+    if cwnd < 1 {
+        return Err(
+            "infra/conf: Failed to build mKCP config. > infra/conf: CwndMultiplier must be at least 1"
+                .to_string(),
+        );
+    }
+    let window = k.max_sending_window.unwrap_or(2 * 1024 * 1024);
+    if window / mtu == 0 {
+        return Err(format!(
+            "infra/conf: Failed to build mKCP config. > infra/conf: MaxSendingWindow must be at least {mtu}"
+        ));
     }
     Ok(())
 }
