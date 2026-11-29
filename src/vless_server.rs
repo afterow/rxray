@@ -457,7 +457,12 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let port = req.port;
         stream.write_all(&[0u8, 0u8]).await?;
         if let Some((router, tag)) = udp.as_ref() {
-            match crate::trojan_server::udp_route(Some(router.as_ref()), &host, port, tag) {
+            let udp_meta = crate::route::RouteMeta {
+                source: peer.map(|p| p.ip()),
+                user: if req.email.is_empty() { None } else { Some(req.email.clone()) },
+                protocol: None,
+            };
+            match crate::trojan_server::udp_route_with(Some(router.as_ref()), &host, port, tag, &udp_meta) {
                 crate::trojan_server::UdpVerdict::Drop(out) if out == "block" => {
                     stream.flush().await?;
                     return Ok(());

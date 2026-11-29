@@ -111,7 +111,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     use std::collections::HashMap;
-    let stream = crate::stats::meter(stream, email, level);
+    let stream = crate::stats::meter(stream, email.clone(), level);
     let (mut rd, wr) = tokio::io::split(stream);
     let wr = Arc::new(tokio::sync::Mutex::new(wr));
     let mut sessions: HashMap<(String, u16), tokio::sync::mpsc::UnboundedSender<Vec<u8>>> =
@@ -128,7 +128,12 @@ where
         };
         // 官方 trojan 入站 UDP 走 `udp.NewDispatcher` 全量路由；这里至少让 `routing`
         // 的 block / direct 判定生效（proxy 转发在服务端路径未接线，见 KNOWN-DIFF #15）。
-        let verdict = udp_route(router.as_deref(), &host, port, inbound_tag);
+        let meta = crate::route::RouteMeta {
+            source: peer.map(|p| p.ip()),
+            user: if email.is_empty() { None } else { Some(email.clone()) },
+            protocol: None,
+        };
+        let verdict = udp_route_with(router.as_deref(), &host, port, inbound_tag, &meta);
         if let UdpVerdict::Drop(tag) = verdict {
             let key = (host.clone(), port);
             if proxy_warned.insert(key) {
@@ -286,8 +291,14 @@ impl UdpRouter {
         }
     }
 
-    fn decide(&self, host: &str, port: u16, inbound_tag: &str) -> UdpVerdict {
-        match self.router.route(host, port, "udp", inbound_tag) {
+    fn decide(
+        &self,
+        host: &str,
+        port: u16,
+        inbound_tag: &str,
+        meta: &crate::route::RouteMeta,
+    ) -> UdpVerdict {
+        match self.router.route_with(host, port, "udp", inbound_tag, meta) {
             crate::route::Action::Direct => UdpVerdict::Direct,
             crate::route::Action::Block => UdpVerdict::Drop("block".into()),
             crate::route::Action::Proxy(tag) => self.by_tag(&tag),
@@ -330,8 +341,20 @@ pub(crate) fn udp_route(
     port: u16,
     inbound_tag: &str,
 ) -> UdpVerdict {
+    udp_route_with(router, host, port, inbound_tag, &crate::route::RouteMeta::default())
+}
+
+/// 带连接元信息的版本：官方 UDP 分发同样能拿到 `routing.Context` 的
+/// `GetSourceIPs`/`GetUser`（trojan/vless 的 UDP 会话有 peer 与 email，批次 287）。
+pub(crate) fn udp_route_with(
+    router: Option<&UdpRouter>,
+    host: &str,
+    port: u16,
+    inbound_tag: &str,
+    meta: &crate::route::RouteMeta,
+) -> UdpVerdict {
     match router {
-        Some(r) => r.decide(host, port, inbound_tag),
+        Some(r) => r.decide(host, port, inbound_tag, meta),
         None => UdpVerdict::Direct,
     }
 }
@@ -362,6 +385,31 @@ mod route_tests {
         // freedom 出站（缺省 tag=direct）仍可直连
         assert!(matches!(udp_route(Some(&u), "ok.example", 53, "trojan-in"), UdpVerdict::Direct));
     }
+    #[test]
+    fn udp_route_meta_user_and_source() {
+        let c = cfg(r#"{
+            "inbounds":[{"protocol":"trojan","port":24444,"tag":"trojan-in","settings":{"clients":[{"password":"sekret","email":"a@b"}]}}],
+            "outbounds":[{"protocol":"freedom","tag":"direct"}],
+            "routing":{"rules":[{"type":"field","user":["a@b"],"outboundTag":"blocked"}]}
+        }"#);
+        let r = crate::route::Router::from_config(&c).unwrap();
+        let u = UdpRouter { router: r, direct_tags: vec!["direct".into()], proxies: Vec::new() };
+        let meta = crate::route::RouteMeta {
+            source: Some("127.0.0.1".parse().unwrap()),
+            user: Some("a@b".to_string()),
+            protocol: None,
+        };
+        assert!(matches!(
+            udp_route_with(Some(&u), "1.1.1.1", 53, "trojan-in", &meta),
+            UdpVerdict::Drop(t) if t == "blocked"
+        ));
+        let other = crate::route::RouteMeta { user: Some("x@y".into()), ..Default::default() };
+        assert!(matches!(
+            udp_route_with(Some(&u), "1.1.1.1", 53, "trojan-in", &other),
+            UdpVerdict::Direct
+        ));
+    }
+
     fn proxy(tag: &str) -> std::sync::Arc<crate::ProxyOut> {
         std::sync::Arc::new(crate::ProxyOut {
             tag: tag.to_string(),
