@@ -1154,6 +1154,13 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
             "tlsSettings",
             &[
                 ("serverName", "string", "string"),
+                ("minVersion", "string", "string"),
+                ("maxVersion", "string", "string"),
+                ("cipherSuites", "string", "string"),
+                ("curvePreferences", "[]string", "list"),
+                ("rejectUnknownSni", "bool", "bool"),
+                ("pinnedPeerCertSha256", "string", "string"),
+                ("verifyPeerCertByName", "string", "string"),
                 ("alpn", "[]string", "list"),
                 ("allowInsecure", "bool", "bool"),
                 ("fingerprint", "string", "string"),
