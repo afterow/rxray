@@ -4871,7 +4871,7 @@ mod client_tests {
 /// wrappers (ws/grpc/xhttp) plug in through the same `serve` entry point later.
 /// Trojan inbound: TLS (configured certificate) or plain TCP, then the
 /// `<hex sha224(password)>\r\n` header from `src/trojan_server.rs`.
-async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<(), String> {
+async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sync::Arc<Ctx>) -> Result<(), String> {
     // trojan 入站 UDP 的目标判定复用 `routing`（block/direct 生效）；proxy 分支未接线。
     let proxies = build_proxies(cfg)?;
     let router = route::Router::from_config(&cfg).map(|r| {
@@ -5027,6 +5027,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
         let params = params.clone();
         let router = router.clone();
         let served_tag = served_tag.clone();
+        let ctx_conn = ctx.clone();
         tokio::spawn(async move {
             let addrs = tls13_server::MaskAddrs {
                 local: socket.local_addr().ok(),
@@ -5052,10 +5053,10 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound) -> Result<()
             let Some(stream) = stream else { return };
             let res = match stream {
                 SocketOrTls::Raw(s) => {
-                    trojan_server::serve(s, &passwords, Some(peer), router.clone(), &served_tag).await
+                    trojan_server::serve(s, &passwords, Some(peer), router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone()))).await
                 }
                 SocketOrTls::Tls(s) => {
-                    trojan_server::serve(*s, &passwords, Some(peer), router.clone(), &served_tag).await
+                    trojan_server::serve(*s, &passwords, Some(peer), router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone()))).await
                 }
             };
             if let Err(e) = res {
@@ -5473,7 +5474,7 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
     // `finalrule` policy is installed in `run()` for every server-style config
     // (including pure shadowsocks / dokodemo), so it is already in place here.
     if let Some(inbound) = cfg.trojan_inbound() {
-        return run_trojan_server(cfg, inbound).await;
+        return run_trojan_server(cfg, inbound, ctx).await;
     }
     let (inbound, kind) = if let Some(i) = cfg.vmess_inbound() {
         (i, ProxyKind::Vmess)
