@@ -2909,7 +2909,8 @@ infra/conf: empty selector list"
                 || !rule.source.is_empty()
                 || !rule.user.is_empty()
                 || !rule.protocol.is_empty()
-                || rule.inbound_tag.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+                || rule.inbound_tag.as_ref().map(|v| !v.is_empty()).unwrap_or(false)
+                || !rule.attrs.is_empty();
             if !has_field {
                 return Err(
                     "CREATE_RAW:main: failed to create server > app/router: this rule has no effective fields"
