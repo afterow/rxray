@@ -363,6 +363,35 @@ mod tests {
     }
 
     #[test]
+    fn bad_request_date_uses_local_time_like_go() {
+        // 官方 `time.Now().Format(http.TimeFormat)`：本地时区的年月日时分秒，但字面写 GMT。
+        // 所以这里的星期/日期必须与 `localtime` 的 `tm` 一致，而不是 UTC 日期。
+        let resp = String::from_utf8(bad_request_response()).unwrap();
+        let line = resp
+            .lines()
+            .find(|l| l.starts_with("Date: "))
+            .expect("Date line");
+        let value = line.trim_start_matches("Date: ").trim_end_matches('\r');
+        assert!(value.ends_with(" GMT"), "{value}");
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&now, &mut tm);
+            let wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][tm.tm_wday as usize];
+            let mon = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ][tm.tm_mon as usize];
+            let expect_head = format!("{wd}, {:02} {mon} {} ", tm.tm_mday, tm.tm_year + 1900);
+            assert!(value.starts_with(&expect_head), "{value} vs {expect_head}");
+        }
+        // 其余头顺序与内容固定。
+        assert!(resp.starts_with(
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nCache-Control: private\r\nContent-Length: 0\r\nDate: "
+        ));
+        assert!(resp.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
     fn request_without_host() {
         let req = serde_json::json!({"method": "PUT", "path": ["/p"], "headers": {"X-A": ["v"]}});
         assert_eq!(
