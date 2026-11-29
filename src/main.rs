@@ -1744,6 +1744,16 @@ infra/conf: failed to build outbound handler for protocol {} > ",
             format!("{head}infra/conf: {e}")
         }
     };
+    // 官方 XHTTP 的 `downloadSettings` 校验发生在 stream settings 层，早于协议 handler，
+    // 错误链里因此是 `failed to build stream settings for outbound detour`（批次 270）。
+    if let Some(ss) = o.stream_settings.as_ref() {
+        if let Err(e) = check_xhttp_download_settings(ss) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > {e}"
+            ));
+        }
+    }
     match o.protocol.as_str() {
         "shadowsocks" => {
             let servers = out_servers(&st);
@@ -5436,6 +5446,9 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         ) {
             return Err(format!("transport {net} not implemented"));
         }
+        if matches!(net, "xhttp" | "splithttp") {
+            check_xhttp_download_settings(ss)?;
+        }
     }
 
     let rs = ss.reality_settings.as_ref();
@@ -6002,6 +6015,31 @@ transport/internet: failed to listen on address: {addr} > {inner}",
     }
 }
 
+/// 官方 `SplitHTTPConfig.Build` 的第一条校验：`stream-one` 下不允许 `downloadSettings`。
+fn check_xhttp_download_settings(ss: &config::StreamSettings) -> Result<(), String> {
+    let Some(xs) = ss.xhttp_settings.as_ref() else {
+        return Ok(());
+    };
+    if xs.download_settings.is_none() {
+        return Ok(());
+    }
+    let mode = xs.mode.clone().unwrap_or_default();
+    let security = ss.security.clone().unwrap_or_default();
+    // `auto`（或空）在 REALITY 上取 stream-one，其余取 packet-up（与客户端分派同口径）。
+    let resolved = if mode.is_empty() || mode == "auto" {
+        if security == "reality" { "stream-one".to_string() } else { "packet-up".to_string() }
+    } else {
+        mode
+    };
+    if resolved == "stream-one" {
+        return Err(
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Can not use \"downloadSettings\" in \"stream-one\" mode."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
     let d = config::XhttpSettings::default();
     let outer = s.unwrap_or(&d);
@@ -6470,6 +6508,10 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     // 官方把 `splithttp` 当 `xhttp` 的别名（批次 268 实测），归一再往下分派。
     let network = if network == "splithttp" { "xhttp".to_string() } else { network };
+    if network == "xhttp" {
+        check_xhttp_download_settings(ss)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
     // hysteria2 传输：QUIC 自带 TLS，外层不再套 TCP/TLS；拿到的是官方 `interConn` 语义的裸流
     // （首块写入前由 `HystStream` 拼 `0x401`）。
     if network == "hysteria" {
