@@ -3055,6 +3055,10 @@ async fn main() {
                     std::process::exit(23);
                 }
             };
+            // 官方 `run` 在读取配置之前就打版本横幅与 `Reading config`（与 `-test` 同序），
+            // 所以配置期的失败（含 CREATE_ANY 类「依赖未解析」）也带着这两行（批次 295）。
+            println!("{}", version_statement());
+            print_serial_log(&path);
             let cfg = match load_checked(&path) {
                 Ok(c) => c,
                 Err(e) => {
@@ -3066,8 +3070,6 @@ async fn main() {
             set_log_level(log_level_from(
                 cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
             ));
-            println!("{}", version_statement());
-            print_serial_log(&path);
             flush_create_phase_warnings();
             flush_pending_warnings();
             // 官方在入站 handler 构建阶段（`Xray started` 之前）就校验 masquerade，
