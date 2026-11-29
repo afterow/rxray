@@ -525,6 +525,24 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         return crate::mux::serve(stream, udp).await;
     }
 
+    // 官方 vless 入站 TCP 同样把 `routing.Context`（source/user/protocol）交给规则；
+    // 这里先做 `block` 判定（转发到非 freedom 出站仍未接线，见 KNOWN-DIFF 批次 289 段）。
+    if let Some((r, tag)) = udp.as_ref() {
+        let meta = crate::route::RouteMeta {
+            source: peer.map(|p| p.ip()),
+            user: if req.email.is_empty() { None } else { Some(req.email.clone()) },
+            protocol: None,
+        };
+        if matches!(
+            r.router.route_with(&req.target, req.port, "tcp", tag, &meta),
+            crate::route::Action::Block
+        ) {
+            stream.write_all(&[0u8, 0u8]).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+    }
+
     let addr: SocketAddr = format!("{}:{}", req.target, req.port)
         .parse()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vless: bad target: {e}")))?;
