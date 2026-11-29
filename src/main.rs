@@ -5070,6 +5070,9 @@ async fn dispatch_stream<C>(
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    // `source`（客户端地址）在官方 `routing.Context` 里始终存在；`protocol` 只有嗅探
+    // 命中后才有值（官方 sniffer 在 `DispatchLink` 前写 context）。
+    let mut meta = crate::route::RouteMeta { source: conn_ips.1, ..Default::default() };
     // 官方 `app/dispatcher` 的 sniffer：TCP 连接在分发前先 Peek 首包嗅探目标域名，
     // 再按 `destOverride` 决定是否覆盖路由用的目标。这里把已经读掉的字节用
     // `sniff::Prefixed` 补回去，后续读写与原连接等价。
@@ -5078,13 +5081,16 @@ async fn dispatch_stream<C>(
             let peeked = sniff::peek(&mut client, 4096, std::time::Duration::from_millis(300)).await;
             let hit = sniff::detect(&peeked, &sn)
                 .filter(|d| !sniff::excluded(d, &req.host, &sn));
+            meta.protocol = hit.as_ref().map(|d| d.protocol.as_str().to_string());
             let original = req.host.clone();
             match hit {
                 Some(d) if sn.route_only => {
                     // 只改路由：拨号目标仍是客户端原始请求的那个。
                     let mut route_req = req.clone();
                     route_req.host = d.domain;
-                    let target = ctx.resolve(&mut route_req, &inbound_tag, "tcp").await;
+                    let target = ctx
+                        .resolve_meta(&mut route_req, &inbound_tag, "tcp", &meta)
+                        .await;
                     let client = sniff::Prefixed::new(client, peeked);
                     return dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips)
                         .await;
@@ -5096,12 +5102,12 @@ async fn dispatch_stream<C>(
                     let _ = original;
                 }
             }
-            let target = ctx.resolve(&mut req, &inbound_tag, "tcp").await;
+            let target = ctx.resolve_meta(&mut req, &inbound_tag, "tcp", &meta).await;
             let client = sniff::Prefixed::new(client, peeked);
             return dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips).await;
         }
     }
-    let target = ctx.resolve(&mut req, &inbound_tag, "tcp").await;
+    let target = ctx.resolve_meta(&mut req, &inbound_tag, "tcp", &meta).await;
     dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips).await
 }
 
@@ -8109,11 +8115,13 @@ async fn target_of_misc(
     m: &MiscOutbound,
     req: &mut socks::Request,
     network: &str,
+    meta: &crate::route::RouteMeta,
     depth: u8,
 ) -> Target {
     match m {
+        // loopback 重新进路由时官方保留同一个 `routing.Context`（source/user/protocol 不变）。
         MiscOutbound::Loopback { inbound } if depth < 8 => {
-            ctx.resolve_inner(req, inbound, network, depth + 1).await
+            ctx.resolve_inner(req, inbound, network, meta, depth + 1).await
         }
         MiscOutbound::Loopback { .. } => Target::Block,
         // tag 要一路带到拨号点：官方 `sendThrough` 是**每个出站**一份
@@ -8198,7 +8206,18 @@ impl Ctx {
 
     /// Routing + domainStrategy, exactly as the SOCKS loop used to do inline.
     async fn resolve(&self, req: &mut socks::Request, inbound_tag: &str, network: &str) -> Target {
-        self.resolve_inner(req, inbound_tag, network, 0).await
+        self.resolve_meta(req, inbound_tag, network, &crate::route::RouteMeta::default())
+            .await
+    }
+
+    async fn resolve_meta(
+        &self,
+        req: &mut socks::Request,
+        inbound_tag: &str,
+        network: &str,
+        meta: &crate::route::RouteMeta,
+    ) -> Target {
+        self.resolve_inner(req, inbound_tag, network, meta, 0).await
     }
 
     fn resolve_inner<'a>(
@@ -8206,6 +8225,7 @@ impl Ctx {
         req: &'a mut socks::Request,
         inbound_tag: &'a str,
         network: &'a str,
+        meta: &'a crate::route::RouteMeta,
         depth: u8,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Target> + Send + 'a>> {
         Box::pin(async move {
@@ -8213,7 +8233,7 @@ impl Ctx {
             // No `routing` section: xray sends everything to the first outbound.
             if let Some(tag) = self.first_outbound.as_deref() {
                 if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == tag) {
-                    return target_of_misc(self, t, m, req, network, depth).await;
+                    return target_of_misc(self, t, m, req, network, meta, depth).await;
                 }
                 if let Some(p) = self.proxies.iter().find(|p| p.tag == tag) {
                     return Target::Proxy(p.clone());
@@ -8225,7 +8245,7 @@ impl Ctx {
                 }
             }
             if let Some((t, m)) = self.misc.first() {
-                return target_of_misc(self, t, m, req, network, depth).await;
+                return target_of_misc(self, t, m, req, network, meta, depth).await;
             }
             return match self.proxies.first() {
                 Some(p) => Target::Proxy(p.clone()),
@@ -8235,12 +8255,12 @@ impl Ctx {
                 }
             };
         };
-        let mut action = r.route(&req.host, req.port, network, inbound_tag);
+        let mut action = r.route_with(&req.host, req.port, network, inbound_tag, meta);
         let unmatched = matches!(&action, route::Action::Proxy(t) if t == &self.default_tag);
         if unmatched && self.domain_strategy != "AsIs" && req.host.parse::<std::net::IpAddr>().is_err() {
             if let Some(ips) = self.resolver.lookup(&req.host).await {
                 if let Some(ip) = ips.first() {
-                    let by_ip = r.route(&ip.to_string(), req.port, network, inbound_tag);
+                    let by_ip = r.route_with(&ip.to_string(), req.port, network, inbound_tag, meta);
                     if !matches!(&by_ip, route::Action::Proxy(t) if t == &self.default_tag) {
                         if matches!(by_ip, route::Action::Direct) {
                             req.host = ip.to_string();
@@ -8288,7 +8308,7 @@ impl Ctx {
             }
             route::Action::Proxy(tag) => {
                 if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == &tag) {
-                    return target_of_misc(self, t, m, req, network, depth).await;
+                    return target_of_misc(self, t, m, req, network, meta, depth).await;
                 }
                 if self.freedom_tags.iter().any(|t| t == &tag) {
                     let (h, p) = (req.host.clone(), req.port);
@@ -8382,6 +8402,8 @@ impl Ctx {
                 return;
             }
             let network = if req.cmd == 3 { "udp" } else { "tcp" };
+            // 与 `dispatch_stream` 相同：source 恒有、protocol 仅嗅探命中后可用（批次 286）。
+            let mut meta = crate::route::RouteMeta { source: source_ip, ..Default::default() };
             // 官方 sniffer：socks/http/dokodemo 也是「先 Peek 首包再分发」。
             // socks 与 http 隧道模式必须先回握手响应——客户端收到响应才会发 TLS/HTTP 首包，
             // 所以嗅探要排在回复之后；dokodemo / plain-http 没有握手层，直接 Peek。
@@ -8395,12 +8417,15 @@ impl Ctx {
                         sniff::peek(&mut client, 4096, std::time::Duration::from_millis(300)).await;
                     let hit = sniff::detect(&peeked, &sn)
                         .filter(|d| !sniff::excluded(d, &req.host, &sn));
+                    meta.protocol = hit.as_ref().map(|d| d.protocol.as_str().to_string());
                     if let Some(d) = hit {
                         if sn.route_only {
                             // 只改路由：拨号目标仍是客户端原始请求。
                             let mut probe = req.clone();
                             probe.host = d.domain;
-                            let target = ctx.resolve(&mut probe, &inbound_tag, "tcp").await;
+                            let target = ctx
+                                .resolve_meta(&mut probe, &inbound_tag, "tcp", &meta)
+                                .await;
                             let client = sniff::Prefixed::new(client, peeked);
                             dispatch_stream_resolved(
                                 ctx,
@@ -8415,7 +8440,7 @@ impl Ctx {
                         }
                         req.host = d.domain;
                     }
-                    let target = ctx.resolve(&mut req, &inbound_tag, "tcp").await;
+                    let target = ctx.resolve_meta(&mut req, &inbound_tag, "tcp", &meta).await;
                     let client = sniff::Prefixed::new(client, peeked);
                     dispatch_stream_resolved(
                         ctx,
@@ -8440,7 +8465,7 @@ impl Ctx {
                 let _ = write_conn_reply(&mut client, reply).await;
             }
             let reply = Reply::Silent;
-            let target = ctx.resolve(&mut req, &inbound_tag, network).await;
+            let target = ctx.resolve_meta(&mut req, &inbound_tag, network, &meta).await;
             let res = match target {
                 Target::Block => {
                     if udp {

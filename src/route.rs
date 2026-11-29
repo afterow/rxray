@@ -73,7 +73,22 @@ struct Rule {
     ports: Vec<(u16, u16)>,
     network: Vec<String>,
     inbound_tags: Vec<String>,
+    /// 官方 `Rule.Source`：客户端源地址 CIDR（批次 286）。
+    sources: Vec<(std::net::IpAddr, u8)>,
+    /// 官方 `Rule.User`：精确字符串或 `regexp:<re>` 前缀的正则。
+    users: Vec<String>,
+    user_res: Vec<regex::Regex>,
+    /// 官方 `Rule.Protocol`：**前缀**匹配嗅探协议（`http`/`tls`/`quic`）。
+    protocols: Vec<String>,
     outbound: String,
+}
+
+/// 一次路由决策可用的连接元信息（官方 `routing.Context` 的 `GetSourceIPs`/`GetUser`/`GetProtocol`）。
+#[derive(Default, Clone, Debug)]
+pub struct RouteMeta {
+    pub source: Option<std::net::IpAddr>,
+    pub user: Option<String>,
+    pub protocol: Option<String>,
 }
 
 pub struct Router {
@@ -118,6 +133,20 @@ impl Router {
                     ports: r.port.as_deref().map(parse_ports).unwrap_or_default(),
                     network: r.network.clone(),
                     inbound_tags: r.inbound_tag.clone().unwrap_or_default(),
+                    sources: r.source.iter().filter_map(|s| parse_cidr(s)).collect(),
+                    users: r
+                        .user
+                        .iter()
+                        .filter(|u| !u.is_empty() && !u.starts_with("regexp:"))
+                        .cloned()
+                        .collect(),
+                    user_res: r
+                        .user
+                        .iter()
+                        .filter_map(|u| u.strip_prefix("regexp:"))
+                        .filter_map(|re| regex::Regex::new(re).ok())
+                        .collect(),
+                    protocols: r.protocol.clone(),
                     outbound,
                 })
             })
@@ -140,6 +169,19 @@ impl Router {
 
     /// First matching rule wins, exactly like xray's rule list.
     pub fn route(&self, host: &str, port: u16, network: &str, inbound_tag: &str) -> Action {
+        self.route_with(host, port, network, inbound_tag, &RouteMeta::default())
+    }
+
+    /// 带连接元信息的路由：`source`/`user`/`protocol` 三个字段只在这里匹配
+    /// （官方 `app/router` 的 `IPMatcher(Source)`、`UserMatcher`、`ProtocolMatcher`）。
+    pub fn route_with(
+        &self,
+        host: &str,
+        port: u16,
+        network: &str,
+        inbound_tag: &str,
+        meta: &RouteMeta,
+    ) -> Action {
         // Xray lowercases the input once (`ApplyDomain(strings.ToLower(domain))`);
         // regexp patterns themselves stay untouched.
         let host_lower = host.to_ascii_lowercase();
@@ -150,6 +192,32 @@ impl Router {
             }
             if !rule.network.is_empty() && !rule.network.iter().any(|n| n == network) {
                 continue;
+            }
+            if !rule.sources.is_empty() {
+                let hit = meta.source.map_or(false, |ip| {
+                    rule.sources.iter().any(|(net, len)| ip_in_net(ip, *net, *len))
+                });
+                if !hit {
+                    continue;
+                }
+            }
+            if !rule.users.is_empty() || !rule.user_res.is_empty() {
+                let Some(user) = meta.user.as_deref() else {
+                    continue;
+                };
+                let hit = rule.users.iter().any(|u| u == user)
+                    || rule.user_res.iter().any(|re| re.is_match(user));
+                if !hit {
+                    continue;
+                }
+            }
+            if !rule.protocols.is_empty() {
+                let Some(proto) = meta.protocol.as_deref() else {
+                    continue;
+                };
+                if !rule.protocols.iter().any(|p| proto.starts_with(p.as_str())) {
+                    continue;
+                }
             }
             if !rule.ports.is_empty() && !rule.ports.iter().any(|(lo, hi)| port >= *lo && port <= *hi) {
                 continue;
@@ -273,6 +341,43 @@ mod tests {
         assert_eq!(r.route("ads.example", 443, "tcp", "socks"), Action::Block);
     }
 
+    /// 批次 286：`source`/`user`/`protocol` 三个字段的运行期匹配（官方
+    /// `IPMatcher(Source)`、`UserMatcher`、`ProtocolMatcher` 的 `HasPrefix`）。
+    #[test]
+    fn source_user_protocol_matching() {
+        let cfg: Config = serde_json::from_str(r#"{
+            "outbounds": [{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"block"},{"protocol":"vless","tag":"proxy"}],
+            "routing": {"rules":[
+                {"source":["10.0.0.0/8"],"user":["a@x","regexp:^svc-"],"protocol":"tls","outboundTag":"proxy"},
+                {"source":["10.0.0.0/8"],"outboundTag":"direct"},
+                {"protocol":"http","outboundTag":"block"}
+            ]}
+        }"#).unwrap();
+        let r = Router::from_config(&cfg).unwrap();
+        let src: std::net::IpAddr = "10.1.2.3".parse().unwrap();
+        let meta = RouteMeta {
+            source: Some(src),
+            user: Some("a@x".into()),
+            protocol: Some("tls".into()),
+        };
+        assert_eq!(r.route_with("a.example", 443, "tcp", "in", &meta), Action::Proxy("proxy".into()));
+        // user 不匹配 → 落到第二条（只有 source）
+        let meta2 = RouteMeta { source: Some(src), user: Some("b@x".into()), protocol: Some("http".into()) };
+        assert_eq!(r.route_with("a.example", 443, "tcp", "in", &meta2), Action::Direct);
+        // regexp: 前缀用户
+        let meta3 = RouteMeta { source: Some(src), user: Some("svc-1".into()), protocol: Some("tls".into()) };
+        assert_eq!(r.route_with("a.example", 443, "tcp", "in", &meta3), Action::Proxy("proxy".into()));
+        // 源地址不在 CIDR → 两条都跳过，命中 protocol http 规则
+        let meta4 = RouteMeta { source: Some("192.168.1.5".parse().unwrap()), user: None, protocol: Some("http".into()) };
+        assert_eq!(r.route_with("a.example", 80, "tcp", "in", &meta4), Action::Block);
+        // protocol 前缀匹配（官方 HasPrefix）
+        let meta5 = RouteMeta { source: None, user: None, protocol: Some("http/1.1".into()) };
+        assert_eq!(r.route_with("a.example", 80, "tcp", "in", &meta5), Action::Block);
+        // 没有嗅探结果时 protocol 规则不命中，按默认回落到第一个出站
+        let meta6 = RouteMeta::default();
+        assert_eq!(r.route_with("a.example", 80, "tcp", "in", &meta6), Action::Proxy("direct".into()));
+    }
+
     #[test]
     fn domain_and_ip_matching() {
         assert!(domain_match("domain:example.com", "a.example.com"));
@@ -314,6 +419,10 @@ mod tests {
                 ports: vec![],
                 network: Vec::new(),
                 inbound_tags: vec![],
+                sources: vec![],
+                users: vec![],
+                user_res: vec![],
+                protocols: vec![],
                 outbound: "block".into(),
             }],
             default: "direct".into(),
