@@ -1753,6 +1753,12 @@ infra/conf: failed to build outbound handler for protocol {} > ",
 infra/conf: failed to build stream settings for outbound detour > {e}"
             ));
         }
+        if let Err(e) = check_masque_warp(ss) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > {e}"
+            ));
+        }
     }
     match o.protocol.as_str() {
         "shadowsocks" => {
@@ -2699,7 +2705,7 @@ infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
         // 官方 masque：address/port 必填（handler 层），传输/path/headers/warp（stream 层）。
         if o.protocol == "masque" {
             let st = o.settings.clone().unwrap_or_default();
-            let tag = o.tag.clone().unwrap_or_else(|| o.protocol.clone());
+            let tag = o.tag.clone().unwrap_or_default();
             // 官方 26.11.9 已删除 `allowInsecure`，TLS 构建期直接拒绝。
             if o
                 .stream_settings
@@ -2714,6 +2720,14 @@ infra/conf: failed to build stream settings for outbound detour > \
 infra/conf: Failed to build TLS config. > \
 common/errors: The feature \"allowInsecure\" has been removed and migrated to \"pinnedPeerCertSha256\"(pcs) and \"verifyPeerCertByName\"(vcn). Please update your config(s) according to release note and documentation."
                 ));
+            }
+            if let Some(mss) = o.stream_settings.as_ref() {
+                if let Err(e) = check_masque_warp(mss) {
+                    return Err(format!(
+                        "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > {e}"
+                    ));
+                }
             }
             let cfg = masque::MasqueClientSettings::from_out(&st, o.stream_settings.as_ref())
                 .map_err(|e| {
@@ -6025,6 +6039,180 @@ transport/internet: failed to listen on address: {addr} > {inner}",
     }
 }
 
+/// warp 的 PEM/base64 解码（Go `base64.StdEncoding` 口径）。
+fn warp_b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for c in s.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b' ' | b'\r' | b'\n' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Go `base64.StdEncoding` 口径：非法字符报其下标，长度不是 4 的倍数报 0。
+fn warp_b64_illegal(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return Some(0);
+    }
+    for (i, c) in b.iter().enumerate() {
+        let ok = c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/' || *c == b'=';
+        if !ok {
+            return Some(i);
+        }
+    }
+    if b.len() % 4 != 0 {
+        return Some(0);
+    }
+    None
+}
+
+fn warp_b64_pos(s: &str) -> usize {
+    let b = s.as_bytes();
+    for (i, c) in b.iter().enumerate() {
+        let ok = c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/' || *c == b'=';
+        if !ok {
+            return i;
+        }
+    }
+    b.len().saturating_sub(1)
+}
+
+fn warp_pem_body(s: &str) -> String {
+    let mut b64 = String::new();
+    let mut body = false;
+    for line in s.lines() {
+        let l = line.trim();
+        if l.starts_with("-----BEGIN") {
+            body = true;
+            continue;
+        }
+        if l.starts_with("-----END") {
+            break;
+        }
+        if body && !l.is_empty() && !l.contains(':') {
+            b64.push_str(l);
+        }
+    }
+    b64
+}
+
+/// 官方 `MasqueConfig.Build` 的 `warp` 校验（批次 272 抓 `-test` 文本）：
+/// `privateKey` 必须是 ECDSA P-256 私钥（PKCS#8 或 SEC1 PEM），`publicKey` 必须是
+/// PKIX 公钥，`address` 必须给出（IPv4/IPv6 各至多一个）。
+fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), String> {
+    if ss.network.as_deref() != Some("masque") {
+        return Ok(());
+    }
+    let Some(ms) = ss.masque_settings.as_ref() else {
+        return Ok(());
+    };
+    let Some(w) = ms.warp.as_ref() else {
+        return Ok(());
+    };
+    let fail = |d: String| -> Result<(), String> {
+        Err(format!("infra/conf: Failed to build MASQUE config. > infra/conf: {d}"))
+    };
+    let nonempty = |v: &Option<String>| v.as_deref().map(|x| !x.is_empty()).unwrap_or(false);
+    if nonempty(&ms.user) || nonempty(&ms.pass) {
+        return fail("\"user\" and \"pass\" can't be used with \"warp\"".to_string());
+    }
+    // privateKey
+    let pk = w.private_key.clone().unwrap_or_default();
+    let pk = pk.trim().to_string();
+    if pk.is_empty() {
+        return fail("invalid \"privateKey\" in \"warp\" > infra/conf: empty key".to_string());
+    }
+    let body = if pk.contains("-----BEGIN") { warp_pem_body(&pk) } else { pk.clone() };
+    if let Some(pos) = warp_b64_illegal(&body) {
+        return fail(format!(
+            "invalid \"privateKey\" in \"warp\" > infra/conf: neither PEM nor base64 > illegal base64 data at input byte {pos}"
+        ));
+    }
+    let der = warp_b64_decode(&body).unwrap_or_default();
+    if der.first() != Some(&0x30) {
+        return fail(
+            "invalid \"privateKey\" in \"warp\" > infra/conf: neither a PKCS #8 nor a SEC 1 private key"
+                .to_string(),
+        );
+    }
+    let has_ec = der.windows(9).any(|w| w == [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
+    let has_p256 = der.windows(10).any(|w| w == [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
+    if !has_ec || !has_p256 {
+        return fail("invalid \"privateKey\" in \"warp\" > infra/conf: not an ECDSA P-256 key".to_string());
+    }
+    // publicKey
+    let pubk = w.public_key.clone().unwrap_or_default();
+    let pubk = pubk.trim().to_string();
+    if pubk.is_empty() {
+        return fail("invalid \"publicKey\" in \"warp\" > infra/conf: empty key".to_string());
+    }
+    let pbody = if pubk.contains("-----BEGIN") { warp_pem_body(&pubk) } else { pubk.clone() };
+    if let Some(pos) = warp_b64_illegal(&pbody) {
+        return fail(format!(
+            "invalid \"publicKey\" in \"warp\" > infra/conf: neither PEM nor base64 > illegal base64 data at input byte {pos}"
+        ));
+    }
+    let pder = warp_b64_decode(&pbody).unwrap_or_default();
+    if !pder.windows(4).any(|w| w == [0x03, 0x42, 0x00, 0x04]) {
+        return fail("invalid \"publicKey\" in \"warp\" > infra/conf: not a PKIX public key".to_string());
+    }
+    // address
+    let addrs = w.address.clone().unwrap_or_default();
+    if addrs.is_empty() {
+        return fail("\"address\" in \"warp\" is not set".to_string());
+    }
+    let mut v4 = false;
+    let mut v6 = false;
+    for a in &addrs {
+        let (ip_text, prefix) = match a.split_once('/') {
+            Some((x, p)) => (x, Some(p)),
+            None => (a.as_str(), None),
+        };
+        let ip: std::net::IpAddr = match ip_text.parse() {
+            Ok(v) => v,
+            Err(_) => return fail(format!("invalid \"address\" in \"warp\": {a}")),
+        };
+        let full: u32 = if ip.is_ipv4() { 32 } else { 128 };
+        if let Some(p) = prefix {
+            match p.parse::<u32>() {
+                Ok(v) if v <= full => {}
+                _ => return fail(format!("invalid \"address\" in \"warp\": {a}")),
+            }
+        }
+        if ip.is_ipv4() {
+            if v4 {
+                return fail("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address".to_string());
+            }
+            v4 = true;
+        } else {
+            if v6 {
+                return fail("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address".to_string());
+            }
+            v6 = true;
+        }
+    }
+    Ok(())
+}
+
 /// 官方 `SplitHTTPConfig.Build` 的第一条校验：`stream-one` 下不允许 `downloadSettings`。
 fn check_xhttp_download_settings(ss: &config::StreamSettings) -> Result<(), String> {
     let Some(xs) = ss.xhttp_settings.as_ref() else {
@@ -9174,7 +9362,8 @@ infra/conf: failed to compile the noise script > rxray has no Lua runtime (KNOWN
                 "infra/conf: failed to build outbound config with tag masque-out > \
 infra/conf: failed to build stream settings for outbound detour > \
 infra/conf: Failed to build MASQUE config. > \
-infra/conf: \"warp\" is not implemented yet",
+infra/conf: invalid \"privateKey\" in \"warp\" > \
+infra/conf: neither a PKCS #8 nor a SEC 1 private key",
             ),
         ];
         for (name, json, want) in cases {
