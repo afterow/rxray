@@ -377,6 +377,54 @@ where
     })
 }
 
+/// 宽松版 `i32` / `i64`：非整数丢成 `None`。
+/// 宽松版 `bool`（非 `Option`）：非布尔一律当 `false`。
+fn de_lenient_bool_plain<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(de_lenient_bool(d)?.unwrap_or(false))
+}
+
+fn de_lenient_i32<'de, D>(d: D) -> Result<Option<i32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .and_then(|x| i32::try_from(x).ok())
+            .or_else(|| n.as_u64().and_then(|x| i32::try_from(x).ok())),
+        _ => None,
+    })
+}
+
+fn de_lenient_i64<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|x| i64::try_from(x).ok())),
+        _ => None,
+    })
+}
+
+/// 宽松版 `warp`：对象且能解析才保留。
+fn de_lenient_warp<'de, D>(d: D) -> Result<Option<MasqueWarpSettings>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(x @ serde_json::Value::Object(_)) => serde_json::from_value(x).ok(),
+        _ => None,
+    })
+}
+
 /// 入站端口的宽松解码：取首段首端口，非法形态已在 `inbound_port_error` 拦截。
 fn de_opt_inbound_port<'de, D>(d: D) -> Result<Option<u16>, D::Error>
 where
@@ -407,17 +455,17 @@ where
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct SniffingCfg {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_bool_plain")]
     pub enabled: bool,
-    #[serde(default, rename = "destOverride")]
+    #[serde(default, rename = "destOverride", deserialize_with = "de_lenient_string_list")]
     pub dest_override: Vec<String>,
-    #[serde(default, rename = "domainsExcluded")]
+    #[serde(default, rename = "domainsExcluded", deserialize_with = "de_lenient_string_list")]
     pub domains_excluded: Vec<String>,
-    #[serde(default, rename = "ipsExcluded")]
+    #[serde(default, rename = "ipsExcluded", deserialize_with = "de_lenient_string_list")]
     pub ips_excluded: Vec<String>,
-    #[serde(default, rename = "metadataOnly")]
+    #[serde(default, rename = "metadataOnly", deserialize_with = "de_lenient_bool_plain")]
     pub metadata_only: bool,
-    #[serde(default, rename = "routeOnly")]
+    #[serde(default, rename = "routeOnly", deserialize_with = "de_lenient_bool_plain")]
     pub route_only: bool,
 }
 
@@ -947,6 +995,25 @@ pub struct StreamSettings {
     /// 官方 `masqueSettings`（`transport/internet/masque.Config`）。
     #[serde(default, rename = "masqueSettings")]
     pub masque_settings: Option<MasqueStreamSettings>,
+    /// 官方 `xdriveSettings`（`transport/internet/xdrive.Config`）：把 VLESS 流放进网盘文件。
+    #[serde(default, rename = "xdriveSettings")]
+    pub xdrive_settings: Option<XdriveSettings>,
+}
+
+/// `xdriveSettings`：官方只在 `Build` 里按 `service` 分派校验（批次 282）。
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct XdriveSettings {
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub service: Option<String>,
+    /// `google-drive` 需要恰好三个：ClientID、ClientSecret、RefreshToken。
+    #[serde(default, deserialize_with = "de_lenient_string_list")]
+    pub secrets: Vec<String>,
+    #[serde(default, rename = "remoteFolder", deserialize_with = "de_lenient_string")]
+    pub remote_folder: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_any")]
+    pub s3: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "de_lenient_any")]
+    pub template: Option<serde_json::Value>,
 }
 
 /// `masqueSettings`：官方 `MasqueConfig` 的 JSON 字段（`warp` 单列，本步显式不实现）。
@@ -962,7 +1029,7 @@ pub struct MasqueStreamSettings {
     pub pass: Option<String>,
     #[serde(default)]
     pub headers: Option<std::collections::HashMap<String, String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_warp")]
     pub warp: Option<MasqueWarpSettings>,
     /// 是否接受自签名/不受信任的证书，默认 `true`（masque 常用来对接自建服务端）。
     /// 显式写 `"allowSelfSigned": false` 时按 `pinnedPeerCertSha256` 校验，缺 pin 就拒绝。
@@ -1040,11 +1107,11 @@ pub struct MasqueWarpSettings {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct HysteriaStreamSettings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_i32")]
     pub version: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_string")]
     pub auth: Option<String>,
-    #[serde(default, rename = "udpIdleTimeout")]
+    #[serde(default, rename = "udpIdleTimeout", deserialize_with = "de_lenient_i64")]
     pub udp_idle_timeout: Option<i64>,
     /// 服务端伪装（官方 `Masquerade`，`HysteriaConfig.Build` 原样透传，不做校验）。
     #[serde(default)]

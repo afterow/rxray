@@ -1756,6 +1756,12 @@ infra/conf: failed to build outbound handler for protocol {} > ",
 infra/conf: failed to build stream settings for outbound detour > {e}"
             ));
         }
+        if let Err(e) = check_xdrive_build(ss) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > {e}"
+            ));
+        }
         if let Err(e) = check_kcp_build(ss) {
             return Err(format!(
                 "infra/conf: failed to build outbound config with tag {tag} > \
@@ -2353,6 +2359,27 @@ infra/conf: unable to listen on domain address: {listen}"
                     "infra/conf: failed to build inbound config with tag {} > {e}",
                     i.tag.clone().unwrap_or_default()
                 ));
+            }
+            if let Err(e) = check_xdrive_build(iss) {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {} > {e}",
+                    i.tag.clone().unwrap_or_default()
+                ));
+            }
+            // 官方在 handler 层要求 xdrive 的 VLESS 入站必须带真实 `decryption`（批次 282）。
+            if iss.network.as_deref() == Some("xdrive") && i.protocol == "vless" {
+                let dec = i
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.decryption.as_deref())
+                    .unwrap_or("");
+                if dec.is_empty() || dec == "none" {
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: the xdrive transport needs VLESS \"decryption\", run \"xray vlessenc\" to get one",
+                        i.tag.clone().unwrap_or_default()
+                    ));
+                }
             }
         }
         if !known_in.contains(&i.protocol.as_str()) {
@@ -5456,6 +5483,7 @@ async fn run_server(cfg: &Config) -> Result<(), String> {
         finalmask: None,
         hysteria_settings: None,
         masque_settings: None,
+        xdrive_settings: None,
     };
     let ss = inbound.stream_settings.as_ref().unwrap_or(&default_ss);
     let tls_mode = matches!(ss.security.as_deref(), Some("tls"));
@@ -6226,6 +6254,71 @@ fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), String> {
                 return fail("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address".to_string());
             }
             v6 = true;
+        }
+    }
+    Ok(())
+}
+
+/// 官方 `xdrive.Config.Build`：按 `service` 分派校验（批次 282 实测顺序与文案）。
+fn check_xdrive_build(ss: &config::StreamSettings) -> Result<(), String> {
+    let Some(x) = ss.xdrive_settings.as_ref() else {
+        return Ok(());
+    };
+    let head = "infra/conf: Failed to build XDRIVE config. > ";
+    match x.service.as_deref().unwrap_or("") {
+        "google-drive" => {
+            if x.secrets.len() != 3 {
+                return Err(format!(
+                    "{head}infra/conf: Google Drive needs 3 secrets in order of ClientID, ClientSecret, RefreshToken"
+                ));
+            }
+        }
+        "template" => {
+            if x.template.is_none() {
+                return Err(format!("{head}infra/conf: service \"template\" needs a \"template\" object"));
+            }
+        }
+        "s3" => {
+            let Some(s3) = x.s3.as_ref() else {
+                return Err(format!("{head}infra/conf: service \"s3\" needs an \"s3\" object"));
+            };
+            let field = |k: &str| s3.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            let endpoint = field("endpoint");
+            let bad_url = !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+                || endpoint.contains('@')
+                || endpoint.contains('?')
+                || endpoint.contains('#');
+            if bad_url {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: S3 endpoint must be an http(s) URL without credentials, query or fragment"
+                ));
+            }
+            let bucket = field("bucket");
+            if bucket.is_empty() || bucket.contains('/') {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: S3 needs a bucket name without path separators"
+                ));
+            }
+            let folder = x.remote_folder.as_deref().unwrap_or("");
+            let bad = folder.is_empty()
+                || folder.starts_with('/')
+                || folder.split('/').any(|c| c.is_empty() || c == "." || c == "..");
+            if bad {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: S3 remoteFolder must be a nonempty relative prefix without empty, '.' or '..' components"
+                ));
+            }
+            if x.secrets.len() < 2 {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: S3 needs AccessKeyID, SecretAccessKey and optionally SessionToken in secret(s)"
+                ));
+            }
+        }
+        "local" => {}
+        other => {
+            return Err(format!(
+                "{head}infra/conf: unknown \"service\": \"{other}\", use \"google-drive\", \"template\", \"s3\" or \"local\""
+            ))
         }
     }
     Ok(())
@@ -7274,6 +7367,7 @@ async fn handle_udp(
         finalmask: None,
         hysteria_settings: None,
         masque_settings: None,
+        xdrive_settings: None,
     });
     // UDP 关联同样按出站 `sendThrough` 选源地址：`origin`/`srcip` 取这条入站 TCP
     // 连接的本地/对端地址（UDP 数据面本身没有连接语义，只能借用控制连接）。
@@ -7850,6 +7944,7 @@ fn spawn_dokodemo_udp(
                     finalmask: None,
                     hysteria_settings: None,
                 masque_settings: None,
+        xdrive_settings: None,
                 });
                 let mut st = match open_transport(&chosen.server, &ss, None).await {
                     Ok(st) => st,
@@ -8892,6 +8987,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         finalmask: None,
         hysteria_settings: None,
         masque_settings: None,
+        xdrive_settings: None,
     });
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if mux_enabled {
