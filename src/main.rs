@@ -7185,7 +7185,7 @@ async fn open_xhttp_h3_xmux(
 /// xhttp `stream-up` 下行连接的「同配置再拨一条」：只做到安全层（TCP + finalmask +
 /// TLS/REALITY）为止，交给 `xhttp::connect_stream_up` 去发 GET。明文场景不需要它。
 /// 逻辑与 `open_transport` 里 `network` 分派之前的 tcp/security 段保持一致。
-async fn open_xhttp_down(
+async fn open_xhttp_conn(
     server: &str,
     ss: &StreamSettings,
     via: Option<std::net::IpAddr>,
@@ -7503,12 +7503,31 @@ async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net:
 
                 ("packet-up", true) => http2::connect_packet_up(stream, &xcfg, &session).await?,
                 ("stream-up", true) => http2::connect_stream_up(stream, &xcfg, &session).await?,
-                ("packet-up", false) => xhttp::connect_packet_up(stream, &xcfg, &session, server).await?,
+                ("packet-up", false) => {
+                    // 上行每片是独立 POST：TLS/REALITY 下必须重新握手同一份安全层，
+                    // 否则明文 POST 打在 TLS 端口上直接失败（官方 `httpClient` 同理）。
+                    if matches!(security.as_str(), "tls" | "reality") {
+                        let dial = {
+                            let ss = ss.clone();
+                            let server = server.to_string();
+                            move || -> std::pin::Pin<
+                                Box<dyn std::future::Future<Output = io::Result<Transport>> + Send>,
+                            > {
+                                let ss = ss.clone();
+                                let server = server.clone();
+                                Box::pin(async move { open_xhttp_conn(&server, &ss, via).await })
+                            }
+                        };
+                        xhttp::connect_packet_up_with(stream, &xcfg, &session, dial).await?
+                    } else {
+                        xhttp::connect_packet_up(stream, &xcfg, &session, server).await?
+                    }
+                }
                 ("stream-up", false) => {
                     // TLS/REALITY 下 stream-up 的下行是一条独立连接，必须重新握手
                     // 同一份安全层（官方的 `httpClient2` 也是新建传输）。
                     let down: Option<Transport> = if matches!(security.as_str(), "tls" | "reality") {
-                        Some(open_xhttp_down(server, ss, via).await?)
+                        Some(open_xhttp_conn(server, ss, via).await?)
                     } else {
                         None
                     };
