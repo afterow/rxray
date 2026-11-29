@@ -3107,6 +3107,7 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     opts: Option<&config::Sockopt>,
     hop: Option<&crate::sockopt::DialerHop>,
     dialer_tag: Option<&str>,
+    obfs: Option<&Option<serde_json::Value>>,
 ) -> io::Result<()> {
     let addr = format!("{}:{}", req.host, req.port);
     // 官方在握手阶段就写成功响应（`protocol.go` 的 `handshake5`：先 `writeSocks5Response`
@@ -3155,6 +3156,15 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         None => send_through::tcp_connect_timeout(&addr, via, std::time::Duration::from_secs(10)).await?,
         }
     };
+    let mut up: Transport = Transport::Tcp(up);
+    if let Some(req) = obfs {
+        // 官方顺序：obfs 在最内（先写伪装头），finalmask/fragment 在它外层。
+        up = Transport::Obfs(Box::new(raw_http_obfs::HttpObfsStream::with_request(
+            up,
+            true,
+            req.as_ref(),
+        )));
+    }
     // freedom `fragment`：只作用于上行写；下行读直通。
     if let Some(cfg) = frag {
         let mut frag_up = freedom_fragment::FragmentWriter::new(up, cfg);
@@ -3938,6 +3948,23 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
     // 官方 freedom 出站把 `streamSettings.sockopt` 交给 `DialSystem`，因此
     // `mark` / `interface` / `tcp*` / `domainStrategy` / `happyEyeballs` / `customSockopt`
     // 在 freedom 上都真的生效；按 tag 取出来供 `handle_direct` 使用。
+    // 官方 freedom 的 `tcpSettings.header.type=http` 走 `transport/internet/tcp` 的
+    // Dialer，和 vless 出站同一层包装；这里按 tag 记下 request 原值。
+    let freedom_obfs: std::collections::HashMap<String, Option<serde_json::Value>> = cfg
+        .outbounds
+        .iter()
+        .filter(|o| o.protocol == "freedom")
+        .filter_map(|o| {
+            let st = o.stream_settings.as_ref()?;
+            let tcp = st.tcp_settings.as_ref()?;
+            let h = tcp.header.as_ref()?;
+            if !h.kind.as_deref().map(|k| k.eq_ignore_ascii_case("http")).unwrap_or(false) {
+                return None;
+            }
+            let tag = o.tag.clone().unwrap_or_else(|| o.protocol.clone());
+            Some((tag, h.request.clone()))
+        })
+        .collect();
     let freedom_sockopts: std::collections::HashMap<String, config::Sockopt> = cfg
         .outbounds
         .iter()
@@ -3980,6 +4007,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         udp_filters,
         send_throughs,
         freedom_sockopts,
+        freedom_obfs,
         freedom_dialers,
         freedom_dialer_tags,
         freedom_tags,
@@ -5008,14 +5036,14 @@ async fn dispatch_stream_resolved<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct")).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct")).await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag)).await
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
@@ -7432,6 +7460,11 @@ impl Ctx {
         self.freedom_sockopts.get(tag)
     }
 
+    /// `Some(None)` = 开了 obfs 但用默认头；`Some(Some(v))` = 自定义 request。
+    fn freedom_obfs(&self, tag: &str) -> Option<&Option<serde_json::Value>> {
+        self.freedom_obfs.get(tag)
+    }
+
     fn freedom_hop(&self, tag: &str) -> Option<&crate::sockopt::DialerHop> {
         self.freedom_dialers.get(tag).and_then(|h| h.as_ref())
     }
@@ -7473,6 +7506,9 @@ struct Ctx {
     /// `session.StreamSettings.SocketSettings` 交给 `DialSystem`，所以 freedom 的
     /// mark/interface/domainStrategy/happyEyeballs 都是真的会生效的。
     freedom_sockopts: std::collections::HashMap<String, config::Sockopt>,
+    /// freedom 出站的 `streamSettings.tcpSettings.header.type=http`（tag → request 原值）；
+    /// 键存在即表示该出站要加 HTTP 伪装头，值 `None` 表示用内置模板。
+    freedom_obfs: std::collections::HashMap<String, Option<serde_json::Value>>,
     /// freedom 出站里写了 `sockopt.dialerProxy` 的 tag → 解析好的跳板（`None` = tag 找不到）。
     freedom_dialers: std::collections::HashMap<String, Option<crate::sockopt::DialerHop>>,
     freedom_dialer_tags: Vec<String>,
@@ -7857,9 +7893,9 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct")).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct")).await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await,
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag)).await,
                 Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
                 }
