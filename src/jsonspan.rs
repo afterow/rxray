@@ -1379,7 +1379,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 }
             }
             // `xmux` 是 xhttp 下的第二层对象（批次 247）。
-            for key in ["xhttpSettings", "splithttpSettings"] {
+            for key in ["xhttpSettings", "splithttpSettings", "masqueSettings"] {
                 let Some(obj) = ss_fields.iter().find(|f| f.key == key) else {
                     continue;
                 };
