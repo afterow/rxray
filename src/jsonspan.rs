@@ -428,6 +428,8 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
             ("disableCache", "bool", "bool"),
             ("disableFallback", "bool", "bool"),
             ("queryStrategy", "string", "string"),
+            ("enableParallelQuery", "bool", "bool"),
+            ("useSystemHosts", "bool", "bool"),
         ] {
             if let Some(f) = field(dns, k).filter(|f| !is_null(f)) {
                 if !kind_matches(raw, f, expect) {
@@ -728,6 +730,16 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                                 c,
                                 &format!("Config.outbounds.{i}.mux.concurrency"),
                                 "int16",
+                                true,
+                            ));
+                        }
+                    }
+                    if let Some(f) = field(v, "xudpProxyUDP443").filter(|f| !is_null(f)) {
+                        if !matches!(f.kind, Kind::Leaf("string")) {
+                            errs.push(type_err(
+                                f,
+                                &format!("Config.outbounds.{i}.mux.xudpProxyUDP443"),
+                                "string",
                                 true,
                             ));
                         }

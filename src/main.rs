@@ -1775,6 +1775,17 @@ infra/conf: failed to build stream settings for outbound detour > {e}"
             ));
         }
     }
+    // 官方顺序：streamSettings → mux → 协议 handler（批次 283 实测）。
+    if let Some(m) = o.mux.as_ref() {
+        if let Some(v) = m.xudp_proxy_udp_443.as_deref().filter(|v| !v.is_empty()) {
+            if !matches!(v, "reject" | "skip" | "allow") {
+                return Err(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\": {v}"
+                ));
+            }
+        }
+    }
     match o.protocol.as_str() {
         "shadowsocks" => {
             let servers = out_servers(&st);
@@ -2665,17 +2676,10 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
     ];
     let mut otags: Vec<String> = Vec::new();
     for o in &cfg.outbounds {
-        if !known_out.contains(&o.protocol.as_str()) {
-            let tag = o.tag.clone().unwrap_or_default();
-            return Err(format!(
-                "infra/conf: failed to build outbound config with tag {tag} > \
-infra/conf: failed to load outbound detour config for protocol {0} > infra/conf: unknown config id: {0}",
-                o.protocol
-            ));
-        }
         // 官方 `OutboundDetourConfig.Build` 顺序：proxySettings → targetStrategy → sendThrough →
         // streamSettings → mux → protocol。
         validate_out_detour(o)?;
+
         // 官方 `infra/conf/transport_sockopt.go`：`addressPortStrategy` 只认这七个值
         // （大小写不敏感），其余报 `unsupported address and port strategy: <原值>`；
         // 另外 `infra/conf/xray.go` 额外禁止 freedom 出站使用它。
@@ -2823,6 +2827,14 @@ documentation before removal."
             otags.push(tag);
         }
         validate_out_protocol(o)?;
+        if !known_out.contains(&o.protocol.as_str()) {
+            let tag = o.tag.clone().unwrap_or_default();
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol {0} > infra/conf: unknown config id: {0}",
+                o.protocol
+            ));
+        }
         warn_transport(o.stream_settings.as_ref());
         warn_protocol(&o.protocol);
     }
