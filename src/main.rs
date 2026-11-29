@@ -4450,10 +4450,11 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                                             }
                                             dispatch_stream(
                                                 ctx,
-                                                crate::stats::meter(io, email, level),
+                                                crate::stats::meter(io, email.clone(), level),
                                                 socks::Request { host, port, cmd: 1 },
                                                 tag,
                                                 (ss_local_ip, Some(ss_peer.ip())),
+                                                if email.is_empty() { None } else { Some(email.clone()) },
                                             )
                                             .await;
                                         }
@@ -4671,6 +4672,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                                         // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
                                        // `origin` 在这种入站上退化为不绑源地址。
                                         (None, Some(peer.ip())),
+                                        None,
                                     )
                                     .await;
                                 }
@@ -5074,12 +5076,13 @@ async fn dispatch_stream<C>(
     mut req: socks::Request,
     inbound_tag: String,
     conn_ips: (Option<std::net::IpAddr>, Option<std::net::IpAddr>),
+    user: Option<String>,
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     // `source`（客户端地址）在官方 `routing.Context` 里始终存在；`protocol` 只有嗅探
     // 命中后才有值（官方 sniffer 在 `DispatchLink` 前写 context）。
-    let mut meta = crate::route::RouteMeta { source: conn_ips.1, ..Default::default() };
+    let mut meta = crate::route::RouteMeta { source: conn_ips.1, user, ..Default::default() };
     // 官方 `app/dispatcher` 的 sniffer：TCP 连接在分发前先 Peek 首包嗅探目标域名，
     // 再按 `destOverride` 决定是否覆盖路由用的目标。这里把已经读掉的字节用
     // `sniff::Prefixed` 补回去，后续读写与原连接等价。
