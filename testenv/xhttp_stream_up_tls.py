@@ -24,9 +24,9 @@ import time
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SERVER_PORT = 39966
-SOCKS_PORT = 39967
-TCP_ECHO = 39968
+SERVER_PORT = 39975
+SOCKS_PORT = 39976
+TCP_ECHO = 39977
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 
@@ -127,11 +127,6 @@ def socks_connect(port, target_port, payload):
     s.close()
     return data
 
-
-
-SERVER_PORT = 39975
-SOCKS_PORT = 39976
-TCP_ECHO = 39977
 
 
 def server_cfg(dl):

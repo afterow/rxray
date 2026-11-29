@@ -1177,6 +1177,10 @@ where
 
 /// `packet-up`: uplink is one POST per chunk (fresh connection each time),
 /// downlink is a single long-lived GET.
+///
+/// 无 TLS/REALITY 时每片上行的连接就是裸 TCP（`connect_packet_up`）；带了安全层
+/// 就必须走 `connect_packet_up_with`，让调用方提供「重新握手同一份安全层」的拨号器
+/// ——官方 `splithttp` 的每个 POST 都是独立 `httpClient`，本实现保持一致。
 pub async fn connect_packet_up<S>(
     stream: S,
     cfg: &XhttpConfig,
@@ -1185,6 +1189,32 @@ pub async fn connect_packet_up<S>(
 ) -> io::Result<XhttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let server = server.to_string();
+    let dial = move || -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<tokio::net::TcpStream>> + Send>> {
+        let server = server.clone();
+        Box::pin(async move {
+            let tcp = tokio::net::TcpStream::connect(server).await?;
+            tcp.set_nodelay(true).ok();
+            Ok(tcp)
+        })
+    };
+    connect_packet_up_with(stream, cfg, session, dial).await
+}
+
+/// `packet-up` 的通用形态：上行每片的连接由 `dial` 提供（可以带 TLS/REALITY）。
+pub async fn connect_packet_up_with<S, D, F>(
+    stream: S,
+    cfg: &XhttpConfig,
+    session: &str,
+    dial: F,
+) -> io::Result<XhttpStream>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    D: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<D>> + Send>>
+        + Send
+        + 'static,
 {
     // 下载方向（GET 长连接）走 `downloadSettings`，上行 packet POST 仍用主配置。
     let dl = cfg.download.as_deref().unwrap_or(cfg);
@@ -1200,7 +1230,6 @@ where
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
     let cfg_for_task = cfg.clone();
     let session_for_task = session.to_string();
-    let server = server.to_string();
     // `scMaxBufferedPosts` applies here too: one slot per queued chunk.
     let flow = BufferedPosts::new(cfg.buffered_posts());
     let flow_w = flow.clone();
@@ -1210,7 +1239,11 @@ where
         let interval = cfg_for_task.min_interval_ms();
         while let Some(chunk) = up_rx.recv().await {
             for piece in chunk.chunks(max) {
-                if post_packet(&server, &cfg_for_task, &session_for_task, seq, piece).await.is_err() {
+                let conn = match dial().await {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                if post_packet(conn, &cfg_for_task, &session_for_task, seq, piece).await.is_err() {
                     return;
                 }
                 seq += 1;
@@ -1232,16 +1265,16 @@ where
     })
 }
 
-async fn post_packet(
-    server: &str,
+async fn post_packet<D>(
+    mut tcp: D,
     cfg: &XhttpConfig,
     session: &str,
     seq: u64,
     body: &[u8],
-) -> io::Result<()> {
-    use tokio::net::TcpStream;
-    let mut tcp = TcpStream::connect(server).await?;
-    tcp.set_nodelay(true).ok();
+) -> io::Result<()>
+where
+    D: AsyncRead + AsyncWrite + Unpin,
+{
     let t = cfg.build_packet_target(Some(session), Some(&seq.to_string()), body);
     let method = cfg.uplink_method();
     let carries_body = matches!(cfg.uplink_placement(), PLACEMENT_BODY | PLACEMENT_AUTO);
@@ -1263,13 +1296,12 @@ async fn post_packet(
         tcp.write_all(body).await?;
     }
     tcp.flush().await?;
-    let mut rd = tcp;
-    let status = read_line(&mut rd).await?;
+    let status = read_line(&mut tcp).await?;
     if !status.contains(" 200 ") {
         return Err(io::Error::new(io::ErrorKind::Other, format!("xhttp: packet status {status}")));
     }
     loop {
-        match read_line(&mut rd).await {
+        match read_line(&mut tcp).await {
             Ok(l) if l.is_empty() => break,
             Ok(_) => {}
             Err(_) => break,
@@ -1860,5 +1892,72 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(n2, 0, "uplink should be closed by scStreamUpServerSecs");
+    }
+
+    /// `packet-up` 每片上行都必须是一条**新**连接（TLS/REALITY 下还要重新握手安全层），
+    /// 所以这里用一个计数 dialer 验证 `scMaxBufferedPosts` 循环确实逐片拨号。
+    #[tokio::test]
+    async fn packet_up_dials_a_fresh_connection_per_chunk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let a2 = accepts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = match l.accept().await {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                a2.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    loop {
+                        let mut b = [0u8; 1024];
+                        let n = match s.read(&mut b).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        seen.extend_from_slice(&b[..n]);
+                        if seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                    let _ = s.flush().await;
+                    loop {
+                        let mut b = [0u8; 256];
+                        if matches!(s.read(&mut b).await, Ok(0) | Err(_)) {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let d2 = dials.clone();
+        let dial = move || -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = io::Result<tokio::net::TcpStream>> + Send>,
+        > {
+            let d2 = d2.clone();
+            Box::pin(async move {
+                d2.fetch_add(1, Ordering::SeqCst);
+                tokio::net::TcpStream::connect(addr).await
+            })
+        };
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let cfg = XhttpConfig { path: "/x".into(), mode: "packet-up".into(), ..Default::default() };
+        let mut xs = connect_packet_up_with(stream, &cfg, "sess305", dial).await.unwrap();
+        for i in 0..3u8 {
+            xs.write_all(&[i]).await.unwrap();
+            xs.flush().await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(dials.load(Ordering::SeqCst), 3, "每片上行都要重新拨一条连接");
+        assert!(accepts.load(Ordering::SeqCst) >= 3, "mock 服务端应收到 3 条连接");
     }
 }
