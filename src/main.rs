@@ -1,3 +1,5 @@
+mod blake3_kdf;
+mod vless_enc;
 mod cert;
 mod cmdhelp;
 mod cmdhelp_api;
