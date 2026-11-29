@@ -193,12 +193,33 @@ pub fn bad_request_response() -> Vec<u8> {
 }
 
 /// `Date:` 用 RFC1123 / GMT（例：`Sun, 29 Nov 2026 07:03:34 GMT`）。
+///
+/// 官方 Go 用 `time.Now().Format(http.TimeFormat)`：**格式化的是本地时区的年月日时分秒，
+/// 但字面照样写 `GMT`**（伪装头不纠正时区，批次 298 实测 2026-11-30 03:35 CST →
+/// `Mon, 30 Nov 2026 03:35:06 GMT`）。所以这里必须走 `localtime`，不能用 UTC 秒直接换算。
 pub fn now_http_date() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    http_date_from_secs(secs)
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        #[cfg(unix)]
+        libc::localtime_r(&now, &mut tm);
+        #[cfg(windows)]
+        libc::localtime_s(&mut tm, &now);
+        const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MON: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let wd = WD.get(tm.tm_wday as usize).copied().unwrap_or("Sun");
+        let mon = MON.get(tm.tm_mon as usize).copied().unwrap_or("Jan");
+        format!(
+            "{wd}, {:02} {mon} {} {:02}:{:02}:{:02} GMT",
+            tm.tm_mday,
+            tm.tm_year + 1900,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    }
 }
 
 /// 同 `now_http_date()`，但用给定 epoch 秒（便于单测）。
