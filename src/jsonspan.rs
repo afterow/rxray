@@ -468,7 +468,9 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
             }
         }
         // `clientIP` 走地址解析：`at line 1 char 1` 固定，无 `Config` 路径。
-        if let Some(f) = field(dns, "clientIP").filter(|f| !is_null(f)) {
+        // `clientIp`（NameServerConfig 以外的大写变体见下）同属 `*Address`，文案一致。
+        for key in ["clientIP", "clientIp"] {
+        if let Some(f) = field(dns, key).filter(|f| !is_null(f)) {
             if !matches!(f.kind, Kind::Leaf("string")) {
                 out.push((
                     0,
@@ -481,6 +483,7 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
                     ),
                 ));
             }
+        }
         }
         // `hosts`：非对象时 char 是字符串 3 / 其它 1；值非法时无 at。
         if let Some(f) = field(dns, "hosts").filter(|f| !is_null(f)) {
@@ -499,9 +502,10 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
                 for e in entries {
                     let ok = match &e.value.kind {
                         Kind::Leaf("string") => true,
-                        Kind::Array(it) => {
-                            it.iter().all(|x| matches!(x.kind, Kind::Leaf("string")))
-                        }
+                        // `[]string` 里 `null` 解成空串（批次 319）
+                        Kind::Array(it) => it
+                            .iter()
+                            .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
                         _ => false,
                     };
                     if !ok {
@@ -1072,7 +1076,9 @@ fn string_like(n: &Node) -> bool {
 fn string_list_like(n: &Node) -> bool {
     match &n.kind {
         Kind::Leaf("string") | Kind::Leaf("null") => true,
-        Kind::Array(items) => items.iter().all(|x| matches!(x.kind, Kind::Leaf("string"))),
+        Kind::Array(items) => items
+            .iter()
+            .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
         _ => false,
     }
 }
@@ -2944,6 +2950,447 @@ Config.routing.balancers.0.strategy.type of type string"
         ] {
             assert!(schema_decode_error(raw).is_none(), "raw={raw}");
         }
+    }
+}
+
+/// 顶层 section（dns/policy/observatory/burstObservatory/geodata/metrics/version/reverse）
+/// 的解码期类型错误（批次 319）。返回 `(pos, 是否用文档位置, 文案)`。
+pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
+    let mut out: Vec<(usize, bool, String)> = Vec::new();
+    let Some(root) = parse(raw) else {
+        return out;
+    };
+
+    // dns：`servers[]` 是自定义 UnmarshalJSON，失败时官方只报
+    // `infra/conf: failed to parse name server: <原样片段>`（不带 `at line/char`）。
+    if let Some(dns) = field(&root, "dns").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        for (k, gotype, expect) in [
+            ("script", "string", "string"),
+            ("tag", "string", "string"),
+            ("queryStrategy", "string", "string"),
+            ("disableCache", "bool", "bool"),
+            ("serveStale", "bool", "bool"),
+            ("serveExpiredTTL", "uint32", "uint32"),
+            ("disableFallback", "bool", "bool"),
+            ("disableFallbackIfMatch", "bool", "bool"),
+            ("enableParallelQuery", "bool", "bool"),
+            ("useSystemHosts", "bool", "bool"),
+        ] {
+            if let Some(f) = field(dns, k).filter(|f| !is_null(f)) {
+                if !kind_matches(raw, f, expect) {
+                    out.push((
+                        err_offset(f),
+                        true,
+                        type_err_raw(raw, f, &format!("Config.dns.{k}"), gotype).1,
+                    ));
+                }
+            }
+        }
+        // `clientIp` 是 `*Address`：自定义 UnmarshalJSON 的错不带 struct 路径。
+        if let Some(f) = field(dns, "clientIp").filter(|f| !is_null(f)) {
+            if !matches!(f.kind, Kind::Leaf("string")) {
+                out.push((
+                    err_offset(f),
+                    true,
+                    format!(
+                        "json: cannot unmarshal {} into Go value of type string",
+                        kind_name(&f.kind)
+                    ),
+                ));
+            }
+        }
+        if let Some(h) = field(dns, "hosts").filter(|f| !is_null(f)) {
+            if let Kind::Object(entries) = &h.kind {
+                for ent in entries {
+                    let ok = match &ent.value.kind {
+                        Kind::Leaf("string") => true,
+                        Kind::Array(items) => items
+                            .iter()
+                            .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
+                        _ => false,
+                    };
+                    if !ok {
+                        out.push((
+                            err_offset(&ent.value),
+                            false,
+                            "infra/conf: invalid DNS hosts > infra/conf: invalid address".to_string(),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(servers) = field(&dns, "servers") {
+            if let Kind::Array(items) = &servers.kind {
+                for it in items.iter().filter(|x| !is_null(x)) {
+                    if matches!(it.kind, Kind::Leaf("string")) {
+                        continue;
+                    }
+                    let bad = match &it.kind {
+                        Kind::Object(sf) => {
+                            const NS: &[(&str, &str, &str)] = &[
+                                ("id", "string", "string"),
+                                ("address", "Address", "addr"),
+                                ("clientIp", "Address", "addr"),
+                                ("port", "uint16", "uint16"),
+                                ("skipFallback", "bool", "bool"),
+                                ("domains", "StringList", "strlistflex"),
+                                ("expectedIPs", "StringList", "strlistflex"),
+                                ("expectIPs", "StringList", "strlistflex"),
+                                ("unexpectedIPs", "StringList", "strlistflex"),
+                                ("queryStrategy", "string", "string"),
+                                ("tag", "string", "string"),
+                                ("timeoutMs", "uint64", "uint64"),
+                                ("disableCache", "bool", "bool"),
+                                ("serveStale", "bool", "bool"),
+                                ("serveExpiredTTL", "uint32", "uint32"),
+                                ("finalQuery", "bool", "bool"),
+                            ];
+                            NS.iter().any(|(k, _, expect)| {
+                                sf.iter()
+                                    .find(|f| f.key == *k && !is_null(&f.value))
+                                    .is_some_and(|f| !flex_matches(raw, &f.value, expect))
+                            })
+                        }
+                        _ => true,
+                    };
+                    if bad {
+                        out.push((
+                            err_offset(it),
+                            false,
+                            format!(
+                                "infra/conf: failed to parse name server: {}",
+                                &raw[it.start..it.end]
+                            ),
+                        ));
+                    }
+                }
+            } else if !is_null(servers) {
+                out.push((
+                    err_offset(servers),
+                    true,
+                    type_err_raw(raw, servers, "Config.dns.servers", "[]*conf.NameServerConfig").1,
+                ));
+            }
+        }
+    }
+
+    // policy.levels：`map[uint32]*Policy`，键是数字字符串，路径按字面键展开。
+    if let Some(pol) = field(&root, "policy").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        if let Some(levels) = field(pol, "levels").filter(|f| !is_null(f)) {
+            if let Kind::Object(entries) = &levels.kind {
+                for ent in entries {
+                    let Kind::Object(pf) = &ent.value.kind else {
+                        if !is_null(&ent.value) {
+                            out.push((
+                                err_offset(&ent.value),
+                                true,
+                                // 官方这里没有 `Go struct field `（批次 319 复核）
+                                format!(
+                                    "json: cannot unmarshal {} into Config.policy.levels.{} of type conf.Policy",
+                                    kind_name(&ent.value.kind),
+                                    ent.key
+                                ),
+                            ));
+                        }
+                        continue;
+                    };
+                    for (k, gotype, expect) in [
+                        ("handshake", "uint32", "uint32"),
+                        ("connIdle", "uint32", "uint32"),
+                        ("uplinkOnly", "uint32", "uint32"),
+                        ("downlinkOnly", "uint32", "uint32"),
+                        ("statsUserUplink", "bool", "bool"),
+                        ("statsUserDownlink", "bool", "bool"),
+                        ("statsUserOnline", "bool", "bool"),
+                        ("bufferSize", "int32", "int32"),
+                    ] {
+                        let Some(f) = pf.iter().find(|f| f.key == k) else {
+                            continue;
+                        };
+                        if is_null(&f.value) || kind_matches(raw, &f.value, expect) {
+                            continue;
+                        }
+                        out.push((
+                            err_offset(&f.value),
+                            true,
+                            type_err_raw(
+                                raw,
+                                &f.value,
+                                &format!("Config.policy.levels.{}.{k}", ent.key),
+                                gotype,
+                            )
+                            .1,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // observatory / burstObservatory（interval 类字段由 `observatory_decode_error` 另管）。
+    if let Some(obs) = field(&root, "observatory").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        if let Some(f) = field(obs, "subjectSelector").filter(|f| !is_null(f)) {
+            if !flex_matches(raw, f, "strlist") {
+                for (pos, msg) in strlist_err(raw, f, "Config.observatory.subjectSelector") {
+                    out.push((pos, true, msg));
+                }
+            }
+        }
+        for (k, gotype, expect) in [
+            ("probeURL", "string", "string"),
+            ("enableConcurrency", "bool", "bool"),
+        ] {
+            if let Some(f) = field(obs, k).filter(|f| !is_null(f)) {
+                if !flex_matches(raw, f, expect) {
+                    out.push((
+                        err_offset(f),
+                        true,
+                        simple_type_err(raw, f, &format!("Config.observatory.{k}"), gotype),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(b) = field(&root, "burstObservatory").filter(|n| matches!(n.kind, Kind::Object(_)))
+    {
+        if let Some(f) = field(b, "subjectSelector").filter(|f| !is_null(f)) {
+            if !flex_matches(raw, f, "strlist") {
+                for (pos, msg) in strlist_err(raw, f, "Config.burstObservatory.subjectSelector") {
+                    out.push((pos, true, msg));
+                }
+            }
+        }
+        if let Some(pc) = field(b, "pingConfig").filter(|f| !is_null(f)) {
+            if !matches!(pc.kind, Kind::Object(_)) {
+                out.push((
+                    err_offset(pc),
+                    true,
+                    simple_type_err(
+                        raw,
+                        pc,
+                        "Config.burstObservatory.pingConfig",
+                        "conf.HealthCheckSettings",
+                    ),
+                ));
+            } else if let Kind::Object(pf) = &pc.kind {
+                for (k, gotype, expect) in [
+                    ("destination", "string", "string"),
+                    ("connectivity", "string", "string"),
+                    ("sampling", "int", "int32"),
+                ] {
+                    let Some(f) = pf.iter().find(|f| f.key == k) else {
+                        continue;
+                    };
+                    if is_null(&f.value) || kind_matches(raw, &f.value, expect) {
+                        continue;
+                    }
+                    out.push((
+                        err_offset(&f.value),
+                        true,
+                        simple_type_err(
+                            raw,
+                            &f.value,
+                            &format!("Config.burstObservatory.pingConfig.{k}"),
+                            gotype,
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // geodata / metrics / version 都是平铺标量。
+    if let Some(g) = field(&root, "geodata").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        for (k, gotype, expect) in [
+            ("cron", "string", "string"),
+            ("outbound", "string", "string"),
+        ] {
+            if let Some(f) = field(g, k).filter(|f| !is_null(f)) {
+                if !kind_matches(raw, f, expect) {
+                    out.push((
+                        err_offset(f),
+                        true,
+                        simple_type_err(raw, f, &format!("Config.geodata.{k}"), gotype),
+                    ));
+                }
+            }
+        }
+        if let Some(assets) = field(g, "assets").filter(|f| !is_null(f)) {
+            match &assets.kind {
+                Kind::Array(items) => {
+                    for (i, it) in items.iter().enumerate() {
+                        if is_null(it) {
+                            continue;
+                        }
+                        let Kind::Object(af) = &it.kind else {
+                            out.push((
+                                err_offset(it),
+                                true,
+                                format!(
+                                    "json: cannot unmarshal {} into Config.geodata.assets.{i} of type conf.GeodataAssetConfig",
+                                    kind_name(&it.kind)
+                                ),
+                            ));
+                            continue;
+                        };
+                        for k in ["url", "file"] {
+                            let Some(f) = af.iter().find(|f| f.key == k) else {
+                                continue;
+                            };
+                            if is_null(&f.value) || matches!(f.value.kind, Kind::Leaf("string")) {
+                                continue;
+                            }
+                            out.push((
+                                err_offset(&f.value),
+                                true,
+                                simple_type_err(
+                                    raw,
+                                    &f.value,
+                                    &format!("Config.geodata.assets.{i}.{k}"),
+                                    "string",
+                                ),
+                            ));
+                        }
+                    }
+                }
+                _ => out.push((
+                    err_offset(assets),
+                    true,
+                    simple_type_err(raw, assets, "Config.geodata.assets", "[]*conf.GeodataAssetConfig"),
+                )),
+            }
+        }
+    }
+    if let Some(m) = field(&root, "metrics").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        for k in ["tag", "listen"] {
+            if let Some(f) = field(m, k).filter(|f| !is_null(f)) {
+                if !matches!(f.kind, Kind::Leaf("string")) {
+                    out.push((
+                        err_offset(f),
+                        true,
+                        simple_type_err(raw, f, &format!("Config.metrics.{k}"), "string"),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(v) = field(&root, "version").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        for k in ["min", "max"] {
+            if let Some(f) = field(v, k).filter(|f| !is_null(f)) {
+                if !matches!(f.kind, Kind::Leaf("string")) {
+                    out.push((
+                        err_offset(f),
+                        true,
+                        simple_type_err(raw, f, &format!("Config.version.{k}"), "string"),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(r) = field(&root, "reverse").filter(|n| matches!(n.kind, Kind::Object(_))) {
+        for (key, gotype) in [
+            ("bridges", "[]conf.BridgeConfig"),
+            ("portals", "[]conf.PortalConfig"),
+        ] {
+            let Some(list) = field(r, key).filter(|f| !is_null(f)) else {
+                continue;
+            };
+            let Kind::Array(items) = &list.kind else {
+                out.push((
+                    err_offset(list),
+                    true,
+                    simple_type_err(raw, list, &format!("Config.reverse.{key}"), gotype),
+                ));
+                continue;
+            };
+            for (i, it) in items.iter().enumerate() {
+                if is_null(it) {
+                    continue;
+                }
+                let Kind::Object(rf) = &it.kind else {
+                    out.push((
+                        err_offset(it),
+                        true,
+                        format!(
+                            "json: cannot unmarshal {} into Config.reverse.{key}.{i} of type conf.{}",
+                            kind_name(&it.kind),
+                            if key == "bridges" {
+                                "BridgeConfig"
+                            } else {
+                                "PortalConfig"
+                            }
+                        ),
+                    ));
+                    continue;
+                };
+                for k in ["tag", "domain"] {
+                    let Some(f) = rf.iter().find(|f| f.key == k) else {
+                        continue;
+                    };
+                    if is_null(&f.value) || matches!(f.value.kind, Kind::Leaf("string")) {
+                        continue;
+                    }
+                    out.push((
+                        err_offset(&f.value),
+                        true,
+                        simple_type_err(raw, &f.value, &format!("Config.reverse.{key}.{i}.{k}"), "string"),
+                    ));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// 与官方 `UnmarshalTypeError` 同形的文案（不带 `at line/char` 由调用方处理）。
+fn simple_type_err(raw: &str, node: &Node, path: &str, go_type: &str) -> String {
+    type_err_raw(raw, node, path, go_type).1
+}
+
+
+/// `[]string` 元素/整体的官方文案：元素错不带 `Go struct field`（批次 319）。
+fn strlist_err(raw: &str, node: &Node, path: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    match &node.kind {
+        Kind::Array(items) => {
+            for (i, it) in items.iter().enumerate() {
+                if is_null(it) || matches!(it.kind, Kind::Leaf("string")) {
+                    continue;
+                }
+                out.push((
+                    err_offset(it),
+                    format!(
+                        "json: cannot unmarshal {} into {path}.{i} of type string",
+                        kind_name(&it.kind)
+                    ),
+                ));
+            }
+        }
+        _ => out.push(type_err_raw(raw, node, path, "[]string")),
+    }
+    out
+}
+
+/// `flex` 形态的匹配：strlist（[]string 或 "a,b"）、addr（字符串或数字）、strlistflex。
+fn flex_matches(raw: &str, n: &Node, expect: &str) -> bool {
+    match expect {
+        "strlist" => match &n.kind {
+            Kind::Array(items) => items
+                .iter()
+                .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
+            _ => false,
+        },
+        "strlistflex" => match &n.kind {
+            Kind::Array(items) => items
+                .iter()
+                .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
+            Kind::Leaf("string") => true,
+            _ => false,
+        },
+        "addr" => matches!(n.kind, Kind::Leaf("string")),
+        _ => kind_matches(raw, n, expect),
     }
 }
 

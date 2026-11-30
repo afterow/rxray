@@ -1713,6 +1713,11 @@ pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
             span_err = Some((pos, None, true, msg));
         }
     }
+    for (pos, use_doc, msg) in crate::jsonspan::sections_decode_error(text) {
+        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+            span_err = Some((pos, None, use_doc, msg));
+        }
+    }
     for (pos, msg) in [
         crate::jsonspan::balancer_strategy_decode_error(text),
         crate::jsonspan::policy_decode_error(text),
