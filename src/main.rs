@@ -398,6 +398,26 @@ to {target}. Please update your config(s) according to release note and document
     ));
 }
 
+/// 按 `network` 名字打传输层弃用提示（jsonspan 的失败路径也复用它，批次 326）。
+pub(crate) fn warn_network(network: &str) {
+    let net = network.to_ascii_lowercase();
+    match net.as_str() {
+        "grpc" => deprecation(
+            "gRPC transport (with unnecessary costs, etc.)",
+            "XHTTP stream-up H2",
+        ),
+        "ws" | "websocket" => deprecation(
+            "WebSocket transport (with ALPN http/1.1, etc.)",
+            "XHTTP H2 & H3",
+        ),
+        "httpupgrade" => deprecation(
+            "HTTPUpgrade transport (with ALPN http/1.1, etc.)",
+            "XHTTP H2 & H3",
+        ),
+        _ => {}
+    }
+}
+
 /// 官方 `TransportProtocol.Build()` 的弃用提示（`network` 大小写不敏感）。
 /// 批次 324：freedom 的 `targetStrategy`/`settings.domainStrategy` 迁移提示（官方 Build 期）。
 fn warn_freedom_strategy(o: &config::Outbound) {
@@ -422,26 +442,7 @@ fn warn_transport(ss: Option<&config::StreamSettings>) {
     let Some(ss) = ss else {
         return;
     };
-    let net = ss
-        .network
-        .as_deref()
-        .unwrap_or("tcp")
-        .to_ascii_lowercase();
-    match net.as_str() {
-        "grpc" => deprecation(
-            "gRPC transport (with unnecessary costs, etc.)",
-            "XHTTP stream-up H2",
-        ),
-        "ws" | "websocket" => deprecation(
-            "WebSocket transport (with ALPN http/1.1, etc.)",
-            "XHTTP H2 & H3",
-        ),
-        "httpupgrade" => deprecation(
-            "HTTPUpgrade transport (with ALPN http/1.1, etc.)",
-            "XHTTP H2 & H3",
-        ),
-        _ => {}
-    }
+    warn_network(ss.network.as_deref().unwrap_or("tcp"));
     // 批次 324：`headers.host` 迁移提示（官方 ws/httpupgrade/xhttp 三处一致）。
     for ws in [
         ss.ws_settings.as_ref(),

@@ -1271,6 +1271,9 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("path", "string", "string"),
                 ("host", "string", "string"),
                 ("headers", "map[string]string", "mapstr"),
+                // 批次 326：官方 `heartbeatPeriod` 是 uint32、`acceptProxyProtocol` 是 bool
+                ("heartbeatPeriod", "uint32", "uint32"),
+                ("acceptProxyProtocol", "bool", "bool"),
             ],
         ),
         (
@@ -1279,6 +1282,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("path", "string", "string"),
                 ("host", "string", "string"),
                 ("headers", "map[string]string", "mapstr"),
+                ("acceptProxyProtocol", "bool", "bool"),
             ],
         ),
         (
@@ -1406,6 +1410,8 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("dialerProxy", "string", "string"),
                 ("interface", "string", "string"),
                 ("tcpCongestion", "string", "string"),
+                // 官方 JSON tag 是全小写（文档与报错都是 `tcpcongestion`，批次 326）
+                ("tcpcongestion", "string", "string"),
                 ("tproxy", "string", "string"),
                 ("v6only", "bool", "bool"),
                 ("trustedXForwardedFor", "[]string", "array"),
@@ -2503,6 +2509,24 @@ fn inbound_settings_fields_error(
     None
 }
 
+/// 批次 326：官方在 stream 构建成功那一刻就打了 transport 弃用提示，之后
+/// 协议/settings 阶段失败时这条 Warning 依然留在 stderr。jsonspan 的失败
+/// 快路径必须补同一条提示，否则与官方输出少一行。
+fn emit_stream_warning(raw: &str, fields: &[Field]) {
+    let net = fields
+        .iter()
+        .find(|f| f.key == "streamSettings")
+        .and_then(|f| match &f.value.kind {
+            Kind::Object(sf) => sf
+                .iter()
+                .find(|g| g.key == "network")
+                .and_then(|g| node_str(raw, &g.value)),
+            _ => None,
+        })
+        .unwrap_or_else(|| "tcp".to_string());
+    crate::warn_network(&net);
+}
+
 pub fn inbound_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let Some(inbounds) = field(&root, "inbounds") else {
@@ -2558,11 +2582,13 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
             .map(|f| is_null(&f.value))
             .unwrap_or(proto.is_empty());
         if proto_null {
+            emit_stream_warning(raw, fields);
             return Some(format!(
                 "infra/conf: failed to build inbound config with tag {tag} > infra/conf: failed to load inbound detour config for protocol  > infra/conf: unknown config id: "
             ));
         }
         if let Some(msg) = inbound_settings_fields_error(raw, fields, &tag, &proto) {
+            emit_stream_warning(raw, fields);
             return Some(msg);
         }
         // 批次 257：xdrive / masque transport 的协议限制（Build 期，紧跟 stream 构建之后）。
@@ -2632,6 +2658,7 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
             .map(|f| is_null(&f.value))
             .unwrap_or(proto.is_empty());
         if proto_null {
+            emit_stream_warning(raw, fields);
             return Some(format!(
                 "infra/conf: failed to build outbound config with tag {tag} > infra/conf: failed to load outbound detour config for protocol  > infra/conf: unknown config id: "
             ));
@@ -2639,6 +2666,7 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
         if let Some(go) = outbound_settings_type(&proto) {
             if let Some(f) = fields.iter().find(|f| f.key == "settings") {
                 if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
+                    emit_stream_warning(raw, fields);
                     return Some(format!(
                         "infra/conf: failed to build outbound config with tag {tag} > \
 infra/conf: failed to load outbound detour config for protocol {proto} > \

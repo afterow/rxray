@@ -268,6 +268,14 @@ where
     })
 }
 
+/// `null` → 空串（官方 `string` 字段对 `null` 解成零值，批次 326）。
+fn de_string_or_empty<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
 fn de_opt_string_list<'de, D>(d: D) -> Result<Option<Vec<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -639,7 +647,8 @@ pub struct Outbound {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct MuxSettings {
-    #[serde(default)]
+    /// 官方 `bool`：`null` 解成 false（批次 326）
+    #[serde(default, deserialize_with = "de_lenient_bool_plain")]
     pub enabled: bool,
     /// 官方是 `int16`：负数（v2rayN 写 -1）表示「完全关闭 mux」，0 表示用默认 8。
     #[serde(default)]
@@ -975,7 +984,7 @@ pub struct User {
     /// hysteria 协议入站/出站的账号口令（官方 `proxy/hysteria.Account.auth`）。
     #[serde(default)]
     pub auth: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_empty")]
     #[allow(dead_code)]
     pub flow: String,
     /// vmess users: body security (`auto` / `none` / `aes-128-gcm` / `chacha20-poly1305`).
