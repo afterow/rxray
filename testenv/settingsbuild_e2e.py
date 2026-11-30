@@ -124,6 +124,8 @@ WARN_EXPECT = {
     "sb-no-warn-self-error": "The feature Shadowsocks (with no Forward Secrecy",
     # 同上的竞态：合法 SS 配置的成功路径，官方也可能丢弃用提示。
     "sb-ss-network-arr": "The feature Shadowsocks (with no Forward Secrecy",
+    # 同一竞态：vmess 出站成功路径的弃用提示，官方也可能丢行。
+    "sb-out-vmess-user-level-num": "VMess (with no Forward Secrecy",
 }
 
 
