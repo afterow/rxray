@@ -457,6 +457,14 @@ where
     Ok(de_lenient_bool(d)?.unwrap_or(false))
 }
 
+/// `i32` 字段的宽松解码：`null` → 0，数字按 i32 截断（类型错误已在 `jsonspan` 预检）。
+fn de_lenient_i32_zero<'de, D>(d: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(de_lenient_i32(d)?.unwrap_or(0))
+}
+
 fn de_lenient_i32<'de, D>(d: D) -> Result<Option<i32>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1157,28 +1165,15 @@ pub struct XmuxIntRange {
 
 impl<'de> serde::Deserialize<'de> for XmuxIntRange {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl serde::de::Visitor<'_> for V {
-            type Value = XmuxIntRange;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("plain integer or \"from-to\" string")
-            }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(XmuxIntRange { from: v, to: v })
-            }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                self.visit_i64(v as i64)
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                let (a, b) = v
-                    .split_once('-')
-                    .ok_or_else(|| E::custom(format!("invalid integer range {v:?}")))?;
-                let a: i64 = a.trim().parse().map_err(|_| E::custom(format!("invalid integer range {v:?}")))?;
-                let b: i64 = b.trim().parse().map_err(|_| E::custom(format!("invalid integer range {v:?}")))?;
-                Ok(XmuxIntRange { from: a.min(b), to: a.max(b) })
-            }
+        let v = serde_json::Value::deserialize(d)?;
+        match range_from_json(&v) {
+            // 官方 `ensureOrder()`：From 取小、To 取大
+            Some((a, b)) => Ok(XmuxIntRange {
+                from: a.min(b) as i32 as i64,
+                to: a.max(b) as i32 as i64,
+            }),
+            None => Err(serde::de::Error::custom(INVALID_INT_RANGE)),
         }
-        d.deserialize_any(V)
     }
 }
 
@@ -1487,29 +1482,53 @@ pub struct RangeConfig {
     pub to: i32,
 }
 
+/// 官方 `Int32Range` 的错误文案（`infra/conf: ` 前缀来自 serial 层包装）。
+pub const INVALID_INT_RANGE: &str =
+    "infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer.";
+
+/// 官方 `ParseRangeString` + `splitFromSecondDash`：`"114"`、`""`、`"-114-514"`、`"-1919--810"`、
+/// `"1-2"` 都合法，其余（含 `"1-2-3"`）非法。
+pub fn parse_range_string(s: &str) -> Option<(i64, i64)> {
+    if let Ok(v) = s.parse::<i64>() {
+        return Some((v, v));
+    }
+    if s.is_empty() {
+        return Some((0, 0));
+    }
+    let pair: Vec<&str> = if let Some(rest) = s.strip_prefix('-') {
+        // 从**第二个** `-` 处切分：`-114-514` → `-114` / `514`
+        match rest.find('-') {
+            Some(idx) => {
+                let cut = idx + 1;
+                vec![&s[..cut], &s[cut + 1..]]
+            }
+            None => vec![s],
+        }
+    } else {
+        s.splitn(2, '-').collect()
+    };
+    if pair.len() == 2 {
+        if let (Ok(a), Ok(b)) = (pair[0].parse::<i64>(), pair[1].parse::<i64>()) {
+            return Some((a, b));
+        }
+    }
+    None
+}
+
+fn range_from_json(v: &serde_json::Value) -> Option<(i64, i64)> {
+    match v {
+        serde_json::Value::String(s) => parse_range_string(s),
+        serde_json::Value::Number(n) => n.as_i64().map(|x| (x, x)),
+        _ => None,
+    }
+}
+
 impl<'de> serde::Deserialize<'de> for RangeConfig {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum Repr {
-            Int(i32),
-            Str(String),
-            Map { from: i32, to: i32 },
-        }
-        match Repr::deserialize(d)? {
-            // xray accepts `"100-200"` or a plain integer.
-            Repr::Int(n) => Ok(RangeConfig { from: n, to: n }),
-            Repr::Str(s) => {
-                if let Some((a, b)) = s.split_once('-') {
-                    let from = a.trim().parse().map_err(serde::de::Error::custom)?;
-                    let to = b.trim().parse().map_err(serde::de::Error::custom)?;
-                    Ok(RangeConfig { from, to })
-                } else {
-                    let n = s.trim().parse().map_err(serde::de::Error::custom)?;
-                    Ok(RangeConfig { from: n, to: n })
-                }
-            }
-            Repr::Map { from, to } => Ok(RangeConfig { from, to }),
+        let v = serde_json::Value::deserialize(d)?;
+        match range_from_json(&v) {
+            Some((a, b)) => Ok(RangeConfig { from: a as i32, to: b as i32 }),
+            None => Err(serde::de::Error::custom(INVALID_INT_RANGE)),
         }
     }
 }
@@ -1531,7 +1550,8 @@ pub struct XhttpSettings {
     pub sc_max_buffered_posts: i64,
     #[serde(default, rename = "scStreamUpServerSecs")]
     pub sc_stream_up_server_secs: Option<RangeConfig>,
-    #[serde(default, rename = "serverMaxHeaderBytes")]
+    /// 官方 `int32`；`null` 解成 0（批次 332）
+    #[serde(default, rename = "serverMaxHeaderBytes", deserialize_with = "de_lenient_i32_zero")]
     pub server_max_header_bytes: i32,
     pub path: Option<String>,
     pub host: Option<String>,
@@ -1581,16 +1601,17 @@ pub struct XhttpSettings {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct XmuxSettings {
+    /// 官方五个字段都是 `Int32Range`（`"100-200"` / 整数 / `""` / 负数）
     #[serde(default, rename = "maxConcurrency")]
-    pub max_concurrency: Option<u32>,
+    pub max_concurrency: Option<XmuxIntRange>,
     #[serde(default, rename = "maxConnections")]
-    pub max_connections: Option<u32>,
+    pub max_connections: Option<XmuxIntRange>,
     #[serde(default, rename = "cMaxReuseTimes", alias = "maxConnectionReuseTimes")]
-    pub c_max_reuse_times: Option<u64>,
+    pub c_max_reuse_times: Option<XmuxIntRange>,
     #[serde(default, rename = "hMaxRequestTimes", alias = "maxRequestTimes")]
-    pub h_max_request_times: Option<u64>,
+    pub h_max_request_times: Option<XmuxIntRange>,
     #[serde(default, rename = "hMaxReusableSecs", alias = "maxReusableSecs")]
-    pub h_max_reusable_secs: Option<u64>,
+    pub h_max_reusable_secs: Option<XmuxIntRange>,
     #[serde(default, rename = "hKeepAlivePeriod")]
     pub h_keep_alive_period: Option<i64>,
 }
@@ -1983,8 +2004,15 @@ mod xmux_tests {
         assert!(parse(r#"{"hMaxRequestTimes": {"from": 1, "to": 1}}"#).is_err());
         // 非法字符串同样在配置期报错
         assert!(parse(r#"{"hMaxRequestTimes": "abc"}"#).is_err());
-        // 单端点字符串（"5"）在官方也解析失败
-        assert!(parse(r#"{"hMaxRequestTimes": "5"}"#).is_err());
+        // 单端点字符串（"5"）官方 `ParseRangeString` 接受，两边都取 5
+        let c = parse(r#"{"hMaxRequestTimes": "5"}"#).unwrap();
+        assert_eq!(c.h_max_request_times.as_ref().unwrap().bounds(0, 0).unwrap(), (5, 5));
+        // 空串按 0 处理；负数与负区间（"-10--5"）也合法（批次 332）
+        let d = parse(r#"{"hMaxRequestTimes": ""}"#).unwrap();
+        assert_eq!(d.h_max_request_times.as_ref().unwrap().bounds(0, 0).unwrap(), (0, 0));
+        let e = parse(r#"{"hMaxReusableSecs": "-10--5"}"#).unwrap();
+        assert_eq!(e.h_max_reusable_secs.as_ref().unwrap().bounds(0, 0).unwrap(), (-10, -5));
+        assert!(parse(r#"{"hMaxRequestTimes": "1-2-3"}"#).is_err());
     }
 
     #[test]
