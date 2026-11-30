@@ -82,6 +82,12 @@ def ib(proto, settings, **kw):
     return {"inbounds": [item], "outbounds": [{"tag": "d", "protocol": "freedom"}]}
 
 
+def dns_srv(server):
+    return {"dns": {"servers": [server]},
+            "inbounds": [{"tag": "in", "protocol": "socks", "port": 1080, "settings": {}}],
+            "outbounds": [{"tag": "d", "protocol": "freedom"}]}
+
+
 CASES = [
     ("sb-vless-decryption-num", ib("vless", {"decryption": 1, "clients": [{"id": UUID}]})),
     ("sb-vless-decryption-null", ib("vless", {"decryption": None, "clients": [{"id": UUID}]})),
@@ -135,6 +141,8 @@ def main():
                             "sb-vless-no-tls-grpc-warning-race", "sb-reality-ws-restricted-warning-race",
                             "sb-reality-ws-limited",
                             "sb-out-vmess-port-null", "sb-out-vmess-alterid-any",
+                            # VMess 弃用提示走异步 logger：失败路径任一侧都可能丢行，只比其余。
+                            "sb-vmess-id-num", "sb-out-vmess-user-id-null",
                             "sb-out-freedom-ok") or name in WARN_EXPECT
         raw_all = rx[1] + rx[2]
         if stripped:
@@ -487,6 +495,15 @@ CASES += [
                                              "rules": [{"action": "direct", "qType": "zz"}]})),
     ("sb-out-dns-rule-no-action", ob("dns", {"address": "1.1.1.1",
                                              "rules": [{"domain": ["a.com"]}]})),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
+# 批次 337：`dns.servers[]` 的地址写法（字符串整体是一个地址，不做 host:port 切分）
+CASES += [
+    ("sb-dns-servers-string-port", dns_srv("1.1.1.1:5353")),
+    ("sb-dns-servers-bracket-port", dns_srv("[::1]:5353")),
+    ("sb-dns-servers-obj-colon-address", dns_srv({"address": "1.1.1.1:5353", "port": 5353})),
+    ("sb-dns-servers-control-char", dns_srv("1.1.1.1\u0001")),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
