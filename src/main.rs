@@ -3818,15 +3818,9 @@ fn vless_encryption_unimplemented(cfg: &Config) -> Option<String> {
                 if enc == "none" || enc.is_empty() {
                     continue;
                 }
-                if let Some(p) = crate::confpb::parse_mlkem(&enc, false) {
-                    let _ = &p;
-                    if !u.flow.is_empty() {
-                        return Some(format!(
-                            "vless 出站 {} 的 encryption 与 flow=xtls-rprx-vision 暂不支持同时使用",
-                            o.tag.clone().unwrap_or_default()
-                        ));
-                    }
-                }
+                // encryption 与 flow=xtls-rprx-vision 可以同用：官方在加密连接上把
+                // `CanSpliceCopy` 设为 3（禁用 splice），padding 仍作用在明文记录层之上。
+                let _ = crate::confpb::parse_mlkem(&enc, false);
             }
         }
     }
@@ -9766,12 +9760,6 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     let mut stream = open_transport(server, &ss, via).await?;
     if let Some(spec) = enc.as_ref() {
-        if vless_flow.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "vless enc: flow=xtls-rprx-vision 与 VLESS Encryption 暂不支持同时使用",
-            ));
-        }
         let inst = enc_client_for(spec)?;
         let conn = {
             let mut g = inst.lock().await;
