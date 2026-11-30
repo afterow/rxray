@@ -7897,6 +7897,7 @@ async fn handle_udp(
     trojan_password: Option<String>,
     inbound_tag: &str,
     outbound_tag: &str,
+    enc: Option<&VlessEncSpec>,
 ) -> io::Result<()> {
     if !flow.is_empty() {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "vision does not support UDP"));
@@ -8072,6 +8073,20 @@ async fn handle_udp(
                         }
                         None => {
                             let mut st = open_transport(server, &ss, None).await?;
+                            if let Some(spec) = enc {
+                                let inst = enc_client_for(spec)?;
+                                let conn = {
+                                    let mut g = inst.lock().await;
+                                    g.handshake(st, true)
+                                        .await
+                                        .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?
+                                };
+                                let (plain, enc_side) = tokio::io::duplex(1 << 16);
+                                tokio::spawn(async move {
+                                    let _ = vless_enc::pump(conn, enc_side).await;
+                                });
+                                st = Transport::Enc(plain);
+                            }
                             vless::write_udp_request(&mut st, uuid, None, &host, port).await?;
                             udp::spawn_client(
                                 st,
@@ -9082,6 +9097,7 @@ impl Ctx {
                             p.trojan_password.clone(),
                             &inbound_tag,
                             &p.tag,
+                            chosen.enc.as_ref(),
                         )
                         .await
                     } else {
