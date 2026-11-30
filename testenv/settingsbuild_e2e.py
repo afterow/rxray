@@ -302,5 +302,34 @@ CASES += [
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
+# 批次 329：routing 规则 sourcePort/ip 的 Build 期错误、policy 与 inboundTag 的 null 语义
+CASES += [
+    ("sb-routing-sourceport-bool",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}],'
+     '"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","sourcePort":true,"outboundTag":"d"}]}}'),
+    ("sb-routing-sourceport-float",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}],'
+     '"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","sourcePort":1.5,"outboundTag":"d"}]}}'),
+    ("sb-routing-ip-null-element",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}],'
+     '"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","ip":[null],"outboundTag":"d"}]}}'),
+    ("sb-dns-expectedips-null-element",
+     '{"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":[null]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-routing-inboundtag-null-element",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}],'
+     '"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":[null,"in"],"outboundTag":"d"}]}}'),
+    ("sb-policy-stats-null",
+     '{"policy":{"levels":{"0":{"statsUserUplink":null,"statsUserDownlink":null}}},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -132,11 +132,12 @@ where
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct LevelPolicySettings {
-    #[serde(default, rename = "statsUserUplink")]
+    // 官方 `bool`：`null` 解成 false（批次 329）
+    #[serde(default, rename = "statsUserUplink", deserialize_with = "de_lenient_bool_false")]
     pub stats_user_uplink: bool,
-    #[serde(default, rename = "statsUserDownlink")]
+    #[serde(default, rename = "statsUserDownlink", deserialize_with = "de_lenient_bool_false")]
     pub stats_user_downlink: bool,
-    #[serde(default, rename = "statsUserOnline")]
+    #[serde(default, rename = "statsUserOnline", deserialize_with = "de_lenient_bool_false")]
     pub stats_user_online: bool,
 }
 
@@ -284,12 +285,13 @@ where
     #[serde(untagged)]
     enum List {
         One(String),
-        Many(Vec<String>),
+        /// `null` 元素按空串（官方 `StringList`，批次 329）
+        Many(Vec<Option<String>>),
     }
     Ok(match Option::<List>::deserialize(d)? {
         None => None,
         Some(List::One(s)) => Some(vec![s]),
-        Some(List::Many(v)) => Some(v),
+        Some(List::Many(v)) => Some(v.into_iter().map(|s| s.unwrap_or_default()).collect()),
     })
 }
 
@@ -300,6 +302,14 @@ where
     D: serde::Deserializer<'de>,
 {
     Ok(Some(serde_json::Value::deserialize(d)?))
+}
+
+/// `null` → false（官方 `bool` 字段对 null 的零值语义，批次 329）。
+fn de_lenient_bool_false<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
 }
 
 fn de_lenient_bool<'de, D>(d: D) -> Result<Option<bool>, D::Error>
