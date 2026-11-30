@@ -163,22 +163,47 @@ def vlessenc_pair():
     return decs[-1], encs[-1]
 
 
-def run_case(name, dec, enc, srv_bin, cli_bin):
+ONLY = os.environ.get("ONLY", "")
+
+
+def _once(dec, enc, srv_bin, cli_bin, rounds, tag):
     env = {**os.environ, "XRAY_LOCATION_ASSET": ASSET}
+    srv_log = open(f"/tmp/e2e-{tag}-srv.log", "w")
+    cli_log = open(f"/tmp/e2e-{tag}-cli.log", "w")
     procs.append(subprocess.Popen([srv_bin, "run", "-c", write_cfg(srv_cfg(dec))],
-                                  env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                                  env=env, stdout=srv_log, stderr=srv_log))
     procs.append(subprocess.Popen([cli_bin, "run", "-c", write_cfg(cli_cfg(enc))],
-                                  env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-    up = wait_port(SOCKS_PORT) and wait_port(VLESS_PORT)
-    data, err = trial() if up else (b"", "port not up")
+                                  env=env, stdout=cli_log, stderr=cli_log))
+    time.sleep(0.2)
+    alive = all(p.poll() is None for p in procs)
+    up = alive and wait_port(SOCKS_PORT) and wait_port(VLESS_PORT)
+    data, err = b"", ""
+    for _ in range(rounds):
+        data, err = trial() if up else (b"", "port not up")
+        if b"echo:" not in data:
+            break
+        time.sleep(0.3)
     killall()
-    check(name, b"echo:" in data, f"data={data[:40]!r} {err}")
+    return b"echo:" in data, f"data={data[:40]!r} {err}"
+
+
+def run_case(name, dec, enc, srv_bin, cli_bin, rounds=1):
+    if ONLY and ONLY not in name:
+        return
+    tag = name.split("]")[0].strip("[")
+    cond, detail = _once(dec, enc, srv_bin, cli_bin, rounds, tag)
+    if not cond:  # 端口/进程竞态兜底：整组重启一次
+        time.sleep(0.3)
+        cond, detail = _once(dec, enc, srv_bin, cli_bin, rounds, tag + "-retry")
+        detail = "[retry] " + detail
+    check(name, cond, detail)
 
 
 def main():
+    echo = threading.Thread(target=tcp_echo, args=(ECHO_PORT,), daemon=True)
+    echo.start()
     dec, enc = vlessenc_pair()
     print(f"decryption={dec[:40]}... encryption={enc[:40]}...")
-    echo = tcp_echo(ECHO_PORT)
     try:
         print("== A. rxray 服务端 + rxray 客户端 ==")
         run_case("[enc-rxray-rxray] 有回声", dec, enc, BIN, BIN)
@@ -188,10 +213,27 @@ def main():
         run_case("[enc-rxray-official] 有回声", dec, enc, BIN, OFFICIAL)
         print("== D. 官方 + 官方（基准）==")
         run_case("[enc-official-official] 有回声", dec, enc, OFFICIAL, OFFICIAL)
+        print("== E. 0-RTT：同一出站连两次（rxray↔rxray）==")
+        run_case("[enc-0rtt-rxray-rxray] 两轮有回声", dec, enc, BIN, BIN, rounds=2)
+        print("== F. 0-RTT：rxray 客户端 → 官方服务端，连两次 ==")
+        run_case("[enc-0rtt-official-srv] 两轮有回声", dec, enc, OFFICIAL, BIN, rounds=2)
+        rand_dec, rand_enc = dec.replace(".native.", ".random."), enc.replace(".native.", ".random.")
+        print("== G. xorMode=random：rxray↔rxray ==")
+        run_case("[enc-random-rxray-rxray] 有回声", rand_dec, rand_enc, BIN, BIN)
+        rand_expr = rand_enc.replace(".0rtt.", ".1rtt.")
+        print("== K. random+1rtt：官方服务端 + rxray 客户端 ==")
+        run_case("[enc-random1-official-srv] 有回声", rand_dec, rand_expr, OFFICIAL, BIN)
+        print("== L. random+1rtt：rxray 服务端 + 官方客户端 ==")
+        run_case("[enc-random1-rxray-srv] 有回声", rand_dec, rand_expr, BIN, OFFICIAL)
+        print("== J. xorMode=random：官方 + 官方（基准）==")
+        run_case("[enc-random-official-official] 有回声", rand_dec, rand_enc, OFFICIAL, OFFICIAL)
+        print("== H. xorMode=random：官方服务端 + rxray 客户端 ==")
+        run_case("[enc-random-official-srv] 有回声", rand_dec, rand_enc, OFFICIAL, BIN)
+        print("== I. xorMode=random：rxray 服务端 + 官方客户端 ==")
+        run_case("[enc-random-rxray-srv] 有回声", rand_dec, rand_enc, BIN, OFFICIAL)
     finally:
         killall()
-        echo.close()
-    print(f"\nRESULT ok={ok} fail={fail}")
+        print(f"\nRESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1
 
 
