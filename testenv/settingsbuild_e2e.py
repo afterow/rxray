@@ -114,6 +114,8 @@ WARN_EXPECT = {
     "sb-warn-before-inbound-error": "VMess (with no Forward Secrecy",
     "sb-reality-non443-warning": "REALITY: Listening on non-443 ports",
     "sb-reality-port443-no-warning": "",
+    # 成功路径的 SS 弃用提示：官方异步 logger 会丢行，改为「剥 warning 比其余 + 断言 rxray 必含」
+    "sb-no-warn-self-error": "The feature Shadowsocks (with no Forward Secrecy",
 }
 
 
