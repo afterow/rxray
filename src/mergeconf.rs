@@ -178,18 +178,31 @@ fn decode_error(path: &str, format: &str, err: &str) -> String {
 
 /// 读文件 → `serde_json::Value` → 合并；错误文案按官方 dump 的链复刻。
 pub fn load_merged(paths: &[String]) -> Result<Value, String> {
-    load_merged_logged(paths).map(|(v, _)| v)
+    load_merged_logged(paths, false).map(|(v, _)| v)
 }
 
 /// 同上，但把 `Override` 期间的 Info 日志一并返回（`run`/`-test` 需要逐行打印）。
-pub fn load_merged_logged(paths: &[String]) -> Result<(Value, Vec<String>), String> {
+pub fn load_merged_logged(paths: &[String], verbose: bool) -> Result<(Value, Vec<String>), String> {
     let mut files: Vec<(String, Value)> = Vec::with_capacity(paths.len());
     for p in paths {
-        let text = std::fs::read_to_string(p).map_err(|e| {
-            format!("infra/conf/serial: failed to read config: &{{Name:{p} Format:json}} > {e}")
-        })?;
-        let v: Value = serde_json::from_str(&text)
-            .map_err(|e| decode_error(p, "json", &format!("infra/conf/serial: failed to read config file > {e}")))?;
+        let fmt = crate::configfmt::config_format(p);
+        let (json_text, fmt) = match crate::configfmt::read_config_json(p) {
+            Ok(x) => x,
+            Err(crate::configfmt::ConfigReadError::Open(e)) => {
+                return Err(format!(
+                    "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > {e}"
+                ))
+            }
+            Err(crate::configfmt::ConfigReadError::Decode(e)) => return Err(decode_error(p, fmt, &e)),
+        };
+        // JSONC 注释剥离与单文件 `Config::load` 走同一套 `infra/conf/json.Reader`
+        let cleaned = crate::configfmt::decode_json_text(&json_text).map_err(|e| decode_error(p, fmt, &e))?;
+        let v: Value = serde_json::from_str(&cleaned)
+            .map_err(|e| decode_error(p, fmt, &format!("infra/conf/serial: failed to read config file > {e}")))?;
+        if verbose {
+            // 官方 `mergeConfigs` 在每个文件解码成功后才打 `Reading config`（批次 314）
+            crate::print_serial_log(p);
+        }
         files.push((p.clone(), v));
     }
     Ok(merge_configs_logged(&files))

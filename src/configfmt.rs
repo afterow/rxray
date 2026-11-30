@@ -699,14 +699,103 @@ fn toml_value_to_json(v: &toml_edit::Value) -> Value {
     Value::Null
 }
 
+/// 把 `toml_edit` 的多行诊断压成官方 `go-toml` 的单行形态 `(line, col): <消息>`（批次 314）。
+///
+/// 措辞仍不同（不同解析库），只把形态对齐，便于错误链单行阅读（见 KNOWN-DIFF）。
+fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
+    let msg = e.message().to_string();
+    match e.span() {
+        Some(sp) => {
+            let upto = &text[..sp.start.min(text.len())];
+            let line = upto.matches('\n').count() + 1;
+            let col = match upto.rfind('\n') {
+                Some(i) => upto.len() - i - 1,
+                None => upto.len(),
+            };
+            format!("({line}, {col}): {msg}")
+        }
+        None => format!("toml: {msg}"),
+    }
+}
+
 pub fn toml_to_json(text: &str) -> Result<Value, String> {
     let doc: toml_edit::DocumentMut = text
         .parse()
-        .map_err(|e: toml_edit::TomlError| format!("toml: {e}"))?;
+        .map_err(|e: toml_edit::TomlError| toml_error_text(&e, text))?;
     Ok(toml_table_to_json(doc.as_table()))
 }
 
 // ---------------------------------------------------------------- 加载
+
+/// 官方 `core.GetFormat(file)`：按扩展名给出 `json` / `yaml` / `toml` / `protobuf`，
+/// 空串表示不支持（`stdin:` 一律按 json）。
+pub fn config_format(path: &str) -> &'static str {
+    if path.starts_with("stdin:") {
+        "json"
+    } else {
+        crate::pbjson::format_of(path)
+    }
+}
+
+/// 读一个配置文件并转成 JSON 文本，返回 `(json_text, format)`。
+///
+/// 错误只带内层链（官方 `Decode*Config` 的包装）：`failed to read config file > …`、
+/// `failed to convert yaml to json > …`、`failed to convert toml to map > …`；
+/// 最外层 `failed to decode config: &{Name:… Format:…}` 由调用方补。
+pub enum ConfigReadError {
+    /// 打开/读取失败（官方 `failed to read config: &{Name:…} > open <path>: …`）
+    Open(String),
+    /// 格式转换或 JSON 解析失败（官方 `failed to decode config: &{Name:… Format:…} > …` 内层）
+    Decode(String),
+}
+
+/// 官方 JSON 解码前的文本规范化（批次 314）。
+///
+/// 官方 `DecodeJSONConfig` 用 `json.NewDecoder` + `json_reader.Reader`（逐字节剥注释）：
+/// - 原文**全空白**（含空文件、空 stdin）→ `Decode` 直接 EOF → `failed to read config file > EOF`；
+/// - 原文只有注释 → 剥完是空流，官方对空流视为空配置并成功（实测 `-test` 输出 Configuration OK），
+///   这里等价成 `{}`；
+/// - 其余 → 返回剥完注释的文本，交给 `serde_json` 报语法错（错误文案见 KNOWN-DIFF）。
+pub fn decode_json_text(text: &str) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Err("infra/conf/serial: failed to read config file > EOF".to_string());
+    }
+    let stripped = strip_json_comments(text.as_bytes());
+    let cleaned = String::from_utf8_lossy(&stripped).to_string();
+    if cleaned.trim().is_empty() {
+        return Ok("{}".to_string());
+    }
+    Ok(cleaned)
+}
+
+pub fn read_config_json(path: &str) -> Result<(String, &'static str), ConfigReadError> {
+    let fmt = config_format(path);
+    let raw = crate::pbjson::read_input(path).map_err(|e| {
+        // `read_input` 自带 `failed to load config: ` 前缀，这里保留 `open <path>: <reason>`
+        ConfigReadError::Open(e.strip_prefix("failed to load config: ").map(|x| x.to_string()).unwrap_or(e))
+    })?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let json_text = match fmt {
+        "yaml" => {
+            let v = yaml_to_json(&text).map_err(|e| {
+                ConfigReadError::Decode(format!("infra/conf/serial: failed to convert yaml to json > {e}"))
+            })?;
+            serde_json::to_string(&v).map_err(|e| {
+                ConfigReadError::Decode(format!("infra/conf/serial: failed to convert yaml to json > {e}"))
+            })?
+        }
+        "toml" => {
+            let v = toml_to_json(&text).map_err(|e| {
+                ConfigReadError::Decode(format!("infra/conf/serial: failed to convert toml to map > {e}"))
+            })?;
+            serde_json::to_string(&v).map_err(|e| {
+                ConfigReadError::Decode(format!("infra/conf/serial: failed to convert map to json > {e}"))
+            })?
+        }
+        _ => text,
+    };
+    Ok((json_text, fmt))
+}
 
 /// 按扩展名加载配置为 JSON AST：json/jsonc 走注释剥离，yaml/toml 先转 JSON。
 pub fn load_config_value(path: &str) -> Result<Value, String> {
@@ -732,8 +821,10 @@ pub fn load_config_value(path: &str) -> Result<Value, String> {
         }
         _ => text,
     };
-    let stripped = strip_json_comments(json_text.as_bytes());
-    let cleaned = String::from_utf8_lossy(&stripped).to_string();
+    let cleaned = match decode_json_text(&json_text) {
+        Ok(c) => c,
+        Err(e) => return Err(format!("failed to decode config: {e}")),
+    };
     let parsed: Value = serde_json::from_str(&cleaned).map_err(|e| {
         format!("failed to decode config: failed to read config file: {}", e)
     })?;
@@ -976,5 +1067,54 @@ tags = [\"a\", \"b\"]
         let next2: Value = serde_json::from_str(r#"{"outbounds":[{"tag":"z"}]}"#).unwrap();
         override_config(&mut base2, &next2, "tail.json");
         assert_eq!(base2["outbounds"][1]["tag"], Value::String("z".into()));
+    }
+
+    #[test]
+    fn decode_json_text_empty_inputs_are_eof() {
+        for t in ["", "   ", "\n\t \n"] {
+            let e = decode_json_text(t).unwrap_err();
+            assert_eq!(e, "infra/conf/serial: failed to read config file > EOF");
+        }
+    }
+
+    #[test]
+    fn decode_json_text_comment_only_is_empty_object() {
+        for t in ["// hi\n", "# py\n", "/* block */\n", "//a\n/*b*/\n#c\n"] {
+            assert_eq!(decode_json_text(t).unwrap(), "{}");
+        }
+    }
+
+    #[test]
+    fn decode_json_text_strips_comments_for_payload() {
+        let out = decode_json_text("{\n // c\n \"log\": {\"loglevel\": \"warning\"}\n}").unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["log"]["loglevel"], Value::String("warning".into()));
+    }
+
+    #[test]
+    fn config_format_by_extension() {
+        assert_eq!(config_format("a.json"), "json");
+        assert_eq!(config_format("a.jsonc"), "json");
+        assert_eq!(config_format("a.yaml"), "yaml");
+        assert_eq!(config_format("a.yml"), "yaml");
+        assert_eq!(config_format("a.toml"), "toml");
+        assert_eq!(config_format("stdin:"), "json");
+        assert_eq!(config_format("a.txt"), "");
+        assert_eq!(config_format("nodot"), "");
+    }
+
+    #[test]
+    fn toml_error_text_is_single_line_with_position() {
+        let e = toml_to_json("[log\n").unwrap_err();
+        assert!(!e.contains('\n'), "多行诊断未压缩: {e}");
+        assert!(e.starts_with('('), "缺少位置前缀: {e}");
+    }
+
+    #[test]
+    fn yaml_and_toml_agree_on_same_config() {
+        let y = yaml_to_json("\"log\":\n  \"loglevel\": \"warning\"\n").unwrap();
+        let t = toml_to_json("[log]\nloglevel = \"warning\"\n").unwrap();
+        assert_eq!(y, t);
+        assert_eq!(y["log"]["loglevel"], Value::String("warning".into()));
     }
 }

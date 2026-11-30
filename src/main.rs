@@ -562,9 +562,10 @@ fn serial_timestamp() -> String {
 
 fn print_serial_log(path: &str) {
     println!(
-        "{} [Info] infra/conf/serial: Reading config: &{{Name:{} Format:json}}",
+        "{} [Info] infra/conf/serial: Reading config: &{{Name:{} Format:{}}}",
         serial_timestamp(),
-        path
+        path,
+        crate::configfmt::config_format(path)
     );
 }
 
@@ -638,6 +639,8 @@ fn parse_gen_flags(argv: &[String], allow_std: bool) -> Result<(String, bool), S
 fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command, String> {
     let mut paths: Vec<String> = Vec::new();
     let mut dump = false;
+    let mut confdir: Option<String> = None;
+    let mut format_flag = String::from("auto");
     let mut i = 0usize;
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -655,34 +658,31 @@ fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command, String> {
         };
         match flag {
             "-c" | "-config" | "--config" => paths.push(take(&mut i, flag)?),
-            "-confdir" | "--confdir" => {
-                let dir = take(&mut i, flag)?;
-                let mut found = Vec::new();
-                for e in std::fs::read_dir(&dir).map_err(|e| format!("confdir {dir}: {e}"))? {
-                    let p = e.map_err(|e| format!("confdir {dir}: {e}"))?.path();
-                    if p.extension().map(|x| matches!(x.to_str(), Some("json" | "jsonc"))).unwrap_or(false) {
-                        found.push(p.display().to_string());
-                    }
-                }
-                found.sort();
-                if found.is_empty() {
-                    return Err(format!("confdir {dir}: no *.json config found"));
-                }
-                // 官方 `-confdir` 把目录里所有配置文件都交给 `mergeConfigs`（批次 312）。
-                paths.append(&mut found);
-            }
+            "-confdir" | "--confdir" => confdir = Some(take(&mut i, flag)?),
             "-test" | "--test" => test = true,
-            "-format" | "--format" => {
-                let f = take(&mut i, flag)?;
-                let lower = f.to_ascii_lowercase();
-                if lower != "auto" && lower != "json" {
-                    return Err(format!("-format {f}: only auto/json is supported"));
-                }
-            }
+            // 官方只把 `-format` 用作 `-confdir` 的扩展名正则，取值不校验（未知值等同 auto）
+            "-format" | "--format" => format_flag = take(&mut i, flag)?.to_ascii_lowercase(),
             "-dump" | "--dump" => dump = true,
             other => return Err(format!("flag provided but not defined: {other}")),
         }
         i += 1;
+    }
+    // 官方 `readConfDir` 在 flag 解析完、`startXray` 里执行：目录不存在或没有匹配文件时
+    // 不报错，继续走 `./config.*` / env / stdin 的默认探测。
+    if let Some(dir) = confdir {
+        if std::path::Path::new(&dir).is_dir() {
+            let exts = confdir_exts(&format_flag);
+            let mut found = Vec::new();
+            for e in std::fs::read_dir(&dir).map_err(|e| format!("confdir {dir}: {e}"))? {
+                let p = e.map_err(|e| format!("confdir {dir}: {e}"))?.path();
+                let ext = p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase());
+                if ext.as_deref().map(|x| exts.contains(&x)).unwrap_or(false) {
+                    found.push(p.display().to_string());
+                }
+            }
+            found.sort();
+            paths.append(&mut found);
+        }
     }
     Ok(if dump {
         Command::Dump(paths)
@@ -723,10 +723,22 @@ fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
 }
 
 
+/// 官方 `getRegepxByFormat`：`-format` 决定 `-confdir` 收哪些后缀。
+fn confdir_exts(format: &str) -> &'static [&'static str] {
+    match format {
+        "json" => &["json", "jsonc"],
+        "toml" => &["toml"],
+        "yaml" | "yml" => &["yaml", "yml"],
+        _ => &["json", "jsonc", "toml", "yaml", "yml"],
+    }
+}
+
 /// Find the config the official CLI would pick when no `-c` is given:
 /// `./config.json`, `./config.jsonc`, then `$XRAY_LOCATION_CONFIG/config.json`.
 fn discover_config() -> Result<String, String> {
-    for name in ["config.json", "config.jsonc"] {
+    // 官方 `getConfigFilePath` 的探测顺序：cwd `config.json/jsonc/toml/yaml/yml` →
+    // `$XRAY_LOCATION_CONFIG/config.json` → stdin。
+    for name in ["config.json", "config.jsonc", "config.toml", "config.yaml", "config.yml"] {
         if std::path::Path::new(name).is_file() {
             return Ok(name.to_string());
         }
@@ -737,7 +749,7 @@ fn discover_config() -> Result<String, String> {
             return Ok(p.display().to_string());
         }
     }
-    Err("usage: rxray run -c config.json (no config.json in the working directory)".to_string())
+    Ok("stdin:".to_string())
 }
 
 fn pick_configs(paths: Vec<String>) -> Result<Vec<String>, String> {
@@ -2974,6 +2986,30 @@ infra/conf: empty selector list"
     Ok(())
 }
 
+/// 单文件加载：json/jsonc 走原文（保留字节级错误位置），yaml/toml 先转 JSON 文本再走同一套检查。
+fn load_single_config(p: &str) -> Result<Config, String> {
+    let fmt = crate::configfmt::config_format(p);
+    if fmt == "json" {
+        let raw = crate::pbjson::read_input(p).map_err(|e| {
+            let inner = e.strip_prefix("failed to load config: ").unwrap_or(&e).to_string();
+            format!("infra/conf/serial: failed to read config: &{{Name:{p} Format:json}} > {inner}")
+        })?;
+        // 空文件/空 stdin → `failed to read config file > EOF`；纯注释 → `{}`（批次 314）
+        let text = crate::configfmt::decode_json_text(&String::from_utf8_lossy(&raw))
+            .map_err(|e| format!("infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {e}"))?;
+        return Config::load_text(text, p);
+    }
+    match crate::configfmt::read_config_json(p) {
+        Ok((text, _)) => Config::load_text(text, p),
+        Err(crate::configfmt::ConfigReadError::Open(e)) => Err(format!(
+            "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > {e}"
+        )),
+        Err(crate::configfmt::ConfigReadError::Decode(e)) => Err(format!(
+            "infra/conf/serial: failed to decode config: &{{Name:{p} Format:{fmt}}} > {e}"
+        )),
+    }
+}
+
 fn load_checked(path: &str) -> Result<Config, String> {
     load_checked_paths(std::slice::from_ref(&path.to_string()))
 }
@@ -2996,16 +3032,25 @@ fn wrap_validate_err(e: String, label: &str) -> String {
 /// 单文件 / 多文件统一的加载入口（批次 312 起支持 `-c a.json -c b.json` 合并）。
 fn load_checked_paths(paths: &[String]) -> Result<Config, String> {
     let label = paths.join(" ");
-    let cfg = if paths.len() <= 1 {
-        Config::load(&paths[0])
+    // 官方 `core.LoadConfig`：扩展名解析不出格式的文件直接报 `core: Failed to get format of <file>`
+    for p in paths {
+        if crate::configfmt::config_format(p).is_empty() {
+            return Err(format!(
+                "main: failed to load config files: [{label}] > core: Failed to get format of {p}"
+            ));
+        }
+    }
+    let cfg = (if paths.len() <= 1 {
+        load_single_config(&paths[0])
     } else {
-        let (merged, logs) = crate::mergeconf::load_merged_logged(paths)?;
+        // 逐文件的 `Reading config` 已由调用方预打印
+        let (merged, logs) = crate::mergeconf::load_merged_logged(paths, false)?;
         for line in &logs {
             print_conf_info(line);
         }
         let text = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
         Config::load_text(text, &label)
-    }
+    })
     .map_err(|e| format!("main: failed to load config files: [{label}] > {e}"))?;
     validate_config(&cfg).map_err(|e| wrap_validate_err(e, &label))?;
     Ok(cfg)
@@ -3081,6 +3126,12 @@ async fn main() {
                     std::process::exit(23);
                 }
             };
+            // 官方 `core.GetMergedConfig` 只把 json / yaml / toml 收进待合并列表：
+            // 扩展名解析不出格式的文件、以及 `.pb`（protobuf 不在 supported 里）都被静默跳过。
+            let paths: Vec<String> = paths
+                .into_iter()
+                .filter(|p| matches!(crate::configfmt::config_format(p), "json" | "yaml" | "toml"))
+                .collect();
             match crate::mergeconf::load_merged(&paths) {
                 Ok(v) => print!("{}", crate::mergeconf::dump_text(&v)),
                 Err(e) => {
@@ -3098,6 +3149,9 @@ async fn main() {
                 }
             };
             println!("{}", version_statement());
+            // 官方行为（差分基线，批次 314 复验）：`-test`/`run` 在读配置**之前**就为每个文件打印
+            // `Reading config`，所以读文件/解码/Build 失败也带着这些行。官方这条 Info 是异步日志，
+            // 失败退出时偶发丢失（见 KNOWN-DIFF），差分基线按「有行」录制，这里保持预打印。
             for p in &paths {
                 print_serial_log(p);
             }
@@ -3133,8 +3187,7 @@ async fn main() {
                     std::process::exit(23);
                 }
             };
-            // 官方 `run` 在读取配置之前就打版本横幅与每个文件的 `Reading config`（与 `-test` 同序），
-            // 所以配置期的失败（含 CREATE_ANY 类「依赖未解析」）也带着这些行（批次 295、312）。
+            // 官方 `run` 与 `-test` 同序：先版本横幅，再逐文件 `Reading config`（见上一条注释）。
             println!("{}", version_statement());
             for p in &paths {
                 print_serial_log(p);
