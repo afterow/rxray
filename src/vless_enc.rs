@@ -1239,6 +1239,38 @@ impl ServerInstance {
     }
 }
 
+
+/// 把 `CommonConn` 与一条明文 `DuplexStream` 双向桥接：记录层在后台跑，上层按普通流读写。
+pub async fn pump<S>(mut conn: CommonConn<S>, io: tokio::io::DuplexStream) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (mut plain_r, mut plain_w) = tokio::io::split(io);
+    let mut up_buf = vec![0u8; 8192];
+    let mut down_buf = vec![0u8; 8192];
+    loop {
+        tokio::select! {
+            r = plain_r.read(&mut up_buf) => {
+                let n = r?;
+                if n == 0 {
+                    break;
+                }
+                conn.write_plain(&up_buf[..n]).await?;
+            }
+            r = conn.read_plain(&mut down_buf) => {
+                match r {
+                    Ok(0) => break,
+                    Ok(n) => plain_w.write_all(&down_buf[..n]).await?,
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod handshake_tests {
     use super::*;

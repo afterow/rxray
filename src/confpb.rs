@@ -648,12 +648,12 @@ fn b64_url_raw_decode(text: &str) -> Option<Vec<u8>> {
 
 /// 复刻 `mlkem768x25519plus` 串解析（入站 decryption / 出站 encryption 两套长度规则）。
 pub(crate) struct MlkemParts {
-    xor_mode: u32,
-    seconds: u32,
-    seconds_from: i64,
-    seconds_to: i64,
-    padding: String,
-    tail: String,
+    pub(crate) xor_mode: u32,
+    pub(crate) seconds: u32,
+    pub(crate) seconds_from: i64,
+    pub(crate) seconds_to: i64,
+    pub(crate) padding: String,
+    pub(crate) tail: String,
 }
 
 pub(crate) fn parse_mlkem(text: &str, inbound: bool) -> Option<MlkemParts> {

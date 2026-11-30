@@ -121,6 +121,9 @@ enum Transport {
     /// `finalmask.tcp.xmc`：Minecraft 伪装握手 + configuration payload 通道。
     /// 握手在内层完成，这里持有的是桥接出来的明文 duplex。
     Xmc(tokio::io::DuplexStream),
+    /// VLESS Encryption（`mlkem768x25519plus.*`）：记录层在后台 pump 里跑，
+    /// 这里持有桥接出来的明文 duplex。
+    Enc(tokio::io::DuplexStream),
 }
 
 impl AsyncRead for Transport {
@@ -139,6 +142,7 @@ impl AsyncRead for Transport {
             Transport::Sudoku(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Obfs(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Xmc(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Enc(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -159,6 +163,7 @@ impl AsyncWrite for Transport {
             Transport::Sudoku(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Obfs(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Xmc(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Enc(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -177,6 +182,7 @@ impl AsyncWrite for Transport {
             Transport::Sudoku(s) => Pin::new(s).poll_flush(cx),
             Transport::Obfs(s) => Pin::new(s).poll_flush(cx),
             Transport::Xmc(s) => Pin::new(s).poll_flush(cx),
+            Transport::Enc(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -195,6 +201,7 @@ impl AsyncWrite for Transport {
             Transport::Sudoku(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Obfs(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Xmc(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Enc(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -3150,6 +3157,65 @@ struct VnextClient {
     server: String,
     uuid: [u8; 16],
     flow: String,
+    /// vless 出站 user 的 `mlkem768x25519plus` 参数（None = 不加密）。
+    enc: Option<VlessEncSpec>,
+}
+
+/// VLESS Encryption 出站参数（官方 `encryption.ClientInstance.Init` 的输入）。
+#[derive(Clone)]
+pub(crate) struct VlessEncSpec {
+    keys: Vec<Vec<u8>>,
+    xor_mode: u32,
+    seconds: u32,
+    padding: String,
+}
+
+/// 把 `mlkem768x25519plus` 尾串（base64url 段用 `.` 连接）解成原始密钥字节。
+fn parse_vless_enc_keys(tail: &str, allowed: &[usize]) -> Option<Vec<Vec<u8>>> {
+    use base64::Engine as _;
+    let mut keys = Vec::new();
+    for seg in tail.split('.') {
+        if seg.len() < 20 {
+            continue;
+        }
+        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(seg).ok()?;
+        if !allowed.contains(&b.len()) {
+            return None;
+        }
+        keys.push(b);
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    Some(keys)
+}
+
+/// 从 vless user 的 `encryption` 串（可带 `mlkem768x25519plus.<mode>.<seconds>.` 前缀）
+/// 与显式 `xorMode`/`seconds`/`padding` 字段里取出客户端参数。
+fn parse_vless_enc(
+    encryption: &str,
+    xor_mode: Option<u32>,
+    seconds: Option<u32>,
+    padding: Option<&str>,
+) -> Option<VlessEncSpec> {
+    use base64::Engine as _;
+    let parts = crate::confpb::parse_mlkem(encryption, false);
+    let (tail, xor, secs, pad) = match parts {
+        Some(p) => (
+            p.tail.clone(),
+            p.xor_mode,
+            p.seconds,
+            p.padding.clone(),
+        ),
+        None => (encryption.to_string(), 0, 0, String::new()),
+    };
+    let keys = parse_vless_enc_keys(&tail, &[32, 1184])?;
+    Some(VlessEncSpec {
+        keys,
+        xor_mode: xor_mode.unwrap_or(xor),
+        seconds: seconds.unwrap_or(secs),
+        padding: padding.map(|s| s.to_string()).unwrap_or(pad),
+    })
 }
 
 /// One vless outbound: a tag, its (possibly several) vnext entries, and the
@@ -3202,11 +3268,11 @@ impl ProxyOut {
     fn pick(&self) -> VnextClient {
         if self.vnexts.is_empty() {
             // shadowsocks/trojan outbounds carry no vnext entry.
-            return VnextClient { server: String::new(), uuid: [0u8; 16], flow: String::new() };
+            return VnextClient { server: String::new(), uuid: [0u8; 16], flow: String::new(), enc: None };
         }
         let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let v = &self.vnexts[idx % self.vnexts.len()];
-        VnextClient { server: v.server.clone(), uuid: v.uuid, flow: v.flow.clone() }
+        VnextClient { server: v.server.clone(), uuid: v.uuid, flow: v.flow.clone(), enc: v.enc.clone() }
     }
 }
 
@@ -3692,6 +3758,8 @@ async fn handle_udp_direct(
 /// 配置期官方接受 `decryption` 为 `mlkem768x25519plus.` 串，但 rxray 没有这套数据面。
 /// 加载期保持与官方一致（`-test` 仍报 OK），真正 `run` 时明确拒绝，避免静默握手失败。
 fn vless_encryption_unimplemented(cfg: &Config) -> Option<String> {
+    // VLESS Encryption 数据面已在 b308 接通；这里只拦「同一连接里同时要 vision 与
+    // 加密」以及 xorMode=random（尚未实现）这两种组合，其余照常放行。
     for i in &cfg.inbounds {
         if i.protocol != "vless" {
             continue;
@@ -3702,11 +3770,47 @@ fn vless_encryption_unimplemented(cfg: &Config) -> Option<String> {
             .and_then(|s| s.decryption.clone())
             .unwrap_or_default();
         if dec != "none" && crate::confpb::parse_mlkem(&dec, true).is_some() {
-            return Some(format!(
-                "vless 入站 {} 的 decryption 是 VLESS Encryption 串，rxray 尚未实现该数据面；\
-请改用 \"decryption\":\"none\"",
-                i.tag.clone().unwrap_or_default()
-            ));
+            if let Some(p) = crate::confpb::parse_mlkem(&dec, true) {
+                if p.xor_mode == 2 {
+                    return Some(format!(
+                        "vless 入站 {} 的 decryption 使用 xorMode=random(2)，rxray 尚未实现",
+                        i.tag.clone().unwrap_or_default()
+                    ));
+                }
+            }
+        }
+    }
+    for o in &cfg.outbounds {
+        if o.protocol != "vless" {
+            continue;
+        }
+        let users = o
+            .settings
+            .as_ref()
+            .and_then(|s| s.vnext.as_ref())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        for v in users {
+            for u in &v.users {
+                let enc = u.encryption.clone().unwrap_or_default();
+                if enc == "none" || enc.is_empty() {
+                    continue;
+                }
+                if let Some(p) = crate::confpb::parse_mlkem(&enc, false) {
+                    if p.xor_mode == 2 {
+                        return Some(format!(
+                            "vless 出站 {} 的 encryption 使用 xorMode=random(2)，rxray 尚未实现",
+                            o.tag.clone().unwrap_or_default()
+                        ));
+                    }
+                    if !u.flow.is_empty() {
+                        return Some(format!(
+                            "vless 出站 {} 的 encryption 与 flow=xtls-rprx-vision 暂不支持同时使用",
+                            o.tag.clone().unwrap_or_default()
+                        ));
+                    }
+                }
+            }
         }
     }
     None
@@ -4904,8 +5008,8 @@ mod client_tests {
         let out = ProxyOut {
             tag: "proxy".into(),
             vnexts: vec![
-                VnextClient { server: "a:1".into(), uuid: [1u8; 16], flow: String::new() },
-                VnextClient { server: "b:2".into(), uuid: [2u8; 16], flow: String::new() },
+                VnextClient { server: "a:1".into(), uuid: [1u8; 16], flow: String::new(), enc: None },
+                VnextClient { server: "b:2".into(), uuid: [2u8; 16], flow: String::new(), enc: None },
             ],
             ss: None,
             mux_enabled: false,
@@ -5243,6 +5347,7 @@ async fn dispatch_stream_resolved<C>(
                 p.vmess_security,
                 p.vmess_experiments.clone(),
                 ctx.via_for_conn(&p.tag, conn_ips.0, conn_ips.1),
+                chosen.enc.clone(),
             )
             .await
         }
@@ -5287,6 +5392,54 @@ enum ProxyKind {
     Vmess,
 }
 
+/// VLESS Encryption 服务端实例：按 inbound tag 共享 `sessions`（0-RTT 票据）。
+static VLESS_ENC_SERVERS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<vless_enc::ServerInstance>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+fn enc_server_for(tag: &str) -> Option<std::sync::Arc<tokio::sync::Mutex<vless_enc::ServerInstance>>> {
+    VLESS_ENC_SERVERS.get()?.lock().ok()?.get(tag).cloned()
+}
+
+fn enc_server_install(tag: &str, inst: vless_enc::ServerInstance) {
+    let m = VLESS_ENC_SERVERS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut g) = m.lock() {
+        g.insert(
+            tag.to_string(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(inst)),
+        );
+    }
+}
+
+trait BoxIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> BoxIo for T {}
+type BoxStream = Box<dyn BoxIo>;
+
+/// 若该 inbound 配了 `decryption`，就在协议之前跑一次 VLESS Encryption 握手，
+/// 之后把解密/加密的明文 duplex 交给协议层。
+async fn wrap_vless_enc<S>(stream: S, tag: &str) -> io::Result<BoxStream>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(inst) = enc_server_for(tag) else {
+        return Ok(Box::new(stream));
+    };
+    let conn = {
+        let mut g = inst.lock().await;
+        g.handshake(stream, true)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?
+    };
+    let (plain, enc_side) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move {
+        let _ = vless_enc::pump(conn, enc_side).await;
+    });
+    Ok(Box::new(plain))
+}
+
 async fn proxy_serve<S>(
     kind: ProxyKind,
     stream: S,
@@ -5317,13 +5470,21 @@ where
                 None => return Ok(()),
             }
         }
+        let tag = tcp_ctx.as_ref().map(|(_, t)| t.as_str()).unwrap_or("");
         return match kind {
-            ProxyKind::Vless => vless_server::serve_with_peer(ob, users, peer, udp_ctx, tcp_ctx.clone()).await,
+            ProxyKind::Vless => {
+                let s = wrap_vless_enc(ob, tag).await?;
+                vless_server::serve_with_peer(s, users, peer, udp_ctx, tcp_ctx.clone()).await
+            }
             ProxyKind::Vmess => vmess_server::serve(ob, users, None, udp_ctx, tcp_ctx.clone()).await,
         };
     }
+    let tag = tcp_ctx.as_ref().map(|(_, t)| t.as_str()).unwrap_or("");
     match kind {
-        ProxyKind::Vless => vless_server::serve_with_peer(stream, users, peer, udp_ctx, tcp_ctx.clone()).await,
+        ProxyKind::Vless => {
+            let s = wrap_vless_enc(stream, tag).await?;
+            vless_server::serve_with_peer(s, users, peer, udp_ctx, tcp_ctx.clone()).await
+        }
         ProxyKind::Vmess => vmess_server::serve(stream, users, None, udp_ctx, tcp_ctx.clone()).await,
     }
 }
@@ -5459,6 +5620,7 @@ fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> 
                     server: format!("{}:{}", srv.address.clone().unwrap_or_default(), srv.port.unwrap_or(0)),
                     uuid: [0u8; 16],
                     flow: String::new(),
+                    enc: None,
                 });
                 trojan_password = Some(srv.password.clone().unwrap_or_default());
             }
@@ -5468,10 +5630,19 @@ fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> 
             for vnext in list {
                 let Some(user) = vnext.users.first() else { continue };
                 let uuid = parse_uuid(&user.id)?;
+                let enc = if is_vless {
+                    user.encryption
+                        .as_deref()
+                        .filter(|e| !e.is_empty() && *e != "none")
+                        .and_then(|e| parse_vless_enc(e, user.xor_mode, user.seconds, user.padding.as_deref()))
+                } else {
+                    None
+                };
                 vnexts.push(VnextClient {
                     server: format!("{}:{}", vnext.address.clone().unwrap_or_default(), vnext.port),
                     uuid,
                     flow: user.flow.clone(),
+                    enc,
                 });
             }
         }
@@ -5484,10 +5655,20 @@ fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> 
                 ob.settings.as_ref().and_then(|s| s.id.clone()),
             ) {
                 let flow = ob.settings.as_ref().and_then(|s| s.flow.clone()).unwrap_or_default();
+                let enc = if is_vless {
+                    ob.settings
+                        .as_ref()
+                        .and_then(|s| s.encryption.as_deref())
+                        .filter(|e| !e.is_empty() && *e != "none")
+                        .and_then(|e| parse_vless_enc(e, None, None, None))
+                } else {
+                    None
+                };
                 vnexts.push(VnextClient {
                     server: format!("{addr}:{p}"),
                     uuid: parse_uuid(&id)?,
                     flow,
+                    enc,
                 });
                 if is_vmess {
                     vmess_security = Some(crate::vmess::SEC_AES128_GCM);
@@ -5580,6 +5761,28 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
     };
     // vless / vmess 入站 TCP 也走同一个 dispatcher（需要 `Ctx`），UDP 复用 trojan 的判定器。
     let tcp_tag = inbound.tag.clone().unwrap_or_default();
+    if let Some(dec) = inbound
+        .settings
+        .as_ref()
+        .and_then(|s| s.decryption.as_deref())
+        .filter(|d| !d.is_empty() && *d != "none")
+    {
+        let (tail, xor_mode, seconds_from, seconds_to, padding) =
+            match crate::confpb::parse_mlkem(dec, true) {
+                Some(p) => (p.tail.clone(), p.xor_mode, p.seconds_from, p.seconds_to, p.padding.clone()),
+                None => {
+                    return Err(format!("vless decryption: 无法解析 {dec}"))
+                }
+            };
+        if xor_mode == 2 {
+            return Err("vless decryption: xorMode=random(2) 尚未实现".to_string());
+        }
+        let keys = parse_vless_enc_keys(&tail, &[32, 64])
+            .ok_or_else(|| "vless decryption: 无法解析密钥".to_string())?;
+        let inst = vless_enc::ServerInstance::init(keys, xor_mode, seconds_from, seconds_to, &padding)
+            .map_err(|e| format!("vless decryption: {e}"))?;
+        enc_server_install(&tcp_tag, inst);
+    }
     let tcp_ctx: Option<(std::sync::Arc<Ctx>, String)> = Some((ctx, tcp_tag));
     // vless / vmess 入站的 UDP 也进 `routing`（官方 dispatcher 语义），复用 trojan 的判定器。
     let udp_ctx: Option<trojan_server::UdpRouteCtx> = {
@@ -8886,6 +9089,7 @@ impl Ctx {
                             p.vmess_security,
                             p.vmess_experiments.clone(),
                             ctx.via_for_conn(&p.tag, local_ip, source_ip),
+                            chosen.enc.clone(),
                         )
                         .await
                     }
@@ -9345,6 +9549,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     vmess_security: Option<u8>,
     vmess_experiments: Option<String>,
     via: Option<std::net::IpAddr>,
+    enc: Option<VlessEncSpec>,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         quic_params: None,
@@ -9530,6 +9735,36 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         return Ok(());
     }
     let mut stream = open_transport(server, &ss, via).await?;
+    if let Some(spec) = enc.as_ref() {
+        if vless_flow.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vless enc: flow=xtls-rprx-vision 与 VLESS Encryption 暂不支持同时使用",
+            ));
+        }
+        if spec.xor_mode == 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vless enc: xorMode=random(2) 尚未实现",
+            ));
+        }
+        let mut inst = vless_enc::ClientInstance::init(
+            spec.keys.clone(),
+            spec.xor_mode,
+            spec.seconds,
+            &spec.padding,
+        )
+        .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?;
+        let conn = inst
+            .handshake(stream, true)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?;
+        let (plain, enc_side) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let _ = vless_enc::pump(conn, enc_side).await;
+        });
+        stream = Transport::Enc(plain);
+    }
     if let Some(password) = trojan_password.as_deref() {
         trojan::write_request(&mut stream, password, &req.host, req.port).await?;
     } else {
@@ -10269,15 +10504,18 @@ mod vless_enc_guard_tests {
     }
 
     #[test]
-    fn guard_only_trips_for_mlkem_string() {
+    fn guard_allows_mlkem_but_rejects_random_xor() {
         assert!(vless_encryption_unimplemented(&cfg(Some("none"))).is_none());
         assert!(vless_encryption_unimplemented(&cfg(None)).is_none());
-        let e = vless_encryption_unimplemented(&cfg(Some(
+        assert!(vless_encryption_unimplemented(&cfg(Some(
             "mlkem768x25519plus.native.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         )))
+        .is_none());
+        let e = vless_encryption_unimplemented(&cfg(Some(
+            "mlkem768x25519plus.random.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )))
         .unwrap();
-        assert!(e.contains("vless 入站 s"), "{e}");
-        assert!(e.contains("尚未实现该数据面"), "{e}");
+        assert!(e.contains("xorMode=random(2)"), "{e}");
     }
 }
 

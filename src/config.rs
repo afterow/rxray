@@ -514,9 +514,20 @@ pub struct InSettings {
     /// VLESS 入站的 `settings.flow`（官方只认 `""` 与 `xtls-rprx-vision`）。
     #[serde(default)]
     pub flow: Option<String>,
-    /// VLESS 入站的 `settings.decryption`（官方要求 `none`，或 `mlkem768x25519plus.` 串）。
+    /// VLESS 入站的 `settings.decryption`（官方要求 `none`，或 `mlkem768x25519plus.` 的尾串）。
     #[serde(default)]
     pub decryption: Option<String>,
+    /// VLESS 入站 `settings.xorMode`（0 native / 1 xorpub / 2 random）。
+    #[serde(default, rename = "xorMode")]
+    pub xor_mode: Option<u32>,
+    /// VLESS 入站 `settings.secondsFrom` / `secondsTo`（ticket 有效期区间）。
+    #[serde(default, rename = "secondsFrom")]
+    pub seconds_from: Option<i64>,
+    #[serde(default, rename = "secondsTo")]
+    pub seconds_to: Option<i64>,
+    /// VLESS 入站 `settings.padding`。
+    #[serde(default)]
+    pub padding: Option<String>,
     /// `protocol: hysteria` 入站：官方 `HysteriaServerConfig.version`（只认 2）。
     #[serde(default)]
     pub version: Option<i32>,
@@ -974,9 +985,18 @@ pub struct User {
     /// vmess `experiments` (official `TestsEnabled`): `AuthenticatedLength` etc.
     #[serde(default)]
     pub experiments: Option<String>,
-    /// vless 出站 users：`encryption`（官方要求 `none`）。
+    /// vless 出站 users：`encryption`（`none` 或 `mlkem768x25519plus.` 的尾串）。
     #[serde(default)]
     pub encryption: Option<String>,
+    /// vless 出站 users：`xorMode`（0 native / 1 xorpub / 2 random）。
+    #[serde(default, rename = "xorMode")]
+    pub xor_mode: Option<u32>,
+    /// vless 出站 users：`seconds`（0 = 1-RTT，>0 = 允许 0-RTT）。
+    #[serde(default)]
+    pub seconds: Option<u32>,
+    /// vless 出站 users：`padding`（`"100-111-1111.75-0-111"`）。
+    #[serde(default)]
+    pub padding: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
