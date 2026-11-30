@@ -116,6 +116,8 @@ WARN_EXPECT = {
     "sb-reality-port443-no-warning": "",
     # 成功路径的 SS 弃用提示：官方异步 logger 会丢行，改为「剥 warning 比其余 + 断言 rxray 必含」
     "sb-no-warn-self-error": "The feature Shadowsocks (with no Forward Secrecy",
+    # 同上的竞态：合法 SS 配置的成功路径，官方也可能丢弃用提示。
+    "sb-ss-network-arr": "The feature Shadowsocks (with no Forward Secrecy",
 }
 
 
@@ -472,6 +474,19 @@ CASES += [
     ("sb-out-dns-ok", ob("dns", {"network": "tcp", "address": "1.1.1.1", "port": 53,
                                  "userLevel": 0,
                                  "rules": [{"action": "drop", "qType": "28", "domain": ["a.com"]}]})),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
+# 批次 336：`dns` 出站 `rules[]` 逐字段（运行时决策已在 dns_rules_e2e.py 覆盖）
+CASES += [
+    ("sb-out-dns-rule-domain-num", ob("dns", {"address": "1.1.1.1",
+                                              "rules": [{"action": "direct", "domain": 5}]})),
+    ("sb-out-dns-rule-domain-bad", ob("dns", {"address": "1.1.1.1",
+                                              "rules": [{"action": "direct", "domain": ["sub:zz"]}]})),
+    ("sb-out-dns-rule-qtype-bad", ob("dns", {"address": "1.1.1.1",
+                                             "rules": [{"action": "direct", "qType": "zz"}]})),
+    ("sb-out-dns-rule-no-action", ob("dns", {"address": "1.1.1.1",
+                                             "rules": [{"domain": ["a.com"]}]})),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
