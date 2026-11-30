@@ -50,6 +50,8 @@ pub enum Kind {
     ObjVal(&'static [Field]),
     /// `[]*struct`
     ObjList(&'static [Field]),
+    /// `map[string]string`：nil/缺失跳过，键按字母序、值原样（空串也输出）
+    StrMap,
 }
 
 fn find<'a>(obj: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
@@ -297,6 +299,19 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
             }
             (Kind::ObjList(sub), Some(x)) => {
                 out.insert(f.name.to_string(), apply_list(x, sub));
+            }
+            (Kind::StrMap, Some(x)) => {
+                if let Some(o) = x.as_object() {
+                    let mut m = Map::new();
+                    let mut keys: Vec<&String> = o.keys().collect();
+                    keys.sort();
+                    for k in keys {
+                        if let Some(val) = o[k].as_str() {
+                            m.insert(k.clone(), Value::String(val.to_string()));
+                        }
+                    }
+                    out.insert(f.name.to_string(), Value::Object(m));
+                }
             }
             _ => {}
         }
@@ -711,6 +726,27 @@ pub static OUTBOUND: &[Field] = &[
     Field { name: "targetStrategy", kind: Kind::Str },
 ];
 
+/// 官方 `infra/conf.Masquerade`（值 struct，dump 总是输出，零值也补）。
+static MASQUERADE: &[Field] = &[
+    Field { name: "type", kind: Kind::Str },
+    Field { name: "dir", kind: Kind::Str },
+    Field { name: "url", kind: Kind::Str },
+    Field { name: "rewriteHost", kind: Kind::Bool },
+    Field { name: "xForwarded", kind: Kind::Bool },
+    Field { name: "insecure", kind: Kind::Bool },
+    Field { name: "content", kind: Kind::Str },
+    Field { name: "headers", kind: Kind::StrMap },
+    Field { name: "statusCode", kind: Kind::Int },
+];
+
+/// 官方 `infra/conf.HysteriaConfig`（`streamSettings.hysteriaSettings`，批次 317）。
+static HYSTERIA: &[Field] = &[
+    Field { name: "version", kind: Kind::Int },
+    Field { name: "auth", kind: Kind::Str },
+    Field { name: "udpIdleTimeout", kind: Kind::Int },
+    Field { name: "masquerade", kind: Kind::ObjVal(MASQUERADE) },
+];
+
 pub static STREAM_SETTINGS: &[Field] = &[
     Field { name: "address", kind: Kind::Addr },
     Field { name: "port", kind: Kind::Int },
@@ -728,7 +764,7 @@ pub static STREAM_SETTINGS: &[Field] = &[
     Field { name: "grpcSettings", kind: Kind::ObjRef(GRPC) },
     Field { name: "wsSettings", kind: Kind::ObjRef(WS) },
     Field { name: "httpupgradeSettings", kind: Kind::ObjRef(HTTPUPGRADE) },
-    Field { name: "hysteriaSettings", kind: Kind::Raw },
+    Field { name: "hysteriaSettings", kind: Kind::ObjRef(HYSTERIA) },
     Field { name: "masqueSettings", kind: Kind::ObjRef(MASQUE) },
     Field { name: "xdriveSettings", kind: Kind::ObjRef(XDRIVE) },
     Field { name: "sockopt", kind: Kind::ObjRef(SOCKOPT) },
@@ -1003,5 +1039,32 @@ mod tests {
         assert_eq!(norm_duration(&json!("100ms")), json!(100_000_000i64));
         assert_eq!(norm_duration(&json!("5")), json!(5));
         assert_eq!(norm_duration(&json!(7)), json!(7));
+    }
+
+    #[test]
+    fn hysteria_fills_zero_values_and_sorts_masquerade_headers() {
+        let empty = apply_schema(&json!({}), HYSTERIA);
+        assert_eq!(empty["version"], 0);
+        assert_eq!(empty["udpIdleTimeout"], 0);
+        assert!(empty.get("auth").is_none(), "空串 auth 应跳过");
+        // masquerade 是值 struct：字段全补（bool 全 false、statusCode 0、空串跳过、nil map 跳过）
+        assert_eq!(empty["masquerade"]["rewriteHost"], false);
+        assert_eq!(empty["masquerade"]["xForwarded"], false);
+        assert_eq!(empty["masquerade"]["insecure"], false);
+        assert_eq!(empty["masquerade"]["statusCode"], 0);
+        assert!(empty["masquerade"].get("type").is_none());
+        assert!(empty["masquerade"].get("headers").is_none());
+
+        let full = apply_schema(
+            &json!({"version": 2, "auth": "k", "udpIdleTimeout": 30,
+                     "masquerade": {"type": "proxy", "dir": "/d", "content": "c",
+                                    "rewriteHost": true, "headers": {"b": "2", "a": "1"}, "statusCode": 404}}),
+            HYSTERIA,
+        );
+        assert_eq!(full["auth"], "k");
+        assert_eq!(full["masquerade"]["content"], "c");
+        assert_eq!(full["masquerade"]["rewriteHost"], true);
+        let keys: Vec<&String> = full["masquerade"]["headers"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, vec!["a", "b"], "map[string]string 键应字母序");
     }
 }
