@@ -121,5 +121,20 @@ def main():
     return 0 if fail == 0 else 1
 
 
+
+# 批次 323：失败前已构建实体的弃用提示先于错误打印
+CASES += [
+    ("sb-warn-before-outbound-error",
+     '{"inbounds":[{"port":1080,"protocol":"vmess","settings":{"clients":[{"id":"27848739-7e62-4138-9fd3-098a63964b6b"}]}}],'
+     '"outbounds":[{"protocol":"bogus","settings":{}}]}'),
+    ("sb-warn-before-inbound-error",
+     '{"inbounds":[{"port":1080,"protocol":"vmess","settings":{"clients":[{"id":"27848739-7e62-4138-9fd3-098a63964b6b"}]}},'
+     '{"port":1081,"protocol":"bogus","settings":{}}],"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-no-warn-self-error",
+     '{"inbounds":[{"port":1080,"protocol":"shadowsocks","settings":{"method":"aes-128-gcm","password":"p","network":"kcp"}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
 if __name__ == "__main__":
     raise SystemExit(main())
