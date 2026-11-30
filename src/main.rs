@@ -3453,6 +3453,52 @@ fn masq_startup_failure(cfg: &Config) -> Option<(u16, String, String)> {
     None
 }
 
+/// `servers[].domains`：官方 `geodata.ParseDomainRules(..., Domain_Substr)`（默认子串）。
+fn dns_server_domains(v: Option<&serde_json::Value>) -> Vec<crate::route::DomainPattern> {
+    let Some(v) = v else { return Vec::new() };
+    let items: Vec<&str> = match v {
+        serde_json::Value::String(s) => vec![s.as_str()],
+        serde_json::Value::Array(list) => list.iter().filter_map(|x| x.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    items.iter().map(|s| crate::route::DomainPattern::parse_dns(s)).collect()
+}
+
+/// `dns.hosts`：官方 `HostsWrapper` 逐条变成 `Config_HostMapping`（key 默认精确匹配）。
+fn parse_dns_hosts(v: Option<&serde_json::Value>) -> dns::Hosts {
+    let Some(serde_json::Value::Object(map)) = v else { return dns::Hosts::default() };
+    let mut rules = Vec::new();
+    for (key, val) in map {
+        let values: Vec<String> = match val {
+            serde_json::Value::String(s) => vec![s.clone()],
+            serde_json::Value::Array(list) => list
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect(),
+            _ => continue,
+        };
+        // 官方 `newHostMapping`：单值/多值，遇到域名就整体当「域名替换」。
+        if let Some(domain) = values.iter().find(|s| s.parse::<std::net::IpAddr>().is_err()
+            && !s.starts_with('#'))
+        {
+            rules.push((key.clone(), dns::HostEntry::Domain(domain.clone())));
+            continue;
+        }
+        if let Some(rc) = values.first().and_then(|s| s.strip_prefix('#')) {
+            if let Ok(n) = rc.parse::<u16>() {
+                rules.push((key.clone(), dns::HostEntry::Rcode(n)));
+            }
+            continue;
+        }
+        let ips: Vec<std::net::IpAddr> = values
+            .iter()
+            .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+            .collect();
+        rules.push((key.clone(), dns::HostEntry::Ips(ips)));
+    }
+    dns::Hosts::new(rules)
+}
+
 /// `dns.servers[]` 的单条解析：返回 `Err` 时是官方 `app/dns` 启动失败的原样文案。
 fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, String> {
     match v {
@@ -3464,7 +3510,13 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
                 return Ok(None);
             };
             let port = o.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok());
-            dns_server_from_address(base, port.filter(|p| *p > 0))
+            let domains = dns_server_domains(o.get("domains"));
+            dns_server_from_address(base, port.filter(|p| *p > 0)).map(|s| {
+                s.map(|mut s| {
+                    s.domains = domains;
+                    s
+                })
+            })
         }
         _ => Ok(None),
     }
@@ -3548,7 +3600,7 @@ fn parse_dns_server(addr: &str) -> Option<dns::DnsServer> {
     }
     let has_port = addr.rfind(':').map(|i| addr[i + 1..].parse::<u16>().is_ok()).unwrap_or(false);
     let full = if has_port { addr.to_string() } else { format!("{addr}:53") };
-    full.parse().ok().map(|a| dns::DnsServer { addr: a })
+    full.parse().ok().map(|a| dns::DnsServer { addr: a, domains: Vec::new() })
 }
 
 struct VnextClient {
@@ -4427,7 +4479,8 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             }
         }
     }
-    let resolver = std::sync::Arc::new(dns::Resolver::new(dns_servers));
+    let dns_hosts = parse_dns_hosts(cfg.dns.as_ref().and_then(|d| d.hosts.as_ref()));
+    let resolver = std::sync::Arc::new(dns::Resolver::with_hosts(dns_servers, dns_hosts));
     // `sockopt.domainStrategy` 与 `happyEyeballs` 的解析必须走配置里的 DNS
     // （官方 `DialSystem` 用的就是 xray dns client，而不是系统解析器）。
     crate::sockopt::set_resolver(resolver.clone());
