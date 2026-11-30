@@ -169,20 +169,9 @@ pub fn new_ctr_stream(key: &[u8], iv: &[u8]) -> Ctr {
     let mut counter = [0u8; 16];
     let n = iv.len().min(16);
     counter[..n].copy_from_slice(&iv[..n]);
-    let block = aes::Block::from(counter);
-    let mut ks = [0u8; 16];
-    let mut out = block;
-    cipher.encrypt_block(&mut out);
-    ks.copy_from_slice(out.as_slice());
-    // 计数器前进一格（第一块就是 iv）
-    let mut c = counter;
-    for i in (0..16).rev() {
-        c[i] = c[i].wrapping_add(1);
-        if c[i] != 0 {
-            break;
-        }
-    }
-    Ctr { cipher, counter: c, ks, pos: 16 }
+    // Go `cipher.NewCTR(block, iv)`：第一块密钥流就是 E(iv)，计数器随后自增。
+    // 因此计数从 iv 本身开始，首次 `apply_keystream` 时才生成 E(iv)。
+    Ctr { cipher, counter, ks: [0u8; 16], pos: 16 }
 }
 
 impl Ctr {
@@ -704,6 +693,14 @@ impl ServerInstance {
     }
 }
 
+/// Go `DecodeHeader` 里决定跳过量用的 l：前 3 字节不是 `23 3 3` 就视为 0。
+fn header_len(h: &[u8]) -> usize {
+    if h.len() < 5 || h[0] != 23 || h[1] != 3 || h[2] != 3 {
+        return 0;
+    }
+    ((h[3] as usize) << 8) | (h[4] as usize)
+}
+
 fn encode_length(l: usize) -> [u8; 2] {
     [(l >> 8) as u8, l as u8]
 }
@@ -713,6 +710,91 @@ fn decode_length(b: &[u8]) -> usize {
 }
 
 /// 握手产物：一条带加密的流。读写都按 5 字节记录头分帧。
+/// Go `XorConn` 的纯流状态：跳过 `skip` 字节不加密，其余按记录头推算跳过量后整段 XOR。
+pub struct XorState {
+    out_ctr: Ctr,
+    in_ctr: Option<Ctr>,
+    out_skip: usize,
+    in_skip: usize,
+    out_hdr: Vec<u8>,
+    in_hdr: Vec<u8>,
+}
+
+impl XorState {
+    pub fn new(out_ctr: Ctr, in_ctr: Option<Ctr>, out_skip: usize, in_skip: usize) -> Self {
+        Self {
+            out_ctr,
+            in_ctr,
+            out_skip,
+            in_skip,
+            out_hdr: Vec::with_capacity(5),
+            in_hdr: Vec::with_capacity(5),
+        }
+    }
+
+    fn out_xor(&mut self, b: &mut [u8]) {
+        let mut off = 0usize;
+        loop {
+            let remain = b.len() - off;
+            if remain == 0 {
+                break;
+            }
+            if remain <= self.out_skip {
+                self.out_skip -= remain;
+                break;
+            }
+            off += self.out_skip;
+            self.out_skip = 0;
+            let need = 5 - self.out_hdr.len();
+            let remain = b.len() - off;
+            if remain < need {
+                self.out_hdr.extend_from_slice(&b[off..]);
+                self.out_ctr.apply_keystream(&mut b[off..]);
+                break;
+            }
+            let mut hdr = self.out_hdr.clone();
+            hdr.extend_from_slice(&b[off..off + need]);
+            self.out_skip = header_len(&hdr);
+            self.out_hdr.clear();
+            self.out_ctr.apply_keystream(&mut b[off..off + need]);
+            off += need;
+        }
+    }
+
+    fn in_xor(&mut self, b: &mut [u8]) {
+        let Some(ctr) = self.in_ctr.as_mut() else {
+            return;
+        };
+        let mut off = 0usize;
+        loop {
+            let remain = b.len() - off;
+            if remain == 0 {
+                break;
+            }
+            if remain <= self.in_skip {
+                self.in_skip -= remain;
+                break;
+            }
+            off += self.in_skip;
+            self.in_skip = 0;
+            let need = 5 - self.in_hdr.len();
+            let remain = b.len() - off;
+            if remain < need {
+                ctr.apply_keystream(&mut b[off..]);
+                self.in_hdr.extend_from_slice(&b[off..]);
+                break;
+            }
+            ctr.apply_keystream(&mut b[off..off + need]);
+            let mut hdr = self.in_hdr.clone();
+            hdr.extend_from_slice(&b[off..off + need]);
+            self.in_skip = header_len(&hdr);
+            self.in_hdr.clear();
+            off += need;
+        }
+    }
+
+}
+
 pub struct CommonConn<S> {
     io: S,
     pub use_aes: bool,
@@ -727,6 +809,8 @@ pub struct CommonConn<S> {
     rnd_len: usize,
     buf: Vec<u8>,
     pos: usize,
+    /// `xorMode=random(2)`：整条记录流再套一层 XOR（Go `XorConn`）。
+    xor: Option<XorState>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
@@ -744,6 +828,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
             rnd_len: 0,
             buf: Vec::new(),
             pos: 0,
+            xor: None,
         }
     }
 
@@ -754,8 +839,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
             return Ok(0);
         }
         if !self.pre_write.is_empty() {
-            self.io.write_all(&self.pre_write).await?;
-            self.pre_write.clear();
+            let mut pw = std::mem::take(&mut self.pre_write);
+            if let Some(x) = self.xor.as_mut() {
+                x.out_xor(&mut pw);
+            }
+            self.io.write_all(&pw).await?;
         }
         let mut n = 0usize;
         while n < data.len() {
@@ -768,6 +856,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
             let mut rec = Vec::with_capacity(5 + ct.len());
             rec.extend_from_slice(&header);
             rec.extend_from_slice(&ct);
+            if let Some(x) = self.xor.as_mut() {
+                x.out_xor(&mut rec);
+            }
             if max {
                 self.aead = Some(new_aead(&rec, &self.united_key, self.use_aes));
             }
@@ -775,6 +866,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
             n += take;
         }
         Ok(n)
+    }
+
+    /// 读原始字节并（若启用了 `xorMode=random`）就地解 XOR。
+    async fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        use tokio::io::AsyncReadExt as _;
+        self.io.read_exact(buf).await?;
+        if let Some(x) = self.xor.as_mut() {
+            x.in_xor(buf);
+        }
+        Ok(())
     }
 
     /// 读一段明文（至少 1 字节）。
@@ -799,6 +900,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
                 if n == 0 {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "vless enc: eof"));
                 }
+                if let Some(x) = self.xor.as_mut() {
+                    x.in_xor(&mut self.rnd[self.rnd_len..self.rnd_len + n]);
+                }
                 self.rnd_len += n;
             }
             self.peer_aead = Some(new_aead(&self.rnd, &self.united_key, self.use_aes));
@@ -806,11 +910,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
         }
         if let Some(pad) = self.peer_padding.take() {
             let mut got = vec![0u8; pad.len()];
-            self.io.read_exact(&mut got).await?;
+            self.read_raw(&mut got).await?;
             self.peer_aead.as_mut().expect("peer aead").open(&got, &[])?;
         }
         let mut header = [0u8; 5];
-        self.io.read_exact(&mut header).await?;
+        self.read_raw(&mut header).await?;
         let l = match decode_header(&header) {
             Ok(l) => l,
             Err(e) => {
@@ -821,7 +925,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
             }
         };
         let mut ct = vec![0u8; l];
-        self.io.read_exact(&mut ct).await?;
+        self.read_raw(&mut ct).await?;
         let max = self.peer_aead.as_ref().map(|a| a.nonce_is_max()).unwrap_or(false);
         let mut new_peer = None;
         if max {
@@ -913,7 +1017,7 @@ impl ClientInstance {
         let mut nfs_aead = new_aead(&iv, &nfs_key, use_aes);
 
         // 0-RTT：复用上一次的 PFS 密钥与票据。
-        if self.seconds > 0 && self.ticket.len() == 16 {
+        if self.seconds > 0 && self.ticket.len() == 16 && self.xor_mode != 2 {
             if let Some(exp) = self.expire {
                 if std::time::Instant::now() < exp {
                     let mut c = CommonConn::new(conn, use_aes);
@@ -941,7 +1045,13 @@ impl ClientInstance {
         rand::thread_rng().fill(&mut mlkem_seed);
         let (mlkem_dk, mlkem_ek) = MlKem768::generate_deterministic(&b32(&mlkem_seed[..32]), &b32(&mlkem_seed[32..]));
         let mut rng = rand::rngs::OsRng;
-        let x_sk = XSecret::random_from_rng(&mut rng);
+        // 服务端强校验：末字节最高位必须为 0，否则对整个公钥的一个 bit 的改动都无法被发现。
+        let x_sk = loop {
+            let candidate = XSecret::random_from_rng(&mut rng);
+            if XPub::from(&candidate).to_bytes()[31] < 128 {
+                break candidate;
+            }
+        };
         let mut pfs_pub = mlkem_ek_bytes(&mlkem_ek);
         pfs_pub.extend_from_slice(&XPub::from(&x_sk).to_bytes());
 
@@ -1021,6 +1131,14 @@ impl ClientInstance {
         let len_plain = c.peer_aead.as_mut().unwrap().open(&enc_len, &[])?;
         let pad_len = decode_length(&len_plain[..2]);
         c.peer_padding = if pad_len == 0 { None } else { Some(vec![0u8; pad_len]) };
+        if self.xor_mode == 2 {
+            c.xor = Some(XorState::new(
+                new_ctr_stream(&c.united_key, &iv),
+                Some(new_ctr_stream(&c.united_key, &enc_ticket[..16])),
+                0,
+                pad_len,
+            ));
+        }
         Ok(c)
     }
 }
@@ -1235,6 +1353,14 @@ impl ServerInstance {
             c.io.read_exact(&mut enc_pad).await?;
             nfs_aead.open(&enc_pad, &[])?;
         }
+        if self.xor_mode == 2 {
+            c.xor = Some(XorState::new(
+                new_ctr_stream(&c.united_key, &ticket[..16]),
+                Some(new_ctr_stream(&c.united_key, &iv)),
+                0,
+                0,
+            ));
+        }
         Ok(c)
     }
 }
@@ -1377,5 +1503,56 @@ mod handshake_tests {
         let n = cc.read_plain(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"xorpub");
         server.await.unwrap();
+    }
+
+    /// `xorMode=random(2)`：1-RTT 双向都能过（含尾部 XOR 与 padding 跳过）。
+    #[tokio::test]
+    async fn random_mode_1rtt_roundtrips() {
+        let (srv_keys, cli_keys) = server_material();
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let mut srv = ServerInstance::init(srv_keys, 2, 0, 0, "100-111-1111.75-0-111").unwrap();
+        let mut cli = ClientInstance::init(cli_keys, 2, 0, "100-111-1111.75-0-111").unwrap();
+        let server = tokio::spawn(async move {
+            let mut c = srv.handshake(a, true).await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = c.read_plain(&mut buf).await.unwrap();
+            c.write_plain(&buf[..n]).await.unwrap();
+        });
+        let mut cc = cli.handshake(b, true).await.unwrap();
+        cc.write_plain(b"random-1rtt").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = cc.read_plain(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"random-1rtt");
+        server.await.unwrap();
+    }
+
+    /// Go `XorConn` 语义：跳过 `skip` 字节不加密；只加密 5 字节记录头，记录体整体跳过。
+    #[test]
+    fn xor_state_masks_headers_only() {
+        let key = [7u8; 32];
+        let iv = [3u8; 16];
+        let mut x = XorState::new(new_ctr_stream(&key, &iv), None, 0, 0);
+        let body_len = 20usize;
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&[23, 3, 3, 0, body_len as u8]);
+        rec.extend_from_slice(&[0xAA; 20]);
+        let plain = rec.clone();
+        x.out_xor(&mut rec);
+        assert_ne!(&rec[..5], &plain[..5], "记录头应被 XOR");
+        assert_eq!(&rec[5..], &plain[5..], "记录体应保持原样");
+        assert_eq!(x.out_skip, 0, "体长度被整体跳过");
+        // 第二块：再来一条，头继续被同一密钥流加密
+        let mut rec2 = vec![23, 3, 3, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8];
+        let plain2 = rec2.clone();
+        x.out_xor(&mut rec2);
+        assert_ne!(&rec2[..5], &plain2[..5]);
+        assert_eq!(&rec2[5..], &plain2[5..]);
+        // 前置 skip：整段不动
+        let mut y = XorState::new(new_ctr_stream(&key, &iv), None, 16, 0);
+        let mut pre = [0x55u8; 16];
+        let before = pre;
+        y.out_xor(&mut pre);
+        assert_eq!(pre, before);
+        assert_eq!(y.out_skip, 0);
     }
 }

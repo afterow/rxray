@@ -3190,6 +3190,37 @@ fn parse_vless_enc_keys(tail: &str, allowed: &[usize]) -> Option<Vec<Vec<u8>>> {
     Some(keys)
 }
 
+/// VLESS Encryption 出站实例：按参数串共享，以便同一条出站复用 0-RTT 票据。
+static VLESS_ENC_CLIENTS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<vless_enc::ClientInstance>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+fn enc_client_for(spec: &VlessEncSpec) -> io::Result<std::sync::Arc<tokio::sync::Mutex<vless_enc::ClientInstance>>> {
+    let key = format!(
+        "{:?}|{}|{}|{}",
+        spec.keys, spec.xor_mode, spec.seconds, spec.padding
+    );
+    let m = VLESS_ENC_CLIENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut g = m
+        .lock()
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "vless enc: client cache poisoned"))?;
+    if let Some(v) = g.get(&key) {
+        return Ok(v.clone());
+    }
+    let inst = vless_enc::ClientInstance::init(
+        spec.keys.clone(),
+        spec.xor_mode,
+        spec.seconds,
+        &spec.padding,
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?;
+    let arc = std::sync::Arc::new(tokio::sync::Mutex::new(inst));
+    g.insert(key, arc.clone());
+    Ok(arc)
+}
+
 /// 从 vless user 的 `encryption` 串（可带 `mlkem768x25519plus.<mode>.<seconds>.` 前缀）
 /// 与显式 `xorMode`/`seconds`/`padding` 字段里取出客户端参数。
 fn parse_vless_enc(
@@ -3769,16 +3800,7 @@ fn vless_encryption_unimplemented(cfg: &Config) -> Option<String> {
             .as_ref()
             .and_then(|s| s.decryption.clone())
             .unwrap_or_default();
-        if dec != "none" && crate::confpb::parse_mlkem(&dec, true).is_some() {
-            if let Some(p) = crate::confpb::parse_mlkem(&dec, true) {
-                if p.xor_mode == 2 {
-                    return Some(format!(
-                        "vless 入站 {} 的 decryption 使用 xorMode=random(2)，rxray 尚未实现",
-                        i.tag.clone().unwrap_or_default()
-                    ));
-                }
-            }
-        }
+        let _ = dec;
     }
     for o in &cfg.outbounds {
         if o.protocol != "vless" {
@@ -3797,12 +3819,7 @@ fn vless_encryption_unimplemented(cfg: &Config) -> Option<String> {
                     continue;
                 }
                 if let Some(p) = crate::confpb::parse_mlkem(&enc, false) {
-                    if p.xor_mode == 2 {
-                        return Some(format!(
-                            "vless 出站 {} 的 encryption 使用 xorMode=random(2)，rxray 尚未实现",
-                            o.tag.clone().unwrap_or_default()
-                        ));
-                    }
+                    let _ = &p;
                     if !u.flow.is_empty() {
                         return Some(format!(
                             "vless 出站 {} 的 encryption 与 flow=xtls-rprx-vision 暂不支持同时使用",
@@ -5774,9 +5791,6 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
                     return Err(format!("vless decryption: 无法解析 {dec}"))
                 }
             };
-        if xor_mode == 2 {
-            return Err("vless decryption: xorMode=random(2) 尚未实现".to_string());
-        }
         let keys = parse_vless_enc_keys(&tail, &[32, 64])
             .ok_or_else(|| "vless decryption: 无法解析密钥".to_string())?;
         let inst = vless_enc::ServerInstance::init(keys, xor_mode, seconds_from, seconds_to, &padding)
@@ -9742,23 +9756,13 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 "vless enc: flow=xtls-rprx-vision 与 VLESS Encryption 暂不支持同时使用",
             ));
         }
-        if spec.xor_mode == 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "vless enc: xorMode=random(2) 尚未实现",
-            ));
-        }
-        let mut inst = vless_enc::ClientInstance::init(
-            spec.keys.clone(),
-            spec.xor_mode,
-            spec.seconds,
-            &spec.padding,
-        )
-        .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?;
-        let conn = inst
-            .handshake(stream, true)
-            .await
-            .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?;
+        let inst = enc_client_for(spec)?;
+        let conn = {
+            let mut g = inst.lock().await;
+            g.handshake(stream, true)
+                .await
+                .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?
+        };
         let (plain, enc_side) = tokio::io::duplex(1 << 16);
         tokio::spawn(async move {
             let _ = vless_enc::pump(conn, enc_side).await;
@@ -10504,18 +10508,17 @@ mod vless_enc_guard_tests {
     }
 
     #[test]
-    fn guard_allows_mlkem_but_rejects_random_xor() {
+    fn guard_allows_mlkem_modes() {
         assert!(vless_encryption_unimplemented(&cfg(Some("none"))).is_none());
         assert!(vless_encryption_unimplemented(&cfg(None)).is_none());
         assert!(vless_encryption_unimplemented(&cfg(Some(
             "mlkem768x25519plus.native.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         )))
         .is_none());
-        let e = vless_encryption_unimplemented(&cfg(Some(
+        assert!(vless_encryption_unimplemented(&cfg(Some(
             "mlkem768x25519plus.random.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         )))
-        .unwrap();
-        assert!(e.contains("xorMode=random(2)"), "{e}");
+        .is_none());
     }
 }
 
