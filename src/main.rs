@@ -3343,6 +3343,11 @@ async fn main() {
                         println!("Failed to start: {e}");
                         std::process::exit(23);
                     }
+                    if let Some(e) = dns_servers_startup_error(&cfg) {
+                        flush_pending_warnings();
+                        println!("Failed to start: {e}");
+                        std::process::exit(23);
+                    }
                     println!("Configuration OK.");
                 }
                 Err(e) => {
@@ -3389,6 +3394,11 @@ transport/internet: failed to listen on address: {addr} > {inner}"
                 );
                 std::process::exit(255);
             }
+            if let Some(e) = dns_servers_startup_error(&cfg) {
+                flush_pending_warnings();
+                println!("Failed to start: {e}");
+                std::process::exit(23);
+            }
             log_line(LogLevel::Debug, "app/log: Logger started");
             emit_inbound_debug(&cfg);
             log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
@@ -3403,6 +3413,17 @@ transport/internet: failed to listen on address: {addr} > {inner}"
             }
         }
     }
+}
+
+/// 启动前校验 `dns.servers[]`（官方在 `app/dns` 建 client 时才发现地址写错）。
+fn dns_servers_startup_error(cfg: &Config) -> Option<String> {
+    let d = cfg.dns.as_ref()?;
+    for v in &d.servers {
+        if let Err(e) = dns_server_entry(v) {
+            return Some(e);
+        }
+    }
+    None
 }
 
 /// 启动前校验 hysteria 入站的 `masquerade`（官方在 `Listen` 里做，config 期不管）。
@@ -3428,6 +3449,95 @@ fn masq_startup_failure(cfg: &Config) -> Option<(u16, String, String)> {
                 format!("transport/internet/hysteria: {inner}"),
             ));
         }
+    }
+    None
+}
+
+/// `dns.servers[]` 的单条解析：返回 `Err` 时是官方 `app/dns` 启动失败的原样文案。
+fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, String> {
+    match v {
+        serde_json::Value::String(s) => dns_server_from_address(s, None),
+        serde_json::Value::Object(o) => {
+            // 官方 `Build()` 在 `Address == nil` 时不报错，随后 `app/dns` 里 nil 解引用
+            // 直接 panic（rc=2）；rxray 保持「忽略这一条」。
+            let Some(base) = o.get("address").and_then(|a| a.as_str()) else {
+                return Ok(None);
+            };
+            let port = o.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok());
+            dns_server_from_address(base, port.filter(|p| *p > 0))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// 官方 `NewServer`：地址是 IP 就用；是域名先 `url.Parse`，解析失败整条 config 起不来。
+fn dns_server_from_address(base: &str, port: Option<u16>) -> Result<Option<dns::DnsServer>, String> {
+    if let Some(e) = dns_address_url_error(base) {
+        return Err(format!(
+            "main: failed to create server > app/dns: failed to create client > app/dns: failed to create nameserver > parse \"{}\": {e}", go_quote(base)
+        ));
+    }
+    // DoH/DoT/localhost/fakedns 这几类官方有专门实现，rxray 还不支持，按原来的做法跳过。
+    if base.starts_with("localhost")
+        || base.starts_with("fakedns")
+        || base.starts_with("https://")
+        || base.starts_with("https+local://")
+        || base.starts_with("h2c://")
+        || base.starts_with("h2c+local://")
+        || base.starts_with("quic+local://")
+        || base.starts_with("tcp://")
+        || base.starts_with("tcp+local://")
+    {
+        return Ok(None);
+    }
+    let full = match port {
+        Some(p) => format!("{base}:{p}"),
+        None => base.to_string(),
+    };
+    Ok(parse_dns_server(&full))
+}
+
+/// Go 的 `%q` 风格转义（`url.Error` 里的 URL 就是这样打出来的）。
+fn go_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 复刻 `url.Parse` 对「不是 IP 的地址字符串」可能给出的两种错。
+fn dns_address_url_error(addr: &str) -> Option<&'static str> {
+    if addr.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if addr.starts_with('[') && addr.ends_with(']') {
+        // 裸 `[::1]` 是 IP 字面量；带端口的 `[::1]:53` 官方当域名走 `url.Parse`。
+        return None;
+    }
+    if addr.chars().any(|c| c.is_control()) {
+        return Some("net/url: invalid control character in URL");
+    }
+    // 有合法 scheme（`xxx://`）时冒号不算「第一段路径里有冒号」。
+    let has_scheme = match addr.find("://") {
+        Some(i) if i > 0 => {
+            let s = &addr[..i];
+            let mut cs = s.chars();
+            cs.next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }
+        _ => false,
+    };
+    if !has_scheme && addr.contains(':') {
+        return Some("first path segment in URL cannot contain colon");
     }
     None
 }
@@ -4304,29 +4414,19 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
     let first_outbound = Some(default_tag.clone());
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
     let inbound_tag = inbound.tag.clone().unwrap_or_else(|| "socks-in".to_string());
-    // dns.servers: plain "1.1.1.1", "1.1.1.1:53", or objects carrying `address`.
-    let dns_servers: Vec<dns::DnsServer> = cfg
-        .dns
-        .as_ref()
-        .map(|d| {
-            d.servers
-                .iter()
-                .filter_map(|v| match v {
-                    serde_json::Value::String(s) => parse_dns_server(s),
-                    // 官方的对象写法是 `{"address":"1.2.3.4","port":5353}`（`port` 缺省 0 →
-                    // 走地址里的端口/默认 53）；早先 rxray 只读 `address`，`port` 被丢掉。
-                    serde_json::Value::Object(o) => {
-                        let base = o.get("address").and_then(|a| a.as_str())?;
-                        match o.get("port").and_then(|p| p.as_u64()) {
-                            Some(p) if p > 0 && !base.contains(':') => parse_dns_server(&format!("{base}:{p}")),
-                            _ => parse_dns_server(base),
-                        }
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    // dns.servers：官方 `NameServerConfig.Address` 是 `conf.Address`，字符串写法整体
+    // 当作一个地址（`net.ParseAddress`），**不做 `host:port` 切分**；对象写法才是
+    // `address` + `port`。地址不是 IP 时官方把它当域名交给 `url.Parse`，带冒号又不像
+    // scheme 就会在 `app/dns` 建 client 时失败（批次 337）。
+    let mut dns_servers: Vec<dns::DnsServer> = Vec::new();
+    if let Some(d) = cfg.dns.as_ref() {
+        for v in &d.servers {
+            match dns_server_entry(v)? {
+                Some(server) => dns_servers.push(server),
+                None => {}
+            }
+        }
+    }
     let resolver = std::sync::Arc::new(dns::Resolver::new(dns_servers));
     // `sockopt.domainStrategy` 与 `happyEyeballs` 的解析必须走配置里的 DNS
     // （官方 `DialSystem` 用的就是 xray dns client，而不是系统解析器）。
@@ -11289,6 +11389,39 @@ mod xdrive_checks {
 #[cfg(test)]
 mod dns_qtype_tests {
     use super::expand_dns_qtypes;
+
+    #[test]
+    fn dns_servers_address_error_follows_url_parse() {
+        use super::{dns_address_url_error, go_quote};
+        // 带端口的字符串/地址在官方那里是「域名里的冒号」，启动即失败。
+        assert_eq!(dns_address_url_error("1.1.1.1:5353"),
+                   Some("first path segment in URL cannot contain colon"));
+        assert_eq!(dns_address_url_error("[::1]:5353"),
+                   Some("first path segment in URL cannot contain colon"));
+        // 裸 IP / 裸 IPv6 / 有 scheme / 普通域名都不算错。
+        for ok in ["1.1.1.1", "::1", "[::1]", "udp://1.1.1.1", "dns.google", "1.1.1.1/path"] {
+            assert_eq!(dns_address_url_error(ok), None, "{ok}");
+        }
+        assert_eq!(dns_address_url_error("1.1.1.1\u{1}"),
+                   Some("net/url: invalid control character in URL"));
+        // `url.Error` 里的 URL 用 Go 的 `%q` 风格转义。
+        assert_eq!(go_quote("1.1.1.1\u{1}"), "1.1.1.1\\x01");
+    }
+
+    #[test]
+    fn dns_servers_entry_builds_ip_and_object_forms() {
+        use super::dns_server_entry;
+        let s = dns_server_entry(&serde_json::json!("1.1.1.1")).unwrap().unwrap();
+        assert_eq!(s.addr.port(), 53);
+        let s = dns_server_entry(&serde_json::json!({"address": "1.1.1.1", "port": 5353}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.addr.port(), 5353);
+        // 官方对缺 address 的条目是 nil 解引用 panic；rxray 跳过。
+        assert!(dns_server_entry(&serde_json::json!({"port": 53})).unwrap().is_none());
+        assert!(dns_server_entry(&serde_json::json!("https://dns.google/q")).unwrap().is_none());
+        assert!(dns_server_entry(&serde_json::json!("1.1.1.1:53")).is_err());
+    }
 
     #[test]
     fn expands_scalar_array_and_range() {

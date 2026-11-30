@@ -138,7 +138,9 @@ def config(non_ip_query, block_types=None):
         settings["blockTypes"] = block_types
     return {
         "log": {"loglevel": "warning"},
-        "dns": {"servers": [f"127.0.0.1:{DNS_PORT}"], "queryStrategy": "UseIP"},
+        # 官方 `dns.servers` 的字符串写法就是一个地址（不切 host:port），带端口要写对象。
+        "dns": {"servers": [{"address": "127.0.0.1", "port": DNS_PORT}],
+                "queryStrategy": "UseIP"},
         "inbounds": [
             {
                 "tag": "socks",
