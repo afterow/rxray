@@ -2424,14 +2424,16 @@ fn inbound_settings_fields_error(
                         let Some(id) = cf.iter().find(|f| f.key == "id") else {
                             continue;
                         };
-                        if is_null(&id.value) || !matches!(id.value.kind, Kind::Leaf("string")) {
-                            // 官方解析 vmess 用户前就打了弃用提示（失败路径也会输出）
-                            if proto == "vmess" {
-                                crate::deprecation(
-                                    "VMess (with no Forward Secrecy, etc.)",
-                                    "VLESS Encryption",
-                                );
-                            }
+                        // 官方解析 vmess 用户前就打了弃用提示；该提示走异步 logger，
+                        // 失败退出时是否可见存在竞态（实测 6 次里 0–1 次可见），保持输出。
+                        if proto == "vmess"
+                            && (is_null(&id.value)
+                                || !matches!(id.value.kind, Kind::Leaf("string")))
+                        {
+                            crate::deprecation(
+                                "VMess (with no Forward Secrecy, etc.)",
+                                "VLESS Encryption",
+                            );
                         }
                         if is_null(&id.value) {
                             return Some(format!(
@@ -2805,9 +2807,10 @@ infra/conf: invalid field rule > {m}"
             {
                 let ok = match &f.value.kind {
                     Kind::Leaf("string") => true,
+                    // `[]string` 里 null 解成空串（官方 `StringList`，批次 325）
                     Kind::Array(items) => items
                         .iter()
-                        .all(|x| matches!(x.kind, Kind::Leaf("string"))),
+                        .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
                     _ => false,
                 };
                 if !ok {

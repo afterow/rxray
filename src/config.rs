@@ -258,12 +258,13 @@ where
     #[serde(untagged)]
     enum List {
         One(String),
-        Many(Vec<String>),
+        /// `null` 元素按空串（官方 `StringList`，批次 325）
+        Many(Vec<Option<String>>),
     }
     Ok(match Option::<List>::deserialize(d)? {
         None => Vec::new(),
         Some(List::One(s)) => vec![s],
-        Some(List::Many(v)) => v,
+        Some(List::Many(v)) => v.into_iter().map(|s| s.unwrap_or_default()).collect(),
     })
 }
 
@@ -1598,7 +1599,7 @@ pub struct TlsSettings {
     #[serde(rename = "allowInsecure")]
     #[allow(dead_code)]
     pub allow_insecure: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_list")]
     pub alpn: Vec<String>,
     #[serde(rename = "pinnedPeerCertSha256", default, deserialize_with = "de_lenient_string")]
     pub pinned_peer_cert_sha256: Option<String>,
