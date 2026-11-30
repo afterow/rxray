@@ -243,10 +243,17 @@ fn kind_matches(raw: &str, n: &Node, expect: &str) -> bool {
             _ => false,
         },
         // 无符号整数：负数在 Go 的 `json.Unmarshal` 里同样是类型错（批次 279）。
-        "uint32" | "uint64" => match n.kind {
+        "uint8" | "uint16" | "uint32" | "uint64" => match n.kind {
             Kind::Leaf("number") => {
                 let t = &raw[n.start..n.end];
-                is_int_text(t) && !t.starts_with('-')
+                if !is_int_text(t) || t.starts_with('-') {
+                    return false;
+                }
+                match expect {
+                    "uint8" => t.parse::<u64>().map(|v| v <= 255).unwrap_or(false),
+                    "uint16" => t.parse::<u64>().map(|v| v <= 65535).unwrap_or(false),
+                    _ => true,
+                }
             }
             _ => false,
         },
@@ -1254,6 +1261,14 @@ fn int32_range_ok(raw: &str, n: &Node) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+/// 取节点上的整数值（用于端口 0 判定）。
+fn node_num(raw: &str, n: &Node) -> Option<i64> {
+    match &n.kind {
+        Kind::Leaf("number") => raw[n.start..n.end].parse::<i64>().ok(),
+        _ => None,
     }
 }
 
@@ -2911,6 +2926,13 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
                 "infra/conf: failed to build outbound config with tag {tag} > infra/conf: failed to load outbound detour config for protocol  > infra/conf: unknown config id: "
             ));
         }
+        if let Some(f) = fields.iter().find(|f| f.key == "settings") {
+            if !is_null(&f.value) && matches!(f.value.kind, Kind::Object(_)) {
+                if let Some(msg) = proto_settings_error(raw, &f.value, &proto, &tag) {
+                    return Some(msg);
+                }
+            }
+        }
         if let Some(go) = outbound_settings_type(&proto) {
             if let Some(f) = fields.iter().find(|f| f.key == "settings") {
                 if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
@@ -2922,6 +2944,217 @@ json: cannot unmarshal {} into Go value of type {go}",
                         kind_name(&f.value.kind)
                     ));
                 }
+            }
+        }
+    }
+    None
+}
+
+/// vmess/vless（`vnext`）与 shadowsocks/trojan（`servers`）的 outbound settings：
+/// 官方先用 `jsontext.Value` 存 `settings`，再按协议结构体二次反序列化（解码错），
+/// 随后 `Build` 做地址/端口/用户的语义校验（批次 333）。
+fn proto_settings_error(raw: &str, settings: &Node, proto: &str, tag: &str) -> Option<String> {
+    let (key, struct_ty, elem_ty) = match proto {
+        "vmess" => ("vnext", "VMessOutboundConfig", "conf.VMessOutboundTarget"),
+        "vless" => ("vnext", "VLessOutboundConfig", "conf.VLessOutboundVnext"),
+        "shadowsocks" => ("servers", "ShadowsocksClientConfig", "conf.ShadowsocksServerTarget"),
+        "trojan" => ("servers", "TrojanClientConfig", "conf.TrojanServerTarget"),
+        _ => return None,
+    };
+    let load = |inner: &str| {
+        format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol {proto} > {inner}"
+        )
+    };
+    let handler = |inner: &str| {
+        format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
+        )
+    };
+    let user_prefix = match proto {
+        "vmess" => "infra/conf: invalid VMess user > ",
+        "vless" => "infra/conf: VLESS users: invalid user > ",
+        _ => "",
+    };
+    let Settings = settings;
+    let Kind::Object(sf) = &Settings.kind else {
+        return None;
+    };
+    let Some(node) = sf.iter().find(|f| f.key == key).map(|f| &f.value) else {
+        return None;
+    };
+    if is_null(node) {
+        return None;
+    }
+    let Kind::Array(items) = &node.kind else {
+        return Some(load(&format!(
+            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key} of type []*{elem_ty}",
+            kind_name(&node.kind)
+        )));
+    };
+    for (i, item) in items.iter().enumerate() {
+        if is_null(item) {
+            continue; // 官方 nil 解引用崩溃，不复刻
+        }
+        let Kind::Object(ef) = &item.kind else {
+            return Some(load(&format!(
+                "json: cannot unmarshal {} into {struct_ty}.{key}.{i} of type {elem_ty}",
+                kind_name(&item.kind)
+            )));
+        };
+        for f in ef {
+            match f.key.as_str() {
+                "address" => {
+                    if is_null(&f.value) {
+                        continue;
+                    }
+                    if !matches!(f.value.kind, Kind::Leaf("string")) {
+                        return Some(load(&format!(
+                            "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
+                            &raw[f.value.start..f.value.end],
+                            kind_name(&f.value.kind)
+                        )));
+                    }
+                }
+                "port" => {
+                    if is_null(&f.value) {
+                        continue;
+                    }
+                    let ok = kind_matches(raw, &f.value, "uint16");
+                    if !ok {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.port of type uint16",
+                            go_kind_text(raw, &f.value, "uint16")
+                        )));
+                    }
+                }
+                "method" | "password" if proto == "shadowsocks" => {
+                    if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.{} of type string",
+                            kind_name(&f.value.kind),
+                            f.key
+                        )));
+                    }
+                }
+                "password" | "email" if proto == "trojan" => {
+                    if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.{} of type string",
+                            kind_name(&f.value.kind),
+                            f.key
+                        )));
+                    }
+                }
+                "email" if proto == "shadowsocks" => {
+                    if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.email of type string",
+                            kind_name(&f.value.kind)
+                        )));
+                    }
+                }
+                "level" if matches!(proto, "shadowsocks" | "trojan") => {
+                    if !is_null(&f.value) && !kind_matches(raw, &f.value, "uint8") {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.level of type uint8",
+                            go_kind_text(raw, &f.value, "uint8")
+                        )));
+                    }
+                }
+                "users" if matches!(proto, "vmess" | "vless") => {
+                    if is_null(&f.value) {
+                        continue;
+                    }
+                    let Kind::Array(users) = &f.value.kind else {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field {struct_ty}.{key}.{i}.users of type []jsontext.Value",
+                            kind_name(&f.value.kind)
+                        )));
+                    };
+                    for u in users {
+                        if is_null(u) {
+                            return Some(handler("common/uuid: invalid UUID: "));
+                        }
+                        let Kind::Object(uf) = &u.kind else {
+                            return Some(handler(&format!(
+                                "{user_prefix}json: cannot unmarshal {} into Go value of type protocol.User",
+                                kind_name(&u.kind)
+                            )));
+                        };
+                        for k in uf {
+                            let (ftype, fname) = match (proto, k.key.as_str()) {
+                                ("vmess", "level") | ("vless", "level") => ("uint32", "level"),
+                                ("vmess", "id") => ("string", "id"),
+                                ("vmess", "security") => ("string", "security"),
+                                ("vmess", "experiments") => ("string", "experiments"),
+                                ("vless", "id") => ("string", "id"),
+                                ("vless", "flow") => ("string", "flow"),
+                                ("vless", "encryption") => ("string", "encryption"),
+                                _ => continue,
+                            };
+                            if is_null(&k.value) {
+                                if fname == "id" {
+                                    return Some(handler("common/uuid: invalid UUID: "));
+                                }
+                                continue;
+                            }
+                            let ok = if ftype == "string" {
+                                matches!(k.value.kind, Kind::Leaf("string"))
+                            } else {
+                                kind_matches(raw, &k.value, ftype)
+                            };
+                            if ok {
+                                continue;
+                            }
+                            let owner = if proto == "vmess" { "VMessAccount" } else { "Account" };
+                            let path = if fname == "level" {
+                                "User.level".to_string()
+                            } else {
+                                format!("{owner}.{fname}")
+                            };
+                            return Some(handler(&format!(
+                                "{user_prefix}json: cannot unmarshal {} into Go struct field {path} of type {ftype}",
+                                go_kind_text(raw, &k.value, ftype)
+                            )));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Build 期：地址缺失 / ss、trojan 端口非法（vmess、vless 一律先查地址）。
+    for item in items.iter() {
+        let Kind::Object(ef) = &item.kind else {
+            continue;
+        };
+        let addr = ef.iter().find(|f| f.key == "address");
+        let addr_missing = addr.map(|f| is_null(&f.value)).unwrap_or(true);
+        if addr_missing {
+            let msg = match proto {
+                "vmess" => "infra/conf: VMess vnext: \"address\" is not set",
+                "vless" => "infra/conf: VLESS vnext: \"address\" is not set",
+                "shadowsocks" => "infra/conf: Shadowsocks server address is not set.",
+                _ => "infra/conf: Trojan server address is not set.",
+            };
+            return Some(handler(msg));
+        }
+        if matches!(proto, "shadowsocks" | "trojan") {
+            let bad_port = ef
+                .iter()
+                .find(|f| f.key == "port")
+                .map(|f| is_null(&f.value) || node_num(raw, &f.value).map(|n| n == 0).unwrap_or(false))
+                .unwrap_or(true);
+            if bad_port {
+                let msg = if proto == "shadowsocks" {
+                    "infra/conf: Invalid Shadowsocks port."
+                } else {
+                    "infra/conf: Invalid Trojan port."
+                };
+                return Some(handler(msg));
             }
         }
     }
@@ -4945,6 +5178,79 @@ mod batch322_tests {
         // `network` 数组/字符串合法
         assert!(inbound_build_error(&ib("shadowsocks", r#"{"method":"aes-128-gcm","password":"p","network":["tcp","udp"]}"#)).is_none());
         assert!(inbound_build_error(&ib("vless", r#"{"decryption":"none"}"#)).is_none());
+    }
+
+    #[test]
+    fn proto_outbound_settings_match_official() {
+        let u = "27848739-7e62-4138-9fd3-098a63964b6b";
+        // 地址非字符串：先 error 链的 `invalid address`，再 Go 的解码错
+        assert_eq!(
+            outbound_settings_error(&format!(
+                r#"{{"outbounds":[{{"tag":"out","protocol":"vmess","settings":{{"vnext":[{{"address":1,"port":443,"users":[{{"id":"{u}"}}]}}]}}}}]}}"#
+            ))
+            .unwrap(),
+            "infra/conf: failed to build outbound config with tag out > infra/conf: failed to load outbound detour config for protocol vmess > infra/conf: invalid address: 1 > json: cannot unmarshal number into Go value of type string"
+        );
+        // 端口：`uint16` 位宽 + 字面量
+        assert_eq!(
+            outbound_settings_error(&format!(
+                r#"{{"outbounds":[{{"tag":"out","protocol":"vmess","settings":{{"vnext":[{{"address":"1.2.3.4","port":70000,"users":[{{"id":"{u}"}}]}}]}}}}]}}"#
+            ))
+            .unwrap(),
+            "infra/conf: failed to build outbound config with tag out > infra/conf: failed to load outbound detour config for protocol vmess > json: cannot unmarshal number 70000 into Go struct field VMessOutboundConfig.vnext.0.port of type uint16"
+        );
+        assert_eq!(
+            outbound_settings_error(
+                r#"{"outbounds":[{"tag":"out","protocol":"shadowsocks","settings":{"servers":[{"address":"1.2.3.4","port":8388,"method":"aes-128-gcm","password":"p","level":256}]}}]}"#
+            )
+            .unwrap(),
+            "infra/conf: failed to build outbound config with tag out > infra/conf: failed to load outbound detour config for protocol shadowsocks > json: cannot unmarshal number 256 into Go struct field ShadowsocksClientConfig.servers.0.level of type uint8"
+        );
+        // 用户字段：`VMessAccount` / `Account`
+        assert_eq!(
+            outbound_settings_error(&format!(
+                r#"{{"outbounds":[{{"tag":"out","protocol":"vmess","settings":{{"vnext":[{{"address":"1.2.3.4","port":443,"users":[{{"id":"{u}","security":5}}]}}]}}}}]}}"#
+            ))
+            .unwrap(),
+            "infra/conf: failed to build outbound config with tag out > infra/conf: failed to build outbound handler for protocol vmess > infra/conf: invalid VMess user > json: cannot unmarshal number into Go struct field VMessAccount.security of type string"
+        );
+        assert!(outbound_settings_error(&format!(
+            r#"{{"outbounds":[{{"tag":"out","protocol":"vless","settings":{{"vnext":[{{"address":"10.0.0.1","port":443,"users":[{{"id":"{u}","level":"x"}}]}}]}}}}]}}"#
+        ))
+        .unwrap()
+        .ends_with("User.level of type uint32"));
+        // `users` 非数组 / 元素 null / `id: null`
+        assert!(outbound_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"vmess","settings":{{"vnext":[{{"address":"1.2.3.4","port":443,"users":5}}]}}}}]}}"#
+        ))
+        .unwrap()
+        .ends_with("VMessOutboundConfig.vnext.0.users of type []jsontext.Value"));
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":[null]}]}}]}"#
+        )
+        .unwrap()
+        .ends_with("failed to build outbound handler for protocol vmess > common/uuid: invalid UUID: "));
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"10.0.0.1","port":443,"users":[{"id":null}]}]}}]}"#
+        )
+        .unwrap()
+        .ends_with("failed to build outbound handler for protocol vless > common/uuid: invalid UUID: "));
+        // 端口 0 / address 缺失
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"protocol":"shadowsocks","settings":{"servers":[{"address":"1.2.3.4","port":0,"method":"aes-128-gcm","password":"p"}]}}]}"#
+        )
+        .unwrap()
+        .ends_with("failed to build outbound handler for protocol shadowsocks > infra/conf: Invalid Shadowsocks port."));
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"protocol":"trojan","settings":{"servers":[{"port":443,"password":"p"}]}}]}"#
+        )
+        .unwrap()
+        .ends_with("failed to build outbound handler for protocol trojan > infra/conf: Trojan server address is not set."));
+        // 合法配置不报错
+        assert!(outbound_settings_error(&format!(
+            r#"{{"outbounds":[{{"protocol":"vmess","settings":{{"vnext":[{{"address":"1.2.3.4","port":443,"users":[{{"id":"{u}","alterId":"zz"}}]}}]}}}}]}}"#
+        ))
+        .is_none());
     }
 
     #[test]
