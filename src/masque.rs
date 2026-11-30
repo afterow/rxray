@@ -1258,6 +1258,9 @@ mod tests {
             pass: Some(pass.into()),
             level: Some(0),
             encryption: None,
+            xor_mode: None,
+            seconds: None,
+            padding: None,
         }
     }
 
