@@ -116,7 +116,7 @@ def main():
         off = run(OFFICIAL, ["run", "-test", "-c", path])
         # vmess 用户解析失败：官方的弃用提示走异步 logger，失败退出时可见性是竞态，
         # 该用例忽略 warning 行（KNOWN-DIFF #19 同类）。
-        if name == "sb-vmess-id-null":
+        if name in ("sb-vmess-id-null", "sb-ws-failpath-warning-race"):
             strip = lambda t: "\n".join(l for l in t.splitlines() if "[Warning]" not in l)
             rx = (rx[0], strip(rx[1]), strip(rx[2]))
             off = (off[0], strip(off[1]), strip(off[2]))
@@ -168,6 +168,39 @@ CASES += [
      '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"freedom","tag":"d"}],'
      '"routing":{"rules":[{"type":"field","domain":[null,"a.com"],"outboundTag":"d"}]}}'),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
+# 批次 326：sockopt.tcpcongestion 类型校验、clients[].flow 的 null
+CASES += [
+    ("sb-tcpcongestion-num",
+     '{"inbounds":[{"port":1234,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab"}]},'
+     '"streamSettings":{"network":"tcp","sockopt":{"tcpcongestion":1}}}],"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-vless-flow-null",
+     '{"inbounds":[{"port":1234,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab","flow":null}]},'
+     '"streamSettings":{"network":"tcp"}}],"outbounds":[{"protocol":"freedom"}]}'),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
+# 批次 326：ws/httpupgrade 的冷门字段与 mux.enabled 的 null
+CASES += [
+    ("sb-ws-heartbeat-str",
+     '{"inbounds":[{"port":1234,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab"}]},'
+     '"streamSettings":{"network":"ws","wsSettings":{"path":"/p","heartbeatPeriod":"x"}}}],"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-ws-acceptproxyproxy-num",
+     '{"inbounds":[{"port":1234,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab"}]},'
+     '"streamSettings":{"network":"ws","wsSettings":{"acceptProxyProtocol":1}}}],"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-httpupgrade-acceptproxyproxy-str",
+     '{"inbounds":[{"port":1234,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab"}]},'
+     '"streamSettings":{"network":"httpupgrade","httpupgradeSettings":{"path":"/u","acceptProxyProtocol":"y"}}}],"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-mux-enabled-null",
+     '{"inbounds":[{"port":1234,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab"}]},'
+     '"streamSettings":{"network":"tcp"}}],"outbounds":[{"protocol":"freedom","mux":{"enabled":null,"concurrency":4}}]}'),
+    # 官方在 stream 构建成功即打 transport 弃用提示，但失败退出时异步 logger 有竞态
+    # （实测 0–2/8 次可见），该用例忽略 warning 行只比错误链（KNOWN-DIFF #20）。
+    ("sb-ws-failpath-warning-race",
+     '{"inbounds":[{"port":1234,"protocol":"vless","settings":{"decryption":1,"clients":[]},'
+     '"streamSettings":{"network":"ws","wsSettings":{"path":"/p"}}}],"outbounds":[{"protocol":"freedom"}]}'),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
