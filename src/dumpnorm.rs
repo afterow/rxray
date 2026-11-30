@@ -270,9 +270,21 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
                     out.insert(f.name.to_string(), Value::String(s.to_string()));
                 }
             }
+            // `[]string`：Go 把 `null` 元素解成零值空串（批次 318）。
             (Kind::StrList, Some(x)) => {
-                if let Value::Array(_) = x {
-                    out.insert(f.name.to_string(), x.clone());
+                if let Value::Array(items) = x {
+                    out.insert(
+                        f.name.to_string(),
+                        Value::Array(
+                            items
+                                .iter()
+                                .map(|i| match i {
+                                    Value::Null => Value::String(String::new()),
+                                    other => other.clone(),
+                                })
+                                .collect(),
+                        ),
+                    );
                 }
             }
             (Kind::Raw, Some(x)) => {
