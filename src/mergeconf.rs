@@ -1,0 +1,431 @@
+//! 多配置文件合并：对齐官方 `infra/conf.Config.Override`（批次 312）。
+//!
+//! 官方 `-c a.json -c b.json` / `-confdir <dir>` 的语义是：逐个文件 decode 成
+//! `conf.Config`，第一个文件作基底，后续文件逐个 `Override` 进去：
+//!
+//! - 单值 section（log / routing / dns / transport / policy / api / metrics / stats /
+//!   reverse / fakeDns / observatory / burstObservatory / version / geodata）：后者
+//!   非 nil 就整体替换；
+//! - `env`：按键逐个合并（`EnvConfig.Override`）；
+//! - `inbounds[]`：按 `tag` 命中则原位替换，否则 append；
+//! - `outbounds[]`：按 `tag` 命中则原位替换，否则**前插**（文件名小写含 `tail` 时改 append）；
+//! - 其余键官方 `conf.Config` 没有对应字段，解码期直接丢弃。
+//!
+//! `-dump` 的输出去掉了官方反射序列化补出来的零值字段（见 KNOWN-DIFF），但顶层
+//! section 集合、数组顺序、键序（字母序）与官方一致。
+
+use serde_json::{Map, Value};
+
+/// 官方 `conf.Config` 的顶层 `json` 名（未识别的 section 解码即丢弃）。
+const TOP_SECTIONS: &[&str] = &[
+    "api",
+    "dns",
+    "env",
+    "fakeDns",
+    "geodata",
+    "inbounds",
+    "log",
+    "metrics",
+    "observatory",
+    "burstObservatory",
+    "outbounds",
+    "policy",
+    "reverse",
+    "routing",
+    "stats",
+    "transport",
+    "version",
+];
+
+/// `Override` 里「后者非 nil 即整体替换」的 section。
+const SINGLE_SECTIONS: &[&str] = &[
+    "log",
+    "routing",
+    "dns",
+    "transport",
+    "policy",
+    "api",
+    "metrics",
+    "stats",
+    "reverse",
+    "fakeDns",
+    "observatory",
+    "burstObservatory",
+    "version",
+    "geodata",
+];
+
+/// 顶层过滤：只保留官方 `conf.Config` 认识的键；`null` 的 section 是 Go 的 nil
+/// （dump 不输出），`[]` 的 inbounds/outbounds 是空 slice（dump 输出 `[]`）。
+fn filter_top(v: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(obj) = v.as_object() else {
+        return out;
+    };
+    for key in TOP_SECTIONS {
+        if let Some(val) = obj.get(*key) {
+            if !val.is_null() {
+                out.insert((*key).to_string(), val.clone());
+            }
+        }
+    }
+    out
+}
+
+fn tag_of(v: &Value) -> &str {
+    v.get("tag").and_then(Value::as_str).unwrap_or("")
+}
+
+fn merge_tagged(
+    acc: &mut Map<String, Value>,
+    o: &Map<String, Value>,
+    key: &str,
+    prepend_new: bool,
+    file: &str,
+    logs: &mut Vec<String>,
+) {
+    let Some(Value::Array(items)) = o.get(key) else {
+        return;
+    };
+    // 官方 `if len(o.InboundConfigs) > 0`：空数组不动基底。
+    if items.is_empty() {
+        return;
+    }
+    if !acc.contains_key(key) {
+        acc.insert(key.to_string(), Value::Array(Vec::new()));
+    }
+    let Some(Value::Array(list)) = acc.get_mut(key) else {
+        return;
+    };
+    let tail = file.to_ascii_lowercase().contains("tail");
+    let what = if key == "inbounds" { "inbound" } else { "outbound" };
+    let mut prepends: Vec<Value> = Vec::new();
+    for item in items {
+        let t = tag_of(item);
+        match list.iter().position(|x| tag_of(x) == t) {
+            Some(idx) => {
+                list[idx] = item.clone();
+                logs.push(format!("[{file}] updated {what} with tag: {t}"));
+            }
+            None if prepend_new && !tail => {
+                logs.push(format!("[{file}] prepend {what} with tag: {t}"));
+                prepends.push(item.clone())
+            }
+            None => {
+                logs.push(format!("[{file}] appended {what} with tag: {t}"));
+                list.push(item.clone())
+            }
+        }
+    }
+    if !prepends.is_empty() {
+        let mut merged: Vec<Value> = prepends;
+        merged.append(list);
+        *list = merged;
+    }
+}
+
+fn override_into(
+    acc: &mut Map<String, Value>,
+    o: &Map<String, Value>,
+    file: &str,
+    logs: &mut Vec<String>,
+) {
+    for key in SINGLE_SECTIONS {
+        if let Some(v) = o.get(*key) {
+            if !v.is_null() {
+                acc.insert((*key).to_string(), v.clone());
+            }
+        }
+    }
+    if let Some(Value::Object(env)) = o.get("env") {
+        let slot = acc
+            .entry("env".to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(m) = slot {
+            for (k, v) in env {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    merge_tagged(acc, o, "inbounds", false, file, logs);
+    merge_tagged(acc, o, "outbounds", true, file, logs);
+}
+
+/// 合并多个已解析的配置文件；`files` 的顺序就是命令行顺序。返回合并结果与官方
+/// `Override` 期间会打出的 `infra/conf: [<file>] updated/appended/prepend ...` 日志。
+pub fn merge_configs_logged(files: &[(String, Value)]) -> (Value, Vec<String>) {
+    let mut acc: Option<Map<String, Value>> = None;
+    let mut logs: Vec<String> = Vec::new();
+    for (name, v) in files {
+        let part = filter_top(v);
+        match acc.as_mut() {
+            None => acc = Some(part),
+            Some(a) => override_into(a, &part, name, &mut logs),
+        }
+    }
+    (Value::Object(acc.unwrap_or_default()), logs)
+}
+
+/// 只要合并结果（日志被丢弃）。
+pub fn merge_configs(files: &[(String, Value)]) -> Value {
+    merge_configs_logged(files).0
+}
+
+/// 官方 `infra/conf/serial: failed to decode config: &{Name:x Format:json} > …` 文案。
+fn decode_error(path: &str, format: &str, err: &str) -> String {
+    format!("infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > {err}")
+}
+
+/// 读文件 → `serde_json::Value` → 合并；错误文案按官方 dump 的链复刻。
+pub fn load_merged(paths: &[String]) -> Result<Value, String> {
+    load_merged_logged(paths).map(|(v, _)| v)
+}
+
+/// 同上，但把 `Override` 期间的 Info 日志一并返回（`run`/`-test` 需要逐行打印）。
+pub fn load_merged_logged(paths: &[String]) -> Result<(Value, Vec<String>), String> {
+    let mut files: Vec<(String, Value)> = Vec::with_capacity(paths.len());
+    for p in paths {
+        let text = std::fs::read_to_string(p).map_err(|e| {
+            format!("infra/conf/serial: failed to read config: &{{Name:{p} Format:json}} > {e}")
+        })?;
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| decode_error(p, "json", &format!("infra/conf/serial: failed to read config file > {e}")))?;
+        files.push((p.clone(), v));
+    }
+    Ok(merge_configs_logged(&files))
+}
+
+/// 官方 `encoding/json` 只对「struct → map」的层做键排序，`json.RawMessage`
+/// 子树原样输出。这里递归排序，遇到 raw 字段（settings / proxySettings /
+/// routing.rules / transport）整棵子树保序。
+fn sort_for_dump(v: &Value, raw: bool) -> Value {
+    match v {
+        Value::Array(items) => Value::Array(items.iter().map(|i| sort_for_dump(i, raw)).collect()),
+        Value::Object(m) if !raw => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let mut out = Map::new();
+            for k in keys {
+                let child_raw = matches!(k.as_str(), "settings" | "proxySettings" | "rules" | "transport");
+                out.insert(k.clone(), sort_for_dump(&m[k], child_raw));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// 官方 `conf.LogConfig` 的反射输出：`access`/`error`/`maskAddress` 是空串就跳过，
+/// `dnsLog` 是 bool（false 也输出），`loglevel` 输入按 `json:"logLevel"` 规范化。
+fn normalize_log(v: &Value) -> Value {
+    let mut out = Map::new();
+    out.insert(
+        "dnsLog".to_string(),
+        v.get("dnsLog").cloned().unwrap_or(Value::Bool(false)),
+    );
+    let lvl = v
+        .get("logLevel")
+        .or_else(|| v.get("loglevel"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !lvl.is_empty() {
+        out.insert("logLevel".to_string(), Value::String(lvl.to_string()));
+    }
+    for key in ["access", "error", "maskAddress"] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            if !s.is_empty() {
+                out.insert(key.to_string(), Value::String(s.to_string()));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// 官方 `reflect.MarshalToJson` 的输出形态：4 空格缩进、map 键按字母序、末尾换行、
+/// 不转义 HTML。零值字段的补全不在本批范围内（见 KNOWN-DIFF）。
+pub fn dump_text(v: &Value) -> String {
+    // 顶层键按字母序；log 走官方 `LogConfig` 的规范化；其余按 struct→map 的排序规则递归。
+    let sorted = match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let mut out = Map::new();
+            for k in keys {
+                let val = match k.as_str() {
+                    "log" => normalize_log(&m[k]),
+                    "transport" => m[k].clone(),
+                    _ => sort_for_dump(&m[k], false),
+                };
+                out.insert(k.clone(), val);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
+    let _ = serde::Serialize::serialize(&sorted, &mut ser);
+    let mut s = String::from_utf8(buf).unwrap_or_default();
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn merged(files: &[(&str, Value)]) -> Value {
+        let owned: Vec<(String, Value)> = files.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+        merge_configs(&owned)
+    }
+
+    fn tags(v: &Value, key: &str) -> Vec<String> {
+        v[key]
+            .as_array()
+            .map(|a| a.iter().map(|x| tag_of(x).to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn single_sections_take_the_last_non_null() {
+        let out = merged(&[
+            ("a.json", json!({"log": {"loglevel": "warning"}, "dns": {"servers": ["1.1.1.1"]}})),
+            ("b.json", json!({"log": {"loglevel": "debug"}})),
+        ]);
+        assert_eq!(out["log"]["loglevel"], "debug");
+        // b.json 没有 dns，基底的 dns 保留
+        assert_eq!(out["dns"]["servers"][0], "1.1.1.1");
+    }
+
+    #[test]
+    fn null_section_does_not_override_and_is_dropped() {
+        let out = merged(&[
+            ("a.json", json!({"log": {"loglevel": "warning"}})),
+            ("b.json", json!({"log": null, "routing": null})),
+        ]);
+        assert_eq!(out["log"]["loglevel"], "warning");
+        assert!(out.get("routing").is_none());
+    }
+
+    #[test]
+    fn env_is_merged_by_key() {
+        let out = merged(&[
+            ("a.json", json!({"env": {"A": "1", "B": "1"}})),
+            ("b.json", json!({"env": {"B": "2"}})),
+        ]);
+        assert_eq!(out["env"]["A"], "1");
+        assert_eq!(out["env"]["B"], "2");
+    }
+
+    #[test]
+    fn inbound_same_tag_replaced_others_appended() {
+        let out = merged(&[
+            ("a.json", json!({"inbounds": [
+                {"tag": "i1", "port": 1, "protocol": "socks"},
+                {"tag": "i2", "port": 2, "protocol": "http"},
+            ]})),
+            ("b.json", json!({"inbounds": [
+                {"tag": "i2", "port": 99, "protocol": "http"},
+                {"tag": "i3", "port": 3, "protocol": "socks"},
+            ]})),
+        ]);
+        assert_eq!(tags(&out, "inbounds"), ["i1", "i2", "i3"]);
+        assert_eq!(out["inbounds"][1]["port"], 99);
+    }
+
+    #[test]
+    fn outbound_new_tags_are_prepended() {
+        // 官方 `Override`：outbounds 里没命中的新 tag 前插（实测 b 的 blackhole 排在 a 的 freedom 前）。
+        let out = merged(&[
+            ("a.json", json!({"outbounds": [{"tag": "freedom", "protocol": "freedom"}]})),
+            ("b.json", json!({"outbounds": [{"tag": "block", "protocol": "blackhole"}]})),
+        ]);
+        assert_eq!(tags(&out, "outbounds"), ["block", "freedom"]);
+    }
+
+    #[test]
+    fn outbound_same_tag_replaced_in_place() {
+        let out = merged(&[
+            ("a.json", json!({"outbounds": [
+                {"tag": "proxy", "protocol": "freedom"},
+                {"tag": "direct", "protocol": "freedom"},
+            ]})),
+            ("b.json", json!({"outbounds": [{"tag": "proxy", "protocol": "blackhole"}]})),
+        ]);
+        assert_eq!(tags(&out, "outbounds"), ["proxy", "direct"]);
+        assert_eq!(out["outbounds"][0]["protocol"], "blackhole");
+    }
+
+    #[test]
+    fn tail_file_appends_instead_of_prepending() {
+        let out = merged(&[
+            ("a.json", json!({"inbounds": [{"tag": "a", "port": 1, "protocol": "socks"}]})),
+            ("b-tail.json", json!({"outbounds": [{"tag": "x", "protocol": "freedom"}], "inbounds": [{"tag": "b", "port": 2, "protocol": "socks"}]})),
+        ]);
+        // inbounds 永远 append；outbounds 的 tail 语义只影响 outbounds
+        assert_eq!(tags(&out, "inbounds"), ["a", "b"]);
+        let out2 = merged(&[
+            ("a.json", json!({"outbounds": [{"tag": "o1", "protocol": "freedom"}]})),
+            ("b-tail.json", json!({"outbounds": [{"tag": "o2", "protocol": "blackhole"}]})),
+        ]);
+        assert_eq!(tags(&out2, "outbounds"), ["o1", "o2"]);
+    }
+
+    #[test]
+    fn empty_array_keeps_base_and_unknown_sections_dropped() {
+        let out = merged(&[
+            ("a.json", json!({"inbounds": [{"tag": "i1", "port": 1, "protocol": "socks"}], "foo": 1})),
+            ("b.json", json!({"inbounds": [], "outbounds": [], "bar": {"x": 1}})),
+        ]);
+        assert_eq!(tags(&out, "inbounds"), ["i1"]);
+        assert!(out.get("foo").is_none());
+        assert!(out.get("bar").is_none());
+    }
+
+    #[test]
+    fn dump_sorts_struct_layers_but_keeps_raw_subtrees() {
+        // struct → map 的层（顶层、inbounds 元素、嵌套 struct）按字母序；RawMessage 子树保序。
+        let v = json!({"b": 1, "a": {"z": [1, {"k2": 2, "k1": 1}]}});
+        let text = dump_text(&v);
+        assert!(text.contains("\"k1\": 1,\n                \"k2\": 2"), "{text}");
+        assert!(text.starts_with("{\n    \"a\""), "{text}");
+
+        let raw = json!({"inbounds": [{"protocol": "socks", "tag": "t", "settings": {"z": 1, "a": 2}}]});
+        let text = dump_text(&raw);
+        // 元素键排序（protocol < settings < tag），settings 内部原样保序
+        assert!(text.contains("\"protocol\": \"socks\",\n            \"settings\""), "{text}");
+        assert!(text.contains("\"z\": 1,\n                \"a\": 2"), "{text}");
+    }
+
+    #[test]
+    fn log_section_is_normalised_like_the_official_reflection() {
+        let out = merged(&[(
+            "a.json",
+            json!({"log": {"loglevel": "warning", "access": "none", "dnsLog": true}}),
+        )]);
+        let text = dump_text(&out);
+        assert!(text.contains("\"dnsLog\": true"), "{text}");
+        assert!(text.contains("\"logLevel\": \"warning\""), "{text}");
+        assert!(!text.contains("loglevel"), "{text}");
+    }
+
+    #[test]
+    fn merge_logs_match_the_official_info_lines() {
+        let owned = vec![
+            ("a.json".to_string(), json!({"inbounds": [{"tag": "i1", "port": 1, "protocol": "socks"}], "outbounds": [{"tag": "o1", "protocol": "freedom"}]})),
+            ("b.json".to_string(), json!({"inbounds": [{"tag": "i2", "port": 2, "protocol": "http"}], "outbounds": [{"tag": "o2", "protocol": "blackhole"}]})),
+        ];
+        let (_, logs) = merge_configs_logged(&owned);
+        assert_eq!(
+            logs,
+            [
+                "[b.json] appended inbound with tag: i2",
+                "[b.json] prepend outbound with tag: o2",
+            ]
+        );
+    }
+}

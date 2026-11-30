@@ -1683,6 +1683,12 @@ fn observatory_decode_error(root: &serde_json::Value) -> Option<String> {
 impl Config {
     pub fn load(path: &str) -> Result<Self, String> {
         let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+        Self::load_text(text, path)
+    }
+
+    /// `load` 的文本入口：多配置合并后的文本走同一套解码期/Build 期检查（批次 312）。
+    /// `path` 只用于错误文案里的 `Name:` 与格式推断。
+    pub(crate) fn load_text(text: String, path: &str) -> Result<Self, String> {
         // `routing.balancers[].strategy` / `.strategy.type` 的 Go 类型错误发生在
         // `serial.DecodeJSONConfig` 的解码期，必须带 `at line L char C`（批次 236）。
         // `inbounds[].port` 的 `PortList` 解码期错误；`null` 那条属于 Build 期，单独走。
