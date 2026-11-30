@@ -255,8 +255,9 @@ fn kind_matches(raw: &str, n: &Node, expect: &str) -> bool {
 }
 
 /// 与 `kind_name` 相同，但浮点数字带上字面量（`number 5.5`）。
-fn type_err_raw(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, String) {
-    let kind = match node.kind {
+/// Go `encoding/json` 报错里的值形态：整型目标带字面量（`number 2.5`）、无符号整型连整数也带。
+fn go_kind_text(raw: &str, node: &Node, go_type: &str) -> String {
+    match node.kind {
         Kind::Leaf("number") => {
             let t = &raw[node.start..node.end];
             // Go 只在目标是整数类型时把字面量带上（`number 2.5 into … of type int32`）；
@@ -269,7 +270,25 @@ fn type_err_raw(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, St
             }
         }
         _ => kind_name(&node.kind).to_string(),
+    }
+}
+
+/// 整型目标专用：数字字面量一律连值带出（Go 对越界整数也报 `number 70000`）。
+fn type_err_int(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, String) {
+    let kind = match node.kind {
+        Kind::Leaf("number") => format!("number {}", &raw[node.start..node.end]),
+        _ => kind_name(&node.kind).to_string(),
     };
+    (
+        err_offset(node),
+        format!(
+            "json: cannot unmarshal {kind} into Go struct field {path} of type {go_type}"
+        ),
+    )
+}
+
+fn type_err_raw(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, String) {
+    let kind = go_kind_text(raw, node, go_type);
     (
         err_offset(node),
         format!(
@@ -759,13 +778,17 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                             ));
                         }
                     }
-                    if let Some(c) = field(v, "concurrency").filter(|c| !is_null(c)) {
-                        if !matches!(c.kind, Kind::Leaf("number")) {
-                            errs.push(type_err(
+                    for mk in ["concurrency", "xudpConcurrency"] {
+                        let Some(c) = field(v, mk).filter(|c| !is_null(c)) else {
+                            continue;
+                        };
+                        // 官方是 `int16`：浮点与越界都报 `number <字面量>`（批次 330）
+                        if !int16_ok(&raw, c) {
+                            errs.push(type_err_int(
+                                &raw,
                                 c,
-                                &format!("Config.outbounds.{i}.mux.concurrency"),
+                                &format!("Config.outbounds.{i}.mux.{mk}"),
                                 "int16",
-                                true,
                             ));
                         }
                     }
@@ -1234,6 +1257,15 @@ fn int32_range_ok(raw: &str, n: &Node) -> bool {
     }
 }
 
+/// `int16` 字面量是否合法（整数且在 i16 范围内）。
+fn int16_ok(raw: &str, n: &Node) -> bool {
+    if !matches!(n.kind, Kind::Leaf("number")) {
+        return false;
+    }
+    let t = &raw[n.start..n.end];
+    is_int_text(t) && t.parse::<i64>().map(|v| (-32768..=32767).contains(&v)).unwrap_or(false)
+}
+
 /// 地址解析特例的 `char`：官方取**值文本长度**（容器固定 1）。
 fn addr_char(raw: &str, n: &Node) -> u32 {
     match n.kind {
@@ -1439,7 +1471,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("tcpcongestion", "string", "string"),
                 ("tproxy", "string", "string"),
                 ("v6only", "bool", "bool"),
-                ("trustedXForwardedFor", "[]string", "array"),
+                ("trustedXForwardedFor", "[]string", "strlist"),
                 ("tcpKeepAliveIdle", "int32", "int32"),
                 ("tcpKeepAliveInterval", "int32", "int32"),
                 ("tcpUserTimeout", "int32", "int32"),
@@ -1448,7 +1480,8 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("acceptProxyProtocol", "bool", "bool"),
                 ("penetrate", "bool", "bool"),
                 ("addressPortStrategy", "string", "string"),
-                ("customSockopt", "[]*conf.CustomSockoptConfig", "array"),
+                ("customSockopt", "[]*conf.CustomSockoptConfig", "customsockopt"),
+                ("happyEyeballs", "conf.HappyEyeballsConfig", "happy"),
             ],
         ),
     ];
@@ -1600,6 +1633,77 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 format!(
                                     "infra/conf: unknown format of a string list: {}",
                                     &raw[f.value.start..f.value.end]
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
+                    // `customSockopt` 元素是 `conf.CustomSockoptConfig`，六个字段全 string（批次 330）
+                    if *expect == "customsockopt" {
+                        let Kind::Array(items) = &f.value.kind else {
+                            errs.push(type_err_raw(
+                                raw,
+                                &f.value,
+                                &format!("{prefix}.{i}.streamSettings.{sub}.{fname}"),
+                                gotype,
+                            ));
+                            continue;
+                        };
+                        for (j, it) in items.iter().enumerate() {
+                            // 元素为 null 时官方解引用崩溃（rc=2），不复刻
+                            if is_null(it) {
+                                continue;
+                            }
+                            let base = format!("{prefix}.{i}.streamSettings.{sub}.{fname}.{j}");
+                            let Kind::Object(ef) = &it.kind else {
+                                errs.push((
+                                    err_offset(it),
+                                    format!(
+                                        "json: cannot unmarshal {} into {base} of type conf.CustomSockoptConfig",
+                                        kind_name(&it.kind)
+                                    ),
+                                ));
+                                continue;
+                            };
+                            for cf in ef {
+                                if is_null(&cf.value)
+                                    || matches!(cf.value.kind, Kind::Leaf("string"))
+                                {
+                                    continue;
+                                }
+                                errs.push(type_err_raw(
+                                    raw,
+                                    &cf.value,
+                                    &format!("{base}.{}", cf.key),
+                                    "string",
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                    // `happyEyeballs` 是匿名结构体：内层错误路径只有 `.字段`，char 相对子对象起算（批次 330）
+                    if *expect == "happy" {
+                        let Kind::Object(ef) = &f.value.kind else {
+                            continue; // 非对象由上面的 struct 文案分支处理
+                        };
+                        for (hf, htype) in [
+                            ("prioritizeIPv6", "bool"),
+                            ("tryDelayMs", "uint64"),
+                            ("interleave", "uint32"),
+                            ("maxConcurrentTry", "uint32"),
+                        ] {
+                            let Some(hv) = ef.iter().find(|x| x.key == hf) else {
+                                continue;
+                            };
+                            if is_null(&hv.value) || kind_matches(raw, &hv.value, htype) {
+                                continue;
+                            }
+                            let rel = err_offset(&hv.value).saturating_sub(f.value.start);
+                            errs.push((
+                                rel,
+                                format!(
+                                    "json: cannot unmarshal {} into Go struct field .{hf} of type {htype}",
+                                    go_kind_text(raw, &hv.value, htype)
                                 ),
                             ));
                         }
@@ -4059,6 +4163,37 @@ mod elem_tests {
         .unwrap()
         .1
         .contains("Config.outbounds.0.mux.concurrency of type int16"));
+        // 批次 330：mux 的 int16 越界/浮点、sockopt 的 customSockopt 与 happyEyeballs
+        assert!(schema_decode_error(
+            r#"{"outbounds":[{"protocol":"freedom","mux":{"xudpConcurrency":"x"}}]}"#
+        )
+        .unwrap()
+        .1
+        .contains("Config.outbounds.0.mux.xudpConcurrency of type int16"));
+        assert!(schema_decode_error(
+            r#"{"outbounds":[{"protocol":"freedom","mux":{"concurrency":70000}}]}"#
+        )
+        .unwrap()
+        .1
+        .contains("cannot unmarshal number 70000 into Go struct field Config.outbounds.0.mux.concurrency of type int16"));
+        assert!(stream_settings_error(
+            r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"sockopt":{"trustedXForwardedFor":[1]}}}]}"#
+        )
+        .unwrap()
+        .1
+        .contains("into Config.outbounds.0.streamSettings.sockopt.trustedXForwardedFor.0 of type string"));
+        assert!(stream_settings_error(
+            r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"sockopt":{"customSockopt":[{"opt":5}]}}}]}"#
+        )
+        .unwrap()
+        .1
+        .contains("Config.outbounds.0.streamSettings.sockopt.customSockopt.0.opt of type string"));
+        assert!(stream_settings_error(
+            r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"sockopt":{"happyEyeballs":{"interleave":5.5}}}}]}"#
+        )
+        .unwrap()
+        .1
+        .contains("cannot unmarshal number 5.5 into Go struct field .interleave of type uint32"));
         assert!(schema_decode_error(r#"{"inbounds":[{"port":1080,"sniffing":{"enabled":"yes"}}]}"#)
             .unwrap()
             .1
