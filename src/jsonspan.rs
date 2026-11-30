@@ -1556,9 +1556,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                             }
                             Kind::Leaf("string") => {
                                 let t = &raw[f.value.start..f.value.end];
-                                let t = t.trim_matches('"');
-                                t.split('-')
-                                    .all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()))
+                                crate::config::parse_range_string(t.trim_matches('"')).is_some()
                             }
                             _ => false,
                         };
@@ -1932,15 +1930,14 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                         continue;
                     }
                     if expect == "range" {
+                        // 官方 `Int32Range`：整数、`"114"`、`""`、`"-1"`、`"-10--5"`、`"1-2"` 都合法（批次 332）
                         let ok = match &f.value.kind {
                             Kind::Leaf("number") => {
                                 is_int_text(&raw[f.value.start..f.value.end])
                             }
                             Kind::Leaf("string") => {
                                 let t = &raw[f.value.start..f.value.end];
-                                let t = t.trim_matches('"');
-                                t.split('-')
-                                    .all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()))
+                                crate::config::parse_range_string(t.trim_matches('"')).is_some()
                             }
                             _ => false,
                         };

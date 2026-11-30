@@ -5985,7 +5985,9 @@ fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> 
             .and_then(|s| s.xhttp_settings.as_ref())
             .and_then(|x| x.xmux.as_ref())
         {
-            if x.max_connections.unwrap_or(0) > 0 && x.max_concurrency.unwrap_or(0) > 0 {
+            if x.max_connections.map(|r| r.to).unwrap_or(0) > 0
+                && x.max_concurrency.map(|r| r.to).unwrap_or(0) > 0
+            {
                 return Err("xhttp: maxConnections cannot be specified together with maxConcurrency".to_string());
             }
         }
@@ -7112,6 +7114,22 @@ fn check_xhttp_download_settings(ss: &config::StreamSettings) -> Result<(), Stri
             "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported seq placement: {seq}"
         ));
     }
+    // 官方顺序：serverMaxHeaderBytes 负数 → xmux 冲突 → downloadSettings（批次 332）
+    if xs.server_max_header_bytes < 0 {
+        return Err(
+            "infra/conf: Failed to build XHTTP config. > infra/conf: invalid negative value of maxHeaderBytes"
+                .to_string(),
+        );
+    }
+    if let Some(xm) = xs.xmux.as_ref() {
+        let to = |r: Option<config::XmuxIntRange>| r.map(|v| v.to).unwrap_or(0);
+        if to(xm.max_connections) > 0 && to(xm.max_concurrency) > 0 {
+            return Err(
+                "infra/conf: Failed to build XHTTP config. > infra/conf: maxConnections cannot be specified together with maxConcurrency"
+                    .to_string(),
+            );
+        }
+    }
     if xs.download_settings.is_none() {
         return Ok(());
     }
@@ -7503,10 +7521,11 @@ async fn open_xmux(
     session: &str,
 ) -> io::Result<Transport> {
     use std::sync::atomic::Ordering;
-    let max_concurrency = xm.max_concurrency.unwrap_or(16) as usize;
-    let max_connections = xm.max_connections.unwrap_or(0) as usize;
-    let max_requests = xm.h_max_request_times.unwrap_or(600) as usize;
-    let max_age = std::time::Duration::from_secs(xm.h_max_reusable_secs.unwrap_or(1800));
+    let max_concurrency = xm.max_concurrency.map(|r| r.from as usize).unwrap_or(16);
+    let max_connections = xm.max_connections.map(|r| r.from as usize).unwrap_or(0);
+    let max_requests = xm.h_max_request_times.map(|r| r.from as usize).unwrap_or(600);
+    let max_age =
+        std::time::Duration::from_secs(xm.h_max_reusable_secs.map(|r| r.from as u64).unwrap_or(1800));
 
     let usable = |e: &std::sync::Arc<XmuxEntry>| {
         e.conn.alive()

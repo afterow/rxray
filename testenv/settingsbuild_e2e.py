@@ -375,5 +375,30 @@ CASES += [
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
+# 批次 332：xmux 的 Int32Range 语义、冲突校验、serverMaxHeaderBytes null
+CASES += [
+    ("sb-xmux-range-string",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"xhttp",'
+     '"xhttpSettings":{"path":"/x","xmux":{"maxConcurrency":"16-32","hMaxRequestTimes":"600-900"}}}}]}'),
+    ("sb-xmux-conflict",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"xhttp",'
+     '"xhttpSettings":{"path":"/x","xmux":{"maxConcurrency":16,"maxConnections":8}}}}]}'),
+    ("sb-xmux-single-string",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"xhttp",'
+     '"xhttpSettings":{"path":"/x","xmux":{"hMaxReusableSecs":"5","hMaxRequestTimes":"-10--5"}}}}]}'),
+    ("sb-xmux-invalid-range",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"xhttp",'
+     '"xhttpSettings":{"path":"/x","xmux":{"maxConcurrency":"1-2-3"}}}}]}'),
+    ("sb-xhttp-maxheader-null",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"xhttp",'
+     '"xhttpSettings":{"path":"/x","serverMaxHeaderBytes":null}}}]}'),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
 if __name__ == "__main__":
     raise SystemExit(main())
