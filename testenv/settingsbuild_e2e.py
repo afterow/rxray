@@ -331,5 +331,28 @@ CASES += [
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
+# 批次 330：mux 的 int16、sockopt 的 customSockopt / happyEyeballs / trustedXForwardedFor
+CASES += [
+    ("sb-mux-xudp-concurrency-bool",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","mux":{"enabled":true,"xudpConcurrency":true}}]}'),
+    ("sb-mux-concurrency-overflow",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","mux":{"enabled":true,"concurrency":70000}}]}'),
+    ("sb-sockopt-customsockopt-elem",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"tcp",'
+     '"sockopt":{"customSockopt":[5]}}}]}'),
+    ("sb-sockopt-happyeyeballs-field",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"tcp",'
+     '"sockopt":{"happyEyeballs":{"prioritizeIPv6":"zz"}}}}]}'),
+    ("sb-sockopt-trusted-xff-number",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"tcp",'
+     '"sockopt":{"trustedXForwardedFor":[1]}}}]}'),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
 if __name__ == "__main__":
     raise SystemExit(main())
