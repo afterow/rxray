@@ -2931,6 +2931,11 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
                 if let Some(msg) = proto_settings_error(raw, &f.value, &proto, &tag) {
                     return Some(msg);
                 }
+                if proto == "dns" {
+                    if let Some(msg) = dns_settings_error(raw, &f.value, &tag) {
+                        return Some(msg);
+                    }
+                }
                 if proto == "blackhole" {
                     if let Some(msg) = blackhole_settings_error(raw, &f.value, &tag) {
                         return Some(msg);
@@ -2953,6 +2958,261 @@ infra/conf: failed to load outbound detour config for protocol {proto} > \
 json: cannot unmarshal {} into Go value of type {go}",
                         kind_name(&f.value.kind)
                     ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// dns outbound settings：官方 `DNSOutboundConfig`，字段二次反序列化（load 期）
+/// 后 `Build()` 校验 action / rCode / legacy 与 rules 互斥（handler 期，批次 335）。
+fn dns_settings_error(raw: &str, settings: &Node, tag: &str) -> Option<String> {
+    let load = |inner: &str| {
+        format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol dns > {inner}"
+        )
+    };
+    let handler = |inner: &str| {
+        format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol dns > {inner}"
+        )
+    };
+    let Kind::Object(sf) = &settings.kind else {
+        return None;
+    };
+    let net_field = |f: &Field| -> Option<String> {
+        if is_null(&f.value) || matches!(f.value.kind, Kind::Leaf("string")) {
+            None
+        } else {
+            Some(load(&format!(
+                "json: cannot unmarshal {} into Go struct field DNSOutboundConfig.{} of type conf.Network",
+                kind_name(&f.value.kind),
+                f.key
+            )))
+        }
+    };
+    let u16_field = |f: &Field| -> Option<String> {
+        if is_null(&f.value) || kind_matches(raw, &f.value, "uint16") {
+            None
+        } else {
+            Some(load(&format!(
+                "json: cannot unmarshal {} into Go struct field DNSOutboundConfig.{} of type uint16",
+                go_kind_text(raw, &f.value, "uint16"),
+                f.key
+            )))
+        }
+    };
+    let u32_field = |f: &Field| -> Option<String> {
+        if is_null(&f.value) || kind_matches(raw, &f.value, "uint32") {
+            None
+        } else {
+            Some(load(&format!(
+                "json: cannot unmarshal {} into Go struct field DNSOutboundConfig.{} of type uint32",
+                go_kind_text(raw, &f.value, "uint32"),
+                f.key
+            )))
+        }
+    };
+    let addr_field = |f: &Field| -> Option<String> {
+        if is_null(&f.value) || matches!(f.value.kind, Kind::Leaf("string")) {
+            None
+        } else {
+            Some(load(&format!(
+                "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
+                &raw[f.value.start..f.value.end],
+                kind_name(&f.value.kind)
+            )))
+        }
+    };
+    // 语义阶段（Build）
+    let mut legacy = false;
+    for f in sf {
+        match f.key.as_str() {
+            "network" | "rewriteNetwork" => {
+                if let Some(e) = net_field(f) {
+                    return Some(e);
+                }
+            }
+            "address" | "rewriteAddress" => {
+                if let Some(e) = addr_field(f) {
+                    return Some(e);
+                }
+            }
+            "port" | "rewritePort" => {
+                if let Some(e) = u16_field(f) {
+                    return Some(e);
+                }
+            }
+            "userLevel" => {
+                if let Some(e) = u32_field(f) {
+                    return Some(e);
+                }
+            }
+            "nonIPQuery" => {
+                if !is_null(&f.value) {
+                    legacy = true;
+                    if !matches!(f.value.kind, Kind::Leaf("string")) {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field DNSOutboundConfig.nonIPQuery of type string",
+                            go_kind_text(raw, &f.value, "string")
+                        )));
+                    }
+                }
+            }
+            "blockTypes" => {
+                if is_null(&f.value) {
+                    continue;
+                }
+                legacy = true;
+                let Kind::Array(items) = &f.value.kind else {
+                    return Some(load(&format!(
+                        "json: cannot unmarshal {} into Go struct field DNSOutboundConfig.blockTypes of type []int32",
+                        kind_name(&f.value.kind)
+                    )));
+                };
+                for (i, it) in items.iter().enumerate() {
+                    if is_null(it) || kind_matches(raw, it, "int32") {
+                        continue;
+                    }
+                    return Some(load(&format!(
+                        "json: cannot unmarshal {} into DNSOutboundConfig.blockTypes.{i} of type int32",
+                        go_kind_text(raw, it, "int32")
+                    )));
+                }
+            }
+            "rules" => {
+                if is_null(&f.value) {
+                    continue;
+                }
+                let Kind::Array(items) = &f.value.kind else {
+                    return Some(load(&format!(
+                        "json: cannot unmarshal {} into Go struct field DNSOutboundConfig.rules of type []*conf.DNSOutboundRuleConfig",
+                        kind_name(&f.value.kind)
+                    )));
+                };
+                for (i, it) in items.iter().enumerate() {
+                    if is_null(it) {
+                        continue;
+                    }
+                    let Kind::Object(rf) = &it.kind else {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into DNSOutboundConfig.rules.{i} of type conf.DNSOutboundRuleConfig",
+                            kind_name(&it.kind)
+                        )));
+                    };
+                    for g in rf {
+                        match g.key.as_str() {
+                            "action" => {
+                                if is_null(&g.value) {
+                                    continue;
+                                }
+                                if !matches!(g.value.kind, Kind::Leaf("string")) {
+                                    return Some(load(&format!(
+                                        "json: cannot unmarshal {} into Go struct field DNSOutboundConfig.rules.{i}.action of type string",
+                                        go_kind_text(raw, &g.value, "string")
+                                    )));
+                                }
+                            }
+                            "rCode" => {
+                                if is_null(&g.value) {
+                                    continue;
+                                }
+                                if !kind_matches(raw, &g.value, "uint32") {
+                                    return Some(load(&format!(
+                                        "json: cannot unmarshal {} into Go struct field DNSOutboundConfig.rules.{i}.rCode of type uint32",
+                                        go_kind_text(raw, &g.value, "uint32")
+                                    )));
+                                }
+                            }
+                            "qType" => {
+                                if is_null(&g.value) {
+                                    continue;
+                                }
+                                match &g.value.kind {
+                                    Kind::Leaf("number") => {
+                                        if !is_int_text(&raw[g.value.start..g.value.end]) {
+                                            return Some(load(&format!(
+                                                "infra/conf: invalid port: {} > json: cannot unmarshal number {} into Go value of type uint32",
+                                                &raw[g.value.start..g.value.end],
+                                                &raw[g.value.start..g.value.end]
+                                            )));
+                                        }
+                                    }
+                                    Kind::Leaf("string") => {}
+                                    _ => {
+                                        return Some(load(&format!(
+                                            "infra/conf: invalid port: {} > json: cannot unmarshal {} into Go value of type uint32",
+                                            &raw[g.value.start..g.value.end],
+                                            kind_name(&g.value.kind)
+                                        )));
+                                    }
+                                }
+                            }
+                            "domain" => {
+                                if is_null(&g.value) {
+                                    continue;
+                                }
+                                let ok = match &g.value.kind {
+                                    Kind::Leaf("string") => true,
+                                    Kind::Array(list) => list
+                                        .iter()
+                                        .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
+                                    _ => false,
+                                };
+                                if !ok {
+                                    return Some(load(&format!(
+                                        "infra/conf: unknown format of a string list: {}",
+                                        &raw[g.value.start..g.value.end]
+                                    )));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Build 阶段：legacy 与 rules 互斥 → 弃用提示 → 逐条规则校验
+    let rules_node = sf.iter().find(|f| f.key == "rules").map(|f| &f.value);
+    let has_rules = rules_node.map(|n| !is_null(n)).unwrap_or(false);
+    if legacy {
+        if has_rules {
+            return Some(handler("infra/conf: legacy nonIPQuery and blockTypes cannot be mixed with rules"));
+        }
+        if let Some(f) = sf.iter().find(|f| f.key == "nonIPQuery") {
+            if let Some(s) = node_str(raw, &f.value) {
+                if !matches!(s.as_str(), "" | "reject" | "drop" | "skip") {
+                    return Some(handler(&format!("infra/conf: unknown nonIPQuery: {s}")));
+                }
+            }
+        }
+    }
+    if let Some(Kind::Array(items)) = rules_node.map(|n| &n.kind) {
+        for it in items {
+            let Kind::Object(rf) = &it.kind else { continue };
+            let action = rf
+                .iter()
+                .find(|f| f.key == "action")
+                .map(|f| node_str(raw, &f.value).unwrap_or_default());
+            if let Some(a) = action {
+                let ok = matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "direct" | "drop" | "return" | "hijack"
+                );
+                if !ok {
+                    return Some(handler(&format!("infra/conf: unknown action: {a}")));
+                }
+            }
+            if let Some(f) = rf.iter().find(|f| f.key == "rCode") {
+                if let Some(n) = node_num(raw, &f.value) {
+                    if n > 65535 {
+                        return Some(handler(&format!("infra/conf: rCode out of range: {n}")));
+                    }
                 }
             }
         }
@@ -5572,6 +5832,62 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
         )
         .unwrap()
         .ends_with("BlackholeConfig.response of type conf.ResponseConfig"));
+    }
+
+    #[test]
+    fn dns_outbound_settings_match_official() {
+        let load = "infra/conf: failed to build outbound config with tag out > \
+infra/conf: failed to load outbound detour config for protocol dns > ";
+        let handler = "infra/conf: failed to build outbound config with tag out > \
+infra/conf: failed to build outbound handler for protocol dns > ";
+        let ob = |s: &str| format!(r#"{{"outbounds":[{{"tag":"out","protocol":"dns","settings":{s}}}]}}"#);
+        assert_eq!(
+            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","network":1}"#)).unwrap(),
+            format!("{load}json: cannot unmarshal number into Go struct field DNSOutboundConfig.network of type conf.Network")
+        );
+        assert_eq!(
+            outbound_settings_error(&ob(r#"{"address":true}"#)).unwrap(),
+            format!("{load}infra/conf: invalid address: true > json: cannot unmarshal bool into Go value of type string")
+        );
+        assert_eq!(
+            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","port":1.5}"#)).unwrap(),
+            format!("{load}json: cannot unmarshal number 1.5 into Go struct field DNSOutboundConfig.port of type uint16")
+        );
+        assert!(outbound_settings_error(&ob(r#"{"address":"1.1.1.1","blockTypes":["x"]}"#))
+            .unwrap()
+            .ends_with("into DNSOutboundConfig.blockTypes.0 of type int32"));
+        assert!(outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":1}"#))
+            .unwrap()
+            .ends_with("DNSOutboundConfig.rules of type []*conf.DNSOutboundRuleConfig"));
+        assert!(outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":[1]}"#))
+            .unwrap()
+            .ends_with("into DNSOutboundConfig.rules.0 of type conf.DNSOutboundRuleConfig"));
+        // `rCode: 70000` 是合法 uint32，留给 Build 阶段的 `rCode out of range`
+        assert_eq!(
+            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":[{"action":"drop","rCode":70000}]}"#)).unwrap(),
+            format!("{handler}infra/conf: rCode out of range: 70000")
+        );
+        // 语义阶段
+        assert_eq!(
+            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":[{"action":"reject"}]}"#)).unwrap(),
+            format!("{handler}infra/conf: unknown action: reject")
+        );
+        assert_eq!(
+            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":[{"action":"drop","rCode":70000}]}"#)).unwrap(),
+            format!("{handler}infra/conf: rCode out of range: 70000")
+        );
+        assert_eq!(
+            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","nonIPQuery":"reject","rules":[{"action":"drop"}]}"#)).unwrap(),
+            format!("{handler}infra/conf: legacy nonIPQuery and blockTypes cannot be mixed with rules")
+        );
+        assert_eq!(
+            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","nonIPQuery":"zzz"}"#)).unwrap(),
+            format!("{handler}infra/conf: unknown nonIPQuery: zzz")
+        );
+        assert!(outbound_settings_error(&ob(
+            r#"{"network":"tcp","address":"1.1.1.1","port":53,"userLevel":0,"rules":[{"action":"drop","qType":"28","domain":["a.com"]}]}"#
+        ))
+        .is_none());
     }
 
     #[test]

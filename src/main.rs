@@ -2155,7 +2155,7 @@ infra/conf: failed to load outbound detour config for protocol freedom > infra/c
 Invalid integer range, expected either string of form \"1-2\" or plain integer."
             );
             if let Some(f) = st.fragment.as_ref() {
-                deprecated_feature(
+                deprecated_feature_before_removal(
                     "\"fragment\" in Freedom",
                     "\"fragment\" in \"streamSettings.finalmask.tcp\"",
                 );
@@ -2194,7 +2194,7 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                 ));
             }
             if let Some(list) = st.noises.as_ref() {
-                deprecated_feature(
+                deprecated_feature_before_removal(
                     "\"noises\" in Freedom",
                     "\"noise\" in \"streamSettings.finalmask.udp\"",
                 );
@@ -4356,14 +4356,25 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     "" | "reject" => dns_out::NonIpQuery::Reject,
                     "drop" => dns_out::NonIpQuery::Drop,
                     "skip" => dns_out::NonIpQuery::Skip,
-                    other => return Err(format!("dns outbound: unknown nonIPQuery {other}")),
+                    other => {
+                        return Err(format!(
+                            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol dns > infra/conf: unknown nonIPQuery: {other}"
+                        ))
+                    }
                 };
                 misc.push((
                     tag,
                     MiscOutbound::Dns(std::sync::Arc::new(dns_out::DnsOutbound {
-                        server: st.address.as_ref().and_then(|a| a.text()),
-                        port: st.port,
-                        network: st.network.clone(),
+                        // 官方 `rewriteAddress/rewritePort/rewriteNetwork` 是 `address/port/network`
+                        // 的旧式别名（`Build` 里先拷贝再覆盖）。
+                        server: st
+                            .address
+                            .as_ref()
+                            .or(st.rewrite_address.as_ref())
+                            .and_then(|a| a.text()),
+                        port: st.port.or(st.rewrite_port),
+                        network: st.network.clone().or_else(|| st.rewrite_network.clone()),
                         non_ip_query,
                         block_types: st
                             .block_types

@@ -454,5 +454,24 @@ CASES += [
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
+# 批次 335：dns outbound settings（DNSOutboundConfig）
+CASES += [
+    ("sb-out-dns-network-num", ob("dns", {"address": "1.1.1.1", "network": 1})),
+    ("sb-out-dns-address-num", ob("dns", {"address": 1})),
+    ("sb-out-dns-port-str", ob("dns", {"address": "1.1.1.1", "port": "53"})),
+    ("sb-out-dns-userlevel-str", ob("dns", {"address": "1.1.1.1", "userLevel": "zz"})),
+    ("sb-out-dns-rule-action", ob("dns", {"address": "1.1.1.1", "rules": [{"action": "reject"}]})),
+    ("sb-out-dns-rule-rcode", ob("dns", {"address": "1.1.1.1", "rules": [{"action": "drop", "rCode": 70000}]})),
+    ("sb-out-dns-legacy-mix", ob("dns", {"address": "1.1.1.1", "nonIPQuery": "reject",
+                                         "rules": [{"action": "drop"}]})),
+    ("sb-out-dns-nonipquery-unknown", ob("dns", {"address": "1.1.1.1", "nonIPQuery": "zzz"})),
+    ("sb-out-dns-blocktypes-str", ob("dns", {"address": "1.1.1.1", "blockTypes": ["x"]})),
+    ("sb-out-dns-rules-num", ob("dns", {"address": "1.1.1.1", "rules": 1})),
+    ("sb-out-dns-ok", ob("dns", {"network": "tcp", "address": "1.1.1.1", "port": 53,
+                                 "userLevel": 0,
+                                 "rules": [{"action": "drop", "qType": "28", "domain": ["a.com"]}]})),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
 if __name__ == "__main__":
     raise SystemExit(main())
