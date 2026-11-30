@@ -1343,6 +1343,8 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
             "grpcSettings",
             &[
                 ("serviceName", "string", "string"),
+                // 批次 331：此前漏检
+                ("authority", "string", "string"),
                 ("multiMode", "bool", "bool"),
                 ("permit_without_stream", "bool", "bool"),
                 ("user_agent", "string", "string"),
@@ -1444,6 +1446,9 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("seed", "string", "string"),
                 ("uplinkCapacity", "uint32", "uint32"),
                 ("downlinkCapacity", "uint32", "uint32"),
+                // 批次 331
+                ("cwndMultiplier", "uint32", "uint32"),
+                ("maxSendingWindow", "uint32", "uint32"),
             ],
         ),
         (
@@ -2223,57 +2228,76 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
                 match kind {
                     "none" => {}
                     "http" => {
-                        if let Some(req) = hf
-                            .iter()
-                            .find(|f| f.key == "request")
-                            .filter(|f| !is_null(&f.value))
-                        {
-                            let Kind::Object(rf) = &req.value.kind else {
+                        // 官方 `Authenticator` 的 request/response 都按文档顺序解码；headers 的
+                        // 每个值是 `*conf.StringList`（批次 331）。
+                        let sl_ok = |n: &Node| match &n.kind {
+                            Kind::Leaf("string") => true,
+                            Kind::Array(items) => {
+                                items.iter().all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string")))
+                            }
+                            _ => false,
+                        };
+                        for sect in ["request", "response"] {
+                            let Some(sec) = hf
+                                .iter()
+                                .find(|f| f.key == sect)
+                                .filter(|f| !is_null(&f.value))
+                            else {
+                                continue;
+                            };
+                            let sec_ty = if sect == "request" {
+                                "conf.AuthenticatorRequest"
+                            } else {
+                                "conf.AuthenticatorResponse"
+                            };
+                            let Kind::Object(sf) = &sec.value.kind else {
                                 return Some(format!(
-                                    "{raw_tcp}json: cannot unmarshal {} into Go struct field Authenticator.request of type conf.AuthenticatorRequest",
-                                    kind_name(&req.value.kind)
+                                    "{raw_tcp}json: cannot unmarshal {} into Go struct field Authenticator.{sect} of type {sec_ty}",
+                                    kind_name(&sec.value.kind)
                                 ));
                             };
-                            for (fname, gotype) in
-                                [("method", "string"), ("version", "string")]
-                            {
-                                if let Some(f) = rf.iter().find(|f| f.key == fname) {
-                                    if !is_null(&f.value)
-                                        && !matches!(f.value.kind, Kind::Leaf("string"))
-                                    {
-                                        return Some(format!(
-                                            "{raw_tcp}json: cannot unmarshal {} into Go struct field Authenticator.request.{fname} of type {gotype}",
-                                            kind_name(&f.value.kind)
-                                        ));
+                            for f in sf {
+                                match f.key.as_str() {
+                                    "version" | "method" | "status" | "reason" => {
+                                        if !is_null(&f.value)
+                                            && !matches!(f.value.kind, Kind::Leaf("string"))
+                                        {
+                                            return Some(format!(
+                                                "{raw_tcp}json: cannot unmarshal {} into Go struct field Authenticator.{sect}.{} of type string",
+                                                kind_name(&f.value.kind),
+                                                f.key
+                                            ));
+                                        }
                                     }
-                                }
-                            }
-                            if let Some(f) = rf.iter().find(|f| f.key == "headers") {
-                                if !is_null(&f.value)
-                                    && !matches!(f.value.kind, Kind::Object(_))
-                                {
-                                    return Some(format!(
-                                        "{raw_tcp}json: cannot unmarshal {} into Go struct field Authenticator.request.headers of type map[string]*conf.StringList",
-                                        kind_name(&f.value.kind)
-                                    ));
-                                }
-                            }
-                            if let Some(f) = rf.iter()
-                                .find(|f| f.key == "path")
-                                .filter(|f| !is_null(&f.value))
-                            {
-                                let ok = match &f.value.kind {
-                                    Kind::Leaf("string") => true,
-                                    Kind::Array(items) => items
-                                        .iter()
-                                        .all(|x| matches!(x.kind, Kind::Leaf("string"))),
-                                    _ => false,
-                                };
-                                if !ok {
-                                    return Some(format!(
-                                        "{raw_tcp}infra/conf: unknown format of a string list: {}",
-                                        &raw[f.value.start..f.value.end]
-                                    ));
+                                    "path" => {
+                                        if !is_null(&f.value) && !sl_ok(&f.value) {
+                                            return Some(format!(
+                                                "{raw_tcp}infra/conf: unknown format of a string list: {}",
+                                                &raw[f.value.start..f.value.end]
+                                            ));
+                                        }
+                                    }
+                                    "headers" => {
+                                        if is_null(&f.value) {
+                                            continue;
+                                        }
+                                        let Kind::Object(hv) = &f.value.kind else {
+                                            return Some(format!(
+                                                "{raw_tcp}json: cannot unmarshal {} into Go struct field Authenticator.{sect}.headers of type map[string]*conf.StringList",
+                                                kind_name(&f.value.kind)
+                                            ));
+                                        };
+                                        for ent in hv {
+                                            if is_null(&ent.value) || sl_ok(&ent.value) {
+                                                continue;
+                                            }
+                                            return Some(format!(
+                                                "{raw_tcp}infra/conf: unknown format of a string list: {}",
+                                                &raw[ent.value.start..ent.value.end]
+                                            ));
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -4382,6 +4406,17 @@ mod header_tests {
             .ends_with("Go struct field Authenticator.request.headers of type map[string]*conf.StringList"));
         assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":{"path":5}}}}"#)
             .ends_with("infra/conf: unknown format of a string list: 5"));
+        // 批次 331：response 分支与 headers 值（*conf.StringList）
+        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","response":{"status":5}}}}"#)
+            .ends_with("Go struct field Authenticator.response.status of type string"));
+        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":{"headers":{"Host":[1]}}}}}"#)
+            .ends_with("infra/conf: unknown format of a string list: [1]"));
+        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","response":{"headers":{"X":5}}}}}"#)
+            .ends_with("infra/conf: unknown format of a string list: 5"));
+        // `[]string` 里 null 解成空串
+        assert!(
+            b(r#"{"tcpSettings":{"header":{"type":"http","request":{"path":[null]}}}}"#).is_empty()
+        );
         // splithttp 的 extra 与 xhttp 同链路
         assert!(b(r#"{"splithttpSettings":{"extra":"x"}}"#)
             .ends_with("infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal string into Go value of type conf.SplitHTTPConfig"));
