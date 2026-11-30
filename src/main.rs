@@ -604,6 +604,10 @@ enum Command {
     Tls(Vec<String>),
 }
 
+/// `-confdir` / `-format` 的在解析期记录值，执行期（`pick_configs`）再读目录（批次 315）。
+static CONF_DIR_ARG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static FORMAT_FLAG_ARG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 /// 生成器命令共用参数：官方只认 `-i`（`-i=值` 亦可）与 `--std-encoding`。
 fn parse_gen_flags(argv: &[String], allow_std: bool) -> Result<(String, bool), String> {
     let mut input = String::new();
@@ -667,23 +671,10 @@ fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command, String> {
         }
         i += 1;
     }
-    // 官方 `readConfDir` 在 flag 解析完、`startXray` 里执行：目录不存在或没有匹配文件时
-    // 不报错，继续走 `./config.*` / env / stdin 的默认探测。
-    if let Some(dir) = confdir {
-        if std::path::Path::new(&dir).is_dir() {
-            let exts = confdir_exts(&format_flag);
-            let mut found = Vec::new();
-            for e in std::fs::read_dir(&dir).map_err(|e| format!("confdir {dir}: {e}"))? {
-                let p = e.map_err(|e| format!("confdir {dir}: {e}"))?.path();
-                let ext = p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase());
-                if ext.as_deref().map(|x| exts.contains(&x)).unwrap_or(false) {
-                    found.push(p.display().to_string());
-                }
-            }
-            found.sort();
-            paths.append(&mut found);
-        }
-    }
+    // 官方 `-confdir` / `-format` 只记录，真正读目录发生在 `startXray` 的
+    // `getConfigFilePath`（为了按需打印 `Using confdir from arg/env: …`，批次 315）。
+    *CONF_DIR_ARG.lock().unwrap() = confdir;
+    *FORMAT_FLAG_ARG.lock().unwrap() = format_flag;
     Ok(if dump {
         Command::Dump(paths)
     } else if test {
@@ -735,28 +726,116 @@ fn confdir_exts(format: &str) -> &'static [&'static str] {
 
 /// Find the config the official CLI would pick when no `-c` is given:
 /// `./config.json`, `./config.jsonc`, then `$XRAY_LOCATION_CONFIG/config.json`.
-fn discover_config() -> Result<String, String> {
-    // 官方 `getConfigFilePath` 的探测顺序：cwd `config.json/jsonc/toml/yaml/yml` →
-    // `$XRAY_LOCATION_CONFIG/config.json` → stdin。
-    for name in ["config.json", "config.jsonc", "config.toml", "config.yaml", "config.yml"] {
-        if std::path::Path::new(name).is_file() {
-            return Ok(name.to_string());
+/// 官方 `getConfigFilePath(verbose)` 的探测顺序（批次 315）：
+///
+/// 1. `-confdir` 是目录 → 收该目录（`-format` 决定后缀），打印 `Using confdir from arg: <dir>`；
+/// 2. 否则 `$XRAY_LOCATION_CONFDIR`（或 `xray.location.confdir`）是目录 → 同上，
+///    打印 `Using confdir from env: <dir>`；
+/// 3. `-c` / confdir 已给出文件 → 直接返回（`-c` 的在前、confdir 的 append 在后）；
+/// 4. cwd 下 `config.{json,jsonc,toml,yaml,yml}`（**绝对路径**），打印 `Using default config:  <path>`；
+/// 5. `$XRAY_LOCATION_CONFIG/config.json`（或 `xray.location.config`，默认可执行目录），
+///    打印 `Using config from env:  <path>`；
+/// 6. 否则 `stdin:`，打印 `Using config from STDIN`。
+///
+/// 这些 `Using …` 行走官方 `log.Println`（**stderr**、无 `[Info]` 前缀），且只在
+/// `run`/`-test`（verbose=true）打印，`-dump` 不打印。目录不存在一律静默跳过。
+fn discover_config(verbose: bool) -> Result<String, String> {
+    if let Ok(cwd) = std::env::current_dir() {
+        for name in ["config.json", "config.jsonc", "config.toml", "config.yaml", "config.yml"] {
+            let p = cwd.join(name);
+            if p.is_file() {
+                let shown = p.display().to_string();
+                if verbose {
+                    print_std_log(&format!("Using default config:  {shown}"));
+                }
+                return Ok(shown);
+            }
         }
     }
-    if let Ok(dir) = std::env::var("XRAY_LOCATION_CONFIG") {
-        let p = std::path::Path::new(&dir).join("config.json");
-        if p.is_file() {
-            return Ok(p.display().to_string());
+    let config_dir = env_flag(&["xray.location.config", "XRAY_LOCATION_CONFIG"])
+        .unwrap_or_else(exe_dir);
+    let p = std::path::Path::new(&config_dir).join("config.json");
+    if p.is_file() {
+        let shown = p.display().to_string();
+        if verbose {
+            print_std_log(&format!("Using config from env:  {shown}"));
         }
+        return Ok(shown);
+    }
+    if verbose {
+        print_std_log("Using config from STDIN");
     }
     Ok("stdin:".to_string())
 }
 
-fn pick_configs(paths: Vec<String>) -> Result<Vec<String>, String> {
-    if paths.is_empty() {
-        return Ok(vec![discover_config()?]);
+/// 官方 `platform.NewEnvFlag`：原名（小写点）优先，其次 `XRAY_LOCATION_X` 形式；
+/// 只要环境变量存在就用（空串也算）。
+fn env_flag(names: &[&str]) -> Option<String> {
+    for n in names {
+        if let Ok(v) = std::env::var(n) {
+            return Some(v);
+        }
     }
-    Ok(paths)
+    None
+}
+
+fn exe_dir() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.display().to_string()))
+        .unwrap_or_default()
+}
+
+/// 官方 `readConfDir`：`os.ReadDir` 结果本身按文件名排序。
+fn collect_confdir(dir: &str, exts: &[&str]) -> Result<Vec<String>, String> {
+    let mut found = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(|e| format!("confdir {dir}: {e}"))? {
+        let p = e.map_err(|e| format!("confdir {dir}: {e}"))?.path();
+        // 官方 `getRegepxByFormat` 的正则区分大小写：`U.JSON` 不会被 `-confdir` 收录
+        // （单文件 `-c U.JSON` 仍按 `GetFormat` 的 `ToLower` 识别为 json）。
+        let ext = p.extension().and_then(|x| x.to_str());
+        if ext.map(|x| exts.contains(&x)).unwrap_or(false) {
+            found.push(p.display().to_string());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// 官方 `log.Println` 的行：`YYYY/MM/DD HH:MM:SS.ffffff <msg>`，输出 stderr。
+fn print_std_log(msg: &str) {
+    eprintln!("{} {msg}", serial_timestamp());
+}
+
+fn pick_configs(paths: Vec<String>, verbose: bool) -> Result<Vec<String>, String> {
+    let mut out = paths;
+    let exts = confdir_exts(&FORMAT_FLAG_ARG.lock().unwrap().clone());
+    let mut used_confdir = false;
+    if let Some(dir) = CONF_DIR_ARG.lock().unwrap().clone() {
+        if std::path::Path::new(&dir).is_dir() {
+            out.extend(collect_confdir(&dir, exts)?);
+            if verbose {
+                print_std_log(&format!("Using confdir from arg: {dir}"));
+            }
+            used_confdir = true;
+        }
+    }
+    if !used_confdir {
+        if let Some(dir) = env_flag(&["xray.location.confdir", "XRAY_LOCATION_CONFDIR"]) {
+            if std::path::Path::new(&dir).is_dir() {
+                out.extend(collect_confdir(&dir, exts)?);
+                if verbose {
+                    print_std_log(&format!("Using confdir from env: {dir}"));
+                }
+                used_confdir = true;
+            }
+        }
+    }
+    let _ = used_confdir;
+    if !out.is_empty() {
+        return Ok(out);
+    }
+    Ok(vec![discover_config(verbose)?])
 }
 
 /// 探测 `/dev/net/tun` 是否可用（不创建接口，只验证环境条件）。
@@ -3119,7 +3198,7 @@ async fn main() {
         Command::Dump(paths) => {
             // 官方 `executeRun` 先看 dump flag：只做文件解码 + `Config.Override` 合并，
             // 不走 Build 期校验；失败把错误打到 stdout 并以 23 退出（批次 312）。
-            let paths = match pick_configs(paths) {
+            let paths = match pick_configs(paths, false) {
                 Ok(p) => p,
                 Err(e) => {
                     println!("{e}");
@@ -3141,14 +3220,15 @@ async fn main() {
             }
         }
         Command::Test(paths) => {
-            let paths = match pick_configs(paths) {
+            // 官方 `executeRun`：先版本横幅，再 `startXray`（内部 `getConfigFilePath(true)` 打 `Using …`）
+            println!("{}", version_statement());
+            let paths = match pick_configs(paths, true) {
                 Ok(p) => p,
                 Err(e) => {
                     println!("Failed to start: {e}");
                     std::process::exit(23);
                 }
             };
-            println!("{}", version_statement());
             // 官方行为（差分基线，批次 314 复验）：`-test`/`run` 在读配置**之前**就为每个文件打印
             // `Reading config`，所以读文件/解码/Build 失败也带着这些行。官方这条 Info 是异步日志，
             // 失败退出时偶发丢失（见 KNOWN-DIFF），差分基线按「有行」录制，这里保持预打印。
@@ -3180,15 +3260,15 @@ async fn main() {
             }
         }
         Command::Run(paths) => {
-            let paths = match pick_configs(paths) {
+            // 官方 `run` 与 `-test` 同序：先版本横幅，再 `Using …` 探测行，再逐文件 `Reading config`。
+            println!("{}", version_statement());
+            let paths = match pick_configs(paths, true) {
                 Ok(p) => p,
                 Err(e) => {
                     println!("Failed to start: {e}");
                     std::process::exit(23);
                 }
             };
-            // 官方 `run` 与 `-test` 同序：先版本横幅，再逐文件 `Reading config`（见上一条注释）。
-            println!("{}", version_statement());
             for p in &paths {
                 print_serial_log(p);
             }
@@ -11012,5 +11092,26 @@ mod xhttp_dl_checks {
             r#"{"path":"/up","downloadSettings":{"network":"ws","xhttpSettings":{"path":"/dl"}}}"#,
         );
         assert!(c.download.is_none());
+    }
+
+    #[test]
+    fn collect_confdir_filters_sorts_and_is_case_sensitive() {
+        let dir = std::env::temp_dir().join(format!("rxray-cf-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [("b.yaml", "x: 1\n"), ("a.json", "{}\n"), ("U.JSON", "{}\n"),
+                             ("c.txt", "x\n"), ("d.toml", "x = 1\n")] {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        let all = collect_confdir(&dir.display().to_string(), confdir_exts("auto")).unwrap();
+        let names: Vec<String> = all.iter().map(|p| std::path::Path::new(p).file_name().unwrap()
+            .to_string_lossy().to_string()).collect();
+        assert_eq!(names, vec!["a.json", "b.yaml", "d.toml"]);
+        let json_only = collect_confdir(&dir.display().to_string(), confdir_exts("json")).unwrap();
+        assert_eq!(json_only.len(), 1);
+        // `-format` 在 `parse_run_flags` 里已 `to_ascii_lowercase()`，这里直接用小写值验证
+        let yaml_only = collect_confdir(&dir.display().to_string(), confdir_exts("yaml")).unwrap();
+        assert_eq!(yaml_only.len(), 1, "`-format yaml` 应只收 b.yaml");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
