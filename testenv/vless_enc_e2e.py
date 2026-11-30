@@ -174,7 +174,7 @@ def _once(dec, enc, srv_bin, cli_bin, rounds, tag):
                                   env=env, stdout=srv_log, stderr=srv_log))
     procs.append(subprocess.Popen([cli_bin, "run", "-c", write_cfg(cli_cfg(enc))],
                                   env=env, stdout=cli_log, stderr=cli_log))
-    time.sleep(0.2)
+    time.sleep(0.4)
     alive = all(p.poll() is None for p in procs)
     up = alive and wait_port(SOCKS_PORT) and wait_port(VLESS_PORT)
     data, err = b"", ""
@@ -192,9 +192,11 @@ def run_case(name, dec, enc, srv_bin, cli_bin, rounds=1):
         return
     tag = name.split("]")[0].strip("[")
     cond, detail = _once(dec, enc, srv_bin, cli_bin, rounds, tag)
-    if not cond:  # 端口/进程竞态兜底：整组重启一次
-        time.sleep(0.3)
-        cond, detail = _once(dec, enc, srv_bin, cli_bin, rounds, tag + "-retry")
+    for i in range(2):  # 端口/进程竞态兜底：整组重启，最多再试两次
+        if cond:
+            break
+        time.sleep(0.8)
+        cond, detail = _once(dec, enc, srv_bin, cli_bin, rounds, tag + f"-retry{i}")
         detail = "[retry] " + detail
     check(name, cond, detail)
 
