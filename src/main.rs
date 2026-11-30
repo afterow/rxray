@@ -2283,6 +2283,10 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
                 if enc.is_empty() || enc == "none" {
                     let addr = out_vnexts(&st).first().and_then(|v| v.address.clone());
                     if requires_transport_security(addr.as_deref()) {
+                        // 官方在 stream 构建时就打了 transport 弃用提示（批次 327）。
+                        if let Some(ss) = o.stream_settings.as_ref() {
+                            warn_network(ss.network.as_deref().unwrap_or("tcp"));
+                        }
                         return Err(cfg_wrap(
                             "vless without TLS or other encryption is prohibited unless the server address is a private IP or domain",
                         ));
@@ -2292,6 +2296,9 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
             "trojan" => {
                 let addr = out_servers(&st).first().and_then(|s| s.address.clone());
                 if requires_transport_security(addr.as_deref()) {
+                    if let Some(ss) = o.stream_settings.as_ref() {
+                        warn_network(ss.network.as_deref().unwrap_or("tcp"));
+                    }
                     return Err(cfg_wrap(
                         "trojan without TLS is prohibited unless the server address is a private IP or domain",
                     ));

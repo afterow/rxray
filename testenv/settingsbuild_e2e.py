@@ -116,7 +116,7 @@ def main():
         off = run(OFFICIAL, ["run", "-test", "-c", path])
         # vmess 用户解析失败：官方的弃用提示走异步 logger，失败退出时可见性是竞态，
         # 该用例忽略 warning 行（KNOWN-DIFF #19 同类）。
-        if name in ("sb-vmess-id-null", "sb-ws-failpath-warning-race"):
+        if name in ("sb-vmess-id-null", "sb-ws-failpath-warning-race", "sb-vless-no-tls-grpc-warning-race"):
             strip = lambda t: "\n".join(l for l in t.splitlines() if "[Warning]" not in l)
             rx = (rx[0], strip(rx[1]), strip(rx[2]))
             off = (off[0], strip(off[1]), strip(off[2]))
@@ -201,6 +201,46 @@ CASES += [
     ("sb-ws-failpath-warning-race",
      '{"inbounds":[{"port":1234,"protocol":"vless","settings":{"decryption":1,"clients":[]},'
      '"streamSettings":{"network":"ws","wsSettings":{"path":"/p"}}}],"outbounds":[{"protocol":"freedom"}]}'),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
+# 批次 327：xhttp `extra` 的类型链（Build 期）、grpc 超时字段、headers 值 null、
+# sockopt.tcpKeepAlive 官方已无该字段（任何类型都静默忽略）
+_V = '"decryption":"none","clients":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab"}]'
+_U = '"vnext":[{"address":"a.com","port":443,"users":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab","encryption":"none"}]}]'
+CASES += [
+    ("sb-xhttp-extra-padding-bytes-bad",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"tag":"d","protocol":"vless","settings":{%s},'
+     '"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"a.com"},'
+     '"xhttpSettings":{"path":"/x","extra":{"xPaddingBytes":"zz"}}}}]}' % _U),
+    ("sb-xhttp-extra-bool-bad",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"tag":"d","protocol":"vless","settings":{%s},'
+     '"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"a.com"},'
+     '"xhttpSettings":{"path":"/x","extra":{"noGRPCHeader":"zz"}}}}]}' % _U),
+    ("sb-xhttp-extra-placement-bad",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"tag":"d","protocol":"vless","settings":{%s},'
+     '"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"a.com"},'
+     '"xhttpSettings":{"path":"/x","extra":{"xPaddingPlacement":"zz"}}}}]}' % _U),
+    ("sb-xhttp-extra-xmux-bad",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"tag":"d","protocol":"vless","settings":{%s},'
+     '"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"a.com"},'
+     '"xhttpSettings":{"path":"/x","extra":{"xmux":5}}}}]}' % _U),
+    ("sb-xhttp-headers-null-value",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"tag":"d","protocol":"vless","settings":{%s},'
+     '"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"serverName":"a.com"},'
+     '"xhttpSettings":{"path":"/x","headers":{"X-A":null}}}}]}' % _U),
+    ("sb-grpc-idle-timeout-str",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"tag":"d","protocol":"vless","settings":{%s},'
+     '"streamSettings":{"network":"grpc","security":"tls","tlsSettings":{"serverName":"a.com"},'
+     '"grpcSettings":{"serviceName":"g","idle_timeout":"zz"}}}]}' % _U),
+    ("sb-sockopt-keepalive-str",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"tag":"d","protocol":"vless","settings":{%s},'
+     '"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"a.com"},'
+     '"sockopt":{"tcpKeepAlive":"zz"}}}]}' % _U),
+    # 官方 grpc 弃用提示同样走异步 logger，失败退出时可见性为竞态（6/6 与 0/1 都出现过）
+    ("sb-vless-no-tls-grpc-warning-race",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"tag":"d","protocol":"vless","settings":{%s},'
+     '"streamSettings":{"network":"grpc","grpcSettings":{"serviceName":"g"}}}]}' % _U),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 

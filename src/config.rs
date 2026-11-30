@@ -354,6 +354,21 @@ where
 }
 
 /// 宽松版 `map[string]string`：非对象丢成空，值非字符串跳过。
+/// 官方 `map[string]string`：值出现 `null` 时按空串（批次 327）。
+fn de_lenient_str_map<'de, D>(
+    d: D,
+) -> Result<Option<std::collections::HashMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<std::collections::HashMap<String, Option<String>>>::deserialize(d)?;
+    Ok(raw.map(|m| {
+        m.into_iter()
+            .map(|(k, v)| (k, v.unwrap_or_default()))
+            .collect()
+    }))
+}
+
 fn de_lenient_map<'de, D>(d: D) -> Result<std::collections::HashMap<String, String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1090,6 +1105,7 @@ pub struct MasqueStreamSettings {
     #[serde(default)]
     pub pass: Option<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "de_lenient_str_map")]
     pub headers: Option<std::collections::HashMap<String, String>>,
     #[serde(default, deserialize_with = "de_lenient_warp")]
     pub warp: Option<MasqueWarpSettings>,
@@ -1198,6 +1214,7 @@ pub struct Masquerade {
     #[serde(default)]
     pub content: Option<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "de_lenient_str_map")]
     pub headers: Option<std::collections::HashMap<String, String>>,
     #[serde(default, rename = "statusCode")]
     pub status_code: Option<i32>,
@@ -1324,7 +1341,9 @@ pub struct CustomSockopt {
 pub struct Sockopt {
     #[serde(default, rename = "tcpFastOpen", deserialize_with = "de_lenient_bool")]
     pub tcp_fast_open: Option<bool>,
-    #[serde(default, rename = "tcpKeepAlive")]
+    /// 官方 26.11.9 已无 `tcpKeepAlive` 字段（`SocketConfig` 里删掉了），
+    /// 传任何类型都被静默忽略；这里保留字段但宽松解析，避免比官方更严（批次 327）。
+    #[serde(default, rename = "tcpKeepAlive", deserialize_with = "de_lenient_bool")]
     pub tcp_keep_alive: Option<bool>,
     #[serde(default, rename = "tcpKeepAliveInterval", deserialize_with = "de_lenient_u32")]
     pub tcp_keep_alive_interval: Option<u32>,
@@ -1469,6 +1488,7 @@ impl<'de> serde::Deserialize<'de> for RangeConfig {
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct XhttpSettings {
     #[serde(default)]
+    #[serde(deserialize_with = "de_lenient_str_map")]
     pub headers: Option<std::collections::HashMap<String, String>>,
     #[serde(default, rename = "noGRPCHeader", alias = "no_grpc_header")]
     pub no_grpc_header: bool,

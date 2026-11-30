@@ -1212,6 +1212,28 @@ fn node_str(raw: &str, n: &Node) -> Option<String> {
     }
 }
 
+/// 官方 `Int32Range`：接受整数或 `"a-b"` 字符串（批次 327）。
+fn int32_range_ok(raw: &str, n: &Node) -> bool {
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    match &n.kind {
+        Kind::Leaf("number") => {
+            let t = &raw[n.start..n.end];
+            !t.contains(['.', 'e', 'E'])
+        }
+        Kind::Leaf("string") => {
+            let t = raw[n.start + 1..n.end - 1].to_string();
+            if t.is_empty() {
+                return true;
+            }
+            match t.split_once('-') {
+                Some((a, b)) => digits(a) && digits(b),
+                None => digits(&t),
+            }
+        }
+        _ => false,
+    }
+}
+
 /// 地址解析特例的 `char`：官方取**值文本长度**（容器固定 1）。
 fn addr_char(raw: &str, n: &Node) -> u32 {
     match n.kind {
@@ -1293,6 +1315,9 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("permit_without_stream", "bool", "bool"),
                 ("user_agent", "string", "string"),
                 ("initial_windows_size", "int32", "int32"),
+                // 批次 327：官方 `int32`，解码期报错
+                ("idle_timeout", "int32", "int32"),
+                ("health_check_timeout", "int32", "int32"),
             ],
         ),
         ("tcpSettings", &[("acceptProxyProtocol", "bool", "bool")]),
@@ -2164,6 +2189,102 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
 infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {} into Go value of type conf.SplitHTTPConfig",
                         kind_name(&e.value.kind)
                     ));
+                }
+                // 批次 327：`extra` 是按 `SplitHTTPConfig` 自身反序列化的，字段类型错误
+                // 走 Build 期 `Failed to unmarshal "extra".` 链（不是解码期）。
+                if let Kind::Object(ef) = &e.value.kind {
+                    let ex_head = format!(
+                        "{head}infra/conf: Failed to build XHTTP config. > \
+infra/conf: Failed to unmarshal \"extra\". > "
+                    );
+                    for f in ef {
+                        if is_null(&f.value) {
+                            continue;
+                        }
+                        let key = f.key.as_str();
+                        let want = match key {
+                            "noGRPCHeader" | "noSSEHeader" | "xPaddingObfsMode" => Some("bool"),
+                            "xPaddingPlacement" | "xPaddingMethod" | "xPaddingKey"
+                            | "xPaddingHeader" | "seqPlacement" | "uplinkDataPlacement" => {
+                                Some("string")
+                            }
+                            "serverMaxHeaderBytes" => Some("int32"),
+                            "scMaxBufferedPosts" => Some("int64"),
+                            "xmux" => {
+                                if matches!(f.value.kind, Kind::Object(_)) {
+                                    None
+                                } else {
+                                    return Some(format!(
+                                        "{ex_head}json: cannot unmarshal {} into Go struct field SplitHTTPConfig.xmux of type conf.XmuxConfig",
+                                        kind_name(&f.value.kind)
+                                    ));
+                                }
+                            }
+                            "downloadSettings" => {
+                                if matches!(f.value.kind, Kind::Object(_)) {
+                                    None
+                                } else {
+                                    return Some(format!(
+                                        "{ex_head}json: cannot unmarshal {} into Go struct field SplitHTTPConfig.downloadSettings of type conf.StreamConfig",
+                                        kind_name(&f.value.kind)
+                                    ));
+                                }
+                            }
+                            "xPaddingBytes" | "scMaxEachPostBytes" | "scMinPostsIntervalMs"
+                            | "scStreamUpServerSecs" | "uplinkChunkSize" => {
+                                if !int32_range_ok(raw, &f.value) {
+                                    return Some(format!(
+                                        "{ex_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                                    ));
+                                }
+                                None
+                            }
+                            _ => None,
+                        };
+                        if let Some(want) = want {
+                            let ok = match want {
+                                "bool" => matches!(f.value.kind, Kind::Leaf("bool")),
+                                "string" => matches!(f.value.kind, Kind::Leaf("string")),
+                                "int32" | "int64" => {
+                                    matches!(f.value.kind, Kind::Leaf("number"))
+                                        && !raw[f.value.start..f.value.end]
+                                            .contains(['.', 'e', 'E'])
+                                }
+                                _ => true,
+                            };
+                            if !ok {
+                                return Some(format!(
+                                    "{ex_head}json: cannot unmarshal {} into Go struct field SplitHTTPConfig.{key} of type {want}",
+                                    kind_name(&f.value.kind)
+                                ));
+                            }
+                        }
+                    }
+                    // 类型都通过后再验 placement/method 的取值白名单。
+                    for (key, what) in [
+                        ("xPaddingPlacement", "padding placement"),
+                        ("xPaddingMethod", "padding method"),
+                        ("seqPlacement", "seq placement"),
+                        ("uplinkDataPlacement", "uplink data placement"),
+                    ] {
+                        let Some(f) = ef.iter().find(|f| f.key == key) else {
+                            continue;
+                        };
+                        let Some(v) = node_str(raw, &f.value) else {
+                            continue;
+                        };
+                        let ok = match key {
+                            "xPaddingPlacement" | "seqPlacement" | "uplinkDataPlacement" => {
+                                matches!(v.as_str(), "" | "query" | "cookie" | "header")
+                            }
+                            _ => matches!(v.as_str(), "" | "repeat-x" | "tokenish"),
+                        };
+                        if !ok {
+                            return Some(format!(
+                                "{head}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported {what}: {v}"
+                            ));
+                        }
+                    }
                 }
             }
         }
