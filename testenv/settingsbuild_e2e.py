@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Build 期 settings 字段级类型错端到端（批次 322）。
+
+官方 `-test`/`run` 在 `infra/conf` 的 Build 阶段解析每个 inbound/outbound 的
+`settings`，字段类型错会按「哪一步失败」给出不同的错误链：
+
+  * 解析 settings：`failed to load inbound detour config for protocol X > json: ...`
+  * 建 handler：`failed to build inbound handler for protocol X > infra/conf: ... users: invalid user > json: ...`
+  * `protocol` 为 null：`failed to load ... for protocol  > infra/conf: unknown config id: `
+
+本脚本逐条比较 rxray 与官方二进制的 rc / stdout / stderr（时间戳归一化）。
+
+  1  `[sb-vless-decryption-num]`   decryption 传数字（VLessInboundConfig.decryption）
+  2  `[sb-vless-decryption-null]`  decryption 传 null（提示设置 "none"）
+  3  `[sb-vless-id-num]`           clients[0].id 传数字（VLESS users / Account.id）
+  4  `[sb-vless-id-null]`          clients[0].id 传 null（common/uuid: invalid UUID）
+  5  `[sb-vmess-id-num]`           vmess clients[0].id 传数字（VMessAccount.id）
+  6  `[sb-vmess-id-null]`          vmess clients[0].id 传 null（common/uuid）
+  7  `[sb-trojan-password-num]`    trojan clients[0].password 传数字（TrojanServerConfig.clients.0）
+  8  `[sb-ss-method-num]`          shadowsocks method 传数字（ShadowsocksServerConfig.method）
+  9  `[sb-ss-password-bool]`       shadowsocks password 传布尔
+  10 `[sb-ss-network-num]`         shadowsocks network 传数字（unknown format of a string list）
+  11 `[sb-ss-network-arr]`         shadowsocks network 传数组（合法）
+  12 `[sb-in-protocol-null]`       inbound protocol 传 null（unknown config id）
+  13 `[sb-out-protocol-null]`      outbound protocol 传 null（unknown config id）
+  14 `[sb-ok-vless]`               vless 合法配置照常 `Configuration OK.`
+  15 `[sb-ok-trojan]`              trojan 合法配置照常 OK
+
+全部走配置期路径，无网络依赖。
+"""
+import json
+import os
+import re
+import subprocess
+import tempfile
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
+OFFICIAL = os.path.join(ROOT, "bin", "xray")
+ASSET = os.path.join(ROOT, "bin")
+
+TS = re.compile(r"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+")
+
+ok = 0
+fail = 0
+
+
+def check(name, cond, detail=""):
+    global ok, fail
+    if cond:
+        ok += 1
+        print(f"  PASS {name}")
+    else:
+        fail += 1
+        print(f"  FAIL {name} {detail}")
+
+
+def norm(text):
+    """去掉版本横幅与 `Reading config`（异步 Info 行偶发丢失），并归一化时间戳。"""
+    out = []
+    for line in text.splitlines():
+        if line.startswith("Xray ") or line == "A unified platform for anti-censorship.":
+            continue
+        if "infra/conf/serial: Reading config" in line:
+            continue
+        out.append(TS.sub("<ts>", line))
+    return "\n".join(out)
+
+
+def run(bin_path, args):
+    r = subprocess.run([bin_path] + args, env={**os.environ, "XRAY_LOCATION_ASSET": ASSET},
+                       capture_output=True, text=True, timeout=60)
+    return r.returncode, norm(r.stdout), norm(r.stderr)
+
+
+UUID = "b2c3d4e5-6789-4abc-8def-0123456789ab"
+
+
+def ib(proto, settings, **kw):
+    item = {"tag": "in", "protocol": proto, "port": 1234, "settings": settings}
+    item.update(kw)
+    return {"inbounds": [item], "outbounds": [{"tag": "d", "protocol": "freedom"}]}
+
+
+CASES = [
+    ("sb-vless-decryption-num", ib("vless", {"decryption": 1, "clients": [{"id": UUID}]})),
+    ("sb-vless-decryption-null", ib("vless", {"decryption": None, "clients": [{"id": UUID}]})),
+    ("sb-vless-id-num", ib("vless", {"decryption": "none", "clients": [{"id": 1}]})),
+    ("sb-vless-id-null", ib("vless", {"decryption": "none", "clients": [{"id": None}]})),
+    ("sb-vmess-id-num", ib("vmess", {"clients": [{"id": 1}]})),
+    ("sb-vmess-id-null", ib("vmess", {"clients": [{"id": None}]})),
+    ("sb-trojan-password-num", ib("trojan", {"clients": [{"password": 1}]})),
+    ("sb-ss-method-num", ib("shadowsocks", {"method": 1, "password": "p"})),
+    ("sb-ss-password-bool", ib("shadowsocks", {"method": "aes-128-gcm", "password": True})),
+    ("sb-ss-network-num", ib("shadowsocks", {"method": "aes-128-gcm", "password": "p", "network": 1})),
+    ("sb-ss-network-arr", ib("shadowsocks", {"method": "aes-128-gcm", "password": "p",
+                                             "network": ["tcp", "udp"]})),
+    ("sb-in-protocol-null", {"inbounds": [{"tag": "in", "protocol": None, "port": 1234}],
+                             "outbounds": [{"tag": "d", "protocol": "freedom"}]}),
+    ("sb-out-protocol-null", {"inbounds": [{"tag": "in", "protocol": "vless", "port": 1234,
+                                            "settings": {"decryption": "none",
+                                                         "clients": [{"id": UUID}]}}],
+                              "outbounds": [{"tag": "d", "protocol": None}]}),
+    ("sb-ok-vless", ib("vless", {"decryption": "none", "clients": [{"id": UUID}]})),
+    ("sb-ok-trojan", ib("trojan", {"clients": [{"password": "p"}]})),
+]
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="sb-e2e-")
+    for name, cfg in CASES:
+        path = os.path.join(tmp, "c.json")
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        rx = run(BIN, ["run", "-test", "-c", path])
+        off = run(OFFICIAL, ["run", "-test", "-c", path])
+        same = (rx[0] == off[0] and rx[1] == off[1] and rx[2] == off[2])
+        check(f"[{name}]", same,
+              f"rc={rx[0]}/{off[0]}\n rx={rx[1][-300:]!r}\noff={off[1][-300:]!r}")
+    print(f"\nRESULT ok={ok} fail={fail}")
+    return 0 if fail == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
