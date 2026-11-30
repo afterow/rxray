@@ -836,10 +836,9 @@ fn normalize_dns(v: &Value) -> Value {
             let mut inner = Map::new();
             for (k, hv) in m {
                 let nv = match hv {
-                    Value::String(_) => Value::Object(Map::new()),
-                    Value::Array(items) => Value::Array(
-                        items.iter().map(|_| Value::Object(Map::new())).collect(),
-                    ),
+                    // `HostAddress` 的 MarshalJSON 落到 `cnet.Address`（全未导出 → `{}`），
+                    // 字符串与 `[]string` 两种输入都输出 `{}`（批次 319）。
+                    Value::String(_) | Value::Array(_) => Value::Object(Map::new()),
                     other => other.clone(),
                 };
                 inner.insert(k.clone(), nv);
