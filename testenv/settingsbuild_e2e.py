@@ -354,5 +354,26 @@ CASES += [
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
+# 批次 331：kcp 的 uint32、grpc.authority、tcpSettings.header 的 request/response 深层
+CASES += [
+    ("sb-kcp-cwnd-string",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"kcp",'
+     '"kcpSettings":{"mtu":1350,"tti":50,"cwndMultiplier":"zz","maxSendingWindow":1350}}}]}'),
+    ("sb-grpc-authority-number",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"grpc",'
+     '"grpcSettings":{"serviceName":"g","authority":5}}}]}'),
+    ("sb-tcp-header-status-number",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"tcp",'
+     '"tcpSettings":{"header":{"type":"http","response":{"status":5}}}}}]}'),
+    ("sb-tcp-header-path-null",
+     '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"tcp",'
+     '"tcpSettings":{"header":{"type":"http","request":{"path":[null]}}}}}]}'),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
 if __name__ == "__main__":
     raise SystemExit(main())
