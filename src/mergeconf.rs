@@ -197,8 +197,9 @@ pub fn load_merged_logged(paths: &[String], verbose: bool) -> Result<(Value, Vec
         };
         // JSONC 注释剥离与单文件 `Config::load` 走同一套 `infra/conf/json.Reader`
         let cleaned = crate::configfmt::decode_json_text(&json_text).map_err(|e| decode_error(p, fmt, &e))?;
-        let v: Value = serde_json::from_str(&cleaned)
-            .map_err(|e| decode_error(p, fmt, &format!("infra/conf/serial: failed to read config file > {e}")))?;
+        let v: Value = serde_json::from_str(&cleaned).map_err(|e| {
+            decode_error(p, fmt, &format!("{} > {e}", crate::configfmt::json_error_prefix()))
+        })?;
         if verbose {
             // 官方 `mergeConfigs` 在每个文件解码成功后才打 `Reading config`（批次 314）
             crate::print_serial_log(p);
