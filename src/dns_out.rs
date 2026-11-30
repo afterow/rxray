@@ -267,9 +267,11 @@ impl DnsOutbound {
                 // 官方 `handleIPQuery`：拿到地址→NOERROR 带记录；NOERROR 空→NOERROR 空答；
                 // 上游非零 rCode→原样带回；完全问不到→静默不回（这里退化成 Drop）。
                 match self.resolver.lookup_full(&q.name, q.qtype).await {
-                    crate::dns::Lookup::Ips(ips) => {
+                    crate::dns::Lookup::Ips(ips, ttl) => {
+                        // 官方把 `LookupIP` 回来的 TTL 原样写进应答（hosts 固定 10，
+                        // 上游记录用它自己的 TTL）。
                         let answers: Vec<(IpAddr, u32)> =
-                            ips.into_iter().map(|ip| (ip, LOCAL_TTL)).collect();
+                            ips.into_iter().map(|ip| (ip, ttl.max(1))).collect();
                         Verdict::Reply(build_response(&q, 0, &answers))
                     }
                     crate::dns::Lookup::Empty => Verdict::Reply(build_response(&q, 0, &[])),

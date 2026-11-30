@@ -169,6 +169,10 @@ pub struct DnsSettings {
     pub servers: Vec<serde_json::Value>,
     #[serde(default, rename = "queryStrategy")]
     pub query_strategy: Option<String>,
+    /// `dns.hosts`：静态解析表（批次 338）。官方 `HostsWrapper` 是
+    /// `map[string]*HostAddress`，值可以是字符串或字符串数组。
+    #[serde(default)]
+    pub hosts: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
