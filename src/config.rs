@@ -457,6 +457,30 @@ where
     Ok(de_lenient_bool(d)?.unwrap_or(false))
 }
 
+/// `u16` 字段的宽松解码：`null` → 0。
+fn de_lenient_u16_zero<'de, D>(d: D) -> Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(serde_json::Value::Number(n)) => n.as_u64().map(|x| x as u16).unwrap_or(0),
+        _ => 0,
+    })
+}
+
+/// `String` 字段的宽松解码：`null` → 空串。
+fn de_lenient_string_zero<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(match v {
+        Some(serde_json::Value::String(s)) => s,
+        _ => String::new(),
+    })
+}
+
 /// `i32` 字段的宽松解码：`null` → 0，数字按 i32 截断（类型错误已在 `jsonspan` 预检）。
 fn de_lenient_i32_zero<'de, D>(d: D) -> Result<i32, D::Error>
 where
@@ -1013,7 +1037,8 @@ pub struct VNext {
     /// 官方 `Address *Address`：缺省为 nil，由 `Build` 报 `"address" is not set`。
     #[serde(default)]
     pub address: Option<String>,
-    #[serde(default)]
+    /// 官方 `uint16`；`null` 解成 0（批次 333）
+    #[serde(default, deserialize_with = "de_lenient_u16_zero")]
     pub port: u16,
     #[serde(default)]
     pub users: Vec<User>,
@@ -1021,7 +1046,8 @@ pub struct VNext {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct User {
-    #[serde(default)]
+    /// 官方 `string`；`null` 解成空串（随后由 Build 报 `common/uuid: invalid UUID: `）
+    #[serde(default, deserialize_with = "de_lenient_string_zero")]
     pub id: String,
     /// masque 入站的 `users[]`：官方以 `email` 作为账号标识，`pass` 作为密码。
     #[serde(default)]
@@ -1043,9 +1069,10 @@ pub struct User {
     #[serde(default)]
     pub security: Option<String>,
     /// Accepted for compatibility, AEAD-only builds ignore alterId.
+    /// 官方 26.11.9 已弃用 `alterId`：任何 JSON 形态都静默忽略（批次 333）
     #[serde(default, rename = "alterId")]
     #[allow(dead_code)]
-    pub alter_id: Option<u32>,
+    pub alter_id: Option<serde_json::Value>,
     /// vmess `experiments` (official `TestsEnabled`): `AuthenticatedLength` etc.
     #[serde(default)]
     pub experiments: Option<String>,

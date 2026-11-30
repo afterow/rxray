@@ -129,7 +129,8 @@ def main():
         # 所以文案本身不比，改为「剥掉 warning 后比其余行 + 断言 rxray 里出现期望片段」。
         stripped = name in ("sb-vmess-id-null", "sb-ws-failpath-warning-race",
                             "sb-vless-no-tls-grpc-warning-race", "sb-reality-ws-restricted-warning-race",
-                            "sb-reality-ws-limited") or name in WARN_EXPECT
+                            "sb-reality-ws-limited",
+                            "sb-out-vmess-port-null", "sb-out-vmess-alterid-any") or name in WARN_EXPECT
         raw_all = rx[1] + rx[2]
         if stripped:
             strip = lambda t: "\n".join(l for l in t.splitlines() if "[Warning]" not in l)
@@ -397,6 +398,38 @@ CASES += [
      '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom","streamSettings":{"network":"xhttp",'
      '"xhttpSettings":{"path":"/x","serverMaxHeaderBytes":null}}}]}'),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
+# 批次 333：协议侧 outbound settings（vmess / vless / shadowsocks / trojan）
+def ob(proto, settings):
+    return {"inbounds": [{"tag": "in", "protocol": "socks", "port": 1080, "settings": {}}],
+            "outbounds": [{"tag": "out", "protocol": proto, "settings": settings}]}
+
+
+VM_UUID = "27848739-7e62-4138-9fd3-098a63964b6b"
+
+CASES += [
+    ("sb-out-vmess-port-null", ob("vmess", {"vnext": [{"address": "1.2.3.4", "port": None,
+                                                       "users": [{"id": VM_UUID}]}]})),
+    ("sb-out-vless-port-null", ob("vless", {"vnext": [{"address": "10.0.0.1", "port": None,
+                                                       "users": [{"id": VM_UUID}]}]})),
+    ("sb-out-vmess-alterid-any", ob("vmess", {"vnext": [{"address": "1.2.3.4", "port": 443,
+                                                         "users": [{"id": VM_UUID, "alterId": "zz"}]}]})),
+    ("sb-out-vmess-user-id-null", ob("vmess", {"vnext": [{"address": "1.2.3.4", "port": 443,
+                                                          "users": [{"id": None}]}]})),
+    ("sb-out-vmess-address-num", ob("vmess", {"vnext": [{"address": 1, "port": 443,
+                                                         "users": [{"id": VM_UUID}]}]})),
+    ("sb-out-vmess-port-str", ob("vmess", {"vnext": [{"address": "1.2.3.4", "port": "443",
+                                                      "users": [{"id": VM_UUID}]}]})),
+    ("sb-out-vmess-user-level-num", ob("vmess", {"vnext": [{"address": "1.2.3.4", "port": 443,
+                                                            "users": [{"id": VM_UUID, "level": 70000}]}]})),
+    ("sb-out-ss-port-zero", ob("shadowsocks", {"servers": [{"address": "1.2.3.4", "port": 0,
+                                                            "method": "aes-128-gcm", "password": "p"}]})),
+    ("sb-out-trojan-password-num", ob("trojan", {"servers": [{"address": "10.0.0.1", "port": 443,
+                                                              "password": 1}]})),
+    ("sb-out-ss-address-missing", ob("shadowsocks", {"servers": [{"port": 8388,
+                                                                  "method": "aes-128-gcm", "password": "p"}]})),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
