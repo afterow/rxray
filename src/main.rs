@@ -3073,10 +3073,11 @@ fn load_single_config(p: &str) -> Result<Config, String> {
             let inner = e.strip_prefix("failed to load config: ").unwrap_or(&e).to_string();
             format!("infra/conf/serial: failed to read config: &{{Name:{p} Format:json}} > {inner}")
         })?;
-        // 空文件/空 stdin → `failed to read config file > EOF`；纯注释 → `{}`（批次 314）
+        // 空文件/空 stdin → `failed to read config file > EOF`；纯注释 → `{}`（批次 314）；
+        // `xray.json.strict=true` 时不剥注释、空输入报 `failed to parse remote JSON config`（批次 316）
         let text = crate::configfmt::decode_json_text(&String::from_utf8_lossy(&raw))
             .map_err(|e| format!("infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {e}"))?;
-        return Config::load_text(text, p);
+        return Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p));
     }
     match crate::configfmt::read_config_json(p) {
         Ok((text, _)) => Config::load_text(text, p),
@@ -3086,6 +3087,19 @@ fn load_single_config(p: &str) -> Result<Config, String> {
         Err(crate::configfmt::ConfigReadError::Decode(e)) => Err(format!(
             "infra/conf/serial: failed to decode config: &{{Name:{p} Format:{fmt}}} > {e}"
         )),
+    }
+}
+
+/// `Config::load_text` 的 JSON 解析错误统一成官方错误链（批次 316）：
+/// `failed to decode config: &{Name:… Format:json} > failed to read config file|failed to parse remote JSON config > <serde>`
+/// （宽松/严格模式前缀不同；serde 措辞与 Go `encoding/json` 的差异见 KNOWN-DIFF）。
+fn wrap_json_parse_err(e: String, p: &str) -> String {
+    match e.strip_prefix(&format!("parse {p}: ")) {
+        Some(rest) => format!(
+            "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {} > {rest}",
+            crate::configfmt::json_error_prefix()
+        ),
+        None => e,
     }
 }
 

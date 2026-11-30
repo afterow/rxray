@@ -21,6 +21,14 @@
   16 `[cf-yaml-syntax]`    yaml 语法错 → `failed to convert yaml to json`
   17 `[cf-toml-syntax]`    toml 语法错 → `failed to convert toml to map`（单行位置前缀）
   18 `[cf-pb-dump-skip]`   `.pb` 在 `-dump` 里被静默跳过（输出 `{}`、rc 0）
+  19 `[cf-strict-comment]`  `XRAY_JSON_STRICT=true` 下注释文件报 `failed to parse remote JSON config`
+  20 `[cf-strict-empty]`    strict 下空文件报 `unexpected end of JSON input`（非 EOF）
+  21 `[cf-strict-ok]`       strict 下无注释文件照常 `Configuration OK.`
+  22 `[cf-strict-dump]`     strict 的错误链在 `-dump` 上也一样
+  23 `[cf-strict-yaml]`     strict 只影响 json，yaml 仍宽松解码
+  24 `[cf-strict-value-1]`  `XRAY_JSON_STRICT=1` 不算启用（精确 `true` 才生效）
+  25 `[cf-strict-lower]`    小写 `xray.json.strict=true` 同样生效
+  26 `[cf-strict-multi]`    strict 多文件合并时任一文件带注释即报错
 
 全部用例都是配置期路径（`-test` / `-dump` 不监听端口），无网络依赖。
 """
@@ -49,8 +57,12 @@ def check(name, cond, detail=""):
         print(f"  FAIL {name} {detail}")
 
 
-def rxray(args, cwd=None, stdin_data=None):
-    env = {**os.environ, "XRAY_LOCATION_ASSET": ASSET}
+def rxray(args, cwd=None, stdin_data=None, extra_env=None):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("XRAY_JSON_STRICT", "xray.json.strict")}
+    env["XRAY_LOCATION_ASSET"] = ASSET
+    if extra_env:
+        env.update(extra_env)
     p = subprocess.run(
         [BIN] + args, capture_output=True, text=True, env=env,
         cwd=cwd, input=stdin_data, timeout=60,
@@ -190,6 +202,35 @@ def main():
             f.write(b"\x01\x02")
         rc, out, _ = rxray(["run", "-c", pb, "-dump"], cwd=tmp)
         check("[cf-pb-dump-skip]", rc == 0 and out.strip() == "{}", f"rc={rc} {out!r}")
+
+        cmt = os.path.join(tmp, "cmt.json")
+        with open(cmt, "w") as f:
+            f.write('{\n // c\n "log": {"loglevel": "warning"}\n}\n')
+        strict = {"XRAY_JSON_STRICT": "true"}
+        rc, out, _ = rxray(["run", "-c", cmt, "-test"], cwd=tmp, extra_env=strict)
+        check("[cf-strict-comment]",
+              rc == 23 and "failed to parse remote JSON config >" in out, f"rc={rc} {out}")
+        rc, out, _ = rxray(["run", "-c", emp, "-test"], cwd=tmp, extra_env=strict)
+        check("[cf-strict-empty]",
+              rc == 23 and "failed to parse remote JSON config > unexpected end of JSON input" in out,
+              f"rc={rc} {out}")
+        rc, out, _ = rxray(["run", "-c", j, "-test"], cwd=tmp, extra_env=strict)
+        check("[cf-strict-ok]", rc == 0 and "Configuration OK." in out, f"rc={rc} {out}")
+        rc, out, _ = rxray(["run", "-c", cmt, "-dump"], cwd=tmp, extra_env=strict)
+        check("[cf-strict-dump]",
+              rc == 23 and "failed to parse remote JSON config >" in out, f"rc={rc} {out}")
+        rc, out, _ = rxray(["run", "-c", y, "-test"], cwd=tmp, extra_env=strict)
+        check("[cf-strict-yaml]", rc == 0 and "Configuration OK." in out, f"rc={rc} {out}")
+        rc, out, _ = rxray(["run", "-c", cmt, "-test"], cwd=tmp,
+                           extra_env={"XRAY_JSON_STRICT": "1"})
+        check("[cf-strict-value-1]", rc == 0 and "Configuration OK." in out, f"rc={rc} {out}")
+        rc, out, _ = rxray(["run", "-c", cmt, "-test"], cwd=tmp,
+                           extra_env={"xray.json.strict": "true"})
+        check("[cf-strict-lower]",
+              rc == 23 and "failed to parse remote JSON config >" in out, f"rc={rc} {out}")
+        rc, out, _ = rxray(["run", "-c", j, "-c", cmt, "-test"], cwd=tmp, extra_env=strict)
+        check("[cf-strict-multi]",
+              rc == 23 and "failed to parse remote JSON config >" in out, f"rc={rc} {out}")
 
         print(f"\n{ok}/{ok + fail} configfmt cases passed")
         return 0 if fail == 0 else 1

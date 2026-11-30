@@ -758,7 +758,15 @@ pub enum ConfigReadError {
 /// - 其余 → 返回剥完注释的文本，交给 `serde_json` 报语法错（错误文案见 KNOWN-DIFF）。
 pub fn decode_json_text(text: &str) -> Result<String, String> {
     if text.trim().is_empty() {
-        return Err("infra/conf/serial: failed to read config file > EOF".to_string());
+        return Err(if strict_json_enabled() {
+            "infra/conf/serial: failed to parse remote JSON config > unexpected end of JSON input".to_string()
+        } else {
+            "infra/conf/serial: failed to read config file > EOF".to_string()
+        });
+    }
+    if strict_json_enabled() {
+        // `xray.json.strict=true` 时官方走 `DecodeJSONConfigStrict`：不剥注释、不追求空流容错
+        return Ok(text.to_string());
     }
     let stripped = strip_json_comments(text.as_bytes());
     let cleaned = String::from_utf8_lossy(&stripped).to_string();
@@ -766,6 +774,29 @@ pub fn decode_json_text(text: &str) -> Result<String, String> {
         return Ok("{}".to_string());
     }
     Ok(cleaned)
+}
+
+/// 官方 `serial.UseStrictJSON`（`xray.json.strict` / `XRAY_JSON_STRICT` == `"true"`，精确小写）。
+///
+/// 只影响 `.json/.jsonc`：`mergeConfigs` 里 `if file.Format == "json" && UseStrictJSON` 换成
+/// `DecodeJSONConfigStrict`（`io.ReadAll` + `json.Unmarshal`），YAML/TOML 仍走宽松解码。
+pub fn strict_json_enabled() -> bool {
+    for name in ["xray.json.strict", "XRAY_JSON_STRICT"] {
+        if let Ok(v) = std::env::var(name) {
+            return v == "true";
+        }
+    }
+    false
+}
+
+/// JSON 语法错误的官方内层前缀：严格模式是 `failed to parse remote JSON config`，
+/// 宽松模式是 `failed to read config file`（批次 316）。
+pub fn json_error_prefix() -> &'static str {
+    if strict_json_enabled() {
+        "infra/conf/serial: failed to parse remote JSON config"
+    } else {
+        "infra/conf/serial: failed to read config file"
+    }
 }
 
 pub fn read_config_json(path: &str) -> Result<(String, &'static str), ConfigReadError> {
@@ -1116,5 +1147,14 @@ tags = [\"a\", \"b\"]
         let t = toml_to_json("[log]\nloglevel = \"warning\"\n").unwrap();
         assert_eq!(y, t);
         assert_eq!(y["log"]["loglevel"], Value::String("warning".into()));
+    }
+
+    #[test]
+    fn json_error_prefix_defaults_to_lax() {
+        // 只有显式 `xray.json.strict` / `XRAY_JSON_STRICT` == "true" 才切严格前缀
+        if std::env::var("XRAY_JSON_STRICT").is_err() && std::env::var("xray.json.strict").is_err() {
+            assert_eq!(json_error_prefix(), "infra/conf/serial: failed to read config file");
+            assert!(!strict_json_enabled());
+        }
     }
 }
