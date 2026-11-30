@@ -48,8 +48,10 @@ pub enum Kind {
     ObjRef(&'static [Field]),
     /// struct 值：总是输出（递归）
     ObjVal(&'static [Field]),
-    /// `[]*struct`
+    /// `[]*struct`：`null` 元素保持 `null`
     ObjList(&'static [Field]),
+    /// `[]struct`（值切片）：`null` 元素解成零值对象
+    ObjValList(&'static [Field]),
     /// `map[string]string`：nil/缺失跳过，键按字母序、值原样（空串也输出）
     StrMap,
 }
@@ -206,9 +208,22 @@ fn apply_unit(num: &str, unit: &str) -> Option<f64> {
     Some(n * factor)
 }
 
-fn apply_list(v: &Value, schema: &'static [Field]) -> Value {
+fn apply_list(v: &Value, schema: &'static [Field], keep_null: bool) -> Value {
     match v {
-        Value::Array(items) => Value::Array(items.iter().map(|i| apply_schema(i, schema)).collect()),
+        // `[]*struct` 的 `null` 是 nil 指针，官方 dump 保持 `null`；
+        // `[]struct` 的 `null` 解成零值对象（批次 321）。
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|i| {
+                    if keep_null && i.is_null() {
+                        Value::Null
+                    } else {
+                        apply_schema(i, schema)
+                    }
+                })
+                .collect(),
+        ),
         _ => v.clone(),
     }
 }
@@ -310,7 +325,10 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
                 out.insert(f.name.to_string(), apply_schema(&Value::Null, sub));
             }
             (Kind::ObjList(sub), Some(x)) => {
-                out.insert(f.name.to_string(), apply_list(x, sub));
+                out.insert(f.name.to_string(), apply_list(x, sub, true));
+            }
+            (Kind::ObjValList(sub), Some(x)) => {
+                out.insert(f.name.to_string(), apply_list(x, sub, false));
             }
             (Kind::StrMap, Some(x)) => {
                 if let Some(o) = x.as_object() {
@@ -708,8 +726,8 @@ static REVERSE_ITEM: &[Field] = &[
 ];
 
 pub static REVERSE: &[Field] = &[
-    Field { name: "bridges", kind: Kind::ObjList(REVERSE_ITEM) },
-    Field { name: "portals", kind: Kind::ObjList(REVERSE_ITEM) },
+    Field { name: "bridges", kind: Kind::ObjValList(REVERSE_ITEM) },
+    Field { name: "portals", kind: Kind::ObjValList(REVERSE_ITEM) },
 ];
 
 pub static VERSION: &[Field] = &[
@@ -789,6 +807,14 @@ pub static TOP_SECTIONS: &[&str] = &[
     "geodata",
 ];
 
+static LOG: &[Field] = &[
+    Field { name: "access", kind: Kind::Str },
+    Field { name: "error", kind: Kind::Str },
+    Field { name: "logLevel", kind: Kind::Str },
+    Field { name: "dnsLog", kind: Kind::Bool },
+    Field { name: "maskAddress", kind: Kind::Str },
+];
+
 pub fn normalize(v: &Value) -> Value {
     let Value::Object(top) = v else {
         return v.clone();
@@ -809,6 +835,7 @@ pub fn normalize(v: &Value) -> Value {
             }
             "dns" => normalize_dns(val),
             "policy" => normalize_policy(val),
+            "log" => apply_schema(val, LOG),
             "routing" => apply_schema(val, ROUTING),
             "observatory" => apply_schema(val, OBSERVATORY),
             "burstObservatory" => apply_schema(val, BURST_OBSERVATORY),
@@ -835,6 +862,9 @@ fn normalize_dns(v: &Value) -> Value {
         if let Value::Object(m) = hosts {
             let mut inner = Map::new();
             for (k, hv) in m {
+                if hv.is_null() {
+                    continue; // nil `*HostAddress`：官方 dump 里整条丢掉
+                }
                 let nv = match hv {
                     // `HostAddress` 的 MarshalJSON 落到 `cnet.Address`（全未导出 → `{}`），
                     // 字符串与 `[]string` 两种输入都输出 `{}`（批次 319）。
@@ -863,13 +893,19 @@ fn normalize_policy(v: &Value) -> Value {
         if let Value::Object(m) = levels {
             let mut lv = Map::new();
             for (tag, l) in m {
+                // `map[uint32]*Policy` 里 `null` 是 nil 指针，官方 dump 时整条丢掉
+                if l.is_null() {
+                    continue;
+                }
                 lv.insert(tag.clone(), apply_schema(l, POLICY_LEVEL));
             }
             out.insert("levels".to_string(), Value::Object(lv));
         }
     }
     if let Some(sys) = obj.get("system") {
-        out.insert("system".to_string(), apply_schema(sys, SYSTEM_POLICY));
+        if !sys.is_null() {
+            out.insert("system".to_string(), apply_schema(sys, SYSTEM_POLICY));
+        }
     }
     Value::Object(out)
 }
@@ -1019,7 +1055,7 @@ mod tests {
         assert!(out.get("sandbox").is_none());
         // FakeDNSConfig 的两个字段未导出 → 反射后是空对象
         assert_eq!(out["fakeDns"], json!({}));
-        assert_eq!(out["log"]["loglevel"], "warning");
+        assert_eq!(out["log"]["logLevel"], "warning");
     }
 
     #[test]
@@ -1077,5 +1113,28 @@ mod tests {
         assert_eq!(full["masquerade"]["rewriteHost"], true);
         let keys: Vec<&String> = full["masquerade"]["headers"].as_object().unwrap().keys().collect();
         assert_eq!(keys, vec!["a", "b"], "map[string]string 键应字母序");
+    }
+}
+
+#[cfg(test)]
+mod batch321_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn null_pointers_and_value_slices_dump_like_official() {
+        // `[]*NameServerConfig` 的 null 保持 null；`[]BridgeConfig` 的 null 解成零值对象
+        let out = normalize(&json!({
+            "dns": {"servers": [null]},
+            "reverse": {"bridges": [null]},
+            "policy": {"levels": {"0": null}, "system": null},
+            "log": {"logLevel": "warning", "dnsLog": null}
+        }));
+        assert_eq!(out["dns"]["servers"], json!([null]));
+        assert_eq!(out["reverse"]["bridges"], json!([{}]));
+        assert_eq!(out["policy"]["levels"], json!({}));
+        assert!(out["policy"].get("system").is_none());
+        assert_eq!(out["log"]["dnsLog"], json!(false));
+        assert_eq!(out["log"]["logLevel"], json!("warning"));
     }
 }

@@ -485,10 +485,13 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
             }
         }
         }
-        // `hosts`：非对象时 char 是字符串 3 / 其它 1；值非法时无 at。
+        // `hosts`：非对象时 char 是「该 token 的长度」（标量）或 1（数组）；值非法时无 at。
         if let Some(f) = field(dns, "hosts").filter(|f| !is_null(f)) {
             if !matches!(f.kind, Kind::Object(_)) {
-                let c = if matches!(f.kind, Kind::Leaf("string")) { 3 } else { 1 };
+                let c = match f.kind {
+                    Kind::Array(_) => 1,
+                    _ => (f.end - f.start).min(u32::MAX as usize) as u32,
+                };
                 out.push((
                     0,
                     Some(c),
@@ -501,7 +504,7 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
             } else if let Kind::Object(entries) = &f.kind {
                 for e in entries {
                     let ok = match &e.value.kind {
-                        Kind::Leaf("string") => true,
+                        Kind::Leaf("string") | Kind::Leaf("null") => true,
                         // `[]string` 里 `null` 解成空串（批次 319）
                         Kind::Array(it) => it
                             .iter()
@@ -1082,6 +1085,18 @@ fn string_list_like(n: &Node) -> bool {
         Kind::Array(items) => items
             .iter()
             .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
+        _ => false,
+    }
+}
+
+
+/// 数字字面量是否为整数（Go 解 `int64` 时 `1.5` 会失败）。
+fn int_literal(raw: &str, n: &Node) -> bool {
+    match n.kind {
+        Kind::Leaf("number") => {
+            let t = &raw[n.start..n.end];
+            !t.contains('.') && !t.contains('e') && !t.contains('E')
+        }
         _ => false,
     }
 }
@@ -3009,7 +3024,8 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
             if let Kind::Object(entries) = &h.kind {
                 for ent in entries {
                     let ok = match &ent.value.kind {
-                        Kind::Leaf("string") => true,
+                        // nil HostAddress：官方解成 nil 指针，dump 时整条丢掉，不报错
+                        Kind::Leaf("string") | Kind::Leaf("null") => true,
                         Kind::Array(items) => items
                             .iter()
                             .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
@@ -3078,6 +3094,53 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                     type_err_raw(raw, servers, "Config.dns.servers", "[]*conf.NameServerConfig").1,
                 ));
             }
+        }
+    }
+
+    // 顶层 section 自身非对象/null：官方 `cannot unmarshal <kind> into Go struct field
+    // Config.<key> of type conf.<Type>`（批次 321）。
+    for (key, gotype) in [
+        ("api", "conf.APIConfig"),
+        ("geodata", "conf.GeodataConfig"),
+        ("metrics", "conf.MetricsConfig"),
+        ("version", "conf.VersionConfig"),
+        ("reverse", "conf.ReverseConfig"),
+        ("stats", "conf.StatsConfig"),
+        ("log", "conf.LogConfig"),
+    ] {
+        if let Some(f) = field(&root, key).filter(|f| !is_null(f)) {
+            if !matches!(f.kind, Kind::Object(_)) {
+                out.push((
+                    err_offset(f),
+                    true,
+                    type_err_raw(raw, f, &format!("Config.{key}"), gotype).1,
+                ));
+            }
+        }
+    }
+
+    // fakeDns：`FakeDNSConfig.UnmarshalJSON` 先试 pool（对象）、再试 pools（数组），
+    // 两支都失败 → `invalid fakedns config`（无 at）。
+    if let Some(f) = field(&root, "fakeDns").filter(|f| !is_null(f)) {
+        fn pool_ok(raw: &str, n: &Node) -> bool {
+            let Kind::Object(fs) = &n.kind else {
+                return false;
+            };
+            fs.iter().all(|x| match x.key.as_str() {
+                "ipPool" => is_null(&x.value) || matches!(x.value.kind, Kind::Leaf("string")),
+                "poolSize" => is_null(&x.value) || int_literal(raw, &x.value),
+                _ => true,
+            })
+        }
+        let ok = match &f.kind {
+            Kind::Object(_) => pool_ok(raw, f),
+            Kind::Array(items) => items
+                .iter()
+                .all(|x| is_null(x) || pool_ok(raw, x)),
+            _ => false,
+        };
+        if !ok {
+            out.push((err_offset(f), false, "infra/conf: invalid fakedns config".to_string()));
         }
     }
 
@@ -4244,5 +4307,63 @@ mod batch319_tests {
         assert!(msgs(r#"{"metrics":{"listen":[]}}"#)
             .iter()
             .any(|m| m.contains("Config.metrics.listen of type string")));
+    }
+}
+
+#[cfg(test)]
+mod batch321_tests {
+    use super::*;
+    use crate::dumpnorm;
+
+    fn msgs(raw: &str) -> Vec<String> {
+        sections_decode_error(raw)
+            .into_iter()
+            .map(|(_, _, m)| m)
+            .collect()
+    }
+
+    #[test]
+    fn section_containers_report_struct_field_types() {
+        assert_eq!(
+            msgs(r#"{"api":1}"#),
+            vec!["json: cannot unmarshal number into Go struct field Config.api of type conf.APIConfig"]
+        );
+        assert!(msgs(r#"{"geodata":[]}"#)
+            .iter()
+            .any(|m| m.ends_with("Config.geodata of type conf.GeodataConfig")));
+        assert!(msgs(r#"{"reverse":1.5}"#)
+            .iter()
+            .any(|m| m.ends_with("Config.reverse of type conf.ReverseConfig")));
+        // `null` 一律放行
+        assert!(msgs(r#"{"api":null,"geodata":null}"#).is_empty());
+    }
+
+    #[test]
+    fn fakedns_invalid_configs_are_rejected() {
+        for raw in [
+            r#"{"fakeDns":{"poolSize":"5"}}"#,
+            r#"{"fakeDns":{"poolSize":1.5}}"#,
+            r#"{"fakeDns":[5]}"#,
+            r#"{"fakeDns":5}"#,
+            r#"{"fakeDns":"x"}"#,
+        ] {
+            assert_eq!(msgs(raw), vec!["infra/conf: invalid fakedns config"], "{raw}");
+        }
+        for raw in [
+            r#"{"fakeDns":{}}"#,
+            r#"{"fakeDns":[]}"#,
+            r#"{"fakeDns":[{"ipPool":"10.0.0.0/8","poolSize":10}]}"#,
+            r#"{"fakeDns":{"ipPool":"10.0.0.0/8","poolSize":10}}"#,
+        ] {
+            assert!(msgs(raw).is_empty(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn dns_hosts_nil_value_is_allowed() {
+        assert!(msgs(r#"{"dns":{"hosts":{"a.com":null}}}"#).is_empty());
+        let out = dumpnorm::normalize(&serde_json::json!({"dns":{"hosts":{"a.com":null,"b.com":"1.2.3.4"}}}));
+        assert_eq!(out["dns"]["hosts"]["Hosts"]["b.com"], serde_json::json!({}));
+        assert!(out["dns"]["hosts"]["Hosts"].get("a.com").is_none());
     }
 }

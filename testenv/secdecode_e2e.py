@@ -26,6 +26,18 @@ reverse 这些 section 里的类型错同样在 dump 路径上 rc 23。本脚本
   18 `[sec-reverse-portal]`      reverse.portals[0].domain 传数字
   19 `[sec-routing-selector-null]` balancers[0].selector 元素传 null（先解成空串，再撞 strategy）
   20 `[sec-ok]`                  合法 section 组合照常 dump（两边 rc0 且输出一致）
+  21 `[sec-api-not-obj]`         api 传数字（conf.APIConfig）
+  22 `[sec-geodata-not-obj]`     geodata 传数组（conf.GeodataConfig）
+  23 `[sec-metrics-not-obj]`     metrics 传字符串（conf.MetricsConfig）
+  24 `[sec-version-not-obj]`     version 传布尔（conf.VersionConfig）
+  25 `[sec-reverse-not-obj]`     reverse 传浮点（conf.ReverseConfig）
+  26 `[sec-fakedns-bad]`         fakeDns.poolSize 传字符串（invalid fakedns config）
+  27 `[sec-fakedns-num]`          fakeDns 传数字（invalid fakedns config）
+  28 `[sec-fakedns-ok]`           fakeDns 两种合法形态（对象 / 数组）
+  29 `[sec-log-null]`             log.dnsLog 传 null（bool 零值）
+  30 `[sec-policy-null]`          policy.levels.0 与 system 传 null（nil 指针）
+  31 `[sec-dns-hosts-null]`       dns.hosts 的值为 null（nil HostAddress，dump 丢弃）
+  32 `[sec-reverse-null-el]`      reverse.bridges 元素传 null（值切片 → 零值对象）
 
 全部用例走配置期路径，无网络依赖。
 """
@@ -79,6 +91,19 @@ CASES = [
     ("sec-reverse-portal", {"reverse": {"portals": [{"domain": 5}]}}),
     ("sec-routing-selector-null",
      {"routing": {"balancers": [{"tag": "b", "selector": [None], "strategy": "leastPing"}]}}),
+    ("sec-api-not-obj", {"api": 1}),
+    ("sec-geodata-not-obj", {"geodata": []}),
+    ("sec-metrics-not-obj", {"metrics": "x"}),
+    ("sec-version-not-obj", {"version": True}),
+    ("sec-reverse-not-obj", {"reverse": 1.5}),
+    ("sec-fakedns-bad", {"fakeDns": {"ipPool": "10.0.0.0/8", "poolSize": "5"}}),
+    ("sec-fakedns-num", {"fakeDns": 5}),
+    ("sec-fakedns-ok", {"fakeDns": [{"ipPool": "10.0.0.0/8", "poolSize": 10},
+                                    {"ipPool": "10.1.0.0/16", "poolSize": 1}]}),
+    ("sec-log-null", {"log": {"logLevel": "warning", "dnsLog": None}}),
+    ("sec-policy-null", {"policy": {"levels": {"0": None}, "system": None}}),
+    ("sec-dns-hosts-null", {"dns": {"hosts": {"a.com": None, "b.com": "1.2.3.4"}}}),
+    ("sec-reverse-null-el", {"reverse": {"bridges": [None, {"tag": "b", "domain": "d.com"}]}}),
     ("sec-ok", {
         "dns": {"servers": [{"address": "1.1.1.1", "domains": ["a.com"]}, "8.8.8.8"],
                 "hosts": {"a.com": ["1.2.3.4"]}},
