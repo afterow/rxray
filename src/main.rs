@@ -5,6 +5,7 @@ mod cmdhelp;
 mod cmdhelp_api;
 mod api_cli;
 mod config;
+mod mergeconf;
 mod godur;
 mod tls_tools;
 mod gencmd;
@@ -538,7 +539,7 @@ fn emit_inbound_debug(cfg: &Config) {
 
 /// 官方 `-test` 在 stdout 上先打版本横幅，再打一行 `[Info] ... Reading config`，
 /// 最后才是 `Configuration OK.`；这里按同一顺序与同一措辞输出，方便逐行比对。
-fn print_serial_log(path: &str) {
+fn serial_timestamp() -> String {
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         let now = libc::time(std::ptr::null_mut());
@@ -546,22 +547,36 @@ fn print_serial_log(path: &str) {
         libc::localtime_r(&now, &mut tm);
         #[cfg(windows)]
         libc::localtime_s(&mut tm, &now);
-        println!(
-            "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.000000 [Info] infra/conf/serial: Reading config: &{{Name:{} Format:json}}",
+        format!(
+            "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.000000",
             tm.tm_year + 1900,
             tm.tm_mon + 1,
             tm.tm_mday,
             tm.tm_hour,
             tm.tm_min,
             tm.tm_sec,
-            path
-        );
+        )
     }
+}
+
+fn print_serial_log(path: &str) {
+    println!(
+        "{} [Info] infra/conf/serial: Reading config: &{{Name:{} Format:json}}",
+        serial_timestamp(),
+        path
+    );
+}
+
+/// 合并期官方 `infra/conf: [<file>] updated/appended/prepend ...` 的 Info 行（批次 312）。
+fn print_conf_info(msg: &str) {
+    println!("{} [Info] infra/conf: {msg}", serial_timestamp());
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Run(Vec<String>),
+    /// `run -dump`：只打印合并后的配置，不启动服务（官方 `executeRun` 先看 dump flag）。
+    Dump(Vec<String>),
     Test(Vec<String>),
     Version,
     Help(Vec<String>),
@@ -621,6 +636,7 @@ fn parse_gen_flags(argv: &[String], allow_std: bool) -> Result<(String, bool), S
 /// Flags shared by `run` and the legacy (no-subcommand) form.
 fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command, String> {
     let mut paths: Vec<String> = Vec::new();
+    let mut dump = false;
     let mut i = 0usize;
     while i < argv.len() {
         let a = argv[i].as_str();
@@ -648,13 +664,11 @@ fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command, String> {
                     }
                 }
                 found.sort();
-                match found.len() {
-                    0 => return Err(format!("confdir {dir}: no *.json config found")),
-                    1 => paths.push(found.remove(0)),
-                    // Official merges every file; rxray has no merge step yet,
-                    // so refuse instead of silently using one of them.
-                    n => return Err(format!("confdir {dir}: {n} config files found, merging is not supported")),
+                if found.is_empty() {
+                    return Err(format!("confdir {dir}: no *.json config found"));
                 }
+                // 官方 `-confdir` 把目录里所有配置文件都交给 `mergeConfigs`（批次 312）。
+                paths.append(&mut found);
             }
             "-test" | "--test" => test = true,
             "-format" | "--format" => {
@@ -664,14 +678,18 @@ fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command, String> {
                     return Err(format!("-format {f}: only auto/json is supported"));
                 }
             }
-            "-dump" | "--dump" => {
-                return Err("-dump is not supported (rxray has no merged-config output)".to_string())
-            }
+            "-dump" | "--dump" => dump = true,
             other => return Err(format!("flag provided but not defined: {other}")),
         }
         i += 1;
     }
-    Ok(if test { Command::Test(paths) } else { Command::Run(paths) })
+    Ok(if dump {
+        Command::Dump(paths)
+    } else if test {
+        Command::Test(paths)
+    } else {
+        Command::Run(paths)
+    })
 }
 
 /// Parse argv (without the program name).
@@ -721,12 +739,11 @@ fn discover_config() -> Result<String, String> {
     Err("usage: rxray run -c config.json (no config.json in the working directory)".to_string())
 }
 
-fn pick_config(paths: Vec<String>) -> Result<String, String> {
-    match paths.len() {
-        0 => discover_config(),
-        1 => Ok(paths.into_iter().next().unwrap()),
-        n => Err(format!("{n} config files given; rxray loads a single file")),
+fn pick_configs(paths: Vec<String>) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Ok(vec![discover_config()?]);
     }
+    Ok(paths)
 }
 
 /// 探测 `/dev/net/tun` 是否可用（不创建接口，只验证环境条件）。
@@ -2957,23 +2974,39 @@ infra/conf: empty selector list"
 }
 
 fn load_checked(path: &str) -> Result<Config, String> {
-    // 官方 `-test` 的错误链是：
-    // `main: failed to load config files: [<path>] > infra/conf: …`
-    let cfg = Config::load(path)
-        .map_err(|e| format!("main: failed to load config files: [{path}] > {e}"))?;
-    validate_config(&cfg).map_err(|e| {
-        // 官方把「创建 handler 期」的错误另起一条链，不带 load config 前缀。
-        if let Some(rest) = e.strip_prefix("CREATE_RAW:") {
-            rest.to_string()
-        } else if let Some(rest) = e.strip_prefix("CREATE_ANY:") {
-            // 只带 `main: failed to create server >` 前缀，不走 proxy/masque 那条。
-            format!("main: failed to create server > {rest}")
-        } else if let Some(rest) = e.strip_prefix("CREATE:") {
-            format!("main: failed to create server > proxy/masque: {rest}")
-        } else {
-            format!("main: failed to load config files: [{path}] > {e}")
+    load_checked_paths(std::slice::from_ref(&path.to_string()))
+}
+
+/// 官方 Build 期错误链包装：`main: failed to load config files: [<files>] > infra/conf: …`。
+fn wrap_validate_err(e: String, label: &str) -> String {
+    // 官方把「创建 handler 期」的错误另起一条链，不带 load config 前缀。
+    if let Some(rest) = e.strip_prefix("CREATE_RAW:") {
+        rest.to_string()
+    } else if let Some(rest) = e.strip_prefix("CREATE_ANY:") {
+        // 只带 `main: failed to create server >` 前缀，不走 proxy/masque 那条。
+        format!("main: failed to create server > {rest}")
+    } else if let Some(rest) = e.strip_prefix("CREATE:") {
+        format!("main: failed to create server > proxy/masque: {rest}")
+    } else {
+        format!("main: failed to load config files: [{label}] > {e}")
+    }
+}
+
+/// 单文件 / 多文件统一的加载入口（批次 312 起支持 `-c a.json -c b.json` 合并）。
+fn load_checked_paths(paths: &[String]) -> Result<Config, String> {
+    let label = paths.join(" ");
+    let cfg = if paths.len() <= 1 {
+        Config::load(&paths[0])
+    } else {
+        let (merged, logs) = crate::mergeconf::load_merged_logged(paths)?;
+        for line in &logs {
+            print_conf_info(line);
         }
-    })?;
+        let text = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
+        Config::load_text(text, &label)
+    }
+    .map_err(|e| format!("main: failed to load config files: [{label}] > {e}"))?;
+    validate_config(&cfg).map_err(|e| wrap_validate_err(e, &label))?;
     Ok(cfg)
 }
 
@@ -3037,8 +3070,26 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Command::Dump(paths) => {
+            // 官方 `executeRun` 先看 dump flag：只做文件解码 + `Config.Override` 合并，
+            // 不走 Build 期校验；失败把错误打到 stdout 并以 23 退出（批次 312）。
+            let paths = match pick_configs(paths) {
+                Ok(p) => p,
+                Err(e) => {
+                    println!("{e}");
+                    std::process::exit(23);
+                }
+            };
+            match crate::mergeconf::load_merged(&paths) {
+                Ok(v) => print!("{}", crate::mergeconf::dump_text(&v)),
+                Err(e) => {
+                    println!("{e}");
+                    std::process::exit(23);
+                }
+            }
+        }
         Command::Test(paths) => {
-            let path = match pick_config(paths) {
+            let paths = match pick_configs(paths) {
                 Ok(p) => p,
                 Err(e) => {
                     println!("Failed to start: {e}");
@@ -3046,8 +3097,10 @@ async fn main() {
                 }
             };
             println!("{}", version_statement());
-            print_serial_log(&path);
-            match load_checked(&path) {
+            for p in &paths {
+                print_serial_log(p);
+            }
+            match load_checked_paths(&paths) {
                 Ok(cfg) => {
                     set_log_level(log_level_from(
                         cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
@@ -3072,18 +3125,20 @@ async fn main() {
             }
         }
         Command::Run(paths) => {
-            let path = match pick_config(paths) {
+            let paths = match pick_configs(paths) {
                 Ok(p) => p,
                 Err(e) => {
                     println!("Failed to start: {e}");
                     std::process::exit(23);
                 }
             };
-            // 官方 `run` 在读取配置之前就打版本横幅与 `Reading config`（与 `-test` 同序），
-            // 所以配置期的失败（含 CREATE_ANY 类「依赖未解析」）也带着这两行（批次 295）。
+            // 官方 `run` 在读取配置之前就打版本横幅与每个文件的 `Reading config`（与 `-test` 同序），
+            // 所以配置期的失败（含 CREATE_ANY 类「依赖未解析」）也带着这些行（批次 295、312）。
             println!("{}", version_statement());
-            print_serial_log(&path);
-            let cfg = match load_checked(&path) {
+            for p in &paths {
+                print_serial_log(p);
+            }
+            let cfg = match load_checked_paths(&paths) {
                 Ok(c) => c,
                 Err(e) => {
                     flush_pending_warnings();
@@ -3108,7 +3163,11 @@ transport/internet: failed to listen on address: {addr} > {inner}"
             log_line(LogLevel::Debug, "app/log: Logger started");
             emit_inbound_debug(&cfg);
             log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
-            let raw_cfg = crate::configfmt::load_config_value(&path).ok();
+            let raw_cfg = if paths.len() <= 1 {
+                crate::configfmt::load_config_value(&paths[0]).ok()
+            } else {
+                crate::mergeconf::load_merged(&paths).ok()
+            };
             if let Err(e) = run(cfg, raw_cfg).await {
                 eprintln!("rxray: {e}");
                 std::process::exit(1);
