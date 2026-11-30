@@ -2081,6 +2081,8 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
                 _ => "",
             };
             if norm.is_empty() {
+                // 官方这条路径上 transport 弃用提示的可见性是竞态（录制样本里没有），
+                // 按回放样本不补（批次 328）。
                 return Some(format!(
                     "{head}infra/conf: REALITY only supports RAW, XHTTP and gRPC for now."
                 ));
