@@ -324,6 +324,22 @@ where
 }
 
 /// 宽松版 `u32`：非无符号整数一律丢成 `None`，由 `jsonspan` 报官方解码期文案。
+/// 保留「键存在但值为 null」：`Option<Value>` 会把 null 折成 None（批次 328）。
+fn de_present_value<'de, D>(d: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(serde_json::Value::deserialize(d)?))
+}
+
+/// `uint64` 字段收到 null 时按 0（Go 的 encoding/json 语义）。
+fn de_lenient_u64<'de, D>(d: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(d)?.unwrap_or_default())
+}
+
 fn de_lenient_u32<'de, D>(d: D) -> Result<Option<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1595,16 +1611,17 @@ pub struct RealitySettings {
     #[allow(dead_code)]
     pub fingerprint: Option<String>,
     // --- server side ---
-    /// 官方服务端 `dest` 在 26.11.9 已不参与 Build 校验，任意形态都放行（批次 244）。
-    #[serde(default, deserialize_with = "de_lenient_string")]
-    pub dest: Option<String>,
-    #[serde(rename = "serverNames", default)]
+    /// 官方 `dest` 是 `json.RawMessage`：数字 / 字符串 / `null` 都参与 target 推导，
+    /// 其余形态得到空串再报 `please fill in a valid value for "target"`（批次 328）。
+    #[serde(default, deserialize_with = "de_present_value")]
+    pub dest: Option<serde_json::Value>,
+    #[serde(rename = "serverNames", default, deserialize_with = "de_string_list")]
     pub server_names: Vec<String>,
     #[serde(rename = "privateKey")]
     pub private_key: Option<String>,
-    #[serde(rename = "shortIds", default)]
+    #[serde(rename = "shortIds", default, deserialize_with = "de_string_list")]
     pub short_ids: Vec<String>,
-    #[serde(rename = "maxTimeDiff", default)]
+    #[serde(rename = "maxTimeDiff", default, deserialize_with = "de_lenient_u64")]
     pub max_time_diff: u64,
     /// `xver` 官方是 `byte`；这里保留原始 JSON 值，尺寸错误交给校验阶段报官方文案。
     #[serde(default)]

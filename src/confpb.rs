@@ -3678,14 +3678,20 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
     if obj.get("show").and_then(|v| v.as_bool()).unwrap_or(false) {
         out.insert("show".into(), json!(true));
     }
-    let dest = obj.get("target").filter(|v| !v.is_null()).or(obj.get("dest").filter(|v| !v.is_null()));
+    // 官方：`if c.Target != nil { c.Dest = c.Target }`，然后 `if c.Dest != nil` 进服务端分支；
+    // `dest` 是 `json.RawMessage`，`null` 也能进（按 uint16 解成功得 0）。
+    let dest = obj.get("target").or(obj.get("dest"));
     match dest {
         Some(dest_value) => {
             // 服务端分支：dest 决定内容。
             let text = match dest_value {
-                Value::Number(n) => n.to_string(),
+                Value::Null => "0".to_string(),
+                Value::Number(n) => match n.as_u64() {
+                    Some(u) if u <= u16::MAX as u64 => u.to_string(),
+                    _ => String::new(),
+                },
                 Value::String(s) => s.clone(),
-                _ => return Err("realitySettings.dest 必须是数字或字符串".into()),
+                _ => String::new(),
             };
             let mut ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let mut dest_text = text.clone();

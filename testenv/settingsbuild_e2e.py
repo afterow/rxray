@@ -106,6 +106,17 @@ CASES = [
 ]
 
 
+# 期望 rxray 必须出现（或必须不出现，值为空串）的 warning 片段；官方侧因异步 logger 不可靠。
+WARN_EXPECT = {
+    "sb-host-header-warning": 'This feature "host" in "headers" is deprecated',
+    "sb-freedom-domainstrategy-warning": 'The "freedom.domainStrategy" setting is deprecated',
+    "sb-warn-before-outbound-error": "VMess (with no Forward Secrecy",
+    "sb-warn-before-inbound-error": "VMess (with no Forward Secrecy",
+    "sb-reality-non443-warning": "REALITY: Listening on non-443 ports",
+    "sb-reality-port443-no-warning": "",
+}
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="sb-e2e-")
     for name, cfg in CASES:
@@ -114,13 +125,23 @@ def main():
             json.dump(cfg, f)
         rx = run(BIN, ["run", "-test", "-c", path])
         off = run(OFFICIAL, ["run", "-test", "-c", path])
-        # vmess 用户解析失败：官方的弃用提示走异步 logger，失败退出时可见性是竞态，
-        # 该用例忽略 warning 行（KNOWN-DIFF #19 同类）。
-        if name in ("sb-vmess-id-null", "sb-ws-failpath-warning-race", "sb-vless-no-tls-grpc-warning-race"):
+        # 官方 warning 走异步 logger：失败退出、甚至成功路径（未 flush 前 os.Exit）都可能丢行，
+        # 所以文案本身不比，改为「剥掉 warning 后比其余行 + 断言 rxray 里出现期望片段」。
+        stripped = name in ("sb-vmess-id-null", "sb-ws-failpath-warning-race",
+                            "sb-vless-no-tls-grpc-warning-race", "sb-reality-ws-restricted-warning-race",
+                            "sb-reality-ws-limited") or name in WARN_EXPECT
+        raw_all = rx[1] + rx[2]
+        if stripped:
             strip = lambda t: "\n".join(l for l in t.splitlines() if "[Warning]" not in l)
             rx = (rx[0], strip(rx[1]), strip(rx[2]))
             off = (off[0], strip(off[1]), strip(off[2]))
         same = (rx[0] == off[0] and rx[1] == off[1] and rx[2] == off[2])
+        if stripped and name in WARN_EXPECT:
+            want = WARN_EXPECT[name]
+            if want:
+                same = same and want in raw_all
+            else:
+                same = same and "REALITY: Listening on non-443 ports" not in raw_all
         check(f"[{name}]", same,
               f"rc={rx[0]}/{off[0]}\n rx={rx[1][-300:]!r}\noff={off[1][-300:]!r}")
     print(f"\nRESULT ok={ok} fail={fail}")
@@ -241,6 +262,43 @@ CASES += [
     ("sb-vless-no-tls-grpc-warning-race",
      '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"tag":"d","protocol":"vless","settings":{%s},'
      '"streamSettings":{"network":"grpc","grpcSettings":{"serviceName":"g"}}}]}' % _U),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
+# 批次 328：inbound REALITY 端口告警、dest 的 RawMessage 语义、serverNames/shortIds 元素 null
+_R = ('"security":"reality","realitySettings":{"serverNames":["a.com"],'
+      '"privateKey":"4HRna0q9AJHM7ixUtTSyXjKOitt6f_RNitb5hA5KIk8","shortIds":["ab"],"dest":"a.com:443"}')
+CASES += [
+    ("sb-reality-non443-warning",
+     '{"inbounds":[{"tag":"in","port":1234,"protocol":"vless","settings":{"decryption":"none","clients":[]},'
+     '"streamSettings":{"network":"tcp",%s}}],"outbounds":[{"protocol":"freedom"}]}' % _R),
+    ("sb-reality-port443-no-warning",
+     '{"inbounds":[{"tag":"in","port":443,"protocol":"vless","settings":{"decryption":"none","clients":[]},'
+     '"streamSettings":{"network":"tcp",%s}}],"outbounds":[{"protocol":"freedom"}]}' % _R),
+    ("sb-reality-dest-null",
+     '{"inbounds":[{"tag":"in","port":443,"protocol":"vless","settings":{"decryption":"none","clients":[]},'
+     '"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverNames":["a.com"],'
+     '"privateKey":"4HRna0q9AJHM7ixUtTSyXjKOitt6f_RNitb5hA5KIk8","shortIds":["ab"],"dest":null}}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-reality-dest-bool",
+     '{"inbounds":[{"tag":"in","port":443,"protocol":"vless","settings":{"decryption":"none","clients":[]},'
+     '"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverNames":["a.com"],'
+     '"privateKey":"4HRna0q9AJHM7ixUtTSyXjKOitt6f_RNitb5hA5KIk8","shortIds":["ab"],"dest":true}}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-reality-servernames-null-element",
+     '{"inbounds":[{"tag":"in","port":443,"protocol":"vless","settings":{"decryption":"none","clients":[]},'
+     '"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverNames":[null,"a.com"],'
+     '"privateKey":"4HRna0q9AJHM7ixUtTSyXjKOitt6f_RNitb5hA5KIk8","shortIds":[null],"dest":"a.com:443"}}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-reality-maxtimediff-null",
+     '{"inbounds":[{"tag":"in","port":443,"protocol":"vless","settings":{"decryption":"none","clients":[]},'
+     '"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverNames":["a.com"],'
+     '"privateKey":"4HRna0q9AJHM7ixUtTSyXjKOitt6f_RNitb5hA5KIk8","shortIds":["ab"],"dest":"a.com:443","maxTimeDiff":null}}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    # 官方 ws 弃用提示在失败路径上是竞态（同 KNOWN-DIFF #20）
+    ("sb-reality-ws-restricted-warning-race",
+     '{"inbounds":[{"tag":"in","port":443,"protocol":"trojan","settings":{"clients":[{"password":"p"}]},'
+     '"streamSettings":{"network":"ws","wsSettings":{"path":"/p"},%s}}],"outbounds":[{"protocol":"freedom"}]}' % _R),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 

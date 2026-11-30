@@ -438,6 +438,18 @@ fn warn_freedom_strategy(o: &config::Outbound) {
     }
 }
 
+/// 官方 `InboundDetourConfig.Build`：stream 建好后，REALITY 且端口不是唯一 443 时告警。
+fn warn_reality_port(i: &config::Inbound) {
+    let Some(ss) = i.stream_settings.as_ref() else {
+        return;
+    };
+    let sec = ss.security.as_deref().unwrap_or("").to_ascii_lowercase();
+    if sec != "reality" || i.port == Some(443) {
+        return;
+    }
+    warn_pending("infra/conf: REALITY: Listening on non-443 ports will increase the likelihood of your server's IP being blocked by the GFW".to_string());
+}
+
 fn warn_transport(ss: Option<&config::StreamSettings>) {
     let Some(ss) = ss else {
         return;
@@ -1202,6 +1214,20 @@ finalmask {} is not implemented (rxray supports: {})",
 /// 配置声称加了伪装/分流，实际以裸协议上线。
 /// `RealitySettings` 没有实现 `Serialize`（只用于反序列化），这里按官方 JSON 字段名
 /// 重新拼一份，供 `confpb::build_reality_config` 做同一套校验。
+/// 官方 `REALITYConfig.Build` 的 target 推导：先按 uint16 解（`null` 解成功得 0），
+/// 再按字符串解，失败则空串（批次 328）。
+fn reality_dest_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "0".to_string(),
+        serde_json::Value::Number(n) => match n.as_u64() {
+            Some(u) if u <= u16::MAX as u64 => u.to_string(),
+            _ => String::new(),
+        },
+        serde_json::Value::String(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
 fn reality_settings_json(rs: &config::RealitySettings) -> serde_json::Value {
     fn put(m: &mut serde_json::Map<String, serde_json::Value>, k: &str, v: &Option<String>) {
         if let Some(v) = v.as_ref() {
@@ -1216,7 +1242,9 @@ fn reality_settings_json(rs: &config::RealitySettings) -> serde_json::Value {
     put(&mut m, "spiderX", &rs.spider_x);
     put(&mut m, "mldsa65Verify", &rs.mldsa65_verify);
     put(&mut m, "fingerprint", &rs.fingerprint);
-    put(&mut m, "dest", &rs.dest);
+    if let Some(v) = rs.dest.as_ref() {
+        m.insert("dest".into(), v.clone());
+    }
     put(&mut m, "privateKey", &rs.private_key);
     if !rs.server_names.is_empty() {
         m.insert("serverNames".into(), serde_json::json!(rs.server_names));
@@ -2851,6 +2879,7 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
         // 官方 warning 走异步 buffered logger，`-test` 失败会 `os.Exit(23)` 丢掉未 flush 的
         // 尾部日志；所以 warning 必须等该实体全部校验通过后才入队。
         warn_transport(i.stream_settings.as_ref());
+        warn_reality_port(i);
         warn_protocol(&i.protocol);
         tags.push(tag);
     }
@@ -5396,7 +5425,9 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sy
                 .collect(),
             server_names: rs.map(|r| r.server_names.clone()).unwrap_or_default(),
             dest: rs
-                .and_then(|r| r.dest.clone())
+                .and_then(|r| r.dest.as_ref())
+                .map(reality_dest_text)
+                .filter(|s| !s.is_empty())
                 .or_else(|| inbound.settings.as_ref().and_then(|s| s.dest.clone()))
                 .unwrap_or_else(|| "127.0.0.1:1".to_string()),
             max_time_diff_secs: rs.map(|r| r.max_time_diff).unwrap_or(0),
@@ -6139,7 +6170,9 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
     };
 
     let dest = rs
-        .and_then(|r| r.dest.clone())
+        .and_then(|r| r.dest.as_ref())
+        .map(reality_dest_text)
+        .filter(|s| !s.is_empty())
         .or_else(|| inbound.settings.as_ref().and_then(|s| s.dest.clone()))
         .unwrap_or_else(|| "127.0.0.1:1".to_string());
 
