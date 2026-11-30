@@ -2931,6 +2931,16 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
                 if let Some(msg) = proto_settings_error(raw, &f.value, &proto, &tag) {
                     return Some(msg);
                 }
+                if proto == "blackhole" {
+                    if let Some(msg) = blackhole_settings_error(raw, &f.value, &tag) {
+                        return Some(msg);
+                    }
+                }
+                if proto == "freedom" {
+                    if let Some(msg) = freedom_settings_error(raw, &f.value, &tag) {
+                        return Some(msg);
+                    }
+                }
             }
         }
         if let Some(go) = outbound_settings_type(&proto) {
@@ -2948,6 +2958,250 @@ json: cannot unmarshal {} into Go value of type {go}",
         }
     }
     None
+}
+
+/// blackhole outbound settings：官方 `BlackholeConfig{Response *ResponseConfig}`，
+/// `response.type` / `response.customResponseData` 为 string（批次 334）。
+fn blackhole_settings_error(raw: &str, settings: &Node, tag: &str) -> Option<String> {
+    let load = |inner: &str| {
+        format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol blackhole > {inner}"
+        )
+    };
+    let Kind::Object(sf) = &settings.kind else {
+        return None;
+    };
+    let Some(f) = sf.iter().find(|f| f.key == "response") else {
+        return None;
+    };
+    if is_null(&f.value) {
+        return None;
+    }
+    let Kind::Object(rf) = &f.value.kind else {
+        return Some(load(&format!(
+            "json: cannot unmarshal {} into Go struct field BlackholeConfig.response of type conf.ResponseConfig",
+            kind_name(&f.value.kind)
+        )));
+    };
+    for g in rf {
+        if !matches!(g.key.as_str(), "type" | "customResponseData") || is_null(&g.value) {
+            continue;
+        }
+        if !matches!(g.value.kind, Kind::Leaf("string")) {
+            return Some(load(&format!(
+                "json: cannot unmarshal {} into Go struct field BlackholeConfig.response.{} of type string",
+                go_kind_text(raw, &g.value, "string"),
+                g.key
+            )));
+        }
+    }
+    None
+}
+
+/// freedom outbound settings：官方 `infra/conf/freedom.go` 先把 `settings` 二次
+/// 反序列化成 `FreedomConfig`（解码期错），再 `Build()` 做语义校验（批次 334）。
+fn freedom_settings_error(raw: &str, settings: &Node, tag: &str) -> Option<String> {
+    let load = |inner: &str| {
+        format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol freedom > {inner}"
+        )
+    };
+    let range_err =
+        "infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer.";
+    let Kind::Object(sf) = &settings.kind else {
+        return None;
+    };
+    // 单个字段的 string / uint32 / Int32Range 检查
+    let scalar = |f: &Field, path: &str, ty: &str| -> Option<String> {
+        if is_null(&f.value) {
+            return None;
+        }
+        match ty {
+            "range" => {
+                if range_ok(raw, &f.value) {
+                    None
+                } else {
+                    Some(load(range_err))
+                }
+            }
+            _ => {
+                let ok = if ty == "string" {
+                    matches!(f.value.kind, Kind::Leaf("string"))
+                } else {
+                    kind_matches(raw, &f.value, ty)
+                };
+                if ok {
+                    None
+                } else {
+                    Some(load(&format!(
+                        "json: cannot unmarshal {} into Go struct field FreedomConfig.{path} of type {ty}",
+                        go_kind_text(raw, &f.value, ty)
+                    )))
+                }
+            }
+        }
+    };
+    // StringList / NetworkList：字符串、字符串数组，否则 `unknown format of a string list`
+    let list_ok = |n: &Node| match &n.kind {
+        Kind::Leaf("string") => true,
+        Kind::Array(items) => items
+            .iter()
+            .all(|i| is_null(i) || matches!(i.kind, Kind::Leaf("string"))),
+        _ => false,
+    };
+    let list_err = |n: &Node| load(&format!("infra/conf: unknown format of a string list: {}", &raw[n.start..n.end]));
+    // PortList：数字（整数）或字符串；数组/布尔/对象/浮点按元素报 uint32 解码错
+    let port_check = |n: &Node| -> Option<String> {
+        if is_null(n) {
+            return None;
+        }
+        match &n.kind {
+            Kind::Leaf("number") => {
+                if is_int_text(&raw[n.start..n.end]) {
+                    None
+                } else {
+                    Some(load(&format!(
+                        "infra/conf: invalid port: {} > json: cannot unmarshal number {} into Go value of type uint32",
+                        &raw[n.start..n.end],
+                        &raw[n.start..n.end]
+                    )))
+                }
+            }
+            Kind::Leaf("string") => None,
+            _ => Some(load(&format!(
+                "infra/conf: invalid port: {} > json: cannot unmarshal {} into Go value of type uint32",
+                &raw[n.start..n.end],
+                kind_name(&n.kind)
+            ))),
+        }
+    };
+    for f in sf {
+        match f.key.as_str() {
+            "domainStrategy" | "targetStrategy" | "redirect" => {
+                if let Some(e) = scalar(f, &f.key, "string") {
+                    return Some(e);
+                }
+            }
+            "userLevel" | "proxyProtocol" => {
+                if let Some(e) = scalar(f, &f.key, "uint32") {
+                    return Some(e);
+                }
+            }
+            "fragment" => {
+                if is_null(&f.value) {
+                    continue;
+                }
+                let Kind::Object(ff) = &f.value.kind else {
+                    return Some(load(&format!(
+                        "json: cannot unmarshal {} into Go struct field FreedomConfig.fragment of type conf.Fragment",
+                        kind_name(&f.value.kind)
+                    )));
+                };
+                for g in ff {
+                    let ty = match g.key.as_str() {
+                        "packets" => "string",
+                        "length" | "interval" | "maxSplit" => "range",
+                        _ => continue,
+                    };
+                    if let Some(e) = scalar(g, &format!("fragment.{}", g.key), ty) {
+                        return Some(e);
+                    }
+                }
+            }
+            "noises" => {
+                if is_null(&f.value) {
+                    continue;
+                }
+                let Kind::Array(items) = &f.value.kind else {
+                    return Some(load(&format!(
+                        "json: cannot unmarshal {} into Go struct field FreedomConfig.noises of type []*conf.Noise",
+                        kind_name(&f.value.kind)
+                    )));
+                };
+                for (i, it) in items.iter().enumerate() {
+                    let Kind::Object(ef) = &it.kind else { continue };
+                    for g in ef {
+                        let (ty, p) = match g.key.as_str() {
+                            "type" => ("string", format!("noises.{i}.type")),
+                            "packet" => ("string", format!("noises.{i}.packet")),
+                            "applyTo" => ("string", format!("noises.{i}.applyTo")),
+                            "delay" => ("range", format!("noises.{i}.delay")),
+                            _ => continue,
+                        };
+                        if let Some(e) = scalar(g, &p, ty) {
+                            return Some(e);
+                        }
+                    }
+                }
+            }
+            "finalRules" => {
+                if is_null(&f.value) {
+                    continue;
+                }
+                let Kind::Array(items) = &f.value.kind else {
+                    return Some(load(&format!(
+                        "json: cannot unmarshal {} into Go struct field FreedomConfig.finalRules of type []*conf.FreedomFinalRuleConfig",
+                        kind_name(&f.value.kind)
+                    )));
+                };
+                for (i, it) in items.iter().enumerate() {
+                    let Kind::Object(ef) = &it.kind else { continue };
+                    for g in ef {
+                        let path = format!("finalRules.{i}.{}", g.key);
+                        match g.key.as_str() {
+                            "action" | "logLevel" => {
+                                if let Some(e) = scalar(g, &path, "string") {
+                                    return Some(e);
+                                }
+                            }
+                            "delay" | "blockDelay" => {
+                                if let Some(e) = scalar(g, &path, "range") {
+                                    return Some(e);
+                                }
+                            }
+                            "network" | "ip" => {
+                                if is_null(&g.value) {
+                                    continue;
+                                }
+                                if !list_ok(&g.value) {
+                                    return Some(list_err(&g.value));
+                                }
+                            }
+                            "port" => {
+                                if let Some(e) = port_check(&g.value) {
+                                    return Some(e);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "ipsBlocked" => {
+                if is_null(&f.value) {
+                    continue;
+                }
+                if !list_ok(&f.value) {
+                    return Some(list_err(&f.value));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `Int32Range` / `Int32Range` 字符串形式是否合法（官方 `ParseRangeString`）。
+fn range_ok(raw: &str, n: &Node) -> bool {
+    match &n.kind {
+        Kind::Leaf("number") => is_int_text(&raw[n.start..n.end]),
+        Kind::Leaf("string") => {
+            crate::config::parse_range_string(&raw[n.start..n.end].trim_matches('"')).is_some()
+        }
+        _ => false,
+    }
 }
 
 /// vmess/vless（`vnext`）与 shadowsocks/trojan（`servers`）的 outbound settings：
@@ -5251,6 +5505,73 @@ mod batch322_tests {
             r#"{{"outbounds":[{{"protocol":"vmess","settings":{{"vnext":[{{"address":"1.2.3.4","port":443,"users":[{{"id":"{u}","alterId":"zz"}}]}}]}}}}]}}"#
         ))
         .is_none());
+    }
+
+    #[test]
+    fn freedom_and_blackhole_settings_match_official() {
+        let load = "infra/conf: failed to build outbound config with tag out > \
+infra/conf: failed to load outbound detour config for protocol freedom > ";
+        assert_eq!(
+            outbound_settings_error(
+                r#"{"outbounds":[{"tag":"out","protocol":"freedom","settings":{"domainStrategy":1}}]}"#
+            )
+            .unwrap(),
+            format!("{load}json: cannot unmarshal number into Go struct field FreedomConfig.domainStrategy of type string")
+        );
+        assert_eq!(
+            outbound_settings_error(
+                r#"{"outbounds":[{"tag":"out","protocol":"freedom","settings":{"userLevel":1.5}}]}"#
+            )
+            .unwrap(),
+            format!("{load}json: cannot unmarshal number 1.5 into Go struct field FreedomConfig.userLevel of type uint32")
+        );
+        // fragment / noises 走同一套二次反序列化错
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"tag":"out","protocol":"freedom","settings":{"fragment":{"packets":1}}}]}"#
+        )
+        .unwrap()
+        .ends_with("FreedomConfig.fragment.packets of type string"));
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"tag":"out","protocol":"freedom","settings":{"noises":[{"type":1}]}}]}"#
+        )
+        .unwrap()
+        .ends_with("FreedomConfig.noises.0.type of type string"));
+        // finalRules：action/logLevel 是 string，network/ip 是 StringList，port 是 PortList
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"tag":"out","protocol":"freedom","settings":{"finalRules":[{"action":1}]}}]}"#
+        )
+        .unwrap()
+        .ends_with("FreedomConfig.finalRules.0.action of type string"));
+        assert_eq!(
+            outbound_settings_error(
+                r#"{"outbounds":[{"tag":"out","protocol":"freedom","settings":{"finalRules":[{"network":1}]}}]}"#
+            )
+            .unwrap(),
+            format!("{load}infra/conf: unknown format of a string list: 1")
+        );
+        assert_eq!(
+            outbound_settings_error(
+                r#"{"outbounds":[{"tag":"out","protocol":"freedom","settings":{"finalRules":[{"port":true}]}}]}"#
+            )
+            .unwrap(),
+            format!("{load}infra/conf: invalid port: true > json: cannot unmarshal bool into Go value of type uint32")
+        );
+        // 合法配置不报错（含 70000 数字端口：官方按 uint32 放行）
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"tag":"out","protocol":"freedom","settings":{"domainStrategy":"AsIs","userLevel":0,"proxyProtocol":1,"fragment":{"packets":"tlshello","length":"10-20","interval":"5-10"},"noises":[{"type":"rand","packet":"10-20","delay":"1-2"}],"finalRules":[{"action":"allow","network":"tcp","port":70000}]}}]}"#
+        )
+        .is_none());
+        // blackhole：response.type / customResponseData 为 string
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"tag":"out","protocol":"blackhole","settings":{"response":{"type":1}}}]}"#
+        )
+        .unwrap()
+        .ends_with("BlackholeConfig.response.type of type string"));
+        assert!(outbound_settings_error(
+            r#"{"outbounds":[{"tag":"out","protocol":"blackhole","settings":{"response":1}}]}"#
+        )
+        .unwrap()
+        .ends_with("BlackholeConfig.response of type conf.ResponseConfig"));
     }
 
     #[test]

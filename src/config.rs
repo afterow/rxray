@@ -953,7 +953,8 @@ impl NetworkSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum PortSpec {
-    One(u16),
+    /// 官方 `PortList` 的数字形式走 `uint32`（70000 也放行，截断为 Port）
+    One(u32),
     Text(String),
 }
 

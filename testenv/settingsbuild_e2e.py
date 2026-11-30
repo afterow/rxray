@@ -130,7 +130,8 @@ def main():
         stripped = name in ("sb-vmess-id-null", "sb-ws-failpath-warning-race",
                             "sb-vless-no-tls-grpc-warning-race", "sb-reality-ws-restricted-warning-race",
                             "sb-reality-ws-limited",
-                            "sb-out-vmess-port-null", "sb-out-vmess-alterid-any") or name in WARN_EXPECT
+                            "sb-out-vmess-port-null", "sb-out-vmess-alterid-any",
+                            "sb-out-freedom-ok") or name in WARN_EXPECT
         raw_all = rx[1] + rx[2]
         if stripped:
             strip = lambda t: "\n".join(l for l in t.splitlines() if "[Warning]" not in l)
@@ -430,6 +431,26 @@ CASES += [
                                                               "password": 1}]})),
     ("sb-out-ss-address-missing", ob("shadowsocks", {"servers": [{"port": 8388,
                                                                   "method": "aes-128-gcm", "password": "p"}]})),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
+# 批次 334：freedom / blackhole outbound settings（FreedomConfig 二次反序列化）
+CASES += [
+    ("sb-out-freedom-domainstrategy-num", ob("freedom", {"domainStrategy": 1})),
+    ("sb-out-freedom-userlevel-float", ob("freedom", {"userLevel": 1.5})),
+    ("sb-out-freedom-proxyprotocol-str", ob("freedom", {"proxyProtocol": "zz"})),
+    ("sb-out-freedom-fragment-packets-num", ob("freedom", {"fragment": {"packets": 1,
+                                                                        "length": "10-20"}})),
+    ("sb-out-freedom-noises-type-num", ob("freedom", {"noises": [{"type": 1, "packet": "1"}]})),
+    ("sb-out-freedom-finalrule-action-num", ob("freedom", {"finalRules": [{"action": 1}]})),
+    ("sb-out-freedom-finalrule-network-num", ob("freedom", {"finalRules": [{"network": 1}]})),
+    ("sb-out-freedom-finalrule-port-bool", ob("freedom", {"finalRules": [{"port": True}]})),
+    ("sb-out-freedom-ok", ob("freedom", {"domainStrategy": "AsIs", "redirect": "127.0.0.1:80",
+                                         "userLevel": 0, "proxyProtocol": 1,
+                                         "fragment": {"packets": "tlshello", "length": "10-20",
+                                                      "interval": "5-10"}})),
+    ("sb-out-blackhole-response-type-num", ob("blackhole", {"response": {"type": 1}})),
+    ("sb-out-blackhole-response-not-object", ob("blackhole", {"response": 1})),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
