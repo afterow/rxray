@@ -2854,6 +2854,26 @@ pub fn dns_build_error(raw: &str) -> Option<String> {
         let Kind::Object(fields) = &item.kind else {
             continue;
         };
+        // 批次 329：expectedIPs/unexpectedIPs 的元素 null 或空串 → geodata 报错。
+        for f in fields
+            .iter()
+            .filter(|f| matches!(f.key.as_str(), "expectedIPs" | "unexpectedIPs"))
+        {
+            let empty = match &f.value.kind {
+                Kind::Array(items) => items.iter().any(|x| {
+                    is_null(x) || node_str(raw, x).map(|v| v.is_empty()).unwrap_or(false)
+                }),
+                _ => false,
+            };
+            if empty {
+                return Some(
+                    "infra/conf: failed to build DNS configuration > \
+infra/conf: failed to build nameserver > common/geodata: illegal ip rule:  > \
+common/geodata: unsupported address family"
+                        .to_string(),
+                );
+            }
+        }
         let Some(f) = fields.iter().find(|f| f.key == "clientIP") else {
             continue;
         };
@@ -2930,7 +2950,10 @@ RouterRule.{} of type string",
                 ));
             }
         }
-        if let Some(f) = fields.iter().find(|f| f.key == "port") {
+        for port_key in ["port", "sourcePort"] {
+        let Some(f) = fields.iter().find(|f| f.key == port_key) else {
+            continue;
+        };
             let msg = match &f.value.kind {
                 Kind::Leaf("null") => None,
                 Kind::Leaf("string") => {
@@ -2971,6 +2994,24 @@ infra/conf: invalid field rule > infra/conf: unknown format of a string list: {}
                         &raw[f.value.start..f.value.end]
                     ));
                 }
+            }
+        }
+        // 批次 329：`ip` / `source` 走 geodata 解析，空规则报 unsupported address family。
+        for f in fields.iter().filter(|f| matches!(f.key.as_str(), "ip" | "source")) {
+            let empty = match &f.value.kind {
+                Kind::Leaf("string") => node_str(raw, &f.value).map(|v| v.is_empty()).unwrap_or(false),
+                Kind::Array(items) => items.iter().any(|x| {
+                    is_null(x) || node_str(raw, x).map(|v| v.is_empty()).unwrap_or(false)
+                }),
+                _ => false,
+            };
+            if empty {
+                return Some(
+                    "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > common/geodata: illegal ip rule:  > \
+common/geodata: unsupported address family"
+                        .to_string(),
+                );
             }
         }
     }
