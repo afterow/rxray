@@ -17,6 +17,7 @@
   H `[mc-test-log]`          `-test` 的 `infra/conf: [file] appended/prepend` 行与官方一致
   I `[mc-dump-error]`        缺文件时两边都 exit 23 且报 `failed to read config`
   J `[mc-dump-schema]`       `-dump` 的零值字段补全与官方逐字节一致（convert_pb 全量）
+  K `[mc-dump-hysteria]`     `streamSettings.hysteriaSettings`（含 `masquerade`）的零值补全与官方逐字节一致
 
 端口：socks 39080、http 39081、TCP echo 39082。
 """
@@ -331,6 +332,34 @@ def main():
         return not bad, f"diff={bad}"
 
     case("[mc-dump-schema] 零值字段补全后 dump 与官方逐字节一致", dump_schema)
+
+    def dump_hysteria():
+        cfgs = [
+            {"outbounds": [{"tag": "d", "protocol": "freedom",
+                            "streamSettings": {"hysteriaSettings": {}}}]},
+            {"inbounds": [{"tag": "hys", "protocol": "hysteria", "port": 443,
+                           "streamSettings": {"network": "hysteria",
+                                              "hysteriaSettings": {"version": 2}}}],
+             "outbounds": [{"tag": "d", "protocol": "freedom",
+                            "streamSettings": {"network": "hysteria",
+                                               "hysteriaSettings": {
+                                                   "version": 2, "auth": "k", "udpIdleTimeout": 30,
+                                                   "masquerade": {"type": "proxy", "dir": "/d",
+                                                                  "rewriteHost": True, "headers": {"b": "2", "a": "1"},
+                                                                  "statusCode": 404}}}}]},
+        ]
+        bad = []
+        for i, cfg in enumerate(cfgs):
+            path = os.path.join(tmp, f"hy{i}.json")
+            with open(path, "w") as f:
+                json.dump(cfg, f)
+            rx = run_cli(BIN, ["run", "-c", path, "-dump"])
+            off = run_cli(OFFICIAL, ["run", "-c", path, "-dump"])
+            if rx.returncode != 0 or off.returncode != 0 or rx.stdout != off.stdout:
+                bad.append(i)
+        return not bad, f"diff={bad}"
+
+    case("[mc-dump-hysteria] hysteriaSettings/masquerade 零值补全与官方一致", dump_hysteria)
 
     def test_log():
         rx = run_cli(BIN, ["run", "-c", a_path, "-c", b_path, "-test"])
