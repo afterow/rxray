@@ -218,11 +218,26 @@ fn sort_for_dump(v: &Value, raw: bool) -> Value {
 /// 官方 `conf.LogConfig` 的反射输出：`access`/`error`/`maskAddress` 是空串就跳过，
 /// `dnsLog` 是 bool（false 也输出），`loglevel` 输入按 `json:"logLevel"` 规范化。
 fn normalize_log(v: &Value) -> Value {
+    // `LogConfig` 的键序是字母序：access / dnsLog / error / logLevel / maskAddress
     let mut out = Map::new();
+    for key in ["access"] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            if !s.is_empty() {
+                out.insert(key.to_string(), Value::String(s.to_string()));
+            }
+        }
+    }
     out.insert(
         "dnsLog".to_string(),
         v.get("dnsLog").cloned().unwrap_or(Value::Bool(false)),
     );
+    for key in ["error"] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            if !s.is_empty() {
+                out.insert(key.to_string(), Value::String(s.to_string()));
+            }
+        }
+    }
     let lvl = v
         .get("logLevel")
         .or_else(|| v.get("loglevel"))
@@ -231,7 +246,7 @@ fn normalize_log(v: &Value) -> Value {
     if !lvl.is_empty() {
         out.insert("logLevel".to_string(), Value::String(lvl.to_string()));
     }
-    for key in ["access", "error", "maskAddress"] {
+    for key in ["maskAddress"] {
         if let Some(s) = v.get(key).and_then(Value::as_str) {
             if !s.is_empty() {
                 out.insert(key.to_string(), Value::String(s.to_string()));
@@ -244,6 +259,9 @@ fn normalize_log(v: &Value) -> Value {
 /// 官方 `reflect.MarshalToJson` 的输出形态：4 空格缩进、map 键按字母序、末尾换行、
 /// 不转义 HTML。零值字段的补全不在本批范围内（见 KNOWN-DIFF）。
 pub fn dump_text(v: &Value) -> String {
+    // 先按官方反射序列化规则补全零值字段 / 丢未知键，再做键序与 log 规范化。
+    let normalized = crate::dumpnorm::normalize(v);
+    let v = &normalized;
     // 顶层键按字母序；log 走官方 `LogConfig` 的规范化；其余按 struct→map 的排序规则递归。
     let sorted = match v {
         Value::Object(m) => {
@@ -253,7 +271,6 @@ pub fn dump_text(v: &Value) -> String {
             for k in keys {
                 let val = match k.as_str() {
                     "log" => normalize_log(&m[k]),
-                    "transport" => m[k].clone(),
                     _ => sort_for_dump(&m[k], false),
                 };
                 out.insert(k.clone(), val);
@@ -389,15 +406,18 @@ mod tests {
     #[test]
     fn dump_sorts_struct_layers_but_keeps_raw_subtrees() {
         // struct → map 的层（顶层、inbounds 元素、嵌套 struct）按字母序；RawMessage 子树保序。
-        let v = json!({"b": 1, "a": {"z": [1, {"k2": 2, "k1": 1}]}});
+        let v = json!({"routing": {"script": "x", "rules": [{"type": "field", "a": 1}]}, "log": {"loglevel": "warning"}});
         let text = dump_text(&v);
-        assert!(text.contains("\"k1\": 1,\n                \"k2\": 2"), "{text}");
-        assert!(text.starts_with("{\n    \"a\""), "{text}");
+        assert!(text.starts_with("{\n    \"log\""), "{text}");
+        // rules 元素是 RawMessage：键序原样（type 在 a 前）
+        let ti = text.find("\"type\"").unwrap();
+        let ai = text.find("\"a\"").unwrap();
+        assert!(ti < ai, "{text}");
 
-        let raw = json!({"inbounds": [{"protocol": "socks", "tag": "t", "settings": {"z": 1, "a": 2}}]});
+        let raw = json!({"inbounds": [{"protocol": "socks", "tag": "t", "port": 1234, "settings": {"z": 1, "a": 2}}]});
         let text = dump_text(&raw);
-        // 元素键排序（protocol < settings < tag），settings 内部原样保序
-        assert!(text.contains("\"protocol\": \"socks\",\n            \"settings\""), "{text}");
+        // 元素键排序（port < protocol < settings < tag），settings 内部原样保序
+        assert!(text.contains("\"port\": 1234,\n            \"protocol\": \"socks\""), "{text}");
         assert!(text.contains("\"z\": 1,\n                \"a\": 2"), "{text}");
     }
 

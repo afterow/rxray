@@ -1,0 +1,1007 @@
+//! `-dump` 的 schema 规范化（批次 313）。
+//!
+//! 官方 `-dump` 走 `common/reflect.MarshalToJson`：把 `conf.Config` 反射成
+//! `map[string]interface{}` 再序列化。反射规则（`marshal.go`）：
+//!
+//! - struct → map，键按字母序输出；
+//! - 空 string / nil 指针 / nil slice 跳过（`isNullValue`），`omitempty` 且零值跳过；
+//! - bool / 整数 / 浮点 / struct 值**总是输出**（零值也输出）；
+//! - `json.RawMessage` 原样；
+//! - `Int32Range`：`Left==Right` 输出数字，否则输出 `"a-b"`；
+//! - `PortList`：单区间同端口输出数字，否则输出 `"a-b,c"`；
+//! - `*Address` / `Address`：输出字符串。
+//!
+//! 这里为常用的 section/传输段建了字段表（名字 + 类型），按上表过滤未知键、补零值、
+//! 做类型规范化。未建表的段（tlsSettings / wsSettings / … ）保持输入原样。
+
+use serde_json::{Map, Value};
+
+pub struct Field {
+    pub name: &'static str,
+    pub kind: Kind,
+}
+
+pub enum Kind {
+    /// string：空串按 nil 跳过
+    Str,
+    /// bool：零值也输出
+    Bool,
+    /// 整数：零值也输出
+    Int,
+    /// `Int32Range`
+    Range,
+    /// `PortList`
+    Port,
+    /// `*Address`（输出字符串）
+    Addr,
+    /// `json.RawMessage` / `map` / `interface{}`：原样
+    Raw,
+    /// `[]string`：nil 跳过，空数组输出 `[]`
+    StrList,
+    /// `StringList`：接受 `"a,b"` 字符串或数组，统一输出数组
+    StrListFlex,
+    /// `*string`：指针非 nil 即输出（空串也输出）
+    StrPtr,
+    /// `duration.Duration`：`"10s"` / 数字 → 纳秒整数
+    Duration,
+    /// `*struct`：nil 跳过
+    ObjRef(&'static [Field]),
+    /// struct 值：总是输出（递归）
+    ObjVal(&'static [Field]),
+    /// `[]*struct`
+    ObjList(&'static [Field]),
+}
+
+fn find<'a>(obj: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+    if let Some(v) = obj.get(name) {
+        return if v.is_null() { None } else { Some(v) };
+    }
+    // Go `encoding/json` 对字段名大小写不敏感（`loglevel` 命中 `logLevel`）
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_null())
+}
+
+fn parse_int(s: &str) -> Option<i64> {
+    s.trim().parse::<i64>().ok()
+}
+
+/// `Int32Range` 的输出形态：相等输出数字，否则 `"a-b"`（倒序会被摆正）。
+fn norm_range(v: &Value) -> Value {
+    if let Some(n) = v.as_i64() {
+        return Value::from(n);
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if t.is_empty() {
+            return Value::from(0);
+        }
+        if let Some(n) = parse_int(t) {
+            return Value::from(n);
+        }
+        if let Some((a, b)) = t.split_once('-') {
+            // 负数的 split 会切错，退化为「原样字符串」
+            if let (Some(x), Some(y)) = (parse_int(a), parse_int(b)) {
+                let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
+                if lo == hi {
+                    return Value::from(lo);
+                }
+                return Value::String(format!("{lo}-{hi}"));
+            }
+        }
+    }
+    v.clone()
+}
+
+/// `PortList` 的输出形态：单端口输出数字，多段输出 `"a-b,c"`。
+fn norm_port(v: &Value) -> Value {
+    if let Some(n) = v.as_u64() {
+        // `PortList.UnmarshalJSON` 对数字 0 不追加区间 → 输出空串
+        return if n == 0 { Value::String(String::new()) } else { Value::from(n) };
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if t.is_empty() {
+            return Value::String(String::new());
+        }
+        if let Some(parts) = t.split_once(',') {
+            let _ = parts;
+            return Value::String(t.to_string());
+        }
+        if let Some((a, b)) = t.split_once('-') {
+            if let (Some(x), Some(y)) = (parse_int(a), parse_int(b)) {
+                if x == y {
+                    return Value::from(x);
+                }
+                return Value::String(format!("{x}-{y}"));
+            }
+            return Value::String(t.to_string());
+        }
+        if let Some(n) = parse_int(t) {
+            return Value::from(n);
+        }
+    }
+    v.clone()
+}
+
+fn norm_strlist(v: &Value) -> Value {
+    match v {
+        Value::Array(items) => Value::Array(items.clone()),
+        Value::String(s) => Value::Array(
+            s.split(',')
+                .map(|x| x.trim())
+                .filter(|x| !x.is_empty())
+                .map(|x| Value::String(x.to_string()))
+                .collect(),
+        ),
+        _ => v.clone(),
+    }
+}
+
+/// `duration.Duration`（int64 纳秒）的输入形态：`"1m30s"` / `"100ms"` / 数字。
+fn norm_duration(v: &Value) -> Value {
+    if let Some(n) = v.as_i64() {
+        return Value::from(n);
+    }
+    let Some(s) = v.as_str() else {
+        return v.clone();
+    };
+    let t = s.trim();
+    if let Some(n) = parse_int(t) {
+        return Value::from(n);
+    }
+    match parse_go_duration(t) {
+        Some(ns) => Value::from(ns),
+        None => Value::String(t.to_string()),
+    }
+}
+
+fn parse_go_duration(s: &str) -> Option<i64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut total: f64 = 0.0;
+    let mut num = String::new();
+    let mut unit = String::new();
+    let mut any = false;
+    let mut it = s.chars().peekable();
+    loop {
+        let Some(c) = it.next() else {
+            break;
+        };
+        if c.is_ascii_digit() || c == '.' || (c == '-' && num.is_empty() && unit.is_empty()) {
+            if !unit.is_empty() {
+                total += apply_unit(&num, &unit)?;
+                unit.clear();
+                num.clear();
+                any = true;
+            }
+            num.push(c);
+        } else {
+            unit.push(c);
+        }
+    }
+    if num.is_empty() || unit.is_empty() {
+        return None;
+    }
+    total += apply_unit(&num, &unit)?;
+    let _ = any;
+    Some(total as i64)
+}
+
+fn apply_unit(num: &str, unit: &str) -> Option<f64> {
+    let n: f64 = num.parse().ok()?;
+    let factor = match unit {
+        "ns" => 1.0,
+        "us" | "µs" => 1_000.0,
+        "ms" => 1_000_000.0,
+        "s" => 1_000_000_000.0,
+        "m" => 60_000_000_000.0,
+        "h" => 3_600_000_000_000.0,
+        _ => return None,
+    };
+    Some(n * factor)
+}
+
+fn apply_list(v: &Value, schema: &'static [Field]) -> Value {
+    match v {
+        Value::Array(items) => Value::Array(items.iter().map(|i| apply_schema(i, schema)).collect()),
+        _ => v.clone(),
+    }
+}
+
+/// 按字段表输出：未知键丢弃、缺失的零值字段补上、类型规范化。
+pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
+    let empty = Map::new();
+    let synth;
+    let obj: &Map<String, Value> = if let Some(o) = v.as_object() {
+        o
+    } else if let Some(s) = v.as_str().filter(|_| schema.iter().any(|f| f.name == "address")) {
+        // 官方 `NameServerConfig.UnmarshalJSON` 允许 `"8.8.8.8"` 这种字符串形式
+        let mut m = Map::new();
+        m.insert("address".to_string(), Value::String(s.to_string()));
+        synth = m;
+        &synth
+    } else {
+        &empty
+    };
+    let mut out = Map::new();
+    for f in schema {
+        let got = find(obj, f.name);
+        match (&f.kind, got) {
+            (Kind::Bool, Some(x)) => {
+                out.insert(f.name.to_string(), Value::Bool(x.as_bool().unwrap_or(false)));
+            }
+            (Kind::Bool, None) => {
+                out.insert(f.name.to_string(), Value::Bool(false));
+            }
+            (Kind::Int, Some(x)) => {
+                out.insert(f.name.to_string(), x.clone());
+            }
+            (Kind::Int, None) => {
+                out.insert(f.name.to_string(), Value::from(0));
+            }
+            (Kind::Range, Some(x)) => {
+                out.insert(f.name.to_string(), norm_range(x));
+            }
+            (Kind::Range, None) => {
+                out.insert(f.name.to_string(), Value::from(0));
+            }
+            (Kind::Port, Some(x)) => {
+                out.insert(f.name.to_string(), norm_port(x));
+            }
+            (Kind::Str, Some(x)) => {
+                if let Some(s) = x.as_str() {
+                    if !s.is_empty() {
+                        out.insert(f.name.to_string(), Value::String(s.to_string()));
+                    }
+                }
+            }
+            (Kind::Addr, Some(x)) => {
+                if let Some(s) = x.as_str() {
+                    out.insert(f.name.to_string(), Value::String(s.to_string()));
+                }
+            }
+            (Kind::StrPtr, Some(x)) => {
+                if let Some(s) = x.as_str() {
+                    out.insert(f.name.to_string(), Value::String(s.to_string()));
+                }
+            }
+            (Kind::StrList, Some(x)) => {
+                if let Value::Array(_) = x {
+                    out.insert(f.name.to_string(), x.clone());
+                }
+            }
+            (Kind::Raw, Some(x)) => {
+                out.insert(f.name.to_string(), x.clone());
+            }
+            (Kind::StrListFlex, Some(x)) => {
+                out.insert(f.name.to_string(), norm_strlist(x));
+            }
+
+            (Kind::Duration, Some(x)) => {
+                out.insert(f.name.to_string(), norm_duration(x));
+            }
+            (Kind::Duration, None) => {
+                out.insert(f.name.to_string(), Value::from(0));
+            }
+            (Kind::ObjRef(sub), Some(x)) => {
+                out.insert(f.name.to_string(), apply_schema(x, sub));
+            }
+            (Kind::ObjVal(sub), Some(x)) => {
+                out.insert(f.name.to_string(), apply_schema(x, sub));
+            }
+            (Kind::ObjVal(sub), None) => {
+                out.insert(f.name.to_string(), apply_schema(&Value::Null, sub));
+            }
+            (Kind::ObjList(sub), Some(x)) => {
+                out.insert(f.name.to_string(), apply_list(x, sub));
+            }
+            _ => {}
+        }
+    }
+    Value::Object(out)
+}
+
+/// `LimitFallback`（无 json tag，键名是 Go 字段名原样）。
+static LIMIT_FALLBACK: &[Field] = &[
+    Field { name: "AfterBytes", kind: Kind::Int },
+    Field { name: "BytesPerSec", kind: Kind::Int },
+    Field { name: "BurstBytesPerSec", kind: Kind::Int },
+];
+
+pub static REALITY: &[Field] = &[
+    Field { name: "masterKeyLog", kind: Kind::Str },
+    Field { name: "show", kind: Kind::Bool },
+    Field { name: "target", kind: Kind::Raw },
+    Field { name: "dest", kind: Kind::Raw },
+    Field { name: "type", kind: Kind::Str },
+    Field { name: "xver", kind: Kind::Int },
+    Field { name: "serverNames", kind: Kind::StrList },
+    Field { name: "privateKey", kind: Kind::Str },
+    Field { name: "minClientVer", kind: Kind::Str },
+    Field { name: "maxClientVer", kind: Kind::Str },
+    Field { name: "maxTimeDiff", kind: Kind::Int },
+    Field { name: "shortIds", kind: Kind::StrList },
+    Field { name: "mldsa65Seed", kind: Kind::Str },
+    Field { name: "limitFallbackUpload", kind: Kind::ObjVal(LIMIT_FALLBACK) },
+    Field { name: "limitFallbackDownload", kind: Kind::ObjVal(LIMIT_FALLBACK) },
+    Field { name: "fingerprint", kind: Kind::Str },
+    Field { name: "serverName", kind: Kind::Str },
+    Field { name: "password", kind: Kind::Str },
+    Field { name: "publicKey", kind: Kind::Str },
+    Field { name: "shortId", kind: Kind::Str },
+    Field { name: "mldsa65Verify", kind: Kind::Str },
+    Field { name: "spiderX", kind: Kind::Str },
+];
+
+static XMUX: &[Field] = &[
+    Field { name: "maxConcurrency", kind: Kind::Range },
+    Field { name: "maxConnections", kind: Kind::Range },
+    Field { name: "cMaxReuseTimes", kind: Kind::Range },
+    Field { name: "hMaxRequestTimes", kind: Kind::Range },
+    Field { name: "hMaxReusableSecs", kind: Kind::Range },
+    Field { name: "hKeepAlivePeriod", kind: Kind::Int },
+];
+
+pub static XHTTP: &[Field] = &[
+    Field { name: "host", kind: Kind::Str },
+    Field { name: "path", kind: Kind::Str },
+    Field { name: "mode", kind: Kind::Str },
+    Field { name: "headers", kind: Kind::Raw },
+    Field { name: "xPaddingBytes", kind: Kind::Range },
+    Field { name: "xPaddingObfsMode", kind: Kind::Bool },
+    Field { name: "xPaddingKey", kind: Kind::Str },
+    Field { name: "xPaddingHeader", kind: Kind::Str },
+    Field { name: "xPaddingPlacement", kind: Kind::Str },
+    Field { name: "xPaddingMethod", kind: Kind::Str },
+    Field { name: "uplinkHTTPMethod", kind: Kind::Str },
+    Field { name: "sessionIDPlacement", kind: Kind::Str },
+    Field { name: "sessionIDKey", kind: Kind::Str },
+    Field { name: "sessionIDTable", kind: Kind::Str },
+    Field { name: "sessionIDLength", kind: Kind::Range },
+    Field { name: "seqPlacement", kind: Kind::Str },
+    Field { name: "seqKey", kind: Kind::Str },
+    Field { name: "uplinkDataPlacement", kind: Kind::Str },
+    Field { name: "uplinkDataKey", kind: Kind::Str },
+    Field { name: "uplinkChunkSize", kind: Kind::Range },
+    Field { name: "noGRPCHeader", kind: Kind::Bool },
+    Field { name: "noSSEHeader", kind: Kind::Bool },
+    Field { name: "scMaxEachPostBytes", kind: Kind::Range },
+    Field { name: "scMinPostsIntervalMs", kind: Kind::Range },
+    Field { name: "scMaxBufferedPosts", kind: Kind::Int },
+    Field { name: "scStreamUpServerSecs", kind: Kind::Range },
+    Field { name: "serverMaxHeaderBytes", kind: Kind::Int },
+    Field { name: "xmux", kind: Kind::ObjVal(XMUX) },
+    Field { name: "downloadSettings", kind: Kind::Raw },
+    Field { name: "h2Params", kind: Kind::Raw },
+    Field { name: "extra", kind: Kind::Raw },
+];
+
+pub static KCP: &[Field] = &[
+    Field { name: "mtu", kind: Kind::Raw },
+    Field { name: "tti", kind: Kind::Raw },
+    Field { name: "uplinkCapacity", kind: Kind::Raw },
+    Field { name: "downlinkCapacity", kind: Kind::Raw },
+    Field { name: "cwndMultiplier", kind: Kind::Raw },
+    Field { name: "maxSendingWindow", kind: Kind::Raw },
+    Field { name: "header", kind: Kind::Raw },
+    Field { name: "seed", kind: Kind::Str },
+];
+
+pub static GRPC: &[Field] = &[
+    Field { name: "authority", kind: Kind::Str },
+    Field { name: "serviceName", kind: Kind::Str },
+    Field { name: "multiMode", kind: Kind::Bool },
+    Field { name: "idle_timeout", kind: Kind::Int },
+    Field { name: "health_check_timeout", kind: Kind::Int },
+    Field { name: "permit_without_stream", kind: Kind::Bool },
+    Field { name: "initial_windows_size", kind: Kind::Int },
+    Field { name: "user_agent", kind: Kind::Str },
+];
+
+pub static SOCKOPT: &[Field] = &[
+    Field { name: "mark", kind: Kind::Int },
+    Field { name: "tcpFastOpen", kind: Kind::Raw },
+    Field { name: "tproxy", kind: Kind::Str },
+    Field { name: "acceptProxyProtocol", kind: Kind::Bool },
+    Field { name: "domainStrategy", kind: Kind::StrPtr },
+    Field { name: "dialerProxy", kind: Kind::Str },
+    Field { name: "tcpKeepAliveInterval", kind: Kind::Int },
+    Field { name: "tcpKeepAliveIdle", kind: Kind::Int },
+    Field { name: "tcpCongestion", kind: Kind::Str },
+    Field { name: "tcpWindowClamp", kind: Kind::Int },
+    Field { name: "tcpMaxSeg", kind: Kind::Int },
+    Field { name: "penetrate", kind: Kind::Bool },
+    Field { name: "tcpUserTimeout", kind: Kind::Int },
+    Field { name: "v6only", kind: Kind::Bool },
+    Field { name: "interface", kind: Kind::Str },
+    Field { name: "tcpMptcp", kind: Kind::Bool },
+    Field { name: "customSockopt", kind: Kind::Raw },
+    Field { name: "addressPortStrategy", kind: Kind::Str },
+    Field { name: "happyEyeballs", kind: Kind::Raw },
+    Field { name: "trustedXForwardedFor", kind: Kind::StrList },
+];
+
+pub static SNIFFING: &[Field] = &[
+    Field { name: "enabled", kind: Kind::Bool },
+    Field { name: "destOverride", kind: Kind::StrList },
+    Field { name: "domainsExcluded", kind: Kind::StrList },
+    Field { name: "ipsExcluded", kind: Kind::StrList },
+    Field { name: "metadataOnly", kind: Kind::Bool },
+    Field { name: "routeOnly", kind: Kind::Bool },
+];
+
+pub static MUX: &[Field] = &[
+    Field { name: "enabled", kind: Kind::Bool },
+    Field { name: "concurrency", kind: Kind::Int },
+    Field { name: "xudpConcurrency", kind: Kind::Int },
+    Field { name: "xudpProxyUDP443", kind: Kind::Str },
+];
+
+pub static POLICY_LEVEL: &[Field] = &[
+    Field { name: "handshake", kind: Kind::Raw },
+    Field { name: "connIdle", kind: Kind::Raw },
+    Field { name: "uplinkOnly", kind: Kind::Raw },
+    Field { name: "downlinkOnly", kind: Kind::Raw },
+    Field { name: "statsUserUplink", kind: Kind::Bool },
+    Field { name: "statsUserDownlink", kind: Kind::Bool },
+    Field { name: "statsUserOnline", kind: Kind::Bool },
+    Field { name: "bufferSize", kind: Kind::Raw },
+];
+
+static DNS_SERVER: &[Field] = &[
+    Field { name: "id", kind: Kind::Str },
+    Field { name: "address", kind: Kind::Addr },
+    Field { name: "clientIp", kind: Kind::Addr },
+    Field { name: "port", kind: Kind::Int },
+    Field { name: "skipFallback", kind: Kind::Bool },
+    Field { name: "domains", kind: Kind::StrList },
+    Field { name: "expectedIPs", kind: Kind::StrList },
+    Field { name: "expectIPs", kind: Kind::StrList },
+    Field { name: "queryStrategy", kind: Kind::Str },
+    Field { name: "tag", kind: Kind::Str },
+    Field { name: "timeoutMs", kind: Kind::Int },
+    Field { name: "disableCache", kind: Kind::Raw },
+    Field { name: "serveStale", kind: Kind::Raw },
+    Field { name: "serveExpiredTTL", kind: Kind::Raw },
+    Field { name: "finalQuery", kind: Kind::Bool },
+    Field { name: "unexpectedIPs", kind: Kind::StrList },
+];
+
+pub static DNS: &[Field] = &[
+    Field { name: "servers", kind: Kind::ObjList(DNS_SERVER) },
+    Field { name: "script", kind: Kind::Str },
+    Field { name: "hosts", kind: Kind::Raw },
+    Field { name: "clientIp", kind: Kind::Addr },
+    Field { name: "tag", kind: Kind::Str },
+    Field { name: "queryStrategy", kind: Kind::Str },
+    Field { name: "disableCache", kind: Kind::Bool },
+    Field { name: "serveStale", kind: Kind::Bool },
+    Field { name: "serveExpiredTTL", kind: Kind::Int },
+    Field { name: "disableFallback", kind: Kind::Bool },
+    Field { name: "disableFallbackIfMatch", kind: Kind::Bool },
+    Field { name: "enableParallelQuery", kind: Kind::Bool },
+    Field { name: "useSystemHosts", kind: Kind::Bool },
+];
+
+static TLS_CERT: &[Field] = &[
+    Field { name: "certificateFile", kind: Kind::Str },
+    Field { name: "certificate", kind: Kind::StrList },
+    Field { name: "keyFile", kind: Kind::Str },
+    Field { name: "key", kind: Kind::StrList },
+    Field { name: "usage", kind: Kind::Str },
+    Field { name: "ocspStapling", kind: Kind::Int },
+    Field { name: "oneTimeLoading", kind: Kind::Bool },
+    Field { name: "buildChain", kind: Kind::Bool },
+];
+
+pub static TLS: &[Field] = &[
+    Field { name: "allowInsecure", kind: Kind::Bool },
+    Field { name: "certificates", kind: Kind::ObjList(TLS_CERT) },
+    Field { name: "serverName", kind: Kind::Str },
+    Field { name: "alpn", kind: Kind::StrList },
+    Field { name: "enableSessionResumption", kind: Kind::Bool },
+    Field { name: "disableSystemRoot", kind: Kind::Bool },
+    Field { name: "minVersion", kind: Kind::Str },
+    Field { name: "maxVersion", kind: Kind::Str },
+    Field { name: "cipherSuites", kind: Kind::Str },
+    Field { name: "fingerprint", kind: Kind::Str },
+    Field { name: "rejectUnknownSni", kind: Kind::Bool },
+    Field { name: "curvePreferences", kind: Kind::StrList },
+    Field { name: "masterKeyLog", kind: Kind::Str },
+    Field { name: "pinnedPeerCertSha256", kind: Kind::Str },
+    Field { name: "verifyPeerCertByName", kind: Kind::Str },
+    Field { name: "echServerKeys", kind: Kind::Str },
+    Field { name: "echConfigList", kind: Kind::Str },
+    Field { name: "echSockopt", kind: Kind::ObjRef(SOCKOPT) },
+    Field { name: "useSystemCA", kind: Kind::Bool },
+];
+
+pub static WS: &[Field] = &[
+    Field { name: "host", kind: Kind::Str },
+    Field { name: "path", kind: Kind::Str },
+    Field { name: "headers", kind: Kind::Raw },
+    Field { name: "acceptProxyProtocol", kind: Kind::Bool },
+    Field { name: "heartbeatPeriod", kind: Kind::Int },
+];
+
+pub static HTTPUPGRADE: &[Field] = &[
+    Field { name: "host", kind: Kind::Str },
+    Field { name: "path", kind: Kind::Str },
+    Field { name: "headers", kind: Kind::Raw },
+    Field { name: "acceptProxyProtocol", kind: Kind::Bool },
+];
+
+
+pub static TCP: &[Field] = &[
+    Field { name: "header", kind: Kind::Raw },
+    Field { name: "acceptProxyProtocol", kind: Kind::Bool },
+];
+
+pub static WARP: &[Field] = &[
+    Field { name: "privateKey", kind: Kind::Str },
+    Field { name: "publicKey", kind: Kind::Str },
+    Field { name: "address", kind: Kind::StrList },
+];
+
+pub static MASQUE: &[Field] = &[
+    Field { name: "host", kind: Kind::Str },
+    Field { name: "path", kind: Kind::Str },
+    Field { name: "user", kind: Kind::Str },
+    Field { name: "pass", kind: Kind::Str },
+    Field { name: "headers", kind: Kind::Raw },
+    Field { name: "warp", kind: Kind::ObjRef(WARP) },
+    Field { name: "xmux", kind: Kind::ObjVal(XMUX) },
+];
+
+static XDRIVE_S3: &[Field] = &[
+    Field { name: "endpoint", kind: Kind::Str },
+    Field { name: "region", kind: Kind::Str },
+    Field { name: "bucket", kind: Kind::Str },
+    Field { name: "pathStyle", kind: Kind::Raw },
+];
+
+pub static XDRIVE: &[Field] = &[
+    Field { name: "remoteFolder", kind: Kind::Str },
+    Field { name: "service", kind: Kind::Str },
+    Field { name: "secrets", kind: Kind::StrList },
+    Field { name: "segmentBytes", kind: Kind::Int },
+    Field { name: "flushIntervalMs", kind: Kind::Int },
+    Field { name: "pollIntervalMs", kind: Kind::Int },
+    Field { name: "maxPollIntervalMs", kind: Kind::Int },
+    Field { name: "sessionTtlSeconds", kind: Kind::Int },
+    Field { name: "concurrency", kind: Kind::Int },
+    Field { name: "eagerWindowMs", kind: Kind::Int },
+    Field { name: "holeTimeoutMs", kind: Kind::Int },
+    Field { name: "template", kind: Kind::Raw },
+    Field { name: "s3", kind: Kind::ObjRef(XDRIVE_S3) },
+    Field { name: "xmux", kind: Kind::ObjVal(XMUX) },
+];
+
+pub static QUIC_PARAMS: &[Field] = &[
+    Field { name: "congestion", kind: Kind::Str },
+    Field { name: "debug", kind: Kind::Bool },
+    Field { name: "bbrProfile", kind: Kind::Str },
+    Field { name: "brutalUp", kind: Kind::Str },
+    Field { name: "brutalDown", kind: Kind::Str },
+    Field { name: "brutalDisableLossCompensation", kind: Kind::Bool },
+    Field { name: "initStreamReceiveWindow", kind: Kind::Int },
+    Field { name: "maxStreamReceiveWindow", kind: Kind::Int },
+    Field { name: "initConnectionReceiveWindow", kind: Kind::Int },
+    Field { name: "maxConnectionReceiveWindow", kind: Kind::Int },
+    Field { name: "maxIdleTimeout", kind: Kind::Int },
+    Field { name: "keepAlivePeriod", kind: Kind::Int },
+    Field { name: "disablePathMTUDiscovery", kind: Kind::Bool },
+    Field { name: "disableChromeParrot", kind: Kind::Bool },
+    Field { name: "disableGSO", kind: Kind::Bool },
+    Field { name: "maxIncomingStreams", kind: Kind::Int },
+    Field { name: "disableStatelessReset", kind: Kind::Bool },
+];
+
+pub static FINALMASK: &[Field] = &[
+    Field { name: "tcp", kind: Kind::Raw },
+    Field { name: "udp", kind: Kind::Raw },
+    Field { name: "quicParams", kind: Kind::ObjRef(QUIC_PARAMS) },
+];
+
+static STRATEGY: &[Field] = &[
+    Field { name: "type", kind: Kind::Str },
+    Field { name: "settings", kind: Kind::Raw },
+];
+
+static BALANCER: &[Field] = &[
+    Field { name: "tag", kind: Kind::Str },
+    Field { name: "selector", kind: Kind::StrListFlex },
+    Field { name: "strategy", kind: Kind::ObjVal(STRATEGY) },
+    Field { name: "fallbackTag", kind: Kind::Str },
+];
+
+pub static ROUTING: &[Field] = &[
+    Field { name: "rules", kind: Kind::Raw },
+    Field { name: "domainStrategy", kind: Kind::StrPtr },
+    Field { name: "balancers", kind: Kind::ObjList(BALANCER) },
+    Field { name: "script", kind: Kind::Str },
+];
+
+pub static OBSERVATORY: &[Field] = &[
+    Field { name: "subjectSelector", kind: Kind::StrList },
+    Field { name: "probeURL", kind: Kind::Str },
+    Field { name: "probeInterval", kind: Kind::Duration },
+    Field { name: "enableConcurrency", kind: Kind::Bool },
+];
+
+static HEALTH_CHECK: &[Field] = &[
+    Field { name: "destination", kind: Kind::Str },
+    Field { name: "connectivity", kind: Kind::Str },
+    Field { name: "interval", kind: Kind::Duration },
+    Field { name: "sampling", kind: Kind::Int },
+    Field { name: "timeout", kind: Kind::Duration },
+    Field { name: "httpMethod", kind: Kind::Str },
+];
+
+pub static BURST_OBSERVATORY: &[Field] = &[
+    Field { name: "subjectSelector", kind: Kind::StrList },
+    Field { name: "pingConfig", kind: Kind::ObjRef(HEALTH_CHECK) },
+];
+
+pub static METRICS: &[Field] = &[
+    Field { name: "tag", kind: Kind::Str },
+    Field { name: "listen", kind: Kind::Str },
+];
+
+pub static SYSTEM_POLICY: &[Field] = &[
+    Field { name: "statsInboundUplink", kind: Kind::Bool },
+    Field { name: "statsInboundDownlink", kind: Kind::Bool },
+    Field { name: "statsOutboundUplink", kind: Kind::Bool },
+    Field { name: "statsOutboundDownlink", kind: Kind::Bool },
+];
+
+static GEODATA_ASSET: &[Field] = &[
+    Field { name: "url", kind: Kind::Str },
+    Field { name: "file", kind: Kind::Str },
+];
+
+pub static GEODATA: &[Field] = &[
+    Field { name: "cron", kind: Kind::StrPtr },
+    Field { name: "outbound", kind: Kind::Str },
+    Field { name: "assets", kind: Kind::ObjList(GEODATA_ASSET) },
+];
+
+pub static API: &[Field] = &[
+    Field { name: "tag", kind: Kind::Str },
+    Field { name: "listen", kind: Kind::Str },
+    Field { name: "services", kind: Kind::StrList },
+];
+
+static REVERSE_ITEM: &[Field] = &[
+    Field { name: "tag", kind: Kind::Str },
+    Field { name: "domain", kind: Kind::Str },
+];
+
+pub static REVERSE: &[Field] = &[
+    Field { name: "bridges", kind: Kind::ObjList(REVERSE_ITEM) },
+    Field { name: "portals", kind: Kind::ObjList(REVERSE_ITEM) },
+];
+
+pub static VERSION: &[Field] = &[
+    Field { name: "min", kind: Kind::Str },
+    Field { name: "max", kind: Kind::Str },
+];
+
+pub static INBOUND: &[Field] = &[
+    Field { name: "protocol", kind: Kind::Str },
+    Field { name: "port", kind: Kind::Port },
+    Field { name: "listen", kind: Kind::Addr },
+    Field { name: "settings", kind: Kind::Raw },
+    Field { name: "tag", kind: Kind::Str },
+    Field { name: "streamSettings", kind: Kind::ObjRef(STREAM_SETTINGS) },
+    Field { name: "sniffing", kind: Kind::ObjRef(SNIFFING) },
+];
+
+pub static OUTBOUND: &[Field] = &[
+    Field { name: "protocol", kind: Kind::Str },
+    Field { name: "sendThrough", kind: Kind::StrPtr },
+    Field { name: "tag", kind: Kind::Str },
+    Field { name: "settings", kind: Kind::Raw },
+    Field { name: "streamSettings", kind: Kind::ObjRef(STREAM_SETTINGS) },
+    Field { name: "proxySettings", kind: Kind::Raw },
+    Field { name: "mux", kind: Kind::ObjRef(MUX) },
+    Field { name: "targetStrategy", kind: Kind::Str },
+];
+
+pub static STREAM_SETTINGS: &[Field] = &[
+    Field { name: "address", kind: Kind::Addr },
+    Field { name: "port", kind: Kind::Int },
+    Field { name: "method", kind: Kind::StrPtr },
+    Field { name: "network", kind: Kind::StrPtr },
+    Field { name: "security", kind: Kind::Str },
+    Field { name: "finalmask", kind: Kind::ObjRef(FINALMASK) },
+    Field { name: "tlsSettings", kind: Kind::ObjRef(TLS) },
+    Field { name: "realitySettings", kind: Kind::ObjRef(REALITY) },
+    Field { name: "rawSettings", kind: Kind::ObjRef(TCP) },
+    Field { name: "tcpSettings", kind: Kind::ObjRef(TCP) },
+    Field { name: "xhttpSettings", kind: Kind::ObjRef(XHTTP) },
+    Field { name: "splithttpSettings", kind: Kind::ObjRef(XHTTP) },
+    Field { name: "kcpSettings", kind: Kind::ObjRef(KCP) },
+    Field { name: "grpcSettings", kind: Kind::ObjRef(GRPC) },
+    Field { name: "wsSettings", kind: Kind::ObjRef(WS) },
+    Field { name: "httpupgradeSettings", kind: Kind::ObjRef(HTTPUPGRADE) },
+    Field { name: "hysteriaSettings", kind: Kind::Raw },
+    Field { name: "masqueSettings", kind: Kind::ObjRef(MASQUE) },
+    Field { name: "xdriveSettings", kind: Kind::ObjRef(XDRIVE) },
+    Field { name: "sockopt", kind: Kind::ObjRef(SOCKOPT) },
+];
+
+/// 对 dump 出的合并配置做 schema 规范化（就地改 `value` 的副本并返回）。
+pub static TOP_SECTIONS: &[&str] = &[
+    "transport", "env", "log", "routing", "dns", "inbounds", "outbounds", "policy", "api",
+    "metrics", "stats", "reverse", "fakeDns", "observatory", "burstObservatory", "version",
+    "geodata",
+];
+
+pub fn normalize(v: &Value) -> Value {
+    let Value::Object(top) = v else {
+        return v.clone();
+    };
+    let mut out = Map::new();
+    for (k, val) in top {
+        if !TOP_SECTIONS.contains(&k.as_str()) {
+            // 官方 `conf.Config` 没有的顶层键在 decode 期就被丢掉
+            continue;
+        }
+        let new_val = match k.as_str() {
+            "inbounds" | "outbounds" => {
+                if let Value::Array(items) = val {
+                    Value::Array(items.iter().map(|i| normalize_host(i, k == "outbounds")).collect())
+                } else {
+                    val.clone()
+                }
+            }
+            "dns" => normalize_dns(val),
+            "policy" => normalize_policy(val),
+            "routing" => apply_schema(val, ROUTING),
+            "observatory" => apply_schema(val, OBSERVATORY),
+            "burstObservatory" => apply_schema(val, BURST_OBSERVATORY),
+            "metrics" => apply_schema(val, METRICS),
+            "geodata" => apply_schema(val, GEODATA),
+            "api" => apply_schema(val, API),
+            "reverse" => apply_schema(val, REVERSE),
+            "version" => apply_schema(val, VERSION),
+            "fakeDns" => Value::Object(Map::new()),
+            "env" => val.clone(),
+            "stats" => Value::Object(Map::new()),
+            _ => val.clone(),
+        };
+        out.insert(k.clone(), new_val);
+    }
+    Value::Object(out)
+}
+
+fn normalize_dns(v: &Value) -> Value {
+    let mut out = apply_schema(v, DNS);
+    // `HostsWrapper` 没有 json tag，输出 `{"Hosts": {domain: <Address>}}`；
+    // `*HostAddress` 的 MarshalJSON 再落到 `cnet.Address`（全未导出字段 → `{}`）。
+    if let Some(hosts) = v.get("hosts") {
+        if let Value::Object(m) = hosts {
+            let mut inner = Map::new();
+            for (k, hv) in m {
+                let nv = match hv {
+                    Value::String(_) => Value::Object(Map::new()),
+                    Value::Array(items) => Value::Array(
+                        items.iter().map(|_| Value::Object(Map::new())).collect(),
+                    ),
+                    other => other.clone(),
+                };
+                inner.insert(k.clone(), nv);
+            }
+            let mut wrapper = Map::new();
+            wrapper.insert("Hosts".to_string(), Value::Object(inner));
+            if let Value::Object(o) = &mut out {
+                o.insert("hosts".to_string(), Value::Object(wrapper));
+            }
+        }
+    }
+    out
+}
+
+fn normalize_policy(v: &Value) -> Value {
+    // `PolicyConfig` 只有 levels / system 两个字段
+    let Some(obj) = v.as_object() else {
+        return Value::Object(Map::new());
+    };
+    let mut out = Map::new();
+    if let Some(levels) = obj.get("levels") {
+        if let Value::Object(m) = levels {
+            let mut lv = Map::new();
+            for (tag, l) in m {
+                lv.insert(tag.clone(), apply_schema(l, POLICY_LEVEL));
+            }
+            out.insert("levels".to_string(), Value::Object(lv));
+        }
+    }
+    if let Some(sys) = obj.get("system") {
+        out.insert("system".to_string(), apply_schema(sys, SYSTEM_POLICY));
+    }
+    Value::Object(out)
+}
+
+fn normalize_host(v: &Value, outbound: bool) -> Value {
+    apply_schema(v, if outbound { OUTBOUND } else { INBOUND })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reality_fills_zero_values_and_drops_unknown_keys() {
+        let out = apply_schema(
+            &json!({"serverName": "a.com", "publicKey": "pk", "shortId": "abcd", "bogus": 1}),
+            REALITY,
+        );
+        assert_eq!(out["serverName"], "a.com");
+        assert_eq!(out["show"], false);
+        assert_eq!(out["xver"], 0);
+        assert_eq!(out["maxTimeDiff"], 0);
+        assert_eq!(out["limitFallbackUpload"]["AfterBytes"], 0);
+        assert_eq!(out["limitFallbackDownload"]["BytesPerSec"], 0);
+        assert!(out.get("bogus").is_none());
+        // 空字符串字段不输出
+        assert!(out.get("privateKey").is_none());
+    }
+
+    #[test]
+    fn xhttp_ranges_are_normalised() {
+        let out = apply_schema(
+            &json!({"path": "/vx", "xPaddingBytes": "100-1000", "uplinkChunkSize": "5", "scMaxBufferedPosts": 3}),
+            XHTTP,
+        );
+        assert_eq!(out["xPaddingBytes"], "100-1000");
+        assert_eq!(out["uplinkChunkSize"], 5);
+        assert_eq!(out["scMaxBufferedPosts"], 3);
+        // 缺失的 Range 补 0，bool 补 false
+        assert_eq!(out["scMaxEachPostBytes"], 0);
+        assert_eq!(out["noGRPCHeader"], false);
+        // 值 struct 的 xmux 也要补全
+        assert_eq!(out["xmux"]["maxConnections"], 0);
+        assert_eq!(out["xmux"]["hKeepAlivePeriod"], 0);
+        // 空字符串字段跳过
+        assert!(out.get("host").is_none());
+    }
+
+    #[test]
+    fn dns_servers_accept_string_and_object_forms() {
+        let out = apply_schema(&json!({"servers": ["8.8.8.8", {"address": "127.0.0.1", "port": 5353}]}), DNS);
+        assert_eq!(out["servers"][0]["address"], "8.8.8.8");
+        assert_eq!(out["servers"][0]["port"], 0);
+        assert_eq!(out["servers"][0]["finalQuery"], false);
+        assert_eq!(out["servers"][0]["timeoutMs"], 0);
+        assert_eq!(out["servers"][1]["port"], 5353);
+        assert_eq!(out["disableCache"], false);
+        assert_eq!(out["serveExpiredTTL"], 0);
+        assert_eq!(out["enableParallelQuery"], false);
+    }
+
+    #[test]
+    fn sniffing_and_policy_fill_defaults() {
+        let s = apply_schema(&json!({"enabled": true, "destOverride": ["http", "tls"]}), SNIFFING);
+        assert_eq!(s["metadataOnly"], false);
+        assert_eq!(s["routeOnly"], false);
+        // nil 的 StringList 不输出
+        assert!(s.get("domainsExcluded").is_none());
+
+        let p = apply_schema(&json!({"handshake": 4, "connIdle": 300}), POLICY_LEVEL);
+        assert_eq!(p["handshake"], 4);
+        assert_eq!(p["connIdle"], 300);
+        assert_eq!(p["statsUserUplink"], false);
+        // 指针字段缺失不输出
+        assert!(p.get("uplinkOnly").is_none());
+    }
+
+    #[test]
+    fn stream_settings_gets_port_zero_and_sockopt_camel_case() {
+        let out = apply_schema(
+            &json!({"network": "xhttp", "xhttpSettings": {"path": "/vx"}, "sockopt": {"tcpcongestion": "bbr", "tcpKeepAlive": 1}}),
+            STREAM_SETTINGS,
+        );
+        assert_eq!(out["port"], 0);
+        assert_eq!(out["xhttpSettings"]["path"], "/vx");
+        assert_eq!(out["sockopt"]["tcpCongestion"], "bbr");
+        assert!(out["sockopt"].get("tcpKeepAlive").is_none());
+        // 输入没有 tcpFastOpen → 该字段不输出（interface{} 是 nil）
+        assert!(out["sockopt"].get("tcpFastOpen").is_none());
+    }
+
+    #[test]
+    fn ptr_strings_keep_empty_but_plain_strings_drop() {
+        let out = apply_schema(
+            &json!({"method": "", "network": "", "security": "", "port": 0}),
+            STREAM_SETTINGS,
+        );
+        assert_eq!(out["method"], "");
+        assert_eq!(out["network"], "");
+        assert_eq!(out["port"], 0);
+        assert!(out.get("security").is_none());
+
+        let r = apply_schema(&json!({"domainStrategy": "", "rules": []}), ROUTING);
+        assert_eq!(r["domainStrategy"], "");
+        assert_eq!(r["rules"], json!([]));
+    }
+
+    #[test]
+    fn port_list_zero_renders_empty_string() {
+        // PortList.UnmarshalJSON 对数字 0 不追加区间 → String() 为空 → 输出 ""
+        assert_eq!(norm_port(&json!(0)), json!(""));
+        assert_eq!(norm_port(&json!(443)), json!(443));
+        assert_eq!(norm_port(&json!("0")), json!(0));
+        assert_eq!(norm_port(&json!("")), json!(""));
+        assert_eq!(norm_port(&json!("1000-2000,3000")), json!("1000-2000,3000"));
+        assert_eq!(norm_port(&json!("443")), json!(443));
+    }
+
+    #[test]
+    fn policy_drops_unknown_keys_but_keeps_system() {
+        let p = normalize_policy(&json!({
+            "listen": "", "x": 1,
+            "levels": {"0": {"connIdle": 300, "bogus": 1}, "1": {}},
+            "system": {"statsInboundUplink": true, "bogus": 2}
+        }));
+        assert!(p.get("listen").is_none());
+        assert!(p.get("x").is_none());
+        assert_eq!(p["levels"]["0"]["connIdle"], 300);
+        assert!(p["levels"]["0"].get("bogus").is_none());
+        assert_eq!(p["levels"]["0"]["statsUserOnline"], false);
+        assert_eq!(p["levels"]["1"]["statsUserUplink"], false);
+        assert_eq!(p["system"]["statsInboundUplink"], true);
+        assert_eq!(p["system"]["statsOutboundDownlink"], false);
+        assert!(p["system"].get("bogus").is_none());
+    }
+
+    #[test]
+    fn top_level_whitelist_drops_unknown_sections() {
+        let out = normalize(&json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [], "outbounds": [],
+            "x-bogus-1": 1, "sandbox": {"x": 1},
+            "fakeDns": {"ipPool": "10.0.0.0/8", "poolSize": 100}
+        }));
+        assert!(out.get("x-bogus-1").is_none());
+        assert!(out.get("sandbox").is_none());
+        // FakeDNSConfig 的两个字段未导出 → 反射后是空对象
+        assert_eq!(out["fakeDns"], json!({}));
+        assert_eq!(out["log"]["loglevel"], "warning");
+    }
+
+    #[test]
+    fn geodata_api_reverse_version_schemas() {
+        let g = apply_schema(&json!({"cron": "", "outbound": "", "assets": [{"url": "https://a"}]}), GEODATA);
+        assert_eq!(g["cron"], "");
+        assert!(g.get("outbound").is_none());
+        assert_eq!(g["assets"][0]["file"], Value::Null);
+        assert!(g["assets"][0].get("url").is_some());
+
+        let a = apply_schema(&json!({"tag": "api", "services": ["HandlerService"]}), API);
+        assert_eq!(a["listen"], Value::Null);
+        assert!(a.get("listen").is_none());
+
+        let r = apply_schema(&json!({"bridges": [{"tag": "b1", "domain": "a.com"}], "portals": []}), REVERSE);
+        assert_eq!(r["bridges"][0]["domain"], "a.com");
+        assert_eq!(r["portals"], json!([]));
+
+        let v = apply_schema(&json!({"min": "26.0", "max": ""}), VERSION);
+        assert_eq!(v["min"], "26.0");
+        assert!(v.get("max").is_none());
+    }
+
+    #[test]
+    fn duration_parses_go_syntax() {
+        assert_eq!(norm_duration(&json!("10s")), json!(10_000_000_000i64));
+        assert_eq!(norm_duration(&json!("1m30s")), json!(90_000_000_000i64));
+        assert_eq!(norm_duration(&json!("100ms")), json!(100_000_000i64));
+        assert_eq!(norm_duration(&json!("5")), json!(5));
+        assert_eq!(norm_duration(&json!(7)), json!(7));
+    }
+}
