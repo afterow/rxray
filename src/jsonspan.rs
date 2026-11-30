@@ -563,9 +563,12 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
                             .find(|x| x.key == "selector")
                             .filter(|x| !is_null(&x.value))
                         {
+                            // `[]string` 里的 `null` 解成空串（批次 319/320）
                             let ok = matches!(se.value.kind, Kind::Leaf("string"))
                                 || matches!(&se.value.kind, Kind::Array(it)
-                                    if it.iter().all(|x| matches!(x.kind, Kind::Leaf("string"))));
+                                    if it
+                                        .iter()
+                                        .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))));
                             if !ok {
                                 out.push((
                                     err_offset(&se.value),
@@ -2989,11 +2992,14 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
         // `clientIp` 是 `*Address`：自定义 UnmarshalJSON 的错不带 struct 路径。
         if let Some(f) = field(dns, "clientIp").filter(|f| !is_null(f)) {
             if !matches!(f.kind, Kind::Leaf("string")) {
+                // 官方 `Address.UnmarshalJSON` 包一层 `invalid address: <原文>`，
+                // 且自定义 unmarshal 丢失偏移 → 恒为 char 1。
                 out.push((
-                    err_offset(f),
+                    0,
                     true,
                     format!(
-                        "json: cannot unmarshal {} into Go value of type string",
+                        "infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
+                        &raw[f.start..f.end],
                         kind_name(&f.kind)
                     ),
                 ));
@@ -4162,5 +4168,81 @@ mod mask_settings_tests {
         assert!(inbound_build_error(&udp("xdns", r#"{"domains":[5]}"#))
             .unwrap_or_default()
             .ends_with("into XDNS.domains.0 of type conf.XDNSDomain"));
+    }
+}
+
+#[cfg(test)]
+mod batch319_tests {
+    use super::*;
+
+    fn msgs(raw: &str) -> Vec<String> {
+        sections_decode_error(raw)
+            .into_iter()
+            .map(|(_, _, m)| m)
+            .collect()
+    }
+
+    #[test]
+    fn dns_client_ip_uses_address_error_chain() {
+        // `*Address` 自定义 unmarshal：`invalid address: <原文>` + 原文为数字时不带字面量类型名
+        let out = sections_decode_error(r#"{"dns":{"clientIp":5}}"#);
+        assert_eq!(out.len(), 1);
+        // 位置由 `dns_routing_decode_error` 的 char 覆盖分支兜底（恒为 char 1），
+        // 这里只校验文案链。
+        assert_eq!(
+            out[0].2,
+            "infra/conf: invalid address: 5 > json: cannot unmarshal number into Go value of type string"
+        );
+    }
+
+    #[test]
+    fn policy_level_value_has_no_struct_field_prefix() {
+        assert_eq!(
+            msgs(r#"{"policy":{"levels":{"0":5}}}"#),
+            vec!["json: cannot unmarshal number into Config.policy.levels.0 of type conf.Policy"]
+        );
+        assert!(msgs(r#"{"policy":{"levels":{"0":{"bufferSize":"4"}}}}"#)
+            .iter()
+            .any(|m| m.contains("Config.policy.levels.0.bufferSize of type int32")
+                && m.contains("Go struct field ")));
+    }
+
+    #[test]
+    fn string_list_elements_report_without_prefix() {
+        assert_eq!(
+            msgs(r#"{"observatory":{"subjectSelector":[1]}}"#),
+            vec!["json: cannot unmarshal number into Config.observatory.subjectSelector.0 of type string"]
+        );
+        assert_eq!(
+            msgs(r#"{"burstObservatory":{"subjectSelector":[1]}}"#),
+            vec![
+                "json: cannot unmarshal number into Config.burstObservatory.subjectSelector.0 of type string"
+            ]
+        );
+        // `null` 元素解成空串，不报
+        assert!(msgs(r#"{"observatory":{"subjectSelector":[null,"a"]}}"#).is_empty());
+    }
+
+    #[test]
+    fn dns_hosts_values_accept_only_strings_and_string_arrays() {
+        assert_eq!(
+            msgs(r#"{"dns":{"hosts":{"a.com":{"x":1}}}}"#),
+            vec!["infra/conf: invalid DNS hosts > infra/conf: invalid address"]
+        );
+        assert!(msgs(r#"{"dns":{"hosts":{"a.com":["1.2.3.4",null]}}}"#).is_empty());
+        assert!(msgs(r#"{"dns":{"hosts":{"a.com":"1.2.3.4"}}}"#).is_empty());
+    }
+
+    #[test]
+    fn section_type_names_match_official() {
+        assert!(msgs(r#"{"dns":{"servers":{}}}"#)
+            .iter()
+            .any(|m| m.contains("into Go struct field Config.dns.servers of type []*conf.NameServerConfig")));
+        assert!(msgs(r#"{"version":{"min":5}}"#)
+            .iter()
+            .any(|m| m.contains("Config.version.min of type string")));
+        assert!(msgs(r#"{"metrics":{"listen":[]}}"#)
+            .iter()
+            .any(|m| m.contains("Config.metrics.listen of type string")));
     }
 }
