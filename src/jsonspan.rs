@@ -1557,9 +1557,10 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     // `alpn` 走官方 `parseStringList`，错误文案不带 `at`/`Config` 路径。
                     if *expect == "list" {
                         let ok = match &f.value.kind {
+                            // `[]string` 里的 null 按空串处理（官方 `parseStringList`，批次 324）
                             Kind::Array(items) => items
                                 .iter()
-                                .all(|x| matches!(x.kind, Kind::Leaf("string"))),
+                                .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
                             _ => false,
                         };
                         if !ok {
@@ -2024,6 +2025,34 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
                 other => {
                     return Some(format!("{head}infra/conf: Config: unknown transport protocol: {other}"))
                 }
+            }
+        }
+    }
+    // 批次 324：`security: reality` 只允许 RAW/XHTTP/gRPC（官方在 security 构建期报错）。
+    {
+        let sec = ss_fields
+            .iter()
+            .find(|f| f.key == "security")
+            .and_then(|f| node_str(raw, &f.value))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if sec == "reality" {
+            let net = ss_fields
+                .iter()
+                .find(|f| f.key == "network")
+                .and_then(|f| node_str(raw, &f.value))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let norm = match net.as_str() {
+                "" | "raw" | "tcp" => "tcp",
+                "xhttp" | "splithttp" => "splithttp",
+                "grpc" => "grpc",
+                _ => "",
+            };
+            if norm.is_empty() {
+                return Some(format!(
+                    "{head}infra/conf: REALITY only supports RAW, XHTTP and gRPC for now."
+                ));
             }
         }
     }
@@ -2517,7 +2546,10 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
                 ));
             }
         }
-        // `protocol` 为 null/缺失：detour 解析阶段就找不到配置 id（批次 322）
+        if let Some(msg) = stream_build_for(raw, fields, &tag, true) {
+            return Some(msg);
+        }
+        // `protocol` 为 null/缺失：detour 解析阶段（stream 之后）找不到配置 id（批次 324 调整顺序）
         let proto_null = fields
             .iter()
             .find(|f| f.key == "protocol")
@@ -2527,9 +2559,6 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
             return Some(format!(
                 "infra/conf: failed to build inbound config with tag {tag} > infra/conf: failed to load inbound detour config for protocol  > infra/conf: unknown config id: "
             ));
-        }
-        if let Some(msg) = stream_build_for(raw, fields, &tag, true) {
-            return Some(msg);
         }
         if let Some(msg) = inbound_settings_fields_error(raw, fields, &tag, &proto) {
             return Some(msg);
@@ -2592,6 +2621,9 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
             .find(|f| f.key == "tag")
             .and_then(|f| node_str(raw, &f.value))
             .unwrap_or_default();
+        if let Some(msg) = stream_build_for(raw, fields, &tag, false) {
+            return Some(msg);
+        }
         let proto_null = fields
             .iter()
             .find(|f| f.key == "protocol")
@@ -2601,9 +2633,6 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
             return Some(format!(
                 "infra/conf: failed to build outbound config with tag {tag} > infra/conf: failed to load outbound detour config for protocol  > infra/conf: unknown config id: "
             ));
-        }
-        if let Some(msg) = stream_build_for(raw, fields, &tag, false) {
-            return Some(msg);
         }
         if let Some(go) = outbound_settings_type(&proto) {
             if let Some(f) = fields.iter().find(|f| f.key == "settings") {

@@ -136,5 +136,21 @@ CASES += [
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
+# 批次 324：REALITY 传输限制、headers.host / freedom.domainStrategy 迁移 warning
+CASES += [
+    ("sb-reality-ws-limited",
+     '{"inbounds":[{"port":443,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab"}]},'
+     '"streamSettings":{"network":"ws","security":"reality","realitySettings":{"serverNames":["a.com"],"privateKey":"4HRna0q9AJHM7ixUtTSyXjKOitt6f_RNitb5hA5KIk8","dest":"a.com:443","shortIds":["ab"]}}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-host-header-warning",
+     '{"inbounds":[{"port":1080,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"b2c3d4e5-6789-4abc-8def-0123456789ab"}]},'
+     '"streamSettings":{"network":"ws","wsSettings":{"headers":{"Host":"a.com"}}}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-freedom-domainstrategy-warning",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIP"}}]}'),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
 if __name__ == "__main__":
     raise SystemExit(main())
