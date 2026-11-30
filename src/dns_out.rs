@@ -13,6 +13,7 @@
 //! 因此读取 `settings.timeout`（秒，rxray 扩展，官方忽略未知键），缺省 300s。
 
 use crate::dns::Resolver;
+use crate::route::DomainPattern;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -37,6 +38,37 @@ impl NonIpQuery {
     }
 }
 
+/// 官方 `proxy/dns.RuleAction`（`rules[].action`）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RuleAction {
+    Direct,
+    Drop,
+    Return,
+    Hijack,
+}
+
+/// 一条 `rules[]`：qType 为空表示匹配所有类型，domain 为空表示匹配所有域名。
+#[derive(Clone, Debug)]
+pub struct DnsRule {
+    pub action: RuleAction,
+    pub qtypes: Vec<u16>,
+    /// 官方按 `geodata.ParseDomainRules(..., Domain_Substr)` 解析：无前缀即子串匹配。
+    pub domains: Vec<DomainPattern>,
+    pub rcode: u16,
+}
+
+impl DnsRule {
+    fn apply(&self, qtype: u16, host: &str) -> bool {
+        if !self.qtypes.is_empty() && !self.qtypes.contains(&qtype) {
+            return false;
+        }
+        if self.domains.is_empty() {
+            return true;
+        }
+        self.domains.iter().any(|d| d.matches(host))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DnsOutbound {
     /// `settings.address`：覆盖请求的目标地址（可带端口）。
@@ -47,6 +79,8 @@ pub struct DnsOutbound {
     pub network: Option<String>,
     pub non_ip_query: NonIpQuery,
     pub block_types: Vec<u16>,
+    /// `rules[]`（含 legacy 字段展开出的等价规则），按顺序匹配（批次 336）。
+    pub rules: Vec<DnsRule>,
     pub timeout: Duration,
     pub resolver: Arc<Resolver>,
 }
@@ -168,7 +202,6 @@ fn build_response(q: &Query, rcode: u16, answers: &[(IpAddr, u32)]) -> Vec<u8> {
 }
 
 const RCODE_REFUSED: u16 = 5;
-const RCODE_SERVFAIL: u16 = 2;
 const LOCAL_TTL: u32 = 60;
 
 impl DnsOutbound {
@@ -201,31 +234,52 @@ impl DnsOutbound {
         Ok(Route { addr: addr.to_string(), tcp })
     }
 
-    /// 单条报文的判定（官方 `request()` 分支的最小等价实现）。
+    /// 单条报文的判定（官方 `request()` 分支的等价实现）。
     pub async fn process(&self, raw: &[u8]) -> Verdict {
         let Some(q) = parse_query(raw) else {
             return Verdict::Drop;
         };
-        if self.block_types.iter().any(|t| *t as u16 == q.qtype) {
-            eprintln!("rxray: dns outbound blocked type {} for {}", q.qtype, q.name);
-            return if self.non_ip_query == NonIpQuery::Reject {
-                Verdict::ReplyStop(build_response(&q, RCODE_REFUSED, &[]))
+        let host = q.name.to_ascii_lowercase();
+        let host = host.trim_end_matches('.');
+        // 官方 `applyRules`：命中第一条规则；否则 A/AAAA 走本地解析，其余按 NOERROR 空答。
+        let (action, rcode) = self
+            .rules
+            .iter()
+            .find(|r| r.apply(q.qtype, host))
+            .map(|r| (r.action, r.rcode))
+            .unwrap_or(if matches!(q.qtype, 1 | 28) {
+                (RuleAction::Hijack, 0)
             } else {
-                Verdict::Stop
-            };
-        }
-        if matches!(q.qtype, 1 | 28) {
-            let ips = self.resolver.lookup_type(&q.name, q.qtype).await.unwrap_or_default();
-            if ips.is_empty() {
-                return Verdict::Reply(build_response(&q, RCODE_SERVFAIL, &[]));
+                (RuleAction::Return, 0)
+            });
+        match action {
+            RuleAction::Drop => {
+                eprintln!("rxray: dns outbound blocked type {} for {}", q.qtype, q.name);
+                Verdict::Drop
             }
-            let answers: Vec<(IpAddr, u32)> = ips.into_iter().map(|ip| (ip, LOCAL_TTL)).collect();
-            return Verdict::Reply(build_response(&q, 0, &answers));
-        }
-        match self.non_ip_query {
-            NonIpQuery::Reject => Verdict::Reply(build_response(&q, RCODE_REFUSED, &[])),
-            NonIpQuery::Drop => Verdict::Drop,
-            NonIpQuery::Skip => Verdict::Forward,
+            RuleAction::Return => Verdict::Reply(build_response(&q, rcode, &[])),
+            RuleAction::Direct => Verdict::Forward,
+            RuleAction::Hijack => {
+                if !matches!(q.qtype, 1 | 28) {
+                    eprintln!("rxray: dns outbound can only hijack A/AAAA records");
+                    return Verdict::Reply(build_response(&q, rcode, &[]));
+                }
+                // 官方 `handleIPQuery`：拿到地址→NOERROR 带记录；NOERROR 空→NOERROR 空答；
+                // 上游非零 rCode→原样带回；完全问不到→静默不回（这里退化成 Drop）。
+                match self.resolver.lookup_full(&q.name, q.qtype).await {
+                    crate::dns::Lookup::Ips(ips) => {
+                        let answers: Vec<(IpAddr, u32)> =
+                            ips.into_iter().map(|ip| (ip, LOCAL_TTL)).collect();
+                        Verdict::Reply(build_response(&q, 0, &answers))
+                    }
+                    crate::dns::Lookup::Empty => Verdict::Reply(build_response(&q, 0, &[])),
+                    crate::dns::Lookup::Rcode(rc) => Verdict::Reply(build_response(&q, rc, &[])),
+                    crate::dns::Lookup::Fail => {
+                        eprintln!("rxray: dns outbound ip query failed for {}", q.name);
+                        Verdict::Drop
+                    }
+                }
+            }
         }
     }
 }
@@ -455,6 +509,50 @@ mod tests {
         let mut raw = query("example.com", 1);
         raw[2] |= 0x80;
         assert!(parse_query(&raw).is_none());
+    }
+
+    fn rule(action: RuleAction, qtypes: Vec<u16>, domains: Vec<&str>, rcode: u16) -> DnsRule {
+        DnsRule {
+            action,
+            qtypes,
+            domains: domains.into_iter().map(crate::route::DomainPattern::parse_dns).collect(),
+            rcode,
+        }
+    }
+
+    #[test]
+    fn rule_without_filters_matches_everything() {
+        // 官方 `DNSOutboundRuleConfig.Apply`：qTypes / domains 为空都当“任意”。
+        let r = rule(RuleAction::Drop, vec![], vec![], 0);
+        assert!(r.apply(1, "example.com"));
+        assert!(r.apply(16, "whatever.test"));
+    }
+
+    #[test]
+    fn rule_qtype_filter() {
+        let r = rule(RuleAction::Return, vec![28], vec![], 3);
+        assert!(r.apply(28, "a.test"));
+        assert!(!r.apply(1, "a.test"));
+        assert!(!r.apply(16, "a.test"));
+    }
+
+    #[test]
+    fn rule_domain_is_substring_by_default() {
+        // 官方走 `geodata.ParseDomainRules(..., Domain_Substr)`：无前缀就是子串匹配。
+        let r = rule(RuleAction::Direct, vec![], vec!["ample.co"], 0);
+        assert!(r.apply(1, "example.com"));
+        assert!(!r.apply(1, "example.org"));
+        let exact = rule(RuleAction::Direct, vec![], vec!["full:example.com"], 0);
+        assert!(exact.apply(1, "example.com"));
+        assert!(!exact.apply(1, "www.example.com"));
+    }
+
+    #[test]
+    fn rule_port_style_domain_still_matches() {
+        // 带 `:` 的写法按“域名 + 端口”处理，端口不限时等同于纯域名。
+        let r = rule(RuleAction::Direct, vec![], vec!["domain:example.com"], 0);
+        assert!(r.apply(1, "example.com"));
+        assert!(!r.apply(1, "example.org"));
     }
 
     #[test]

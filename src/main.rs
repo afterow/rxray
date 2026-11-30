@@ -4076,6 +4076,106 @@ async fn handle_udp_direct(
 
 /// 配置期官方接受 `decryption` 为 `mlkem768x25519plus.` 串，但 rxray 没有这套数据面。
 /// 加载期保持与官方一致（`-test` 仍报 OK），真正 `run` 时明确拒绝，避免静默握手失败。
+/// 官方 `DNSOutboundConfig` 的 `rules`（新式）或 legacy `nonIPQuery`/`blockTypes`
+/// 展开成的等价规则（批次 336）。
+fn dns_rules_from_settings(st: &config::OutSettings) -> Result<Vec<dns_out::DnsRule>, String> {
+    use dns_out::{DnsRule, RuleAction};
+    let mut rules: Vec<DnsRule> = Vec::new();
+    let rule = |action, qtypes: Vec<u16>, domains, rcode| DnsRule {
+        action,
+        qtypes,
+        domains,
+        rcode,
+    };
+    if let Some(serde_json::Value::Array(items)) = &st.rules {
+        for it in items {
+            let serde_json::Value::Object(obj) = it else { continue };
+            let action = match obj
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "direct" => RuleAction::Direct,
+                "drop" => RuleAction::Drop,
+                "return" => RuleAction::Return,
+                "hijack" => RuleAction::Hijack,
+                other => return Err(format!("dns outbound: unknown action: {other}")),
+            };
+            let qtypes = match obj.get("qType") {
+                Some(v) => expand_dns_qtypes(v)?,
+                None => Vec::new(),
+            };
+            let domains = match obj.get("domain") {
+                Some(serde_json::Value::String(s)) => {
+                    vec![crate::route::DomainPattern::parse_dns(s)]
+                }
+                Some(serde_json::Value::Array(list)) => list
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(crate::route::DomainPattern::parse_dns)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let rcode = obj.get("rCode").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            rules.push(rule(action, qtypes, domains, rcode));
+        }
+        return Ok(rules);
+    }
+    // legacy：官方 `buildLegacyDNSPolicy`
+    if st.non_ip_query.is_none() && st.block_types.is_none() {
+        return Ok(rules);
+    }
+    let mode = st.non_ip_query.as_deref().unwrap_or("reject");
+    if let Some(types) = st.block_types.as_ref().filter(|t| !t.is_empty()) {
+        let qtypes: Vec<u16> = types.iter().filter_map(|t| u16::try_from(*t).ok()).collect();
+        let (action, rcode) = if mode == "reject" {
+            (RuleAction::Return, 5)
+        } else {
+            (RuleAction::Drop, 0)
+        };
+        rules.push(rule(action, qtypes, Vec::new(), rcode));
+    }
+    rules.push(rule(RuleAction::Hijack, vec![1, 28], Vec::new(), 0));
+    let (action, rcode) = match mode {
+        "drop" => (RuleAction::Drop, 0),
+        "skip" => (RuleAction::Direct, 0),
+        _ => (RuleAction::Return, 5),
+    };
+    rules.push(rule(action, Vec::new(), Vec::new(), rcode));
+    Ok(rules)
+}
+
+/// `qType`：数字、`"28"`、`"1-2"` 或数组（官方 `PortList`）。
+fn expand_dns_qtypes(v: &serde_json::Value) -> Result<Vec<u16>, String> {
+    let mut out = Vec::new();
+    let mut one = |item: &serde_json::Value| -> Result<(), String> {
+        match item {
+            serde_json::Value::Number(n) => out.push((n.as_u64().unwrap_or(0) & 0xffff) as u16),
+            serde_json::Value::String(s) => {
+                let Some((from, to)) = crate::config::parse_range_string(s) else {
+                    return Err(format!("dns outbound: invalid qType {s}"));
+                };
+                for t in from..=to.max(from) {
+                    out.push((t & 0xffff) as u16);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+    match v {
+        serde_json::Value::Array(list) => {
+            for it in list {
+                one(it)?;
+            }
+        }
+        other => one(other)?,
+    }
+    Ok(out)
+}
+
 fn vless_encryption_unimplemented(cfg: &Config) -> Option<String> {
     // VLESS Encryption 数据面已在 b308 接通；这里只拦「同一连接里同时要 vision 与
     // 加密」以及 xorMode=random（尚未实现）这两种组合，其余照常放行。
@@ -4363,9 +4463,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         ))
                     }
                 };
+                let rules = dns_rules_from_settings(&st)?;
                 misc.push((
                     tag,
                     MiscOutbound::Dns(std::sync::Arc::new(dns_out::DnsOutbound {
+                        rules,
                         // 官方 `rewriteAddress/rewritePort/rewriteNetwork` 是 `address/port/network`
                         // 的旧式别名（`Build` 里先拷贝再覆盖）。
                         server: st
@@ -11181,6 +11283,19 @@ mod xdrive_checks {
         );
         let e = validate_out_protocol(&ob(&json)).unwrap_err();
         assert!(e.contains("data plane"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod dns_qtype_tests {
+    use super::expand_dns_qtypes;
+
+    #[test]
+    fn expands_scalar_array_and_range() {
+        let v = serde_json::json!([1, "28", "16-18"]);
+        assert_eq!(expand_dns_qtypes(&v).unwrap(), vec![1, 28, 16, 17, 18]);
+        assert_eq!(expand_dns_qtypes(&serde_json::json!(28)).unwrap(), vec![28]);
+        assert!(expand_dns_qtypes(&serde_json::json!("abc")).is_err());
     }
 }
 

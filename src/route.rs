@@ -17,7 +17,7 @@ pub enum Action {
 /// like Xray's `strmatcher.MphMatcherGroup.AddPattern` (regexp is compiled at
 /// load time and reused by every match).
 #[derive(Clone, Debug)]
-enum DomainPattern {
+pub(crate) enum DomainPattern {
     Full(String),
     Keyword(String),
     Domain(String),
@@ -31,7 +31,7 @@ fn compile_regex(pat: &str) -> Option<regex::Regex> {
 }
 
 impl DomainPattern {
-    fn parse(pattern: &str) -> Self {
+    pub(crate) fn parse(pattern: &str) -> Self {
         let (kind, pat) = if let Some(p) = pattern.strip_prefix("regexp:") {
             ("regexp", p)
         } else if let Some(p) = pattern.strip_prefix("domain:") {
@@ -55,7 +55,20 @@ impl DomainPattern {
         }
     }
 
-    fn matches(&self, host: &str) -> bool {
+    /// `geodata.ParseDomainRules(..., Domain_Substr)`：无前缀的规则按「子串」匹配
+    /// （与路由规则默认的 `domain:` 语义不同，批次 336）。
+    pub(crate) fn parse_dns(pattern: &str) -> Self {
+        if pattern.contains(':')
+            && ["regexp:", "domain:", "full:", "keyword:", "dotless:"]
+                .iter()
+                .any(|p| pattern.starts_with(p))
+        {
+            return Self::parse(pattern);
+        }
+        Self::Keyword(pattern.to_ascii_lowercase())
+    }
+
+    pub(crate) fn matches(&self, host: &str) -> bool {
         match self {
             DomainPattern::Full(p) => host == p,
             DomainPattern::Keyword(p) => host.contains(p),

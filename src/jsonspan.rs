@@ -3141,7 +3141,20 @@ infra/conf: failed to build outbound handler for protocol dns > {inner}"
                                             )));
                                         }
                                     }
-                                    Kind::Leaf("string") => {}
+                                    Kind::Leaf("string") => {
+                                        // 官方 `PortList.UnmarshalJSON`：先按单个数字解，
+                                        // 失败再按 `from-to` 的 PortRange 解，都不成才报
+                                        // json 的语法错。
+                                        let text = node_str(raw, &g.value).unwrap_or_default();
+                                        if dns_qtype_string_ok(&text) {
+                                            continue;
+                                        }
+                                        return Some(load(&format!(
+                                            "infra/conf: invalid port: {text} > invalid character '{}' {}",
+                                            dns_qtype_bad_char(&text).0,
+                                            dns_qtype_bad_char(&text).1
+                                        )));
+                                    }
                                     _ => {
                                         return Some(load(&format!(
                                             "infra/conf: invalid port: {} > json: cannot unmarshal {} into Go value of type uint32",
@@ -3195,18 +3208,19 @@ infra/conf: failed to build outbound handler for protocol dns > {inner}"
     if let Some(Kind::Array(items)) = rules_node.map(|n| &n.kind) {
         for it in items {
             let Kind::Object(rf) = &it.kind else { continue };
+            // 官方 `DNSOutboundRuleConfig.Build` 无条件 switch `c.Action`：字段缺省时
+            // `Action` 是空串，同样落到 `unknown action: `。
             let action = rf
                 .iter()
                 .find(|f| f.key == "action")
-                .map(|f| node_str(raw, &f.value).unwrap_or_default());
-            if let Some(a) = action {
-                let ok = matches!(
-                    a.to_ascii_lowercase().as_str(),
-                    "direct" | "drop" | "return" | "hijack"
-                );
-                if !ok {
-                    return Some(handler(&format!("infra/conf: unknown action: {a}")));
-                }
+                .map(|f| node_str(raw, &f.value).unwrap_or_default())
+                .unwrap_or_default();
+            let ok = matches!(
+                action.to_ascii_lowercase().as_str(),
+                "direct" | "drop" | "return" | "hijack"
+            );
+            if !ok {
+                return Some(handler(&format!("infra/conf: unknown action: {action}")));
             }
             if let Some(f) = rf.iter().find(|f| f.key == "rCode") {
                 if let Some(n) = node_num(raw, &f.value) {
@@ -3218,6 +3232,32 @@ infra/conf: failed to build outbound handler for protocol dns > {inner}"
         }
     }
     None
+}
+
+/// 官方 `dns` 出站 `rules[].qType` 的类型是 `*PortList`，字符串写法既可以是单个数
+/// 字（`"28"`），也可以是 `from-to`（`"1-2"`）。
+fn dns_qtype_string_ok(text: &str) -> bool {
+    if text.parse::<i64>().is_ok() {
+        return true;
+    }
+    match text.split_once('-') {
+        Some((a, b)) => a.parse::<i64>().is_ok() && b.parse::<i64>().is_ok(),
+        None => false,
+    }
+}
+
+/// 复刻 Go `encoding/json` 对非法数字字面量的报错：非数字首字符是
+/// `looking for beginning of value`，数字之后的坏字符是 `after top-level value`。
+fn dns_qtype_bad_char(text: &str) -> (char, &'static str) {
+    let mut seen_digit = false;
+    for c in text.chars() {
+        if c.is_ascii_digit() || (c == '-' && !seen_digit) {
+            seen_digit = seen_digit || c.is_ascii_digit();
+            continue;
+        }
+        return (c, if seen_digit { "after top-level value" } else { "looking for beginning of value" });
+    }
+    ('\0', "looking for beginning of value")
 }
 
 /// blackhole outbound settings：官方 `BlackholeConfig{Response *ResponseConfig}`，
