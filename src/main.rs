@@ -6,6 +6,7 @@ mod cmdhelp_api;
 mod api_cli;
 mod config;
 mod mergeconf;
+mod dumpnorm;
 mod godur;
 mod tls_tools;
 mod gencmd;

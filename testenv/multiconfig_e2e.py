@@ -16,6 +16,7 @@
   G `[mc-dump-confdir]`      `-confdir` 与 `-c a -c b` 的 `-dump` 一致
   H `[mc-test-log]`          `-test` 的 `infra/conf: [file] appended/prepend` 行与官方一致
   I `[mc-dump-error]`        缺文件时两边都 exit 23 且报 `failed to read config`
+  J `[mc-dump-schema]`       `-dump` 的零值字段补全与官方逐字节一致（convert_pb 全量）
 
 端口：socks 39080、http 39081、TCP echo 39082。
 """
@@ -314,6 +315,22 @@ def main():
         return rx.stdout == rx2.stdout, f"confdir!=multi rc={rx.returncode}"
 
     case("[mc-dump-confdir] -confdir 与 -c 多文件等价", dump_confdir)
+
+    def dump_schema():
+        # 覆盖批次 313 的 schema 补全：policy.system / observatory / burstObservatory /
+        # dns.hosts / xdrive+ws+tls / finalmask.quicParams / routing.balancers 等。
+        subs = ["sections.json", "dns.json", "routing.json", "xdrive.json",
+                "finalmask-quic.json", "masque-warp.json", "tcp-http-header.json"]
+        bad = []
+        for name in subs:
+            path = os.path.join(ROOT, "convert_pb", name)
+            rx = run_cli(BIN, ["run", "-c", path, "-dump"])
+            off = run_cli(OFFICIAL, ["run", "-c", path, "-dump"])
+            if rx.returncode != 0 or off.returncode != 0 or rx.stdout != off.stdout:
+                bad.append(name)
+        return not bad, f"diff={bad}"
+
+    case("[mc-dump-schema] 零值字段补全后 dump 与官方逐字节一致", dump_schema)
 
     def test_log():
         rx = run_cli(BIN, ["run", "-c", a_path, "-c", b_path, "-test"])
