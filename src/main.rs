@@ -384,6 +384,13 @@ might be removed. Please migrate to {target} as soon as possible."
 
 /// 官方 `errors.PrintDeprecatedFeatureWarning` 的逐字文案（「will be removed soon」版，
 /// 与上面的 `PrintNonRemovalDeprecatedFeatureWarning` 不同）。
+fn deprecated_feature_before_removal(source: &str, target: &str) {
+    warn_pending(format!(
+        "common/errors: This feature {source} is deprecated, will be removed soon and being migrated \
+to {target}. Please update your config(s) according to release note and documentation before removal."
+    ));
+}
+
 fn deprecated_feature(source: &str, target: &str) {
     warn_pending(format!(
         "common/errors: This feature {source} is deprecated, will be removed soon and being migrated \
@@ -392,6 +399,25 @@ to {target}. Please update your config(s) according to release note and document
 }
 
 /// 官方 `TransportProtocol.Build()` 的弃用提示（`network` 大小写不敏感）。
+/// 批次 324：freedom 的 `targetStrategy`/`settings.domainStrategy` 迁移提示（官方 Build 期）。
+fn warn_freedom_strategy(o: &config::Outbound) {
+    if o.protocol != "freedom" {
+        return;
+    }
+    let is_asis = |v: &str| v.eq_ignore_ascii_case("asis") || v.is_empty();
+    let target = o.target_strategy.as_deref().unwrap_or("");
+    let inner = o
+        .settings
+        .as_ref()
+        .and_then(|s| s.domain_strategy.as_deref())
+        .unwrap_or("");
+    if !is_asis(target) {
+        warn_pending("infra/conf: The \"outbound.targetStrategy\" setting is not supported directly by freedom and has been automatically migrated to \"sockopt.domainStrategy\" with no behavior change.".to_string());
+    } else if !is_asis(inner) {
+        warn_pending("infra/conf: The \"freedom.domainStrategy\" setting is deprecated and will be removed. For compatibility, its value has been automatically migrated to \"sockopt.domainStrategy\". Please update your config before removal.".to_string());
+    }
+}
+
 fn warn_transport(ss: Option<&config::StreamSettings>) {
     let Some(ss) = ss else {
         return;
@@ -415,6 +441,23 @@ fn warn_transport(ss: Option<&config::StreamSettings>) {
             "XHTTP H2 & H3",
         ),
         _ => {}
+    }
+    // 批次 324：`headers.host` 迁移提示（官方 ws/httpupgrade/xhttp 三处一致）。
+    for ws in [
+        ss.ws_settings.as_ref(),
+        ss.httpupgrade_settings.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if ws.headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
+            deprecated_feature_before_removal("\"host\" in \"headers\"", "independent \"host\"");
+        }
+    }
+    if let Some(hs) = ss.xhttp_settings.as_ref().and_then(|x| x.headers.as_ref()) {
+        if hs.keys().any(|k| k.eq_ignore_ascii_case("host")) {
+            deprecated_feature_before_removal("\"host\" in \"headers\"", "independent \"host\"");
+        }
     }
 }
 
@@ -2970,6 +3013,7 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
         }
         warn_transport(o.stream_settings.as_ref());
         warn_protocol(&o.protocol);
+        warn_freedom_strategy(o);
     }
     // 官方 `proxy/wireguard.NewClient` 在建 server 期检查 peers 非空（config 全部构建完才轮到
     // create server，所以这条错误链不带 `failed to load config files`）。
