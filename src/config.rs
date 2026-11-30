@@ -803,6 +803,17 @@ pub struct OutSettings {
     /// freedom outbound: `proxyProtocol`（官方只接受 1..=2，其余静默忽略）。
     #[serde(default, rename = "proxyProtocol")]
     pub proxy_protocol: Option<i64>,
+    /// `dns` outbound：旧式 `rewriteNetwork` / `rewriteAddress` / `rewritePort`
+    /// （官方 Build 把它们当作 `network` / `address` / `port` 的默认值）。
+    #[serde(default, rename = "rewriteNetwork")]
+    pub rewrite_network: Option<String>,
+    #[serde(default, rename = "rewriteAddress")]
+    pub rewrite_address: Option<AddressValue>,
+    #[serde(default, rename = "rewritePort")]
+    pub rewrite_port: Option<u16>,
+    /// `dns` outbound：`userLevel`（uint32）。
+    #[serde(default, rename = "userLevel")]
+    pub user_level: Option<u32>,
     /// `dns` outbound：上游网络（`tcp` / `udp`），缺省跟随来源。
     #[serde(default)]
     pub network: Option<String>,
