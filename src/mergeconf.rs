@@ -197,9 +197,20 @@ pub fn load_merged_logged(paths: &[String], verbose: bool) -> Result<(Value, Vec
         };
         // JSONC 注释剥离与单文件 `Config::load` 走同一套 `infra/conf/json.Reader`
         let cleaned = crate::configfmt::decode_json_text(&json_text).map_err(|e| decode_error(p, fmt, &e))?;
+        // 官方 `-dump` 与 `-test`/`run` 共用 `serial.DecodeJSONConfig`：Go 类型错误
+        // （`cannot unmarshal … into Go struct field Config.…`）在解码期就报（批次 318）。
+        // YAML/TOML 的报错形态不同（位置基于各自语法），暂不在此覆盖。
+        // yaml/toml 也是「先转成 JSON 再 Unmarshal」（官方的 `YAMLToJSON`/`TOML→map`），
+        // 因此同一套解码期检查作用在转换后的 JSON 文本上，`Format:` 仍是原格式。
+        if let Some(msg) = crate::config::decode_span_error(&cleaned, p) {
+            return Err(msg);
+        }
         let v: Value = serde_json::from_str(&cleaned).map_err(|e| {
             decode_error(p, fmt, &format!("{} > {e}", crate::configfmt::json_error_prefix()))
         })?;
+        if let Some(err) = crate::config::observatory_decode_error(&v) {
+            return Err(decode_error(p, fmt, &format!("infra/conf/serial: failed to read config file > {err}")));
+        }
         if verbose {
             // 官方 `mergeConfigs` 在每个文件解码成功后才打 `Reading config`（批次 314）
             crate::print_serial_log(p);

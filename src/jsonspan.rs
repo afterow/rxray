@@ -259,11 +259,13 @@ fn type_err_raw(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, St
     let kind = match node.kind {
         Kind::Leaf("number") => {
             let t = &raw[node.start..node.end];
-            // 无符号整数溢出（含负数）：Go 的报错带字面量（批次 279）。
-            if is_int_text(t) && !go_type.starts_with("uint") {
-                "number".to_string()
-            } else {
+            // Go 只在目标是整数类型时把字面量带上（`number 2.5 into … of type int32`）；
+            // 目标是 string/bool/… 时只报 `number`（批次 318）。
+            let integer_target = go_type.starts_with("int") || go_type.starts_with("uint");
+            if integer_target && (!is_int_text(t) || go_type.starts_with("uint")) {
                 format!("number {t}")
+            } else {
+                "number".to_string()
             }
         }
         _ => kind_name(&node.kind).to_string(),
@@ -326,6 +328,11 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
         if let Some(f) = field(api, "tag").filter(|f| !is_null(f)) {
             if !matches!(f.kind, Kind::Leaf("string")) {
                 out.push(type_err_raw(raw, f, "Config.api.tag", "string"));
+            }
+        }
+        if let Some(f) = field(api, "listen").filter(|f| !is_null(f)) {
+            if !matches!(f.kind, Kind::Leaf("string")) {
+                out.push(type_err_raw(raw, f, "Config.api.listen", "string"));
             }
         }
         if let Some(f) = field(api, "services").filter(|f| !is_null(f)) {
@@ -1226,6 +1233,11 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("allowInsecure", "bool", "bool"),
                 ("fingerprint", "string", "string"),
                 ("enableSessionResumption", "bool", "bool"),
+                ("disableSystemRoot", "bool", "bool"),
+                ("useSystemCA", "bool", "bool"),
+                ("masterKeyLog", "string", "string"),
+                ("echServerKeys", "string", "string"),
+                ("echConfigList", "string", "string"),
                 ("certificates", "[]*conf.TLSCertConfig", "array"),
             ],
         ),
@@ -1327,6 +1339,16 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("privateKey", "string", "string"),
                 ("mldsa65Verify", "string", "string"),
                 ("maxTimeDiff", "uint64", "uint64"),
+                ("show", "bool", "bool"),
+                ("type", "string", "string"),
+                ("xver", "uint64", "uint64"),
+                ("masterKeyLog", "string", "string"),
+                ("minClientVer", "string", "string"),
+                ("maxClientVer", "string", "string"),
+                ("mldsa65Seed", "string", "string"),
+                ("password", "string", "string"),
+                ("serverNames", "[]string", "strlist"),
+                ("shortIds", "[]string", "strlist"),
             ],
         ),
         (
@@ -1364,8 +1386,13 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("v6only", "bool", "bool"),
                 ("trustedXForwardedFor", "[]string", "array"),
                 ("tcpKeepAliveIdle", "int32", "int32"),
+                ("tcpKeepAliveInterval", "int32", "int32"),
                 ("tcpUserTimeout", "int32", "int32"),
                 ("tcpWindowClamp", "int32", "int32"),
+                ("tcpMaxSeg", "int32", "int32"),
+                ("acceptProxyProtocol", "bool", "bool"),
+                ("penetrate", "bool", "bool"),
+                ("addressPortStrategy", "string", "string"),
                 ("customSockopt", "[]*conf.CustomSockoptConfig", "array"),
             ],
         ),
@@ -1431,7 +1458,9 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     // RangeConfig：合法是整数或 "a-b"/"a" 形式的字符串，错误文案不带 `at`。
                     if *expect == "range" {
                         let ok = match &f.value.kind {
-                            Kind::Leaf("number") => true,
+                            Kind::Leaf("number") => {
+                                is_int_text(&raw[f.value.start..f.value.end])
+                            }
                             Kind::Leaf("string") => {
                                 let t = &raw[f.value.start..f.value.end];
                                 let t = t.trim_matches('"');
@@ -1475,6 +1504,32 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                         }
                         continue;
                     }
+                    // `[]string`（serverNames / shortIds）：元素错误路径不带 `Go struct field `。
+                    if *expect == "strlist" {
+                        match &f.value.kind {
+                            Kind::Array(items) => {
+                                for (j, it) in items.iter().enumerate() {
+                                    if is_null(it) || matches!(it.kind, Kind::Leaf("string")) {
+                                        continue;
+                                    }
+                                    errs.push((
+                                        err_offset(it),
+                                        format!(
+                                            "json: cannot unmarshal {} into {prefix}.{i}.streamSettings.{sub}.{fname}.{j} of type string",
+                                            kind_name(&it.kind)
+                                        ),
+                                    ));
+                                }
+                            }
+                            _ => errs.push(type_err_raw(
+                                raw,
+                                &f.value,
+                                &format!("{prefix}.{i}.streamSettings.{sub}.{fname}"),
+                                "[]string",
+                            )),
+                        }
+                        continue;
+                    }
                     // `alpn` 走官方 `parseStringList`，错误文案不带 `at`/`Config` 路径。
                     if *expect == "list" {
                         let ok = match &f.value.kind {
@@ -1501,6 +1556,173 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                             &format!("{prefix}.{i}.streamSettings.{sub}.{fname}"),
                             gotype,
                         ));
+                    }
+                }
+            }
+            // `hysteriaSettings.masquerade` 是第二层的**值** struct（`conf.Masquerade`，批次 318）：
+            // 字段 `type/dir/url/content` string、`rewriteHost/xForwarded/insecure` bool、
+            // `headers` map[string]string、`statusCode` int32。
+            if let Some(h) = ss_fields.iter().find(|f| f.key == "hysteriaSettings") {
+                if let Kind::Object(hf) = &h.value.kind {
+                    if let Some(m) = hf
+                        .iter()
+                        .find(|f| f.key == "masquerade")
+                        .filter(|f| !is_null(&f.value))
+                    {
+                        let mp = format!("{prefix}.{i}.streamSettings.hysteriaSettings.masquerade");
+                        if !matches!(m.value.kind, Kind::Object(_)) {
+                            errs.push(type_err_raw(raw, &m.value, &mp, "conf.Masquerade"));
+                        } else if let Kind::Object(mf) = &m.value.kind {
+                            for (fname, gotype, expect) in [
+                                ("type", "string", "string"),
+                                ("dir", "string", "string"),
+                                ("url", "string", "string"),
+                                ("rewriteHost", "bool", "bool"),
+                                ("xForwarded", "bool", "bool"),
+                                ("insecure", "bool", "bool"),
+                                ("content", "string", "string"),
+                                ("statusCode", "int32", "int32"),
+                            ] {
+                                let Some(f) = mf.iter().find(|f| f.key == fname) else {
+                                    continue;
+                                };
+                                if is_null(&f.value) {
+                                    continue;
+                                }
+                                if !kind_matches(raw, &f.value, expect) {
+                                    errs.push(type_err_raw(
+                                        raw,
+                                        &f.value,
+                                        &format!("{mp}.{fname}"),
+                                        gotype,
+                                    ));
+                                }
+                            }
+                            if let Some(f) = mf
+                                .iter()
+                                .find(|f| f.key == "headers")
+                                .filter(|f| !is_null(&f.value))
+                            {
+                                if !matches!(f.value.kind, Kind::Object(_)) {
+                                    errs.push(type_err_raw(
+                                        raw,
+                                        &f.value,
+                                        &format!("{mp}.headers"),
+                                        "map[string]string",
+                                    ));
+                                } else if let Kind::Object(entries) = &f.value.kind {
+                                    for ent in entries {
+                                        if matches!(ent.value.kind, Kind::Leaf("string"))
+                                            || is_null(&ent.value)
+                                        {
+                                            continue;
+                                        }
+                                        errs.push(type_err_raw(
+                                            raw,
+                                            &ent.value,
+                                            &format!("{mp}.headers.{}", ent.key),
+                                            "string",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // `tlsSettings.certificates` 是 `[]*conf.TLSCertConfig`（批次 318）：
+            // 元素错不带 `Go struct field `，元素内字段（certificateFile/keyFile/usage/…
+            // 与 `certificate`/`key` 两个 []string）带。
+            if let Some(tls) = ss_fields
+                .iter()
+                .find(|f| f.key == "tlsSettings")
+                .filter(|f| matches!(f.value.kind, Kind::Object(_)))
+            {
+                if let Kind::Object(tf) = &tls.value.kind {
+                    if let Some(certs) = tf.iter().find(|f| f.key == "certificates") {
+                        if !is_null(&certs.value) {
+                            if let Kind::Array(items) = &certs.value.kind {
+                                for (j, it) in items.iter().enumerate() {
+                                    let cp = format!(
+                                        "{prefix}.{i}.streamSettings.tlsSettings.certificates.{j}"
+                                    );
+                                    if is_null(it) {
+                                        continue;
+                                    }
+                                    let Kind::Object(cf) = &it.kind else {
+                                        errs.push((
+                                            err_offset(it),
+                                            format!(
+                                                "json: cannot unmarshal {} into {cp} of type conf.TLSCertConfig",
+                                                kind_name(&it.kind)
+                                            ),
+                                        ));
+                                        continue;
+                                    };
+                                    for (fname, gotype, expect) in [
+                                        ("certificateFile", "string", "string"),
+                                        ("keyFile", "string", "string"),
+                                        ("usage", "string", "string"),
+                                        ("ocspStapling", "uint64", "uint64"),
+                                        ("oneTimeLoading", "bool", "bool"),
+                                        ("buildChain", "bool", "bool"),
+                                    ] {
+                                        let Some(f) = cf.iter().find(|f| f.key == fname) else {
+                                            continue;
+                                        };
+                                        if is_null(&f.value) {
+                                            continue;
+                                        }
+                                        if !kind_matches(raw, &f.value, expect) {
+                                            errs.push(type_err_raw(
+                                                raw,
+                                                &f.value,
+                                                &format!("{cp}.{fname}"),
+                                                gotype,
+                                            ));
+                                        }
+                                    }
+                                    for fname in ["certificate", "key"] {
+                                        let Some(f) = cf.iter().find(|f| f.key == fname) else {
+                                            continue;
+                                        };
+                                        if is_null(&f.value) {
+                                            continue;
+                                        }
+                                        let Kind::Array(parts) = &f.value.kind else {
+                                            errs.push(type_err_raw(
+                                                raw,
+                                                &f.value,
+                                                &format!("{cp}.{fname}"),
+                                                "[]string",
+                                            ));
+                                            continue;
+                                        };
+                                        for (k, part) in parts.iter().enumerate() {
+                                            if is_null(part)
+                                                || matches!(part.kind, Kind::Leaf("string"))
+                                            {
+                                                continue;
+                                            }
+                                            errs.push((
+                                                err_offset(part),
+                                                format!(
+                                                    "json: cannot unmarshal {} into {cp}.{fname}.{k} of type string",
+                                                    kind_name(&part.kind)
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else {
+                                errs.push(type_err_raw(
+                                    raw,
+                                    &certs.value,
+                                    &format!("{prefix}.{i}.streamSettings.tlsSettings.certificates"),
+                                    "[]*conf.TLSCertConfig",
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -1546,7 +1768,9 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     }
                     if expect == "range" {
                         let ok = match &f.value.kind {
-                            Kind::Leaf("number") => true,
+                            Kind::Leaf("number") => {
+                                is_int_text(&raw[f.value.start..f.value.end])
+                            }
                             Kind::Leaf("string") => {
                                 let t = &raw[f.value.start..f.value.end];
                                 let t = t.trim_matches('"');
@@ -2720,6 +2944,75 @@ Config.routing.balancers.0.strategy.type of type string"
         ] {
             assert!(schema_decode_error(raw).is_none(), "raw={raw}");
         }
+    }
+}
+
+#[cfg(test)]
+mod batch318_tests {
+    use super::*;
+
+    fn ss(ss: &str) -> String {
+        format!(
+            r#"{{"inbounds":[{{"protocol":"vless","port":1,"streamSettings":{ss}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn float_literal_only_for_integer_targets() {
+        // `string` 目标：Go 只报 `number`；`int32` 目标：带字面量（批次 318）。
+        let a = ss(r#"{"network":"xhttp","xhttpSettings":{"mode":1.5}}"#);
+        let (_, m) = stream_settings_error(&a).unwrap();
+        assert!(m.ends_with("xhttpSettings.mode of type string"), "{m}");
+        assert!(m.contains("cannot unmarshal number into"), "{m}");
+
+        let b = ss(r#"{"hysteriaSettings":{"version":1.5}}"#);
+        let (_, m) = stream_settings_error(&b).unwrap();
+        assert!(m.contains("cannot unmarshal number 1.5 into"), "{m}");
+        assert!(m.ends_with("hysteriaSettings.version of type int32"), "{m}");
+    }
+
+    #[test]
+    fn masquerade_and_certificates_paths() {
+        let a = ss(r#"{"hysteriaSettings":{"masquerade":{"headers":{"a":1}}}}"#);
+        let (_, m) = stream_settings_error(&a).unwrap();
+        assert!(
+            m.ends_with("hysteriaSettings.masquerade.headers.a of type string"),
+            "{m}"
+        );
+        assert!(m.contains("Go struct field "), "{m}");
+
+        let b = ss(r#"{"security":"tls","tlsSettings":{"certificates":[5]}}"#);
+        let (_, m) = stream_settings_error(&b).unwrap();
+        assert!(
+            m.ends_with("tlsSettings.certificates.0 of type conf.TLSCertConfig"),
+            "{m}"
+        );
+        assert!(!m.contains("Go struct field "), "{m}");
+
+        let c = ss(r#"{"security":"tls","tlsSettings":{"certificates":[{"keyFile":true}]}}"#);
+        let (_, m) = stream_settings_error(&c).unwrap();
+        assert!(
+            m.ends_with("tlsSettings.certificates.0.keyFile of type string"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn string_list_elements_and_ranges() {
+        let a = ss(r#"{"security":"reality","realitySettings":{"shortIds":[1]}}"#);
+        let (_, m) = stream_settings_error(&a).unwrap();
+        assert!(
+            m == "json: cannot unmarshal number into Config.inbounds.0.streamSettings.realitySettings.shortIds.0 of type string",
+            "{m}"
+        );
+
+        // RangeConfig 只接受整数或 "a-b"：浮点走 `Invalid integer range`。
+        let b = ss(r#"{"network":"xhttp","xhttpSettings":{"scMinPostsIntervalMs":1.5}}"#);
+        let (_, m) = stream_settings_error(&b).unwrap();
+        assert!(m.starts_with("infra/conf: Invalid integer range"), "{m}");
+
+        let c = ss(r#"{"network":"xhttp","xhttpSettings":{"scMinPostsIntervalMs":"100-200"}}"#);
+        assert!(stream_settings_error(&c).is_none());
     }
 }
 

@@ -1654,7 +1654,8 @@ fn duration_field(obj: &serde_json::Map<String, serde_json::Value>) -> Option<St
 
 /// 解码期检查：按文档顺序遍历顶层键，碰到 observatory / burstObservatory 就按
 /// Go 的字段解码顺序（文档顺序）检查 duration 字段。返回第一条错误文案。
-fn observatory_decode_error(root: &serde_json::Value) -> Option<String> {
+/// 观察器的 `duration.Duration` 解码期错误（`-dump` 也触发，批次 318）。
+pub(crate) fn observatory_decode_error(root: &serde_json::Value) -> Option<String> {
     let obj = root.as_object()?;
     for (k, v) in obj {
         match k.as_str() {
@@ -1680,6 +1681,83 @@ fn observatory_decode_error(root: &serde_json::Value) -> Option<String> {
     None
 }
 
+/// 解码期（官方 `serial.DecodeJSONConfig`）的 Go 类型错误：返回完整错误链。
+/// 官方 `-dump` 也走同一条解码路径（`core.GetMergedConfig`），因此 dump 复用本函数（批次 318）。
+pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
+    // `routing.balancers[].strategy` / `.strategy.type` 的 Go 类型错误发生在
+    // `serial.DecodeJSONConfig` 的解码期，必须带 `at line L char C`（批次 236）。
+    // `inbounds[].port` 的 `PortList` 解码期错误；`null` 那条属于 Build 期，单独走。
+    let port_err = crate::jsonspan::inbound_port_error(text)
+        .filter(|(_, _, m)| !m.starts_with("infra/conf: failed to build inbound config"));
+    let mut span_err: Option<(usize, Option<u32>, bool, String)> =
+        port_err.map(|(p, c, m)| (p, c, false, m));
+    if let Some((pos, ch, msg)) = crate::jsonspan::inbound_listen_error(text) {
+        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+            span_err = Some((pos, Some(ch), false, msg));
+        }
+    }
+    if let Some((pos, msg)) = crate::jsonspan::dns_server_error(text) {
+        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+            span_err = Some((pos, None, false, msg));
+        }
+    }
+    for (pos, char_override, use_doc, msg) in
+        crate::jsonspan::dns_routing_decode_error(text)
+    {
+        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+            span_err = Some((pos, char_override, use_doc, msg));
+        }
+    }
+    for (pos, msg) in crate::jsonspan::misc_decode_error(text) {
+        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+            span_err = Some((pos, None, true, msg));
+        }
+    }
+    for (pos, msg) in [
+        crate::jsonspan::balancer_strategy_decode_error(text),
+        crate::jsonspan::policy_decode_error(text),
+        crate::jsonspan::schema_decode_error(text),
+        crate::jsonspan::stream_settings_error(text),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+            // `alpn` 的 string-list 错误文案不带 `at line/char`（批次 245）。
+            let use_doc = !(msg.starts_with("infra/conf: unknown format of a string list")
+                || msg.starts_with("infra/conf: Invalid integer range"));
+            span_err = Some((pos, None, use_doc, msg));
+        }
+    }
+    if let Some((pos, char_override, use_doc, msg)) = span_err {
+        let format = {
+            let f = crate::pbjson::format_of(path);
+            if f.is_empty() { "json" } else { f }
+        };
+        let at = if use_doc {
+            crate::jsonspan::line_char(&text, pos)
+                .map(|(l, c)| format!("at line {l} char {c} "))
+                .unwrap_or_default()
+        } else {
+            char_override
+                .map(|c| format!("at line 1 char {c} "))
+                .unwrap_or_default()
+        };
+        return Some(format!(
+            "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
+infra/conf/serial: failed to read config file {at}> {msg}"
+        ));
+    }
+    None
+}
+
+/// `inbounds[].port = null` 归官方 Build 期（`failed to build inbound config`）。
+fn inbound_port_build_only(text: &str) -> Option<String> {
+    crate::jsonspan::inbound_port_error(text)
+        .map(|(_, _, m)| m)
+        .filter(|m| m.starts_with("infra/conf: failed to build inbound config"))
+}
+
 impl Config {
     pub fn load(path: &str) -> Result<Self, String> {
         let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
@@ -1689,76 +1767,12 @@ impl Config {
     /// `load` 的文本入口：多配置合并后的文本走同一套解码期/Build 期检查（批次 312）。
     /// `path` 只用于错误文案里的 `Name:` 与格式推断。
     pub(crate) fn load_text(text: String, path: &str) -> Result<Self, String> {
-        // `routing.balancers[].strategy` / `.strategy.type` 的 Go 类型错误发生在
-        // `serial.DecodeJSONConfig` 的解码期，必须带 `at line L char C`（批次 236）。
-        // `inbounds[].port` 的 `PortList` 解码期错误；`null` 那条属于 Build 期，单独走。
-        let inbound_port = crate::jsonspan::inbound_port_error(&text);
-        let build_only = inbound_port
-            .as_ref()
-            .filter(|(_, _, m)| m.starts_with("infra/conf: failed to build inbound config"))
-            .cloned();
-        let port_err = inbound_port
-            .filter(|(_, _, m)| !m.starts_with("infra/conf: failed to build inbound config"));
-        let mut span_err: Option<(usize, Option<u32>, bool, String)> =
-            port_err.map(|(p, c, m)| (p, c, false, m));
-        if let Some((pos, ch, msg)) = crate::jsonspan::inbound_listen_error(&text) {
-            if span_err.as_ref().map_or(true, |s| pos < s.0) {
-                span_err = Some((pos, Some(ch), false, msg));
-            }
+        // 解码期的 Go 类型错误（批次 236/245/279/318）；`-dump` 走同一个函数。
+        if let Some(msg) = decode_span_error(&text, path) {
+            return Err(msg);
         }
-        if let Some((pos, msg)) = crate::jsonspan::dns_server_error(&text) {
-            if span_err.as_ref().map_or(true, |s| pos < s.0) {
-                span_err = Some((pos, None, false, msg));
-            }
-        }
-        for (pos, char_override, use_doc, msg) in
-            crate::jsonspan::dns_routing_decode_error(&text)
-        {
-            if span_err.as_ref().map_or(true, |s| pos < s.0) {
-                span_err = Some((pos, char_override, use_doc, msg));
-            }
-        }
-        for (pos, msg) in crate::jsonspan::misc_decode_error(&text) {
-            if span_err.as_ref().map_or(true, |s| pos < s.0) {
-                span_err = Some((pos, None, true, msg));
-            }
-        }
-        for (pos, msg) in [
-            crate::jsonspan::balancer_strategy_decode_error(&text),
-            crate::jsonspan::policy_decode_error(&text),
-            crate::jsonspan::schema_decode_error(&text),
-            crate::jsonspan::stream_settings_error(&text),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if span_err.as_ref().map_or(true, |s| pos < s.0) {
-                // `alpn` 的 string-list 错误文案不带 `at line/char`（批次 245）。
-                let use_doc = !(msg.starts_with("infra/conf: unknown format of a string list")
-                    || msg.starts_with("infra/conf: Invalid integer range"));
-                span_err = Some((pos, None, use_doc, msg));
-            }
-        }
-        if let Some((pos, char_override, use_doc, msg)) = span_err {
-            let format = {
-                let f = crate::pbjson::format_of(path);
-                if f.is_empty() { "json" } else { f }
-            };
-            let at = if use_doc {
-                crate::jsonspan::line_char(&text, pos)
-                    .map(|(l, c)| format!("at line {l} char {c} "))
-                    .unwrap_or_default()
-            } else {
-                char_override
-                    .map(|c| format!("at line 1 char {c} "))
-                    .unwrap_or_default()
-            };
-            return Err(format!(
-                "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
-infra/conf/serial: failed to read config file {at}> {msg}"
-            ));
-        }
-        if let Some((_, _, msg)) = build_only {
+        // `inbounds[].port = null` 这类只在 Build 期报的错（`-dump` 不触发）。
+        if let Some(msg) = inbound_port_build_only(&text) {
             return Err(msg);
         }
         // 官方 `routing.rules` 的元素是 `[]jsontext.Value`，元素字段错误发生在 Build 期，
