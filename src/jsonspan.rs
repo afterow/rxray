@@ -2350,6 +2350,128 @@ infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {} into Go v
     None
 }
 
+/// `inbounds[]` 的 settings 字段级 Build 期错误（批次 322）。
+/// 官方顺序：先解析 settings（`failed to load inbound detour config for protocol X`），
+/// 再建 handler（`failed to build inbound handler for protocol X`）。
+fn inbound_settings_fields_error(
+    raw: &str,
+    fields: &[Field],
+    tag: &str,
+    proto: &str,
+) -> Option<String> {
+    let Some(st) = fields.iter().find(|f| f.key == "settings") else {
+        return None;
+    };
+    let Kind::Object(sf) = &st.value.kind else {
+        return None;
+    };
+    let head = format!("infra/conf: failed to build inbound config with tag {tag} > ");
+    let detour = format!("infra/conf: failed to load inbound detour config for protocol {proto} > ");
+    let handler = format!("infra/conf: failed to build inbound handler for protocol {proto} > ");
+    match proto {
+        "vless" | "vmess" => {
+            let (users_label, account) = if proto == "vless" {
+                ("VLESS users: invalid user", "Account.id")
+            } else {
+                ("invalid VMess user", "VMessAccount.id")
+            };
+            if let Some(d) = sf.iter().find(|f| f.key == "decryption") {
+                if is_null(&d.value) {
+                    return Some(format!(
+                        "{head}{handler}infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"
+                    ));
+                }
+                if !matches!(d.value.kind, Kind::Leaf("string")) {
+                    return Some(format!(
+                        "{head}{detour}json: cannot unmarshal {} into Go struct field VLessInboundConfig.decryption of type string",
+                        kind_name(&d.value.kind)
+                    ));
+                }
+            }
+            if let Some(cl) = sf.iter().find(|f| f.key == "clients") {
+                if let Kind::Array(items) = &cl.value.kind {
+                    for it in items {
+                        let Kind::Object(cf) = &it.kind else { continue };
+                        let Some(id) = cf.iter().find(|f| f.key == "id") else {
+                            continue;
+                        };
+                        if is_null(&id.value) || !matches!(id.value.kind, Kind::Leaf("string")) {
+                            // 官方解析 vmess 用户前就打了弃用提示（失败路径也会输出）
+                            if proto == "vmess" {
+                                crate::deprecation(
+                                    "VMess (with no Forward Secrecy, etc.)",
+                                    "VLESS Encryption",
+                                );
+                            }
+                        }
+                        if is_null(&id.value) {
+                            return Some(format!(
+                                "{head}{handler}common/uuid: invalid UUID: "
+                            ));
+                        }
+                        if !matches!(id.value.kind, Kind::Leaf("string")) {
+                            return Some(format!(
+                                "{head}{handler}infra/conf: {users_label} > json: cannot unmarshal {} into Go struct field {account} of type string",
+                                kind_name(&id.value.kind)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        "trojan" => {
+            if let Some(cl) = sf.iter().find(|f| f.key == "clients") {
+                if let Kind::Array(items) = &cl.value.kind {
+                    for (i, it) in items.iter().enumerate() {
+                        let Kind::Object(cf) = &it.kind else { continue };
+                        if let Some(pw) = cf.iter().find(|f| f.key == "password") {
+                            if !is_null(&pw.value)
+                                && !matches!(pw.value.kind, Kind::Leaf("string"))
+                            {
+                                return Some(format!(
+                                    "{head}{detour}json: cannot unmarshal {} into Go struct field TrojanServerConfig.clients.{i}.password of type string",
+                                    kind_name(&pw.value.kind)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "shadowsocks" => {
+            // `network` 是 `StringList`：字符串或字符串数组；否则 `unknown format of a string list`
+            if let Some(nw) = sf.iter().find(|f| f.key == "network") {
+                let ok = match &nw.value.kind {
+                    Kind::Leaf("string") | Kind::Leaf("null") => true,
+                    Kind::Array(items) => items
+                        .iter()
+                        .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
+                    _ => false,
+                };
+                if !ok {
+                    return Some(format!(
+                        "{head}{detour}infra/conf: unknown format of a string list: {}",
+                        &raw[nw.value.start..nw.value.end]
+                    ));
+                }
+            }
+            for key in ["method", "password"] {
+                if let Some(f) = sf.iter().find(|f| f.key == key) {
+                    if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into Go struct field ShadowsocksServerConfig.{key} of type string",
+                            kind_name(&f.value.kind)
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let _ = raw;
+    None
+}
+
 pub fn inbound_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let Some(inbounds) = field(&root, "inbounds") else {
@@ -2395,7 +2517,21 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
                 ));
             }
         }
+        // `protocol` 为 null/缺失：detour 解析阶段就找不到配置 id（批次 322）
+        let proto_null = fields
+            .iter()
+            .find(|f| f.key == "protocol")
+            .map(|f| is_null(&f.value))
+            .unwrap_or(proto.is_empty());
+        if proto_null {
+            return Some(format!(
+                "infra/conf: failed to build inbound config with tag {tag} > infra/conf: failed to load inbound detour config for protocol  > infra/conf: unknown config id: "
+            ));
+        }
         if let Some(msg) = stream_build_for(raw, fields, &tag, true) {
+            return Some(msg);
+        }
+        if let Some(msg) = inbound_settings_fields_error(raw, fields, &tag, &proto) {
             return Some(msg);
         }
         // 批次 257：xdrive / masque transport 的协议限制（Build 期，紧跟 stream 构建之后）。
@@ -2456,6 +2592,16 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
             .find(|f| f.key == "tag")
             .and_then(|f| node_str(raw, &f.value))
             .unwrap_or_default();
+        let proto_null = fields
+            .iter()
+            .find(|f| f.key == "protocol")
+            .map(|f| is_null(&f.value))
+            .unwrap_or(proto.is_empty());
+        if proto_null {
+            return Some(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > infra/conf: failed to load outbound detour config for protocol  > infra/conf: unknown config id: "
+            ));
+        }
         if let Some(msg) = stream_build_for(raw, fields, &tag, false) {
             return Some(msg);
         }
@@ -4365,5 +4511,62 @@ mod batch321_tests {
         let out = dumpnorm::normalize(&serde_json::json!({"dns":{"hosts":{"a.com":null,"b.com":"1.2.3.4"}}}));
         assert_eq!(out["dns"]["hosts"]["Hosts"]["b.com"], serde_json::json!({}));
         assert!(out["dns"]["hosts"]["Hosts"].get("a.com").is_none());
+    }
+}
+
+#[cfg(test)]
+mod batch322_tests {
+    use super::*;
+
+    const UUID: &str = "b2c3d4e5-6789-4abc-8def-0123456789ab";
+
+    fn ib(proto: &str, settings: &str) -> String {
+        format!(r#"{{"inbounds":[{{"tag":"in","protocol":"{proto}","port":1234,"settings":{settings}}}]}}"#)
+    }
+
+    #[test]
+    fn vless_settings_field_errors_use_official_chains() {
+        assert!(inbound_build_error(&ib("vless", r#"{"decryption":1}"#))
+            .unwrap()
+            .ends_with("failed to load inbound detour config for protocol vless > json: cannot unmarshal number into Go struct field VLessInboundConfig.decryption of type string"));
+        assert!(inbound_build_error(&ib("vless", r#"{"decryption":null}"#))
+            .unwrap()
+            .ends_with("failed to build inbound handler for protocol vless > infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"));
+        assert!(inbound_build_error(&format!(r#"{{"inbounds":[{{"tag":"in","protocol":"vless","port":1,"settings":{{"decryption":"none","clients":[{{"id":1}}]}}}}]}}"#))
+            .unwrap()
+            .ends_with("failed to build inbound handler for protocol vless > infra/conf: VLESS users: invalid user > json: cannot unmarshal number into Go struct field Account.id of type string"));
+        assert!(inbound_build_error(&format!(r#"{{"inbounds":[{{"tag":"in","protocol":"vless","port":1,"settings":{{"clients":[{{"id":null}}]}}}}]}}"#))
+            .unwrap()
+            .ends_with("failed to build inbound handler for protocol vless > common/uuid: invalid UUID: "));
+    }
+
+    #[test]
+    fn trojan_and_shadowsocks_field_errors() {
+        assert!(inbound_build_error(&ib("trojan", r#"{"clients":[{"password":1}]}"#))
+            .unwrap()
+            .ends_with("failed to load inbound detour config for protocol trojan > json: cannot unmarshal number into Go struct field TrojanServerConfig.clients.0.password of type string"));
+        assert!(inbound_build_error(&ib("shadowsocks", r#"{"method":true,"password":"p"}"#))
+            .unwrap()
+            .ends_with("failed to load inbound detour config for protocol shadowsocks > json: cannot unmarshal bool into Go struct field ShadowsocksServerConfig.method of type string"));
+        assert!(inbound_build_error(&ib("shadowsocks", r#"{"method":"aes-128-gcm","password":"p","network":1}"#))
+            .unwrap()
+            .ends_with("failed to load inbound detour config for protocol shadowsocks > infra/conf: unknown format of a string list: 1"));
+        // `network` 数组/字符串合法
+        assert!(inbound_build_error(&ib("shadowsocks", r#"{"method":"aes-128-gcm","password":"p","network":["tcp","udp"]}"#)).is_none());
+        assert!(inbound_build_error(&ib("vless", r#"{"decryption":"none"}"#)).is_none());
+    }
+
+    #[test]
+    fn null_protocol_reports_unknown_config_id() {
+        let in_null = inbound_build_error(r#"{"inbounds":[{"tag":"in","protocol":null,"port":1}]}"#).unwrap();
+        assert_eq!(
+            in_null,
+            "infra/conf: failed to build inbound config with tag in > infra/conf: failed to load inbound detour config for protocol  > infra/conf: unknown config id: "
+        );
+        let out_null = outbound_settings_error(r#"{"outbounds":[{"tag":"d","protocol":null}]}"#).unwrap();
+        assert_eq!(
+            out_null,
+            "infra/conf: failed to build outbound config with tag d > infra/conf: failed to load outbound detour config for protocol  > infra/conf: unknown config id: "
+        );
     }
 }

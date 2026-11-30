@@ -375,7 +375,7 @@ pub(crate) fn warn_create_phase(message: String) {
 }
 
 /// 官方 `errors.PrintNonRemovalDeprecatedFeatureWarning` 的逐字文案。
-fn deprecation(source: &str, target: &str) {
+pub(crate) fn deprecation(source: &str, target: &str) {
     warn_pending(format!(
         "common/errors: The feature {source} is deprecated, not recommended for using and \
 might be removed. Please migrate to {target} as soon as possible."

@@ -561,7 +561,9 @@ pub struct InSettings {
     pub address: Option<AddressValue>,
     #[serde(default)]
     pub port: Option<u16>,
-    #[serde(default)]
+    /// shadowsocks 的 `network` 是 `StringList`（字符串或数组），非字符串时由
+    /// `jsonspan` 的 Build 期检查报官方文案，这里宽松丢弃（批次 322）。
+    #[serde(default, deserialize_with = "de_lenient_string")]
     pub network: Option<String>,
     #[serde(default, rename = "followRedirect")]
     pub follow_redirect: Option<bool>,
