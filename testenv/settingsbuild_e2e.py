@@ -766,6 +766,22 @@ CASES += [
     ("sb-socks-server-elem-type",
      '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"socks","settings":{"SERVERS":["x"]}}]}'),
+    ("sb-ds-security-bogus",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"users":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}]}]},'
+     '"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"security":"bogus"}}}}]}'),
+    ("sb-ds-network-bogus",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"users":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}]}]},'
+     '"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"network":"bogus"}}}}]}'),
+    ("sb-ds-nested-security-bogus",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"users":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}]}]},'
+     '"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"xhttpSettings":{"mode":"packet-up","downloadSettings":{"security":"bogus"}}}}}}]}'),
+    ("sb-vless-none-public",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"a.com","port":443,"users":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811","encryption":"none"}]}]},'
+     '"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up"}}}]}'),
     ("sb-http-user-pass-type",
      '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"http","settings":{"SERVERS":[{"ADDRESS":"a.com","PORT":80,"USERS":[{"PASS":1}]}]}}]}'),
