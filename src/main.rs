@@ -3673,6 +3673,8 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
                 .get("serveExpiredTTL")
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u32::try_from(v).ok());
+            // `servers[].tag`：`IsOwnLink` 用；缺省继承顶层 `dns.tag`。
+            let tag = o.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string());
             // `expectedIPs` 为空时官方退回 `expectIPs` 别名；`*` 单独摘出来当 actPrior。
             let expected_raw = dns_server_ip_list(o.get("expectedIPs"))
                 .filter(|l| !l.is_empty())
@@ -3695,6 +3697,7 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
                     s.disable_cache = disable_cache;
                     s.serve_stale = serve_stale;
                     s.serve_expired_ttl = serve_expired_ttl;
+                    s.tag = tag.unwrap_or_default();
                     if timeout_ms > 0 {
                         s.timeout = std::time::Duration::from_millis(timeout_ms);
                     }
@@ -4328,8 +4331,9 @@ async fn handle_udp_direct(
                                     let relay = Arc::clone(&socks_sock);
                                     let peer = Arc::clone(&client_peer);
                                     let dst = format!("{host}:{port}");
+                                    let own = ctx.resolver.is_own_link(&inbound_tag);
                                     tokio::spawn(async move {
-                                        dns_out::serve_udp((*d).clone(), route, relay, peer, dst, rx).await;
+                                        dns_out::serve_udp((*d).clone(), route, relay, peer, dst, rx, own).await;
                                     });
                                     dns_sessions.insert(key.clone(), tx);
                                     let _ = dns_sessions.get(&key).map(|t| t.try_send(payload.clone()));
@@ -4710,6 +4714,20 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     dns_servers.push(server)
                 }
                 None => {}
+            }
+        }
+    }
+    // 官方 `defaultTag`：`servers[].tag` 为空时用顶层 `dns.tag`，再为空就随机生成
+    // （只用于 `IsOwnLink` 相等比较，这里用下标保证不与任何入站 tag 撞车）。
+    {
+        let top_tag = cfg.dns.as_ref().and_then(|d| d.tag.clone()).unwrap_or_default();
+        for (idx, server) in dns_servers.iter_mut().enumerate() {
+            if server.tag.is_empty() {
+                server.tag = if top_tag.is_empty() {
+                    format!("xray.system.{idx}")
+                } else {
+                    top_tag.clone()
+                };
             }
         }
     }
@@ -6162,7 +6180,7 @@ async fn dispatch_stream_resolved<C>(
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
-            handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver, via).await
+            handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver, via, &inbound_tag).await
         }
         Target::Proxy(p) => {
             p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9927,7 +9945,7 @@ impl Ctx {
                         return;
                     }
                     let via = ctx.via_for_conn(&tag, local_ip, source_ip);
-                    handle_misc(&mut client, m, req, reply, &prelude, &ctx.resolver, via).await
+                    handle_misc(&mut client, m, req, reply, &prelude, &ctx.resolver, via, &inbound_tag).await
                 }
                 Target::Proxy(p) => {
                     p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9991,6 +10009,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     prelude: &[u8],
     resolver: &std::sync::Arc<dns::Resolver>,
     via: Option<std::net::IpAddr>,
+    inbound_tag: &str,
 ) -> io::Result<()> {
     use base64::Engine as _;
     use tokio::io::AsyncWriteExt as _;
@@ -10091,7 +10110,7 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
                 Reply::Silent => {}
             }
-            dns_out::serve_tcp((*d).clone(), client, route).await
+            dns_out::serve_tcp((*d).clone(), client, route, resolver.is_own_link(inbound_tag)).await
         }
         MiscOutbound::Socks { addr, user, pass } => {
             let mut tcp = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))

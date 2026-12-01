@@ -217,6 +217,9 @@ pub struct DnsServer {
     pub serve_stale: Option<bool>,
     /// `servers[].serveExpiredTTL`：过期记录还能用多久（秒），`None` 跟随顶层（批次 348）。
     pub serve_expired_ttl: Option<u32>,
+    /// 生效的 client tag：`servers[].tag` → 顶层 `dns.tag` → `xray.system.<n>`（批次 349）。
+    /// 官方 `IsOwnLink` 用它与入站 tag 比相等，命中就把 dns 出站的报文原样转发（防自环）。
+    pub tag: String,
 }
 
 impl DnsServer {
@@ -239,6 +242,7 @@ impl DnsServer {
             disable_cache: None,
             serve_stale: None,
             serve_expired_ttl: None,
+            tag: String::new(),
         }
     }
 
@@ -357,6 +361,11 @@ impl Resolver {
     }
 
     /// 顶层 `dns.serveStale` / `dns.serveExpiredTTL`。
+    /// 官方 `DNS.IsOwnLink`：入站 tag 与任一 client 的 tag 相同即视为自环。
+    pub fn is_own_link(&self, inbound_tag: &str) -> bool {
+        !inbound_tag.is_empty() && self.servers.iter().any(|s| s.tag == inbound_tag)
+    }
+
     pub fn set_serve_stale(&mut self, serve_stale: bool, serve_expired_ttl: u32) {
         self.serve_stale = serve_stale;
         self.serve_expired_ttl = serve_expired_ttl;
@@ -846,6 +855,18 @@ mod tests {
         assert!(!r.serve_stale_for(1) && r.serve_expired_ttl_for(1) == 7);
         r.set_serve_stale(false, 0);
         assert!(!r.serve_stale_for(0) && r.serve_expired_ttl_for(0) == 0);
+    }
+
+    #[test]
+    fn own_link_matches_client_tag() {
+        // 官方 `DNS.IsOwnLink`：入站 tag 与任一 client tag 相等即自环。
+        let r = Resolver::new(vec![
+            DnsServer { tag: "dns-a".into(), ..DnsServer::new("127.0.0.1:53".parse().unwrap()) },
+            DnsServer { tag: "dns-b".into(), ..DnsServer::new("127.0.0.1:54".parse().unwrap()) },
+        ]);
+        assert!(r.is_own_link("dns-b"));
+        assert!(!r.is_own_link("socks-in"));
+        assert!(!r.is_own_link(""));
     }
 
     #[test]
