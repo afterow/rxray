@@ -119,7 +119,23 @@ impl IpMatcher {
                 r = rest;
                 reverse = !reverse;
             }
-            if r.starts_with("ext:") || r.starts_with("ext-ip:") || r.starts_with("geoip:") {
+            // 官方 `parseGeoIPRule`：`geoip:<code>` 就是 `ext:geoip.dat:<code>`，`ext-ip:` 同义。
+            if r.starts_with("geoip:") {
+                if let Ok((list, entry_rev)) = crate::geoip::load_cidrs("geoip.dat", &r["geoip:".len()..]) {
+                    for (ip, bits) in list {
+                        out.push((ip, bits, reverse ^ entry_rev));
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = r.strip_prefix("ext:").or_else(|| r.strip_prefix("ext-ip:")) {
+                if let Some((file, code)) = rest.split_once(':') {
+                    if let Ok((list, entry_rev)) = crate::geoip::load_cidrs(file, code) {
+                        for (ip, bits) in list {
+                            out.push((ip, bits, reverse ^ entry_rev));
+                        }
+                    }
+                }
                 continue;
             }
             let (ip_str, prefix) = match r.split_once('/') {

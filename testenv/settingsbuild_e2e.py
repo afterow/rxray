@@ -366,6 +366,31 @@ CASES += [
      '{"dns":{"queryStrategy":"UseIP6","servers":[{"address":"1.1.1.1","port":5353,"queryStrategy":"use-ip4"}]},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    # 批次 342：`geoip:`/`ext:` 规则在 Build 期就要 check code（读 geoip.dat）。
+    ("sb-dns-expectedips-geoip-ok",
+     '{"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":["geoip:cn"]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-expectedips-geoip-bad-code",
+     '{"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":["geoip:zz"]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-unexpectedips-ext-bad-code",
+     '{"dns":{"servers":[{"address":"1.1.1.1","unexpectedIPs":["ext:geoip.dat:zz"]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-expectedips-ext-not-local",
+     '{"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":["ext:../geoip.dat:cn"]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-expectedips-ext-absolute",
+     '{"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":["ext:/etc/passwd:cn"]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-expectedips-geoip-empty-code",
+     '{"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":["geoip:"]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     ("sb-policy-stats-null",
      '{"policy":{"levels":{"0":{"statsUserUplink":null,"statsUserDownlink":null}}},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'

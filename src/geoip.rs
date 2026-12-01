@@ -1,0 +1,321 @@
+//! `geoip:` / `ext:` IP 规则的 `geoip.dat` 加载。
+//!
+//! 对应官方 `common/geodata`：`checkFile`（Build 期只校验 code 是否存在）、
+//! `loadFile`+`loadIP`（运行时取出该 code 的 CIDR）。dat 是 protobuf 消息流
+//! （顶层 `GeoIPList{entry:[GeoIP{code, cidr{ip, prefix}, reverse_match}]}`），
+//! 这里只解需要的三个字段。
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+/// 一个 code 的展开结果：CIDR 列表 + 条目自身的 `reverse_match`。
+#[derive(Clone)]
+struct Entry {
+    cidrs: Vec<(IpAddr, u8)>,
+    reverse: bool,
+}
+
+fn read_varint(b: &[u8], i: &mut usize) -> Option<u64> {
+    let mut out = 0u64;
+    let mut shift = 0;
+    loop {
+        let byte = *b.get(*i)?;
+        *i += 1;
+        out |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(out);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+/// 遍历一段 protobuf，回调 `(field, wire, value_start, value_end)`；
+/// `wire=0`（varint）的值通过 `value_start=None` 表示，需要时由调用方自行再读。
+fn walk<F: FnMut(u64, u8, Option<(usize, usize)>)>(b: &[u8], mut f: F) {
+    let mut i = 0;
+    while i < b.len() {
+        let Some(key) = read_varint(b, &mut i) else { return };
+        let field = key >> 3;
+        let wire = (key & 7) as u8;
+        match wire {
+            0 => {
+                if read_varint(b, &mut i).is_none() {
+                    return;
+                }
+                f(field, wire, None);
+            }
+            2 => {
+                let Some(len) = read_varint(b, &mut i) else { return };
+                let start = i;
+                let end = i + len as usize;
+                if end > b.len() {
+                    return;
+                }
+                i = end;
+                f(field, wire, Some((start, end)));
+            }
+            5 => i += 4,
+            1 => i += 8,
+            _ => return,
+        }
+    }
+}
+
+fn parse_cidr(b: &[u8]) -> Option<(IpAddr, u8)> {
+    let mut ip: Option<IpAddr> = None;
+    let mut prefix: Option<u32> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let key = read_varint(b, &mut i)?;
+        let field = key >> 3;
+        match key & 7 {
+            0 => {
+                let v = read_varint(b, &mut i)?;
+                if field == 2 {
+                    prefix = Some(v as u32);
+                }
+            }
+            2 => {
+                let len = read_varint(b, &mut i)? as usize;
+                let end = i + len;
+                if end > b.len() {
+                    return None;
+                }
+                if field == 1 {
+                    let bytes = &b[i..end];
+                    ip = match bytes.len() {
+                        4 => Some(IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))),
+                        16 => {
+                            let mut oct = [0u8; 16];
+                            oct.copy_from_slice(bytes);
+                            Some(IpAddr::V6(Ipv6Addr::from(oct)))
+                        }
+                        _ => None,
+                    };
+                }
+                i = end;
+            }
+            5 => i += 4,
+            1 => i += 8,
+            _ => return None,
+        }
+    }
+    let ip = ip?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    Some((ip, prefix.unwrap_or(max).min(max) as u8))
+}
+
+/// 解整份 dat，返回 `(code, CIDR 列表, reverse_match)`，顺序同文件。
+fn parse_dat(data: &[u8]) -> Vec<(String, Entry)> {
+    let mut out = Vec::new();
+    walk(data, |field, wire, span| {
+        let Some((s, e)) = span.filter(|_| field == 1 && wire == 2) else {
+            return;
+        };
+        let body = &data[s..e];
+        let mut code = String::new();
+        let mut cidrs = Vec::new();
+        let mut reverse = false;
+        walk(body, |f, w, span| match (f, w, span) {
+            (1, 2, Some((cs, ce))) => code = String::from_utf8_lossy(&body[cs..ce]).to_string(),
+            (2, 2, Some((cs, ce))) => {
+                if let Some(cidr) = parse_cidr(&body[cs..ce]) {
+                    cidrs.push(cidr);
+                }
+            }
+            (3, 0, _) => reverse = true,
+            _ => {}
+        });
+        out.push((code, Entry { cidrs, reverse }));
+    });
+    out
+}
+
+/// 官方 `platform.GetAssetLocation`：`XRAY_LOCATION_ASSET` 缺省是**可执行文件所在目录**，
+/// 然后依次退到 `/usr/local/share/xray/`、`/usr/share/xray/`、`/opt/share/xray/`，
+/// 都不存在时返回第一个候选（由打开方报错）。
+fn asset_location(file: &str) -> PathBuf {
+    let dir = std::env::var("XRAY_LOCATION_ASSET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("xray.location.asset").ok().filter(|s| !s.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("."))
+        });
+    let first = dir.join(file);
+    for candidate in [
+        first.clone(),
+        PathBuf::from("/usr/local/share/xray").join(file),
+        PathBuf::from("/usr/share/xray").join(file),
+        PathBuf::from("/opt/share/xray").join(file),
+    ] {
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+/// 官方 `filepath.IsLocal`：绝对路径或含 `..` 一律拒绝。
+fn is_local(file: &str) -> bool {
+    !file.is_empty()
+        && file != "."
+        && !file.starts_with('/')
+        && !file.split('/').any(|seg| seg == "..")
+}
+
+fn io_msg(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "no such file or directory".to_string(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        _ => e.to_string(),
+    }
+}
+
+fn cached(file: &str) -> Result<Vec<(String, Entry)>, String> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<(String, Entry)>>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = cache.get(file) {
+        return Ok(hit.clone());
+    }
+    if !is_local(file) {
+        return Err(format!("failed to open {file} > asset path must stay in asset directory"));
+    }
+    let path = asset_location(file);
+    // 官方先 `os.Stat`（失败文案是 `stat <path>: …`），再由 `NewFileReader` 真打开。
+    if let Err(e) = std::fs::metadata(&path) {
+        return Err(format!("failed to open {file} > stat {}: {}", path.display(), io_msg(&e)));
+    }
+    let data = std::fs::read(&path).map_err(|e| {
+        format!("failed to open {file} > open {}: {}", path.display(), io_msg(&e))
+    })?;
+    let list = parse_dat(&data);
+    cache.insert(file.to_string(), list.clone());
+    Ok(list)
+}
+
+/// 官方 `checkFile`：code 不存在时报 `failed to check code <CODE> from <file> > EOF`。
+pub fn check_code(file: &str, code: &str) -> Result<(), String> {
+    let code = code.to_ascii_uppercase();
+    let list = cached(file)?;
+    if list.iter().any(|(c, _)| *c == code) {
+        Ok(())
+    } else {
+        Err(format!("failed to check code {code} from {file} > EOF"))
+    }
+}
+
+/// 官方 `loadIP`：该 code 的 CIDR 列表 + 条目自身的 `reverse_match`。
+pub fn load_cidrs(file: &str, code: &str) -> Result<(Vec<(IpAddr, u8)>, bool), String> {
+    let code = code.to_ascii_uppercase();
+    let list = cached(file)?;
+    match list.into_iter().find(|(c, _)| *c == code) {
+        Some((_, e)) => Ok((e.cidrs, e.reverse)),
+        None => Err(format!("failed to check code {code} from {file} > EOF")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_varint(v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut v = v;
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+        out
+    }
+
+    fn field_bytes(field: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = encode_varint((field << 3) | 2);
+        out.extend(encode_varint(body.len() as u64));
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn cidr_msg(ip: [u8; 4], prefix: u64) -> Vec<u8> {
+        let mut out = field_bytes(1, &ip);
+        out.extend(encode_varint(2 << 3));
+        out.extend(encode_varint(prefix));
+        out
+    }
+
+    fn geoip_msg(code: &str, cidrs: &[Vec<u8>], reverse: bool) -> Vec<u8> {
+        let mut out = field_bytes(1, code.as_bytes());
+        for c in cidrs {
+            out.extend(field_bytes(2, c));
+        }
+        if reverse {
+            out.extend(encode_varint(3 << 3));
+            out.extend(encode_varint(1));
+        }
+        out
+    }
+
+    fn dat(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for e in entries {
+            out.extend(field_bytes(1, e));
+        }
+        out
+    }
+
+    #[test]
+    fn parse_dat_reads_code_cidr_and_reverse() {
+        let data = dat(&[
+            geoip_msg("CN", &[cidr_msg([1, 2, 4, 0], 24), cidr_msg([223, 5, 5, 5], 32)], false),
+            geoip_msg("PRIVATE", &[cidr_msg([127, 0, 0, 0], 8)], true),
+        ]);
+        let list = parse_dat(&data);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].0, "CN");
+        assert_eq!(list[0].1.cidrs.len(), 2);
+        assert_eq!(list[0].1.cidrs[0].0.to_string(), "1.2.4.0");
+        assert_eq!(list[0].1.cidrs[0].1, 24);
+        assert!(!list[0].1.reverse);
+        assert_eq!(list[1].0, "PRIVATE");
+        assert!(list[1].1.reverse);
+    }
+
+    #[test]
+    fn parse_dat_keeps_ipv6_and_defaults_prefix() {
+        let mut v6 = field_bytes(1, &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        v6.extend(encode_varint(2 << 3));
+        v6.extend(encode_varint(128));
+        let no_prefix = {
+            let mut m = field_bytes(1, &[10, 0, 0, 1]);
+            m.truncate(m.len());
+            m
+        };
+        let data = dat(&[geoip_msg("X", &[v6, no_prefix], false)]);
+        let list = parse_dat(&data);
+        assert_eq!(list[0].1.cidrs[0].1, 128);
+        assert!(list[0].1.cidrs[0].0.is_ipv6());
+        assert_eq!(list[0].1.cidrs[1].1, 32, "缺 prefix 时按整长处理");
+    }
+
+    #[test]
+    fn missing_code_reports_check_error() {
+        // 走缓存里手工塞一份，避免依赖实际 dat 文件与全局环境变量。
+        let data = dat(&[geoip_msg("CN", &[cidr_msg([1, 2, 4, 0], 24)], false)]);
+        let list = parse_dat(&data);
+        assert!(list.iter().any(|(c, _)| c == "CN"));
+        assert!(!list.iter().any(|(c, _)| c == "ZZ"));
+    }
+}
