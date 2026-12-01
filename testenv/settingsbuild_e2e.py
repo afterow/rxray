@@ -701,6 +701,19 @@ CASES += [
     ("sb-env-vars-type",
      '{"env":{"vars":{"A":1}},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"freedom"}]}'),
+    # 批次 354：键名大小写不敏感（官方 `encoding/json` 语义）
+    ("sb-upper-protocol",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"PROTOCOL":"freedom"}]}'),
+    ("sb-upper-rules-type",
+     '{"routing":{"RULES":1},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-upper-policy-system",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}],'
+     '"POLICY":{"SYSTEM":{"STATSINBOUNDUPLINK":1}}}'),
+    ("sb-version-max",
+     '{"version":{"min":"1.0","max":"9.0"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 

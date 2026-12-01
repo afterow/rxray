@@ -3149,7 +3149,70 @@ infra/conf: empty selector list"
         // 缺 tag 只在运行期 `routedDispatch` 里 `non existing outTag` 并关掉这条 link，
         // 因为 tag 可能是「稍后才出现的」反向代理出站。
     }
+    // 官方 `app/version.New`（批次 354）：建 server 期按 `min`/`max` 比较核心版本。
+    if let Some(v) = cfg.version.as_ref().and_then(|v| v.as_object()) {
+        let s = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let (min, max) = (s("min"), s("max"));
+        let core = CORE_VERSION;
+        if !min.is_empty() {
+            match compare_versions(&min, core) {
+                Ok(r) if r > 0 => {
+                    return Err(format!(
+                        "CREATE_RAW:main: failed to create server > app/version: this config must be run on version {min} or higher"
+                    ))
+                }
+                Ok(_) => {}
+                Err(e) => return Err(format!("CREATE_RAW:main: failed to create server > app/version: {e}")),
+            }
+        }
+        if !max.is_empty() {
+            match compare_versions(&max, core) {
+                Ok(r) if r < 0 => {
+                    return Err(format!(
+                        "CREATE_RAW:main: failed to create server > app/version: this config should be run on version {max} or lower"
+                    ))
+                }
+                Ok(_) => {}
+                Err(e) => return Err(format!("CREATE_RAW:main: failed to create server > app/version: {e}")),
+            }
+        }
+    }
     Ok(())
+}
+
+/// 本仓宣称兼容的核心版本（官方 `core.Version_x/y/z`）。
+pub const CORE_VERSION: &str = "26.11.9";
+
+/// 官方 `app/version.compareVersions`：按 `.` 切段、短的一侧补 0、逐段比整数。
+fn compare_versions(v1: &str, v2: &str) -> Result<i32, String> {
+    let mut a: Vec<&str> = v1.split('.').collect();
+    let mut b: Vec<&str> = v2.split('.').collect();
+    while a.len() < b.len() {
+        a.push("0");
+    }
+    while b.len() < a.len() {
+        b.push("0");
+    }
+    for i in 0..a.len() {
+        let n1: i64 = a[i]
+            .parse()
+            .map_err(|_| format!("invalid version component {} in {}", a[i], v1))?;
+        let n2: i64 = b[i]
+            .parse()
+            .map_err(|_| format!("invalid version component {} in {}", b[i], v2))?;
+        if n1 < n2 {
+            return Ok(-1);
+        }
+        if n1 > n2 {
+            return Ok(1);
+        }
+    }
+    Ok(0)
 }
 
 /// 单文件加载：json/jsonc 走原文（保留字节级错误位置），yaml/toml 先转 JSON 文本再走同一套检查。

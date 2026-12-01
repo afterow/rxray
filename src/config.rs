@@ -42,6 +42,10 @@ pub struct Config {
     /// 即空对象放行、有任何键就报）。
     #[serde(default)]
     pub transport: Option<serde_json::Value>,
+    /// `"version": {"min": "...", "max": "..."}` — 官方 `app/version` 在建 server 时比较
+    /// 核心版本（批次 354）。
+    #[serde(default)]
+    pub version: Option<serde_json::Value>,
 }
 
 /// 官方 `[]conf.InboundDetourConfig` 等切片字段：`null` 解成 nil slice（空列表），
@@ -1916,6 +1920,8 @@ pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
                 .map(|c| format!("at line 1 char {c} "))
                 .unwrap_or_default()
         };
+        // 官方回显输入键名（`Config.routing.RULES`）；这里按原文把路径重拼一遍（批次 354）。
+        let msg = crate::jsonspan::recase_path(&text, &msg);
         return Some(format!(
             "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
 infra/conf/serial: failed to read config file {at}> {msg}"
@@ -1967,8 +1973,11 @@ impl Config {
         if let Some(msg) = crate::jsonspan::outbound_settings_error(&text) {
             return Err(msg);
         }
-        let value: serde_json::Value =
+        let mut value: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| format!("parse {path}: {e}"))?;
+        // 官方 `encoding/json` 的键名大小写不敏感（批次 354）：把结构体位置的键规范成
+        // 官方标签后再进 serde，`PROTOCOL`/`RULES`/`PORT` 这类写法才有和官方一致的结果。
+        crate::jsonspan::normalize_struct_keys(&mut value);
         // 官方在 `serial.LoadConfig` 反序列化阶段就会撞上 `duration.Duration` 的
         // `UnmarshalJSON`（observatory / burstObservatory 的 interval 类字段），
         // 报错链是 `failed to decode config: &{Name:x Format:json} > failed to read config file > …`。
@@ -2049,6 +2058,23 @@ pub fn parse_reality_pubkey(s: &str) -> Result<[u8; 32], String> {
 }
 
 #[cfg(test)]
+mod batch354_tests {
+    use super::*;
+
+    /// 键名大小写不敏感（批次 354）：`PROTOCOL`/`RUles` 等写法与官方一致。
+    #[test]
+    fn uppercase_keys_are_accepted_and_paths_echo_input_case() {
+        let ok = r#"{"inbounds":[{"PORT":1080,"PROTOCOL":"socks","SETTINGS":{}}],"outbounds":[{"PROTOCOL":"freedom"}]}"#;
+        let cfg = Config::load_text(ok.to_string(), "x.json").unwrap();
+        assert_eq!(cfg.inbounds[0].protocol, "socks");
+        assert_eq!(cfg.outbounds[0].protocol, "freedom");
+
+        let bad = r#"{"routing":{"RULES":1},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}]}"#;
+        let err = Config::load_text(bad.to_string(), "x.json").unwrap_err();
+        assert!(err.contains("Config.routing.RULES of type []jsontext.Value"), "{err}");
+    }
+}
+
 mod fallback_tests {
     use super::*;
 
