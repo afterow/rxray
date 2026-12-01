@@ -340,6 +340,23 @@ CASES += [
      '{"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom"}],'
      '"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":[null,"in"],"outboundTag":"d"}]}}'),
+    # 批次 339：`expectedIPs`/`unexpectedIPs` 的 IP 规则构建期校验。
+    ("sb-dns-expectedips-bad-ip",
+     '{"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":["bad"]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-expectedips-bad-prefix",
+     '{"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":["1.2.3.4/x"]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-expectedips-prefix-exceed",
+     '{"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":["1.2.3.4/33"]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-unexpectedips-bad-ip",
+     '{"dns":{"servers":[{"address":"1.1.1.1","unexpectedIPs":["!bad"]}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     ("sb-policy-stats-null",
      '{"policy":{"levels":{"0":{"statsUserUplink":null,"statsUserDownlink":null}}},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'

@@ -95,17 +95,143 @@ impl Hosts {
     }
 }
 
+/// 官方 `geodata.IPMatcher` 的最小实现：一堆 IP/CIDR 规则（`!` 表示反向）。
+#[derive(Clone, Debug, Default)]
+pub struct IpMatcher {
+    rules: Vec<(IpAddr, u8, bool)>,
+}
+
+impl IpMatcher {
+    /// 解析 `expectedIPs`/`unexpectedIPs`：`*` 由调用方先摘掉，非法规则在 Build 期
+    /// 就已被 `jsonspan::ip_rule_error` 拦下，这里跳过即可。
+    pub fn parse(rules: &[String]) -> Option<IpMatcher> {
+        let mut out = Vec::new();
+        for rule in rules {
+            let mut r = rule.as_str();
+            let mut reverse = false;
+            while let Some(rest) = r.strip_prefix('!') {
+                r = rest;
+                reverse = !reverse;
+            }
+            if r.starts_with("ext:") || r.starts_with("ext-ip:") || r.starts_with("geoip:") {
+                continue;
+            }
+            let (ip_str, prefix) = match r.split_once('/') {
+                Some((a, b)) => (a, Some(b)),
+                None => (r, None),
+            };
+            let Ok(ip) = ip_str.parse::<IpAddr>() else {
+                continue;
+            };
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            let bits = match prefix {
+                Some(p) if !p.is_empty() => p.parse::<u8>().ok().filter(|b| *b <= max),
+                _ => Some(max),
+            };
+            if let Some(bits) = bits {
+                out.push((ip, bits, reverse));
+            }
+        }
+        (!out.is_empty()).then_some(IpMatcher { rules: out })
+    }
+
+    fn matches(&self, ip: IpAddr) -> bool {
+        self.rules.iter().any(|(net, bits, reverse)| {
+            let hit = cidr_match(*net, *bits, ip);
+            hit != *reverse
+        })
+    }
+
+    /// 官方 `FilterIPs`：返回 (命中, 未命中)。
+    fn filter(&self, ips: &[IpAddr]) -> (Vec<IpAddr>, Vec<IpAddr>) {
+        ips.iter().partition(|ip| self.matches(**ip))
+    }
+}
+
+fn cidr_match(net: IpAddr, bits: u8, ip: IpAddr) -> bool {
+    match (net, ip) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits as u32) };
+            u32::from(a) & mask == u32::from(b) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits as u32) };
+            u128::from(a) & mask == u128::from(b) & mask
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DnsServer {
     pub addr: SocketAddr,
     /// `servers[].domains`：非空时这个 server 只服务命中的域名（官方按 `Domain_Substr` 解析）。
     pub domains: Vec<crate::route::DomainPattern>,
+    /// `servers[].skipFallback`：不参与兜底查询（只在域名规则命中时才用）。
+    pub skip_fallback: bool,
+    pub expected: Option<IpMatcher>,
+    /// `expectedIPs` 里出现 `*`（官方 `actPrior`）：只做优先，不命中也保留原答案。
+    pub act_prior: bool,
+    pub unexpected: Option<IpMatcher>,
+    pub act_unprior: bool,
+    /// `servers[].finalQuery`：选中它就不再往后查（官方 `sortClients` 里提前返回）。
+    pub final_query: bool,
 }
 
 impl DnsServer {
+    pub fn new(addr: SocketAddr) -> Self {
+        DnsServer {
+            addr,
+            domains: Vec::new(),
+            skip_fallback: false,
+            expected: None,
+            act_prior: false,
+            unexpected: None,
+            act_unprior: false,
+            final_query: false,
+        }
+    }
+
     /// `domains` 非空且命中（`domains` 为空表示「默认 server」，不参与优先匹配）。
     fn domain_hit(&self, host: &str) -> bool {
         !self.domains.is_empty() && self.domains.iter().any(|d| d.matches(host))
+    }
+
+    /// 官方 `Client.QueryIP` 里的 expected/unexpected 过滤，返回最终可用地址。
+    fn apply_ip_filters(&self, mut ips: Vec<IpAddr>) -> Vec<IpAddr> {
+        if let Some(m) = &self.expected {
+            if !self.act_prior {
+                ips = m.filter(&ips).0;
+                if ips.is_empty() {
+                    return ips;
+                }
+            }
+        }
+        if let Some(m) = &self.unexpected {
+            if !self.act_unprior {
+                ips = m.filter(&ips).1;
+                if ips.is_empty() {
+                    return ips;
+                }
+            }
+        }
+        if let Some(m) = &self.expected {
+            if self.act_prior {
+                let (hit, _) = m.filter(&ips);
+                if !hit.is_empty() {
+                    ips = hit;
+                }
+            }
+        }
+        if let Some(m) = &self.unexpected {
+            if self.act_unprior {
+                let (_, rest) = m.filter(&ips);
+                if !rest.is_empty() {
+                    ips = rest;
+                }
+            }
+        }
+        ips
     }
 }
 
@@ -113,6 +239,9 @@ impl DnsServer {
 pub struct Resolver {
     servers: Vec<DnsServer>,
     hosts: Hosts,
+    /// 官方 `dns.disableFallback` / `disableFallbackIfMatch`（批次 339）。
+    disable_fallback: bool,
+    disable_fallback_if_match: bool,
     cache: std::sync::Arc<Mutex<HashMap<(String, u16), (Vec<IpAddr>, u32, Instant)>>>,
 }
 
@@ -122,11 +251,59 @@ impl Resolver {
     }
 
     pub fn with_hosts(servers: Vec<DnsServer>, hosts: Hosts) -> Self {
+        Self::with_options(servers, hosts, false, false)
+    }
+
+    pub fn with_options(
+        servers: Vec<DnsServer>,
+        hosts: Hosts,
+        disable_fallback: bool,
+        disable_fallback_if_match: bool,
+    ) -> Self {
         Resolver {
             servers,
             hosts,
+            disable_fallback,
+            disable_fallback_if_match,
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// 官方 `sortClients`：域名规则命中的先查（`finalQuery` 命中即止），再按配置顺序
+    /// 兜底（跳过已用过的和 `skipFallback`）；`disableFallback`/`disableFallbackIfMatch`
+    /// 关掉兜底；一个都没有时退回第一个 server。
+    fn order(&self, host: &str) -> Vec<&DnsServer> {
+        let mut used = vec![false; self.servers.len()];
+        let mut out: Vec<&DnsServer> = Vec::new();
+        let mut has_match = false;
+        for (idx, server) in self.servers.iter().enumerate() {
+            if !server.domain_hit(host) {
+                continue;
+            }
+            used[idx] = true;
+            out.push(server);
+            has_match = true;
+            if server.final_query {
+                return out;
+            }
+        }
+        if !(self.disable_fallback || (self.disable_fallback_if_match && has_match)) {
+            for (idx, server) in self.servers.iter().enumerate() {
+                if used[idx] || server.skip_fallback {
+                    continue;
+                }
+                out.push(server);
+                if server.final_query {
+                    return out;
+                }
+            }
+        }
+        if out.is_empty() {
+            if let Some(first) = self.servers.first() {
+                out.push(first);
+            }
+        }
+        out
     }
 
     /// Resolve a host name to addresses, cached until the record's TTL expires.
@@ -165,13 +342,8 @@ impl Resolver {
                 return Lookup::Ips(ips.clone(), *ttl);
             }
         }
-        // 官方 `sortClients`：先按域名规则命中排序，未命中的按配置顺序做兜底
-        // （`domains` 只影响优先级，不做硬过滤）。
-        let mut order: Vec<&DnsServer> =
-            self.servers.iter().filter(|s| s.domain_hit(&name)).collect();
-        order.extend(self.servers.iter().filter(|s| !s.domain_hit(&name)));
         let mut empty = false;
-        for server in order {
+        for server in self.order(&name) {
             let Some((ips, ttl, rcode)) = self.query(server.addr, &name, qtype).await else {
                 continue;
             };
@@ -182,6 +354,7 @@ impl Resolver {
             // 一次应答里可能 A/AAAA 混排，按查询类型过滤。
             let ipv4 = matches!(qtype, 1);
             let ips: Vec<IpAddr> = ips.into_iter().filter(|ip| ip.is_ipv4() == ipv4).collect();
+            let ips = server.apply_ip_filters(ips);
             if !ips.is_empty() {
                 let ttl = ttl.unwrap_or(60).max(1) as u32;
                 self.cache.lock().unwrap().insert(key, (ips.clone(), ttl, Instant::now() + Duration::from_secs(ttl as u64)));
@@ -315,14 +488,86 @@ mod tests {
 
     #[test]
     fn server_domains_only_affect_priority() {
-        let plain = DnsServer { addr: "127.0.0.1:53".parse().unwrap(), domains: vec![] };
+        let plain = DnsServer::new("127.0.0.1:53".parse().unwrap());
         let scoped = DnsServer {
-            addr: "127.0.0.1:54".parse().unwrap(),
             domains: vec![crate::route::DomainPattern::parse_dns("a.test")],
+            ..DnsServer::new("127.0.0.1:54".parse().unwrap())
         };
         assert!(!plain.domain_hit("a.test"));
         assert!(scoped.domain_hit("a.test"));
         assert!(!scoped.domain_hit("b.test"));
+    }
+
+    #[test]
+    fn ip_matcher_handles_cidr_and_reverse() {
+        let m = IpMatcher::parse(&["8.8.4.0/24".to_string()]).unwrap();
+        assert!(m.matches(ip("8.8.4.4")));
+        assert!(!m.matches(ip("8.8.8.8")));
+        let r = IpMatcher::parse(&["!8.8.4.0/24".to_string()]).unwrap();
+        assert!(!r.matches(ip("8.8.4.4")));
+        assert!(r.matches(ip("8.8.8.8")));
+        let v6 = IpMatcher::parse(&["2001:db8::/32".to_string()]).unwrap();
+        assert!(v6.matches("2001:db8::1".parse().unwrap()));
+        assert!(!v6.matches("2001:db9::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn expected_and_unexpected_filters() {
+        let server = DnsServer {
+            expected: IpMatcher::parse(&["8.8.4.0/24".to_string()]),
+            act_prior: false,
+            ..DnsServer::new("127.0.0.1:53".parse().unwrap())
+        };
+        assert!(server.apply_ip_filters(vec![ip("1.1.1.1")]).is_empty());
+        assert_eq!(server.apply_ip_filters(vec![ip("8.8.4.4")]), vec![ip("8.8.4.4")]);
+        // `*`（actPrior）：不命中也保留原答案。
+        let prior = DnsServer {
+            expected: IpMatcher::parse(&["8.8.4.0/24".to_string()]),
+            act_prior: true,
+            ..DnsServer::new("127.0.0.1:53".parse().unwrap())
+        };
+        assert_eq!(prior.apply_ip_filters(vec![ip("1.1.1.1")]), vec![ip("1.1.1.1")]);
+        let unprior = DnsServer {
+            unexpected: IpMatcher::parse(&["1.1.1.0/24".to_string()]),
+            act_unprior: true,
+            ..DnsServer::new("127.0.0.1:53".parse().unwrap())
+        };
+        assert_eq!(unprior.apply_ip_filters(vec![ip("1.1.1.1")]), vec![ip("1.1.1.1")]);
+    }
+
+    #[test]
+    fn skip_fallback_and_final_query_order() {
+        let plain = DnsServer::new("127.0.0.1:53".parse().unwrap());
+        let skip = DnsServer {
+            skip_fallback: true,
+            ..DnsServer::new("127.0.0.1:54".parse().unwrap())
+        };
+        let r = Resolver::with_hosts(vec![skip.clone(), plain.clone()], Hosts::default());
+        let order: Vec<SocketAddr> = r.order("a.test").iter().map(|s| s.addr).collect();
+        assert_eq!(order, vec![plain.addr]);
+        // 命中域名规则时 skipFallback 的 server 仍被选中。
+        let scoped = DnsServer {
+            domains: vec![crate::route::DomainPattern::parse_dns("a.test")],
+            skip_fallback: true,
+            ..DnsServer::new("127.0.0.1:55".parse().unwrap())
+        };
+        let r = Resolver::with_hosts(vec![scoped.clone(), plain.clone()], Hosts::default());
+        assert_eq!(r.order("a.test")[0].addr, scoped.addr);
+        // finalQuery：被选中就停。
+        let fin = DnsServer {
+            final_query: true,
+            ..DnsServer::new("127.0.0.1:56".parse().unwrap())
+        };
+        let r = Resolver::with_hosts(vec![fin.clone(), plain.clone()], Hosts::default());
+        assert_eq!(r.order("a.test").len(), 1);
+        // disableFallbackIfMatch：命中后不再兜底；没命中仍然兜底。
+        let scoped2 = DnsServer {
+            domains: vec![crate::route::DomainPattern::parse_dns("a.test")],
+            ..DnsServer::new("127.0.0.1:57".parse().unwrap())
+        };
+        let r = Resolver::with_options(vec![scoped2.clone(), plain.clone()], Hosts::default(), false, true);
+        assert_eq!(r.order("a.test").len(), 1);
+        assert_eq!(r.order("b.test").len(), 2);
     }
 
     #[test]

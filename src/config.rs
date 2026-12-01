@@ -173,6 +173,11 @@ pub struct DnsSettings {
     /// `map[string]*HostAddress`，值可以是字符串或字符串数组。
     #[serde(default)]
     pub hosts: Option<serde_json::Value>,
+    /// 批次 339：关掉（或「命中规则就关掉」）服务器兜底查询。
+    #[serde(default)]
+    pub disable_fallback: bool,
+    #[serde(default)]
+    pub disable_fallback_if_match: bool,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

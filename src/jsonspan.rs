@@ -3744,6 +3744,51 @@ pub fn balancer_build_error(raw: &str) -> Option<String> {
     None
 }
 
+/// `geodata.ParseIPRules` 里单条规则的错误文案（`!` 反向前缀先剥掉）。
+fn ip_rule_error(rule: &str) -> Option<String> {
+    let mut r = rule;
+    while let Some(rest) = r.strip_prefix('!') {
+        r = rest;
+    }
+    if r.starts_with("ext:") || r.starts_with("ext-ip:") {
+        return None;
+    }
+    if let Some(code) = r.strip_prefix("geoip:") {
+        let code = code.trim_start_matches('!');
+        if code.is_empty() {
+            return Some("empty code".to_string());
+        }
+        return None;
+    }
+    let (ip_str, prefix) = match r.split_once('/') {
+        Some((a, b)) => (a, Some(b)),
+        None => (r, None),
+    };
+    let ip: std::net::IpAddr = match ip_str.parse() {
+        Ok(ip) => ip,
+        Err(_) => return Some("unsupported address family".to_string()),
+    };
+    let max = if ip.is_ipv4() { 32u32 } else { 128u32 };
+    let Some(p) = prefix else {
+        return None;
+    };
+    if p.is_empty() {
+        return None;
+    }
+    let bits: u32 = match p.parse::<u32>() {
+        Ok(b) => b,
+        Err(_) => {
+            return Some(format!(
+                "invalid CIDR prefix length: {p} > strconv.ParseUint: parsing \"{p}\": invalid syntax"
+            ))
+        }
+    };
+    if bits > max {
+        return Some(format!("CIDR prefix length {bits} exceeds max {max}"));
+    }
+    None
+}
+
 pub fn dns_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let dns = field(&root, "dns")?;
@@ -3784,6 +3829,42 @@ infra/conf: failed to build nameserver > common/geodata: illegal ip rule:  > \
 common/geodata: unsupported address family"
                         .to_string(),
                 );
+            }
+        }
+        // 批次 339：`expectedIPs`/`unexpectedIPs`/`expectIPs` 里的每条规则都过
+        // `geodata.ParseIPRules`；`*` 先被摘掉（`actPrior`/`actUnprior`），其余必须是
+        // IP 或 CIDR（`geoip:`/`ext:` 形式 rxray 不校验，见 KNOWN-DIFF）。
+        let expected_empty = fields
+            .iter()
+            .find(|f| f.key == "expectedIPs")
+            .map(|f| matches!(&f.value.kind, Kind::Array(items) if items.is_empty()))
+            .unwrap_or(true);
+        let lists: Vec<&str> = if expected_empty {
+            vec!["expectIPs", "unexpectedIPs"]
+        } else {
+            vec!["expectedIPs", "unexpectedIPs"]
+        };
+        for key in lists {
+            let Some(f) = fields.iter().find(|f| f.key == key) else {
+                continue;
+            };
+            let Kind::Array(items) = &f.value.kind else {
+                continue;
+            };
+            for item in items {
+                let Some(v) = node_str(raw, item) else {
+                    continue;
+                };
+                if v == "*" {
+                    continue;
+                }
+                if let Some(err) = ip_rule_error(&v) {
+                    return Some(format!(
+                        "infra/conf: failed to build DNS configuration > \
+infra/conf: failed to build nameserver > common/geodata: illegal ip rule: {v} > \
+common/geodata: {err}"
+                    ));
+                }
             }
         }
         let Some(f) = fields.iter().find(|f| f.key == "clientIP") else {
