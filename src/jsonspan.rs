@@ -563,10 +563,34 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
                 ));
             }
         }
+        if let Some(f) = field(rt, "script").filter(|f| !is_null(f)) {
+            if !matches!(f.kind, Kind::Leaf("string")) {
+                out.push((
+                    err_offset(f),
+                    None,
+                    true,
+                    type_err_raw(raw, f, "Config.routing.script", "string").1,
+                ));
+            }
+        }
         if let Some(f) = field(rt, "balancers").filter(|f| !is_null(f)) {
             match &f.kind {
                 Kind::Array(items) => {
                     for (i, it) in items.iter().enumerate() {
+                        // 元素不是对象：官方报 `into Config.routing.balancers.{i} of type conf.BalancingRule`
+                        // （没有 `Go struct field` 前缀，批次 353）。
+                        if !is_null(it) && !matches!(it.kind, Kind::Object(_)) {
+                            out.push((
+                                err_offset(it),
+                                None,
+                                true,
+                                format!(
+                                    "json: cannot unmarshal {} into Config.routing.balancers.{i} of type conf.BalancingRule",
+                                    kind_name(&it.kind)
+                                ),
+                            ));
+                            continue;
+                        }
                         let Kind::Object(ef) = &it.kind else {
                             continue;
                         };
@@ -640,9 +664,31 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
     if let Some(n) = field(&root, "log").filter(|n| !is_null(n)) {
         if !matches!(n.kind, Kind::Object(_)) {
             errs.push(type_err(n, "Config.log", "conf.LogConfig", true));
-        } else if let Some(v) = field(n, "loglevel").filter(|v| !is_null(v)) {
-            if !matches!(v.kind, Kind::Leaf("string")) {
-                errs.push(type_err(v, "Config.log.loglevel", "string", true));
+        } else if let Kind::Object(entries) = &n.kind {
+            // 官方标签是 `logLevel`，`encoding/json` 键名大小写不敏感，错误路径里的键名
+            // 取的是**输入里写的那个**（批次 353：`logLevel`/`LOGLEVEL` 都要认）。
+            for e in entries {
+                if !e.key.eq_ignore_ascii_case("loglevel") || is_null(&e.value) {
+                    continue;
+                }
+                if !matches!(e.value.kind, Kind::Leaf("string")) {
+                    errs.push(type_err(&e.value, &format!("Config.log.{}", e.key), "string", true));
+                }
+            }
+        }
+    }
+
+    // `env`（`EnvConfig = map[string]string`）：非对象报 `conf.EnvConfig`，值非字符串
+    // 报 `Config.env.vars`（官方把 map 元素的路径写成 `.vars`）。
+    if let Some(n) = field(&root, "env").filter(|n| !is_null(n)) {
+        if !matches!(n.kind, Kind::Object(_)) {
+            errs.push(type_err(n, "Config.env", "conf.EnvConfig", true));
+        } else if let Kind::Object(entries) = &n.kind {
+            for e in entries {
+                if is_null(&e.value) || matches!(e.value.kind, Kind::Leaf("string")) {
+                    continue;
+                }
+                errs.push(type_err(&e.value, "Config.env.vars", "string", true));
             }
         }
     }
@@ -697,14 +743,16 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                 }
             }
             if key == "outbounds" {
-                if let Some(v) = field(item, "sendThrough").filter(|v| !is_null(v)) {
-                    if !matches!(v.kind, Kind::Leaf("string")) {
-                        errs.push(type_err(
-                            v,
-                            &format!("Config.outbounds.{i}.sendThrough"),
-                            "string",
-                            true,
-                        ));
+                for fname in ["sendThrough", "targetStrategy"] {
+                    if let Some(v) = field(item, fname).filter(|v| !is_null(v)) {
+                        if !matches!(v.kind, Kind::Leaf("string")) {
+                            errs.push(type_err(
+                                v,
+                                &format!("Config.outbounds.{i}.{fname}"),
+                                "string",
+                                true,
+                            ));
+                        }
                     }
                 }
             }
@@ -4319,6 +4367,61 @@ Config.routing.balancers.0.strategy of type conf.StrategyConfig"
             msg,
             "json: cannot unmarshal number into Go struct field \
 Config.routing.balancers.0.strategy.type of type string"
+        );
+    }
+
+    #[test]
+    fn batch353_type_table_round_two() {
+        // 批次 353：五条解码期类型补齐。位置与文案照官方 `-test` 实测（配置文件与这里逐字节一致）。
+        let a = r#"{"log": {"logLevel": 1}, "inbounds": [{"port": 1080, "protocol": "socks", "settings": {}}], "outbounds": [{"protocol": "freedom"}]}"#;
+        let (pos, msg) = schema_decode_error(a).unwrap();
+        assert_eq!(line_char(a, pos), Some((1, 22)));
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal number into Go struct field Config.log.logLevel of type string"
+        );
+        // 驼峰/全大写都认，路径里保留输入写的键名。
+        let a2 = r#"{"log": {"LOGLEVEL": 1}}"#;
+        let (pos2, msg2) = schema_decode_error(a2).unwrap();
+        assert_eq!(line_char(a2, pos2), Some((1, 22)));
+        assert!(msg2.contains("Config.log.LOGLEVEL of type string"));
+
+        let b = r#"{"routing": {"script": 1}, "inbounds": [{"port": 1080, "protocol": "socks", "settings": {}}], "outbounds": [{"protocol": "freedom"}]}"#;
+        let (pos, _, _, msg) = dns_routing_decode_error(b).into_iter().next().unwrap();
+        assert_eq!(line_char(b, pos), Some((1, 24)));
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal number into Go struct field Config.routing.script of type string"
+        );
+
+        let c = r#"{"inbounds": [{"port": 1080, "protocol": "socks", "settings": {}}], "outbounds": [{"protocol": "freedom", "targetStrategy": 1}]}"#;
+        let (pos, msg) = schema_decode_error(c).unwrap();
+        assert_eq!(line_char(c, pos), Some((1, 125)));
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal number into Go struct field Config.outbounds.0.targetStrategy of type string"
+        );
+
+        let d = r#"{"routing": {"balancers": [1]}, "inbounds": [{"port": 1080, "protocol": "socks", "settings": {}}], "outbounds": [{"protocol": "freedom"}]}"#;
+        let (pos, _, _, msg) = dns_routing_decode_error(d).into_iter().next().unwrap();
+        assert_eq!(line_char(d, pos), Some((1, 28)));
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal number into Config.routing.balancers.0 of type conf.BalancingRule"
+        );
+
+        let e = r#"{"env": {"vars": {"A": 1}}, "inbounds": [{"port": 1080, "protocol": "socks", "settings": {}}], "outbounds": [{"protocol": "freedom"}]}"#;
+        let (pos, msg) = schema_decode_error(e).unwrap();
+        assert_eq!(line_char(e, pos), Some((1, 18)));
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal object into Go struct field Config.env.vars of type string"
+        );
+        let f = r#"{"env": 1}"#;
+        let (_, msg) = schema_decode_error(f).unwrap();
+        assert_eq!(
+            msg,
+            "json: cannot unmarshal number into Go struct field Config.env of type conf.EnvConfig"
         );
     }
 
