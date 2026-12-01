@@ -391,6 +391,23 @@ CASES += [
      '{"dns":{"servers":[{"address":"1.1.1.1","expectedIPs":["geoip:"]}]},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    # 批次 343：`dns.clientIp`/`servers[].clientIp` 是 `*Address`，非法 IP 在 Build 期拦下。
+    ("sb-dns-clientip-ok",
+     '{"dns":{"clientIp":"1.2.3.4","servers":[{"address":"1.1.1.1","clientIp":"2001:db8::1"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-clientip-bad-top",
+     '{"dns":{"clientIp":"abc","servers":["1.1.1.1"]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-clientip-bad-top-upper",
+     '{"dns":{"clientIP":"abc","servers":["1.1.1.1"]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-clientip-bad-server",
+     '{"dns":{"servers":[{"address":"1.1.1.1","clientIp":"1.2.3"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     ("sb-policy-stats-null",
      '{"policy":{"levels":{"0":{"statsUserUplink":null,"statsUserDownlink":null}}},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'

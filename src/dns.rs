@@ -207,6 +207,9 @@ pub struct DnsServer {
     pub endpoint: String,
     /// `servers[].timeoutMs`（缺省 4000ms，官方 `NewClient` 的默认值）。
     pub timeout: Duration,
+    /// 生效的 EDNS0 Client Subnet 地址（`servers[].clientIp` 优先，其次顶层
+    /// `dns.clientIp`，批次 343）。
+    pub client_ip: Option<std::net::IpAddr>,
 }
 
 impl DnsServer {
@@ -225,6 +228,7 @@ impl DnsServer {
             strategy: None,
             endpoint: String::new(),
             timeout: Duration::from_millis(4000),
+            client_ip: None,
         }
     }
 
@@ -465,7 +469,7 @@ impl Resolver {
             let server = server.clone();
             let host = name.to_string();
             set.spawn(async move {
-                let r = query_addr(server.addr, server.timeout, &host, qtype).await;
+                let r = query_addr(server.addr, server.timeout, &host, qtype, server.client_ip).await;
                 (server, r)
             });
         }
@@ -505,8 +509,58 @@ impl Resolver {
     }
 
     async fn query(&self, server: &DnsServer, host: &str, qtype: u16) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
-        query_addr(server.addr, server.timeout, host, qtype).await
+        query_addr(server.addr, server.timeout, host, qtype, server.client_ip).await
     }
+}
+
+/// 官方 `genEDNS0Options`：`clientIP` 非空时在报文尾部挂一条 OPT（UDP 载荷 1350、
+/// `0x8000` DO 位、TTL 字节固定 `e0 00 80 00`），里面放 ECS（IPv4 /24、IPv6 /96）。
+fn append_ecs(msg: &mut Vec<u8>, ip: IpAddr) {
+    const EDNS0SUBNET: u16 = 0x8;
+    msg.push(0); // 根域名
+    msg.extend_from_slice(&41u16.to_be_bytes()); // TYPE OPT
+    msg.extend_from_slice(&1350u16.to_be_bytes()); // UDP payload size
+    msg.extend_from_slice(&[0xe0, 0x00, 0x80, 0x00]); // 扩展 RCODE / version / DO
+    let mut data = Vec::new();
+    match ip {
+        IpAddr::V4(v4) => {
+            data.extend_from_slice(&1u16.to_be_bytes()); // family 1
+            data.push(24); // source prefix
+            data.push(0); // scope prefix
+            data.extend_from_slice(&v4.octets()[..3]);
+        }
+        IpAddr::V6(v6) => {
+            data.extend_from_slice(&2u16.to_be_bytes()); // family 2
+            data.push(96);
+            data.push(0);
+            data.extend_from_slice(&v6.octets()[..12]);
+        }
+    }
+    let mut option = Vec::new();
+    option.extend_from_slice(&EDNS0SUBNET.to_be_bytes());
+    option.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    option.extend_from_slice(&data);
+    msg.extend_from_slice(&(option.len() as u16).to_be_bytes()); // RDLENGTH
+    msg.extend_from_slice(&option);
+}
+
+/// 一条标准查询（RD=1、单问题、class IN），`client_ip` 非空时尾部补 OPT/ECS。
+fn build_query_bytes(id: u16, host: &str, qtype: u16, client_ip: Option<IpAddr>) -> Vec<u8> {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&id.to_be_bytes());
+    msg.extend_from_slice(&[0x01, 0x00]); // standard query, recursion desired
+    msg.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, u8::from(client_ip.is_some())]);
+    for label in host.trim_end_matches('.').split('.') {
+        msg.push(label.len() as u8);
+        msg.extend_from_slice(label.as_bytes());
+    }
+    msg.push(0);
+    msg.extend_from_slice(&qtype.to_be_bytes());
+    msg.extend_from_slice(&[0, 1]); // class IN
+    if let Some(ip) = client_ip {
+        append_ecs(&mut msg, ip);
+    }
+    msg
 }
 
 async fn query_addr(
@@ -514,21 +568,12 @@ async fn query_addr(
     timeout: Duration,
     host: &str,
     qtype: u16,
+    client_ip: Option<IpAddr>,
 ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
     {
         let server = addr;
         let id = rand_u16();
-        let mut msg = Vec::new();
-        msg.extend_from_slice(&id.to_be_bytes());
-        msg.extend_from_slice(&[0x01, 0x00]); // standard query, recursion desired
-        msg.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
-        for label in host.trim_end_matches('.').split('.') {
-            msg.push(label.len() as u8);
-            msg.extend_from_slice(label.as_bytes());
-        }
-        msg.push(0);
-        msg.extend_from_slice(&qtype.to_be_bytes());
-        msg.extend_from_slice(&[0, 1]); // class IN
+        let msg = build_query_bytes(id, host, qtype, client_ip);
 
         let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
         sock.connect(server).await.ok()?;
@@ -772,5 +817,30 @@ mod tests {
     fn skips_compressed_names() {
         let msg = [0b1100_0000u8, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(skip_name(&msg, 0), Some(2));
+    }
+
+    #[test]
+    fn append_ecs_matches_official_v4_and_v6() {
+        let mut msg = Vec::new();
+        append_ecs(&mut msg, "1.2.3.4".parse().unwrap());
+        assert_eq!(
+            msg.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
+            "00 00 29 05 46 e0 00 80 00 00 0b 00 08 00 07 00 01 18 00 01 02 03"
+        );
+        let mut msg = Vec::new();
+        append_ecs(&mut msg, "2001:db8:1234:5678::1".parse().unwrap());
+        assert_eq!(
+            msg.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
+            "00 00 29 05 46 e0 00 80 00 00 14 00 08 00 10 00 02 60 00 20 01 0d b8 12 34 56 78 00 00 00 00"
+        );
+    }
+
+    #[test]
+    fn client_ip_none_keeps_arcount_zero() {
+        // 没有 clientIp 时报文不带 OPT：这里只验 ARCOUNT 位与报文长度不变。
+        let msg = build_query_bytes(0x4444, "a.example.com", 1, None);
+        assert_eq!(&msg[10..12], &[0, 0]);
+        let msg = build_query_bytes(0x4444, "a.example.com", 1, Some("1.2.3.4".parse().unwrap()));
+        assert_eq!(&msg[10..12], &[0, 1]);
     }
 }
