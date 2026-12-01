@@ -181,6 +181,9 @@ pub struct DnsSettings {
     /// `dns.useSystemHosts`：把 `/etc/hosts` 也并进静态表（批次 340）。
     #[serde(default, rename = "useSystemHosts")]
     pub use_system_hosts: bool,
+    /// `dns.enableParallelQuery`：并发查所有 server（批次 341）。
+    #[serde(default, rename = "enableParallelQuery")]
+    pub enable_parallel_query: bool,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

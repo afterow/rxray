@@ -58,6 +58,9 @@ def norm(text, rc):
     # （批次 314 起记录在 KNOWN-DIFF）；本脚本只比对探测行与其后的结果，Reading 行由
     # configfmt_e2e 断言。
     text = re.sub(r"^<TS> \[Info\] infra/conf/serial: Reading config: .*$", "", text, flags=re.M)
+    # `prepend outbound with tag` 同样是异步 `errors.LogInfo`（confdir 合并时打），
+    # 官方在成功路径上也可能在退出前丢掉这一行（批次 341 的 cp-env-confdir 抖动）。
+    text = re.sub(r"^<TS> \[Info\] infra/conf: \[.*\] prepend outbound with tag: .*$", "", text, flags=re.M)
     return [ln for ln in text.splitlines() if ln.strip() != ""]
 
 
