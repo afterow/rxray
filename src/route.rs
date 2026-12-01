@@ -81,13 +81,14 @@ impl DomainPattern {
 
 struct Rule {
     domains: Vec<DomainPattern>,
-    nets: Vec<(std::net::IpAddr, u8)>,
-    ips: Vec<std::net::IpAddr>,
+    /// 官方 `geodata.IPMatcher` 的规则表：每条规则一组 CIDR + 反向标记，
+    /// `geoip:`/`ext:` 在编译期展成 dat 里的 CIDR（批次 344）。
+    nets: Vec<IpRule>,
     ports: Vec<(u16, u16)>,
     network: Vec<String>,
     inbound_tags: Vec<String>,
-    /// 官方 `Rule.Source`：客户端源地址 CIDR（批次 286）。
-    sources: Vec<(std::net::IpAddr, u8)>,
+    /// 官方 `Rule.Source`：客户端源地址，同样是 `IPMatcher`（支持 `geoip:`/`!`）。
+    sources: Vec<IpRule>,
     /// 官方 `Rule.User`：精确字符串或 `regexp:<re>` 前缀的正则。
     users: Vec<String>,
     user_res: Vec<regex::Regex>,
@@ -166,13 +167,20 @@ impl Router {
                     (None, None) => return None,
                 };
                 Some(Rule {
-                    domains: r.domain.iter().map(|d| DomainPattern::parse(d)).collect(),
-                    nets: r.ip.iter().filter_map(|s| parse_cidr(s)).collect(),
-                    ips: r.ip.iter().filter_map(|s| s.parse().ok()).collect(),
+                    domains: {
+                        // 官方：`domains` 非空时覆盖 `domain`。
+                        let list = if r.domains.is_empty() { &r.domain } else { &r.domains };
+                        list.iter().map(|d| DomainPattern::parse(d)).collect()
+                    },
+                    nets: parse_ip_rules(&r.ip),
                     ports: r.port.as_deref().map(parse_ports).unwrap_or_default(),
                     network: r.network.clone(),
                     inbound_tags: r.inbound_tag.clone().unwrap_or_default(),
-                    sources: r.source.iter().filter_map(|s| parse_cidr(s)).collect(),
+                    sources: {
+                        // 官方：`sourceIP` 非空时覆盖 `source`。
+                        let list = if r.source_ip.is_empty() { &r.source } else { &r.source_ip };
+                        parse_ip_rules(list)
+                    },
                     users: r
                         .user
                         .iter()
@@ -233,9 +241,7 @@ impl Router {
                 continue;
             }
             if !rule.sources.is_empty() {
-                let hit = meta.source.map_or(false, |ip| {
-                    rule.sources.iter().any(|(net, len)| ip_in_net(ip, *net, *len))
-                });
+                let hit = meta.source.map_or(false, |ip| ip_rules_match(&rule.sources, ip));
                 if !hit {
                     continue;
                 }
@@ -266,14 +272,11 @@ impl Router {
             // port-only / network-only / inboundTag-only rules match.
             let domain_ok = rule.domains.is_empty()
                 || rule.domains.iter().any(|p| p.matches(host_lower));
-            let ip_ok = if rule.ips.is_empty() && rule.nets.is_empty() {
+            let ip_ok = if rule.nets.is_empty() {
                 true
             } else {
                 host.parse::<std::net::IpAddr>()
-                    .map(|ip| {
-                        rule.ips.contains(&ip)
-                            || rule.nets.iter().any(|(net, len)| ip_in_net(ip, *net, *len))
-                    })
+                    .map(|ip| ip_rules_match(&rule.nets, ip))
                     .unwrap_or(false)
             };
             if domain_ok && ip_ok {
@@ -307,6 +310,61 @@ fn domain_match(pattern: &str, host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     let host = host.trim_end_matches('.');
     DomainPattern::parse(pattern).matches(host)
+}
+
+/// 规则前缀的 `!`：按官方 `cutReversePrefix` 叠着翻转。
+fn cut_bangs(mut s: &str) -> (&str, bool) {
+    let mut rev = false;
+    while let Some(rest) = s.strip_prefix('!') {
+        s = rest;
+        rev = !rev;
+    }
+    (s, rev)
+}
+
+/// 一条 IP 规则：若干 CIDR 的并集，`reverse` 表示「不在并集里才算命中」。
+type IpRule = (Vec<(std::net::IpAddr, u8)>, bool);
+
+/// 官方 `geodata.ParseIPRules` 的运行期版本：`geoip:<code>` 就是
+/// `ext:geoip.dat:<code>`，读 `geoip.dat` 展成一条「CIDR 并集」规则，
+/// `!` 与条目 `reverse_match` 异或到整条规则上。
+fn parse_ip_rules(list: &[String]) -> Vec<IpRule> {
+    let mut out = Vec::new();
+    for rule in list {
+        let (r, rev) = cut_bangs(rule);
+        if let Some(code) = r.strip_prefix("geoip:") {
+            push_geoip("geoip.dat", code, rev, &mut out);
+            continue;
+        }
+        if let Some(rest) = r.strip_prefix("ext:").or_else(|| r.strip_prefix("ext-ip:")) {
+            if let Some((file, code)) = rest.split_once(':') {
+                push_geoip(file, code, rev, &mut out);
+            }
+            continue;
+        }
+        if let Some((ip, len)) = parse_cidr(r) {
+            out.push((vec![(ip, len)], rev));
+        } else if let Ok(ip) = r.parse::<std::net::IpAddr>() {
+            let len = if ip.is_ipv4() { 32 } else { 128 };
+            out.push((vec![(ip, len)], rev));
+        }
+    }
+    out
+}
+
+fn push_geoip(file: &str, code: &str, rev: bool, out: &mut Vec<IpRule>) {
+    let (code, code_rev) = cut_bangs(code);
+    let Ok((list, entry_rev)) = crate::geoip::load_cidrs(file, code) else {
+        return;
+    };
+    out.push((list, rev ^ code_rev ^ entry_rev));
+}
+
+/// `IPMatcher.Match`：任一条规则命中即命中；反向规则是「整条并集取反」。
+fn ip_rules_match(rules: &[IpRule], ip: std::net::IpAddr) -> bool {
+    rules.iter().any(|(cidrs, rev)| {
+        cidrs.iter().any(|(net, len)| ip_in_net(ip, *net, *len)) ^ *rev
+    })
 }
 
 fn parse_cidr(s: &str) -> Option<(std::net::IpAddr, u8)> {
@@ -442,6 +500,29 @@ mod tests {
         assert!(matches!(DomainPattern::parse("regexp:["), DomainPattern::Invalid));
     }
 
+    #[test]
+    fn geoip_ip_rules_match_union_and_reverse() {
+        std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
+        let rules = parse_ip_rules(&["geoip:private".to_string()]);
+        assert_eq!(rules.len(), 1);
+        assert!(ip_rules_match(&rules, "127.0.0.1".parse().unwrap()));
+        assert!(!ip_rules_match(&rules, "8.8.8.8".parse().unwrap()));
+
+        // 反向规则是「整条并集取反」：环回在 private 里，所以 !geoip:private 不命中。
+        let rules = parse_ip_rules(&["!geoip:private".to_string()]);
+        assert!(!ip_rules_match(&rules, "127.0.0.1".parse().unwrap()));
+        assert!(ip_rules_match(&rules, "8.8.8.8".parse().unwrap()));
+
+        // 多条规则按 OR 叠加。
+        let rules = parse_ip_rules(&["10.0.0.0/8".to_string(), "geoip:private".to_string()]);
+        assert!(ip_rules_match(&rules, "127.0.0.1".parse().unwrap()));
+        assert!(ip_rules_match(&rules, "10.1.2.3".parse().unwrap()));
+        assert!(!ip_rules_match(&rules, "1.1.1.1".parse().unwrap()));
+
+        let rules = parse_ip_rules(&["ext:geoip.dat:private".to_string()]);
+        assert!(ip_rules_match(&rules, "192.168.1.1".parse().unwrap()));
+    }
+
     /// 500 regexp rules, 500 non-matching lookups: Xray compiles the rule set once
     /// at load. With per-match compilation this is 250k `regex::Regex::new` calls,
     /// which takes seconds even in a debug build; with pre-compilation it is
@@ -454,7 +535,6 @@ mod tests {
             rules: vec![Rule {
                 domains,
                 nets: vec![],
-                ips: vec![],
                 ports: vec![],
                 network: Vec::new(),
                 inbound_tags: vec![],

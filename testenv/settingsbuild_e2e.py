@@ -408,6 +408,27 @@ CASES += [
      '{"dns":{"servers":[{"address":"1.1.1.1","clientIp":"1.2.3"}]},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    # 批次 344：routing 规则 `ip`/`sourceIP` 的 geoip:/ext: 在 Build 期 check code。
+    ("sb-route-ip-geoip-ok",
+     '{"routing":{"rules":[{"type":"field","ip":["geoip:private"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-route-ip-geoip-bad-code",
+     '{"routing":{"rules":[{"type":"field","ip":["geoip:zz"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-route-sourceip-geoip-bad-code",
+     '{"routing":{"rules":[{"type":"field","sourceIP":["ext:geoip.dat:zz"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-route-ip-geoip-empty-code",
+     '{"routing":{"rules":[{"type":"field","ip":["geoip:"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-route-ip-cidr-exceed",
+     '{"routing":{"rules":[{"type":"field","ip":["1.2.3.4/33"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     ("sb-policy-stats-null",
      '{"policy":{"levels":{"0":{"statsUserUplink":null,"statsUserDownlink":null}}},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
