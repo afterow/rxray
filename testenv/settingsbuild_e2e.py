@@ -677,6 +677,13 @@ CASES += [
     ("sb-dns-script-server-domains",
      '{"dns":{"script":"x.lua","servers":[{"address":"1.1.1.1"},{"address":"2.2.2.2","domains":["a.com"]}]},'
      '"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}]}'),
+    # 批次 352：`attrs` 的两条解码/建服务器期报错（值非字符串、空表算「无有效字段」）。
+    ("sb-route-attrs-value-num",
+     '{"routing":{"rules":[{"type":"field","outboundTag":"d","attrs":{"x":1}}]},'
+     '"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom","tag":"d"}]}'),
+    ("sb-route-attrs-empty",
+     '{"routing":{"rules":[{"type":"field","outboundTag":"d","attrs":{}}]},'
+     '"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom","tag":"d"}]}'),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 

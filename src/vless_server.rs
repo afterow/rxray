@@ -468,6 +468,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 protocol: None,
                 local_ip: local.map(|a| a.ip()),
                 local_port: local.map(|a| a.port()).unwrap_or(0),
+                attrs: None,
             };
             match crate::trojan_server::udp_route_with(Some(router.as_ref()), &host, port, tag, &udp_meta) {
                 crate::trojan_server::UdpVerdict::Drop(out) if out == "block" => {

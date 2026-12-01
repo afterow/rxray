@@ -159,6 +159,9 @@ struct Rule {
     user_res: Vec<regex::Regex>,
     /// 官方 `Rule.Protocol`：**前缀**匹配嗅探协议（`http`/`tls`/`quic`）。
     protocols: Vec<String>,
+    /// 官方 `Rule.Attributes`（批次 352）：键已小写、值是 `regexp.MustCompile` 后的正则。
+    /// 官方对非法正则直接 panic；rxray 的惯例是不 panic，这类条件被丢弃（见 KNOWN-DIFF）。
+    attrs: Vec<(String, regex::Regex)>,
     outbound: String,
 }
 
@@ -171,6 +174,9 @@ pub struct RouteMeta {
     pub local_port: u16,
     pub user: Option<String>,
     pub protocol: Option<String>,
+    /// 会话属性（官方 `session.Content.Attributes`）：HTTP 嗅探或 HTTP 入站写入，
+    /// 键一律小写。`None` 表示这条连接没有任何属性（官方 `GetAttributes() == nil`）。
+    pub attrs: Option<Vec<(String, String)>>,
 }
 
 /// `xray api router bo`（`OverrideBalancerTarget`）的运行期落点：官方把
@@ -272,6 +278,16 @@ impl Router {
                         .filter_map(|re| regex::Regex::new(re).ok())
                         .collect(),
                     protocols: r.protocol.clone(),
+                    attrs: r
+                        .attrs
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            let pat = v.clone().unwrap_or_default();
+                            regex::Regex::new(&pat)
+                                .ok()
+                                .map(|re| (k.to_ascii_lowercase(), re))
+                        })
+                        .collect(),
                     outbound,
                 })
             })
@@ -355,6 +371,20 @@ impl Router {
                     continue;
                 };
                 if !rule.protocols.iter().any(|p| proto.starts_with(p.as_str())) {
+                    continue;
+                }
+            }
+            // 官方 `AttributeMatcher.Match`：配置里**每个**键都必须存在，且正则命中其值
+            // （`regexp` 是部分匹配）；上下文没有属性时整条规则不命中。
+            if !rule.attrs.is_empty() {
+                let hit = meta.attrs.as_ref().is_some_and(|attrs| {
+                    rule.attrs.iter().all(|(k, re)| {
+                        attrs
+                            .iter()
+                            .any(|(ak, av)| ak.eq_ignore_ascii_case(k) && re.is_match(av))
+                    })
+                });
+                if !hit {
                     continue;
                 }
             }
@@ -651,6 +681,51 @@ mod tests {
     }
 
     #[test]
+    fn attrs_condition_requires_every_key() {
+        // 批次 352：官方 `AttributeMatcher` —— 键小写、值按正则**部分**匹配，
+        // 且配置里每个键都必须存在；上下文没有属性时整条规则不命中。
+        std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
+        let cfg: Config = serde_json::from_str(r#"{
+            "inbounds": [{"protocol":"socks","port":1080,"tag":"socks-in"}],
+            "outbounds": [{"protocol":"freedom","tag":"direct"}],
+            "routing": {"rules": [
+                {"attrs":{":path":"^/blocked$","User-Agent":"curl"},"outboundTag":"block"}
+            ]}
+        }"#).unwrap();
+        let r = Router::from_config(&cfg).unwrap();
+        let mk = |pairs: &[(&str, &str)]| RouteMeta {
+            attrs: Some(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()),
+            ..Default::default()
+        };
+        let hit = mk(&[(":path", "/blocked"), ("user-agent", "curl/8.5.0")]);
+        assert!(matches!(r.route_with("a.test", 80, "tcp", "socks-in", &hit), Action::Block));
+        // 正则只要求部分命中，且值区分大小写（`curl` 匹配不到 `Curl`）。
+        let bad_case = mk(&[(":path", "/blocked"), ("user-agent", "Curl/8.5.0")]);
+        assert!(matches!(
+            r.route_with("a.test", 80, "tcp", "socks-in", &bad_case),
+            Action::Proxy(_)
+        ));
+        // 配置里的键全都要在，缺一个就整条不命中。
+        let missing_key = mk(&[(":path", "/blocked")]);
+        assert!(matches!(
+            r.route_with("a.test", 80, "tcp", "socks-in", &missing_key),
+            Action::Proxy(_)
+        ));
+        // 路径锚定 `$`，`/blocked/x` 不该命中。
+        let deeper = mk(&[(":path", "/blocked/x"), ("user-agent", "curl")]);
+        assert!(matches!(
+            r.route_with("a.test", 80, "tcp", "socks-in", &deeper),
+            Action::Proxy(_)
+        ));
+        // 完全没有属性（官方 `GetAttributes() == nil`）时一律不命中。
+        let none = RouteMeta::default();
+        assert!(matches!(r.route_with("a.test", 80, "tcp", "socks-in", &none), Action::Proxy(_)));
+        // 属性键大小写不敏感（官方在匹配前把键 `ToLower`）。
+        let upper = mk(&[(":PATH", "/blocked"), ("USER-AGENT", "curl")]);
+        assert!(matches!(r.route_with("a.test", 80, "tcp", "socks-in", &upper), Action::Block));
+    }
+
+    #[test]
     fn local_ip_plain_address_does_not_match_other_hosts() {
         // 批次 350：trojan / vless / vmess 入站回填本地地址后，`localIP` 里的裸地址
         // （不带前缀，按 /32 解析）只能命中该地址本身，不能因为「有这条规则」就命中。
@@ -707,6 +782,7 @@ mod tests {
                 users: vec![],
                 user_res: vec![],
                 protocols: vec![],
+                attrs: vec![],
                 outbound: "block".into(),
             }],
             default: "direct".into(),
