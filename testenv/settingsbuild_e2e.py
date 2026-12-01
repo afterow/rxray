@@ -728,7 +728,7 @@ CASES += [
      '"routing":{"RULES":[{"OUTBOUNDTAG":"direct","PORT":"x"}]}}'),
     ("sb-settings-keys-upper",
      '{"inbounds":[{"port":1080,"protocol":"socks","settings":{"AUTH":"password","ACCOUNTS":[{"USER":"a","PASS":"b"}],"UDP":true}}],'
-     '"outbounds":[{"protocol":"freedom","settings":{"NOISES":[{"TYPE":"rand","PACKET":"1-3"}]}}]}'),
+     '"outbounds":[{"protocol":"freedom","settings":{"DOMAINSTRATEGY":"AsIs"}}]}'),
     ("sb-vmess-clients-type",
      '{"inbounds":[{"port":1080,"protocol":"vmess","settings":{"CLIENTS":1}}],"outbounds":[{"protocol":"freedom"}]}'),
     ("sb-dokodemo-portmap-type",
@@ -748,6 +748,18 @@ CASES += [
     ("sb-masque-rdns-type",
      '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"masque","settings":{"ADDRESS":"a.com","PORT":443,"REMOTEDNS":1}}]}'),
+    ("sb-socks-servers-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"socks","settings":{"SERVERS":1}}]}'),
+    ("sb-socks-server-address-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"socks","settings":{"SERVERS":[{"ADDRESS":1}]}}]}'),
+    ("sb-http-servers-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"http","settings":{"SERVERS":1}}]}'),
+    ("sb-http-server-users-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"http","settings":{"SERVERS":[{"ADDRESS":"a.com","PORT":80,"USERS":1}]}}]}'),
     ("sb-version-max",
      '{"version":{"min":"1.0","max":"9.0"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"freedom"}]}'),
