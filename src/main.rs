@@ -3643,6 +3643,8 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
             let domains = dns_server_domains(o.get("domains"));
             let skip_fallback = o.get("skipFallback").and_then(|v| v.as_bool()).unwrap_or(false);
             let strategy = o.get("queryStrategy").and_then(|v| v.as_str()).map(|s| s.to_string());
+            // `timeoutMs` 是 uint64，0 或缺省都按官方默认 4000ms。
+            let timeout_ms = o.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(0);
             let final_query = o.get("finalQuery").and_then(|v| v.as_bool()).unwrap_or(false);
             // `expectedIPs` 为空时官方退回 `expectIPs` 别名；`*` 单独摘出来当 actPrior。
             let expected_raw = dns_server_ip_list(o.get("expectedIPs"))
@@ -3662,6 +3664,9 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
                     s.unexpected = dns::IpMatcher::parse(&unexpected);
                     s.act_unprior = act_unprior;
                     s.strategy = strategy;
+                    if timeout_ms > 0 {
+                        s.timeout = std::time::Duration::from_millis(timeout_ms);
+                    }
                     s
                 })
             })
@@ -4683,14 +4688,16 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         gv6 &= r6;
     }
     apply_server_strategy((gv4, gv6), &mut dns_servers)?;
-    let resolver = std::sync::Arc::new(dns::Resolver::with_strategy(
+    let mut dns_resolver = dns::Resolver::with_strategy(
         dns_servers,
         dns_hosts,
         cfg.dns.as_ref().is_some_and(|d| d.disable_fallback),
         cfg.dns.as_ref().is_some_and(|d| d.disable_fallback_if_match),
         gv4,
         gv6,
-    ));
+    );
+    dns_resolver.set_parallel(cfg.dns.as_ref().is_some_and(|d| d.enable_parallel_query));
+    let resolver = std::sync::Arc::new(dns_resolver);
     // `sockopt.domainStrategy` 与 `happyEyeballs` 的解析必须走配置里的 DNS
     // （官方 `DialSystem` 用的就是 xray dns client，而不是系统解析器）。
     crate::sockopt::set_resolver(resolver.clone());

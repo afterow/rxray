@@ -189,6 +189,8 @@ pub struct DnsServer {
     pub strategy: Option<String>,
     /// 官方 `net.Endpoint` 的 proto text 形式，用于 `no QueryStrategy available for …`。
     pub endpoint: String,
+    /// `servers[].timeoutMs`（缺省 4000ms，官方 `NewClient` 的默认值）。
+    pub timeout: Duration,
 }
 
 impl DnsServer {
@@ -206,6 +208,7 @@ impl DnsServer {
             v6: true,
             strategy: None,
             endpoint: String::new(),
+            timeout: Duration::from_millis(4000),
         }
     }
 
@@ -262,6 +265,8 @@ pub struct Resolver {
     /// 顶层 `dns.queryStrategy` 的生效开关（`useip4` 关 AAAA、`useip6` 关 A 等，批次 340）。
     v4: bool,
     v6: bool,
+    /// `dns.enableParallelQuery`：按 `sortClients` 的顺序并发查，谁先拿到地址就用谁（批次 341）。
+    parallel: bool,
     cache: std::sync::Arc<Mutex<HashMap<(String, u16), (Vec<IpAddr>, u32, Instant)>>>,
 }
 
@@ -298,8 +303,13 @@ impl Resolver {
             disable_fallback_if_match,
             v4,
             v6,
+            parallel: false,
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn set_parallel(&mut self, parallel: bool) {
+        self.parallel = parallel;
     }
 
     /// 官方 `sortClients`：域名规则命中的先查（`finalQuery` 命中即止），再按配置顺序
@@ -389,9 +399,13 @@ impl Resolver {
                 return Lookup::Ips(ips.clone(), *ttl);
             }
         }
+        let order = self.order(&name);
+        if self.parallel && order.len() > 1 {
+            return self.parallel_lookup(&name, qtype, order, key, want_v4).await;
+        }
         let mut empty = false;
-        for server in self.order(&name) {
-            let Some((ips, ttl, rcode)) = self.query(server.addr, &name, qtype).await else {
+        for server in order {
+            let Some((ips, ttl, rcode)) = self.query(server, &name, qtype).await else {
                 continue;
             };
             if rcode != 0 {
@@ -420,7 +434,73 @@ impl Resolver {
         }
     }
 
-    async fn query(&self, server: SocketAddr, host: &str, qtype: u16) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+    /// 官方 `parallelQuery`：所有 client 同时发，第一个拿到地址的直接返回；全失败时按
+    /// `mergeQueryErrors` 的口径（优先非空错、再空应答、最后无应答）收尾。
+    async fn parallel_lookup(
+        &self,
+        name: &str,
+        qtype: u16,
+        order: Vec<&DnsServer>,
+        key: (String, u16),
+        want_v4: bool,
+    ) -> Lookup {
+        let mut set = tokio::task::JoinSet::new();
+        for server in order {
+            let server = server.clone();
+            let host = name.to_string();
+            set.spawn(async move {
+                let r = query_addr(server.addr, server.timeout, &host, qtype).await;
+                (server, r)
+            });
+        }
+        let mut saw_empty = false;
+        let mut rcode: Option<u16> = None;
+        while let Some(joined) = set.join_next().await {
+            let Ok((server, Some((ips, ttl, rc)))) = joined else { continue };
+            if rc != 0 {
+                rcode.get_or_insert(rc);
+                continue;
+            }
+            if (want_v4 && !server.v4) || (!want_v4 && !server.v6) {
+                saw_empty = true;
+                continue;
+            }
+            let ips: Vec<IpAddr> = ips
+                .into_iter()
+                .filter(|ip| ip.is_ipv4() == want_v4)
+                .collect();
+            let ips = server.apply_ip_filters(ips);
+            if ips.is_empty() {
+                saw_empty = true;
+                continue;
+            }
+            let ttl = ttl.unwrap_or(60).max(1) as u32;
+            self.cache.lock().unwrap().insert(
+                key,
+                (ips.clone(), ttl, Instant::now() + Duration::from_secs(ttl as u64)),
+            );
+            return Lookup::Ips(ips, ttl);
+        }
+        match rcode {
+            Some(rc) => Lookup::Rcode(rc),
+            None if saw_empty => Lookup::Empty,
+            None => Lookup::Fail,
+        }
+    }
+
+    async fn query(&self, server: &DnsServer, host: &str, qtype: u16) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+        query_addr(server.addr, server.timeout, host, qtype).await
+    }
+}
+
+async fn query_addr(
+    addr: SocketAddr,
+    timeout: Duration,
+    host: &str,
+    qtype: u16,
+) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+    {
+        let server = addr;
         let id = rand_u16();
         let mut msg = Vec::new();
         msg.extend_from_slice(&id.to_be_bytes());
@@ -438,7 +518,7 @@ impl Resolver {
         sock.connect(server).await.ok()?;
         sock.send(&msg).await.ok()?;
         let mut buf = vec![0u8; 2048];
-        let n = tokio::time::timeout(Duration::from_secs(4), sock.recv(&mut buf)).await.ok()?.ok()?;
+        let n = tokio::time::timeout(timeout, sock.recv(&mut buf)).await.ok()?.ok()?;
         let reply = &buf[..n];
         if reply.len() < 12 || reply[0..2] != id.to_be_bytes() {
             return None;
@@ -648,6 +728,28 @@ mod tests {
         let hosts = Hosts::new(vec![("v6.test".into(), HostEntry::Ips(vec![ip("::1")]))]);
         let r = Resolver::with_strategy(Vec::new(), hosts, false, false, true, false);
         assert_eq!(r.lookup_full("v6.test", 28).await, Lookup::Empty);
+    }
+
+    #[tokio::test]
+    async fn parallel_lookup_fails_fast_when_nobody_answers() {
+        let a = DnsServer::new("127.0.0.1:1".parse().unwrap());
+        let b = DnsServer::new("127.0.0.1:2".parse().unwrap());
+        let mut r = Resolver::with_hosts(vec![a, b], Hosts::default());
+        r.set_parallel(true);
+        let start = std::time::Instant::now();
+        assert_eq!(r.lookup_full("x.test", 1).await, Lookup::Fail);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn server_timeout_defaults_to_four_seconds_and_timeout_ms_overrides() {
+        let s = DnsServer::new("127.0.0.1:53".parse().unwrap());
+        assert_eq!(s.timeout, Duration::from_millis(4000));
+        let s = DnsServer {
+            timeout: Duration::from_millis(300),
+            ..DnsServer::new("127.0.0.1:53".parse().unwrap())
+        };
+        assert_eq!(s.timeout, Duration::from_millis(300));
     }
 
     #[test]
