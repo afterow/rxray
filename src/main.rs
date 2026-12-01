@@ -12546,3 +12546,86 @@ mod pb_config_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod pb_direction_tests {
+    use crate::pbconfig::{self, PbError};
+
+    fn v(mut n: u64) -> Vec<u8> {
+        let mut o = Vec::new();
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            o.push(if n != 0 { b | 0x80 } else { b });
+            if n == 0 {
+                return o;
+            }
+        }
+    }
+    fn bf(num: u32, d: &[u8]) -> Vec<u8> {
+        let mut o = v(((num as u64) << 3) | 2);
+        o.extend(v(d.len() as u64));
+        o.extend_from_slice(d);
+        o
+    }
+    fn sf(num: u32, s: &str) -> Vec<u8> {
+        bf(num, s.as_bytes())
+    }
+    fn typed(t: &str) -> Vec<u8> {
+        sf(1, t)
+    }
+    fn cfg(outs: &[&str], apps: &[&str]) -> Vec<u8> {
+        let mut inb = sf(1, "in");
+        let mut rec = Vec::new();
+        // PortList → 单条 1080-1080
+        let mut range = v(1 << 3);
+        range.extend(v(1080));
+        range.extend(v(2 << 3));
+        range.extend(v(1080));
+        let pl = bf(1, &range);
+        rec.extend(bf(1, &pl));
+        inb.extend(bf(2, &{
+            let mut t = sf(1, "xray.app.proxyman.ReceiverConfig");
+            t.extend(bf(2, &rec));
+            t
+        }));
+        inb.extend(bf(3, &typed("xray.proxy.socks.ServerConfig")));
+        let mut out = bf(1, &inb);
+        for o in outs {
+            let mut ob = sf(1, "");
+            ob.extend(bf(2, &typed("xray.app.proxyman.SenderConfig")));
+            ob.extend(bf(3, &typed(o)));
+            out.extend(bf(2, &ob));
+        }
+        for a in apps {
+            out.extend(bf(4, &typed(a)));
+        }
+        out
+    }
+
+    const APPS: [&str; 2] = ["xray.app.dispatcher.Config", "xray.app.proxyman.OutboundConfig"];
+
+    #[test]
+    fn batch363_pb_outbound_direction_and_deps() {
+        // 服务端配置放进出站 → not an outbound handler
+        for t in [
+            "xray.proxy.socks.ServerConfig",
+            "xray.proxy.trojan.ServerConfig",
+            "xray.proxy.vless.inbound.Config",
+        ] {
+            match pbconfig::check(&cfg(&[t], &APPS)) {
+                Err(PbError::Create(m)) => {
+                    assert_eq!(m, "app/proxyman/outbound: not an outbound handler")
+                }
+                _ => panic!("{t} 应报方向错"),
+            }
+        }
+        // 出站能接受 outbound 类型与 dns/loopback（不报方向错）
+        assert!(pbconfig::check(&cfg(&["xray.proxy.dns.Config"], &APPS)).is_ok());
+        // 缺少 proxyman app → 依赖解析错
+        match pbconfig::check(&cfg(&["xray.proxy.freedom.Config"], &["xray.app.dispatcher.Config"])) {
+            Err(PbError::Create(m)) => assert_eq!(m, "core: not all dependencies are resolved."),
+            _ => panic!("应报依赖未解析"),
+        }
+    }
+}

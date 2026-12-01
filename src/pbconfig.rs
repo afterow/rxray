@@ -75,6 +75,18 @@ pub const REGISTERED: &[&str] = &[
 
 /// 官方 `proto` 包的未注册类型文案：`proto:` + NBSP + `not found`。
 pub const NOT_FOUND: &str = "proto:\u{00a0}not found";
+/// 这些「服务端/入站」配置被放进 outbound 时，官方类型断言失败：
+/// `app/proxyman/outbound: not an outbound handler`（实测 socks/http/ss/trojan/tun/vless·vmess inbound；
+/// hysteria/masque/ss2022 的 ServerConfig 会先在自身 Build 里报别的错，不在此列）。
+pub const NOT_OUTBOUND: &[&str] = &[
+    "xray.proxy.socks.ServerConfig",
+    "xray.proxy.http.ServerConfig",
+    "xray.proxy.shadowsocks.ServerConfig",
+    "xray.proxy.trojan.ServerConfig",
+    "xray.proxy.tun.Config",
+    "xray.proxy.vless.inbound.Config",
+    "xray.proxy.vmess.inbound.Config",
+];
 /// 官方 wire 解码失败文案。
 pub const WIRE_ERROR: &str = "proto:\u{00a0}cannot parse invalid wire-format data";
 
@@ -315,6 +327,20 @@ pub fn check(bytes: &[u8]) -> Result<(), PbError> {
             return Err(PbError::Create(NOT_FOUND.to_string()));
         }
     }
+    // 依赖解析：官方 `core.New` 建 feature 时先做拓扑排序，proxyman 的 app 声明依赖
+    // dispatcher，一个 proxyman app 都没有时报这条（只缺其中一个时官方是 nil deref
+    // panic，不在对齐范围内）。
+    let has_proxyman = cfg.apps.iter().any(|a| {
+        a.id == "xray.app.proxyman.InboundConfig" || a.id == "xray.app.proxyman.OutboundConfig"
+    });
+    if !has_proxyman
+        && !cfg.apps.is_empty()
+        && (!cfg.inbounds.is_empty() || !cfg.outbounds.is_empty())
+    {
+        return Err(PbError::Create(
+            "core: not all dependencies are resolved.".to_string(),
+        ));
+    }
     for h in &cfg.inbounds {
         if !h.proxy.id.is_empty() && !crate::pbjson::schema_has(&h.proxy.id) {
             return Err(PbError::Create(NOT_FOUND.to_string()));
@@ -324,6 +350,13 @@ pub fn check(bytes: &[u8]) -> Result<(), PbError> {
     for h in &cfg.outbounds {
         if !h.proxy.id.is_empty() && !crate::pbjson::schema_has(&h.proxy.id) {
             return Err(PbError::Create(NOT_FOUND.to_string()));
+        }
+        // 把「服务端/入站」配置当成出站 handler：官方在建 proxy 时类型断言失败，
+        // 这条比 stream settings 的校验更早（实测）。
+        if NOT_OUTBOUND.contains(&h.proxy.id.as_str()) {
+            return Err(PbError::Create(
+                "app/proxyman/outbound: not an outbound handler".to_string(),
+            ));
         }
         check_stream(h, "app/proxyman/outbound: failed to parse stream settings")?;
     }
