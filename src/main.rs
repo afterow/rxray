@@ -3329,7 +3329,10 @@ fn pb_test(paths: &[String]) -> Result<(), String> {
         return Err(load_err(crate::pbconfig::only_one_error()));
     }
     let p = &paths[0];
-    let bytes = std::fs::read(p).map_err(|e| load_err(crate::pbconfig::open_error(p, &e)))?;
+    // `stdin:` 是官方的特殊路径：`-c` 缺省、或 confdir 收不到文件时都会落到这里，
+    // 直接读标准输入（`pbjson::read_input` 已处理该前缀）。
+    let bytes = crate::pbjson::read_input(p)
+        .map_err(|e| load_err(e.strip_prefix("failed to load config: ").unwrap_or(&e).to_string()))?;
     match crate::pbconfig::check(&bytes) {
         Ok(()) => Ok(()),
         Err(crate::pbconfig::PbError::Decode) => Err(load_err(crate::pbconfig::WIRE_ERROR.to_string())),
