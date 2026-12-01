@@ -3125,6 +3125,8 @@ infra/conf: empty selector list"
                 || !rule.network.is_empty()
                 || !rule.source.is_empty()
                 || !rule.source_ip.is_empty()
+                || !rule.local_ip.is_empty()
+                || rule.local_port.is_some()
                 || !rule.user.is_empty()
                 || !rule.protocol.is_empty()
                 || rule.inbound_tag.as_ref().map(|v| !v.is_empty()).unwrap_or(false)
@@ -3352,6 +3354,9 @@ async fn main() {
                         println!("Failed to start: {e}");
                         std::process::exit(23);
                     }
+                    // 官方 `-test` 也会创建 `app/router`，带 `localIP` 的规则那条
+                    // warning 就是建条件时打的（批次 346）。
+                    let _ = route::Router::from_config(&cfg);
                     println!("Configuration OK.");
                 }
                 Err(e) => {
@@ -5361,7 +5366,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         match maskfilter::accept_checked(&l, mask.as_ref()).await {
                             Ok((c, ss_peer)) => {
                                 c.set_nodelay(true).ok();
-                                let ss_local_ip = c.local_addr().ok().map(|a| a.ip());
+                                let ss_local = c.local_addr().ok();
+                                let ss_local_ip = ss_local.map(|a| a.ip());
+                                let ss_local_port = ss_local.map(|a| a.port()).unwrap_or(0);
                                 let ctx = ctx.clone();
                                 let tag = tag.clone();
                                 let password = password.clone();
@@ -5423,6 +5430,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 socks::Request { host, port, cmd: 1 },
                                                 tag,
                                                 (ss_local_ip, Some(ss_peer.ip())),
+                                                ss_local_port,
                                                 if email.is_empty() { None } else { Some(email.clone()) },
                                             )
                                             .await;
@@ -5641,6 +5649,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                         // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
                                        // `origin` 在这种入站上退化为不绑源地址。
                                         (None, Some(peer.ip())),
+                                        0,
                                         None,
                                     )
                                     .await;
@@ -6049,13 +6058,21 @@ async fn dispatch_stream<C>(
     mut req: socks::Request,
     inbound_tag: String,
     conn_ips: (Option<std::net::IpAddr>, Option<std::net::IpAddr>),
+    // 入站连接本地侧的端口；拿不到时为 0（QUIC 等无 TCP 语义的入站）。
+    local_port: u16,
     user: Option<String>,
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     // `source`（客户端地址）在官方 `routing.Context` 里始终存在；`protocol` 只有嗅探
     // 命中后才有值（官方 sniffer 在 `DispatchLink` 前写 context）。
-    let mut meta = crate::route::RouteMeta { source: conn_ips.1, user, ..Default::default() };
+    let mut meta = crate::route::RouteMeta {
+        source: conn_ips.1,
+        local_ip: conn_ips.0,
+        local_port,
+        user,
+        ..Default::default()
+    };
     // 官方 `app/dispatcher` 的 sniffer：TCP 连接在分发前先 Peek 首包嗅探目标域名，
     // 再按 `destOverride` 决定是否覆盖路由用的目标。这里把已经读掉的字节用
     // `sniff::Prefixed` 补回去，后续读写与原连接等价。
@@ -9760,7 +9777,9 @@ impl Ctx {
         prelude: Vec<u8>,
     ) {
         // `sendThrough: origin|srcip` 用的是这条入站连接的两端地址。
-        let local_ip = client.local_addr().ok().map(|a| a.ip());
+        let local = client.local_addr().ok();
+        let local_ip = local.map(|a| a.ip());
+        let local_port = local.map(|a| a.port()).unwrap_or(0);
         let source_ip = client.peer_addr().ok().map(|a| a.ip());
         let ctx = self.clone();
         tokio::spawn(async move {
@@ -9772,7 +9791,12 @@ impl Ctx {
             }
             let network = if req.cmd == 3 { "udp" } else { "tcp" };
             // 与 `dispatch_stream` 相同：source 恒有、protocol 仅嗅探命中后可用（批次 286）。
-            let mut meta = crate::route::RouteMeta { source: source_ip, ..Default::default() };
+            let mut meta = crate::route::RouteMeta {
+                source: source_ip,
+                local_ip,
+                local_port,
+                ..Default::default()
+            };
             // 官方 sniffer：socks/http/dokodemo 也是「先 Peek 首包再分发」。
             // socks 与 http 隧道模式必须先回握手响应——客户端收到响应才会发 TLS/HTTP 首包，
             // 所以嗅探要排在回复之后；dokodemo / plain-http 没有握手层，直接 Peek。

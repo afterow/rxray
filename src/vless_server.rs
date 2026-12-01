@@ -464,6 +464,8 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 source: peer.map(|p| p.ip()),
                 user: if req.email.is_empty() { None } else { Some(req.email.clone()) },
                 protocol: None,
+                local_ip: None,
+                local_port: 0,
             };
             match crate::trojan_server::udp_route_with(Some(router.as_ref()), &host, port, tag, &udp_meta) {
                 crate::trojan_server::UdpVerdict::Drop(out) if out == "block" => {
@@ -539,6 +541,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             crate::socks::Request { host: req.target.clone(), port: req.port, cmd: 1 },
             tag,
             (None, peer.map(|p| p.ip())),
+            0,
             if req.email.is_empty() { None } else { Some(req.email.clone()) },
         )
         .await;

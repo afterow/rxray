@@ -4101,7 +4101,7 @@ common/geodata: {inner}"
         }
         // 批次 344：`ip`/`sourceIP` 的每条规则走 `geodata.ParseIPRules`，
         // `geoip:`/`ext:` 在 Build 期就要 `checkFile`。
-        for f in fields.iter().filter(|f| matches!(f.key.as_str(), "ip" | "source" | "sourceIP")) {
+        for f in fields.iter().filter(|f| matches!(f.key.as_str(), "ip" | "source" | "sourceIP" | "localIP")) {
             let items: Vec<&Node> = match &f.value.kind {
                 Kind::Leaf("string") => vec![&f.value],
                 Kind::Array(items) => items.iter().collect(),

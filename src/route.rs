@@ -150,6 +150,10 @@ struct Rule {
     inbound_tags: Vec<String>,
     /// 官方 `Rule.Source`：客户端源地址，同样是 `IPMatcher`（支持 `geoip:`/`!`）。
     sources: Vec<IpRule>,
+    /// 官方 `Rule.LocalIp`：入站侧本地地址，同一套 `IPMatcher`（批次 346）。
+    local_ips: Vec<IpRule>,
+    /// 官方 `Rule.LocalPortList`：入站侧本地端口段（批次 346）。
+    local_ports: Vec<(u16, u16)>,
     /// 官方 `Rule.User`：精确字符串或 `regexp:<re>` 前缀的正则。
     users: Vec<String>,
     user_res: Vec<regex::Regex>,
@@ -162,6 +166,9 @@ struct Rule {
 #[derive(Default, Clone, Debug)]
 pub struct RouteMeta {
     pub source: Option<std::net::IpAddr>,
+    /// 入站连接在本地这一侧绑定的地址/端口（官方 `routing.Context.GetLocalIPs/GetLocalPort`）。
+    pub local_ip: Option<std::net::IpAddr>,
+    pub local_port: u16,
     pub user: Option<String>,
     pub protocol: Option<String>,
 }
@@ -222,6 +229,14 @@ impl Router {
             .rules
             .iter()
             .filter_map(|r: &RoutingRule| {
+                // 官方 `app/router/config.go`：带 `localIP` 的规则在 UDP 上不生效，
+                // 建条件时就打一条 warning（每条规则一条）。
+                if !r.local_ip.is_empty() {
+                    crate::log_line(
+                        crate::LogLevel::Warning,
+                        "app/router: Due to some limitations, in UDP connections, localIP is always equal to listen interface IP, so \"localIP\" rule condition does not work properly on UDP inbound connections that listen on all interfaces",
+                    );
+                }
                 let outbound = match (r.outbound_tag.clone(), r.balancer_tag.clone()) {
                     (Some(t), _) => t,
                     (None, Some(b)) => format!("@balancer:{b}"),
@@ -242,6 +257,8 @@ impl Router {
                         let list = if r.source_ip.is_empty() { &r.source } else { &r.source_ip };
                         parse_ip_rules(list)
                     },
+                    local_ips: parse_ip_rules(&r.local_ip),
+                    local_ports: r.local_port.as_deref().map(parse_ports).unwrap_or_default(),
                     users: r
                         .user
                         .iter()
@@ -299,6 +316,22 @@ impl Router {
                 continue;
             }
             if !rule.network.is_empty() && !rule.network.iter().any(|n| n == network) {
+                continue;
+            }
+            if !rule.local_ips.is_empty() {
+                let hit = meta
+                    .local_ip
+                    .map_or(false, |ip| ip_rules_match(&rule.local_ips, ip));
+                if !hit {
+                    continue;
+                }
+            }
+            if !rule.local_ports.is_empty()
+                && !rule
+                    .local_ports
+                    .iter()
+                    .any(|(lo, hi)| meta.local_port >= *lo && meta.local_port <= *hi)
+            {
                 continue;
             }
             if !rule.sources.is_empty() {
@@ -517,19 +550,20 @@ mod tests {
             source: Some(src),
             user: Some("a@x".into()),
             protocol: Some("tls".into()),
+            ..Default::default()
         };
         assert_eq!(r.route_with("a.example", 443, "tcp", "in", &meta), Action::Proxy("proxy".into()));
         // user 不匹配 → 落到第二条（只有 source）
-        let meta2 = RouteMeta { source: Some(src), user: Some("b@x".into()), protocol: Some("http".into()) };
+        let meta2 = RouteMeta { source: Some(src), user: Some("b@x".into()), protocol: Some("http".into()), ..Default::default() };
         assert_eq!(r.route_with("a.example", 443, "tcp", "in", &meta2), Action::Direct);
         // regexp: 前缀用户
-        let meta3 = RouteMeta { source: Some(src), user: Some("svc-1".into()), protocol: Some("tls".into()) };
+        let meta3 = RouteMeta { source: Some(src), user: Some("svc-1".into()), protocol: Some("tls".into()), ..Default::default() };
         assert_eq!(r.route_with("a.example", 443, "tcp", "in", &meta3), Action::Proxy("proxy".into()));
         // 源地址不在 CIDR → 两条都跳过，命中 protocol http 规则
-        let meta4 = RouteMeta { source: Some("192.168.1.5".parse().unwrap()), user: None, protocol: Some("http".into()) };
+        let meta4 = RouteMeta { source: Some("192.168.1.5".parse().unwrap()), user: None, protocol: Some("http".into()), ..Default::default() };
         assert_eq!(r.route_with("a.example", 80, "tcp", "in", &meta4), Action::Block);
         // protocol 前缀匹配（官方 HasPrefix）
-        let meta5 = RouteMeta { source: None, user: None, protocol: Some("http/1.1".into()) };
+        let meta5 = RouteMeta { source: None, user: None, protocol: Some("http/1.1".into()), ..Default::default() };
         assert_eq!(r.route_with("a.example", 80, "tcp", "in", &meta5), Action::Block);
         // 没有嗅探结果时 protocol 规则不命中，按默认回落到第一个出站
         let meta6 = RouteMeta::default();
@@ -585,6 +619,38 @@ mod tests {
     }
 
     #[test]
+    fn local_ip_and_local_port_conditions() {
+        std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
+        let cfg: Config = serde_json::from_str(r#"{
+            "inbounds": [{"protocol":"socks","port":1080,"tag":"socks-in"}],
+            "outbounds": [{"protocol":"freedom","tag":"direct"}],
+            "routing": {"rules": [
+                {"localIP":["geoip:private"],"localPort":1080,"outboundTag":"block"},
+                {"localIP":["10.0.0.0/8"],"outboundTag":"block"}
+            ]}
+        }"#).unwrap();
+        let r = Router::from_config(&cfg).unwrap();
+        let hit = RouteMeta {
+            local_ip: Some("127.0.0.1".parse().unwrap()),
+            local_port: 1080,
+            ..Default::default()
+        };
+        let wrong_port = RouteMeta { local_port: 2080, ..hit.clone() };
+        let wrong_ip = RouteMeta {
+            local_ip: Some("1.1.1.1".parse().unwrap()),
+            local_port: 1080,
+            ..Default::default()
+        };
+        let unknown = RouteMeta::default();
+        assert!(matches!(r.route_with("a.test", 443, "tcp", "socks-in", &hit), Action::Block));
+        // 两条规则都不命中时落默认出站。
+        assert!(matches!(r.route_with("a.test", 443, "tcp", "socks-in", &wrong_port), Action::Proxy(_)));
+        assert!(matches!(r.route_with("a.test", 443, "tcp", "socks-in", &wrong_ip), Action::Proxy(_)));
+        // 拿不到本地地址时 `localIP` 一律不命中（官方 `GetLocalIPs()` 返回 nil）。
+        assert!(matches!(r.route_with("a.test", 443, "tcp", "socks-in", &unknown), Action::Proxy(_)));
+    }
+
+    #[test]
     fn routing_domain_default_substr_and_geosite_expansion() {
         std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
         // 官方 `ParseDomainRules(..., Domain_Substr)`：无前缀规则按子串匹配。
@@ -619,6 +685,8 @@ mod tests {
                 network: Vec::new(),
                 inbound_tags: vec![],
                 sources: vec![],
+                local_ips: vec![],
+                local_ports: vec![],
                 users: vec![],
                 user_res: vec![],
                 protocols: vec![],
