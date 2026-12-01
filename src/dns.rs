@@ -210,6 +210,9 @@ pub struct DnsServer {
     /// 生效的 EDNS0 Client Subnet 地址（`servers[].clientIp` 优先，其次顶层
     /// `dns.clientIp`，批次 343）。
     pub client_ip: Option<std::net::IpAddr>,
+    /// `servers[].disableCache`：`Some(true)` 时这个 server 自己的应答既不读缓存也不写缓存；
+    /// `None` 表示跟随顶层 `dns.disableCache`（批次 347）。
+    pub disable_cache: Option<bool>,
 }
 
 impl DnsServer {
@@ -229,6 +232,7 @@ impl DnsServer {
             endpoint: String::new(),
             timeout: Duration::from_millis(4000),
             client_ip: None,
+            disable_cache: None,
         }
     }
 
@@ -287,7 +291,10 @@ pub struct Resolver {
     v6: bool,
     /// `dns.enableParallelQuery`：按 `sortClients` 的顺序并发查，谁先拿到地址就用谁（批次 341）。
     parallel: bool,
-    cache: std::sync::Arc<Mutex<HashMap<(String, u16), (Vec<IpAddr>, u32, Instant)>>>,
+    /// 顶层 `dns.disableCache`（批次 347）。
+    disable_cache: bool,
+    /// 缓存按官方「每个 client 一份」建模：key 带上 server 下标。
+    cache: std::sync::Arc<Mutex<HashMap<(usize, String, u16), (Vec<IpAddr>, u32, Instant)>>>,
 }
 
 impl Resolver {
@@ -324,6 +331,7 @@ impl Resolver {
             v4,
             v6,
             parallel: false,
+            disable_cache: false,
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -332,19 +340,31 @@ impl Resolver {
         self.parallel = parallel;
     }
 
+    /// 顶层 `dns.disableCache`。
+    pub fn set_disable_cache(&mut self, disable: bool) {
+        self.disable_cache = disable;
+    }
+
+    fn cache_disabled_for(&self, idx: usize) -> bool {
+        self.servers
+            .get(idx)
+            .and_then(|s| s.disable_cache)
+            .unwrap_or(self.disable_cache)
+    }
+
     /// 官方 `sortClients`：域名规则命中的先查（`finalQuery` 命中即止），再按配置顺序
     /// 兜底（跳过已用过的和 `skipFallback`）；`disableFallback`/`disableFallbackIfMatch`
     /// 关掉兜底；一个都没有时退回第一个 server。
-    fn order(&self, host: &str) -> Vec<&DnsServer> {
+    fn order(&self, host: &str) -> Vec<usize> {
         let mut used = vec![false; self.servers.len()];
-        let mut out: Vec<&DnsServer> = Vec::new();
+        let mut out: Vec<usize> = Vec::new();
         let mut has_match = false;
         for (idx, server) in self.servers.iter().enumerate() {
             if !server.domain_hit(host) {
                 continue;
             }
             used[idx] = true;
-            out.push(server);
+            out.push(idx);
             has_match = true;
             if server.final_query {
                 return out;
@@ -355,16 +375,14 @@ impl Resolver {
                 if used[idx] || server.skip_fallback {
                     continue;
                 }
-                out.push(server);
+                out.push(idx);
                 if server.final_query {
                     return out;
                 }
             }
         }
-        if out.is_empty() {
-            if let Some(first) = self.servers.first() {
-                out.push(first);
-            }
+        if out.is_empty() && !self.servers.is_empty() {
+            out.push(0);
         }
         out
     }
@@ -413,18 +431,25 @@ impl Resolver {
                 None => {}
             }
         }
-        let key = (name.clone(), qtype);
-        if let Some((ips, ttl, until)) = self.cache.lock().unwrap().get(&key) {
-            if *until > Instant::now() {
-                return Lookup::Ips(ips.clone(), *ttl);
+        let order = self.order(&name);
+        // 官方每个 client 一份缓存：这里先按顺序看各自有没有未过期记录。
+        for &idx in &order {
+            if self.cache_disabled_for(idx) {
+                continue;
+            }
+            let key = (idx, name.clone(), qtype);
+            if let Some((ips, ttl, until)) = self.cache.lock().unwrap().get(&key) {
+                if *until > Instant::now() {
+                    return Lookup::Ips(ips.clone(), *ttl);
+                }
             }
         }
-        let order = self.order(&name);
         if self.parallel && order.len() > 1 {
-            return self.parallel_lookup(&name, qtype, order, key, want_v4).await;
+            return self.parallel_lookup(&name, qtype, order, want_v4).await;
         }
         let mut empty = false;
-        for server in order {
+        for idx in order {
+            let server = &self.servers[idx];
             let Some((ips, ttl, rcode)) = self.query(server, &name, qtype).await else {
                 continue;
             };
@@ -442,7 +467,12 @@ impl Resolver {
             let ips = server.apply_ip_filters(ips);
             if !ips.is_empty() {
                 let ttl = ttl.unwrap_or(60).max(1) as u32;
-                self.cache.lock().unwrap().insert(key, (ips.clone(), ttl, Instant::now() + Duration::from_secs(ttl as u64)));
+                if !self.cache_disabled_for(idx) {
+                    self.cache.lock().unwrap().insert(
+                        (idx, name.clone(), qtype),
+                        (ips.clone(), ttl, Instant::now() + Duration::from_secs(ttl as u64)),
+                    );
+                }
                 return Lookup::Ips(ips, ttl);
             }
             empty = true;
@@ -460,23 +490,22 @@ impl Resolver {
         &self,
         name: &str,
         qtype: u16,
-        order: Vec<&DnsServer>,
-        key: (String, u16),
+        order: Vec<usize>,
         want_v4: bool,
     ) -> Lookup {
         let mut set = tokio::task::JoinSet::new();
-        for server in order {
-            let server = server.clone();
+        for idx in order {
+            let server = self.servers[idx].clone();
             let host = name.to_string();
             set.spawn(async move {
                 let r = query_addr(server.addr, server.timeout, &host, qtype, server.client_ip).await;
-                (server, r)
+                (idx, server, r)
             });
         }
         let mut saw_empty = false;
         let mut rcode: Option<u16> = None;
         while let Some(joined) = set.join_next().await {
-            let Ok((server, Some((ips, ttl, rc)))) = joined else { continue };
+            let Ok((idx, server, Some((ips, ttl, rc)))) = joined else { continue };
             if rc != 0 {
                 rcode.get_or_insert(rc);
                 continue;
@@ -495,10 +524,12 @@ impl Resolver {
                 continue;
             }
             let ttl = ttl.unwrap_or(60).max(1) as u32;
-            self.cache.lock().unwrap().insert(
-                key,
-                (ips.clone(), ttl, Instant::now() + Duration::from_secs(ttl as u64)),
-            );
+            if !self.cache_disabled_for(idx) {
+                self.cache.lock().unwrap().insert(
+                    (idx, name.to_string(), qtype),
+                    (ips.clone(), ttl, Instant::now() + Duration::from_secs(ttl as u64)),
+                );
+            }
             return Lookup::Ips(ips, ttl);
         }
         match rcode {
@@ -679,6 +710,29 @@ mod tests {
     }
 
     #[test]
+    fn disable_cache_follows_server_override() {
+        // 官方 `disableCache := config.DisableCache; if ns.DisableCache != nil {...}`：
+        // server 写了就是 server 的，没写才跟随顶层。
+        let mut r = Resolver::new(vec![
+            DnsServer::new("127.0.0.1:53".parse().unwrap()),
+            DnsServer {
+                disable_cache: Some(false),
+                ..DnsServer::new("127.0.0.1:54".parse().unwrap())
+            },
+            DnsServer {
+                disable_cache: Some(true),
+                ..DnsServer::new("127.0.0.1:55".parse().unwrap())
+            },
+        ]);
+        r.set_disable_cache(true);
+        assert!(r.cache_disabled_for(0), "缺省跟随顶层 true");
+        assert!(!r.cache_disabled_for(1), "server 显式 false 覆盖顶层");
+        r.set_disable_cache(false);
+        assert!(!r.cache_disabled_for(0), "缺省跟随顶层 false");
+        assert!(r.cache_disabled_for(2), "server 显式 true 覆盖顶层");
+    }
+
+    #[test]
     fn server_domains_only_affect_priority() {
         let plain = DnsServer::new("127.0.0.1:53".parse().unwrap());
         let scoped = DnsServer {
@@ -735,7 +789,7 @@ mod tests {
             ..DnsServer::new("127.0.0.1:54".parse().unwrap())
         };
         let r = Resolver::with_hosts(vec![skip.clone(), plain.clone()], Hosts::default());
-        let order: Vec<SocketAddr> = r.order("a.test").iter().map(|s| s.addr).collect();
+        let order: Vec<SocketAddr> = r.order("a.test").iter().map(|i| r.servers[*i].addr).collect();
         assert_eq!(order, vec![plain.addr]);
         // 命中域名规则时 skipFallback 的 server 仍被选中。
         let scoped = DnsServer {
@@ -744,7 +798,7 @@ mod tests {
             ..DnsServer::new("127.0.0.1:55".parse().unwrap())
         };
         let r = Resolver::with_hosts(vec![scoped.clone(), plain.clone()], Hosts::default());
-        assert_eq!(r.order("a.test")[0].addr, scoped.addr);
+        assert_eq!(r.servers[r.order("a.test")[0]].addr, scoped.addr);
         // finalQuery：被选中就停。
         let fin = DnsServer {
             final_query: true,

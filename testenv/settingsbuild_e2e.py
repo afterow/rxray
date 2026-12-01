@@ -408,6 +408,19 @@ CASES += [
      '{"dns":{"servers":[{"address":"1.1.1.1","clientIp":"1.2.3"}]},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    # 批次 347：`dns.disableCache`（bool）与 `servers[].disableCache`（*bool）。
+    ("sb-dns-disablecache-ok",
+     '{"dns":{"disableCache":true,"servers":[{"address":"1.1.1.1","disableCache":false}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-disablecache-bad-top",
+     '{"dns":{"disableCache":"yes","servers":["1.1.1.1"]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-disablecache-bad-server",
+     '{"dns":{"servers":[{"address":"1.1.1.1","disableCache":"yes"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     # 批次 344：routing 规则 `ip`/`sourceIP` 的 geoip:/ext: 在 Build 期 check code。
     # 批次 345：routing `domain`/`domains` 的 geosite 解析与 `dotless` 校验。
     ("sb-route-domain-geosite-bad-code",

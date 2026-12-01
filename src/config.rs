@@ -187,6 +187,9 @@ pub struct DnsSettings {
     /// `dns.clientIp`：查询上游时带上的 EDNS0 Client Subnet（批次 343）。
     #[serde(default, rename = "clientIp")]
     pub client_ip: Option<String>,
+    /// `dns.disableCache`：整体关掉 DNS 缓存（批次 347）。
+    #[serde(default, rename = "disableCache")]
+    pub disable_cache: bool,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
