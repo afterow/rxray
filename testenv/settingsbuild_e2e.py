@@ -426,6 +426,20 @@ CASES += [
      '{"routing":{"rules":[{"type":"field","domain":["ext:nosuch.dat:CN"],"outboundTag":"d"}]},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    # 批次 346：`localIP` 同样走 `ParseIPRules`。
+    ("sb-route-localip-bad-cidr",
+     '{"routing":{"rules":[{"type":"field","localIP":["1.2.3.4/33"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-route-localip-geoip-bad-code",
+     '{"routing":{"rules":[{"type":"field","localIP":["geoip:zz"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-route-localip-localport-ok",
+     '{"routing":{"rules":[{"type":"field","localIP":["geoip:private"],"localPort":1080,'
+     '"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     ("sb-route-ip-geoip-ok",
      '{"routing":{"rules":[{"type":"field","ip":["geoip:private"],"outboundTag":"d"}]},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'

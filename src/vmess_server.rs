@@ -279,6 +279,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             crate::socks::Request { host: header.host.clone(), port: header.port, cmd: 1 },
             tag,
             (None, peer.map(|p| p.ip())),
+            0,
             if email.is_empty() { None } else { Some(email.clone()) },
         )
         .await;

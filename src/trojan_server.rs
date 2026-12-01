@@ -95,6 +95,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             crate::socks::Request { host: target.clone(), port: u16::from_be_bytes(port), cmd: 1 },
             tag,
             (None, peer.map(|p| p.ip())),
+            0,
             if email.is_empty() { None } else { Some(email.clone()) },
         )
         .await;
@@ -147,6 +148,8 @@ where
             source: peer.map(|p| p.ip()),
             user: if email.is_empty() { None } else { Some(email.clone()) },
             protocol: None,
+            local_ip: None,
+            local_port: 0,
         };
         let verdict = udp_route_with(router.as_deref(), &host, port, inbound_tag, &meta);
         if let UdpVerdict::Drop(tag) = verdict {
@@ -413,6 +416,7 @@ mod route_tests {
             source: Some("127.0.0.1".parse().unwrap()),
             user: Some("a@b".to_string()),
             protocol: None,
+            ..Default::default()
         };
         assert!(matches!(
             udp_route_with(Some(&u), "1.1.1.1", 53, "trojan-in", &meta),

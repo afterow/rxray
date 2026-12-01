@@ -245,6 +245,13 @@ pub struct RoutingRule {
     /// 官方 `RawFieldRule.Source`：string list（批次 285 补齐，此前未建模导致 `no effective fields` 误报）。
     #[serde(default, deserialize_with = "de_string_list")]
     pub source: Vec<String>,
+    /// 官方 `RawFieldRule.LocalIP`：本条连接在入站侧的本地地址，走 `ParseIPRules`
+    /// （`geoip:`/`!` 都支持，批次 346）。
+    #[serde(default, rename = "localIP", deserialize_with = "de_string_list")]
+    pub local_ip: Vec<String>,
+    /// 官方 `RawFieldRule.LocalPort`：入站侧本地端口，`PortList`（数字 / `"a-b"` / 逗号段）。
+    #[serde(default, rename = "localPort", deserialize_with = "de_port_range")]
+    pub local_port: Option<String>,
     /// 官方 `RawFieldRule.SourceIP`：非空时覆盖 `source`（批次 344）。
     #[serde(default, rename = "sourceIP", deserialize_with = "de_string_list")]
     pub source_ip: Vec<String>,
