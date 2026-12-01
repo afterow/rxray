@@ -139,7 +139,10 @@ def main():
         off = run(OFFICIAL, ["run", "-test", "-c", path])
         # 官方 warning 走异步 logger：失败退出、甚至成功路径（未 flush 前 os.Exit）都可能丢行，
         # 所以文案本身不比，改为「剥掉 warning 后比其余行 + 断言 rxray 里出现期望片段」。
-        stripped = name in ("sb-vmess-id-null", "sb-ws-failpath-warning-race",
+        # 批次 350：`localIP` 那条 router warning 也是异步 logger 输出，官方在 `-test`
+        # 快速退出时偶发丢失（0–1 行），只比 rc 与其余行。
+        stripped = name in ("sb-route-localip-localport-ok",
+                            "sb-vmess-id-null", "sb-ws-failpath-warning-race",
                             "sb-vless-no-tls-grpc-warning-race", "sb-reality-ws-restricted-warning-race",
                             "sb-reality-ws-limited",
                             "sb-out-vmess-port-null", "sb-out-vmess-alterid-any",

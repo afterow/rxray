@@ -19,6 +19,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     users: &[crate::stats::InboundUser],
     peer: Option<std::net::SocketAddr>,
+    // 入站连接本地侧地址（批次 350）。
+    local: Option<std::net::SocketAddr>,
     udp_ctx: Option<crate::trojan_server::UdpRouteCtx>,
     tcp_ctx: Option<(std::sync::Arc<crate::Ctx>, String)>,
 ) -> io::Result<()> {
@@ -278,8 +280,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             a,
             crate::socks::Request { host: header.host.clone(), port: header.port, cmd: 1 },
             tag,
-            (None, peer.map(|p| p.ip())),
-            0,
+            (local.map(|a| a.ip()), peer.map(|p| p.ip())),
+            local.map(|a| a.port()).unwrap_or(0),
             if email.is_empty() { None } else { Some(email.clone()) },
         )
         .await;

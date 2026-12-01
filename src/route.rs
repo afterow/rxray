@@ -651,6 +651,23 @@ mod tests {
     }
 
     #[test]
+    fn local_ip_plain_address_does_not_match_other_hosts() {
+        // 批次 350：trojan / vless / vmess 入站回填本地地址后，`localIP` 里的裸地址
+        // （不带前缀，按 /32 解析）只能命中该地址本身，不能因为「有这条规则」就命中。
+        std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
+        let cfg: Config = serde_json::from_str(r#"{
+            "inbounds": [{"protocol":"trojan","port":443,"tag":"in"}],
+            "outbounds": [{"protocol":"freedom","tag":"direct"}],
+            "routing": {"rules": [{"localIP":["203.0.113.9"],"outboundTag":"block"}]}
+        }"#).unwrap();
+        let r = Router::from_config(&cfg).unwrap();
+        let mine = RouteMeta { local_ip: Some("203.0.113.9".parse().unwrap()), ..Default::default() };
+        let loopback = RouteMeta { local_ip: Some("127.0.0.1".parse().unwrap()), ..Default::default() };
+        assert!(matches!(r.route_with("a.test", 443, "tcp", "in", &mine), Action::Block));
+        assert!(matches!(r.route_with("a.test", 443, "tcp", "in", &loopback), Action::Proxy(_)));
+    }
+
+    #[test]
     fn routing_domain_default_substr_and_geosite_expansion() {
         std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
         // 官方 `ParseDomainRules(..., Domain_Substr)`：无前缀规则按子串匹配。

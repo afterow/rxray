@@ -20,6 +20,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     users: &[TrojanUser],
     peer: Option<std::net::SocketAddr>,
+    // 入站连接本地侧地址：官方 `routing.Context` 的 local IP/port（批次 350）。
+    local: Option<std::net::SocketAddr>,
     router: Option<std::sync::Arc<UdpRouter>>,
     inbound_tag: &str,
     tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
@@ -84,7 +86,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     if cmd[0] == 3 {
         // 官方 `Server.handleUDPPayload`：整条 TCP 连接按包收发，每包自带目标地址；
         // 服务端按目标各开一条 UDP socket，回包再用 PacketWriter 封帧写回。
-        return serve_udp(stream, peer, email, level, router, inbound_tag).await;
+        return serve_udp(stream, peer, local, email, level, router, inbound_tag).await;
     }
     // 官方 trojan 入站 TCP 走 `dispatcher.DispatchLink`：整条流交给统一分发
     // （`routing.Context` 的 source/user、嗅探与出站转发都在那里，批次 293）。
@@ -94,8 +96,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             crate::stats::meter(stream, email.clone(), level),
             crate::socks::Request { host: target.clone(), port: u16::from_be_bytes(port), cmd: 1 },
             tag,
-            (None, peer.map(|p| p.ip())),
-            0,
+            (local.map(|a| a.ip()), peer.map(|p| p.ip())),
+            local.map(|a| a.port()).unwrap_or(0),
             if email.is_empty() { None } else { Some(email.clone()) },
         )
         .await;
@@ -118,6 +120,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 async fn serve_udp<S>(
     stream: S,
     peer: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
     email: String,
     level: u32,
     router: Option<std::sync::Arc<UdpRouter>>,
@@ -148,8 +151,8 @@ where
             source: peer.map(|p| p.ip()),
             user: if email.is_empty() { None } else { Some(email.clone()) },
             protocol: None,
-            local_ip: None,
-            local_port: 0,
+            local_ip: local.map(|a| a.ip()),
+            local_port: local.map(|a| a.port()).unwrap_or(0),
         };
         let verdict = udp_route_with(router.as_deref(), &host, port, inbound_tag, &meta);
         if let UdpVerdict::Drop(tag) = verdict {
