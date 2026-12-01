@@ -2839,7 +2839,13 @@ infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
                     ));
                 }
             }
-            if i.stream_settings.as_ref().and_then(|s| s.network.as_deref()) != Some("hysteria") {
+            if !i
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .map(|n| n.eq_ignore_ascii_case("hysteria"))
+                .unwrap_or(false)
+            {
                 // 官方这条在 `core.New` 建 server 时报，错误链单起一支。
                 return Err(
                     "CREATE_RAW:main: failed to create server > proxy/hysteria: not hysteria transport"
@@ -3062,6 +3068,32 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
             if st.peers.clone().unwrap_or_default().is_empty() {
                 return Err(
                     "CREATE_RAW:main: failed to create server > proxy/wireguard: empty peers"
+                        .to_string(),
+                );
+            }
+        }
+        // 批次 357：官方 `proxy/hysteria` 建 server 时要求 version==2 且 address/port 齐全，
+        // 否则回落到 freedom 语义并报 `not hysteria transport`。
+        if o.protocol == "hysteria" {
+            let st = o.settings.clone().unwrap_or_default();
+            let addr = st
+                .address
+                .as_ref()
+                .map(|a| a.all().into_iter().next().unwrap_or_default())
+                .unwrap_or_default();
+            // `streamSettings.network: hysteria` 本身就是 hysteria 传输，此时 settings 不需要地址。
+            let has_transport = o
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .map(|n| n.eq_ignore_ascii_case("hysteria"))
+                .unwrap_or(false);
+            if st.version == Some(2)
+                && !has_transport
+                && (addr.is_empty() || st.port.unwrap_or(0) == 0)
+            {
+                return Err(
+                    "CREATE_RAW:main: failed to create server > proxy/hysteria: not hysteria transport"
                         .to_string(),
                 );
             }
