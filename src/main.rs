@@ -1284,7 +1284,7 @@ fn check_stream(who: &str, mask_prefix: &str, ss: &config::StreamSettings) -> Re
         .unwrap_or_else(|| "tcp".into())
         .to_ascii_lowercase();
     match net.as_str() {
-        "http" => {
+        "http" | "h2" => {
             return Err(format!(
                 "{mask_prefix} > common/errors: The feature HTTP transport (without header padding, etc.) has been removed and migrated to XHTTP stream-one H2 & H3. Please update your config(s) according to release note and documentation."
             ))
@@ -2303,7 +2303,8 @@ Invalid integer range, expected either string of form \"1-2\" or plain integer."
         .as_ref()
         .and_then(|s| s.security.clone())
         .unwrap_or_default();
-    if security.is_empty() {
+    // 官方判的是 `StreamSettings.SecurityType == ""`，`security: "none"` 与缺省等价（批次 360）。
+    if security.is_empty() || security.eq_ignore_ascii_case("none") {
         let cfg_wrap = |msg: &str| {
             format!("infra/conf: failed to build outbound config with tag {tag} > infra/conf: {msg}")
         };
@@ -7801,18 +7802,127 @@ fn check_kcp_build(ss: &config::StreamSettings) -> Result<(), String> {
     Ok(())
 }
 
-/// 官方 `SplitHTTPConfig.Build` 的第一条校验：`stream-one` 下不允许 `downloadSettings`。
+/// 官方 `SplitHTTPConfig.Build` 的校验（含 `downloadSettings` 递归构建）。
+/// `pfx` 是外层前缀：顶层为空，`downloadSettings` 内部为
+/// `infra/conf: Failed to build "downloadSettings". > `（批次 360）。
 fn check_xhttp_download_settings(ss: &config::StreamSettings) -> Result<(), String> {
     let Some(xs) = ss.xhttp_settings.as_ref() else {
         return Ok(());
     };
+    xhttp_build_check(xs, "")
+}
+
+/// `xhttpSettings.extra`（官方按 `SplitHTTPConfig` 自身二次反序列化）的字段级校验。
+/// 顶层由 `jsonspan` 处理；`downloadSettings` 内层的 `extra` 走这里（批次 360）。
+fn xhttp_extra_fields_check(extra: &serde_json::Value, ex_head: &str) -> Result<(), String> {
+    let Some(map) = extra.as_object() else {
+        return Ok(());
+    };
+    let kind_of = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    };
+    let int_ok = |v: &serde_json::Value| match v {
+        serde_json::Value::Number(n) => n.as_i64().is_some() || n.as_u64().is_some(),
+        _ => false,
+    };
+    let range_ok = |v: &serde_json::Value| match v {
+        serde_json::Value::Number(n) => n.as_i64().is_some() || n.as_u64().is_some(),
+        serde_json::Value::String(s) => {
+            let parts: Vec<&str> = s.split('-').collect();
+            parts.len() == 2
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        }
+        _ => false,
+    };
+    let typed: &[(&str, &str, &str)] = &[
+        ("noGRPCHeader", "bool", "bool"),
+        ("noSSEHeader", "bool", "bool"),
+        ("xPaddingObfsMode", "bool", "bool"),
+        ("xPaddingPlacement", "string", "string"),
+        ("xPaddingMethod", "string", "string"),
+        ("xPaddingKey", "string", "string"),
+        ("xPaddingHeader", "string", "string"),
+        ("seqPlacement", "string", "string"),
+        ("uplinkDataPlacement", "string", "string"),
+        ("serverMaxHeaderBytes", "int32", "int32"),
+        ("scMaxBufferedPosts", "int64", "int64"),
+        ("xmux", "object", "conf.XmuxConfig"),
+        ("downloadSettings", "object", "conf.StreamConfig"),
+    ];
+    let ranges: &[&str] = &[
+        "xPaddingBytes",
+        "scMaxEachPostBytes",
+        "scMinPostsIntervalMs",
+        "scStreamUpServerSecs",
+        "uplinkChunkSize",
+    ];
+    for (key, value) in map {
+        if value.is_null() {
+            continue;
+        }
+        if let Some(name) = ranges.iter().find(|n| n.eq_ignore_ascii_case(key)) {
+            if !range_ok(value) {
+                return Err(format!(
+                    "{ex_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                ));
+            }
+            let _ = name;
+            continue;
+        }
+        let Some((_, want, ty)) = typed.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(key)) else {
+            continue;
+        };
+        let ok = match *want {
+            "bool" => value.is_boolean(),
+            "string" => value.is_string(),
+            "int32" | "int64" => int_ok(value),
+            "object" => value.is_object(),
+            _ => true,
+        };
+        if !ok {
+            return Err(format!(
+                "{ex_head}json: cannot unmarshal {} into Go struct field SplitHTTPConfig.{key} of type {ty}",
+                kind_of(value)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn xhttp_build_check(xs: &config::XhttpSettings, pfx: &str) -> Result<(), String> {
+    // 官方 `SplitHTTPConfig.Build` 第一条：`extra` 按自身结构体反序列化。
+    if let Some(extra) = xs.extra.as_ref() {
+        if !matches!(extra, serde_json::Value::Object(_)) {
+            let kind = match extra {
+                serde_json::Value::Null => "null",
+                serde_json::Value::Bool(_) => "bool",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::String(_) => "string",
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::Object(_) => "object",
+            };
+            return Err(format!(
+                "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {kind} into Go value of type conf.SplitHTTPConfig"
+            ));
+        }
+    }
+    if let Some(extra) = xs.extra.as_ref().filter(|v| v.is_object()) {
+        xhttp_extra_fields_check(extra, &format!("{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: Failed to unmarshal \"extra\". > "))?;
+    }
     // 官方 `SplitHTTPConfig.Build` 的校验顺序：先 `mode`，再 `stream-one + downloadSettings`。
     let mode_check = xs.mode.clone().unwrap_or_default();
     if !(mode_check.is_empty()
         || matches!(mode_check.as_str(), "auto" | "packet-up" | "stream-up" | "stream-one"))
     {
         return Err(format!(
-            "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported mode: {mode_check}"
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported mode: {mode_check}"
         ));
     }
     // 官方 `SplitHTTPConfig.Build` 的枚举校验顺序：padding placement → padding method
@@ -7821,14 +7931,14 @@ fn check_xhttp_download_settings(ss: &config::StreamSettings) -> Result<(), Stri
     let pad_place = if pad_place.is_empty() { "queryInHeader" } else { pad_place };
     if !matches!(pad_place, "cookie" | "header" | "query" | "queryInHeader") {
         return Err(format!(
-            "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported padding placement: {pad_place}"
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported padding placement: {pad_place}"
         ));
     }
     let pad_method = xs.x_padding_method.as_deref().unwrap_or("");
     let pad_method = if pad_method.is_empty() { "repeat-x" } else { pad_method };
     if !matches!(pad_method, "repeat-x" | "tokenish") {
         return Err(format!(
-            "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported padding method: {pad_method}"
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported padding method: {pad_method}"
         ));
     }
     let uplink = xs.uplink_data_placement.as_deref().unwrap_or("");
@@ -7838,69 +7948,96 @@ fn check_xhttp_download_settings(ss: &config::StreamSettings) -> Result<(), Stri
         "cookie" | "header" if mode_check == "packet-up" => {}
         "cookie" | "header" => {
             return Err(format!(
-                "infra/conf: Failed to build XHTTP config. > infra/conf: UplinkDataPlacement can be {uplink} only in packet-up mode"
+                "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: UplinkDataPlacement can be {uplink} only in packet-up mode"
             ));
         }
         _ => {
             return Err(format!(
-                "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported uplink data placement: {uplink}"
+                "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported uplink data placement: {uplink}"
             ));
         }
     }
     let method = xs.uplink_http_method.as_deref().unwrap_or("");
     let method = if method.is_empty() { "POST".to_string() } else { method.to_uppercase() };
     if method == "GET" && mode_check != "packet-up" {
-        return Err(
-            "infra/conf: Failed to build XHTTP config. > infra/conf: uplinkHTTPMethod can be GET only in packet-up mode"
-                .to_string(),
-        );
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: uplinkHTTPMethod can be GET only in packet-up mode"
+        ));
     }
     let sess = xs.session_placement.as_deref().unwrap_or("");
     let sess = if sess.is_empty() { "path" } else { sess };
     if !matches!(sess, "path" | "cookie" | "header" | "query") {
         return Err(format!(
-            "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported session placement: {sess}"
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported session placement: {sess}"
         ));
     }
     let seq = xs.seq_placement.as_deref().unwrap_or("");
     let seq = if seq.is_empty() { "path" } else { seq };
     if !matches!(seq, "path" | "cookie" | "header" | "query") {
         return Err(format!(
-            "infra/conf: Failed to build XHTTP config. > infra/conf: unsupported seq placement: {seq}"
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported seq placement: {seq}"
         ));
     }
     // 官方顺序：serverMaxHeaderBytes 负数 → xmux 冲突 → downloadSettings（批次 332）
     if xs.server_max_header_bytes < 0 {
-        return Err(
-            "infra/conf: Failed to build XHTTP config. > infra/conf: invalid negative value of maxHeaderBytes"
-                .to_string(),
-        );
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: invalid negative value of maxHeaderBytes"
+        ));
     }
     if let Some(xm) = xs.xmux.as_ref() {
         let to = |r: Option<config::XmuxIntRange>| r.map(|v| v.to).unwrap_or(0);
         if to(xm.max_connections) > 0 && to(xm.max_concurrency) > 0 {
-            return Err(
-                "infra/conf: Failed to build XHTTP config. > infra/conf: maxConnections cannot be specified together with maxConcurrency"
-                    .to_string(),
-            );
+            return Err(format!(
+                "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: maxConnections cannot be specified together with maxConcurrency"
+            ));
         }
     }
-    if xs.download_settings.is_none() {
+    let Some(ds) = xs.download_settings.as_deref() else {
         return Ok(());
-    }
-    let mode = xs.mode.clone().unwrap_or_default();
-    let security = ss.security.clone().unwrap_or_default();
-    // `auto`（或空）在 REALITY 上取 stream-one，其余取 packet-up（与客户端分派同口径）。
-    let resolved = if mode.is_empty() || mode == "auto" {
-        if security == "reality" { "stream-one".to_string() } else { "packet-up".to_string() }
-    } else {
-        mode
     };
-    if resolved == "stream-one" {
-        return Err(
-            "infra/conf: Failed to build XHTTP config. > infra/conf: Can not use \"downloadSettings\" in \"stream-one\" mode."
-                .to_string(),
-        );
+    // 官方在 `mode` 归一（空 → `auto`）之后才判 `stream-one`，因此只有字面量
+    // `stream-one` 会被拒绝；`auto` + REALITY 也允许带 `downloadSettings`（批次 360 实测）。
+    if mode_check == "stream-one" {
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: Can not use \"downloadSettings\" in \"stream-one\" mode."
+        ));
+    }
+    // 官方把 `downloadSettings` 当成一份完整 `StreamConfig` 递归 Build：
+    // 先 network/security/tls 等，再嵌套传输自己的 `xhttpSettings`（含更深的 downloadSettings）。
+    // 官方外层 `StreamConfig.Build` 还会把内层结果包上 `Failed to build XHTTP config.`。
+    let ds_prefix =
+        format!("{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\".");
+    let ds_dot = format!("{ds_prefix} > ");
+    // 内层 `TransportProtocol.Build`：未知传输先于 security 报错。
+    if let Some(net) = ds.network.as_deref() {
+        let lv = net.to_ascii_lowercase();
+        if !matches!(
+            lv.as_str(),
+            "" | "raw"
+                | "tcp"
+                | "xhttp"
+                | "splithttp"
+                | "kcp"
+                | "mkcp"
+                | "grpc"
+                | "ws"
+                | "websocket"
+                | "httpupgrade"
+                | "hysteria"
+                | "masque"
+                | "xdrive"
+                | "http"
+                | "h2"
+                | "quic"
+        ) {
+            return Err(format!(
+                "{ds_dot}infra/conf: Config: unknown transport protocol: {lv}"
+            ));
+        }
+    }
+    check_stream("downloadSettings", &ds_prefix, ds)?;
+    if let Some(inner) = ds.xhttp_settings.as_ref() {
+        xhttp_build_check(inner, &ds_dot)?;
     }
     Ok(())
 }
@@ -10947,6 +11084,48 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn batch360_xhttp_download_settings() {
+        let ss = |js: &str| -> config::StreamSettings { serde_json::from_str(js).unwrap() };
+        // 内层 security 错：外层 XHTTP → downloadSettings → 内层 StreamConfig。
+        let a = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"security":"bogus"}}}"#);
+        assert_eq!(
+            check_xhttp_download_settings(&a).unwrap_err(),
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Unknown security \"bogus\"."
+        );
+        // 内层未知传输。
+        let b = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"network":"bogus"}}}"#);
+        assert_eq!(
+            check_xhttp_download_settings(&b).unwrap_err(),
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Config: unknown transport protocol: bogus"
+        );
+        // 内层 xhttp 的 xmux 冲突。
+        let c = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"xhttpSettings":{"xmux":{"maxConnections":"1-2","maxConcurrency":"1-2"}}}}}"#);
+        assert_eq!(
+            check_xhttp_download_settings(&c).unwrap_err(),
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Failed to build XHTTP config. > infra/conf: maxConnections cannot be specified together with maxConcurrency"
+        );
+        // 两层嵌套：前缀继续叠加。
+        let d = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"xhttpSettings":{"mode":"packet-up","downloadSettings":{"security":"bogus"}}}}}"#);
+        assert_eq!(
+            check_xhttp_download_settings(&d).unwrap_err(),
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Unknown security \"bogus\"."
+        );
+        // 外层 `stream-one` 才拒绝；`auto` 放行（批次 360 实测）。
+        let e = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"stream-one","downloadSettings":{"security":"none"}}}"#);
+        assert!(check_xhttp_download_settings(&e)
+            .unwrap_err()
+            .ends_with("infra/conf: Can not use \"downloadSettings\" in \"stream-one\" mode."));
+        let f = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"auto","downloadSettings":{"security":"none"}}}"#);
+        assert!(check_xhttp_download_settings(&f).is_ok());
+        // 内层 `extra` 的字段类型错。
+        let g = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"xhttpSettings":{"extra":{"xmux":1}}}}}"#);
+        assert_eq!(
+            check_xhttp_download_settings(&g).unwrap_err(),
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Failed to build XHTTP config. > infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal number into Go struct field SplitHTTPConfig.xmux of type conf.XmuxConfig"
+        );
+    }
 
     #[test]
     fn dns_script_prepare_rules() {
