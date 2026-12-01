@@ -195,6 +195,10 @@ pub struct DnsSettings {
     pub serve_stale: bool,
     #[serde(default, rename = "serveExpiredTTL")]
     pub serve_expired_ttl: u32,
+    /// `dns.script`：Lua 脚本（官方 26.11.9 用 gopher-lua，脚本路径必须 `.lua`）。
+    /// rxray 只做 Build 期互斥校验与脚本路径解析/可读，脚本体不执行（批次 351，见 KNOWN-DIFF）。
+    #[serde(default, rename = "script")]
+    pub script: Option<String>,
     /// `dns.tag`：没有写 `servers[].tag` 的 client 都继承它（批次 349）。
     #[serde(default)]
     pub tag: Option<String>,
