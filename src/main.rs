@@ -3666,6 +3666,8 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
             let final_query = o.get("finalQuery").and_then(|v| v.as_bool()).unwrap_or(false);
             // `servers[].clientIp`：`*Address`，非法 IP 在 Build 期就被 jsonspan 拦下。
             let client_ip = o.get("clientIp").and_then(|v| v.as_str()).and_then(parse_client_ip);
+            // `servers[].disableCache`：`*bool`，缺省跟随顶层。
+            let disable_cache = o.get("disableCache").and_then(|v| v.as_bool());
             // `expectedIPs` 为空时官方退回 `expectIPs` 别名；`*` 单独摘出来当 actPrior。
             let expected_raw = dns_server_ip_list(o.get("expectedIPs"))
                 .filter(|l| !l.is_empty())
@@ -3685,6 +3687,7 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
                     s.act_unprior = act_unprior;
                     s.strategy = strategy;
                     s.client_ip = client_ip;
+                    s.disable_cache = disable_cache;
                     if timeout_ms > 0 {
                         s.timeout = std::time::Duration::from_millis(timeout_ms);
                     }
@@ -4725,6 +4728,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         gv6,
     );
     dns_resolver.set_parallel(cfg.dns.as_ref().is_some_and(|d| d.enable_parallel_query));
+    dns_resolver.set_disable_cache(cfg.dns.as_ref().is_some_and(|d| d.disable_cache));
     let resolver = std::sync::Arc::new(dns_resolver);
     // `sockopt.domainStrategy` 与 `happyEyeballs` 的解析必须走配置里的 DNS
     // （官方 `DialSystem` 用的就是 xray dns client，而不是系统解析器）。
