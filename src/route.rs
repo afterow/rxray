@@ -55,6 +55,19 @@ impl DomainPattern {
         }
     }
 
+    /// 路由规则的默认类型：官方 `geodata.ParseDomainRules(..., Domain_Substr)`
+    /// 里无前缀的规则按**子串**匹配（批次 345 修正，此前误按 `domain:` 后缀匹配）。
+    pub(crate) fn parse_routing(pattern: &str) -> Self {
+        if pattern.contains(':')
+            && ["regexp:", "domain:", "full:", "keyword:", "dotless:"]
+                .iter()
+                .any(|p| pattern.starts_with(p))
+        {
+            return Self::parse(pattern);
+        }
+        Self::Keyword(pattern.to_ascii_lowercase())
+    }
+
     /// `geodata.ParseDomainRules(..., Domain_Substr)`：无前缀的规则按「子串」匹配
     /// （与路由规则默认的 `domain:` 语义不同，批次 336）。
     pub(crate) fn parse_dns(pattern: &str) -> Self {
@@ -77,6 +90,54 @@ impl DomainPattern {
             DomainPattern::Invalid => false,
         }
     }
+}
+
+/// dat 里的 `Domain.Type` → 运行期匹配模式；未知类型/坏 regexp 官方只记日志并跳过。
+fn site_pattern(kind: i32, value: &str) -> Option<DomainPattern> {
+    match kind {
+        crate::geosite::SUBSTR => Some(DomainPattern::Keyword(value.to_ascii_lowercase())),
+        crate::geosite::REGEX => compile_regex(value).map(DomainPattern::Regex),
+        crate::geosite::DOMAIN => Some(DomainPattern::Domain(value.to_ascii_lowercase())),
+        crate::geosite::FULL => Some(DomainPattern::Full(value.to_ascii_lowercase())),
+        _ => None,
+    }
+}
+
+fn expand_from_dat(file: &str, code: &str, attrs: &str) -> Vec<DomainPattern> {
+    // Build 期已经 `checkFile` 过，这里失败只可能是资产在运行期被删。
+    match crate::geosite::load_domains(file, code, attrs) {
+        Ok(list) => list
+            .into_iter()
+            .filter_map(|(kind, value, _)| site_pattern(kind, &value))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// `geosite:<code>[@attr]` / `ext:<file>:<code>[@attr]` / `ext-domain:` / `ext-site:`。
+fn expand_geosite(rest: &str) -> Vec<DomainPattern> {
+    let Some((file, code_with_attrs)) = rest.split_once(':') else {
+        return Vec::new();
+    };
+    let (code, attrs) = match code_with_attrs.split_once('@') {
+        Some((c, a)) => (c, a),
+        None => (code_with_attrs, ""),
+    };
+    expand_from_dat(file, code, &attrs.to_ascii_lowercase())
+}
+
+/// 一条 `domain` 规则 → 若干运行期模式：`geosite:`/`ext:` 在构建路由时展开成 dat
+/// 里的每一条域名（批次 345），其余按官方 `parseCustomDomainRule` 的默认类型解析。
+fn expand_domain_rule(rule: &str) -> Vec<DomainPattern> {
+    if let Some(rest) = rule.strip_prefix("geosite:") {
+        return expand_geosite(&format!("geosite.dat:{rest}"));
+    }
+    for ext in ["ext:", "ext-domain:", "ext-site:"] {
+        if let Some(rest) = rule.strip_prefix(ext) {
+            return expand_geosite(rest);
+        }
+    }
+    vec![DomainPattern::parse_routing(rule)]
 }
 
 struct Rule {
@@ -170,7 +231,7 @@ impl Router {
                     domains: {
                         // 官方：`domains` 非空时覆盖 `domain`。
                         let list = if r.domains.is_empty() { &r.domain } else { &r.domains };
-                        list.iter().map(|d| DomainPattern::parse(d)).collect()
+                        list.iter().flat_map(|d| expand_domain_rule(d)).collect()
                     },
                     nets: parse_ip_rules(&r.ip),
                     ports: r.port.as_deref().map(parse_ports).unwrap_or_default(),
@@ -305,11 +366,11 @@ impl Router {
 }
 
 /// Thin wrapper for tests and one-off checks. Production routing goes through
-/// `DomainPattern::parse` at router build time, so regexps are compiled once.
+/// `expand_domain_rule` at router build time, so regexps are compiled once.
 fn domain_match(pattern: &str, host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     let host = host.trim_end_matches('.');
-    DomainPattern::parse(pattern).matches(host)
+    DomainPattern::parse_routing(pattern).matches(host)
 }
 
 /// 规则前缀的 `!`：按官方 `cutReversePrefix` 叠着翻转。
@@ -521,6 +582,25 @@ mod tests {
 
         let rules = parse_ip_rules(&["ext:geoip.dat:private".to_string()]);
         assert!(ip_rules_match(&rules, "192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn routing_domain_default_substr_and_geosite_expansion() {
+        std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
+        // 官方 `ParseDomainRules(..., Domain_Substr)`：无前缀规则按子串匹配。
+        assert!(DomainPattern::parse_routing("ample.co").matches("example.com"));
+        assert!(!DomainPattern::parse_routing("ample.co").matches("other.net"));
+        assert!(DomainPattern::parse_routing("domain:example.com").matches("a.example.com"));
+
+        // `geosite:` 在构建路由时展开成 dat 里的条目（Substr/Domain/Regexp 混合）。
+        let pats = expand_domain_rule("geosite:PRIVATE");
+        assert!(!pats.is_empty());
+        assert!(pats.iter().any(|p| p.matches("localhost")));
+        assert!(pats.iter().any(|p| p.matches("abc"))); // dat 里的 `^[a-z]...$` 正则
+        assert!(!pats.iter().any(|p| p.matches("abcdefgh.com")));
+
+        let pats = expand_domain_rule("ext:geoip.dat:ZZ");
+        assert!(pats.is_empty()); // 不存在的 code 在 Build 期已被拒，运行期不展开
     }
 
     /// 500 regexp rules, 500 non-matching lookups: Xray compiles the rule set once

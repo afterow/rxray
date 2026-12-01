@@ -190,6 +190,14 @@ fn cached(file: &str) -> Result<Vec<(String, Entry)>, String> {
     if let Some(hit) = cache.get(file) {
         return Ok(hit.clone());
     }
+    let data = read_dat(file)?;
+    let list = parse_dat(&data);
+    cache.insert(file.to_string(), list.clone());
+    Ok(list)
+}
+
+/// 按官方 asset 规则定位并读出整个 dat（`geosite` 也复用它）。
+pub(crate) fn read_dat(file: &str) -> Result<Vec<u8>, String> {
     if !is_local(file) {
         return Err(format!("failed to open {file} > asset path must stay in asset directory"));
     }
@@ -198,12 +206,9 @@ fn cached(file: &str) -> Result<Vec<(String, Entry)>, String> {
     if let Err(e) = std::fs::metadata(&path) {
         return Err(format!("failed to open {file} > stat {}: {}", path.display(), io_msg(&e)));
     }
-    let data = std::fs::read(&path).map_err(|e| {
+    std::fs::read(&path).map_err(|e| {
         format!("failed to open {file} > open {}: {}", path.display(), io_msg(&e))
-    })?;
-    let list = parse_dat(&data);
-    cache.insert(file.to_string(), list.clone());
-    Ok(list)
+    })
 }
 
 /// 官方 `checkFile`：code 不存在时报 `failed to check code <CODE> from <file> > EOF`。

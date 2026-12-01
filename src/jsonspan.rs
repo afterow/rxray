@@ -3744,6 +3744,51 @@ pub fn balancer_build_error(raw: &str) -> Option<String> {
     None
 }
 
+/// `geodata.ParseDomainRules` 里单条规则的错误文案（`illegal domain rule: <原值>` 之后的 inner）。
+fn domain_rule_error(rule: &str) -> Option<String> {
+    let rewritten;
+    let rest: &str = if let Some(x) = rule.strip_prefix("geosite:") {
+        rewritten = format!("geosite.dat:{x}");
+        &rewritten
+    } else {
+        match ["ext:", "ext-domain:", "ext-site:"]
+            .iter()
+            .find_map(|p| rule.strip_prefix(p))
+        {
+            Some(x) => x,
+            None => {
+                // 自定义规则里只有 `dotless:` 会报错（`parseCustomDomainRule`）。
+                if let Some(sub) = rule.strip_prefix("dotless:") {
+                    if sub.contains('.') {
+                        return Some(
+                            "substr in dotless rule should not contain a dot".to_string(),
+                        );
+                    }
+                }
+                return None;
+            }
+        }
+    };
+    let Some((file, code_with_attrs)) = rest.split_once(':') else {
+        return Some("syntax error".to_string());
+    };
+    if file.is_empty() {
+        return Some("empty file".to_string());
+    }
+    // 官方 `parseGeoSiteRule`：`@` 结尾或含 `@@` 都是空属性。
+    if code_with_attrs.ends_with('@') || code_with_attrs.contains("@@") {
+        return Some("empty attr".to_string());
+    }
+    let code = match code_with_attrs.split_once('@') {
+        Some((c, _)) => c,
+        None => code_with_attrs,
+    };
+    if code.is_empty() {
+        return Some("empty code".to_string());
+    }
+    crate::geosite::check_code(file, code).err()
+}
+
 /// `geodata.ParseIPRules` 里单条规则的错误文案（`!` 反向前缀先剥掉）。
 fn ip_rule_error(rule: &str) -> Option<String> {
     let mut r = rule;
@@ -4031,6 +4076,27 @@ infra/conf: invalid field rule > common/geodata: illegal ip rule:  > \
 common/geodata: unsupported address family"
                         .to_string(),
                 );
+            }
+        }
+        // 批次 345：`domain`/`domains` 的每条规则走 `geodata.ParseDomainRules`，
+        // `geosite:`/`ext:` 在 Build 期就要 `checkFile`，`dotless:` 也会校验。
+        for f in fields.iter().filter(|f| matches!(f.key.as_str(), "domain" | "domains")) {
+            let items: Vec<&Node> = match &f.value.kind {
+                Kind::Leaf("string") => vec![&f.value],
+                Kind::Array(items) => items.iter().collect(),
+                _ => continue,
+            };
+            for item in items {
+                let Some(v) = node_str(raw, item) else {
+                    continue;
+                };
+                if let Some(inner) = domain_rule_error(&v) {
+                    return Some(format!(
+                        "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > common/geodata: illegal domain rule: {v} > \
+common/geodata: {inner}"
+                    ));
+                }
             }
         }
         // 批次 344：`ip`/`sourceIP` 的每条规则走 `geodata.ParseIPRules`，
