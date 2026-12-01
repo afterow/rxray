@@ -3750,15 +3750,37 @@ fn ip_rule_error(rule: &str) -> Option<String> {
     while let Some(rest) = r.strip_prefix('!') {
         r = rest;
     }
-    if r.starts_with("ext:") || r.starts_with("ext-ip:") {
-        return None;
+    // 官方 `ParseIPRules` → `parseGeoIPRule`：`geoip:<code>` 先改写成
+    // `ext:geoip.dat:<code>`，再在 Build 期就 `checkFile` 校验 code 是否存在。
+    if r.starts_with("geoip:") {
+        r = &r["geoip:".len()..];
+        let mut rest = r;
+        let mut code_rev = false;
+        while let Some(next) = rest.strip_prefix('!') {
+            rest = next;
+            code_rev = !code_rev;
+        }
+        let _ = code_rev;
+        if rest.is_empty() {
+            return Some("empty code".to_string());
+        }
+        return crate::geoip::check_code("geoip.dat", rest).err();
     }
-    if let Some(code) = r.strip_prefix("geoip:") {
-        let code = code.trim_start_matches('!');
+    if let Some(rest) = r.strip_prefix("ext:").or_else(|| r.strip_prefix("ext-ip:")) {
+        let Some((file, code)) = rest.split_once(':') else {
+            return Some("syntax error".to_string());
+        };
+        if file.is_empty() {
+            return Some("empty file".to_string());
+        }
+        let mut code = code;
+        while let Some(next) = code.strip_prefix('!') {
+            code = next;
+        }
         if code.is_empty() {
             return Some("empty code".to_string());
         }
-        return None;
+        return crate::geoip::check_code(file, code).err();
     }
     let (ip_str, prefix) = match r.split_once('/') {
         Some((a, b)) => (a, Some(b)),

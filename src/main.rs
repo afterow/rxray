@@ -54,6 +54,7 @@ mod ss_udp;
 mod ss2022;
 mod ss2022_udp;
 mod dns;
+mod geoip;
 mod dns_out;
 mod wireguard;
 mod wireguard_out;
