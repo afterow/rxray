@@ -4033,6 +4033,30 @@ common/geodata: unsupported address family"
                 );
             }
         }
+        // 批次 344：`ip`/`sourceIP` 的每条规则走 `geodata.ParseIPRules`，
+        // `geoip:`/`ext:` 在 Build 期就要 `checkFile`。
+        for f in fields.iter().filter(|f| matches!(f.key.as_str(), "ip" | "source" | "sourceIP")) {
+            let items: Vec<&Node> = match &f.value.kind {
+                Kind::Leaf("string") => vec![&f.value],
+                Kind::Array(items) => items.iter().collect(),
+                _ => continue,
+            };
+            for item in items {
+                let Some(v) = node_str(raw, item) else {
+                    continue;
+                };
+                if v.is_empty() {
+                    continue;
+                }
+                if let Some(inner) = ip_rule_error(&v) {
+                    return Some(format!(
+                        "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > common/geodata: illegal ip rule: {v} > \
+common/geodata: {inner}"
+                    ));
+                }
+            }
+        }
     }
     None
 }

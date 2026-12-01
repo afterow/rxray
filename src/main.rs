@@ -3118,10 +3118,12 @@ infra/conf: empty selector list"
         let balancer_tags: Vec<String> = routing.balancers.iter().map(|b| b.tag.clone()).collect();
         for rule in &routing.rules {
             let has_field = !rule.domain.is_empty()
+                || !rule.domains.is_empty()
                 || !rule.ip.is_empty()
                 || rule.port.is_some()
                 || !rule.network.is_empty()
                 || !rule.source.is_empty()
+                || !rule.source_ip.is_empty()
                 || !rule.user.is_empty()
                 || !rule.protocol.is_empty()
                 || rule.inbound_tag.as_ref().map(|v| !v.is_empty()).unwrap_or(false)

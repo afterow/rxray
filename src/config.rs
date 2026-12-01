@@ -229,6 +229,9 @@ pub struct RoutingRule {
     pub kind: Option<String>,
     #[serde(default, deserialize_with = "de_string_list")]
     pub domain: Vec<String>,
+    /// 官方 `RawFieldRule.Domains`：非空时**覆盖** `domain`（批次 344）。
+    #[serde(default, deserialize_with = "de_string_list")]
+    pub domains: Vec<String>,
     #[serde(default, deserialize_with = "de_string_list")]
     pub ip: Vec<String>,
     /// 官方 `PortRange`：数字或 `"a-b"` 字符串都合法。
@@ -242,6 +245,9 @@ pub struct RoutingRule {
     /// 官方 `RawFieldRule.Source`：string list（批次 285 补齐，此前未建模导致 `no effective fields` 误报）。
     #[serde(default, deserialize_with = "de_string_list")]
     pub source: Vec<String>,
+    /// 官方 `RawFieldRule.SourceIP`：非空时覆盖 `source`（批次 344）。
+    #[serde(default, rename = "sourceIP", deserialize_with = "de_string_list")]
+    pub source_ip: Vec<String>,
     /// 官方 `RawFieldRule.User`：string list（按 email 匹配）。
     #[serde(default, deserialize_with = "de_string_list")]
     pub user: Vec<String>,
