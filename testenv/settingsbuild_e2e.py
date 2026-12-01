@@ -409,6 +409,23 @@ CASES += [
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     # 批次 344：routing 规则 `ip`/`sourceIP` 的 geoip:/ext: 在 Build 期 check code。
+    # 批次 345：routing `domain`/`domains` 的 geosite 解析与 `dotless` 校验。
+    ("sb-route-domain-geosite-bad-code",
+     '{"routing":{"rules":[{"type":"field","domain":["geosite:zz"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-route-domains-geosite-empty-attr",
+     '{"routing":{"rules":[{"type":"field","domains":["geosite:cn@"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-route-domain-dotless-dot",
+     '{"routing":{"rules":[{"type":"field","domain":["dotless:a.b"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-route-domain-ext-missing-file",
+     '{"routing":{"rules":[{"type":"field","domain":["ext:nosuch.dat:CN"],"outboundTag":"d"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     ("sb-route-ip-geoip-ok",
      '{"routing":{"rules":[{"type":"field","ip":["geoip:private"],"outboundTag":"d"}]},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
