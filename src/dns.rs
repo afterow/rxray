@@ -213,6 +213,10 @@ pub struct DnsServer {
     /// `servers[].disableCache`：`Some(true)` 时这个 server 自己的应答既不读缓存也不写缓存；
     /// `None` 表示跟随顶层 `dns.disableCache`（批次 347）。
     pub disable_cache: Option<bool>,
+    /// `servers[].serveStale`：`Some(_)` 时覆盖顶层 `dns.serveStale`（批次 348）。
+    pub serve_stale: Option<bool>,
+    /// `servers[].serveExpiredTTL`：过期记录还能用多久（秒），`None` 跟随顶层（批次 348）。
+    pub serve_expired_ttl: Option<u32>,
 }
 
 impl DnsServer {
@@ -233,6 +237,8 @@ impl DnsServer {
             timeout: Duration::from_millis(4000),
             client_ip: None,
             disable_cache: None,
+            serve_stale: None,
+            serve_expired_ttl: None,
         }
     }
 
@@ -293,6 +299,9 @@ pub struct Resolver {
     parallel: bool,
     /// 顶层 `dns.disableCache`（批次 347）。
     disable_cache: bool,
+    /// 顶层 `dns.serveStale` / `dns.serveExpiredTTL`（批次 348）。
+    serve_stale: bool,
+    serve_expired_ttl: u32,
     /// 缓存按官方「每个 client 一份」建模：key 带上 server 下标。
     cache: std::sync::Arc<Mutex<HashMap<(usize, String, u16), (Vec<IpAddr>, u32, Instant)>>>,
 }
@@ -332,6 +341,8 @@ impl Resolver {
             v6,
             parallel: false,
             disable_cache: false,
+            serve_stale: false,
+            serve_expired_ttl: 0,
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -343,6 +354,26 @@ impl Resolver {
     /// 顶层 `dns.disableCache`。
     pub fn set_disable_cache(&mut self, disable: bool) {
         self.disable_cache = disable;
+    }
+
+    /// 顶层 `dns.serveStale` / `dns.serveExpiredTTL`。
+    pub fn set_serve_stale(&mut self, serve_stale: bool, serve_expired_ttl: u32) {
+        self.serve_stale = serve_stale;
+        self.serve_expired_ttl = serve_expired_ttl;
+    }
+
+    fn serve_stale_for(&self, idx: usize) -> bool {
+        self.servers
+            .get(idx)
+            .and_then(|s| s.serve_stale)
+            .unwrap_or(self.serve_stale)
+    }
+
+    fn serve_expired_ttl_for(&self, idx: usize) -> u32 {
+        self.servers
+            .get(idx)
+            .and_then(|s| s.serve_expired_ttl)
+            .unwrap_or(self.serve_expired_ttl)
     }
 
     fn cache_disabled_for(&self, idx: usize) -> bool {
@@ -432,17 +463,42 @@ impl Resolver {
             }
         }
         let order = self.order(&name);
+        let now = Instant::now();
         // 官方每个 client 一份缓存：这里先按顺序看各自有没有未过期记录。
+        // 命中时官方回的是「剩余 TTL」（`ceil(time.Until(Expire))`），不是记录的原始 TTL。
         for &idx in &order {
             if self.cache_disabled_for(idx) {
                 continue;
             }
             let key = (idx, name.clone(), qtype);
-            if let Some((ips, ttl, until)) = self.cache.lock().unwrap().get(&key) {
-                if *until > Instant::now() {
-                    return Lookup::Ips(ips.clone(), *ttl);
+            let hit = self.cache.lock().unwrap().get(&key).map(|(ips, _ttl, until)| (ips.clone(), *until));
+            if let Some((ips, until)) = hit {
+                if until > now {
+                    let ttl = ttl_ceil(until, now);
+                    return Lookup::Ips(ips, ttl);
                 }
             }
+        }
+        // 官方 `queryIP` 的 `cache OPTIMISTE` 分支：记录已过期但 `serveStale` 允许时，
+        // 立刻把旧地址以 TTL=1 回给客户端，同时在后台发起一次刷新（`pull`）。
+        for &idx in &order {
+            if self.cache_disabled_for(idx) || !self.serve_stale_for(idx) {
+                continue;
+            }
+            let key = (idx, name.clone(), qtype);
+            let hit = self.cache.lock().unwrap().get(&key).map(|(ips, _ttl, until)| (ips.clone(), *until));
+            let Some((ips, until)) = hit else { continue };
+            if until > now {
+                continue;
+            }
+            // 官方把 `serveExpiredTTL` 存成负数再比 `-limit < ttl`，等价「过期不超过 limit 秒」；
+            // `0` 表示不限。
+            let limit = self.serve_expired_ttl_for(idx);
+            if limit != 0 && now.duration_since(until).as_secs() > limit as u64 {
+                continue;
+            }
+            self.spawn_refresh(idx, name.clone(), qtype);
+            return Lookup::Ips(ips, 1);
         }
         if self.parallel && order.len() > 1 {
             return self.parallel_lookup(&name, qtype, order, want_v4).await;
@@ -539,9 +595,44 @@ impl Resolver {
         }
     }
 
+    /// 官方 `pull`：stale 命中后异步重查同一个 client，成功后写回它自己的缓存。
+    fn spawn_refresh(&self, idx: usize, name: String, qtype: u16) {
+        let Some(server) = self.servers.get(idx).cloned() else { return };
+        let cache = self.cache.clone();
+        tokio::spawn(async move {
+            let Some((ips, ttl, rcode)) =
+                query_addr(server.addr, server.timeout, &name, qtype, server.client_ip).await
+            else {
+                return;
+            };
+            if rcode != 0 {
+                return;
+            }
+            let ipv4 = matches!(qtype, 1);
+            let ips: Vec<IpAddr> = ips.into_iter().filter(|ip| ip.is_ipv4() == ipv4).collect();
+            let ips = server.apply_ip_filters(ips);
+            if ips.is_empty() {
+                return;
+            }
+            let ttl = ttl.unwrap_or(60).max(1) as u32;
+            cache.lock().unwrap().insert(
+                (idx, name, qtype),
+                (ips, ttl, Instant::now() + Duration::from_secs(ttl as u64)),
+            );
+        });
+    }
+
     async fn query(&self, server: &DnsServer, host: &str, qtype: u16) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
         query_addr(server.addr, server.timeout, host, qtype, server.client_ip).await
     }
+}
+
+/// 官方 `IPRecord.getIPs` 的 `ttl := int32(math.Ceil(time.Until(Expire).Seconds()))`：
+/// 缓存命中回给客户端的是剩余秒数（向上取整）。
+fn ttl_ceil(until: Instant, now: Instant) -> u32 {
+    let left = until.saturating_duration_since(now);
+    let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    secs.max(1) as u32
 }
 
 /// 官方 `genEDNS0Options`：`clientIP` 非空时在报文尾部挂一条 OPT（UDP 载荷 1350、
@@ -730,6 +821,31 @@ mod tests {
         r.set_disable_cache(false);
         assert!(!r.cache_disabled_for(0), "缺省跟随顶层 false");
         assert!(r.cache_disabled_for(2), "server 显式 true 覆盖顶层");
+    }
+
+    #[test]
+    fn ttl_ceil_rounds_up_remaining() {
+        let now = Instant::now();
+        // 官方 `int32(math.Ceil(time.Until(Expire).Seconds()))`：1.5 秒剩 2。
+        assert_eq!(ttl_ceil(now + Duration::from_millis(1500), now), 2);
+        assert_eq!(ttl_ceil(now + Duration::from_secs(5), now), 5);
+    }
+
+    #[test]
+    fn serve_stale_follows_server_override() {
+        let mut r = Resolver::new(vec![
+            DnsServer::new("127.0.0.1:53".parse().unwrap()),
+            DnsServer {
+                serve_stale: Some(false),
+                serve_expired_ttl: Some(7),
+                ..DnsServer::new("127.0.0.1:54".parse().unwrap())
+            },
+        ]);
+        r.set_serve_stale(true, 30);
+        assert!(r.serve_stale_for(0) && r.serve_expired_ttl_for(0) == 30);
+        assert!(!r.serve_stale_for(1) && r.serve_expired_ttl_for(1) == 7);
+        r.set_serve_stale(false, 0);
+        assert!(!r.serve_stale_for(0) && r.serve_expired_ttl_for(0) == 0);
     }
 
     #[test]

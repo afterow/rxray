@@ -3668,6 +3668,11 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
             let client_ip = o.get("clientIp").and_then(|v| v.as_str()).and_then(parse_client_ip);
             // `servers[].disableCache`：`*bool`，缺省跟随顶层。
             let disable_cache = o.get("disableCache").and_then(|v| v.as_bool());
+            let serve_stale = o.get("serveStale").and_then(|v| v.as_bool());
+            let serve_expired_ttl = o
+                .get("serveExpiredTTL")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok());
             // `expectedIPs` 为空时官方退回 `expectIPs` 别名；`*` 单独摘出来当 actPrior。
             let expected_raw = dns_server_ip_list(o.get("expectedIPs"))
                 .filter(|l| !l.is_empty())
@@ -3688,6 +3693,8 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
                     s.strategy = strategy;
                     s.client_ip = client_ip;
                     s.disable_cache = disable_cache;
+                    s.serve_stale = serve_stale;
+                    s.serve_expired_ttl = serve_expired_ttl;
                     if timeout_ms > 0 {
                         s.timeout = std::time::Duration::from_millis(timeout_ms);
                     }
@@ -4729,6 +4736,10 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
     );
     dns_resolver.set_parallel(cfg.dns.as_ref().is_some_and(|d| d.enable_parallel_query));
     dns_resolver.set_disable_cache(cfg.dns.as_ref().is_some_and(|d| d.disable_cache));
+    dns_resolver.set_serve_stale(
+        cfg.dns.as_ref().is_some_and(|d| d.serve_stale),
+        cfg.dns.as_ref().map(|d| d.serve_expired_ttl).unwrap_or(0),
+    );
     let resolver = std::sync::Arc::new(dns_resolver);
     // `sockopt.domainStrategy` 与 `happyEyeballs` 的解析必须走配置里的 DNS
     // （官方 `DialSystem` 用的就是 xray dns client，而不是系统解析器）。

@@ -421,6 +421,20 @@ CASES += [
      '{"dns":{"servers":[{"address":"1.1.1.1","disableCache":"yes"}]},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    # 批次 348：`dns.serveStale` / `serveExpiredTTL`（uint32）与 server 级覆盖。
+    ("sb-dns-stalecache-ok",
+     '{"dns":{"serveStale":true,"serveExpiredTTL":60,'
+     '"servers":[{"address":"1.1.1.1","serveStale":false,"serveExpiredTTL":5}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-stalecache-bad-ttl",
+     '{"dns":{"serveStale":true,"serveExpiredTTL":-1,"servers":["1.1.1.1"]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-stalecache-bad-server-ttl",
+     '{"dns":{"servers":[{"address":"1.1.1.1","serveExpiredTTL":-1}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     # 批次 344：routing 规则 `ip`/`sourceIP` 的 geoip:/ext: 在 Build 期 check code。
     # 批次 345：routing `domain`/`domains` 的 geosite 解析与 `dotless` 校验。
     ("sb-route-domain-geosite-bad-code",
