@@ -3825,6 +3825,158 @@ json: cannot unmarshal {} into Go value of type {go}",
 }
 
 /// `outbounds[]` 的 Build 期 settings 类型错误（官方在 inbounds 之后处理 outbounds）。
+/// 批次 357：wireguard / hysteria / masque 出站 `settings` 的二次反序列化类型错。
+/// 官方结构体：`WireGuardConfig` / `HysteriaClientConfig` / `MasqueClientConfig`。
+fn outbound_settings_shape_error(
+    raw: &str,
+    settings: &Node,
+    proto: &str,
+    tag: &str,
+) -> Option<String> {
+    let Kind::Object(sf) = &settings.kind else {
+        return None;
+    };
+    // 形态：arr / obj / str / bool / num / strlist / addr（官方 `SimpAddress` 自定义解码）
+    let (ty, specs): (&str, &[(&str, &str, &str)]) = match proto {
+        "wireguard" => (
+            "WireGuardConfig",
+            &[
+                ("secretKey", "str", "string"),
+                ("noKernelTun", "bool", "bool"),
+                ("address", "arr", "[]string"),
+                ("mtu", "num", "int32"),
+                ("peers", "arr", "[]*conf.WireGuardPeerConfig"),
+                ("reserved", "arr", "[]uint8"),
+                ("remoteDNS", "arr", "[]string"),
+            ],
+        ),
+        "hysteria" => (
+            "HysteriaClientConfig",
+            &[
+                ("version", "num", "int32"),
+                ("address", "addr", "string"),
+                ("port", "num", "uint16"),
+            ],
+        ),
+        "masque" => (
+            "MasqueClientConfig",
+            &[
+                ("address", "addr", "string"),
+                ("port", "num", "uint16"),
+                ("remoteDNS", "arr", "[]string"),
+            ],
+        ),
+        _ => return None,
+    };
+    let head = format!("infra/conf: failed to build outbound config with tag {tag} > ");
+    let detour = format!("infra/conf: failed to load outbound detour config for protocol {proto} > ");
+    for f in sf {
+        let Some((_, form, want)) = specs.iter().find(|(k, _, _)| f.key.eq_ignore_ascii_case(k))
+        else {
+            continue;
+        };
+        if is_null(&f.value) {
+            continue;
+        }
+        let kind = kind_name(&f.value.kind);
+        let bad = match *form {
+            "arr" => !matches!(f.value.kind, Kind::Array(_)),
+            "obj" => !matches!(f.value.kind, Kind::Object(_)),
+            "str" | "addr" => !matches!(f.value.kind, Kind::Leaf("string")),
+            "bool" => !matches!(f.value.kind, Kind::Leaf("bool")),
+            "num" => !matches!(f.value.kind, Kind::Leaf("number")),
+            "strlist" => !string_list_ok(raw, &f.value),
+            _ => false,
+        };
+        if !bad {
+            continue;
+        }
+        if *form == "addr" {
+            return Some(format!(
+                "{head}{detour}infra/conf: invalid address: {} > json: cannot unmarshal {kind} into Go value of type string",
+                &raw[f.value.start..f.value.end]
+            ));
+        }
+        return Some(format!(
+            "{head}{detour}json: cannot unmarshal {kind} into Go struct field {ty}.{} of type {want}",
+            f.key
+        ));
+    }
+    // `wireguard.settings.peers[]` 的字段与 `address[]` / `reserved[]` 的元素类型。
+    if proto == "wireguard" {
+        let peer_cols: &[(&str, &str)] = &[
+            ("publicKey", "string"),
+            ("preSharedKey", "string"),
+            ("endpoint", "string"),
+            ("keepAlive", "uint32"),
+            ("allowedIPs", "[]string"),
+            ("level", "uint32"),
+            ("email", "string"),
+        ];
+        if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("peers")) {
+            if let Kind::Array(items) = &f.value.kind {
+                for (i, it) in items.iter().enumerate() {
+                    let Kind::Object(cf) = &it.kind else { continue };
+                    for (col, want) in peer_cols {
+                        let Some(c) = cf.iter().find(|c| c.key.eq_ignore_ascii_case(col)) else {
+                            continue;
+                        };
+                        if is_null(&c.value) {
+                            continue;
+                        }
+                        let ok = match *want {
+                            "uint32" => matches!(c.value.kind, Kind::Leaf("number")),
+                            "[]string" => matches!(c.value.kind, Kind::Array(_)),
+                            _ => matches!(c.value.kind, Kind::Leaf("string")),
+                        };
+                        if !ok {
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {} into Go struct field {ty}.{}.{i}.{} of type {want}",
+                                kind_name(&c.value.kind),
+                                f.key,
+                                c.key
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("address")) {
+            if let Kind::Array(items) = &f.value.kind {
+                for (i, it) in items.iter().enumerate() {
+                    if is_null(it) {
+                        continue;
+                    }
+                    if !matches!(it.kind, Kind::Leaf("string")) {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into {ty}.{}.{i} of type string",
+                            kind_name(&it.kind),
+                            f.key
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("reserved")) {
+            if let Kind::Array(items) = &f.value.kind {
+                for (i, it) in items.iter().enumerate() {
+                    if is_null(it) {
+                        continue;
+                    }
+                    if !matches!(it.kind, Kind::Leaf("number")) {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into {ty}.{}.{i} of type uint8",
+                            kind_name(&it.kind),
+                            f.key
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn outbound_settings_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let Some(outbounds) = field(&root, "outbounds") else {
@@ -3865,6 +4017,9 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
         if let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case("settings")) {
             if !is_null(&f.value) && matches!(f.value.kind, Kind::Object(_)) {
                 if let Some(msg) = proto_settings_error(raw, &f.value, &proto, &tag) {
+                    return Some(msg);
+                }
+                if let Some(msg) = outbound_settings_shape_error(raw, &f.value, &proto, &tag) {
                     return Some(msg);
                 }
                 if proto == "dns" {
@@ -5292,6 +5447,52 @@ Config.routing.balancers.0.strategy of type conf.StrategyConfig"
             "json: cannot unmarshal number into Go struct field \
 Config.routing.balancers.0.strategy.type of type string"
         );
+    }
+
+    #[test]
+    fn batch357_outbound_settings_shapes() {
+        // wireguard：`address` 必须是 `[]string`，`reserved` 是 `[]uint8`，peers 元素逐字段校验。
+        let a = r#"{"outbounds":[{"protocol":"wireguard","settings":{"SECRETKEY":"aGVsbG8=","ADDRESS":"10.0.0.1/32"}}]}"#;
+        let e = outbound_settings_error(a).expect("wg address type");
+        assert!(
+            e.ends_with("failed to load outbound detour config for protocol wireguard > json: cannot unmarshal string into Go struct field WireGuardConfig.ADDRESS of type []string"),
+            "{e}"
+        );
+        let p = r#"{"outbounds":[{"protocol":"wireguard","settings":{"secretKey":"aGVsbG8=","peers":[{"endpoint":1}]}}]}"#;
+        let e = outbound_settings_error(p).expect("wg peer endpoint type");
+        assert!(
+            e.ends_with("json: cannot unmarshal number into Go struct field WireGuardConfig.peers.0.endpoint of type string"),
+            "{e}"
+        );
+        let r = r#"{"outbounds":[{"protocol":"wireguard","settings":{"secretKey":"aGVsbG8=","reserved":["x"]}}]}"#;
+        let e = outbound_settings_error(r).expect("wg reserved element type");
+        assert!(
+            e.ends_with("json: cannot unmarshal string into WireGuardConfig.reserved.0 of type uint8"),
+            "{e}"
+        );
+
+        // hysteria / masque：`address` 走官方 `SimpAddress` 的 `invalid address:` 前缀。
+        let h = r#"{"outbounds":[{"protocol":"hysteria","settings":{"version":2,"address":1}}]}"#;
+        let e = outbound_settings_error(h).expect("hysteria address type");
+        assert!(
+            e.ends_with("failed to load outbound detour config for protocol hysteria > infra/conf: invalid address: 1 > json: cannot unmarshal number into Go value of type string"),
+            "{e}"
+        );
+        let v = r#"{"outbounds":[{"protocol":"hysteria","settings":{"VERSION":"2","address":"a.com","port":443}}]}"#;
+        let e = outbound_settings_error(v).expect("hysteria version type");
+        assert!(
+            e.ends_with("json: cannot unmarshal string into Go struct field HysteriaClientConfig.VERSION of type int32"),
+            "{e}"
+        );
+        let m = r#"{"outbounds":[{"protocol":"masque","settings":{"address":"a.com","port":443,"remoteDNS":1}}]}"#;
+        let e = outbound_settings_error(m).expect("masque remoteDNS type");
+        assert!(
+            e.ends_with("json: cannot unmarshal number into Go struct field MasqueClientConfig.remoteDNS of type []string"),
+            "{e}"
+        );
+        // 合法形态放行。
+        let ok = r#"{"outbounds":[{"protocol":"wireguard","settings":{"secretKey":"aGVsbG8=","address":["10.0.0.1/32"],"peers":[{"publicKey":"aGVsbG8=","endpoint":"1.2.3.4:51820","allowedIPs":["0.0.0.0/0"]}]}}]}"#;
+        assert!(outbound_settings_error(ok).is_none());
     }
 
     #[test]

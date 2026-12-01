@@ -736,6 +736,18 @@ CASES += [
      '"outbounds":[{"protocol":"freedom"}]}'),
     ("sb-tun-name-type",
      '{"inbounds":[{"protocol":"tun","settings":{"NAME":1}}],"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-wg-address-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"wireguard","settings":{"SECRETKEY":"aGVsbG8=","ADDRESS":"10.0.0.1/32","PEERS":[{"PUBLICKEY":"aGVsbG8=","ENDPOINT":"1.2.3.4:51820"}]}}]}'),
+    ("sb-wg-peer-endpoint-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"wireguard","settings":{"SECRETKEY":"aGVsbG8=","PEERS":[{"PUBLICKEY":"aGVsbG8=","ENDPOINT":1}]}}]}'),
+    ("sb-hy-version-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"hysteria","settings":{"VERSION":"2","ADDRESS":"a.com","PORT":443}}]}'),
+    ("sb-masque-rdns-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"masque","settings":{"ADDRESS":"a.com","PORT":443,"REMOTEDNS":1}}]}'),
     ("sb-version-max",
      '{"version":{"min":"1.0","max":"9.0"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"freedom"}]}'),
