@@ -3418,12 +3418,21 @@ transport/internet: failed to listen on address: {addr} > {inner}"
 /// 启动前校验 `dns.servers[]`（官方在 `app/dns` 建 client 时才发现地址写错）。
 fn dns_servers_startup_error(cfg: &Config) -> Option<String> {
     let d = cfg.dns.as_ref()?;
+    let mut servers = Vec::new();
     for v in &d.servers {
-        if let Err(e) = dns_server_entry(v) {
-            return Some(e);
+        match dns_server_entry(v) {
+            Ok(Some(server)) => servers.push(server),
+            Ok(None) => {}
+            Err(e) => return Some(e),
         }
     }
-    None
+    let (mut gv4, mut gv6, system) = resolve_query_strategy(d.query_strategy.as_deref());
+    if system {
+        let (r4, r6) = probe_routes();
+        gv4 &= r4;
+        gv6 &= r6;
+    }
+    apply_server_strategy((gv4, gv6), &mut servers).err()
 }
 
 /// 启动前校验 hysteria 入站的 `masquerade`（官方在 `Listen` 里做，config 期不管）。
@@ -3454,6 +3463,58 @@ fn masq_startup_failure(cfg: &Config) -> Option<(u16, String, String)> {
 }
 
 /// `servers[].domains`：官方 `geodata.ParseDomainRules(..., Domain_Substr)`（默认子串）。
+/// `resolveQueryStrategy`：大小写与 `_`/`-` 变体都认，未知值退回 `UseIP`。
+fn resolve_query_strategy(s: Option<&str>) -> (bool, bool, bool) {
+    // 官方别名表把 `_`/`-` 当分隔符，这里直接去掉所有非字母数字再比对。
+    let norm: String = s
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    match norm.as_str() {
+        "useip4" | "useipv4" => (true, false, false),
+        "useip6" | "useipv6" => (false, true, false),
+        "usesys" | "usesystem" => (true, true, true),
+        _ => (true, true, false),
+    }
+}
+
+/// 官方 `utils.CheckRoutes`：UDP 连一下就够（不需要真发包）。
+fn probe_routes() -> (bool, bool) {
+    let v4 = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("192.33.4.12:53"))
+        .is_ok();
+    let v6 = std::net::UdpSocket::bind("[::]:0")
+        .and_then(|s| s.connect("[2001:500:2::c]:53"))
+        .is_ok();
+    (v4, v6)
+}
+
+/// 官方 `New()` 里的 `ResolveIpOptionOverride` + 「no QueryStrategy available」。
+fn apply_server_strategy(
+    global: (bool, bool),
+    servers: &mut [dns::DnsServer],
+) -> Result<(), String> {
+    for server in servers.iter_mut() {
+        let Some(qs) = server.strategy.as_deref() else { continue };
+        let (sv4, sv6, _) = resolve_query_strategy(Some(qs));
+        let (gv4, gv6) = global;
+        let v4 = gv4 && sv4;
+        let v6 = gv6 && sv6;
+        if !v4 && !v6 {
+            return Err(format!(
+                "main: failed to create server > app/dns: no QueryStrategy available for {}",
+                server.endpoint
+            ));
+        }
+        server.v4 = v4;
+        server.v6 = v6;
+    }
+    Ok(())
+}
+
 /// `servers[].expectedIPs` / `unexpectedIPs` / `expectIPs`：`StringList`，字符串或数组。
 fn dns_server_ip_list(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
     match v? {
@@ -3496,8 +3557,14 @@ fn dns_server_domains(v: Option<&serde_json::Value>) -> Vec<crate::route::Domain
 }
 
 /// `dns.hosts`：官方 `HostsWrapper` 逐条变成 `Config_HostMapping`（key 默认精确匹配）。
-fn parse_dns_hosts(v: Option<&serde_json::Value>) -> dns::Hosts {
-    let Some(serde_json::Value::Object(map)) = v else { return dns::Hosts::default() };
+fn parse_dns_hosts(v: Option<&serde_json::Value>, use_system: bool) -> dns::Hosts {
+    let empty = serde_json::Map::new();
+    let map = match v {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(_) => &empty,
+        None if use_system => &empty,
+        None => return dns::Hosts::default(),
+    };
     let mut rules = Vec::new();
     for (key, val) in map {
         let values: Vec<String> = match val {
@@ -3527,7 +3594,39 @@ fn parse_dns_hosts(v: Option<&serde_json::Value>) -> dns::Hosts {
             .collect();
         rules.push((key.clone(), dns::HostEntry::Ips(ips)));
     }
+    // 批次 340：`useSystemHosts` 把 `/etc/hosts` 追加在配置 hosts 之后（官方同一个
+    // `StaticHosts`，先命中者生效）。
+    if use_system {
+        rules.extend(system_hosts_rules());
+    }
     dns::Hosts::new(rules)
+}
+
+/// `useSystemHosts`：官方 `readSystemHosts` 的解析——按行、`#` 截断、跳过非 IP 首列，
+/// 域名小写去尾点。
+fn system_hosts_rules() -> Vec<(String, dns::HostEntry)> {
+    let Ok(text) = std::fs::read_to_string("/etc/hosts") else { return Vec::new() };
+    let mut acc: Vec<(String, Vec<std::net::IpAddr>)> = Vec::new();
+    for line in text.lines() {
+        let line = match line.find('#') {
+            Some(i) => &line[..i],
+            None => line,
+        };
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let Ok(addr) = fields[0].parse::<std::net::IpAddr>() else { continue };
+        for name in &fields[1..] {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            if let Some(slot) = acc.iter_mut().find(|(n, _)| *n == name) {
+                slot.1.push(addr);
+            } else {
+                acc.push((name, vec![addr]));
+            }
+        }
+    }
+    acc.into_iter().map(|(n, ips)| (n, dns::HostEntry::Ips(ips))).collect()
 }
 
 /// `dns.servers[]` 的单条解析：返回 `Err` 时是官方 `app/dns` 启动失败的原样文案。
@@ -3543,6 +3642,7 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
             let port = o.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok());
             let domains = dns_server_domains(o.get("domains"));
             let skip_fallback = o.get("skipFallback").and_then(|v| v.as_bool()).unwrap_or(false);
+            let strategy = o.get("queryStrategy").and_then(|v| v.as_str()).map(|s| s.to_string());
             let final_query = o.get("finalQuery").and_then(|v| v.as_bool()).unwrap_or(false);
             // `expectedIPs` 为空时官方退回 `expectIPs` 别名；`*` 单独摘出来当 actPrior。
             let expected_raw = dns_server_ip_list(o.get("expectedIPs"))
@@ -3561,6 +3661,7 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
                     s.act_prior = act_prior;
                     s.unexpected = dns::IpMatcher::parse(&unexpected);
                     s.act_unprior = act_unprior;
+                    s.strategy = strategy;
                     s
                 })
             })
@@ -3593,7 +3694,50 @@ fn dns_server_from_address(base: &str, port: Option<u16>) -> Result<Option<dns::
         Some(p) => format!("{base}:{p}"),
         None => base.to_string(),
     };
-    Ok(parse_dns_server(&full))
+    Ok(parse_dns_server(&full).map(|mut s| {
+        s.endpoint = dns_endpoint_text(base, port);
+        s
+    }))
+}
+
+/// 官方 `net.Endpoint` 在 proto text 里的样子：
+/// `network:UDP  address:{ip:"\x01\x01\x01\x01"}  port:5353`。
+fn dns_endpoint_text(base: &str, port: Option<u16>) -> String {
+    let mut out = String::from("network:UDP  ");
+    let ip = base
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .ok();
+    match ip {
+        Some(std::net::IpAddr::V4(a)) => {
+            let bytes: Vec<u8> = a.octets().to_vec();
+            out.push_str(&format!("address:{{ip:\"{}\"}}", proto_quote(&bytes)));
+        }
+        Some(std::net::IpAddr::V6(a)) => {
+            let bytes: Vec<u8> = a.octets().to_vec();
+            out.push_str(&format!("address:{{ip:\"{}\"}}", proto_quote(&bytes)));
+        }
+        None => out.push_str(&format!("address:{{domain:\"{}\"}}", base)),
+    }
+    if let Some(p) = port.filter(|p| *p > 0) {
+        out.push_str(&format!("  port:{p}"));
+    }
+    out
+}
+
+/// proto text 里的字节串转义（同 Go `%q`：可打印 ASCII 原样，其余 `\xNN`）。
+fn proto_quote(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for b in bytes {
+        match *b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(*b as char),
+            b => out.push_str(&format!("\\x{:02x}", b)),
+        }
+    }
+    out
 }
 
 /// Go 的 `%q` 风格转义（`url.Error` 里的 URL 就是这样打出来的）。
@@ -4526,12 +4670,26 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             }
         }
     }
-    let dns_hosts = parse_dns_hosts(cfg.dns.as_ref().and_then(|d| d.hosts.as_ref()));
-    let resolver = std::sync::Arc::new(dns::Resolver::with_options(
+    let dns_hosts = parse_dns_hosts(
+        cfg.dns.as_ref().and_then(|d| d.hosts.as_ref()),
+        cfg.dns.as_ref().is_some_and(|d| d.use_system_hosts),
+    );
+    // 批次 340：顶层 `dns.queryStrategy` 决定 A/AAAA 开关（`useSystem` 再按本机路由收窄）。
+    let (mut gv4, mut gv6, system) =
+        resolve_query_strategy(cfg.dns.as_ref().and_then(|d| d.query_strategy.as_deref()));
+    if system {
+        let (r4, r6) = probe_routes();
+        gv4 &= r4;
+        gv6 &= r6;
+    }
+    apply_server_strategy((gv4, gv6), &mut dns_servers)?;
+    let resolver = std::sync::Arc::new(dns::Resolver::with_strategy(
         dns_servers,
         dns_hosts,
         cfg.dns.as_ref().is_some_and(|d| d.disable_fallback),
         cfg.dns.as_ref().is_some_and(|d| d.disable_fallback_if_match),
+        gv4,
+        gv6,
     ));
     // `sockopt.domainStrategy` 与 `happyEyeballs` 的解析必须走配置里的 DNS
     // （官方 `DialSystem` 用的就是 xray dns client，而不是系统解析器）。
@@ -11138,6 +11296,20 @@ mod vless_enc_guard_tests {
             "{{\"inbounds\":[{{\"protocol\":\"vless\",\"tag\":\"s\",\"settings\":{{\"clients\":[]{d}}}}}],\"outbounds\":[{{\"protocol\":\"freedom\"}}]}}"
         );
         serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn dns_settings_read_documented_key_names() {
+        let json = r#"{"dns":{"disableFallback":true,"disableFallbackIfMatch":true,
+            "useSystemHosts":true,"queryStrategy":"UseIP4","servers":[]}}"#;
+        let c: Config = serde_json::from_str(json).unwrap();
+        let d = c.dns.unwrap();
+        assert!(d.disable_fallback && d.disable_fallback_if_match && d.use_system_hosts);
+        assert_eq!(d.query_strategy.as_deref(), Some("UseIP4"));
+        assert_eq!(resolve_query_strategy(Some("useip4")), (true, false, false));
+        assert_eq!(resolve_query_strategy(Some("use_ipv6")), (false, true, false));
+        assert_eq!(resolve_query_strategy(Some("Use-System")), (true, true, true));
+        assert_eq!(resolve_query_strategy(None), (true, true, false));
     }
 
     #[test]

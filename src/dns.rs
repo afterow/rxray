@@ -61,11 +61,17 @@ impl Hosts {
         self.rules.is_empty()
     }
 
-    /// 官方 `StaticHosts.lookup`：命中的条目 OR 起来，遇到 `#rcode` 直接返回。
     fn lookup(&self, host: &str, qtype: u16) -> Option<Result<Vec<IpAddr>, u16>> {
+        self.lookup_depth(host, qtype, 5)
+    }
+
+    /// 官方 `StaticHosts.lookup`：把所有命中条目 OR 起来（配置 hosts 与
+    /// `useSystemHosts` 的同名条目会合并，例如 `9.9.9.9` + `127.0.0.2`），
+    /// 任一命中条目是 `#rcode` 就直接返回；只有「唯一一条且是域名」才做替换展开。
+    fn lookup_depth(&self, host: &str, qtype: u16, depth: u8) -> Option<Result<Vec<IpAddr>, u16>> {
         let mut found = false;
         let mut out: Vec<IpAddr> = Vec::new();
-        let mut replaced: Option<String> = None;
+        let mut domains: Vec<String> = Vec::new();
         for (pat, entry) in &self.rules {
             if !pat.matches(host) {
                 continue;
@@ -73,17 +79,17 @@ impl Hosts {
             found = true;
             match entry {
                 HostEntry::Rcode(rc) => return Some(Err(*rc)),
-                HostEntry::Domain(d) => replaced = Some(d.to_ascii_lowercase()),
+                HostEntry::Domain(d) => domains.push(d.to_ascii_lowercase()),
                 HostEntry::Ips(ips) => out.extend(ips.iter().copied()),
             }
         }
         if !found {
             return None;
         }
-        if let Some(d) = replaced {
-            // 官方 `lookup` 先解一层域名替换（maxDepth），这里重新查一次。
+        if out.is_empty() && domains.len() == 1 && depth > 0 {
+            let d = &domains[0];
             if d != host {
-                if let Some(r) = self.lookup(&d, qtype) {
+                if let Some(r) = self.lookup_depth(d, qtype, depth - 1) {
                     return Some(r);
                 }
             }
@@ -176,6 +182,13 @@ pub struct DnsServer {
     pub act_unprior: bool,
     /// `servers[].finalQuery`：选中它就不再往后查（官方 `sortClients` 里提前返回）。
     pub final_query: bool,
+    /// 生效的 A/AAAA 开关（顶层 `queryStrategy` 收窄 `servers[].queryStrategy`，批次 340）。
+    pub v4: bool,
+    pub v6: bool,
+    /// `servers[].queryStrategy` 原文（批次 340）。
+    pub strategy: Option<String>,
+    /// 官方 `net.Endpoint` 的 proto text 形式，用于 `no QueryStrategy available for …`。
+    pub endpoint: String,
 }
 
 impl DnsServer {
@@ -189,6 +202,10 @@ impl DnsServer {
             unexpected: None,
             act_unprior: false,
             final_query: false,
+            v4: true,
+            v6: true,
+            strategy: None,
+            endpoint: String::new(),
         }
     }
 
@@ -242,6 +259,9 @@ pub struct Resolver {
     /// 官方 `dns.disableFallback` / `disableFallbackIfMatch`（批次 339）。
     disable_fallback: bool,
     disable_fallback_if_match: bool,
+    /// 顶层 `dns.queryStrategy` 的生效开关（`useip4` 关 AAAA、`useip6` 关 A 等，批次 340）。
+    v4: bool,
+    v6: bool,
     cache: std::sync::Arc<Mutex<HashMap<(String, u16), (Vec<IpAddr>, u32, Instant)>>>,
 }
 
@@ -260,11 +280,24 @@ impl Resolver {
         disable_fallback: bool,
         disable_fallback_if_match: bool,
     ) -> Self {
+        Self::with_strategy(servers, hosts, disable_fallback, disable_fallback_if_match, true, true)
+    }
+
+    pub fn with_strategy(
+        servers: Vec<DnsServer>,
+        hosts: Hosts,
+        disable_fallback: bool,
+        disable_fallback_if_match: bool,
+        v4: bool,
+        v6: bool,
+    ) -> Self {
         Resolver {
             servers,
             hosts,
             disable_fallback,
             disable_fallback_if_match,
+            v4,
+            v6,
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -325,6 +358,11 @@ impl Resolver {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Lookup::Ips(vec![ip], 10);
         }
+        // `queryStrategy` 关掉的地址族直接算空应答（官方 `LookupIP` 起手就按 option 收窄）。
+        let want_v4 = matches!(qtype, 1);
+        if (want_v4 && !self.v4) || (!want_v4 && !self.v6) {
+            return Lookup::Empty;
+        }
         let name = host.trim_end_matches('.').to_ascii_lowercase();
         // 官方 `LookupIP` 先查静态 hosts（TTL 固定 10）。
         if !self.hosts.is_empty() {
@@ -332,7 +370,16 @@ impl Resolver {
                 Some(Err(0)) => return Lookup::Empty,
                 Some(Err(rc)) => return Lookup::Rcode(rc),
                 Some(Ok(ips)) if ips.is_empty() => return Lookup::Empty,
-                Some(Ok(ips)) => return Lookup::Ips(ips, 10),
+                Some(Ok(ips)) => {
+                    let ips: Vec<IpAddr> = ips
+                        .into_iter()
+                        .filter(|ip| ip.is_ipv4() == want_v4)
+                        .collect();
+                    if ips.is_empty() {
+                        return Lookup::Empty;
+                    }
+                    return Lookup::Ips(ips, 10);
+                }
                 None => {}
             }
         }
@@ -350,6 +397,10 @@ impl Resolver {
             if rcode != 0 {
                 // 官方 `dns.RCodeFromError` 把 NXDOMAIN 之类的应答错误原样带回客户端。
                 return Lookup::Rcode(rcode);
+            }
+            if (want_v4 && !server.v4) || (!want_v4 && !server.v6) {
+                empty = true;
+                continue;
             }
             // 一次应答里可能 A/AAAA 混排，按查询类型过滤。
             let ipv4 = matches!(qtype, 1);
@@ -568,6 +619,35 @@ mod tests {
         let r = Resolver::with_options(vec![scoped2.clone(), plain.clone()], Hosts::default(), false, true);
         assert_eq!(r.order("a.test").len(), 1);
         assert_eq!(r.order("b.test").len(), 2);
+    }
+
+    #[test]
+    fn hosts_merge_matching_entries() {
+        // 官方 `lookupInternal` 把命中条目 OR 起来（配置 hosts 与 useSystemHosts 同名时合并）。
+        let h = Hosts::new(vec![
+            ("a.test".into(), HostEntry::Ips(vec![ip("9.9.9.9")])),
+            ("a.test".into(), HostEntry::Ips(vec![ip("127.0.0.2")])),
+        ]);
+        assert_eq!(h.lookup("a.test", 1), Some(Ok(vec![ip("9.9.9.9"), ip("127.0.0.2")])));
+        // 只有一个「域名替换」条目时才展开。
+        let h = Hosts::new(vec![
+            ("b.test".into(), HostEntry::Domain("c.test".into())),
+            ("b.test".into(), HostEntry::Ips(vec![ip("5.6.7.8")])),
+            ("c.test".into(), HostEntry::Ips(vec![ip("1.1.1.1")])),
+        ]);
+        assert_eq!(h.lookup("b.test", 1), Some(Ok(vec![ip("5.6.7.8")])));
+    }
+
+    #[tokio::test]
+    async fn strategy_gates_address_families() {
+        let r = Resolver::with_strategy(Vec::new(), Hosts::default(), false, false, true, false);
+        assert_eq!(r.lookup_full("a.test", 28).await, Lookup::Empty);
+        let r = Resolver::with_strategy(Vec::new(), Hosts::default(), false, false, false, true);
+        assert_eq!(r.lookup_full("a.test", 1).await, Lookup::Empty);
+        // hosts 命中也要按族过滤。
+        let hosts = Hosts::new(vec![("v6.test".into(), HostEntry::Ips(vec![ip("::1")]))]);
+        let r = Resolver::with_strategy(Vec::new(), hosts, false, false, true, false);
+        assert_eq!(r.lookup_full("v6.test", 28).await, Lookup::Empty);
     }
 
     #[test]

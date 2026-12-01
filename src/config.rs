@@ -174,10 +174,13 @@ pub struct DnsSettings {
     #[serde(default)]
     pub hosts: Option<serde_json::Value>,
     /// 批次 339：关掉（或「命中规则就关掉」）服务器兜底查询。
-    #[serde(default)]
+    #[serde(default, rename = "disableFallback")]
     pub disable_fallback: bool,
-    #[serde(default)]
+    #[serde(default, rename = "disableFallbackIfMatch")]
     pub disable_fallback_if_match: bool,
+    /// `dns.useSystemHosts`：把 `/etc/hosts` 也并进静态表（批次 340）。
+    #[serde(default, rename = "useSystemHosts")]
+    pub use_system_hosts: bool,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
