@@ -132,9 +132,14 @@ WARN_EXPECT = {
 def main():
     tmp = tempfile.mkdtemp(prefix="sb-e2e-")
     for name, cfg in CASES:
-        path = os.path.join(tmp, "c.json")
-        with open(path, "w") as f:
-            json.dump(cfg, f)
+        if isinstance(cfg, dict) and "__pb__" in cfg:
+            path = os.path.join(tmp, "c.pb")
+            with open(path, "wb") as f:
+                f.write(open(os.path.join(PB_DIR, cfg["__pb__"]), "rb").read())
+        else:
+            path = os.path.join(tmp, "c.json")
+            with open(path, "w") as f:
+                json.dump(cfg, f)
         rx = run(BIN, ["run", "-test", "-c", path])
         off = run(OFFICIAL, ["run", "-test", "-c", path])
         # 官方 warning 走异步 logger：失败退出、甚至成功路径（未 flush 前 os.Exit）都可能丢行，
@@ -793,6 +798,18 @@ CASES += [
      '"outbounds":[{"protocol":"freedom"}]}'),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
+# 批次 361：`.pb`（protobuf）配置——官方不走 `infra/conf.Build`，只做反序列化 +
+# `core.New` 建 feature。`cfg` 用 {"__pb__": <样本相对路径>} 表示二进制文件，
+# 由 main 复制到临时目录后按 `-c <path>` 运行。
+PB_DIR = os.path.join(ROOT, "pb")
+CASES += [
+    ("sb-pb-ok", {"__pb__": "ok.pb"}),
+    ("sb-pb-empty", {"__pb__": "empty.pb"}),
+    ("sb-pb-unknown-proxy", {"__pb__": "bad_proxy.pb"}),
+    ("sb-pb-unknown-transport", {"__pb__": "bad_transport.pb"}),
+    ("sb-pb-invalid-wire", {"__pb__": "bad_wire.pb"}),
+]
 
 if __name__ == "__main__":
     raise SystemExit(main())
