@@ -757,6 +757,18 @@ CASES += [
     ("sb-http-servers-type",
      '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"http","settings":{"SERVERS":1}}]}'),
+    ("sb-socks-users-elem-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"socks","settings":{"SERVERS":[{"ADDRESS":"a.com","PORT":1080,"USERS":[1]}]}}]}'),
+    ("sb-socks-user-level-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"socks","settings":{"SERVERS":[{"ADDRESS":"a.com","PORT":1080,"USERS":[{"LEVEL":"x"}]}]}}]}'),
+    ("sb-socks-server-elem-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"socks","settings":{"SERVERS":["x"]}}]}'),
+    ("sb-http-user-pass-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"http","settings":{"SERVERS":[{"ADDRESS":"a.com","PORT":80,"USERS":[{"PASS":1}]}]}}]}'),
     ("sb-http-server-users-type",
      '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"http","settings":{"SERVERS":[{"ADDRESS":"a.com","PORT":80,"USERS":1}]}}]}'),

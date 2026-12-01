@@ -80,6 +80,15 @@ where
     Ok(Option::<Vec<RoutingRule>>::deserialize(d)?.unwrap_or_default())
 }
 
+/// `users: null` / `users: [null]` 都当空处理（官方 `json.Unmarshal` 对 null 是空操作）。
+fn de_null_vec_users<'de, D>(d: D) -> Result<Vec<User>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<Vec<Option<User>>>::deserialize(d)?;
+    Ok(v.unwrap_or_default().into_iter().flatten().collect())
+}
+
 fn de_null_vec_servers<'de, D>(d: D) -> Result<Vec<serde_json::Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1087,7 +1096,9 @@ pub struct TrojanServer {
     #[serde(default)]
     pub method: Option<String>,
     /// socks/http outbound 的 `servers[].users`（官方 `SocksRemoteConfig/HTTPRemoteConfig`）。
-    #[serde(default)]
+    /// 官方在 `Build` 里逐元素 `json.Unmarshal`，`null` 元素是空操作，这里同样放开
+    /// `users: null` 与 `users: [null]`（批次 359）。
+    #[serde(default, deserialize_with = "de_null_vec_users")]
     pub users: Vec<User>,
     /// trojan outbound：`flow` 在 26.11.9 已移除（官方报 `Flow for Trojan` removed）。
     #[serde(default)]

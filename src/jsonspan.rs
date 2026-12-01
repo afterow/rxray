@@ -3930,7 +3930,16 @@ fn outbound_settings_shape_error(
     if proto == "socks" || proto == "http" {
         if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("servers")) {
             if let Kind::Array(items) = &f.value.kind {
+                let elem_ty = ty.replace("ClientConfig", "RemoteConfig");
                 for (i, it) in items.iter().enumerate() {
+                    // 元素本身不是对象：官方 `encoding/json` 直接报结构体名（不带 `Go struct field`）。
+                    if !matches!(it.kind, Kind::Object(_)) && !is_null(it) {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into {ty}.{}.{i} of type conf.{elem_ty}",
+                            kind_name(&it.kind),
+                            f.key
+                        ));
+                    }
                     let Kind::Object(ef) = &it.kind else { continue };
                     // 字段顺序同官方结构体：address → port → users。
                     if let Some(a) = ef.iter().find(|c| c.key.eq_ignore_ascii_case("address")) {
@@ -3960,6 +3969,137 @@ fn outbound_settings_shape_error(
                                 f.key,
                                 u.key
                             ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 批次 359：`socks`/`http` 出站 `servers[].users[]` 元素内部字段。
+    // 官方 `Build` 里先 `json.Unmarshal(rawUser, &protocol.User)`，再解成
+    // `SocksAccount`/`HTTPAccount`，因此两遍各自按 JSON 键顺序报错。
+    if proto == "socks" || proto == "http" {
+        // 官方文案：`Socks user` / `socks account`、`HTTP user` / `HTTP account`。
+        let (label, acct_label, acct_ty) = if proto == "socks" {
+            ("Socks", "socks", "SocksAccount")
+        } else {
+            ("HTTP", "HTTP", "HTTPAccount")
+        };
+        let handler =
+            format!("{head}infra/conf: failed to build outbound handler for protocol {proto} > ");
+        let user_pref = format!("{handler}infra/conf: failed to parse {label} user > ");
+        let acct_pref = format!("{handler}infra/conf: failed to parse {acct_label} account > ");
+        // 顶层 `address` 非空时官方直接覆盖 `servers`，`users` 里写什么都不解。
+        let simplified = sf
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("address"))
+            .map(|f| !is_null(&f.value))
+            .unwrap_or(false);
+        if !simplified {
+            let servers = sf
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("servers"))
+                .map(|f| &f.value);
+            if let Some(Kind::Array(items)) = servers.map(|n| &n.kind) {
+                if items.len() == 1 {
+                    if let Kind::Object(rf) = &items[0].kind {
+                        let users = rf
+                            .iter()
+                            .find(|f| f.key.eq_ignore_ascii_case("users"))
+                            .map(|f| &f.value);
+                        // `users` 多于一个成员时官方先报成员数错，不再逐元素解析。
+                        let one = matches!(users.map(|n| &n.kind), Some(Kind::Array(u)) if u.len() == 1);
+                        if let (true, Some(Kind::Array(ul))) = (one, users.map(|n| &n.kind)) {
+                            let u = &ul[0];
+                            match &u.kind {
+                                Kind::Object(uf) => {
+                                    // 第一遍：`protocol.User`（level / email / account）。
+                                    for f in uf {
+                                        if f.key.eq_ignore_ascii_case("level") {
+                                            if is_null(&f.value) {
+                                                continue;
+                                            }
+                                            let ok = matches!(f.value.kind, Kind::Leaf("number")) && {
+                                                let t = &raw[f.value.start..f.value.end];
+                                                is_int_text(t)
+                                                    && !t.starts_with('-')
+                                                    && t.parse::<u64>()
+                                                        .map(|v| v <= u32::MAX as u64)
+                                                        .unwrap_or(false)
+                                            };
+                                            if !ok {
+                                                return Some(format!(
+                                                    "{user_pref}json: cannot unmarshal {} into Go struct field User.{} of type uint32",
+                                                    go_kind_text(raw, &f.value, "uint32"),
+                                                    f.key
+                                                ));
+                                            }
+                                        } else if f.key.eq_ignore_ascii_case("email") {
+                                            if is_null(&f.value) {
+                                                continue;
+                                            }
+                                            if !kind_matches(raw, &f.value, "string") {
+                                                return Some(format!(
+                                                    "{user_pref}json: cannot unmarshal {} into Go struct field User.{} of type string",
+                                                    kind_name(&f.value.kind),
+                                                    f.key
+                                                ));
+                                            }
+                                        } else if f.key.eq_ignore_ascii_case("account") {
+                                            if is_null(&f.value) {
+                                                continue;
+                                            }
+                                            let Kind::Object(af) = &f.value.kind else {
+                                                return Some(format!(
+                                                    "{user_pref}json: cannot unmarshal {} into Go struct field User.{} of type serial.TypedMessage",
+                                                    kind_name(&f.value.kind),
+                                                    f.key
+                                                ));
+                                            };
+                                            // `serial.TypedMessage` 只有 `value []uint8` 参与 JSON 解码
+                                            // （`@type`/`type_url` 在官方这一层被忽略）。
+                                            for g in af {
+                                                if !g.key.eq_ignore_ascii_case("value")
+                                                    || is_null(&g.value)
+                                                {
+                                                    continue;
+                                                }
+                                                if !kind_matches(raw, &g.value, "string") {
+                                                    return Some(format!(
+                                                        "{user_pref}json: cannot unmarshal {} into Go struct field User.{}.{} of type []uint8",
+                                                        kind_name(&g.value.kind),
+                                                        f.key,
+                                                        g.key
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // 第二遍：`SocksAccount`/`HTTPAccount`（user / pass）。
+                                    for f in uf {
+                                        if !(f.key.eq_ignore_ascii_case("user")
+                                            || f.key.eq_ignore_ascii_case("pass"))
+                                            || is_null(&f.value)
+                                        {
+                                            continue;
+                                        }
+                                        if !kind_matches(raw, &f.value, "string") {
+                                            return Some(format!(
+                                                "{acct_pref}json: cannot unmarshal {} into Go struct field {acct_ty}.{} of type string",
+                                                kind_name(&f.value.kind),
+                                                f.key
+                                            ));
+                                        }
+                                    }
+                                }
+                                Kind::Leaf("null") => {}
+                                other => {
+                                    return Some(format!(
+                                        "{user_pref}json: cannot unmarshal {} into Go value of type protocol.User",
+                                        kind_name(other)
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -5511,6 +5651,59 @@ Config.routing.balancers.0.strategy of type conf.StrategyConfig"
             "json: cannot unmarshal number into Go struct field \
 Config.routing.balancers.0.strategy.type of type string"
         );
+    }
+
+    #[test]
+    fn batch359_socks_http_users_shape() {
+        let h = "infra/conf: failed to build outbound config with tag  > infra/conf: failed to build outbound handler for protocol ";
+        let a = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[1]}]}}]}"#;
+        assert_eq!(
+            outbound_settings_error(a).unwrap(),
+            format!("{h}socks > infra/conf: failed to parse Socks user > json: cannot unmarshal number into Go value of type protocol.User")
+        );
+        let b = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"level":"x"}]}]}}]}"#;
+        assert_eq!(
+            outbound_settings_error(b).unwrap(),
+            format!("{h}socks > infra/conf: failed to parse Socks user > json: cannot unmarshal string into Go struct field User.level of type uint32")
+        );
+        let c = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"level":4294967296}]}]}}]}"#;
+        assert_eq!(
+            outbound_settings_error(c).unwrap(),
+            format!("{h}socks > infra/conf: failed to parse Socks user > json: cannot unmarshal number 4294967296 into Go struct field User.level of type uint32")
+        );
+        let d = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"account":{"value":1}}]}]}}]}"#;
+        assert_eq!(
+            outbound_settings_error(d).unwrap(),
+            format!("{h}socks > infra/conf: failed to parse Socks user > json: cannot unmarshal number into Go struct field User.account.value of type []uint8")
+        );
+        let f = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"account":1}]}]}}]}"#;
+        assert_eq!(
+            outbound_settings_error(f).unwrap(),
+            format!("{h}socks > infra/conf: failed to parse Socks user > json: cannot unmarshal number into Go struct field User.account of type serial.TypedMessage")
+        );
+        // 第二遍用 `Socks/HTTPAccount`；socks 的 account 文案是小写 `socks`。
+        let g = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[{"user":1}]}]}}]}"#;
+        assert_eq!(
+            outbound_settings_error(g).unwrap(),
+            format!("{h}socks > infra/conf: failed to parse socks account > json: cannot unmarshal number into Go struct field SocksAccount.user of type string")
+        );
+        let i = r#"{"outbounds":[{"protocol":"http","settings":{"servers":[{"address":"a.com","port":80,"users":[true]}]}}]}"#;
+        assert_eq!(
+            outbound_settings_error(i).unwrap(),
+            format!("{h}http > infra/conf: failed to parse HTTP user > json: cannot unmarshal bool into Go value of type protocol.User")
+        );
+        // `servers[]` 元素本身不是对象：解构体名，不带 `Go struct field`。
+        let j = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":["x"]}}]}"#;
+        assert_eq!(
+            outbound_settings_error(j).unwrap(),
+            "infra/conf: failed to build outbound config with tag  > infra/conf: failed to load outbound detour config for protocol socks > json: cannot unmarshal string into SocksClientConfig.servers.0 of type conf.SocksRemoteConfig"
+        );
+        // 合法与 `null` 形态放行。
+        let ok = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[null]}]}}]}"#;
+        assert!(outbound_settings_error(ok).is_none());
+        // 顶层 `address` 存在时 `users` 完全不解析。
+        let ok2 = r#"{"outbounds":[{"protocol":"socks","settings":{"address":"a.com","port":1080,"users":[{"level":"x"}]}}]}"#;
+        assert!(outbound_settings_error(ok2).is_none());
     }
 
     #[test]
