@@ -195,6 +195,9 @@ pub struct DnsSettings {
     pub serve_stale: bool,
     #[serde(default, rename = "serveExpiredTTL")]
     pub serve_expired_ttl: u32,
+    /// `dns.tag`：没有写 `servers[].tag` 的 client 都继承它（批次 349）。
+    #[serde(default)]
+    pub tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

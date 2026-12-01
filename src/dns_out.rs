@@ -348,13 +348,20 @@ async fn roundtrip(route: &Route, msg: &[u8]) -> io::Result<Vec<u8>> {
 
 /// TCP 来源（DNS over TCP，2 字节长度前缀）。串行一问一答（官方是并发
 /// request/response 两条任务，语义差别只在流水线化，测试无法观测）。
-pub async fn serve_tcp<S>(out: DnsOutbound, client: &mut S, route: Route) -> io::Result<()>
+pub async fn serve_tcp<S>(
+    out: DnsOutbound,
+    client: &mut S,
+    route: Route,
+    own_link: bool,
+) -> io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
         let Some(msg) = read_framed(client).await? else { return Ok(()) };
-        match out.process(&msg).await {
+        // 官方 `h.isOwnLink(ctx)`：这条连接就来自某个 dns client 自己，原样转发防自环。
+        let verdict = if own_link { Verdict::Forward } else { out.process(&msg).await };
+        match verdict {
             Verdict::Reply(r) => write_framed(client, &r).await?,
             Verdict::ReplyStop(r) => {
                 write_framed(client, &r).await?;
@@ -379,6 +386,7 @@ pub async fn serve_udp(
     client_peer: Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
     dst: String,
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    own_link: bool,
 ) {
     let reply = |payload: Vec<u8>| {
         let relay = Arc::clone(&relay);
@@ -401,7 +409,8 @@ pub async fn serve_udp(
         tokio::select! {
             maybe = rx.recv() => {
                 let Some(msg) = maybe else { return };
-                match out.process(&msg).await {
+                let verdict = if own_link { Verdict::Forward } else { out.process(&msg).await };
+                match verdict {
                     Verdict::Reply(r) => reply(r).await,
                     Verdict::ReplyStop(r) => { reply(r).await; return; }
                     Verdict::Drop => {}

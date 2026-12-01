@@ -435,6 +435,20 @@ CASES += [
      '{"dns":{"servers":[{"address":"1.1.1.1","serveExpiredTTL":-1}]},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    # 批次 349：`dns.tag` / `servers[].tag`（IsOwnLink 用）。
+    ("sb-dns-tag-ok",
+     '{"dns":{"tag":"top","servers":[{"address":"1.1.1.1","tag":"one"},'
+     '{"address":"1.1.1.2"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-tag-bad-top",
+     '{"dns":{"tag":123,"servers":["1.1.1.1"]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-tag-bad-server",
+     '{"dns":{"servers":[{"address":"1.1.1.1","tag":5}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     # 批次 344：routing 规则 `ip`/`sourceIP` 的 geoip:/ext: 在 Build 期 check code。
     # 批次 345：routing `domain`/`domains` 的 geosite 解析与 `dotless` 校验。
     ("sb-route-domain-geosite-bad-code",
