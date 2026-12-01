@@ -477,6 +477,135 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
         "localOS",
         "webhook",
     ];
+    // 批次 356：各协议 `settings` 内部的字段表（官方 `infra/conf` 里 vmess/vless/trojan/
+    // shadowsocks/socks/http/dokodemo/freedom/blackhole/dns/loopback/wireguard/hysteria/
+    // masque/tun 的 settings 结构体标签合并成一张并集表，rxray 侧只用一个 `InSettings`）。
+    const SETTINGS: &[&str] = &[
+        "address",
+        "port",
+        "level",
+        "email",
+        "id",
+        "security",
+        "experiments",
+        "users",
+        "clients",
+        "default",
+        "decryption",
+        "fallbacks",
+        "flow",
+        "testseed",
+        "testpre",
+        "seed",
+        "encryption",
+        "reverse",
+        "vnext",
+        "password",
+        "method",
+        "network",
+        "auth",
+        "accounts",
+        "udp",
+        "ip",
+        "userLevel",
+        "user",
+        "pass",
+        "servers",
+        "allowTransparent",
+        "allowedNetwork",
+        "rewriteNetwork",
+        "rewriteAddress",
+        "rewritePort",
+        "followRedirect",
+        "portMap",
+        "targetStrategy",
+        "domainStrategy",
+        "redirect",
+        "fragment",
+        "noise",
+        "noises",
+        "proxyProtocol",
+        "ipsBlocked",
+        "finalRules",
+        "response",
+        "inboundTag",
+        "sniffing",
+        "noKernelTun",
+        "secretKey",
+        "peers",
+        "mtu",
+        "reserved",
+        "remoteDNS",
+        "version",
+        "name",
+        "desc",
+        "gateway",
+        "dns",
+        "autoSystemRoutingTable",
+        "autoOutboundsInterface",
+        "autoSystemDnsToGateway",
+        "autoSystemWfpBlockLeak",
+        "rules",
+        "nonIPQuery",
+        "blockTypes",
+    ];
+    const FRAGMENT_CFG: &[&str] = &["packets", "length", "interval", "maxSplit"];
+    const NOISE_CFG: &[&str] = &["type", "packet", "delay", "applyTo"];
+    const FINAL_RULE_CFG: &[&str] = &["action", "network", "port", "ip", "delay", "logLevel", "blockDelay"];
+    const PEER_CFG: &[&str] = &[
+        "publicKey",
+        "preSharedKey",
+        "endpoint",
+        "keepAlive",
+        "allowedIPs",
+        "level",
+        "email",
+    ];
+    const FALLBACK_CFG: &[&str] = &["name", "alpn", "path", "type", "dest", "xver"];
+    const RESPONSE_CFG: &[&str] = &["type", "customResponseData"];
+    // `vnext[]` / `servers[]` 的元素（含 vmess/vless 出站与 ss/trojan/socks/http 出站）。
+    const REMOTE_CFG: &[&str] = &[
+        "address",
+        "port",
+        "users",
+        "level",
+        "email",
+        "id",
+        "flow",
+        "seed",
+        "encryption",
+        "security",
+        "experiments",
+        "password",
+        "method",
+        "reverse",
+        "testpre",
+        "testseed",
+        "user",
+        "pass",
+    ];
+    // `users[]` / `clients[]` / `accounts[]` 的元素。
+    const ACCOUNT_CFG: &[&str] = &[
+        "id",
+        "email",
+        "level",
+        "security",
+        "experiments",
+        "flow",
+        "encryption",
+        "password",
+        "auth",
+        "pass",
+        "user",
+        "method",
+        "address",
+        "port",
+        "seed",
+        "testpre",
+        "testseed",
+    ];
+    // 出站 `settings.rules[]`（官方 `DNSOutboundRuleConfig`）。
+    const DNS_OUT_RULE: &[&str] = &["action", "qType", "domain", "rCode"];
 
     fn objects<'a>(v: &'a mut serde_json::Value) -> Vec<&'a mut serde_json::Value> {
         match v {
@@ -563,6 +692,40 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
                 ] {
                     if let Some(o) = ss.get_mut(sub).and_then(as_obj) {
                         canon_keys(o, table);
+                    }
+                }
+            }
+            // 批次 356：`settings` 及其结构体子对象（`portMap`/`headers`/`hosts` 是用户数据，不递归）。
+            if let Some(st) = m.get_mut("settings").and_then(as_obj) {
+                canon_keys(st, SETTINGS);
+                for (sub, table) in [
+                    ("fragment", FRAGMENT_CFG),
+                    ("noise", NOISE_CFG),
+                    ("response", RESPONSE_CFG),
+                    ("default", &["level"][..]),
+                ] {
+                    if let Some(o) = st.get_mut(sub).and_then(as_obj) {
+                        canon_keys(o, table);
+                    }
+                }
+                for (sub, table) in [
+                    ("noises", NOISE_CFG),
+                    ("finalRules", FINAL_RULE_CFG),
+                    ("peers", PEER_CFG),
+                    ("fallbacks", FALLBACK_CFG),
+                    ("vnext", REMOTE_CFG),
+                    ("servers", REMOTE_CFG),
+                    ("users", ACCOUNT_CFG),
+                    ("clients", ACCOUNT_CFG),
+                    ("accounts", ACCOUNT_CFG),
+                    ("rules", DNS_OUT_RULE),
+                ] {
+                    if let Some(list) = st.get_mut(sub) {
+                        for item in objects(list) {
+                            if let Some(o) = as_obj(item) {
+                                canon_keys(o, table);
+                            }
+                        }
                     }
                 }
             }
@@ -3155,6 +3318,266 @@ infra/conf: Failed to unmarshal \"extra\". > "
     None
 }
 
+/// 官方 `StringList`：字符串、`null` 或字符串数组。
+fn string_list_ok(raw: &str, n: &Node) -> bool {
+    let _ = raw;
+    match &n.kind {
+        Kind::Leaf("string") | Kind::Leaf("null") => true,
+        Kind::Array(items) => items
+            .iter()
+            .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
+        _ => false,
+    }
+}
+
+/// 批次 356：`settings` 二次反序列化的**类型**错误（官方 `json.Unmarshal` 文案）。
+/// 官方顺序是「先把 settings 解成各协议结构体」，任何类型错都在 Build 之前抛。
+fn settings_shape_error(
+    raw: &str,
+    sf: &[Field],
+    proto: &str,
+    head: &str,
+    detour: &str,
+) -> Option<String> {
+    // 形态：arr / obj / str / bool / num / strlist / map
+    let (ty, specs): (&str, &[(&str, &str, &str)]) = match proto {
+        "vmess" => (
+            "VMessInboundConfig",
+            &[
+                ("users", "arr", "[]jsontext.Value"),
+                ("clients", "arr", "[]jsontext.Value"),
+                ("default", "obj", "conf.VMessDefaultConfig"),
+            ],
+        ),
+        "vless" => (
+            "VLessInboundConfig",
+            &[
+                ("users", "arr", "[]jsontext.Value"),
+                ("clients", "arr", "[]jsontext.Value"),
+                ("fallbacks", "arr", "[]*conf.VLessInboundFallback"),
+                ("flow", "str", "string"),
+                ("testseed", "arr", "[]uint32"),
+            ],
+        ),
+        "trojan" => (
+            "TrojanServerConfig",
+            &[
+                ("users", "arr", "[]jsontext.Value"),
+                ("clients", "arr", "[]*conf.TrojanUserConfig"),
+                ("fallbacks", "arr", "[]*conf.TrojanInboundFallback"),
+            ],
+        ),
+        "shadowsocks" => (
+            "ShadowsocksServerConfig",
+            &[
+                ("users", "arr", "[]*conf.ShadowsocksUserConfig"),
+                ("clients", "arr", "[]*conf.ShadowsocksUserConfig"),
+                ("network", "strlist", "conf.StringList"),
+            ],
+        ),
+        "socks" => (
+            "SocksServerConfig",
+            &[
+                ("users", "arr", "[]jsontext.Value"),
+                ("accounts", "arr", "[]*conf.SocksAccount"),
+                ("auth", "str", "string"),
+                ("udp", "bool", "bool"),
+                ("ip", "str", "string"),
+                ("userLevel", "num", "uint32"),
+            ],
+        ),
+        "http" => (
+            "HTTPServerConfig",
+            &[
+                ("users", "arr", "[]jsontext.Value"),
+                ("accounts", "arr", "[]*conf.HTTPAccount"),
+                ("allowTransparent", "bool", "bool"),
+                ("userLevel", "num", "uint32"),
+            ],
+        ),
+        "dokodemo-door" => (
+            "DokodemoConfig",
+            &[
+                ("address", "str", "string"),
+                ("port", "num", "uint16"),
+                ("portMap", "map", "map[string]string"),
+                ("network", "strlist", "conf.StringList"),
+                ("allowedNetwork", "strlist", "conf.StringList"),
+                ("followRedirect", "bool", "bool"),
+                ("userLevel", "num", "uint32"),
+            ],
+        ),
+        "tun" => (
+            "TunConfig",
+            &[
+                ("name", "str", "string"),
+                ("desc", "str", "string"),
+                ("mtu", "num", "uint32"),
+                ("gateway", "str", "string"),
+                ("dns", "strlist", "[]string"),
+                ("userLevel", "num", "uint32"),
+                ("autoSystemRoutingTable", "bool", "bool"),
+                ("autoOutboundsInterface", "bool", "bool"),
+                ("autoSystemDnsToGateway", "bool", "bool"),
+                ("autoSystemWfpBlockLeak", "bool", "bool"),
+            ],
+        ),
+        _ => return None,
+    };
+    // 数组元素的字段类型（`{结构体}.{数组}.{i}.{字段}`）。
+    let elems: &[(&str, &[(&str, &str)])] = match proto {
+        "shadowsocks" => &[
+            (
+                "users",
+                &[
+                    ("method", "string"),
+                    ("password", "string"),
+                    ("address", "string"),
+                    ("email", "string"),
+                    ("level", "uint32"),
+                    ("port", "uint16"),
+                ],
+            ),
+            (
+                "clients",
+                &[
+                    ("method", "string"),
+                    ("password", "string"),
+                    ("address", "string"),
+                    ("email", "string"),
+                    ("level", "uint32"),
+                    ("port", "uint16"),
+                ],
+            ),
+        ],
+        "socks" | "http" => &[
+            ("accounts", &[("user", "string"), ("pass", "string")]),
+        ],
+        "trojan" => &[(
+            "clients",
+            &[
+                ("password", "string"),
+                ("email", "string"),
+                ("flow", "string"),
+                ("level", "uint32"),
+            ],
+        )],
+        _ => &[],
+    };
+    for f in sf {
+        let Some((_, form, want)) = specs.iter().find(|(k, _, _)| f.key.eq_ignore_ascii_case(k))
+        else {
+            continue;
+        };
+        if is_null(&f.value) {
+            continue;
+        }
+        let kind = kind_name(&f.value.kind);
+        let bad = match *form {
+            "arr" => !matches!(f.value.kind, Kind::Array(_)),
+            "obj" => !matches!(f.value.kind, Kind::Object(_)),
+            "str" => !matches!(f.value.kind, Kind::Leaf("string")),
+            "bool" => !matches!(f.value.kind, Kind::Leaf("bool")),
+            "num" => !matches!(f.value.kind, Kind::Leaf("number")),
+            "map" => !matches!(f.value.kind, Kind::Object(_)),
+            "strlist" => !string_list_ok(raw, &f.value),
+            _ => false,
+        };
+        if *form == "map" {
+            if let Kind::Object(m) = &f.value.kind {
+                for sub in m {
+                    if !is_null(&sub.value) && !matches!(sub.value.kind, Kind::Leaf("string")) {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into {ty}.{}.{} of type string",
+                            kind_name(&sub.value.kind),
+                            f.key,
+                            sub.key
+                        ));
+                    }
+                }
+                continue;
+            }
+        }
+        if !bad {
+            continue;
+        }
+        if *form == "strlist" {
+            return Some(format!(
+                "{head}{detour}infra/conf: unknown format of a string list: {}",
+                &raw[f.value.start..f.value.end]
+            ));
+        }
+        if *form == "map" {
+            if let Kind::Object(m) = &f.value.kind {
+                for sub in m {
+                    if !is_null(&sub.value) && !matches!(sub.value.kind, Kind::Leaf("string")) {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into {ty}.{}.{} of type string",
+                            kind_name(&sub.value.kind),
+                            f.key,
+                            sub.key
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+        return Some(format!(
+            "{head}{detour}json: cannot unmarshal {kind} into Go struct field {ty}.{} of type {want}",
+            f.key
+        ));
+    }
+    for (arr, cols) in elems {
+        let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(arr)) else {
+            continue;
+        };
+        let Kind::Array(items) = &f.value.kind else { continue };
+        for (i, it) in items.iter().enumerate() {
+            let Kind::Object(cf) = &it.kind else { continue };
+            for (col, want) in cols.iter() {
+                let Some(c) = cf.iter().find(|c| c.key.eq_ignore_ascii_case(col)) else {
+                    continue;
+                };
+                if is_null(&c.value) {
+                    continue;
+                }
+                let ok = match *want {
+                    "uint32" | "uint16" => matches!(c.value.kind, Kind::Leaf("number")),
+                    _ => matches!(c.value.kind, Kind::Leaf("string")),
+                };
+                if !ok {
+                    return Some(format!(
+                        "{head}{detour}json: cannot unmarshal {} into Go struct field {ty}.{}.{i}.{} of type {want}",
+                        kind_name(&c.value.kind),
+                        f.key,
+                        c.key
+                    ));
+                }
+            }
+        }
+    }
+    // `vless.settings.testseed` 的元素是 `uint32`，官方案案不带 `Go struct field`。
+    if proto == "vless" {
+        if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("testseed")) {
+            if let Kind::Array(items) = &f.value.kind {
+                for (i, it) in items.iter().enumerate() {
+                    if is_null(it) {
+                        continue;
+                    }
+                    if !matches!(it.kind, Kind::Leaf("number")) {
+                        return Some(format!(
+                            "{head}{detour}json: cannot unmarshal {} into VLessInboundConfig.{}.{i} of type uint32",
+                            kind_name(&it.kind),
+                            f.key
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// `inbounds[]` 的 settings 字段级 Build 期错误（批次 322）。
 /// 官方顺序：先解析 settings（`failed to load inbound detour config for protocol X`），
 /// 再建 handler（`failed to build inbound handler for protocol X`）。
@@ -3173,12 +3596,15 @@ fn inbound_settings_fields_error(
     let head = format!("infra/conf: failed to build inbound config with tag {tag} > ");
     let detour = format!("infra/conf: failed to load inbound detour config for protocol {proto} > ");
     let handler = format!("infra/conf: failed to build inbound handler for protocol {proto} > ");
+    if let Some(msg) = settings_shape_error(raw, sf, proto, &head, &detour) {
+        return Some(msg);
+    }
     match proto {
         "vless" | "vmess" => {
             let (users_label, account) = if proto == "vless" {
-                ("VLESS users: invalid user", "Account.id")
+                ("VLESS users: invalid user", "Account")
             } else {
-                ("invalid VMess user", "VMessAccount.id")
+                ("invalid VMess user", "VMessAccount")
             };
             if let Some(d) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("decryption")) {
                 if is_null(&d.value) {
@@ -3218,8 +3644,9 @@ fn inbound_settings_fields_error(
                         }
                         if !matches!(id.value.kind, Kind::Leaf("string")) {
                             return Some(format!(
-                                "{head}{handler}infra/conf: {users_label} > json: cannot unmarshal {} into Go struct field {account} of type string",
-                                kind_name(&id.value.kind)
+                                "{head}{handler}infra/conf: {users_label} > json: cannot unmarshal {} into Go struct field {account}.{} of type string",
+                                kind_name(&id.value.kind),
+                                id.key
                             ));
                         }
                     }
@@ -3236,8 +3663,9 @@ fn inbound_settings_fields_error(
                                 && !matches!(pw.value.kind, Kind::Leaf("string"))
                             {
                                 return Some(format!(
-                                    "{head}{detour}json: cannot unmarshal {} into Go struct field TrojanServerConfig.clients.{i}.password of type string",
-                                    kind_name(&pw.value.kind)
+                                    "{head}{detour}json: cannot unmarshal {} into Go struct field TrojanServerConfig.clients.{i}.{} of type string",
+                                    kind_name(&pw.value.kind),
+                                    pw.key
                                 ));
                             }
                         }
@@ -3266,8 +3694,9 @@ fn inbound_settings_fields_error(
                 if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(key)) {
                     if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
                         return Some(format!(
-                            "{head}{detour}json: cannot unmarshal {} into Go struct field ShadowsocksServerConfig.{key} of type string",
-                            kind_name(&f.value.kind)
+                            "{head}{detour}json: cannot unmarshal {} into Go struct field ShadowsocksServerConfig.{} of type string",
+                            kind_name(&f.value.kind),
+                            f.key
                         ));
                     }
                 }
@@ -4862,6 +5291,55 @@ Config.routing.balancers.0.strategy of type conf.StrategyConfig"
             msg,
             "json: cannot unmarshal number into Go struct field \
 Config.routing.balancers.0.strategy.type of type string"
+        );
+    }
+
+    #[test]
+    fn batch356_settings_inner_keys() {
+        // `settings` 内部（含 vnext/servers/clients/accounts 元素与 fragment/noises/peers）也按官方标签规范化。
+        let mut v: serde_json::Value = serde_json::from_str(
+            r#"{"inbounds":[{"port":1080,"protocol":"socks","settings":{"AUTH":"password","ACCOUNTS":[{"USER":"a","PASS":"b"}],"PORTMAP":{"80":"1.1.1.1:80"}}}],"outbounds":[{"protocol":"wireguard","settings":{"SECRETKEY":"aGVsbG8=","PEERS":[{"PUBLICKEY":"aGVsbG8=","ENDPOINT":"1.2.3.4:51820","ALLOWEDIPS":["0.0.0.0/0"]}]}}]}"#,
+        )
+        .unwrap();
+        normalize_struct_keys(&mut v);
+        let st = &v["inbounds"][0]["settings"];
+        assert_eq!(st["auth"], "password");
+        assert_eq!(st["accounts"][0]["user"], "a");
+        assert_eq!(st["accounts"][0]["pass"], "b");
+        // `portMap` 的键是端口号（用户数据），值表也不需要递归。
+        assert_eq!(st["portMap"]["80"], "1.1.1.1:80");
+        let wg = &v["outbounds"][0]["settings"];
+        assert_eq!(wg["secretKey"], "aGVsbG8=");
+        assert_eq!(wg["peers"][0]["publicKey"], "aGVsbG8=");
+        assert_eq!(wg["peers"][0]["allowedIPs"][0], "0.0.0.0/0");
+
+        // `settings` 二次反序列化的类型错误（官方 `json.Unmarshal` 文案）。键名回显输入写法。
+        let vm = r#"{"inbounds":[{"port":1080,"protocol":"vmess","settings":{"CLIENTS":1}}]}"#;
+        let e = inbound_build_error(vm).expect("vmess clients type");
+        assert!(
+            e.ends_with("failed to load inbound detour config for protocol vmess > json: cannot unmarshal number into Go struct field VMessInboundConfig.CLIENTS of type []jsontext.Value"),
+            "{e}"
+        );
+        let dk = r#"{"inbounds":[{"port":1080,"protocol":"dokodemo-door","settings":{"ADDRESS":"1.1.1.1","PORT":80,"PORTMAP":{"80":1}}}]}"#;
+        let e = inbound_build_error(dk).expect("portMap value type");
+        assert!(
+            e.ends_with("json: cannot unmarshal number into DokodemoConfig.PORTMAP.80 of type string"),
+            "{e}"
+        );
+        let nd = r#"{"inbounds":[{"port":1080,"protocol":"dokodemo-door","settings":{"ADDRESS":"1.1.1.1","PORT":80,"NETWORK":1}}]}"#;
+        let e = inbound_build_error(nd).expect("network string list");
+        assert!(e.ends_with("infra/conf: unknown format of a string list: 1"), "{e}");
+        let tun = r#"{"inbounds":[{"protocol":"tun","settings":{"NAME":1}}]}"#;
+        let e = inbound_build_error(tun).expect("tun name type");
+        assert!(
+            e.ends_with("json: cannot unmarshal number into Go struct field TunConfig.NAME of type string"),
+            "{e}"
+        );
+        let seed = r#"{"inbounds":[{"port":1080,"protocol":"vless","settings":{"DECRYPTION":"none","TESTSEED":["a"]}}]}"#;
+        let e = inbound_build_error(seed).expect("testseed element type");
+        assert!(
+            e.ends_with("json: cannot unmarshal string into VLessInboundConfig.TESTSEED.0 of type uint32"),
+            "{e}"
         );
     }
 
