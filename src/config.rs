@@ -190,6 +190,11 @@ pub struct DnsSettings {
     /// `dns.disableCache`：整体关掉 DNS 缓存（批次 347）。
     #[serde(default, rename = "disableCache")]
     pub disable_cache: bool,
+    /// `dns.serveStale` / `dns.serveExpiredTTL`：过期记录还能继续用多久（批次 348）。
+    #[serde(default, rename = "serveStale")]
+    pub serve_stale: bool,
+    #[serde(default, rename = "serveExpiredTTL")]
+    pub serve_expired_ttl: u32,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
