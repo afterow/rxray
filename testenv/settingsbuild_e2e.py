@@ -357,6 +357,15 @@ CASES += [
      '{"dns":{"servers":[{"address":"1.1.1.1","unexpectedIPs":["!bad"]}]},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
      '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    # 批次 340：`queryStrategy` 交叉后没有可用地址族 → 启动失败。
+    ("sb-dns-qs-conflict",
+     '{"dns":{"queryStrategy":"useip4","servers":[{"address":"1.1.1.1","queryStrategy":"useip6"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
+    ("sb-dns-qs-conflict-port",
+     '{"dns":{"queryStrategy":"UseIP6","servers":[{"address":"1.1.1.1","port":5353,"queryStrategy":"use-ip4"}]},'
+     '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
+     '"outbounds":[{"tag":"d","protocol":"freedom"}]}'),
     ("sb-policy-stats-null",
      '{"policy":{"levels":{"0":{"statsUserUplink":null,"statsUserDownlink":null}}},'
      '"inbounds":[{"tag":"in","protocol":"socks","port":1080,"settings":{}}],'
