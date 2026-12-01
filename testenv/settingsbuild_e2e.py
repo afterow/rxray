@@ -726,6 +726,16 @@ CASES += [
     ("sb-rule-port-upper",
      '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}],'
      '"routing":{"RULES":[{"OUTBOUNDTAG":"direct","PORT":"x"}]}}'),
+    ("sb-settings-keys-upper",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{"AUTH":"password","ACCOUNTS":[{"USER":"a","PASS":"b"}],"UDP":true}}],'
+     '"outbounds":[{"protocol":"freedom","settings":{"NOISES":[{"TYPE":"rand","PACKET":"1-3"}]}}]}'),
+    ("sb-vmess-clients-type",
+     '{"inbounds":[{"port":1080,"protocol":"vmess","settings":{"CLIENTS":1}}],"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-dokodemo-portmap-type",
+     '{"inbounds":[{"port":1080,"protocol":"dokodemo-door","settings":{"ADDRESS":"1.1.1.1","PORT":80,"PORTMAP":{"80":1}}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-tun-name-type",
+     '{"inbounds":[{"protocol":"tun","settings":{"NAME":1}}],"outbounds":[{"protocol":"freedom"}]}'),
     ("sb-version-max",
      '{"version":{"min":"1.0","max":"9.0"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"freedom"}]}'),
