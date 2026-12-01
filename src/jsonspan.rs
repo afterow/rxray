@@ -481,6 +481,7 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
             ("queryStrategy", "string", "string"),
             ("enableParallelQuery", "bool", "bool"),
             ("useSystemHosts", "bool", "bool"),
+            ("script", "string", "string"),
         ] {
             if let Some(f) = field(dns, k).filter(|f| !is_null(f)) {
                 if !kind_matches(raw, f, expect) {
@@ -3859,6 +3860,60 @@ fn ip_rule_error(rule: &str) -> Option<String> {
 pub fn dns_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let dns = field(&root, "dns")?;
+    // 批次 351：官方 `DNSConfig.Build` 第一段就是 `dns.script` 的互斥校验（两条文案，第二条带
+    // server 下标），比 `clientIP` / `servers[]` 的地址校验更早。
+    if let Some(f) = field(dns, "script").filter(|f| !is_null(f)) {
+        let script = node_str(raw, f).unwrap_or_default();
+        if !script.is_empty() {
+            let flag = |k: &str| {
+                field(dns, k)
+                    .filter(|f| !is_null(f))
+                    .map(|f| match &f.kind {
+                        Kind::Leaf("bool") => &raw[f.start..f.end] == "true",
+                        _ => false,
+                    })
+                    .unwrap_or(false)
+            };
+            if flag("disableFallback") || flag("disableFallbackIfMatch") || flag("enableParallelQuery") {
+                return Some(
+                    "infra/conf: failed to build DNS configuration > infra/conf: DNS script cannot be \
+used with disableFallback, disableFallbackIfMatch or enableParallelQuery"
+                        .to_string(),
+                );
+            }
+            if let Some(servers) = field(dns, "servers") {
+                if let Kind::Array(items) = &servers.kind {
+                    for (i, item) in items.iter().enumerate() {
+                        let Kind::Object(fields) = &item.kind else { continue };
+                        let has_domains = fields
+                            .iter()
+                            .find(|f| f.key == "domains")
+                            .map(|f| match &f.value.kind {
+                                Kind::Array(a) => !a.is_empty(),
+                                Kind::Leaf("string") => !node_str(raw, &f.value)
+                                    .map(|v| v.is_empty())
+                                    .unwrap_or(true),
+                                _ => false,
+                            })
+                            .unwrap_or(false);
+                        let on = |k: &str| {
+                            fields
+                                .iter()
+                                .find(|f| f.key == k)
+                                .map(|f| matches!(&f.value.kind, Kind::Leaf("bool")) && &raw[f.value.start..f.value.end] == "true")
+                                .unwrap_or(false)
+                        };
+                        if has_domains || on("skipFallback") || on("finalQuery") {
+                            return Some(format!(
+                                "infra/conf: failed to build DNS configuration > infra/conf: DNS script \
+cannot be used with domains, skipFallback or finalQuery in server {i}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
     // 顶层 `clientIP`/`clientIp` 同样走 IP 校验，但错误链少一层 nameserver（批次 249）；
     // `clientIp` 这个拼写在批次 343 补上（官方 JSON 键名大小写不敏感）。
     if let Some(f) = field(dns, "clientIP").or_else(|| field(dns, "clientIp")) {
@@ -6141,3 +6196,22 @@ infra/conf: failed to build outbound handler for protocol dns > ";
         );
     }
 }
+
+    #[test]
+    fn dns_script_conflicts() {
+        // 批次 351：官方 `DNSConfig.Build` 的两条互斥文案（第二条带 server 下标）。
+        let a = r#"{"dns":{"script":"a.lua","servers":["1.1.1.1"],"disableFallbackIfMatch":true}}"#;
+        assert_eq!(
+            dns_build_error(a).unwrap(),
+            "infra/conf: failed to build DNS configuration > infra/conf: DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery"
+        );
+        let b = r#"{"dns":{"script":"a.lua","servers":[{"address":"1.1.1.1"},"2.2.2.2",{"address":"3.3.3.3","finalQuery":true}]}}"#;
+        assert_eq!(
+            dns_build_error(b).unwrap(),
+            "infra/conf: failed to build DNS configuration > infra/conf: DNS script cannot be used with domains, skipFallback or finalQuery in server 2"
+        );
+        // `script` 为空串时不做任何互斥校验。
+        let c = r#"{"dns":{"script":"","servers":["1.1.1.1"],"disableFallback":true}}"#;
+        assert!(dns_build_error(c).is_none());
+    }
+

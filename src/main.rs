@@ -3354,6 +3354,11 @@ async fn main() {
                         println!("Failed to start: {e}");
                         std::process::exit(23);
                     }
+                    if let Some(e) = dns_script_prepare_error(&cfg) {
+                        flush_pending_warnings();
+                        println!("Failed to start: {e}");
+                        std::process::exit(23);
+                    }
                     // 官方 `-test` 也会创建 `app/router`，带 `localIP` 的规则那条
                     // warning 就是建条件时打的（批次 346）。
                     let _ = route::Router::from_config(&cfg);
@@ -3408,6 +3413,11 @@ transport/internet: failed to listen on address: {addr} > {inner}"
                 println!("Failed to start: {e}");
                 std::process::exit(23);
             }
+            if let Some(e) = dns_script_prepare_error(&cfg) {
+                flush_pending_warnings();
+                println!("Failed to start: {e}");
+                std::process::exit(23);
+            }
             log_line(LogLevel::Debug, "app/log: Logger started");
             emit_inbound_debug(&cfg);
             log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
@@ -3451,6 +3461,77 @@ fn dns_servers_startup_error(cfg: &Config) -> Option<String> {
         gv6 &= r6;
     }
     apply_server_strategy((gv4, gv6), &mut servers).err()
+}
+
+/// 批次 351：`dns.script` 的启动期准备（官方 `app/dns.New` → `xlua.Compile`）。
+///
+/// 官方顺序（`common/lua/program.go` `Compile` → `filesystem.ResolveLuaFile`）：
+/// 1. `base64:` / `base64+gzip:` 前缀的内联脚本「暂时不可用」；
+/// 2. 扩展名（大小写不敏感）必须是 `.lua`；
+/// 3. 绝对路径直接用，读不到就是 `open <path>: no such file or directory`；
+/// 4. 相对路径依次在 `XRAY_LOCATION_CONFDIR`、`XRAY_LOCATION_CONFIG`、当前目录、可执行文件目录里找，
+///    都找不到就是 `file does not exist`。
+/// 官方随后还会 parse/compile（语法错、缺 `HandleDNSQuery` 都在这一步报）；rxray 没有 Lua 前端，
+/// 只做到「能解析出路径并读到内容」，脚本体不执行（见 KNOWN-DIFF）。
+fn dns_script_prepare_error(cfg: &Config) -> Option<String> {
+    let script = cfg.dns.as_ref()?.script.as_deref()?;
+    if script.is_empty() {
+        return None;
+    }
+    match lua_script_prepare(script) {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "main: failed to create server > app/dns: failed to prepare DNS script > {e}"
+        )),
+    }
+}
+
+fn lua_script_prepare(script: &str) -> Result<(), String> {
+    if script.starts_with("base64:") || script.starts_with("base64+gzip:") {
+        return Err("common/lua: currently unavailable".to_string());
+    }
+    let path = std::path::Path::new(script);
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("lua"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err("Lua file extension must be .lua".to_string());
+    }
+    let read = |p: &std::path::Path| {
+        std::fs::read(p).map(|_| ()).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("open {}: no such file or directory", p.display())
+            } else {
+                format!("open {}: {e}", p.display())
+            }
+        })
+    };
+    if path.is_absolute() {
+        return read(path);
+    }
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for key in ["XRAY_LOCATION_CONFDIR", "XRAY_LOCATION_CONFIG"] {
+        if let Some(v) = std::env::var_os(key) {
+            if !v.is_empty() {
+                dirs.push(std::path::PathBuf::from(v));
+            }
+        }
+    }
+    dirs.push(std::path::PathBuf::from("."));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        let cand = dir.join(script);
+        if cand.exists() {
+            return read(&cand);
+        }
+    }
+    Err("file does not exist".to_string())
 }
 
 /// 启动前校验 hysteria 入站的 `masquerade`（官方在 `Listen` 里做，config 期不管）。
@@ -4744,6 +4825,16 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         gv6 &= r6;
     }
     apply_server_strategy((gv4, gv6), &mut dns_servers)?;
+    // 批次 351：官方此时已经把 `dns.script` 交给 Lua 引擎作答；rxray 只做到路径解析，
+    // 脚本体不执行，这里明确告警并按 `servers` 正常解析（见 KNOWN-DIFF）。
+    if cfg
+        .dns
+        .as_ref()
+        .and_then(|d| d.script.as_deref())
+        .is_some_and(|v| !v.is_empty())
+    {
+        eprintln!("rxray: dns.script 数据面（Lua 引擎）未实现，已忽略脚本体，按 servers 解析");
+    }
     let mut dns_resolver = dns::Resolver::with_strategy(
         dns_servers,
         dns_hosts,
@@ -10739,6 +10830,41 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn dns_script_prepare_rules() {
+        // 批次 351：官方 `xlua.Compile` → `filesystem.ResolveLuaFile` 的四种失败口径。
+        let dir = std::env::temp_dir().join(format!("rxray-lua-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok.lua");
+        std::fs::write(&ok, "HandleDNSQuery = function() end\n").unwrap();
+        assert!(lua_script_prepare(ok.to_str().unwrap()).is_ok());
+        // 大写扩展名也算 .lua（`strings.EqualFold`）。
+        let upper = dir.join("ok.LUA");
+        std::fs::copy(&ok, &upper).unwrap();
+        assert!(lua_script_prepare(upper.to_str().unwrap()).is_ok());
+        assert_eq!(
+            lua_script_prepare("/tmp/whatever.txt").unwrap_err(),
+            "Lua file extension must be .lua"
+        );
+        assert_eq!(
+            lua_script_prepare("base64:AA==").unwrap_err(),
+            "common/lua: currently unavailable"
+        );
+        assert_eq!(
+            lua_script_prepare("base64+gzip:AA==").unwrap_err(),
+            "common/lua: currently unavailable"
+        );
+        assert_eq!(
+            lua_script_prepare("rxray-no-such-script.lua").unwrap_err(),
+            "file does not exist"
+        );
+        let missing = dir.join("missing.lua");
+        assert!(lua_script_prepare(missing.to_str().unwrap())
+            .unwrap_err()
+            .starts_with("open "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn go_base64_error_index_matches_go() {

@@ -670,6 +670,13 @@ CASES += [
     ("sb-dns-servers-bracket-port", dns_srv("[::1]:5353")),
     ("sb-dns-servers-obj-colon-address", dns_srv({"address": "1.1.1.1:5353", "port": 5353})),
     ("sb-dns-servers-control-char", dns_srv("1.1.1.1\u0001")),
+    # 批次 351：`dns.script` 的两条 Build 期互斥文案（第二条带 server 下标）。
+    ("sb-dns-script-disablefallback",
+     '{"dns":{"script":"x.lua","servers":["1.1.1.1"],"disableFallback":true},'
+     '"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-dns-script-server-domains",
+     '{"dns":{"script":"x.lua","servers":[{"address":"1.1.1.1"},{"address":"2.2.2.2","domains":["a.com"]}]},'
+     '"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}]}'),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
