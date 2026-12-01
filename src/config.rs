@@ -184,6 +184,9 @@ pub struct DnsSettings {
     /// `dns.enableParallelQuery`：并发查所有 server（批次 341）。
     #[serde(default, rename = "enableParallelQuery")]
     pub enable_parallel_query: bool,
+    /// `dns.clientIp`：查询上游时带上的 EDNS0 Client Subnet（批次 343）。
+    #[serde(default, rename = "clientIp")]
+    pub client_ip: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

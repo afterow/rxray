@@ -3814,8 +3814,9 @@ fn ip_rule_error(rule: &str) -> Option<String> {
 pub fn dns_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
     let dns = field(&root, "dns")?;
-    // 顶层 `clientIP` 同样走 IP 校验，但错误链少一层 nameserver（批次 249）。
-    if let Some(f) = field(dns, "clientIP") {
+    // 顶层 `clientIP`/`clientIp` 同样走 IP 校验，但错误链少一层 nameserver（批次 249）；
+    // `clientIp` 这个拼写在批次 343 补上（官方 JSON 键名大小写不敏感）。
+    if let Some(f) = field(dns, "clientIP").or_else(|| field(dns, "clientIp")) {
         if let Kind::Leaf("string") = f.kind {
             let ip = raw[f.start + 1..f.end - 1].to_string();
             if ip.parse::<std::net::IpAddr>().is_err() {
@@ -3889,7 +3890,10 @@ common/geodata: {err}"
                 }
             }
         }
-        let Some(f) = fields.iter().find(|f| f.key == "clientIP") else {
+        let Some(f) = fields
+            .iter()
+            .find(|f| f.key == "clientIP" || f.key == "clientIp")
+        else {
             continue;
         };
         let Kind::Leaf("string") = f.value.kind else {

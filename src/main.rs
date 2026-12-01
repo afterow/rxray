@@ -3416,6 +3416,15 @@ transport/internet: failed to listen on address: {addr} > {inner}"
     }
 }
 
+/// `dns.clientIp` / `servers[].clientIp` 的取值：官方只认字面 IP（配置里的
+/// `::ffff:1.2.3.4` 会被 `Address.IP()` 归一成 4 字节，这里同理走 `to_canonical`）。
+fn parse_client_ip(raw: &str) -> Option<std::net::IpAddr> {
+    raw.trim().parse::<std::net::IpAddr>().ok().map(|ip| match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    })
+}
+
 /// 启动前校验 `dns.servers[]`（官方在 `app/dns` 建 client 时才发现地址写错）。
 fn dns_servers_startup_error(cfg: &Config) -> Option<String> {
     let d = cfg.dns.as_ref()?;
@@ -3647,6 +3656,8 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
             // `timeoutMs` 是 uint64，0 或缺省都按官方默认 4000ms。
             let timeout_ms = o.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(0);
             let final_query = o.get("finalQuery").and_then(|v| v.as_bool()).unwrap_or(false);
+            // `servers[].clientIp`：`*Address`，非法 IP 在 Build 期就被 jsonspan 拦下。
+            let client_ip = o.get("clientIp").and_then(|v| v.as_str()).and_then(parse_client_ip);
             // `expectedIPs` 为空时官方退回 `expectIPs` 别名；`*` 单独摘出来当 actPrior。
             let expected_raw = dns_server_ip_list(o.get("expectedIPs"))
                 .filter(|l| !l.is_empty())
@@ -3665,6 +3676,7 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
                     s.unexpected = dns::IpMatcher::parse(&unexpected);
                     s.act_unprior = act_unprior;
                     s.strategy = strategy;
+                    s.client_ip = client_ip;
                     if timeout_ms > 0 {
                         s.timeout = std::time::Duration::from_millis(timeout_ms);
                     }
@@ -4669,9 +4681,16 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
     // scheme 就会在 `app/dns` 建 client 时失败（批次 337）。
     let mut dns_servers: Vec<dns::DnsServer> = Vec::new();
     if let Some(d) = cfg.dns.as_ref() {
+        // 顶层 `dns.clientIp` 是所有 server 的默认 ECS，`servers[].clientIp` 再覆盖。
+        let top_client_ip = d.client_ip.as_deref().and_then(parse_client_ip);
         for v in &d.servers {
             match dns_server_entry(v)? {
-                Some(server) => dns_servers.push(server),
+                Some(mut server) => {
+                    if server.client_ip.is_none() {
+                        server.client_ip = top_client_ip;
+                    }
+                    dns_servers.push(server)
+                }
                 None => {}
             }
         }
