@@ -684,6 +684,23 @@ CASES += [
     ("sb-route-attrs-empty",
      '{"routing":{"rules":[{"type":"field","outboundTag":"d","attrs":{}}]},'
      '"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom","tag":"d"}]}'),
+    # 批次 353：解码期类型表第二轮补齐（logLevel 驼峰、routing.script、targetStrategy、
+    # balancers 元素、env.vars）。
+    ("sb-log-loglevel-camel",
+     '{"log":{"logLevel":1},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-routing-script-type",
+     '{"routing":{"script":1},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-out-target-strategy-type",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"freedom","targetStrategy":1}]}'),
+    ("sb-balancer-elem-type",
+     '{"routing":{"balancers":[1]},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-env-vars-type",
+     '{"env":{"vars":{"A":1}},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
 ]
 CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
 
