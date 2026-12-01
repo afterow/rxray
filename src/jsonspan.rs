@@ -3866,6 +3866,30 @@ fn outbound_settings_shape_error(
                 ("remoteDNS", "arr", "[]string"),
             ],
         ),
+        "socks" => (
+            "SocksClientConfig",
+            &[
+                ("address", "addr", "string"),
+                ("port", "num", "uint16"),
+                ("level", "num", "uint32"),
+                ("email", "str", "string"),
+                ("user", "str", "string"),
+                ("pass", "str", "string"),
+                ("servers", "arr", "[]*conf.SocksRemoteConfig"),
+            ],
+        ),
+        "http" => (
+            "HTTPClientConfig",
+            &[
+                ("address", "addr", "string"),
+                ("port", "num", "uint16"),
+                ("level", "num", "uint32"),
+                ("email", "str", "string"),
+                ("user", "str", "string"),
+                ("pass", "str", "string"),
+                ("servers", "arr", "[]*conf.HTTPRemoteConfig"),
+            ],
+        ),
         _ => return None,
     };
     let head = format!("infra/conf: failed to build outbound config with tag {tag} > ");
@@ -3901,6 +3925,46 @@ fn outbound_settings_shape_error(
             "{head}{detour}json: cannot unmarshal {kind} into Go struct field {ty}.{} of type {want}",
             f.key
         ));
+    }
+    // 批次 358：`socks`/`http` 出站 `servers[]` 元素的字段类型（官方 `SocksRemoteConfig` / `HTTPRemoteConfig`）。
+    if proto == "socks" || proto == "http" {
+        if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("servers")) {
+            if let Kind::Array(items) = &f.value.kind {
+                for (i, it) in items.iter().enumerate() {
+                    let Kind::Object(ef) = &it.kind else { continue };
+                    // 字段顺序同官方结构体：address → port → users。
+                    if let Some(a) = ef.iter().find(|c| c.key.eq_ignore_ascii_case("address")) {
+                        if !is_null(&a.value) && !matches!(a.value.kind, Kind::Leaf("string")) {
+                            return Some(format!(
+                                "{head}{detour}infra/conf: invalid address: {} > json: cannot unmarshal {} into Go value of type string",
+                                &raw[a.value.start..a.value.end],
+                                kind_name(&a.value.kind)
+                            ));
+                        }
+                    }
+                    if let Some(pp) = ef.iter().find(|c| c.key.eq_ignore_ascii_case("port")) {
+                        if !is_null(&pp.value) && !matches!(pp.value.kind, Kind::Leaf("number")) {
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {} into Go struct field {ty}.{}.{i}.{} of type uint16",
+                                kind_name(&pp.value.kind),
+                                f.key,
+                                pp.key
+                            ));
+                        }
+                    }
+                    if let Some(u) = ef.iter().find(|c| c.key.eq_ignore_ascii_case("users")) {
+                        if !is_null(&u.value) && !matches!(u.value.kind, Kind::Array(_)) {
+                            return Some(format!(
+                                "{head}{detour}json: cannot unmarshal {} into Go struct field {ty}.{}.{i}.{} of type []jsontext.Value",
+                                kind_name(&u.value.kind),
+                                f.key,
+                                u.key
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
     // `wireguard.settings.peers[]` 的字段与 `address[]` / `reserved[]` 的元素类型。
     if proto == "wireguard" {
@@ -5447,6 +5511,43 @@ Config.routing.balancers.0.strategy of type conf.StrategyConfig"
             "json: cannot unmarshal number into Go struct field \
 Config.routing.balancers.0.strategy.type of type string"
         );
+    }
+
+    #[test]
+    fn batch358_socks_http_outbound_shapes() {
+        let a = r#"{"outbounds":[{"protocol":"socks","settings":{"SERVERS":1}}]}"#;
+        let e = outbound_settings_error(a).expect("socks servers type");
+        assert!(
+            e.ends_with("failed to load outbound detour config for protocol socks > json: cannot unmarshal number into Go struct field SocksClientConfig.SERVERS of type []*conf.SocksRemoteConfig"),
+            "{e}"
+        );
+        let b = r#"{"outbounds":[{"protocol":"socks","settings":{"address":1,"port":1080}}]}"#;
+        let e = outbound_settings_error(b).expect("socks top address type");
+        assert!(
+            e.ends_with("protocol socks > infra/conf: invalid address: 1 > json: cannot unmarshal number into Go value of type string"),
+            "{e}"
+        );
+        let c = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":"1"}]}}]}"#;
+        let e = outbound_settings_error(c).expect("socks server port type");
+        assert!(
+            e.ends_with("json: cannot unmarshal string into Go struct field SocksClientConfig.servers.0.port of type uint16"),
+            "{e}"
+        );
+        let d = r#"{"outbounds":[{"protocol":"http","settings":{"servers":1}}]}"#;
+        let e = outbound_settings_error(d).expect("http servers type");
+        assert!(
+            e.ends_with("json: cannot unmarshal number into Go struct field HTTPClientConfig.servers of type []*conf.HTTPRemoteConfig"),
+            "{e}"
+        );
+        let f = r#"{"outbounds":[{"protocol":"http","settings":{"servers":[{"address":"a.com","port":80,"users":1}]}}]}"#;
+        let e = outbound_settings_error(f).expect("http server users type");
+        assert!(
+            e.ends_with("json: cannot unmarshal number into Go struct field HTTPClientConfig.servers.0.users of type []jsontext.Value"),
+            "{e}"
+        );
+        // 合法形态放行（`servers` 只有一个成员）。
+        let ok = r#"{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"a.com","port":1080,"users":[]}]}}]}"#;
+        assert!(outbound_settings_error(ok).is_none());
     }
 
     #[test]
