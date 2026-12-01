@@ -23,6 +23,11 @@ pub struct SniffCfg {
 }
 
 impl SniffCfg {
+    /// 官方 `SniffingConfig` 里是否包含 `http`（`destOverride` 里写 http 才算）。
+    pub fn sniffs_http(&self) -> bool {
+        self.enabled && self.dest_override.iter().any(|p| p == "http")
+    }
+
     pub fn from_cfg(c: &crate::config::SniffingCfg) -> Self {
         Self {
             enabled: c.enabled,
@@ -123,6 +128,43 @@ pub fn excluded(d: &Sniffed, original_host: &str, cfg: &SniffCfg) -> bool {
 const HTTP_METHODS: [&str; 9] = [
     "GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "CONNECT", "TRACE", "PATCH",
 ];
+
+/// 官方 `http.SniffHTTP` 往 `content.Attributes` 写的那些键值（批次 352）。
+///
+/// 逐字照官方：按 `\n` 切行（`\r` 由 `TrimSpace` 去掉）、每行按第一个 `:` 切、键小写、
+/// 值 trim、没有 `:` 的行跳过；最后补 `:method` 与 `:path`（请求行恰好三段才有）。
+/// 请求行不是 HTTP 方法时返回 `None`（官方在 `beginWithHTTPMethod` 就退出，不写 attribute）。
+pub fn http_attrs(buf: &[u8]) -> Option<Vec<(String, String)>> {
+    const METHODS: [&str; 7] = ["get", "post", "head", "put", "delete", "options", "connect"];
+    let head_len = buf
+        .iter()
+        .position(|b| *b == b'\n')
+        .unwrap_or(buf.len());
+    let (head_line, rest) = buf.split_at(head_len);
+    // 官方逐字符序比对方法名，长度不够直接 `ErrNoClue`。
+    let method = std::str::from_utf8(head_line).ok()?;
+    let ok = METHODS.iter().any(|m| {
+        method.len() >= m.len() && method[..m.len()].eq_ignore_ascii_case(m)
+    });
+    if !ok {
+        return None;
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in rest.split(|b| *b == b'\n').skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let line = String::from_utf8_lossy(line);
+        let Some((k, v)) = line.split_once(':') else { continue };
+        out.push((k.to_ascii_lowercase(), v.trim().to_string()));
+    }
+    let parts: Vec<&str> = method.split(' ').collect();
+    if parts.len() == 3 {
+        out.push((":method".to_string(), parts[0].to_string()));
+        out.push((":path".to_string(), parts[1].to_string()));
+    }
+    Some(out)
+}
 
 /// 官方 `http.SniffHTTP`：请求行必须是已知方法，再取 `Host` 头（小写、去端口）。
 pub fn parse_http_host(buf: &[u8]) -> Option<String> {
@@ -561,6 +603,28 @@ pub async fn peek<C: AsyncRead + Unpin>(client: &mut C, limit: usize, wait: std:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_attrs_follow_official_layout() {
+        // 批次 352：官方 `SniffHTTP` 的 attribute 写入口径。
+        let a = http_attrs(
+            b"GET /a?b=1 HTTP/1.1\r\nHost: Example.test:8080\r\nUser-Agent:  curl/8 \r\nX-Empty:\r\n\r\nbody",
+        )
+        .unwrap();
+        assert!(a.contains(&("host".into(), "Example.test:8080".into())));
+        assert!(a.contains(&("user-agent".into(), "curl/8".into())));
+        assert!(a.contains(&("x-empty".into(), "".into())));
+        // `:method` 保持客户端原始大小写（官方这里不做 `ToUpper`，只有 HTTP 入站才大写）。
+        assert!(a.contains(&(":method".into(), "GET".into())));
+        // `:path` 含 query（官方直接取请求行第二段）。
+        assert!(a.contains(&(":path".into(), "/a?b=1".into())));
+        // 方法名不是 HTTP 方法时官方在 `beginWithHTTPMethod` 就退出，不写任何属性。
+        assert!(http_attrs(b"SSH-2.0-OpenSSH\r\n").is_none());
+        // 请求行不足三段时不补 `:method`/`:path`，但头照写。
+        let b = http_attrs(b"GET /\r\nHost: h.test\r\n\r\n").unwrap();
+        assert!(b.contains(&("host".into(), "h.test".into())));
+        assert!(!b.iter().any(|(k, _)| k == ":path"));
+    }
 
     fn tls_client_hello(sni: &str) -> Vec<u8> {
         // 只构造嗅探器需要的最小结构：record 头 + ClientHello + server_name 扩展。

@@ -153,6 +153,7 @@ where
             protocol: None,
             local_ip: local.map(|a| a.ip()),
             local_port: local.map(|a| a.port()).unwrap_or(0),
+            attrs: None,
         };
         let verdict = udp_route_with(router.as_deref(), &host, port, inbound_tag, &meta);
         if let UdpVerdict::Drop(tag) = verdict {

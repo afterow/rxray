@@ -5124,7 +5124,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             if !sn.enabled {
                 return None;
             }
-            Some((i.tag.clone().unwrap_or_else(|| i.protocol.clone()), sn))
+            // 无 tag 的入站，`run_server` 用的是常量 `in`（5232 行），嗅探配置的键必须跟它一致，
+            // 否则「不带 tag 的 socks 入站 + sniffing」永远查不到嗅探配置（批次 352 修正）。
+            Some((i.tag.clone().unwrap_or_else(|| "in".to_string()), sn))
         })
         .collect();
     let ctx = std::sync::Arc::new(Ctx {
@@ -5254,7 +5256,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         };
                         match accepted {
                             Ok((c, r)) => {
-                                ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new())
+                                ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new(), Vec::new())
                             }
                             Err(e) => {
                                 if e.kind() != io::ErrorKind::PermissionDenied {
@@ -5300,14 +5302,14 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     }
                                     if first[0] == 0x05 {
                                         if let Ok((c, r)) = socks::handshake(s, &accounts).await {
-                                            ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new());
+                                            ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new());
                                         }
-                                    } else if let Ok(Some((c, r, mode, pre))) = h.handle_stream(s).await {
+                                    } else if let Ok(Some((c, r, mode, pre, attrs))) = h.handle_stream(s).await {
                                         let reply = match mode {
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
-                                        ctx.spawn_dispatch(c, r, tag, reply, pre);
+                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs);
                                     }
                                 });
                             }
@@ -5333,12 +5335,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 tasks.push(tokio::spawn(async move {
                     loop {
                         match h.accept().await {
-                            Ok((c, r, mode, pre)) => {
+                            Ok((c, r, mode, pre, attrs)) => {
                                 let reply = match mode {
                                     httpin::Mode::Tunnel => Reply::Http200,
                                     httpin::Mode::Forward => Reply::Silent,
                                 };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre);
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs);
                             }
                             Err(e) => eprintln!("rxray: http accept error: {e}"),
                         }
@@ -5402,7 +5404,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             match maskfilter::accept_checked(&l, mask.as_ref()).await {
                                 Ok((c, _)) => {
                                     let req = socks::Request { host: addr.clone(), port, cmd: 1 };
-                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new());
+                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new());
                                 }
                                 Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),
                             }
@@ -6205,6 +6207,13 @@ async fn dispatch_stream<C>(
     if req.cmd == 1 {
         if let Some(sn) = ctx.sniffing_for(&inbound_tag).cloned() {
             let peeked = sniff::peek(&mut client, 4096, std::time::Duration::from_millis(300)).await;
+            if meta.attrs.is_none() && sn.sniffs_http() {
+                if let Some(a) = sniff::http_attrs(&peeked) {
+                    if !a.is_empty() {
+                        meta.attrs = Some(a);
+                    }
+                }
+            }
             let hit = sniff::detect(&peeked, &sn)
                 .filter(|d| !sniff::excluded(d, &req.host, &sn));
             meta.protocol = hit.as_ref().map(|d| d.protocol.as_str().to_string());
@@ -9903,6 +9912,7 @@ impl Ctx {
         inbound_tag: String,
         reply: Reply,
         prelude: Vec<u8>,
+        attrs: Vec<(String, String)>,
     ) {
         // `sendThrough: origin|srcip` 用的是这条入站连接的两端地址。
         let local = client.local_addr().ok();
@@ -9923,6 +9933,9 @@ impl Ctx {
                 source: source_ip,
                 local_ip,
                 local_port,
+                // 官方：HTTP 入站的 plain-http 在分发前就把属性塞进 `session.Content`，
+                // 嗅探看到 `len(Attributes) != 0` 就不再写（`ShouldSniffAttr = false`）。
+                attrs: if attrs.is_empty() { None } else { Some(attrs) },
                 ..Default::default()
             };
             // 官方 sniffer：socks/http/dokodemo 也是「先 Peek 首包再分发」。
@@ -9936,6 +9949,15 @@ impl Ctx {
                     let reply = Reply::Silent;
                     let peeked =
                         sniff::peek(&mut client, 4096, std::time::Duration::from_millis(300)).await;
+                    // 官方 `SniffHTTP` 在判定 Host 之前就把请求头写进属性，所以即使嗅探
+                    // 最终「没结论」这些属性也留在 content 上；有属性（HTTP 入站）则不覆盖。
+                    if meta.attrs.is_none() && sn.sniffs_http() {
+                        if let Some(a) = sniff::http_attrs(&peeked) {
+                            if !a.is_empty() {
+                                meta.attrs = Some(a);
+                            }
+                        }
+                    }
                     let hit = sniff::detect(&peeked, &sn)
                         .filter(|d| !sniff::excluded(d, &req.host, &sn));
                     meta.protocol = hit.as_ref().map(|d| d.protocol.as_str().to_string());

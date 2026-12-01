@@ -47,7 +47,9 @@ impl Handler {
         self
     }
 
-    pub async fn accept(&self) -> io::Result<(TcpStream, socks::Request, Mode, Vec<u8>)> {
+    pub async fn accept(
+        &self,
+    ) -> io::Result<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>)> {
         loop {
             let (s, peer) = self.listener.accept().await?;
             if self.filter.as_ref().is_some_and(|f| f.rejects(peer.ip())) {
@@ -65,7 +67,7 @@ impl Handler {
     pub async fn handle_stream(
         &self,
         mut s: TcpStream,
-    ) -> io::Result<Option<(TcpStream, socks::Request, Mode, Vec<u8>)>> {
+    ) -> io::Result<Option<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>)>> {
         {
             let mut head = Vec::new();
             let mut buf = [0u8; 1024];
@@ -99,7 +101,7 @@ impl Handler {
             }
             let (host, port) = split_target(&parsed.0)?;
             let req = socks::Request { host, port, cmd: 1 };
-            return Ok(Some((s, req, parsed.2, parsed.1)));
+            return Ok(Some((s, req, parsed.2, parsed.1, parsed.3)));
         }
     }
 }
@@ -127,7 +129,10 @@ async fn reject(s: &mut TcpStream, code: u16, why: &str) -> io::Result<()> {
 /// absolute URI for the forward case. For forward requests the head is rewritten
 /// into origin-form (`GET /path HTTP/1.1`) and hop-by-hop `Proxy-*` headers are
 /// dropped, which is what a real proxy sends upstream.
-fn parse(head: &[u8]) -> Option<(String, Vec<u8>, Mode)> {
+/// 官方 `proxy/http/server.go` 往 `session.Content` 写的属性（批次 352）：
+/// `:method` 大写、`:path` 取 `URL.Path`（不含 query）、其余请求头小写键。
+/// `CONNECT` 走 `handleConnect`，官方那里**不写**属性，所以这里返回空表。
+fn parse(head: &[u8]) -> Option<(String, Vec<u8>, Mode, Vec<(String, String)>)> {
     let text = String::from_utf8_lossy(head);
     let mut lines = text.split("\r\n");
     let first = lines.next()?;
@@ -135,7 +140,7 @@ fn parse(head: &[u8]) -> Option<(String, Vec<u8>, Mode)> {
     let method = parts.next()?.to_string();
     let target = parts.next()?.to_string();
     if method.eq_ignore_ascii_case("CONNECT") {
-        return Some((target, Vec::new(), Mode::Tunnel));
+        return Some((target, Vec::new(), Mode::Tunnel, Vec::new()));
     }
     let origin = match target.split_once("://") {
         Some((_, rest)) => match rest.find('/') {
@@ -145,6 +150,7 @@ fn parse(head: &[u8]) -> Option<(String, Vec<u8>, Mode)> {
         None => target.clone(),
     };
     let mut rewritten = format!("{method} {origin} HTTP/1.1\r\n");
+    let mut raw_headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         if line.is_empty() {
             break;
@@ -155,11 +161,61 @@ fn parse(head: &[u8]) -> Option<(String, Vec<u8>, Mode)> {
         {
             continue;
         }
+        if let Some((n, v)) = line.split_once(':') {
+            raw_headers.push((n.to_ascii_lowercase(), v.trim().to_string()));
+        }
         rewritten.push_str(line);
         rewritten.push_str("\r\n");
     }
     rewritten.push_str("\r\n");
-    Some((target, rewritten.into_bytes(), Mode::Forward))
+    // `RemoveHopByHopHeaders`：先删固定几个，再删 `Connection` 里点到名的。
+    const HOP: [&str; 9] = [
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "connection",
+        "keep-alive",
+    ];
+    let dropped: Vec<String> = raw_headers
+        .iter()
+        .filter(|(n, _)| n == "connection")
+        .flat_map(|(_, v)| v.split(',').map(|t| t.trim().to_ascii_lowercase()).collect::<Vec<_>>())
+        .collect();
+    let mut attrs: Vec<(String, String)> = vec![
+        (":method".to_string(), method.to_ascii_uppercase()),
+        (":path".to_string(), path_of(&target)),
+    ];
+    for (n, v) in raw_headers {
+        if HOP.contains(&n.as_str()) || dropped.iter().any(|d| *d == n) {
+            continue;
+        }
+        // 官方 `request.Header.Get(key)` 取第一条同名列。
+        if attrs.iter().any(|(k, _)| *k == n) {
+            continue;
+        }
+        attrs.push((n, v));
+    }
+    Some((target, rewritten.into_bytes(), Mode::Forward, attrs))
+}
+
+/// 官方 `request.URL.Path`：绝对形式只留路径部分，且**不含** query。
+fn path_of(target: &str) -> String {
+    let after_host = match target.split_once("://") {
+        Some((_, rest)) => rest,
+        None => target,
+    };
+    let rest = match after_host.find('/') {
+        Some(i) => &after_host[i..],
+        None => return String::new(),
+    };
+    match rest.split_once('?') {
+        Some((p, _)) => p.to_string(),
+        None => rest.to_string(),
+    }
 }
 
 fn basic_user(headers: &str) -> Option<(String, String)> {
@@ -235,15 +291,19 @@ mod tests {
 
     #[test]
     fn parses_connect_and_forward() {
-        let (t, pre, m) = parse(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n").unwrap();
+        let (t, pre, m, _) = parse(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n").unwrap();
         assert_eq!(t, "example.test:443");
         assert_eq!(m, Mode::Tunnel);
         assert!(pre.is_empty());
-        let (t, pre, m) = parse(b"GET http://example.test/a HTTP/1.1\r\nProxy-Connection: keep-alive\r\n\r\n").unwrap();
-        assert_eq!(t, "http://example.test/a");
+        let (t, pre, m, a) = parse(b"GET http://example.test/a?x=1 HTTP/1.1\r\nProxy-Connection: keep-alive\r\nConnection: X-Drop\r\nUser-Agent: ua\r\nX-Drop: 1\r\n\r\n").unwrap();
+        assert!(a.iter().any(|(k, v)| k == ":method" && v == "GET"));
+        assert!(a.iter().any(|(k, v)| k == ":path" && v == "/a"));
+        assert!(a.iter().any(|(k, v)| k == "user-agent" && v == "ua"));
+        assert!(!a.iter().any(|(k, _)| k == "proxy-connection" || k == "x-drop" || k == "connection"));
+        assert_eq!(t, "http://example.test/a?x=1");
         assert_eq!(m, Mode::Forward);
         let rewritten = String::from_utf8(pre).unwrap();
-        assert!(rewritten.starts_with("GET /a HTTP/1.1\r\n"));
+        assert!(rewritten.starts_with("GET /a?x=1 HTTP/1.1\r\n"));
         assert!(!rewritten.contains("Proxy-Connection"));
         assert_eq!(split_target("http://h.test:8080/x").unwrap(), ("h.test".into(), 8080));
         assert_eq!(split_target("h.test:1080").unwrap(), ("h.test".into(), 1080));
