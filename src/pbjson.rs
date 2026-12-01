@@ -561,6 +561,12 @@ pub fn dump_message_for_api(type_name: &str, value: &[u8]) -> Option<Value> {
     Some(v)
 }
 
+/// 某个 proto 全名是否存在于内嵌 schema（等同于官方 `proto` 注册表能否解析出该类型）。
+pub fn schema_has(type_name: &str) -> bool {
+    Schema::get().messages.contains_key(type_name)
+        || type_name == "xray.common.serial.TypedMessage"
+}
+
 /// 顶层入口：把 TypedMessage 的 (type, value) dump 成 JSON 值；无法解析时返回 None。
 pub fn dump_typed_message(type_name: &str, value: &[u8], inject: bool) -> Option<Value> {
     if !Schema::get().messages.contains_key(type_name)

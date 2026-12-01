@@ -14,6 +14,7 @@ mod jsonspan;
 mod pbjson;
 mod configfmt;
 mod confpb;
+mod pbconfig;
 mod socks;
 mod sudoku;
 mod sudoku_stream;
@@ -3305,6 +3306,39 @@ fn wrap_validate_err(e: String, label: &str) -> String {
     }
 }
 
+/// 是否走 protobuf 通路：`-format protobuf`，或任一配置文件后缀解析成 protobuf（批次 361）。
+fn pb_requested(paths: &[String]) -> bool {
+    paths.iter().any(|p| effective_config_format(p) == "protobuf")
+}
+
+/// 官方 `getConfigFormat`：`-format` 非 auto 时优先，否则看扩展名（批次 361）。
+fn effective_config_format(p: &str) -> String {
+    let f = FORMAT_FLAG_ARG.lock().unwrap().clone();
+    if !f.is_empty() && !f.eq_ignore_ascii_case("auto") {
+        return f;
+    }
+    crate::configfmt::config_format(p).to_string()
+}
+
+/// `.pb` 的 `-test` 校验：官方不经 `infra/conf.Build`，错误只有「读文件」「wire 解码」
+/// 「创建期类型 id 查不到」三类，链路各不相同。
+fn pb_test(paths: &[String]) -> Result<(), String> {
+    let label = paths.join(" ");
+    let load_err = |inner: String| format!("main: failed to load config files: [{label}] > {inner}");
+    if paths.len() > 1 {
+        return Err(load_err(crate::pbconfig::only_one_error()));
+    }
+    let p = &paths[0];
+    let bytes = std::fs::read(p).map_err(|e| load_err(crate::pbconfig::open_error(p, &e)))?;
+    match crate::pbconfig::check(&bytes) {
+        Ok(()) => Ok(()),
+        Err(crate::pbconfig::PbError::Decode) => Err(load_err(crate::pbconfig::WIRE_ERROR.to_string())),
+        Err(crate::pbconfig::PbError::Create(inner)) => {
+            Err(format!("main: failed to create server > {inner}"))
+        }
+    }
+}
+
 /// 单文件 / 多文件统一的加载入口（批次 312 起支持 `-c a.json -c b.json` 合并）。
 fn load_checked_paths(paths: &[String]) -> Result<Config, String> {
     let label = paths.join(" ");
@@ -3429,6 +3463,22 @@ async fn main() {
             // 官方行为（差分基线，批次 314 复验）：`-test`/`run` 在读配置**之前**就为每个文件打印
             // `Reading config`，所以读文件/解码/Build 失败也带着这些行。官方这条 Info 是异步日志，
             // 失败退出时偶发丢失（见 KNOWN-DIFF），差分基线按「有行」录制，这里保持预打印。
+            // 批次 361：`.pb` 配置走 protobuf 通路，官方不经 `infra/conf.Build`，
+            // 只做反序列化 + `core.New` 建 feature。官方 pb loader 也不打
+            // `Reading config`（那是 json/yaml/toml 的 serial reader 打的），
+            // 且一旦有 pb 文件就不再读其他文件，所以这一支提前返回。
+            if pb_requested(&paths) {
+                match pb_test(&paths) {
+                    Ok(()) => {
+                        println!("Configuration OK.");
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        println!("Failed to start: {e}");
+                        std::process::exit(23);
+                    }
+                }
+            }
             for p in &paths {
                 print_serial_log(p);
             }
@@ -3479,6 +3529,16 @@ async fn main() {
                     std::process::exit(23);
                 }
             };
+            // 批次 361：`.pb` 的运行期（pb → 内部 handler 的映射）尚未实现，
+            // 先做与 `-test` 相同的校验并明确报缺口，不伪造官方错误文案。
+            if pb_requested(&paths) {
+                if let Err(e) = pb_test(&paths) {
+                    println!("Failed to start: {e}");
+                    std::process::exit(23);
+                }
+                eprintln!("rxray: protobuf 配置的运行期尚未实现（当前仅支持 -test 校验）");
+                std::process::exit(1);
+            }
             for p in &paths {
                 print_serial_log(p);
             }
@@ -12281,5 +12341,205 @@ mod xhttp_dl_checks {
         let yaml_only = collect_confdir(&dir.display().to_string(), confdir_exts("yaml")).unwrap();
         assert_eq!(yaml_only.len(), 1, "`-format yaml` 应只收 b.yaml");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod pb_config_tests {
+    use crate::pbconfig::{self, PbError, NOT_FOUND, WIRE_ERROR};
+
+    // ---- 极简 wire 编码（只用于构造测试样本）----
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                return out;
+            }
+        }
+    }
+
+    fn bytes_field(num: u32, v: &[u8]) -> Vec<u8> {
+        let mut out = varint(((num as u64) << 3) | 2);
+        out.extend(varint(v.len() as u64));
+        out.extend_from_slice(v);
+        out
+    }
+
+    fn str_field(num: u32, v: &str) -> Vec<u8> {
+        bytes_field(num, v.as_bytes())
+    }
+
+    fn typed(id: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = str_field(1, id);
+        if !value.is_empty() {
+            out.extend(bytes_field(2, value));
+        }
+        out
+    }
+
+    /// `StreamConfig`：transport_settings(2) + security_type(3)
+    fn stream(transport: Option<(&str, &str)>, security: Option<&str>) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some((proto, id)) = transport {
+            let mut tc = str_field(3, proto);
+            tc.extend(bytes_field(2, &typed(id, &[])));
+            out.extend(bytes_field(2, &tc));
+        }
+        if let Some(sec) = security {
+            out.extend(str_field(3, sec));
+        }
+        out
+    }
+
+    fn handler(tag: &str, container: &str, proxy: &str, st: Option<Vec<u8>>) -> Vec<u8> {
+        let mut out = str_field(1, tag);
+        let mut c = Vec::new();
+        if let Some(st) = st {
+            // ReceiverConfig: stream_settings=3；SenderConfig: 2
+            let field = if container.ends_with("ReceiverConfig") { 3 } else { 2 };
+            c = bytes_field(field, &st);
+        }
+        out.extend(bytes_field(2, &typed(container, &c)));
+        out.extend(bytes_field(3, &typed(proxy, &[])));
+        out
+    }
+
+    fn config() -> Vec<u8> {
+        let mut cfg = bytes_field(
+            1,
+            &handler(
+                "in",
+                "xray.app.proxyman.ReceiverConfig",
+                "xray.proxy.socks.ServerConfig",
+                Some(stream(
+                    Some(("websocket", "xray.transport.internet.websocket.Config")),
+                    None,
+                )),
+            ),
+        );
+        cfg.extend(bytes_field(
+            2,
+            &handler(
+                "out",
+                "xray.app.proxyman.SenderConfig",
+                "xray.proxy.freedom.Config",
+                Some(stream(None, Some("xray.transport.internet.tls.Config"))),
+            ),
+        ));
+        for app in [
+            "xray.app.log.Config",
+            "xray.app.dispatcher.Config",
+            "xray.app.proxyman.InboundConfig",
+        ] {
+            cfg.extend(bytes_field(4, &typed(app, &[])));
+        }
+        cfg
+    }
+
+    #[test]
+    fn batch361_pb_decode_and_check() {
+        // 正常配置（含 ws 传输 + tls security_type）应通过。
+        assert!(pbconfig::check(&config()).is_ok());
+        // 空 `.pb` 等价于空 Config，官方 `Configuration OK.`。
+        assert!(pbconfig::check(&[]).is_ok());
+
+        // 入站 proxy 的 typed id 不在 registry。
+        let bad_in = bytes_field(
+            1,
+            &handler(
+                "in",
+                "xray.app.proxyman.ReceiverConfig",
+                "xray.proxy.bogus.ServerConfig",
+                None,
+            ),
+        );
+        match pbconfig::check(&bad_in) {
+            Err(PbError::Create(msg)) => assert_eq!(msg, NOT_FOUND),
+            _ => panic!("应报创建期 not found"),
+        }
+
+        // 出站传输的 settings 类型名查不到 → 出站 stream settings 链。
+        let bad_tr = bytes_field(
+            2,
+            &handler(
+                "out",
+                "xray.app.proxyman.SenderConfig",
+                "xray.proxy.freedom.Config",
+                Some(stream(
+                    Some(("websocket", "xray.transport.internet.bogus.Config")),
+                    None,
+                )),
+            ),
+        );
+        match pbconfig::check(&bad_tr) {
+            Err(PbError::Create(msg)) => assert_eq!(
+                msg,
+                format!("app/proxyman/outbound: failed to parse stream settings > {NOT_FOUND}")
+            ),
+            _ => panic!("应报出站 stream settings"),
+        }
+
+        // 入站的对应链路用的是 "stream config"（官方措辞不同）。
+        let bad_in_tr = bytes_field(
+            1,
+            &handler(
+                "in",
+                "xray.app.proxyman.ReceiverConfig",
+                "xray.proxy.socks.ServerConfig",
+                Some(stream(
+                    Some(("websocket", "xray.transport.internet.bogus.Config")),
+                    None,
+                )),
+            ),
+        );
+        match pbconfig::check(&bad_in_tr) {
+            Err(PbError::Create(msg)) => assert_eq!(
+                msg,
+                format!("app/proxyman/inbound: failed to parse stream config > {NOT_FOUND}")
+            ),
+            _ => panic!("应报入站 stream config"),
+        }
+
+        // `security_type` 参与解析；`security_settings` 的 typed 名不校验。
+        let bad_sec = bytes_field(
+            2,
+            &handler(
+                "out",
+                "xray.app.proxyman.SenderConfig",
+                "xray.proxy.freedom.Config",
+                Some(stream(None, Some("xray.transport.internet.bogus.Config"))),
+            ),
+        );
+        match pbconfig::check(&bad_sec) {
+            Err(PbError::Create(msg)) => assert_eq!(
+                msg,
+                format!("app/proxyman/outbound: failed to parse stream settings > {NOT_FOUND}")
+            ),
+            _ => panic!("应报 security_type 查不到"),
+        }
+
+        // 未知 app。
+        let mut bad_app = config();
+        bad_app.clear();
+        bad_app.extend(bytes_field(4, &typed("xray.app.bogus.Config", &[])));
+        match pbconfig::check(&bad_app) {
+            Err(PbError::Create(msg)) => assert_eq!(msg, NOT_FOUND),
+            _ => panic!("应报未知 app"),
+        }
+
+        // 截断的字节流 → wire 错。
+        let mut wire = config();
+        wire.pop();
+        wire.pop();
+        match pbconfig::check(&wire) {
+            Err(PbError::Decode) => assert_eq!(WIRE_ERROR, "proto:\u{00a0}cannot parse invalid wire-format data"),
+            _ => panic!("应报 wire 解码失败"),
+        }
     }
 }
