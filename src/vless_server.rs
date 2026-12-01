@@ -187,7 +187,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     users: &[VlessUser],
 ) -> io::Result<()> {
-    serve_with_peer(stream, users, None, None, None).await
+    serve_with_peer(stream, users, None, None, None, None).await
 }
 
 /// 带对端地址的入口：`statsUserOnline` 打开时用它登记在线 IP。
@@ -195,6 +195,7 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     stream: S,
     users: &[VlessUser],
     peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
     udp: Option<crate::trojan_server::UdpRouteCtx>,
     tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
 ) -> io::Result<()> {
@@ -203,7 +204,7 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     }
     let mut stream = stream;
     let req = read_request(&mut stream, users).await?;
-    handle_request(stream, req, peer, udp, tcp).await
+    handle_request(stream, req, peer, local, udp, tcp).await
 }
 
 /// A VLESS inbound with `settings.fallbacks`: a plain TLS client that speaks
@@ -225,7 +226,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     if fallbacks.is_empty() {
-        return serve_with_peer(stream, users, peer, udp, tcp).await;
+        return serve_with_peer(stream, users, peer, local, udp, tcp).await;
     }
     let mut tee = Tee { inner: &mut stream, log: Vec::new() };
     match read_request(&mut tee, users).await {
@@ -235,7 +236,7 @@ where
             if std::env::var_os("RXRAY_DBG").is_some() {
                 eprintln!("SDBG vless ok after {} fallback probe bytes", captured.len());
             }
-            handle_request(stream, req, peer, udp, tcp).await
+            handle_request(stream, req, peer, local, udp, tcp).await
         }
         Err(e) => {
             let captured = tee.log.clone();
@@ -433,6 +434,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     req: Request,
     peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
     udp: Option<crate::trojan_server::UdpRouteCtx>,
     tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
 ) -> io::Result<()> {
@@ -464,8 +466,8 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 source: peer.map(|p| p.ip()),
                 user: if req.email.is_empty() { None } else { Some(req.email.clone()) },
                 protocol: None,
-                local_ip: None,
-                local_port: 0,
+                local_ip: local.map(|a| a.ip()),
+                local_port: local.map(|a| a.port()).unwrap_or(0),
             };
             match crate::trojan_server::udp_route_with(Some(router.as_ref()), &host, port, tag, &udp_meta) {
                 crate::trojan_server::UdpVerdict::Drop(out) if out == "block" => {
@@ -540,8 +542,8 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             crate::stats::meter(stream, req.email.clone(), req.level),
             crate::socks::Request { host: req.target.clone(), port: req.port, cmd: 1 },
             tag,
-            (None, peer.map(|p| p.ip())),
-            0,
+            (local.map(|a| a.ip()), peer.map(|p| p.ip())),
+            local.map(|a| a.port()).unwrap_or(0),
             if req.email.is_empty() { None } else { Some(req.email.clone()) },
         )
         .await;
