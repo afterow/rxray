@@ -304,6 +304,179 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
         "metadataOnly",
         "routeOnly",
     ];
+    // 批次 355：传输层与路由规则的字段表（官方 `infra/conf` struct tag）。
+    const STREAM: &[&str] = &[
+        "address",
+        "port",
+        "method",
+        "network",
+        "security",
+        "finalmask",
+        "tlsSettings",
+        "realitySettings",
+        "rawSettings",
+        "tcpSettings",
+        "xhttpSettings",
+        "splithttpSettings",
+        "kcpSettings",
+        "grpcSettings",
+        "wsSettings",
+        "httpupgradeSettings",
+        "hysteriaSettings",
+        "masqueSettings",
+        "xdriveSettings",
+        "sockopt",
+    ];
+    const TLS: &[&str] = &[
+        "allowInsecure",
+        "certificates",
+        "serverName",
+        "alpn",
+        "enableSessionResumption",
+        "disableSystemRoot",
+        "minVersion",
+        "maxVersion",
+        "cipherSuites",
+        "fingerprint",
+        "rejectUnknownSni",
+        "curvePreferences",
+        "masterKeyLog",
+        "pinnedPeerCertSha256",
+        "verifyPeerCertByName",
+        "echServerKeys",
+        "echConfigList",
+        "echSockopt",
+        "useSystemCA",
+    ];
+    const REALITY: &[&str] = &[
+        "masterKeyLog",
+        "show",
+        "target",
+        "dest",
+        "type",
+        "xver",
+        "serverNames",
+        "privateKey",
+        "minClientVer",
+        "maxClientVer",
+        "maxTimeDiff",
+        "shortIds",
+        "mldsa65Seed",
+        "limitFallbackUpload",
+        "limitFallbackDownload",
+        "fingerprint",
+        "serverName",
+        "password",
+        "publicKey",
+        "shortId",
+        "mldsa65Verify",
+        "spiderX",
+    ];
+    // `headers` 是用户数据（header 名），不递归。
+    const WS: &[&str] = &["host", "path", "headers", "acceptProxyProtocol", "heartbeatPeriod"];
+    const GRPC: &[&str] = &[
+        "authority",
+        "serviceName",
+        "multiMode",
+        "idle_timeout",
+        "health_check_timeout",
+        "permit_without_stream",
+        "initial_windows_size",
+        "user_agent",
+    ];
+    const KCP: &[&str] = &[
+        "mtu",
+        "tti",
+        "uplinkCapacity",
+        "downlinkCapacity",
+        "cwndMultiplier",
+        "maxSendingWindow",
+        "header",
+        "seed",
+    ];
+    const TCP: &[&str] = &["header", "acceptProxyProtocol"];
+    const HTTPUPGRADE: &[&str] = &["host", "path", "headers", "acceptProxyProtocol"];
+    const XHTTP: &[&str] = &[
+        "host",
+        "path",
+        "mode",
+        "headers",
+        "xPaddingBytes",
+        "xPaddingObfsMode",
+        "xPaddingKey",
+        "xPaddingHeader",
+        "xPaddingPlacement",
+        "xPaddingMethod",
+        "uplinkHTTPMethod",
+        "sessionIDPlacement",
+        "sessionIDKey",
+        "sessionIDTable",
+        "sessionIDLength",
+        "seqPlacement",
+        "seqKey",
+        "uplinkDataPlacement",
+        "uplinkDataKey",
+        "uplinkChunkSize",
+        "noGRPCHeader",
+        "noSSEHeader",
+        "scMaxEachPostBytes",
+        "scMinPostsIntervalMs",
+        "scMaxBufferedPosts",
+        "scStreamUpServerSecs",
+        "serverMaxHeaderBytes",
+        "xmux",
+        "downloadSettings",
+        "h2Params",
+        "extra",
+    ];
+    const HYSTERIA: &[&str] = &["version", "auth", "udpIdleTimeout", "masquerade"];
+    const SOCKOPT: &[&str] = &[
+        "mark",
+        "tcpFastOpen",
+        "tproxy",
+        "acceptProxyProtocol",
+        "domainStrategy",
+        "dialerProxy",
+        "tcpKeepAliveInterval",
+        "tcpKeepAliveIdle",
+        "tcpCongestion",
+        "tcpWindowClamp",
+        "tcpMaxSeg",
+        "penetrate",
+        "tcpUserTimeout",
+        "v6only",
+        "interface",
+        "tcpMptcp",
+        "customSockopt",
+        "addressPortStrategy",
+        "happyEyeballs",
+        "trustedXForwardedFor",
+    ];
+    // 官方 `RawFieldRule`（`attrs`/`webhook.headers` 的值是用户数据，不递归）。
+    const RULE: &[&str] = &[
+        "type",
+        "ruleTag",
+        "outboundTag",
+        "balancerTag",
+        "domain",
+        "domains",
+        "ip",
+        "port",
+        "network",
+        "sourceIP",
+        "source",
+        "sourcePort",
+        "user",
+        "vlessRoute",
+        "inboundTag",
+        "protocol",
+        "attrs",
+        "localIP",
+        "localPort",
+        "process",
+        "localOS",
+        "webhook",
+    ];
 
     fn objects<'a>(v: &'a mut serde_json::Value) -> Vec<&'a mut serde_json::Value> {
         match v {
@@ -337,6 +510,14 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
     }
     // `routing.balancers[]`、`dns.servers[]` 的元素都是结构体。
     if let Some(routing) = root.get_mut("routing").and_then(as_obj) {
+        // 批次 355：`routing.rules[]` 的元素（官方 `RawFieldRule`）。
+        if let Some(rules) = routing.get_mut("rules") {
+            for item in objects(rules) {
+                if let Some(m) = as_obj(item) {
+                    canon_keys(m, RULE);
+                }
+            }
+        }
         if let Some(b) = routing.get_mut("balancers") {
             for item in objects(b) {
                 if let Some(m) = as_obj(item) {
@@ -362,6 +543,28 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
             canon_keys(m, names);
             if let Some(sn) = m.get_mut("sniffing").and_then(as_obj) {
                 canon_keys(sn, SNIFFING);
+            }
+            // 批次 355：`streamSettings` 及其传输子对象。
+            if let Some(ss) = m.get_mut("streamSettings").and_then(as_obj) {
+                canon_keys(ss, STREAM);
+                for (sub, table) in [
+                    ("tlsSettings", TLS),
+                    ("realitySettings", REALITY),
+                    ("wsSettings", WS),
+                    ("grpcSettings", GRPC),
+                    ("kcpSettings", KCP),
+                    ("tcpSettings", TCP),
+                    ("rawSettings", TCP),
+                    ("httpupgradeSettings", HTTPUPGRADE),
+                    ("xhttpSettings", XHTTP),
+                    ("splithttpSettings", XHTTP),
+                    ("sockopt", SOCKOPT),
+                    ("hysteriaSettings", HYSTERIA),
+                ] {
+                    if let Some(o) = ss.get_mut(sub).and_then(as_obj) {
+                        canon_keys(o, table);
+                    }
+                }
             }
         }
     }
@@ -652,7 +855,7 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
                     "statsOutboundUplink",
                     "statsOutboundDownlink",
                 ] {
-                    if let Some(g) = sf.iter().find(|g| g.key == k).filter(|g| !is_null(&g.value)) {
+                    if let Some(g) = sf.iter().find(|g| g.key.eq_ignore_ascii_case(k)).filter(|g| !is_null(&g.value)) {
                         if !kind_matches(raw, &g.value, "bool") {
                             out.push(type_err_raw(
                                 raw,
@@ -676,7 +879,7 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
                     match &f.value.kind {
                         Kind::Object(inner) => {
                             for (k, go) in [("destination", "string")] {
-                                if let Some(g) = inner.iter().find(|g| g.key == k).filter(|g| !is_null(&g.value)) {
+                                if let Some(g) = inner.iter().find(|g| g.key.eq_ignore_ascii_case(k)).filter(|g| !is_null(&g.value)) {
                                     if !matches!(g.value.kind, Kind::Leaf("string")) {
                                         out.push(type_err_raw(
                                             raw,
@@ -1830,7 +2033,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 unreachable!()
             };
             for (fname, gotype) in FIELDS {
-                let Some(f) = ss_fields.iter().find(|f| f.key == *fname) else {
+                let Some(f) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
                     continue;
                 };
                 if is_null(&f.value) {
@@ -1851,7 +2054,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 }
             }
             for (sub, fields) in DEEP {
-                let Some(obj) = ss_fields.iter().find(|f| f.key == *sub) else {
+                let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case(sub)) else {
                     continue;
                 };
                 if !matches!(obj.value.kind, Kind::Object(_)) {
@@ -1861,7 +2064,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     unreachable!()
                 };
                 for (fname, gotype, expect) in *fields {
-                    let Some(f) = sub_fields.iter().find(|f| f.key == *fname) else {
+                    let Some(f) = sub_fields.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
                         continue;
                     };
                     if is_null(&f.value) {
@@ -2014,7 +2217,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                             ("interleave", "uint32"),
                             ("maxConcurrentTry", "uint32"),
                         ] {
-                            let Some(hv) = ef.iter().find(|x| x.key == hf) else {
+                            let Some(hv) = ef.iter().find(|x| x.key.eq_ignore_ascii_case(hf)) else {
                                 continue;
                             };
                             if is_null(&hv.value) || kind_matches(raw, &hv.value, htype) {
@@ -2065,7 +2268,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 ("content", "string", "string"),
                                 ("statusCode", "int32", "int32"),
                             ] {
-                                let Some(f) = mf.iter().find(|f| f.key == fname) else {
+                                let Some(f) = mf.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
                                     continue;
                                 };
                                 if is_null(&f.value) {
@@ -2149,7 +2352,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                         ("oneTimeLoading", "bool", "bool"),
                                         ("buildChain", "bool", "bool"),
                                     ] {
-                                        let Some(f) = cf.iter().find(|f| f.key == fname) else {
+                                        let Some(f) = cf.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
                                             continue;
                                         };
                                         if is_null(&f.value) {
@@ -2165,7 +2368,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                         }
                                     }
                                     for fname in ["certificate", "key"] {
-                                        let Some(f) = cf.iter().find(|f| f.key == fname) else {
+                                        let Some(f) = cf.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
                                             continue;
                                         };
                                         if is_null(&f.value) {
@@ -2210,7 +2413,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
             }
             // `xmux` 是 xhttp 下的第二层对象（批次 247）。
             for key in ["xhttpSettings", "splithttpSettings", "masqueSettings"] {
-                let Some(obj) = ss_fields.iter().find(|f| f.key == key) else {
+                let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case(key)) else {
                     continue;
                 };
                 let Kind::Object(sub_fields) = &obj.value.kind else {
@@ -2242,7 +2445,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     ("hMaxReusableSecs", "conf.RangeConfig", "range"),
                     ("hKeepAlivePeriod", "int64", "int64"),
                 ] {
-                    let Some(f) = xf.iter().find(|f| f.key == fname) else {
+                    let Some(f) = xf.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
                         continue;
                     };
                     if is_null(&f.value) {
@@ -2282,7 +2485,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
             if let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case("realitySettings")) {
                 if let Kind::Object(rf) = &obj.value.kind {
                     for lf in ["limitFallbackUpload", "limitFallbackDownload"] {
-                        let Some(f) = rf.iter().find(|f| f.key == lf) else {
+                        let Some(f) = rf.iter().find(|f| f.key.eq_ignore_ascii_case(lf)) else {
                             continue;
                         };
                         if is_null(&f.value) {
@@ -2299,7 +2502,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                         }
                         let Kind::Object(sub) = &f.value.kind else { unreachable!() };
                         for name in ["afterBytes", "bytesPerSec", "burstBytesPerSec"] {
-                            let Some(x) = sub.iter().find(|x| x.key == name) else {
+                            let Some(x) = sub.iter().find(|x| x.key.eq_ignore_ascii_case(name)) else {
                                 continue;
                             };
                             if is_null(&x.value) {
@@ -2352,7 +2555,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
             {
                 if let Kind::Object(ff) = &fm.value.kind {
                     for (fname, gotype) in [("tcp", "[]conf.Mask"), ("udp", "[]conf.Mask")] {
-                        let Some(f) = ff.iter().find(|f| f.key == fname) else {
+                        let Some(f) = ff.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
                             continue;
                         };
                         if is_null(&f.value) {
@@ -2417,7 +2620,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 ("maxIdleTimeout", "int64", "int64"),
                                 ("debug", "bool", "bool"),
                             ] {
-                                let Some(v) = qp.iter().find(|x| x.key == fname) else {
+                                let Some(v) = qp.iter().find(|x| x.key.eq_ignore_ascii_case(fname)) else {
                                     continue;
                                 };
                                 if is_null(&v.value) {
@@ -2556,7 +2759,7 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
                         for sect in ["request", "response"] {
                             let Some(sec) = hf
                                 .iter()
-                                .find(|f| f.key == sect)
+                                .find(|f| f.key.eq_ignore_ascii_case(sect))
                                 .filter(|f| !is_null(&f.value))
                             else {
                                 continue;
@@ -2626,7 +2829,7 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
         }
     }
     for key in ["xhttpSettings", "splithttpSettings"] {
-    if let Some(obj) = ss_fields.iter().find(|f| f.key == key) {
+    if let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case(key)) {
         if let Kind::Object(tf) = &obj.value.kind {
             if let Some(e) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("extra")) {
                 if !is_null(&e.value) && !matches!(e.value.kind, Kind::Object(_)) {
@@ -2713,7 +2916,7 @@ infra/conf: Failed to unmarshal \"extra\". > "
                         ("seqPlacement", "seq placement"),
                         ("uplinkDataPlacement", "uplink data placement"),
                     ] {
-                        let Some(f) = ef.iter().find(|f| f.key == key) else {
+                        let Some(f) = ef.iter().find(|f| f.key.eq_ignore_ascii_case(key)) else {
                             continue;
                         };
                         let Some(v) = node_str(raw, &f.value) else {
@@ -2780,7 +2983,7 @@ infra/conf: Failed to unmarshal \"extra\". > "
                     ][..],
                 ),
             ] {
-                let Some(arr) = ff.iter().find(|f| f.key == fname) else {
+                let Some(arr) = ff.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
                     continue;
                 };
                 let Kind::Array(items) = &arr.value.kind else {
@@ -2814,7 +3017,7 @@ infra/conf: Failed to unmarshal \"extra\". > "
                     };
                     if let Kind::Object(sf) = &st.value.kind {
                         // settings 内部字段（批次 252）：各 mask 的 unmarshal 层类型错误。
-                        let sub = |k: &str| sf.iter().find(|f| f.key == k).filter(|f| !is_null(&f.value));
+                        let sub = |k: &str| sf.iter().find(|f| f.key.eq_ignore_ascii_case(k)).filter(|f| !is_null(&f.value));
                         match ty.as_str() {
                             "fragment" => {
                                 if let Some(f) = sub("lengths") {
@@ -3060,7 +3263,7 @@ fn inbound_settings_fields_error(
                 }
             }
             for key in ["method", "password"] {
-                if let Some(f) = sf.iter().find(|f| f.key == key) {
+                if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(key)) {
                     if !is_null(&f.value) && !matches!(f.value.kind, Kind::Leaf("string")) {
                         return Some(format!(
                             "{head}{detour}json: cannot unmarshal {} into Go struct field ShadowsocksServerConfig.{key} of type string",
@@ -3840,7 +4043,7 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
     let Kind::Object(sf) = &Settings.kind else {
         return None;
     };
-    let Some(node) = sf.iter().find(|f| f.key == key).map(|f| &f.value) else {
+    let Some(node) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(key)).map(|f| &f.value) else {
         return None;
     };
     if is_null(node) {
@@ -4202,7 +4405,7 @@ used with disableFallback, disableFallbackIfMatch or enableParallelQuery"
                         let on = |k: &str| {
                             fields
                                 .iter()
-                                .find(|f| f.key == k)
+                                .find(|f| f.key.eq_ignore_ascii_case(k))
                                 .map(|f| matches!(&f.value.kind, Kind::Leaf("bool")) && &raw[f.value.start..f.value.end] == "true")
                                 .unwrap_or(false)
                         };
@@ -4271,7 +4474,7 @@ common/geodata: unsupported address family"
             vec!["expectedIPs", "unexpectedIPs"]
         };
         for key in lists {
-            let Some(f) = fields.iter().find(|f| f.key == key) else {
+            let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case(key)) else {
                 continue;
             };
             let Kind::Array(items) = &f.value.kind else {
@@ -4373,7 +4576,7 @@ RouterRule.{} of type string",
             }
         }
         for port_key in ["port", "sourcePort"] {
-        let Some(f) = fields.iter().find(|f| f.key == port_key) else {
+        let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case(port_key)) else {
             continue;
         };
             let msg = match &f.value.kind {
@@ -4659,6 +4862,41 @@ Config.routing.balancers.0.strategy of type conf.StrategyConfig"
             msg,
             "json: cannot unmarshal number into Go struct field \
 Config.routing.balancers.0.strategy.type of type string"
+        );
+    }
+
+    #[test]
+    fn batch355_stream_and_rule_keys() {
+        // 传输层子对象与路由规则元素同样按官方标签规范化。
+        let mut v: serde_json::Value = serde_json::from_str(
+            r#"{"inbounds":[{"port":1080,"PROTOCOL":"vless","STREAMSETTINGS":{"NETWORK":"tcp","SECURITY":"tls","TLSSETTINGS":{"SERVERNAME":"a.com","ALLOWINSECURE":true}},"SETTINGS":{"clients":[],"decryption":"none"}}],"routing":{"RULES":[{"OUTBOUNDTAG":"direct","DOMAIN":["a.com"],"ATTRS":{"Foo":"bar"}}]}}"#,
+        )
+        .unwrap();
+        normalize_struct_keys(&mut v);
+        let ss = &v["inbounds"][0]["streamSettings"];
+        assert_eq!(ss["network"], "tcp");
+        assert_eq!(ss["security"], "tls");
+        assert_eq!(ss["tlsSettings"]["serverName"], "a.com");
+        assert_eq!(ss["tlsSettings"]["allowInsecure"], true);
+        let rule = &v["routing"]["rules"][0];
+        assert_eq!(rule["outboundTag"], "direct");
+        assert!(rule["domain"].is_array());
+        // `attrs` 的键是用户数据，保持原样。
+        assert_eq!(rule["attrs"]["Foo"], "bar");
+
+        // 大写写法在 Build 期同样被识别（端口字符串非法）。
+        let raw = r#"{"routing":{"rules":[{"OUTBOUNDTAG":"direct","PORT":"x"}]}}"#;
+        let e = rules_build_error(raw).expect("uppercase PORT must be validated");
+        assert!(e.contains("infra/conf: invalid port: x"), "{e}");
+
+        // `streamSettings.tlsSettings` 的字符串字段类型错误，路径回显输入大小写。
+        let raw2 = r#"{"inbounds":[{"port":1080,"protocol":"vless","settings":{},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"SERVERNAME":1}}}]}"#;
+        let (pos, msg) = stream_settings_error(raw2).expect("uppercase serverName must be validated");
+        assert!(msg.contains("tlsSettings.serverName of type string"), "{msg}");
+        assert_eq!(
+            recase_path(raw2, &msg),
+            "json: cannot unmarshal number into Go struct field Config.inbounds.0.streamSettings.tlsSettings.SERVERNAME of type string",
+            "{pos}"
         );
     }
 
@@ -5033,7 +5271,7 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                             ];
                             NS.iter().any(|(k, _, expect)| {
                                 sf.iter()
-                                    .find(|f| f.key == *k && !is_null(&f.value))
+                                    .find(|f| f.key.eq_ignore_ascii_case(k) && !is_null(&f.value))
                                     .is_some_and(|f| !flex_matches(raw, &f.value, expect))
                             })
                         }
@@ -5137,7 +5375,7 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                         ("statsUserOnline", "bool", "bool"),
                         ("bufferSize", "int32", "int32"),
                     ] {
-                        let Some(f) = pf.iter().find(|f| f.key == k) else {
+                        let Some(f) = pf.iter().find(|f| f.key.eq_ignore_ascii_case(k)) else {
                             continue;
                         };
                         if is_null(&f.value) || kind_matches(raw, &f.value, expect) {
@@ -5211,7 +5449,7 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                     ("connectivity", "string", "string"),
                     ("sampling", "int", "int32"),
                 ] {
-                    let Some(f) = pf.iter().find(|f| f.key == k) else {
+                    let Some(f) = pf.iter().find(|f| f.key.eq_ignore_ascii_case(k)) else {
                         continue;
                     };
                     if is_null(&f.value) || kind_matches(raw, &f.value, expect) {
@@ -5267,7 +5505,7 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                             continue;
                         };
                         for k in ["url", "file"] {
-                            let Some(f) = af.iter().find(|f| f.key == k) else {
+                            let Some(f) = af.iter().find(|f| f.key.eq_ignore_ascii_case(k)) else {
                                 continue;
                             };
                             if is_null(&f.value) || matches!(f.value.kind, Kind::Leaf("string")) {
@@ -5357,7 +5595,7 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                     continue;
                 };
                 for k in ["tag", "domain"] {
-                    let Some(f) = rf.iter().find(|f| f.key == k) else {
+                    let Some(f) = rf.iter().find(|f| f.key.eq_ignore_ascii_case(k)) else {
                         continue;
                     };
                     if is_null(&f.value) || matches!(f.value.kind, Kind::Leaf("string")) {

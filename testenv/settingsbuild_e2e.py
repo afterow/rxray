@@ -711,6 +711,21 @@ CASES += [
     ("sb-upper-policy-system",
      '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}],'
      '"POLICY":{"SYSTEM":{"STATSINBOUNDUPLINK":1}}}'),
+    # 批次 355：传输层子对象与路由规则元素的大小写
+    ("sb-ss-upper",
+     '{"inbounds":[{"port":1080,"protocol":"vless","settings":{"clients":[],"decryption":"none"},'
+     '"STREAMSETTINGS":{"NETWORK":"tcp","SECURITY":"tls","TLSSETTINGS":{"SERVERNAME":"a.com"}}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-ss-tls-name-type",
+     '{"inbounds":[{"port":1080,"protocol":"vless","settings":{"clients":[],"decryption":"none"},'
+     '"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"SERVERNAME":1}}}],'
+     '"outbounds":[{"protocol":"freedom"}]}'),
+    ("sb-rule-upper",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}],'
+     '"routing":{"RULES":[{"OUTBOUNDTAG":"direct","DOMAIN":["a.com"]}]}}'),
+    ("sb-rule-port-upper",
+     '{"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}],'
+     '"routing":{"RULES":[{"OUTBOUNDTAG":"direct","PORT":"x"}]}}'),
     ("sb-version-max",
      '{"version":{"min":"1.0","max":"9.0"},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
      '"outbounds":[{"protocol":"freedom"}]}'),
