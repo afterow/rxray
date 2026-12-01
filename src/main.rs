@@ -3454,6 +3454,37 @@ fn masq_startup_failure(cfg: &Config) -> Option<(u16, String, String)> {
 }
 
 /// `servers[].domains`：官方 `geodata.ParseDomainRules(..., Domain_Substr)`（默认子串）。
+/// `servers[].expectedIPs` / `unexpectedIPs` / `expectIPs`：`StringList`，字符串或数组。
+fn dns_server_ip_list(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    match v? {
+        serde_json::Value::String(s) => Some(vec![s.clone()]),
+        serde_json::Value::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// 摘掉 `*`（官方 `actPrior`/`actUnprior`）。
+fn split_prior(list: Vec<String>) -> (Vec<String>, bool) {
+    let mut prior = false;
+    let rest = list
+        .into_iter()
+        .filter(|s| {
+            if s == "*" {
+                prior = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (rest, prior)
+}
+
 fn dns_server_domains(v: Option<&serde_json::Value>) -> Vec<crate::route::DomainPattern> {
     let Some(v) = v else { return Vec::new() };
     let items: Vec<&str> = match v {
@@ -3511,9 +3542,25 @@ fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, Str
             };
             let port = o.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok());
             let domains = dns_server_domains(o.get("domains"));
+            let skip_fallback = o.get("skipFallback").and_then(|v| v.as_bool()).unwrap_or(false);
+            let final_query = o.get("finalQuery").and_then(|v| v.as_bool()).unwrap_or(false);
+            // `expectedIPs` 为空时官方退回 `expectIPs` 别名；`*` 单独摘出来当 actPrior。
+            let expected_raw = dns_server_ip_list(o.get("expectedIPs"))
+                .filter(|l| !l.is_empty())
+                .or_else(|| dns_server_ip_list(o.get("expectIPs")))
+                .unwrap_or_default();
+            let (expected, act_prior) = split_prior(expected_raw);
+            let unexpected_raw = dns_server_ip_list(o.get("unexpectedIPs")).unwrap_or_default();
+            let (unexpected, act_unprior) = split_prior(unexpected_raw);
             dns_server_from_address(base, port.filter(|p| *p > 0)).map(|s| {
                 s.map(|mut s| {
                     s.domains = domains;
+                    s.skip_fallback = skip_fallback;
+                    s.final_query = final_query;
+                    s.expected = dns::IpMatcher::parse(&expected);
+                    s.act_prior = act_prior;
+                    s.unexpected = dns::IpMatcher::parse(&unexpected);
+                    s.act_unprior = act_unprior;
                     s
                 })
             })
@@ -3600,7 +3647,7 @@ fn parse_dns_server(addr: &str) -> Option<dns::DnsServer> {
     }
     let has_port = addr.rfind(':').map(|i| addr[i + 1..].parse::<u16>().is_ok()).unwrap_or(false);
     let full = if has_port { addr.to_string() } else { format!("{addr}:53") };
-    full.parse().ok().map(|a| dns::DnsServer { addr: a, domains: Vec::new() })
+    full.parse().ok().map(dns::DnsServer::new)
 }
 
 struct VnextClient {
@@ -4480,7 +4527,12 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         }
     }
     let dns_hosts = parse_dns_hosts(cfg.dns.as_ref().and_then(|d| d.hosts.as_ref()));
-    let resolver = std::sync::Arc::new(dns::Resolver::with_hosts(dns_servers, dns_hosts));
+    let resolver = std::sync::Arc::new(dns::Resolver::with_options(
+        dns_servers,
+        dns_hosts,
+        cfg.dns.as_ref().is_some_and(|d| d.disable_fallback),
+        cfg.dns.as_ref().is_some_and(|d| d.disable_fallback_if_match),
+    ));
     // `sockopt.domainStrategy` 与 `happyEyeballs` 的解析必须走配置里的 DNS
     // （官方 `DialSystem` 用的就是 xray dns client，而不是系统解析器）。
     crate::sockopt::set_resolver(resolver.clone());
