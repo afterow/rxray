@@ -221,6 +221,43 @@ pub fn format_access_line_full(
     line
 }
 
+/// 官方 `AccessMessage.Detour` 允许三种分隔符（`app/dispatcher/default.go`）：
+/// `==>`（isPickRoute==1）、`->`（==2，路由规则命中）、`>>`（默认出站）。这里直接收整串。
+pub fn format_access_line_detour(
+    timestamp: &str,
+    src: &str,
+    to: &str,
+    detour: Option<&str>,
+    email: Option<&str>,
+) -> String {
+    let mut line = format!("{timestamp} from {src} accepted {to}");
+    if let Some(d) = detour {
+        if !d.is_empty() {
+            line.push_str(&format!(" [{d}]"));
+        }
+    }
+    if let Some(e) = email {
+        if !e.is_empty() {
+            line.push_str(&format!(" email: {e}"));
+        }
+    }
+    line
+}
+
+pub fn write_access_detour(
+    timestamp: &str,
+    src: &str,
+    to: &str,
+    detour: Option<&str>,
+    email: Option<&str>,
+) {
+    if !access_enabled() {
+        return;
+    }
+    let line = format_access_line_detour(timestamp, src, to, detour, email);
+    emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
+}
+
 pub fn write_access(timestamp: &str, src: &str, to: &str, in_tag: &str, out_tag: &str) {
     write_access_full(timestamp, src, to, Some((in_tag, out_tag)), None);
 }
@@ -309,6 +346,24 @@ mod tests {
         assert_eq!(go_duration(Duration::from_nanos(1_234)), "1.234µs");
         assert_eq!(go_duration(Duration::from_secs(2)), "2s");
         assert_eq!(go_duration(Duration::from_millis(1_500)), "1.5s");
+    }
+
+    #[test]
+    fn batch370_udp_access_line_format() {
+        // 官方 socks UDP：`from udp:<relay> accepted udp:<dst> [socks -> dns-out]`。
+        assert_eq!(
+            format_access_line_detour(
+                "2026/12/02 09:32:37.924409",
+                "udp:127.0.0.1:53277",
+                "udp:8.8.8.8:53",
+                Some("socks -> dns-out"),
+                None,
+            ),
+            "2026/12/02 09:32:37.924409 from udp:127.0.0.1:53277 accepted udp:8.8.8.8:53 [socks -> dns-out]"
+        );
+        // 默认出站用 `>>`。
+        assert!(format_access_line_detour("t", "udp:1.1.1.1:1", "udp:2.2.2.2:2", Some("socks >> direct"), None)
+            .ends_with("[socks >> direct]"));
     }
 
     #[test]

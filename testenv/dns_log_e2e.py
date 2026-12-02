@@ -113,6 +113,12 @@ def main():
     m = re.search(r"^UDP:127\.0\.0\.1:15371 got answer: example\.com\. -> \[127\.0\.0\.1\] (\d+(?:\.\d+)?(?:ns|µs|ms|s))$", acc, re.M)
     check("got-answer-line", m is not None, acc)
     check("got-answer-go-duration", m is not None and re.match(r"^\d+(\.\d+)?(ns|µs|ms|s)$", m.group(1)), m.group(1) if m else "")
+    check(
+        "socks-udp-access-line",
+        re.search(r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{6} from udp:127\.0\.0\.1:\d+ accepted udp:8\.8\.8\.8:53 \[socks -> dns-out\]$", acc, re.M)
+        is not None,
+        acc,
+    )
     hit = re.search(r"^UDP:127\.0\.0\.1:15371 cache HIT: example\.com\. -> \[127\.0\.0\.1\]$", acc, re.M)
     check("cache-hit-line", hit is not None, acc)
     check("dnslog-not-in-error", "cache HIT:" not in err and "got answer:" not in err, err)
