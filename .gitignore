@@ -17,3 +17,4 @@ artifacts/archive/
 artifacts/*.tar.gz
 testenv/wireguard_outbound.json
 testenv/wireguard_outbound_bad.json
+artifacts/logs/e2e-parallel/
