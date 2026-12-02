@@ -300,12 +300,28 @@ where
 
 /// Picks the first fallback whose `name` (SNI), `alpn` and `path` constraints
 /// all hold; `None` inside a constraint means "no restriction".
+/// 选中的 fallback 及官方会在 info 日志里打出的 `realPath`（只有 path 层有多项时才提取）。
+#[derive(Debug)]
+pub struct FallbackPick<'a> {
+    pub fb: &'a crate::config::Fallback,
+    pub real_path: Option<String>,
+}
+
 pub fn select_fallback<'a>(
     fallbacks: &'a [crate::config::Fallback],
     sni: Option<&str>,
     alpn: Option<&str>,
     path: Option<&str>,
 ) -> Option<&'a crate::config::Fallback> {
+    select_fallback_ex(fallbacks, sni, alpn, path).ok().map(|p| p.fb)
+}
+
+pub fn select_fallback_ex<'a>(
+    fallbacks: &'a [crate::config::Fallback],
+    sni: Option<&str>,
+    alpn: Option<&str>,
+    path: Option<&str>,
+) -> Result<FallbackPick<'a>, &'static str> {
     // 官方 `proxy/trojan/server.go::fallback`：napfb 是 name → alpn → path 三级 map。
     // name 层：先精确找，找不到时在「有多项或没有默认项」的前提下做**子串**匹配并取最长；
     // alpn 层：精确，找不到回退默认 `""`；path 层：只在「有多项或没有默认项」时才用提取的
@@ -337,7 +353,7 @@ pub fn select_fallback<'a>(
         name = String::new();
     }
     if !names.iter().any(|n| *n == name) {
-        return None;
+        return Err("failed to find the default \"name\" config");
     }
     let group1: Vec<&crate::config::Fallback> =
         fallbacks.iter().filter(|f| name_of(f) == name).collect();
@@ -348,30 +364,29 @@ pub fn select_fallback<'a>(
         alpn = String::new();
     }
     if !alpns.iter().any(|a| *a == alpn) {
-        return None;
+        return Err("failed to find the default \"alpn\" config");
     }
     let group2: Vec<&crate::config::Fallback> =
         group1.iter().copied().filter(|f| alpn_of(f) == alpn).collect();
 
     let paths = dedup(group2.iter().map(|f| path_of(f)));
     let multi = paths.len() > 1 || !paths.iter().any(|p| p.is_empty());
-    let mut want_path = if multi {
-        path.unwrap_or("").to_string()
-    } else {
-        String::new()
-    };
+    // 官方只在 path 层有多项时提取请求行里的 path，并立刻打 `realPath = <path>`。
+    let real_path = if multi { path.map(str::to_string) } else { None };
+    let mut want_path = real_path.clone().unwrap_or_default();
     if !paths.iter().any(|p| *p == want_path) {
         want_path = String::new();
     }
     if !paths.iter().any(|p| *p == want_path) {
-        return None;
+        return Err("failed to find the default \"path\" config");
     }
     // 官方 map 同一 key 后写覆盖前写，等价于取配置里最后一条。
     group2
         .iter()
         .rev()
         .find(|f| path_of(f) == want_path)
-        .copied()
+        .map(|fb| FallbackPick { fb, real_path })
+        .ok_or("failed to find the default \"path\" config")
 }
 
 fn dedup<I: Iterator<Item = String>>(it: I) -> Vec<String> {
@@ -479,6 +494,18 @@ pub fn fallback_prologue(
     }
 }
 
+/// Go `dial tcp <addr>: <op>: <errno text>` 的文本（批次 387，只覆盖常见 errno）。
+fn go_dial_err(dest: &str, e: &std::io::Error) -> String {
+    let op = match e.raw_os_error() {
+        Some(111) => "connect: connection refused",
+        Some(113) => "connect: no route to host",
+        Some(110) => "connect: connection timed out",
+        Some(101) => "connect: network is unreachable",
+        _ => return format!("dial tcp {dest}: {e}"),
+    };
+    format!("dial tcp {dest}: {op}")
+}
+
 pub async fn fallback_forward<S>(
     mut stream: S,
     fb: &crate::config::Fallback,
@@ -489,7 +516,36 @@ pub async fn fallback_forward<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut upstream = tokio::net::TcpStream::connect(fb.dest.as_str()).await?;
+    // 官方 `retry.ExponentialBackoff(5, 100)`：共 5 次尝试，每次失败后 sleep
+    // 0/100/200/300/400ms（最后一次失败后同样 sleep），累计约 1s。
+    let mut upstream = None;
+    let mut errs: Vec<String> = Vec::new();
+    for attempt in 0..5u64 {
+        match tokio::net::TcpStream::connect(fb.dest.as_str()).await {
+            Ok(s) => {
+                upstream = Some(s);
+                break;
+            }
+            Err(e) => {
+                // 官方只保留「相邻文本不同」的错误，再按 `[e1, e2]` 聚合。
+                let text = go_dial_err(fb.dest.as_str(), &e);
+                if errs.last() != Some(&text) {
+                    errs.push(text);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100 * attempt)).await;
+            }
+        }
+    }
+    let Some(mut upstream) = upstream else {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "failed to dial to {} > common/retry: [{}] > common/retry: all retry attempts failed",
+                fb.dest,
+                errs.join(", ")
+            ),
+        ));
+    };
     let prologue = fallback_prologue(fb.xver, peer, local)?;
     if !prologue.is_empty() {
         upstream.write_all(&prologue).await?;
@@ -837,6 +893,48 @@ mod tests {
             .unwrap();
         assert_eq!(&buf, b"FB-OK");
         h.await.unwrap();
+    }
+
+    #[test]
+    fn batch387_fallback_errors_and_dial_text() {
+        // 三级选择失败的错误文本（官方三段固定文案）。
+        let noname = vec![fb("10.0.0.1:1", Some("a.com"), None, None)];
+        assert_eq!(
+            select_fallback_ex(&noname, Some("b.com"), None, None).unwrap_err(),
+            "failed to find the default \"name\" config"
+        );
+        let noalpn = vec![fb("10.0.0.1:1", None, Some("h2"), None)];
+        assert_eq!(
+            select_fallback_ex(&noalpn, None, Some("http/1.1"), None).unwrap_err(),
+            "failed to find the default \"alpn\" config"
+        );
+        let nopath = vec![fb("10.0.0.1:1", None, None, Some("/a"))];
+        assert_eq!(
+            select_fallback_ex(&nopath, None, None, Some("/b")).unwrap_err(),
+            "failed to find the default \"path\" config"
+        );
+
+        // realPath 只在 path 层有多项时才有值（官方只在该分支提取请求行）。
+        let multi = vec![
+            fb("10.0.0.1:1", None, None, Some("/api")),
+            fb("10.0.0.2:2", None, None, None),
+        ];
+        assert_eq!(
+            http_path_of(b"GET /api?x=1 HTTP/1.1\r\n").as_deref(),
+            Some("/api")
+        );
+        let pick = select_fallback_ex(&multi, None, None, Some("/api")).unwrap();
+        assert_eq!(pick.real_path.as_deref(), Some("/api"));
+        assert_eq!(pick.fb.dest, "10.0.0.1:1");
+        let only = vec![fb("10.0.0.2:2", None, None, None)];
+        assert!(select_fallback_ex(&only, None, None, Some("/x")).unwrap().real_path.is_none());
+
+        // Go `dial tcp <addr>: connect: connection refused` 文本。
+        let e = std::io::Error::from_raw_os_error(111);
+        assert_eq!(
+            go_dial_err("127.0.0.1:1", &e),
+            "dial tcp 127.0.0.1:1: connect: connection refused"
+        );
     }
 
     #[test]

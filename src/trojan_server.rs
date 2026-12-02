@@ -18,6 +18,65 @@ pub struct TrojanUser {
     pub level: u32,
 }
 
+/// 官方 `proxy/trojan/server.go::fallback` 的 info 行为与错误链（批次 387）：
+/// `fallback starts > <cause>`、`realName/realAlpn/realPath`，选择失败报
+/// `failed to find the default "name"/"alpn"/"path" config`，拨号失败报
+/// `failed to dial to <dest> > common/retry: [...] > common/retry: all retry attempts failed`；
+/// 两者都会在入站层打 `app/proxyman/inbound: connection ends > proxy/trojan: <err>`。
+async fn run_fallback<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    fallbacks: &[crate::config::Fallback],
+    tls_meta: Option<(&str, Option<&str>)>,
+    first: &[u8],
+    peer: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
+    sid: u32,
+    cause: &str,
+) -> io::Result<()> {
+    let err = fallback_inner(stream, fallbacks, tls_meta, first, peer, local, sid, cause).await;
+    if let Err(e) = &err {
+        crate::session::log_info(
+            sid,
+            &format!("app/proxyman/inbound: connection ends > proxy/trojan: {e}"),
+        );
+    }
+    err
+}
+
+async fn fallback_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    fallbacks: &[crate::config::Fallback],
+    tls_meta: Option<(&str, Option<&str>)>,
+    first: &[u8],
+    peer: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
+    sid: u32,
+    cause: &str,
+) -> io::Result<()> {
+    crate::session::log_info(
+        sid,
+        &format!("proxy/trojan: fallback starts > proxy/trojan: {cause}"),
+    );
+    let path = crate::vless_server::http_path_of(first);
+    let (sni, alpn) = match tls_meta {
+        Some((n, a)) => (Some(n), a),
+        None => (None, None),
+    };
+    // 官方只在 `iConn` 是 `*tls.Conn` / `*reality.Conn` 时才打这两行。
+    if tls_meta.is_some() {
+        crate::session::log_info(sid, &format!("proxy/trojan: realName = {}", sni.unwrap_or("")));
+        crate::session::log_info(sid, &format!("proxy/trojan: realAlpn = {}", alpn.unwrap_or("")));
+    }
+    let pick = match crate::vless_server::select_fallback_ex(fallbacks, sni, alpn, path.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
+    };
+    if let Some(rp) = &pick.real_path {
+        crate::session::log_info(sid, &format!("proxy/trojan: realPath = {rp}"));
+    }
+    crate::vless_server::fallback_forward(stream, pick.fb, first, peer, local).await
+}
+
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     users: &[TrojanUser],
@@ -31,6 +90,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // TLS 层的 SNI / ALPN：官方 `fallback()` 优先按 name、再按 alpn 选 fallback（批次 381）。
     tls_meta: Option<(&str, Option<&str>)>,
 ) -> io::Result<()> {
+    let sid = crate::session::new_id();
     // 官方 `proxy/trojan/server.go:174`：先读首包，`firstLen < 58 || first[56] != '\r'`
     // 判为不是 trojan（Reason 固定 `proxy/trojan: not trojan protocol`）。
     let rejected = |reason: &str| {
@@ -72,17 +132,15 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             Err(e) => return Err(e),
         }
     }
+    crate::session::log_info(sid, &format!("proxy/trojan: firstLen = {n}"));
     if n < 58 || first[56] != b'\r' {
         rejected("proxy/trojan: not trojan protocol");
         if !fallbacks.is_empty() {
-            let path = crate::vless_server::http_path_of(&first[..n]);
-            let (sni, alpn) = match tls_meta {
-                Some((n, a)) => (Some(n), a),
-                None => (None, None),
-            };
-            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, sni, alpn, path.as_deref()) {
-                return crate::vless_server::fallback_forward(stream, fb, &first[..n], peer, local).await;
-            }
+            return run_fallback(
+                stream, fallbacks, tls_meta, &first[..n], peer, local, sid,
+                "not trojan protocol",
+            )
+            .await;
         }
         return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: not trojan protocol"));
     }
@@ -91,14 +149,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     if &crlf != b"\r\n" {
         rejected("proxy/trojan: not trojan protocol");
         if !fallbacks.is_empty() {
-            let path = crate::vless_server::http_path_of(&first[..n]);
-            let (sni, alpn) = match tls_meta {
-                Some((n, a)) => (Some(n), a),
-                None => (None, None),
-            };
-            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, sni, alpn, path.as_deref()) {
-                return crate::vless_server::fallback_forward(stream, fb, &first[..n], peer, local).await;
-            }
+            return run_fallback(
+                stream, fallbacks, tls_meta, &first[..n], peer, local, sid,
+                "not trojan protocol",
+            )
+            .await;
         }
         return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: missing CRLF after password"));
     }
@@ -112,14 +167,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         // 官方 `proxy/trojan/server.go:189`：密码无匹配 → Reason `proxy/trojan: not a valid user`。
         rejected("proxy/trojan: not a valid user");
         if !fallbacks.is_empty() {
-            let path = crate::vless_server::http_path_of(&first[..n]);
-            let (sni, alpn) = match tls_meta {
-                Some((n, a)) => (Some(n), a),
-                None => (None, None),
-            };
-            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, sni, alpn, path.as_deref()) {
-                return crate::vless_server::fallback_forward(stream, fb, &first[..n], peer, local).await;
-            }
+            return run_fallback(
+                stream, fallbacks, tls_meta, &first[..n], peer, local, sid,
+                "not a valid user",
+            )
+            .await;
         }
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "trojan: bad password"));
     };

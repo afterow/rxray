@@ -1,5 +1,6 @@
 mod blake3_kdf;
 mod logsink;
+mod session;
 mod vless_enc;
 mod cert;
 mod cmdhelp;

@@ -344,6 +344,15 @@ impl Tls13Stream {
     }
 }
 
+/// 批次 387：`Tls13Stream` 用 `io::split` 把 socket 的两个半端交给两个后台任务，
+/// 只 drop 结构体并不会关连接（客户端会一直挂着等下行的 FIN）。drop 时通知读任务退出，
+/// 写任务因 `tx` 关闭自行退出，两个半端一起释放，socket 才会被真正关闭。
+impl Drop for Tls13Stream {
+    fn drop(&mut self) {
+        self.close.notify_one();
+    }
+}
+
 impl AsyncRead for Tls13Stream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if self.pending.is_empty() {
