@@ -124,6 +124,20 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     )?;
     let (mut sr, mut sw) = tokio::io::split(stream);
 
+    // 官方 `proxy/vmess/inbound/inbound.go:265`：请求头解完立即打
+    // `received request for <network>:<host>:<port>`。
+    {
+        let net = if header.command == vmess::CMD_UDP { "udp" } else { "tcp" };
+        let dest = if header.host.contains(':') {
+            format!("[{}]:{}", header.host, header.port)
+        } else {
+            format!("{}:{}", header.host, header.port)
+        };
+        crate::session::log_info(
+            crate::session::new_id(),
+            &format!("proxy/vmess/inbound: received request for {net}:{dest}"),
+        );
+    }
     if std::env::var("RXRAY_DBG").is_ok() {
         eprintln!(
             "VDBG cmd={} host={} port={} opt={} sec={}",

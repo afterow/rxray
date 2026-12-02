@@ -236,6 +236,16 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 
     let addr = format!("{target}:{}", u16::from_be_bytes(port));
+    // 官方 `proxy/trojan/server.go:243`：`received request for <destination>`。
+    {
+        let net = if cmd[0] == 3 { "udp" } else { "tcp" };
+        let dest = if target.contains(':') {
+            format!("[{target}]:{}", u16::from_be_bytes(port))
+        } else {
+            addr.clone()
+        };
+        crate::session::log_info(sid, &format!("proxy/trojan: received request for {net}:{dest}"));
+    }
     if cmd[0] == 3 {
         // 官方 `Server.handleUDPPayload`：整条 TCP 连接按包收发，每包自带目标地址；
         // 服务端按目标各开一条 UDP socket，回包再用 PacketWriter 封帧写回。
