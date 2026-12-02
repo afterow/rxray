@@ -119,6 +119,16 @@ def main():
         is not None,
         acc,
     )
+    check(
+        "dns-client-access-line",
+        re.search(
+            r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{6} from DNS accepted udp:127\.0\.0\.1:15371 \[xray\.system\.[0-9a-f-]{36} >> direct\]$",
+            acc,
+            re.M,
+        )
+        is not None,
+        acc,
+    )
     hit = re.search(r"^UDP:127\.0\.0\.1:15371 cache HIT: example\.com\. -> \[127\.0\.0\.1\]$", acc, re.M)
     check("cache-hit-line", hit is not None, acc)
     check("dnslog-not-in-error", "cache HIT:" not in err and "got answer:" not in err, err)
