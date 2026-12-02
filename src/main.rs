@@ -5460,26 +5460,36 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 // 官方 `filter` 包的是 tcp `Listener`：socks 入站同样适用。
                 let mask = maskfilter::from_inbound(inb, true)?;
                 let ctx = ctx.clone();
+                // 官方 `ServerConfig.UdpEnabled`：没写 `settings.udp: true` 时 UDP ASSOCIATE
+                // 在握手阶段就回 0x07 并写 rejected 行（`UDP is not enabled.`）。
+                let udp_ok = inb
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.udp)
+                    .unwrap_or(false);
                 tasks.push(tokio::spawn(async move {
                     loop {
                         let accepted = match maskfilter::accept_checked(&l, mask.as_ref()).await {
                             Ok((c, _)) => {
                                 let peer = c.peer_addr().ok();
-                                match socks::handshake(c, &accounts).await {
+                                match socks::handshake_ex(c, &accounts, udp_ok).await {
                                     Ok(v) => Ok(v),
                                     Err(e) => {
-                                        if socks::is_bad_credentials(&e) {
-                                            if let Some(p) = peer {
-                                                crate::logsink::write_access_status(
-                                                    &log_timestamp(),
-                                                    &format!("tcp:{p}"),
-                                                    "rejected",
-                                                    "",
-                                                    None,
-                                                    Some("proxy/socks: invalid username or password"),
-                                                    None,
-                                                );
-                                            }
+                                        // 官方 `server.go:126`：握手失败且 source 有效 → rejected 行
+                                        // （To 为空 → `rejected` 与 Reason 之间两个空格）。
+                                        // 例外：未知 Socks 版本官方实测不写（`Handshake` 的第一层
+                                        // version switch 直接返回，未走到记录点）。
+                                        let msg = e.to_string();
+                                        if let Some(p) = peer.filter(|_| !msg.starts_with("unknown Socks version")) {
+                                            crate::logsink::write_access_status(
+                                                &log_timestamp(),
+                                                &format!("tcp:{p}"),
+                                                "rejected",
+                                                "",
+                                                None,
+                                                Some(&format!("proxy/socks: {e}")),
+                                                None,
+                                            );
                                         }
                                         Err(e)
                                     }
@@ -5489,7 +5499,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         };
                         match accepted {
                             Ok((c, r)) => {
-                                ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new(), Vec::new(), false, None)
+                                // socks 入站同样创建 AccessMessage（官方 `server.go:147`）。
+                                ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new(), Vec::new(), true, true, None)
                             }
                             Err(e) => {
                                 if e.kind() != io::ErrorKind::PermissionDenied {
@@ -5536,20 +5547,21 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     if first[0] == 0x05 {
                                         let peer = s.peer_addr().ok();
                                         match socks::handshake(s, &accounts).await {
-                                            Ok((c, r)) => ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new(), false, None),
+                                            Ok((c, r)) => ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new(), true, true, None),
                                             Err(e) => {
-                                                if socks::is_bad_credentials(&e) {
-                                                    if let Some(p) = peer {
-                                                        crate::logsink::write_access_status(
-                                                            &log_timestamp(),
-                                                            &format!("tcp:{p}"),
-                                                            "rejected",
-                                                            "",
-                                                            None,
-                                                            Some("proxy/socks: invalid username or password"),
-                                                            None,
-                                                        );
-                                                    }
+                                                let msg = e.to_string();
+                                                if let Some(p) = peer
+                                                    .filter(|_| !msg.starts_with("unknown Socks version"))
+                                                {
+                                                    crate::logsink::write_access_status(
+                                                        &log_timestamp(),
+                                                        &format!("tcp:{p}"),
+                                                        "rejected",
+                                                        "",
+                                                        None,
+                                                        Some(&format!("proxy/socks: {msg}")),
+                                                        None,
+                                                    );
                                                 }
                                             }
                                         }
@@ -5558,7 +5570,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
-                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, Some(url));
+                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, false, Some(url));
                                     }
                                 });
                             }
@@ -5589,7 +5601,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     httpin::Mode::Tunnel => Reply::Http200,
                                     httpin::Mode::Forward => Reply::Silent,
                                 };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, Some(url));
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url));
                             }
                             Err(e) => eprintln!("rxray: http accept error: {e}"),
                         }
@@ -5653,7 +5665,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             match maskfilter::accept_checked(&l, mask.as_ref()).await {
                                 Ok((c, _)) => {
                                     let req = socks::Request { host: addr.clone(), port, cmd: 1 };
-                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, None);
+                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None);
                                 }
                                 Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),
                             }
@@ -10353,8 +10365,11 @@ impl Ctx {
         reply: Reply,
         prelude: Vec<u8>,
         attrs: Vec<(String, String)>,
-        // 官方只有 dokodemo-door（以及 http/mixed 的 HTTP 部分）会创建 access 消息。
+        // 官方 dokodemo-door 与 socks（含 mixed 的 socks 部分）会创建 access 消息。
         access_dokodemo: bool,
+        // socks 的 `AccessMessage.From` 是 `inbound.Source`（`net.Destination`，带 `tcp:` 前缀）；
+        // dokodemo-door 用的是 `conn.RemoteAddr()`（不带前缀）。
+        access_from_tcp: bool,
         // http/mixed 的 HTTP 部分：官方 `AccessMessage.To = request.URL`。
         access_http: Option<String>,
     ) {
@@ -10456,17 +10471,24 @@ impl Ctx {
                 let _ = write_conn_reply(&mut client, reply).await;
             }
             let reply = Reply::Silent;
+            // 官方 `AccessMessage.To` 用嗅探/路由之前的原始 destination。
+            let orig_to = format!("{network}:{}:{}", req.host, req.port);
             let target = ctx.resolve_meta(&mut req, &inbound_tag, network, &meta).await;
             if access_dokodemo || access_http.is_some() {
                 let out_tag = access_out_tag(&target);
                 if let (Some(src), Some(tag)) = (source_addr, out_tag.as_deref()) {
                     let to = match access_http.as_deref() {
                         Some(url) => url.to_string(),
-                        None => format!("{network}:{}:{}", req.host, req.port),
+                        None => orig_to.clone(),
+                    };
+                    let from = if access_from_tcp {
+                        format!("tcp:{}", crate::logsink::fmt_addr(src.ip(), src.port()))
+                    } else {
+                        crate::logsink::fmt_addr(src.ip(), src.port())
                     };
                     crate::logsink::write_access(
                         &log_timestamp(),
-                        &crate::logsink::fmt_addr(src.ip(), src.port()),
+                        &from,
                         &to,
                         &inbound_tag,
                         tag,

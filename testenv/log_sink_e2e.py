@@ -130,7 +130,8 @@ def main():
               "started" in open(cfg["log"]["error"]).read(),
               open(cfg["log"]["error"]).read())
         check("dokodemo-reachable", http_get(doko))
-        # socks 请求：官方 socks 入站不创建 access 消息
+        # socks 请求：官方 socks 入站同样创建 access 消息（批次 384 实测，
+        # `proxy/socks/server.go:147` 在 `DispatchLink` 前挂 AccessMessage）
         s = socket.create_connection(("127.0.0.1", socks), timeout=3)
         s.sendall(b"\x05\x01\x00")
         s.recv(2)
@@ -150,7 +151,11 @@ def main():
             r"accepted tcp:127\.0\.0\.1:%d \[doko >> direct\]$" % web
         )
         check("access-line-format", any(pat.match(l) for l in acc.splitlines()), acc)
-        check("access-socks-silent", "in >> direct" not in acc, acc)
+        pat_socks = re.compile(
+            r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d{6} from tcp:127\.0\.0\.1:\d+ "
+            r"accepted tcp:127\.0\.0\.1:%d \[in >> direct\]$" % web
+        )
+        check("access-socks-line", any(pat_socks.match(l) for l in acc.splitlines()), acc)
 
         # 官方 http 入站的 To 是 request.URL：plain 是绝对 URI，CONNECT 是 authority form。
         c0 = socket.create_connection(("127.0.0.1", hport), timeout=3)

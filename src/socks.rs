@@ -24,85 +24,160 @@ pub async fn accept_auth(
 }
 
 /// SOCKS5 握手，作用在已经 accept 好的流上（`mixed` 入站先看首字节再决定走哪条）。
-/// 官方 `server.go:129` 的 rejected 行只在用户名/密码校验失败时出现，Reason 固定为
-/// `proxy/socks: invalid username or password`。
+/// 错误文本逐字对齐官方 `proxy/socks/protocol.go`（写 access 行时再补 `proxy/socks: ` 前缀）。
 pub fn is_bad_credentials(e: &std::io::Error) -> bool {
-    e.to_string() == "socks: bad credentials"
+    e.to_string() == "invalid username or password"
 }
 
-pub async fn handshake(mut s: TcpStream, auth: &[(String, String)]) -> io::Result<(TcpStream, Request)> {
+fn err(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, msg.into())
+}
+
+pub async fn handshake(s: TcpStream, auth: &[(String, String)]) -> io::Result<(TcpStream, Request)> {
+    handshake_ex(s, auth, true).await
+}
+
+/// `udp_enabled` 对应官方 `ServerConfig.UdpEnabled`：`mixed` 的 socks 部分与 `socks` 入站
+/// 各按自己的配置传；false 时 UDP ASSOCIATE 回 0x07 并报 `UDP is not enabled.`。
+pub async fn handshake_ex(
+    mut s: TcpStream,
+    auth: &[(String, String)],
+    udp_enabled: bool,
+) -> io::Result<(TcpStream, Request)> {
+    // 官方 `Handshake`：先读 2 字节（VER + CMD/NMETHODS）
     let mut hdr = [0u8; 2];
-    s.read_exact(&mut hdr).await?;
-    if hdr[0] != 5 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "socks: bad version"));
+    if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut hdr).await {
+        return Err(err(format!("insufficient header > {e}")));
+    }
+    let version = hdr[0];
+    if version == 4 {
+        // 官方 `handshake4`：auth 模式直接回 socks4 rejected；否则按 socks4 处理（rxray 未实现，
+        // 记 KNOWN-DIFF，这里只对齐 auth 模式下的文本）。
+        if !auth.is_empty() {
+            let _ = s.write_all(&[0, 91, 0, 0, 0, 0, 0, 0]).await;
+            return Err(err("socks 4 is not allowed when auth is required."));
+        }
+        return Err(err("unknown Socks version: 4"));
+    }
+    if version != 5 {
+        return Err(err(format!("unknown Socks version: {version}")));
     }
     let n = hdr[1] as usize;
     let mut methods = vec![0u8; n];
-    s.read_exact(&mut methods).await?;
-    if auth.is_empty() {
-        if !methods.contains(&0) {
-            s.write_all(&[5, 0xff]).await?;
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "socks: no acceptable auth"));
+    if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut methods).await {
+        return Err(err(format!("failed to read auth methods > {e}")));
+    }
+    // 官方 `auth5`：只接受服务端配置的那一种方法，否则回 0xFF 并报 no matching auth method。
+    let expected: u8 = if auth.is_empty() { 0 } else { 2 };
+    if !methods.contains(&expected) {
+        let _ = s.write_all(&[5, 0xff]).await;
+        return Err(err("no matching auth method"));
+    }
+    let _ = s.write_all(&[5, expected]).await;
+    if expected == 2 {
+        let mut head = [0u8; 2];
+        if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut head).await {
+            return Err(err(format!(
+                "failed to read username and password for authentication > {e}"
+            )));
         }
-        s.write_all(&[5, 0]).await?;
-    } else {
-        if !methods.contains(&2) {
-            // Tell the client we only take username/password.
-            s.write_all(&[5, 0x02]).await?;
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "socks: auth required"));
+        if head[0] != 1 {
+            let _ = s.write_all(&[1, 1]).await;
+            return Err(err("invalid username or password"));
         }
-        s.write_all(&[5, 2]).await?;
-        let mut ver = [0u8; 2];
-        s.read_exact(&mut ver).await?;
-        if ver[0] != 1 {
-            s.write_all(&[1, 1]).await?;
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "socks: bad auth version"));
+        let mut user = vec![0u8; head[1] as usize];
+        if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut user).await {
+            return Err(err(format!(
+                "failed to read username and password for authentication > {e}"
+            )));
         }
-        // RFC 1929: [VER=1][ULEN] then the user name.
-        let mut user = vec![0u8; ver[1] as usize];
-        s.read_exact(&mut user).await?;
         let mut pl = [0u8; 1];
-        s.read_exact(&mut pl).await?;
+        if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut pl).await {
+            return Err(err(format!(
+                "failed to read username and password for authentication > {e}"
+            )));
+        }
         let mut pass = vec![0u8; pl[0] as usize];
-        s.read_exact(&mut pass).await?;
+        if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut pass).await {
+            return Err(err(format!(
+                "failed to read username and password for authentication > {e}"
+            )));
+        }
         let u = String::from_utf8_lossy(&user).to_string();
         let pw = String::from_utf8_lossy(&pass).to_string();
         if !auth.iter().any(|(eu, ep)| *eu == u && *ep == pw) {
-            s.write_all(&[1, 1]).await?;
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "socks: bad credentials"));
+            let _ = s.write_all(&[1, 1]).await;
+            return Err(err("invalid username or password"));
         }
-        s.write_all(&[1, 0]).await?;
+        let _ = s.write_all(&[1, 0]).await;
     }
-    let mut req = [0u8; 4];
-    s.read_exact(&mut req).await?;
-    if req[0] != 5 || req[1] != 1 && req[1] != 3 {
-        s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "socks: only CONNECT/UDP"));
+    // 官方 `handshake5`：再读 3 字节（VER + CMD + RSV）
+    let mut req3 = [0u8; 3];
+    if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut req3).await {
+        return Err(err(format!("failed to read request > {e}")));
     }
-    let host = match req[3] {
+    let cmd = req3[1];
+    match cmd {
+        // 官方把 Tor 的 0xF0/0xF1 也当 TCP
+        1 | 0xF0 | 0xF1 => {}
+        3 => {
+            if !udp_enabled {
+                let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return Err(err("UDP is not enabled."));
+            }
+        }
+        2 => {
+            let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            return Err(err("TCP bind is not supported."));
+        }
+        other => {
+            let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            return Err(err(format!("unknown command {other}")));
+        }
+    }
+    // 地址：官方 `addrParser.ReadAddressPort`，失败统一 `failed to read address > ...`
+    let mut atyp = [0u8; 1];
+    if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut atyp).await {
+        return Err(err(format!("failed to read address > {e}")));
+    }
+    let host = match atyp[0] {
         1 => {
             let mut a = [0u8; 4];
-            s.read_exact(&mut a).await?;
+            if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut a).await {
+                return Err(err(format!("failed to read address > {e}")));
+            }
             std::net::Ipv4Addr::from(a).to_string()
         }
         3 => {
             let mut l = [0u8; 1];
-            s.read_exact(&mut l).await?;
+            if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut l).await {
+                return Err(err(format!("failed to read address > {e}")));
+            }
             let mut d = vec![0u8; l[0] as usize];
-            s.read_exact(&mut d).await?;
+            if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut d).await {
+                return Err(err(format!("failed to read address > {e}")));
+            }
             String::from_utf8_lossy(&d).to_string()
         }
         4 => {
             let mut a = [0u8; 16];
-            s.read_exact(&mut a).await?;
+            if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut a).await {
+                return Err(err(format!("failed to read address > {e}")));
+            }
             std::net::Ipv6Addr::from(a).to_string()
         }
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "socks: bad atyp")),
+        other => {
+            return Err(err(format!(
+                "failed to read address > common/protocol: unknown address type: {other}"
+            )))
+        }
     };
     let mut p = [0u8; 2];
-    s.read_exact(&mut p).await?;
+    if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut p).await {
+        return Err(err(format!("failed to read address > {e}")));
+    }
     let port = u16::from_be_bytes(p);
-    Ok((s, Request { host, port, cmd: req[1] }))
+    Ok((s, Request { host, port, cmd }))
 }
 
 pub async fn reply_ok<W: tokio::io::AsyncWrite + Unpin>(s: &mut W) -> io::Result<()> {
@@ -217,5 +292,45 @@ mod tests {
         let mut out = Vec::new();
         reply_ok(&mut out).await.unwrap();
         assert_eq!(out, [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// 批次 384：socks 握手错误文本逐字对齐官方 `proxy/socks/protocol.go`。
+    #[tokio::test]
+    async fn batch384_handshake_error_texts() {
+        use tokio::io::AsyncWriteExt as _;
+        async fn one_shot(bytes: Vec<u8>, udp: bool) -> String {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            let h = tokio::spawn(async move {
+                let (s, _) = l.accept().await.unwrap();
+                handshake_ex(s, &[], udp).await.err().map(|e| e.to_string())
+            });
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let _ = c.write_all(&bytes).await;
+            let _ = c.shutdown().await;
+            h.await.unwrap().unwrap_or_default()
+        }
+        // 半包头
+        assert_eq!(one_shot(vec![0x05], true).await, "insufficient header > unexpected EOF");
+        // 未知版本
+        assert_eq!(one_shot(vec![0x06, 0x01, 0x00], true).await, "unknown Socks version: 6");
+        // BIND
+        let mut b = vec![0x05, 0x01, 0x00, 0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0, 80];
+        assert_eq!(one_shot(std::mem::take(&mut b), true).await, "TCP bind is not supported.");
+        // 未知命令
+        let b = vec![0x05, 0x01, 0x00, 0x05, 0x09, 0x00, 0x01, 127, 0, 0, 1, 0, 80];
+        assert_eq!(one_shot(b, true).await, "unknown command 9");
+        // UDP 未启用
+        let b = vec![0x05, 0x01, 0x00, 0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1, 0, 80];
+        assert_eq!(one_shot(b, false).await, "UDP is not enabled.");
+        // 非法 ATYP
+        let b = vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x09, 127, 0, 0, 1, 0, 80];
+        assert_eq!(
+            one_shot(b, true).await,
+            "failed to read address > common/protocol: unknown address type: 9"
+        );
+        // 认证方法不匹配（客户端只给 0x02，服务端要 0x00）
+        let b = vec![0x05, 0x01, 0x02];
+        assert_eq!(one_shot(b, true).await, "no matching auth method");
     }
 }
