@@ -196,9 +196,103 @@ def main():
         check("rotated-new-written",
               os.path.exists(old) and pat.match(open(old).read().strip().splitlines()[-1]) is not None,
               open(old).read() if os.path.exists(old) else "MISSING")
+
+        hysteria_access(tmp)
     finally:
         stop(proc)
         srv.terminate()
+
+
+PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
+
+
+def hysteria_access(tmp):
+    """官方 hysteria 入站：`accepted <dst>` 无 Detour，但带 `email: <user>`。"""
+    cert = os.path.join(ROOT, "certs", "h3.crt")
+    key = os.path.join(ROOT, "certs", "h3.key")
+    hy = free_port()
+    socks = free_port()
+    echo = free_port()
+    acc = os.path.join(tmp, "hy-acc.log")
+    srv_cfg = {
+        "log": {"loglevel": "warning", "access": acc},
+        "inbounds": [{
+            "tag": "hy-in", "protocol": "hysteria", "listen": "127.0.0.1", "port": hy,
+            "settings": {"version": 2, "clients": [{"auth": "hysecret", "email": "u1"}]},
+            "streamSettings": {
+                "network": "hysteria", "security": "tls",
+                "tlsSettings": {"certificates": [{"certificateFile": cert, "keyFile": key}]},
+                "hysteriaSettings": {"version": 2, "auth": "hysecret"},
+            },
+        }],
+        "outbounds": [{"protocol": "freedom",
+                       "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+    }
+    cli_cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1",
+                      "port": socks, "settings": {"udp": False}}],
+        "outbounds": [{"tag": "hy-out", "protocol": "hysteria",
+                       "settings": {"version": 2, "address": "127.0.0.1", "port": hy},
+                       "streamSettings": {
+                           "network": "hysteria", "security": "tls",
+                           "tlsSettings": {"serverName": "localhost",
+                                           "pinnedPeerCertSha256": PIN, "alpn": ["h3"]},
+                           "hysteriaSettings": {"version": 2, "auth": "hysecret"},
+                       }}],
+    }
+    echo_srv = socket.socket()
+    echo_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    echo_srv.bind(("127.0.0.1", echo))
+    echo_srv.listen(5)
+
+    def echo_loop():
+        while True:
+            try:
+                c, _ = echo_srv.accept()
+            except OSError:
+                return
+            try:
+                d = c.recv(4096)
+                c.sendall(d)
+            finally:
+                c.close()
+
+    import threading
+    threading.Thread(target=echo_loop, daemon=True).start()
+
+    p1 = os.path.join(tmp, "hy-srv.json")
+    p2 = os.path.join(tmp, "hy-cli.json")
+    open(p1, "w").write(json.dumps(srv_cfg))
+    open(p2, "w").write(json.dumps(cli_cfg))
+    sp = start(p1)
+    cp = start(p2)
+    try:
+        got = b""
+        try:
+            s = socket.create_connection(("127.0.0.1", socks), timeout=3)
+            s.sendall(b"\x05\x01\x00")
+            s.recv(2)
+            s.sendall(b"\x05\x01\x00\x01" + bytes([127, 0, 0, 1]) + echo.to_bytes(2, "big"))
+            s.recv(10)
+            s.sendall(b"hello")
+            got = s.recv(5)
+            s.close()
+        except Exception as e:
+            print("  hysteria tunnel failed:", e)
+        time.sleep(0.5)
+        check("hysteria-echo", got == b"hello", got)
+        body = open(acc).read() if os.path.exists(acc) else ""
+        pat = re.compile(
+            r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d{6} from 127\.0\.0\.1:\d+ "
+            r"accepted tcp:127\.0\.0\.1:%d email: u1$" % echo
+        )
+        check("hysteria-access-email", any(pat.match(l) for l in body.splitlines()), body)
+        check("hysteria-access-no-detour", ">>" not in body and "[" not in body, body)
+    finally:
+        stop(cp)
+        stop(sp)
+        echo_srv.close()
 
 
 if __name__ == "__main__":

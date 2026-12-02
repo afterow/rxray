@@ -546,6 +546,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),
             local.map(|a| a.port()).unwrap_or(0),
             if req.email.is_empty() { None } else { Some(req.email.clone()) },
+            None,
         )
         .await;
         return Ok(());
