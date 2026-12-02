@@ -11,6 +11,15 @@ import json, os, socket, subprocess, sys, tempfile, time
 BIN = os.environ.get("RXRAY_BIN", "target/debug/rxray")
 P_HTTP = 19041
 P_HTTP2 = 19042
+P_HTTP_SS = 19044
+P_HTTP_TJ = 19045
+P_HTTP_VL = 19046
+P_HTTP_VM = 19047
+DEAD_SS = 19094
+DEAD_TJ = 19095
+DEAD_VL = 19096
+DEAD_VM = 19097
+UU = "27848739-7e62-4138-9fd3-098a63964b6b"
 P_SOCKS_IN = 19043
 DEAD = 19099
 LIVE = 19098
@@ -85,14 +94,30 @@ def main():
             {"tag": "http-in2", "listen": "127.0.0.1", "port": P_HTTP2, "protocol": "http"},
             {"tag": "socks-in", "listen": "127.0.0.1", "port": P_SOCKS_IN, "protocol": "socks",
              "settings": {"udp": False}},
+            {"tag": "http-ss", "listen": "127.0.0.1", "port": P_HTTP_SS, "protocol": "http"},
+            {"tag": "http-tj", "listen": "127.0.0.1", "port": P_HTTP_TJ, "protocol": "http"},
+            {"tag": "http-vl", "listen": "127.0.0.1", "port": P_HTTP_VL, "protocol": "http"},
+            {"tag": "http-vm", "listen": "127.0.0.1", "port": P_HTTP_VM, "protocol": "http"},
         ],
         "outbounds": [
             {"tag": "out-socks", "protocol": "socks",
              "settings": {"servers": [{"address": "127.0.0.1", "port": DEAD}]}},
             {"tag": "direct", "protocol": "freedom", "settings": {}},
+            {"tag": "ss", "protocol": "shadowsocks", "settings": {"servers": [
+                {"address": "127.0.0.1", "port": DEAD_SS, "method": "aes-128-gcm", "password": "p"}]}},
+            {"tag": "tj", "protocol": "trojan", "settings": {"servers": [
+                {"address": "127.0.0.1", "port": DEAD_TJ, "password": "p"}]}},
+            {"tag": "vl", "protocol": "vless", "settings": {"vnext": [
+                {"address": "127.0.0.1", "port": DEAD_VL, "users": [{"id": UU, "encryption": "none"}]}]}},
+            {"tag": "vm", "protocol": "vmess", "settings": {"vnext": [
+                {"address": "127.0.0.1", "port": DEAD_VM, "users": [{"id": UU, "security": "aes-128-gcm"}]}]}},
         ],
         "routing": {"rules": [
             {"type": "field", "inboundTag": ["http-in"], "outboundTag": "direct"},
+            {"type": "field", "inboundTag": ["http-ss"], "outboundTag": "ss"},
+            {"type": "field", "inboundTag": ["http-tj"], "outboundTag": "tj"},
+            {"type": "field", "inboundTag": ["http-vl"], "outboundTag": "vl"},
+            {"type": "field", "inboundTag": ["http-vm"], "outboundTag": "vm"},
         ]},
     }
     err = tempfile.mktemp(suffix=".log")
@@ -123,6 +148,23 @@ def main():
         # 3) 正常 freedom 不重试：连本地存活端口应 < 0.5s。
         el3, _ = http_get(P_HTTP, LIVE)
         check("freedom-fast-ok", el3 < 0.5, el3)
+
+        # 3b) shadowsocks / trojan 出站同样是 5 次退避（官方各 client.go 的
+        # `retry.ExponentialBackoff(5, 100)`），失败后由 http 入站回 503。
+        el_ss, body_ss = http_get(P_HTTP_SS, 19090)
+        check("ss-out-retry-time", 0.85 <= el_ss <= 1.8, el_ss)
+        check("ss-out-503", b"503 Service Unavailable" in body_ss, body_ss[:60])
+        el_tj, body_tj = http_get(P_HTTP_TJ, 19090)
+        check("trojan-out-retry-time", 0.85 <= el_tj <= 1.8, el_tj)
+        check("trojan-out-503", b"503 Service Unavailable" in body_tj, body_tj[:60])
+
+        # 3c) vless / vmess 出站的步长是 200ms（`ExponentialBackoff(5, 200)`，约 2.0s）。
+        el_vl, body_vl = http_get(P_HTTP_VL, 19090)
+        check("vless-out-retry-time", 1.8 <= el_vl <= 3.0, el_vl)
+        check("vless-out-503", b"503 Service Unavailable" in body_vl, body_vl[:60])
+        el_vm, body_vm = http_get(P_HTTP_VM, 19090)
+        check("vmess-out-retry-time", 1.8 <= el_vm <= 3.0, el_vm)
+        check("vmess-out-503", b"503 Service Unavailable" in body_vm, body_vm[:60])
 
         # 4) socks 入站先回 success（不等出站），出站退避结束后才关连接。
         hs, reply, closed, rest = socks_connect(P_SOCKS_IN, b"\x7f\x00\x00\x01")

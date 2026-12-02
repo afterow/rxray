@@ -154,6 +154,9 @@ def main():
                             # SS 出站构建在端口/地址校验之前先打弃用提示：官方异步 logger
                             # 在失败退出前是否 flush 不稳定，rxray 走「失败即丢弃」策略。
                             "sb-out-ss-port-zero", "sb-out-ss-address-missing",
+                            # DNS 出站 nonIPQuery 校验失败路径：官方异步 logger 偶发多/少一行，
+                            # 与上面 SS 两条同类（rc 相同、仅日志行竞态）。
+                            "sb-out-dns-nonipquery-unknown",
                             # VMess 弃用提示走异步 logger：失败路径任一侧都可能丢行，只比其余。
                             "sb-vmess-id-num", "sb-out-vmess-user-id-null",
                             "sb-out-freedom-ok") or name in WARN_EXPECT

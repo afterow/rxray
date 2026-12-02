@@ -3373,8 +3373,19 @@ fn load_checked_paths(paths: &[String]) -> Result<Config, String> {
     Ok(cfg)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // `handle` 的各出站分支把 `open_transport`（future 体积很大）包进了重试循环，
+    // 直接把 `handle` 的 future 撑大；tokio 默认 2MB 的 worker 栈会 stack overflow
+    // （批次 390 的 vless_tcp_forward 复现）。官方 Go 协程栈可增长，这里给足 16MB。
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(16 * 1024 * 1024)
+        .build()
+        .expect("failed to build tokio runtime");
+    rt.block_on(async_main());
+}
+
+async fn async_main() {
     let cmd = match parse_args_from(std::env::args().skip(1).collect()) {
         Ok(c) => c,
         Err(e) => {
@@ -4238,6 +4249,27 @@ impl ProxyOut {
     }
 }
 
+/// 一次拨号的结果（含 10s 超时）折成官方错误文本：
+/// `transport/internet/tcp: failed to dial to dest > dial tcp <dest>: connect: ...`。
+fn dial_retry_once(
+    r: Result<io::Result<TcpStream>, tokio::time::error::Elapsed>,
+    dest: &str,
+) -> io::Result<TcpStream> {
+    match r {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(io::Error::new(
+            e.kind(),
+            send_through::go_dial_err_wrapped(dest, &e),
+        )),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "transport/internet/tcp: failed to dial to dest > dial tcp {dest}: i/o timeout"
+            ),
+        )),
+    }
+}
+
 /// `direct` / freedom action: relay the socks stream straight to the target.
 async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     client: &mut C,
@@ -4276,20 +4308,27 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         match hop {
             Some(h) => {
                 eprintln!("rxray: redirecting request {addr} to {tag}");
-                let addr2 = addr.clone();
-                send_through::retry_connect(|| {
-                    let addr2 = addr2.clone();
+                let dest = addr.clone();
+                send_through::retry(|| {
+                    let dest = dest.clone();
                     async move {
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(10),
-                            dial_via_dialer_hop(h, &req.host, req.port),
+                        dial_retry_once(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                dial_via_dialer_hop(h, &req.host, req.port),
+                            )
+                            .await,
+                            &dest,
                         )
-                        .await
-                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("dialerProxy {tag}: {addr2} timed out")))?
                     }
                 })
                 .await
-                .map_err(|e| io::Error::new(e.kind(), format!("failed to open connection to {addr} > {e}")))?
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to open connection to tcp:{addr} > {e}"),
+                    )
+                })?
             }
             None => {
                 return Err(io::Error::new(
@@ -4300,40 +4339,55 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
     } else {
         match opts {
-        Some(o) => {
-            let addr2 = addr.clone();
-            send_through::retry_connect(|| {
-                let addr2 = addr2.clone();
-                async move {
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        sockopt::dial_tcp_opts(&req.host, req.port, o, via),
+            Some(o) => {
+                let dest = addr.clone();
+                send_through::retry(|| {
+                    let dest = dest.clone();
+                    async move {
+                        dial_retry_once(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                sockopt::dial_tcp_opts(&req.host, req.port, o, via),
+                            )
+                            .await,
+                            &dest,
+                        )
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to open connection to tcp:{addr} > {e}"),
                     )
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr2} timed out")))?
-                }
-            })
-            .await
-            .map_err(|e| io::Error::new(e.kind(), format!("failed to open connection to {addr} > {e}")))?
-        }
-        None => {
-            let addr2 = addr.clone();
-            send_through::retry_connect(|| {
-                let addr2 = addr2.clone();
-                async move {
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        send_through::tcp_connect(&addr2, via),
+                })?
+            }
+            None => {
+                let dest = addr.clone();
+                send_through::retry(|| {
+                    let dest = dest.clone();
+                    async move {
+                        dial_retry_once(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                send_through::tcp_connect(&dest, via),
+                            )
+                            .await,
+                            &dest,
+                        )
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to open connection to tcp:{addr} > {e}"),
                     )
-                    .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr2} timed out")))?
-                }
-            })
-            .await
-            .map_err(|e| io::Error::new(e.kind(), format!("failed to open connection to {addr} > {e}")))?
-        }
+                })?
+            }
         }
     };
+
     let mut up: Transport = Transport::Tcp(up);
     if let Some(req) = obfs {
         // 官方顺序：obfs 在最内（先写伪装头），finalmask/fragment 在它外层。
@@ -10801,18 +10855,25 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             dns_out::serve_tcp((*d).clone(), client, route, resolver.is_own_link(inbound_tag)).await
         }
         MiscOutbound::Socks { addr, user, pass } => {
-            // 官方 `proxy/socks/client.go:66`：出站拨号同样是 5 次指数退避（批次 389）。
+            // 官方 `proxy/socks/client.go:66`：5 次指数退避，外层 `failed to find an available destination`。
             let addr2 = addr.clone();
-            let mut tcp = send_through::retry_connect(|| {
+            let mut tcp = send_through::retry(|| {
                 let addr2 = addr2.clone();
                 async move {
-                    tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr2))
-                        .await
-                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("socks out: {addr2} timed out")))?
+                    dial_retry_once(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            TcpStream::connect(&addr2),
+                        )
+                        .await,
+                        &addr2,
+                    )
                 }
             })
             .await
-            .map_err(|e| io::Error::new(e.kind(), format!("failed to open connection to {addr} > {e}")))?;
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+            })?;
             tcp.set_nodelay(true).ok();
             socks_out_handshake(&mut tcp, &req, user.as_deref(), pass.as_deref()).await?;
             match reply {
@@ -10828,18 +10889,25 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             Ok(())
         }
         MiscOutbound::Http { addr, user, pass } => {
-            // 官方 `proxy/http/client.go:110`：出站拨号 5 次指数退避（批次 389）。
+            // 官方 `proxy/http/client.go:110`：5 次指数退避，外层 `failed to find an available destination`。
             let addr2 = addr.clone();
-            let mut tcp = send_through::retry_connect(|| {
+            let mut tcp = send_through::retry(|| {
                 let addr2 = addr2.clone();
                 async move {
-                    tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr2))
-                        .await
-                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("http out: {addr2} timed out")))?
+                    dial_retry_once(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            TcpStream::connect(&addr2),
+                        )
+                        .await,
+                        &addr2,
+                    )
                 }
             })
             .await
-            .map_err(|e| io::Error::new(e.kind(), format!("failed to open connection to {addr} > {e}")))?;
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+            })?;
             tcp.set_nodelay(true).ok();
             let mut head = format!(
                 "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\n",
@@ -11193,12 +11261,36 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     if let Some(security) = vmess_security {
         // VMess AEAD: request header (sealed), sealed response header, then chunked
         // unidirectional body in each direction.
-        let mut tcp = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            open_transport(server, &ss, via),
-        )
+        // 官方 `proxy/vmess/outbound/outbound.go:71`：`ExponentialBackoff(5, 200)`。
+        let dest = server.to_string();
+        let ss2 = ss.clone();
+        let mut tcp = send_through::retry_with(5, 200, || {
+            let dest = dest.clone();
+            let ss2 = ss2.clone();
+            async move {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    open_transport(&dest, &ss2, via),
+                )
+                .await
+                {
+                    Ok(Ok(t)) => Ok(t),
+                    Ok(Err(e)) if e.raw_os_error().is_some() => Err(io::Error::new(
+                        e.kind(),
+                        send_through::go_dial_err_wrapped(&dest, &e),
+                    )),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("transport/internet/tcp: failed to dial to dest > dial tcp {dest}: i/o timeout"),
+                    )),
+                }
+            }
+        })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("vmess: {server} timed out")))??;
+        .map_err(|e| {
+            io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+        })?;
         let key = crate::vmess::cmd_key(uuid);
         let option = crate::vmess::body_option(security, vmess_experiments.as_deref());
         let keys =
@@ -11282,12 +11374,26 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     if let Some((addr, method, password)) = ss_server.as_ref() {
         let (ss_host, ss_port) = split_host_port(addr)?;
-        let mut tcp = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            sockopt::dial_tcp(ss_host, ss_port, &StreamSettings::default(), via),
-        )
+        // 官方 `proxy/shadowsocks/client.go:64`：出站拨号 5 次指数退避（批次 390）。
+        let dest = addr.clone();
+        let mut tcp = send_through::retry(|| {
+            let dest = dest.clone();
+            let host = ss_host.to_string();
+            async move {
+                dial_retry_once(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        sockopt::dial_tcp(&host, ss_port, &StreamSettings::default(), via),
+                    )
+                    .await,
+                    &dest,
+                )
+            }
+        })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("ss: {addr} timed out")))??;
+        .map_err(|e| {
+            io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+        })?;
         tcp.set_nodelay(true).ok();
         let mut stream: SsStream<TcpStream> = match method {
             SsMethod::Legacy(m) => SsStream::Legacy(shadowsocks::client(tcp, *m, password).await?),
@@ -11339,7 +11445,49 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         down?;
         return Ok(());
     }
-    let mut stream = open_transport(server, &ss, via).await?;
+    // 官方 `proxy/trojan/client.go:62`（5×100）与 `proxy/vless/outbound/outbound.go:190`
+    // （5×200）都在出站拨号处套退避；vless/vmess 的步长是 200ms（批次 390）。
+    let mut stream = if trojan_password.is_some() {
+        let dest = server.to_string();
+        let ss2 = ss.clone();
+        send_through::retry(|| {
+            let dest = dest.clone();
+            let ss2 = ss2.clone();
+            async move {
+                open_transport(&dest, &ss2, via).await.map_err(|e| {
+                    if e.raw_os_error().is_some() {
+                        io::Error::new(e.kind(), send_through::go_dial_err_wrapped(&dest, &e))
+                    } else {
+                        e
+                    }
+                })
+            }
+        })
+        .await
+        .map_err(|e| {
+            io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+        })?
+    } else {
+        let dest = server.to_string();
+        let ss2 = ss.clone();
+        send_through::retry_with(5, 200, || {
+            let dest = dest.clone();
+            let ss2 = ss2.clone();
+            async move {
+                open_transport(&dest, &ss2, via).await.map_err(|e| {
+                    if e.raw_os_error().is_some() {
+                        io::Error::new(e.kind(), send_through::go_dial_err_wrapped(&dest, &e))
+                    } else {
+                        e
+                    }
+                })
+            }
+        })
+        .await
+        .map_err(|e| {
+            io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+        })?
+    };
     if let Some(spec) = enc.as_ref() {
         let inst = enc_client_for(spec)?;
         let conn = {

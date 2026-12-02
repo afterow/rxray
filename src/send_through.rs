@@ -134,14 +134,57 @@ pub async fn tcp_connect_timeout(
 /// 官方各出站 `client` 的 `retry.ExponentialBackoff(5, 100)`：共 5 次尝试，
 /// 每次失败后 sleep 0/100/200/300/400ms（最后一次失败后同样 sleep，累计约 1s）。
 /// 失败时把「相邻文本不同」的错误聚合成官方 `common/retry: [..] > common/retry: all retry attempts failed`。
-pub async fn retry_connect<F, Fut>(mut attempt_fn: F) -> std::io::Result<tokio::net::TcpStream>
+pub async fn retry_connect<F, Fut>(attempt_fn: F) -> std::io::Result<tokio::net::TcpStream>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
 {
+    retry(attempt_fn).await
+}
+
+/// Go `net.OpError` 文本：`dial tcp <addr>: connect: <原因>`（官方错误链的尾巴）。
+pub fn go_dial_err(dest: &str, e: &std::io::Error) -> String {
+    let op = match e.raw_os_error() {
+        Some(111) => "connect: connection refused",
+        Some(113) => "connect: no route to host",
+        Some(110) => "connect: connection timed out",
+        Some(101) => "connect: network is unreachable",
+        _ => return format!("dial tcp {dest}: {e}"),
+    };
+    format!("dial tcp {dest}: {op}")
+}
+
+/// 官方出站拨号错误的完整内层文本：`transport/internet/tcp: failed to dial to dest > dial tcp ...`
+/// （`transport/internet/tcp/dialer.go` 的包装，出站层见 `proxy/*/client.go`）。
+pub fn go_dial_err_wrapped(dest: &str, e: &std::io::Error) -> String {
+    format!("transport/internet/tcp: failed to dial to dest > {}", go_dial_err(dest, e))
+}
+
+/// 官方 `retry.ExponentialBackoff(5, 100)` 的通用版：最多 5 次，失败后 sleep
+/// 0/100/200/300/400ms（最后一次失败后也 sleep），相邻相同错误只保留一条。
+/// 失败文本与 `common/retry` 一致：`common/retry: [<e1>, <e2>] > common/retry: all retry attempts failed`。
+pub async fn retry<T, F, Fut>(attempt_fn: F) -> std::io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    retry_with(5, 100, attempt_fn).await
+}
+
+/// 同上，但可指定尝试次数与退避步长：官方 vless/vmess 出站用 `ExponentialBackoff(5, 200)`，
+/// 其余出站用 `(5, 100)`（批次 390）。
+pub async fn retry_with<T, F, Fut>(
+    attempts: usize,
+    delay_ms: u64,
+    mut attempt_fn: F,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
     let mut errs: Vec<String> = Vec::new();
     let mut last: Option<std::io::Error> = None;
-    for attempt in 0..5u64 {
+    for attempt in 0..attempts as u64 {
         match attempt_fn().await {
             Ok(s) => return Ok(s),
             Err(e) => {
@@ -150,7 +193,7 @@ where
                     errs.push(text);
                 }
                 last = Some(e);
-                tokio::time::sleep(Duration::from_millis(100 * attempt)).await;
+                tokio::time::sleep(Duration::from_millis(delay_ms * attempt)).await;
             }
         }
     }
@@ -238,6 +281,55 @@ mod tests {
     fn wildcard_matches_family() {
         assert!(wildcard_for("1.2.3.4:80".parse().unwrap()).is_ipv4());
         assert!(wildcard_for("[::1]:80".parse().unwrap()).is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn batch390_retry_with_custom_delay() {
+        // 官方 vless/vmess 出站的步长是 200ms：`ExponentialBackoff(5, 200)`。
+        let mut n = 0;
+        let t0 = std::time::Instant::now();
+        let r: std::io::Result<()> = retry_with(3, 50, || {
+            n += 1;
+            async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "x",
+                ))
+            }
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(n, 3);
+        // 0 + 50 + 100。
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(90));
+        assert_eq!(
+            r.unwrap_err().to_string(),
+            "common/retry: [x] > common/retry: all retry attempts failed"
+        );
+    }
+
+    #[test]
+    fn batch390_go_dial_err_wrapped_text() {
+        // 官方出站拨号错误链的内层文本（`transport/internet/tcp` + Go net.OpError）。
+        let cases = [
+            (111, "connect: connection refused"),
+            (113, "connect: no route to host"),
+            (110, "connect: connection timed out"),
+            (101, "connect: network is unreachable"),
+        ];
+        for (errno, want) in cases {
+            let e = std::io::Error::from_raw_os_error(errno);
+            assert_eq!(
+                go_dial_err_wrapped("127.0.0.1:1", &e),
+                format!("transport/internet/tcp: failed to dial to dest > dial tcp 127.0.0.1:1: {want}")
+            );
+        }
+        // 没有 errno 的错误保留原文（如 DNS 失败）。
+        let e = std::io::Error::new(std::io::ErrorKind::NotFound, "no address for x");
+        assert_eq!(
+            go_dial_err_wrapped("x:1", &e),
+            "transport/internet/tcp: failed to dial to dest > dial tcp x:1: no address for x"
+        );
     }
 
     #[tokio::test]
