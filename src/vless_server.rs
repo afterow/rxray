@@ -306,23 +306,82 @@ pub fn select_fallback<'a>(
     alpn: Option<&str>,
     path: Option<&str>,
 ) -> Option<&'a crate::config::Fallback> {
-    let sni = sni.map(|s| s.to_ascii_lowercase());
-    let alpn = alpn.map(|s| s.to_ascii_lowercase());
-    fallbacks.iter().find(|fb| {
-        let name_ok = match fb.name.as_deref() {
-            None => true,
-            Some(n) => sni.as_deref() == Some(n.to_ascii_lowercase().as_str()),
-        };
-        let alpn_ok = match fb.alpn.as_deref() {
-            None => true,
-            Some(a) => alpn.as_deref() == Some(a.to_ascii_lowercase().as_str()),
-        };
-        let path_ok = match fb.path.as_deref() {
-            None => true,
-            Some(p) => path == Some(p),
-        };
-        name_ok && alpn_ok && path_ok
-    })
+    // 官方 `proxy/trojan/server.go::fallback`：napfb 是 name → alpn → path 三级 map。
+    // name 层：先精确找，找不到时在「有多项或没有默认项」的前提下做**子串**匹配并取最长；
+    // alpn 层：精确，找不到回退默认 `""`；path 层：只在「有多项或没有默认项」时才用提取的
+    // path，且必须是精确 key（不是前缀）。
+    let name_of = |f: &crate::config::Fallback| {
+        f.name.as_deref().unwrap_or("").to_ascii_lowercase()
+    };
+    let alpn_of = |f: &crate::config::Fallback| {
+        f.alpn.as_deref().unwrap_or("").to_ascii_lowercase()
+    };
+    let path_of =
+        |f: &crate::config::Fallback| f.path.clone().unwrap_or_default();
+
+    let names = dedup(fallbacks.iter().map(name_of));
+    let mut name = sni.unwrap_or("").to_ascii_lowercase();
+    if (names.len() > 1 || !names.iter().any(|n| n.is_empty()))
+        && !name.is_empty()
+        && !names.iter().any(|n| *n == name)
+    {
+        let mut best = String::new();
+        for n in &names {
+            if !n.is_empty() && name.contains(n.as_str()) && n.len() > best.len() {
+                best = n.clone();
+            }
+        }
+        name = best;
+    }
+    if !names.iter().any(|n| *n == name) {
+        name = String::new();
+    }
+    if !names.iter().any(|n| *n == name) {
+        return None;
+    }
+    let group1: Vec<&crate::config::Fallback> =
+        fallbacks.iter().filter(|f| name_of(f) == name).collect();
+
+    let alpns = dedup(group1.iter().map(|f| alpn_of(f)));
+    let mut alpn = alpn.unwrap_or("").to_ascii_lowercase();
+    if !alpns.iter().any(|a| *a == alpn) {
+        alpn = String::new();
+    }
+    if !alpns.iter().any(|a| *a == alpn) {
+        return None;
+    }
+    let group2: Vec<&crate::config::Fallback> =
+        group1.iter().copied().filter(|f| alpn_of(f) == alpn).collect();
+
+    let paths = dedup(group2.iter().map(|f| path_of(f)));
+    let multi = paths.len() > 1 || !paths.iter().any(|p| p.is_empty());
+    let mut want_path = if multi {
+        path.unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+    if !paths.iter().any(|p| *p == want_path) {
+        want_path = String::new();
+    }
+    if !paths.iter().any(|p| *p == want_path) {
+        return None;
+    }
+    // 官方 map 同一 key 后写覆盖前写，等价于取配置里最后一条。
+    group2
+        .iter()
+        .rev()
+        .find(|f| path_of(f) == want_path)
+        .copied()
+}
+
+fn dedup<I: Iterator<Item = String>>(it: I) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for v in it {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
 }
 
 /// Extracts the request path the way official VLESS does: look for `" /"` at
@@ -778,6 +837,53 @@ mod tests {
             .unwrap();
         assert_eq!(&buf, b"FB-OK");
         h.await.unwrap();
+    }
+
+    #[test]
+    fn batch386_fallback_three_level() {
+        // name 层是「子串包含 + 最长优先」，不是后缀也不是首个命中。
+        let list = vec![
+            fb("10.0.0.1:1", Some("example.com"), None, None),
+            fb("10.0.0.2:2", Some("www.example.com"), None, None),
+            fb("10.0.0.9:9", None, None, None),
+        ];
+        assert_eq!(
+            select_fallback(&list, Some("a.www.example.com"), None, None)
+                .unwrap()
+                .dest,
+            "10.0.0.2:2"
+        );
+        assert_eq!(
+            select_fallback(&list, Some("X.Example.COM"), None, None)
+                .unwrap()
+                .dest,
+            "10.0.0.1:1"
+        );
+        // 子串也匹配中间位置。
+        assert_eq!(
+            select_fallback(&list, Some("www.example.com.evil"), None, None)
+                .unwrap()
+                .dest,
+            "10.0.0.2:2"
+        );
+        assert_eq!(select_fallback(&list, Some("other.org"), None, None).unwrap().dest, "10.0.0.9:9");
+
+        // 没有默认 name 项且不匹配时，官方直接报错（返回 None）。
+        let noname = vec![fb("10.0.0.1:1", Some("example.com"), None, None)];
+        assert!(select_fallback(&noname, Some("other.org"), None, None).is_none());
+        assert!(select_fallback(&noname, None, None, None).is_none());
+
+        // path 层是精确 key，不是前缀。
+        let paths = vec![
+            fb("10.0.0.3:3", None, None, Some("/api")),
+            fb("10.0.0.9:9", None, None, None),
+        ];
+        assert_eq!(select_fallback(&paths, None, None, Some("/api")).unwrap().dest, "10.0.0.3:3");
+        assert_eq!(select_fallback(&paths, None, None, Some("/api/v1")).unwrap().dest, "10.0.0.9:9");
+
+        // 只有默认 path 项时忽略提取出来的 path（官方 len(pfb) > 1 条件）。
+        let only = vec![fb("10.0.0.9:9", None, None, None)];
+        assert_eq!(select_fallback(&only, None, None, Some("/whatever")).unwrap().dest, "10.0.0.9:9");
     }
 
     #[test]
