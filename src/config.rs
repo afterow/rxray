@@ -106,6 +106,9 @@ pub struct LogSettings {
     pub error: Option<String>,
     #[serde(default, rename = "dnsLog")]
     pub dns_log: Option<bool>,
+    /// `log.maskAddress`：access / error 行里的 IP 打码（批次 382，官方 `app/log/log.go`）。
+    #[serde(default, rename = "maskAddress")]
+    pub mask_address: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
