@@ -20,6 +20,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// 只在响应头这一小段做改写，之后字节原样透传。
 pub struct RespRewriter<S> {
     inner: S,
+    /// 官方 `failed to read response from <host>` 里的 host（请求的 Host 头）。
+    host: String,
+    /// 上游响应头非法：已经回过 503，剩下的字节直接丢弃（返回 EOF）。
+    dropped: bool,
     /// 还没凑齐 `\r\n\r\n` 时的累积缓冲（跨 poll 保留，Pending 不丢字节）。
     acc: Vec<u8>,
     /// 改写完成、待吐出的头部字节。
@@ -30,8 +34,58 @@ pub struct RespRewriter<S> {
 
 impl<S> RespRewriter<S> {
     pub fn new(inner: S) -> Self {
-        Self { inner, acc: Vec::new(), head: None, pos: 0, head_done: false }
+        Self { inner, host: String::new(), acc: Vec::new(), head: None, pos: 0, head_done: false, dropped: false }
     }
+
+    /// 带上游 host：解析失败时日志要写 `failed to read response from <host>`。
+    pub fn new_with_host(inner: S, host: impl Into<String>) -> Self {
+        Self { host: host.into(), ..Self::new(inner) }
+    }
+}
+
+/// 官方 `proxy/http/server.go:282` 的 503 报文：`http.Response{Status:"Service Unavailable",
+/// StatusCode:503, Proto:"HTTP/1.1", Header: Connection/Proxy-Connection: close, ContentLength:0}`。
+pub const OFFICIAL_503: &str =
+    "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nProxy-Connection: close\r\nContent-Length: 0\r\n\r\n";
+
+/// 复刻 Go `net/http.ReadResponse` 对状态行的校验与错误文本（批次 404 实测四例）：
+/// 1. `ECHO:GET / HTTP/1.1` → `malformed HTTP status code "/"`
+/// 2. `HTTP/1.1 abc nope`   → `malformed HTTP status code "abc"`
+/// 3. `HTTP/1.1`（只有 proto）→ `malformed HTTP response "HTTP/1.1"`
+/// 4. 上游直接关闭         → `unexpected EOF`
+pub fn validate_status_line(raw: &[u8]) -> Result<(), String> {
+    let text = match std::str::from_utf8(raw) {
+        Ok(t) => t,
+        Err(_) => return Err("malformed HTTP response".to_string()),
+    };
+    let line = text.split("\r\n").next().unwrap_or("");
+    if line.is_empty() {
+        return Err("unexpected EOF".to_string());
+    }
+    let mut parts = line.split(' ');
+    let proto = parts.next().unwrap_or("");
+    let rest: Vec<&str> = parts.collect();
+    let pb = proto.as_bytes();
+    let proto_ok = pb.len() == 8
+        && pb.starts_with(b"HTTP/")
+        && pb[5].is_ascii_digit()
+        && pb[6] == b'.'
+        && pb[7].is_ascii_digit();
+    if !proto_ok {
+        return match rest.first() {
+            Some(code) => Err(format!("malformed HTTP status code \"{code}\"")),
+            None => Err(format!("malformed HTTP response \"{line}\"")),
+        };
+    }
+    let code = match rest.first() {
+        Some(c) => *c,
+        // `HTTP/1.1` 只有 proto：官方报 `malformed HTTP response "HTTP/1.1"`。
+        None => return Err(format!("malformed HTTP response \"{line}\"")),
+    };
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("malformed HTTP status code \"{code}\""));
+    }
+    Ok(())
 }
 
 fn hop_by_hop(name: &str) -> bool {
@@ -123,14 +177,41 @@ impl<S: AsyncRead + Unpin> AsyncRead for RespRewriter<S> {
                 .map(|i| i + 4)
                 .unwrap_or(acc.len());
             let (head_raw, rest) = acc.split_at(end);
-            let mut rewritten = rewrite_head(head_raw);
-            rewritten.extend_from_slice(rest);
-            me.head = Some(rewritten);
+            // 官方先 `http.ReadResponse` 解析，失败就回 503 并关连接（不再透传上游字节）。
+            let verdict = if end >= acc.len() && !acc.windows(4).any(|w| w == b"\r\n\r\n") {
+                // 头没读完上游就关了：官方这里是 `unexpected EOF`。
+                Err("unexpected EOF".to_string())
+            } else {
+                validate_status_line(head_raw)
+            };
+            match verdict {
+                Ok(()) => {
+                    let mut rewritten = rewrite_head(head_raw);
+                    rewritten.extend_from_slice(rest);
+                    me.head = Some(rewritten);
+                }
+                Err(err) => {
+                    crate::log_line(
+                        crate::LogLevel::Warning,
+                        &format!(
+                            "[{}] proxy/http: failed to read response from {} > {err}",
+                            crate::session::new_id(),
+                            me.host
+                        ),
+                    );
+                    me.head = Some(OFFICIAL_503.as_bytes().to_vec());
+                    me.dropped = true;
+                }
+            }
             me.pos = 0;
         }
         let head = me.head.as_ref().unwrap();
         if me.pos >= head.len() {
             me.head_done = true;
+            if me.dropped {
+                // 已经回过 503：上游余量丢弃，直接 EOF 让客户端关连接。
+                return Poll::Ready(Ok(()));
+            }
             return Pin::new(&mut me.inner).poll_read(cx, buf);
         }
         let n = std::cmp::min(buf.remaining(), head.len() - me.pos);
@@ -162,6 +243,31 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RespRewriter<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch404_status_line_errors_follow_official() {
+        // 四例取自官方 26.11.9 实测（artifacts/probe/p404_httpfwd_bad.py）。
+        assert_eq!(
+            validate_status_line(b"ECHO:GET / HTTP/1.1\r\n\r\n").unwrap_err(),
+            "malformed HTTP status code \"/\""
+        );
+        assert_eq!(
+            validate_status_line(b"HTTP/1.1 abc nope\r\nContent-Length: 0\r\n\r\n").unwrap_err(),
+            "malformed HTTP status code \"abc\""
+        );
+        assert_eq!(
+            validate_status_line(b"HTTP/1.1\r\n\r\n").unwrap_err(),
+            "malformed HTTP response \"HTTP/1.1\""
+        );
+        assert_eq!(validate_status_line(b"").unwrap_err(), "unexpected EOF");
+        assert!(validate_status_line(b"HTTP/1.1 200 OK\r\n\r\n").is_ok());
+        assert!(validate_status_line(b"HTTP/1.0 304 Not Modified\r\n\r\n").is_ok());
+        // 官方 503 报文逐字：Connection/Proxy-Connection: close + Content-Length: 0。
+        assert_eq!(
+            OFFICIAL_503,
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nProxy-Connection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+    }
 
     #[test]
     fn rewrite_matches_official_shape() {
