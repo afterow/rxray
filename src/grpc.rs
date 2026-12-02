@@ -109,6 +109,12 @@ where
         .header("grpc-accept-encoding", "identity")
         .body(())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("grpc: request: {e}")))?;
+    // 官方 gRPC 出站在 dial 阶段就同步读完对端 preface（`WithBlock` 等 ready），
+    // 失败文案因此落在「拨号」而不是后续读写。`ready()` 需要先收到对端 SETTINGS，
+    // 正好是同一个同步点：对端回 HTTP/1.1 或直接关闭时在这里报错。
+    std::future::poll_fn(|cx| send_request.poll_ready(cx))
+        .await
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: ready: {e}")))?;
     if dbg {
         eprintln!("GRPCDBG request /{service}/Tun");
     }
@@ -116,6 +122,20 @@ where
     let (resp, mut body) = send_request
         .send_request(req, false)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: send: {e}")))?;
+
+    // 官方 gRPC dial 用 `WithBlock` 等连接就绪：对端回 HTTP/1.1 或立刻关闭都在
+    // 这一步失败，文案算「拨号」而不是后续读写。h2 没暴露「已收到 SETTINGS」，
+    // 这里用一个很短的观察窗替代：正常连接在该窗口内不会结束。
+    let mut conn = Box::pin(conn);
+    match tokio::time::timeout(std::time::Duration::from_millis(50), &mut conn).await {
+        Err(_) => {}
+        Ok(Ok(())) => {
+            return Err(io::Error::new(io::ErrorKind::Other, "grpc: ready: connection closed"));
+        }
+        Ok(Err(e)) => {
+            return Err(io::Error::new(io::ErrorKind::Other, format!("grpc: ready: {e}")));
+        }
+    }
 
     tokio::spawn(async move {
         let _send_request = send_request;
