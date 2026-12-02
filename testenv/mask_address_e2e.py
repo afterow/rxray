@@ -122,7 +122,9 @@ def main():
     # 3) 非法值启动失败
     rc, out = run_bad("3")
     check("bad-mask-fails",
-          rc != 0 and "app/log: Log Mask: ipv4 mask must be divisible by 8 and between 0-32" in out,
+          rc == 23 and out.strip().endswith(
+              "Failed to start: main: failed to create server > app/log: Log Mask: "
+              "ipv4 mask must be divisible by 8 and between 0-32"),
           f"rc={rc} out={out}")
     global ok, fail
     print(f"RESULT ok={ok} fail={fail}")
