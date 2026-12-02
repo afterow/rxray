@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """vless / trojan 入站 rejected access 行（官方 proxy/vless/inbound/inbound.go:517、
 proxy/trojan/server.go:174/189）：Reason 文本固定，From 用 conn.RemoteAddr()（无 tcp: 前缀）。"""
-import json, os, socket, subprocess, sys, tempfile, time
+import hashlib, json, os, socket, subprocess, sys, tempfile, time
 
 BIN = os.environ.get("RXRAY_BIN", "target/debug/rxray")
 U = "11111111-1111-1111-1111-111111111111"
@@ -41,11 +41,22 @@ def main():
         time.sleep(0.3)
 
     fails = 0
+    ph = hashlib.sha224(b"p").hexdigest().encode()
     try:
         send(18611, b"\x01\x02")
         send(18611, b"\x00" + bytes(range(16)) + b"\x00")
         send(18612, b"wrongpass\r\n\x01\x02\x03")
         send(18612, b"0" * 56 + b"\r\n\x01")
+        # 正确密码 + cmd 后无地址 → failed to read address and port > EOF（批次 379）
+        sc = socket.create_connection(("127.0.0.1", 18612), timeout=5)
+        sc.sendall(ph + b"\r\n\x01")
+        sc.shutdown(socket.SHUT_WR)
+        try:
+            sc.recv(16)
+        except OSError:
+            pass
+        sc.close()
+        time.sleep(0.4)
         time.sleep(0.8)
         text = open(acc).read() if os.path.exists(acc) else ""
 
@@ -60,6 +71,8 @@ def main():
             x.endswith("rejected  proxy/vless/encoding: invalid request version") for x in lines))
         check("trojan-not-protocol", any(x.endswith("rejected  proxy/trojan: not trojan protocol") for x in lines))
         check("trojan-not-valid-user", any(x.endswith("rejected  proxy/trojan: not a valid user") for x in lines))
+        check("trojan-header-parse-eof", any(
+            x.endswith("rejected  proxy/trojan: failed to read address and port > EOF") for x in lines))
         check("no-tcp-prefix", not any("from tcp:127.0.0.1" in x for x in lines))
     finally:
         p.terminate()
@@ -69,7 +82,7 @@ def main():
                 os.unlink(path)
             except OSError:
                 pass
-    print(f"RESULT ok={5 - fails} fail={fails}")
+    print(f"RESULT ok={6 - fails} fail={fails}")
     return 1 if fails else 0
 
 

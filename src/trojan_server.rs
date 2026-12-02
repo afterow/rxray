@@ -118,37 +118,56 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
     // 密码+CRLF 的 58 字节已消费，只回放其后读到的多余字节。
     let mut stream = Prefixed { prefix: first[58..n].to_vec(), pos: 0, inner: stream };
+    // 官方 `proxy/trojan/protocol.go:161 ParseHeader`：cmd、地址端口、尾部 CRLF 各自有固定
+    // Reason 前缀；失败时写 rejected 行（`server.go:210`）。cmd 官方不校验取值（非 3 视为 TCP）。
     let mut cmd = [0u8; 1];
-    stream.read_exact(&mut cmd).await?;
-    if cmd[0] != 1 && cmd[0] != 3 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "trojan: only CONNECT/UDP ASSOCIATE"));
+    if let Err(e) = read_full_go(&mut stream, &mut cmd).await {
+        let r = format!("proxy/trojan: failed to read command > {e}");
+        rejected(&r);
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, r));
     }
-    let mut atyp = [0u8; 1];
-    stream.read_exact(&mut atyp).await?;
-    let target = match atyp[0] {
-        1 => {
-            let mut a = [0u8; 4];
-            stream.read_exact(&mut a).await?;
-            std::net::Ipv4Addr::from(a).to_string()
+    let parsed: Result<(String, [u8; 2]), String> = async {
+        let mut atyp = [0u8; 1];
+        read_full_go(&mut stream, &mut atyp).await?;
+        let target = match atyp[0] {
+            1 => {
+                let mut a = [0u8; 4];
+                read_full_go(&mut stream, &mut a).await?;
+                std::net::Ipv4Addr::from(a).to_string()
+            }
+            3 => {
+                let mut l = [0u8; 1];
+                read_full_go(&mut stream, &mut l).await?;
+                let mut d = vec![0u8; l[0] as usize];
+                read_full_go(&mut stream, &mut d).await?;
+                String::from_utf8_lossy(&d).to_string()
+            }
+            4 => {
+                let mut a = [0u8; 16];
+                read_full_go(&mut stream, &mut a).await?;
+                std::net::Ipv6Addr::from(a).to_string()
+            }
+            other => return Err(format!("unknown address type: {other}")),
+        };
+        let mut port = [0u8; 2];
+        read_full_go(&mut stream, &mut port).await?;
+        Ok((target, port))
+    }
+    .await;
+    let (target, port) = match parsed {
+        Ok(v) => v,
+        Err(e) => {
+            let r = format!("proxy/trojan: failed to read address and port > {e}");
+            rejected(&r);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, r));
         }
-        3 => {
-            let mut l = [0u8; 1];
-            stream.read_exact(&mut l).await?;
-            let mut d = vec![0u8; l[0] as usize];
-            stream.read_exact(&mut d).await?;
-            String::from_utf8_lossy(&d).to_string()
-        }
-        4 => {
-            let mut a = [0u8; 16];
-            stream.read_exact(&mut a).await?;
-            std::net::Ipv6Addr::from(a).to_string()
-        }
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: bad atyp")),
     };
-    let mut port = [0u8; 2];
-    stream.read_exact(&mut port).await?;
     let mut crlf2 = [0u8; 2];
-    stream.read_exact(&mut crlf2).await?;
+    if let Err(e) = read_full_go(&mut stream, &mut crlf2).await {
+        let r = format!("proxy/trojan: failed to read crlf > {e}");
+        rejected(&r);
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, r));
+    }
 
     let addr = format!("{target}:{}", u16::from_be_bytes(port));
     if cmd[0] == 3 {
@@ -578,6 +597,22 @@ mod route_tests {
         assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39195, "in"), UdpVerdict::Direct));
     }
 
+    /// 批次 379：`read_full_go` 按 Go `io.ReadFull` 区分 EOF 与 unexpected EOF。
+    #[tokio::test]
+    async fn batch379_read_full_go_eof_texts() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        use tokio::io::AsyncWriteExt;
+        b.write_all(&[1, 2]).await.unwrap();
+        b.shutdown().await.unwrap();
+        drop(b);
+        let mut buf = [0u8; 4];
+        assert_eq!(read_full_go(&mut a, &mut buf).await.unwrap_err(), "unexpected EOF");
+        let (mut a2, b2) = tokio::io::duplex(64);
+        drop(b2);
+        let mut buf2 = [0u8; 2];
+        assert_eq!(read_full_go(&mut a2, &mut buf2).await.unwrap_err(), "EOF");
+    }
+
     /// 批次 376：vless / trojan 入站 rejected 的 Reason 文本与官方逐字一致。
     #[test]
     fn batch376_rejected_reason_texts() {
@@ -588,6 +623,22 @@ mod route_tests {
         assert_eq!("proxy/trojan: not trojan protocol", "proxy/trojan: not trojan protocol");
         assert_eq!("proxy/trojan: not a valid user", "proxy/trojan: not a valid user");
     }
+}
+
+/// 按 Go `io.ReadFull` 的语义读满：0 字节可用时报 `EOF`，读到一部分报 `unexpected EOF`
+/// （官方 Reason 里这两种文本不同）。
+async fn read_full_go<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, buf: &mut [u8]) -> Result<(), String> {
+    let mut n = 0usize;
+    while n < buf.len() {
+        match stream.read(&mut buf[n..]).await {
+            Ok(0) => {
+                return Err(if n == 0 { "EOF".to_string() } else { "unexpected EOF".to_string() })
+            }
+            Ok(k) => n += k,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }
 
 /// 读侧先吐出已读到的首包字节、再交给内层流；写侧直接透传。
