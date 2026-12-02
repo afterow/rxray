@@ -24,6 +24,8 @@ static ERROR_KIND: AtomicU8 = AtomicU8::new(DEST_STDOUT);
 static ACCESS_KIND: AtomicU8 = AtomicU8::new(DEST_NONE);
 static ACCESS_ON: AtomicBool = AtomicBool::new(false);
 static DNS_LOG_ON: AtomicBool = AtomicBool::new(false);
+static DNS_SYSTEM_TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static DNS_DEFAULT_OUT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 static ERROR_PATH: Mutex<Option<String>> = Mutex::new(None);
 static ACCESS_PATH: Mutex<Option<String>> = Mutex::new(None);
@@ -80,6 +82,21 @@ pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String>
     *ACCESS_FILE.lock().unwrap() = acc_file;
     set_dns_log(log.and_then(|l| l.dns_log).unwrap_or(false));
     Ok(())
+}
+
+/// 官方 `app/dns/config.go` 的 `generateRandomTag()`：`xray.system.<uuid v4>`，
+/// 进程内生成一次，作为 DNS 客户端 dispatch 的入站 tag。
+pub fn dns_system_tag() -> &'static str {
+    DNS_SYSTEM_TAG.get_or_init(|| format!("xray.system.{}", crate::gencmd::cmd_uuid("")))
+}
+
+/// DNS 客户端 dispatch 的默认出站 tag（官方 `>> direct` 里的 `direct`）。
+pub fn set_dns_default_out(tag: &str) {
+    let _ = DNS_DEFAULT_OUT.set(tag.to_string());
+}
+
+pub fn dns_default_out() -> &'static str {
+    DNS_DEFAULT_OUT.get().map(|s| s.as_str()).unwrap_or("direct")
 }
 
 /// `log.dnsLog`：官方把 DNSLog 写到 **access** 目标（`app/log/log.go`）。
@@ -346,6 +363,25 @@ mod tests {
         assert_eq!(go_duration(Duration::from_nanos(1_234)), "1.234µs");
         assert_eq!(go_duration(Duration::from_secs(2)), "2s");
         assert_eq!(go_duration(Duration::from_millis(1_500)), "1.5s");
+    }
+
+    #[test]
+    fn batch371_dns_client_access_line() {
+        // 官方 `toDnsContext` + dispatcher Detour：`from DNS accepted udp:<dst> [xray.system.<uuid> >> direct]`。
+        assert!(dns_system_tag().starts_with("xray.system."));
+        let id = dns_system_tag().trim_start_matches("xray.system.");
+        assert_eq!(id.len(), 36);
+        assert_eq!(id.matches('-').count(), 4);
+        assert_eq!(
+            format_access_line_detour(
+                "t",
+                "DNS",
+                "udp:127.0.0.1:15354",
+                Some(&format!("{} >> {}", dns_system_tag(), dns_default_out())),
+                None,
+            ),
+            format!("t from DNS accepted udp:127.0.0.1:15354 [{} >> direct]", dns_system_tag())
+        );
     }
 
     #[test]

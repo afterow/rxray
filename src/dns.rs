@@ -647,6 +647,19 @@ impl Resolver {
     }
 
     async fn query(&self, server: &DnsServer, host: &str, qtype: u16) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+        // 官方 `toDnsContext`：DNS 客户端查上游前挂 `AccessMessage{From: "DNS", To: addr}`，
+        // dispatcher 再补 Detour `<xray.system.uuid> >> <默认出站>`（批次 371）。
+        crate::logsink::write_access_detour(
+            &crate::log_timestamp(),
+            "DNS",
+            &format!("udp:{}", server.addr),
+            Some(&format!(
+                "{} >> {}",
+                crate::logsink::dns_system_tag(),
+                crate::logsink::dns_default_out()
+            )),
+            None,
+        );
         let start = Instant::now();
         let res = query_addr(server.addr, server.timeout, host, qtype, server.client_ip).await;
         if let Some((ips, _ttl, rcode)) = res.as_ref() {

@@ -3564,6 +3564,10 @@ async fn main() {
                 eprintln!("Failed to start: failed to create logger: {e}");
                 std::process::exit(23);
             }
+            // DNS 客户端 dispatch 的默认出站 tag（access 行 Detour 用）。
+            if let Some(tag) = cfg.outbounds.first().map(|o| o.tag.clone().unwrap_or_else(|| "direct".into())) {
+                crate::logsink::set_dns_default_out(&tag);
+            }
             // 官方在入站 handler 构建阶段（`Xray started` 之前）就校验 masquerade，
             // 失败按监听错误链打到 stderr 并以 255 退出（实测）。
             if let Some((port, addr, inner)) = masq_startup_failure(&cfg) {
