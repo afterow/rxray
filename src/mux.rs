@@ -340,7 +340,19 @@ async fn resolve(target: &Target) -> Option<std::net::SocketAddr> {
 ///
 /// `udp` 是入站侧的 `routing` 上下文：官方的 xudp 子流与普通 TCP 子流一样都过
 /// `dispatcher`，block / direct / 交给某个出站三种判定都要生效。
-pub async fn serve<S>(stream: S, udp: Option<crate::trojan_server::UdpRouteCtx>) -> io::Result<()>
+/// 官方 `common/mux/server.go::handleStatusNew` 的 `AccessMessage` 素材：
+/// `From = inbound.Source`（带 `tcp:` 前缀）、`To = meta.Target`、`Email` 为入站用户邮箱。
+pub struct MuxAccess {
+    pub from: String,
+    pub in_tag: String,
+    pub email: Option<String>,
+}
+
+pub async fn serve<S>(
+    stream: S,
+    udp: Option<crate::trojan_server::UdpRouteCtx>,
+    access: Option<MuxAccess>,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -366,6 +378,15 @@ where
                         Some(t) => t,
                         None => continue,
                     };
+                    if let Some(a) = access.as_ref() {
+                        crate::logsink::write_access_detour(
+                            &crate::log_timestamp(),
+                            &a.from,
+                            &format!("udp:{}:{}", target.host, target.port),
+                            Some(&format!("{} >> direct", a.in_tag)),
+                            a.email.as_deref(),
+                        );
+                    }
                     // 官方 xudp 子流也走 `routing`（`app/dispatcher` 的 UDP 分支）：
                     // block 直接 END，判给 proxy 出站则按出站转发，其余仍直连。
                     let verdict = match udp.as_ref() {
@@ -515,6 +536,15 @@ where
                         Some(t) => t,
                         None => continue,
                     };
+                    if let Some(a) = access.as_ref() {
+                        crate::logsink::write_access_detour(
+                            &crate::log_timestamp(),
+                            &a.from,
+                            &format!("tcp:{}:{}", target.host, target.port),
+                            Some(&format!("{} >> direct", a.in_tag)),
+                            a.email.as_deref(),
+                        );
+                    }
                     let peer = match resolve(&target).await {
                         Some(a) => a,
                         None => continue,
