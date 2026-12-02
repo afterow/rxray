@@ -6743,6 +6743,37 @@ pub fn log_inbound_connection_end(pkg: Option<&str>, msg: &str) {
     );
 }
 
+/// ws 握手失败的日志。官方 `transport/internet/websocket`：
+/// path 不匹配是 `failed to validate path, request:<path>, config:<cfg>`，
+/// 其它握手错误是 `failed to convert to WebSocket connection > websocket: <gorilla 文本>`，
+/// 而「连头都没发完就断」官方不打印（26.11.9 实测）。
+fn ws_handshake_error_line(msg: &str) -> Option<String> {
+    if msg == "ws: eof in handshake" {
+        return None;
+    }
+    if let Some(rest) = msg.strip_prefix("ws: path mismatch, ") {
+        return Some(format!(
+            "transport/internet/websocket: failed to validate path, {rest}"
+        ));
+    }
+    let inner = if msg == "ws: not an upgrade request" {
+        "websocket: the client is not using the websocket protocol: 'upgrade' token not found in 'Connection' header".to_string()
+    } else if msg == "ws: request without key" {
+        "websocket: not a websocket handshake: 'Sec-WebSocket-Key' header must be Base64 encoded value of 16-byte in length".to_string()
+    } else {
+        format!("websocket: {msg}")
+    };
+    Some(format!(
+        "transport/internet/websocket: failed to convert to WebSocket connection > {inner}"
+    ))
+}
+
+fn log_ws_handshake_error(e: &std::io::Error) {
+    if let Some(line) = ws_handshake_error_line(&e.to_string()) {
+        crate::session::log_info(crate::session::new_id(), &line);
+    }
+}
+
 fn proxy_serve_error_line(
     kind: ProxyKind,
     peer: Option<std::net::SocketAddr>,
@@ -7793,7 +7824,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                         log_proxy_serve_error(kind, Some(peer), &e);
                                     }
                                 }
-                                Err(e) => eprintln!("rxray: ws handshake error from {peer}: {e}"),
+                                Err(e) => log_ws_handshake_error(&e),
                             }
                         },
                         None => {
@@ -7907,7 +7938,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                     log_proxy_serve_error(kind, Some(peer), &e);
                                 }
                             }
-                            Err(e) => eprintln!("rxray: ws handshake error from {peer}: {e}"),
+                            Err(e) => log_ws_handshake_error(&e),
                         }
                         return;
                     }
@@ -13253,6 +13284,26 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
             inbound_connection_end_line(None, "EOF"),
             "app/proxyman/inbound: connection ends > EOF"
         );
+    }
+
+    #[test]
+    fn batch395_ws_handshake_lines_follow_official() {
+        assert_eq!(
+            ws_handshake_error_line("ws: path mismatch, request:/bad, config:/ws").unwrap(),
+            "transport/internet/websocket: failed to validate path, request:/bad, config:/ws"
+        );
+        assert_eq!(
+            ws_handshake_error_line("ws: not an upgrade request").unwrap(),
+            "transport/internet/websocket: failed to convert to WebSocket connection > \
+websocket: the client is not using the websocket protocol: 'upgrade' token not found in 'Connection' header"
+        );
+        assert_eq!(
+            ws_handshake_error_line("ws: request without key").unwrap(),
+            "transport/internet/websocket: failed to convert to WebSocket connection > \
+websocket: not a websocket handshake: 'Sec-WebSocket-Key' header must be Base64 encoded value of 16-byte in length"
+        );
+        // 半开连接官方静默。
+        assert!(ws_handshake_error_line("ws: eof in handshake").is_none());
     }
 
     #[test]
