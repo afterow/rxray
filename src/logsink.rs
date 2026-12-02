@@ -1,0 +1,237 @@
+//! `log` 配置的运行期落地（官方 `common/log`）。
+//!
+//! 官方语义：
+//! - `access` 默认 `"none"`（不输出），`error` 默认 `"stdout"`；
+//! - 值 `"none"` 丢弃，`"stdout"`（以及 `access` 的空串）写标准输出，
+//!   其余按文件路径 `os.OpenFile(path, O_APPEND|O_CREATE|O_WRONLY, 0644)`；
+//! - error 行是 `YYYY/MM/DD HH:MM:SS.uuuuuu [Level] message`，
+//!   access 行只有时间戳 + `from <src> accepted <dst> [<in >> out>]`；
+//! - `LoggerService/RestartLogger` 重新打开两个文件（日志轮转）。
+//!
+//! `-test` 不初始化 logger（官方 `testConfig` 不调用 `log.New`），所以只有
+//! 运行期调用 [`configure`]。
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
+
+const DEST_NONE: u8 = 0;
+const DEST_STDOUT: u8 = 1;
+const DEST_FILE: u8 = 2;
+
+static ERROR_KIND: AtomicU8 = AtomicU8::new(DEST_STDOUT);
+static ACCESS_KIND: AtomicU8 = AtomicU8::new(DEST_NONE);
+static ACCESS_ON: AtomicBool = AtomicBool::new(false);
+
+static ERROR_PATH: Mutex<Option<String>> = Mutex::new(None);
+static ACCESS_PATH: Mutex<Option<String>> = Mutex::new(None);
+static ERROR_FILE: Mutex<Option<File>> = Mutex::new(None);
+static ACCESS_FILE: Mutex<Option<File>> = Mutex::new(None);
+
+fn classify(value: Option<&str>, default_stdout: bool) -> (u8, Option<String>) {
+    match value {
+        None => {
+            if default_stdout {
+                (DEST_STDOUT, None)
+            } else {
+                (DEST_NONE, None)
+            }
+        }
+        // 官方只精确匹配 "none" / "stdout"；access 的空串同样是 stdout。
+        Some("none") => (DEST_NONE, None),
+        Some("stdout") => (DEST_STDOUT, None),
+        Some("") => (DEST_STDOUT, None),
+        Some(path) => (DEST_FILE, Some(path.to_string())),
+    }
+}
+
+fn open_append(path: &str) -> Option<File> {
+    OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
+/// 按配置打开日志目标。返回错误时调用方按官方 `Failed to create logger` 处理。
+pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String> {
+    let (ek, ep) = classify(log.and_then(|l| l.error.as_deref()), true);
+    let (ak, ap) = classify(log.and_then(|l| l.access.as_deref()), false);
+
+    let mut err_file = None;
+    if let Some(p) = ep.as_deref() {
+        match open_append(p) {
+            Some(f) => err_file = Some(f),
+            None => return Err(format!("failed to open error log file: {p}")),
+        }
+    }
+    let mut acc_file = None;
+    if let Some(p) = ap.as_deref() {
+        match open_append(p) {
+            Some(f) => acc_file = Some(f),
+            None => return Err(format!("failed to open access log file: {p}")),
+        }
+    }
+
+    ERROR_KIND.store(ek, Ordering::Relaxed);
+    ACCESS_KIND.store(ak, Ordering::Relaxed);
+    ACCESS_ON.store(ak != DEST_NONE, Ordering::Relaxed);
+    *ERROR_PATH.lock().unwrap() = ep;
+    *ACCESS_PATH.lock().unwrap() = ap;
+    *ERROR_FILE.lock().unwrap() = err_file;
+    *ACCESS_FILE.lock().unwrap() = acc_file;
+    Ok(())
+}
+
+/// `RestartLogger`：关掉旧句柄，按保存的路径重新打开（官方同样不截断）。
+pub fn restart() -> Result<(), String> {
+    if ERROR_KIND.load(Ordering::Relaxed) == DEST_FILE {
+        let path = ERROR_PATH.lock().unwrap().clone();
+        if let Some(p) = path {
+            let f = open_append(&p).ok_or_else(|| format!("failed to open error log file: {p}"))?;
+            *ERROR_FILE.lock().unwrap() = Some(f);
+        }
+    }
+    if ACCESS_KIND.load(Ordering::Relaxed) == DEST_FILE {
+        let path = ACCESS_PATH.lock().unwrap().clone();
+        if let Some(p) = path {
+            let f = open_append(&p).ok_or_else(|| format!("failed to open access log file: {p}"))?;
+            *ACCESS_FILE.lock().unwrap() = Some(f);
+        }
+    }
+    Ok(())
+}
+
+fn emit(kind: u8, file: &Mutex<Option<File>>, line: &str) {
+    match kind {
+        DEST_STDOUT => println!("{line}"),
+        DEST_FILE => {
+            if let Some(f) = file.lock().unwrap().as_mut() {
+                let _ = f.write_all(line.as_bytes());
+                let _ = f.write_all(b"\n");
+                let _ = f.flush();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// error 日志行（已带时间戳与 `[Level]` 前缀）。
+pub fn write_error(line: &str) {
+    emit(ERROR_KIND.load(Ordering::Relaxed), &ERROR_FILE, line);
+}
+
+pub fn access_enabled() -> bool {
+    ACCESS_ON.load(Ordering::Relaxed)
+}
+
+/// access 日志行：`<ts> from <src> accepted <dst> [<in >> out>]`。
+pub fn format_access_line(
+    timestamp: &str,
+    src: &str,
+    network: &str,
+    dst: &str,
+    in_tag: &str,
+    out_tag: &str,
+) -> String {
+    let mut line = format!("{timestamp} from {src} accepted {network}:{dst}");
+    if !out_tag.is_empty() {
+        if in_tag.is_empty() {
+            line.push_str(&format!(" [{out_tag}]"));
+        } else {
+            line.push_str(&format!(" [{in_tag} >> {out_tag}]"));
+        }
+    }
+    line
+}
+
+pub fn write_access(timestamp: &str, src: &str, network: &str, dst: &str, in_tag: &str, out_tag: &str) {
+    if !access_enabled() {
+        return;
+    }
+    let line = format_access_line(timestamp, src, network, dst, in_tag, out_tag);
+    emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
+}
+
+pub fn config_label() -> &'static str {
+    "app/log: Logger started"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch365_classify_targets() {
+        assert_eq!(classify(None, true), (DEST_STDOUT, None));
+        assert_eq!(classify(None, false), (DEST_NONE, None));
+        assert_eq!(classify(Some("none"), true), (DEST_NONE, None));
+        assert_eq!(classify(Some("stdout"), false), (DEST_STDOUT, None));
+        assert_eq!(classify(Some(""), false), (DEST_STDOUT, None));
+        assert_eq!(
+            classify(Some("/tmp/a.log"), true),
+            (DEST_FILE, Some("/tmp/a.log".into()))
+        );
+    }
+
+    #[test]
+    fn batch365_access_line_format() {
+        assert_eq!(
+            format_access_line(
+                "2026/01/01 00:00:00.000000",
+                "tcp:127.0.0.1:1234",
+                "tcp",
+                "example.com:443",
+                "in",
+                "direct"
+            ),
+            "2026/01/01 00:00:00.000000 from tcp:127.0.0.1:1234 accepted tcp:example.com:443 [in >> direct]"
+        );
+        // 入站无 tag：只写单个出站 tag；出站无 tag：不写方括号段。
+        assert_eq!(
+            format_access_line("T", "tcp:1.1.1.1:1", "udp", "8.8.8.8:53", "", "direct"),
+            "T from tcp:1.1.1.1:1 accepted udp:8.8.8.8:53 [direct]"
+        );
+        assert_eq!(
+            format_access_line("T", "tcp:1.1.1.1:1", "tcp", "a:1", "in", ""),
+            "T from tcp:1.1.1.1:1 accepted tcp:a:1"
+        );
+    }
+
+    #[test]
+    fn batch365_configure_files() {
+        let dir = std::env::temp_dir().join(format!("rxray-log-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let e = dir.join("e.log");
+        let a = dir.join("acc.log");
+        let settings = crate::config::LogSettings {
+            error: Some(e.to_string_lossy().into_owned()),
+            access: Some(a.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        configure(Some(&settings)).unwrap();
+        write_error("2026/01/01 00:00:00.000000 [Warning] x");
+        write_access(
+            "2026/01/01 00:00:00.000000",
+            "tcp:127.0.0.1:1234",
+            "tcp",
+            "example.com:443",
+            "in",
+            "direct",
+        );
+        // 轮转：重新打开后仍然追加
+        restart().unwrap();
+        write_access(
+            "2026/01/01 00:00:01.000000",
+            "tcp:127.0.0.1:1235",
+            "tcp",
+            "example.com:443",
+            "in",
+            "direct",
+        );
+        let err = std::fs::read_to_string(&e).unwrap();
+        assert!(err.contains("[Warning] x"), "{err}");
+        let acc = std::fs::read_to_string(&a).unwrap();
+        assert_eq!(acc.lines().count(), 2, "{acc}");
+        // 恢复默认，避免影响其他测试
+        configure(None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

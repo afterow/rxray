@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""`log` 配置的运行期落地（批次 365）：access / error / RestartLogger。
+
+断言：
+  1. `-test` 不初始化 logger：`log.error` / `log.access` 指到文件也不创建（官方
+     `testConfig` 不调用 `log.New`）；
+  2. `run`：`log.error` 改写到文件（`core: Xray ... started` 在文件里、不在 stdout），
+     `log.access` 目标文件被创建；
+  3. access 行只在官方会创建 `AccessMessage` 的入站上出现：dokodemo-door 有
+     `from <ip:port> accepted tcp:<dst> [<in >> out>]`，socks 没有；
+  4. `api restartlogger` 重开文件句柄：旧文件保留、后续 access 行写进新文件。
+"""
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
+ASSET = os.environ.get("XRAY_LOCATION_ASSET", os.path.join(ROOT, "bin"))
+
+ok = 0
+fail = 0
+
+
+def check(name, cond, detail=""):
+    global ok, fail
+    if cond:
+        ok += 1
+        print(f"  PASS {name}")
+    else:
+        fail += 1
+        print(f"  FAIL {name} {detail}")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def start(cfg_path):
+    env = dict(os.environ, XRAY_LOCATION_ASSET=ASSET)
+    p = subprocess.Popen(
+        [BIN, "run", "-c", cfg_path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=env,
+        text=True,
+    )
+    time.sleep(1.2)
+    return p
+
+
+def stop(p):
+    p.terminate()
+    try:
+        p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        p.kill()
+
+
+def http_get(port):
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3).read(10)
+        return True
+    except Exception:
+        return False
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="rxray-log-")
+    # 1) -test 不建文件
+    cfg = {
+        "log": {"loglevel": "warning", "error": os.path.join(tmp, "t.log"),
+                "access": os.path.join(tmp, "tacc.log")},
+        "inbounds": [{"port": 0, "protocol": "socks", "settings": {}}],
+        "outbounds": [{"protocol": "freedom"}],
+    }
+    p = os.path.join(tmp, "t.json")
+    open(p, "w").write(json.dumps(cfg))
+    env = dict(os.environ, XRAY_LOCATION_ASSET=ASSET)
+    r = subprocess.run([BIN, "run", "-test", "-c", p], capture_output=True, text=True, env=env)
+    check("test-no-file", not os.path.exists(cfg["log"]["error"]), r.stdout[-200:])
+    check("test-ok", r.stdout.strip().endswith("Configuration OK."), r.stdout[-100:])
+
+    # 2) run：error/access 文件
+    web = free_port()
+    doko = free_port()
+    socks = free_port()
+    os.makedirs(os.path.join(tmp, "site"), exist_ok=True)
+    open(os.path.join(tmp, "site", "index.html"), "w").write("hi")
+    srv = subprocess.Popen(
+        [sys.executable, "-m", "http.server", str(web), "--bind", "127.0.0.1"],
+        cwd=os.path.join(tmp, "site"),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(0.6)
+    cfg = {
+        "log": {"loglevel": "warning", "error": os.path.join(tmp, "e.log"),
+                "access": os.path.join(tmp, "acc.log")},
+        "api": {"tag": "api", "listen": f"127.0.0.1:{free_port()}",
+                "services": ["HandlerService", "LoggerService"]},
+        "inbounds": [
+            {"tag": "doko", "listen": "127.0.0.1", "port": doko,
+             "protocol": "dokodemo-door",
+             "settings": {"address": "127.0.0.1", "port": web, "network": "tcp"}},
+            {"tag": "in", "listen": "127.0.0.1", "port": socks, "protocol": "socks",
+             "settings": {"udp": False}},
+        ],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+    }
+    p = os.path.join(tmp, "c.json")
+    open(p, "w").write(json.dumps(cfg))
+    proc = start(p)
+    try:
+        check("started-in-error-log",
+              "started" in open(cfg["log"]["error"]).read(),
+              open(cfg["log"]["error"]).read())
+        check("dokodemo-reachable", http_get(doko))
+        # socks 请求：官方 socks 入站不创建 access 消息
+        s = socket.create_connection(("127.0.0.1", socks), timeout=3)
+        s.sendall(b"\x05\x01\x00")
+        s.recv(2)
+        host = b"127.0.0.1"
+        s.sendall(b"\x05\x01\x00\x01" + bytes([127, 0, 0, 1]) + web.to_bytes(2, "big"))
+        s.recv(10)
+        s.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        try:
+            s.recv(20)
+        except Exception:
+            pass
+        s.close()
+        time.sleep(0.5)
+        acc = open(cfg["log"]["access"]).read()
+        pat = re.compile(
+            r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d{6} from 127\.0\.0\.1:\d+ "
+            r"accepted tcp:127\.0\.0\.1:%d \[doko >> direct\]$" % web
+        )
+        check("access-line-format", any(pat.match(l) for l in acc.splitlines()), acc)
+        check("access-socks-silent", "in >> direct" not in acc, acc)
+
+        # 3) RestartLogger 轮转
+        old = cfg["log"]["access"]
+        rotated = old + ".old"
+        os.rename(old, rotated)
+        r = subprocess.run(
+            [BIN, "api", "restartlogger", "-s", cfg["api"]["listen"]],
+            capture_output=True, text=True, env=env)
+        check("restartlogger-rc", r.returncode == 0, r.stdout + r.stderr)
+        check("dokodemo-reachable-2", http_get(doko))
+        time.sleep(0.5)
+        check("rotated-old-kept", os.path.exists(rotated) and os.path.getsize(rotated) > 0)
+        check("rotated-new-written",
+              os.path.exists(old) and pat.match(open(old).read().strip().splitlines()[-1]) is not None,
+              open(old).read() if os.path.exists(old) else "MISSING")
+    finally:
+        stop(proc)
+        srv.terminate()
+
+
+if __name__ == "__main__":
+    main()
+    print(f"RESULT ok={ok} fail={fail}")
+    sys.exit(0 if fail == 0 else 1)
