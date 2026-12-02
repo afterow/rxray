@@ -28,6 +28,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     inbound_tag: &str,
     tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
     fallbacks: &[crate::config::Fallback],
+    // TLS 层的 SNI / ALPN：官方 `fallback()` 优先按 name、再按 alpn 选 fallback（批次 381）。
+    tls_meta: Option<(&str, Option<&str>)>,
 ) -> io::Result<()> {
     // 官方 `proxy/trojan/server.go:174`：先读首包，`firstLen < 58 || first[56] != '\r'`
     // 判为不是 trojan（Reason 固定 `proxy/trojan: not trojan protocol`）。
@@ -74,7 +76,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         rejected("proxy/trojan: not trojan protocol");
         if !fallbacks.is_empty() {
             let path = crate::vless_server::http_path_of(&first[..n]);
-            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, None, None, path.as_deref()) {
+            let (sni, alpn) = match tls_meta {
+                Some((n, a)) => (Some(n), a),
+                None => (None, None),
+            };
+            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, sni, alpn, path.as_deref()) {
                 return crate::vless_server::fallback_forward(stream, fb, &first[..n], peer, local).await;
             }
         }
@@ -86,7 +92,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         rejected("proxy/trojan: not trojan protocol");
         if !fallbacks.is_empty() {
             let path = crate::vless_server::http_path_of(&first[..n]);
-            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, None, None, path.as_deref()) {
+            let (sni, alpn) = match tls_meta {
+                Some((n, a)) => (Some(n), a),
+                None => (None, None),
+            };
+            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, sni, alpn, path.as_deref()) {
                 return crate::vless_server::fallback_forward(stream, fb, &first[..n], peer, local).await;
             }
         }
@@ -103,7 +113,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         rejected("proxy/trojan: not a valid user");
         if !fallbacks.is_empty() {
             let path = crate::vless_server::http_path_of(&first[..n]);
-            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, None, None, path.as_deref()) {
+            let (sni, alpn) = match tls_meta {
+                Some((n, a)) => (Some(n), a),
+                None => (None, None),
+            };
+            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, sni, alpn, path.as_deref()) {
                 return crate::vless_server::fallback_forward(stream, fb, &first[..n], peer, local).await;
             }
         }

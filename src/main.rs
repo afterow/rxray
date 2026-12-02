@@ -6401,10 +6401,12 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sy
             let Some(stream) = stream else { return };
             let res = match stream {
                 SocketOrTls::Raw(s) => {
-                    trojan_server::serve(s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone())), &trojan_fallbacks).await
+                    trojan_server::serve(s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone())), &trojan_fallbacks, None).await
                 }
                 SocketOrTls::Tls(s) => {
-                    trojan_server::serve(*s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone())), &trojan_fallbacks).await
+                    let sni = s.sni().map(|x| x.to_string());
+                    let alpn = s.alpn().map(|x| x.to_string());
+                    trojan_server::serve(*s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone())), &trojan_fallbacks, Some((sni.as_deref().unwrap_or(""), alpn.as_deref()))).await
                 }
             };
             if let Err(e) = res {
