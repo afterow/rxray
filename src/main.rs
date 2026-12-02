@@ -18,6 +18,7 @@ mod configfmt;
 mod confpb;
 mod pbconfig;
 mod socks;
+mod http_resp_rewrite;
 mod sudoku;
 mod sudoku_stream;
 mod hdr_custom;
@@ -4284,6 +4285,8 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     hop: Option<&crate::sockopt::DialerHop>,
     dialer_tag: Option<&str>,
     obfs: Option<&Option<serde_json::Value>>,
+    // HTTP 入站 forward 模式：官方 `proxy/http` 会把响应头改写成 keep-alive 三件套。
+    rewrite_http_resp: bool,
 ) -> io::Result<()> {
     let addr = format!("{}:{}", req.host, req.port);
     // 官方在握手阶段就写成功响应（`protocol.go` 的 `handshake5`：先 `writeSocks5Response`
@@ -4412,6 +4415,13 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     if !prelude.is_empty() {
         use tokio::io::AsyncWriteExt as _;
         up.write_all(prelude).await?;
+    }
+    if rewrite_http_resp {
+        let mut down = http_resp_rewrite::RespRewriter::new(up);
+        let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut down).await?;
+        stats::add_inbound(inbound_tag, up_bytes, down_bytes);
+        stats::add_outbound(outbound_tag, up_bytes, down_bytes);
+        return Ok(());
     }
     let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut up).await?;
     stats::add_inbound(inbound_tag, up_bytes, down_bytes);
@@ -6898,14 +6908,14 @@ async fn dispatch_stream_resolved<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct")).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), false).await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag)).await
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), false).await
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
@@ -10794,6 +10804,9 @@ impl Ctx {
             // UDP associate 的成功响应必须带上**真实 relay 端口**（`reply_udp_bind`），
             // 这一条由 `handle_udp_direct` 在绑好 socket 之后自己回；TCP 的成功响应
             // 则是握手层的事，先回再 `resolve`。
+            // HTTP 入站 forward（absolute-form）且不是 tunnel 的 200 响应：官方会改写响应头。
+            // 必须在下面把 `reply` 覆盖成 `Silent` 之前算，否则 CONNECT（原本 `Http200`）也会被当成 forward。
+            let http_fwd = access_http.is_some() && matches!(reply, Reply::Silent);
             if !udp && !matches!(reply, Reply::Silent) {
                 let _ = write_conn_reply(&mut client, reply).await;
             }
@@ -10856,9 +10869,9 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct")).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), http_fwd).await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag)).await,
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), http_fwd).await,
                 Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
                 }
