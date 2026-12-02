@@ -719,10 +719,10 @@ pub(crate) async fn read_full_go<S: tokio::io::AsyncRead + Unpin>(stream: &mut S
 
 /// 读侧先吐出已读到的首包字节、再交给内层流；写侧直接透传。
 /// 官方 trojan 用 `buf.BufferedReader` 把首包塞回 reader，作用等价。
-struct Prefixed<S> {
-    prefix: Vec<u8>,
-    pos: usize,
-    inner: S,
+pub struct Prefixed<S> {
+    pub prefix: Vec<u8>,
+    pub pos: usize,
+    pub inner: S,
 }
 
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Prefixed<S> {
