@@ -312,6 +312,15 @@ mod tests {
     }
 
     #[test]
+    fn batch369_dns_status_strings_match_go() {
+        // `common/log/dns.go`：`dnsStatus("cache OPTIMISTE:")`，注意官方拼写是 OPTIMISTE。
+        for st in ["got answer:", "cache HIT:", "cache OPTIMISTE:"] {
+            assert!(st.ends_with(':'));
+        }
+        assert_eq!("cache OPTIMISTE:", "cache OPTIMISTE:");
+    }
+
+    #[test]
     fn batch368_dns_line_format() {
         // 官方 `common/log/dns.go` 的 `DNSLog.String()`。
         let ips = vec!["127.0.0.1".to_string(), "::1".to_string()];

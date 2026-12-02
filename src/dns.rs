@@ -513,6 +513,14 @@ impl Resolver {
             if limit != 0 && now.duration_since(until).as_secs() > limit as u64 {
                 continue;
             }
+            // 官方 `nameserver_cached.go` 的 `cache OPTIMISTE:` 分支（serveStale 回旧地址）。
+            crate::logsink::write_dns(
+                &format!("UDP:{}", self.servers[idx].addr),
+                "cache OPTIMISTE:",
+                &format!("{name}."),
+                &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                None,
+            );
             self.spawn_refresh(idx, name.clone(), qtype);
             return Lookup::Ips(ips, 1);
         }
