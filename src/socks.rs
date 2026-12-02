@@ -24,6 +24,12 @@ pub async fn accept_auth(
 }
 
 /// SOCKS5 握手，作用在已经 accept 好的流上（`mixed` 入站先看首字节再决定走哪条）。
+/// 官方 `server.go:129` 的 rejected 行只在用户名/密码校验失败时出现，Reason 固定为
+/// `proxy/socks: invalid username or password`。
+pub fn is_bad_credentials(e: &std::io::Error) -> bool {
+    e.to_string() == "socks: bad credentials"
+}
+
 pub async fn handshake(mut s: TcpStream, auth: &[(String, String)]) -> io::Result<(TcpStream, Request)> {
     let mut hdr = [0u8; 2];
     s.read_exact(&mut hdr).await?;

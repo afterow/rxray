@@ -5443,7 +5443,28 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 tasks.push(tokio::spawn(async move {
                     loop {
                         let accepted = match maskfilter::accept_checked(&l, mask.as_ref()).await {
-                            Ok((c, _)) => socks::handshake(c, &accounts).await,
+                            Ok((c, _)) => {
+                                let peer = c.peer_addr().ok();
+                                match socks::handshake(c, &accounts).await {
+                                    Ok(v) => Ok(v),
+                                    Err(e) => {
+                                        if socks::is_bad_credentials(&e) {
+                                            if let Some(p) = peer {
+                                                crate::logsink::write_access_status(
+                                                    &log_timestamp(),
+                                                    &format!("tcp:{p}"),
+                                                    "rejected",
+                                                    "",
+                                                    None,
+                                                    Some("proxy/socks: invalid username or password"),
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                        Err(e)
+                                    }
+                                }
+                            }
                             Err(e) => Err(e),
                         };
                         match accepted {
@@ -5493,8 +5514,24 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                         return;
                                     }
                                     if first[0] == 0x05 {
-                                        if let Ok((c, r)) = socks::handshake(s, &accounts).await {
-                                            ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new(), false, None);
+                                        let peer = s.peer_addr().ok();
+                                        match socks::handshake(s, &accounts).await {
+                                            Ok((c, r)) => ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new(), false, None),
+                                            Err(e) => {
+                                                if socks::is_bad_credentials(&e) {
+                                                    if let Some(p) = peer {
+                                                        crate::logsink::write_access_status(
+                                                            &log_timestamp(),
+                                                            &format!("tcp:{p}"),
+                                                            "rejected",
+                                                            "",
+                                                            None,
+                                                            Some("proxy/socks: invalid username or password"),
+                                                            None,
+                                                        );
+                                                    }
+                                                }
+                                            }
                                         }
                                     } else if let Ok(Some((c, r, mode, pre, attrs, url))) = h.handle_stream(s).await {
                                         let reply = match mode {
