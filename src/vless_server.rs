@@ -420,7 +420,7 @@ pub fn fallback_prologue(
     }
 }
 
-async fn fallback_forward<S>(
+pub async fn fallback_forward<S>(
     mut stream: S,
     fb: &crate::config::Fallback,
     captured: &[u8],
@@ -438,7 +438,23 @@ where
     if !captured.is_empty() {
         upstream.write_all(captured).await?;
     }
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    // 两向独立复制：任一方向 EOF 不影响另一方向继续（官方 `buf.Copy` 双向同语义）。
+    let (mut cr, mut cw) = tokio::io::split(stream);
+    let (mut ur, mut uw) = upstream.into_split();
+    let up = async {
+        let _ = tokio::io::copy(&mut cr, &mut uw).await;
+        let _ = uw.shutdown().await;
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut ur, &mut cw).await;
+        let _ = cw.shutdown().await;
+    };
+    tokio::pin!(up, down);
+    // 任一方向结束即收尾（对方方向随 future drop 关闭），与 `buf.Copy` 双向的退出语义一致。
+    tokio::select! {
+        _ = &mut up => {}
+        _ = &mut down => {}
+    }
     Ok(())
 }
 
@@ -622,7 +638,23 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         eprintln!("SDBG vless request parsed target={} port={}", req.target, req.port);
     }
 
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    // 两向独立复制：任一方向 EOF 不影响另一方向继续（官方 `buf.Copy` 双向同语义）。
+    let (mut cr, mut cw) = tokio::io::split(stream);
+    let (mut ur, mut uw) = upstream.into_split();
+    let up = async {
+        let _ = tokio::io::copy(&mut cr, &mut uw).await;
+        let _ = uw.shutdown().await;
+    };
+    let down = async {
+        let _ = tokio::io::copy(&mut ur, &mut cw).await;
+        let _ = cw.shutdown().await;
+    };
+    tokio::pin!(up, down);
+    // 任一方向结束即收尾（对方方向随 future drop 关闭），与 `buf.Copy` 双向的退出语义一致。
+    tokio::select! {
+        _ = &mut up => {}
+        _ = &mut down => {}
+    }
     Ok(())
 }
 
@@ -717,6 +749,35 @@ mod tests {
         // h2c preface is not treated as a request line.
         assert_eq!(http_path_of(b"PRI * HTTP/2.0\r\n\r\n"), None);
         assert_eq!(http_path_of(b"short"), None);
+    }
+
+    #[tokio::test]
+    async fn batch378_fallback_forward_relays_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 64];
+            let n = s.read(&mut b).await.unwrap();
+            assert_eq!(&b[..n], b"GET / HTTP/1.1\r\n\r\n");
+            s.write_all(b"FB-OK").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let (mut client, server) = tokio::io::duplex(1024);
+        let fb = fb(&addr.to_string(), None, None, None);
+        let h = tokio::spawn(async move {
+            fallback_forward(server, &fb, b"GET / HTTP/1.1\r\n\r\n", None, None)
+                .await
+                .unwrap();
+        });
+        let mut buf = [0u8; 5];
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.read_exact(&mut buf))
+            .await
+            .expect("fallback response timeout")
+            .unwrap();
+        assert_eq!(&buf, b"FB-OK");
+        h.await.unwrap();
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! then the payload; replies are raw bytes (no acknowledgement header).
 
 use std::io;
+use std::pin::Pin;
+use std::task::{Context as TaskCtx, Poll};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha224};
@@ -25,6 +27,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     router: Option<std::sync::Arc<UdpRouter>>,
     inbound_tag: &str,
     tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
+    fallbacks: &[crate::config::Fallback],
 ) -> io::Result<()> {
     // 官方 `proxy/trojan/server.go:174`：先读首包，`firstLen < 58 || first[56] != '\r'`
     // 判为不是 trojan（Reason 固定 `proxy/trojan: not trojan protocol`）。
@@ -41,17 +44,55 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             );
         }
     };
-    let mut pass = [0u8; 56];
-    if stream.read_exact(&mut pass).await.is_err() {
+    // 官方 `proxy/trojan/server.go:163`：先读首包（`buf.FromBytes` 一次读），
+    // `firstLen < 58 || first[56] != '\r'` 判为非 trojan；失败且配了 fallbacks 时回放首包转发。
+    // 官方 `first.ReadFrom(conn)` 一次读到多少算多少；这里在不足 58 字节时最多再等 100ms，
+    // 避免分两次写的合法客户端被误判成非 trojan（rxray 客户端即如此）。
+    let mut first = vec![0u8; 2048];
+    let mut n = 0usize;
+    loop {
+        let r = if n == 0 {
+            stream.read(&mut first).await
+        } else {
+            match tokio::time::timeout(std::time::Duration::from_millis(100), stream.read(&mut first[n..])).await {
+                Ok(r) => r,
+                Err(_) => break,
+            }
+        };
+        match r {
+            Ok(0) => break,
+            Ok(k) => {
+                n += k;
+                if n >= 58 {
+                    break;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if n < 58 || first[56] != b'\r' {
         rejected("proxy/trojan: not trojan protocol");
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: short first packet"));
+        if !fallbacks.is_empty() {
+            let path = crate::vless_server::http_path_of(&first[..n]);
+            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, None, None, path.as_deref()) {
+                return crate::vless_server::fallback_forward(stream, fb, &first[..n], peer, local).await;
+            }
+        }
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: not trojan protocol"));
     }
     let mut crlf = [0u8; 2];
-    if stream.read_exact(&mut crlf).await.is_err() || &crlf != b"\r\n" {
+    crlf.copy_from_slice(&first[56..58]);
+    if &crlf != b"\r\n" {
         rejected("proxy/trojan: not trojan protocol");
+        if !fallbacks.is_empty() {
+            let path = crate::vless_server::http_path_of(&first[..n]);
+            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, None, None, path.as_deref()) {
+                return crate::vless_server::fallback_forward(stream, fb, &first[..n], peer, local).await;
+            }
+        }
         return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: missing CRLF after password"));
     }
-    let hex_pass = String::from_utf8_lossy(&pass).to_ascii_lowercase();
+    let hex_pass = String::from_utf8_lossy(&first[..56]).to_ascii_lowercase();
     let account = users.iter().find(|p| {
         let mut h = Sha224::new();
         h.update(p.password.as_bytes());
@@ -60,6 +101,12 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let Some((email, level)) = account.map(|a| (a.email.clone(), a.level)) else {
         // 官方 `proxy/trojan/server.go:189`：密码无匹配 → Reason `proxy/trojan: not a valid user`。
         rejected("proxy/trojan: not a valid user");
+        if !fallbacks.is_empty() {
+            let path = crate::vless_server::http_path_of(&first[..n]);
+            if let Some(fb) = crate::vless_server::select_fallback(fallbacks, None, None, path.as_deref()) {
+                return crate::vless_server::fallback_forward(stream, fb, &first[..n], peer, local).await;
+            }
+        }
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "trojan: bad password"));
     };
     // `statsUserOnline`：与 vless/vmess 同口径。
@@ -69,6 +116,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         crate::stats::OnlineGuard::disabled()
     };
 
+    // 密码+CRLF 的 58 字节已消费，只回放其后读到的多余字节。
+    let mut stream = Prefixed { prefix: first[58..n].to_vec(), pos: 0, inner: stream };
     let mut cmd = [0u8; 1];
     stream.read_exact(&mut cmd).await?;
     if cmd[0] != 1 && cmd[0] != 3 {
@@ -538,5 +587,46 @@ mod route_tests {
         // 官方 proxy/trojan/server.go:174/189
         assert_eq!("proxy/trojan: not trojan protocol", "proxy/trojan: not trojan protocol");
         assert_eq!("proxy/trojan: not a valid user", "proxy/trojan: not a valid user");
+    }
+}
+
+/// 读侧先吐出已读到的首包字节、再交给内层流；写侧直接透传。
+/// 官方 trojan 用 `buf.BufferedReader` 把首包塞回 reader，作用等价。
+struct Prefixed<S> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: S,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskCtx<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let left = &self.prefix[self.pos..];
+            let k = left.len().min(buf.remaining());
+            buf.put_slice(&left[..k]);
+            self.pos += k;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskCtx<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
