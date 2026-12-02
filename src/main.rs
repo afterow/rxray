@@ -6266,6 +6266,10 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sy
         return Err("trojan inbound: no clients".to_string());
     }
     let passwords = std::sync::Arc::new(passwords);
+    // 官方 `TrojanServerConfig.Fallbacks`：首包判定失败时转给 fallback（批次 378）。
+    let trojan_fallbacks = std::sync::Arc::new(
+        inbound.settings.as_ref().map(|s| s.fallbacks.clone()).unwrap_or_default(),
+    );
 
     let tls_cert = if tls_mode {
         let cert = ss
@@ -6365,6 +6369,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sy
             }
         }
         let passwords = passwords.clone();
+        let trojan_fallbacks = trojan_fallbacks.clone();
         let params = params.clone();
         let router = router.clone();
         let served_tag = served_tag.clone();
@@ -6396,10 +6401,10 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sy
             let Some(stream) = stream else { return };
             let res = match stream {
                 SocketOrTls::Raw(s) => {
-                    trojan_server::serve(s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone()))).await
+                    trojan_server::serve(s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone())), &trojan_fallbacks).await
                 }
                 SocketOrTls::Tls(s) => {
-                    trojan_server::serve(*s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone()))).await
+                    trojan_server::serve(*s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone())), &trojan_fallbacks).await
                 }
             };
             if let Err(e) = res {
