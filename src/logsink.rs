@@ -13,7 +13,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 const DEST_NONE: u8 = 0;
@@ -31,6 +31,103 @@ static ERROR_PATH: Mutex<Option<String>> = Mutex::new(None);
 static ACCESS_PATH: Mutex<Option<String>> = Mutex::new(None);
 static ERROR_FILE: Mutex<Option<File>> = Mutex::new(None);
 static ACCESS_FILE: Mutex<Option<File>> = Mutex::new(None);
+
+/// `log.maskAddress` 生效时的掩码位数；-1 表示不掩码。
+static MASK4: AtomicI32 = AtomicI32::new(-1);
+static MASK6: AtomicI32 = AtomicI32::new(-1);
+
+/// 官方 `app/log/log.go::ParseMaskAddress`：`half`/`quarter`/`full` 或 `"/16+/64"` 形式。
+pub fn parse_mask_address(c: &str) -> Result<(i32, i32), String> {
+    let (mut m4, mut m6) = (32i32, 128i32);
+    match c {
+        "half" => {
+            m4 = 16;
+            m6 = 32;
+        }
+        "quarter" => {
+            m4 = 8;
+            m6 = 16;
+        }
+        "full" => {
+            m4 = 0;
+            m6 = 0;
+        }
+        "" => {}
+        other => {
+            let parts: Vec<&str> = other.split('+').collect();
+            if let Some(p) = parts.first().filter(|p| !p.is_empty()) {
+                m4 = p.trim_start_matches('/').parse::<i32>().map_err(|e| e.to_string())?;
+            }
+            if let Some(p) = parts.get(1).filter(|p| !p.is_empty()) {
+                m6 = p.trim_start_matches('/').parse::<i32>().map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    if m4 % 8 != 0 || m4 > 32 || m4 < 0 {
+        return Err("Log Mask: ipv4 mask must be divisible by 8 and between 0-32".to_string());
+    }
+    Ok((m4, m6))
+}
+
+fn mask_enabled() -> bool {
+    MASK4.load(Ordering::Relaxed) >= 0
+}
+
+/// 官方 `MaskedMsgWrapper.String()`：先按 IPv4 正则逐段打码，再对 IPv6 片段做 CIDR 掩码。
+pub fn mask_line(line: &str) -> String {
+    if !mask_enabled() {
+        return line.to_string();
+    }
+    let m4 = MASK4.load(Ordering::Relaxed);
+    let m6 = MASK6.load(Ordering::Relaxed);
+    let v4 = regex::Regex::new(r"([0-9]{1,3}\.){3}[0-9]{1,3}").unwrap();
+    let masked = v4.replace_all(line, |c: &regex::Captures| {
+        let s = c.get(0).unwrap().as_str();
+        if m4 == 32 {
+            return s.to_string();
+        }
+        if m4 == 0 {
+            return "[Masked IPv4]".to_string();
+        }
+        let mut parts: Vec<&str> = s.split('.').collect();
+        for p in parts.iter_mut().skip((m4 / 8) as usize) {
+            *p = "*";
+        }
+        parts.join(".")
+    });
+    let v6 = regex::Regex::new(r"(?:[0-9a-fA-F]{0,4}:[0-9a-fA-F]{0,4}){2,7}").unwrap();
+    v6.replace_all(&masked, |c: &regex::Captures| {
+        let s = c.get(0).unwrap().as_str();
+        if m6 == 128 {
+            return s.to_string();
+        }
+        if m6 == 0 {
+            return "Masked IPv6".to_string();
+        }
+        match s.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => {
+                let bits = ip.segments();
+                let mut bytes = [0u8; 16];
+                for (i, seg) in bits.iter().enumerate() {
+                    bytes[i * 2] = (seg >> 8) as u8;
+                    bytes[i * 2 + 1] = *seg as u8;
+                }
+                let keep = m6 as usize / 8;
+                let rem = m6 as usize % 8;
+                for b in bytes.iter_mut().skip(keep) {
+                    *b = 0;
+                }
+                if rem > 0 {
+                    bytes[keep] &= 0xFFu8 << (8 - rem);
+                }
+                let addr = std::net::Ipv6Addr::from(bytes);
+                format!("{addr}/{m6}")
+            }
+            Err(_) => s.to_string(),
+        }
+    })
+    .into_owned()
+}
 
 fn classify(value: Option<&str>, default_stdout: bool) -> (u8, Option<String>) {
     match value {
@@ -55,6 +152,19 @@ fn open_append(path: &str) -> Option<File> {
 
 /// 按配置打开日志目标。返回错误时调用方按官方 `Failed to create logger` 处理。
 pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String> {
+    // 官方 `log.New` 先解析 maskAddress，非法值让启动失败。
+    let mask = log.and_then(|l| l.mask_address.as_deref()).unwrap_or("");
+    if mask.is_empty() {
+        MASK4.store(-1, Ordering::Relaxed);
+    } else {
+        match parse_mask_address(mask) {
+            Ok((m4, m6)) => {
+                MASK4.store(m4, Ordering::Relaxed);
+                MASK6.store(m6, Ordering::Relaxed);
+            }
+            Err(e) => return Err(format!("app/log: {e}")),
+        }
+    }
     let (ek, ep) = classify(log.and_then(|l| l.error.as_deref()), true);
     let (ak, ap) = classify(log.and_then(|l| l.access.as_deref()), false);
 
@@ -176,6 +286,7 @@ pub fn restart() -> Result<(), String> {
 }
 
 fn emit(kind: u8, file: &Mutex<Option<File>>, line: &str) {
+    let line = &mask_line(line);
     match kind {
         DEST_STDOUT => println!("{line}"),
         DEST_FILE => {
@@ -548,5 +659,79 @@ mod tests {
         // 恢复默认，避免影响其他测试
         configure(None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 批次 382：`log.maskAddress` 的解析与打码（官方 `app/log/log.go`）。
+    /// 掩码是进程级静态量，这里在同一个测试里顺序切换，避免并行互相干扰。
+    #[test]
+    fn batch382_mask_address() {
+        // 解析：官方常量与 `"/m4+/m6"` 形式
+        assert_eq!(parse_mask_address("half"), Ok((16, 32)));
+        assert_eq!(parse_mask_address("quarter"), Ok((8, 16)));
+        assert_eq!(parse_mask_address("full"), Ok((0, 0)));
+        assert_eq!(parse_mask_address(""), Ok((32, 128)));
+        assert_eq!(parse_mask_address("/8+/32"), Ok((8, 32)));
+        assert_eq!(parse_mask_address("/0+/0"), Ok((0, 0)));
+        for bad in ["3", "33", "/33", "/-8"] {
+            assert!(parse_mask_address(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse_mask_address("3").unwrap_err(),
+            "Log Mask: ipv4 mask must be divisible by 8 and between 0-32"
+        );
+
+        // 行级：官方实测 `half` → `from tcp:127.0.*.*:41174 accepted tcp:127.0.*.*:18752 [...]`
+        let line = "2026/12/02 14:44:11.278989 from tcp:127.0.0.1:41174 accepted tcp:127.0.0.1:18752 [socks-in >> direct]";
+        configure(Some(&crate::config::LogSettings {
+            mask_address: Some("half".to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(
+            mask_line(line),
+            "2026/12/02 14:44:11.278989 from tcp:127.0.*.*:41174 accepted tcp:127.0.*.*:18752 [socks-in >> direct]"
+        );
+        // `/8+/32` → 只剩首段
+        configure(Some(&crate::config::LogSettings {
+            mask_address: Some("/8+/32".to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(
+            mask_line(line),
+            "2026/12/02 14:44:11.278989 from tcp:127.*.*.*:41174 accepted tcp:127.*.*.*:18752 [socks-in >> direct]"
+        );
+        // `full` → 整段打码；`""` 与 `"/32+/128"` 不动
+        configure(Some(&crate::config::LogSettings {
+            mask_address: Some("full".to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(mask_line(line).contains("[Masked IPv4]"));
+        configure(Some(&crate::config::LogSettings {
+            mask_address: Some("/32+/128".to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(mask_line(line), line);
+        // IPv6：`half` 的 m6=32 保留前 32 位并补 `/32`
+        configure(Some(&crate::config::LogSettings {
+            mask_address: Some("half".to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+        assert_eq!(mask_line("from tcp:[2001:db8::1]:443"), "from tcp:[2001:db8::/32]:443");
+        // 非法值：configure 直接失败（官方启动失败）
+        let err = configure(Some(&crate::config::LogSettings {
+            mask_address: Some("3".to_string()),
+            ..Default::default()
+        }))
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "app/log: Log Mask: ipv4 mask must be divisible by 8 and between 0-32"
+        );
+        // 恢复默认，避免影响其他测试
+        configure(None).unwrap();
     }
 }
