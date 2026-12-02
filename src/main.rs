@@ -4431,7 +4431,14 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         up.write_all(prelude).await?;
     }
     if rewrite_http_resp {
-        let mut down = http_resp_rewrite::RespRewriter::new(up);
+        let mut down = http_resp_rewrite::RespRewriter::new_with_host(
+            up,
+            if req.host.contains(':') {
+                format!("[{}]:{}", req.host, req.port)
+            } else {
+                format!("{}:{}", req.host, req.port)
+            },
+        );
         let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut down).await?;
         stats::add_inbound(inbound_tag, up_bytes, down_bytes);
         stats::add_outbound(outbound_tag, up_bytes, down_bytes);
