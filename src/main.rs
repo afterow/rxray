@@ -6718,7 +6718,7 @@ where
                 let s = wrap_vless_enc(ob, tag).await?;
                 vless_server::serve_with_peer(s, users, peer, local, udp_ctx, tcp_ctx.clone()).await
             }
-            ProxyKind::Vmess => vmess_server::serve(ob, users, None, local, udp_ctx, tcp_ctx.clone()).await,
+            ProxyKind::Vmess => vmess_server::serve(ob, users, peer, local, udp_ctx, tcp_ctx.clone()).await,
         };
     }
     let tag = tcp_ctx.as_ref().map(|(_, t)| t.as_str()).unwrap_or("");
@@ -6727,7 +6727,7 @@ where
             let s = wrap_vless_enc(stream, tag).await?;
             vless_server::serve_with_peer(s, users, peer, local, udp_ctx, tcp_ctx.clone()).await
         }
-        ProxyKind::Vmess => vmess_server::serve(stream, users, None, local, udp_ctx, tcp_ctx.clone()).await,
+        ProxyKind::Vmess => vmess_server::serve(stream, users, peer, local, udp_ctx, tcp_ctx.clone()).await,
     }
 }
 

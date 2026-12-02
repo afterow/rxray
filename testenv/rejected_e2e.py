@@ -17,6 +17,8 @@ def main():
              "settings": {"clients": [{"id": U, "email": "v1"}], "decryption": "none"}},
             {"tag": "trojan-in", "listen": "127.0.0.1", "port": 18612, "protocol": "trojan",
              "settings": {"clients": [{"password": "p", "email": "t1"}]}},
+            {"tag": "vmess-in", "listen": "127.0.0.1", "port": 18613, "protocol": "vmess",
+             "settings": {"clients": [{"id": U, "email": "m1"}]}},
         ],
         "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
     }
@@ -57,6 +59,16 @@ def main():
             pass
         sc.close()
         time.sleep(0.4)
+        # vmess 请求头读到 3 字节后关闭 → failed to read request header > unexpected EOF（批次 380）
+        sv = socket.create_connection(("127.0.0.1", 18613), timeout=5)
+        sv.sendall(b"\x01\x02\x03")
+        sv.shutdown(socket.SHUT_WR)
+        try:
+            sv.recv(16)
+        except OSError:
+            pass
+        sv.close()
+        time.sleep(0.4)
         time.sleep(0.8)
         text = open(acc).read() if os.path.exists(acc) else ""
 
@@ -73,6 +85,9 @@ def main():
         check("trojan-not-valid-user", any(x.endswith("rejected  proxy/trojan: not a valid user") for x in lines))
         check("trojan-header-parse-eof", any(
             x.endswith("rejected  proxy/trojan: failed to read address and port > EOF") for x in lines))
+        check("vmess-header-unexpected-eof", any(
+            x.endswith("rejected  proxy/vmess/encoding: failed to read request header > unexpected EOF")
+            and "from 127.0.0.1:" in x for x in lines))
         check("no-tcp-prefix", not any("from tcp:127.0.0.1" in x for x in lines))
     finally:
         p.terminate()
@@ -82,7 +97,7 @@ def main():
                 os.unlink(path)
             except OSError:
                 pass
-    print(f"RESULT ok={6 - fails} fail={fails}")
+    print(f"RESULT ok={7 - fails} fail={fails}")
     return 1 if fails else 0
 
 

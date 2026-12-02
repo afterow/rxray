@@ -627,7 +627,7 @@ mod route_tests {
 
 /// 按 Go `io.ReadFull` 的语义读满：0 字节可用时报 `EOF`，读到一部分报 `unexpected EOF`
 /// （官方 Reason 里这两种文本不同）。
-async fn read_full_go<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, buf: &mut [u8]) -> Result<(), String> {
+pub(crate) async fn read_full_go<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, buf: &mut [u8]) -> Result<(), String> {
     let mut n = 0usize;
     while n < buf.len() {
         match stream.read(&mut buf[n..]).await {
