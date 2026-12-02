@@ -4344,6 +4344,9 @@ async fn handle_udp_direct(
     opts: Option<&config::Sockopt>,
     hop: Option<&crate::sockopt::DialerHop>,
     dialer_tag: Option<&str>,
+    // socks UDP 的 access 行（官方在每次 `udpServer.Dispatch` 前创建 AccessMessage）：
+    // 只传入站 tag，出站与 `->`/`>>` 取决于内层逐包路由结果。
+    access: Option<&str>,
 ) -> io::Result<()> {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -4565,7 +4568,27 @@ async fn handle_udp_direct(
                         }
                     }
                     let mut probe = socks::Request { host: route_host, port, cmd: 3 };
-                    match ctx.resolve_meta(&mut probe, inbound_tag, "udp", &udp_meta).await {
+                    let udp_target = ctx.resolve_meta(&mut probe, inbound_tag, "udp", &udp_meta).await;
+                    if let Some(in_tag) = access {
+                        // 官方 `isPickRoute`：命中规则 `->`、默认出站 `>>`。
+                        let (out_tag, hit) = match &udp_target {
+                            Target::Direct => ("direct", false),
+                            Target::DirectTag(t) => (t.as_str(), true),
+                            Target::Misc(_, t) => (t.as_str(), true),
+                            Target::Proxy(p) => (p.tag.as_str(), true),
+                            _ => ("", false),
+                        };
+                        if !out_tag.is_empty() {
+                            crate::logsink::write_access_detour(
+                                &log_timestamp(),
+                                &format!("udp:{peer}"),
+                                &format!("udp:{host}:{port}"),
+                                Some(&format!("{in_tag} {} {out_tag}", if hit { "->" } else { ">>" })),
+                                None,
+                            );
+                        }
+                    }
+                    match udp_target {
                         Target::Block | Target::BlockDelay(_) => {
                             eprintln!("rxray: route block udp {host}:{port}");
                             continue;
@@ -10403,11 +10426,11 @@ impl Ctx {
                     return;
                 }
                 Target::Direct if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct")).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), Some(inbound_tag.as_str())).await
                 }
                 Target::DirectTag(tag) if udp => {
                     let via = ctx.via_for_conn(&tag, local_ip, source_ip);
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, via, ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, via, ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
                 }
                 Target::Direct => {
                     let mut req = req;
@@ -10419,13 +10442,13 @@ impl Ctx {
                 }
                 Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag)).await,
                 Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
                 }
                 Target::Misc(MiscOutbound::Masque(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
                 }
                 Target::Misc(MiscOutbound::Hysteria(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag)).await
+                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
                 }
                 Target::Misc(m, tag) => {
                     if udp {
