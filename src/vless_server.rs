@@ -79,12 +79,13 @@ pub async fn read_request<S: AsyncRead + Unpin>(
     }
     if cmd[0] == 3 {
         // Command mux carries no port/address; the dispatcher is `v1.mux.cool`.
+        // 官方解析后 Port 保持 0（wire 上没有 port 字段），日志/access 都是 `v1.mux.cool:0`。
         let mut user = [0u8; 16];
         user.copy_from_slice(&head[1..17]);
         return Ok(Request {
             uuid: user,
             target: crate::mux::MUX_COOL_HOST.to_string(),
-            port: crate::mux::MUX_COOL_PORT,
+            port: 0,
             flow,
             udp: false,
             email,
@@ -636,6 +637,20 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     } else {
         crate::stats::OnlineGuard::disabled()
     };
+    // 官方 `proxy/vless/inbound/inbound.go:528`：读完请求头后立即打
+    // `received request for <network>:<host>:<port>`（mux 请求是 `tcp:v1.mux.cool:0`）。
+    {
+        let net = if req.udp { "udp" } else { "tcp" };
+        let dest = if req.target.contains(':') {
+            format!("[{0}]:{1}", req.target, req.port)
+        } else {
+            format!("{}:{}", req.target, req.port)
+        };
+        crate::session::log_info(
+            crate::session::new_id(),
+            &format!("proxy/vless/inbound: received request for {net}:{dest}"),
+        );
+    }
     // `flow: xtls-rprx-vision` pads the first payload blocks (and prefixes the
     // user UUID once); decode the uplink. Our downlink stays raw, which an
     // official vision client passes straight through.
@@ -803,6 +818,23 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn batch406_mux_command_reports_port_zero() {
+        // 官方解析 mux 请求后 Port 为 0（wire 上没有 port/address），日志是 `tcp:v1.mux.cool:0`。
+        let user = [7u8; 16];
+        let users = vec![VlessUser { uuid: user, email: "u@x".into(), level: 0 }];
+        let mut req = vec![0u8]; // version
+        req.extend_from_slice(&user);
+        req.push(0); // addon length
+        req.push(3); // command: mux
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&req).await.unwrap();
+        let r = read_request(&mut b, &users).await.unwrap();
+        assert_eq!(r.target, crate::mux::MUX_COOL_HOST);
+        assert_eq!(r.port, 0);
+        assert!(!r.udp);
+    }
 
     #[test]
     fn flow_addon_is_parsed() {
