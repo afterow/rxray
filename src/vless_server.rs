@@ -29,16 +29,23 @@ pub async fn read_request<S: AsyncRead + Unpin>(
     stream: &mut S,
     users: &[VlessUser],
 ) -> io::Result<Request> {
-    let mut head = [0u8; 18];
-    stream.read_exact(&mut head).await?;
-    if head[0] != 0 {
+    // 官方先只读 1 字节版本号（`proxy/vless/encoding/encoding.go`），版本非 0 立即报错。
+    let mut ver = [0u8; 1];
+    stream.read_exact(&mut ver).await?;
+    if ver[0] != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "vless: bad version"));
     }
-    let Some(account) = find_user(users, &head[1..17]) else {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "vless: unknown user"));
+    let mut head = [0u8; 17];
+    stream.read_exact(&mut head).await?;
+    let head: [u8; 17] = head;
+    let Some(account) = find_user(users, &head[..16]) else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("vless: unknown user {}", crate::gencmd::fmt_uuid(&head[..16].try_into().unwrap())),
+        ));
     };
     let (email, level) = (account.email.clone(), account.level);
-    let addon_len = head[17] as usize;
+    let addon_len = head[16] as usize;
     let mut flow = None;
     if addon_len > 0 {
         let mut addon = vec![0u8; addon_len];
@@ -203,7 +210,35 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         eprintln!("SDBG serve start");
     }
     let mut stream = stream;
-    let req = read_request(&mut stream, users).await?;
+    let req = match read_request(&mut stream, users).await {
+        Ok(r) => r,
+        Err(e) => {
+            // 官方 `proxy/vless/inbound/inbound.go:517`：读请求失败写 rejected
+            // （From 用 `connection.RemoteAddr()`，无 `tcp:` 前缀；Reason 是带包名的错误文本）。
+            if let Some(p) = peer {
+                let msg = e.to_string();
+                let reason = if msg == "vless: bad version" {
+                    Some("proxy/vless/encoding: invalid request version".to_string())
+                } else if let Some(id) = msg.strip_prefix("vless: unknown user ") {
+                    Some(format!("proxy/vless/encoding: invalid request user id: {id}"))
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    crate::logsink::write_access_status(
+                        &crate::log_timestamp(),
+                        &p.to_string(),
+                        "rejected",
+                        "",
+                        None,
+                        Some(&reason),
+                        None,
+                    );
+                }
+            }
+            return Err(e);
+        }
+    };
     handle_request(stream, req, peer, local, udp, tcp).await
 }
 

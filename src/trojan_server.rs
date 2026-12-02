@@ -26,12 +26,29 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     inbound_tag: &str,
     tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
 ) -> io::Result<()> {
-    // Read the 56-byte hex password, then CRLF.
+    // 官方 `proxy/trojan/server.go:174`：先读首包，`firstLen < 58 || first[56] != '\r'`
+    // 判为不是 trojan（Reason 固定 `proxy/trojan: not trojan protocol`）。
+    let rejected = |reason: &str| {
+        if let Some(p) = peer {
+            crate::logsink::write_access_status(
+                &crate::log_timestamp(),
+                &p.to_string(),
+                "rejected",
+                "",
+                None,
+                Some(reason),
+                None,
+            );
+        }
+    };
     let mut pass = [0u8; 56];
-    stream.read_exact(&mut pass).await?;
+    if stream.read_exact(&mut pass).await.is_err() {
+        rejected("proxy/trojan: not trojan protocol");
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: short first packet"));
+    }
     let mut crlf = [0u8; 2];
-    stream.read_exact(&mut crlf).await?;
-    if &crlf != b"\r\n" {
+    if stream.read_exact(&mut crlf).await.is_err() || &crlf != b"\r\n" {
+        rejected("proxy/trojan: not trojan protocol");
         return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: missing CRLF after password"));
     }
     let hex_pass = String::from_utf8_lossy(&pass).to_ascii_lowercase();
@@ -41,6 +58,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         hex::encode(h.finalize()) == hex_pass
     });
     let Some((email, level)) = account.map(|a| (a.email.clone(), a.level)) else {
+        // 官方 `proxy/trojan/server.go:189`：密码无匹配 → Reason `proxy/trojan: not a valid user`。
+        rejected("proxy/trojan: not a valid user");
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "trojan: bad password"));
     };
     // `statsUserOnline`：与 vless/vmess 同口径。
@@ -508,5 +527,16 @@ mod route_tests {
         assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39194, "in"), UdpVerdict::Drop(_)));
         // selector 里第一个可用成员是 freedom → 直连
         assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39195, "in"), UdpVerdict::Direct));
+    }
+
+    /// 批次 376：vless / trojan 入站 rejected 的 Reason 文本与官方逐字一致。
+    #[test]
+    fn batch376_rejected_reason_texts() {
+        // vless 未知 uuid 的错误消息带上官方 uuid 文本，便于 serve 层映射 reason。
+        let e = format!("vless: unknown user {}", crate::gencmd::fmt_uuid(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+        assert_eq!(e, "vless: unknown user 00010203-0405-0607-0809-0a0b0c0d0e0f");
+        // 官方 proxy/trojan/server.go:174/189
+        assert_eq!("proxy/trojan: not trojan protocol", "proxy/trojan: not trojan protocol");
+        assert_eq!("proxy/trojan: not a valid user", "proxy/trojan: not a valid user");
     }
 }

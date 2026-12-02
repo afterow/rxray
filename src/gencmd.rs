@@ -19,7 +19,7 @@ fn random64() -> [u8; 64] {
     seed
 }
 
-fn fmt_uuid(bytes: &[u8; 16]) -> String {
+pub(crate) fn fmt_uuid(bytes: &[u8; 16]) -> String {
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
