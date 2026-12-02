@@ -197,7 +197,11 @@ where
             }
         }
     }
-    let kind = last.as_ref().map(|e| e.kind()).unwrap_or(std::io::ErrorKind::Other);
+    // 官方 retry 的返回错误是 `common/retry: [..] > all retry attempts failed` 这条新错误，
+    // `errors.Cause` 不再是底层 io.EOF，所以 `handler.go` 那条「EOF 静默」不会再命中。
+    // 这里也统一用 Other，避免把底层 kind 传上去让上层误判成静默。
+    let _ = last.as_ref().map(|e| e.kind());
+    let kind = std::io::ErrorKind::Other;
     Err(std::io::Error::new(
         kind,
         format!(

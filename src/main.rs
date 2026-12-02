@@ -13348,6 +13348,22 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
     }
 
     #[test]
+    fn batch399_tls_error_texts_follow_official() {
+        // rustls 的 `Error::General` 多一层 `unexpected error: `，官方是 `transport/internet/tls: <原因>`。
+        assert_eq!(
+            crate::tls13::official_tls_error_text(
+                "unexpected error: peer cert is invalid (against root CAs and verifyPeerCertByName)"
+            ),
+            "transport/internet/tls: peer cert is invalid (against root CAs and verifyPeerCertByName)"
+        );
+        // 已经没前缀时不重复处理。
+        assert_eq!(
+            crate::tls13::official_tls_error_text("bad record mac"),
+            "transport/internet/tls: bad record mac"
+        );
+    }
+
+    #[test]
     fn batch398_xhttp_padding_extract_and_line() {
         use std::collections::HashMap;
         let cfg = crate::xhttp::XhttpConfig::default();
