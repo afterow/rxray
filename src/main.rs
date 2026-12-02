@@ -6728,6 +6728,10 @@ fn log_outbound_failure(pkg: Option<&'static str>, e: &std::io::Error) {
     if e.to_string().contains("xhttp: silent dial failure: ") {
         return;
     }
+    // mux 出站失败在 `common/mux` 里已经落过两行（批次 402），出站层不再重复。
+    if e.to_string().contains("mux: silent dial failure") {
+        return;
+    }
     if matches!(
         e.kind(),
         K::UnexpectedEof | K::BrokenPipe | K::ConnectionReset | K::ConnectionAborted
@@ -11515,14 +11519,45 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if mux_enabled {
         // xray's mux: one worker connection carries up to `concurrency` sessions.
-        let worker = match vmess_security {
+        // 官方 `common/mux/client.go:276-278`：dispatch 先打 `dispatching request to <target>`，
+        // 首 payload 写失败再打 `failed to write first payload`（内层 EOF，因为会话已关）。
+        // 两行共用一个 id，且不打 `failed to process outbound traffic`。
+        let mux_id = crate::session::new_id();
+        crate::session::log_info(
+            mux_id,
+            &format!(
+                "common/mux: dispatching request to tcp:{}:{}",
+                if req.host.contains(':') { format!("[{}]", req.host) } else { req.host.clone() },
+                req.port
+            ),
+        );
+        let acquired = match vmess_security {
             Some(security) => {
-            mux_acquire_vmess(server, uuid, &ss, security, vmess_experiments.clone(), mux_concurrency, via).await?
+            mux_acquire_vmess(server, uuid, &ss, security, vmess_experiments.clone(), mux_concurrency, via).await
         },
-            None => mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency, via).await?,
+            None => mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency, via).await,
+        };
+        let worker = match acquired {
+            Ok(w) => w,
+            Err(_) => {
+                crate::session::log_info(mux_id, "common/mux: failed to write first payload > EOF");
+                return Err(io::Error::new(io::ErrorKind::Other, "mux: silent dial failure"));
+            }
         };
         let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;
-        socks::reply_ok(client).await?;
+        // 入站在握手阶段已经回过带 Gateway 地址的应答，这里不能再补一次裸 `reply_ok`
+        // （批次 402 实测：原来会多写 10 字节 `05 00 00 01 00 00 00 00 00 00`，
+        //  客户端把首个 socks 应答读成两次，后续请求字节全错位）。
+        match reply {
+            Reply::Socks { .. } => socks::reply_ok(client).await?,
+            Reply::Http200 => {
+                use tokio::io::AsyncWriteExt as _;
+                client.write_all(b"HTTP/1.1 200 Connection established
+
+").await?;
+            }
+            Reply::Silent => {}
+        }
         let _ = tokio::io::copy_bidirectional(client, &mut session).await;
         return Ok(());
     }
