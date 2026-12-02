@@ -25,7 +25,22 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     tcp_ctx: Option<(std::sync::Arc<crate::Ctx>, String)>,
 ) -> io::Result<()> {
     let mut auth = [0u8; 16];
-    stream.read_exact(&mut auth).await?;
+    // 官方 `proxy/vmess/inbound/inbound.go:241`：读请求头失败且 cause 不是 io.EOF 时写 rejected 行，
+    // Reason `proxy/vmess/encoding: failed to read request header > <err>`（这一段官方不 drain）。
+    if let Err(e) = crate::trojan_server::read_full_go(&mut stream, &mut auth).await {
+        if e != "EOF" {
+            crate::logsink::write_access_status(
+                &crate::log_timestamp(),
+                &peer.map(|p| p.to_string()).unwrap_or_default(),
+                "rejected",
+                "",
+                None,
+                Some(&format!("proxy/vmess/encoding: failed to read request header > {e}")),
+                None,
+            );
+        }
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, e));
+    }
 
     let mut found: Option<([u8; 16], String, u32)> = None;
     for u in users {
