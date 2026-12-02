@@ -5363,6 +5363,83 @@ RouterRule.{} of type string",
                 ));
             }
         }
+        // 批次 364：`webhook` 走独立结构体 `conf.WebhookRuleConfig`（url/deduplication/headers），
+        // 官方在 `parseFieldRule` 的第二次 unmarshal 里先报字段类型错，再去判「有没有有效字段」。
+        if let Some(f) = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("webhook"))
+            .filter(|f| !is_null(&f.value))
+        {
+            let wrap = |inner: String| {
+                format!(
+                    "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > {inner}"
+                )
+            };
+            if !matches!(f.value.kind, Kind::Object(_)) {
+                return Some(wrap(format!(
+                    "json: cannot unmarshal {} into Go struct field RawFieldRule.webhook of type conf.WebhookRuleConfig",
+                    kind_name(&f.value.kind)
+                )));
+            }
+            if let Kind::Object(inner) = &f.value.kind {
+                for g in inner {
+                    if is_null(&g.value) {
+                        continue;
+                    }
+                    if g.key.eq_ignore_ascii_case("url") {
+                        if !matches!(g.value.kind, Kind::Leaf("string")) {
+                            return Some(wrap(format!(
+                                "json: cannot unmarshal {} into Go struct field RawFieldRule.webhook.{} of type string",
+                                kind_name(&g.value.kind),
+                                g.key
+                            )));
+                        }
+                    } else if g.key.eq_ignore_ascii_case("deduplication") {
+                        // `uint32`：负数/小数/字符串都带字面量回显
+                        let bad = match &g.value.kind {
+                            Kind::Leaf("number") => {
+                                raw[g.value.start..g.value.end].parse::<u32>().is_err()
+                            }
+                            _ => true,
+                        };
+                        if bad {
+                            // Go 的 `UnmarshalTypeError.Value` 对数字是 `number <字面量>`，
+                            // 其它类型只写类型名（如 `string`）。
+                            let val = match &g.value.kind {
+                                Kind::Leaf("number") => {
+                                    format!("number {}", &raw[g.value.start..g.value.end])
+                                }
+                                k => kind_name(k).to_string(),
+                            };
+                            return Some(wrap(format!(
+                                "json: cannot unmarshal {} into Go struct field RawFieldRule.webhook.{} of type uint32",
+                                val, g.key
+                            )));
+                        }
+                    } else if g.key.eq_ignore_ascii_case("headers") {
+                        if !matches!(g.value.kind, Kind::Object(_)) {
+                            return Some(wrap(format!(
+                                "json: cannot unmarshal {} into Go struct field RawFieldRule.webhook.headers of type map[string]string",
+                                kind_name(&g.value.kind)
+                            )));
+                        }
+                        if let Kind::Object(hm) = &g.value.kind {
+                            for h in hm {
+                                if is_null(&h.value) || matches!(h.value.kind, Kind::Leaf("string")) {
+                                    continue;
+                                }
+                                return Some(wrap(format!(
+                                    "json: cannot unmarshal {} into Go struct field RawFieldRule.webhook.headers.{} of type string",
+                                    kind_name(&h.value.kind),
+                                    h.key
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for port_key in ["port", "sourcePort"] {
         let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case(port_key)) else {
             continue;
@@ -6712,6 +6789,34 @@ mod rules_tests {
 
     fn err(rule: &str) -> String {
         rules_build_error(&format!(r#"{{"routing":{{"rules":[{rule}]}}}}"#)).unwrap_or_default()
+    }
+
+    #[test]
+    fn batch364_webhook_field_types() {
+        // `webhook` 是独立的 `conf.WebhookRuleConfig`，类型错走 `invalid field rule > json: …`。
+        let e = rules_build_error(
+            r#"{"routing":{"rules":[{"type":"field","outboundTag":"d","webhook":{"URL":5}}]}}"#,
+        )
+        .unwrap();
+        assert!(
+            e.ends_with("invalid field rule > json: cannot unmarshal number into Go struct field RawFieldRule.webhook.URL of type string"),
+            "{e}"
+        );
+        // uint32 越界带 `number <字面量>`。
+        let e = rules_build_error(
+            r#"{"routing":{"rules":[{"type":"field","webhook":{"deduplication":-1}}]}}"#,
+        )
+        .unwrap();
+        assert!(
+            e.ends_with("json: cannot unmarshal number -1 into Go struct field RawFieldRule.webhook.deduplication of type uint32"),
+            "{e}"
+        );
+        // headers 元素值非字符串。
+        let e = rules_build_error(
+            r#"{"routing":{"rules":[{"type":"field","webhook":{"headers":{"k":1}}}]}}"#,
+        )
+        .unwrap();
+        assert!(e.ends_with("RawFieldRule.webhook.headers.k of type string"), "{e}");
     }
 
     #[test]

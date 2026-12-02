@@ -811,5 +811,21 @@ CASES += [
     ("sb-pb-invalid-wire", {"__pb__": "bad_wire.pb"}),
 ]
 
+# 批次 364：`routing.rules[].webhook` 的 `conf.WebhookRuleConfig` 字段类型（url/deduplication/headers）
+_HOOK = ('"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],'
+         '"outbounds":[{"tag":"d","protocol":"freedom"}]')
+def _hook(rule):
+    return '{"routing":{"rules":[%s]},%s}' % (rule, _HOOK)
+
+
+CASES += [
+    ("sb-webhook-url-type", _hook('{"type":"field","outboundTag":"d","webhook":{"URL":5}}')),
+    ("sb-webhook-dedup-string", _hook('{"type":"field","outboundTag":"d","webhook":{"deduplication":"x"}}')),
+    ("sb-webhook-dedup-overflow", _hook('{"type":"field","outboundTag":"d","webhook":{"DEDUPLICATION":4294967296}}')),
+    ("sb-webhook-headers-type", _hook('{"type":"field","outboundTag":"d","webhook":{"headers":1}}')),
+    ("sb-webhook-not-object", _hook('{"type":"field","outboundTag":"d","webhook":5}')),
+]
+CASES = [(n, json.loads(c) if isinstance(c, str) else c) for n, c in CASES]
+
 if __name__ == "__main__":
     raise SystemExit(main())
