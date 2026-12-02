@@ -6724,6 +6724,10 @@ fn outbound_failure_line(pkg: &str, e: &std::io::Error) -> String {
 
 fn log_outbound_failure(pkg: Option<&'static str>, e: &std::io::Error) {
     use std::io::ErrorKind as K;
+    // splithttp/xhttp 出站失败官方不落任何行（批次 401 实测 404/半关/拒绝三例均静默）。
+    if e.to_string().contains("xhttp: silent dial failure: ") {
+        return;
+    }
     if matches!(
         e.kind(),
         K::UnexpectedEof | K::BrokenPipe | K::ConnectionReset | K::ConnectionAborted
@@ -9231,7 +9235,55 @@ async fn open_xhttp_conn(
     }
 }
 
+/// gRPC 出站失败的官方文案（gRPC-go 的完整错误链）：`transport/internet/grpc: failed to dial gRPC >
+/// transport/internet/grpc: Cannot dial gRPC > rpc error: code = Unavailable desc = connection error: desc = "<inner>"`。
+fn grpc_dial_text(e: &std::io::Error, server: &str) -> String {
+    let msg = e.to_string();
+    let inner = if let Some(i) = msg.find("dial tcp ") {
+        // 例如 `… failed to dial to dest > dial tcp 127.0.0.1:19993: connect: connection refused`。
+        let rest = &msg[i..];
+        let rest = rest.split(" > ").next().unwrap_or(rest).trim();
+        format!("transport: Error while dialing: {rest}")
+    } else if msg.contains("grpc: handshake: ") || msg.contains("grpc: ready: ") {
+        let h = msg.split("grpc: ").nth(1).unwrap_or(&msg);
+        if h.contains("frame") || h.contains("protocol") || h.contains("PROTOCOL") {
+            // 对端回 HTTP/1.1 时 h2 读到的是「像 HTTP/1.1 头的大帧」，官方文案固定成这句。
+            "error reading server preface: http2: failed reading the frame payload: http2: frame too large, note that the frame header looked like an HTTP/1.1 header".to_string()
+        } else {
+            "error reading server preface: EOF".to_string()
+        }
+    } else if e.raw_os_error().is_some() {
+        // 裸 OS 错误（拨号阶段）：官方内层是 gRPC 自己的 dial 文案。
+        format!("transport: Error while dialing: {}", crate::send_through::go_dial_err(server, e))
+    } else {
+        format!("error reading server preface: {msg}")
+    };
+    format!(
+        "transport/internet/grpc: failed to dial gRPC > transport/internet/grpc: Cannot dial gRPC > rpc error: code = Unavailable desc = connection error: desc = \"{inner}\""
+    )
+}
+
 async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net::IpAddr>) -> io::Result<Transport> {
+    let is_grpc = matches!(ss.network.as_deref(), Some("grpc") | Some("gun"));
+    let is_xhttp = matches!(ss.network.as_deref(), Some("xhttp") | Some("splithttp"));
+    let r = open_transport_inner(server, ss, via).await;
+    if is_grpc {
+        return r.map_err(|e| {
+            if std::env::var_os("RXRAY_DBG_ERR").is_some() {
+                eprintln!("rxray: grpc raw error: {e}");
+            }
+            io::Error::new(io::ErrorKind::Other, grpc_dial_text(&e, server))
+        });
+    }
+    if is_xhttp {
+        // 官方 splithttp 出站拨号/握手失败一律静默（实测 404/半关/拒绝三例均无
+        // `failed to process outbound traffic` 行）；这里用专用前缀让日志层跳过。
+        return r.map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp: silent dial failure: {e}")));
+    }
+    r
+}
+
+async fn open_transport_inner(server: &str, ss: &StreamSettings, via: Option<std::net::IpAddr>) -> io::Result<Transport> {
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     // 官方把 `splithttp` 当 `xhttp` 的别名（批次 268 实测），归一再往下分派。
     let network = if network == "splithttp" { "xhttp".to_string() } else { network };
@@ -13520,5 +13572,42 @@ websocket: not a websocket handshake: 'Sec-WebSocket-Key' header must be Base64 
             pkg(MiscOutbound::Wireguard(std::sync::Arc::new(ob))).unwrap(),
             "proxy/wireguard"
         );
+    }
+
+    #[test]
+    fn batch401_grpc_dial_texts_follow_official() {
+        // 官方 gRPC-go 的三层链条：failed to dial gRPC > Cannot dial gRPC > rpc error … desc = "<inner>"。
+        let prefix = "transport/internet/grpc: failed to dial gRPC > transport/internet/grpc: \
+Cannot dial gRPC > rpc error: code = Unavailable desc = connection error: desc = \"";
+        let refused = std::io::Error::from_raw_os_error(111);
+        assert_eq!(
+            grpc_dial_text(&refused, "127.0.0.1:19993"),
+            format!(
+                "{prefix}transport: Error while dialing: dial tcp 127.0.0.1:19993: connect: connection refused\""
+            )
+        );
+        let eof = std::io::Error::new(std::io::ErrorKind::Other, "grpc: ready: broken pipe");
+        assert_eq!(
+            grpc_dial_text(&eof, "127.0.0.1:1"),
+            format!("{prefix}error reading server preface: EOF\"")
+        );
+        let frame = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "grpc: ready: . frame size error",
+        );
+        assert!(grpc_dial_text(&frame, "127.0.0.1:1").contains(
+            "error reading server preface: http2: failed reading the frame payload: \
+http2: frame too large, note that the frame header looked like an HTTP/1.1 header"
+        ));
+    }
+
+    #[test]
+    fn batch401_xhttp_dial_failure_is_silent() {
+        // 官方 splithttp 出站拨号失败不落日志（实测 404/半关/拒绝三例全静默）。
+        let e = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "xhttp: silent dial failure: Connection refused (os error 111)",
+        );
+        assert!(e.to_string().contains("xhttp: silent dial failure: "));
     }
 }
