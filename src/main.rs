@@ -10612,6 +10612,20 @@ impl Ctx {
                 }
             };
             if let Err(e) = res {
+                // 官方 http 入站的上游失败响应（批次 388）：
+                // - Forward（absolute-form）：`503 Service Unavailable` + Connection/Proxy-Connection/CL 五行头；
+                // - Tunnel（CONNECT）：200 已在拨号前回过，官方此时只把连接关掉，不再补报文。
+                if let Some(url) = access_http.as_deref() {
+                    if !url.starts_with("//") {
+                        use tokio::io::AsyncWriteExt as _;
+                        let _ = client
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nProxy-Connection: close\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await;
+                        let _ = client.flush().await;
+                    }
+                }
                 eprintln!("rxray: proxy error: {e}");
             }
         });
