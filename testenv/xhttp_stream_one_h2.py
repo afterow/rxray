@@ -33,6 +33,26 @@ TCP_ECHO = 39963
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 
+def read_stderr(q, n=4000, wait=2.0):
+    """读子进程 stderr，最多等 wait 秒。
+
+    裸 `q.stderr.read()` 在进程还活着且没写满缓冲区时会永久阻塞——失败分支里
+    调用它会让整个用例卡死（历史上 xhttp_stream_one_h2* 挂住就是这么来的）。
+    """
+    box = {}
+
+    def rd():
+        try:
+            box["v"] = q.stderr.read(n)
+        except Exception:
+            box["v"] = b""
+
+    t = threading.Thread(target=rd, daemon=True)
+    t.start()
+    t.join(wait)
+    return (box.get("v") or b"").decode(errors="replace")
+
+
 def _local_ip(iface="eth0"):
     try:
         out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", iface]).decode()
@@ -210,7 +230,7 @@ def run_case(bin_path, tag):
         check(f"{tag}: 监听", False)
         for q in (ps, pc):
             try:
-                out = q.stderr.read(4000).decode(errors="replace")
+                out = read_stderr(q)
             except Exception:
                 out = ""
             print(f"  [{tag} stderr] {out.strip()[-400:]}")
