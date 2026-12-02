@@ -84,9 +84,33 @@ impl TrafficKeys {
     }
 }
 
+/// 官方 tls 层错误都带 `transport/internet/tls: ` 前缀（`errors.New` 的包名推断），
+/// 而 rustls 的 `Error::General` 在 Display 里多包了一层 `unexpected error: `。这里统一成官方形式。
+pub(crate) fn official_tls_error_text(raw: &str) -> String {
+    let s = raw.strip_prefix("unexpected error: ").unwrap_or(raw);
+    format!("transport/internet/tls: {s}")
+}
+
 pub(crate) async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, [u8; 5], Vec<u8>)> {
     let mut hdr = [0u8; 5];
-    r.read_exact(&mut hdr).await?;
+    // 连 5 字节 record 头都读不满：官方这里就是裸 `io.EOF`（`Error()` 为 `EOF`），
+    // 由 `read_exact` 带出来的是 `failed to fill whole buffer`，统一成 `EOF`。
+    r.read_exact(&mut hdr).await.map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")
+        } else {
+            e
+        }
+    })?;
+    // 官方（Go crypto/tls）先看 record type 再管长度：`HTTP/1.1 ...` 这种明文的首字节是 `H`，
+    // 得到 `tls: first record does not look like a TLS handshake`；rxray 之前先算长度，
+    // 同样的输入会报 `tls: record too large`。
+    if !matches!(hdr[0], 20..=23) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tls: first record does not look like a TLS handshake",
+        ));
+    }
     let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
     if len > MAX_PLAIN + 512 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: record too large"));
@@ -938,7 +962,10 @@ where
                             rustls::pki_types::UnixTime::now(),
                         )
                         .map_err(|e| {
-                            io::Error::new(io::ErrorKind::InvalidData, format!("tls: {e}"))
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                crate::tls13::official_tls_error_text(&e.to_string()),
+                            )
                         })?;
                     reality_cert_key = Some([0u8; 32]);
                     insecure = true;
