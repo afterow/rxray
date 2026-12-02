@@ -6692,6 +6692,12 @@ fn outbound_pkg(target: &Target) -> Option<&'static str> {
         Target::Misc(MiscOutbound::Http { .. }, _) => Some("proxy/http"),
         // 官方 masque 出站（`transport/internet/masque` 里注册的 handler 仍挂在 `proxy/masque`）。
         Target::Misc(MiscOutbound::Masque(_), _) => Some("proxy/masque"),
+        // `proxy/wireguard.(*Handler).Process` / `proxy/hysteria.(*Client).Process` 里的
+        // `errors.New` 决定 caller，所以包名就是这两个目录名；hysteria 已用官方 26.11.9 实测逐字确认
+        // （`failed to process outbound traffic > proxy/hysteria: failed to find an available destination
+        //  > transport/internet/hysteria: failed to dial to dest > lookup ... no such host`）。
+        Target::Misc(MiscOutbound::Wireguard(_), _) => Some("proxy/wireguard"),
+        Target::Misc(MiscOutbound::Hysteria(_), _) => Some("proxy/hysteria"),
         _ => None,
     }
 }
@@ -6717,6 +6723,24 @@ fn log_outbound_failure(pkg: Option<&'static str>, e: &std::io::Error) {
     if let Some(pkg) = pkg {
         crate::session::log_info(crate::session::new_id(), &outbound_failure_line(pkg, e));
     }
+}
+
+/// 入站连接结束的 Info 行。官方 `app/proxyman/inbound/worker.go` 是
+/// `errors.LogInfoInner(ctx, err, "connection ends")`，`errors` 包把 caller 补成
+/// `app/proxyman/inbound`，内层 err 自带 `proxy/<proto>/inbound` 的 caller，于是得到
+/// `app/proxyman/inbound: connection ends > proxy/vless/inbound: <err>`（只有一层前缀，和出站那种两层不同）。
+fn inbound_connection_end_line(pkg: Option<&str>, msg: &str) -> String {
+    match pkg {
+        Some(p) => format!("app/proxyman/inbound: connection ends > {p}: {msg}"),
+        None => format!("app/proxyman/inbound: connection ends > {msg}"),
+    }
+}
+
+pub fn log_inbound_connection_end(pkg: Option<&str>, msg: &str) {
+    crate::session::log_info(
+        crate::session::new_id(),
+        &inbound_connection_end_line(pkg, msg),
+    );
 }
 
 /// `dispatch_stream` 的后半段：路由结果已定，只负责把流交给对应出站。
@@ -7875,7 +7899,11 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         ProxyKind::Vmess => proxy_serve(kind, stream, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await,
                     };
                     if let Err(e) = res {
-                        eprintln!("rxray: proxy error from {peer}: {e}");
+                        // vless 的读请求失败已在 `vless_server::serve` 里按官方文案打过 Info 行
+                        // （那里知道 peer，能拼 `invalid request from <peer>`），这里只管 vmess。
+                        if matches!(kind, ProxyKind::Vmess) {
+                            log_inbound_connection_end(Some("proxy/vmess/inbound"), &e.to_string());
+                        }
                     }
                 }
                 Ok(tls13_server::Accepted::Fallback) => {}
@@ -13175,5 +13203,58 @@ mod batch392_outbound_log_tests {
         assert_eq!(outbound_pkg(&Target::Misc(sk, "k".into())).unwrap(), "proxy/socks");
         assert_eq!(outbound_pkg(&Target::Misc(ht, "h".into())).unwrap(), "proxy/http");
         assert!(outbound_pkg(&Target::Block).is_none());
+    }
+
+    #[test]
+    fn batch393_inbound_connection_end_line_matches_official() {
+        // 官方 `errors.LogInfoInner(ctx, err, "connection ends")`：带内层 caller 时是两段，
+        // 裸错误（读 version 就 EOF）只有一段。两种都在 26.11.9 上实测过。
+        assert_eq!(
+            inbound_connection_end_line(
+                Some("proxy/vless/inbound"),
+                "invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version"
+            ),
+            "app/proxyman/inbound: connection ends > proxy/vless/inbound: \
+invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version"
+        );
+        assert_eq!(
+            inbound_connection_end_line(None, "EOF"),
+            "app/proxyman/inbound: connection ends > EOF"
+        );
+    }
+
+    #[test]
+    fn batch393_hysteria_and_wireguard_pkg_names() {
+        fn pkg(m: MiscOutbound) -> Option<&'static str> {
+            outbound_pkg(&Target::Misc(m, "t".into()))
+        }
+        // hysteria：官方 26.11.9 实测 `failed to process outbound traffic > proxy/hysteria: ...`
+        // （server 解析失败那种，见 artifacts/probe/p393_mux_hy.py）。
+        let st: crate::config::OutSettings =
+            serde_json::from_str(r#"{"version":2,"address":"127.0.0.1","port":1}"#).unwrap();
+        let ss: StreamSettings = serde_json::from_str(
+            r#"{"network":"hysteria","security":"tls",
+                "hysteriaSettings":{"version":2,"auth":"x"},
+                "tlsSettings":{"serverName":"localhost","alpn":["h3"]}}"#,
+        )
+        .unwrap();
+        let c = crate::hysteria::HysteriaSettings::from_out(&st, Some(&ss)).expect("hysteria cfg");
+        let ob = crate::hysteria::HysteriaOutbound::new(c).expect("hysteria outbound");
+        assert_eq!(pkg(MiscOutbound::Hysteria(ob)).unwrap(), "proxy/hysteria");
+
+        // wireguard：错误来自 `proxy/wireguard.(*Handler).Process` 的
+        // `errors.New("failed to create TCP connection")`，caller 即包名。
+        let wg: crate::wireguard_out::WgSettings = serde_json::from_str(
+            r#"{"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "address":["10.7.0.1/32"],
+                "peers":[{"publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                          "endpoint":"127.0.0.1:1"}]}"#,
+        )
+        .expect("wg settings");
+        let ob = crate::wireguard_out::WireguardOutbound::new(&wg).expect("wg outbound");
+        assert_eq!(
+            pkg(MiscOutbound::Wireguard(std::sync::Arc::new(ob))).unwrap(),
+            "proxy/wireguard"
+        );
     }
 }

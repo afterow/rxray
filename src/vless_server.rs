@@ -30,18 +30,34 @@ pub async fn read_request<S: AsyncRead + Unpin>(
     users: &[VlessUser],
 ) -> io::Result<Request> {
     // 官方先只读 1 字节版本号（`proxy/vless/encoding/encoding.go`），版本非 0 立即报错。
+    // 内层文本直接用官方 `proxy/vless/encoding` 的措辞，外层 `proxy/vless/inbound`
+    // 的 `invalid request from <peer>` 由 `serve` 拼（与 26.11.9 实测逐字一致）。
     let mut ver = [0u8; 1];
-    stream.read_exact(&mut ver).await?;
+    if stream.read_exact(&mut ver).await.is_err() {
+        // 官方这一层是裸错误，没有包名前缀（实测 `connection ends > EOF`）。
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
+    }
     if ver[0] != 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "vless: bad version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "proxy/vless/encoding: invalid request version",
+        ));
     }
     let mut head = [0u8; 17];
-    stream.read_exact(&mut head).await?;
+    if stream.read_exact(&mut head).await.is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "proxy/vless/encoding: failed to read request user id > unexpected EOF",
+        ));
+    }
     let head: [u8; 17] = head;
     let Some(account) = find_user(users, &head[..16]) else {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("vless: unknown user {}", crate::gencmd::fmt_uuid(&head[..16].try_into().unwrap())),
+            format!(
+                "proxy/vless/encoding: invalid request user id: {}",
+                crate::gencmd::fmt_uuid(&head[..16].try_into().unwrap())
+            ),
         ));
     };
     let (email, level) = (account.email.clone(), account.level);
@@ -215,12 +231,20 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         Err(e) => {
             // 官方 `proxy/vless/inbound/inbound.go:517`：读请求失败写 rejected
             // （From 用 `connection.RemoteAddr()`，无 `tcp:` 前缀；Reason 是带包名的错误文本）。
+            let msg = e.to_string();
+            // 官方 `proxy/vless/inbound/inbound.go`：`errors.New("invalid request from ", source).Base(err)`。
+            // 只有「连 version 都没读到」是裸错误（实测 `connection ends > EOF`），不套这一层。
+            let (wrapped, has_pkg) = if msg == "EOF" {
+                (msg.clone(), false)
+            } else {
+                match peer {
+                    Some(p) => (format!("invalid request from {p} > {msg}"), true),
+                    None => (msg.clone(), false),
+                }
+            };
             if let Some(p) = peer {
-                let msg = e.to_string();
-                let reason = if msg == "vless: bad version" {
-                    Some("proxy/vless/encoding: invalid request version".to_string())
-                } else if let Some(id) = msg.strip_prefix("vless: unknown user ") {
-                    Some(format!("proxy/vless/encoding: invalid request user id: {id}"))
+                let reason = if msg.starts_with("proxy/vless/encoding: ") {
+                    Some(msg.clone())
                 } else {
                     None
                 };
@@ -236,7 +260,9 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
                     );
                 }
             }
-            return Err(e);
+            let pkg = if has_pkg { Some("proxy/vless/inbound") } else { None };
+            crate::log_inbound_connection_end(pkg, &wrapped);
+            return Err(io::Error::new(e.kind(), wrapped));
         }
     };
     handle_request(stream, req, peer, local, udp, tcp).await
