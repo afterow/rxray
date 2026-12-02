@@ -132,12 +132,20 @@ def raw_ws_handshake(port, xff=None, timeout=8):
         s.settimeout(timeout)
         head = s.recv(200)
         # 握手后发一段非法负载，让 vless 侧报一条带来源的错误日志。
-        s.sendall(b"\x00\x00\x00\x00garbage")
+        # 注意必须封成合法的 ws 帧（客户端帧必须带 mask），否则 ws 层先报帧错误。
+        ws_send(s, b"\x00\x00\x00\x00garbage")
         time.sleep(0.4)
         s.close()
         return head
     except Exception as e:  # noqa: BLE001
         return repr(e).encode()
+
+
+def ws_send(sock, data):
+    """发一个带 mask 的二进制 ws 帧（客户端帧必须 mask）。"""
+    mask = b"\x01\x02\x03\x04"
+    payload = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    sock.sendall(b"\x82" + bytes([0x80 | len(data)]) + mask + payload)
 
 
 def socks_connect(socks_port, host, port, timeout=15):
@@ -229,6 +237,25 @@ def run_case_with_data(srv_port, socks_port, trusted, xff, uuid):
     return code, open(log).read()
 
 
+def run_ws_case(srv_port, trusted, xff):
+    """只做一次原始 ws 升级 + 非法负载，用服务端日志验证来源改写（不依赖 curl/源站）。"""
+    log = tempfile.NamedTemporaryFile("w", delete=False).name
+    spawn(server_cfg(srv_port, trusted), log)
+    # 不能用 wait_port 探测：那条半开连接会占住 accept，后面的 ws 请求排队到超时。
+    time.sleep(1.5)
+    raw_ws_handshake(srv_port, xff)
+    time.sleep(0.8)  # 等 logsink 落盘再收进程
+    for p in procs:
+        p.terminate()
+    for p in procs:
+        try:
+            p.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    procs.clear()
+    return open(log).read()
+
+
 def is_rxray():
     return "target/debug/rxray" in os.path.abspath(BIN)
 
@@ -236,10 +263,11 @@ def is_rxray():
 def main():
     try:
         print("== A. 配了信任头 + 客户端带 XFF（看服务端日志里的来源） ==")
-        _, log = run_case(39990, 39991, ["X-Forwarded-For"], XFF_IP)
-        if is_rxray():
-            check("[xff-trusted] 服务端错误日志里的来源被改写成 XFF IP（端口 0）",
-                  XFF_IP + ":0" in log, log[-400:])
+        # 直接做一次 ws 升级 + 非法 vless 负载：vless 的 `invalid request from <peer>`
+        # 会带上改写后的来源（`<xff>:0`），不依赖 curl 与源站是否存活。
+        log = run_ws_case(39990, ["X-Forwarded-For"], XFF_IP)
+        check("[xff-trusted] 服务端日志里的来源被改写成 XFF IP（端口 0）",
+              XFF_IP + ":0" in log, log[-400:])
 
         print("== B. 没配信任头 + 客户端带 XFF ==")
         _, log = run_case(39992, 39993, [], XFF_IP)

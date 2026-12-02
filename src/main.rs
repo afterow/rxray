@@ -6743,6 +6743,38 @@ pub fn log_inbound_connection_end(pkg: Option<&str>, msg: &str) {
     );
 }
 
+fn proxy_serve_error_line(
+    kind: ProxyKind,
+    peer: Option<std::net::SocketAddr>,
+    msg: &str,
+) -> Option<(Option<&'static str>, String)> {
+    match kind {
+        // vless 的读请求失败已在 `vless_server::serve` 里按官方文案打过（带 peer 的
+        // `invalid request from <peer>`），这里不再重复。
+        ProxyKind::Vless => None,
+        ProxyKind::Vmess => {
+            let pkg = "proxy/vmess/inbound";
+            if msg == "proxy/vmess/encoding: failed to read request header > EOF" {
+                // 官方 vmess 对「连 auth 都没读到」只包 encoding 段，没有 inbound 段（26.11.9 实测）。
+                Some((None, msg.to_string()))
+            } else if msg.starts_with("proxy/vmess/encoding: ") {
+                match peer {
+                    Some(p) => Some((Some(pkg), format!("invalid request from {p} > {msg}"))),
+                    None => Some((None, msg.to_string())),
+                }
+            } else {
+                Some((Some(pkg), msg.to_string()))
+            }
+        }
+    }
+}
+
+fn log_proxy_serve_error(kind: ProxyKind, peer: Option<std::net::SocketAddr>, e: &std::io::Error) {
+    if let Some((pkg, line)) = proxy_serve_error_line(kind, peer, &e.to_string()) {
+        log_inbound_connection_end(pkg, &line);
+    }
+}
+
 /// `dispatch_stream` 的后半段：路由结果已定，只负责把流交给对应出站。
 async fn dispatch_stream_resolved<C>(
     ctx: std::sync::Arc<Ctx>,
@@ -7481,7 +7513,7 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
                 let users = users.clone();
                 async move {
                     if let Err(e) = proxy_serve(kind, stream, users.as_slice(), peer, None, udp_ctx.clone(), h3_obfs, tcp_ctx.clone()).await {
-                        eprintln!("rxray: vless/xhttp-h3 error: {e}");
+                        log_proxy_serve_error(kind, None, &e);
                     }
                 }
             })
@@ -7501,7 +7533,7 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
             let users = users.clone();
             async move {
                 if let Err(e) = proxy_serve(kind, stream, users.as_slice(), peer, None, udp_ctx.clone(), h3_obfs, tcp_ctx.clone()).await {
-                    eprintln!("rxray: vless/xhttp-h3 error: {e}");
+                    log_proxy_serve_error(kind, None, &e);
                 }
             }
         })
@@ -7585,7 +7617,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                 let tcp_ctx = tcp_ctx.clone();
                 tokio::spawn(async move {
                     if let Err(e) = proxy_serve(kind, stream, users.as_slice(), Some(peer), None, udp_ctx, hy_obfs, tcp_ctx.clone()).await {
-                        eprintln!("rxray: vless/hysteria error: {e}");
+                        log_proxy_serve_error(kind, None, &e);
                     }
                 });
             }) as Arc<dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr, Option<String>) + Send + Sync>
@@ -7614,7 +7646,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             let users = users.clone();
             async move {
                 if let Err(e) = proxy_serve(kind, stream, users.as_slice(), Some(peer), None, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                    eprintln!("rxray: vless/kcp error: {e}");
+                    log_proxy_serve_error(kind, None, &e);
                 }
             }
         })
@@ -7653,7 +7685,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                 Ok(Some(real)) => eprintln!("rxray: vless PROXY src {real} (peer {peer})"),
                 Ok(None) => {}
                 Err(e) => {
-                    eprintln!("rxray: vless bad PROXY header from {peer}: {e}");
+                    log_proxy_serve_error(kind, Some(peer), &e);
                     continue;
                 }
             }
@@ -7679,7 +7711,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         match res {
                             Ok(Some(s)) => {
                                 if let Err(e) = proxy_serve(kind, s, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                    eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                                    log_proxy_serve_error(kind, Some(peer), &e);
                                 }
                             }
                             Ok(None) => {}
@@ -7696,7 +7728,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                             let users = users.clone();
                             async move {
                                 if let Err(e) = proxy_serve(kind, s, &users, Some(p), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                    eprintln!("rxray: vless/xhttp error from {p}: {e}");
+                                    log_proxy_serve_error(kind, Some(p), &e);
                                 }
                             }
                         })
@@ -7712,7 +7744,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         Ok((s, p)) => {
                             peer = p;
                             if let Err(e) = proxy_serve(kind, s, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                                log_proxy_serve_error(kind, Some(peer), &e);
                             }
                         }
                         Err(e) => eprintln!("rxray: xhttp error from {peer}: {e}"),
@@ -7728,7 +7760,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         let users = users.clone();
                         async move {
                             if let Err(e) = proxy_serve(kind, s, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                eprintln!("rxray: vless/grpc error: {e}");
+                                log_proxy_serve_error(kind, None, &e);
                             }
                         }
                     })
@@ -7747,7 +7779,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                 Ok((s, p)) => {
                                     peer = p;
                                     if let Err(e) = proxy_serve(kind, s, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                        eprintln!("rxray: vless error from {peer}: {e}");
+                                        log_proxy_serve_error(kind, Some(peer), &e);
                                     }
                                 }
                                 Err(e) => eprintln!("rxray: httpupgrade error from {peer}: {e}"),
@@ -7758,7 +7790,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                 Ok((s, p)) => {
                                     peer = p;
                                     if let Err(e) = proxy_serve(kind, s, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                        eprintln!("rxray: vless error from {peer}: {e}");
+                                        log_proxy_serve_error(kind, Some(peer), &e);
                                     }
                                 }
                                 Err(e) => eprintln!("rxray: ws handshake error from {peer}: {e}"),
@@ -7766,7 +7798,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         },
                         None => {
                             if let Err(e) = proxy_serve(kind, socket, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                eprintln!("rxray: vless error from {peer}: {e}");
+                                log_proxy_serve_error(kind, Some(peer), &e);
                             }
                         }
                     }
@@ -7791,7 +7823,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                     let users = users_h2.clone();
                                     async move {
                                         if let Err(e) = proxy_serve(kind, s, &users, Some(p), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                            eprintln!("rxray: vless/xhttp error: {e}");
+                                            log_proxy_serve_error(kind, None, &e);
                                         }
                                      }
                                 })
@@ -7807,7 +7839,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                 match res {
                                     Ok(Some(s)) => {
                                         if let Err(e) = proxy_serve(kind, s, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                            eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                                            log_proxy_serve_error(kind, Some(peer), &e);
                                         }
                                     }
                                     Ok(None) => {}
@@ -7825,7 +7857,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                             let users = users.clone();
                             async move {
                                 if let Err(e) = proxy_serve(kind, s, &users, Some(p), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                    eprintln!("rxray: vless/xhttp error from {p}: {e}");
+                                    log_proxy_serve_error(kind, Some(p), &e);
                                 }
                             }
                         })
@@ -7841,7 +7873,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                             Ok((s, p)) => {
                                 peer = p;
                                 if let Err(e) = proxy_serve(kind, s, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                    eprintln!("rxray: vless/xhttp error from {peer}: {e}");
+                                    log_proxy_serve_error(kind, Some(peer), &e);
                                 }
                             }
                             Err(e) => eprintln!("rxray: xhttp error from {peer}: {e}"),
@@ -7857,7 +7889,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                             let users = users.clone();
                             async move {
                                 if let Err(e) = proxy_serve(kind, s, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                    eprintln!("rxray: vless/grpc error: {e}");
+                                    log_proxy_serve_error(kind, None, &e);
                                 }
                             }
                         })
@@ -7872,7 +7904,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                             Ok((s, p)) => {
                                 peer = p;
                                 if let Err(e) = proxy_serve(kind, s, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
-                                    eprintln!("rxray: vless error from {peer}: {e}");
+                                    log_proxy_serve_error(kind, Some(peer), &e);
                                 }
                             }
                             Err(e) => eprintln!("rxray: ws handshake error from {peer}: {e}"),
@@ -13221,6 +13253,33 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
             inbound_connection_end_line(None, "EOF"),
             "app/proxyman/inbound: connection ends > EOF"
         );
+    }
+
+    #[test]
+    fn batch394_vmess_lines_follow_official_wrapping() {
+        let peer: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        // 连 auth 都没读到：官方只有 encoding 段。
+        assert_eq!(
+            proxy_serve_error_line(
+                ProxyKind::Vmess,
+                Some(peer),
+                "proxy/vmess/encoding: failed to read request header > EOF"
+            ),
+            Some((None, "proxy/vmess/encoding: failed to read request header > EOF".to_string()))
+        );
+        // 其它 encoding 错误：加 `invalid request from <peer>`。
+        assert_eq!(
+            proxy_serve_error_line(
+                ProxyKind::Vmess,
+                Some(peer),
+                "proxy/vmess/encoding: invalid user > user do not exist"
+            )
+            .unwrap()
+            .1,
+            "invalid request from 127.0.0.1:5000 > proxy/vmess/encoding: invalid user > user do not exist"
+        );
+        // vless 由 `vless_server::serve` 自己打，这里返回 None 以免重复。
+        assert!(proxy_serve_error_line(ProxyKind::Vless, Some(peer), "whatever").is_none());
     }
 
     #[test]

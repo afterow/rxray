@@ -39,7 +39,12 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 None,
             );
         }
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, e));
+        // 官方 `proxy/vmess/encoding`：读请求头失败统一包这一层（26.11.9 实测
+        // `connection ends > proxy/vmess/encoding: failed to read request header > EOF`）。
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("proxy/vmess/encoding: failed to read request header > {e}"),
+        ));
     }
 
     let mut found: Option<([u8; 16], String, u32)> = None;
@@ -54,7 +59,10 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
     let (cmd_key, email, level) = found.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::PermissionDenied, "vmess: unknown user")
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "proxy/vmess/encoding: invalid user > user do not exist",
+        )
     })?;
     // `statsUserOnline`：与 vless 一样按连接生命周期登记。
     let _online = if crate::stats::tracks_online(level) && !email.is_empty() {
