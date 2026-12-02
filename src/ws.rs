@@ -127,6 +127,12 @@ async fn read_http_head<S: AsyncRead + Unpin>(s: &mut S) -> io::Result<String> {
     }
 }
 
+fn request_path(head: &str) -> Option<&str> {
+    let mut it = head.lines().next()?.split(' ');
+    let _method = it.next()?;
+    it.next()
+}
+
 fn header_value(head: &str, name: &str) -> Option<String> {
     head.lines().find_map(|l| {
         let (k, v) = l.split_once(':')?;
@@ -185,14 +191,27 @@ pub async fn accept_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> io::Result<(WsStream<S>, std::net::SocketAddr)> {
     let head = read_http_head(&mut stream).await?;
     let peer = trusted_xff_addr(&head, trusted, remote);
-    let key = header_value(&head, "sec-websocket-key").ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "ws: request without key")
-    })?;
+    // 官方 `transport/internet/websocket` 的顺序：先 gorilla 的 `Upgrade()`（检查 Connection/Upgrade/Key），
+    // 再做 path 校验（`failed to validate path, request:<path>, config:<cfg>`）。
     let upgrade = header_value(&head, "upgrade").unwrap_or_default();
-    if !upgrade.eq_ignore_ascii_case("websocket") {
+    let connection = header_value(&head, "connection").unwrap_or_default();
+    if !connection.to_ascii_lowercase().contains("upgrade")
+        || !upgrade.eq_ignore_ascii_case("websocket")
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "ws: not an upgrade request",
+        ));
+    }
+    let key = header_value(&head, "sec-websocket-key").ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "ws: request without key")
+    })?;
+    let want = cfg.path_or_default();
+    let got = request_path(&head).unwrap_or_default();
+    if got != want {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("ws: path mismatch, request:{got}, config:{want}"),
         ));
     }
     let resp = format!(
