@@ -21,8 +21,9 @@ pub enum Action {
 #[derive(Clone, Debug)]
 pub struct Decision {
     pub action: Action,
-    /// `blockDelay`: how long the connection stays in the blackhole.
-    pub delay: Duration,
+    /// `blockDelay` 解析出的区间（官方 `[min,max]` 每次随机取）；实际延迟看 `delay_min/delay_max`。
+    pub delay_min: u64,
+    pub delay_max: u64,
 }
 
 /// Per-process server policy: the config's freedom `finalRules` plus the
@@ -66,16 +67,59 @@ pub fn server_gate(network: &str, port: u16, ip: IpAddr) -> Option<Duration> {
         return match d.action {
             Action::Allow => None,
             Action::Block => {
-                eprintln!("rxray: freedom finalRules block {network} {ip}:{port} (explicit rule)");
-                Some(d.delay)
+                Some(block_delay_and_log(network, ip, port, d.delay_min, d.delay_max))
             }
         };
     }
     if policy.block_private && default_blocked(ip) {
-        eprintln!("rxray: freedom default rule block {network} {ip}:{port} (protocol-named inbound)");
-        return Some(Duration::from_secs(60));
+        // 官方 `defaultBlockPrivateRule` 的 `blockDuration()`：30–90s 随机。
+        return Some(block_delay_and_log(network, ip, port, 30, 90));
     }
     None
+}
+
+/// 官方 `FinalRule.log(ctx, "target blocked by a finalrule: ", dest, ", blackholing connection for ", delay)`：
+/// `[Warning] [<id>] proxy/freedom: target blocked by a finalrule: tcp:1.2.3.4:80, blackholing connection for 1m8s`。
+fn log_blocked(network: &str, ip: IpAddr, port: u16, delay: Duration) {
+    let dest = match ip {
+        IpAddr::V6(v6) => format!("{network}:[{v6}]:{port}"),
+        IpAddr::V4(v4) => format!("{network}:{v4}:{port}"),
+    };
+    crate::log_line(
+        crate::LogLevel::Warning,
+        &format!(
+            "[{}] proxy/freedom: target blocked by a finalrule: {dest}, blackholing connection for {}",
+            crate::session::new_id(),
+            go_duration(delay.as_secs())
+        ),
+    );
+}
+
+/// Go `time.Duration.String()` 的秒级子集：`45s` / `1m8s` / `1m30s` / `2m0s`。
+pub fn go_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m{}s", secs / 60, secs % 60)
+    }
+}
+
+/// 命中 block 时取随机延迟并落官方 Warning 行，返回给调用方做黑洞。
+pub fn block_delay_and_log(network: &str, ip: IpAddr, port: u16, min: u64, max: u64) -> Duration {
+    let delay = random_between(min, max);
+    log_blocked(network, ip, port, delay);
+    delay
+}
+
+fn random_between(min: u64, max: u64) -> Duration {
+    if max <= min {
+        return Duration::from_secs(min);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    Duration::from_secs(min + nanos % (max - min + 1))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -89,7 +133,8 @@ struct CompiledRule {
     networks: Option<Vec<String>>,
     ports: Option<Vec<(u16, u16)>>,
     ips: Option<Vec<Cidr>>,
-    delay: Duration,
+    delay_min: u64,
+    delay_max: u64,
     /// `ip` was present but nothing in it could be compiled (e.g. all `geoip:*`).
     never_matches: bool,
 }
@@ -136,8 +181,8 @@ impl RuleSet {
                     Some(out)
                 }
             });
-            let delay = parse_delay(r.block_delay.as_deref());
-            out.push(CompiledRule { action, networks, ports, ips, delay, never_matches });
+            let (delay_min, delay_max) = parse_delay(r.block_delay.as_deref());
+            out.push(CompiledRule { action, networks, ports, ips, delay_min, delay_max, never_matches });
         }
         RuleSet { rules: out }
     }
@@ -168,7 +213,7 @@ impl RuleSet {
                     continue;
                 }
             }
-            return Some(Decision { action: rule.action, delay: rule.delay });
+            return Some(Decision { action: rule.action, delay_min: rule.delay_min, delay_max: rule.delay_max });
         }
         None
     }
@@ -290,9 +335,9 @@ fn parse_ports(text: &str) -> Option<Vec<(u16, u16)>> {
     }
 }
 
-fn parse_delay(text: Option<&str>) -> Duration {
-    // Official default is a random 30–90s blackhole; use the midpoint.
-    let fallback = Duration::from_secs(60);
+fn parse_delay(text: Option<&str>) -> (u64, u64) {
+    // 官方默认是 30–90s 的随机黑洞（`blockDuration()`: min=30,max=90）。
+    let fallback = (30u64, 90u64);
     let Some(text) = text else { return fallback };
     let text = text.trim();
     if text.is_empty() {
@@ -300,15 +345,15 @@ fn parse_delay(text: Option<&str>) -> Duration {
     }
     let secs = match text.split_once('-') {
         Some((a, b)) => match (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
-            (Ok(a), Ok(b)) => (a + b) / 2,
+            (Ok(a), Ok(b)) => (a.min(b), a.max(b)),
             _ => return fallback,
         },
         None => match text.parse::<u64>() {
-            Ok(v) => v,
+            Ok(v) => (v, v),
             Err(_) => return fallback,
         },
     };
-    Duration::from_secs(secs.max(1))
+    (secs.0.max(1), secs.1.max(1))
 }
 
 #[allow(dead_code)]
@@ -377,9 +422,15 @@ mod tests {
     #[test]
     fn block_delay_parsing() {
         let set = RuleSet::from_config(&rule(r#"[{"action":"block","blockDelay":"10-20"}]"#));
-        assert_eq!(set.decide("tcp", 1, &[ip("1.1.1.1")]).unwrap().delay, Duration::from_secs(15));
+        let d = set.decide("tcp", 1, &[ip("1.1.1.1")]).unwrap();
+        assert_eq!((d.delay_min, d.delay_max), (10, 20));
         let set = RuleSet::from_config(&rule(r#"[{"action":"block","blockDelay":"7"}]"#));
-        assert_eq!(set.decide("tcp", 1, &[ip("1.1.1.1")]).unwrap().delay, Duration::from_secs(7));
+        let d = set.decide("tcp", 1, &[ip("1.1.1.1")]).unwrap();
+        assert_eq!((d.delay_min, d.delay_max), (7, 7));
+        // 官方默认 30–90s 随机。
+        let set = RuleSet::from_config(&rule(r#"[{"action":"block"}]"#));
+        let d = set.decide("tcp", 1, &[ip("1.1.1.1")]).unwrap();
+        assert_eq!((d.delay_min, d.delay_max), (30, 90));
     }
 
     #[test]

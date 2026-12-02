@@ -4391,6 +4391,20 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
     };
 
+    // 官方 `proxy/freedom/freedom.go:400`：每次成功拨号都打一行 Info
+    // `connection opened to <dest>, local endpoint <l>, remote endpoint <r>`。
+    {
+        let (local, remote) = (up.local_addr(), up.peer_addr());
+        if let (Ok(local), Ok(remote)) = (local, remote) {
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!(
+                    "[{}] proxy/freedom: connection opened to tcp:{addr}, local endpoint {local}, remote endpoint {remote}",
+                    crate::session::new_id()
+                ),
+            );
+        }
+    }
     let mut up: Transport = Transport::Tcp(up);
     if let Some(req) = obfs {
         // 官方顺序：obfs 在最内（先写伪装头），finalmask/fragment 在它外层。
@@ -10732,20 +10746,20 @@ impl Ctx {
         if let Some(d) = self.final_rules.decide(network, port, &ips) {
             return match d.action {
                 finalrule::Action::Allow => direct(outbound_tag),
-                finalrule::Action::Block => {
-                    eprintln!(
-                        "rxray: freedom finalRules block {host}:{port} (explicit rule, delay {}s)",
-                        d.delay.as_secs()
-                    );
-                    Target::BlockDelay(d.delay)
-                }
+                finalrule::Action::Block => Target::BlockDelay(finalrule::block_delay_and_log(
+                    network,
+                    ips[0],
+                    port,
+                    d.delay_min,
+                    d.delay_max,
+                )),
             };
         }
         if self.proxy_inbound_tags.iter().any(|t| t == inbound_tag)
             && ips.iter().any(|ip| finalrule::default_blocked(*ip))
         {
-            eprintln!("rxray: freedom finalRules block {host}:{port} (default private-ip policy)");
-            return Target::BlockDelay(std::time::Duration::from_secs(60));
+            let ip = *ips.iter().find(|ip| finalrule::default_blocked(**ip)).unwrap_or(&ips[0]);
+            return Target::BlockDelay(finalrule::block_delay_and_log(network, ip, port, 30, 90));
         }
         direct(outbound_tag)
     }
@@ -13644,5 +13658,20 @@ http2: frame too large, note that the frame header looked like an HTTP/1.1 heade
             "xhttp: silent dial failure: Connection refused (os error 111)",
         );
         assert!(e.to_string().contains("xhttp: silent dial failure: "));
+    }
+
+    #[test]
+    fn batch403_freedom_block_and_opened_lines() {
+        // 官方 `proxy/freedom` 的 Go duration 文本：`42s` / `1m8s` / `2m0s`。
+        assert_eq!(crate::finalrule::go_duration(42), "42s");
+        assert_eq!(crate::finalrule::go_duration(68), "1m8s");
+        assert_eq!(crate::finalrule::go_duration(120), "2m0s");
+        // 默认私网规则命中时落 Warning 行（dest 带 network 前缀，body 是 Go duration）。
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let d = crate::finalrule::block_delay_and_log("tcp", ip, 80, 30, 90);
+        assert!((30..=90).contains(&d.as_secs()));
+        let v6: std::net::IpAddr = "::1".parse().unwrap();
+        let d6 = crate::finalrule::block_delay_and_log("tcp", v6, 80, 7, 7);
+        assert_eq!(d6.as_secs(), 7);
     }
 }
