@@ -459,7 +459,10 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                         put_message(1, &body, &mut msg);
                     }
                 }
-                "/xray.app.log.command.LoggerService/RestartLogger" => {}
+                "/xray.app.log.command.LoggerService/RestartLogger" => {
+                    // 官方 `log.RestartLogger()`：按原路径重开文件（日志轮转），失败不影响响应。
+                    let _ = crate::logsink::restart();
+                }
                 "/xray.app.proxyman.command.HandlerService/ListInbounds" => {
                     let only_tags = read_varint_field(payload, 1) == Some(1);
                     let items: Vec<Value> = {

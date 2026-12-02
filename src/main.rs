@@ -1,4 +1,5 @@
 mod blake3_kdf;
+mod logsink;
 mod vless_enc;
 mod cert;
 mod cmdhelp;
@@ -546,6 +547,12 @@ pub(crate) fn log_line_unfiltered(level: LogLevel, message: &str) {
         LogLevel::Error => "Error",
         LogLevel::None => return,
     };
+    let line = format!("{} [{}] {}", log_timestamp(), name, message);
+    crate::logsink::write_error(&line);
+}
+
+/// 官方 `common/log` 的时间戳前缀（access 行共用）。
+pub(crate) fn log_timestamp() -> String {
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         #[cfg(unix)]
@@ -553,34 +560,30 @@ pub(crate) fn log_line_unfiltered(level: LogLevel, message: &str) {
             let mut tv: libc::timeval = std::mem::zeroed();
             libc::gettimeofday(&mut tv, std::ptr::null_mut());
             libc::localtime_r(&tv.tv_sec, &mut tm);
-            println!(
-                "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{:06} [{}] {}",
+            format!(
+                "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.{:06}",
                 tm.tm_year + 1900,
                 tm.tm_mon + 1,
                 tm.tm_mday,
                 tm.tm_hour,
                 tm.tm_min,
                 tm.tm_sec,
-                tv.tv_usec,
-                name,
-                message
-            );
+                tv.tv_usec
+            )
         }
         #[cfg(windows)]
         {
             let now = libc::time(std::ptr::null_mut());
             libc::localtime_s(&mut tm, &now);
-            println!(
-                "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.000000 [{}] {}",
+            format!(
+                "{:04}/{:02}/{:02} {:02}:{:02}:{:02}.000000",
                 tm.tm_year + 1900,
                 tm.tm_mon + 1,
                 tm.tm_mday,
                 tm.tm_hour,
                 tm.tm_min,
-                tm.tm_sec,
-                name,
-                message
-            );
+                tm.tm_sec
+            )
         }
     }
 }
@@ -3556,8 +3559,11 @@ async fn main() {
             set_log_level(log_level_from(
                 cfg.log.as_ref().and_then(|l| l.log_level.as_deref()),
             ));
-            flush_create_phase_warnings();
-            flush_pending_warnings();
+            // 官方 `log.New` 在 `core.New` 之前：`access`/`error` 在这里落到文件句柄。
+            if let Err(e) = crate::logsink::configure(cfg.log.as_ref()) {
+                eprintln!("Failed to start: failed to create logger: {e}");
+                std::process::exit(23);
+            }
             // 官方在入站 handler 构建阶段（`Xray started` 之前）就校验 masquerade，
             // 失败按监听错误链打到 stderr 并以 255 退出（实测）。
             if let Some((port, addr, inner)) = masq_startup_failure(&cfg) {
@@ -5415,7 +5421,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         };
                         match accepted {
                             Ok((c, r)) => {
-                                ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new(), Vec::new())
+                                ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new(), Vec::new(), false)
                             }
                             Err(e) => {
                                 if e.kind() != io::ErrorKind::PermissionDenied {
@@ -5461,14 +5467,14 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     }
                                     if first[0] == 0x05 {
                                         if let Ok((c, r)) = socks::handshake(s, &accounts).await {
-                                            ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new());
+                                            ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new(), false);
                                         }
                                     } else if let Ok(Some((c, r, mode, pre, attrs))) = h.handle_stream(s).await {
                                         let reply = match mode {
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
-                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs);
+                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false);
                                     }
                                 });
                             }
@@ -5499,7 +5505,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     httpin::Mode::Tunnel => Reply::Http200,
                                     httpin::Mode::Forward => Reply::Silent,
                                 };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs);
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false);
                             }
                             Err(e) => eprintln!("rxray: http accept error: {e}"),
                         }
@@ -5563,7 +5569,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             match maskfilter::accept_checked(&l, mask.as_ref()).await {
                                 Ok((c, _)) => {
                                     let req = socks::Request { host: addr.clone(), port, cmd: 1 };
-                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new());
+                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true);
                                 }
                                 Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),
                             }
@@ -6403,6 +6409,17 @@ async fn dispatch_stream<C>(
     }
     let target = ctx.resolve_meta(&mut req, &inbound_tag, "tcp", &meta).await;
     dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips).await
+}
+
+/// 路由结果对应的出站 tag（官方 `dispatcher` 里 `handler.Tag()`；被拦截时没有 handler）。
+fn access_out_tag(target: &Target) -> Option<String> {
+    match target {
+        Target::Direct => Some("direct".to_string()),
+        Target::DirectTag(t) => Some(t.clone()),
+        Target::Proxy(p) => Some(p.tag.clone()),
+        Target::Misc(_, t) => Some(t.clone()),
+        _ => None,
+    }
 }
 
 /// `dispatch_stream` 的后半段：路由结果已定，只负责把流交给对应出站。
@@ -10208,12 +10225,16 @@ impl Ctx {
         reply: Reply,
         prelude: Vec<u8>,
         attrs: Vec<(String, String)>,
+        // 官方只有 dokodemo-door（以及 http/mixed 的 HTTP 部分）会创建 access 消息。
+        access: bool,
     ) {
         // `sendThrough: origin|srcip` 用的是这条入站连接的两端地址。
         let local = client.local_addr().ok();
         let local_ip = local.map(|a| a.ip());
         let local_port = local.map(|a| a.port()).unwrap_or(0);
         let source_ip = client.peer_addr().ok().map(|a| a.ip());
+        // access 日志要用带端口的完整来源地址（官方 `from tcp:ip:port`）。
+        let source_addr = client.peer_addr().ok();
         let ctx = self.clone();
         tokio::spawn(async move {
             // 官方 socks/mixed 入站默认不支持 UDP associate（`settings.udp` 必须是 true）。
@@ -10304,6 +10325,19 @@ impl Ctx {
             }
             let reply = Reply::Silent;
             let target = ctx.resolve_meta(&mut req, &inbound_tag, network, &meta).await;
+            if access {
+                let out_tag = access_out_tag(&target);
+                if let (Some(src), Some(tag)) = (source_addr, out_tag.as_deref()) {
+                    crate::logsink::write_access(
+                        &log_timestamp(),
+                        &format!("{}:{}", src.ip(), src.port()),
+                        network,
+                        &format!("{}:{}", req.host, req.port),
+                        &inbound_tag,
+                        tag,
+                    );
+                }
+            }
             let res = match target {
                 Target::Block => {
                     if udp {
