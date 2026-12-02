@@ -1128,6 +1128,10 @@ pub struct User {
     /// masque 入站的 `users[]`：官方以 `email` 作为账号标识，`pass` 作为密码。
     #[serde(default)]
     pub email: Option<String>,
+    /// socks/http 出站 `servers[].users[]` 的用户名（官方 `SocksAccount.username`，
+    /// JSON 键是 `user`；与 vless 的 `id`、masque 的 `email` 区分）。
+    #[serde(default)]
+    pub user: Option<String>,
     #[serde(default)]
     pub pass: Option<String>,
     #[serde(default, rename = "level")]

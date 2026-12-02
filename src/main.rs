@@ -4270,17 +4270,26 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     // freedom 出站带 `streamSettings.sockopt` 时，官方是在 `DialSystem` 里应用这些
     // 选项（mark/interface/tcp*/domainStrategy/happyEyeballs/customSockopt），所以这条
     // 直连必须走 `sockopt::dial_tcp_opts`，不能再绕开它自己拨。
+    // 官方 freedom 的拨号是 `retry.ExponentialBackoff(5, 100)`（批次 389），三条路径都套上。
     let mut up = if let Some(tag) = dialer_tag {
         // 官方 `dialer.go`：`redirect()` 会把 `redirecting request <dest> to <tag>` 打出来。
         match hop {
             Some(h) => {
                 eprintln!("rxray: redirecting request {addr} to {tag}");
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    dial_via_dialer_hop(h, &req.host, req.port),
-                )
+                let addr2 = addr.clone();
+                send_through::retry_connect(|| {
+                    let addr2 = addr2.clone();
+                    async move {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            dial_via_dialer_hop(h, &req.host, req.port),
+                        )
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("dialerProxy {tag}: {addr2} timed out")))?
+                    }
+                })
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("dialerProxy {tag}: {addr} timed out")))?? 
+                .map_err(|e| io::Error::new(e.kind(), format!("failed to open connection to {addr} > {e}")))?
             }
             None => {
                 return Err(io::Error::new(
@@ -4291,13 +4300,38 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
     } else {
         match opts {
-        Some(o) => tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            sockopt::dial_tcp_opts(&req.host, req.port, o, via),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr} timed out")))??,
-        None => send_through::tcp_connect_timeout(&addr, via, std::time::Duration::from_secs(10)).await?,
+        Some(o) => {
+            let addr2 = addr.clone();
+            send_through::retry_connect(|| {
+                let addr2 = addr2.clone();
+                async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        sockopt::dial_tcp_opts(&req.host, req.port, o, via),
+                    )
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr2} timed out")))?
+                }
+            })
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("failed to open connection to {addr} > {e}")))?
+        }
+        None => {
+            let addr2 = addr.clone();
+            send_through::retry_connect(|| {
+                let addr2 = addr2.clone();
+                async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        send_through::tcp_connect(&addr2, via),
+                    )
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("direct: {addr2} timed out")))?
+                }
+            })
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("failed to open connection to {addr} > {e}")))?
+        }
         }
     };
     let mut up: Transport = Transport::Tcp(up);
@@ -5119,6 +5153,40 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
             Some((h.to_string(), p.parse::<u16>().ok()?))
         });
     // Outbounds that plug into routing without a proxy handshake.
+    //
+    // socks/http 出站端点：官方两种 JSON 写法二选一，`servers` 必须单成员。
+    fn misc_proxy_endpoint(
+        st: &config::OutSettings,
+        label: &str,
+    ) -> Result<(String, Option<String>, Option<String>), String> {
+        if let Some(a) = st.address.as_ref().and_then(|a| a.text()) {
+            let port = st.port.unwrap_or(0);
+            return Ok((format!("{a}:{port}"), st.user.clone(), st.pass.clone()));
+        }
+        let servers = st.servers.clone().unwrap_or_default();
+        if servers.len() != 1 {
+            return Err(format!(
+                "{label} settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple {label} outbounds and routing balancer instead"
+            ));
+        }
+        let s = &servers[0];
+        if s.users.len() > 1 {
+            return Err(format!(
+                "{label} servers: \"users\" should have one member at most. Multiple members in \"users\" should use multiple {label} outbounds and routing balancer instead"
+            ));
+        }
+        let addr = format!(
+            "{}:{}",
+            s.address.clone().unwrap_or_default(),
+            s.port.unwrap_or(0)
+        );
+        let (user, pass) = s
+            .users
+            .first()
+            .map(|u| (u.user.clone(), u.pass.clone()))
+            .unwrap_or((None, None));
+        Ok((addr, user, pass))
+    }
     let mut misc: Vec<(String, MiscOutbound)> = Vec::new();
     let dialer_cfg = &cfg;
     for ob in &cfg.outbounds {
@@ -5136,29 +5204,17 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
                     misc.push((tag, MiscOutbound::Loopback { inbound }));
                 }
             }
+            // 官方 `SocksClientConfig.Build` / `HTTPClientConfig.Build`：扁平
+            // `address/port/user/pass` 与 `servers:[{address,port,users:[{user,pass}]}]`
+            // 两种写法，后者必须恰好一个成员。之前只认扁平写法，`servers` 配置
+            // 的出站会被静默丢掉（`non existing outTag`），批次 389 修复。
             "socks" => {
-                if let (Some(a), Some(p)) = (st.address.as_ref().and_then(|a| a.text()), st.port) {
-                    misc.push((
-                        tag,
-                        MiscOutbound::Socks {
-                            addr: format!("{a}:{p}"),
-                            user: st.user.clone(),
-                            pass: st.pass.clone(),
-                        },
-                    ));
-                }
+                let (addr, user, pass) = misc_proxy_endpoint(&st, "SOCKS")?;
+                misc.push((tag, MiscOutbound::Socks { addr, user, pass }));
             }
             "http" => {
-                if let (Some(a), Some(p)) = (st.address.as_ref().and_then(|a| a.text()), st.port) {
-                    misc.push((
-                        tag,
-                        MiscOutbound::Http {
-                            addr: format!("{a}:{p}"),
-                            user: st.user.clone(),
-                            pass: st.pass.clone(),
-                        },
-                    ));
-                }
+                let (addr, user, pass) = misc_proxy_endpoint(&st, "HTTP")?;
+                misc.push((tag, MiscOutbound::Http { addr, user, pass }));
             }
             "hysteria" => {
                 let c = hysteria::HysteriaSettings::from_out(&st, ob.stream_settings.as_ref())?;
@@ -10745,9 +10801,18 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             dns_out::serve_tcp((*d).clone(), client, route, resolver.is_own_link(inbound_tag)).await
         }
         MiscOutbound::Socks { addr, user, pass } => {
-            let mut tcp = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("socks out: {addr} timed out")))??;
+            // 官方 `proxy/socks/client.go:66`：出站拨号同样是 5 次指数退避（批次 389）。
+            let addr2 = addr.clone();
+            let mut tcp = send_through::retry_connect(|| {
+                let addr2 = addr2.clone();
+                async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr2))
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("socks out: {addr2} timed out")))?
+                }
+            })
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("failed to open connection to {addr} > {e}")))?;
             tcp.set_nodelay(true).ok();
             socks_out_handshake(&mut tcp, &req, user.as_deref(), pass.as_deref()).await?;
             match reply {
@@ -10763,9 +10828,18 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             Ok(())
         }
         MiscOutbound::Http { addr, user, pass } => {
-            let mut tcp = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("http out: {addr} timed out")))??;
+            // 官方 `proxy/http/client.go:110`：出站拨号 5 次指数退避（批次 389）。
+            let addr2 = addr.clone();
+            let mut tcp = send_through::retry_connect(|| {
+                let addr2 = addr2.clone();
+                async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&addr2))
+                        .await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("http out: {addr2} timed out")))?
+                }
+            })
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("failed to open connection to {addr} > {e}")))?;
             tcp.set_nodelay(true).ok();
             let mut head = format!(
                 "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\n",

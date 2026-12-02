@@ -1255,6 +1255,7 @@ mod tests {
             alter_id: None,
             experiments: None,
             email: Some(email.into()),
+            user: None,
             pass: Some(pass.into()),
             level: Some(0),
             encryption: None,
