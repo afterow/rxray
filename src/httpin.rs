@@ -81,10 +81,18 @@ impl Handler {
                     break;
                 }
             }
+            let sid = crate::session::new_id();
+            let first_line = String::from_utf8_lossy(&head)
+                .split("\r\n")
+                .next()
+                .unwrap_or("")
+                .to_string();
             let parsed = match parse(&head) {
                 Some(v) => v,
                 None => {
-                    let _ = reject(&mut s, 400, "Bad Request").await;
+                    // 官方 `proxy/http` 解析失败**不回任何报文**，只关连接并打
+                    // `connection ends > proxy/http: failed to read http request > malformed HTTP request "<line>"`。
+                    malformed(sid, &first_line);
                     return Ok(None);
                 }
             };
@@ -93,13 +101,21 @@ impl Handler {
                     self.users.iter().any(|(eu, ep)| *eu == u && *ep == p)
                 });
                 if !ok {
+                    // 官方 `proxy/http/server.go` 的 407：realm 固定 `proxy`、无 Content-Length。
                     let _ = s
-                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"rxray\"\r\nContent-Length: 0\r\n\r\n")
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\n\r\n")
                         .await;
                     return Ok(None);
                 }
             }
-            let (host, port) = split_target(&parsed.0)?;
+            let (host, port) = match split_target(&parsed.0) {
+                Ok(v) => v,
+                Err(_) => {
+                    // 官方 `http.ReadRequest` 对没有端口的 CONNECT 同样报 malformed。
+                    malformed(sid, &first_line);
+                    return Ok(None);
+                }
+            };
             let req = socks::Request { host, port, cmd: 1 };
             // 官方 `AccessMessage.To = request.URL`：CONNECT 是 authority form
             // （`//host:port`），plain-http 是客户端发来的绝对 URI。
@@ -108,6 +124,15 @@ impl Handler {
             } else {
                 parsed.0.clone()
             };
+            // 官方 `proxy/http: request to Method [...] Host [...] with URL [...]`（info，带 session id）。
+            let (method, req_host) = method_and_host(&head, &parsed.0, parsed.2);
+            crate::session::log_info(
+                sid,
+                &format!(
+                    "proxy/http: request to Method [{}] Host [{}] with URL [{}]",
+                    method, req_host, access_to
+                ),
+            );
             return Ok(Some((s, req, parsed.2, parsed.1, parsed.3, access_to)));
         }
     }
@@ -127,9 +152,47 @@ fn first_headers(head: &[u8]) -> Option<String> {
     Some(out)
 }
 
-async fn reject(s: &mut TcpStream, code: u16, why: &str) -> io::Result<()> {
-    s.write_all(format!("HTTP/1.1 {code} {why}\r\nContent-Length: 0\r\n\r\n").as_bytes())
-        .await
+/// 官方 `http.ReadRequest` 失败时的收尾：不写响应，只打 info（`connection ends` 在入站层）。
+fn malformed(sid: u32, first_line: &str) {
+    crate::session::log_info(
+        sid,
+        &format!(
+            "app/proxyman/inbound: connection ends > proxy/http: failed to read http request > malformed HTTP request \"{first_line}\""
+        ),
+    );
+}
+
+/// 官方 info 行里的 `Method` 与 `Host`：CONNECT 取 authority 的 host 部分，
+/// 其余取 `Host` 头（缺省时退回 URL 的 authority）。
+fn method_and_host(head: &[u8], target: &str, mode: Mode) -> (String, String) {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    let method = first.split(' ').next().unwrap_or("").to_string();
+    let mut host = match mode {
+        // 官方 CONNECT 的 request.Host 是完整 authority（含端口）。
+        Mode::Tunnel => target.to_string(),
+        Mode::Forward => String::new(),
+    };
+    if mode == Mode::Forward {
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((n, v)) = line.split_once(':') {
+                if n.eq_ignore_ascii_case("host") {
+                    host = v.trim().to_string();
+                }
+            }
+        }
+        if host.is_empty() {
+            host = target
+                .split_once("://")
+                .map(|(_, rest)| rest.split('/').next().unwrap_or("").to_string())
+                .unwrap_or_default();
+        }
+    }
+    (method, host)
 }
 
 /// `(target, rewritten head, mode)`; target is `host:port` for CONNECT and the
@@ -295,6 +358,26 @@ fn split_host_port(authority: &str, default_port: u16) -> io::Result<(String, u1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch388_malformed_and_request_info() {
+        // 官方 `http.ReadRequest` 失败：`GARBAGE`、空请求、无端口 CONNECT 都不产生请求。
+        assert!(parse(b"GARBAGE\r\n\r\n").is_none());
+        assert!(parse(b"\r\n\r\n").is_none());
+        assert!(parse(b"CONNECT\r\n\r\n").is_none());
+        // 无端口的 CONNECT 能解析出 target，但 split_target 失败（main 侧转 malformed）。
+        assert!(split_target("1.2.3.4").is_err());
+
+        // `request to Method [...] Host [...]`：CONNECT 的 Host 是完整 authority。
+        assert_eq!(
+            method_and_host(b"CONNECT 1.2.3.4:443 HTTP/1.1\r\nHost: x\r\n\r\n", "1.2.3.4:443", Mode::Tunnel),
+            ("CONNECT".to_string(), "1.2.3.4:443".to_string())
+        );
+        assert_eq!(
+            method_and_host(b"GET http://a.com/b HTTP/1.1\r\nHost: a.com\r\n\r\n", "http://a.com/b", Mode::Forward),
+            ("GET".to_string(), "a.com".to_string())
+        );
+    }
 
     #[test]
     fn parses_connect_and_forward() {
