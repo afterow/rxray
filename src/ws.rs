@@ -226,16 +226,35 @@ pub async fn accept_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
 /// `accept_httpupgrade` + `sockopt.trustedXForwardedFor`。
 pub async fn accept_httpupgrade_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
+    path: &str,
     trusted: &[String],
     remote: std::net::SocketAddr,
 ) -> io::Result<(S, std::net::SocketAddr)> {
-    let head = read_http_head(&mut stream).await?;
+    // 官方 `transport/internet/httpupgrade`：读头失败原样上抛（外层是 `failed to handle request > EOF`），
+    // 头不合法是 `unrecognized request`，path 不对是 `bad path: <path>`。
+    let head = read_http_head(&mut stream).await.map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")
+        } else {
+            e
+        }
+    })?;
     let peer = trusted_xff_addr(&head, trusted, remote);
     let upgrade = header_value(&head, "upgrade").unwrap_or_default();
-    if !upgrade.eq_ignore_ascii_case("websocket") {
+    let connection = header_value(&head, "connection").unwrap_or_default();
+    if !connection.to_ascii_lowercase().contains("upgrade")
+        || !upgrade.eq_ignore_ascii_case("websocket")
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "httpupgrade: not an upgrade request",
+            "unrecognized request",
+        ));
+    }
+    let got = request_path(&head).unwrap_or_default();
+    if got != path {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("bad path: {got}"),
         ));
     }
     stream

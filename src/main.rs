@@ -6019,7 +6019,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         tls_cert: Some(tls_cert),
                         plain: false,
                         ws: None,
-                        httpupgrade: false,
+                        httpupgrade: None,
                         xhttp: false,
                         xhttp_h2: false,
                         trusted_xff: Vec::new(),
@@ -6474,7 +6474,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sy
             tls_cert,
             plain: false,
             ws: None,
-            httpupgrade: false,
+            httpupgrade: None,
             xhttp: false,
             xhttp_h2: false,
             trusted_xff: Vec::new(),
@@ -6768,9 +6768,27 @@ fn ws_handshake_error_line(msg: &str) -> Option<String> {
     ))
 }
 
+/// httpupgrade 握手失败的日志。官方 `transport/internet/httpupgrade` 统一是
+/// `failed to handle request > transport/internet/httpupgrade: <原因>`，
+/// 其中「连头都没发完」那条是 `failed to handle request > EOF`（26.11.9 实测）。
+fn httpupgrade_error_line(msg: &str) -> String {
+    if msg == "EOF" {
+        return "transport/internet/httpupgrade: failed to handle request > EOF".to_string();
+    }
+    format!(
+        "transport/internet/httpupgrade: failed to handle request > transport/internet/httpupgrade: {msg}"
+    )
+}
+
+fn log_httpupgrade_error(e: &std::io::Error) {
+    // 官方这条是 transport 层打的，没有 `[<id>]` 前缀（26.11.9 实测）。
+    log_line(LogLevel::Info, &httpupgrade_error_line(&e.to_string()));
+}
+
 fn log_ws_handshake_error(e: &std::io::Error) {
     if let Some(line) = ws_handshake_error_line(&e.to_string()) {
-        crate::session::log_info(crate::session::new_id(), &line);
+        // 官方 ws 握手失败同样是 transport 层日志，没有 `[<id>]` 前缀。
+        log_line(LogLevel::Info, &line);
     }
 }
 
@@ -7464,7 +7482,17 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
             Some("httpupgrade") => Some(ws::WsConfig::default()),
             _ => None,
         },
-        httpupgrade: ss.network.as_deref() == Some("httpupgrade"),
+        httpupgrade: if ss.network.as_deref() == Some("httpupgrade") {
+            Some(
+                ss.httpupgrade_settings
+                    .as_ref()
+                    .and_then(|w| w.path.clone())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| "/".to_string()),
+            )
+        } else {
+            None
+        },
         http_obfs: http_obfs_enabled(&ss),
         xhttp: net_is(ss, "xhttp"),
         trusted_xff: ss
@@ -7802,18 +7830,19 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                     return;
                 }
                 let wcfg = params.ws.clone();
-                let upgrade = params.httpupgrade;
+                let upgrade = params.httpupgrade.clone();
                 let serve_raw = |socket: TcpStream, wcfg: Option<ws::WsConfig>| async move {
                     match wcfg {
-                        Some(_cfg) if upgrade => {
-                            match ws::accept_httpupgrade_with_xff(socket, &params.trusted_xff, peer).await {
+                        Some(_cfg) if upgrade.is_some() => {
+                            let hu_path = upgrade.clone().unwrap_or_else(|| "/".to_string());
+                            match ws::accept_httpupgrade_with_xff(socket, &hu_path, &params.trusted_xff, peer).await {
                                 Ok((s, p)) => {
                                     peer = p;
                                     if let Err(e) = proxy_serve(kind, s, &users, Some(peer), conn_local, udp_ctx.clone(), http_obfs, tcp_ctx.clone()).await {
                                         log_proxy_serve_error(kind, Some(peer), &e);
                                     }
                                 }
-                                Err(e) => eprintln!("rxray: httpupgrade error from {peer}: {e}"),
+                                Err(e) => log_httpupgrade_error(&e),
                             }
                         }
                         Some(cfg) => {
@@ -13283,6 +13312,26 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         assert_eq!(
             inbound_connection_end_line(None, "EOF"),
             "app/proxyman/inbound: connection ends > EOF"
+        );
+    }
+
+    #[test]
+    fn batch396_httpupgrade_lines_follow_official() {
+        // 三类：path 不对 / 头不合法都只是「读到了不合法的请求」，
+        // 内层再带一层 `transport/internet/httpupgrade:`；半开连接是裸 `EOF`。
+        assert_eq!(
+            httpupgrade_error_line("bad path: /bad"),
+            "transport/internet/httpupgrade: failed to handle request > \
+transport/internet/httpupgrade: bad path: /bad"
+        );
+        assert_eq!(
+            httpupgrade_error_line("unrecognized request"),
+            "transport/internet/httpupgrade: failed to handle request > \
+transport/internet/httpupgrade: unrecognized request"
+        );
+        assert_eq!(
+            httpupgrade_error_line("EOF"),
+            "transport/internet/httpupgrade: failed to handle request > EOF"
         );
     }
 
