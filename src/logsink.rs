@@ -293,6 +293,15 @@ pub fn write_access_full(
     emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
 }
 
+/// 官方 `net.TCPAddr.String()` / `serial.ToString(conn.RemoteAddr())` 的口径：
+/// IPv4 是 `1.2.3.4:5`，IPv6 必须带方括号 `[::1]:5`。
+pub fn fmt_addr(ip: std::net::IpAddr, port: u16) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => format!("{v4}:{port}"),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    }
+}
+
 pub fn config_label() -> &'static str {
     "app/log: Logger started"
 }
@@ -363,6 +372,16 @@ mod tests {
         assert_eq!(go_duration(Duration::from_nanos(1_234)), "1.234µs");
         assert_eq!(go_duration(Duration::from_secs(2)), "2s");
         assert_eq!(go_duration(Duration::from_millis(1_500)), "1.5s");
+    }
+
+    #[test]
+    fn batch374_ipv6_from_uses_brackets() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        assert_eq!(fmt_addr(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 5), "1.2.3.4:5");
+        assert_eq!(
+            fmt_addr(IpAddr::V6(Ipv6Addr::LOCALHOST), 5),
+            "[::1]:5"
+        );
     }
 
     #[test]
