@@ -131,6 +131,39 @@ pub async fn tcp_connect_timeout(
     }
 }
 
+/// 官方各出站 `client` 的 `retry.ExponentialBackoff(5, 100)`：共 5 次尝试，
+/// 每次失败后 sleep 0/100/200/300/400ms（最后一次失败后同样 sleep，累计约 1s）。
+/// 失败时把「相邻文本不同」的错误聚合成官方 `common/retry: [..] > common/retry: all retry attempts failed`。
+pub async fn retry_connect<F, Fut>(mut attempt_fn: F) -> std::io::Result<tokio::net::TcpStream>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
+    let mut errs: Vec<String> = Vec::new();
+    let mut last: Option<std::io::Error> = None;
+    for attempt in 0..5u64 {
+        match attempt_fn().await {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                let text = e.to_string();
+                if errs.last() != Some(&text) {
+                    errs.push(text);
+                }
+                last = Some(e);
+                tokio::time::sleep(Duration::from_millis(100 * attempt)).await;
+            }
+        }
+    }
+    let kind = last.as_ref().map(|e| e.kind()).unwrap_or(std::io::ErrorKind::Other);
+    Err(std::io::Error::new(
+        kind,
+        format!(
+            "common/retry: [{}] > common/retry: all retry attempts failed",
+            errs.join(", ")
+        ),
+    ))
+}
+
 async fn resolve_first(to: &str) -> std::io::Result<SocketAddr> {
     let mut addrs = tokio::net::lookup_host(to).await?;
     addrs
@@ -205,6 +238,57 @@ mod tests {
     fn wildcard_matches_family() {
         assert!(wildcard_for("1.2.3.4:80".parse().unwrap()).is_ipv4());
         assert!(wildcard_for("[::1]:80".parse().unwrap()).is_ipv6());
+    }
+
+    #[tokio::test]
+    async fn batch389_retry_connect_backoff_and_error_text() {
+        // 前两次失败、第三次成功：官方 5 次上限内成功即返回。
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = l.accept().await;
+        });
+        let mut tries = 0;
+        let t0 = std::time::Instant::now();
+        let conn = retry_connect(|| {
+            tries += 1;
+            let attempt = tries;
+            async move {
+                if attempt < 3 {
+                    Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "nope"))
+                } else {
+                    tokio::net::TcpStream::connect(addr).await
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tries, 3);
+        // 0ms + 100ms 两段退避。
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(90));
+        drop(conn);
+
+        // 全失败：5 次尝试、聚合文本与官方一致（相邻相同错误只留一条）。
+        let mut n = 0;
+        let t1 = std::time::Instant::now();
+        let err = retry_connect(|| {
+            n += 1;
+            async move {
+                Err::<tokio::net::TcpStream, _>(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "dial tcp 127.0.0.1:1: connect: connection refused",
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(n, 5);
+        assert_eq!(
+            err.to_string(),
+            "common/retry: [dial tcp 127.0.0.1:1: connect: connection refused] > common/retry: all retry attempts failed"
+        );
+        // 0+100+200+300+400。
+        assert!(t1.elapsed() >= std::time::Duration::from_millis(950));
     }
 
     #[tokio::test]
