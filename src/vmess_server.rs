@@ -111,6 +111,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         vmess::CMD_MUX => {
             // xray sends UDP over the mux protocol (`v1.mux.cool:666`, xudp).
             eprintln!("rxray: vmess mux transport accepted");
+            let email_for_access = email.clone();
             let (ours, theirs) = tokio::io::duplex(256 * 1024);
             tokio::spawn(async move {
                 let (mut dr, mut dw) = tokio::io::split(theirs);
@@ -143,7 +144,12 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 let _ = a;
                 let _ = b;
             });
-            return crate::mux::serve(ours, udp_ctx).await;
+            let mux_access = peer.map(|p| crate::mux::MuxAccess {
+                from: format!("tcp:{p}"),
+                in_tag: udp_ctx.as_ref().map(|(_, t)| t.clone()).unwrap_or_default(),
+                email: if email_for_access.is_empty() { None } else { Some(email_for_access.clone()) },
+            });
+            return crate::mux::serve(ours, udp_ctx, mux_access).await;
         }
         vmess::CMD_UDP => {
             // 官方 VMess 入站的 UDP 同样进 `dispatcher`（`routing` 决定 block / direct / 出站转发）。

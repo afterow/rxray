@@ -530,7 +530,16 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     if req.target == crate::mux::MUX_COOL_HOST {
         stream.write_all(&[0u8, 0u8]).await?;
         stream.flush().await?;
-        return crate::mux::serve(stream, udp).await;
+        let mux_access = peer.map(|p| crate::mux::MuxAccess {
+            from: format!("tcp:{p}"),
+            in_tag: udp
+                .as_ref()
+                .map(|(_, t)| t.clone())
+                .or_else(|| tcp.as_ref().map(|(_, t)| t.clone()))
+                .unwrap_or_default(),
+            email: if req.email.is_empty() { None } else { Some(req.email.clone()) },
+        });
+        return crate::mux::serve(stream, udp, mux_access).await;
     }
 
     // 官方 vless 入站 TCP 走 `dispatcher.DispatchLink`：整条流交给统一分发
