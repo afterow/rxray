@@ -5723,6 +5723,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 (ss_local_ip, Some(ss_peer.ip())),
                                                 ss_local_port,
                                                 if email.is_empty() { None } else { Some(email.clone()) },
+                                                None,
                                             )
                                             .await;
                                         }
@@ -5924,7 +5925,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 let ctx_tcp = ctx.clone();
                 let tag_tcp = tag.clone();
                 let on_tcp = Arc::new(
-                    move |stream: hysteria_server::QuicStream, peer: std::net::SocketAddr| {
+                    move |stream: hysteria_server::QuicStream, peer: std::net::SocketAddr, email: Option<String>| {
                         let ctx = ctx_tcp.clone();
                         let tag = tag_tcp.clone();
                         tokio::spawn(async move {
@@ -5932,6 +5933,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 let ctx = ctx.clone();
                                 let tag = tag.clone();
                                 async move {
+                                    let to = format!("tcp:{host}:{port}");
                                     dispatch_stream(
                                         ctx,
                                         s,
@@ -5942,6 +5944,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                         (None, Some(peer.ip())),
                                         0,
                                         None,
+                                        Some(crate::AccessCtx {
+                                            from: format!("{}:{}", peer.ip(), peer.port()),
+                                            to,
+                                            detour: false,
+                                            email: email.clone(),
+                                        }),
                                     )
                                     .await;
                                 }
@@ -5953,7 +5961,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             }
                         });
                     },
-                ) as Arc<dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr) + Send + Sync>;
+                ) as Arc<dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr, Option<String>) + Send + Sync>;
                 // UDP 会话同样要过 routing（官方 `udpSessionManager` → `DispatchLink`）。
                 let ctx_udp = ctx.clone();
                 let tag_udp = tag.clone();
@@ -6343,6 +6351,16 @@ enum SocketOrTls {
 }
 
 
+/// 入站自己产生的 access 消息（官方 `log.ContextWithAccessMessage`）。
+/// `from`/`to` 已经是 `AccessMessage.String()` 里的形态（`from` 裸 `ip:port` 或 `tcp:ip:port`）。
+pub(crate) struct AccessCtx {
+    pub from: String,
+    pub to: String,
+    /// 是否写 `[in >> out]`（hysteria 这类入站官方没有 Detour）。
+    pub detour: bool,
+    pub email: Option<String>,
+}
+
 /// Routing + dispatch for a client stream that is not a raw `TcpStream`
 /// (shadowsocks decrypts before routing; UDP associate stays socks-only).
 async fn dispatch_stream<C>(
@@ -6354,6 +6372,8 @@ async fn dispatch_stream<C>(
     // 入站连接本地侧的端口；拿不到时为 0（QUIC 等无 TCP 语义的入站）。
     local_port: u16,
     user: Option<String>,
+    // 入站自定义的 access 消息（hysteria/mux 等）；socks/vless 等传 None（官方不记录）。
+    access: Option<AccessCtx>,
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -6392,7 +6412,7 @@ async fn dispatch_stream<C>(
                         .resolve_meta(&mut route_req, &inbound_tag, "tcp", &meta)
                         .await;
                     let client = sniff::Prefixed::new(client, peeked);
-                    return dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips)
+                    return dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips, access)
                         .await;
                 }
                 Some(d) => {
@@ -6404,11 +6424,11 @@ async fn dispatch_stream<C>(
             }
             let target = ctx.resolve_meta(&mut req, &inbound_tag, "tcp", &meta).await;
             let client = sniff::Prefixed::new(client, peeked);
-            return dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips).await;
+            return dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips, access).await;
         }
     }
     let target = ctx.resolve_meta(&mut req, &inbound_tag, "tcp", &meta).await;
-    dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips).await
+    dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips, access).await
 }
 
 /// 路由结果对应的出站 tag（官方 `dispatcher` 里 `handler.Tag()`；被拦截时没有 handler）。
@@ -6430,9 +6450,25 @@ async fn dispatch_stream_resolved<C>(
     target: Target,
     inbound_tag: String,
     conn_ips: (Option<std::net::IpAddr>, Option<std::net::IpAddr>),
+    access: Option<AccessCtx>,
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    if let Some(a) = access.as_ref() {
+        let out_tag = access_out_tag(&target);
+        let detour = if a.detour {
+            Some((inbound_tag.as_str(), out_tag.as_deref().unwrap_or("")))
+        } else {
+            None
+        };
+        crate::logsink::write_access_full(
+            &log_timestamp(),
+            &a.from,
+            &a.to,
+            detour,
+            a.email.as_deref(),
+        );
+    }
     // ss / trojan 入站解出来的流没有 SOCKS 层，不需要成功响应（各分支一律 `Reply::Silent`）。
     let res = match target {
         Target::Block => Ok(()),
@@ -6651,12 +6687,13 @@ fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::H
         .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].keyFile required".to_string())?;
     let hs = ss.hysteria_settings.clone().unwrap_or_default();
     let masq = hs.masquerade.clone().unwrap_or_default();
+    // 官方 `HysteriaServerConfig.Clients` 是多用户字段（`users` 是旧名）：clients 非空时优先。
     let users: Vec<hysteria_server::HysteriaUser> = inb
         .settings
         .as_ref()
         .map(|s| {
-            s.users
-                .iter()
+            let list = if s.clients.is_empty() { &s.users } else { &s.clients };
+            list.iter()
                 .map(|u| hysteria_server::HysteriaUser {
                     auth: u.auth.clone().or_else(|| u.password.clone()).unwrap_or_default(),
                     email: u.email.clone(),
@@ -7238,7 +7275,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         let users = Arc::new(users);
         let on_tcp = {
             let users = users.clone();
-            Arc::new(move |stream: hysteria_server::QuicStream, peer: std::net::SocketAddr| {
+            Arc::new(move |stream: hysteria_server::QuicStream, peer: std::net::SocketAddr, _email: Option<String>| {
             let udp_ctx = udp_ctx.clone();
             let tcp_ctx = tcp_ctx.clone();
                 let users = users.clone();
@@ -7249,7 +7286,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         eprintln!("rxray: vless/hysteria error: {e}");
                     }
                 });
-            }) as Arc<dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr) + Send + Sync>
+            }) as Arc<dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr, Option<String>) + Send + Sync>
         };
         return hysteria_server::serve_with_socket(
             addr,
@@ -10295,6 +10332,7 @@ impl Ctx {
                                 target,
                                 inbound_tag,
                                 (local_ip, source_ip),
+                                None,
                             )
                             .await;
                             return;
@@ -10310,6 +10348,7 @@ impl Ctx {
                         target,
                         inbound_tag,
                         (local_ip, source_ip),
+                        None,
                     )
                     .await;
                     return;

@@ -1996,7 +1996,7 @@ pub type UdpHandler = Arc<
 /// 服务端把已鉴权的流 / UDP 会话交给上层协议处理。
 #[derive(Clone, Default)]
 pub struct Callbacks {
-    pub on_tcp: Option<Arc<dyn Fn(QuicStream, SocketAddr) + Send + Sync>>,
+    pub on_tcp: Option<Arc<dyn Fn(QuicStream, SocketAddr, Option<String>) + Send + Sync>>,
     pub on_udp: Option<UdpHandler>,
 }
 
@@ -2321,7 +2321,8 @@ pub async fn serve_with_socket(
                             &format!("hysteria: tcp stream from {remote}"),
                         );
                         if let Some(on_tcp) = cb.on_tcp.clone() {
-                            on_tcp(QuicStream { send, recv }, remote);
+                            let email = state.lock().await.user.as_ref().and_then(|u| u.email.clone());
+                            on_tcp(QuicStream { send, recv }, remote, email);
                         } else {
                             let _ = send.finish();
                         }

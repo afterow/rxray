@@ -99,6 +99,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),
             local.map(|a| a.port()).unwrap_or(0),
             if email.is_empty() { None } else { Some(email.clone()) },
+            None,
         )
         .await;
         return Ok(());

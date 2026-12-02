@@ -130,22 +130,53 @@ pub fn format_access_line(
     in_tag: &str,
     out_tag: &str,
 ) -> String {
+    format_access_line_full(timestamp, src, to, Some((in_tag, out_tag)), None)
+}
+
+/// 官方 `AccessMessage.String()` 的完整形态：`from X accepted Y [in >> out] email: Z`。
+///
+/// `detour = None` 表示官方没有写 Detour（hysteria 这类入站的 routing context 里
+/// 没有入站 tag）；`email` 只在用户有 email 时出现。
+pub fn format_access_line_full(
+    timestamp: &str,
+    src: &str,
+    to: &str,
+    detour: Option<(&str, &str)>,
+    email: Option<&str>,
+) -> String {
     let mut line = format!("{timestamp} from {src} accepted {to}");
-    if !out_tag.is_empty() {
-        if in_tag.is_empty() {
-            line.push_str(&format!(" [{out_tag}]"));
-        } else {
-            line.push_str(&format!(" [{in_tag} >> {out_tag}]"));
+    if let Some((in_tag, out_tag)) = detour {
+        if !out_tag.is_empty() {
+            if in_tag.is_empty() {
+                line.push_str(&format!(" [{out_tag}]"));
+            } else {
+                line.push_str(&format!(" [{in_tag} >> {out_tag}]"));
+            }
+        }
+    }
+    if let Some(e) = email {
+        if !e.is_empty() {
+            line.push_str(&format!(" email: {e}"));
         }
     }
     line
 }
 
 pub fn write_access(timestamp: &str, src: &str, to: &str, in_tag: &str, out_tag: &str) {
+    write_access_full(timestamp, src, to, Some((in_tag, out_tag)), None);
+}
+
+pub fn write_access_full(
+    timestamp: &str,
+    src: &str,
+    to: &str,
+    detour: Option<(&str, &str)>,
+    email: Option<&str>,
+) {
     if !access_enabled() {
         return;
     }
-    let line = format_access_line(timestamp, src, to, in_tag, out_tag);
+    let line = format_access_line_full(timestamp, src, to, detour, email);
     emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
 }
 
@@ -189,6 +220,24 @@ mod tests {
         );
         assert_eq!(
             format_access_line("T", "1.1.1.1:1", "tcp:a:1", "in", ""),
+            "T from 1.1.1.1:1 accepted tcp:a:1"
+        );
+    }
+
+    #[test]
+    fn batch367_hysteria_style_line() {
+        assert_eq!(
+            format_access_line_full(
+                "T",
+                "127.0.0.1:35587",
+                "tcp:127.0.0.1:18411",
+                None,
+                Some("u1")
+            ),
+            "T from 127.0.0.1:35587 accepted tcp:127.0.0.1:18411 email: u1"
+        );
+        assert_eq!(
+            format_access_line_full("T", "1.1.1.1:1", "tcp:a:1", Some(("in", "")), None),
             "T from 1.1.1.1:1 accepted tcp:a:1"
         );
     }
