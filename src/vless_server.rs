@@ -730,6 +730,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .or_else(|| tcp.as_ref().map(|(_, t)| t.clone()))
                 .unwrap_or_default(),
             email: if req.email.is_empty() { None } else { Some(req.email.clone()) },
+            sid: crate::session::new_id(),
         });
         return crate::mux::serve(stream, udp, mux_access).await;
     }
