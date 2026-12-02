@@ -198,12 +198,42 @@ def main():
               open(old).read() if os.path.exists(old) else "MISSING")
 
         hysteria_access(tmp)
+        socks_rejected(tmp)
     finally:
         stop(proc)
         srv.terminate()
 
 
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
+
+
+def socks_rejected(tmp):
+    """官方 socks 入站认证失败：`from tcp:<peer> rejected  proxy/socks: invalid username or password`。"""
+    sock_port = free_port()
+    acc = os.path.join(tmp, "rej-acc.log")
+    cfg = {
+        "log": {"loglevel": "warning", "access": acc},
+        "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": sock_port, "protocol": "socks",
+                      "settings": {"auth": "password", "accounts": [{"user": "u", "pass": "p"}]}}],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }
+    cp = os.path.join(tmp, "rej.json")
+    open(cp, "w").write(json.dumps(cfg))
+    proc = start(cp)
+    try:
+        c = socket.create_connection(("127.0.0.1", sock_port), timeout=5)
+        c.sendall(b"\x05\x02\x00\x02")
+        c.recv(2)
+        c.sendall(b"\x01\x01u\x01x")
+        c.recv(2)
+        c.close()
+        time.sleep(0.6)
+        text = open(acc).read() if os.path.exists(acc) else ""
+        pat = (r"^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d{6} from tcp:127\.0\.0\.1:\d+ "
+               r"rejected  proxy/socks: invalid username or password$")
+        check("socks-rejected-line", re.search(pat, text, re.M) is not None, text)
+    finally:
+        stop(proc)
 
 
 def hysteria_access(tmp):

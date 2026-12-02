@@ -261,6 +261,52 @@ pub fn format_access_line_detour(
     line
 }
 
+/// 官方 `AccessMessage.String()` 的通用形态：`from <src> <status> <to> [detour] <reason> email: <e>`。
+pub fn format_access_line_status(
+    timestamp: &str,
+    src: &str,
+    status: &str,
+    to: &str,
+    detour: Option<&str>,
+    reason: Option<&str>,
+    email: Option<&str>,
+) -> String {
+    let mut line = format!("{timestamp} from {src} {status} {to}");
+    if let Some(d) = detour {
+        if !d.is_empty() {
+            line.push_str(&format!(" [{d}]"));
+        }
+    }
+    if let Some(r) = reason {
+        if !r.is_empty() {
+            line.push(' ');
+            line.push_str(r);
+        }
+    }
+    if let Some(e) = email {
+        if !e.is_empty() {
+            line.push_str(&format!(" email: {e}"));
+        }
+    }
+    line
+}
+
+pub fn write_access_status(
+    timestamp: &str,
+    src: &str,
+    status: &str,
+    to: &str,
+    detour: Option<&str>,
+    reason: Option<&str>,
+    email: Option<&str>,
+) {
+    if !access_enabled() {
+        return;
+    }
+    let line = format_access_line_status(timestamp, src, status, to, detour, reason, email);
+    emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
+}
+
 pub fn write_access_detour(
     timestamp: &str,
     src: &str,
@@ -372,6 +418,23 @@ mod tests {
         assert_eq!(go_duration(Duration::from_nanos(1_234)), "1.234µs");
         assert_eq!(go_duration(Duration::from_secs(2)), "2s");
         assert_eq!(go_duration(Duration::from_millis(1_500)), "1.5s");
+    }
+
+    #[test]
+    fn batch375_rejected_line_format() {
+        // 官方 `from tcp:<peer> rejected  proxy/socks: invalid username or password`（To 为空 → 两空格）。
+        assert_eq!(
+            format_access_line_status(
+                "t",
+                "tcp:127.0.0.1:56618",
+                "rejected",
+                "",
+                None,
+                Some("proxy/socks: invalid username or password"),
+                None,
+            ),
+            "t from tcp:127.0.0.1:56618 rejected  proxy/socks: invalid username or password"
+        );
     }
 
     #[test]
