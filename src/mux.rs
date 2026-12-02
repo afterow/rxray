@@ -346,6 +346,9 @@ pub struct MuxAccess {
     pub from: String,
     pub in_tag: String,
     pub email: Option<String>,
+    /// 会话级 session id：官方 mux 子流的所有日志（`received request` / 出站失败 / `session N ends.`）
+    /// 都复用同一个 ctx id（批次 405 实测）。
+    pub sid: u32,
 }
 
 pub async fn serve<S>(
@@ -359,6 +362,7 @@ where
     let (mut rd, wr) = tokio::io::split(stream);
     let writer: Arc<Mutex<tokio::io::WriteHalf<S>>> = Arc::new(Mutex::new(wr));
     let mut sessions: std::collections::HashMap<u16, Session> = std::collections::HashMap::new();
+    let sid = access.as_ref().map(|a| a.sid).unwrap_or(0);
     let mut parser = FrameParser::default();
     let mut buf = [0u8; 4096];
     loop {
@@ -549,6 +553,15 @@ where
                         Some(a) => a,
                         None => continue,
                     };
+                    // 官方 mux server 的每个 New 都过 dispatcher，先落一行 `received request`
+                    // （`common/mux: received request for tcp:<host>:<port>`，与入站同 id）。
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "common/mux: received request for tcp:{}:{}",
+                            target.host, target.port
+                        ),
+                    );
                     // Server-side parity with vless/vmess/trojan: blackhole the
                     // sub-stream when freedom finalRules refuse the target, then
                     // report END after blockDelay instead of dialling.
@@ -566,9 +579,36 @@ where
                         });
                         continue;
                     }
-                    let upstream = match TcpStream::connect(peer).await {
+                    // 官方这条子流的拨号走 freedom 出站：`retry.ExponentialBackoff(5, 100)`
+                    // 五次、每次 `transport/internet/tcp: failed to dial to dest > dial tcp ...`；
+                    // 全失败后 dispatcher 落 `app/proxyman/outbound: failed to process outbound traffic`
+                    // 行（批次 405 实测），随后子流回 END。
+                    let dest = format!("{}:{}", target.host, target.port);
+                    let upstream = match crate::send_through::retry(|| {
+                        let dest = dest.clone();
+                        async move {
+                            TcpStream::connect(peer)
+                                .await
+                                .map_err(|e| io::Error::new(e.kind(), crate::send_through::go_dial_err_wrapped(&dest, &e)))
+                        }
+                    })
+                    .await
+                    {
                         Ok(s) => s,
-                        Err(_) => {
+                        Err(e) => {
+                            let wrapped = io::Error::new(
+                                e.kind(),
+                                format!("failed to open connection to tcp:{dest} > {e}"),
+                            );
+                            crate::session::log_info(sid, &crate::outbound_failure_line("proxy/freedom", &wrapped));
+                            // 官方紧接着打 `common/mux: session <n> ends. > io: read/write on closed pipe`。
+                            crate::session::log_info(
+                                sid,
+                                &format!(
+                                    "common/mux: session {} ends. > io: read/write on closed pipe",
+                                    frame.session
+                                ),
+                            );
                             let w = writer.clone();
                             let sess = frame.session;
                             tokio::spawn(async move {
@@ -578,6 +618,18 @@ where
                             continue;
                         }
                     };
+                    // 官方 mux 子流同样走 freedom 出站，成功拨号也打 `connection opened to`。
+                    {
+                        let (local, remote) = (upstream.local_addr(), upstream.peer_addr());
+                        if let (Ok(local), Ok(remote)) = (local, remote) {
+                            crate::session::log_info(
+                                sid,
+                                &format!(
+                                    "proxy/freedom: connection opened to tcp:{dest}, local endpoint {local}, remote endpoint {remote}"
+                                ),
+                            );
+                        }
+                    }
                     let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                     let (mut up_rd, mut up_wr) = upstream.into_split();
                     let sess = frame.session;
@@ -619,6 +671,8 @@ where
                     }
                 }
                 STATUS_END => {
+                    // 正常结束（客户端关子流）官方是静默的：`session N ends.` 只在子流
+                    // 读写管道出错时出现（批次 405 实测，见下方拨号失败分支）。
                     sessions.remove(&frame.session);
                 }
                 STATUS_KEEPALIVE => {}
@@ -802,7 +856,6 @@ impl Worker {
             id,
             target,
             started: false,
-            tx,
             rx,
             pending: None,
             worker: Arc::clone(self),
@@ -814,7 +867,6 @@ pub struct MuxSession {
     id: u16,
     target: Target,
     started: bool,
-    tx: UnboundedSender<Vec<u8>>,
     rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     pending: Option<Vec<u8>>,
     worker: Arc<Worker>,

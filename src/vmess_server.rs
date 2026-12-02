@@ -171,6 +171,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 from: format!("tcp:{p}"),
                 in_tag: udp_ctx.as_ref().map(|(_, t)| t.clone()).unwrap_or_default(),
                 email: if email_for_access.is_empty() { None } else { Some(email_for_access.clone()) },
+                sid: crate::session::new_id(),
             });
             return crate::mux::serve(ours, udp_ctx, mux_access).await;
         }
