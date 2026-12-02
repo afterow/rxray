@@ -23,6 +23,7 @@ const DEST_FILE: u8 = 2;
 static ERROR_KIND: AtomicU8 = AtomicU8::new(DEST_STDOUT);
 static ACCESS_KIND: AtomicU8 = AtomicU8::new(DEST_NONE);
 static ACCESS_ON: AtomicBool = AtomicBool::new(false);
+static DNS_LOG_ON: AtomicBool = AtomicBool::new(false);
 
 static ERROR_PATH: Mutex<Option<String>> = Mutex::new(None);
 static ACCESS_PATH: Mutex<Option<String>> = Mutex::new(None);
@@ -77,7 +78,65 @@ pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String>
     *ACCESS_PATH.lock().unwrap() = ap;
     *ERROR_FILE.lock().unwrap() = err_file;
     *ACCESS_FILE.lock().unwrap() = acc_file;
+    set_dns_log(log.and_then(|l| l.dns_log).unwrap_or(false));
     Ok(())
+}
+
+/// `log.dnsLog`：官方把 DNSLog 写到 **access** 目标（`app/log/log.go`）。
+pub fn set_dns_log(on: bool) {
+    DNS_LOG_ON.store(on, Ordering::Relaxed);
+}
+
+pub fn dns_log_enabled() -> bool {
+    DNS_LOG_ON.load(Ordering::Relaxed) && access_enabled()
+}
+
+/// Go `time.Duration.String()`：s 9 位、ms 6 位、µs 3 位小数，ns 整数。
+pub fn go_duration(d: std::time::Duration) -> String {
+    let ns = d.as_nanos();
+    if ns == 0 {
+        return "0s".to_string();
+    }
+    if ns < 1_000 {
+        format!("{ns}ns")
+    } else if ns < 1_000_000 {
+        format!("{}.{:03}µs", ns / 1_000, ns % 1_000)
+    } else if ns < 1_000_000_000 {
+        format!("{}.{:06}ms", ns / 1_000_000, ns % 1_000_000)
+    } else {
+        let secs = ns / 1_000_000_000;
+        let frac = ns % 1_000_000_000;
+        if frac == 0 {
+            format!("{secs}s")
+        } else {
+            let mut f = format!("{frac:09}");
+            while f.ends_with('0') {
+                f.pop();
+            }
+            format!("{secs}.{f}s")
+        }
+    }
+}
+
+/// 官方 `DNSLog.String()`：`<server> got answer: <domain> -> [ips] <elapsed>`。
+pub fn write_dns(
+    server: &str,
+    status: &str,
+    domain: &str,
+    ips: &[String],
+    elapsed: Option<std::time::Duration>,
+) {
+    if !dns_log_enabled() {
+        return;
+    }
+    let mut line = format!("{server} {status} {domain} -> [{}]", ips.join(", "));
+    if let Some(d) = elapsed {
+        if !d.is_zero() {
+            line.push(' ');
+            line.push_str(&go_duration(d));
+        }
+    }
+    emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
 }
 
 /// `RestartLogger`：关掉旧句柄，按保存的路径重新打开（官方同样不截断）。
@@ -239,6 +298,35 @@ mod tests {
         assert_eq!(
             format_access_line_full("T", "1.1.1.1:1", "tcp:a:1", Some(("in", "")), None),
             "T from 1.1.1.1:1 accepted tcp:a:1"
+        );
+    }
+
+    #[test]
+    fn batch368_go_duration_matches_go() {
+        use std::time::Duration;
+        assert_eq!(go_duration(Duration::from_nanos(1_952_475)), "1.952475ms");
+        assert_eq!(go_duration(Duration::from_nanos(999)), "999ns");
+        assert_eq!(go_duration(Duration::from_nanos(1_234)), "1.234µs");
+        assert_eq!(go_duration(Duration::from_secs(2)), "2s");
+        assert_eq!(go_duration(Duration::from_millis(1_500)), "1.5s");
+    }
+
+    #[test]
+    fn batch368_dns_line_format() {
+        // 官方 `common/log/dns.go` 的 `DNSLog.String()`。
+        let ips = vec!["127.0.0.1".to_string(), "::1".to_string()];
+        let mut line = format!(
+            "{} {} {} -> [{}]",
+            "UDP:127.0.0.1:15354",
+            "got answer:",
+            "example.com.",
+            ips.join(", ")
+        );
+        line.push(' ');
+        line.push_str(&go_duration(std::time::Duration::from_nanos(1_952_475)));
+        assert_eq!(
+            line,
+            "UDP:127.0.0.1:15354 got answer: example.com. -> [127.0.0.1, ::1] 1.952475ms"
         );
     }
 

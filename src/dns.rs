@@ -484,6 +484,13 @@ impl Resolver {
             if let Some((ips, until)) = hit {
                 if until > now {
                     let ttl = ttl_ceil(until, now);
+                    crate::logsink::write_dns(
+                        &format!("UDP:{}", self.servers[idx].addr),
+                        "cache HIT:",
+                        &format!("{name}."),
+                        &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                        None,
+                    );
                     return Lookup::Ips(ips, ttl);
                 }
             }
@@ -632,7 +639,21 @@ impl Resolver {
     }
 
     async fn query(&self, server: &DnsServer, host: &str, qtype: u16) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
-        query_addr(server.addr, server.timeout, host, qtype, server.client_ip).await
+        let start = Instant::now();
+        let res = query_addr(server.addr, server.timeout, host, qtype, server.client_ip).await;
+        if let Some((ips, _ttl, rcode)) = res.as_ref() {
+            if *rcode == 0 && !ips.is_empty() {
+                // 官方 `ClassicNameServer.QueryIP` 的 `log.Record(DNSLog{Status: got answer:})`。
+                crate::logsink::write_dns(
+                    &format!("UDP:{}", server.addr),
+                    "got answer:",
+                    &format!("{}.", host.trim_end_matches('.')),
+                    &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                    Some(start.elapsed()),
+                );
+            }
+        }
+        res
     }
 }
 
