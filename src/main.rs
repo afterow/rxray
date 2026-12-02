@@ -3561,7 +3561,7 @@ async fn main() {
             ));
             // 官方 `log.New` 在 `core.New` 之前：`access`/`error` 在这里落到文件句柄。
             if let Err(e) = crate::logsink::configure(cfg.log.as_ref()) {
-                eprintln!("Failed to start: failed to create logger: {e}");
+                eprintln!("Failed to start: main: failed to create server > {e}");
                 std::process::exit(23);
             }
             // DNS 客户端 dispatch 的默认出站 tag（access 行 Detour 用）。
@@ -5321,6 +5321,26 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             Some((i.tag.clone().unwrap_or_else(|| "in".to_string()), sn))
         })
         .collect();
+    // 批次 383：access 行的 Detour 段要用配置里**真实**的 tag。官方缺省 tag 是空串，
+    // 这里把 rxray 的内部占位（入站 `in`、出站 `direct`/协议名）登记成空显示值。
+    {
+        let mut in_display = std::collections::HashMap::new();
+        for i in &cfg.inbounds {
+            if i.tag.is_none() {
+                in_display.insert("in".to_string(), String::new());
+            }
+        }
+        let mut out_display = std::collections::HashMap::new();
+        for o in &cfg.outbounds {
+            if o.tag.is_none() {
+                out_display.insert(o.protocol.clone(), String::new());
+                if o.protocol == "freedom" {
+                    out_display.insert("direct".to_string(), String::new());
+                }
+            }
+        }
+        crate::logsink::set_display_tags(in_display, out_display);
+    }
     let ctx = std::sync::Arc::new(Ctx {
         proxies,
         misc,

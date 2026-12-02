@@ -32,6 +32,83 @@ static ACCESS_PATH: Mutex<Option<String>> = Mutex::new(None);
 static ERROR_FILE: Mutex<Option<File>> = Mutex::new(None);
 static ACCESS_FILE: Mutex<Option<File>> = Mutex::new(None);
 
+/// 官方 `conf.InboundDetourConfig.Tag` / `OutboundDetourConfig.Tag` 缺省是空串，
+/// 而 rxray 内部给无 tag 的入站/出站分配了占位（`in`、`direct`/协议名）用于路由与配置查表。
+/// access 行的 Detour 段要用**配置里真实的 tag**：这里放「内部占位 → 显示值」的映射，
+/// 由启动期 `set_display_tags` 填充（批次 383）。
+static IN_DISPLAY: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+static OUT_DISPLAY: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+fn map_tag(
+    table: &std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>>,
+    tag: &str,
+) -> String {
+    match table.get() {
+        Some(m) => m
+            .lock()
+            .ok()
+            .and_then(|g| g.get(tag).cloned())
+            .unwrap_or_else(|| tag.to_string()),
+        None => tag.to_string(),
+    }
+}
+
+/// 启动期登记「无显式 tag 的入站/出站」的内部占位，access 行据此省略对应片段。
+pub fn set_display_tags(
+    ins: std::collections::HashMap<String, String>,
+    outs: std::collections::HashMap<String, String>,
+) {
+    *IN_DISPLAY
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap() = ins;
+    *OUT_DISPLAY
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap() = outs;
+}
+
+/// 把 `"<in> >> <out>"` 这类整串 Detour 的每一段换成显示 tag；
+/// 出站 tag 显示为空时整段省略（官方 `Detour` 为空就不打印）。
+fn map_detour(detour: &str) -> Option<String> {
+    for sep in [" ==> ", " -> ", " >> "] {
+        if let Some((i, o)) = detour.split_once(sep) {
+            let o = map_tag(&OUT_DISPLAY, o);
+            if o.is_empty() {
+                return None;
+            }
+            let i = map_tag(&IN_DISPLAY, i);
+            if i.is_empty() {
+                return Some(o);
+            }
+            return Some(format!("{i}{sep}{o}"));
+        }
+    }
+    let o = map_tag(&OUT_DISPLAY, detour);
+    if o.is_empty() {
+        None
+    } else {
+        Some(o)
+    }
+}
+
+/// Go `syscall.Errno.Error()` 的文本（官方错误链里 `open <path>: <err>` 的尾巴）。
+pub fn go_io_err(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(1) => "operation not permitted".to_string(),
+        Some(2) => "no such file or directory".to_string(),
+        Some(13) => "permission denied".to_string(),
+        Some(20) => "not a directory".to_string(),
+        Some(21) => "is a directory".to_string(),
+        Some(24) => "too many open files".to_string(),
+        Some(30) => "read-only file system".to_string(),
+        Some(36) => "file name too long".to_string(),
+        _ => e.to_string(),
+    }
+}
+
 /// `log.maskAddress` 生效时的掩码位数；-1 表示不掩码。
 static MASK4: AtomicI32 = AtomicI32::new(-1);
 static MASK6: AtomicI32 = AtomicI32::new(-1);
@@ -170,16 +247,26 @@ pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String>
 
     let mut err_file = None;
     if let Some(p) = ep.as_deref() {
-        match open_append(p) {
-            Some(f) => err_file = Some(f),
-            None => return Err(format!("failed to open error log file: {p}")),
+        match std::fs::OpenOptions::new().append(true).create(true).open(p) {
+            Ok(f) => err_file = Some(f),
+            Err(e) => {
+                return Err(format!(
+                    "app/log: failed to initialize error logger > open {p}: {}",
+                    go_io_err(&e)
+                ))
+            }
         }
     }
     let mut acc_file = None;
     if let Some(p) = ap.as_deref() {
-        match open_append(p) {
-            Some(f) => acc_file = Some(f),
-            None => return Err(format!("failed to open access log file: {p}")),
+        match std::fs::OpenOptions::new().append(true).create(true).open(p) {
+            Ok(f) => acc_file = Some(f),
+            Err(e) => {
+                return Err(format!(
+                    "app/log: failed to initialize access logger > open {p}: {}",
+                    go_io_err(&e)
+                ))
+            }
         }
     }
 
@@ -414,7 +501,8 @@ pub fn write_access_status(
     if !access_enabled() {
         return;
     }
-    let line = format_access_line_status(timestamp, src, status, to, detour, reason, email);
+    let detour = detour.and_then(map_detour);
+    let line = format_access_line_status(timestamp, src, status, to, detour.as_deref(), reason, email);
     emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
 }
 
@@ -428,7 +516,8 @@ pub fn write_access_detour(
     if !access_enabled() {
         return;
     }
-    let line = format_access_line_detour(timestamp, src, to, detour, email);
+    let detour = detour.and_then(map_detour);
+    let line = format_access_line_detour(timestamp, src, to, detour.as_deref(), email);
     emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
 }
 
@@ -446,7 +535,14 @@ pub fn write_access_full(
     if !access_enabled() {
         return;
     }
-    let line = format_access_line_full(timestamp, src, to, detour, email);
+    let mapped = detour.map(|(i, o)| (map_tag(&IN_DISPLAY, i), map_tag(&OUT_DISPLAY, o)));
+    let line = format_access_line_full(
+        timestamp,
+        src,
+        to,
+        mapped.as_ref().map(|(i, o)| (i.as_str(), o.as_str())),
+        email,
+    );
     emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
 }
 
@@ -733,5 +829,52 @@ mod tests {
         );
         // 恢复默认，避免影响其他测试
         configure(None).unwrap();
+    }
+
+    /// 批次 383：access 行的 Detour 用配置里真实的 tag（缺省 tag 是空串）。
+    #[test]
+    fn batch383_display_tags() {
+        let mut ins = std::collections::HashMap::new();
+        ins.insert("in".to_string(), String::new());
+        let mut outs = std::collections::HashMap::new();
+        outs.insert("direct".to_string(), String::new());
+        outs.insert("freedom".to_string(), String::new());
+        set_display_tags(ins, outs);
+
+        // 两边都没显式 tag → 整段省略（官方 `Detour` 为空）
+        assert_eq!(
+            format_access_line_full("t", "1.2.3.4:5", "tcp:6.7.8.9:443", Some(("", "")), None),
+            "t from 1.2.3.4:5 accepted tcp:6.7.8.9:443"
+        );
+        // 只有出站 tag：`[<out>]`
+        assert_eq!(
+            format_access_line_full("t", "1.2.3.4:5", "tcp:6.7.8.9:443", Some(("", "freedom-out")), None),
+            "t from 1.2.3.4:5 accepted tcp:6.7.8.9:443 [freedom-out]"
+        );
+        // 占位被映射成空：内部 `in`/`direct` 不再出现在行里
+        assert_eq!(map_tag(&IN_DISPLAY, "in"), "");
+        assert_eq!(map_tag(&OUT_DISPLAY, "direct"), "");
+        // 显式 tag 原样保留
+        assert_eq!(map_tag(&IN_DISPLAY, "doko-in"), "doko-in");
+        // 整串 Detour：出站空 → 整段 None；否则按分隔符重组
+        assert_eq!(map_detour("in >> direct"), None);
+        assert_eq!(map_detour("in >> freedom-out"), Some("freedom-out".to_string()));
+        assert_eq!(map_detour("doko-in >> direct"), None);
+        assert_eq!(
+            map_detour("doko-in ==> freedom-out"),
+            Some("doko-in ==> freedom-out".to_string())
+        );
+        // `->` 路由规则命中
+        assert_eq!(map_detour("doko-in -> freedom-out"), Some("doko-in -> freedom-out".to_string()));
+
+        // Go errno 文本
+        let e = std::fs::File::open("/proc/nonexistent/x.log").unwrap_err();
+        assert_eq!(go_io_err(&e), "no such file or directory");
+        let e = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open("/tmp")
+            .unwrap_err();
+        assert_eq!(go_io_err(&e), "is a directory");
     }
 }
