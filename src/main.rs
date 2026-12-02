@@ -5972,7 +5972,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                         0,
                                         None,
                                         Some(crate::AccessCtx {
-                                            from: format!("{}:{}", peer.ip(), peer.port()),
+                                            from: crate::logsink::fmt_addr(peer.ip(), peer.port()),
                                             to,
                                             detour: false,
                                             email: email.clone(),
@@ -10402,7 +10402,7 @@ impl Ctx {
                     };
                     crate::logsink::write_access(
                         &log_timestamp(),
-                        &format!("{}:{}", src.ip(), src.port()),
+                        &crate::logsink::fmt_addr(src.ip(), src.port()),
                         &to,
                         &inbound_tag,
                         tag,
