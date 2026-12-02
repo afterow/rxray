@@ -6782,7 +6782,7 @@ fn log_grpc_error(peer: std::net::SocketAddr, e: &std::io::Error) {
 /// `failed to validate path, request:<path>, config:<cfg>`；连请求都没读到（半开）官方静默。
 /// 其余错误（例如 rxray 尚未实现的 GET 下载方向）官方在这条路径上没有对应文本，保持 stderr。
 fn xhttp_error_line(msg: &str) -> Option<String> {
-    if msg.starts_with("failed to validate path") {
+    if msg.starts_with("failed to validate path") || msg.starts_with("invalid padding (") {
         return Some(format!("transport/internet/splithttp: {msg}"));
     }
     None
@@ -13344,6 +13344,35 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         assert_eq!(
             inbound_connection_end_line(None, "EOF"),
             "app/proxyman/inbound: connection ends > EOF"
+        );
+    }
+
+    #[test]
+    fn batch398_xhttp_padding_extract_and_line() {
+        use std::collections::HashMap;
+        let cfg = crate::xhttp::XhttpConfig::default();
+        let empty: HashMap<String, String> = HashMap::new();
+        // 非 obfs：没 Referer 就从 query 取，placement 文案是 `query, key=x_padding`。
+        assert_eq!(
+            cfg.extract_padding(&empty, "/x/?x_padding=abc"),
+            ("abc".to_string(), "query, key=x_padding".to_string())
+        );
+        // 有 Referer 时 Referer 优先，哪怕 query 里也有。
+        let mut h = HashMap::new();
+        h.insert("referer".to_string(), "https://h/x/?x_padding=zz".to_string());
+        assert_eq!(
+            cfg.extract_padding(&h, "/x/?x_padding=abc"),
+            ("zz".to_string(), "queryInHeader=Referer, key=x_padding".to_string())
+        );
+        // 缺 padding 时值为空 → 官方 `length:0`，且 padding_valid 判假。
+        let (v, p) = cfg.extract_padding(&empty, "/x/");
+        assert_eq!((v.as_str(), p.as_str()), ("", "query, key=x_padding"));
+        assert!(!cfg.padding_valid(""));
+        assert!(cfg.padding_valid(&"x".repeat(500)));
+        // 日志行带 splithttp 前缀。
+        assert_eq!(
+            xhttp_error_line("invalid padding (query, key=x_padding) length:0").as_deref(),
+            Some("transport/internet/splithttp: invalid padding (query, key=x_padding) length:0")
         );
     }
 
