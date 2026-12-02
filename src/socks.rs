@@ -33,6 +33,22 @@ fn err(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::Other, msg.into())
 }
 
+/// 官方 `ReadUntilNull`：逐字节读到 NUL；失败文本沿用 Go 的 `EOF` / `unexpected EOF`。
+async fn read_until_nul<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Result<String, String> {
+    let mut out = Vec::new();
+    loop {
+        let mut b = [0u8; 1];
+        crate::trojan_server::read_full_go(s, &mut b).await?;
+        if b[0] == 0 {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+        out.push(b[0]);
+        if out.len() > 4096 {
+            return Ok(String::from_utf8_lossy(&out).into_owned());
+        }
+    }
+}
+
 pub async fn handshake(s: TcpStream, auth: &[(String, String)]) -> io::Result<(TcpStream, Request)> {
     handshake_ex(s, auth, true).await
 }
@@ -51,13 +67,37 @@ pub async fn handshake_ex(
     }
     let version = hdr[0];
     if version == 4 {
-        // 官方 `handshake4`：auth 模式直接回 socks4 rejected；否则按 socks4 处理（rxray 未实现，
-        // 记 KNOWN-DIFF，这里只对齐 auth 模式下的文本）。
+        // 官方 `handshake4`：auth 模式直接回 socks4 rejected（CD=91）。
         if !auth.is_empty() {
             let _ = s.write_all(&[0, 91, 0, 0, 0, 0, 0, 0]).await;
             return Err(err("socks 4 is not allowed when auth is required."));
         }
-        return Err(err("unknown Socks version: 4"));
+        // 再读 6 字节：port(2) + ip(4)
+        let mut body = [0u8; 6];
+        if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut body).await {
+            return Err(err(format!("insufficient header > {e}")));
+        }
+        let port = u16::from_be_bytes([body[0], body[1]]);
+        let ip = [body[2], body[3], body[4], body[5]];
+        // userid 读到 NUL；官方这里直接返回底层错误（access 行里是裸 `EOF`，不带包名前缀）
+        if let Err(e) = read_until_nul(&mut s).await {
+            return Err(err(e));
+        }
+        let mut host = std::net::Ipv4Addr::from(ip).to_string();
+        // SOCKS 4a：ip 是 0.0.0.x（x != 0）时后面跟域名
+        if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] != 0 {
+            match read_until_nul(&mut s).await {
+                Ok(d) => host = d,
+                Err(e) => return Err(err(format!("failed to read domain for socks 4a > {e}"))),
+            }
+        }
+        // 官方只支持 CONNECT（cmd == 1）
+        if hdr[1] != 1 {
+            let _ = s.write_all(&[0, 91, 0, 0, 0, 0, 0, 0]).await;
+            return Err(err(format!("unsupported command: {}", hdr[1])));
+        }
+        let _ = s.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).await;
+        return Ok((s, Request { host, port, cmd: 1 }));
     }
     if version != 5 {
         return Err(err(format!("unknown Socks version: {version}")));
@@ -332,5 +372,18 @@ mod tests {
         // 认证方法不匹配（客户端只给 0x02，服务端要 0x00）
         let b = vec![0x05, 0x01, 0x02];
         assert_eq!(one_shot(b, true).await, "no matching auth method");
+    }
+
+    /// 批次 385：socks4 的 `ReadUntilNull` 语义（官方逐字节读到 NUL，失败文本是 Go 的 EOF 家族）。
+    /// socks4/4a 的端到端行为由 `testenv/socks4_e2e.py`（6 断言，官方与 rxray 各 6/6）覆盖。
+    #[tokio::test]
+    async fn batch385_read_until_nul() {
+        let mut r: &[u8] = b"user\x00rest";
+        assert_eq!(read_until_nul(&mut r).await.unwrap(), "user");
+        let mut r: &[u8] = b"abc";
+        assert_eq!(read_until_nul(&mut r).await.unwrap_err(), "EOF");
+        // 空 userid 也合法（只发一个 NUL）
+        let mut r: &[u8] = b"\x00";
+        assert_eq!(read_until_nul(&mut r).await.unwrap(), "");
     }
 }

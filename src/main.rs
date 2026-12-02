@@ -5487,7 +5487,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 "rejected",
                                                 "",
                                                 None,
-                                                Some(&format!("proxy/socks: {e}")),
+                                                Some(&if msg == "EOF" || msg == "unexpected EOF" {
+                                                    msg.clone()
+                                                } else {
+                                                    format!("proxy/socks: {msg}")
+                                                }),
                                                 None,
                                             );
                                         }
@@ -5530,6 +5534,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 );
                 let bnd = listen.parse::<std::net::SocketAddr>().ok();
                 let mask = maskfilter::from_inbound(inb, true)?;
+                // mixed 的 socks 部分按本入站的 `settings.udp` 决定 UDP ASSOCIATE。
+                let udp_ok = inb
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.udp)
+                    .unwrap_or(false);
                 let ctx = ctx.clone();
                 tasks.push(tokio::spawn(async move {
                     loop {
@@ -5544,9 +5554,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     if s.peek(&mut first).await.is_err() {
                                         return;
                                     }
-                                    if first[0] == 0x05 {
+                                    if first[0] == 0x05 || first[0] == 0x04 {
                                         let peer = s.peer_addr().ok();
-                                        match socks::handshake(s, &accounts).await {
+                                        match socks::handshake_ex(s, &accounts, udp_ok).await {
                                             Ok((c, r)) => ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new(), true, true, None),
                                             Err(e) => {
                                                 let msg = e.to_string();
@@ -5559,7 +5569,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                         "rejected",
                                                         "",
                                                         None,
-                                                        Some(&format!("proxy/socks: {msg}")),
+                                                        Some(&if msg == "EOF" || msg == "unexpected EOF" {
+                                                            msg.clone()
+                                                        } else {
+                                                            format!("proxy/socks: {msg}")
+                                                        }),
                                                         None,
                                                     );
                                                 }
