@@ -36,10 +36,14 @@ def check(name, cond, detail=""):
         print(f"  FAIL {name} {detail}")
 
 
-def write_cfg(tmp, socks, dnsport, acc, err, dns_log):
+def write_cfg(tmp, socks, dnsport, acc, err, dns_log, serve_stale=False):
     cfg = {
         "log": {"loglevel": "warning", "dnsLog": dns_log, "access": acc, "error": err},
-        "dns": {"servers": [{"address": "127.0.0.1", "port": dnsport}], "queryStrategy": "UseIP"},
+        "dns": {
+            "servers": [{"address": "127.0.0.1", "port": dnsport}],
+            "queryStrategy": "UseIP",
+            "serveStale": serve_stale,
+        },
         "inbounds": [
             {
                 "tag": "socks",
@@ -68,14 +72,15 @@ def write_cfg(tmp, socks, dnsport, acc, err, dns_log):
     return f.name
 
 
-def run_case(tmp, tag, socks, dnsport, dns_log, twice):
+def run_case(tmp, tag, socks, dnsport, dns_log, twice, serve_stale=False, gap=0.3, ttl=30):
     acc = os.path.join(tmp, f"{tag}-acc.log")
     err = os.path.join(tmp, f"{tag}-err.log")
-    cfg = write_cfg(tmp, socks, dnsport, acc, err, dns_log)
+    cfg = write_cfg(tmp, socks, dnsport, acc, err, dns_log, serve_stale)
     up = subprocess.Popen(
         [sys.executable, os.path.join(ROOT, "dns_server.py"), str(dnsport), "127.0.0.1"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=dict(os.environ, DNS_TTL=str(ttl)),
     )
     env = dict(os.environ, XRAY_LOCATION_ASSET=ASSET)
     p = subprocess.Popen([BIN, "run", "-c", cfg], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
@@ -85,7 +90,7 @@ def run_case(tmp, tag, socks, dnsport, dns_log, twice):
         D.udp_query(relay, ("8.8.8.8", 53), D.build_query("example.com", 1))
         ctl.close()
         if twice:
-            time.sleep(0.3)
+            time.sleep(gap)
             ctl2, relay2 = D.socks_udp(socks)
             D.udp_query(relay2, ("8.8.8.8", 53), D.build_query("example.com", 1))
             ctl2.close()
@@ -111,6 +116,13 @@ def main():
     hit = re.search(r"^UDP:127\.0\.0\.1:15371 cache HIT: example\.com\. -> \[127\.0\.0\.1\]$", acc, re.M)
     check("cache-hit-line", hit is not None, acc)
     check("dnslog-not-in-error", "cache HIT:" not in err and "got answer:" not in err, err)
+
+    acc3, _ = run_case(tmp, "stale", 18533, 15373, True, True, serve_stale=True, gap=1.8, ttl=1)
+    check(
+        "cache-optimiste-line",
+        re.search(r"^UDP:127\.0\.0\.1:15373 cache OPTIMISTE: example\.com\. -> \[127\.0\.0\.1\]$", acc3, re.M) is not None,
+        acc3,
+    )
 
     acc2, _ = run_case(tmp, "off", 18532, 15372, False, True)
     check("dnslog-off-writes-nothing", "got answer:" not in acc2 and "cache HIT:" not in acc2, acc2)
