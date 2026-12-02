@@ -105,6 +105,12 @@ def configs(proto, mux, sport, cport):
 
 
 TS = re.compile(r"\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+")
+SID = re.compile(r"\[Info\] \[(\d+)\] ")
+
+
+def id_of(line):
+    m = SID.search(line)
+    return m.group(1) if m else None
 
 
 def run_case(which, proto, mux, sport, cport):
@@ -146,9 +152,10 @@ def run_case(which, proto, mux, sport, cport):
         except subprocess.TimeoutExpired:
             p.kill()
             outs.append(p.communicate()[0])
-    lines = [l for l in outs[1].splitlines()
+    all_lines = outs[1].splitlines()
+    lines = [l for l in all_lines
              if re.search(r"proxy/(vless|vmess)/inbound: received request for|proxy/trojan: received request for", l)]
-    return got, lines
+    return got, lines, all_lines
 
 
 def main():
@@ -165,10 +172,18 @@ def main():
                 else f"{pkg}: received request for tcp:127.0.0.1:{ECHO}")
         tag = f"{proto}{'-mux' if mux else ''}"
         for which in ("official", "rxray"):
-            got, lines = run_case(which, proto, mux, sport, cport)
+            got, lines, all_lines = run_case(which, proto, mux, sport, cport)
             check(f"{which}: {tag} 请求成功", got == b"ECHO:PING", f"got={got!r}")
             check(f"{which}: {tag} received request 行",
                   len(lines) == 1 and want in re.sub(TS, "<ts>", lines[0]), f"got={lines}")
+            # 官方 vless 在 `received request` 之前还有一行 `firstLen = <n>`（同 id）；trojan 也有，vmess 没有。
+            if proto != "vmess":
+                fl = [l for l in all_lines if f"proxy/{proto}/inbound: firstLen = " in l
+                      or f"proxy/{proto}: firstLen = " in l]
+                m = re.search(r"firstLen = (\d+)$", fl[0]) if len(fl) == 1 else None
+                check(f"{which}: {tag} firstLen 行",
+                      m is not None and int(m.group(1)) >= 18 and id_of(fl[0]) == id_of(lines[0]),
+                      f"got={fl}")
     stop.set()
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1

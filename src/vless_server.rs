@@ -227,6 +227,26 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         eprintln!("SDBG serve start");
     }
     let mut stream = stream;
+    let sid = crate::session::new_id();
+    // 官方 `proxy/vless/inbound/inbound.go:286`：先 `first.ReadFrom(connection)` 读一个可读块，
+    // 打 `firstLen = <n>`，再把首包塞回 reader 继续解析（`buf.MultiBuffer`）。
+    let mut first = vec![0u8; 2048];
+    let n = loop {
+        match stream.read(&mut first).await {
+            Ok(k) => break k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    if n > 0 {
+        // 官方这一行出现在 `received request` 之前（同一 ctx id）。
+        crate::session::log_info(sid, &format!("proxy/vless/inbound: firstLen = {n}"));
+    }
+    let mut stream = crate::trojan_server::Prefixed {
+        prefix: first[..n].to_vec(),
+        pos: 0,
+        inner: stream,
+    };
     let req = match read_request(&mut stream, users).await {
         Ok(r) => r,
         Err(e) => {
@@ -266,7 +286,7 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
             return Err(io::Error::new(e.kind(), wrapped));
         }
     };
-    handle_request(stream, req, peer, local, udp, tcp).await
+    handle_request(stream, req, peer, local, udp, tcp, sid).await
 }
 
 /// A VLESS inbound with `settings.fallbacks`: a plain TLS client that speaks
@@ -298,7 +318,7 @@ where
             if std::env::var_os("RXRAY_DBG").is_some() {
                 eprintln!("SDBG vless ok after {} fallback probe bytes", captured.len());
             }
-            handle_request(stream, req, peer, local, udp, tcp).await
+            handle_request(stream, req, peer, local, udp, tcp, crate::session::new_id()).await
         }
         Err(e) => {
             let captured = tee.log.clone();
@@ -630,6 +650,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     local: Option<SocketAddr>,
     udp: Option<crate::trojan_server::UdpRouteCtx>,
     tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
+    sid: u32,
 ) -> io::Result<()> {
     // `statsUserOnline`：连上即登记该 IP，连接结束（任何路径返回）时移除。
     let _online = if crate::stats::tracks_online(req.level) && !req.email.is_empty() {
@@ -647,7 +668,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             format!("{}:{}", req.target, req.port)
         };
         crate::session::log_info(
-            crate::session::new_id(),
+            sid,
             &format!("proxy/vless/inbound: received request for {net}:{dest}"),
         );
     }
