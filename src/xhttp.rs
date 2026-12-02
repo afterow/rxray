@@ -1000,6 +1000,23 @@ where
     accept_cfg(stream, &XhttpConfig::default()).await
 }
 
+/// 官方 `transport/internet/splithttp.Config.normalizePath`：空串按 `/`，
+/// 不以 `/` 开头补头，不以 `/` 结尾补尾。
+pub fn normalize_path(p: &str) -> String {
+    if p.is_empty() {
+        return "/".to_string();
+    }
+    let mut s = String::with_capacity(p.len() + 2);
+    if !p.starts_with('/') {
+        s.push('/');
+    }
+    s.push_str(p);
+    if !s.ends_with('/') {
+        s.push('/');
+    }
+    s
+}
+
 /// Server side of `stream-one`: reads one chunked POST and streams both ways.
 /// `cfg` supplies `serverMaxHeaderBytes` and `scStreamUpServerSecs`.
 pub async fn accept_cfg<S>(stream: S, cfg: &XhttpConfig) -> io::Result<XhttpStream>
@@ -1031,6 +1048,20 @@ where
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
+    // 官方 `transport/internet/splithttp` 先校验 path（`normalizePath` 会给配置补尾部 `/`），
+    // 再管其余语义；之前 rxray 没有这一步，`GET /bad` 会一路走到 method 检查报错。
+    {
+        let got = target.split('?').next().unwrap_or("");
+        let want = normalize_path(&cfg.path);
+        // 官方是前缀匹配：真正的 target 是 `{path}{sessionId}`（stream-one 把 session 拼在 path 后），
+        // 所以只要求以归一化后的 path 开头；`/xh` 不以 `/xh/` 开头，因此仍然算 bad path。
+        if !got.starts_with(&want) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("failed to validate path, request:{got}, config:{want}"),
+            ));
+        }
+    }
     if method != "POST" {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp: unexpected method {method}")));
     }
@@ -1859,7 +1890,7 @@ mod tests {
         let (a, mut cli) = tokio::io::duplex(4096);
         let task = tokio::spawn(async move { accept_cfg(a, &cfg).await });
         let big = format!("X-Big: {}\r\n", "a".repeat(200));
-        let req = format!("POST /x HTTP/1.1\r\nHost: h\r\n{big}Transfer-Encoding: chunked\r\n\r\n");
+        let req = format!("POST /x/ HTTP/1.1\r\nHost: h\r\n{big}Transfer-Encoding: chunked\r\n\r\n");
         cli.write_all(req.as_bytes()).await.unwrap();
         cli.flush().await.unwrap();
         let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
@@ -1874,7 +1905,7 @@ mod tests {
         let cfg = XhttpConfig { path: "/x".into(), stream_up_secs_from: 1, stream_up_secs_to: 1, ..Default::default() };
         let (a, mut cli) = tokio::io::duplex(16384);
         let task = tokio::spawn(async move { accept_cfg(a, &cfg).await.unwrap() });
-        cli.write_all(b"POST /x HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+        cli.write_all(b"POST /x/ HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
         cli.flush().await.unwrap();
         let mut s = task.await.unwrap();
         cli.write_all(b"3\r\nabc\r\n").await.unwrap();

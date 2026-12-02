@@ -6768,6 +6768,38 @@ fn ws_handshake_error_line(msg: &str) -> Option<String> {
     ))
 }
 
+/// grpc 入站握手失败：官方**全程静默**（26.11.9 实测：半开、HTTP/1.1 请求、只发 h2 preface
+/// 三种都在输运层被 gRPC 库吞掉，debug 级别也只有启动那行 `gRPC listen for service name …`）。
+/// rxray 原来往 stderr 打 `rxray: grpc error from <peer>: …`，这里保持静默，只在显式
+/// `RXRAY_DBG_ERR` 打开时才输出，便于排查。
+fn log_grpc_error(peer: std::net::SocketAddr, e: &std::io::Error) {
+    if std::env::var_os("RXRAY_DBG_ERR").is_some() {
+        eprintln!("rxray: grpc error from {peer}: {e}");
+    }
+}
+
+/// xhttp 入站握手失败的日志。官方 `transport/internet/splithttp` 的 path 失败是
+/// `failed to validate path, request:<path>, config:<cfg>`；连请求都没读到（半开）官方静默。
+/// 其余错误（例如 rxray 尚未实现的 GET 下载方向）官方在这条路径上没有对应文本，保持 stderr。
+fn xhttp_error_line(msg: &str) -> Option<String> {
+    if msg.starts_with("failed to validate path") {
+        return Some(format!("transport/internet/splithttp: {msg}"));
+    }
+    None
+}
+
+fn log_xhttp_error(peer: std::net::SocketAddr, e: &std::io::Error) {
+    let msg = e.to_string();
+    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+        // 半开连接：官方不打（实测 empty 例无输出）。
+        return;
+    }
+    match xhttp_error_line(&msg) {
+        Some(line) => log_line(LogLevel::Info, &line),
+        None => eprintln!("rxray: xhttp error from {peer}: {msg}"),
+    }
+}
+
 /// httpupgrade 握手失败的日志。官方 `transport/internet/httpupgrade` 统一是
 /// `failed to handle request > transport/internet/httpupgrade: <原因>`，
 /// 其中「连头都没发完」那条是 `failed to handle request > EOF`（26.11.9 实测）。
@@ -7774,7 +7806,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                 }
                             }
                             Ok(None) => {}
-                            Err(e) => eprintln!("rxray: xhttp error from {peer}: {e}"),
+                            Err(e) => log_xhttp_error(peer, &e),
                         }
                         return;
                     }
@@ -7806,7 +7838,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                 log_proxy_serve_error(kind, Some(peer), &e);
                             }
                         }
-                        Err(e) => eprintln!("rxray: xhttp error from {peer}: {e}"),
+                        Err(e) => log_xhttp_error(peer, &e),
                     }
                     return;
                 }
@@ -7825,7 +7857,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                     })
                     .await
                     {
-                        eprintln!("rxray: grpc error from {peer}: {e}");
+                        log_grpc_error(peer, &e);
                     }
                     return;
                 }
@@ -7903,7 +7935,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                         }
                                     }
                                     Ok(None) => {}
-                                    Err(e) => eprintln!("rxray: xhttp error from {peer}: {e}"),
+                                    Err(e) => log_xhttp_error(peer, &e),
                                 }
                             }
                             return;
@@ -7936,7 +7968,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                                     log_proxy_serve_error(kind, Some(peer), &e);
                                 }
                             }
-                            Err(e) => eprintln!("rxray: xhttp error from {peer}: {e}"),
+                            Err(e) => log_xhttp_error(peer, &e),
                         }
                         return;
                     }
@@ -7955,7 +7987,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         })
                         .await
                         {
-                            eprintln!("rxray: grpc error from {peer}: {e}");
+                            log_grpc_error(peer, &e);
                         }
                         return;
                     }
@@ -13313,6 +13345,21 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
             inbound_connection_end_line(None, "EOF"),
             "app/proxyman/inbound: connection ends > EOF"
         );
+    }
+
+    #[test]
+    fn batch397_xhttp_error_line_and_path_normalize() {
+        // 官方 `transport/internet/splithttp`：path 失败带完整 request/config，其余不外显。
+        assert_eq!(
+            xhttp_error_line("failed to validate path, request:/bad, config:/xh/").as_deref(),
+            Some("transport/internet/splithttp: failed to validate path, request:/bad, config:/xh/")
+        );
+        assert!(xhttp_error_line("xhttp: unexpected method GET").is_none());
+        // `normalizePath`：空按 `/`，补头补尾。
+        assert_eq!(crate::xhttp::normalize_path(""), "/");
+        assert_eq!(crate::xhttp::normalize_path("xh"), "/xh/");
+        assert_eq!(crate::xhttp::normalize_path("/xh"), "/xh/");
+        assert_eq!(crate::xhttp::normalize_path("/xh/"), "/xh/");
     }
 
     #[test]
