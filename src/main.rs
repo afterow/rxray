@@ -6670,6 +6670,55 @@ fn access_out_tag(target: &Target) -> Option<String> {
     }
 }
 
+/// 官方出站包名，用于 `failed to process outbound traffic > proxy/<pkg>` 这行日志
+/// （`proxy/vless/outbound`、`proxy/shadowsocks_2022` 这些是 Go 的包路径，不是协议名）。
+fn outbound_pkg(target: &Target) -> Option<&'static str> {
+    match target {
+        Target::Direct | Target::DirectTag(_) => Some("proxy/freedom"),
+        Target::Proxy(p) => Some(if p.trojan_password.is_some() {
+            "proxy/trojan"
+        } else if let Some((_, m, _)) = p.ss_server.as_ref() {
+            if matches!(m, SsMethod::V2022(_)) {
+                "proxy/shadowsocks_2022"
+            } else {
+                "proxy/shadowsocks"
+            }
+        } else if p.vmess_security.is_some() {
+            "proxy/vmess/outbound"
+        } else {
+            "proxy/vless/outbound"
+        }),
+        Target::Misc(MiscOutbound::Socks { .. }, _) => Some("proxy/socks"),
+        Target::Misc(MiscOutbound::Http { .. }, _) => Some("proxy/http"),
+        // 官方 masque 出站（`transport/internet/masque` 里注册的 handler 仍挂在 `proxy/masque`）。
+        Target::Misc(MiscOutbound::Masque(_), _) => Some("proxy/masque"),
+        _ => None,
+    }
+}
+
+/// 出站失败的 Info 行。官方 `app/proxyman/outbound` 里是
+/// `errors.New("failed to process outbound traffic").Base(err)` + `errors.LogInfo`，
+/// 而 `errors` 包会自动补调用者路径，所以前缀重复两次（26.11.9 实测逐字如此）。
+/// 官方对 `io.EOF` / `io.ErrClosedPipe` / `context.Canceled` 静默，不写日志。
+fn outbound_failure_line(pkg: &str, e: &std::io::Error) -> String {
+    format!(
+        "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > {pkg}: {e}"
+    )
+}
+
+fn log_outbound_failure(pkg: Option<&'static str>, e: &std::io::Error) {
+    use std::io::ErrorKind as K;
+    if matches!(
+        e.kind(),
+        K::UnexpectedEof | K::BrokenPipe | K::ConnectionReset | K::ConnectionAborted
+    ) {
+        return;
+    }
+    if let Some(pkg) = pkg {
+        crate::session::log_info(crate::session::new_id(), &outbound_failure_line(pkg, e));
+    }
+}
+
 /// `dispatch_stream` 的后半段：路由结果已定，只负责把流交给对应出站。
 async fn dispatch_stream_resolved<C>(
     ctx: std::sync::Arc<Ctx>,
@@ -6698,6 +6747,7 @@ async fn dispatch_stream_resolved<C>(
         );
     }
     // ss / trojan 入站解出来的流没有 SOCKS 层，不需要成功响应（各分支一律 `Reply::Silent`）。
+    let out_pkg = outbound_pkg(&target);
     let res = match target {
         Target::Block => Ok(()),
         // freedom `finalRules` refused this target: hold the tunnel idle (xray's
@@ -6752,7 +6802,7 @@ async fn dispatch_stream_resolved<C>(
         }
     };
     if let Err(e) = res {
-        eprintln!("rxray: proxy error: {e}");
+        log_outbound_failure(out_pkg, &e);
     }
 }
 
@@ -10620,6 +10670,7 @@ impl Ctx {
                     );
                 }
             }
+            let out_pkg = outbound_pkg(&target);
             let res = match target {
                 Target::Block => {
                     if udp {
@@ -10736,7 +10787,7 @@ impl Ctx {
                         let _ = client.flush().await;
                     }
                 }
-                eprintln!("rxray: proxy error: {e}");
+                log_outbound_failure(out_pkg, &e);
             }
         });
     }
@@ -13069,5 +13120,60 @@ mod pb_direction_tests {
             Err(PbError::Create(m)) => assert_eq!(m, "core: not all dependencies are resolved."),
             _ => panic!("应报依赖未解析"),
         }
+    }
+}
+
+#[cfg(test)]
+mod batch392_outbound_log_tests {
+    use super::*;
+
+    #[test]
+    fn batch392_outbound_failure_line_matches_official() {
+        let e = std::io::Error::new(std::io::ErrorKind::Other, "failed to find an available destination");
+        assert_eq!(
+            outbound_failure_line("proxy/vless/outbound", &e),
+            "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/vless/outbound: failed to find an available destination"
+        );
+    }
+
+    #[test]
+    fn batch392_benign_ends_are_silent() {
+        // 官方对 io.EOF / ErrClosedPipe / context.Canceled 不写日志；rxray 映射到这几类 kind。
+        for k in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+        ] {
+            let e = std::io::Error::new(k, "x");
+            log_outbound_failure(Some("proxy/freedom"), &e); // 不 panic、不写日志即可
+        }
+    }
+
+    #[test]
+    fn batch392_pkg_names_follow_go_package_paths() {
+        let json = r#"{"inbounds":[],"outbounds":[
+            {"tag":"s","protocol":"shadowsocks","settings":{"servers":[{"address":"1.1.1.1","port":1,"method":"aes-128-gcm","password":"p"}]}},
+            {"tag":"s22","protocol":"shadowsocks","settings":{"servers":[{"address":"1.1.1.1","port":1,"method":"2022-blake3-aes-128-gcm","password":"AAAAAAAAAAAAAAAAAAAAAA=="}]}},
+            {"tag":"t","protocol":"trojan","settings":{"servers":[{"address":"1.1.1.1","port":1,"password":"p"}]}},
+            {"tag":"v","protocol":"vless","settings":{"vnext":[{"address":"1.1.1.1","port":1,"users":[{"id":"27848739-7e62-4138-9fd3-098a63964b6b","encryption":"none"}]}]}},
+            {"tag":"m","protocol":"vmess","settings":{"vnext":[{"address":"1.1.1.1","port":1,"users":[{"id":"27848739-7e62-4138-9fd3-098a63964b6b"}]}]}}]}"#;
+        let c: Config = serde_json::from_str(json).unwrap();
+        let mut got = std::collections::HashMap::new();
+        for p in build_proxies(&c).expect("proxies must build") {
+            got.insert(p.tag.clone(), outbound_pkg(&Target::Proxy(p)).unwrap());
+        }
+        assert_eq!(got["s"], "proxy/shadowsocks");
+        assert_eq!(got["s22"], "proxy/shadowsocks_2022");
+        assert_eq!(got["t"], "proxy/trojan");
+        assert_eq!(got["v"], "proxy/vless/outbound");
+        assert_eq!(got["m"], "proxy/vmess/outbound");
+        // freedom 走 `Target::Direct`/`DirectTag`，socks/http 出站挂在 `Target::Misc` 上。
+        assert_eq!(outbound_pkg(&Target::Direct).unwrap(), "proxy/freedom");
+        let sk = MiscOutbound::Socks { addr: "1.1.1.1:1".into(), user: None, pass: None };
+        let ht = MiscOutbound::Http { addr: "1.1.1.1:1".into(), user: None, pass: None };
+        assert_eq!(outbound_pkg(&Target::Misc(sk, "k".into())).unwrap(), "proxy/socks");
+        assert_eq!(outbound_pkg(&Target::Misc(ht, "h".into())).unwrap(), "proxy/http");
+        assert!(outbound_pkg(&Target::Block).is_none());
     }
 }
