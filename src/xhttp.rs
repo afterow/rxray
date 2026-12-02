@@ -525,6 +525,52 @@ impl XhttpConfig {
         None
     }
 
+    /// 官方 `ExtractXPaddingFromRequest` 的返回值与 placement 文案（用于 `invalid padding (...)`）。
+    pub fn extract_padding(
+        &self,
+        headers: &std::collections::HashMap<String, String>,
+        target: &str,
+    ) -> (String, String) {
+        let qget = |q: &str, k: &str| -> Option<String> {
+            q.split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .find(|(kk, _)| *kk == k)
+                .map(|(_, v)| v.to_string())
+        };
+        fn key_of(q: &str) -> &str {
+            q.split('?').nth(1).unwrap_or("")
+        }
+        if !self.x_padding_obfs {
+            // 非 obfs：Referer 优先，其次 query。
+            if let Some(referer) = headers.get("referer").filter(|r| !r.is_empty()) {
+                let v = qget(key_of(referer), "x_padding").unwrap_or_default();
+                return (v, "queryInHeader=Referer, key=x_padding".to_string());
+            }
+            let v = qget(target.split('?').nth(1).unwrap_or(""), "x_padding").unwrap_or_default();
+            return (v, "query, key=x_padding".to_string());
+        }
+        let key = if self.x_padding_key.is_empty() { "x_padding".to_string() } else { self.x_padding_key.clone() };
+        let header = if self.x_padding_header.is_empty() { "X-Padding".to_string() } else { self.x_padding_header.clone() };
+        // cookie → header → query。
+        if let Some(cv) = Self::cookie_get(headers, &key) {
+            if !cv.is_empty() {
+                return (cv, format!("cookie, key={key}"));
+            }
+        }
+        if let Some(hv) = headers.get(&header.to_ascii_lowercase()).filter(|v| !v.is_empty()) {
+            if self.x_padding_placement == PLACEMENT_HEADER {
+                return (hv.clone(), format!("header={header}"));
+            }
+            let v = qget(key_of(hv), &key).unwrap_or_default();
+            return (v, format!("queryInHeader={header}, key={key}"));
+        }
+        let v = qget(target.split('?').nth(1).unwrap_or(""), &key).unwrap_or_default();
+        if !v.is_empty() {
+            return (v, format!("query, key={key}"));
+        }
+        (String::new(), String::new())
+    }
+
     /// Server side of `ExtractMetaFromRequest` + `ExtractXPaddingFromRequest`.
     /// Returns `(session, seq, padding)` or `None` when padding is invalid.
     pub fn extract_meta(
@@ -1062,10 +1108,8 @@ where
             ));
         }
     }
-    if method != "POST" {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp: unexpected method {method}")));
-    }
     let mut chunked = false;
+    let mut headers: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     loop {
         let line = read_line(&mut rd).await?;
         used += line.len() + 2;
@@ -1093,7 +1137,22 @@ where
             if trusted.iter().any(|t| name.eq_ignore_ascii_case(t)) {
                 trusted_hit = true;
             }
+            headers.insert(name.to_ascii_lowercase(), v.trim().to_string());
         }
+    }
+    // 官方 `hub.go` 在 path 校验之后、meta 提取之前校验 `x_padding`，失败是
+    // `invalid padding (<placement>) length:<n>` + 400。
+    {
+        let (value, placement) = cfg.extract_padding(&headers, target);
+        if !cfg.padding_valid(&value) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid padding ({placement}) length:{}", value.len()),
+            ));
+        }
+    }
+    if method != "POST" {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp: unexpected method {method}")));
     }
     if !chunked {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "xhttp: request body must be chunked"));
@@ -1890,7 +1949,10 @@ mod tests {
         let (a, mut cli) = tokio::io::duplex(4096);
         let task = tokio::spawn(async move { accept_cfg(a, &cfg).await });
         let big = format!("X-Big: {}\r\n", "a".repeat(200));
-        let req = format!("POST /x/ HTTP/1.1\r\nHost: h\r\n{big}Transfer-Encoding: chunked\r\n\r\n");
+        let req = format!(
+            "POST /x/?x_padding={} HTTP/1.1\r\nHost: h\r\n{big}Transfer-Encoding: chunked\r\n\r\n",
+            "x".repeat(200)
+        );
         cli.write_all(req.as_bytes()).await.unwrap();
         cli.flush().await.unwrap();
         let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
@@ -1905,7 +1967,10 @@ mod tests {
         let cfg = XhttpConfig { path: "/x".into(), stream_up_secs_from: 1, stream_up_secs_to: 1, ..Default::default() };
         let (a, mut cli) = tokio::io::duplex(16384);
         let task = tokio::spawn(async move { accept_cfg(a, &cfg).await.unwrap() });
-        cli.write_all(b"POST /x/ HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+        // 官方的 stream-up 请求必须带 x_padding（默认范围 100..1000），否则服务端 400。
+        let pad = "x".repeat(200);
+        let head = format!("POST /x/?x_padding={pad} HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n");
+        cli.write_all(head.as_bytes()).await.unwrap();
         cli.flush().await.unwrap();
         let mut s = task.await.unwrap();
         cli.write_all(b"3\r\nabc\r\n").await.unwrap();

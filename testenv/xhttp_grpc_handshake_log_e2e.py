@@ -7,6 +7,7 @@
 | --- | --- |
 | xhttp path 不匹配 | `transport/internet/splithttp: failed to validate path, request:/bad, config:/xh/` |
 | xhttp 少尾斜杠（配置 `/xh`，请求 `/xh`） | 同上，`config:` 是归一化后的 `/xh/` |
+| xhttp 有 path 但缺 `x_padding` | `transport/internet/splithttp: invalid padding (query, key=x_padding) length:0` |
 | xhttp 半开连接 | 静默 |
 | grpc 半开 / HTTP/1.1 请求 / 只发 h2 preface | 静默（连 debug 也只有启动行） |
 
@@ -28,10 +29,11 @@ OFFICIAL = os.path.join(ROOT, "bin", "xray")
 RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 UU = "11111111-1111-1111-1111-111111111111"
 
-# E2E_PORTS: 19701-19706
+# E2E_PORTS: 19701-19707
 XHTTP = {"badpath": (19701, "GET /bad HTTP/1.1\r\nHost: h\r\n\r\n"),
          "noslash": (19702, "GET /xh HTTP/1.1\r\nHost: h\r\n\r\n"),
-         "empty": (19703, "")}
+         "empty": (19703, ""),
+         "nopad": (19707, "GET /xh/ HTTP/1.1\r\nHost: h\r\n\r\n")}
 GRPC = {"empty": (19704, ""),
         "http1": (19705, "GET /svc HTTP/1.1\r\nHost: h\r\n\r\n"),
         "h2pref": (19706, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")}
@@ -116,6 +118,7 @@ def run(bin_path, cfg, cases, needle):
 
 BADPATH = "transport/internet/splithttp: failed to validate path, request:/bad, config:/xh/"
 NOSLASH = "transport/internet/splithttp: failed to validate path, request:/xh, config:/xh/"
+NOPAD = "transport/internet/splithttp: invalid padding (query, key=x_padding) length:0"
 
 
 def main():
@@ -124,12 +127,14 @@ def main():
     a_g, _ = run(OFFICIAL, GRPC_CFG, GRPC, "transport/internet/grpc:")
     b_g, b_gerr = run(RXRAY, GRPC_CFG, GRPC, "transport/internet/grpc:")
 
-    check("官方: xhttp 2 行（badpath + 少斜杠）", len(a_x) == 2, f"got={a_x}")
-    check("rxray: xhttp 2 行", len(b_x) == 2, f"got={b_x}")
+    check("官方: xhttp 3 行（badpath + 少斜杠 + 缺 padding）", len(a_x) == 3, f"got={a_x}")
+    check("rxray: xhttp 3 行", len(b_x) == 3, f"got={b_x}")
     check("官方: badpath 文本", BADPATH in a_x, f"got={a_x}")
     check("rxray: badpath 文本", BADPATH in b_x, f"got={b_x}")
     check("官方: 少尾斜杠文本", NOSLASH in a_x, f"got={a_x}")
     check("rxray: 少尾斜杠文本", NOSLASH in b_x, f"got={b_x}")
+    check("官方: 缺 padding 文本", NOPAD in a_x, f"got={a_x}")
+    check("rxray: 缺 padding 文本", NOPAD in b_x, f"got={b_x}")
     check("两侧 xhttp 行集合相同", a_x == b_x, f"\noff={a_x}\nrx={b_x}")
     check("xhttp 行无 [<id>] 前缀", not any(l.startswith("[<id>]") for l in b_x), f"got={b_x}")
     check("xhttp 半开连接两侧都不打印",
