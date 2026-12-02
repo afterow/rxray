@@ -91,7 +91,8 @@ pub struct RealityServerParams {
     pub ws: Option<crate::ws::WsConfig>,
     /// `security: "none"`: plain TCP (used by the ws transport rig).
     pub plain: bool,
-    pub httpupgrade: bool,
+    /// `network: "httpupgrade"` 时是 path（官方 `httpupgradeSettings.path`，默认 `/`）。
+    pub httpupgrade: Option<String>,
     /// `network: "xhttp"`: HTTP/2 stream multiplexing over the same socket.
     pub xhttp: bool,
     /// HTTP/2 framing for XHTTP (used when the transport rides on REALITY/TLS).
@@ -963,7 +964,7 @@ mod tests {
             tls_cert: None,
             ws: None,
             plain: false,
-            httpupgrade: false,
+            httpupgrade: None,
             xhttp: false,
             xhttp_h2: false,
             grpc: None,
@@ -987,7 +988,7 @@ mod tests {
             tls_cert: None,
             ws: None,
             plain: false,
-            httpupgrade: false,
+            httpupgrade: None,
             xhttp: false,
             xhttp_h2: false,
             grpc: None,
@@ -1009,7 +1010,7 @@ mod tests {
             tls_cert: None,
             ws: None,
             plain: false,
-            httpupgrade: false,
+            httpupgrade: None,
             xhttp: false,
             xhttp_h2: false,
             grpc: None,
