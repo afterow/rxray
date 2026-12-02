@@ -49,7 +49,7 @@ impl Handler {
 
     pub async fn accept(
         &self,
-    ) -> io::Result<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>)> {
+    ) -> io::Result<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>, String)> {
         loop {
             let (s, peer) = self.listener.accept().await?;
             if self.filter.as_ref().is_some_and(|f| f.rejects(peer.ip())) {
@@ -67,7 +67,7 @@ impl Handler {
     pub async fn handle_stream(
         &self,
         mut s: TcpStream,
-    ) -> io::Result<Option<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>)>> {
+    ) -> io::Result<Option<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>, String)>> {
         {
             let mut head = Vec::new();
             let mut buf = [0u8; 1024];
@@ -101,7 +101,14 @@ impl Handler {
             }
             let (host, port) = split_target(&parsed.0)?;
             let req = socks::Request { host, port, cmd: 1 };
-            return Ok(Some((s, req, parsed.2, parsed.1, parsed.3)));
+            // 官方 `AccessMessage.To = request.URL`：CONNECT 是 authority form
+            // （`//host:port`），plain-http 是客户端发来的绝对 URI。
+            let access_to = if matches!(parsed.2, Mode::Tunnel) {
+                format!("//{}", parsed.0)
+            } else {
+                parsed.0.clone()
+            };
+            return Ok(Some((s, req, parsed.2, parsed.1, parsed.3, access_to)));
         }
     }
 }

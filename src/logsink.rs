@@ -126,12 +126,11 @@ pub fn access_enabled() -> bool {
 pub fn format_access_line(
     timestamp: &str,
     src: &str,
-    network: &str,
-    dst: &str,
+    to: &str,
     in_tag: &str,
     out_tag: &str,
 ) -> String {
-    let mut line = format!("{timestamp} from {src} accepted {network}:{dst}");
+    let mut line = format!("{timestamp} from {src} accepted {to}");
     if !out_tag.is_empty() {
         if in_tag.is_empty() {
             line.push_str(&format!(" [{out_tag}]"));
@@ -142,11 +141,11 @@ pub fn format_access_line(
     line
 }
 
-pub fn write_access(timestamp: &str, src: &str, network: &str, dst: &str, in_tag: &str, out_tag: &str) {
+pub fn write_access(timestamp: &str, src: &str, to: &str, in_tag: &str, out_tag: &str) {
     if !access_enabled() {
         return;
     }
-    let line = format_access_line(timestamp, src, network, dst, in_tag, out_tag);
+    let line = format_access_line(timestamp, src, to, in_tag, out_tag);
     emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
 }
 
@@ -176,22 +175,21 @@ mod tests {
         assert_eq!(
             format_access_line(
                 "2026/01/01 00:00:00.000000",
-                "tcp:127.0.0.1:1234",
-                "tcp",
-                "example.com:443",
+                "127.0.0.1:1234",
+                "tcp:example.com:443",
                 "in",
                 "direct"
             ),
-            "2026/01/01 00:00:00.000000 from tcp:127.0.0.1:1234 accepted tcp:example.com:443 [in >> direct]"
+            "2026/01/01 00:00:00.000000 from 127.0.0.1:1234 accepted tcp:example.com:443 [in >> direct]"
         );
         // 入站无 tag：只写单个出站 tag；出站无 tag：不写方括号段。
         assert_eq!(
-            format_access_line("T", "tcp:1.1.1.1:1", "udp", "8.8.8.8:53", "", "direct"),
-            "T from tcp:1.1.1.1:1 accepted udp:8.8.8.8:53 [direct]"
+            format_access_line("T", "1.1.1.1:1", "udp:8.8.8.8:53", "", "direct"),
+            "T from 1.1.1.1:1 accepted udp:8.8.8.8:53 [direct]"
         );
         assert_eq!(
-            format_access_line("T", "tcp:1.1.1.1:1", "tcp", "a:1", "in", ""),
-            "T from tcp:1.1.1.1:1 accepted tcp:a:1"
+            format_access_line("T", "1.1.1.1:1", "tcp:a:1", "in", ""),
+            "T from 1.1.1.1:1 accepted tcp:a:1"
         );
     }
 
@@ -210,9 +208,8 @@ mod tests {
         write_error("2026/01/01 00:00:00.000000 [Warning] x");
         write_access(
             "2026/01/01 00:00:00.000000",
-            "tcp:127.0.0.1:1234",
-            "tcp",
-            "example.com:443",
+            "127.0.0.1:1234",
+            "tcp:example.com:443",
             "in",
             "direct",
         );
@@ -220,9 +217,8 @@ mod tests {
         restart().unwrap();
         write_access(
             "2026/01/01 00:00:01.000000",
-            "tcp:127.0.0.1:1235",
-            "tcp",
-            "example.com:443",
+            "127.0.0.1:1235",
+            "tcp:example.com:443",
             "in",
             "direct",
         );

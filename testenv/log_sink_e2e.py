@@ -96,6 +96,7 @@ def main():
     web = free_port()
     doko = free_port()
     socks = free_port()
+    hport = free_port()
     os.makedirs(os.path.join(tmp, "site"), exist_ok=True)
     open(os.path.join(tmp, "site", "index.html"), "w").write("hi")
     srv = subprocess.Popen(
@@ -116,6 +117,8 @@ def main():
              "settings": {"address": "127.0.0.1", "port": web, "network": "tcp"}},
             {"tag": "in", "listen": "127.0.0.1", "port": socks, "protocol": "socks",
              "settings": {"udp": False}},
+            {"tag": "httpin", "listen": "127.0.0.1", "port": hport, "protocol": "http",
+             "settings": {}},
         ],
         "outbounds": [{"tag": "direct", "protocol": "freedom"}],
     }
@@ -148,6 +151,36 @@ def main():
         )
         check("access-line-format", any(pat.match(l) for l in acc.splitlines()), acc)
         check("access-socks-silent", "in >> direct" not in acc, acc)
+
+        # 官方 http 入站的 To 是 request.URL：plain 是绝对 URI，CONNECT 是 authority form。
+        c0 = socket.create_connection(("127.0.0.1", hport), timeout=3)
+        c0.sendall(
+            b"GET http://127.0.0.1:%d/ HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n"
+            % (web, web))
+        try:
+            c0.recv(64)
+        except Exception:
+            pass
+        c0.close()
+        c = socket.create_connection(("127.0.0.1", hport), timeout=3)
+        c.sendall(
+            b"CONNECT 127.0.0.1:%d HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n"
+            % (web, web))
+        c.recv(64)
+        c.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        try:
+            c.recv(20)
+        except Exception:
+            pass
+        c.close()
+        time.sleep(0.5)
+        acc = open(cfg["log"]["access"]).read()
+        check("access-http-plain",
+              any(re.search(r"accepted http://127\.0\.0\.1:%d/ \[httpin >> direct\]$" % web, l)
+                  for l in acc.splitlines()), acc)
+        check("access-http-connect",
+              any(re.search(r"accepted //127\.0\.0\.1:%d \[httpin >> direct\]$" % web, l)
+                  for l in acc.splitlines()), acc)
 
         # 3) RestartLogger 轮转
         old = cfg["log"]["access"]

@@ -5421,7 +5421,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         };
                         match accepted {
                             Ok((c, r)) => {
-                                ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new(), Vec::new(), false)
+                                ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new(), Vec::new(), false, None)
                             }
                             Err(e) => {
                                 if e.kind() != io::ErrorKind::PermissionDenied {
@@ -5467,14 +5467,14 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     }
                                     if first[0] == 0x05 {
                                         if let Ok((c, r)) = socks::handshake(s, &accounts).await {
-                                            ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new(), false);
+                                            ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new(), false, None);
                                         }
-                                    } else if let Ok(Some((c, r, mode, pre, attrs))) = h.handle_stream(s).await {
+                                    } else if let Ok(Some((c, r, mode, pre, attrs, url))) = h.handle_stream(s).await {
                                         let reply = match mode {
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
-                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false);
+                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, Some(url));
                                     }
                                 });
                             }
@@ -5500,12 +5500,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 tasks.push(tokio::spawn(async move {
                     loop {
                         match h.accept().await {
-                            Ok((c, r, mode, pre, attrs)) => {
+                            Ok((c, r, mode, pre, attrs, url)) => {
                                 let reply = match mode {
                                     httpin::Mode::Tunnel => Reply::Http200,
                                     httpin::Mode::Forward => Reply::Silent,
                                 };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false);
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, Some(url));
                             }
                             Err(e) => eprintln!("rxray: http accept error: {e}"),
                         }
@@ -5569,7 +5569,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             match maskfilter::accept_checked(&l, mask.as_ref()).await {
                                 Ok((c, _)) => {
                                     let req = socks::Request { host: addr.clone(), port, cmd: 1 };
-                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true);
+                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, None);
                                 }
                                 Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),
                             }
@@ -10226,7 +10226,9 @@ impl Ctx {
         prelude: Vec<u8>,
         attrs: Vec<(String, String)>,
         // 官方只有 dokodemo-door（以及 http/mixed 的 HTTP 部分）会创建 access 消息。
-        access: bool,
+        access_dokodemo: bool,
+        // http/mixed 的 HTTP 部分：官方 `AccessMessage.To = request.URL`。
+        access_http: Option<String>,
     ) {
         // `sendThrough: origin|srcip` 用的是这条入站连接的两端地址。
         let local = client.local_addr().ok();
@@ -10325,14 +10327,17 @@ impl Ctx {
             }
             let reply = Reply::Silent;
             let target = ctx.resolve_meta(&mut req, &inbound_tag, network, &meta).await;
-            if access {
+            if access_dokodemo || access_http.is_some() {
                 let out_tag = access_out_tag(&target);
                 if let (Some(src), Some(tag)) = (source_addr, out_tag.as_deref()) {
+                    let to = match access_http.as_deref() {
+                        Some(url) => url.to_string(),
+                        None => format!("{network}:{}:{}", req.host, req.port),
+                    };
                     crate::logsink::write_access(
                         &log_timestamp(),
                         &format!("{}:{}", src.ip(), src.port()),
-                        network,
-                        &format!("{}:{}", req.host, req.port),
+                        &to,
                         &inbound_tag,
                         tag,
                     );
