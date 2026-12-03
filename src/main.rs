@@ -4947,6 +4947,7 @@ async fn handle_udp_direct(
                     // 客户端的对端地址，`protocol` 取 QUIC 嗅探结果（批次 288）。
                     let mut udp_meta = crate::route::RouteMeta {
                         source: client_peer.lock().unwrap().as_ref().map(|p| p.ip()),
+                        sid: Some(sid),
                         ..Default::default()
                     };
                     if let Some(sn) = ctx.sniffing_for(inbound_tag) {
@@ -7482,6 +7483,7 @@ async fn dispatch_stream_resolved<C>(
         let probe_meta = crate::route::RouteMeta {
             source: conn_ips.1,
             local_ip: conn_ips.0,
+            sid: access_sid,
             ..Default::default()
         };
         // 官方 `outTag := route.GetOutboundTag()`：命中规则时取规则目标（balancer 取成员、
@@ -11660,8 +11662,12 @@ impl Ctx {
                         Some(p) => Target::Proxy(p),
                         None => {
                             // 官方 `app/dispatcher: non existing outTag: <tag>`（Warning），
-                            // 然后关闭 link；不会退回第一个出站。
-                            eprintln!("[Warning] app/dispatcher: non existing outTag: {tag}");
+                            // 带连接 ctx id；然后关闭 link，不会退回第一个出站（批次 444）。
+                            let msg = format!("app/dispatcher: non existing outTag: {tag}");
+                            match meta.sid {
+                                Some(id) => crate::session::log_warning(id, &msg),
+                                None => crate::log_line(crate::LogLevel::Warning, &msg),
+                            }
                             Target::Block
                         }
                     }
@@ -11764,11 +11770,14 @@ impl Ctx {
                 return;
             }
             let network = if req.cmd == 3 { "udp" } else { "tcp" };
+            // 整条连接的 ctx id：官方从握手开始就用同一个 id（批次 444）。
+            let conn_sid = sid.unwrap_or_else(crate::session::new_id);
             // 与 `dispatch_stream` 相同：source 恒有、protocol 仅嗅探命中后可用（批次 286）。
             let mut meta = crate::route::RouteMeta {
                 source: source_ip,
                 local_ip,
                 local_port,
+                sid: Some(conn_sid),
                 // 官方：HTTP 入站的 plain-http 在分发前就把属性塞进 `session.Content`，
                 // 嗅探看到 `len(Attributes) != 0` 就不再写（`ShouldSniffAttr = false`）。
                 attrs: if attrs.is_empty() { None } else { Some(attrs) },
@@ -11855,15 +11864,12 @@ impl Ctx {
             } else {
                 format!("{network}:{}:{}", req.host, req.port)
             };
-            let target = ctx.resolve_meta(&mut req, &inbound_tag, network, &meta).await;
-            // 整条连接的 ctx id：socks 入站原来要到 `handle_direct` 里才现生成，导致
-            // dispatcher/transport 的三行与 freedom opened 各用一个 id。
-            let conn_sid = sid.unwrap_or_else(crate::session::new_id);
             // 官方 `proxy/socks/server.go:145`：握手成功后、DispatchLink 之前，
             // `errors.LogInfo(ctx, "TCP Connect request to ", dest)`；UDP ASSOCIATE 分支没有这条。
             if socks_connect && req.cmd == 1 {
                 crate::session::log_info(conn_sid, &socks_connect_line(&req.host, req.port));
             }
+            let target = ctx.resolve_meta(&mut req, &inbound_tag, network, &meta).await;
             // 官方 dispatcher 对直连 TCP 目标固定三行，且在 access 之前：
             // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）→
             // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）→
