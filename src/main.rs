@@ -4465,6 +4465,11 @@ enum UdpVia {
     Masque(std::sync::Arc<masque_out::MasqueOutbound>),
 }
 
+/// access 的 detour 文案：官方 `isPickRoute` 命中规则写 `->`，默认出站写 `>>`。
+pub(crate) fn udp_access_detour(in_tag: &str, out_tag: &str, hit: bool) -> String {
+    format!("{in_tag} {} {out_tag}", if hit { "->" } else { ">>" })
+}
+
 async fn handle_udp_direct(
     ctx: &Ctx,
     client: &mut TcpStream,
@@ -4494,11 +4499,19 @@ async fn handle_udp_direct(
     let mut wg_sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut buf = vec![0u8; 65536];
     let mut tcpbuf = [0u8; 256];
+    // 官方 socks UDP associate 的整个 socket 共用一个 ctx/logger，所以整条会话共用一个 id。
+    let sid = crate::session::new_id();
+    fn flush_access(pending: &mut Option<(String, String, String)>) {
+        if let Some((from, to, detour)) = pending.take() {
+            crate::logsink::write_access_detour(&log_timestamp(), &from, &to, Some(&detour), None);
+        }
+    }
     loop {
         tokio::select! {
             r = client.read(&mut tcpbuf) => {
+                // SOCKS 控制连接关闭：官方 UDP worker 收尾两行，然后整个 associate 结束。
                 let _ = r;
-                return Ok(());
+                break;
             }
             r = socks_sock.recv_from(&mut buf) => {
                 let (n, peer) = r?;
@@ -4506,8 +4519,28 @@ async fn handle_udp_direct(
                 if ctx.udp_filters.get(inbound_tag).is_some_and(|f| f.rejects(peer.ip())) {
                     continue;
                 }
-                *client_peer.lock().unwrap() = Some(peer);
+                // 官方 `proxy/socks/server.go:246`：UDP associate 的 socket 第一次收到包时
+                // `changeRemote.Do` 打一次 `client UDP connection from udp:<peer>`（Info，同 ctx）。
+                if client_peer.lock().unwrap().is_none() {
+                    *client_peer.lock().unwrap() = Some(peer);
+                    crate::session::log_info(
+                        sid,
+                        &format!("proxy/socks: client UDP connection from udp:{}:{},", peer.ip(), peer.port())
+                            .trim_end_matches(',')
+                            .to_string(),
+                    );
+                } else {
+                    *client_peer.lock().unwrap() = Some(peer);
+                }
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
+                // 官方 `proxy/socks/server.go:266`：每个包一条 Debug（`payload.Len()` 只算载荷）。
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!(
+                        "[{sid}] proxy/socks: send packet to udp:{host}:{port} with {} bytes",
+                        payload.len()
+                    ),
+                );
                 let key = (host.clone(), port);
                 // 隧道型出站：所有目标都走隧道，不再做逐目标的真实 dial。
                 if let Some(v) = via.as_ref() {
@@ -4675,7 +4708,20 @@ async fn handle_udp_direct(
                     }
                     continue;
                 }
+                // 官方 access 是 dispatcher 派发成功后由 `currentPacketCtx` 落盘的，
+                // 也就是排在出站 `connection opened` / `tunneling request` 之后（每包一条）。
+                let mut access_pending: Option<(String, String, String)> = None;
+                // 官方 `transport/internet/udp/dispatcher.go:110`：每个包一条 Debug；
+                // 首次为该 dest 建 conn ray 时才有 `establishing new connection`（Info）。
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{host}:{port}"),
+                );
                 if !sessions.contains_key(&key) {
+                    crate::session::log_info(
+                        sid,
+                        &format!("transport/internet/udp: establishing new connection for udp:{host}:{port}"),
+                    );
                     // 官方 UDP 侧嗅探（QUIC）：首个报文就能拿到 SNI，之后按
                     // `destOverride: ["quic"]` + `routeOnly` 决定是只改路由还是连目标一起改。
                     let mut route_host = host.clone();
@@ -4701,21 +4747,30 @@ async fn handle_udp_direct(
                     let udp_target = ctx.resolve_meta(&mut probe, inbound_tag, "udp", &udp_meta).await;
                     if let Some(in_tag) = access {
                         // 官方 `isPickRoute`：命中规则 `->`、默认出站 `>>`。
+                        // 官方 `isPickRoute` 只在路由规则真的命中时置位：默认出站（最后一条 freedom）
+                        // 即使带 tag 也是 `default route`，access 里仍是 `>>` 而不是 `->`。
+                        let default_tag = Some(ctx.first_outbound.as_deref().unwrap_or(ctx.default_tag.as_str()));
                         let (out_tag, hit) = match &udp_target {
                             Target::Direct => ("direct", false),
-                            Target::DirectTag(t) => (t.as_str(), true),
+                            Target::DirectTag(t) => {
+                                (t.as_str(), default_tag.is_some_and(|d| d != t.as_str()))
+                            }
                             Target::Misc(_, t) => (t.as_str(), true),
                             Target::Proxy(p) => (p.tag.as_str(), true),
                             _ => ("", false),
                         };
-                        if !out_tag.is_empty() {
-                            crate::logsink::write_access_detour(
-                                &log_timestamp(),
-                                &format!("udp:{peer}"),
-                                &format!("udp:{host}:{port}"),
-                                Some(&format!("{in_tag} {} {out_tag}", if hit { "->" } else { ">>" })),
-                                None,
+                        if !hit {
+                            crate::session::log_info(
+                                sid,
+                                &format!("app/dispatcher: default route for udp:{host}:{port}"),
                             );
+                        }
+                        if !out_tag.is_empty() {
+                            access_pending = Some((
+                                format!("udp:{peer}"),
+                                format!("udp:{host}:{port}"),
+                                udp_access_detour(in_tag, out_tag, hit),
+                            ));
                         }
                     }
                     match udp_target {
@@ -4739,6 +4794,7 @@ async fn handle_udp_direct(
                                 }
                                 Err(e) => eprintln!("rxray: dns outbound {host}:{port}: {e}"),
                             }
+                            flush_access(&mut access_pending);
                             continue;
                         }
                         _ => {}
@@ -4809,6 +4865,8 @@ async fn handle_udp_direct(
                         Some(ip) => std::net::SocketAddr::new(ip, 0),
                         None => send_through::wildcard_for(addr),
                     };
+                    // 官方 `DialUDP(nil)` 绑的是 `[::]:0`，after `connect` 也会报 `[::]:<port>`。
+                    let wildcard = local.ip().is_unspecified();
                     let sock = match opts {
                         Some(o) => match crate::sockopt::bind_udp(local, o)
                             .and_then(tokio::net::UdpSocket::from_std)
@@ -4825,7 +4883,29 @@ async fn handle_udp_direct(
                             Err(_) => continue,
                         },
                     };
+                    crate::log_line(
+                        crate::LogLevel::Debug,
+                        &format!("[{sid}] transport/internet: dialing to udp:{host}:{port}"),
+                    );
                     if sock.connect(addr).await.is_err() { continue; }
+                    // 官方 freedom UDP 拨号成功：`proxy/freedom: connection opened to udp:<dest>,
+                    // local endpoint <l>, remote endpoint <dest>`（与入站同 id）。
+                    let local_ep = sock
+                        .local_addr()
+                        .map(|a| {
+                            if wildcard || a.ip().is_unspecified() {
+                                format!("[::]:{}", a.port())
+                            } else {
+                                a.to_string()
+                            }
+                        })
+                        .unwrap_or_else(|_| "[::]:0".to_string());
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "proxy/freedom: connection opened to udp:{host}:{port}, local endpoint {local_ep}, remote endpoint {addr}"
+                        ),
+                    );
                     // freedom `noises`：新目标的第一个真实包之前先发噪声（官方对 DNS 53 端口跳过）。
                     if port != 53 {
                         for n in &ctx.noises {
@@ -4861,9 +4941,23 @@ async fn handle_udp_direct(
                 if let Some(sock) = sessions.get(&key) {
                     let _ = sock.send(&payload).await;
                 }
+                flush_access(&mut access_pending);
             }
         }
     }
+    // 官方 `udp.handleInput` 在 conn 关闭后 Info `failed to handle UDP input`，随后
+    // `app/proxyman/inbound: connection ends` 带上 socks UDP socket 的本地地址。
+    crate::session::log_info(
+        sid,
+        "transport/internet/udp: failed to handle UDP input > io: read/write on closed pipe",
+    );
+    crate::session::log_info(
+        sid,
+        &format!(
+            "app/proxyman/inbound: connection ends > read udp {local}: use of closed network connection"
+        ),
+    );
+    Ok(())
 }
 
 /// 配置期官方接受 `decryption` 为 `mlkem768x25519plus.` 串，但 rxray 没有这套数据面。
@@ -11186,7 +11280,10 @@ impl Ctx {
                 format!("{network}:{}:{}", req.host, req.port)
             };
             let target = ctx.resolve_meta(&mut req, &inbound_tag, network, &meta).await;
-            if access_dokodemo || access_http.is_some() {
+            // SOCKS UDP associate 的 cmd=3 请求只是建 relay，官方在这一步不打 access
+            // （真正的 access 是之后每个 UDP 包在 `udpServer.Dispatch` 前打的）。
+            let is_udp_assoc = req.cmd == 3;
+            if (access_dokodemo || access_http.is_some()) && !is_udp_assoc {
                 let out_tag = access_out_tag(&target);
                 if let (Some(src), Some(tag)) = (source_addr, out_tag.as_deref()) {
                     let to = match access_http.as_deref() {
@@ -12884,6 +12981,14 @@ infra/conf: failed to build outbound handler for protocol trojan > infra/conf: {
 #[cfg(test)]
 mod fallback_validate_tests {
     use super::*;
+
+    /// 批次 426：socks UDP 直连的 access detour。官方只在规则命中时写 `->`，
+    /// 带 tag 的默认 freedom 出站仍然是 `>>`（`app/dispatcher: default route`）。
+    #[test]
+    fn batch426_udp_access_detour_marks_only_picked_routes() {
+        assert_eq!(udp_access_detour("in", "f", false), "in >> f");
+        assert_eq!(udp_access_detour("in", "proxy", true), "in -> proxy");
+    }
 
     fn fb(dest: &str, xver: u8, path: Option<&str>) -> config::Fallback {
         config::Fallback {
