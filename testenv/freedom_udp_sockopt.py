@@ -24,12 +24,12 @@ import time
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-DNS = 39970
-ECHO = 39971
-SOCKS_OK = 39972
-SOCKS_BAD = 39973
-SOCKS_PLAIN = 39974
-SOCKS_DNS = 39975
+DNS = 39911
+ECHO = 39912
+SOCKS_OK = 39913
+SOCKS_BAD = 39914
+SOCKS_PLAIN = 39915
+SOCKS_DNS = 39916
 
 ok = 0
 fail = 0

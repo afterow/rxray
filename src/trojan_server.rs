@@ -236,20 +236,20 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 
     let addr = format!("{target}:{}", u16::from_be_bytes(port));
-    // 官方 `proxy/trojan/server.go:243`：`received request for <destination>`。
-    {
-        let net = if cmd[0] == 3 { "udp" } else { "tcp" };
-        let dest = if target.contains(':') {
-            format!("[{target}]:{}", u16::from_be_bytes(port))
-        } else {
-            addr.clone()
-        };
-        crate::session::log_info(sid, &format!("proxy/trojan: received request for {net}:{dest}"));
+    // 官方 `proxy/trojan/server.go:243`：TCP 走 `received request for <destination>`；
+    // UDP（cmd 0x03）不打这行，改由 `serve_udp` 每个包打 access + `tunnelling request to`。
+    let dest_str = if target.contains(':') {
+        format!("[{target}]:{}", u16::from_be_bytes(port))
+    } else {
+        addr.clone()
+    };
+    if cmd[0] != 3 {
+        crate::session::log_info(sid, &format!("proxy/trojan: received request for tcp:{dest_str}"));
     }
     if cmd[0] == 3 {
         // 官方 `Server.handleUDPPayload`：整条 TCP 连接按包收发，每包自带目标地址；
         // 服务端按目标各开一条 UDP socket，回包再用 PacketWriter 封帧写回。
-        return serve_udp(stream, peer, local, email, level, router, inbound_tag).await;
+        return serve_udp(stream, peer, local, email, level, router, inbound_tag, sid).await;
     }
     // 官方 trojan 入站 TCP 走 `dispatcher.DispatchLink`：整条流交给统一分发
     // （`routing.Context` 的 source/user、嗅探与出站转发都在那里，批次 293）。
@@ -302,6 +302,7 @@ async fn serve_udp<S>(
     level: u32,
     router: Option<std::sync::Arc<UdpRouter>>,
     inbound_tag: &str,
+    sid: u32,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -333,6 +334,29 @@ where
             attrs: None,
         };
         let verdict = udp_route_with(router.as_deref(), &host, port, inbound_tag, &meta);
+        // 官方 `proxy/trojan/server.go::requestDone`：每个包先按 dispatcher 选中的出站补
+        // access accepted（`From` 是 `inbound.Source`，带 `tcp:` 前缀），再打
+        // `tunnelling request to <destination>`。block 时 GetHandler 找不到 handler，
+        // 只打 `non existing outTag` 警告、不写 access。
+        if !matches!(verdict, UdpVerdict::Drop(_)) {
+            let out_tag = match &verdict {
+                UdpVerdict::Forward(p) => p.tag.clone(),
+                _ => crate::logsink::default_out_tag().unwrap_or_else(|| "direct".to_string()),
+            };
+            if let Some(p) = peer {
+                crate::logsink::write_access_full(
+                    &crate::log_timestamp(),
+                    &format!("tcp:{}", crate::logsink::fmt_addr(p.ip(), p.port())),
+                    &format!("udp:{}:{}", host, port),
+                    Some((inbound_tag, out_tag.as_str())),
+                    if email.is_empty() { None } else { Some(email.as_str()) },
+                );
+            }
+            crate::session::log_info(
+                sid,
+                &format!("proxy/trojan: tunnelling request to udp:{host}:{port}"),
+            );
+        }
         if let UdpVerdict::Drop(tag) = verdict {
             let key = (host.clone(), port);
             if proxy_warned.insert(key) {

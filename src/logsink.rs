@@ -41,6 +41,18 @@ static IN_DISPLAY: std::sync::OnceLock<Mutex<std::collections::HashMap<String, S
 static OUT_DISPLAY: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
     std::sync::OnceLock::new();
 
+/// 未命中 routing 时的默认出站 tag（官方 `dispatcher` 的 `GetDefaultHandler().Tag()`）。
+/// access 的 Detour 段、以及 mux/UDP 分支的 out tag 都用它（批次 417）。
+static DEFAULT_OUT_TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_default_out_tag(tag: String) {
+    let _ = DEFAULT_OUT_TAG.set(tag);
+}
+
+pub fn default_out_tag() -> Option<String> {
+    DEFAULT_OUT_TAG.get().cloned()
+}
+
 fn map_tag(
     table: &std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>>,
     tag: &str,

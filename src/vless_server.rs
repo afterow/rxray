@@ -766,6 +766,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .or_else(|| tcp.as_ref().map(|(_, t)| t.clone()))
                 .unwrap_or_default(),
             email: if req.email.is_empty() { None } else { Some(req.email.clone()) },
+            out_tag: crate::logsink::default_out_tag().unwrap_or_else(|| "direct".to_string()),
             sid,
         });
         return crate::mux::serve(stream, udp, mux_access).await;

@@ -345,6 +345,9 @@ async fn resolve(target: &Target) -> Option<std::net::SocketAddr> {
 pub struct MuxAccess {
     pub from: String,
     pub in_tag: String,
+    /// 默认出站 tag（官方 dispatcher 的 `GetDefaultHandler().Tag()`）：access 的
+    /// Detour 段用它，不再是写死的 `direct`。
+    pub out_tag: String,
     pub email: Option<String>,
     /// 会话级 session id：官方 mux 子流的所有日志（`received request` / 出站失败 / `session N ends.`）
     /// 都复用同一个 ctx id（批次 405 实测）。
@@ -382,15 +385,15 @@ where
                         Some(t) => t,
                         None => continue,
                     };
-                    if let Some(a) = access.as_ref() {
-                        crate::logsink::write_access_detour(
-                            &crate::log_timestamp(),
-                            &a.from,
-                            &format!("udp:{}:{}", target.host, target.port),
-                            Some(&format!("{} >> direct", a.in_tag)),
-                            a.email.as_deref(),
-                        );
-                    }
+                    // 官方 mux server 的每个 New（含 UDP）都过 dispatcher，先落一行
+                    // `common/mux: received request for <network>:<host>:<port>`，与入站同 id。
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "common/mux: received request for udp:{}:{}",
+                            target.host, target.port
+                        ),
+                    );
                     // 官方 xudp 子流也走 `routing`（`app/dispatcher` 的 UDP 分支）：
                     // block 直接 END，判给 proxy 出站则按出站转发，其余仍直连。
                     let verdict = match udp.as_ref() {
@@ -402,6 +405,23 @@ where
                         ),
                         None => crate::trojan_server::UdpVerdict::Direct,
                     };
+                    // access 的 Detour 用 dispatcher 实际选中的出站 tag；block 时官方
+                    // 找不到 handler，不写 access 行。
+                    if !matches!(verdict, crate::trojan_server::UdpVerdict::Drop(_)) {
+                        if let Some(a) = access.as_ref() {
+                            let out = match &verdict {
+                                crate::trojan_server::UdpVerdict::Forward(p) => p.tag.clone(),
+                                _ => a.out_tag.clone(),
+                            };
+                            crate::logsink::write_access_full(
+                                &crate::log_timestamp(),
+                                &a.from,
+                                &format!("udp:{}:{}", target.host, target.port),
+                                Some((a.in_tag.as_str(), out.as_str())),
+                                a.email.as_deref(),
+                            );
+                        }
+                    }
                     match &verdict {
                         crate::trojan_server::UdpVerdict::Drop(out) => {
                             if out != "block" {
@@ -541,11 +561,11 @@ where
                         None => continue,
                     };
                     if let Some(a) = access.as_ref() {
-                        crate::logsink::write_access_detour(
+                        crate::logsink::write_access_full(
                             &crate::log_timestamp(),
                             &a.from,
                             &format!("tcp:{}:{}", target.host, target.port),
-                            Some(&format!("{} >> direct", a.in_tag)),
+                            Some((a.in_tag.as_str(), a.out_tag.as_str())),
                             a.email.as_deref(),
                         );
                     }
