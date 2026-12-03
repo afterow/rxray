@@ -6021,7 +6021,24 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                     return;
                                                 }
                                             }
-                                            dispatch_stream(
+                                            // 官方 `proxy/shadowsocks/server.go`：目标解析完成后先打
+                                            // `[Info] [<id>] proxy/shadowsocks: tunnelling request to tcp:<host>:<port>`，
+                                            // access 行带 `[<in> >> <out>]`，收尾再打
+                                            // `connection ends > proxy/shadowsocks: connection ends > io: read/write on closed pipe`，
+                                            // 三行共用同一个 id。
+                                            let sid = crate::session::new_id();
+                                            crate::session::log_info(
+                                                sid,
+                                                &format!("proxy/shadowsocks: tunnelling request to tcp:{host}:{port}"),
+                                            );
+                                            let access = crate::AccessCtx {
+                                                from: crate::logsink::fmt_addr(ss_peer.ip(), ss_peer.port()),
+                                                to: format!("tcp:{host}:{port}"),
+                                                detour: true,
+                                                email: if email.is_empty() { None } else { Some(email.clone()) },
+                                            };
+                                            let before = outbound_failure_count();
+                                            let end = dispatch_stream(
                                                 ctx,
                                                 crate::stats::meter(io, email.clone(), level),
                                                 socks::Request { host, port, cmd: 1 },
@@ -6029,9 +6046,18 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 (ss_local_ip, Some(ss_peer.ip())),
                                                 ss_local_port,
                                                 if email.is_empty() { None } else { Some(email.clone()) },
-                                                None,
+                                                Some(access),
                                             )
                                             .await;
+                                            let _ = end;
+                                            // 官方两种收尾（同 id）：出站失败后是 `io: read/write on closed pipe`，
+                                            // 正常 relay 被客户端关闭是 `context canceled`（26.11.9 实测）。
+                                            let tail = if outbound_failure_count() > before {
+                                                "connection ends > io: read/write on closed pipe"
+                                            } else {
+                                                "connection ends > context canceled"
+                                            };
+                                            log_inbound_connection_end_with_id(sid, Some("proxy/shadowsocks"), tail);
                                         }
                                         Err(e) => {
                                             // 官方 `protocol.go:115-127`：地址解析失败也走 drain，
@@ -6828,8 +6854,17 @@ fn outbound_failure_line(pkg: &str, e: &std::io::Error) -> String {
     )
 }
 
+/// 出站失败计数：shadowsocks 收尾要按「本连接有没有出站失败」选官方两套文本
+/// （失败 → `connection ends > io: read/write on closed pipe`，正常 → `> context canceled`）。
+static OUTBOUND_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn outbound_failure_count() -> u64 {
+    OUTBOUND_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn log_outbound_failure(pkg: Option<&'static str>, e: &std::io::Error) {
     use std::io::ErrorKind as K;
+    OUTBOUND_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // splithttp/xhttp 出站失败官方不落任何行（批次 401 实测 404/半关/拒绝三例均静默）。
     if e.to_string().contains("xhttp: silent dial failure: ") {
         return;
@@ -6861,10 +6896,12 @@ fn inbound_connection_end_line(pkg: Option<&str>, msg: &str) -> String {
 }
 
 pub fn log_inbound_connection_end(pkg: Option<&str>, msg: &str) {
-    crate::session::log_info(
-        crate::session::new_id(),
-        &inbound_connection_end_line(pkg, msg),
-    );
+    log_inbound_connection_end_with_id(crate::session::new_id(), pkg, msg);
+}
+
+/// 与同一连接前面的行（如 shadowsocks 的 `tunnelling request`）共用一个 id。
+pub fn log_inbound_connection_end_with_id(id: u32, pkg: Option<&str>, msg: &str) {
+    crate::session::log_info(id, &inbound_connection_end_line(pkg, msg));
 }
 
 /// ws 握手失败的日志。官方 `transport/internet/websocket`：
