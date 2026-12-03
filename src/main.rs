@@ -4634,6 +4634,31 @@ pub(crate) fn udp_access_detour(in_tag: &str, out_tag: &str, hit: bool) -> Strin
     format!("{in_tag} {} {out_tag}", if hit { "->" } else { ">>" })
 }
 
+/// balancer 选成员的下标（官方 `leastLoad` 取在途最少、`leastPing` 取时延最小、
+/// 其余含 `roundRobin` 未实现时按随机）。`inflight` / `rtt_ms` 是每个候选的瞬时值；
+/// 抽取成纯函数方便单测，并保证 dispatcher 文案与实际选路用同一套规则（批次 442）。
+pub(crate) fn balancer_pick_index(strategy: &str, cands: &[(u64, u32)]) -> usize {
+    if cands.is_empty() {
+        return 0;
+    }
+    if strategy == "leastLoad" {
+        return cands.iter().enumerate().min_by_key(|(_, (l, _))| *l).map(|(i, _)| i).unwrap_or(0);
+    }
+    if strategy == "leastPing" {
+        let best = cands
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, r))| *r)
+            .map(|(i, (_, r))| (i, *r));
+        if let Some((i, r)) = best {
+            if r != u32::MAX {
+                return i;
+            }
+        }
+    }
+    rand::random::<usize>() % cands.len()
+}
+
 /// 官方 UDP 派发的三态文案（`app/dispatcher/default.go:455-475`）：
 /// 未命中规则 `default route`；命中无 `ruleTag` `taking detour`；命中有 `ruleTag`
 /// `Hit route rule: [<tag>] so taking detour`（批次 441，目标统一为 `udp:<host>:<port>`）。
@@ -7452,30 +7477,42 @@ async fn dispatch_stream_resolved<C>(
     // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）、
     // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）、
     // `transport/internet: dialing to tcp:<dest>`（Debug）。都在 access 行之前。
+    let mut dispatcher_out: Option<String> = None;
     if let Some(sid) = access_sid {
         let dest = format!("tcp:{}:{}", req.host, req.port);
         // 官方 `default route` 与实际出站类型无关：只看 `PickRoute` 有没有命中规则（批次 440）。
-        let out_tag = access_out_tag(&target).unwrap_or_default();
         let probe_meta = crate::route::RouteMeta {
             source: conn_ips.1,
             local_ip: conn_ips.0,
             ..Default::default()
         };
-        match ctx.route_hit_rule(&req.host, req.port, "tcp", &inbound_tag, &probe_meta) {
-            None => crate::session::log_info(
+        // 官方 `outTag := route.GetOutboundTag()`：命中规则时取规则目标（balancer 取成员、
+        // freedom 取自身 tag），handler 不存在时只告警、不打 detour 行（批次 442）。
+        let (_, rule_tag, rule_out) =
+            ctx.route_summary(&req.host, req.port, "tcp", &inbound_tag, &probe_meta);
+        match (rule_tag.as_deref(), rule_out.as_deref()) {
+            (None, _) => crate::session::log_info(
                 sid,
                 &format!("app/dispatcher: default route for {dest}"),
             ),
-            Some(rule_tag) if rule_tag.is_empty() => crate::session::log_info(
-                sid,
-                &format!("app/dispatcher: taking detour [{out_tag}] for [{dest}]"),
-            ),
-            Some(rule_tag) => crate::session::log_info(
-                sid,
-                &format!(
-                    "app/dispatcher: Hit route rule: [{rule_tag}] so taking detour [{out_tag}] for [{dest}]"
-                ),
-            ),
+            (Some(""), Some(out_tag)) => {
+                dispatcher_out = Some(out_tag.to_string());
+                crate::session::log_info(
+                    sid,
+                    &format!("app/dispatcher: taking detour [{out_tag}] for [{dest}]"),
+                );
+            }
+            (Some(tag), Some(out_tag)) => {
+                dispatcher_out = Some(out_tag.to_string());
+                crate::session::log_info(
+                    sid,
+                    &format!(
+                        "app/dispatcher: Hit route rule: [{tag}] so taking detour [{out_tag}] for [{dest}]"
+                    ),
+                );
+            }
+            // 规则命中但 handler 不存在：官方只报 `non existing outTag`，不打 detour。
+            (Some(_), None) => {}
         }
         if matches!(target, Target::Direct | Target::DirectTag(_)) {
             for (level, line) in direct_dial_lines(sid, &dest, true) {
@@ -7484,7 +7521,7 @@ async fn dispatch_stream_resolved<C>(
         }
     }
     if let Some(a) = access.as_ref() {
-        let out_tag = access_out_tag(&target);
+        let out_tag = dispatcher_out.or_else(|| access_out_tag(&target));
         let detour = if a.detour {
             Some((inbound_tag.as_str(), out_tag.as_deref().unwrap_or("")))
         } else {
@@ -11453,6 +11490,68 @@ impl Ctx {
         }
     }
 
+    /// 一次路由判定同时给出 `(命中?, ruleTag, 出站 tag)`。出站 tag 是官方
+    /// `route.GetOutboundTag()` 的语义：命中规则时取规则目标（balancer 取选中的成员、
+    /// freedom 取它自己的 tag），不存在于任何 handler 时返回 `None`（官方只报
+    /// `non existing outTag` 而不打 `taking detour`，批次 442）。
+    pub(crate) fn route_summary(
+        &self,
+        host: &str,
+        port: u16,
+        network: &str,
+        inbound_tag: &str,
+        meta: &crate::route::RouteMeta,
+    ) -> (bool, Option<String>, Option<String>) {
+        let Some(r) = self.router.as_ref() else {
+            return (false, None, None);
+        };
+        let (action, hit, rule_tag) = r.route_with_rule(host, port, network, inbound_tag, meta);
+        if !hit {
+            return (false, None, None);
+        }
+        let out = match action {
+            route::Action::Direct => Some("direct".to_string()),
+            route::Action::Proxy(t) => {
+                let known = self.proxies.iter().any(|p| p.tag == t)
+                    || self.freedom_tags.iter().any(|f| f == &t)
+                    || self.misc.iter().any(|(m, _)| m == &t);
+                if known {
+                    Some(t)
+                } else {
+                    None
+                }
+            }
+            route::Action::Balancer(name) => {
+                let (selector, strategy) = r.balancer_candidates(&name);
+                let mut cands: Vec<std::sync::Arc<ProxyOut>> = self
+                    .proxies
+                    .iter()
+                    .filter(|p| selector.iter().any(|s| s == &p.tag))
+                    .cloned()
+                    .collect();
+                if cands.is_empty() {
+                    cands = self.proxies.clone();
+                }
+                if cands.is_empty() {
+                    return (true, rule_tag, Some(self.default_tag.clone()));
+                }
+                let picks: Vec<(u64, u32)> = cands
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.inflight.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                            p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed),
+                        )
+                    })
+                    .collect();
+                let idx = balancer_pick_index(&strategy, &picks);
+                Some(cands[idx].tag.clone())
+            }
+            route::Action::Block => None,
+        };
+        (true, rule_tag, out)
+    }
+
     fn resolve_inner<'a>(
         &'a self,
         req: &'a mut socks::Request,
@@ -11534,28 +11633,18 @@ impl Ctx {
                     let (h, p) = (req.host.clone(), req.port);
                     return self.direct_target(&h, p, network, inbound_tag, None).await;
                 }
-                let idx = if strategy == "leastLoad" {
-                    cands
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, p)| p.inflight.load(std::sync::atomic::Ordering::Relaxed))
-                        .map(|(i, _)| i)
-                        .unwrap_or(0)
-                } else if strategy == "leastPing" {
-                    // 官方 `strategyLeastPing`：按 observatory 的时延挑最小，没有数据
-                    // （全部 u32::MAX）时退回随机，避免把「从未探测」当成 0ms。
-                    let best = cands
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, p)| p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed))
-                        .map(|(i, p)| (i, p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed)));
-                    match best {
-                        Some((i, ms)) if ms != u32::MAX => i,
-                        _ => rand::random::<usize>() % cands.len(),
-                    }
-                } else {
-                    rand::random::<usize>() % cands.len()
-                };
+                // 官方 `strategyLeastPing`：按 observatory 的时延挑最小，没有数据
+                // （全部 u32::MAX）时退回随机，避免把「从未探测」当成 0ms。
+                let picks: Vec<(u64, u32)> = cands
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.inflight.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                            p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed),
+                        )
+                    })
+                    .collect();
+                let idx = balancer_pick_index(&strategy, &picks);
                 Target::Proxy(cands[idx].clone())
             }
             route::Action::Proxy(tag) => {
@@ -11779,27 +11868,36 @@ impl Ctx {
             // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）→
             // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）→
             // `transport/internet: dialing to tcp:<dest>`（Debug）。
+            let mut dispatcher_out: Option<String> = None;
             if req.cmd != 3 {
                 let dest = format!("tcp:{}:{}", req.host, req.port);
-                let out_tag = access_out_tag(&target).unwrap_or_default();
-                // 官方 `app/dispatcher/default.go:455-475`：只有 `PickRoute` 没命中才打
-                // `default route`；命中时按规则有无 `ruleTag` 分别打 `Hit route rule` /
-                // `taking detour`（批次 440）。
-                match ctx.route_hit_rule(&req.host, req.port, network, &inbound_tag, &meta) {
-                    None => crate::session::log_info(
+                // 官方 `outTag := route.GetOutboundTag()`：命中规则时取规则目标（balancer 取
+                // 成员、freedom 取自身 tag）；handler 不存在时只报 `non existing outTag`（批次 442）。
+                let (_, rule_tag, rule_out) =
+                    ctx.route_summary(&req.host, req.port, network, &inbound_tag, &meta);
+                match (rule_tag.as_deref(), rule_out.as_deref()) {
+                    (None, _) => crate::session::log_info(
                         conn_sid,
                         &format!("app/dispatcher: default route for {dest}"),
                     ),
-                    Some(rule_tag) if rule_tag.is_empty() => crate::session::log_info(
-                        conn_sid,
-                        &format!("app/dispatcher: taking detour [{out_tag}] for [{dest}]"),
-                    ),
-                    Some(rule_tag) => crate::session::log_info(
-                        conn_sid,
-                        &format!(
-                            "app/dispatcher: Hit route rule: [{rule_tag}] so taking detour [{out_tag}] for [{dest}]"
-                        ),
-                    ),
+                    (Some(""), Some(out_tag)) => {
+                        dispatcher_out = Some(out_tag.to_string());
+                        crate::session::log_info(
+                            conn_sid,
+                            &format!("app/dispatcher: taking detour [{out_tag}] for [{dest}]"),
+                        );
+                    }
+                    (Some(tag), Some(out_tag)) => {
+                        dispatcher_out = Some(out_tag.to_string());
+                        crate::session::log_info(
+                            conn_sid,
+                            &format!(
+                                "app/dispatcher: Hit route rule: [{tag}] so taking detour [{out_tag}] for [{dest}]"
+                            ),
+                        );
+                    }
+                    // 规则命中但 handler 不存在：官方只报 `non existing outTag`，不打 detour。
+                    (Some(_), None) => {}
                 }
                 if matches!(target, Target::Direct | Target::DirectTag(_)) {
                     for (level, line) in direct_dial_lines(conn_sid, &dest, true) {
@@ -11811,7 +11909,7 @@ impl Ctx {
             // （真正的 access 是之后每个 UDP 包在 `udpServer.Dispatch` 前打的）。
             let is_udp_assoc = req.cmd == 3;
             if (access_dokodemo || access_http.is_some()) && !is_udp_assoc {
-                let out_tag = access_out_tag(&target);
+                let out_tag = dispatcher_out.clone().or_else(|| access_out_tag(&target));
                 if let (Some(src), Some(tag)) = (source_addr, out_tag.as_deref()) {
                     let to = match access_http.as_deref() {
                         Some(url) => url.to_string(),
@@ -14875,6 +14973,13 @@ http2: frame too large, note that the frame header looked like an HTTP/1.1 heade
         let v6: std::net::IpAddr = "::1".parse().unwrap();
         let d6 = crate::finalrule::block_delay_and_log("tcp", v6, 80, 7, 7);
         assert_eq!(d6.as_secs(), 7);
+    }
+
+    #[test]
+    fn batch442_balancer_pick_index_is_deterministic_for_load_and_ping() {
+        assert_eq!(balancer_pick_index("leastLoad", &[(3, 9), (1, 8), (2, 7)]), 1);
+        assert_eq!(balancer_pick_index("leastPing", &[(3, 9), (1, u32::MAX), (2, 7)]), 2);
+        assert_eq!(balancer_pick_index("leastLoad", &[]), 0);
     }
 
     #[test]
