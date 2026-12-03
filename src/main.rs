@@ -4410,6 +4410,8 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             );
         }
     }
+    // 官方 `proxy/copy.go`：freedom 拿到裸 TCP 后走 `CopyRawConn`，拨号成功即打一行 Debug。
+    crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy: CopyRawConn splice"));
     let mut up: Transport = Transport::Tcp(up);
     if let Some(req) = obfs {
         // 官方顺序：obfs 在最内（先写伪装头），finalmask/fragment 在它外层。
@@ -4463,6 +4465,28 @@ enum UdpVia {
     Wireguard(std::sync::Arc<wireguard_out::WireguardOutbound>),
     Hysteria(std::sync::Arc<hysteria::HysteriaOutbound>),
     Masque(std::sync::Arc<masque_out::MasqueOutbound>),
+}
+
+/// 官方 dispatcher 对直连 TCP 目标打的三行（`app/dispatcher: default route` /
+/// `transport/internet/tcp: dialing TCP to` / `transport/internet: dialing to`），
+/// 命中路由规则时没有第一行。
+pub(crate) fn direct_dial_lines(sid: u32, dest: &str, hit: bool) -> Vec<(LogLevel, String)> {
+    let mut out = Vec::new();
+    if !hit {
+        out.push((
+            LogLevel::Info,
+            format!("[{sid}] app/dispatcher: default route for {dest}"),
+        ));
+    }
+    out.push((
+        LogLevel::Info,
+        format!("[{sid}] transport/internet/tcp: dialing TCP to {dest}"),
+    ));
+    out.push((
+        LogLevel::Debug,
+        format!("[{sid}] transport/internet: dialing to {dest}"),
+    ));
+    out
 }
 
 /// access 的 detour 文案：官方 `isPickRoute` 命中规则写 `->`，默认出站写 `>>`。
@@ -7247,6 +7271,22 @@ async fn dispatch_stream_resolved<C>(
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let access_sid = access.as_ref().map(|a| a.sid);
+    // 官方 dispatcher 对直连目标的固定三行（顺序：default route → `dialing TCP to` → `dialing to`）：
+    // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）、
+    // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）、
+    // `transport/internet: dialing to tcp:<dest>`（Debug）。都在 access 行之前。
+    if let (Some(sid), Target::Direct | Target::DirectTag(_)) = (access_sid, &target) {
+        let default_tag = ctx.first_outbound.as_deref().unwrap_or(ctx.default_tag.as_str());
+        let hit = match &target {
+            Target::Direct => false,
+            Target::DirectTag(t) => t.as_str() != default_tag,
+            _ => false,
+        };
+        let dest = format!("tcp:{}:{}", req.host, req.port);
+        for (level, line) in direct_dial_lines(sid, &dest, hit) {
+            crate::log_line(level, &line);
+        }
+    }
     if let Some(a) = access.as_ref() {
         let out_tag = access_out_tag(&target);
         let detour = if a.detour {
@@ -11285,6 +11325,27 @@ impl Ctx {
                 format!("{network}:{}:{}", req.host, req.port)
             };
             let target = ctx.resolve_meta(&mut req, &inbound_tag, network, &meta).await;
+            // 整条连接的 ctx id：socks 入站原来要到 `handle_direct` 里才现生成，导致
+            // dispatcher/transport 的三行与 freedom opened 各用一个 id。
+            let conn_sid = sid.unwrap_or_else(crate::session::new_id);
+            // 官方 dispatcher 对直连 TCP 目标固定三行，且在 access 之前：
+            // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）→
+            // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）→
+            // `transport/internet: dialing to tcp:<dest>`（Debug）。
+            if req.cmd != 3 {
+                if let Target::Direct | Target::DirectTag(_) = &target {
+                    let default_tag = ctx.first_outbound.as_deref().unwrap_or(ctx.default_tag.as_str());
+                    let hit = match &target {
+                        Target::Direct => false,
+                        Target::DirectTag(t) => t.as_str() != default_tag,
+                        _ => false,
+                    };
+                    let dest = format!("tcp:{}:{}", req.host, req.port);
+                    for (level, line) in direct_dial_lines(conn_sid, &dest, hit) {
+                        crate::log_line(level, &line);
+                    }
+                }
+            }
             // SOCKS UDP associate 的 cmd=3 请求只是建 relay，官方在这一步不打 access
             // （真正的 access 是之后每个 UDP 包在 `udpServer.Dispatch` 前打的）。
             let is_udp_assoc = req.cmd == 3;
@@ -11343,9 +11404,9 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), http_fwd, sid).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), http_fwd, Some(conn_sid)).await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), http_fwd, sid).await,
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), http_fwd, Some(conn_sid)).await,
                 Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
                 }
@@ -13916,6 +13977,20 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
             xhttp_error_line("invalid padding (query, key=x_padding) length:0").as_deref(),
             Some("transport/internet/splithttp: invalid padding (query, key=x_padding) length:0")
         );
+    }
+
+    /// 批次 428：直连 TCP 的三行（默认出站才有 `default route`，命中规则时省掉）。
+    #[test]
+    fn batch428_direct_dial_lines_follow_dispatcher() {
+        let got = direct_dial_lines(42, "tcp:1.2.3.4:443", false);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].1, "[42] app/dispatcher: default route for tcp:1.2.3.4:443");
+        assert_eq!(got[1].1, "[42] transport/internet/tcp: dialing TCP to tcp:1.2.3.4:443");
+        assert_eq!(got[2].1, "[42] transport/internet: dialing to tcp:1.2.3.4:443");
+        assert!(matches!(got[2].0, crate::LogLevel::Debug));
+        let hit = direct_dial_lines(7, "tcp:1.2.3.4:80", true);
+        assert_eq!(hit.len(), 2);
+        assert!(hit[0].1.ends_with("dialing TCP to tcp:1.2.3.4:80"));
     }
 
     /// 批次 427：官方 `ApplyTrustedXForwardedFor` 的日志包名与级别——两条都挂
