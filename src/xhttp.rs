@@ -1063,6 +1063,64 @@ pub fn normalize_path(p: &str) -> String {
     s
 }
 
+/// 官方 `Config.WriteResponseHeader` + `ApplyXPaddingToResponse` 的响应头集合：
+/// - `Access-Control-Allow-Origin`：请求带 `Origin` 时回显，否则 `*`；
+/// - 任一 placement 用 cookie 时额外 `Access-Control-Allow-Credentials: true`；
+/// - OPTIONS 预检补 `Access-Control-Allow-Methods` / `Access-Control-Allow-Headers`；
+/// - padding：header 放置时 `X-Padding: <padding>`，cookie 放置时 `Set-Cookie`。
+impl XhttpConfig {
+    pub fn response_headers(&self, headers: &HashMap<String, String>, method: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        match headers.get("origin").filter(|v| !v.is_empty()) {
+            Some(origin) => out.push(("Access-Control-Allow-Origin".into(), origin.clone())),
+            None => out.push(("Access-Control-Allow-Origin".into(), "*".into())),
+        }
+        let cookie_placed = [self.session_placement.as_str(), self.seq_placement.as_str(), self.x_padding_placement.as_str(), self.uplink_placement()]
+            .iter()
+            .any(|p| *p == PLACEMENT_COOKIE);
+        if cookie_placed {
+            out.push(("Access-Control-Allow-Credentials".into(), "true".into()));
+        }
+        if method == "OPTIONS" {
+            let m = headers
+                .get("access-control-request-method")
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "*".into());
+            out.push(("Access-Control-Allow-Methods".into(), m));
+            let h = headers
+                .get("access-control-request-headers")
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "*".into());
+            out.push(("Access-Control-Allow-Headers".into(), h));
+        }
+        let (placement, key, header) = self.obfs_placement();
+        let value = self.padding_value();
+        if self.x_padding_obfs && placement == PLACEMENT_COOKIE {
+            out.push(("Set-Cookie".into(), format!("{key}={value}; Path=/")));
+        } else {
+            let name = if self.x_padding_obfs && placement == "queryinheader" {
+                "Referer".to_string()
+            } else {
+                header
+            };
+            out.push((name, value));
+        }
+        out
+    }
+}
+
+fn head_block(status: &str, headers: &[(String, String)], tail: &str) -> String {
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(tail);
+    head.push_str("\r\n");
+    head
+}
+
 /// Server side of `stream-one`: reads one chunked POST and streams both ways.
 /// `cfg` supplies `serverMaxHeaderBytes` and `scStreamUpServerSecs`.
 pub async fn accept_cfg<S>(stream: S, cfg: &XhttpConfig) -> io::Result<XhttpStream>
@@ -1177,11 +1235,28 @@ where
             headers.insert(name.to_ascii_lowercase(), v.trim().to_string());
         }
     }
+    // 官方顺序：`WriteResponseHeader` + `ApplyXPaddingToResponse` 先把 CORS / X-Padding 放进
+    // 响应头，再判 CORS 预检（`OPTIONS` + `Access-Control-Request-Method`），最后才校验 padding。
+    let resp_extra = cfg.response_headers(&headers, method);
+    let preflight = method == "OPTIONS"
+        && headers
+            .get("access-control-request-method")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+    if preflight {
+        wr.write_all(head_block("200 OK", &resp_extra, "").as_bytes()).await?;
+        wr.flush().await?;
+        return Err(io::Error::new(io::ErrorKind::Other, "xhttp: cors preflight handled"));
+    }
     // 官方 `hub.go` 在 path 校验之后、meta 提取之前校验 `x_padding`，失败是
     // `invalid padding (<placement>) length:<n>` + 400。
     {
         let (value, placement) = cfg.extract_padding(&headers, target);
         if !cfg.padding_valid(&value) {
+            let _ = wr
+                .write_all(head_block("400 Bad Request", &resp_extra, "Content-Length: 0\r\n\r\n").as_bytes())
+                .await;
+            let _ = wr.flush().await;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid padding ({placement}) length:{}", value.len()),
@@ -1192,27 +1267,67 @@ where
     // Warning/Error 日志），之后才按 method 分流。所以 rxray 即使后面不支持这个方向，
     // 这两行也必须先按官方口径出现。
     let peer = apply_xff_lines(xff_value.as_deref(), trusted_hit, trusted, remote);
-    if method != "POST" {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp: unexpected method {method}")));
-    }
-    if !chunked {
+    // 官方 `hub.go` 的 method 分流：`POST` 走上行；其余方法在 `sessionId == ""`（stream-one /
+    // stream-down）时**全部**进下载方向开流（实测 PUT/OPTIONS 也回 200 + SSE 并长挂），
+    // 不会出现 `xhttp: unexpected method`。
+    let is_down = method != "POST";
+    if !is_down && !chunked {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "xhttp: request body must be chunked"));
     }
+    let content_length: Option<usize> = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok());
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("XDBG server stream {target}");
     }
 
-    wr.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n",
-    )
-    .await?;
-    wr.flush().await?;
+    // 官方 GET 下载方向：`X-Accel-Buffering: no` + `Cache-Control: no-store` +
+    // `Content-Type: text/event-stream`（`noSSEHeader` 时整条不发），再 200 + Flush。
+    if is_down {
+        // `noSSEHeader` 在官方是「整条 Content-Type 都不发」，不是换成 octet-stream。
+        let ct = if cfg.no_sse_header { "" } else { "Content-Type: text/event-stream\r\n" };
+        wr.write_all(
+            head_block(
+                "200 OK",
+                &resp_extra,
+                &format!("{ct}Cache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n"),
+            )
+            .as_bytes(),
+        )
+        .await?;
+        wr.flush().await?;
+    } else {
+        wr.write_all(
+            head_block(
+                "200 OK",
+                &resp_extra,
+                "Content-Type: application/octet-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n",
+            )
+            .as_bytes(),
+        )
+        .await?;
+        wr.flush().await?;
+    }
 
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
     // `scStreamUpServerSecs`: drop the uplink once it goes idle that long.
     let idle = cfg.stream_up_idle();
+    let has_body = chunked || content_length.unwrap_or(0) > 0;
     let reader = tokio::spawn(async move {
+        if is_down && !has_body {
+            // GET 通常没有请求体：官方 `request.Body` 立即 EOF，上行就此结束。
+            return;
+        }
+        if is_down {
+            if let Some(len) = content_length.filter(|_| !chunked) {
+                let mut buf = vec![0u8; len];
+                if tokio::time::timeout(idle, rd.read_exact(&mut buf)).await.is_ok() {
+                    let _ = down_tx.send(buf);
+                }
+                return;
+            }
+        }
         loop {
             let next = match tokio::time::timeout(idle, read_chunk(&mut rd)).await {
                 Ok(v) => v,
@@ -1709,10 +1824,10 @@ impl XhttpHub {
                     return Ok(None);
                 }
             };
-            let ct = if meta_cfg.no_sse_header { "application/octet-stream" } else { "text/event-stream" };
+            let ct = if meta_cfg.no_sse_header { String::new() } else { "Content-Type: text/event-stream\r\n".to_string() };
             wr.write_all(
                 format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\n{ct}Cache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -1760,6 +1875,32 @@ mod tests {
         assert_eq!(c.normalized_path(), "/x/");
         let c = XhttpConfig { path: "/x?ed=2048".into(), ..Default::default() };
         assert_eq!(c.normalized_path(), "/x/");
+    }
+
+    /// 批次 430：响应侧 CORS / X-Padding / 预检头，与官方 `WriteResponseHeader` 同口径。
+    #[test]
+    fn batch430_response_headers_follow_write_response_header() {
+        let c = XhttpConfig { path: "/x".into(), mode: "stream-one".into(), ..Default::default() };
+        let mut h = HashMap::new();
+        let plain = c.response_headers(&h, "GET");
+        assert!(plain.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "*"));
+        assert!(plain.iter().any(|(k, v)| k == "X-Padding" && !v.is_empty() && v.chars().all(|c| c == 'X')));
+        assert!(!plain.iter().any(|(k, _)| k == "Access-Control-Allow-Credentials"));
+        h.insert("origin".into(), "https://a.example".into());
+        let echo = c.response_headers(&h, "GET");
+        assert!(echo.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "https://a.example"));
+        h.insert("access-control-request-method".into(), "POST".into());
+        let pre = c.response_headers(&h, "OPTIONS");
+        assert!(pre.iter().any(|(k, v)| k == "Access-Control-Allow-Methods" && v == "POST"));
+        assert!(pre.iter().any(|(k, v)| k == "Access-Control-Allow-Headers" && v == "*"));
+
+        let cookie_cfg = XhttpConfig {
+            path: "/x".into(),
+            session_placement: PLACEMENT_COOKIE.into(),
+            ..Default::default()
+        };
+        let cookie = cookie_cfg.response_headers(&HashMap::new(), "GET");
+        assert!(cookie.iter().any(|(k, v)| k == "Access-Control-Allow-Credentials" && v == "true"));
     }
 
     #[test]
