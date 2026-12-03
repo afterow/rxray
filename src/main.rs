@@ -5871,8 +5871,22 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         loop {
                             match maskfilter::accept_checked(&l, mask.as_ref()).await {
                                 Ok((c, _)) => {
+                                    // 官方 `proxy/dokodemo/dokodemo.go`：Debug `processing connection from: <peer>`，
+                                    // 紧接着 Info `received request for <peer>`（两者与 access/出站行同 ctx id）。
+                                    let sid = crate::session::new_id();
+                                    if let Ok(peer) = c.peer_addr() {
+                                        let text = crate::logsink::fmt_addr(peer.ip(), peer.port());
+                                        crate::log_line(
+                                            crate::LogLevel::Debug,
+                                            &format!("[{sid}] proxy/dokodemo: processing connection from: {text}"),
+                                        );
+                                        crate::session::log_info(
+                                            sid,
+                                            &format!("proxy/dokodemo: received request for {text}"),
+                                        );
+                                    }
                                     let req = socks::Request { host: addr.clone(), port, cmd: 1, socks4: false };
-                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None, false, None);
+                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None, false, Some(sid));
                                 }
                                 Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),
                             }
