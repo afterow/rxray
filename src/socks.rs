@@ -8,6 +8,22 @@ pub struct Request {
     pub port: u16,
     /// 1 = CONNECT, 3 = UDP ASSOCIATE.
     pub cmd: u8,
+    /// SOCKS4 请求：成功应答在 `handshake_ex` 里已按 v4 格式写过，dispatch 阶段不能再写
+    /// socks5 应答（官方 `handshake4` 写 `[0,90,...]` 后 dispatcher 直接接管）。
+    pub socks4: bool,
+}
+
+/// 官方 `proxy/socks` 的握手失败都会打一条 `connection ends`
+/// （`app/proxyman/inbound: connection ends > proxy/socks: failed to read request > proxy/socks: <err>`）。
+/// 这里只列已实测到文本的四种；`unknown Socks version` 走 HTTP 回退、另说。
+pub fn handshake_writes_ends(msg: &str) -> bool {
+    matches!(
+        msg,
+        "UDP is not enabled."
+            | "TCP bind is not supported."
+            | "invalid username or password"
+            | "no matching auth method"
+    )
 }
 
 pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Request)> {
@@ -97,7 +113,7 @@ pub async fn handshake_ex(
             return Err(err(format!("unsupported command: {}", hdr[1])));
         }
         let _ = s.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).await;
-        return Ok((s, Request { host, port, cmd: 1 }));
+        return Ok((s, Request { host, port, cmd: 1, socks4: true }));
     }
     if version != 5 {
         return Err(err(format!("unknown Socks version: {version}")));
@@ -217,7 +233,7 @@ pub async fn handshake_ex(
         return Err(err(format!("failed to read address > {e}")));
     }
     let port = u16::from_be_bytes(p);
-    Ok((s, Request { host, port, cmd }))
+    Ok((s, Request { host, port, cmd, socks4: false }))
 }
 
 pub async fn reply_ok<W: tokio::io::AsyncWrite + Unpin>(s: &mut W) -> io::Result<()> {
