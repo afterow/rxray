@@ -98,7 +98,9 @@ where
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct LogSettings {
-    #[serde(default, rename = "loglevel")]
+    // `jsonspan::normalize_struct_keys` 会把 LOG 段的键规范成官方 pbjson 标签 `logLevel`，
+    // 所以 serde 必须同时接受两种写法，否则 `loglevel: debug` 会被丢掉（批次 423）。
+    #[serde(default, rename = "loglevel", alias = "logLevel")]
     pub log_level: Option<String>,
     #[serde(default)]
     pub access: Option<String>,
@@ -2219,5 +2221,22 @@ mod policy_tests {
         let c = parse(r#"{"inbounds":[null],"outbounds":[null]}"#).unwrap();
         assert_eq!(c.inbounds.len(), 1);
         assert_eq!(c.outbounds.len(), 1);
+    }
+
+    #[test]
+    fn batch423_log_level_survives_struct_key_normalization() {
+        // `normalize_struct_keys` 把 LOG 段的键规范成官方 pbjson 标签 `logLevel`；
+        // `LogSettings` 必须两种拼写都认，否则 `loglevel: debug` 会退化成默认（info）。
+        let mut v: serde_json::Value =
+            serde_json::from_str(r#"{"log":{"loglevel":"debug"}}"#).unwrap();
+        crate::jsonspan::normalize_struct_keys(&mut v);
+        assert_eq!(v["log"]["logLevel"], "debug");
+        let log: super::LogSettings = serde_json::from_value(v["log"].clone()).unwrap();
+        assert_eq!(log.log_level.as_deref(), Some("debug"));
+
+        let log: super::LogSettings = serde_json::from_str(r#"{"loglevel":"warning"}"#).unwrap();
+        assert_eq!(log.log_level.as_deref(), Some("warning"));
+        let log: super::LogSettings = serde_json::from_str(r#"{"logLevel":"error"}"#).unwrap();
+        assert_eq!(log.log_level.as_deref(), Some("error"));
     }
 }
