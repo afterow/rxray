@@ -4288,8 +4288,12 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     obfs: Option<&Option<serde_json::Value>>,
     // HTTP 入站 forward 模式：官方 `proxy/http` 会把响应头改写成 keep-alive 三件套。
     rewrite_http_resp: bool,
+    // 本连接的 ctx id（与入站其余日志行共用；None 时现取）。
+    sid: Option<u32>,
 ) -> io::Result<()> {
     let addr = format!("{}:{}", req.host, req.port);
+    // 同一连接的 ctx id：`connection opened`、`failed to read response from` 等行共用。
+    let sid = sid.unwrap_or_else(crate::session::new_id);
     // 官方在握手阶段就写成功响应（`protocol.go` 的 `handshake5`：先 `writeSocks5Response`
     // 再由 dispatcher 拨号），所以直连失败时客户端同样先拿到 0x00 / HTTP 200。
     match reply {
@@ -4401,7 +4405,7 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 crate::LogLevel::Info,
                 &format!(
                     "[{}] proxy/freedom: connection opened to tcp:{addr}, local endpoint {local}, remote endpoint {remote}",
-                    crate::session::new_id()
+                    sid
                 ),
             );
         }
@@ -4432,13 +4436,14 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         up.write_all(prelude).await?;
     }
     if rewrite_http_resp {
-        let mut down = http_resp_rewrite::RespRewriter::new_with_host(
+        let mut down = http_resp_rewrite::RespRewriter::new_with_sid(
             up,
             if req.host.contains(':') {
                 format!("[{}]:{}", req.host, req.port)
             } else {
                 format!("{}:{}", req.host, req.port)
             },
+            sid,
         );
         let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut down).await?;
         stats::add_inbound(inbound_tag, up_bytes, down_bytes);
@@ -5630,12 +5635,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     .map(|n| n > 0 && (first[0] == 0x05 || first[0] == 0x04))
                                     .unwrap_or(false);
                                 if !socks_first {
-                                    if let Ok(Some((c, r, mode, pre, attrs, url))) = h.handle_stream(c).await {
+                                    if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid))) = h.handle_stream(c).await {
                                         let reply = match mode {
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
-                                        ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false);
+                                        ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false, Some(hs_sid));
                                     }
                                     continue;
                                 }
@@ -5681,7 +5686,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 // SOCKS4 的成功应答已经在 `handshake_ex` 里按 v4 格式写过，
                                 // 这里必须静默（否则客户端会先读到一条多余的 socks5 应答）。
                                 let reply = if r.socks4 { Reply::Silent } else { Reply::Socks { bnd } };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, Vec::new(), Vec::new(), true, true, None, false)
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, Vec::new(), Vec::new(), true, true, None, false, None)
                             }
                             Err(e) => {
                                 if e.kind() != io::ErrorKind::PermissionDenied {
@@ -5738,7 +5743,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             // SOCKS4 的应答同 socks 入站一样已在握手层写过。
                                             Ok((c, r)) => {
                                                 let reply = if r.socks4 { Reply::Silent } else { Reply::Socks { bnd } };
-                                                ctx.spawn_dispatch(c, r, tag, reply, Vec::new(), Vec::new(), true, false, None, true)
+                                                ctx.spawn_dispatch(c, r, tag, reply, Vec::new(), Vec::new(), true, false, None, true, None)
                                             }
                                             Err(e) => {
                                                 let msg = e.to_string();
@@ -5767,12 +5772,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 }
                                             }
                                         }
-                                    } else if let Ok(Some((c, r, mode, pre, attrs, url))) = h.handle_stream(s).await {
+                                    } else if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid))) = h.handle_stream(s).await {
                                         let reply = match mode {
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
-                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, false, Some(url), false);
+                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, false, Some(url), false, Some(hs_sid));
                                     }
                                 });
                             }
@@ -5798,12 +5803,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 tasks.push(tokio::spawn(async move {
                     loop {
                         match h.accept().await {
-                            Ok((c, r, mode, pre, attrs, url)) => {
+                            Ok((c, r, mode, pre, attrs, url, hs_sid)) => {
                                 let reply = match mode {
                                     httpin::Mode::Tunnel => Reply::Http200,
                                     httpin::Mode::Forward => Reply::Silent,
                                 };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false);
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false, Some(hs_sid));
                             }
                             Err(e) => eprintln!("rxray: http accept error: {e}"),
                         }
@@ -5867,7 +5872,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             match maskfilter::accept_checked(&l, mask.as_ref()).await {
                                 Ok((c, _)) => {
                                     let req = socks::Request { host: addr.clone(), port, cmd: 1, socks4: false };
-                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None, false);
+                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None, false, None);
                                 }
                                 Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),
                             }
@@ -7106,6 +7111,7 @@ async fn dispatch_stream_resolved<C>(
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let access_sid = access.as_ref().map(|a| a.sid);
     if let Some(a) = access.as_ref() {
         let out_tag = access_out_tag(&target);
         let detour = if a.detour {
@@ -7136,14 +7142,14 @@ async fn dispatch_stream_resolved<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), false).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), false, None).await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), false).await
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), false, None).await
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
@@ -10988,6 +10994,9 @@ impl Ctx {
         // mixed 的 socks 部分：官方 To 来自 `request.URL`（CONNECT 的 authority），
         // 文本是 `//host:port` 而不是 socks 入站的 `tcp:host:port`。
         access_to_url: bool,
+        // HTTP 入站解析期生成的 ctx id：让 `proxy/http: request to …`、
+        // `failed to read response from …`、`proxy/freedom: connection opened` 共用同一个 id（批次 419）。
+        sid: Option<u32>,
     ) {
         // `sendThrough: origin|srcip` 用的是这条入站连接的两端地址。
         let local = client.local_addr().ok();
@@ -11152,9 +11161,9 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), http_fwd).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), http_fwd, sid).await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), http_fwd).await,
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), http_fwd, sid).await,
                 Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
                 }

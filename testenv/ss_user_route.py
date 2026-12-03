@@ -26,7 +26,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 
-SS_PORT, SOCKS_PORT, ECHO_PORT = 39991, 39992, 39972
+SS_PORT, SOCKS_PORT, ECHO_PORT = 22609, 22610, 22611
 
 ok = 0
 fail = 0

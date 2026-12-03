@@ -20,6 +20,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// 只在响应头这一小段做改写，之后字节原样透传。
 pub struct RespRewriter<S> {
     inner: S,
+    /// 本连接的 ctx id（官方 `failed to read response from` 与入站的
+    /// `request to Method …`、`connection ends` 共用同一个 id，批次 419）。
+    sid: u32,
     /// 官方 `failed to read response from <host>` 里的 host（请求的 Host 头）。
     host: String,
     /// 上游响应头非法：已经回过 503，剩下的字节直接丢弃（返回 EOF）。
@@ -34,12 +37,26 @@ pub struct RespRewriter<S> {
 
 impl<S> RespRewriter<S> {
     pub fn new(inner: S) -> Self {
-        Self { inner, host: String::new(), acc: Vec::new(), head: None, pos: 0, head_done: false, dropped: false }
+        Self {
+            inner,
+            sid: 0,
+            host: String::new(),
+            acc: Vec::new(),
+            head: None,
+            pos: 0,
+            head_done: false,
+            dropped: false,
+        }
     }
 
     /// 带上游 host：解析失败时日志要写 `failed to read response from <host>`。
     pub fn new_with_host(inner: S, host: impl Into<String>) -> Self {
         Self { host: host.into(), ..Self::new(inner) }
+    }
+
+    /// 带连接的 ctx id：日志行 id 与入站其余行一致（官方 `responseDone` 用的就是连接 ctx）。
+    pub fn new_with_sid(inner: S, host: impl Into<String>, sid: u32) -> Self {
+        Self { sid, ..Self::new_with_host(inner, host) }
     }
 }
 
@@ -195,7 +212,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for RespRewriter<S> {
                         crate::LogLevel::Warning,
                         &format!(
                             "[{}] proxy/http: failed to read response from {} > {err}",
-                            crate::session::new_id(),
+                            me.sid,
                             me.host
                         ),
                     );
@@ -285,5 +302,17 @@ mod tests {
         let got = String::from_utf8(rewrite_head(raw)).unwrap();
         // 没有 Content-Length：不加三件套（官方置 Close=true），hop-by-hop 仍然删掉。
         assert_eq!(got, "HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\n");
+    }
+
+    #[test]
+    fn batch419_rewriter_keeps_ctx_id() {
+        // `new()` 没有 ctx 时 sid 为 0；`new_with_sid` 原样保留入站分配的 id，
+        // 这样 `failed to read response from` 才能与 `request to Method …` 同 id。
+        let a = RespRewriter::new(std::io::empty());
+        assert_eq!(a.sid, 0);
+        assert!(a.host.is_empty());
+        let b = RespRewriter::new_with_sid(std::io::empty(), "127.0.0.1:8080", 4_000_000_001);
+        assert_eq!(b.sid, 4_000_000_001);
+        assert_eq!(b.host, "127.0.0.1:8080");
     }
 }

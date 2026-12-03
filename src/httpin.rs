@@ -49,7 +49,7 @@ impl Handler {
 
     pub async fn accept(
         &self,
-    ) -> io::Result<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>, String)> {
+    ) -> io::Result<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>, String, u32)> {
         loop {
             let (s, peer) = self.listener.accept().await?;
             if self.filter.as_ref().is_some_and(|f| f.rejects(peer.ip())) {
@@ -67,7 +67,7 @@ impl Handler {
     pub async fn handle_stream(
         &self,
         mut s: TcpStream,
-    ) -> io::Result<Option<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>, String)>> {
+    ) -> io::Result<Option<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>, String, u32)>> {
         {
             let mut head = Vec::new();
             let mut buf = [0u8; 1024];
@@ -133,7 +133,7 @@ impl Handler {
                     method, req_host, access_to
                 ),
             );
-            return Ok(Some((s, req, parsed.2, parsed.1, parsed.3, access_to)));
+            return Ok(Some((s, req, parsed.2, parsed.1, parsed.3, access_to, sid)));
         }
     }
 }
