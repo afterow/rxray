@@ -11094,7 +11094,13 @@ fn spawn_dokodemo_udp(
                 // 官方 dokodemo-door 的 UDP 也走 routing：命中 direct/freedom 就自己发包，
                 // 命中代理出站才交给 vless 的 XUDP 隧道。
                 let mut req = socks::Request { host: dest.0.clone(), port: dest.1, cmd: 3, socks4: false };
-                let target = ctx.resolve(&mut req, &inbound_tag, "udp").await;
+                // 官方 dokodemo 的 UDP 与 TCP 共用同一个 `session.Context`：路由 Warning 的
+                // `[<id>]` 与 processing/received 两行同 id（批次 445）。
+                let doko_meta = crate::route::RouteMeta {
+                    sid: Some(sid),
+                    ..Default::default()
+                };
+                let target = ctx.resolve_meta(&mut req, &inbound_tag, "udp", &doko_meta).await;
                 if matches!(target, Target::Block | Target::BlockDelay(_)) {
                     continue;
                 }
@@ -11103,13 +11109,8 @@ fn spawn_dokodemo_udp(
                 // `isPickRoute` 只在规则真的命中时置位（命中默认 tag 的规则也算命中），
                 // 没命中规则的默认出站才打 `default route` 并用 `>>`。
                 // 官方三态文案（批次 441）：命中规则才 `taking detour` / `Hit route rule`。
-                let (_, rule_tag, rule_out) = ctx.route_summary(
-                    &req.host,
-                    req.port,
-                    "udp",
-                    &inbound_tag,
-                    &crate::route::RouteMeta::default(),
-                );
+                let (_, rule_tag, rule_out) =
+                    ctx.route_summary(&req.host, req.port, "udp", &inbound_tag, &doko_meta);
                 let hit = rule_tag.is_some();
                 let doko_out_tag = rule_out
                     .clone()
