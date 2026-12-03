@@ -12045,6 +12045,8 @@ impl Ctx {
                 }
             };
             if let Err(e) = res {
+                // 官方先落出站失败链，再回 503 与 `failed to read response`（批次 448 实测顺序）。
+                log_outbound_failure_with_sid(Some(conn_sid), out_pkg, &e);
                 // 官方 http 入站的上游失败响应（批次 388）：
                 // - Forward（absolute-form）：`503 Service Unavailable` + Connection/Proxy-Connection/CL 五行头；
                 // - Tunnel（CONNECT）：200 已在拨号前回过，官方此时只把连接关掉，不再补报文。
@@ -12057,9 +12059,21 @@ impl Ctx {
                             )
                             .await;
                         let _ = client.flush().await;
+                        // 官方 forward 上游没给响应（拨号失败/连接早断）时，503 之后补一条
+                        // `[Warning] proxy/http: failed to read response from <h>:<p> > io: read/write on closed pipe`，
+                        // 与 request / 出站失败行同 id（批次 448）。
+                        let dest = url
+                            .split_once("://")
+                            .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+                            .unwrap_or(url);
+                        crate::session::log_warning(
+                            conn_sid,
+                            &format!(
+                                "proxy/http: failed to read response from {dest} > io: read/write on closed pipe"
+                            ),
+                        );
                     }
                 }
-                log_outbound_failure(out_pkg, &e);
             }
         });
     }
