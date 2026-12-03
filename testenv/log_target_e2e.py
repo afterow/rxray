@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""批次 437 e2e：`log.access` / `log.error` 的取值语义与默认级别。
+
+对同一份配置分别启动官方 26.11.9 与 rxray，驱动一次 socks TCP 请求，然后把结果
+归一化成三个签名再逐组比对：
+
+* `dst(access)`：`stdout`（标准输出里有 accepted 行）/ `file:<名字>`（文件里有） /
+  `none`（两边都没有）；
+* 文件集合：cwd 下除配置与捕获文件外新增的条目；
+* `info`：去掉 `Reading config` 与（本批尚未对齐的）`proxy/socks: TCP Connect request`
+  之后的 `[Info]` 行数 —— 用它验证默认 Warning / `logLevel: "none"`。
+"""
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+OFFICIAL = "/home/user/rxray/testenv/bin/xray"
+RXRAY = os.environ.get("RXRAY_BIN", "/home/user/rxray/target/debug/rxray")
+BIN = {"official": OFFICIAL, "rxray": RXRAY}
+
+ok = 0
+fail = 0
+FAILS = []
+
+
+def check(label, cond, detail=""):
+    global ok, fail
+    if cond:
+        ok += 1
+    else:
+        fail += 1
+        FAILS.append(f"{label}: {detail}")
+        print(f"FAIL {label}: {detail}")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def echo_server(port):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(5)
+
+    def loop():
+        while True:
+            try:
+                c, _ = s.accept()
+            except OSError:
+                return
+
+            def h(c):
+                try:
+                    while True:
+                        d = c.recv(4096)
+                        if not d:
+                            break
+                        c.sendall(d)
+                finally:
+                    c.close()
+
+            threading.Thread(target=h, args=(c,), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return s
+
+
+CASES = {
+    "no-log-section": None,
+    "loglevel-only": {"loglevel": "info"},
+    "access-stdout": {"loglevel": "info", "access": "stdout"},
+    "access-none": {"loglevel": "info", "access": "none"},
+    "access-empty": {"loglevel": "info", "access": ""},
+    "access-relative": {"loglevel": "info", "access": "rel-acc.log"},
+    "error-stdout": {"loglevel": "info", "error": "stdout"},
+    "access-absent-error-empty": {"loglevel": "debug", "error": ""},
+    "loglevel-none": {"loglevel": "none"},
+    "loglevel-bogus": {"loglevel": "verbose", "access": "none", "error": ""},
+}
+
+NOISE = re.compile(
+    r"^.*(?:"
+    r"infra/conf/serial: Reading config"
+    r"|proxy/socks: TCP Connect request"
+    r"|Xray 26\.11\.9"
+    r"|Xray, Penetrates Everything"
+    r"|A unified platform"
+    r"|proxy: CopyRawConn splice"
+    r"|app/log: Logger closing"
+    r").*$"
+)
+
+
+def run(which, logsec):
+    d = tempfile.mkdtemp()
+    port, echo = free_port(), free_port()
+    cfg = {
+        "inbounds": [
+            {
+                "tag": "in",
+                "protocol": "socks",
+                "listen": "127.0.0.1",
+                "port": port,
+                "settings": {},
+            }
+        ],
+        "outbounds": [
+            {
+                "tag": "out",
+                "protocol": "freedom",
+                "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]},
+            }
+        ],
+    }
+    if logsec is not None:
+        cfg["log"] = logsec
+    cfgp = os.path.join(d, "c.json")
+    logp = os.path.join(d, "out.log")
+    json.dump(cfg, open(cfgp, "w"))
+    e = echo_server(echo)
+    out = open(logp, "w")
+    p = subprocess.Popen(
+        [BIN[which], "run", "-c", cfgp],
+        stdout=out,
+        stderr=subprocess.STDOUT,
+        cwd=d,
+        text=True,
+    )
+    time.sleep(1.3)
+    try:
+        s = socket.create_connection(("127.0.0.1", port), 3)
+        s.sendall(b"\x05\x01\x00")
+        s.recv(2)
+        s.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + echo.to_bytes(2, "big"))
+        s.recv(10)
+        s.sendall(b"ping")
+        s.recv(10)
+        time.sleep(0.5)
+        s.close()
+    except Exception as ex:
+        print(f"   {which} dial err {ex}")
+    time.sleep(0.9)
+    p.send_signal(signal.SIGTERM)
+    try:
+        p.wait(5)
+    except subprocess.TimeoutExpired:
+        p.kill()
+    out.close()
+    e.close()
+    stdout = open(logp).read()
+    files = {}
+    for f in sorted(os.listdir(d)):
+        if f in ("c.json", "out.log"):
+            continue
+        try:
+            files[f] = open(os.path.join(d, f)).read()
+        except Exception:
+            files[f] = ""
+    return stdout, files
+
+
+def signature(stdout, files):
+    acc_stdout = [l for l in stdout.splitlines() if " accepted " in l]
+    if acc_stdout:
+        dst = "stdout"
+    else:
+        dst = "none"
+        for name, body in files.items():
+            if " accepted " in body:
+                dst = f"file:{name}"
+    info = len([l for l in stdout.splitlines() if "[Info]" in l and not NOISE.match(l)])
+    return dst, sorted(files), info
+
+
+def main():
+    print(f"RXRAY_BIN={RXRAY}")
+    for name, sec in CASES.items():
+        o = signature(*run("official", sec))
+        r = signature(*run("rxray", sec))
+        check(f"{name} access 目标", o[0] == r[0], f"official={o[0]} rxray={r[0]}")
+        check(f"{name} 新增文件集合", o[1] == r[1], f"official={o[1]} rxray={r[1]}")
+        check(f"{name} Info 行数", o[2] == r[2], f"official={o[2]} rxray={r[2]}")
+
+    total = len(CASES) * 3
+    print(f"RESULT ok={ok} fail={fail} total={total}")
+    if fail:
+        for f in FAILS:
+            print("  " + f)
+    return 1 if fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

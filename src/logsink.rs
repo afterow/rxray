@@ -218,18 +218,17 @@ pub fn mask_line(line: &str) -> String {
     .into_owned()
 }
 
-fn classify(value: Option<&str>, default_stdout: bool) -> (u8, Option<String>) {
+/// 官方 `infra/conf.LogConfig.Build`（批次 437 实测逐条对齐）：
+/// * `"none"` → 关闭；
+/// * 空串 → Console（Go 里 `len(v) > 0` 才当路径）；
+/// * **其它任何非空串都是文件路径**，包括字面量 `"stdout"`（官方会真的建一个名为
+///   `stdout` 的文件，而不是写到标准输出）；
+/// * 键缺省时取调用方给的缺省目标：有 `log` 段时 access/error 都是 Console，
+///   只有整个 `log` 段缺失时 access 才是 None（官方 `DefaultLogConfig`）。
+fn classify(value: Option<&str>, absent: (u8, Option<String>)) -> (u8, Option<String>) {
     match value {
-        None => {
-            if default_stdout {
-                (DEST_STDOUT, None)
-            } else {
-                (DEST_NONE, None)
-            }
-        }
-        // 官方只精确匹配 "none" / "stdout"；access 的空串同样是 stdout。
+        None => absent,
         Some("none") => (DEST_NONE, None),
-        Some("stdout") => (DEST_STDOUT, None),
         Some("") => (DEST_STDOUT, None),
         Some(path) => (DEST_FILE, Some(path.to_string())),
     }
@@ -254,8 +253,33 @@ pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String>
             Err(e) => return Err(format!("app/log: {e}")),
         }
     }
-    let (ek, ep) = classify(log.and_then(|l| l.error.as_deref()), true);
-    let (ak, ap) = classify(log.and_then(|l| l.access.as_deref()), false);
+    // 有 `log` 段：access/error 缺省都走 Console；没有 `log` 段：官方 `DefaultLogConfig`
+    // 是 error=Console / access=None。
+    let (ek, ep) = classify(
+        log.and_then(|l| l.error.as_deref()),
+        (DEST_STDOUT, None),
+    );
+    let mut ak_ap = classify(
+        log.and_then(|l| l.access.as_deref()),
+        if log.is_some() {
+            (DEST_STDOUT, None)
+        } else {
+            (DEST_NONE, None)
+        },
+    );
+    // 官方 `LogConfig.Build`：`logLevel: "none"` 会把 access 与 error **同时**关掉
+    // （即使显式写了 access/error 路径也不建文件）。
+    let level_none = log
+        .and_then(|l| l.log_level.as_deref())
+        .map(|v| v.eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+    let mut ek_ep = (ek, ep);
+    if level_none {
+        ek_ep = (DEST_NONE, None);
+        ak_ap = (DEST_NONE, None);
+    }
+    let (ek, ep) = ek_ep;
+    let (ak, ap) = ak_ap;
 
     let mut err_file = None;
     if let Some(p) = ep.as_deref() {
@@ -577,14 +601,28 @@ mod tests {
 
     #[test]
     fn batch365_classify_targets() {
-        assert_eq!(classify(None, true), (DEST_STDOUT, None));
-        assert_eq!(classify(None, false), (DEST_NONE, None));
-        assert_eq!(classify(Some("none"), true), (DEST_NONE, None));
-        assert_eq!(classify(Some("stdout"), false), (DEST_STDOUT, None));
-        assert_eq!(classify(Some(""), false), (DEST_STDOUT, None));
+        let console = || (DEST_STDOUT, None::<String>);
+        let closed = || (DEST_NONE, None::<String>);
+        assert_eq!(classify(None, console()), console());
+        assert_eq!(classify(None, closed()), closed());
+        assert_eq!(classify(Some("none"), console()), closed());
+        assert_eq!(classify(Some(""), closed()), console());
         assert_eq!(
-            classify(Some("/tmp/a.log"), true),
+            classify(Some("/tmp/a.log"), console()),
             (DEST_FILE, Some("/tmp/a.log".into()))
+        );
+    }
+
+    /// 批次 437：`"stdout"` 在官方只是「名为 stdout 的文件」，不是标准输出。
+    #[test]
+    fn batch437_stdout_literal_is_a_file() {
+        assert_eq!(
+            classify(Some("stdout"), (DEST_STDOUT, None)),
+            (DEST_FILE, Some("stdout".into()))
+        );
+        assert_eq!(
+            classify(Some("rel-acc.log"), (DEST_STDOUT, None)),
+            (DEST_FILE, Some("rel-acc.log".into()))
         );
     }
 
