@@ -601,7 +601,11 @@ fn inbound_has_stream(inbound: &crate::config::Inbound) -> bool {
     network_has_stream(net)
 }
 
-/// `network` 是否含 TCP 方向（缺省 tcp；`udp`/`hysteria`/`kcp`/`quic` 没有 stream worker）。
+/// `network` 是否含 TCP 方向（缺省 tcp；只有纯 `udp` 传输没有 stream worker）。
+///
+/// 批次 436 实测：`protocol: hysteria` 的入站**有** `creating stream worker` 行
+/// （官方 `hub.go` 的 `Listen` 返回的是 `net.Listener`，proxyman 照常建 worker），
+/// 早先把 `hysteria` 归进纯 UDP 集合是错的。
 fn network_has_stream(net: Option<&str>) -> bool {
     let Some(net) = net else { return true };
     let parts: Vec<&str> = net.split(',').map(|n| n.trim()).filter(|n| !n.is_empty()).collect();
@@ -611,9 +615,9 @@ fn network_has_stream(net: Option<&str>) -> bool {
     if parts.iter().any(|n| *n == "tcp" || *n == "raw") {
         return true;
     }
-    // 官方只在纯 UDP 传输（dokodemo 的 udp、hysteria）上不建 stream worker；
-    // kcp / grpc / xhttp 都把它包成 net.Conn，照样有 stream worker。
-    !parts.iter().all(|n| matches!(*n, "udp" | "hysteria"))
+    // 官方只在纯 UDP 传输（dokodemo 的 udp）上不建 stream worker；
+    // kcp / grpc / xhttp / hysteria 都把它包成 net.Conn 或 net.Listener，照样有 worker。
+    !parts.iter().all(|n| matches!(*n, "udp"))
 }
 
 /// 官方 `transport/internet/tcp` 绑定成功后的一行（Info）。
@@ -4699,6 +4703,14 @@ async fn handle_udp_direct(
                     // ---- hysteria：一个目标一个 datagram 会话，目标串直接进 UDPMessage
                     if let UdpVia::Hysteria(ob) = v {
                         if !wg_sessions.contains_key(&key) {
+                            // 官方 hysteria 出站：新拨 QUIC 时 `dialing to udp:`，随后
+                            // `tunneling request to udp:<dest> via UDP:<server>`（批次 436 实测）。
+                            if !ob.dialed_once() {
+                                crate::log_line(
+                                    crate::LogLevel::Debug,
+                                    &format!("[{sid}] transport/internet: dialing to udp:{}", ob.server()),
+                                );
+                            }
                             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
                             let addr = format!("{host}:{port}");
                             let mut udp = match ob.connect_udp(&addr).await {
@@ -4708,6 +4720,13 @@ async fn handle_udp_direct(
                                     continue;
                                 }
                             };
+                            crate::session::log_info(
+                                sid,
+                                &format!(
+                                    "proxy/hysteria: tunneling request to udp:{addr} via UDP:{}",
+                                    ob.server()
+                                ),
+                            );
                             let relay = std::sync::Arc::clone(&socks_sock);
                             let peer_slot = std::sync::Arc::clone(&client_peer);
                             tokio::spawn(async move {
@@ -6645,6 +6664,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         let ctx = ctx_tcp.clone();
                         let tag = tag_tcp.clone();
                         tokio::spawn(async move {
+                            let sid = crate::session::new_id();
                             let dispatch = move |s: hysteria_server::QuicStream, host: String, port: u16| {
                                 let ctx = ctx.clone();
                                 let tag = tag.clone();
@@ -6663,16 +6683,18 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                         Some(crate::AccessCtx {
                                             from: crate::logsink::fmt_addr(peer.ip(), peer.port()),
                                             to,
-                                            detour: false,
                                             email: email.clone(),
-                                            sid: crate::session::new_id(),
+                                            sid,
+                                            // 官方 hysteria 入站同样写 access 行，且带 `[hy-in >> <out>]`
+                                            // （批次 436 用 access 文件取证；出站无 tag 时只剩 `email: u1`）。
+                                            detour: true,
                                         }),
                                     )
                                     .await;
                                 }
                             };
                             if let Err(e) =
-                                hysteria_proxy::serve_tcp_session(stream, Some(peer), dispatch).await
+                                hysteria_proxy::serve_tcp_session(stream, Some(peer), sid, dispatch).await
                             {
                                 eprintln!("rxray: hysteria error: {e}");
                             }
@@ -6798,7 +6820,8 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         std::process::exit(255);
                     }
                 };
-                log_udp_listening(&listen);
+                // 官方 hysteria 入站走的是 QUIC（`hub.go` 里自己 set up `quic.Transport`），
+                // 没有 `transport/internet/udp` 的 `listening UDP on` 行（批次 436 实测）。
                 let hy_opts = hy_opts.clone();
                 tasks.push(tokio::spawn(async move {
                     if let Err(e) =
@@ -7458,7 +7481,7 @@ async fn dispatch_stream_resolved<C>(
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
-            handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver, via, &inbound_tag).await
+            handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver, via, &inbound_tag, access_sid).await
         }
         Target::Proxy(p) => {
             p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -11653,7 +11676,7 @@ impl Ctx {
                         return;
                     }
                     let via = ctx.via_for_conn(&tag, local_ip, source_ip);
-                    handle_misc(&mut client, m, req, reply, &prelude, &ctx.resolver, via, &inbound_tag).await
+                    handle_misc(&mut client, m, req, reply, &prelude, &ctx.resolver, via, &inbound_tag, Some(conn_sid)).await
                 }
                 Target::Proxy(p) => {
                     p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -11733,6 +11756,8 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     resolver: &std::sync::Arc<dns::Resolver>,
     via: Option<std::net::IpAddr>,
     inbound_tag: &str,
+    // 本次连接的日志 id（官方同一 ctx 的 `dialing to` / `tunneling request` 共用）。
+    sid: Option<u32>,
 ) -> io::Result<()> {
     use base64::Engine as _;
     use tokio::io::AsyncWriteExt as _;
@@ -11812,7 +11837,31 @@ async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             Ok(())
         }
         MiscOutbound::Hysteria(ob) => {
+            // 官方 `transport/internet/hysteria/dialer.go` 在真正拨 QUIC 时打
+            // `[<id>] transport/internet: dialing to udp:<server>`（Debug）；
+            // 已有连接复用时不再重复（与官方连接复用语义一致）。
+            if !ob.dialed_once() {
+                if let Some(sid) = sid {
+                    crate::log_line(
+                        crate::LogLevel::Debug,
+                        &format!("[{sid}] transport/internet: dialing to udp:{}", ob.server()),
+                    );
+                }
+            }
             let mut t = ob.connect_tcp(&req.host, req.port).await?;
+            // 官方 `proxy/hysteria/client.go:68`：`tunneling request to <dest> via <net>:<server>`
+            // （这里注意官方是单 l 的 "tunneling"，与服务端 "tunnelling" 不同）。
+            if let Some(sid) = sid {
+                crate::session::log_info(
+                    sid,
+                    &format!(
+                        "proxy/hysteria: tunneling request to tcp:{}:{} via TCP:{}",
+                        req.host,
+                        req.port,
+                        ob.server()
+                    ),
+                );
+            }
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
@@ -14324,6 +14373,31 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         assert!(transport_listening_line(Some("gun"), "127.0.0.1:5").is_none());
     }
 
+    /// 批次 436：hysteria 入站有 stream worker、没有 UDP 监听行，access 行被静默。
+    #[test]
+    fn batch436_hysteria_stream_worker_but_silent_access() {
+        assert!(network_has_stream(Some("hysteria")));
+        // 多传输里只要不是纯 udp 就仍有 worker。
+        assert!(network_has_stream(Some("hysteria,udp")));
+        let ctx = crate::AccessCtx {
+            from: "127.0.0.1:1".into(),
+            to: "tcp:127.0.0.1:2".into(),
+            detour: true,
+            email: Some("u1".into()),
+            sid: 7,
+        };
+        assert_eq!(ctx.sid, 7);
+        assert_eq!(
+            crate::logsink::format_access_line_full("T", &ctx.from, &ctx.to, Some(("hy-in", "direct")), ctx.email.as_deref()),
+            "T from 127.0.0.1:1 accepted tcp:127.0.0.1:2 [hy-in >> direct] email: u1"
+        );
+        // 出站没有 tag 时官方只留 `email:`（Detour 整段消失）。
+        assert_eq!(
+            crate::logsink::format_access_line_full("T", &ctx.from, &ctx.to, Some(("hy-in", "")), ctx.email.as_deref()),
+            "T from 127.0.0.1:1 accepted tcp:127.0.0.1:2 email: u1"
+        );
+    }
+
     /// 批次 434：只有 TCP 方向的入站才打 `creating stream worker`。
     #[test]
     fn batch434_stream_worker_only_for_tcp_inbounds() {
@@ -14332,7 +14406,8 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         assert!(network_has_stream(Some("tcp,udp")));
         assert!(network_has_stream(Some("xhttp")));
         assert!(!network_has_stream(Some("udp")));
-        assert!(!network_has_stream(Some("hysteria")));
+        // 批次 436 修正：hysteria 的 Listen 返回 net.Listener，官方照常建 stream worker。
+        assert!(network_has_stream(Some("hysteria")));
         assert!(network_has_stream(Some("kcp")));
         assert!(network_has_stream(Some("grpc")));
     }
