@@ -6033,7 +6033,38 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             )
                                             .await;
                                         }
-                                        Err(e) => eprintln!("rxray: shadowsocks header: {e}"),
+                                        Err(e) => {
+                                            // 官方 `protocol.go:115-127`：地址解析失败也走 drain，
+                                            // 外层 `failed to create request from: <peer> >` 只出现在
+                                            // connection ends 行，rejected 行是纯错误链。
+                                            let inner_msg = format!("proxy/shadowsocks: {e}");
+                                            match io {
+                                                SsStream::Legacy(s) => {
+                                                    let mut stream = s.into_inner();
+                                                    let mut d = crate::drain::Drainer::new(50);
+                                                    let res = d.drain(&mut stream).await;
+                                                    let msg = crate::drain::with_error(res, &inner_msg);
+                                                    let peer_str = ss_peer.to_string();
+                                                    crate::logsink::write_access_status(
+                                                        &crate::log_timestamp(),
+                                                        &peer_str,
+                                                        "rejected",
+                                                        "",
+                                                        None,
+                                                        Some(&msg),
+                                                        None,
+                                                    );
+                                                    log_inbound_connection_end(
+                                                        Some("proxy/shadowsocks"),
+                                                        &format!("failed to create request from: {peer_str} > {msg}"),
+                                                    );
+                                                }
+                                                SsStream::V2022(_) => {
+                                                    eprintln!("rxray: shadowsocks-2022 header: {e}")
+                                                }
+                                            }
+                                            return;
+                                        }
                                     }
                                 });
                             }
