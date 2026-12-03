@@ -174,6 +174,43 @@ fn open(key: &LessSafeKey, cipher: &[u8], counter: u64) -> io::Result<Vec<u8>> {
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "shadowsocks-2022: bad tag"))
 }
 
+/// 官方 `antireplay.NewMapFilter[[32]byte](60)`：60 秒窗口内 salt 不得重复
+/// （SIP022 的 replay 防护，入站侧在解出请求头之后检查）。
+pub struct SaltFilter {
+    ttl: std::time::Duration,
+    seen: std::sync::Mutex<std::collections::HashMap<Vec<u8>, std::time::Instant>>,
+}
+
+impl SaltFilter {
+    pub fn new(ttl_secs: u64) -> Self {
+        Self {
+            ttl: std::time::Duration::from_secs(ttl_secs),
+            seen: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// `true` = 首次出现（放行）；`false` = 窗口内重复（官方 `salt not unique`）。
+    pub fn check(&self, salt: &[u8]) -> bool {
+        let now = std::time::Instant::now();
+        let mut g = self.seen.lock().unwrap();
+        g.retain(|_, t| now.duration_since(*t) < self.ttl);
+        if g.contains_key(salt) {
+            false
+        } else {
+            g.insert(salt.to_vec(), now);
+            true
+        }
+    }
+}
+
+/// 官方的 AEAD 失败链：`failed to decrypt … > cipher: message authentication failed`。
+fn decrypt_err(stage: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{stage} > cipher: message authentication failed"),
+    )
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -253,9 +290,16 @@ pub struct Ss2022Io<S> {
     want: usize,
     r_header_done: bool,
     eof: bool,
+    /// 入站的 salt 反重放（客户端为 None）
+    replay: Option<std::sync::Arc<SaltFilter>>,
 }
 
 impl<S> Ss2022Io<S> {
+    /// 挂上入站的 salt 反重放表（官方 `Inbound.saltFilter`，所有连接共享）。
+    pub fn set_salt_filter(&mut self, f: std::sync::Arc<SaltFilter>) {
+        self.replay = Some(f);
+    }
+
     fn new(inner: S, method: Method, password: &str, is_client: bool) -> io::Result<Self> {
         let psk = decode_psk(password)?;
         if psk.len() != method.key_len() {
@@ -298,6 +342,7 @@ impl<S> Ss2022Io<S> {
             want: 0,
             r_header_done: false,
             eof: false,
+            replay: None,
         })
     }
 
@@ -397,11 +442,16 @@ impl<S> Ss2022Io<S> {
         }
         let klen = self.method.key_len();
         let mut salt = vec![0u8; klen];
-        self.inner.read_exact(&mut salt).await?;
+        // 官方 `processTCP` 一次 `Read(headerLen)`，读不满统一报这句（SIP022 §3.1.4）。
+        self.inner.read_exact(&mut salt).await.map_err(|_| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "failed to read complete handshake header")
+        })?;
         let session_psk = if let Some(master) = self.master.clone() {
             // One-hop EIH: 16-byte AES block keyed by identitySubKey(master, salt).
             let mut block = [0u8; 16];
-            self.inner.read_exact(&mut block).await?;
+            self.inner.read_exact(&mut block).await.map_err(|_| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "failed to read complete handshake header")
+            })?;
             let key = identity_key(&master, &salt, self.method);
             ecb_block(self.method, &key, &mut block, false)?;
             let hit = self.users.iter().enumerate().find(|(_, u)| psk_hash(u) == block);
@@ -479,36 +529,55 @@ impl<S> Ss2022Io<S> {
     {
         self.read_salt_and_key().await?;
         let mut fixed_ct = vec![0u8; 11 + 16];
-        self.inner.read_exact(&mut fixed_ct).await?;
-        let fixed = open(self.r(), &fixed_ct, self.rnonce)?;
+        self.inner.read_exact(&mut fixed_ct).await.map_err(|_| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "failed to read complete handshake header")
+        })?;
+        let fixed = open(self.r(), &fixed_ct, self.rnonce)
+            .map_err(|_| decrypt_err("failed to decrypt client request header"))?;
         self.rnonce += 1;
         if fixed[0] != 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022: not a request"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad header type"));
         }
+        // 官方 `math.Abs(now - epoch) > 30` → `bad timestamp`。
         let ts = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
-        if (ts as i64 - now_secs() as i64).abs() > 60 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022: replay"));
+        if (ts as i64 - now_secs() as i64).abs() > 30 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad timestamp"));
         }
         let var_len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
+        if var_len == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid request"));
+        }
 
         let mut var_ct = vec![0u8; var_len + 16];
-        self.inner.read_exact(&mut var_ct).await?;
-        let var = open(self.r(), &var_ct, self.rnonce)?;
+        self.inner.read_exact(&mut var_ct).await.map_err(|e| {
+            io::Error::new(e.kind(), "unexpected EOF")
+        })?;
+        let var = open(self.r(), &var_ct, self.rnonce)
+            .map_err(|_| decrypt_err("failed to decrypt variable request header"))?;
         self.rnonce += 1;
 
         let (host, port, off) = read_addr(&var)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ss2022: bad address"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown address type"))?;
         if var.len() < off + 2 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022: short header"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "packet too short"));
         }
         let pad_len = u16::from_be_bytes([var[off], var[off + 1]]) as usize;
         let payload_off = off + 2 + pad_len;
         if var.len() < payload_off {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022: padding overrun"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request: missing payload or padding"));
         }
         let payload = &var[payload_off..];
         if payload.is_empty() && pad_len == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022: empty header"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request without payload and padding is not allowed",
+            ));
+        }
+        // 官方在解出请求头之后才查 salt 表（`InitServerStream` 的顺序）。
+        if let Some(f) = self.replay.as_ref() {
+            if !f.check(&self.peer_request_salt.clone()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "salt not unique"));
+            }
         }
         if !payload.is_empty() {
             self.plain.extend_from_slice(payload);
@@ -760,6 +829,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Ss2022Io<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch418_salt_filter_rejects_replay() {
+        let f = SaltFilter::new(60);
+        let salt = [7u8; 32];
+        assert!(f.check(&salt), "首次出现应放行");
+        assert!(!f.check(&salt), "60 秒内重复应拒绝");
+        let other = [8u8; 32];
+        assert!(f.check(&other), "不同 salt 应放行");
+    }
 
 
     #[test]

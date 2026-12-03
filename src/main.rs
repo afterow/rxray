@@ -5950,6 +5950,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 let mask = maskfilter::from_inbound(inb, true)?;
                 println!("rxray: shadowsocks listening on {listen}");
                 let ctx = ctx.clone();
+                // 官方 `Inbound.saltFilter = antireplay.NewMapFilter(60)`：进程内所有 ss-2022 连接共享。
+                let salt_filter = std::sync::Arc::new(ss2022::SaltFilter::new(60));
                 tasks.push(tokio::spawn(async move {
                     loop {
                         match maskfilter::accept_checked(&l, mask.as_ref()).await {
@@ -5964,6 +5966,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 let client_psks = client_psks.clone();
                                 let client_users = client_users.clone();
                                 let ss_email = ss_email.clone();
+                                let salt_filter = salt_filter.clone();
                                 tokio::spawn(async move {
                                     // 官方 `proxy/shadowsocks/protocol.go:59`：`ReadTCPSession` 先读满 50 字节，
                                     // 读不满 → `failed to read 50 bytes > <err>`；user 匹配不上 →
@@ -6034,6 +6037,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             }
                                         },
                                     };
+                                    let sid = crate::session::new_id();
+                                    let io_kind_2022 = matches!(io, SsStream::V2022(_));
+                                    if let SsStream::V2022(ref mut s) = io {
+                                        s.set_salt_filter(salt_filter.clone());
+                                    }
                                     let header = io.read_request_header().await;
                                     // user 统计：单密码形态用 settings.email/level，
                                     // 多用户形态用 EIH 反查命中的 clients[i]。
@@ -6071,10 +6079,16 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             // access 行带 `[<in> >> <out>]`，收尾再打
                                             // `connection ends > proxy/shadowsocks: connection ends > io: read/write on closed pipe`，
                                             // 三行共用同一个 id。
-                                            let sid = crate::session::new_id();
+                                            // 官方 ss-2022 的包名与动词都与 v1 不同：
+                                            // `proxy/shadowsocks_2022: tunneling request to …`（单 l）。
+                                            let (pkg, verb) = if matches!(io_kind_2022, true) {
+                                                ("proxy/shadowsocks_2022", "tunneling request to")
+                                            } else {
+                                                ("proxy/shadowsocks", "tunnelling request to")
+                                            };
                                             crate::session::log_info(
                                                 sid,
-                                                &format!("proxy/shadowsocks: tunnelling request to tcp:{host}:{port}"),
+                                                &format!("{pkg}: {verb} tcp:{host}:{port}"),
                                             );
                                             let access = crate::AccessCtx {
                                                 from: crate::logsink::fmt_addr(ss_peer.ip(), ss_peer.port()),
@@ -6103,7 +6117,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             } else {
                                                 "connection ends > context canceled"
                                             };
-                                            log_inbound_connection_end_with_id(sid, Some("proxy/shadowsocks"), tail);
+                                            log_inbound_connection_end_with_id(sid, Some(pkg), tail);
                                         }
                                         Err(e) => {
                                             // 官方 `protocol.go:115-127`：地址解析失败也走 drain，
@@ -6132,7 +6146,13 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                     );
                                                 }
                                                 SsStream::V2022(_) => {
-                                                    eprintln!("rxray: shadowsocks-2022 header: {e}")
+                                                    // 官方 `app/proxyman/inbound` 的统一收尾行；文案来自
+                                                    // `InitServerStream` 的错误链（批次 418）。
+                                                    log_inbound_connection_end_with_id(
+                                                        sid,
+                                                        Some("proxy/shadowsocks_2022"),
+                                                        &e.to_string(),
+                                                    );
                                                 }
                                             }
                                             return;
