@@ -5610,11 +5610,34 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     .as_ref()
                     .and_then(|s| s.udp)
                     .unwrap_or(false);
+                // 官方 socks 入站在首字节不是 `0x05` / `0x04` 时把连接回退给 HTTP 解析
+                // （`proxy/socks` 内嵌的 http handler；失败时报 `proxy/http: failed to read http request …`）。
+                let h = std::sync::Arc::new(
+                    httpin::Handler::detached(accounts.clone())
+                        .await
+                        .map_err(|e| format!("socks http fallback: {e}"))?,
+                );
                 tasks.push(tokio::spawn(async move {
                     loop {
                         let accepted = match maskfilter::accept_checked(&l, mask.as_ref()).await {
                             Ok((c, _)) => {
                                 let peer = c.peer_addr().ok();
+                                let mut first = [0u8; 1];
+                                let socks_first = c
+                                    .peek(&mut first)
+                                    .await
+                                    .map(|n| n > 0 && (first[0] == 0x05 || first[0] == 0x04))
+                                    .unwrap_or(false);
+                                if !socks_first {
+                                    if let Ok(Some((c, r, mode, pre, attrs, url))) = h.handle_stream(c).await {
+                                        let reply = match mode {
+                                            httpin::Mode::Tunnel => Reply::Http200,
+                                            httpin::Mode::Forward => Reply::Silent,
+                                        };
+                                        ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false);
+                                    }
+                                    continue;
+                                }
                                 match socks::handshake_ex(c, &accounts, udp_ok).await {
                                     Ok(v) => Ok(v),
                                     Err(e) => {
