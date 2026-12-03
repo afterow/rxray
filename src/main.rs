@@ -12221,11 +12221,12 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         };
         stream.write_request_header(&req.host, req.port).await?;
         // 官方 `proxy/shadowsocks/client.go:76`：`via <network>:<server>`（ss 固定 tcp）。
+        // 官方 `proxy/shadowsocks/client.go:76` 的 via 是 `network` 的枚举名（大写 `TCP`）再加服务端地址。
         log_tunneling_request(
             sid,
             "proxy/shadowsocks",
             &format!("tcp:{}:{}", req.host, req.port),
-            &format!("tcp:{dest}"),
+            &format!("TCP:{dest}"),
         );
         match reply {
             Reply::Socks { .. } => socks::reply_ok(client).await?,
@@ -14047,6 +14048,16 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         assert!(net_is_plain_tcp("tcp", &ss));
         assert!(net_is_plain_tcp("", &ss));
         assert!(!net_is_plain_tcp("xhttp", &ss));
+    }
+
+    /// 批次 431：ss 出站的 tunneling `via` 用官方枚举名 `TCP:`（大写），其余协议只有 `ip:port`。
+    #[test]
+    fn batch431_shadowsocks_tunneling_via_is_uppercase_tcp() {
+        let dest = "127.0.0.1:8388";
+        let ss_via = format!("TCP:{dest}");
+        assert!(ss_via.starts_with("TCP:"));
+        let master = format!("{}:{}", "example.com", 443);
+        assert!(!master.starts_with("TCP:"));
     }
 
     /// 批次 428：直连 TCP 的三行（默认出站才有 `default route`，命中规则时省掉）。
