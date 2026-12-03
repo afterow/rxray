@@ -6036,6 +6036,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 to: format!("tcp:{host}:{port}"),
                                                 detour: true,
                                                 email: if email.is_empty() { None } else { Some(email.clone()) },
+                                                sid,
                                             };
                                             let before = outbound_failure_count();
                                             let end = dispatch_stream(
@@ -6312,6 +6313,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             to,
                                             detour: false,
                                             email: email.clone(),
+                                            sid: crate::session::new_id(),
                                         }),
                                     )
                                     .await;
@@ -6729,6 +6731,8 @@ pub(crate) struct AccessCtx {
     /// 是否写 `[in >> out]`（hysteria 这类入站官方没有 Detour）。
     pub detour: bool,
     pub email: Option<String>,
+    /// 入站连接的 session id：出站失败行与 `connection ends` 都要复用它（官方同 ctx 同 id）。
+    pub sid: u32,
 }
 
 /// Routing + dispatch for a client stream that is not a raw `TcpStream`
@@ -6863,6 +6867,11 @@ fn outbound_failure_count() -> u64 {
 }
 
 fn log_outbound_failure(pkg: Option<&'static str>, e: &std::io::Error) {
+    log_outbound_failure_with_sid(None, pkg, e);
+}
+
+/// 与同连接入站行共用 id（官方一个 ctx 一个 id：`tunnelling request` / 出站失败 / `connection ends` 全相同）。
+fn log_outbound_failure_with_sid(sid: Option<u32>, pkg: Option<&'static str>, e: &std::io::Error) {
     use std::io::ErrorKind as K;
     OUTBOUND_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // splithttp/xhttp 出站失败官方不落任何行（批次 401 实测 404/半关/拒绝三例均静默）。
@@ -6880,7 +6889,10 @@ fn log_outbound_failure(pkg: Option<&'static str>, e: &std::io::Error) {
         return;
     }
     if let Some(pkg) = pkg {
-        crate::session::log_info(crate::session::new_id(), &outbound_failure_line(pkg, e));
+        crate::session::log_info(
+            sid.unwrap_or_else(crate::session::new_id),
+            &outbound_failure_line(pkg, e),
+        );
     }
 }
 
@@ -7100,7 +7112,7 @@ async fn dispatch_stream_resolved<C>(
         }
     };
     if let Err(e) = res {
-        log_outbound_failure(out_pkg, &e);
+        log_outbound_failure_with_sid(access.as_ref().map(|a| a.sid), out_pkg, &e);
     }
 }
 
