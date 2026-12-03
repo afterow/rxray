@@ -10498,12 +10498,35 @@ fn spawn_dokodemo_udp(
                 }
             }
             if !sessions.contains_key(&peer) {
+                // 官方 UDP 与 TCP 共用 `DokodemoDoor.Process`：每个来源（PacketConn）一次
+                // `processing connection from: <peer>` + `received request for <peer>`，同 ctx id。
+                let sid = crate::session::new_id();
+                let peer_text = format!("{}:{}", peer.ip(), peer.port());
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!("[{sid}] proxy/dokodemo: processing connection from: {peer_text}"),
+                );
+                crate::session::log_info(
+                    sid,
+                    &format!("proxy/dokodemo: received request for {peer_text}"),
+                );
                 // 官方 dokodemo-door 的 UDP 也走 routing：命中 direct/freedom 就自己发包，
                 // 命中代理出站才交给 vless 的 XUDP 隧道。
                 let mut req = socks::Request { host: dest.0.clone(), port: dest.1, cmd: 3, socks4: false };
                 let target = ctx.resolve(&mut req, &inbound_tag, "udp").await;
                 if matches!(target, Target::Block | Target::BlockDelay(_)) {
                     continue;
+                }
+                // 官方 access 行：`from <peer> accepted udp:<dest> [<inTag> >> <outTag>]`，
+                // 与上面两行同 id（access 本身不带 `[id]` 前缀）。
+                if let Some(out_tag) = access_out_tag(&target) {
+                    crate::logsink::write_access(
+                        &log_timestamp(),
+                        &peer_text,
+                        &format!("udp:{}:{}", dest.0, dest.1),
+                        &inbound_tag,
+                        &out_tag,
+                    );
                 }
                 if matches!(target, Target::Direct | Target::DirectTag(_)) {
                     let ip = match ctx.screen_ips(&req.host).await.and_then(|v| v.into_iter().next()) {
@@ -10517,11 +10540,9 @@ fn spawn_dokodemo_udp(
                         },
                     };
                     let dest_addr = std::net::SocketAddr::new(ip, req.port);
-                    let local_bind: std::net::SocketAddr = if ip.is_ipv4() {
-                        "0.0.0.0:0".parse().unwrap()
-                    } else {
-                        "[::]:0".parse().unwrap()
-                    };
+                    // 官方 freedom 的 UDP 走 `net.ListenUDP("udp", nil)`，local endpoint 是 `[::]:<port>`
+                    // （双栈）；这里跟着用 `[::]:0`，日志与官方一致，IPv4 目标靠 dual-stack 映射。
+                    let local_bind: std::net::SocketAddr = "[::]:0".parse().unwrap();
                     let sock = match tokio::net::UdpSocket::bind(local_bind).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -10533,6 +10554,21 @@ fn spawn_dokodemo_udp(
                         eprintln!("rxray: dokodemo udp direct connect {dest_addr}: {e}");
                         continue;
                     }
+                    // 官方 freedom UDP 拨号成功：`proxy/freedom: connection opened to udp:<dest>,
+                    // local endpoint <[::]:port>, remote endpoint <dest>`（与入站同 id）。
+                    // 官方是在未 connect 的 `[::]` socket 上 `WriteTo`，LocalAddr 就是 `[::]:<port>`；
+                    // rxray 先 connect（local 会被映射成 `[::ffff:x.x.x.x]`），这里按官方口径取端口。
+                    let local_ep = sock
+                        .local_addr()
+                        .map(|a| format!("[::]:{}", a.port()))
+                        .unwrap_or_else(|_| "[::]:0".to_string());
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "proxy/freedom: connection opened to udp:{}:{}, local endpoint {local_ep}, remote endpoint {dest_addr}",
+                            dest.0, dest.1
+                        ),
+                    );
                     let sock = std::sync::Arc::new(sock);
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                     let up_sock = sock.clone();
@@ -10567,6 +10603,14 @@ fn spawn_dokodemo_udp(
                 // 代理出站：把固定目标交给第一个 vless 出站的 XUDP 隧道。
                 let Target::Proxy(p) = target else { continue };
                 let chosen = p.pick();
+                // 官方 `proxy/vless/outbound`：`tunneling request to udp:<dest> via <server>`（同 id）。
+                crate::session::log_info(
+                    sid,
+                    &format!(
+                        "proxy/vless/outbound: tunneling request to udp:{}:{} via {}",
+                        dest.0, dest.1, chosen.server
+                    ),
+                );
                 let ss = p.ss.clone().unwrap_or(StreamSettings {
                     quic_params: None,
                     network: Some("tcp".into()),
