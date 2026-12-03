@@ -4634,6 +4634,19 @@ pub(crate) fn udp_access_detour(in_tag: &str, out_tag: &str, hit: bool) -> Strin
     format!("{in_tag} {} {out_tag}", if hit { "->" } else { ">>" })
 }
 
+/// 官方 UDP 派发的三态文案（`app/dispatcher/default.go:455-475`）：
+/// 未命中规则 `default route`；命中无 `ruleTag` `taking detour`；命中有 `ruleTag`
+/// `Hit route rule: [<tag>] so taking detour`（批次 441，目标统一为 `udp:<host>:<port>`）。
+pub(crate) fn udp_dispatcher_line(dest: &str, out_tag: &str, rule_tag: Option<&str>) -> String {
+    match rule_tag {
+        None => format!("app/dispatcher: default route for {dest}"),
+        Some("") => format!("app/dispatcher: taking detour [{out_tag}] for [{dest}]"),
+        Some(tag) => format!(
+            "app/dispatcher: Hit route rule: [{tag}] so taking detour [{out_tag}] for [{dest}]"
+        ),
+    }
+}
+
 async fn handle_udp_direct(
     ctx: &Ctx,
     client: &mut TcpStream,
@@ -4922,26 +4935,30 @@ async fn handle_udp_direct(
                             }
                         }
                     }
-                    let mut probe = socks::Request { host: route_host, port, cmd: 3, socks4: false };
+                    let mut probe = socks::Request { host: route_host.clone(), port, cmd: 3, socks4: false };
                     let udp_target = ctx.resolve_meta(&mut probe, inbound_tag, "udp", &udp_meta).await;
                     if let Some(in_tag) = access {
                         // 官方 `isPickRoute`：命中规则 `->`、默认出站 `>>`。
                         // 官方 `isPickRoute` 只在路由规则真的命中时置位：默认出站（最后一条 freedom）
                         // 即使带 tag 也是 `default route`，access 里仍是 `>>` 而不是 `->`。
-                        let default_tag = Some(ctx.first_outbound.as_deref().unwrap_or(ctx.default_tag.as_str()));
-                        let (out_tag, hit) = match &udp_target {
-                            Target::Direct => ("direct", false),
-                            Target::DirectTag(t) => {
-                                (t.as_str(), default_tag.is_some_and(|d| d != t.as_str()))
-                            }
-                            Target::Misc(_, t) => (t.as_str(), true),
-                            Target::Proxy(p) => (p.tag.as_str(), true),
-                            _ => ("", false),
+                        let out_tag = match &udp_target {
+                            Target::Direct => "direct",
+                            Target::DirectTag(t) => t.as_str(),
+                            Target::Misc(_, t) => t.as_str(),
+                            Target::Proxy(p) => p.tag.as_str(),
+                            _ => "",
                         };
-                        if !hit {
+                        // 命中与否只看路由规则（官方 `isPickRoute`），不看出站 tag 是否等于默认出站（批次 441）。
+                        let rule_tag = ctx.route_hit_rule(&route_host, port, "udp", inbound_tag, &udp_meta);
+                        let hit = rule_tag.is_some();
+                        if !out_tag.is_empty() {
                             crate::session::log_info(
                                 sid,
-                                &format!("app/dispatcher: default route for udp:{host}:{port}"),
+                                &udp_dispatcher_line(
+                                    &format!("udp:{host}:{port}"),
+                                    out_tag,
+                                    rule_tag.as_deref(),
+                                ),
                             );
                         }
                         if !out_tag.is_empty() {
@@ -10492,16 +10509,28 @@ async fn handle_udp(
                         sid,
                         &format!("transport/internet/udp: establishing new connection for udp:{host}:{port}"),
                     );
+                    let rule_tag = ctx.route_hit_rule(
+                        &host,
+                        port,
+                        "udp",
+                        inbound_tag,
+                        &crate::route::RouteMeta::default(),
+                    );
+                    let hit = rule_tag.is_some();
                     crate::logsink::write_access_detour(
                         &log_timestamp(),
                         &format!("udp:{peer}"),
                         &format!("udp:{host}:{port}"),
-                        Some(&format!("{inbound_tag} -> {outbound_tag}")),
+                        Some(&udp_access_detour(inbound_tag, outbound_tag, hit)),
                         None,
                     );
                     crate::session::log_info(
                         sid,
-                        &format!("app/dispatcher: taking detour [{outbound_tag}] for [udp:{host}:{port}]"),
+                        &udp_dispatcher_line(
+                            &format!("udp:{host}:{port}"),
+                            outbound_tag,
+                            rule_tag.as_deref(),
+                        ),
                     );
                     let c = if let Some((saddr, SsMethod::V2022(m), pw)) = ss_server.as_ref() {
                         crate::log_line(
@@ -11036,16 +11065,30 @@ fn spawn_dokodemo_udp(
                 // 默认出站 `>>`），与上面两行同 id（access 本身不带 `[id]` 前缀）。
                 // `isPickRoute` 只在规则真的命中时置位（命中默认 tag 的规则也算命中），
                 // 没命中规则的默认出站才打 `default route` 并用 `>>`。
-                let hit = ctx.route_pick(&req.host, req.port, "udp", &inbound_tag);
-                if !hit {
+                // 官方三态文案（批次 441）：命中规则才 `taking detour` / `Hit route rule`。
+                let rule_tag = ctx.route_hit_rule(
+                    &req.host,
+                    req.port,
+                    "udp",
+                    &inbound_tag,
+                    &crate::route::RouteMeta::default(),
+                );
+                let hit = rule_tag.is_some();
+                let doko_out_tag = access_out_tag(&target).unwrap_or_default();
+                if !doko_out_tag.is_empty() {
                     crate::session::log_info(
                         sid,
-                        &format!("app/dispatcher: default route for udp:{}:{}", dest.0, dest.1),
+                        &udp_dispatcher_line(
+                            &format!("udp:{}:{}", dest.0, dest.1),
+                            &doko_out_tag,
+                            rule_tag.as_deref(),
+                        ),
                     );
                 }
                 if let Some(out_tag) = access_out_tag(&target) {
                     crate::logsink::write_access_detour(
                         &log_timestamp(),
+                        // 官方 dokodemo UDP 的 access 源地址是裸 `<peer>`（socks UDP 才带 `udp:` 前缀）。
                         &peer_text,
                         &format!("udp:{}:{}", dest.0, dest.1),
                         Some(&udp_access_detour(&inbound_tag, &out_tag, hit)),
@@ -11127,12 +11170,6 @@ fn spawn_dokodemo_udp(
                 // 代理出站：官方把固定目标交给 dispatcher，出站按种类自己拨（vless/vmess/trojan 走
                 // TCP 隧道，ss 走 UDP 中继）；`taking detour` + 拨号行 + `tunneling request` 与入站同 id。
                 let Target::Proxy(p) = target else { continue };
-                if hit {
-                    crate::session::log_info(
-                        sid,
-                        &format!("app/dispatcher: taking detour [{}] for [udp:{}:{}]", p.tag, dest.0, dest.1),
-                    );
-                }
                 let chosen = p.pick();
                 let ss_via = p.ss_server.as_ref().map(|(s, _, _)| s.clone());
                 if let Some(saddr) = ss_via.as_ref() {
@@ -14838,5 +14875,21 @@ http2: frame too large, note that the frame header looked like an HTTP/1.1 heade
         let v6: std::net::IpAddr = "::1".parse().unwrap();
         let d6 = crate::finalrule::block_delay_and_log("tcp", v6, 80, 7, 7);
         assert_eq!(d6.as_secs(), 7);
+    }
+
+    #[test]
+    fn batch441_udp_dispatcher_line_is_three_state() {
+        assert_eq!(
+            udp_dispatcher_line("udp:1.2.3.4:53", "out", None),
+            "app/dispatcher: default route for udp:1.2.3.4:53"
+        );
+        assert_eq!(
+            udp_dispatcher_line("udp:1.2.3.4:53", "out", Some("")),
+            "app/dispatcher: taking detour [out] for [udp:1.2.3.4:53]"
+        );
+        assert_eq!(
+            udp_dispatcher_line("udp:1.2.3.4:53", "out", Some("r9")),
+            "app/dispatcher: Hit route rule: [r9] so taking detour [out] for [udp:1.2.3.4:53]"
+        );
     }
 }
