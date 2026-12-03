@@ -159,6 +159,11 @@ impl<S> SsIo<S> {
         buf
     }
 
+    /// 取回底层流（首包解析失败时要 drain 剩余字节）。
+    pub fn into_inner(self) -> S {
+        self.inner
+    }
+
     fn open(&self, cipher: &[u8], counter: u64) -> io::Result<Vec<u8>> {
         let mut buf = cipher.to_vec();
         let nonce = Nonce::assume_unique_for_key(nonce_bytes(counter));
@@ -454,33 +459,57 @@ pub async fn write_header<W: AsyncWrite + Unpin>(w: &mut W, host: &str, port: u1
 }
 
 /// Read the target header back on the server side.
+///
+/// 官方 `proxy/shadowsocks/protocol.go:115-127`：地址解析失败统一包一层
+/// `failed to read address > <err>`——截断是 `unexpected EOF`，未知地址类型是
+/// `common/protocol: unknown address type: <n>`，非法域名是 `invalid domain name: <d>`。
 pub async fn read_header<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(String, u16)> {
     use tokio::io::AsyncReadExt as _;
+
+    async fn full<R: AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> io::Result<()> {
+        r.read_exact(buf).await.map(|_| ()).map_err(|e| {
+            let why = match e.kind() {
+                io::ErrorKind::UnexpectedEof => "unexpected EOF".to_string(),
+                _ => e.to_string(),
+            };
+            io::Error::new(io::ErrorKind::UnexpectedEof, format!("failed to read address > {why}"))
+        })
+    }
+
     let mut atyp = [0u8; 1];
-    r.read_exact(&mut atyp).await?;
+    full(r, &mut atyp).await?;
     let host = match atyp[0] {
         1 => {
             let mut b = [0u8; 4];
-            r.read_exact(&mut b).await?;
+            full(r, &mut b).await?;
             std::net::Ipv4Addr::from(b).to_string()
         }
         4 => {
             let mut b = [0u8; 16];
-            r.read_exact(&mut b).await?;
+            full(r, &mut b).await?;
             std::net::Ipv6Addr::from(b).to_string()
         }
         3 => {
             let mut l = [0u8; 1];
-            r.read_exact(&mut l).await?;
+            full(r, &mut l).await?;
             let mut b = vec![0u8; l[0] as usize];
-            r.read_exact(&mut b).await?;
-            String::from_utf8(b)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ss: bad host name"))?
+            full(r, &mut b).await?;
+            String::from_utf8(b).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "failed to read address > invalid domain name",
+                )
+            })?
         }
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "ss: bad atyp")),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("failed to read address > common/protocol: unknown address type: {other}"),
+            ))
+        }
     };
     let mut p = [0u8; 2];
-    r.read_exact(&mut p).await?;
+    full(r, &mut p).await?;
     Ok((host, u16::from_be_bytes(p)))
 }
 
@@ -577,3 +606,31 @@ mod batch409_tests {
         assert!(!user_matches(method, pw, &head[..40]));
     }
 }
+
+    /// 批次 410：`read_header` 的错误文本按官方 `failed to read address > <err>` 包装。
+    #[tokio::test]
+    async fn batch410_read_header_address_error_texts() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&[1u8, 0x7f]).await.unwrap();
+        drop(a);
+        let e = read_header(&mut b).await.unwrap_err();
+        assert_eq!(e.to_string(), "failed to read address > unexpected EOF");
+
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&[9u8, 0x7f, 0, 0, 1, 0, 0x50]).await.unwrap();
+        drop(a);
+        let e = read_header(&mut b).await.unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "failed to read address > common/protocol: unknown address type: 9"
+        );
+
+        // 正常：IPv4 + 端口
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&[1u8, 127, 0, 0, 1, 0x1f, 0x90]).await.unwrap();
+        let got = read_header(&mut b).await.unwrap();
+        assert_eq!(got, ("127.0.0.1".to_string(), 8080));
+        drop(a);
+    }
