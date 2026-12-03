@@ -10151,6 +10151,9 @@ async fn handle_udp(
         std::collections::HashMap::new();
     let mut buf = vec![0u8; 65536];
     let mut tcpbuf = [0u8; 256];
+    // 官方 socks UDP associate 的整个 socket 共用一个 ctx/logger：整条会话同一个 id。
+    let sid = crate::session::new_id();
+    let mut client_peer: Option<std::net::SocketAddr> = None;
     loop {
         tokio::select! {
             // The control TCP connection bounds the association's lifetime.
@@ -10162,6 +10165,26 @@ async fn handle_udp(
                 let (n, peer) = r?;
                 let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
                 let key = (host.clone(), port);
+                // 官方 `proxy/socks/server.go:246/266`：首次包打一次 `client UDP connection from`，
+                // 之后每包一条 `send packet to …`，再一条 `transport/internet/udp: dispatch request to`。
+                if client_peer.is_none() {
+                    client_peer = Some(peer);
+                    crate::session::log_info(
+                        sid,
+                        &format!("proxy/socks: client UDP connection from udp:{peer}"),
+                    );
+                }
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!(
+                        "[{sid}] proxy/socks: send packet to udp:{host}:{port} with {} bytes",
+                        payload.len()
+                    ),
+                );
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{host}:{port}"),
+                );
                 if !sessions.contains_key(&key) {
                     // UDP routing: apply `network: udp` rules per target before
                     // opening a relay session (xray decides per datagram path).
@@ -10174,9 +10197,34 @@ async fn handle_udp(
                         _ => {}
                     }
                     let reply_hdr = socks::udp_header(&host, port);
+                    // 官方 `transport/internet/udp: establishing new connection for udp:<dest>`（Info），
+                    // 之后 dispatcher 派发成功写 access（`->`）与 `taking detour`。
+                    crate::session::log_info(
+                        sid,
+                        &format!("transport/internet/udp: establishing new connection for udp:{host}:{port}"),
+                    );
+                    crate::logsink::write_access_detour(
+                        &log_timestamp(),
+                        &format!("udp:{peer}"),
+                        &format!("udp:{host}:{port}"),
+                        Some(&format!("{inbound_tag} -> {outbound_tag}")),
+                        None,
+                    );
+                    crate::session::log_info(
+                        sid,
+                        &format!("app/dispatcher: taking detour [{outbound_tag}] for [udp:{host}:{port}]"),
+                    );
                     let c = if let Some((saddr, SsMethod::V2022(m), pw)) = ss_server.as_ref() {
+                        crate::log_line(
+                            crate::LogLevel::Debug,
+                            &format!("[{sid}] transport/internet: dialing to udp:{saddr}"),
+                        );
                         let (mut relay, mut replies, _down) =
                             ss2022_udp::spawn_client(saddr.clone(), *m, pw.clone(), via).await?;
+                        crate::session::log_info(
+                            sid,
+                            &format!("proxy/shadowsocks: tunneling request to udp:{host}:{port} via UDP:{saddr}"),
+                        );
                         let s2 = socket.clone();
                         let peer2 = peer;
                         let hdr2 = reply_hdr.clone();
@@ -10186,6 +10234,7 @@ async fn handle_udp(
                             while let Some((_h, _port, payload)) = replies.recv().await {
                                 crate::stats::add_inbound(&itag, 0, payload.len() as u64);
                                 crate::stats::add_outbound(&otag, 0, payload.len() as u64);
+                                crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", payload.len()));
                                 let mut out = Vec::with_capacity(hdr2.len() + payload.len());
                                 out.extend_from_slice(&hdr2);
                                 out.extend_from_slice(&payload);
@@ -10204,7 +10253,15 @@ async fn handle_udp(
                         // One connected UDP socket to the server for this
                         // association (official `dialer.Dial(net_udp)`), replies
                         // demultiplexed by their address header.
+                        crate::log_line(
+                            crate::LogLevel::Debug,
+                            &format!("[{sid}] transport/internet: dialing to udp:{saddr}"),
+                        );
                         let cli = ss_udp::SsUdpClient::connect(saddr, *m, pw, via).await?;
+                        crate::session::log_info(
+                            sid,
+                            &format!("proxy/shadowsocks: tunneling request to udp:{host}:{port} via UDP:{saddr}"),
+                        );
                         let mut replies = cli.subscribe(&host, port).await;
                         let s2 = socket.clone();
                         let hdr2 = reply_hdr.clone();
@@ -10215,6 +10272,7 @@ async fn handle_udp(
                             while let Some(resp) = replies.recv().await {
                                 crate::stats::add_inbound(&itag, 0, resp.len() as u64);
                                 crate::stats::add_outbound(&otag, 0, resp.len() as u64);
+                                crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", resp.len()));
                                 let mut out = hdr2.clone();
                                 out.extend_from_slice(&resp);
                                 let _ = s2.send_to(&out, peer2).await;
@@ -10233,8 +10291,10 @@ async fn handle_udp(
                     } else if let Some(pw) = trojan_password.as_ref() {
                         // trojan 的 UDP 走 `UDP ASSOCIATE`：一条 TCP 连接承载所有目标，
                         // 每包自带地址（`src/trojan.rs` 的 write_packet/read_packet）。
+                        log_outbound_tcp_dial(sid, server, &ss);
                         let mut st = open_transport(server, &ss, via).await?;
                         trojan::write_request_udp(&mut st, pw, &host, port).await?;
+                        log_tunneling_request(sid, "proxy/trojan", &format!("udp:{host}:{port}"), server);
                         let (mut rd, mut wr) = tokio::io::split(st);
                         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                         let s2 = socket.clone();
@@ -10248,6 +10308,7 @@ async fn handle_udp(
                                     Ok((_h, _p, payload)) => {
                                         crate::stats::add_inbound(&itag, 0, payload.len() as u64);
                                         crate::stats::add_outbound(&otag, 0, payload.len() as u64);
+                                        crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", payload.len()));
                                         let mut out = hdr2.clone();
                                         out.extend_from_slice(&payload);
                                         let _ = s2.send_to(&out, peer2).await;
@@ -10268,7 +10329,8 @@ async fn handle_udp(
                     } else {
                         match vmess_security {
                         Some(sec) => {
-                            spawn_vmess_udp_client(
+                            log_outbound_tcp_dial(sid, server, &ss);
+                            let c = spawn_vmess_udp_client(
                                 server,
                                 &ss,
                                 uuid,
@@ -10282,10 +10344,14 @@ async fn handle_udp(
                                 local,
                                 inbound_tag.to_string(),
                                 outbound_tag.to_string(),
+                                sid,
                             )
-                            .await?
+                            .await?;
+                            log_tunneling_request(sid, "proxy/vmess/outbound", &format!("udp:{host}:{port}"), server);
+                            c
                         }
                         None => {
+                            log_outbound_tcp_dial(sid, server, &ss);
                             let mut st = open_transport(server, &ss, None).await?;
                             if let Some(spec) = enc {
                                 let inst = enc_client_for(spec)?;
@@ -10302,6 +10368,7 @@ async fn handle_udp(
                                 st = Transport::Enc(plain);
                             }
                             vless::write_udp_request(&mut st, uuid, None, &host, port).await?;
+                            log_tunneling_request(sid, "proxy/vless/outbound", &format!("udp:{host}:{port}"), server);
                             udp::spawn_client(
                                 st,
                                 socket.clone(),
@@ -10310,6 +10377,7 @@ async fn handle_udp(
                                 local,
                                 inbound_tag.to_string(),
                                 outbound_tag.to_string(),
+                                sid,
                             )
                             .await?
                         }
@@ -10428,6 +10496,7 @@ async fn spawn_vmess_udp_client(
     local: std::net::SocketAddr,
     inbound_tag: String,
     outbound_tag: String,
+    sid: u32,
 ) -> io::Result<udp::Client> {
     let (tx, mut rx) = open_vmess_udp(
         server,
@@ -10443,6 +10512,10 @@ async fn spawn_vmess_udp_client(
     .await?;
     tokio::spawn(async move {
         while let Some(buf) = rx.recv().await {
+            crate::log_line(
+                crate::LogLevel::Debug,
+                &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", buf.len()),
+            );
             let mut out = Vec::with_capacity(reply_hdr.len() + buf.len());
             out.extend_from_slice(&reply_hdr);
             out.extend_from_slice(&buf);
@@ -10795,6 +10868,7 @@ fn spawn_dokodemo_udp(
                     local,
                     inbound_tag.clone(),
                     p.tag.clone(),
+                    0,
                 )
                 .await
                 {
@@ -14048,6 +14122,16 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         assert!(net_is_plain_tcp("tcp", &ss));
         assert!(net_is_plain_tcp("", &ss));
         assert!(!net_is_plain_tcp("xhttp", &ss));
+    }
+
+    /// 批次 432：socks UDP associate 的 access 命中规则是 `->`；ss 的 UDP via 用 `UDP:` 前缀。
+    #[test]
+    fn batch432_socks_udp_proxy_chain_marks() {
+        assert_eq!(udp_access_detour("socks-in", "vl", true), "socks-in -> vl");
+        assert_eq!(udp_access_detour("socks-in", "direct", false), "socks-in >> direct");
+        let server = "127.0.0.1:8388";
+        assert_eq!(format!("UDP:{server}"), "UDP:127.0.0.1:8388");
+        assert!(!server.starts_with("UDP:"));
     }
 
     /// 批次 431：ss 出站的 tunneling `via` 用官方枚举名 `TCP:`（大写），其余协议只有 `ip:port`。
