@@ -300,6 +300,10 @@ pub struct RoutingRule {
     pub outbound_tag: Option<String>,
     #[serde(default, rename = "balancerTag", deserialize_with = "de_lenient_string")]
     pub balancer_tag: Option<String>,
+    /// 官方 `RawFieldRule.RuleTag`：命中该规则时 dispatcher 打
+    /// `Hit route rule: [<ruleTag>] so taking detour [...]`（批次 440）。
+    #[serde(default, rename = "ruleTag", deserialize_with = "de_lenient_string")]
+    pub rule_tag: Option<String>,
     /// 官方 `RawFieldRule.Attrs`：`map[string]string`（值允许 null，视为空串；
     /// 非字符串值由 `rules_build_error` 在解码前按 `invalid field rule` 报）。
     #[serde(default, deserialize_with = "de_attrs")]

@@ -163,6 +163,8 @@ struct Rule {
     /// 官方对非法正则直接 panic；rxray 的惯例是不 panic，这类条件被丢弃（见 KNOWN-DIFF）。
     attrs: Vec<(String, regex::Regex)>,
     outbound: String,
+    /// 官方 `Rule.RuleTag`：非空时命中后 dispatcher 打 `Hit route rule: [...]`（批次 440）。
+    rule_tag: String,
 }
 
 /// 一次路由决策可用的连接元信息（官方 `routing.Context` 的 `GetSourceIPs`/`GetUser`/`GetProtocol`）。
@@ -249,6 +251,7 @@ impl Router {
                     (None, None) => return None,
                 };
                 Some(Rule {
+                    rule_tag: r.rule_tag.clone().unwrap_or_default(),
                     domains: {
                         // 官方：`domains` 非空时覆盖 `domain`。
                         let list = if r.domains.is_empty() { &r.domain } else { &r.domains };
@@ -335,7 +338,7 @@ impl Router {
         network: &str,
         inbound_tag: &str,
         meta: &RouteMeta,
-    ) -> (Action, bool) {
+    ) -> (Action, bool, Option<String>) {
         // Xray lowercases the input once (`ApplyDomain(strings.ToLower(domain))`);
         // regexp patterns themselves stay untouched.
         let host_lower = host.to_ascii_lowercase();
@@ -417,17 +420,18 @@ impl Router {
                     .unwrap_or(false)
             };
             if domain_ok && ip_ok {
-                return (match rule.outbound.as_str() {
+                let action = match rule.outbound.as_str() {
                     "block" => Action::Block,
                     "direct" => Action::Direct,
                     tag if tag.starts_with("@balancer:") => {
                         Action::Balancer(tag["@balancer:".len()..].to_string())
                     }
                     tag => Action::Proxy(tag.to_string()),
-                }, true);
+                };
+                return (action, true, Some(rule.rule_tag.clone()));
             }
         }
-        (Action::Proxy(self.default.clone()), false)
+        (Action::Proxy(self.default.clone()), false, None)
     }
 
     /// Candidate outbound tags for a balancer, in selector order.
@@ -546,6 +550,31 @@ fn parse_ports(s: &str) -> Vec<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 批次 440：`ruleTag` 解析与 `route_with_rule` 的第三个返回值。
+    #[test]
+    fn batch440_rule_tag_is_reported() {
+        let cfg: Config = serde_json::from_str(r#"{
+            "outbounds": [{"protocol":"freedom","tag":"out"},{"protocol":"freedom","tag":"alt"}],
+            "routing": {"rules":[
+                {"inboundTag":["in"],"outboundTag":"alt","ruleTag":"r2"},
+                {"domain":["plain.example"],"outboundTag":"out"}
+            ]}
+        }"#).unwrap();
+        let r = Router::from_config(&cfg).unwrap();
+        assert_eq!(
+            r.route_with_rule("x.test", 443, "tcp", "in", &RouteMeta::default()),
+            (Action::Proxy("alt".into()), true, Some("r2".into()))
+        );
+        assert_eq!(
+            r.route_with_rule("plain.example", 443, "tcp", "other", &RouteMeta::default()),
+            (Action::Proxy("out".into()), true, Some(String::new()))
+        );
+        assert_eq!(
+            r.route_with_rule("miss.example", 443, "tcp", "other", &RouteMeta::default()),
+            (Action::Proxy("out".into()), false, None)
+        );
+    }
 
     #[test]
     fn port_only_and_balancer_rules() {
@@ -797,6 +826,7 @@ mod tests {
                 protocols: vec![],
                 attrs: vec![],
                 outbound: "block".into(),
+                rule_tag: String::new(),
             }],
             default: "direct".into(),
             balancers: vec![],

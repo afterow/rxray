@@ -7436,12 +7436,29 @@ async fn dispatch_stream_resolved<C>(
     // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）、
     // `transport/internet: dialing to tcp:<dest>`（Debug）。都在 access 行之前。
     if let Some(sid) = access_sid {
-        let default_tag = ctx.first_outbound.as_deref().unwrap_or(ctx.default_tag.as_str());
         let dest = format!("tcp:{}:{}", req.host, req.port);
-        // 官方 `default route` 与实际出站类型无关：只看有没有命中路由规则（默认出站 = 未命中）。
+        // 官方 `default route` 与实际出站类型无关：只看 `PickRoute` 有没有命中规则（批次 440）。
         let out_tag = access_out_tag(&target).unwrap_or_default();
-        if out_tag.is_empty() || out_tag == default_tag {
-            crate::session::log_info(sid, &format!("app/dispatcher: default route for {dest}"));
+        let probe_meta = crate::route::RouteMeta {
+            source: conn_ips.1,
+            local_ip: conn_ips.0,
+            ..Default::default()
+        };
+        match ctx.route_hit_rule(&req.host, req.port, "tcp", &inbound_tag, &probe_meta) {
+            None => crate::session::log_info(
+                sid,
+                &format!("app/dispatcher: default route for {dest}"),
+            ),
+            Some(rule_tag) if rule_tag.is_empty() => crate::session::log_info(
+                sid,
+                &format!("app/dispatcher: taking detour [{out_tag}] for [{dest}]"),
+            ),
+            Some(rule_tag) => crate::session::log_info(
+                sid,
+                &format!(
+                    "app/dispatcher: Hit route rule: [{rule_tag}] so taking detour [{out_tag}] for [{dest}]"
+                ),
+            ),
         }
         if matches!(target, Target::Direct | Target::DirectTag(_)) {
             for (level, line) in direct_dial_lines(sid, &dest, true) {
@@ -11383,6 +11400,22 @@ impl Ctx {
         }
     }
 
+    /// 命中规则时返回 `Some(ruleTag)`（无 tag 为空串）；未命中返回 `None`。
+    /// 官方 dispatcher 靠它区分 `default route` 与 `taking detour` / `Hit route rule`（批次 440）。
+    pub(crate) fn route_hit_rule(
+        &self,
+        host: &str,
+        port: u16,
+        network: &str,
+        inbound_tag: &str,
+        meta: &crate::route::RouteMeta,
+    ) -> Option<String> {
+        match self.router.as_ref() {
+            Some(r) => r.route_with_rule(host, port, network, inbound_tag, meta).2,
+            None => None,
+        }
+    }
+
     fn resolve_inner<'a>(
         &'a self,
         req: &'a mut socks::Request,
@@ -11710,11 +11743,26 @@ impl Ctx {
             // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）→
             // `transport/internet: dialing to tcp:<dest>`（Debug）。
             if req.cmd != 3 {
-                let default_tag = ctx.first_outbound.as_deref().unwrap_or(ctx.default_tag.as_str());
                 let dest = format!("tcp:{}:{}", req.host, req.port);
                 let out_tag = access_out_tag(&target).unwrap_or_default();
-                if out_tag.is_empty() || out_tag == default_tag {
-                    crate::session::log_info(conn_sid, &format!("app/dispatcher: default route for {dest}"));
+                // 官方 `app/dispatcher/default.go:455-475`：只有 `PickRoute` 没命中才打
+                // `default route`；命中时按规则有无 `ruleTag` 分别打 `Hit route rule` /
+                // `taking detour`（批次 440）。
+                match ctx.route_hit_rule(&req.host, req.port, network, &inbound_tag, &meta) {
+                    None => crate::session::log_info(
+                        conn_sid,
+                        &format!("app/dispatcher: default route for {dest}"),
+                    ),
+                    Some(rule_tag) if rule_tag.is_empty() => crate::session::log_info(
+                        conn_sid,
+                        &format!("app/dispatcher: taking detour [{out_tag}] for [{dest}]"),
+                    ),
+                    Some(rule_tag) => crate::session::log_info(
+                        conn_sid,
+                        &format!(
+                            "app/dispatcher: Hit route rule: [{rule_tag}] so taking detour [{out_tag}] for [{dest}]"
+                        ),
+                    ),
                 }
                 if matches!(target, Target::Direct | Target::DirectTag(_)) {
                     for (level, line) in direct_dial_lines(conn_sid, &dest, true) {
@@ -11737,12 +11785,17 @@ impl Ctx {
                     } else {
                         crate::logsink::fmt_addr(src.ip(), src.port())
                     };
-                    crate::logsink::write_access(
+                    // 官方 `isPickRoute == 2`（命中规则）时 Detour 用 `in -> out`，否则 `in >> out`。
+                    let hit = ctx
+                        .route_hit_rule(&req.host, req.port, network, &inbound_tag, &meta)
+                        .is_some();
+                    let detour = udp_access_detour(&inbound_tag, tag, hit);
+                    crate::logsink::write_access_detour(
                         &log_timestamp(),
                         &from,
                         &to,
-                        &inbound_tag,
-                        tag,
+                        Some(&detour),
+                        None,
                     );
                 }
             }
