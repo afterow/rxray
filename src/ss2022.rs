@@ -456,11 +456,12 @@ impl<S> Ss2022Io<S> {
             ecb_block(self.method, &key, &mut block, false)?;
             let hit = self.users.iter().enumerate().find(|(_, u)| psk_hash(u) == block);
             self.chosen_user = hit.as_ref().map(|(i, _)| *i);
+            // 官方 `inbound_multi.go` 查不到 pskHash 时返回 `ErrInvalidRequest`
+            // （`shadowsocks_2022.go`: `errors.New("invalid request")`），由
+            // `app/proxyman/inbound` 打成 `connection ends > proxy/shadowsocks_2022: invalid request`。
             let user = hit
                 .map(|(_, u)| u)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::PermissionDenied, "ss2022: unknown EIH identity")
-                })?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid request"))?
                 .clone();
             self.psk = user.clone();
             user
@@ -865,6 +866,25 @@ mod tests {
 
         // chacha methods are rejected for multi-user (official restriction).
         assert!(ecb_block(Method::ChaCha20Poly1305, &key, &mut block, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn batch420_unknown_eih_identity_is_invalid_request() {
+        use base64::Engine as _;
+        let method = Method::Aes256Gcm;
+        let master = base64::engine::general_purpose::STANDARD.encode(vec![0x11u8; 32]);
+        let user = base64::engine::general_purpose::STANDARD.encode(vec![0x22u8; 32]);
+        // 客户端发 salt + 16 字节 EIH 块（随机内容，解出的 hash 不在 users 表里）。
+        let mut wire = vec![0x33u8; 32];
+        wire.extend_from_slice(&[0x44u8; 16]);
+        let (mut a, b) = tokio::io::duplex(128);
+        use tokio::io::AsyncWriteExt as _;
+        a.write_all(&wire).await.unwrap();
+        let mut io = server_multi(b, method, &master, &[user]).expect("server_multi");
+        let err = io.read_request_header().await.unwrap_err();
+        // 官方 `ErrInvalidRequest` = `invalid request`（由 inbound 收尾行原样带出）。
+        assert_eq!(err.to_string(), "invalid request");
+        assert!(io.chosen_user.is_none());
     }
 
     #[test]
