@@ -5908,7 +5908,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 tasks.push(tokio::spawn(async move {
                     loop {
                         match maskfilter::accept_checked(&l, mask.as_ref()).await {
-                            Ok((c, ss_peer)) => {
+                            Ok((mut c, ss_peer)) => {
                                 c.set_nodelay(true).ok();
                                 let ss_local = c.local_addr().ok();
                                 let ss_local_ip = ss_local.map(|a| a.ip());
@@ -5920,7 +5920,60 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 let client_users = client_users.clone();
                                 let ss_email = ss_email.clone();
                                 tokio::spawn(async move {
-                                    let mut io: SsStream<TcpStream> = match method {
+                                    // 官方 `proxy/shadowsocks/protocol.go:59`：`ReadTCPSession` 先读满 50 字节，
+                                    // 读不满 → `failed to read 50 bytes > <err>`；user 匹配不上 →
+                                    // `failed to match an user > proxy/shadowsocks: Not Found`；
+                                    // 两种都先 drain 掉剩余字节（`drain.WithError`），再打 connection ends 与 rejected 行。
+                                    let mut prefix: Vec<u8> = Vec::new();
+                                    if let SsMethod::Legacy(m) = &method {
+                                        let mut head = [0u8; 50];
+                                        let mut got = 0usize;
+                                        let mut why: Option<String> = None;
+                                        while got < head.len() {
+                                            match c.read(&mut head[got..]).await {
+                                                Ok(0) => {
+                                                    why = Some(if got == 0 { "EOF" } else { "unexpected EOF" }.to_string());
+                                                    break;
+                                                }
+                                                Ok(n) => got += n,
+                                                Err(e) => {
+                                                    why = Some(e.to_string());
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        let inner = match why {
+                                            Some(e) => Some(format!("proxy/shadowsocks: failed to read 50 bytes > {e}")),
+                                            None if !shadowsocks::user_matches(*m, &password, &head) => Some(
+                                                "proxy/shadowsocks: failed to match an user > proxy/shadowsocks: Not Found"
+                                                    .to_string(),
+                                            ),
+                                            None => None,
+                                        };
+                                        if let Some(inner) = inner {
+                                            let mut d = crate::drain::Drainer::new(got);
+                                            let res = d.drain(&mut c).await;
+                                            let msg = crate::drain::with_error(res, &inner);
+                                            let peer_str = ss_peer.to_string();
+                                            crate::logsink::write_access_status(
+                                                &crate::log_timestamp(),
+                                                &peer_str,
+                                                "rejected",
+                                                "",
+                                                None,
+                                                Some(&msg),
+                                                None,
+                                            );
+                                            log_inbound_connection_end(
+                                                Some("proxy/shadowsocks"),
+                                                &format!("failed to create request from: {peer_str} > {msg}"),
+                                            );
+                                            return;
+                                        }
+                                        prefix = head.to_vec();
+                                    }
+                                    let c = crate::trojan_server::Prefixed { prefix, pos: 0, inner: c };
+                                    let mut io: SsStream<crate::trojan_server::Prefixed<TcpStream>> = match method {
                                         SsMethod::Legacy(m) => {
                                             SsStream::Legacy(shadowsocks::server(c, m, &password).await)
                                         }

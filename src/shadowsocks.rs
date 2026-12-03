@@ -220,6 +220,20 @@ pub fn open_udp(method: Method, password: &str, packet: &[u8]) -> Option<Vec<u8>
 pub type ServerIo<S> = SsIo<S>;
 
 /// Server side: same type, the incoming salt is read lazily on first read.
+/// 官方 `proxy/shadowsocks/protocol.go` 的 `Validator.Get` 单用户版本：
+/// 前 `key_len` 字节是 salt，随后 `2+16` 字节是带 tag 的长度帧；能解开即该用户存在，
+/// 解不开对应官方的 `ErrNotFound`（`failed to match an user > proxy/shadowsocks: Not Found`）。
+pub fn user_matches(method: Method, password: &str, head: &[u8]) -> bool {
+    let klen = method.key_len();
+    if head.len() < klen + 2 + 16 {
+        return false;
+    }
+    let key = method.sinkey(password, &head[..klen]);
+    let mut buf = head[klen..klen + 2 + 16].to_vec();
+    key.open_in_place(Nonce::assume_unique_for_key([0u8; 12]), Aad::empty(), &mut buf)
+        .is_ok()
+}
+
 pub async fn server<S: AsyncRead + AsyncWrite + Unpin>(
     inner: S,
     method: Method,
@@ -531,5 +545,35 @@ mod tests {
         reader.await.expect("join");
         assert_eq!(got.len(), 5000);
         assert_eq!(got, vec![7u8; 5000]);
+    }
+}
+
+#[cfg(test)]
+mod batch409_tests {
+    use super::*;
+
+    /// 官方 `Validator.Get` 单用户版：正确密码能解开长度帧、错误密码解不开
+    /// （对应 `failed to match an user > proxy/shadowsocks: Not Found`）。
+    #[test]
+    fn batch409_user_matches_accepts_only_right_password() {
+        let method = Method::Aes256Gcm;
+        let pw = "test-pass";
+        let mut head = vec![0u8; 50];
+        for (i, b) in head.iter_mut().enumerate().take(method.key_len()) {
+            *b = i as u8 + 1; // salt
+        }
+        // 用正确密钥按官方帧格式封一个 2 字节长度帧（nonce 全零、无 AAD）。
+        let key = method.sinkey(pw, &head[..method.key_len()]);
+        let mut frame = vec![0u8, 7]; // 长度 7
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key([0u8; 12]),
+            Aad::empty(),
+            &mut frame,
+        )
+        .unwrap();
+        head[method.key_len()..method.key_len() + 2 + 16].copy_from_slice(&frame);
+        assert!(user_matches(method, pw, &head));
+        assert!(!user_matches(method, "wrong-pass", &head));
+        assert!(!user_matches(method, pw, &head[..40]));
     }
 }
