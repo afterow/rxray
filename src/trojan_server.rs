@@ -18,6 +18,11 @@ pub struct TrojanUser {
     pub level: u32,
 }
 
+/// 官方 `proxy/trojan/server.go::handleConnection` 正常收尾的文案（`task.Run` 返回
+/// `context canceled`，入站层再包一层 `connection ends`，批次 424 实测逐字如此）。
+pub(crate) const TROJAN_CONN_END: &str =
+    "app/proxyman/inbound: connection ends > proxy/trojan: connection ends > context canceled";
+
 /// 官方 `proxy/trojan/server.go::fallback` 的 info 行为与错误链（批次 387）：
 /// `fallback starts > <cause>`、`realName/realAlpn/realPath`，选择失败报
 /// `failed to find the default "name"/"alpn"/"path" config`，拨号失败报
@@ -267,6 +272,10 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             email: if email.is_empty() { None } else { Some(email.clone()) },
             sid,
         });
+        // 官方 `proxy/trojan/server.go::handleConnection`：`task.Run` 返回 `context canceled`
+        // 时入站层打 `connection ends > proxy/trojan: connection ends > context canceled`
+        // （客户端先断开、responseDone 被取消的常规路径）；出站失败时由出站层自己报，不重复。
+        let failures_before = crate::outbound_failure_count();
         crate::dispatch_stream(
             ctx,
             crate::stats::meter(stream, email.clone(), level),
@@ -278,6 +287,9 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             access,
         )
         .await;
+        if crate::outbound_failure_count() == failures_before {
+            crate::session::log_info(sid, TROJAN_CONN_END);
+        }
         return Ok(());
     }
     if let Ok(ip) = target.parse::<std::net::IpAddr>() {
@@ -708,6 +720,14 @@ mod route_tests {
         assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39194, "in"), UdpVerdict::Drop(_)));
         // selector 里第一个可用成员是 freedom → 直连
         assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39195, "in"), UdpVerdict::Direct));
+    }
+
+    #[test]
+    fn batch424_trojan_conn_end_text() {
+        assert_eq!(
+            TROJAN_CONN_END,
+            "app/proxyman/inbound: connection ends > proxy/trojan: connection ends > context canceled"
+        );
     }
 
     /// 批次 379：`read_full_go` 按 Go `io.ReadFull` 区分 EOF 与 unexpected EOF。
