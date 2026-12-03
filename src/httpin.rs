@@ -116,7 +116,7 @@ impl Handler {
                     return Ok(None);
                 }
             };
-            let req = socks::Request { host, port, cmd: 1 };
+            let req = socks::Request { host, port, cmd: 1, socks4: false };
             // 官方 `AccessMessage.To = request.URL`：CONNECT 是 authority form
             // （`//host:port`），plain-http 是客户端发来的绝对 URI。
             let access_to = if matches!(parsed.2, Mode::Tunnel) {

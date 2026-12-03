@@ -4692,7 +4692,7 @@ async fn handle_udp_direct(
                             }
                         }
                     }
-                    let mut probe = socks::Request { host: route_host, port, cmd: 3 };
+                    let mut probe = socks::Request { host: route_host, port, cmd: 3, socks4: false };
                     let udp_target = ctx.resolve_meta(&mut probe, inbound_tag, "udp", &udp_meta).await;
                     if let Some(in_tag) = access {
                         // 官方 `isPickRoute`：命中规则 `->`、默认出站 `>>`。
@@ -5637,6 +5637,13 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 }),
                                                 None,
                                             );
+                                            // 官方这些握手失败还会写 `connection ends > proxy/socks: failed to read request > …`。
+                                            if socks::handshake_writes_ends(&msg) {
+                                                crate::log_inbound_connection_end(
+                                                    Some("proxy/socks"),
+                                                    &format!("failed to read request > proxy/socks: {msg}"),
+                                                );
+                                            }
                                         }
                                         Err(e)
                                     }
@@ -5647,7 +5654,10 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         match accepted {
                             Ok((c, r)) => {
                                 // socks 入站同样创建 AccessMessage（官方 `server.go:147`）。
-                                ctx.spawn_dispatch(c, r, tag.clone(), Reply::Socks { bnd }, Vec::new(), Vec::new(), true, true, None)
+                                // SOCKS4 的成功应答已经在 `handshake_ex` 里按 v4 格式写过，
+                                // 这里必须静默（否则客户端会先读到一条多余的 socks5 应答）。
+                                let reply = if r.socks4 { Reply::Silent } else { Reply::Socks { bnd } };
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, Vec::new(), Vec::new(), true, true, None, false)
                             }
                             Err(e) => {
                                 if e.kind() != io::ErrorKind::PermissionDenied {
@@ -5700,7 +5710,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     if first[0] == 0x05 || first[0] == 0x04 {
                                         let peer = s.peer_addr().ok();
                                         match socks::handshake_ex(s, &accounts, udp_ok).await {
-                                            Ok((c, r)) => ctx.spawn_dispatch(c, r, tag, Reply::Socks { bnd }, Vec::new(), Vec::new(), true, true, None),
+                                            // mixed 的 socks 部分：From 是 `conn.RemoteAddr()`（无 `tcp:` 前缀），
+                                            // SOCKS4 的应答同 socks 入站一样已在握手层写过。
+                                            Ok((c, r)) => {
+                                                let reply = if r.socks4 { Reply::Silent } else { Reply::Socks { bnd } };
+                                                ctx.spawn_dispatch(c, r, tag, reply, Vec::new(), Vec::new(), true, false, None, true)
+                                            }
                                             Err(e) => {
                                                 let msg = e.to_string();
                                                 if let Some(p) = peer
@@ -5719,6 +5734,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                         }),
                                                         None,
                                                     );
+                                                    if socks::handshake_writes_ends(&msg) {
+                                                        crate::log_inbound_connection_end(
+                                                            Some("proxy/socks"),
+                                                            &format!("failed to read request > proxy/socks: {msg}"),
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -5727,7 +5748,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
-                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, false, Some(url));
+                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, false, Some(url), false);
                                     }
                                 });
                             }
@@ -5758,7 +5779,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     httpin::Mode::Tunnel => Reply::Http200,
                                     httpin::Mode::Forward => Reply::Silent,
                                 };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url));
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false);
                             }
                             Err(e) => eprintln!("rxray: http accept error: {e}"),
                         }
@@ -5821,8 +5842,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         loop {
                             match maskfilter::accept_checked(&l, mask.as_ref()).await {
                                 Ok((c, _)) => {
-                                    let req = socks::Request { host: addr.clone(), port, cmd: 1 };
-                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None);
+                                    let req = socks::Request { host: addr.clone(), port, cmd: 1, socks4: false };
+                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None, false);
                                 }
                                 Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),
                             }
@@ -6042,7 +6063,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             let end = dispatch_stream(
                                                 ctx,
                                                 crate::stats::meter(io, email.clone(), level),
-                                                socks::Request { host, port, cmd: 1 },
+                                                socks::Request { host, port, cmd: 1, socks4: false },
                                                 tag,
                                                 (ss_local_ip, Some(ss_peer.ip())),
                                                 ss_local_port,
@@ -6301,7 +6322,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     dispatch_stream(
                                         ctx,
                                         s,
-                                        socks::Request { host, port, cmd: 1 },
+                                        socks::Request { host, port, cmd: 1, socks4: false },
                                         tag,
                                         // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
                                        // `origin` 在这种入站上退化为不绑源地址。
@@ -6334,7 +6355,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     let ctx = ctx_udp.clone();
                     let tag = tag_udp.clone();
                     Box::pin(async move {
-                        let mut req = socks::Request { host, port, cmd: 3 };
+                        let mut req = socks::Request { host, port, cmd: 3, socks4: false };
                         match ctx.resolve(&mut req, &tag, "udp").await {
                             Target::Block => hysteria_proxy::UdpVerdict::Deny,
                             Target::BlockDelay(d) => hysteria_proxy::UdpVerdict::DenyDelay(d),
@@ -6359,7 +6380,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         let tag = tag_fwd.clone();
                         let cache = out_udp.clone();
                         Box::pin(async move {
-                            let mut req = socks::Request { host: host.clone(), port, cmd: 3 };
+                            let mut req = socks::Request { host: host.clone(), port, cmd: 3, socks4: false };
                             let Target::Proxy(p) = ctx.resolve(&mut req, &tag, "udp").await else {
                                 return None;
                             };
@@ -9916,7 +9937,7 @@ async fn handle_udp(
                 if !sessions.contains_key(&key) {
                     // UDP routing: apply `network: udp` rules per target before
                     // opening a relay session (xray decides per datagram path).
-                    let mut probe = socks::Request { host: host.clone(), port, cmd: 3 };
+                    let mut probe = socks::Request { host: host.clone(), port, cmd: 3, socks4: false };
                     match ctx.resolve(&mut probe, inbound_tag, "udp").await {
                         Target::Block | Target::BlockDelay(_) => {
                             eprintln!("rxray: route block udp {host}:{port}");
@@ -10393,7 +10414,7 @@ fn spawn_dokodemo_udp(
             if !sessions.contains_key(&peer) {
                 // 官方 dokodemo-door 的 UDP 也走 routing：命中 direct/freedom 就自己发包，
                 // 命中代理出站才交给 vless 的 XUDP 隧道。
-                let mut req = socks::Request { host: dest.0.clone(), port: dest.1, cmd: 3 };
+                let mut req = socks::Request { host: dest.0.clone(), port: dest.1, cmd: 3, socks4: false };
                 let target = ctx.resolve(&mut req, &inbound_tag, "udp").await;
                 if matches!(target, Target::Block | Target::BlockDelay(_)) {
                     continue;
@@ -10920,6 +10941,9 @@ impl Ctx {
         access_from_tcp: bool,
         // http/mixed 的 HTTP 部分：官方 `AccessMessage.To = request.URL`。
         access_http: Option<String>,
+        // mixed 的 socks 部分：官方 To 来自 `request.URL`（CONNECT 的 authority），
+        // 文本是 `//host:port` 而不是 socks 入站的 `tcp:host:port`。
+        access_to_url: bool,
     ) {
         // `sendThrough: origin|srcip` 用的是这条入站连接的两端地址。
         let local = client.local_addr().ok();
@@ -11023,7 +11047,11 @@ impl Ctx {
             }
             let reply = Reply::Silent;
             // 官方 `AccessMessage.To` 用嗅探/路由之前的原始 destination。
-            let orig_to = format!("{network}:{}:{}", req.host, req.port);
+            let orig_to = if access_to_url {
+                format!("//{}:{}", req.host, req.port)
+            } else {
+                format!("{network}:{}:{}", req.host, req.port)
+            };
             let target = ctx.resolve_meta(&mut req, &inbound_tag, network, &meta).await;
             if access_dokodemo || access_http.is_some() {
                 let out_tag = access_out_tag(&target);
@@ -11417,7 +11445,7 @@ async fn dial_via_dialer_hop(
     tcp.set_nodelay(true).ok();
     match hop.kind {
         crate::sockopt::DialerHopKind::Socks => {
-            let req = socks::Request { host: host.to_string(), port, cmd: 1 };
+            let req = socks::Request { host: host.to_string(), port, cmd: 1, socks4: false };
             socks_out_handshake(&mut tcp, &req, hop.user.as_deref(), hop.pass.as_deref()).await?;
         }
         crate::sockopt::DialerHopKind::Http => {

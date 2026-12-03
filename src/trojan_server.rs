@@ -270,7 +270,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         crate::dispatch_stream(
             ctx,
             crate::stats::meter(stream, email.clone(), level),
-            crate::socks::Request { host: target.clone(), port: u16::from_be_bytes(port), cmd: 1 },
+            crate::socks::Request { host: target.clone(), port: u16::from_be_bytes(port), cmd: 1, socks4: false },
             tag,
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),
             local.map(|a| a.port()).unwrap_or(0),

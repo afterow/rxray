@@ -792,7 +792,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         crate::dispatch_stream(
             ctx,
             crate::stats::meter(stream, req.email.clone(), req.level),
-            crate::socks::Request { host: req.target.clone(), port: req.port, cmd: 1 },
+            crate::socks::Request { host: req.target.clone(), port: req.port, cmd: 1, socks4: false },
             tag,
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),
             local.map(|a| a.port()).unwrap_or(0),
