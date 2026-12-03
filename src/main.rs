@@ -611,9 +611,9 @@ fn network_has_stream(net: Option<&str>) -> bool {
     if parts.iter().any(|n| *n == "tcp" || *n == "raw") {
         return true;
     }
-    !parts
-        .iter()
-        .all(|n| matches!(*n, "udp" | "hysteria" | "kcp" | "mkcp" | "quic"))
+    // 官方只在纯 UDP 传输（dokodemo 的 udp、hysteria）上不建 stream worker；
+    // kcp / grpc / xhttp 都把它包成 net.Conn，照样有 stream worker。
+    !parts.iter().all(|n| matches!(*n, "udp" | "hysteria"))
 }
 
 /// 官方 `transport/internet/tcp` 绑定成功后的一行（Info）。
@@ -624,6 +624,25 @@ pub(crate) fn log_tcp_listening(listen: &str) {
 /// 官方 `transport/internet/udp` 绑定成功后的一行（Info）。
 pub(crate) fn log_udp_listening(listen: &str) {
     log_line(LogLevel::Info, &format!("transport/internet/udp: listening UDP on {listen}"));
+}
+
+/// 各传输层绑定 TCP 后的官方 listen 行；`grpc` 复用共享 listener，官方不打任何行。
+pub(crate) fn transport_listening_line(net: Option<&str>, listen: &str) -> Option<String> {
+    let net = net.unwrap_or("tcp").trim();
+    let line = match net {
+        "ws" | "websocket" => format!("transport/internet/websocket: listening tcp(for WS) on {listen}"),
+        "httpupgrade" => format!("transport/internet/httpupgrade: listening tcp(for HttpUpgrade) on {listen}"),
+        "xhttp" | "splithttp" => format!("transport/internet/splithttp: listening tcp for XHTTP on {listen}"),
+        "grpc" | "gun" => return None,
+        _ => format!("transport/internet/tcp: listening tcp on {listen}"),
+    };
+    Some(line)
+}
+
+pub(crate) fn log_transport_listening(net: Option<&str>, listen: &str) {
+    if let Some(line) = transport_listening_line(net, listen) {
+        log_line(LogLevel::Info, &line);
+    }
 }
 
 /// 官方收到 SIGTERM/SIGINT 时先打 `app/log: Logger closing` 再退出（Debug）。
@@ -6976,7 +6995,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sy
     let listener = TcpListener::bind(&listen)
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
-    log_tcp_listening(&listen);
+    log_transport_listening(ss.network.as_deref(), &listen);
     let accept_proxy = inbound
         .stream_settings
         .as_ref()
@@ -8118,7 +8137,11 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
         let addr: std::net::SocketAddr = listen
             .parse()
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
-        log_udp_listening(&listen);
+        // 官方 xhttp/3 只有 splithttp 这一行（QUIC 的 `listening UDP` 不打）。
+        log_line(
+            LogLevel::Info,
+            &format!("transport/internet/splithttp: listening QUIC for XHTTP/3 on {listen}"),
+        );
         let h3_obfs = http_obfs_enabled(&ss);
         let users = Arc::new(users);
         if let Some(hub) = xhttp_hub.clone() {
@@ -8260,6 +8283,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             .parse()
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
         log_udp_listening(&listen);
+        log_line(LogLevel::Info, &format!("transport/internet/kcp: listening on {listen}"));
         let http_obfs = http_obfs_enabled(&ss);
         let users = Arc::new(users);
         return kcp::serve(addr, kcp_cfg_from(ss.kcp_settings.as_ref()), move |stream, peer| {
@@ -8284,7 +8308,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         ProxyKind::Vless => "vless",
         ProxyKind::Vmess => "vmess",
     };
-    log_tcp_listening(&listen);
+    log_transport_listening(ss.network.as_deref(), &listen);
     let local = listener.local_addr().ok();
     let accept_proxy = inbound
         .stream_settings
@@ -14273,6 +14297,33 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         assert!(!master.starts_with("TCP:"));
     }
 
+    /// 批次 435：各传输层的 listen 行文案（grpc 复用共享 listener，官方不打）。
+    #[test]
+    fn batch435_transport_listening_lines() {
+        assert_eq!(
+            transport_listening_line(None, "127.0.0.1:1").unwrap(),
+            "transport/internet/tcp: listening tcp on 127.0.0.1:1"
+        );
+        assert_eq!(
+            transport_listening_line(Some("ws"), "127.0.0.1:2").unwrap(),
+            "transport/internet/websocket: listening tcp(for WS) on 127.0.0.1:2"
+        );
+        assert_eq!(
+            transport_listening_line(Some("httpupgrade"), "127.0.0.1:3").unwrap(),
+            "transport/internet/httpupgrade: listening tcp(for HttpUpgrade) on 127.0.0.1:3"
+        );
+        assert_eq!(
+            transport_listening_line(Some("xhttp"), "127.0.0.1:4").unwrap(),
+            "transport/internet/splithttp: listening tcp for XHTTP on 127.0.0.1:4"
+        );
+        assert_eq!(
+            transport_listening_line(Some("splithttp"), "127.0.0.1:4").unwrap(),
+            "transport/internet/splithttp: listening tcp for XHTTP on 127.0.0.1:4"
+        );
+        assert!(transport_listening_line(Some("grpc"), "127.0.0.1:5").is_none());
+        assert!(transport_listening_line(Some("gun"), "127.0.0.1:5").is_none());
+    }
+
     /// 批次 434：只有 TCP 方向的入站才打 `creating stream worker`。
     #[test]
     fn batch434_stream_worker_only_for_tcp_inbounds() {
@@ -14282,8 +14333,8 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         assert!(network_has_stream(Some("xhttp")));
         assert!(!network_has_stream(Some("udp")));
         assert!(!network_has_stream(Some("hysteria")));
-        assert!(!network_has_stream(Some("kcp")));
-        assert!(!network_has_stream(Some("quic")));
+        assert!(network_has_stream(Some("kcp")));
+        assert!(network_has_stream(Some("grpc")));
     }
 
     /// 批次 433：dokodemo UDP 命中路由时 access 用 `->`，默认出站才是 `>>`。
