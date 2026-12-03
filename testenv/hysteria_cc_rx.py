@@ -50,7 +50,8 @@ def write_cfg(obj):
 
 def server_cfg(quic=None, port=None):
     return {
-        "log": {"loglevel": "info"},
+        # cc 切换是 rxray 内部 Debug 行（官方不打印），这里开 debug 才能观测。
+        "log": {"loglevel": "debug"},
         "inbounds": [{
             "tag": "hy-in",
             "protocol": "hysteria",
@@ -71,7 +72,8 @@ def server_cfg(quic=None, port=None):
 
 def client_cfg(quic=None, port=None, socks_port=None):
     return {
-        "log": {"loglevel": "info"},
+        # cc 切换是 rxray 内部 Debug 行（官方不打印），这里开 debug 才能观测。
+        "log": {"loglevel": "debug"},
         "inbounds": [{"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": socks_port or SOCKS_PORT, "settings": {"udp": True}}],
         "outbounds": [{
             "tag": "hy-out",

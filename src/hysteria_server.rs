@@ -2110,14 +2110,9 @@ pub async fn serve_with_socket(
     if cfg.quic.as_ref().and_then(|q| q.disable_gso).unwrap_or(false) {
         transport.enable_segmentation_offload(false);
     }
-    crate::log_line(
-        crate::LogLevel::Info,
-        &format!(
-            "hysteria: cc plan {} (Hysteria-CC-RX: {})",
-            cfg.cc.describe(),
-            cfg.cc.down_bytes_per_second()
-        ),
-    );
+    // 官方 26.11.9 的 hysteria 传输**不打印**任何 cc / 连接级日志（批次 436 实测：
+    // 服务端只有 `proxy/hysteria: tunnelling request to <dest>` 与 `ServeQUICConn exited`），
+    // 这里的 `hysteria: cc plan ...` 属于 rxray 自造行，删掉。
     server_cfg.transport_config(Arc::new(transport));
     // 先把底层 socket 建好（预建的 mask socket / 无 mask 的裸 socket / 打了 udp 层的 socket），
     // 再按需套上 `finalmask.filter` 的包级过滤层。
@@ -2151,27 +2146,25 @@ pub async fn serve_with_socket(
     let cb = Arc::new(cb);
     loop {
         let Some(connecting) = endpoint.accept().await else { break };
-        crate::log_line(crate::LogLevel::Info, "hysteria: incoming quic connection");
         let cfg = cfg.clone();
         let cb = cb.clone();
+        let peer_addr = connecting.remote_address();
         tokio::spawn(async move {
             let conn = match connecting.await {
                 Ok(c) => c,
                 Err(e) => {
+                    // 官方 `hub.go:172`：`errors.LogDebug(ctx, conn.RemoteAddr(), " ServeQUICConn exited with ", err)`。
                     crate::log_line(
-                        crate::LogLevel::Warning,
-                        &format!("hysteria: quic handshake failed: {e}"),
+                        crate::LogLevel::Debug,
+                        &format!("{peer_addr} ServeQUICConn exited with {e}"),
                     );
                     return;
                 }
             };
             let remote = conn.remote_address();
             if source_filtered(cfg.filter.as_deref(), remote) {
-                    // 官方在 `ListenPacket.ReadFrom` 就丢掉这个包，对端表现为握手后立刻被断。
-                crate::log_line(
-                    crate::LogLevel::Debug,
-                    &format!("hysteria: filtered source {remote}"),
-                );
+                    // 官方在 `ListenPacket.ReadFrom` 就丢掉这个包（不落任何日志），
+                    // 对端表现为握手后立刻被断。
                 conn.close(0u32.into(), b"filtered");
                 return;
             }
@@ -2316,10 +2309,6 @@ pub async fn serve_with_socket(
                             let _ = send.finish();
                             return;
                         }
-                        crate::log_line(
-                            crate::LogLevel::Info,
-                            &format!("hysteria: tcp stream from {remote}"),
-                        );
                         if let Some(on_tcp) = cb.on_tcp.clone() {
                             let email = state.lock().await.user.as_ref().and_then(|u| u.email.clone());
                             on_tcp(QuicStream { send, recv }, remote, email);
@@ -2360,15 +2349,8 @@ pub async fn serve_with_socket(
                         None
                     };
                     if is_auth && matched_user.is_some() {
-                        // 官方 `down, _ := strconv.ParseUint(...)` 忽略解析错误（非法即 0），
-                        // 这里只记录对端声明的下行带宽，便于端到端核对头协议。
-                        crate::log_line(
-                            crate::LogLevel::Info,
-                            &format!(
-                                "hysteria: auth ok client-cc-rx={}",
-                                get("hysteria-cc-rx")
-                            ),
-                        );
+                        // 官方 `down, _ := strconv.ParseUint(...)` 忽略解析错误（非法即 0）；
+                        // 鉴权过程本身不落日志（批次 436 实测）。
                         // 官方 `AuthHTTP` 失败时不会写 404，而是返回 false 交给 `ServeHTTP` 的
                         // masqHandler（默认就是 404 处理器），所以这里也只有成功分支。
                         {

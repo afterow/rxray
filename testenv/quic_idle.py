@@ -72,7 +72,9 @@ def server_cfg(quic=None):
 
 def client_cfg(quic=None):
     return {
-        "log": {"loglevel": "info"},
+        # 客户端用 debug：官方每次新拨 QUIC 都会打 `transport/internet/hysteria: ECHAccepted false`
+        # （批次 436 起用它替代 rxray 自造的 `hysteria: cc plan` 作为拨号计数）。
+        "log": {"loglevel": "debug"},
         "inbounds": [{"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": SOCKS_PORT, "settings": {"udp": True}}],
         "outbounds": [{
             "tag": "hy-out",
@@ -160,7 +162,7 @@ def socks_echo(tag=""):
 
 def dial_count(log_path):
     try:
-        return open(log_path).read().count("hysteria: cc plan")
+        return open(log_path).read().count("transport/internet/hysteria: ECHAccepted")
     except FileNotFoundError:
         return 0
 

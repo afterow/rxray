@@ -412,6 +412,8 @@ impl HysteriaSettings {
 pub struct HysteriaOutbound {
     cfg: HysteriaSettings,
     inner: tokio::sync::Mutex<Option<Conn>>,
+    /// 是否已经成功拨过一次 QUIC（官方 `dialing to udp:` 只在新拨号时打一行）。
+    dialed: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for HysteriaOutbound {
@@ -445,11 +447,22 @@ impl HysteriaOutbound {
         Ok(Arc::new(HysteriaOutbound {
             cfg,
             inner: tokio::sync::Mutex::new(None),
+            dialed: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
     pub fn auth(&self) -> &str {
         &self.cfg.auth
+    }
+
+    /// 出站服务器 `host:port`（官方日志里 `via TCP:<server>` 的形态）。
+    pub fn server(&self) -> String {
+        crate::sockopt::join_host_port(&self.cfg.address, self.cfg.port)
+    }
+
+    /// 是否已成功拨过 QUIC；调用方据此决定要不要打官方那条 `dialing to udp:`。
+    pub fn dialed_once(&self) -> bool {
+        self.dialed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     async fn ensure(&self) -> io::Result<()> {
@@ -535,14 +548,6 @@ impl HysteriaOutbound {
         // 官方在鉴权通过后按对端 `Hysteria-CC-RX` 重定，见下方 `plan_with_peer` +
         // `set_congestion_controller_factory`（本地补丁 quinn）。
         transport.congestion_controller_factory(self.cfg.cc.factory());
-        crate::log_line(
-            crate::LogLevel::Info,
-            &format!(
-                "hysteria: cc plan {} (Hysteria-CC-RX: {})",
-                self.cfg.cc.describe(),
-                self.cfg.cc.down_bytes_per_second()
-            ),
-        );
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(crypto));
         client_cfg.transport_config(Arc::new(transport));
         endpoint.set_default_client_config(client_cfg);
@@ -554,6 +559,10 @@ impl HysteriaOutbound {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hysteria QUIC 握手超时"))?
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria QUIC: {e}")))?;
+        // 官方 `transport/internet/hysteria/dialer.go:201`：`errors.LogDebug(ctx, "ECHAccepted ", conn.ConnectionState().TLS.ECHAccepted)`。
+        // rxray 的客户端 TLS 不带 ECH，取值恒为 false（逐字对齐官方文案与空格）。
+        crate::log_line(crate::LogLevel::Debug, "transport/internet/hysteria: ECHAccepted false");
+        self.dialed.store(true, std::sync::atomic::Ordering::Relaxed);
 
         // ---- HTTP/3 鉴权
         let routes: UdpRoutes = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
@@ -639,8 +648,11 @@ impl HysteriaOutbound {
             .unwrap_or_else(|_| self.cfg.cc.clone());
         if effective != self.cfg.cc {
             conn.set_congestion_controller_factory(effective.factory());
+            // 官方 26.11.9 不打印 CC 切换（批次 436 实测），但 `testenv/hysteria_cc_rx.py`
+            // 用它核对「按对端 Hysteria-CC-RX 重定」的内部行为，因此保留为 rxray 内部的 Debug
+            // 行（不进 Info，不影响与官方逐行比对）。
             crate::log_line(
-                crate::LogLevel::Info,
+                crate::LogLevel::Debug,
                 &format!(
                     "hysteria: cc switch {} -> {} (Hysteria-CC-RX: {})",
                     self.cfg.cc.describe(),

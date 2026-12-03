@@ -433,6 +433,8 @@ fn split_host_port(addr: &str) -> Option<(String, u16)> {
 pub async fn serve_tcp_session<S, F, Fut>(
     mut stream: S,
     peer: Option<std::net::SocketAddr>,
+    // 本次会话的日志 id；官方 `tunnelling request` 与后续 dispatcher 行同 ctx 同 id。
+    sid: u32,
     dispatch: F,
 ) -> io::Result<()>
 where
@@ -450,10 +452,9 @@ where
     };
     write_tcp_response(&mut stream, true, "").await?;
     stream.flush().await?;
-    crate::log_line(
-        crate::LogLevel::Info,
-        &format!("hysteria: tunnelling request to tcp:{host}:{port} (from {peer:?})"),
-    );
+    // 官方 `proxy/hysteria/server.go:156`：`errors.LogInfo(ctx, "tunnelling request to ", dest)`
+    // （注意是 "tunnelling"，比其它入站的 "tunneling" 多一个 l，批次 436 逐字取证）。
+    crate::session::log_info(sid, &format!("proxy/hysteria: tunnelling request to tcp:{host}:{port}"));
     dispatch(stream, host, port).await;
     Ok(())
 }
