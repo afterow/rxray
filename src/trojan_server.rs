@@ -254,6 +254,19 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // 官方 trojan 入站 TCP 走 `dispatcher.DispatchLink`：整条流交给统一分发
     // （`routing.Context` 的 source/user、嗅探与出站转发都在那里，批次 293）。
     if let Some((ctx, tag)) = tcp {
+        // 官方 access 行：`from <peer> accepted tcp:<host>:<port> [<inTag> >> <outTag>]`，
+        // 与 `received request` 同一个 ctx（出站失败行也复用这个 id）。
+        let access = peer.map(|p| crate::AccessCtx {
+            from: crate::logsink::fmt_addr(p.ip(), p.port()),
+            to: if target.contains(':') {
+                format!("tcp:[{}]:{}", target, u16::from_be_bytes(port))
+            } else {
+                format!("tcp:{addr}")
+            },
+            detour: true,
+            email: if email.is_empty() { None } else { Some(email.clone()) },
+            sid,
+        });
         crate::dispatch_stream(
             ctx,
             crate::stats::meter(stream, email.clone(), level),
@@ -262,7 +275,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),
             local.map(|a| a.port()).unwrap_or(0),
             if email.is_empty() { None } else { Some(email.clone()) },
-            None,
+            access,
         )
         .await;
         return Ok(());
