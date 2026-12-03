@@ -137,6 +137,8 @@ pub async fn spawn_client<S>(
     local: SocketAddr,
     inbound_tag: String,
     outbound_tag: String,
+    // socks UDP associate 的 ctx id；0 表示调用方不需要 `writing back` 这条 Debug。
+    sid: u32,
 ) -> io::Result<Client>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -171,6 +173,12 @@ where
                     if body.is_empty() { continue; }
                     pend.extend_from_slice(body);
                     while let Some(d) = take_frame(&mut pend) {
+                        if sid != 0 {
+                            crate::log_line(
+                                crate::LogLevel::Debug,
+                                &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", d.len()),
+                            );
+                        }
                         let mut out = Vec::with_capacity(reply_hdr.len() + d.len());
                         out.extend_from_slice(&reply_hdr);
                         out.extend_from_slice(&d);
