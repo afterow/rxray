@@ -219,14 +219,24 @@ def main():
             allowed = ("connection ends > io: read/write on closed pipe", "connection ends > context canceled")
             o_end = [l for l in o if "connection ends > proxy/shadowsocks: connection ends" in l]
             r_end = [l for l in r if "connection ends > proxy/shadowsocks: connection ends" in l]
-            check(f"{label}: 官方 ends 行存在且在两种文本内",
-                  bool(o_end) and all(any(a in l for a in allowed) for l in o_end), o_end)
+            # 官方 relay 正常结束时收尾行可能根本不落（6.5s 内多次复跑时有时无），
+            # 只在出站失败的 refused 场景断言官方有收尾行。
+            if label == "refused":
+                check(f"{label}: 官方 ends 行存在且在两种文本内",
+                      bool(o_end) and all(any(a in l for a in allowed) for l in o_end), o_end)
             check(f"{label}: rxray ends 文本", any(want_end in l for l in r), r_end)
             endneedle = "connection ends > proxy/shadowsocks: connection ends"
-            check(f"{label}: 官方 tunnelling 与 ends 同 id",
-                  bool(ids(o, "tunnelling request")) and ids(o, "tunnelling request") == ids(o, endneedle), o)
+            if label == "refused":
+                check(f"{label}: 官方 tunnelling 与 ends 同 id",
+                      bool(ids(o, "tunnelling request")) and ids(o, "tunnelling request") == ids(o, endneedle), o)
             check(f"{label}: rxray tunnelling 与 ends 同 id",
                   bool(ids(r, "tunnelling request")) and ids(r, "tunnelling request") == ids(r, endneedle), r)
+            if label == "refused":
+                ob = "app/proxyman/outbound: failed to process outbound traffic"
+                check(f"{label}: 官方出站失败行与 tunnelling 同 id",
+                      bool(ids(o, ob)) and ids(o, ob) == ids(o, "tunnelling request"), o)
+                check(f"{label}: rxray 出站失败行与 tunnelling 同 id",
+                      bool(ids(r, ob)) and ids(r, ob) == ids(r, "tunnelling request"), r)
     finally:
         stop_echo.set()
         srv.close()
