@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""批次 429：proxy 出站（vless / trojan）拨服务端的三行 + `tunneling request`。
+"""批次 429/431：proxy 出站（vless / trojan / vmess / shadowsocks）拨服务端的三行 + `tunneling request`。
 
 官方 26.11.9 一次 socks → vless/trojan 出站 → 本地服务端 的直连会打（同一个 ctx id）：
 - `[Info] [<id>] app/dispatcher: default route for tcp:<dest>`（dest 是最终目标，命中规则时不打）
@@ -7,7 +7,8 @@
 - `[Debug] [<id>] transport/internet: dialing to tcp:<server>`
 - access `from tcp:<peer> accepted tcp:<dest> [<inTag> >> <outTag>]`（无 id）
 - `[Info] [<id>] proxy/vless/outbound: tunneling request to tcp:<dest> via <server>`
-  （trojan 是 `proxy/trojan: ...`）
+  （trojan 是 `proxy/trojan: ...`；vmess 是 `proxy/vmess/outbound`；ss 是 `proxy/shadowsocks` 且
+  官方 via 是枚举名 `TCP:<server>`，大写——批次 431 实测修正）
 
 rxray 原来只有 access 一行。
 
@@ -84,9 +85,15 @@ def server_cfg(proto, port):
     if proto == "vless":
         inb = {"tag": "vl-in", "listen": "127.0.0.1", "port": port, "protocol": "vless",
                "settings": {"clients": [{"id": UU}], "decryption": "none"}}
-    else:
+    elif proto == "trojan":
         inb = {"tag": "tr-in", "listen": "127.0.0.1", "port": port, "protocol": "trojan",
                "settings": {"clients": [{"password": PW}], "decryption": "none"}}
+    elif proto == "vmess":
+        inb = {"tag": "vm-in", "listen": "127.0.0.1", "port": port, "protocol": "vmess",
+               "settings": {"clients": [{"id": UU}]}}
+    else:
+        inb = {"tag": "ss-in", "listen": "127.0.0.1", "port": port, "protocol": "shadowsocks",
+               "settings": {"method": "aes-128-gcm", "password": PW, "network": "tcp,udp"}}
     return {"log": {"loglevel": "warning", "access": "none", "error": "none"},
             "inbounds": [inb],
             "outbounds": [{"tag": "f", "protocol": "freedom",
@@ -99,13 +106,21 @@ def client_out(proto, port):
         return {"tag": "vl", "protocol": "vless",
                 "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
                                         "users": [{"id": UU, "encryption": "none"}]}]}}
-    return {"tag": "tr", "protocol": "trojan",
-            "settings": {"servers": [{"address": "127.0.0.1", "port": port, "password": PW}]}}
+    if proto == "trojan":
+        return {"tag": "tr", "protocol": "trojan",
+                "settings": {"servers": [{"address": "127.0.0.1", "port": port, "password": PW}]}}
+    if proto == "vmess":
+        return {"tag": "vm", "protocol": "vmess",
+                "settings": {"vnext": [{"address": "127.0.0.1", "port": port,
+                                        "users": [{"id": UU, "security": "auto"}]}]}}
+    return {"tag": "ss", "protocol": "shadowsocks",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": port,
+                                      "method": "aes-128-gcm", "password": PW}]}}
 
 
-def run(which, proto, echo):
+def run(which, proto, echo, base):
     bp = OFFICIAL if which == "official" else RXRAY
-    sport = free_port(23101)
+    sport = free_port(base)
     cport = free_port(sport + 3)
     scfg = server_cfg(proto, sport)
     ccfg = {"log": {"loglevel": "debug", "access": "", "error": ""},
@@ -163,9 +178,15 @@ def main():
     threading.Thread(target=tcp_echo, args=(echo, stop), daemon=True).start()
     dest = f"tcp:127.0.0.1:{echo}"
 
-    for proto, out_tag, pkg in (("vless", "vl", "proxy/vless/outbound"), ("trojan", "tr", "proxy/trojan")):
+    cases = [("vless", "vl", "proxy/vless/outbound", lambda s: s),
+             ("trojan", "tr", "proxy/trojan", lambda s: s),
+             ("vmess", "vm", "proxy/vmess/outbound", lambda s: s),
+             ("ss", "ss", "proxy/shadowsocks", lambda s: f"TCP:{s}")]
+    base = 23101
+    for proto, out_tag, pkg, via in cases:
         for which in ("official", "rxray"):
-            got, peer_port, lines, sport, cport = run(which, proto, echo)
+            got, peer_port, lines, sport, cport = run(which, proto, echo, base)
+            base += 8
             server = f"127.0.0.1:{sport}"
             route = one(lines, "app/dispatcher: default route for")
             dial_tcp = one(lines, "transport/internet/tcp: dialing TCP to")
@@ -182,7 +203,7 @@ def main():
             check(f"{which} {proto} access 行", len(acc) == 1
                   and acc[0].endswith(f"[socks-in >> {out_tag}]"), str(acc))
             check(f"{which} {proto} tunneling request 文案", len(tun) == 1
-                  and tun[0].endswith(f"to {dest} via {server}"), str(tun))
+                  and tun[0].endswith(f"to {dest} via {via(server)}"), str(tun))
             ids = {idof(l) for l in route + dial_tcp + dial + tun}
             check(f"{which} {proto} 四行同 id", len(ids) == 1, str(ids))
 
