@@ -108,6 +108,23 @@ impl Handler {
                     return Ok(None);
                 }
             }
+            // 官方 `proxy/http` 是代理入口：origin-form（`GET /x`）时 `request.URL.Host` 为空，
+            // 仍先打 `request to Method [...] Host [...] with URL [/x]`，然后回 400 四件套，
+            // 不拨号、不写 access（批次 447，官方实测）。
+            if parsed.2 == Mode::Forward && parsed.0.starts_with('/') {
+                let (method, req_host) = method_and_host(&head, &parsed.0, parsed.2);
+                crate::session::log_info(
+                    sid,
+                    &format!(
+                        "proxy/http: request to Method [{}] Host [{}] with URL [{}]",
+                        method, req_host, parsed.0
+                    ),
+                );
+                let _ = s
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nProxy-Connection: close\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Ok(None);
+            }
             let (host, port) = match split_target(&parsed.0) {
                 Ok(v) => v,
                 Err(_) => {
@@ -412,6 +429,14 @@ mod tests {
         assert_eq!(
             method_and_host(b"GET /b HTTP/1.1\r\nHost: b.com:81\r\n\r\n", "/b", Mode::Forward),
             ("GET".to_string(), "b.com:81".to_string())
+        );
+        // 批次 447：origin-form 的 URL 原样保留（官方 `with URL [/x]`），Host 头缺省为空。
+        let p = parse(b"GET /x HTTP/1.0\r\n\r\n").expect("origin-form 可解析");
+        assert_eq!(p.2, Mode::Forward);
+        assert_eq!(p.0, "/x");
+        assert_eq!(
+            method_and_host(b"GET /x HTTP/1.0\r\n\r\n", "/x", Mode::Forward),
+            ("GET".to_string(), String::new())
         );
     }
 
