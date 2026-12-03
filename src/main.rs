@@ -5812,13 +5812,14 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             let ctx_obs = ctx.clone();
             let sel = sel_list(obs, "subjectSelector");
             let iv = interval_of(obs, &["probeInterval"]);
-            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv).await; });
+            let url = obs.get("probeURL").and_then(|v| v.as_str()).map(str::to_string);
+            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv, url).await; });
         }
         if let Some(obs) = cfg.burst_observatory.as_ref() {
             let ctx_obs = ctx.clone();
             let sel = sel_list(obs, "subjectSelector");
             let iv = interval_of(obs, &["pingConfig", "interval"]);
-            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv).await; });
+            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv, None).await; });
         }
     }
 
@@ -7888,9 +7889,12 @@ async fn observatory_loop(
     ctx: std::sync::Arc<Ctx>,
     selector: Vec<String>,
     interval: std::time::Duration,
+    probe_url: Option<String>,
 ) {
     use std::sync::atomic::Ordering;
+    let url = probe_url.unwrap_or_else(|| "https://www.google.com/generate_204".to_string());
     loop {
+        // 代理出站仍用 TCP 连接近似测 RTT（`leastPing` 依赖 `rtt_ms`）。
         for p in ctx.proxies.iter() {
             if !selector.is_empty() && !selector.iter().any(|s| s == &p.tag) {
                 continue;
@@ -7914,7 +7918,111 @@ async fn observatory_loop(
             };
             p.rtt_ms.store(ms, Ordering::Relaxed);
         }
+
+        // 官方 `app/observatory.Observer.background`（批次 439）：按 `subjectSelector` 选出
+        // 出站，逐个用 HTTP GET 探活；没有成员时每轮打一条 Warning。
+        let mut subjects: Vec<String> = Vec::new();
+        subjects.extend(ctx.freedom_tags.iter().cloned());
+        if !selector.is_empty() {
+            subjects.retain(|t| selector.iter().any(|s| s == t));
+        }
+        if selector.is_empty() || subjects.is_empty() {
+            if !selector.is_empty() {
+                crate::log_line(
+                    LogLevel::Warning,
+                    &format!(
+                        "app/observatory: no outbound matches subjectSelector [{}]",
+                        selector.join(" ")
+                    ),
+                );
+            }
+        } else {
+            for tag in subjects {
+                let started = std::time::Instant::now();
+                match observatory_http_probe(&url).await {
+                    Ok(()) => {
+                        let secs = started.elapsed().as_secs_f64();
+                        crate::log_line(
+                            LogLevel::Info,
+                            &format!("app/observatory: the outbound {tag} is alive:{secs}"),
+                        );
+                    }
+                    Err(e) => {
+                        crate::log_line(
+                            LogLevel::Info,
+                            &format!(
+                                "app/observatory: the outbound {tag} is dead: GET request failed:\
+app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         tokio::time::sleep(interval).await;
+    }
+}
+
+/// 把 `http://host[:port]/path` 拆成 `(authority, host, path)`；非 http 返回 None。
+fn observatory_url_parts(url: &str) -> Option<(String, String, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let authority = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let host = authority.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or_else(|| authority.clone());
+    Some((authority, host, path.to_string()))
+}
+
+/// `app/observatory` 的探活请求：GET `probeURL`，只支持 `http://`（HTTPS 需要 TLS 客户端，
+/// 见 KNOWN-DIFF 残留）。超时与官方一致（5s）。
+async fn observatory_http_probe(url: &str) -> Result<(), String> {
+    let (authority, host, path) = observatory_url_parts(url)
+        .ok_or_else(|| "unsupported protocol scheme".to_string())?;
+    let mut stream = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect(&authority),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            // 官方 freedom 拨号失败时 observatory 会看到整条底层错误链（批次 439）。
+            return Err(format!(
+                "io: read/write on closed pipewith outbound handler report underlying connection failed > \
+app/observatory: underlying connection error > app/proxyman/outbound: failed to process outbound traffic > \
+proxy/freedom: failed to open connection to tcp:{authority} > common/retry: [{}] > \
+common/retry: all retry attempts failed",
+                crate::send_through::go_dial_err_wrapped(&authority, &e)
+            ));
+        }
+        Err(_) => return Err(format!("dial tcp {authority}: i/o timeout")),
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("write request: {e}"))?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_end(&mut buf),
+    )
+    .await
+    .map_err(|_| "i/o timeout".to_string())?
+    .map_err(|e| format!("read response: {e}"))?;
+    if buf.starts_with(b"HTTP/") {
+        Ok(())
+    } else {
+        Err("malformed HTTP response".to_string())
     }
 }
 
@@ -13490,6 +13598,19 @@ mod vless_enc_guard_tests {
 #[cfg(test)]
 mod log_tests {
     use super::*;
+
+    #[test]
+    fn batch439_observatory_url_parts() {
+        assert_eq!(
+            observatory_url_parts("http://127.0.0.1:8080/generate_204"),
+            Some(("127.0.0.1:8080".into(), "127.0.0.1".into(), "/generate_204".into()))
+        );
+        assert_eq!(
+            observatory_url_parts("http://example.com"),
+            Some(("example.com:80".into(), "example.com".into(), "/".into()))
+        );
+        assert_eq!(observatory_url_parts("https://example.com/"), None);
+    }
 
     #[test]
     fn batch438_socks_connect_line_format() {
