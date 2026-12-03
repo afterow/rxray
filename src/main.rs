@@ -10532,6 +10532,17 @@ pub(crate) struct OutUdp {
 }
 
 impl OutUdp {
+    /// 拆成「发送侧 + 接收侧」，供 dokodemo 这类自己泵回包的入站复用。
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        (),
+    ) {
+        (self.tx, self.rx, ())
+    }
+
     pub(crate) fn send(&self, data: Vec<u8>) {
         let _ = self.tx.send(data);
     }
@@ -10732,15 +10743,24 @@ fn spawn_dokodemo_udp(
                 if matches!(target, Target::Block | Target::BlockDelay(_)) {
                     continue;
                 }
-                // 官方 access 行：`from <peer> accepted udp:<dest> [<inTag> >> <outTag>]`，
-                // 与上面两行同 id（access 本身不带 `[id]` 前缀）。
+                // 官方 access 行：`from <peer> accepted udp:<dest> [<inTag> -> <outTag>]`（命中规则 `->`，
+                // 默认出站 `>>`），与上面两行同 id（access 本身不带 `[id]` 前缀）。
+                // `isPickRoute` 只在规则真的命中时置位（命中默认 tag 的规则也算命中），
+                // 没命中规则的默认出站才打 `default route` 并用 `>>`。
+                let hit = ctx.route_pick(&req.host, req.port, "udp", &inbound_tag);
+                if !hit {
+                    crate::session::log_info(
+                        sid,
+                        &format!("app/dispatcher: default route for udp:{}:{}", dest.0, dest.1),
+                    );
+                }
                 if let Some(out_tag) = access_out_tag(&target) {
-                    crate::logsink::write_access(
+                    crate::logsink::write_access_detour(
                         &log_timestamp(),
                         &peer_text,
                         &format!("udp:{}:{}", dest.0, dest.1),
-                        &inbound_tag,
-                        &out_tag,
+                        Some(&udp_access_detour(&inbound_tag, &out_tag, hit)),
+                        None,
                     );
                 }
                 if matches!(target, Target::Direct | Target::DirectTag(_)) {
@@ -10815,68 +10835,56 @@ fn spawn_dokodemo_udp(
                     }
                     continue;
                 }
-                // 代理出站：把固定目标交给第一个 vless 出站的 XUDP 隧道。
+                // 代理出站：官方把固定目标交给 dispatcher，出站按种类自己拨（vless/vmess/trojan 走
+                // TCP 隧道，ss 走 UDP 中继）；`taking detour` + 拨号行 + `tunneling request` 与入站同 id。
                 let Target::Proxy(p) = target else { continue };
+                if hit {
+                    crate::session::log_info(
+                        sid,
+                        &format!("app/dispatcher: taking detour [{}] for [udp:{}:{}]", p.tag, dest.0, dest.1),
+                    );
+                }
                 let chosen = p.pick();
-                // 官方 `proxy/vless/outbound`：`tunneling request to udp:<dest> via <server>`（同 id）。
-                crate::session::log_info(
-                    sid,
-                    &format!(
-                        "proxy/vless/outbound: tunneling request to udp:{}:{} via {}",
-                        dest.0, dest.1, chosen.server
-                    ),
-                );
-                let ss = p.ss.clone().unwrap_or(StreamSettings {
-                    quic_params: None,
-                    network: Some("tcp".into()),
-                    security: None,
-                    address: None,
-                    port: None,
-                    reality_settings: None,
-                    tls_settings: None,
-                    ws_settings: None,
-                    httpupgrade_settings: None,
-                    xhttp_settings: None,
-                    grpc_settings: None,
-                    kcp_settings: None,
-                    sockopt: None,
-                    tcp_settings: None,
-                    finalmask: None,
-                    hysteria_settings: None,
-                masque_settings: None,
-        xdrive_settings: None,
-                });
-                let mut st = match open_transport(&chosen.server, &ss, None).await {
-                    Ok(st) => st,
+                let ss_via = p.ss_server.as_ref().map(|(s, _, _)| s.clone());
+                if let Some(saddr) = ss_via.as_ref() {
+                    crate::log_line(
+                        crate::LogLevel::Debug,
+                        &format!("[{sid}] transport/internet: dialing to udp:{saddr}"),
+                    );
+                } else {
+                    let ss = p.ss.clone().unwrap_or_default();
+                    log_outbound_tcp_dial(sid, &chosen.server, &ss);
+                }
+                let out = match open_udp_outbound(&p, &dest.0, dest.1, &inbound_tag, None).await {
+                    Ok(o) => o,
                     Err(e) => {
-                        eprintln!("rxray: dokodemo udp dial: {e}");
+                        eprintln!("rxray: dokodemo udp outbound: {e}");
                         continue;
                     }
                 };
-                if let Err(e) =
-                    vless::write_udp_request(&mut st, &chosen.uuid, None, &dest.0, dest.1).await
-                {
-                    eprintln!("rxray: dokodemo udp request: {e}");
-                    continue;
-                }
+                let pkg = if ss_via.is_some() {
+                    "proxy/shadowsocks"
+                } else if p.trojan_password.is_some() {
+                    "proxy/trojan"
+                } else if p.vmess_security.is_some() {
+                    "proxy/vmess/outbound"
+                } else {
+                    "proxy/vless/outbound"
+                };
+                let via_text = match ss_via {
+                    Some(s) => format!("UDP:{s}"),
+                    None => chosen.server.clone(),
+                };
+                log_tunneling_request(sid, pkg, &format!("udp:{}:{}", dest.0, dest.1), &via_text);
                 let Some(local) = local else { continue };
-                match udp::spawn_client(
-                    st,
-                    socket.clone(),
-                    peer,
-                    Vec::new(),
-                    local,
-                    inbound_tag.clone(),
-                    p.tag.clone(),
-                    0,
-                )
-                .await
-                {
-                    Ok(c) => {
-                        sessions.insert(peer, DokoSession::Proxy(c));
+                let (tx, mut rx, _) = out.into_parts();
+                let sock = socket.clone();
+                tokio::spawn(async move {
+                    while let Some(d) = rx.recv().await {
+                        let _ = sock.send_to(&d, peer).await;
                     }
-                    Err(e) => eprintln!("rxray: dokodemo udp session: {e}"),
-                }
+                });
+                sessions.insert(peer, DokoSession::Proxy(udp::Client::from_tx(tx, local)));
             }
             if let Some(c) = sessions.get(&peer) {
                 c.send(buf[..n].to_vec());
@@ -11089,6 +11097,18 @@ impl Ctx {
         meta: &crate::route::RouteMeta,
     ) -> Target {
         self.resolve_inner(req, inbound_tag, network, meta, 0).await
+    }
+
+    /// 目标是否来自「命中的路由规则」（官方 `isPickRoute`）。dokodemo 的 access 行
+    /// 靠它区分 `in -> out` 与 `in >> out`。
+    pub(crate) fn route_pick(&self, host: &str, port: u16, network: &str, inbound_tag: &str) -> bool {
+        match self.router.as_ref() {
+            Some(r) => {
+                r.route_with_rule(host, port, network, inbound_tag, &crate::route::RouteMeta::default())
+                    .1
+            }
+            None => false,
+        }
     }
 
     fn resolve_inner<'a>(
@@ -14142,6 +14162,14 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         assert!(ss_via.starts_with("TCP:"));
         let master = format!("{}:{}", "example.com", 443);
         assert!(!master.starts_with("TCP:"));
+    }
+
+    /// 批次 433：dokodemo UDP 命中路由时 access 用 `->`，默认出站才是 `>>`。
+    #[test]
+    fn batch433_dokodemo_udp_access_arrow_follows_route_hit() {
+        assert_eq!(udp_access_detour("doko", "vl", true), "doko -> vl");
+        assert_eq!(udp_access_detour("doko", "f", false), "doko >> f");
+        assert!(!udp_access_detour("doko", "ss", true).contains(">>"));
     }
 
     /// 批次 428：直连 TCP 的三行（默认出站才有 `default route`，命中规则时省掉）。
