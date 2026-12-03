@@ -352,6 +352,12 @@ pub(crate) enum LogLevel {
     Debug = 4,
 }
 
+/// 官方 `proxy/socks/server.go:145`：`errors.LogInfo(ctx, "TCP Connect request to ", dest)`，
+/// `dest` 是 `net.Destination` 的 `tcp:<host>:<port>` 形式（批次 438）。
+pub(crate) fn socks_connect_line(host: &str, port: u16) -> String {
+    format!("proxy/socks: TCP Connect request to tcp:{host}:{port}")
+}
+
 /// 官方 `infra/conf.LogConfig.Build` 的 level 映射（批次 437 实测）：
 /// `debug`/`info`/`error`/`none` 之外（含空串与未设置）一律落到 `default:` → **Warning**。
 pub(crate) fn log_level_from(s: Option<&str>) -> LogLevel {
@@ -5907,7 +5913,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
-                                        ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false, Some(hs_sid));
+                                        ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false, Some(hs_sid), false);
                                     }
                                     continue;
                                 }
@@ -5953,7 +5959,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 // SOCKS4 的成功应答已经在 `handshake_ex` 里按 v4 格式写过，
                                 // 这里必须静默（否则客户端会先读到一条多余的 socks5 应答）。
                                 let reply = if r.socks4 { Reply::Silent } else { Reply::Socks { bnd } };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, Vec::new(), Vec::new(), true, true, None, false, None)
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, Vec::new(), Vec::new(), true, true, None, false, None, true)
                             }
                             Err(e) => {
                                 if e.kind() != io::ErrorKind::PermissionDenied {
@@ -6010,7 +6016,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             // SOCKS4 的应答同 socks 入站一样已在握手层写过。
                                             Ok((c, r)) => {
                                                 let reply = if r.socks4 { Reply::Silent } else { Reply::Socks { bnd } };
-                                                ctx.spawn_dispatch(c, r, tag, reply, Vec::new(), Vec::new(), true, false, None, true, None)
+                                                ctx.spawn_dispatch(c, r, tag, reply, Vec::new(), Vec::new(), true, false, None, true, None, true)
                                             }
                                             Err(e) => {
                                                 let msg = e.to_string();
@@ -6044,7 +6050,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
-                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, false, Some(url), false, Some(hs_sid));
+                                        ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, false, Some(url), false, Some(hs_sid), false);
                                     }
                                 });
                             }
@@ -6075,7 +6081,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     httpin::Mode::Tunnel => Reply::Http200,
                                     httpin::Mode::Forward => Reply::Silent,
                                 };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false, Some(hs_sid));
+                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false, Some(hs_sid), false);
                             }
                             Err(e) => eprintln!("rxray: http accept error: {e}"),
                         }
@@ -6153,7 +6159,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                         );
                                     }
                                     let req = socks::Request { host: addr.clone(), port, cmd: 1, socks4: false };
-                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None, false, Some(sid));
+                                    ctx.spawn_dispatch(c, req, tag.clone(), Reply::Silent, Vec::new(), Vec::new(), true, false, None, false, Some(sid), false);
                                 }
                                 Err(e) => eprintln!("rxray: dokodemo accept error: {e}"),
                             }
@@ -11471,6 +11477,9 @@ impl Ctx {
         // HTTP 入站解析期生成的 ctx id：让 `proxy/http: request to …`、
         // `failed to read response from …`、`proxy/freedom: connection opened` 共用同一个 id（批次 419）。
         sid: Option<u32>,
+        // socks 协议处理器（socks 入站与 mixed 的 socks 部分）：官方在握手成功后、分发前
+        // 对 TCP CONNECT 打一条 Info `proxy/socks: TCP Connect request to tcp:<dest>`（批次 438）。
+        socks_connect: bool,
     ) {
         // `sendThrough: origin|srcip` 用的是这条入站连接的两端地址。
         let local = client.local_addr().ok();
@@ -11583,6 +11592,11 @@ impl Ctx {
             // 整条连接的 ctx id：socks 入站原来要到 `handle_direct` 里才现生成，导致
             // dispatcher/transport 的三行与 freedom opened 各用一个 id。
             let conn_sid = sid.unwrap_or_else(crate::session::new_id);
+            // 官方 `proxy/socks/server.go:145`：握手成功后、DispatchLink 之前，
+            // `errors.LogInfo(ctx, "TCP Connect request to ", dest)`；UDP ASSOCIATE 分支没有这条。
+            if socks_connect && req.cmd == 1 {
+                crate::session::log_info(conn_sid, &socks_connect_line(&req.host, req.port));
+            }
             // 官方 dispatcher 对直连 TCP 目标固定三行，且在 access 之前：
             // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）→
             // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）→
@@ -13476,6 +13490,18 @@ mod vless_enc_guard_tests {
 #[cfg(test)]
 mod log_tests {
     use super::*;
+
+    #[test]
+    fn batch438_socks_connect_line_format() {
+        assert_eq!(
+            socks_connect_line("127.0.0.1", 8080),
+            "proxy/socks: TCP Connect request to tcp:127.0.0.1:8080"
+        );
+        assert_eq!(
+            socks_connect_line("example.com", 443),
+            "proxy/socks: TCP Connect request to tcp:example.com:443"
+        );
+    }
 
     #[test]
     fn loglevel_mapping_follows_official() {

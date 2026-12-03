@@ -7,8 +7,8 @@
 * `dst(access)`：`stdout`（标准输出里有 accepted 行）/ `file:<名字>`（文件里有） /
   `none`（两边都没有）；
 * 文件集合：cwd 下除配置与捕获文件外新增的条目；
-* `info`：去掉 `Reading config` 与（本批尚未对齐的）`proxy/socks: TCP Connect request`
-  之后的 `[Info]` 行数 —— 用它验证默认 Warning / `logLevel: "none"`。
+* `info`：去掉 `Reading config` 等启动/收尾噪声之后的 `[Info]` 行数 —— 用它验证默认
+  Warning / `logLevel: "none"`（`proxy/socks: TCP Connect request` 已在批次 438 对齐，不再过滤）。
 """
 import json
 import os
@@ -93,7 +93,6 @@ CASES = {
 NOISE = re.compile(
     r"^.*(?:"
     r"infra/conf/serial: Reading config"
-    r"|proxy/socks: TCP Connect request"
     r"|Xray 26\.11\.9"
     r"|Xray, Penetrates Everything"
     r"|A unified platform"
