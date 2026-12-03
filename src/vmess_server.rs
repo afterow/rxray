@@ -144,6 +144,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         header.option,
     )?;
     let (mut sr, mut sw) = tokio::io::split(stream);
+    // 一个连接一个 ctx id：`received request` / access accepted / 出站失败 / `connection ends` 全用它。
+    let sid = crate::session::new_id();
 
     // 官方 `proxy/vmess/inbound/inbound.go:265`：请求头解完立即打
     // `received request for <network>:<host>:<port>`。
@@ -155,7 +157,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             format!("{}:{}", header.host, header.port)
         };
         crate::session::log_info(
-            crate::session::new_id(),
+            sid,
             &format!("proxy/vmess/inbound: received request for {net}:{dest}"),
         );
     }
@@ -206,7 +208,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 from: format!("tcp:{p}"),
                 in_tag: udp_ctx.as_ref().map(|(_, t)| t.clone()).unwrap_or_default(),
                 email: if email_for_access.is_empty() { None } else { Some(email_for_access.clone()) },
-                sid: crate::session::new_id(),
+                sid,
             });
             return crate::mux::serve(ours, udp_ctx, mux_access).await;
         }
@@ -340,6 +342,18 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             };
             tokio::join!(uplink, downlink);
         });
+        // 官方 access 行：`from <peer> accepted tcp:<host>:<port> [<inTag> >> <outTag>]`。
+        let access = peer.map(|p| crate::AccessCtx {
+            from: crate::logsink::fmt_addr(p.ip(), p.port()),
+            to: if header.host.contains(':') {
+                format!("tcp:[{}]:{}", header.host, header.port)
+            } else {
+                format!("tcp:{}:{}", header.host, header.port)
+            },
+            detour: true,
+            email: if email.is_empty() { None } else { Some(email.clone()) },
+            sid,
+        });
         crate::dispatch_stream(
             ctx,
             a,
@@ -348,7 +362,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),
             local.map(|a| a.port()).unwrap_or(0),
             if email.is_empty() { None } else { Some(email.clone()) },
-            None,
+            access,
         )
         .await;
         return Ok(());
