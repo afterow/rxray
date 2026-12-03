@@ -460,7 +460,7 @@ fn serve_inner(
     let sock = std::net::UdpSocket::bind(&listen)?;
     sock.set_nonblocking(true)?;
     let sock = UdpSocket::from_std(sock)?;
-    println!("rxray: shadowsocks-2022 udp listening on {listen}");
+    crate::log_udp_listening(&listen);
     // 判给 proxy 出站的固定目标：每 (会话, 目标) 一条出站通道，回包由独立任务按
     // ss2022 的 server 包格式（client_sid + 递增 pakcet id）回封。
     type FwdEntry = (

@@ -56,6 +56,30 @@ fn record(scope: &str, tag: &str, up: u64, down: u64) {
     }
 }
 
+/// 启动期官方 `app/stats: create new counter inbound>>><tag>>>traffic>>><dir>`（Debug）。
+pub fn announce_inbound(tag: &str) {
+    for (dir, on) in [("uplink", IN_UP.load(Ordering::Relaxed)), ("downlink", IN_DOWN.load(Ordering::Relaxed))] {
+        if on {
+            crate::log_line(
+                crate::LogLevel::Debug,
+                &format!("app/stats: create new counter inbound>>>{tag}>>>traffic>>>{dir}"),
+            );
+        }
+    }
+}
+
+/// 启动期官方 `app/stats: create new counter outbound>>><tag>>>traffic>>><dir>`（Debug）。
+pub fn announce_outbound(tag: &str) {
+    for (dir, on) in [("uplink", OUT_UP.load(Ordering::Relaxed)), ("downlink", OUT_DOWN.load(Ordering::Relaxed))] {
+        if on {
+            crate::log_line(
+                crate::LogLevel::Debug,
+                &format!("app/stats: create new counter outbound>>>{tag}>>>traffic>>>{dir}"),
+            );
+        }
+    }
+}
+
 pub fn add_inbound(tag: &str, up: u64, down: u64) {
     record("inbound", tag, up, down);
 }

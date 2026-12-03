@@ -591,15 +591,122 @@ pub(crate) fn log_timestamp() -> String {
     }
 }
 
-/// 官方在 debug 级别、构建入站时打一行 `creating stream worker on <addr>`。
+/// 入站是否有 TCP 方向（决定官方打不打 `creating stream worker`）。
+fn inbound_has_stream(inbound: &crate::config::Inbound) -> bool {
+    let net = inbound
+        .settings
+        .as_ref()
+        .and_then(|s| s.network.as_deref())
+        .or_else(|| inbound.stream_settings.as_ref().and_then(|s| s.network.as_deref()));
+    network_has_stream(net)
+}
+
+/// `network` 是否含 TCP 方向（缺省 tcp；`udp`/`hysteria`/`kcp`/`quic` 没有 stream worker）。
+fn network_has_stream(net: Option<&str>) -> bool {
+    let Some(net) = net else { return true };
+    let parts: Vec<&str> = net.split(',').map(|n| n.trim()).filter(|n| !n.is_empty()).collect();
+    if parts.is_empty() {
+        return true;
+    }
+    if parts.iter().any(|n| *n == "tcp" || *n == "raw") {
+        return true;
+    }
+    !parts
+        .iter()
+        .all(|n| matches!(*n, "udp" | "hysteria" | "kcp" | "mkcp" | "quic"))
+}
+
+/// 官方 `transport/internet/tcp` 绑定成功后的一行（Info）。
+pub(crate) fn log_tcp_listening(listen: &str) {
+    log_line(LogLevel::Info, &format!("transport/internet/tcp: listening tcp on {listen}"));
+}
+
+/// 官方 `transport/internet/udp` 绑定成功后的一行（Info）。
+pub(crate) fn log_udp_listening(listen: &str) {
+    log_line(LogLevel::Info, &format!("transport/internet/udp: listening UDP on {listen}"));
+}
+
+/// 官方收到 SIGTERM/SIGINT 时先打 `app/log: Logger closing` 再退出（Debug）。
+fn install_shutdown_logger() {
+    // 没开 tokio 的 `signal` feature：用 libc 的 handler 置位，再由任务轮询。
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    extern "C" fn on_signal(_sig: libc::c_int) {
+        STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
+    }
+    tokio::spawn(async move {
+        loop {
+            if STOP.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        log_line(LogLevel::Debug, "app/log: Logger closing");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+        std::process::exit(0);
+    });
+}
+
+/// 官方 `app/dns` 建 client 的三行（Info），顺序按 `dns.servers[]` 原序。
+fn emit_dns_clients(cfg: &Config) {
+    let Some(dns) = cfg.dns.as_ref() else { return };
+    for v in &dns.servers {
+        let (addr, port) = match v {
+            serde_json::Value::String(a) => (a.as_str(), None),
+            serde_json::Value::Object(o) => match o.get("address").and_then(|a| a.as_str()) {
+                Some(a) => (a, o.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok())),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if addr.starts_with("localhost") {
+            log_line(LogLevel::Info, "app/dns: DNS: created localhost client");
+            continue;
+        }
+        // DoH/DoT 等 scheme 官方另有文案，rxray 目前不实现这些 client，保持静默。
+        if addr.contains("://") || addr.starts_with("fakedns") {
+            continue;
+        }
+        if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
+            let port = port.unwrap_or(53);
+            log_line(
+                LogLevel::Info,
+                &format!("app/dns: DNS: created UDP client initialized for {}", std::net::SocketAddr::new(ip, port)),
+            );
+        }
+    }
+}
+
+/// 官方在 debug 级别、构建入站时打一行 `creating stream worker on <addr>`；
+/// 每个入站前面还有 `app/stats: create new counter inbound>>><tag>>>traffic>>><dir>`。
 fn emit_inbound_debug(cfg: &Config) {
+    let stats = cfg.stats.is_some();
     for inbound in &cfg.inbounds {
         let listen = inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
         let port = inbound.port.unwrap_or(0);
-        log_line(
-            LogLevel::Debug,
-            &format!("app/proxyman/inbound: creating stream worker on {listen}:{port}"),
-        );
+        if stats {
+            crate::stats::announce_inbound(inbound.tag.as_deref().unwrap_or("in"));
+        }
+        // 官方只有 TCP 方向的入站建 `stream worker`；纯 UDP 入站（dokodemo udp、hysteria、
+        // 只开 udp 的 ss、xhttp/h3 等）由 packet worker 处理，不打这一行。
+        if inbound_has_stream(inbound) {
+            log_line(
+                LogLevel::Debug,
+                &format!("app/proxyman/inbound: creating stream worker on {listen}:{port}"),
+            );
+        }
+    }
+    if stats {
+        for ob in &cfg.outbounds {
+            crate::stats::announce_outbound(ob.tag.as_deref().unwrap_or("out"));
+        }
     }
 }
 
@@ -3602,6 +3709,7 @@ transport/internet: failed to listen on address: {addr} > {inner}"
                 std::process::exit(23);
             }
             log_line(LogLevel::Debug, "app/log: Logger started");
+            emit_dns_clients(&cfg);
             emit_inbound_debug(&cfg);
             log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
             let raw_cfg = if paths.len() <= 1 {
@@ -3609,6 +3717,7 @@ transport/internet: failed to listen on address: {addr} > {inner}"
             } else {
                 crate::mergeconf::load_merged(&paths).ok()
             };
+            install_shutdown_logger();
             if let Err(e) = run(cfg, raw_cfg).await {
                 eprintln!("rxray: {e}");
                 std::process::exit(1);
@@ -5821,7 +5930,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 let l = TcpListener::bind(&listen)
                     .await
                     .map_err(|e| format!("bind {listen}: {e}"))?;
-                println!("rxray: mixed (socks+http) listening on {listen}");
+                log_tcp_listening(&listen);
                 let accounts: Vec<(String, String)> = inb
                     .settings
                     .as_ref()
@@ -5916,7 +6025,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         .map_err(|e| format!("bind {listen}: {e}"))?
                         .with_filter(maskfilter::from_inbound(inb, true)?.map(std::sync::Arc::new)),
                 );
-                println!("rxray: http proxy listening on {listen}");
+                log_tcp_listening(&listen);
                 let ctx = ctx.clone();
                 tasks.push(tokio::spawn(async move {
                     loop {
@@ -5976,13 +6085,13 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         tag.clone(),
                         udp_mask,
                     ));
-                    println!("rxray: {} udp listening on {listen} -> {addr}:{port}", inb.protocol);
+                    log_udp_listening(&listen);
                 }
                 if network.contains("tcp") || network.is_empty() {
                     let l = TcpListener::bind(&listen)
                         .await
                         .map_err(|e| format!("bind {listen}: {e}"))?;
-                    println!("rxray: {} tcp listening on {listen} -> {addr}:{port}", inb.protocol);
+                    log_tcp_listening(&listen);
                     let mask = maskfilter::from_inbound(inb, true)?;
                     let ctx = ctx.clone();
                     tasks.push(tokio::spawn(async move {
@@ -6100,7 +6209,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     .map_err(|e| format!("bind {listen}: {e}"))?;
                 // 官方 `filter` 在 tcp 链上包 `Listener`：shadowsocks 走 tcp 传输，同样适用。
                 let mask = maskfilter::from_inbound(inb, true)?;
-                println!("rxray: shadowsocks listening on {listen}");
+                log_tcp_listening(&listen);
                 let ctx = ctx.clone();
                 // 官方 `Inbound.saltFilter = antireplay.NewMapFilter(60)`：进程内所有 ss-2022 连接共享。
                 let salt_filter = std::sync::Arc::new(ss2022::SaltFilter::new(60));
@@ -6419,7 +6528,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         .unwrap_or(false);
                     // 官方 `filter` 包 tcp `Listener`：masque 入站（h2 over TLS）同样适用。
                     let mask = maskfilter::from_inbound(inb, true)?;
-                    println!("rxray: masque inbound listening on {listen} (h2 CONNECT-IP)");
+                    log_tcp_listening(&listen);
                     tasks.push(tokio::spawn(async move {
                         loop {
                             let (mut c, peer) = match maskfilter::accept_checked(&l, mask.as_ref()).await {
@@ -6473,7 +6582,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     let addr: std::net::SocketAddr = listen
                         .parse()
                         .map_err(|e| format!("masque h3 listen {listen}: {e}"))?;
-                    println!("rxray: masque inbound listening on {listen} (h3 CONNECT-IP / QUIC)");
+                    log_udp_listening(&listen);
                     let quic_h3 = inb.stream_settings.as_ref().and_then(|s| s.quic_params.clone());
                     // 官方 `hub.go` 的 `finalmask.filter` 包的是 `ListenPacket`，h3（QUIC）同样生效；
                     // 早先这里只给 h2 的 TCP 监听挂了 filter，h3 上「配置期通过、运行期不生效」。
@@ -6670,7 +6779,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         std::process::exit(255);
                     }
                 };
-                println!("rxray: hysteria listening on udp {listen}");
+                log_udp_listening(&listen);
                 let hy_opts = hy_opts.clone();
                 tasks.push(tokio::spawn(async move {
                     if let Err(e) =
@@ -6867,7 +6976,7 @@ async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sy
     let listener = TcpListener::bind(&listen)
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
-    println!("rxray: trojan listening on {listen} ({security})");
+    log_tcp_listening(&listen);
     let accept_proxy = inbound
         .stream_settings
         .as_ref()
@@ -8009,7 +8118,7 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
         let addr: std::net::SocketAddr = listen
             .parse()
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
-        println!("rxray: vless+xhttp/h3 listening on udp {listen}");
+        log_udp_listening(&listen);
         let h3_obfs = http_obfs_enabled(&ss);
         let users = Arc::new(users);
         if let Some(hub) = xhttp_hub.clone() {
@@ -8117,7 +8226,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                 std::process::exit(255);
             }
         };
-        println!("rxray: vless+hysteria listening on udp {listen}");
+        log_udp_listening(&listen);
         let hy_obfs = http_obfs_enabled(&ss);
         let users = Arc::new(users);
         let on_tcp = {
@@ -8150,7 +8259,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         let addr: std::net::SocketAddr = listen
             .parse()
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
-        println!("rxray: vless+kcp listening on udp {listen}");
+        log_udp_listening(&listen);
         let http_obfs = http_obfs_enabled(&ss);
         let users = Arc::new(users);
         return kcp::serve(addr, kcp_cfg_from(ss.kcp_settings.as_ref()), move |stream, peer| {
@@ -8175,7 +8284,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         ProxyKind::Vless => "vless",
         ProxyKind::Vmess => "vmess",
     };
-    println!("rxray: {kind_label}+reality listening on {listen}, fallback dest {dest}");
+    log_tcp_listening(&listen);
     let local = listener.local_addr().ok();
     let accept_proxy = inbound
         .stream_settings
@@ -14162,6 +14271,19 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         assert!(ss_via.starts_with("TCP:"));
         let master = format!("{}:{}", "example.com", 443);
         assert!(!master.starts_with("TCP:"));
+    }
+
+    /// 批次 434：只有 TCP 方向的入站才打 `creating stream worker`。
+    #[test]
+    fn batch434_stream_worker_only_for_tcp_inbounds() {
+        assert!(network_has_stream(None));
+        assert!(network_has_stream(Some("tcp")));
+        assert!(network_has_stream(Some("tcp,udp")));
+        assert!(network_has_stream(Some("xhttp")));
+        assert!(!network_has_stream(Some("udp")));
+        assert!(!network_has_stream(Some("hysteria")));
+        assert!(!network_has_stream(Some("kcp")));
+        assert!(!network_has_stream(Some("quic")));
     }
 
     /// 批次 433：dokodemo UDP 命中路由时 access 用 `->`，默认出站才是 `>>`。
