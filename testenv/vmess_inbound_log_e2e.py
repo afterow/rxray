@@ -14,7 +14,8 @@ vmess 侧 `proxy/vmess/inbound/inbound.go:250` 对非 EOF 的失败包
 | auth 读一半断开 | `connection ends > proxy/vmess/inbound: invalid request from <peer> > proxy/vmess/encoding: failed to read request header > unexpected EOF` |
 
 `common/drain` 那一段是官方读掉连接剩余字节的行为（`DrainSize` 由 `dice.NewDeterministicDice`
-按 behaviorSeed 随机），rxray 没有实现 drain，所以第三行是「官方文本去掉 drain 段」。
+按 behaviorSeed 随机）；批次 408 起 rxray 也复刻了 drain（见 `batch408` 与 `testenv/vmess_drain_e2e.py`），
+本用例把两侧的 drain 段都去掉后再逐行比对。
 本脚本对这一条按子串断言，其余两条逐字相等。
 """
 import json
@@ -118,17 +119,19 @@ def main():
     check("官方: 3 行 connection ends", len(a_lines) == 3, f"got={a_lines}")
     check("rxray: 3 行 connection ends", len(b_lines) == 3, f"got={b_lines}")
     for n, want in WANT_NO_DRAIN.items():
-        # 官方 junk32 行中间多一段 drain，去掉后应与 rxray 完全一致。
+        # junk32 那一行中间有 drain 段，去掉后两侧应完全一致。
         check(f"官方: {n} 行文本", want in [l.replace(DRAIN, "") for l in a_lines],
               f"\nwant={want}\ngot={a_lines}")
-        check(f"rxray: {n} 行文本", want in b_lines, f"\nwant={want}\ngot={b_lines}")
-    # 只有 junk32 那一行官方多一段 drain，其余两行两侧完全相同。
-    check("两侧行集合相同（官方去掉 drain 段后）",
-          sorted(l.replace(DRAIN, "") for l in a_lines) == b_lines,
+        check(f"rxray: {n} 行文本", want in [l.replace(DRAIN, "") for l in b_lines],
+              f"\nwant={want}\ngot={b_lines}")
+    check("两侧行集合相同（去掉 drain 段后）",
+          sorted(l.replace(DRAIN, "") for l in a_lines)
+          == sorted(l.replace(DRAIN, "") for l in b_lines),
           f"\noff={a_lines}\nrx={b_lines}")
-    check("官方 junk32 行带 drain 段",
-          any("junk32" not in l and DRAIN in l for l in a_lines),
-          f"got={a_lines}")
+    check("两侧 junk32 行都带 drain 段",
+          all(any("junk32" not in l and DRAIN in l for l in ls)
+              for ls in (a_lines, b_lines)),
+          f"off={a_lines}\nrx={b_lines}")
     check("官方 stderr 空（忽略 deprecated 警告）",
           all("deprecated" in l or l.strip() == "" for l in a_err.splitlines()),
           f"stderr={a_err[-200:]}")
