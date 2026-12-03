@@ -206,8 +206,13 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             });
             let mux_access = peer.map(|p| crate::mux::MuxAccess {
                 from: format!("tcp:{p}"),
-                in_tag: udp_ctx.as_ref().map(|(_, t)| t.clone()).unwrap_or_default(),
+                in_tag: udp_ctx
+                    .as_ref()
+                    .map(|(_, t)| t.clone())
+                    .or_else(|| tcp_ctx.as_ref().map(|(_, t)| t.clone()))
+                    .unwrap_or_default(),
                 email: if email_for_access.is_empty() { None } else { Some(email_for_access.clone()) },
+                out_tag: crate::logsink::default_out_tag().unwrap_or_else(|| "direct".to_string()),
                 sid,
             });
             return crate::mux::serve(ours, udp_ctx, mux_access).await;

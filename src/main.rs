@@ -5088,6 +5088,7 @@ async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), Stri
         .first()
         .map(|o| o.tag.clone().unwrap_or_else(|| o.protocol.clone()))
         .unwrap_or_else(|| "direct".into());
+    crate::logsink::set_default_out_tag(default_tag.clone());
     let first_outbound = Some(default_tag.clone());
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
     let inbound_tag = inbound.tag.clone().unwrap_or_else(|| "socks-in".to_string());
@@ -7588,7 +7589,7 @@ async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String
             .map_err(|e| format!("vless decryption: {e}"))?;
         enc_server_install(&tcp_tag, inst);
     }
-    let tcp_ctx: Option<(std::sync::Arc<Ctx>, String)> = Some((ctx, tcp_tag));
+    let tcp_ctx: Option<(std::sync::Arc<Ctx>, String)> = Some((ctx.clone(), tcp_tag));
     // vless / vmess 入站的 UDP 也进 `routing`（官方 dispatcher 语义），复用 trojan 的判定器。
     let udp_ctx: Option<trojan_server::UdpRouteCtx> = {
         let inbound_tag = inbound.tag.clone().unwrap_or_default();
