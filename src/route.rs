@@ -179,6 +179,9 @@ pub struct RouteMeta {
     /// 会话属性（官方 `session.Content.Attributes`）：HTTP 嗅探或 HTTP 入站写入，
     /// 键一律小写。`None` 表示这条连接没有任何属性（官方 `GetAttributes() == nil`）。
     pub attrs: Option<Vec<(String, String)>>,
+    /// 连接 ctx id（官方 `session.NewID()`）：缺 handler 的 `non existing outTag` 等
+    /// Warning 带 `[<id>]` 前缀，用来与同连接其它行串起来（批次 444）。
+    pub sid: Option<u32>,
 }
 
 /// `xray api router bo`（`OverrideBalancerTarget`）的运行期落点：官方把

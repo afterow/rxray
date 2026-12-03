@@ -344,6 +344,7 @@ where
             local_ip: local.map(|a| a.ip()),
             local_port: local.map(|a| a.port()).unwrap_or(0),
             attrs: None,
+            sid: None,
         };
         let verdict = udp_route_with(router.as_deref(), &host, port, inbound_tag, &meta);
         // 官方 `proxy/trojan/server.go::requestDone`：每个包先按 dispatcher 选中的出站补

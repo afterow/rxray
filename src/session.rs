@@ -28,6 +28,14 @@ pub fn log_info(id: u32, message: &str) {
     );
 }
 
+/// 官方 errors 的 Warning 行同样带 `[<id>]` 前缀（批次 444）。
+pub fn log_warning(id: u32, message: &str) {
+    crate::log_line(
+        crate::LogLevel::Warning,
+        &format!("[{id}] {message}"),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
