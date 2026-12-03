@@ -202,21 +202,21 @@ fn method_and_host(head: &[u8], target: &str, mode: Mode) -> (String, String) {
         Mode::Forward => String::new(),
     };
     if mode == Mode::Forward {
-        for line in lines {
-            if line.is_empty() {
-                break;
-            }
-            if let Some((n, v)) = line.split_once(':') {
-                if n.eq_ignore_ascii_case("host") {
-                    host = v.trim().to_string();
+        // 官方 `http.ReadRequest`：绝对 URI（`scheme://authority/path`）时 `req.Host = URL.Host`
+        // （含显式端口，忽略 Host 头）；origin-form 才用 Host 头（批次 446）。
+        if let Some((_, rest)) = target.split_once("://") {
+            host = rest.split('/').next().unwrap_or("").to_string();
+        } else {
+            for line in lines {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((n, v)) = line.split_once(':') {
+                    if n.eq_ignore_ascii_case("host") {
+                        host = v.trim().to_string();
+                    }
                 }
             }
-        }
-        if host.is_empty() {
-            host = target
-                .split_once("://")
-                .map(|(_, rest)| rest.split('/').next().unwrap_or("").to_string())
-                .unwrap_or_default();
         }
     }
     (method, host)
@@ -403,6 +403,15 @@ mod tests {
         assert_eq!(
             method_and_host(b"GET http://a.com/b HTTP/1.1\r\nHost: a.com\r\n\r\n", "http://a.com/b", Mode::Forward),
             ("GET".to_string(), "a.com".to_string())
+        );
+        // 批次 446：绝对 URI 的端口来自 URL，Host 头不参与；origin-form 才用 Host 头。
+        assert_eq!(
+            method_and_host(b"GET http://a.com:8080/b HTTP/1.1\r\nHost: b.com\r\n\r\n", "http://a.com:8080/b", Mode::Forward),
+            ("GET".to_string(), "a.com:8080".to_string())
+        );
+        assert_eq!(
+            method_and_host(b"GET /b HTTP/1.1\r\nHost: b.com:81\r\n\r\n", "/b", Mode::Forward),
+            ("GET".to_string(), "b.com:81".to_string())
         );
     }
 
