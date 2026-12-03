@@ -6091,9 +6091,16 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             } else {
                                                 ("proxy/shadowsocks", "tunnelling request to")
                                             };
+                                            // 官方多用户形态（`inbound_multi.go`）在这条 info 末尾多打
+                                            // ` for user <email>`；单用户形态没有（`inbound.go`）。
+                                            let user_suffix = if !client_psks.is_empty() && !email.is_empty() {
+                                                format!(" for user {email}")
+                                            } else {
+                                                String::new()
+                                            };
                                             crate::session::log_info(
                                                 sid,
-                                                &format!("{pkg}: {verb} tcp:{host}:{port}"),
+                                                &format!("{pkg}: {verb} tcp:{host}:{port}{user_suffix}"),
                                             );
                                             let access = crate::AccessCtx {
                                                 from: crate::logsink::fmt_addr(ss_peer.ip(), ss_peer.port()),
