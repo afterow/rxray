@@ -73,7 +73,7 @@ fn identity_key(psk: &[u8], salt: &[u8], method: Method) -> Vec<u8> {
 }
 
 /// `blake3_512(userPSK)[..16]`, the identity a EIH block carries.
-fn psk_hash(psk: &[u8]) -> [u8; 16] {
+pub(crate) fn psk_hash(psk: &[u8]) -> [u8; 16] {
     let mut h = blake3::Hasher::new();
     h.update(psk);
     let mut full = [0u8; 64];
