@@ -5931,9 +5931,24 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     let udp_ctx_2022 = udp_ctx.clone();
                     match method {
                         SsMethod::V2022(m) => {
-                            if let Err(e) =
+                            // 多用户（EIH）：`password` 作 master，每包按 EIH 反查 user；
+                            // 单用户仍走原入口（头用自身 PSK 加密，无 EIH 块）。
+                            let r = if client_psks.is_empty() {
                                 ss2022_udp::serve(listen.clone(), m, password.clone(), udp_ctx_2022)
-                            {
+                            } else {
+                                let users: Vec<(String, String)> = client_users
+                                    .iter()
+                                    .map(|u| (u.0.clone(), u.1.clone()))
+                                    .collect();
+                                ss2022_udp::serve_multi(
+                                    listen.clone(),
+                                    m,
+                                    &password,
+                                    &users,
+                                    udp_ctx_2022,
+                                )
+                            };
+                            if let Err(e) = r {
                                 eprintln!("rxray: shadowsocks-2022 udp {listen}: {e}");
                             }
                         }
