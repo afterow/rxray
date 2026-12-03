@@ -26,7 +26,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-MID_PORT, DOWN_PORT, SOCKS_PORT, ECHO_PORT = 39981, 39986, 39982, 39972
+MID_PORT, DOWN_PORT, SOCKS_PORT, ECHO_PORT = 22605, 22607, 22606, 22608
 
 ok = 0
 fail = 0
