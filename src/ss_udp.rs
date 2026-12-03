@@ -313,7 +313,7 @@ pub async fn serve(
     udp: Option<crate::trojan_server::UdpRouteCtx>,
 ) -> io::Result<()> {
     let sock = Arc::new(UdpSocket::bind(&listen).await?);
-    println!("rxray: shadowsocks udp listening on {listen}");
+    crate::log_udp_listening(&listen);
     let sessions = Arc::new(Sessions::new());
     let sweeper = Arc::clone(&sessions);
     tokio::spawn(async move {
