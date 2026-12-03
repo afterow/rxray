@@ -1,6 +1,7 @@
 mod blake3_kdf;
 mod logsink;
 mod session;
+mod drain;
 mod vless_enc;
 mod cert;
 mod cmdhelp;
@@ -6877,7 +6878,7 @@ fn proxy_serve_error_line(
             if msg == "proxy/vmess/encoding: failed to read request header > EOF" {
                 // 官方 vmess 对「连 auth 都没读到」只包 encoding 段，没有 inbound 段（26.11.9 实测）。
                 Some((None, msg.to_string()))
-            } else if msg.starts_with("proxy/vmess/encoding: ") {
+            } else if msg.starts_with("proxy/vmess/encoding: ") || msg.starts_with("common/drain: ") {
                 match peer {
                     Some(p) => Some((Some(pkg), format!("invalid request from {p} > {msg}"))),
                     None => Some((None, msg.to_string())),
@@ -13590,6 +13591,17 @@ websocket: not a websocket handshake: 'Sec-WebSocket-Key' header must be Base64 
             .unwrap()
             .1,
             "invalid request from 127.0.0.1:5000 > proxy/vmess/encoding: invalid user > user do not exist"
+        );
+        // 认证失败走了 drain：外层仍是 `invalid request from <peer>`。
+        assert_eq!(
+            proxy_serve_error_line(
+                ProxyKind::Vmess,
+                Some(peer),
+                "common/drain: common/drain: drained connection > proxy/vmess/encoding: invalid user > user do not exist"
+            )
+            .unwrap()
+            .1,
+            "invalid request from 127.0.0.1:5000 > common/drain: common/drain: drained connection > proxy/vmess/encoding: invalid user > user do not exist"
         );
         // vless 由 `vless_server::serve` 自己打，这里返回 None 以免重复。
         assert!(proxy_serve_error_line(ProxyKind::Vless, Some(peer), "whatever").is_none());

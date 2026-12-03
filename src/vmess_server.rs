@@ -58,12 +58,33 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             }
         }
     }
-    let (cmd_key, email, level) = found.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "proxy/vmess/encoding: invalid user > user do not exist",
-        )
-    })?;
+    let (cmd_key, email, level) = match found {
+        Some(v) => v,
+        None => {
+            // 官方 `proxy/vmess/encoding/server.go`：认证失败先 `drainConnection`，
+            // 把已读的 auth 头 `AcknowledgeReceive` 掉，再读满 DrainSize 剩余部分。
+            // 只有底层是明文 TCP/Unix 才 drain（`proxy/vmess/inbound/inbound.go` 的 `isDrain`），
+            // TLS 之上不 drain。
+            const INNER: &str = "proxy/vmess/encoding: invalid user > user do not exist";
+            let msg = if std::any::TypeId::of::<S>() == std::any::TypeId::of::<TcpStream>() {
+                let mut d = crate::drain::Drainer::new(auth.len());
+                let res = d.drain(&mut stream).await;
+                crate::drain::with_error(res, INNER)
+            } else {
+                INNER.to_string()
+            };
+            crate::logsink::write_access_status(
+                &crate::log_timestamp(),
+                &peer.map(|p| p.to_string()).unwrap_or_default(),
+                "rejected",
+                "",
+                None,
+                Some(&msg),
+                None,
+            );
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+        }
+    };
     // `statsUserOnline`：与 vless 一样按连接生命周期登记。
     let _online = if crate::stats::tracks_online(level) && !email.is_empty() {
         crate::stats::OnlineGuard::new(&email, &peer.map(|p| p.to_string()).unwrap_or_default())
