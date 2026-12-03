@@ -352,14 +352,16 @@ pub(crate) enum LogLevel {
     Debug = 4,
 }
 
+/// 官方 `infra/conf.LogConfig.Build` 的 level 映射（批次 437 实测）：
+/// `debug`/`info`/`error`/`none` 之外（含空串与未设置）一律落到 `default:` → **Warning**。
 pub(crate) fn log_level_from(s: Option<&str>) -> LogLevel {
-    match s.unwrap_or("info").to_ascii_lowercase().as_str() {
+    match s.unwrap_or("").to_ascii_lowercase().as_str() {
         "debug" => LogLevel::Debug,
-        "warning" | "warn" => LogLevel::Warning,
+        "info" => LogLevel::Info,
         "error" => LogLevel::Error,
         "none" => LogLevel::None,
-        "info" => LogLevel::Info,
-        _ => LogLevel::Info,
+        "warning" | "warn" => LogLevel::Warning,
+        _ => LogLevel::Warning,
     }
 }
 
@@ -13483,9 +13485,10 @@ mod log_tests {
         assert!(log_level_from(Some("warn")) == LogLevel::Warning);
         assert!(log_level_from(Some("error")) == LogLevel::Error);
         assert!(log_level_from(Some("none")) == LogLevel::None);
-        // 官方对未知取值不报错，按 info 处理。
-        assert!(log_level_from(Some("verbose")) == LogLevel::Info);
-        assert!(log_level_from(None) == LogLevel::Info);
+        // 官方对未知取值 / 空串 / 未设置都落到 `default:` → Warning（批次 437 实测）。
+        assert!(log_level_from(Some("verbose")) == LogLevel::Warning);
+        assert!(log_level_from(Some("")) == LogLevel::Warning);
+        assert!(log_level_from(None) == LogLevel::Warning);
     }
 
     #[test]
