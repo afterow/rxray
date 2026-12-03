@@ -7275,16 +7275,18 @@ async fn dispatch_stream_resolved<C>(
     // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）、
     // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）、
     // `transport/internet: dialing to tcp:<dest>`（Debug）。都在 access 行之前。
-    if let (Some(sid), Target::Direct | Target::DirectTag(_)) = (access_sid, &target) {
+    if let Some(sid) = access_sid {
         let default_tag = ctx.first_outbound.as_deref().unwrap_or(ctx.default_tag.as_str());
-        let hit = match &target {
-            Target::Direct => false,
-            Target::DirectTag(t) => t.as_str() != default_tag,
-            _ => false,
-        };
         let dest = format!("tcp:{}:{}", req.host, req.port);
-        for (level, line) in direct_dial_lines(sid, &dest, hit) {
-            crate::log_line(level, &line);
+        // 官方 `default route` 与实际出站类型无关：只看有没有命中路由规则（默认出站 = 未命中）。
+        let out_tag = access_out_tag(&target).unwrap_or_default();
+        if out_tag.is_empty() || out_tag == default_tag {
+            crate::session::log_info(sid, &format!("app/dispatcher: default route for {dest}"));
+        }
+        if matches!(target, Target::Direct | Target::DirectTag(_)) {
+            for (level, line) in direct_dial_lines(sid, &dest, true) {
+                crate::log_line(level, &line);
+            }
         }
     }
     if let Some(a) = access.as_ref() {
@@ -7353,6 +7355,7 @@ async fn dispatch_stream_resolved<C>(
                 p.vmess_experiments.clone(),
                 ctx.via_for_conn(&p.tag, conn_ips.0, conn_ips.1),
                 chosen.enc.clone(),
+                access_sid.unwrap_or_else(crate::session::new_id),
             )
             .await
         }
@@ -11333,15 +11336,14 @@ impl Ctx {
             // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）→
             // `transport/internet: dialing to tcp:<dest>`（Debug）。
             if req.cmd != 3 {
-                if let Target::Direct | Target::DirectTag(_) = &target {
-                    let default_tag = ctx.first_outbound.as_deref().unwrap_or(ctx.default_tag.as_str());
-                    let hit = match &target {
-                        Target::Direct => false,
-                        Target::DirectTag(t) => t.as_str() != default_tag,
-                        _ => false,
-                    };
-                    let dest = format!("tcp:{}:{}", req.host, req.port);
-                    for (level, line) in direct_dial_lines(conn_sid, &dest, hit) {
+                let default_tag = ctx.first_outbound.as_deref().unwrap_or(ctx.default_tag.as_str());
+                let dest = format!("tcp:{}:{}", req.host, req.port);
+                let out_tag = access_out_tag(&target).unwrap_or_default();
+                if out_tag.is_empty() || out_tag == default_tag {
+                    crate::session::log_info(conn_sid, &format!("app/dispatcher: default route for {dest}"));
+                }
+                if matches!(target, Target::Direct | Target::DirectTag(_)) {
+                    for (level, line) in direct_dial_lines(conn_sid, &dest, true) {
                         crate::log_line(level, &line);
                     }
                 }
@@ -11467,6 +11469,7 @@ impl Ctx {
                             p.vmess_experiments.clone(),
                             ctx.via_for_conn(&p.tag, local_ip, source_ip),
                             chosen.enc.clone(),
+                            conn_sid,
                         )
                         .await
                     }
@@ -11955,6 +11958,31 @@ async fn relay_udp_via_socks_hop(
     }
 }
 
+/// 官方 `transport/internet/tcp` 只在 `network` 是 tcp/raw（或未填）时生效。
+fn net_is_plain_tcp(network: &str, _ss: &StreamSettings) -> bool {
+    matches!(network, "" | "tcp" | "raw")
+}
+
+/// 出站拨到服务端的两行（官方 `transport/internet/tcp` 的 Dialer 只在 `network` 为 tcp/raw
+/// 时打）：`[Info] transport/internet/tcp: dialing TCP to tcp:<server>` 与
+/// `[Debug] transport/internet: dialing to tcp:<server>`，与入站同一个 ctx id。
+fn log_outbound_tcp_dial(sid: u32, server: &str, ss: &StreamSettings) {
+    if !net_is_plain_tcp(ss.network.as_deref().unwrap_or(""), ss) {
+        return;
+    }
+    crate::session::log_info(sid, &format!("transport/internet/tcp: dialing TCP to tcp:{server}"));
+    crate::log_line(
+        crate::LogLevel::Debug,
+        &format!("[{sid}] transport/internet: dialing to tcp:{server}"),
+    );
+}
+
+/// 官方各 proxy 出站请求头写完后的 `tunneling request to <network>:<dest> via <server>`
+/// （vless/vmess/trojan/ss 的动词都是单 l 的 `tunneling`）。
+fn log_tunneling_request(sid: u32, pkg: &str, dest: &str, server: &str) {
+    crate::session::log_info(sid, &format!("{pkg}: tunneling request to {dest} via {server}"));
+}
+
 async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     client: &mut C,
     server: &str,
@@ -11974,6 +12002,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     vmess_experiments: Option<String>,
     via: Option<std::net::IpAddr>,
     enc: Option<VlessEncSpec>,
+    sid: u32,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         quic_params: None,
@@ -12046,6 +12075,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         // 官方 `proxy/vmess/outbound/outbound.go:71`：`ExponentialBackoff(5, 200)`。
         let dest = server.to_string();
         let ss2 = ss.clone();
+        log_outbound_tcp_dial(sid, &dest, &ss);
         let mut tcp = send_through::retry_with(5, 200, || {
             let dest = dest.clone();
             let ss2 = ss2.clone();
@@ -12073,6 +12103,12 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         .map_err(|e| {
             io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
         })?;
+        log_tunneling_request(
+            sid,
+            "proxy/vmess/outbound",
+            &format!("tcp:{}:{}", req.host, req.port),
+            server,
+        );
         let key = crate::vmess::cmd_key(uuid);
         let option = crate::vmess::body_option(security, vmess_experiments.as_deref());
         let keys =
@@ -12158,6 +12194,8 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         let (ss_host, ss_port) = split_host_port(addr)?;
         // 官方 `proxy/shadowsocks/client.go:64`：出站拨号 5 次指数退避（批次 390）。
         let dest = addr.clone();
+        // ss 出站总是裸 TCP，官方 `transport/internet/tcp` 的两行照样打。
+        log_outbound_tcp_dial(sid, &dest, &StreamSettings::default());
         let mut tcp = send_through::retry(|| {
             let dest = dest.clone();
             let host = ss_host.to_string();
@@ -12182,6 +12220,13 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             SsMethod::V2022(m) => SsStream::V2022(ss2022::client_chain(tcp, *m, password)?),
         };
         stream.write_request_header(&req.host, req.port).await?;
+        // 官方 `proxy/shadowsocks/client.go:76`：`via <network>:<server>`（ss 固定 tcp）。
+        log_tunneling_request(
+            sid,
+            "proxy/shadowsocks",
+            &format!("tcp:{}:{}", req.host, req.port),
+            &format!("tcp:{dest}"),
+        );
         match reply {
             Reply::Socks { .. } => socks::reply_ok(client).await?,
             Reply::Http200 => {
@@ -12229,6 +12274,7 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     // 官方 `proxy/trojan/client.go:62`（5×100）与 `proxy/vless/outbound/outbound.go:190`
     // （5×200）都在出站拨号处套退避；vless/vmess 的步长是 200ms（批次 390）。
+    log_outbound_tcp_dial(sid, server, &ss);
     let mut stream = if trojan_password.is_some() {
         let dest = server.to_string();
         let ss2 = ss.clone();
@@ -12286,8 +12332,20 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     if let Some(password) = trojan_password.as_deref() {
         trojan::write_request(&mut stream, password, &req.host, req.port).await?;
+        log_tunneling_request(
+            sid,
+            "proxy/trojan",
+            &format!("tcp:{}:{}", req.host, req.port),
+            server,
+        );
     } else {
         vless::write_request(&mut stream, uuid, vless_flow, &req.host, req.port).await?;
+        log_tunneling_request(
+            sid,
+            "proxy/vless/outbound",
+            &format!("tcp:{}:{}", req.host, req.port),
+            server,
+        );
     }
     // Vision peers pad the first blocks of the payload; strip them on the way back.
     let vision = vless_flow.is_some();
@@ -13977,6 +14035,18 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
             xhttp_error_line("invalid padding (query, key=x_padding) length:0").as_deref(),
             Some("transport/internet/splithttp: invalid padding (query, key=x_padding) length:0")
         );
+    }
+
+    /// 批次 429：出站拨服务端两行只对 tcp/raw 生效，`tunneling request` 文案带 via。
+    #[test]
+    fn batch429_outbound_dial_and_tunneling_texts() {
+        let mut ss = StreamSettings::default();
+        // 非 tcp 传输不打 `dialing TCP to`（这里只测 helper 的 gate，不触日志）。
+        assert!(!net_is_plain_tcp("ws", &ss));
+        ss.network = Some("tcp".into());
+        assert!(net_is_plain_tcp("tcp", &ss));
+        assert!(net_is_plain_tcp("", &ss));
+        assert!(!net_is_plain_tcp("xhttp", &ss));
     }
 
     /// 批次 428：直连 TCP 的三行（默认出站才有 `default route`，命中规则时省掉）。
