@@ -1074,6 +1074,43 @@ where
         .map(|(s, _)| s)
 }
 
+/// 官方 `common/protocol/http/headers.go::ApplyTrustedXForwardedFor` 的日志口径：
+/// Warning `received "X-Forwarded-For" from <peer> but "sockopt.trustedXForwardedFor" is not configured; ...`
+/// 与 Error `ignored potentially forged "X-Forwarded-For" from <peer>: <value>`，
+/// 都挂在 `context.Background()` 上（无 `[id]`），包名前缀是 `common/protocol/http`。
+pub(crate) fn apply_xff_lines(
+    value: Option<&str>,
+    trusted_hit: bool,
+    trusted: &[String],
+    remote: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    let Some(value) = value.filter(|v| !v.is_empty()) else { return remote };
+    if trusted_hit {
+        let first = match value.find(',') {
+            Some(idx) => &value[..idx],
+            None => value,
+        };
+        return match first.parse::<std::net::IpAddr>() {
+            Ok(ip) => std::net::SocketAddr::new(ip, 0),
+            Err(_) => remote,
+        };
+    }
+    if trusted.is_empty() {
+        crate::log_line(
+            crate::LogLevel::Warning,
+            &format!(
+                "common/protocol/http: received \"X-Forwarded-For\" from {remote} but \"sockopt.trustedXForwardedFor\" is not configured; ignoring it and using the real remote address"
+            ),
+        );
+    } else {
+        crate::log_line(
+            crate::LogLevel::Error,
+            &format!("common/protocol/http: ignored potentially forged \"X-Forwarded-For\" from {remote}: {value}"),
+        );
+    }
+    remote
+}
+
 /// `accept_cfg` + `sockopt.trustedXForwardedFor`（官方 splithttp/hub.go 同口径：
 /// 只有配置的信任头出现时才采信 `X-Forwarded-For` 的首段 IP，端口 0）。
 pub async fn accept_cfg_with_xff<S>(
@@ -1151,6 +1188,10 @@ where
             ));
         }
     }
+    // 官方 `hub.go:182`：padding 校验通过后立刻算 `ApplyTrustedXForwardedFor`（含两条
+    // Warning/Error 日志），之后才按 method 分流。所以 rxray 即使后面不支持这个方向，
+    // 这两行也必须先按官方口径出现。
+    let peer = apply_xff_lines(xff_value.as_deref(), trusted_hit, trusted, remote);
     if method != "POST" {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp: unexpected method {method}")));
     }
@@ -1202,26 +1243,6 @@ where
     });
 
     // 官方 `ApplyTrustedXForwardedFor` 的同一套判定与文案。
-    let mut peer = remote;
-    if let Some(value) = xff_value {
-        if !value.is_empty() {
-            if trusted_hit {
-                let first = match value.find(',') {
-                    Some(idx) => &value[..idx],
-                    None => value.as_str(),
-                };
-                if let Ok(ip) = first.parse::<std::net::IpAddr>() {
-                    peer = std::net::SocketAddr::new(ip, 0);
-                }
-            } else if trusted.is_empty() {
-                eprintln!(
-                    "received \"X-Forwarded-For\" from {remote} but \"sockopt.trustedXForwardedFor\" is not configured; ignoring it and using the real remote address"
-                );
-            } else {
-                eprintln!("ignored potentially forged \"X-Forwarded-For\" from {remote}: {value}");
-            }
-        }
-    }
     Ok((XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: Some(writer), pool_slot: None, flow: None }, peer))
 }
 
@@ -1505,30 +1526,11 @@ pub(crate) fn xff_from_header_map(
     trusted: &[String],
     remote: std::net::SocketAddr,
 ) -> std::net::SocketAddr {
-    let Some(value) = headers.get("x-forwarded-for") else {
+    let Some(value) = headers.get("x-forwarded-for").filter(|v| !v.is_empty()) else {
         return remote;
     };
-    if value.is_empty() {
-        return remote;
-    }
-    if trusted.iter().any(|t| headers.contains_key(&t.to_ascii_lowercase())) {
-        let first = match value.find(',') {
-            Some(idx) => &value[..idx],
-            None => value.as_str(),
-        };
-        if let Ok(ip) = first.parse::<std::net::IpAddr>() {
-            return std::net::SocketAddr::new(ip, 0);
-        }
-        return remote;
-    }
-    if trusted.is_empty() {
-        eprintln!(
-            "received \"X-Forwarded-For\" from {remote} but \"sockopt.trustedXForwardedFor\" is not configured; ignoring it and using the real remote address"
-        );
-    } else {
-        eprintln!("ignored potentially forged \"X-Forwarded-For\" from {remote}: {value}");
-    }
-    remote
+    let trusted_hit = trusted.iter().any(|t| headers.contains_key(&t.to_ascii_lowercase()));
+    apply_xff_lines(Some(value), trusted_hit, trusted, remote)
 }
 
 pub struct XhttpHub {

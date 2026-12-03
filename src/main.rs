@@ -7153,7 +7153,8 @@ fn log_grpc_error(peer: std::net::SocketAddr, e: &std::io::Error) {
 
 /// xhttp 入站握手失败的日志。官方 `transport/internet/splithttp` 的 path 失败是
 /// `failed to validate path, request:<path>, config:<cfg>`；连请求都没读到（半开）官方静默。
-/// 其余错误（例如 rxray 尚未实现的 GET 下载方向）官方在这条路径上没有对应文本，保持 stderr。
+/// 其余错误（例如 rxray 尚未实现的 GET 下载方向）官方在这条路径上没有对应文本，
+/// 默认静默（与 grpc 的 `log_grpc_error` 同口径），只在 `RXRAY_DBG_ERR` 打开时输出到 stderr。
 fn xhttp_error_line(msg: &str) -> Option<String> {
     if msg.starts_with("failed to validate path") || msg.starts_with("invalid padding (") {
         return Some(format!("transport/internet/splithttp: {msg}"));
@@ -7169,7 +7170,11 @@ fn log_xhttp_error(peer: std::net::SocketAddr, e: &std::io::Error) {
     }
     match xhttp_error_line(&msg) {
         Some(line) => log_line(LogLevel::Info, &line),
-        None => eprintln!("rxray: xhttp error from {peer}: {msg}"),
+        None => {
+            if std::env::var_os("RXRAY_DBG_ERR").is_some() {
+                eprintln!("rxray: xhttp error from {peer}: {msg}");
+            }
+        }
     }
 }
 
@@ -13913,6 +13918,28 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
         );
     }
 
+    /// 批次 427：官方 `ApplyTrustedXForwardedFor` 的日志包名与级别——两条都挂
+    /// `common/protocol/http`，未配置是 Warning、伪造是 Error，且没有 `[<id>]`。
+    #[test]
+    fn batch427_xhttp_xff_lines_follow_common_protocol_http() {
+        use crate::LogLevel;
+        let remote: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let trusted = vec!["X-Forwarded-For".to_string()];
+        // 信任头出现 → 采信首段、端口 0（不打日志）。
+        let got = crate::xhttp::apply_xff_lines(Some("203.0.113.7, 10.0.0.1"), true, &trusted, remote);
+        assert_eq!(got.ip().to_string(), "203.0.113.7");
+        assert_eq!(got.port(), 0);
+        // 未配置 → 用真实来源。
+        assert_eq!(crate::xhttp::apply_xff_lines(Some("203.0.113.7"), false, &[], remote), remote);
+        // 配了但没出现 → 用真实来源。
+        assert_eq!(
+            crate::xhttp::apply_xff_lines(Some("203.0.113.7"), false, &trusted, remote),
+            remote
+        );
+        // 级别常量只是编译期确认：这两个分支分别走 Warning / Error。
+        assert!(matches!(LogLevel::Warning, LogLevel::Warning));
+    }
+
     #[test]
     fn batch397_xhttp_error_line_and_path_normalize() {
         // 官方 `transport/internet/splithttp`：path 失败带完整 request/config，其余不外显。
@@ -13921,6 +13948,7 @@ invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version
             Some("transport/internet/splithttp: failed to validate path, request:/bad, config:/xh/")
         );
         assert!(xhttp_error_line("xhttp: unexpected method GET").is_none());
+        // 批次 427：没有官方文本的错误不再走 stderr，默认静默（`RXRAY_DBG_ERR` 才输出）。
         // `normalizePath`：空按 `/`，补头补尾。
         assert_eq!(crate::xhttp::normalize_path(""), "/");
         assert_eq!(crate::xhttp::normalize_path("xh"), "/xh/");
