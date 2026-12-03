@@ -766,7 +766,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .or_else(|| tcp.as_ref().map(|(_, t)| t.clone()))
                 .unwrap_or_default(),
             email: if req.email.is_empty() { None } else { Some(req.email.clone()) },
-            sid: crate::session::new_id(),
+            sid,
         });
         return crate::mux::serve(stream, udp, mux_access).await;
     }
@@ -776,6 +776,19 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     if let Some((ctx, tag)) = tcp {
         stream.write_all(&[0u8, 0u8]).await?;
         stream.flush().await?;
+        // 官方 access 行：`from <peer> accepted tcp:<host>:<port> [<inTag> >> <outTag>]`，
+        // 与 `received request` 同一个 ctx（出站失败行也复用这个 id）。
+        let access = peer.map(|p| crate::AccessCtx {
+            from: crate::logsink::fmt_addr(p.ip(), p.port()),
+            to: if req.target.contains(':') {
+                format!("tcp:[{}]:{}", req.target, req.port)
+            } else {
+                format!("tcp:{}:{}", req.target, req.port)
+            },
+            detour: true,
+            email: if req.email.is_empty() { None } else { Some(req.email.clone()) },
+            sid,
+        });
         crate::dispatch_stream(
             ctx,
             crate::stats::meter(stream, req.email.clone(), req.level),
@@ -784,7 +797,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),
             local.map(|a| a.port()).unwrap_or(0),
             if req.email.is_empty() { None } else { Some(req.email.clone()) },
-            None,
+            access,
         )
         .await;
         return Ok(());
