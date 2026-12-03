@@ -152,12 +152,39 @@ fn first_headers(head: &[u8]) -> Option<String> {
     Some(out)
 }
 
+/// Go `%q` 的字符串引号形式（官方错误是 `fmt.Errorf("malformed HTTP request %q", line)`）：
+/// 控制字符走 `\t`/`\n`/… 转义，其余不可打印按 `\xNN`，可打印字符（含非 ASCII）原样。
+fn go_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\u{b}' => out.push_str("\\v"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// 官方 `http.ReadRequest` 失败时的收尾：不写响应，只打 info（`connection ends` 在入站层）。
 fn malformed(sid: u32, first_line: &str) {
     crate::session::log_info(
         sid,
         &format!(
-            "app/proxyman/inbound: connection ends > proxy/http: failed to read http request > malformed HTTP request \"{first_line}\""
+            "app/proxyman/inbound: connection ends > proxy/http: failed to read http request > malformed HTTP request {}",
+            go_quote(first_line)
         ),
     );
 }
