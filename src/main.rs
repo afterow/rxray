@@ -7178,14 +7178,14 @@ async fn dispatch_stream_resolved<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), false, None).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), false, access_sid).await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), false, None).await
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), false, access_sid).await
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
