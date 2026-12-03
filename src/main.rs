@@ -4966,22 +4966,20 @@ async fn handle_udp_direct(
                         // 官方 `isPickRoute`：命中规则 `->`、默认出站 `>>`。
                         // 官方 `isPickRoute` 只在路由规则真的命中时置位：默认出站（最后一条 freedom）
                         // 即使带 tag 也是 `default route`，access 里仍是 `>>` 而不是 `->`。
-                        let out_tag = match &udp_target {
-                            Target::Direct => "direct",
-                            Target::DirectTag(t) => t.as_str(),
-                            Target::Misc(_, t) => t.as_str(),
-                            Target::Proxy(p) => p.tag.as_str(),
-                            _ => "",
-                        };
-                        // 命中与否只看路由规则（官方 `isPickRoute`），不看出站 tag 是否等于默认出站（批次 441）。
-                        let rule_tag = ctx.route_hit_rule(&route_host, port, "udp", inbound_tag, &udp_meta);
+                        // 官方 `outTag := route.GetOutboundTag()`：命中时取规则目标（balancer 取成员、
+                        // freedom 取自身 tag），handler 不存在时只报 `non existing outTag`（批次 443）。
+                        let (_, rule_tag, rule_out) =
+                            ctx.route_summary(&route_host, port, "udp", inbound_tag, &udp_meta);
                         let hit = rule_tag.is_some();
+                        let out_tag = rule_out.unwrap_or_else(|| {
+                            access_out_tag(&udp_target).unwrap_or_default()
+                        });
                         if !out_tag.is_empty() {
                             crate::session::log_info(
                                 sid,
                                 &udp_dispatcher_line(
                                     &format!("udp:{host}:{port}"),
-                                    out_tag,
+                                    &out_tag,
                                     rule_tag.as_deref(),
                                 ),
                             );
@@ -4990,7 +4988,7 @@ async fn handle_udp_direct(
                             access_pending = Some((
                                 format!("udp:{peer}"),
                                 format!("udp:{host}:{port}"),
-                                udp_access_detour(in_tag, out_tag, hit),
+                                udp_access_detour(in_tag, &out_tag, hit),
                             ));
                         }
                     }
@@ -11103,7 +11101,7 @@ fn spawn_dokodemo_udp(
                 // `isPickRoute` 只在规则真的命中时置位（命中默认 tag 的规则也算命中），
                 // 没命中规则的默认出站才打 `default route` 并用 `>>`。
                 // 官方三态文案（批次 441）：命中规则才 `taking detour` / `Hit route rule`。
-                let rule_tag = ctx.route_hit_rule(
+                let (_, rule_tag, rule_out) = ctx.route_summary(
                     &req.host,
                     req.port,
                     "udp",
@@ -11111,7 +11109,9 @@ fn spawn_dokodemo_udp(
                     &crate::route::RouteMeta::default(),
                 );
                 let hit = rule_tag.is_some();
-                let doko_out_tag = access_out_tag(&target).unwrap_or_default();
+                let doko_out_tag = rule_out
+                    .clone()
+                    .unwrap_or_else(|| access_out_tag(&target).unwrap_or_default());
                 if !doko_out_tag.is_empty() {
                     crate::session::log_info(
                         sid,
@@ -11122,7 +11122,7 @@ fn spawn_dokodemo_udp(
                         ),
                     );
                 }
-                if let Some(out_tag) = access_out_tag(&target) {
+                if let Some(out_tag) = rule_out.clone().or_else(|| access_out_tag(&target)) {
                     crate::logsink::write_access_detour(
                         &log_timestamp(),
                         // 官方 dokodemo UDP 的 access 源地址是裸 `<peer>`（socks UDP 才带 `udp:` 前缀）。
