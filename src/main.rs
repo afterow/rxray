@@ -7997,17 +7997,25 @@ async fn observatory_loop(
         if !selector.is_empty() {
             subjects.retain(|t| selector.iter().any(|s| s == t));
         }
-        if selector.is_empty() || subjects.is_empty() {
-            if !selector.is_empty() {
-                crate::log_line(
-                    LogLevel::Warning,
-                    &format!(
-                        "app/observatory: no outbound matches subjectSelector [{}]",
-                        selector.join(" ")
-                    ),
-                );
-            }
+        let proxy_subjects: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
+        let misc_subjects: Vec<(String, MiscOutbound)> = if selector.is_empty() {
+            Vec::new()
         } else {
+            ctx.misc
+                .iter()
+                .filter(|(t, _)| selector.iter().any(|s| s == t))
+                .cloned()
+                .collect()
+        };
+        if !selector.is_empty() && subjects.is_empty() && proxy_subjects.is_empty() && misc_subjects.is_empty() {
+            crate::log_line(
+                LogLevel::Warning,
+                &format!(
+                    "app/observatory: no outbound matches subjectSelector [{}]",
+                    selector.join(" ")
+                ),
+            );
+        } else if !selector.is_empty() {
             for tag in subjects {
                 let started = std::time::Instant::now();
                 match observatory_http_probe(&url).await {
@@ -8030,9 +8038,107 @@ app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
                 }
             }
         }
+        // 代理出站同样按官方用 HTTP GET 探活（批次 449）：成功打 alive+RTT，失败打 dead +
+        // `Get "<url>": <出站失败链>`，不再只做 TCP connect。
+        for (tag, m) in misc_subjects.iter() {
+            let started = std::time::Instant::now();
+            match observatory_misc_probe(m.clone(), &url).await {
+                Ok(()) => {
+                    let secs = started.elapsed().as_secs_f64();
+                    crate::log_line(
+                        LogLevel::Info,
+                        &format!("app/observatory: the outbound {tag} is alive:{secs}"),
+                    );
+                }
+                Err(e) => {
+                    crate::log_line(
+                        LogLevel::Info,
+                        &format!(
+                            "app/observatory: the outbound {tag} is dead: GET request failed:\
+app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
+                        ),
+                    );
+                }
+            }
+        }
         tokio::time::sleep(interval).await;
     }
 }
+
+/// socks/http 等 `MiscOutbound` 的 observatory 探活（批次 449）：与代理出站同法，
+/// 通过 `handle_misc` 的 duplex 发 HTTP GET。
+async fn observatory_misc_probe(m: MiscOutbound, url: &str) -> Result<(), String> {
+    let pkg = match &m {
+        MiscOutbound::Socks { .. } => "proxy/socks",
+        MiscOutbound::Http { .. } => "proxy/http",
+        _ => "proxy/unknown",
+    };
+    let (_authority, host, path) = observatory_url_parts(url)
+        .ok_or_else(|| "unsupported protocol scheme".to_string())?;
+    let port = _authority.rsplit_once(':').and_then(|(_, pp)| pp.parse::<u16>().ok()).unwrap_or(80);
+    let (mut a, mut b) = tokio::io::duplex(16 * 1024);
+    let failure: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let f2 = std::sync::Arc::clone(&failure);
+    tokio::spawn(async move {
+        let req = socks::Request { host, port, cmd: 1, socks4: false };
+        let r = handle_misc(
+            &mut a,
+            m,
+            req,
+            Reply::Silent,
+            &[],
+            &std::sync::Arc::new(crate::dns::Resolver::new(Vec::new())),
+            None,
+            "",
+            None,
+        )
+        .await;
+        if let Err(e) = r {
+            *f2.lock().unwrap() = Some(e.to_string());
+        }
+    });
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {_authority}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+    );
+    if tokio::time::timeout(std::time::Duration::from_secs(5), b.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| "i/o timeout".to_string())?
+        .is_err()
+    {
+        return Err(proxy_dead_inner_pkg(url, &failure, pkg));
+    }
+    let mut buf = [0u8; 256];
+    match tokio::time::timeout(std::time::Duration::from_secs(5), b.read(&mut buf)).await {
+        Err(_) => Err("i/o timeout".to_string()),
+        Ok(Err(_)) | Ok(Ok(0)) => Err(proxy_dead_inner_pkg(url, &failure, pkg)),
+        Ok(Ok(_)) if buf.starts_with(b"HTTP/") => Ok(()),
+        Ok(Ok(_)) => Err("io: read/write on closed pipe".to_string()),
+    }
+}
+
+fn proxy_dead_inner_pkg(
+    url: &str,
+    failure: &std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    pkg: &str,
+) -> String {
+    let inner = failure
+        .lock()
+        .ok()
+        .and_then(|f| f.clone())
+        .unwrap_or_else(|| "io: read/write on closed pipe".to_string());
+    let wrapped = if inner.starts_with("app/proxyman/outbound:") {
+        inner
+    } else {
+        format!("app/proxyman/outbound: failed to process outbound traffic > {pkg}: {inner}")
+    };
+    format!(
+        "io: read/write on closed pipewith outbound handler report underlying connection failed > \
+app/observatory: underlying connection error > {wrapped}"
+    )
+}
+
 
 /// 把 `http://host[:port]/path` 拆成 `(authority, host, path)`；非 http 返回 None。
 fn observatory_url_parts(url: &str) -> Option<(String, String, String)> {
