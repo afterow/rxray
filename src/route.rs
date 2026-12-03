@@ -323,6 +323,19 @@ impl Router {
         inbound_tag: &str,
         meta: &RouteMeta,
     ) -> Action {
+        self.route_with_rule(host, port, network, inbound_tag, meta).0
+    }
+
+    /// 同 [`Router::route_with`]，但额外告诉调用方「是否真的命中了一条规则」——
+    /// 官方 `PickRoute` 命中规则才置 `isPickRoute`（access 用 `->`），没命中走默认出站（`>>`）。
+    pub fn route_with_rule(
+        &self,
+        host: &str,
+        port: u16,
+        network: &str,
+        inbound_tag: &str,
+        meta: &RouteMeta,
+    ) -> (Action, bool) {
         // Xray lowercases the input once (`ApplyDomain(strings.ToLower(domain))`);
         // regexp patterns themselves stay untouched.
         let host_lower = host.to_ascii_lowercase();
@@ -404,17 +417,17 @@ impl Router {
                     .unwrap_or(false)
             };
             if domain_ok && ip_ok {
-                return match rule.outbound.as_str() {
+                return (match rule.outbound.as_str() {
                     "block" => Action::Block,
                     "direct" => Action::Direct,
                     tag if tag.starts_with("@balancer:") => {
                         Action::Balancer(tag["@balancer:".len()..].to_string())
                     }
                     tag => Action::Proxy(tag.to_string()),
-                };
+                }, true);
             }
         }
-        Action::Proxy(self.default.clone())
+        (Action::Proxy(self.default.clone()), false)
     }
 
     /// Candidate outbound tags for a balancer, in selector order.
