@@ -92,7 +92,48 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         crate::stats::OnlineGuard::disabled()
     };
 
-    let header = vmess::open_request_header(&mut stream, &cmd_key, &auth).await?;
+    let header = match vmess::open_request_header(&mut stream, &cmd_key, &auth).await {
+        Ok(h) => h,
+        Err(e) => {
+            let msg = e.to_string();
+            // 官方 `proxy/vmess/encoding/server.go`：`foundAEAD` 之后 AEAD 失败分成两支，
+            // `shouldDrain` 只决定文案（都仍然 drain，明文 TCP 才 drain）。
+            let (inner, already) = if msg == vmess::AEAD_READ_FAILED {
+                (
+                    format!("proxy/vmess/encoding: AEAD read failed > {msg}"),
+                    // auth(16) + 长度密文(18) + nonce(8)；官方还会 ack payload 段，
+                    // 具体读掉多少字节不可观测。
+                    16 + 18 + 8,
+                )
+            } else if msg == vmess::AEAD_UNEXPECTED_EOF {
+                (
+                    format!("proxy/vmess/encoding: AEAD read failed, drain skipped > {msg}"),
+                    // `shouldDrain=false` 分支不 AcknowledgeReceive 已读字节。
+                    16,
+                )
+            } else {
+                // 其它错误（长度字段非法 / 明文头解析失败）保持原样，交给 proxy_serve_error_line。
+                return Err(e);
+            };
+            let msg = if std::any::TypeId::of::<S>() == std::any::TypeId::of::<TcpStream>() {
+                let mut d = crate::drain::Drainer::new(already);
+                let res = d.drain(&mut stream).await;
+                crate::drain::with_error(res, &inner)
+            } else {
+                inner
+            };
+            crate::logsink::write_access_status(
+                &crate::log_timestamp(),
+                &peer.map(|p| p.to_string()).unwrap_or_default(),
+                "rejected",
+                "",
+                None,
+                Some(&msg),
+                None,
+            );
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+        }
+    };
     // Anti-replay: official keeps `(user, requestBodyKey, requestBodyIV)` for
     // three minutes and drops a repeated request header.
     if !crate::session_history::check_session(&cmd_key, &header.body_key, &header.body_iv) {

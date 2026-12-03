@@ -483,21 +483,41 @@ pub fn seal_request_header(cmd_key: &[u8; 16], header: &RequestHeader) -> Vec<u8
 
 /// Server view: given the 16 byte authID already read from the socket, open the
 /// rest of the sealed header.
+/// 官方 vmess AEAD 失败时会 drain 的文本（`server.go`：`errors.New("AEAD read failed").Base(errorReason)`，
+/// 内层是 Go GCM 的 `cipher: message authentication failed`）。
+pub const AEAD_READ_FAILED: &str = "cipher: message authentication failed";
+/// 读不满固定头时的内层错误（`io.ErrUnexpectedEOF`，`shouldDrain=false` → `AEAD read failed, drain skipped`）。
+pub const AEAD_UNEXPECTED_EOF: &str = "unexpected EOF";
+
+fn aead_failed() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, AEAD_READ_FAILED)
+}
+
+async fn read_exact_eof<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut [u8]) -> io::Result<()> {
+    stream
+        .read_exact(buf)
+        .await
+        .map(|_| ())
+        .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, AEAD_UNEXPECTED_EOF))
+}
+
 pub async fn open_request_header<S: AsyncRead + Unpin>(
     stream: &mut S,
     cmd_key: &[u8; 16],
     auth_id: &[u8; 16],
 ) -> io::Result<RequestHeader> {
     let mut len_cipher = [0u8; 18];
-    stream.read_exact(&mut len_cipher).await?;
+    read_exact_eof(stream, &mut len_cipher).await?;
     let mut nonce = [0u8; 8];
-    stream.read_exact(&mut nonce).await?;
+    read_exact_eof(stream, &mut nonce).await?;
     let len_key = kdf16(cmd_key, &[K_HDR_LEN_KEY, auth_id, &nonce]);
     let len_iv = kdf(cmd_key, &[K_HDR_LEN_IV, auth_id, &nonce]);
     let len_aead = AeadCipher::aes128_gcm(&len_key)?;
-    let len_plain = len_aead.open(&len_iv[..12], &len_cipher, auth_id).map_err(|e| {
-        e
-    })?;
+    // 官方 `OpenVMessAEADHeader` 的 `erropenAEAD` 由 GCM 直接给出
+    // `cipher: message authentication failed`；这个分支 `shouldDrain=true`。
+    let len_plain = len_aead
+        .open(&len_iv[..12], &len_cipher, auth_id)
+        .map_err(|_| aead_failed())?;
     if len_plain.len() != 2 {
         return Err(invalid("header length"));
     }
@@ -507,10 +527,10 @@ pub async fn open_request_header<S: AsyncRead + Unpin>(
     let iv = kdf(cmd_key, &[K_HDR_IV, auth_id, &nonce]);
     let aead = AeadCipher::aes128_gcm(&key)?;
     let mut cipher = vec![0u8; length + 16];
-    stream.read_exact(&mut cipher).await?;
-    let plain = aead.open(&iv[..12], &cipher, auth_id).map_err(|e| {
-        e
-    })?;
+    read_exact_eof(stream, &mut cipher).await?;
+    let plain = aead
+        .open(&iv[..12], &cipher, auth_id)
+        .map_err(|_| aead_failed())?;
     parse_request_plaintext(&plain).ok_or_else(|| invalid("request header"))
 }
 
@@ -1049,6 +1069,33 @@ mod tests {
         assert_eq!(t, 1_700_000_000);
     }
 
+
+    #[tokio::test]
+    async fn batch421_open_header_maps_aead_and_eof_texts() {
+        use tokio::io::AsyncWriteExt as _;
+        // 读不满长度段（18 字节）→ `unexpected EOF`（官方 `AEAD read failed, drain skipped` 的内层）。
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&[0u8; 5]).await.unwrap();
+        drop(a);
+        let err = match open_request_header(&mut b, &KEY, &[7u8; 16]).await {
+            Err(e) => e,
+            Ok(_) => panic!("短首包应当失败"),
+        };
+        assert_eq!(err.to_string(), AEAD_UNEXPECTED_EOF);
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // 长度段密文是垃圾 → GCM 认证失败（官方 `AEAD read failed` 的内层）。
+        let (mut a, mut b) = tokio::io::duplex(128);
+        a.write_all(&[0x5au8; 18]).await.unwrap();
+        a.write_all(&[0x11u8; 8]).await.unwrap();
+        drop(a);
+        let err = match open_request_header(&mut b, &KEY, &[7u8; 16]).await {
+            Err(e) => e,
+            Ok(_) => panic!("垃圾长度段应当失败"),
+        };
+        assert_eq!(err.to_string(), AEAD_READ_FAILED);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn authenticated_length_option_flags() {
