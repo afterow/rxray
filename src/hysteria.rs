@@ -558,7 +558,22 @@ impl HysteriaOutbound {
         let conn = tokio::time::timeout(Duration::from_secs(10), connecting)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hysteria QUIC 握手超时"))?
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria QUIC: {e}")))?;
+            // 官方 TLS 策略失败（如 pinnedPeerCertSha256 不匹配）在 proxy/hysteria 是
+            // `failed to find an available destination > INTERNAL_ERROR (local):
+            // transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)`
+            // （批次 459 取证）；quinn 把策略错误包在握手错误里，这里拆出来还原官方链。
+            .map_err(|e| {
+                let text = e.to_string();
+                if text.contains("peer cert is unrecognized (against pinnedPeerCertSha256)") {
+                    io::Error::new(
+                        io::ErrorKind::Other,
+                        "failed to find an available destination > INTERNAL_ERROR (local): \
+transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)",
+                    )
+                } else {
+                    io::Error::new(io::ErrorKind::Other, format!("hysteria QUIC: {e}"))
+                }
+            })?;
         // 官方 `transport/internet/hysteria/dialer.go:201`：`errors.LogDebug(ctx, "ECHAccepted ", conn.ConnectionState().TLS.ECHAccepted)`。
         // rxray 的客户端 TLS 不带 ECH，取值恒为 false（逐字对齐官方文案与空格）。
         crate::log_line(crate::LogLevel::Debug, "transport/internet/hysteria: ECHAccepted false");
