@@ -51,6 +51,19 @@ def outbound(kind, port):
             {"address": "127.0.0.1", "port": port,
              "users": [{"id": UUID, "security": "auto"}]}]},
             "streamSettings": {"network": "tcp"}}
+    if kind == "masque":
+        return {"protocol": "masque",
+                "settings": {"address": "127.0.0.1", "port": port, "host": "localhost",
+                             "path": "/.well-known/masque/ip/*/*/"},
+                "streamSettings": {"network": "masque", "security": "tls",
+                                   "tlsSettings": {"alpn": ["h2"]},
+                                   "masqueSettings": {"allowSelfSigned": True, "user": "u1", "pass": "p1"}}}
+    if kind == "wireguard":
+        return {"protocol": "wireguard",
+                "settings": {"secretKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                             "address": ["10.7.0.1/32"],
+                             "peers": [{"publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                                        "endpoint": f"127.0.0.1:{port}"}]}}
     if kind == "hysteria":
         return {"protocol": "hysteria",
                 "settings": {"version": 2, "address": "127.0.0.1", "port": port},
@@ -66,7 +79,7 @@ def outbound(kind, port):
 
 
 def run(binary, kind, port):
-    wait = 9 if kind == "hysteria" else 5
+    wait = 10 if kind in ("hysteria", "wireguard") else 5
     d = tempfile.mkdtemp()
     log = os.path.join(d, "e.log")
     cfg = {
@@ -96,6 +109,7 @@ def run(binary, kind, port):
 def main():
     for kind, pkg in (("vless", "proxy/vless/outbound"), ("vmess", "proxy/vmess/outbound"),
                       ("trojan", "proxy/trojan"), ("ss", "proxy/shadowsocks"),
+                      ("masque", "proxy/masque"), ("wireguard", "proxy/wireguard"),
                       ("hysteria", "proxy/hysteria")):
         port = free_port()
         off = run(OFFICIAL, kind, port)
@@ -107,7 +121,7 @@ def main():
             check(f"{kind} 整行逐字一致", odead[-1] == rdead[-1],
                   f"\noff={odead[-1][:400]}\nrx ={rdead[-1][:400]}")
             # hysteria 的 dead 是 HTTP 客户端 5s 超时（官方同样没有 outbound 包名前缀）。
-            if kind == "hysteria":
+            if kind in ("hysteria", "wireguard"):
                 check(f"{kind} 超时文案", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)" in rdead[-1])
             else:
                 check(f"{kind} 包名", f"> {pkg}: " in rdead[-1], rdead[-1][:300])
