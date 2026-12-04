@@ -16,6 +16,9 @@ OFFICIAL = "/home/user/rxray/testenv/bin/xray"
 RXRAY = os.environ.get("RXRAY_BIN", "/home/user/rxray/target/debug/rxray")
 ASSET = "/home/user/rxray/testenv/bin"
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
+CERT = "/home/user/rxray/testenv/certs/h3.crt"
+KEY = "/home/user/rxray/testenv/certs/h3.key"
+PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
 ok = 0
 fail = 0
@@ -64,6 +67,14 @@ def outbound(kind, port):
                              "address": ["10.7.0.1/32"],
                              "peers": [{"publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
                                         "endpoint": f"127.0.0.1:{port}"}]}}
+    if kind == "hysteria_badauth":
+        # 客户端 auth 与服务端（hysecret）不一致：官方立刻回 `auth failed code 404`，不是超时。
+        return {"protocol": "hysteria",
+                "settings": {"version": 2, "address": "127.0.0.1", "port": port},
+                "streamSettings": {"network": "hysteria", "security": "tls",
+                                   "tlsSettings": {"serverName": "localhost",
+                                                   "pinnedPeerCertSha256": PIN, "alpn": ["h3"]},
+                                   "hysteriaSettings": {"version": 2, "auth": "badauth"}}}
     if kind == "hysteria":
         return {"protocol": "hysteria",
                 "settings": {"version": 2, "address": "127.0.0.1", "port": port},
@@ -106,6 +117,26 @@ def run(binary, kind, port):
     return lines
 
 
+def start_hysteria_server(port):
+    """官方 hysteria 入站（auth=hysecret），给 bad-auth 用例当服务端。"""
+    d = tempfile.mkdtemp()
+    cfg = {
+        "log": {"loglevel": "warning", "access": "none"},
+        "inbounds": [{"tag": "hy-in", "protocol": "hysteria", "listen": "127.0.0.1", "port": port,
+                      "settings": {"version": 2, "clients": [{"auth": "hysecret", "email": "u1"}]},
+                      "streamSettings": {"network": "hysteria", "security": "tls",
+                                         "tlsSettings": {"certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
+                                         "hysteriaSettings": {"version": 2, "auth": "hysecret"}}}],
+        "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
+    }
+    f = os.path.join(d, "s.json")
+    open(f, "w").write(json.dumps(cfg))
+    p = subprocess.Popen([OFFICIAL, "run", "-c", f], env={**os.environ, "XRAY_LOCATION_ASSET": ASSET},
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1.5)
+    return p
+
+
 def time_to_dead(binary, kind, port):
     """从进程启动到第一条 dead 行落盘的耗时（官方 wireguard 要等满 HTTP 客户端 5s）。"""
     d = tempfile.mkdtemp()
@@ -142,8 +173,11 @@ def main():
     for kind, pkg in (("vless", "proxy/vless/outbound"), ("vmess", "proxy/vmess/outbound"),
                       ("trojan", "proxy/trojan"), ("ss", "proxy/shadowsocks"),
                       ("masque", "proxy/masque"), ("wireguard", "proxy/wireguard"),
-                      ("hysteria", "proxy/hysteria")):
+                      ("hysteria", "proxy/hysteria"), ("hysteria_badauth", "proxy/hysteria")):
         port = free_port()
+        hy = None
+        if kind == "hysteria_badauth":
+            hy = start_hysteria_server(port)
         off = run(OFFICIAL, kind, port)
         rx = run(RXRAY, kind, port)
         odead = [l for l in off if " is dead" in l]
@@ -155,8 +189,15 @@ def main():
             # hysteria 的 dead 是 HTTP 客户端 5s 超时（官方同样没有 outbound 包名前缀）。
             if kind in ("hysteria", "wireguard"):
                 check(f"{kind} 超时文案", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)" in rdead[-1])
+            elif kind == "hysteria_badauth":
+                check("hysteria_badauth 非超时文案",
+                      "failed to find an available destination > transport/internet/hysteria: auth failed code 404" in rdead[-1],
+                      rdead[-1][:300])
             else:
                 check(f"{kind} 包名", f"> {pkg}: " in rdead[-1], rdead[-1][:300])
+        if hy is not None:
+            hy.terminate()
+            hy.wait()
         check(f"{kind} 无误判 alive", not any(" is alive" in l for l in rx))
         if kind == "wireguard":
             # 批次 457：官方等满 5s 才判 dead；rxray 也要占满这个等待窗口。
