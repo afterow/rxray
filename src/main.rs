@@ -5963,7 +5963,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     .map(|n| n > 0 && (first[0] == 0x05 || first[0] == 0x04))
                                     .unwrap_or(false);
                                 if !socks_first {
-                                    if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid))) = h.handle_stream(c).await {
+                                    if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid))) = h.handle_stream(c, None).await {
                                         let reply = match mode {
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
@@ -6060,9 +6060,25 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 let accounts = accounts.clone();
                                 let h = h.clone();
                                 tokio::spawn(async move {
+                                    // D9/D1 共用本连接自己的 sid：accept 后立即分配一次，
+                                    // 零字节探活的 health-check Info 与进入 HTTP 回退后的
+                                    // Not Socks Debug / method 行都复用它。
+                                    let conn_sid = crate::session::new_id();
                                     let mut first = [0u8; 1];
-                                    if s.peek(&mut first).await.is_err() {
-                                        return;
+                                    match s.peek(&mut first).await {
+                                        // 对端建连后立即关闭（零字节 EOF）：官方记
+                                        // `proxy/socks: Connection closed immediately, likely
+                                        // health check connection`（Info）后直接返回，不进 HTTP 解析。
+                                        Ok(0) => {
+                                            crate::log_line(
+                                                crate::LogLevel::Info,
+                                                &format!("[{conn_sid}] proxy/socks: Connection closed immediately, likely health check connection"),
+                                            );
+                                            return;
+                                        }
+                                        // peek 出错（RST 等）：静默返回，不落 malformed。
+                                        Err(_) => return,
+                                        Ok(_) => {}
                                     }
                                     if first[0] == 0x05 || first[0] == 0x04 {
                                         let peer = s.peer_addr().ok();
@@ -6078,6 +6094,16 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 if let Some(p) = peer
                                                     .filter(|_| !msg.starts_with("unknown Socks version"))
                                                 {
+                                                    // D5：mixed socks 握手失败对齐官方 ends→rejected
+                                                    // （官方 O-full:11 ends 早于 O-full:12 rejected）。
+                                                    // 仅改 mixed 这一条 Err 臂；standalone socks 入站
+                                                    // （约 5984 行）保持既有 rejected→ends 顺序，不在本批范围。
+                                                    if socks::handshake_writes_ends(&msg) {
+                                                        crate::log_inbound_connection_end(
+                                                            Some("proxy/socks"),
+                                                            &format!("failed to read request > proxy/socks: {msg}"),
+                                                        );
+                                                    }
                                                     crate::logsink::write_access_status(
                                                         &log_timestamp(),
                                                         &format!("tcp:{p}"),
@@ -6091,16 +6117,10 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                         }),
                                                         None,
                                                     );
-                                                    if socks::handshake_writes_ends(&msg) {
-                                                        crate::log_inbound_connection_end(
-                                                            Some("proxy/socks"),
-                                                            &format!("failed to read request > proxy/socks: {msg}"),
-                                                        );
-                                                    }
                                                 }
                                             }
                                         }
-                                    } else if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid))) = h.handle_stream(s).await {
+                                    } else if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid))) = h.handle_stream(s, Some(conn_sid)).await {
                                         let reply = match mode {
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
