@@ -564,6 +564,14 @@ impl HysteriaOutbound {
             // （批次 459 取证）；quinn 把策略错误包在握手错误里，这里拆出来还原官方链。
             .map_err(|e| {
                 let text = e.to_string();
+                if let Some(pos) = text.find("tls: failed to verify certificate:") {
+                    // 官方：`failed to find an available destination > INTERNAL_ERROR (local): <TLS 文案>`。
+                    let inner = &text[pos..];
+                    return io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("failed to find an available destination > INTERNAL_ERROR (local): {inner}"),
+                    );
+                }
                 if text.contains("peer cert is unrecognized (against pinnedPeerCertSha256)") {
                     io::Error::new(
                         io::ErrorKind::Other,

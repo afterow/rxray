@@ -12,6 +12,59 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
 
+/// 复刻 Go `x509.HostnameError` 的文案：`x509: certificate is valid for <SANs>, not <name>`；
+/// 名字其实匹配时退回 `x509: certificate signed by unknown authority`（链验证失败）。
+fn go_verify_text(der: &[u8], name: &str) -> String {
+    use x509_parser::prelude::*;
+    let ok = X509Certificate::from_der(der).ok().map(|(_, c)| c);
+    if let Some(cert) = ok {
+        let mut dns: Vec<String> = Vec::new();
+        let mut ips: Vec<String> = Vec::new();
+        if let Ok(Some(san)) = cert.subject_alternative_name() {
+            for gn in &san.value.general_names {
+                match gn {
+                    GeneralName::DNSName(d) => dns.push(d.to_string()),
+                    GeneralName::IPAddress(b) => {
+                        let raw: &[u8] = b;
+                        if raw.len() == 4 {
+                            ips.push(std::net::Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]).to_string());
+                        } else if raw.len() == 16 {
+                            let mut oct = [0u8; 16];
+                            oct.copy_from_slice(raw);
+                            ips.push(std::net::Ipv6Addr::from(oct).to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let matched = if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+            ips.iter().any(|i| i == &ip.to_string())
+        } else {
+            dns.iter().any(|p| {
+                p == name
+                    || (p.starts_with("*.") && name.ends_with(&p[1..])
+                        && name.len() > p.len() - 1)
+            })
+        };
+        if !matched {
+            // Go 只列同类型的候选名：DNS 名对不上时只列 DNS SAN（IP SAN 不进文案）。
+            let listed = if name.parse::<std::net::IpAddr>().is_ok() {
+                ips.clone()
+            } else {
+                dns.clone()
+            };
+            let names = if listed.is_empty() {
+                "no names".to_string()
+            } else {
+                listed.join(", ")
+            };
+            return format!("x509: certificate is valid for {names}, not {name}");
+        }
+    }
+    "x509: certificate signed by unknown authority".to_string()
+}
+
 /// 官方 `errors.PrintRemovedFeatureError("allowInsecure", ...)` 的完整文案（含包前缀）。
 pub const REMOVED_ALLOW_INSECURE: &str = "common/errors: The feature \"allowInsecure\" has been removed and \
 migrated to \"pinnedPeerCertSha256\"(pcs) and \"verifyPeerCertByName\"(vcn). Please update your config(s) \
@@ -305,9 +358,22 @@ impl ServerCertVerifier for PeerVerifier {
                     return Ok(ServerCertVerified::assertion());
                 }
             }
-            return Err(TlsError::General(
-                "peer cert is invalid (against root CAs)".to_string(),
-            ));
+            // 系统根校验失败：官方 Go 是「hostname 先于链」——名字对不上时报
+            // `tls: failed to verify certificate: x509: certificate is valid for <SANs>, not <name>`；
+            // 名字能对上才是 unknown authority（批次 460 取证）。
+            let name_text = match ServerName::try_from(self.server_name.as_str()) {
+                Ok(n) => match n {
+                    ServerName::DnsName(d) => d.as_ref().to_string(),
+                    ServerName::IpAddress(ip) => {
+                        let std_ip = std::net::IpAddr::from(ip);
+                        std_ip.to_string()
+                    },
+                    _ => self.server_name.clone(),
+                },
+                Err(_) => self.server_name.clone(),
+            };
+            let detail = go_verify_text(end_entity.as_ref(), &name_text);
+            return Err(TlsError::General(format!("tls: failed to verify certificate: {detail}")));
         }
 
         // 走到这里说明 pcs/vcn/系统根都没有，调用方不该装这个 verifier。
@@ -515,7 +581,7 @@ mod tests {
             .verify_server_cert(other_leaf.der(), &[], &dns, &[], now)
             .unwrap_err();
         assert!(
-            err.to_string().contains("peer cert is invalid (against root CAs)"),
+            err.to_string().contains("x509: certificate signed by unknown authority"),
             "unexpected error: {err}"
         );
     }
