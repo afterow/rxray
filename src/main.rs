@@ -5157,6 +5157,12 @@ async fn handle_udp_direct(
                             let mut framed = socks::udp_header(&dst_host, addr.port());
                             // header already carries the exact ip:port of this target
                             framed.extend_from_slice(&rbuf[..n]);
+                            // 批次 b468：官方 socks 服务端每把回包写回客户端前打一行，
+                            // 字节数只算载荷（不含 socks UDP header）。
+                            crate::log_line(
+                                crate::LogLevel::Debug,
+                                &format!("[{sid}] proxy/socks: writing back UDP response with {n} bytes"),
+                            );
                             let _ = out.send_to(&framed, peer).await;
                         }
                     });
