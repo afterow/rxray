@@ -56,7 +56,7 @@ impl Handler {
                 drop(s);
                 continue;
             }
-            if let Some(v) = self.handle_stream(s).await? {
+            if let Some(v) = self.handle_stream(s, None).await? {
                 return Ok(v);
             }
         }
@@ -67,6 +67,12 @@ impl Handler {
     pub async fn handle_stream(
         &self,
         mut s: TcpStream,
+        // mixed 入站的 HTTP 回退路径传入 mixed 臂在 accept 后提前分配的本连接 sid
+        // （`Some(conn_sid)`）：复用该 sid，且在解析与 `proxy/http: request to Method`
+        // 之前打官方固定形态的 `proxy/socks: Not Socks request, try to parse as HTTP request`
+        // Debug 行（D1）。纯 http 入站与 standalone socks 入站回退传 `None`：
+        // 内部照旧 `new_id()` 分配，且不打该 Debug 行（本批范围只含 mixed）。
+        fallback_sid: Option<u32>,
     ) -> io::Result<Option<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>, String, u32)>> {
         {
             let mut head = Vec::new();
@@ -81,7 +87,18 @@ impl Handler {
                     break;
                 }
             }
-            let sid = crate::session::new_id();
+            // mixed 回退复用 main.rs mixed 臂提前分配的 conn_sid（D1/D9 同源）；
+            // 纯 http / standalone 回退传 None，这里照旧新分配。
+            let sid = fallback_sid.unwrap_or_else(crate::session::new_id);
+            // D1：mixed HTTP 回退的官方首行（O-min:16 / O-min:24 / O-full:24 / O-full:33）。
+            // 必须在拿到同一个 `sid` 后立刻打，下游 malformed / 407 /
+            // `proxy/http: request to Method` 全部复用该 sid，禁止另开 sid。
+            if fallback_sid.is_some() {
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!("[{sid}] proxy/socks: Not Socks request, try to parse as HTTP request"),
+                );
+            }
             let first_line = String::from_utf8_lossy(&head)
                 .split("\r\n")
                 .next()

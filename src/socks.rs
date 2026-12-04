@@ -23,6 +23,10 @@ pub fn handshake_writes_ends(msg: &str) -> bool {
             | "TCP bind is not supported."
             | "invalid username or password"
             | "no matching auth method"
+            // D4：mixed socks 读头失败（只发半包/对端干净 EOF）也要落 connection ends，
+            // 对齐官方 O-min:78；rejected 行由 main.rs 访问日志单独写，这里不重复。
+            | "insufficient header > unexpected EOF"
+            | "insufficient header > EOF"
     )
 }
 
@@ -138,7 +142,7 @@ pub async fn handshake_ex(
             )));
         }
         if head[0] != 1 {
-            let _ = s.write_all(&[1, 1]).await;
+            let _ = s.write_all(&[1, 0xff]).await;
             return Err(err("invalid username or password"));
         }
         let mut user = vec![0u8; head[1] as usize];
@@ -162,7 +166,7 @@ pub async fn handshake_ex(
         let u = String::from_utf8_lossy(&user).to_string();
         let pw = String::from_utf8_lossy(&pass).to_string();
         if !auth.iter().any(|(eu, ep)| *eu == u && *ep == pw) {
-            let _ = s.write_all(&[1, 1]).await;
+            let _ = s.write_all(&[1, 0xff]).await;
             return Err(err("invalid username or password"));
         }
         let _ = s.write_all(&[1, 0]).await;
