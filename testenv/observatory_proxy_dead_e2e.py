@@ -106,6 +106,38 @@ def run(binary, kind, port):
     return lines
 
 
+def time_to_dead(binary, kind, port):
+    """从进程启动到第一条 dead 行落盘的耗时（官方 wireguard 要等满 HTTP 客户端 5s）。"""
+    d = tempfile.mkdtemp()
+    log = os.path.join(d, "e.log")
+    cfg = {
+        "log": {"loglevel": "info", "access": "none", "error": log},
+        "observatory": {"subjectSelector": ["p1"], "probeURL": "http://127.0.0.1:1/",
+                        "probeInterval": "2s"},
+        "inbounds": [{"protocol": "socks", "port": free_port(), "listen": "127.0.0.1"}],
+        "outbounds": [dict(outbound(kind, port), tag="p1")],
+    }
+    f = os.path.join(d, "c.json")
+    open(f, "w").write(json.dumps(cfg))
+    t0 = time.time()
+    p = subprocess.Popen([binary, "run", "-c", f], env={**os.environ, "XRAY_LOCATION_ASSET": ASSET},
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elapsed = None
+    try:
+        while time.time() - t0 < 12:
+            if os.path.exists(log) and " is dead" in open(log).read():
+                elapsed = time.time() - t0
+                break
+            time.sleep(0.1)
+    finally:
+        p.terminate()
+        try:
+            p.wait(6)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    return elapsed
+
+
 def main():
     for kind, pkg in (("vless", "proxy/vless/outbound"), ("vmess", "proxy/vmess/outbound"),
                       ("trojan", "proxy/trojan"), ("ss", "proxy/shadowsocks"),
@@ -126,6 +158,12 @@ def main():
             else:
                 check(f"{kind} 包名", f"> {pkg}: " in rdead[-1], rdead[-1][:300])
         check(f"{kind} 无误判 alive", not any(" is alive" in l for l in rx))
+        if kind == "wireguard":
+            # 批次 457：官方等满 5s 才判 dead；rxray 也要占满这个等待窗口。
+            oel = time_to_dead(OFFICIAL, kind, port)
+            rel = time_to_dead(RXRAY, kind, port)
+            check("wireguard 官方 dead 耗时约 5s", oel is not None and 4.5 <= oel <= 7.5, str(oel))
+            check("wireguard rxray dead 耗时约 5s", rel is not None and 4.5 <= rel <= 7.5, str(rel))
     print(f"RESULT ok={ok} fail={fail}")
     for f in FAILS:
         print("  " + f)

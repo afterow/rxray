@@ -8221,6 +8221,9 @@ async fn write_and_first_block<T: tokio::io::AsyncRead + tokio::io::AsyncWrite +
 }
 
 async fn observatory_misc_probe(m: MiscOutbound, url: &str, tag: &str) -> Result<(), String> {
+    // 官方 http.Client 的 5s 超时是从发起请求算起的；wireguard 的失败判定也要占满这 5s
+    // （批次 457：复刻 UDP 层真实等待，而不是立刻返回超时文案）。
+    let probe_started = std::time::Instant::now();
     // 包名走 `outbound_pkg`（批次 453）：hysteria/masque/wireguard 也是代理出站，
     // 官方 dead 行里是 `proxy/hysteria` 这类真实包路径，不能统一写 `proxy/unknown`。
     let pkg = outbound_pkg(&Target::Misc(m.clone(), tag.to_string())).unwrap_or("proxy/unknown");
@@ -8281,7 +8284,15 @@ async fn observatory_misc_probe(m: MiscOutbound, url: &str, tag: &str) -> Result
         Ok(false) => Err("io: read/write on closed pipe".to_string()),
         // wireguard 的 UDP 对端不可达时官方出站不会立刻报错，探活会一直等到 HTTP 客户端 5s 超时；
         // rxray 的后台线程会立刻退出，这里统一成官方的超时文案（批次 455）。
-        Err(_) if pkg == "proxy/wireguard" => Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")),
+        Err(_) if pkg == "proxy/wireguard" => {
+            // 官方 wireguard 出站在 UDP 对端不可达时不会立刻报错，TCP 拨号一直挂着，
+            // 直到 HTTP 客户端 5s 超时；这里把剩余时间补足，让 dead 行的出现时刻与官方一致。
+            let elapsed = probe_started.elapsed();
+            if elapsed < std::time::Duration::from_secs(5) {
+                tokio::time::sleep(std::time::Duration::from_secs(5) - elapsed).await;
+            }
+            Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}"))
+        }
         Err(e) if e == "closed" => Err(proxy_dead_inner_pkg(url, &failure, pkg)),
         Err(e) => Err(e),
     }
