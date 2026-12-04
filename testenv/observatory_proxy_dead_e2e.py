@@ -51,6 +51,12 @@ def outbound(kind, port):
             {"address": "127.0.0.1", "port": port,
              "users": [{"id": UUID, "security": "auto"}]}]},
             "streamSettings": {"network": "tcp"}}
+    if kind == "hysteria":
+        return {"protocol": "hysteria",
+                "settings": {"version": 2, "address": "127.0.0.1", "port": port},
+                "streamSettings": {"network": "hysteria", "security": "tls",
+                                   "tlsSettings": {"serverName": "localhost", "alpn": ["h3"]},
+                                   "hysteriaSettings": {"version": 2, "auth": "x"}}}
     if kind == "trojan":
         return {"protocol": "trojan", "settings": {"servers": [
             {"address": "127.0.0.1", "port": port, "password": "pw"}]},
@@ -60,6 +66,7 @@ def outbound(kind, port):
 
 
 def run(binary, kind, port):
+    wait = 9 if kind == "hysteria" else 5
     d = tempfile.mkdtemp()
     log = os.path.join(d, "e.log")
     cfg = {
@@ -73,7 +80,7 @@ def run(binary, kind, port):
     open(f, "w").write(json.dumps(cfg))
     p = subprocess.Popen([binary, "run", "-c", f], env={**os.environ, "XRAY_LOCATION_ASSET": ASSET},
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(5)
+    time.sleep(wait)
     p.terminate()
     try:
         p.wait(6)
@@ -88,7 +95,8 @@ def run(binary, kind, port):
 
 def main():
     for kind, pkg in (("vless", "proxy/vless/outbound"), ("vmess", "proxy/vmess/outbound"),
-                      ("trojan", "proxy/trojan"), ("ss", "proxy/shadowsocks")):
+                      ("trojan", "proxy/trojan"), ("ss", "proxy/shadowsocks"),
+                      ("hysteria", "proxy/hysteria")):
         port = free_port()
         off = run(OFFICIAL, kind, port)
         rx = run(RXRAY, kind, port)
@@ -98,7 +106,11 @@ def main():
         if odead and rdead:
             check(f"{kind} 整行逐字一致", odead[-1] == rdead[-1],
                   f"\noff={odead[-1][:400]}\nrx ={rdead[-1][:400]}")
-            check(f"{kind} 包名", f"> {pkg}: " in rdead[-1], rdead[-1][:300])
+            # hysteria 的 dead 是 HTTP 客户端 5s 超时（官方同样没有 outbound 包名前缀）。
+            if kind == "hysteria":
+                check(f"{kind} 超时文案", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)" in rdead[-1])
+            else:
+                check(f"{kind} 包名", f"> {pkg}: " in rdead[-1], rdead[-1][:300])
         check(f"{kind} 无误判 alive", not any(" is alive" in l for l in rx))
     print(f"RESULT ok={ok} fail={fail}")
     for f in FAILS:
