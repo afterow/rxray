@@ -4995,7 +4995,9 @@ async fn handle_udp_direct(
                         }
                     }
                     match udp_target {
-                        Target::Block | Target::BlockDelay(_) => {
+                        // 批次 467：`MissingTag` 只在 socks UDP 缺 tag 时产生且已被 dispatcher 拦下，
+                        // 这里按 block 兜底，避免落到后续分支被当成可用出站。
+                        Target::Block | Target::BlockDelay(_) | Target::MissingTag(_) => {
                             eprintln!("rxray: route block udp {host}:{port}");
                             continue;
                         }
@@ -6767,6 +6769,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         match ctx.resolve(&mut req, &tag, "udp").await {
                             Target::Block => hysteria_proxy::UdpVerdict::Deny,
                             Target::BlockDelay(d) => hysteria_proxy::UdpVerdict::DenyDelay(d),
+                            // 批次 467：缺 handler 与 block 同义（该路径不置位 defer，仅防御）。
+                            Target::MissingTag(_) => hysteria_proxy::UdpVerdict::Deny,
                             // `outboundTag` 指向 blackhole 出站时也是阻断（官方同义）。
                             Target::Misc(MiscOutbound::Blackhole { .. }, _) => {
                                 hysteria_proxy::UdpVerdict::Deny
@@ -7548,6 +7552,21 @@ async fn dispatch_stream_resolved<C>(
     let out_pkg = outbound_pkg(&target);
     let res = match target {
         Target::Block => Ok(()),
+        // 批次 467：只有 socks UDP 会置位延迟标记；TCP 路径若出现，按「打 Warning 后丢弃」兜底
+        // （与 `resolve_inner` 原本的立即打日志语义一致）。
+        Target::MissingTag(tag) => {
+            match access_sid {
+                Some(id) => crate::session::log_warning(
+                    id,
+                    &format!("app/dispatcher: non existing outTag: {tag}"),
+                ),
+                None => crate::log_line(
+                    crate::LogLevel::Warning,
+                    &format!("app/dispatcher: non existing outTag: {tag}"),
+                ),
+            }
+            Ok(())
+        }
         // freedom `finalRules` refused this target: hold the tunnel idle (xray's
         // blackhole) then close without answering the client.
         Target::BlockDelay(d) => {
@@ -10929,7 +10948,8 @@ async fn handle_udp(
                     // opening a relay session (xray decides per datagram path).
                     let mut probe = socks::Request { host: host.clone(), port, cmd: 3, socks4: false };
                     match ctx.resolve(&mut probe, inbound_tag, "udp").await {
-                        Target::Block | Target::BlockDelay(_) => {
+                        // 批次 467：`MissingTag` 按 block 兜底（该路径不置位 defer）。
+                        Target::Block | Target::BlockDelay(_) | Target::MissingTag(_) => {
                             eprintln!("rxray: route block udp {host}:{port}");
                             continue;
                         }
@@ -11500,7 +11520,10 @@ fn spawn_dokodemo_udp(
                 // 与实际拨号成员必然一致（原先 resolve_meta 与 route_summary 各 PickOutbound 一次）。
                 let (target, (_, rule_tag, rule_out)) =
                     ctx.resolve_meta_summary(&mut req, &inbound_tag, "udp", &doko_meta).await;
-                if matches!(target, Target::Block | Target::BlockDelay(_)) {
+                if matches!(
+                    target,
+                    Target::Block | Target::BlockDelay(_) | Target::MissingTag(_)
+                ) {
                     continue;
                 }
                 // 官方 access 行：`from <peer> accepted udp:<dest> [<inTag> -> <outTag>]`（命中规则 `->`，
@@ -11776,6 +11799,12 @@ enum Target {
     Block,
     /// Refused by freedom `finalRules`; stays open for `blockDelay` like xray.
     BlockDelay(std::time::Duration),
+    /// 批次 467：路由命中了不存在的出站 tag。官方在 dispatcher 层打
+    /// `app/dispatcher: non existing outTag: <tag>`（Warning）后关掉 link；本仓在
+    /// `resolve_inner` 里一般也按这个时点打。唯独 socks UDP ASSOCIATE 需要把这条 Warning
+    /// 推迟到「首包四行之后」（`RouteMeta::defer_out_tag_warning`），此时用本变体把 tag 带回
+    /// dispatcher，由调用方补日志；其余处理语义同 [`Target::Block`]。
+    MissingTag(String),
     Direct,
     /// freedom 出站，但带自己的 tag：Xray 的出站统计是 per-tag 的，
     /// 这里必须按 tag 记，否则 v2rayN 的 `proxy` 桶永远是 0。
@@ -11920,6 +11949,8 @@ impl Ctx {
                 Target::Direct => Some(self.default_tag.clone()),
                 Target::Misc(_, t) => Some(t.clone()),
                 Target::Block | Target::BlockDelay(_) => None,
+                // 批次 467：缺 handler 与 block 一样没有可用出站 tag。
+                Target::MissingTag(_) => None,
             },
             route::Action::Block => None,
         };
@@ -12125,12 +12156,18 @@ impl Ctx {
                         None => {
                             // 官方 `app/dispatcher: non existing outTag: <tag>`（Warning），
                             // 带连接 ctx id；然后关闭 link，不会退回第一个出站（批次 444）。
-                            let msg = format!("app/dispatcher: non existing outTag: {tag}");
-                            match meta.sid {
-                                Some(id) => crate::session::log_warning(id, &msg),
-                                None => crate::log_line(crate::LogLevel::Warning, &msg),
+                            // 批次 467：socks UDP ASSOCIATE 要求这条 Warning 落在「首包四行」之后，
+                            // 此时只把 tag 带回 dispatcher，不打日志（`defer_out_tag_warning`）。
+                            if meta.defer_out_tag_warning {
+                                Target::MissingTag(tag)
+                            } else {
+                                let msg = format!("app/dispatcher: non existing outTag: {tag}");
+                                match meta.sid {
+                                    Some(id) => crate::session::log_warning(id, &msg),
+                                    None => crate::log_line(crate::LogLevel::Warning, &msg),
+                                }
+                                Target::Block
                             }
-                            Target::Block
                         }
                     }
                 }
@@ -12240,7 +12277,8 @@ impl Ctx {
                 local_ip,
                 local_port,
                 sid: Some(conn_sid),
-                // 官方：HTTP 入站的 plain-http 在分发前就把属性塞进 `session.Content`，
+                // 批次 467：socks UDP ASSOCIATE 的缺 handler Warning 要排在首包四行之后。
+                defer_out_tag_warning: req.cmd == 3,
                 // 嗅探看到 `len(Attributes) != 0` 就不再写（`ShouldSniffAttr = false`）。
                 attrs: if attrs.is_empty() { None } else { Some(attrs) },
                 ..Default::default()
@@ -12421,6 +12459,79 @@ impl Ctx {
                     }
                     // 官方 dispatcher 只是在 `routedDispatch` 里把 link 关掉，
                     // socks 层已经回过成功，这里直接断开即可。
+                    return;
+                }
+                // 批次 467：socks UDP ASSOCIATE 命中了不存在的出站 tag。官方顺序是
+                // 「首包到达 → client UDP connection / send packet / dispatch request /
+                // establishing new connection → dispatcher 报 `non existing outTag` → 关闭」，
+                // 所以这里要先 bind relay、回 bind 响应、等首个包，再逐行补齐（全部用 conn_sid）。
+                Target::MissingTag(tag) if udp => {
+                    let Ok(s) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+                        return;
+                    };
+                    let Ok(local) = s.local_addr() else { return };
+                    if socks::reply_udp_bind(&mut client, local).await.is_err() {
+                        return;
+                    }
+                    let mut buf = vec![0u8; 65536];
+                    // 官方是「首包到达才触发」，这里给 3s 窗口；客户端不发包就什么都不打。
+                    let recv = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        s.recv_from(&mut buf),
+                    )
+                    .await;
+                    if let Ok(Ok((n, peer))) = recv {
+                        crate::session::log_info(
+                            conn_sid,
+                            &format!(
+                                "proxy/socks: client UDP connection from udp:{}:{}",
+                                peer.ip(),
+                                peer.port()
+                            ),
+                        );
+                        if let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) {
+                            crate::log_line(
+                                crate::LogLevel::Debug,
+                                &format!(
+                                    "[{conn_sid}] proxy/socks: send packet to udp:{host}:{port} with {} bytes",
+                                    payload.len()
+                                ),
+                            );
+                            crate::log_line(
+                                crate::LogLevel::Debug,
+                                &format!(
+                                    "[{conn_sid}] transport/internet/udp: dispatch request to: udp:{host}:{port}"
+                                ),
+                            );
+                            crate::session::log_info(
+                                conn_sid,
+                                &format!(
+                                    "transport/internet/udp: establishing new connection for udp:{host}:{port}"
+                                ),
+                            );
+                        }
+                        crate::session::log_warning(
+                            conn_sid,
+                            &format!("app/dispatcher: non existing outTag: {tag}"),
+                        );
+                        crate::session::log_info(
+                            conn_sid,
+                            &format!(
+                                "app/proxyman/inbound: connection ends > read udp {}:{}: use of closed network connection",
+                                local.ip(),
+                                local.port()
+                            ),
+                        );
+                    }
+                    return;
+                }
+                // 理论上只有 socks UDP 会置位 `defer_out_tag_warning`；其它路径兜底按 Block 处理，
+                // 并补上原本由 `resolve_inner` 打的 Warning，避免静默丢包。
+                Target::MissingTag(tag) => {
+                    crate::session::log_warning(
+                        conn_sid,
+                        &format!("app/dispatcher: non existing outTag: {tag}"),
+                    );
                     return;
                 }
                 Target::BlockDelay(d) => {
