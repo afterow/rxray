@@ -638,7 +638,9 @@ impl HysteriaOutbound {
             let _ = conn.close(0x101u32.into(), b"auth failed");
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("hysteria auth failed: status {status}"),
+                // 官方 `proxy/hysteria` 把鉴权失败归到「找不到可用目的地」，内层是
+                // `transport/internet/hysteria: auth failed code <status>`（批次 458 取证）。
+                format!("failed to find an available destination > transport/internet/hysteria: auth failed code {status}"),
             ));
         }
         // 官方 `dialer.go:206-216`：鉴权后才定最终 CC —— 对端 `BrutalDown` 参与
