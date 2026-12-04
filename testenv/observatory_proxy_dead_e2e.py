@@ -5,6 +5,7 @@
 官方文案以 `proxy/vless/outbound:` / `proxy/vmess/outbound:` / `proxy/shadowsocks:` 的
 `failed to find an available destination` 链出现；本脚本对官方与 rxray 各跑一遍并整行比对。
 """
+import concurrent.futures
 import json
 import os
 import socket
@@ -126,7 +127,16 @@ def run(binary, kind, port):
     open(f, "w").write(json.dumps(cfg))
     p = subprocess.Popen([binary, "run", "-c", f], env={**os.environ, "XRAY_LOCATION_ASSET": ASSET},
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(wait)
+    # dead 行一旦落盘即可收工，用轮询替代死等固定窗口（上限仍是 wait，语义不变）。
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        time.sleep(0.1)
+        try:
+            with open(log) as _lf:
+                if " is dead" in _lf.read():
+                    break
+        except OSError:
+            continue
     p.terminate()
     try:
         p.wait(6)
@@ -231,8 +241,13 @@ def main():
                 hy = start_hysteria_server(port, ec, ek)
             else:
                 hy = start_hysteria_server(port)
-        off = run(OFFICIAL, kind, port)
-        rx = run(RXRAY, kind, port)
+        # 两侧使用独立配置、日志和入站端口，死等窗口可并行；同一被测服务端只增加
+        # 一次并发探测，不改变任何时间窗口或断言。
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            off_future = pool.submit(run, OFFICIAL, kind, port)
+            rx_future = pool.submit(run, RXRAY, kind, port)
+            off = off_future.result()
+            rx = rx_future.result()
         odead = [l for l in off if " is dead" in l]
         rdead = [l for l in rx if " is dead" in l]
         check(f"{kind} 双端 dead 行", bool(odead) and bool(rdead), f"off={len(odead)} rx={len(rdead)}")
@@ -269,8 +284,11 @@ def main():
         check(f"{kind} 无误判 alive", not any(" is alive" in l for l in rx))
         if kind == "wireguard":
             # 批次 457：官方等满 5s 才判 dead；rxray 也要占满这个等待窗口。
-            oel = time_to_dead(OFFICIAL, kind, port)
-            rel = time_to_dead(RXRAY, kind, port)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                off_elapsed = pool.submit(time_to_dead, OFFICIAL, kind, port)
+                rx_elapsed = pool.submit(time_to_dead, RXRAY, kind, port)
+                oel = off_elapsed.result()
+                rel = rx_elapsed.result()
             check("wireguard 官方 dead 耗时约 5s", oel is not None and 4.5 <= oel <= 7.5, str(oel))
             check("wireguard rxray dead 耗时约 5s", rel is not None and 4.5 <= rel <= 7.5, str(rel))
     print(f"RESULT ok={ok} fail={fail}")

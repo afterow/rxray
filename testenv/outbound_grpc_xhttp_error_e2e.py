@@ -14,6 +14,7 @@ rxray 本批对齐：xhttp 三例改静默；grpc close/refused 逐字一致；g
 `error reading server preface: EOF`（h2 crates 在写 preface 时先撞 EPIPE，拿不到对端那 9 字节
 帧头，故那句 `frame too large` 无法复现）—— 这里把它作为**显式已知差异**断言，避免绿得含糊。
 """
+import concurrent.futures
 import json
 import os
 import re
@@ -96,9 +97,30 @@ def norm(line):
     return re.sub(r"^<ts> (\[<id>\] )?", "", s)
 
 
+def wait_port(port, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.25).close()
+            return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
 def run_case(bin_path, kind, peer, port, inport):
     stop = threading.Event()
     if peer in DUMMY:
+        # 双端并行时分别占用独立假服务端；断言只关心行为，不依赖该临时端口值。
+        port = free_port()
         threading.Thread(target=serve, args=(peer, port, stop), daemon=True).start()
     f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     json.dump(cfg(kind, port, inport), f)
@@ -106,7 +128,7 @@ def run_case(bin_path, kind, peer, port, inport):
     env = {**os.environ, "XRAY_LOCATION_ASSET": os.path.join(ROOT, "bin")}
     p = subprocess.Popen([bin_path, "run", "-c", f.name], stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, env=env)
-    time.sleep(1.5)
+    wait_port(inport, timeout=5.0)
     try:
         s = socket.create_connection(("127.0.0.1", inport), timeout=4)
         s.sendall(b"GET http://t.example/ HTTP/1.1\r\nHost: t.example\r\n\r\n")
@@ -165,8 +187,12 @@ CASES = [("xhttp", "404", DUMMY["404"]), ("xhttp", "close", DUMMY["close"]),
 
 def main():
     for kind, peer, port in CASES:
-        a, a_err = run_case(OFFICIAL, kind, peer, port, INS["official"])
-        b, b_err = run_case(RXRAY, kind, peer, port, INS["rxray"])
+        # 假服务端使用各自动态端口；REFUSED 无人监听可共用，两个入站端口本就不同。
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            off_future = pool.submit(run_case, OFFICIAL, kind, peer, port, INS["official"])
+            rx_future = pool.submit(run_case, RXRAY, kind, peer, port, INS["rxray"])
+            a, a_err = off_future.result()
+            b, b_err = rx_future.result()
         tag = f"{kind}/{peer}"
         if kind == "xhttp":
             check(f"官方: {tag} 静默", a == [], f"got={a}")

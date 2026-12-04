@@ -19,6 +19,7 @@
 不稳定字段说明：alive 行末尾的探活耗时（如 0.003540261）每次运行、每个二进制都不同，
 属于时间戳类不稳定字段，用 `\\d+\\.\\d+` 正则占位；其余前缀与 tag 均整行逐字断言。
 """
+import concurrent.futures
 import json
 import os
 import re
@@ -187,6 +188,16 @@ def run_client(binary, outbounds, selector, probe, interval="2s", duration=5.2,
             if "app/observatory:" in l]
 
 
+def run_pair(outbounds, selector, probe, **kwargs):
+    """官方与 rxray 使用独立客户端进程，并行经过同一个语义观察窗。"""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures = {
+            name: pool.submit(run_client, binary, outbounds, selector, probe, **kwargs)
+            for name, binary in (("官方", OFFICIAL), ("rxray", RXRAY))
+        }
+        return {name: future.result() for name, future in futures.items()}
+
+
 # alive 行：末尾探活秒数为不稳定浮点，用 \d+\.\d+ 占位；前缀与 tag 逐字。
 ALIVE_RE = re.compile(r"^app/observatory: the outbound (?P<tag>\S+) is alive:\d+\.\d+$")
 SEC_RE = re.compile(r":\d+\.\d+$")
@@ -218,12 +229,11 @@ def main():
 
         # ---------- A. 六协议单成员 alive 覆盖 ----------
         for kind in ("vless", "trojan", "ss", "vmess", "socks", "http"):
-            results = {}
-            for name, binary in (("官方", OFFICIAL), ("rxray", RXRAY)):
-                lines = run_client(
-                    binary, [client_outbound(kind, "p1", servers[kind][1])],
-                    ["p1"], probe, interval="2s", duration=5.2)
-                results[name] = lines
+            results = run_pair(
+                [client_outbound(kind, "p1", servers[kind][1])],
+                ["p1"], probe, interval="2s", duration=5.2)
+            for name in ("官方", "rxray"):
+                lines = results[name]
                 alive = [l for l in lines if " is alive:" in l]
                 check(f"{kind}/{name} 有 alive 行", bool(alive), f"lines={len(lines)}")
                 check(f"{kind}/{name} alive 整行结构",
@@ -245,9 +255,10 @@ def main():
         two = [client_outbound("vless", "p1", vport), client_outbound("vless", "p2", vport)]
 
         # B1 串行三成员：默认（无 enableConcurrency），每切片一个、字典序轮询。
-        for name, binary in (("官方", OFFICIAL), ("rxray", RXRAY)):
-            lines = run_client(binary, three, ["p1", "p2", "p3"], probe,
-                               interval="1s", duration=4.6)
+        results = run_pair(three, ["p1", "p2", "p3"], probe,
+                           interval="1s", duration=4.6)
+        for name in ("官方", "rxray"):
+            lines = results[name]
             tags = alive_tags(lines)
             check(f"串行3/{name} alive 计数在窗口内", 3 <= len(tags) <= 7, f"n={len(tags)}")
             cycle = ["p1", "p2", "p3"]
@@ -258,9 +269,10 @@ def main():
                   not any(" is dead" in l or "no outbound matches" in l for l in lines))
 
         # B2 串行两成员：p1→p2 交替。
-        for name, binary in (("官方", OFFICIAL), ("rxray", RXRAY)):
-            lines = run_client(binary, two, ["p1", "p2"], probe,
-                               interval="1s", duration=4.6)
+        results = run_pair(two, ["p1", "p2"], probe,
+                           interval="1s", duration=4.6)
+        for name in ("官方", "rxray"):
+            lines = results[name]
             tags = alive_tags(lines)
             check(f"串行2/{name} alive 计数在窗口内", 3 <= len(tags) <= 7, f"n={len(tags)}")
             alternates = all(tags[i] == ("p1" if i % 2 == 0 else "p2") for i in range(len(tags)))
@@ -270,9 +282,10 @@ def main():
                   not any(" is dead" in l or "no outbound matches" in l for l in lines))
 
         # B3 并发三成员：enableConcurrency=true，每轮全成员，总数 ≈ 轮数×3。
-        for name, binary in (("官方", OFFICIAL), ("rxray", RXRAY)):
-            lines = run_client(binary, three, ["p1", "p2", "p3"], probe,
-                               interval="1s", duration=3.8, concurrency=True)
+        results = run_pair(three, ["p1", "p2", "p3"], probe,
+                           interval="1s", duration=3.8, concurrency=True)
+        for name in ("官方", "rxray"):
+            lines = results[name]
             tags = alive_tags(lines)
             check(f"并发3/{name} 总 alive 数 >= 3 轮×3", len(tags) >= 9, f"n={len(tags)}")
             per = {t: tags.count(t) for t in ("p1", "p2", "p3")}

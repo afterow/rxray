@@ -137,20 +137,28 @@ def run(which, logsec):
         cwd=d,
         text=True,
     )
-    time.sleep(1.3)
     try:
-        s = socket.create_connection(("127.0.0.1", port), 3)
+        # 直接用真实 socks 握手做就绪重试，避免额外 TCP 探测产生日志，也省掉固定启动等待。
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                s = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+        s.settimeout(3)
         s.sendall(b"\x05\x01\x00")
         s.recv(2)
         s.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + echo.to_bytes(2, "big"))
         s.recv(10)
         s.sendall(b"ping")
         s.recv(10)
-        time.sleep(0.5)
         s.close()
     except Exception as ex:
         print(f"   {which} dial err {ex}")
-    time.sleep(0.9)
+    # 请求/响应已经完成；SIGTERM 后等待进程退出并刷盘，不再叠加固定收尾等待。
     p.send_signal(signal.SIGTERM)
     try:
         p.wait(5)
