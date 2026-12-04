@@ -8086,7 +8086,7 @@ app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
         // `Get "<url>": <出站失败链>`，不再只做 TCP connect。
         for (tag, m) in misc_subjects.iter() {
             let started = std::time::Instant::now();
-            match observatory_misc_probe(m.clone(), &url).await {
+            match observatory_misc_probe(m.clone(), &url, tag).await {
                 Ok(()) => {
                     let secs = started.elapsed().as_secs_f64();
                     crate::log_line(
@@ -8220,12 +8220,10 @@ async fn write_and_first_block<T: tokio::io::AsyncRead + tokio::io::AsyncWrite +
     }
 }
 
-async fn observatory_misc_probe(m: MiscOutbound, url: &str) -> Result<(), String> {
-    let pkg = match &m {
-        MiscOutbound::Socks { .. } => "proxy/socks",
-        MiscOutbound::Http { .. } => "proxy/http",
-        _ => "proxy/unknown",
-    };
+async fn observatory_misc_probe(m: MiscOutbound, url: &str, tag: &str) -> Result<(), String> {
+    // 包名走 `outbound_pkg`（批次 453）：hysteria/masque/wireguard 也是代理出站，
+    // 官方 dead 行里是 `proxy/hysteria` 这类真实包路径，不能统一写 `proxy/unknown`。
+    let pkg = outbound_pkg(&Target::Misc(m.clone(), tag.to_string())).unwrap_or("proxy/unknown");
     let (_authority, host, path) = observatory_url_parts(url)
         .ok_or_else(|| "unsupported protocol scheme".to_string())?;
     let port = _authority.rsplit_once(':').and_then(|(_, pp)| pp.parse::<u16>().ok()).unwrap_or(80);

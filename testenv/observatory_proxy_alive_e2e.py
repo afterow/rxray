@@ -90,18 +90,23 @@ def wait_port(port, timeout=15):
     return False
 
 
-def run(binary, srv_port, probe):
+def run(binary, srv_port, probe, proto="vless"):
     log = os.path.join(tempfile.mkdtemp(), "e.log")
     cfg = {
         "log": {"loglevel": "info", "access": "none", "error": log},
         "observatory": {"subjectSelector": ["p1"], "probeURL": probe, "probeInterval": "2s"},
         "inbounds": [{"protocol": "socks", "port": free_port(), "listen": "127.0.0.1"}],
-        "outbounds": [{
+        "outbounds": ([{
             "protocol": "vless", "tag": "p1",
             "settings": {"vnext": [{"address": "127.0.0.1", "port": srv_port,
                                     "users": [{"id": UUID, "encryption": "none"}]}]},
             "streamSettings": {"network": "tcp"},
-        }],
+        }] if proto == "vless" else [{
+            "protocol": "trojan", "tag": "p1",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": srv_port,
+                                      "password": "pw"}]},
+            "streamSettings": {"network": "tcp"},
+        }]),
     }
     p, _ = start(cfg, binary)
     time.sleep(5)
@@ -126,8 +131,17 @@ def main():
         "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
     }
     sp, _ = start(server, OFFICIAL)
+    trojan_port = free_port()
+    trojan_srv = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"protocol": "trojan", "port": trojan_port, "listen": "127.0.0.1",
+                      "settings": {"clients": [{"password": "pw"}]}}],
+        "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
+    }
+    tp, _ = start(trojan_srv, OFFICIAL)
     try:
         check("服务端起来", wait_port(srv_port))
+        check("trojan 服务端起来", wait_port(trojan_port))
         probe = f"http://127.0.0.1:{port204}/"
         for name, binary in (("官方", OFFICIAL), ("rxray", RXRAY)):
             lines = run(binary, srv_port, probe)
@@ -136,8 +150,14 @@ def main():
             check(f"{name} 格式", any(l.startswith("app/observatory: the outbound p1 is alive:") for l in alive))
             check(f"{name} 无 dead", not any(" is dead" in l for l in lines))
             check(f"{name} 无 no-match", not any("no outbound matches" in l for l in lines))
+        for name, binary in (("官方-trojan", OFFICIAL), ("rxray-trojan", RXRAY)):
+            lines = run(binary, trojan_port, probe, "trojan")
+            alive = [l for l in lines if " is alive:" in l]
+            check(f"{name} 有 alive 行", bool(alive), f"lines={len(lines)}")
+            check(f"{name} 无 dead", not any(" is dead" in l for l in lines))
     finally:
         sp.terminate()
+        tp.terminate()
         srv.close()
     print(f"RESULT ok={ok} fail={fail}")
     for f in FAILS:
