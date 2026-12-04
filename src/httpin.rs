@@ -199,19 +199,63 @@ fn first_request_line_bytes(head: &[u8]) -> &[u8] {
     &head[..end]
 }
 
-/// 按字节做 Go `%q` 引号形式（官方错误是 `fmt.Errorf("malformed HTTP request %q", line)`）：
-/// 可打印 ASCII（0x20..=0x7e）原样，`"`→`\"`、`\`→`\\`，其余字节（含 `\x00`、`\xff`、
-/// 控制字符等）一律 `\xNN` 两位小写十六进制。
+/// 按原始字节做 Go `%q` 引号形式（官方错误是 `fmt.Errorf("malformed HTTP request %q", line)`，
+/// 已用 `fmt.Sprintf("%q", string(bytes))` 实测对齐）。规则：
+/// - 具名控制转义：`\a`(0x07) `\b`(0x08) `\t`(0x09) `\n`(0x0a) `\v`(0x0b) `\f`(0x0c) `\r`(0x0d)；
+/// - `"`→`\"`、`\`→`\\`；
+/// - 其余 <0x20 字节、0x7f、以及所有非法 UTF-8 字节（如 0xff、0x80）→ `\xNN` 两位小写十六进制；
+/// - 合法 UTF-8 的可打印多字节字符（如「中文」）原样输出，不能退化成纯字节扫描。
 fn go_quote_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() + 2);
     out.push('"');
-    for &b in bytes {
-        match b {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            0x20..=0x7e => out.push(b as char),
-            _ => out.push_str(&format!("\\x{:02x}", b)),
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            // ASCII 单字节：具名转义 / 引号反斜杠 / 可打印原样 / 其余 \xNN。
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                0x07 => out.push_str("\\a"),
+                0x08 => out.push_str("\\b"),
+                0x09 => out.push_str("\\t"),
+                0x0a => out.push_str("\\n"),
+                0x0b => out.push_str("\\v"),
+                0x0c => out.push_str("\\f"),
+                0x0d => out.push_str("\\r"),
+                0x20..=0x7e => out.push(b as char),
+                _ => out.push_str(&format!("\\x{:02x}", b)),
+            }
+            i += 1;
+            continue;
         }
+        // 非 ASCII 首字节：按首字节推断 UTF-8 序列长度，尝试解出一个合法 rune。
+        let seq_len = match b {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => 1, // 0x80..=0xbf 续字节、0xc0/0xc1 过短、0xf5..=0xff 非法首字节
+        };
+        let end = (i + seq_len).min(bytes.len());
+        if seq_len > 1 && end - i == seq_len {
+            if let Ok(s) = std::str::from_utf8(&bytes[i..end]) {
+                if let Some(ch) = s.chars().next() {
+                    if !ch.is_control() {
+                        // 合法 UTF-8 且非控制字符：可打印多字节原样（如中文）。
+                        out.push(ch);
+                    } else if ch <= '\u{ffff}' {
+                        out.push_str(&format!("\\u{:04x}", ch as u32));
+                    } else {
+                        out.push_str(&format!("\\U{:08x}", ch as u32));
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // 非法 UTF-8 字节：逐字节 \xNN（Go %q 对无效字节同样输出 \xNN）。
+        out.push_str(&format!("\\x{:02x}", b));
+        i += 1;
     }
     out.push('"');
     out
@@ -487,5 +531,29 @@ mod tests {
     #[test]
     fn decodes_basic_credentials() {
         assert_eq!(basic_user("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n").unwrap(), ("user".into(), "pass".into()));
+    }
+
+    /// b469b 门禁修复：malformed 行按原始字节做 Go `%q`。具名转义（\a\b\t\n\v\f\r）、
+    /// 引号/反斜杠转义、其余控制字节与非法 UTF-8 字节走 `\xNN`，合法 UTF-8 可打印 rune 原样。
+    /// 夹具由 `/opt/go/bin/go` 的 `fmt.Sprintf("%q", string(bytes))` 实测确认。
+    #[test]
+    fn batch469b_go_quote_bytes_matches_go_pct_q() {
+        // 三个制表符：Go %q 用具名 \t，而不是 \x09。
+        assert_eq!(go_quote_bytes(b"\t\t\t"), r#""\t\t\t""#);
+        // NUL 等无具名转义的控制字节走 \xNN。
+        assert_eq!(go_quote_bytes(b"gar\x00"), r#""gar\x00""#);
+        // 非法 UTF-8 首字节逐字节 \xNN，可打印 ASCII 原样。
+        assert_eq!(go_quote_bytes(b"\xff\xfea"), r#""\xff\xfea""#);
+        // 合法 UTF-8 多字节可打印字符原样输出（不退化成字节扫描）。
+        assert_eq!(go_quote_bytes("中文".as_bytes()), r#""中文""#);
+        // 混合：0x7f/0x80 走 \xNN，0x08/0x0b/0x0c/0x07/0x0d/0x0a 走具名转义。
+        assert_eq!(
+            go_quote_bytes(b"\x7f\x80\x08\x0b\x0c\x07\x0d\x0a"),
+            r#""\x7f\x80\b\v\f\a\r\n""#
+        );
+        // 双引号与反斜杠必须转义。
+        assert_eq!(go_quote_bytes(b"a\"b\\c"), r#""a\"b\\c""#);
+        // 0x00..0x06、0x0e..0x1f 无具名转义，统一 \xNN（b469b A5 夹具 00..05 不回归）。
+        assert_eq!(go_quote_bytes(b"\x00\x01\x02\x03\x04\x05"), r#""\x00\x01\x02\x03\x04\x05""#);
     }
 }
