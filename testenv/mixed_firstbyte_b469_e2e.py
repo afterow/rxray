@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""批次 b469a：mixed 入站首字节分流四项修复（D6/D1/D5/D4）端到端断言。
+"""批次 b469b：在 b469a（D6/D1/D5/D4/D9）基础上升级 D2/D3 为逐字严格断言。
 
-严格按任务范围只验证 D6（socks 认证失败字节 01 ff）、D1（mixed HTTP 回退补
-`proxy/socks: Not Socks request` Debug 行且 sid 与后续 `proxy/http: request to Method`
-同源）、D5（mixed socks Err 臂 ends→rejected 行序）、D4（mixed socks 读头失败补 ends 行）。
-D2/D3/D7/D8 未修：归一化比对里允许出现，逐条列出；本脚本不对它们做硬断言。
+D2：mixed socks 分支 accepted 行对齐官方 `from tcp:ip:port accepted tcp:host:port`
+（A1/A4/A7 逐字，含 [mixed-in-min] 段）；mixed HTTP 分支必须保留 `//host:port` /
+`http://url`（A2/A3 严格，B5 official 严格、rxray 缺行属 D7 仅做格式守卫）。
+D3：A5 malformed 按原始字节 Go %q 转义逐字断言
+`malformed HTTP request "\\xff\\xfe\\xfd\\xfc\\x00\\x01\\x02\\x03\\x04\\x05"`；A8 不受影响。
+归一化全局比对修完 D2/D3 后只允许残留 D7（B5 full dispatcher/accepted 缺失）、
+D8（B6 域名/dns/replace/NXDOMAIN）；任何 D2/D3 计数或范围外行均判失败。
 
 覆盖场景（官方 oracle 与 rxray 跑同一套）：
   A1 socks5 隧道成功；A2 HTTP CONNECT；A3 HTTP 绝对 URI GET；
-  A4 并发 3×socks5 + 3×HTTP（sid 不串）；A5 随机字节（只断言挂起后落 malformed，不校验转义 D3）；
+  A4 并发 3×socks5 + 3×HTTP（sid 不串，D2 两类 accepted 各 3 条）；
+  A5 随机字节（D3 字节转义逐字）；
   A6 裸 0x04 半包（ends+rejected 各一条、ends 在前，D4/D5）；A7 socks4 应答 005a...；
   A8 畸形 HTTP 立即 EOF；B1 05 ff + ends→rejected；B2 01 ff + ends→rejected（D6/D5）；
-  B4 407 + Proxy-Authenticate；B5/B6 只做功能存在性 + D1 同源对（不断言 D7/D8 的
-  dispatcher/accepted/Host 改写）。
+  B4 407 + Proxy-Authenticate；B5/B6 只做功能存在性 + D1 同源对（D7/D8 仍未修）。
 
 用法：
     cd /home/user/rxray && python3 testenv/mixed_firstbyte_b469_e2e.py
     RXRAY_BIN=/path/to/rxray python3 ...   # 负向对照时指向回退后重编译的二进制
 端口：仅 24100-24399；只 terminate 本脚本 Popen 启动的进程。
 产物：
-    artifacts/logs/b469a-e2e-{official,rxray}-{min,full}.log  两侧实例原始日志
-    artifacts/logs/b469a-normalized-diff.log                  官方 vs rxray 归一化逐行比对
+    artifacts/logs/b469b-e2e-{official,rxray}-{min,full}.log  两侧实例原始日志
+    artifacts/logs/b469b-normalized-diff.log                  官方 vs rxray 归一化逐行比对
 """
 import base64
 import json
@@ -46,7 +49,7 @@ AUTH_USER, AUTH_PASS = "b469user", "b469pass"
 
 ok = 0
 fail = 0
-SOFT = 0  # 只记录、不计入 ok/fail 的现状项（A5 转义、B6 功能等 D3/D8 未修项）
+SOFT = 0  # 只记录、不计入 ok/fail 的现状项（D2/D3 已转严格；仅剩 B6 功能等 D8 未修项）
 
 
 def check(name, cond, detail=""):
@@ -432,6 +435,12 @@ def wait_for(lines, pred, timeout=3.0):
     return pred(lines)
 
 
+def wait_accepted(inst, st, n=1, timeout=3.0):
+    """等待切片内 accepted access 行达到 n 条（access 由独立路径写出，可能晚于 method/ends）。"""
+    return wait_for(inst.lines,
+                    lambda ls: sum(" accepted " in x for x in ls[st:]) >= n, timeout)
+
+
 def find_all(lines, needle):
     return [l for l in lines if needle in l]
 
@@ -447,6 +456,27 @@ def norm(line):
     s = re.sub(r"127\.0\.0\.1:\d+", "127.0.0.1:PORT", s)
     s = re.sub(r"\[::\]:\d+", "[::]:PORT", s)
     return s
+
+
+# D2 修复后 mixed 两类 accepted 的官方逐字形态（端口统一归一化为 PORT）。
+# socks 分支：from/to 都带 tcp: 前缀；HTTP 分支：from 裸地址、to 为 // 或 http:// URL。
+ACCEPTED_SOCKS_MIN = "from tcp:127.0.0.1:PORT accepted tcp:127.0.0.1:PORT [mixed-in-min >> direct]"
+ACCEPTED_HTTP_CONNECT_MIN = "from 127.0.0.1:PORT accepted //127.0.0.1:PORT [mixed-in-min >> direct]"
+ACCEPTED_HTTP_ABS_MIN = "from 127.0.0.1:PORT accepted http://127.0.0.1:PORT/ [mixed-in-min >> direct]"
+ACCEPTED_HTTP_CONNECT_FULL = "from 127.0.0.1:PORT accepted //127.0.0.1:PORT [mixed-in-full >> direct]"
+
+
+def accepted_norm(sl):
+    """切片内所有 accepted access 行，归一化并去首尾空白。"""
+    return [norm(l).strip() for l in sl if " accepted " in l]
+
+
+def check_accepted_exact(which, scn, sl, expected, count=1):
+    """D2：accepted 行必须与官方形态逐字一致（端口已归一化），数量默认恰好 1。"""
+    acc = accepted_norm(sl)
+    hits = [a for a in acc if a == expected]
+    check(f"{which} {scn} accepted 逐字对齐官方（D2）", len(hits) == count,
+          f"期望 {count} 条 {expected!r}；实际 {acc}")
 
 
 # 只比对本批缺陷相关的行，剔除启动/监听/关闭以及 splice/freedom 等实现噪声
@@ -547,7 +577,10 @@ def run_side(which, bp, target_port, used, scenario_lines):
         body = socks5_connect(min_port, target_port)
         check(f"{which} A1 socks5 隧道取回 body", TARGET_BODY in body, body[:120])
         wait_for(min_inst.lines, lambda ls: any("proxy/socks: TCP Connect request" in x for x in ls[st:]), 2.0)
-        scenario_lines[(which, "A1")] = min_inst.slice_from(st)
+        wait_accepted(min_inst, st, 1)
+        sl = min_inst.slice_from(st)
+        scenario_lines[(which, "A1")] = sl
+        check_accepted_exact(which, "A1", sl, ACCEPTED_SOCKS_MIN)
 
         # ---- A2 HTTP CONNECT：D1 同源对 ----
         st = len(min_inst.lines)
@@ -555,6 +588,7 @@ def run_side(which, bp, target_port, used, scenario_lines):
         check(f"{which} A2 CONNECT 200", head.startswith(b"HTTP/1.1 200 Connection established"), head[:120])
         check(f"{which} A2 CONNECT 隧道 body", TARGET_BODY in full, full[:120])
         wait_for(min_inst.lines, lambda ls: any("proxy/http: request to Method [CONNECT]" in x for x in ls[st:]), 2.0)
+        wait_accepted(min_inst, st, 1)
         sl = min_inst.slice_from(st)
         scenario_lines[(which, "A2")] = sl
         dbg = [l for l in sl if "Not Socks request" in l]
@@ -565,12 +599,14 @@ def run_side(which, bp, target_port, used, scenario_lines):
             check(f"{which} A2 Debug 与 method 同 sid", sid_of(dbg[0]) == sid_of(mth[0]),
                   f"{sid_of(dbg[0])} vs {sid_of(mth[0])}")
             check(f"{which} A2 Debug 先于 method", sl.index(dbg[0]) < sl.index(mth[0]))
+        check_accepted_exact(which, "A2", sl, ACCEPTED_HTTP_CONNECT_MIN)
 
         # ---- A3 HTTP 绝对 URI GET：D1 同源对 ----
         st = len(min_inst.lines)
         resp = http_abs_get(min_port, "127.0.0.1", target_port)
         check(f"{which} A3 绝对 URI GET 200+body", resp.startswith(b"HTTP/1.1 200") and TARGET_BODY in resp, resp[:120])
         wait_for(min_inst.lines, lambda ls: any("proxy/http: request to Method [GET]" in x for x in ls[st:]), 2.0)
+        wait_accepted(min_inst, st, 1)
         sl = min_inst.slice_from(st)
         scenario_lines[(which, "A3")] = sl
         dbg = [l for l in sl if "Not Socks request" in l]
@@ -581,6 +617,7 @@ def run_side(which, bp, target_port, used, scenario_lines):
             check(f"{which} A3 Debug 与 method 同 sid", sid_of(dbg[0]) == sid_of(mth[0]),
                   f"{sid_of(dbg[0])} vs {sid_of(mth[0])}")
             check(f"{which} A3 Debug 先于 method", sl.index(dbg[0]) < sl.index(mth[0]))
+        check_accepted_exact(which, "A3", sl, ACCEPTED_HTTP_ABS_MIN)
 
         # ---- A4 并发 3×socks5 + 3×HTTP：全通 + sid 不串 ----
         st = len(min_inst.lines)
@@ -614,6 +651,7 @@ def run_side(which, bp, target_port, used, scenario_lines):
         check(f"{which} A4 6 并发全成功", len(results) == 6 and all(r[2] for r in results), str(results))
         wait_for(min_inst.lines,
                  lambda ls: sum("Not Socks request" in x for x in ls[st:]) >= 3, 3.0)
+        wait_accepted(min_inst, st, 6)
         sl = min_inst.slice_from(st)
         scenario_lines[(which, "A4")] = sl
         dbg = [l for l in sl if "Not Socks request" in l]
@@ -628,17 +666,25 @@ def run_side(which, bp, target_port, used, scenario_lines):
         for d in dbg:
             same = [m for m in mth if sid_of(m) == sid_of(d)]
             check(f"{which} A4 每条 Debug 都有同 sid method", len(same) == 1, sid_of(d))
+        # D2：3 条 socks5 并发 accepted 必须是 tcp: 双端形态；3 条 HTTP CONNECT 仍为 //。
+        check_accepted_exact(which, "A4-socks", sl, ACCEPTED_SOCKS_MIN, count=3)
+        check_accepted_exact(which, "A4-http", sl, ACCEPTED_HTTP_CONNECT_MIN, count=3)
 
-        # ---- A5 随机字节：只断言挂起后落 malformed（D3 转义不校验）----
+        # ---- A5 随机字节：D3 字节转义逐字严格断言 ----
         st = len(min_inst.lines)
         data = raw_observe(min_port, bytes([0xFF, 0xFE, 0xFD, 0xFC, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05]), wait=3.0)
         check(f"{which} A5 客户端挂起无应答", data in (b"<TIMEOUT>", b""), repr(data))
         landed = wait_for(min_inst.lines,
                           lambda ls: any("malformed HTTP request" in x for x in ls[st:]), 3.0)
-        check(f"{which} A5 断开后落 malformed 行（不校验转义，D3 未修）", landed)
+        check(f"{which} A5 断开后落 malformed 行", landed)
         sl = min_inst.slice_from(st)
         scenario_lines[(which, "A5")] = sl
-        record(f"{which} A5 malformed 现状行", [l for l in sl if "malformed" in l])
+        # D3：非法字节必须按字节 Go %q 输出 \xNN（两位小写），不能变成 U+FFFD。
+        a5_mal = [norm(l).strip() for l in sl if "malformed HTTP request" in l]
+        a5_expect = r'malformed HTTP request "\xff\xfe\xfd\xfc\x00\x01\x02\x03\x04\x05"'
+        check(f"{which} A5 malformed 字节转义逐字对齐官方（D3）",
+              len(a5_mal) == 1 and any(a5_expect in m for m in a5_mal),
+              str(a5_mal))
 
         # ---- A6 裸 0x04 半包：D4 ends + D5 行序，各一条 ----
         st = len(min_inst.lines)
@@ -668,7 +714,10 @@ def run_side(which, bp, target_port, used, scenario_lines):
         rep, body = socks4_handshake(min_port, target_port)
         check(f"{which} A7 SOCKS4 应答 005a000000000000", rep == b"\x00\x5a\x00\x00\x00\x00\x00\x00", rep.hex())
         check(f"{which} A7 SOCKS4 隧道 body", TARGET_BODY in body, body[:120])
-        scenario_lines[(which, "A7")] = min_inst.slice_from(st)
+        wait_accepted(min_inst, st, 1)
+        sl = min_inst.slice_from(st)
+        scenario_lines[(which, "A7")] = sl
+        check_accepted_exact(which, "A7", sl, ACCEPTED_SOCKS_MIN)
 
         # ---- A8 畸形 HTTP 立即 EOF ----
         st = len(min_inst.lines)
@@ -746,6 +795,7 @@ def run_side(which, bp, target_port, used, scenario_lines):
         check(f"{which} B5 Basic 认证后 CONNECT 200", head.startswith(b"HTTP/1.1 200 Connection established"), head[:120])
         check(f"{which} B5 隧道 body（功能存在性）", TARGET_BODY in full, full[:120])
         wait_for(full_inst.lines, lambda ls: any("proxy/http: request to Method [CONNECT]" in x for x in ls[st:]), 2.0)
+        wait_accepted(full_inst, st, 1)
         sl = full_inst.slice_from(st)
         scenario_lines[(which, "B5")] = sl
         dbg = [l for l in sl if "Not Socks request" in l]
@@ -756,6 +806,15 @@ def run_side(which, bp, target_port, used, scenario_lines):
             check(f"{which} B5 Debug 与 method 同 sid（D1）", sid_of(dbg[0]) == sid_of(mth[0]),
                   f"{sid_of(dbg[0])} vs {sid_of(mth[0])}")
             check(f"{which} B5 Debug 先于 method", sl.index(dbg[0]) < sl.index(mth[0]))
+        # B5 是 full 实例 HTTP CONNECT：official 必有 // accepted，严格逐字；
+        # rxray 侧 accepted 整段缺失属未修 D7（不在本批），故仅在“若有 accepted”时校验必须为 //，
+        # 防止 D2 改动误伤 HTTP 分支格式（HTTP 分支与 A2/A3 同路径，已在 min 实例严格覆盖）。
+        if which == "official":
+            check_accepted_exact(which, "B5", sl, ACCEPTED_HTTP_CONNECT_FULL)
+        else:
+            b5_acc = accepted_norm(sl)
+            check(f"{which} B5 若有 accepted 则必须为 // 形态（D2 不破坏 HTTP；缺行属 D7）",
+                  all(a == ACCEPTED_HTTP_CONNECT_FULL for a in b5_acc), f"acc={b5_acc}")
 
         # ---- B6 域名绝对 URI：只做功能存在性 + D1 同源对；D8 未修不判成功 ----
         st = len(full_inst.lines)
@@ -849,22 +908,27 @@ def main():
     by_tag = {}
     for scn, tag, kind, line in residual:
         by_tag.setdefault(tag, []).append((scn, kind, line))
-    print("\n--- 允许的残留差异（仅限 D2/D3/D7/D8）逐条 ---")
+    print("\n--- 允许的残留差异（D2/D3 本批已修，仅剩 D7/D8）逐条 ---")
     for tag in ("D2", "D3", "D7", "D8"):
         items = by_tag.get(tag, [])
         print(f"[{tag}] {len(items)} 条")
         for scn, kind, line in items:
             print(f"  {scn} {kind}: {line}")
-    if out_of_scope:
-        print("\n!!! 出现范围外差异（D1/D4/D5/D6 未对齐或未分类行）!!!")
+    # D2/D3 本批已修：归一化残留只允许 D7/D8；任何 D2/D3 计数或范围外行都算失败。
+    bad_tags = {t: len(v) for t, v in by_tag.items() if t not in ("D7", "D8")}
+    if out_of_scope or bad_tags:
+        print("\n!!! 出现范围外/未修残留差异（D2/D3 修完后应只剩 D7/D8）!!!")
         for scn, kind, line in out_of_scope:
             print(f"  {scn} {kind}: {line}")
-        check("归一化比对无范围外差异", False, str(out_of_scope[:5]))
+        for t, n in bad_tags.items():
+            print(f"  [{t}] {n} 条（本批应已修，不应残留）")
+        check("归一化残留仅 D7/D8 且无范围外差异", False,
+              f"bad_tags={bad_tags} out_of_scope={len(out_of_scope)}")
     else:
-        check("归一化比对差异全部落在 D2/D3/D7/D8", True,
+        check("归一化残留仅 D7/D8（D2/D3 已修、范围外为 0）", True,
               f"residual={ {k: len(v) for k, v in by_tag.items()} }")
 
-    with open(os.path.join(LOGDIR, "b469a-normalized-diff.log"), "w", encoding="utf-8") as f:
+    with open(os.path.join(LOGDIR, "b469b-normalized-diff.log"), "w", encoding="utf-8") as f:
         f.write(f"# RXRAY={RXRAY}\n")
         f.write("\n".join(report) + "\n")
         f.write("\n--- 残留差异分组 ---\n")

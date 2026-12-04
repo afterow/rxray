@@ -6083,11 +6083,13 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     if first[0] == 0x05 || first[0] == 0x04 {
                                         let peer = s.peer_addr().ok();
                                         match socks::handshake_ex(s, &accounts, udp_ok).await {
-                                            // mixed 的 socks 部分：From 是 `conn.RemoteAddr()`（无 `tcp:` 前缀），
+                                            // D2：mixed 的 socks 部分与 standalone socks 同形态
+                                            // （官方 O-min:13 `from tcp:<peer> accepted tcp:<dest>`）：
+                                            // From 带 `tcp:` 前缀、To 为 `tcp:host:port`，不是 `//host:port`。
                                             // SOCKS4 的应答同 socks 入站一样已在握手层写过。
                                             Ok((c, r)) => {
                                                 let reply = if r.socks4 { Reply::Silent } else { Reply::Socks { bnd } };
-                                                ctx.spawn_dispatch(c, r, tag, reply, Vec::new(), Vec::new(), true, false, None, true, None, true)
+                                                ctx.spawn_dispatch(c, r, tag, reply, Vec::new(), Vec::new(), true, true, None, false, None, true)
                                             }
                                             Err(e) => {
                                                 let msg = e.to_string();

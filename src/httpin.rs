@@ -109,7 +109,7 @@ impl Handler {
                 None => {
                     // 官方 `proxy/http` 解析失败**不回任何报文**，只关连接并打
                     // `connection ends > proxy/http: failed to read http request > malformed HTTP request "<line>"`。
-                    malformed(sid, &first_line);
+                    malformed(sid, &head);
                     return Ok(None);
                 }
             };
@@ -146,7 +146,7 @@ impl Handler {
                 Ok(v) => v,
                 Err(_) => {
                     // 官方 `http.ReadRequest` 对没有端口的 CONNECT 同样报 malformed。
-                    malformed(sid, &first_line);
+                    malformed(sid, &head);
                     return Ok(None);
                 }
             };
@@ -186,26 +186,31 @@ fn first_headers(head: &[u8]) -> Option<String> {
     Some(out)
 }
 
-/// Go `%q` 的字符串引号形式（官方错误是 `fmt.Errorf("malformed HTTP request %q", line)`）：
-/// 控制字符走 `\t`/`\n`/… 转义，其余不可打印按 `\xNN`，可打印字符（含非 ASCII）原样。
-fn go_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+/// 从原始请求字节切出第一行：到第一个 `\n`（并去掉行尾 `\r`）或结尾。
+/// D3：malformed 必须按原始字节做 Go `%q`，不能先 `from_utf8_lossy`，否则 `\xff` 等
+/// 非法 UTF-8 字节会被替换成 U+FFFD，与官方逐字不一致。
+fn first_request_line_bytes(head: &[u8]) -> &[u8] {
+    let end = head.iter().position(|&b| b == b'\n').unwrap_or(head.len());
+    let end = if end > 0 && head[end - 1] == b'\r' {
+        end - 1
+    } else {
+        end
+    };
+    &head[..end]
+}
+
+/// 按字节做 Go `%q` 引号形式（官方错误是 `fmt.Errorf("malformed HTTP request %q", line)`）：
+/// 可打印 ASCII（0x20..=0x7e）原样，`"`→`\"`、`\`→`\\`，其余字节（含 `\x00`、`\xff`、
+/// 控制字符等）一律 `\xNN` 两位小写十六进制。
+fn go_quote_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 2);
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\u{b}' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c => out.push(c),
+    for &b in bytes {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\x{:02x}", b)),
         }
     }
     out.push('"');
@@ -213,12 +218,14 @@ fn go_quote(s: &str) -> String {
 }
 
 /// 官方 `http.ReadRequest` 失败时的收尾：不写响应，只打 info（`connection ends` 在入站层）。
-fn malformed(sid: u32, first_line: &str) {
+/// D3：直接对 `head` 原始字节切首行并按字节转义，保证 `\xff\xfe...` 逐字输出。
+fn malformed(sid: u32, head: &[u8]) {
+    let line = first_request_line_bytes(head);
     crate::session::log_info(
         sid,
         &format!(
             "app/proxyman/inbound: connection ends > proxy/http: failed to read http request > malformed HTTP request {}",
-            go_quote(first_line)
+            go_quote_bytes(line)
         ),
     );
 }
