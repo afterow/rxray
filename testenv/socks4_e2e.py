@@ -134,11 +134,15 @@ def main():
     check("v4-half-header", any(
         "rejected  proxy/socks: insufficient header > unexpected EOF" in x for x in l), l)
 
-    # mixed 的 socks 部分：官方 access 的 From 无 `tcp:` 前缀、To 是 `request.URL` 的 `//host:port`
-    # （批次 415 对齐；纯 socks 入站仍是 `tcp:host:port`）。
+    # mixed 的 socks 部分（含 SOCKS4）：b469b D2 对齐官方——from/to 均带 `tcp:` 前缀、
+    # to 为 `tcp:host:port`，detour 保留 `>> direct`。依据 b469 取证 A7
+    # （artifacts/logs/b469-fore-mixed-xray-min.log:84：
+    # `from tcp:127.0.0.1:59922 accepted tcp:127.0.0.1:24601 [mixed-in-min >> direct]`）。
+    # 注意 mixed 的 HTTP 分支（CONNECT 用 `//host:port`、绝对 URI GET 用 `http://host:port/`）
+    # 仍保持各自形态，不在此断言内。
     resp, l = scenario("mixed", 18891, 18892, v4(1, 18892), read_resp=True)
     check("mixed-v4", resp[:2] == b"\x00\x5a"
-          and any("accepted //127.0.0.1:18892 [mixed-in >> direct]" in x for x in l),
+          and any("accepted tcp:127.0.0.1:18892 [mixed-in >> direct]" in x for x in l),
           f"{resp.hex()} {l}")
 
     print(f"RESULT ok={ok} fail={fail}")
