@@ -4430,6 +4430,8 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     rewrite_http_resp: bool,
     // 本连接的 ctx id（与入站其余日志行共用；None 时现取）。
     sid: Option<u32>,
+    // D8：freedom 直连域名拨号前先查静态 dns.hosts（None 时跳过 hosts 改写）。
+    resolver: Option<&std::sync::Arc<crate::dns::Resolver>>,
 ) -> io::Result<()> {
     let addr = format!("{}:{}", req.host, req.port);
     // 同一连接的 ctx id：`connection opened`、`failed to read response from` 等行共用。
@@ -4446,6 +4448,53 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
         Reply::Silent => {}
     }
+    // D8：freedom 直连域名先查静态 dns.hosts（对齐官方 freedom `domainStrategy=UseIP`
+    // 的 hosts 优先解析）。命中时：先打**无 sid 括号**的 `app/dns: returning N IP(s)`，
+    // 再打带 sid 的 `transport/internet: replace destination with tcp:<IP>:<port>`，
+    // 实际拨号目标改写为 IP；`addr`（原域名）保留给 freedom opened / 错误文案，access 行
+    // 也仍展示原域名。未命中则保留原域名，交给 send_through/sockopt 走系统解析（resolv）。
+    let mut dial_host = req.host.clone();
+    let mut dial_addr = addr.clone();
+    if req.host.parse::<std::net::IpAddr>().is_err() {
+        if let Some(resolver) = resolver {
+            if let Some(ips) = resolver.lookup_hosts(&req.host) {
+                if let Some(ip) = ips.first().copied() {
+                    let list = ips
+                        .iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    crate::log_line(
+                        crate::LogLevel::Info,
+                        &format!(
+                            "app/dns: returning {} IP(s) for domain {} -> [{}]",
+                            ips.len(),
+                            req.host,
+                            list
+                        ),
+                    );
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "transport/internet: replace destination with tcp:{}:{}",
+                            ip, req.port
+                        ),
+                    );
+                    dial_host = ip.to_string();
+                    dial_addr = format!("{}:{}", ip, req.port);
+                }
+            }
+        }
+    }
+    // 域名目标的 `transport/internet: dialing to`（Debug）由 direct_dial_lines 延后到
+    // DNS hosts 改写之后在此输出，保证官方顺序：dialing TCP(域名) → app/dns returning
+    // → replace destination → dialing to(IP)；IP 字面量目标无 DNS 改写，仍由 direct_dial_lines 输出。
+    if req.host.parse::<std::net::IpAddr>().is_err() {
+        crate::log_line(
+            crate::LogLevel::Debug,
+            &format!("[{sid}] transport/internet: dialing to tcp:{dial_addr}"),
+        );
+    }
     // 出站 `sendThrough`：拨号前把源地址绑到 `Via`（官方 `SenderConfig.Via`）。
     // freedom 出站带 `streamSettings.sockopt` 时，官方是在 `DialSystem` 里应用这些
     // 选项（mark/interface/tcp*/domainStrategy/happyEyeballs/customSockopt），所以这条
@@ -4456,14 +4505,15 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         match hop {
             Some(h) => {
                 eprintln!("rxray: redirecting request {addr} to {tag}");
-                let dest = addr.clone();
+                let dest = dial_addr.clone();
                 send_through::retry(|| {
                     let dest = dest.clone();
+                    let dial_host = dial_host.clone();
                     async move {
                         dial_retry_once(
                             tokio::time::timeout(
                                 std::time::Duration::from_secs(10),
-                                dial_via_dialer_hop(h, &req.host, req.port),
+                                dial_via_dialer_hop(h, &dial_host, req.port),
                             )
                             .await,
                             &dest,
@@ -4488,14 +4538,15 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     } else {
         match opts {
             Some(o) => {
-                let dest = addr.clone();
+                let dest = dial_addr.clone();
                 send_through::retry(|| {
                     let dest = dest.clone();
+                    let dial_host = dial_host.clone();
                     async move {
                         dial_retry_once(
                             tokio::time::timeout(
                                 std::time::Duration::from_secs(10),
-                                sockopt::dial_tcp_opts(&req.host, req.port, o, via),
+                                sockopt::dial_tcp_opts(&dial_host, req.port, o, via),
                             )
                             .await,
                             &dest,
@@ -4511,7 +4562,7 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 })?
             }
             None => {
-                let dest = addr.clone();
+                let dest = dial_addr.clone();
                 send_through::retry(|| {
                     let dest = dest.clone();
                     async move {
@@ -4551,7 +4602,11 @@ async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
     }
     // 官方 `proxy/copy.go`：freedom 拿到裸 TCP 后走 `CopyRawConn`，拨号成功即打一行 Debug。
-    crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy: CopyRawConn splice"));
+    // HTTP forward（rewrite_http_resp）走响应头重写拷贝，官方该路径不打 CopyRawConn splice
+    // （b469c B6 官方日志止于 freedom opened；B3/B5 裸隧道才有 splice）。
+    if !rewrite_http_resp {
+        crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy: CopyRawConn splice"));
+    }
     let mut up: Transport = Transport::Tcp(up);
     if let Some(req) = obfs {
         // 官方顺序：obfs 在最内（先写伪装头），finalmask/fragment 在它外层。
@@ -4622,10 +4677,20 @@ pub(crate) fn direct_dial_lines(sid: u32, dest: &str, hit: bool) -> Vec<(LogLeve
         LogLevel::Info,
         format!("[{sid}] transport/internet/tcp: dialing TCP to {dest}"),
     ));
-    out.push((
-        LogLevel::Debug,
-        format!("[{sid}] transport/internet: dialing to {dest}"),
-    ));
+    // D8：域名目标的 Debug `dialing to` 延后到 handle_direct 完成 dns.hosts 改写后输出，
+    // 以对齐官方顺序：dialing TCP(域名) → app/dns returning → replace destination
+    // → dialing to(IP)。IP 字面量目标没有 DNS 改写，仍在此处直接输出。
+    let target = dest.strip_prefix("tcp:").unwrap_or(dest);
+    let host_part = target
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim_start_matches('[').trim_end_matches(']'))
+        .unwrap_or(target);
+    if host_part.parse::<std::net::IpAddr>().is_ok() {
+        out.push((
+            LogLevel::Debug,
+            format!("[{sid}] transport/internet: dialing to {dest}"),
+        ));
+    }
     out
 }
 
@@ -7197,6 +7262,46 @@ pub(crate) struct AccessCtx {
     pub sid: u32,
 }
 
+/// D7：mixed 嗅探分发分支构造 access 日志上下文，from/to/detour 口径与 spawn_dispatch
+/// 非嗅探内联块保持一致：socks 分支 from 带 `tcp:` 前缀、http 分支用裸 peer；
+/// http 分支 to 用原始 URL（保留域名），socks 分支按 access_to_url 决定 `//` 或 `tcp:` 形态。
+fn mixed_sniff_access(
+    source_addr: Option<std::net::SocketAddr>,
+    access_from_tcp: bool,
+    access_http: &Option<String>,
+    access_to_url: bool,
+    access_dokodemo: bool,
+    req: &socks::Request,
+    sid: u32,
+) -> Option<AccessCtx> {
+    if !(access_dokodemo || access_http.is_some()) {
+        return None;
+    }
+    let src = source_addr?;
+    let from = if access_from_tcp {
+        format!("tcp:{}", crate::logsink::fmt_addr(src.ip(), src.port()))
+    } else {
+        crate::logsink::fmt_addr(src.ip(), src.port())
+    };
+    let to = match access_http.as_deref() {
+        Some(url) => url.to_string(),
+        None => {
+            if access_to_url {
+                format!("//{}:{}", req.host, req.port)
+            } else {
+                format!("tcp:{}:{}", req.host, req.port)
+            }
+        }
+    };
+    Some(AccessCtx {
+        from,
+        to,
+        detour: true,
+        email: None,
+        sid,
+    })
+}
+
 /// Routing + dispatch for a client stream that is not a raw `TcpStream`
 /// (shadowsocks decrypts before routing; UDP associate stays socks-only).
 async fn dispatch_stream<C>(
@@ -7250,6 +7355,7 @@ async fn dispatch_stream<C>(
                     let client = sniff::Prefixed::new(client, peeked);
                     return dispatch_stream_resolved(
                         ctx, client, req, target, summary, inbound_tag, conn_ips, access,
+                        &[], false,
                     )
                     .await;
                 }
@@ -7266,12 +7372,13 @@ async fn dispatch_stream<C>(
             let client = sniff::Prefixed::new(client, peeked);
             return dispatch_stream_resolved(
                 ctx, client, req, target, summary, inbound_tag, conn_ips, access,
+                &[], false,
             )
             .await;
         }
     }
     let (target, summary) = ctx.resolve_meta_summary(&mut req, &inbound_tag, "tcp", &meta).await;
-    dispatch_stream_resolved(ctx, client, req, target, summary, inbound_tag, conn_ips, access).await
+    dispatch_stream_resolved(ctx, client, req, target, summary, inbound_tag, conn_ips, access, &[], false).await
 }
 
 /// 路由结果对应的出站 tag（官方 `dispatcher` 里 `handler.Tag()`；被拦截时没有 handler）。
@@ -7515,6 +7622,11 @@ async fn dispatch_stream_resolved<C>(
     inbound_tag: String,
     conn_ips: (Option<std::net::IpAddr>, Option<std::net::IpAddr>),
     access: Option<AccessCtx>,
+    // D7/D8：HTTP forward 已被 httpin 消费的请求字节（CONNECT/socks 隧道为空），
+    // 透传给 Direct 的 handle_direct 写回上游；wrapper（ss/trojan 等）传空切片。
+    prelude: &[u8],
+    // D7/D8：HTTP forward 模式是否重写响应头（仅 mixed/http 明文 forward 为真）。
+    rewrite_http_resp: bool,
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -7606,14 +7718,14 @@ async fn dispatch_stream_resolved<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, &[], ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), false, access_sid).await
+            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), rewrite_http_resp, access_sid, Some(&ctx.resolver)).await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, &[], ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), false, access_sid).await
+            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), rewrite_http_resp, access_sid, Some(&ctx.resolver)).await
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
@@ -12316,10 +12428,19 @@ impl Ctx {
             // 所以嗅探要排在回复之后；dokodemo / plain-http 没有握手层，直接 Peek。
             if req.cmd == 1 {
                 if let Some(sn) = ctx.sniffing_for(&inbound_tag).cloned() {
+                    // D7/D8：HTTP 明文 forward（原始 reply=Silent）需把已被 httpin 消费的请求
+                    // 字节 prelude 写回上游、并启用响应头重写；CONNECT 隧道（Http200）与 socks
+                    // 的 prelude 为空、不重写。必须在 reply 被 write_conn_reply 移动前判定。
+                    let http_fwd = access_http.is_some() && matches!(reply, Reply::Silent);
                     if !matches!(reply, Reply::Silent) {
                         let _ = write_conn_reply(&mut client, reply).await;
                     }
                     let reply = Reply::Silent;
+                    // D7：socks 路径在嗅探/分发前打 TCP Connect（官方 proxy/socks/server.go:145，
+                    // 与非嗅探内联路径 12401 行同文案）；http 路径 socks_connect=false 不打。
+                    if socks_connect && req.cmd == 1 {
+                        crate::session::log_info(conn_sid, &socks_connect_line(&req.host, req.port));
+                    }
                     let peeked =
                         sniff::peek(&mut client, 4096, std::time::Duration::from_millis(300)).await;
                     // 官方 `SniffHTTP` 在判定 Host 之前就把请求头写进属性，所以即使嗅探
@@ -12334,6 +12455,15 @@ impl Ctx {
                     let hit = sniff::detect(&peeked, &sn)
                         .filter(|d| !sniff::excluded(d, &req.host, &sn));
                     meta.protocol = hit.as_ref().map(|d| d.protocol.as_str().to_string());
+                    // D7：仅隧道内 HTTP 嗅探命中（B3/B5，值为 127.0.0.1）才打 sniffed domain；
+                    // B6 明文绝对 URI 已被 httpin 消费请求行、peek 为空 → hit=None，故不产生该行
+                    // （b469c 脚本有反向守卫：B6 必须 0 条 sniffed domain）。
+                    if let Some(d) = hit.as_ref() {
+                        crate::session::log_info(
+                            conn_sid,
+                            &format!("app/dispatcher: sniffed domain: {}", d.domain),
+                        );
+                    }
                     if let Some(d) = hit {
                         if sn.route_only {
                             // 只改路由：拨号目标仍是客户端原始请求。
@@ -12343,6 +12473,15 @@ impl Ctx {
                                 .resolve_meta_summary(&mut probe, &inbound_tag, "tcp", &meta)
                                 .await;
                             let client = sniff::Prefixed::new(client, peeked);
+                            let access = mixed_sniff_access(
+                                source_addr,
+                                access_from_tcp,
+                                &access_http,
+                                access_to_url,
+                                access_dokodemo,
+                                &req,
+                                conn_sid,
+                            );
                             dispatch_stream_resolved(
                                 ctx,
                                 client,
@@ -12351,7 +12490,9 @@ impl Ctx {
                                 summary,
                                 inbound_tag,
                                 (local_ip, source_ip),
-                                None,
+                                access,
+                                &prelude,
+                                http_fwd,
                             )
                             .await;
                             return;
@@ -12362,6 +12503,15 @@ impl Ctx {
                         .resolve_meta_summary(&mut req, &inbound_tag, "tcp", &meta)
                         .await;
                     let client = sniff::Prefixed::new(client, peeked);
+                    let access = mixed_sniff_access(
+                        source_addr,
+                        access_from_tcp,
+                        &access_http,
+                        access_to_url,
+                        access_dokodemo,
+                        &req,
+                        conn_sid,
+                    );
                     dispatch_stream_resolved(
                         ctx,
                         client,
@@ -12370,7 +12520,9 @@ impl Ctx {
                         summary,
                         inbound_tag,
                         (local_ip, source_ip),
-                        None,
+                        access,
+                        &prelude,
+                        http_fwd,
                     )
                     .await;
                     return;
@@ -12581,9 +12733,9 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), http_fwd, Some(conn_sid)).await
+                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), http_fwd, Some(conn_sid), Some(&ctx.resolver)).await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), http_fwd, Some(conn_sid)).await,
+                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), http_fwd, Some(conn_sid), Some(&ctx.resolver)).await,
                 Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
                 }
