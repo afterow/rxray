@@ -8067,6 +8067,27 @@ app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
 
 /// socks/http 等 `MiscOutbound` 的 observatory 探活（批次 449）：与代理出站同法，
 /// 通过 `handle_misc` 的 duplex 发 HTTP GET。
+/// 往探活连接写 GET 并读首块；`Ok(true)` 表示首块是 HTTP 响应，`Err("closed")` 表示对端关闭。
+async fn write_and_first_block<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    io: &mut T,
+    req: &str,
+    buf: &mut [u8],
+) -> Result<bool, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if tokio::time::timeout(std::time::Duration::from_secs(5), io.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| "i/o timeout".to_string())?
+        .is_err()
+    {
+        return Err("closed".to_string());
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(5), io.read(buf)).await {
+        Err(_) => Err("i/o timeout".to_string()),
+        Ok(Err(_)) | Ok(Ok(0)) => Err("closed".to_string()),
+        Ok(Ok(_)) => Ok(buf.starts_with(b"HTTP/")),
+    }
+}
+
 async fn observatory_misc_probe(m: MiscOutbound, url: &str) -> Result<(), String> {
     let pkg = match &m {
         MiscOutbound::Socks { .. } => "proxy/socks",
@@ -8080,6 +8101,7 @@ async fn observatory_misc_probe(m: MiscOutbound, url: &str) -> Result<(), String
     let failure: std::sync::Arc<std::sync::Mutex<Option<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let f2 = std::sync::Arc::clone(&failure);
+    let host_for_tls = host.clone();
     tokio::spawn(async move {
         let req = socks::Request { host, port, cmd: 1, socks4: false };
         let r = handle_misc(
@@ -8102,19 +8124,33 @@ async fn observatory_misc_probe(m: MiscOutbound, url: &str) -> Result<(), String
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {_authority}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
     );
-    if tokio::time::timeout(std::time::Duration::from_secs(5), b.write_all(req.as_bytes()))
-        .await
-        .map_err(|_| "i/o timeout".to_string())?
-        .is_err()
-    {
-        return Err(proxy_dead_inner_pkg(url, &failure, pkg));
-    }
+    // https 探活经代理出站时也要自己做 TLS（批次 450）。
     let mut buf = [0u8; 256];
-    match tokio::time::timeout(std::time::Duration::from_secs(5), b.read(&mut buf)).await {
-        Err(_) => Err("i/o timeout".to_string()),
-        Ok(Err(_)) | Ok(Ok(0)) => Err(proxy_dead_inner_pkg(url, &failure, pkg)),
-        Ok(Ok(_)) if buf.starts_with(b"HTTP/") => Ok(()),
-        Ok(Ok(_)) => Err("io: read/write on closed pipe".to_string()),
+    let result = if url.starts_with("https://") {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg));
+        let name = match rustls::pki_types::ServerName::try_from(host_for_tls.clone()) {
+            Ok(n) => n,
+            Err(_) => return Err("http: no Host in request URL".to_string()),
+        };
+        let mut b = match tokio::time::timeout(std::time::Duration::from_secs(5), connector.connect(name, b)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(observatory_tls_err_text(&e)),
+            Err(_) => return Err("i/o timeout".to_string()),
+        };
+        write_and_first_block(&mut b, &req, &mut buf).await
+    } else {
+        write_and_first_block(&mut b, &req, &mut buf).await
+    };
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("io: read/write on closed pipe".to_string()),
+        Err(e) if e == "closed" => Err(proxy_dead_inner_pkg(url, &failure, pkg)),
+        Err(e) => Err(e),
     }
 }
 
@@ -8142,7 +8178,13 @@ app/observatory: underlying connection error > {wrapped}"
 
 /// 把 `http://host[:port]/path` 拆成 `(authority, host, path)`；非 http 返回 None。
 fn observatory_url_parts(url: &str) -> Option<(String, String, String)> {
-    let rest = url.strip_prefix("http://")?;
+    let (rest, default_port) = if let Some(r) = url.strip_prefix("http://") {
+        (r, 80)
+    } else if let Some(r) = url.strip_prefix("https://") {
+        (r, 443)
+    } else {
+        return None;
+    };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -8150,14 +8192,56 @@ fn observatory_url_parts(url: &str) -> Option<(String, String, String)> {
     let authority = if authority.contains(':') {
         authority.to_string()
     } else {
-        format!("{authority}:80")
+        format!("{authority}:{default_port}")
     };
     let host = authority.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or_else(|| authority.clone());
     Some((authority, host, path.to_string()))
 }
 
-/// `app/observatory` 的探活请求：GET `probeURL`，只支持 `http://`（HTTPS 需要 TLS 客户端，
-/// 见 KNOWN-DIFF 残留）。超时与官方一致（5s）。
+/// https 探活的通用失败后缀（Go 的 error collector 在 TLS/HTTP 层失败时补的文案）。
+const HTTPS_FAIL: &str = "with outbound handler report underlying connection failed > app/observatory: failed to produce report";
+
+fn observatory_tls_err_text(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    let low = s.to_lowercase();
+    // Go：服务端用明文 HTTP 回 https 探活 → `http: server gave HTTP response to HTTPS client`。
+    let go = if low.contains("corrupt message") || low.contains("invalid content") || low.contains("unexpected eof") {
+        "http: server gave HTTP response to HTTPS client".to_string()
+    } else if low.contains("certificate") || low.contains("unknown issuer") || low.contains("invalid peer certificate") {
+        "x509: certificate signed by unknown authority".to_string()
+    } else {
+        format!("remote error: tls: {s}")
+    };
+    format!("{go}{HTTPS_FAIL}")
+}
+
+/// TLS 握手成功后发 GET 并读首块（与 http 分支同语义）。
+async fn observatory_https_after_tls(
+    mut stream: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    path: &str,
+    host: &str,
+) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("write request: {e}"))?;
+    let mut buf = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut buf))
+        .await
+        .map_err(|_| "i/o timeout".to_string())?
+        .map_err(|e| format!("read response: {e}"))?;
+    if buf.starts_with(b"HTTP/") {
+        Ok(())
+    } else {
+        Err("malformed HTTP response".to_string())
+    }
+}
+
+/// `app/observatory` 的探活请求：GET `probeURL`（http/https），超时与官方一致（5s）。
 async fn observatory_http_probe(url: &str) -> Result<(), String> {
     let (authority, host, path) = observatory_url_parts(url)
         .ok_or_else(|| "unsupported protocol scheme".to_string())?;
@@ -8180,6 +8264,24 @@ common/retry: all retry attempts failed",
         }
         Err(_) => return Err(format!("dial tcp {authority}: i/o timeout")),
     };
+    // https 探活（批次 450）：官方走 Go `http.Client` 的 TLS，握手失败的错误会带上
+    // `with outbound handler report underlying connection failed > app/observatory: failed to produce report`。
+    if url.starts_with("https://") {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_cfg));
+        let server_name = match rustls::pki_types::ServerName::try_from(host.clone()) {
+            Ok(n) => n,
+            Err(_) => return Err("http: no Host in request URL".to_string()),
+        };
+        stream = match connector.connect(server_name, stream).await {
+            Ok(s) => return observatory_https_after_tls(s, &path, &host).await,
+            Err(e) => return Err(observatory_tls_err_text(&e)),
+        };
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
@@ -13924,7 +14026,11 @@ mod log_tests {
             observatory_url_parts("http://example.com"),
             Some(("example.com:80".into(), "example.com".into(), "/".into()))
         );
-        assert_eq!(observatory_url_parts("https://example.com/"), None);
+        assert_eq!(
+            observatory_url_parts("https://example.com/"),
+            Some(("example.com:443".into(), "example.com".into(), "/".into()))
+        );
+        assert_eq!(observatory_url_parts("ftp://example.com/"), None);
     }
 
     #[test]
