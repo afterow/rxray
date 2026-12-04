@@ -75,6 +75,13 @@ def outbound(kind, port):
                                    "tlsSettings": {"serverName": "localhost",
                                                    "pinnedPeerCertSha256": PIN, "alpn": ["h3"]},
                                    "hysteriaSettings": {"version": 2, "auth": "badauth"}}}
+    if kind == "hysteria_badsni":
+        # auth 正确、pcs 为空、serverName 与证书 SAN 不一致：官方报 x509 名字不匹配。
+        return {"protocol": "hysteria",
+                "settings": {"version": 2, "address": "127.0.0.1", "port": port},
+                "streamSettings": {"network": "hysteria", "security": "tls",
+                                   "tlsSettings": {"serverName": "wronghost", "alpn": ["h3"]},
+                                   "hysteriaSettings": {"version": 2, "auth": "hysecret"}}}
     if kind == "hysteria_badpin":
         # auth 正确、pinnedPeerCertSha256 写错：官方回 INTERNAL_ERROR (local) 的 TLS 文案。
         return {"protocol": "hysteria",
@@ -182,10 +189,10 @@ def main():
                       ("trojan", "proxy/trojan"), ("ss", "proxy/shadowsocks"),
                       ("masque", "proxy/masque"), ("wireguard", "proxy/wireguard"),
                       ("hysteria", "proxy/hysteria"), ("hysteria_badauth", "proxy/hysteria"),
-                      ("hysteria_badpin", "proxy/hysteria")):
+                      ("hysteria_badpin", "proxy/hysteria"), ("hysteria_badsni", "proxy/hysteria")):
         port = free_port()
         hy = None
-        if kind in ("hysteria_badauth", "hysteria_badpin"):
+        if kind in ("hysteria_badauth", "hysteria_badpin", "hysteria_badsni"):
             hy = start_hysteria_server(port)
         off = run(OFFICIAL, kind, port)
         rx = run(RXRAY, kind, port)
@@ -198,6 +205,10 @@ def main():
             # hysteria 的 dead 是 HTTP 客户端 5s 超时（官方同样没有 outbound 包名前缀）。
             if kind in ("hysteria", "wireguard"):
                 check(f"{kind} 超时文案", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)" in rdead[-1])
+            elif kind == "hysteria_badsni":
+                check("hysteria_badsni x509 文案",
+                      "INTERNAL_ERROR (local): tls: failed to verify certificate: x509: certificate is valid for localhost, not wronghost" in rdead[-1],
+                      rdead[-1][:300])
             elif kind == "hysteria_badpin":
                 check("hysteria_badpin TLS 文案",
                       "INTERNAL_ERROR (local): transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)" in rdead[-1],

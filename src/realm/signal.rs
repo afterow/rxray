@@ -945,7 +945,7 @@ mod tests {
                 res.expect("CA-signed leaf must pass system-root verification");
             } else {
                 let err = res.err().expect("unknown CA must be rejected").to_string();
-                assert!(err.contains("peer cert is invalid (against root CAs)"), "{err}");
+                assert!(err.contains("x509: certificate signed by unknown authority"), "{err}");
             }
         }
     }
