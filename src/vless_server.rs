@@ -698,6 +698,8 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 local_port: local.map(|a| a.port()).unwrap_or(0),
                 attrs: None,
                 sid: None,
+                // 批次 467：服务端 UDP 路径保持原有 Warning 时点（`resolve_inner` 内立即打）。
+                defer_out_tag_warning: false,
             };
             match crate::trojan_server::udp_route_with(Some(router.as_ref()), &host, port, tag, &udp_meta) {
                 crate::trojan_server::UdpVerdict::Drop(out) if out == "block" => {

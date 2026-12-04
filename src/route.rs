@@ -182,6 +182,12 @@ pub struct RouteMeta {
     /// 连接 ctx id（官方 `session.NewID()`）：缺 handler 的 `non existing outTag` 等
     /// Warning 带 `[<id>]` 前缀，用来与同连接其它行串起来（批次 444）。
     pub sid: Option<u32>,
+    /// 批次 467：socks UDP ASSOCIATE 时把缺 handler 的 `non existing outTag` Warning 推迟到
+    /// dispatcher 层再打。官方顺序是「首包到达 → client UDP connection / send packet /
+    /// dispatch request / establishing new connection → dispatcher 发现 outTag 不存在」，
+    /// 而本仓原先在 `resolve_inner` 里就打了 Warning，早于首包那四行。置位时 `resolve_inner`
+    /// 返回 `Target::MissingTag` 且不打日志，由调用方按官方顺序补。
+    pub defer_out_tag_warning: bool,
 }
 
 /// `xray api router bo`（`OverrideBalancerTarget`）的运行期落点：官方把
