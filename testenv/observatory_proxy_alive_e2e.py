@@ -101,12 +101,16 @@ def run(binary, srv_port, probe, proto="vless"):
             "settings": {"vnext": [{"address": "127.0.0.1", "port": srv_port,
                                     "users": [{"id": UUID, "encryption": "none"}]}]},
             "streamSettings": {"network": "tcp"},
-        }] if proto == "vless" else [{
+        }] if proto == "vless" else ([{
+            "protocol": "shadowsocks", "tag": "p1",
+            "settings": {"servers": [{"address": "127.0.0.1", "port": srv_port,
+                                      "method": "aes-128-gcm", "password": "pw"}]},
+        }] if proto == "ss" else [{
             "protocol": "trojan", "tag": "p1",
             "settings": {"servers": [{"address": "127.0.0.1", "port": srv_port,
                                       "password": "pw"}]},
             "streamSettings": {"network": "tcp"},
-        }]),
+        }])),
     }
     p, _ = start(cfg, binary)
     time.sleep(5)
@@ -138,10 +142,19 @@ def main():
                       "settings": {"clients": [{"password": "pw"}]}}],
         "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
     }
+    ss_port = free_port()
+    ss_srv = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"protocol": "shadowsocks", "port": ss_port, "listen": "127.0.0.1",
+                      "settings": {"method": "aes-128-gcm", "password": "pw"}}],
+        "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow"}]}}],
+    }
     tp, _ = start(trojan_srv, OFFICIAL)
+    ss_p, _ = start(ss_srv, OFFICIAL)
     try:
         check("服务端起来", wait_port(srv_port))
         check("trojan 服务端起来", wait_port(trojan_port))
+        check("ss 服务端起来", wait_port(ss_port))
         probe = f"http://127.0.0.1:{port204}/"
         for name, binary in (("官方", OFFICIAL), ("rxray", RXRAY)):
             lines = run(binary, srv_port, probe)
@@ -155,9 +168,15 @@ def main():
             alive = [l for l in lines if " is alive:" in l]
             check(f"{name} 有 alive 行", bool(alive), f"lines={len(lines)}")
             check(f"{name} 无 dead", not any(" is dead" in l for l in lines))
+        for name, binary in (("官方-ss", OFFICIAL), ("rxray-ss", RXRAY)):
+            lines = run(binary, ss_port, probe, "ss")
+            alive = [l for l in lines if " is alive:" in l]
+            check(f"{name} 有 alive 行", bool(alive), f"lines={len(lines)}")
+            check(f"{name} 无 dead", not any(" is dead" in l for l in lines))
     finally:
         sp.terminate()
         tp.terminate()
+        ss_p.terminate()
         srv.close()
     print(f"RESULT ok={ok} fail={fail}")
     for f in FAILS:
