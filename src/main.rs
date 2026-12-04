@@ -8061,6 +8061,12 @@ app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
             {
                 Ok(()) => {
                     let secs = started.elapsed().as_secs_f64();
+                    // 探活成功时用真实 GET 时延写回 `rtt_ms`（批次 452）：`leastPing` 因此
+                    // 与官方一样按 HTTP 探活时延选路；探活失败保留 TCP 近似值，避免全 dead 时无解。
+                    p.rtt_ms.store(
+                        started.elapsed().as_millis().min(u32::MAX as u128 - 1) as u32,
+                        Ordering::Relaxed,
+                    );
                     crate::log_line(
                         LogLevel::Info,
                         &format!("app/observatory: the outbound {tag} is alive:{secs}"),
