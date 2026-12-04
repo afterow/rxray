@@ -5854,13 +5854,17 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             let sel = sel_list(obs, "subjectSelector");
             let iv = interval_of(obs, &["probeInterval"]);
             let url = obs.get("probeURL").and_then(|v| v.as_str()).map(str::to_string);
-            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv, url).await; });
+            // 批次 463：官方 `enableConcurrency` 决定串行切片轮询还是一轮并发全探。
+            let concurrent = observatory_concurrent_enabled(obs);
+            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv, url, concurrent).await; });
         }
         if let Some(obs) = cfg.burst_observatory.as_ref() {
             let ctx_obs = ctx.clone();
             let sel = sel_list(obs, "subjectSelector");
             let iv = interval_of(obs, &["pingConfig", "interval"]);
-            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv, None).await; });
+            // burstObservatory 复用同一近似循环；其单成员配置下串行/并发节拍一致，
+            // 这里按默认串行切片调度（批次 463）。
+            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv, None, false).await; });
         }
     }
 
@@ -7956,11 +7960,19 @@ fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> 
 
 /// 周期观测各成员时延并写入 `ProxyOut.rtt_ms`（官方 `app/observatory` 的近似：
 /// 沙箱没有 raw ICMP 权限，用 TCP connect 时延代替官方 ping）。
+///
+/// 切片计数（批次 463，对齐官方 `app/observatory/observer.go` 的 `background`）：
+/// - `concurrent=false`（默认）：官方先 `sort.Strings`，每个 interval 切片只探一个成员，
+///   探完 sleep 一个 interval，跨外层循环按字典序轮询；固定窗口内 alive 行数 ≈ 时长/interval，
+///   与成员数无关（两成员 1s/4.6s 官方实测仅 5 行，p1→p2 交替）。
+/// - `concurrent=true`（`enableConcurrency`）：一轮并发探全部成员，等齐后只 sleep 一次，
+///   每轮每个成员一行，窗口内行数 ≈ (时长/interval) × 成员数；轮内完成顺序不定。
 async fn observatory_loop(
     ctx: std::sync::Arc<Ctx>,
     selector: Vec<String>,
     interval: std::time::Duration,
     probe_url: Option<String>,
+    concurrent: bool,
 ) {
     use std::sync::atomic::Ordering;
     let url = probe_url.unwrap_or_else(|| "https://www.google.com/generate_204".to_string());
@@ -7990,32 +8002,29 @@ async fn observatory_loop(
             p.rtt_ms.store(ms, Ordering::Relaxed);
         }
 
-        // 官方 `app/observatory.Observer.background`（批次 439）：按 `subjectSelector` 选出
-        // 出站，逐个用 HTTP GET 探活；没有成员时每轮打一条 Warning。
-        let mut subjects: Vec<String> = Vec::new();
-        subjects.extend(ctx.freedom_tags.iter().cloned());
+        // 按 `subjectSelector` 选出全部待探成员（freedom / 代理 / misc 三类）。官方
+        // `HandlerSelector.Select` 不区分出站类型，串行时统一按 tag 字典序调度（批次 463）。
+        let mut targets: Vec<ObsTarget> = Vec::new();
         if !selector.is_empty() {
-            subjects.retain(|t| selector.iter().any(|s| s == t));
+            for tag in ctx.freedom_tags.iter() {
+                if selector.iter().any(|s| s == tag) {
+                    targets.push(ObsTarget::Freedom(tag.clone()));
+                }
+            }
+            for p in ctx.proxies.iter() {
+                if selector.iter().any(|s| s == &p.tag) {
+                    targets.push(ObsTarget::Proxy(p.clone()));
+                }
+            }
+            for (tag, m) in ctx.misc.iter() {
+                if selector.iter().any(|s| s == tag) {
+                    targets.push(ObsTarget::Misc(tag.clone(), m.clone()));
+                }
+            }
         }
-        let proxy_subjects: Vec<std::sync::Arc<ProxyOut>> = if selector.is_empty() {
-            Vec::new()
-        } else {
-            ctx.proxies
-                .iter()
-                .filter(|p| selector.iter().any(|s| s == &p.tag))
-                .cloned()
-                .collect()
-        };
-        let misc_subjects: Vec<(String, MiscOutbound)> = if selector.is_empty() {
-            Vec::new()
-        } else {
-            ctx.misc
-                .iter()
-                .filter(|(t, _)| selector.iter().any(|s| s == t))
-                .cloned()
-                .collect()
-        };
-        if !selector.is_empty() && subjects.is_empty() && proxy_subjects.is_empty() && misc_subjects.is_empty() {
+
+        if !selector.is_empty() && targets.is_empty() {
+            // 官方零匹配时每轮打一条 Warning（`observer.go` 的 `len(outbounds)==0` 分支）。
             crate::log_line(
                 LogLevel::Warning,
                 &format!(
@@ -8023,90 +8032,117 @@ async fn observatory_loop(
                     selector.join(" ")
                 ),
             );
-        } else if !selector.is_empty() {
-            for tag in subjects {
-                let started = std::time::Instant::now();
-                match observatory_http_probe(&url).await {
-                    Ok(()) => {
-                        let secs = started.elapsed().as_secs_f64();
-                        crate::log_line(
-                            LogLevel::Info,
-                            &format!("app/observatory: the outbound {tag} is alive:{secs}"),
-                        );
-                    }
-                    Err(e) => {
-                        crate::log_line(
-                            LogLevel::Info,
-                            &format!(
-                                "app/observatory: the outbound {tag} is dead: GET request failed:\
-app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
-                            ),
-                        );
-                    }
-                }
+            tokio::time::sleep(interval).await;
+            continue;
+        }
+        if selector.is_empty() {
+            // 官方 `Start` 仅在 subjectSelector 非空时启动 background；rxray 空选择器不探活，
+            // 仅维持循环节拍，避免空转。
+            tokio::time::sleep(interval).await;
+            continue;
+        }
+
+        if concurrent {
+            // 并发：一轮内所有成员同时探，等齐后只 sleep 一次（官方 EnableConcurrency 分支）。
+            let mut tasks = Vec::with_capacity(targets.len());
+            for t in targets {
+                let url = url.clone();
+                tasks.push(tokio::spawn(async move {
+                    observatory_probe_one(&t, &url).await;
+                }));
+            }
+            for h in tasks {
+                let _ = h.await;
+            }
+            tokio::time::sleep(interval).await;
+        } else {
+            // 串行：按 tag 字典序，每个成员探完 sleep 一个 interval（官方默认分支）。
+            observatory_sort_targets(&mut targets);
+            for t in &targets {
+                observatory_probe_one(t, &url).await;
+                tokio::time::sleep(interval).await;
             }
         }
-        // 代理出站（vless/vmess/trojan/ss）按官方做 HTTP 探活并打 alive/dead 行（批次 451）；
-        // 选路仍用上面的 TCP RTT，不让探活结果改写 `rtt_ms`（否则 `least_ping_route` 会回归）。
-        for p in proxy_subjects.iter() {
-            let tag = p.tag.clone();
-            let started = std::time::Instant::now();
+    }
+}
+
+/// observatory 一轮探活的目标出站（freedom / 代理 / misc 三类内部近似统一调度，批次 463）。
+enum ObsTarget {
+    Freedom(String),
+    Proxy(std::sync::Arc<ProxyOut>),
+    Misc(String, MiscOutbound),
+}
+
+impl ObsTarget {
+    fn tag(&self) -> &str {
+        match self {
+            ObsTarget::Freedom(t) => t,
+            ObsTarget::Proxy(p) => &p.tag,
+            ObsTarget::Misc(t, _) => t,
+        }
+    }
+}
+
+/// 串行切片的探测顺序：官方 `sort.Strings(outbounds)` 按 tag 字典序，selector 书写顺序
+/// 不影响实际探测顺序（批次 463，官方 T1 乱序 selector 实测排成 p1,p2,p3）。
+fn observatory_sort_targets(targets: &mut [ObsTarget]) {
+    targets.sort_by(|a, b| a.tag().cmp(b.tag()));
+}
+
+/// 探一个目标并按官方格式打 alive/dead 行；代理出站成功时把 HTTP 探活时延写回 `rtt_ms`
+/// （批次 452：`leastPing` 按真实 GET 时延选路；探活失败保留 TCP 近似值，避免全 dead 时无解）。
+async fn observatory_probe_one(t: &ObsTarget, url: &str) {
+    use std::sync::atomic::Ordering;
+    let tag = t.tag().to_string();
+    let started = std::time::Instant::now();
+    let result = match t {
+        ObsTarget::Freedom(_) => observatory_http_probe(url).await,
+        ObsTarget::Proxy(p) => {
             // 不可达成员上的拨号可能卡很久（`least_ping_route` 会因此超时），整轮探活限 3s。
             match tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                observatory_proxy_probe(p, &url),
+                observatory_proxy_probe(p, url),
             )
             .await
-            .unwrap_or_else(|_| Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")))
             {
-                Ok(()) => {
-                    let secs = started.elapsed().as_secs_f64();
-                    // 探活成功时用真实 GET 时延写回 `rtt_ms`（批次 452）：`leastPing` 因此
-                    // 与官方一样按 HTTP 探活时延选路；探活失败保留 TCP 近似值，避免全 dead 时无解。
-                    p.rtt_ms.store(
-                        started.elapsed().as_millis().min(u32::MAX as u128 - 1) as u32,
-                        Ordering::Relaxed,
-                    );
-                    crate::log_line(
-                        LogLevel::Info,
-                        &format!("app/observatory: the outbound {tag} is alive:{secs}"),
-                    );
-                }
-                Err(e) => {
-                    crate::log_line(
-                        LogLevel::Info,
-                        &format!(
-                            "app/observatory: the outbound {tag} is dead: GET request failed:app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
-                        ),
-                    );
-                }
+                Ok(r) => r,
+                Err(_) => Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")),
             }
         }
-        // 代理出站同样按官方用 HTTP GET 探活（批次 449）：成功打 alive+RTT，失败打 dead +
-        // `Get "<url>": <出站失败链>`，不再只做 TCP connect。
-        for (tag, m) in misc_subjects.iter() {
-            let started = std::time::Instant::now();
-            match observatory_misc_probe(m.clone(), &url, tag).await {
-                Ok(()) => {
-                    let secs = started.elapsed().as_secs_f64();
-                    crate::log_line(
-                        LogLevel::Info,
-                        &format!("app/observatory: the outbound {tag} is alive:{secs}"),
-                    );
-                }
-                Err(e) => {
-                    crate::log_line(
-                        LogLevel::Info,
-                        &format!(
-                            "app/observatory: the outbound {tag} is dead: GET request failed:\
+        ObsTarget::Misc(_, m) => observatory_misc_probe(m.clone(), url, &tag).await,
+    };
+    match result {
+        Ok(()) => {
+            let secs = started.elapsed().as_secs_f64();
+            if let ObsTarget::Proxy(p) = t {
+                p.rtt_ms.store(
+                    started.elapsed().as_millis().min(u32::MAX as u128 - 1) as u32,
+                    Ordering::Relaxed,
+                );
+            }
+            crate::log_line(
+                LogLevel::Info,
+                &format!("app/observatory: the outbound {tag} is alive:{secs}"),
+            );
+        }
+        Err(e) => {
+            crate::log_line(
+                LogLevel::Info,
+                &format!(
+                    "app/observatory: the outbound {tag} is dead: GET request failed:\
 app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
-                        ),
-                    );
-                }
-            }
+                ),
+            );
         }
-        tokio::time::sleep(interval).await;
     }
+}
+
+/// 官方 `observatory.enableConcurrency`（缺省 false）：true 时一轮并发探全部成员，
+/// false 时串行切片轮询（批次 463）。
+fn observatory_concurrent_enabled(obs: &serde_json::Value) -> bool {
+    obs.get("enableConcurrency")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 /// 代理出站（vless/vmess/trojan/ss）的 observatory 探活（批次 451）：duplex 里跑 `handle`，
@@ -14178,6 +14214,29 @@ mod log_tests {
             Some(("example.com:443".into(), "example.com".into(), "/".into()))
         );
         assert_eq!(observatory_url_parts("ftp://example.com/"), None);
+    }
+
+    #[test]
+    fn batch463_observatory_serial_sort() {
+        // 官方串行模式先 sort.Strings：selector 书写顺序不影响探测顺序（T1 取证）。
+        let mut targets = vec![
+            ObsTarget::Freedom("p3".to_string()),
+            ObsTarget::Freedom("p1".to_string()),
+            ObsTarget::Freedom("p2".to_string()),
+        ];
+        observatory_sort_targets(&mut targets);
+        let order: Vec<String> = targets.iter().map(|t| t.tag().to_string()).collect();
+        assert_eq!(order, vec!["p1", "p2", "p3"]);
+    }
+
+    #[test]
+    fn batch463_observatory_concurrency_parse() {
+        // 缺省 / 显式 false 都是串行切片；只有显式 true 才一轮并发全探。
+        assert!(!observatory_concurrent_enabled(&serde_json::json!({})));
+        assert!(!observatory_concurrent_enabled(&serde_json::json!({"enableConcurrency": false})));
+        assert!(observatory_concurrent_enabled(&serde_json::json!({"enableConcurrency": true})));
+        // 非布尔值（如字符串）按官方 bool 解码语义视为 false，不 panic。
+        assert!(!observatory_concurrent_enabled(&serde_json::json!({"enableConcurrency": "x"})));
     }
 
     #[test]
