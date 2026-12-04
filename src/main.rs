@@ -4962,15 +4962,16 @@ async fn handle_udp_direct(
                         }
                     }
                     let mut probe = socks::Request { host: route_host.clone(), port, cmd: 3, socks4: false };
-                    let udp_target = ctx.resolve_meta(&mut probe, inbound_tag, "udp", &udp_meta).await;
+                    // 批次 465：resolve 与日志摘要复用同一次 balancer 选择，random 下日志成员
+                    // 与实际出站成员必然一致（原先 resolve_meta 与 route_summary 各 PickOutbound 一次）。
+                    let (udp_target, (_, rule_tag, rule_out)) =
+                        ctx.resolve_meta_summary(&mut probe, inbound_tag, "udp", &udp_meta).await;
                     if let Some(in_tag) = access {
                         // 官方 `isPickRoute`：命中规则 `->`、默认出站 `>>`。
                         // 官方 `isPickRoute` 只在路由规则真的命中时置位：默认出站（最后一条 freedom）
                         // 即使带 tag 也是 `default route`，access 里仍是 `>>` 而不是 `->`。
                         // 官方 `outTag := route.GetOutboundTag()`：命中时取规则目标（balancer 取成员、
                         // freedom 取自身 tag），handler 不存在时只报 `non existing outTag`（批次 443）。
-                        let (_, rule_tag, rule_out) =
-                            ctx.route_summary(&route_host, port, "udp", inbound_tag, &udp_meta);
                         let hit = rule_tag.is_some();
                         let out_tag = rule_out.unwrap_or_else(|| {
                             access_out_tag(&udp_target).unwrap_or_default()
@@ -7211,12 +7212,14 @@ async fn dispatch_stream<C>(
                     // 只改路由：拨号目标仍是客户端原始请求的那个。
                     let mut route_req = req.clone();
                     route_req.host = d.domain;
-                    let target = ctx
-                        .resolve_meta(&mut route_req, &inbound_tag, "tcp", &meta)
+                    let (target, summary) = ctx
+                        .resolve_meta_summary(&mut route_req, &inbound_tag, "tcp", &meta)
                         .await;
                     let client = sniff::Prefixed::new(client, peeked);
-                    return dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips, access)
-                        .await;
+                    return dispatch_stream_resolved(
+                        ctx, client, req, target, summary, inbound_tag, conn_ips, access,
+                    )
+                    .await;
                 }
                 Some(d) => {
                     req.host = d.domain;
@@ -7225,13 +7228,18 @@ async fn dispatch_stream<C>(
                     let _ = original;
                 }
             }
-            let target = ctx.resolve_meta(&mut req, &inbound_tag, "tcp", &meta).await;
+            let (target, summary) = ctx
+                .resolve_meta_summary(&mut req, &inbound_tag, "tcp", &meta)
+                .await;
             let client = sniff::Prefixed::new(client, peeked);
-            return dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips, access).await;
+            return dispatch_stream_resolved(
+                ctx, client, req, target, summary, inbound_tag, conn_ips, access,
+            )
+            .await;
         }
     }
-    let target = ctx.resolve_meta(&mut req, &inbound_tag, "tcp", &meta).await;
-    dispatch_stream_resolved(ctx, client, req, target, inbound_tag, conn_ips, access).await
+    let (target, summary) = ctx.resolve_meta_summary(&mut req, &inbound_tag, "tcp", &meta).await;
+    dispatch_stream_resolved(ctx, client, req, target, summary, inbound_tag, conn_ips, access).await
 }
 
 /// 路由结果对应的出站 tag（官方 `dispatcher` 里 `handler.Tag()`；被拦截时没有 handler）。
@@ -7469,6 +7477,9 @@ async fn dispatch_stream_resolved<C>(
     mut client: C,
     mut req: socks::Request,
     target: Target,
+    // 批次 465：与 `target` 同一次路由判定产出的日志摘要 `(命中?, ruleTag, outTag)`。
+    // 绝不能再在这里独立 `PickOutbound`，否则 `random` 策略下日志成员与拨号成员可能不同。
+    summary: (bool, Option<String>, Option<String>),
     inbound_tag: String,
     conn_ips: (Option<std::net::IpAddr>, Option<std::net::IpAddr>),
     access: Option<AccessCtx>,
@@ -7484,16 +7495,10 @@ async fn dispatch_stream_resolved<C>(
     if let Some(sid) = access_sid {
         let dest = format!("tcp:{}:{}", req.host, req.port);
         // 官方 `default route` 与实际出站类型无关：只看 `PickRoute` 有没有命中规则（批次 440）。
-        let probe_meta = crate::route::RouteMeta {
-            source: conn_ips.1,
-            local_ip: conn_ips.0,
-            sid: access_sid,
-            ..Default::default()
-        };
         // 官方 `outTag := route.GetOutboundTag()`：命中规则时取规则目标（balancer 取成员、
         // freedom 取自身 tag），handler 不存在时只告警、不打 detour 行（批次 442）。
-        let (_, rule_tag, rule_out) =
-            ctx.route_summary(&req.host, req.port, "tcp", &inbound_tag, &probe_meta);
+        // 批次 465：摘要由调用方在同一次路由判定里一并给出，这里不再二次选择 balancer。
+        let (_, rule_tag, rule_out) = summary;
         match (rule_tag.as_deref(), rule_out.as_deref()) {
             (None, _) => crate::session::log_info(
                 sid,
@@ -11491,7 +11496,10 @@ fn spawn_dokodemo_udp(
                     sid: Some(sid),
                     ..Default::default()
                 };
-                let target = ctx.resolve_meta(&mut req, &inbound_tag, "udp", &doko_meta).await;
+                // 批次 465：resolve 与日志摘要复用同一次 balancer 选择，random 下日志成员
+                // 与实际拨号成员必然一致（原先 resolve_meta 与 route_summary 各 PickOutbound 一次）。
+                let (target, (_, rule_tag, rule_out)) =
+                    ctx.resolve_meta_summary(&mut req, &inbound_tag, "udp", &doko_meta).await;
                 if matches!(target, Target::Block | Target::BlockDelay(_)) {
                     continue;
                 }
@@ -11500,8 +11508,6 @@ fn spawn_dokodemo_udp(
                 // `isPickRoute` 只在规则真的命中时置位（命中默认 tag 的规则也算命中），
                 // 没命中规则的默认出站才打 `default route` 并用 `>>`。
                 // 官方三态文案（批次 441）：命中规则才 `taking detour` / `Hit route rule`。
-                let (_, rule_tag, rule_out) =
-                    ctx.route_summary(&req.host, req.port, "udp", &inbound_tag, &doko_meta);
                 let hit = rule_tag.is_some();
                 let doko_out_tag = rule_out
                     .clone()
@@ -11856,6 +11862,70 @@ impl Ctx {
         self.resolve_inner(req, inbound_tag, network, meta, 0).await
     }
 
+    /// 一次解析同时给出实际 [`Target`] 与日志摘要 `(hit, ruleTag, outTag)`。
+    ///
+    /// 批次 465：UDP 路径（socks UDP、dokodemo UDP）原先先 `resolve_meta` 选一次
+    /// balancer 得到实际出站，再 `route_summary` 独立 `PickOutbound` 一次算日志 tag，
+    /// `random` 策略下两者可能不同（日志写成员 B、实际拨成员 A）。这里让 `resolve_meta`
+    /// 完成唯一一次选择，`outTag` 直接从解析出的 [`Target`] 成员派生，保证日志与数据面一致。
+    pub(crate) async fn resolve_meta_summary(
+        &self,
+        req: &mut socks::Request,
+        inbound_tag: &str,
+        network: &str,
+        meta: &crate::route::RouteMeta,
+    ) -> (Target, (bool, Option<String>, Option<String>)) {
+        let target = self.resolve_meta(req, inbound_tag, network, meta).await;
+        let summary = self.summary_for_target(&req.host, req.port, network, inbound_tag, meta, &target);
+        (target, summary)
+    }
+
+    /// 从已解析的 [`Target`] 派生 `route_summary` 的 `outTag`，不再二次选择 balancer。
+    fn summary_for_target(
+        &self,
+        host: &str,
+        port: u16,
+        network: &str,
+        inbound_tag: &str,
+        meta: &crate::route::RouteMeta,
+        target: &Target,
+    ) -> (bool, Option<String>, Option<String>) {
+        let Some(r) = self.router.as_ref() else {
+            return (false, None, None);
+        };
+        let (action, hit, rule_tag) = r.route_with_rule(host, port, network, inbound_tag, meta);
+        if !hit {
+            return (false, None, None);
+        }
+        // 非 Balancer 分支严格沿用旧 `route_summary` 的 action 派生，避免改动 Direct/Proxy/Block
+        // 的既有日志文案；唯独 Balancer 不再独立 `PickOutbound`，而是复用 `resolve_meta` 已选出的
+        // 实际 `Target` 成员，保证 random 下日志成员与数据面拨号成员一致（批次 465）。
+        let out = match action {
+            route::Action::Direct => Some("direct".to_string()),
+            route::Action::Proxy(t) => {
+                let known = self.proxies.iter().any(|p| p.tag == t)
+                    || self.freedom_tags.iter().any(|f| f == &t)
+                    || self.misc.iter().any(|(m, _)| m == &t);
+                if known {
+                    Some(t)
+                } else {
+                    None
+                }
+            }
+            route::Action::Balancer(_) => match target {
+                Target::Proxy(p) => Some(p.tag.clone()),
+                Target::DirectTag(t) => Some(t.clone()),
+                // 选择器无候选且全部代理为空时 resolve 回落 direct；旧 route_summary 在此回退
+                // default_tag（批次 443 单成员 freedom balancer e2e 依赖该文案）。
+                Target::Direct => Some(self.default_tag.clone()),
+                Target::Misc(_, t) => Some(t.clone()),
+                Target::Block | Target::BlockDelay(_) => None,
+            },
+            route::Action::Block => None,
+        };
+        (true, rule_tag, out)
+    }
+
     /// 目标是否来自「命中的路由规则」（官方 `isPickRoute`）。dokodemo 的 access 行
     /// 靠它区分 `in -> out` 与 `in >> out`。
     pub(crate) fn route_pick(&self, host: &str, port: u16, network: &str, inbound_tag: &str) -> bool {
@@ -12203,8 +12273,8 @@ impl Ctx {
                             // 只改路由：拨号目标仍是客户端原始请求。
                             let mut probe = req.clone();
                             probe.host = d.domain;
-                            let target = ctx
-                                .resolve_meta(&mut probe, &inbound_tag, "tcp", &meta)
+                            let (target, summary) = ctx
+                                .resolve_meta_summary(&mut probe, &inbound_tag, "tcp", &meta)
                                 .await;
                             let client = sniff::Prefixed::new(client, peeked);
                             dispatch_stream_resolved(
@@ -12212,6 +12282,7 @@ impl Ctx {
                                 client,
                                 req,
                                 target,
+                                summary,
                                 inbound_tag,
                                 (local_ip, source_ip),
                                 None,
@@ -12221,13 +12292,16 @@ impl Ctx {
                         }
                         req.host = d.domain;
                     }
-                    let target = ctx.resolve_meta(&mut req, &inbound_tag, "tcp", &meta).await;
+                    let (target, summary) = ctx
+                        .resolve_meta_summary(&mut req, &inbound_tag, "tcp", &meta)
+                        .await;
                     let client = sniff::Prefixed::new(client, peeked);
                     dispatch_stream_resolved(
                         ctx,
                         client,
                         req,
                         target,
+                        summary,
                         inbound_tag,
                         (local_ip, source_ip),
                         None,
@@ -12261,7 +12335,9 @@ impl Ctx {
             if socks_connect && req.cmd == 1 {
                 crate::session::log_info(conn_sid, &socks_connect_line(&req.host, req.port));
             }
-            let target = ctx.resolve_meta(&mut req, &inbound_tag, network, &meta).await;
+            let (target, route_summary) = ctx
+                .resolve_meta_summary(&mut req, &inbound_tag, network, &meta)
+                .await;
             // 官方 dispatcher 对直连 TCP 目标固定三行，且在 access 之前：
             // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）→
             // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）→
@@ -12271,8 +12347,8 @@ impl Ctx {
                 let dest = format!("tcp:{}:{}", req.host, req.port);
                 // 官方 `outTag := route.GetOutboundTag()`：命中规则时取规则目标（balancer 取
                 // 成员、freedom 取自身 tag）；handler 不存在时只报 `non existing outTag`（批次 442）。
-                let (_, rule_tag, rule_out) =
-                    ctx.route_summary(&req.host, req.port, network, &inbound_tag, &meta);
+                // 批次 465：与上面 `resolve_meta_summary` 同一次选择，不再二次 PickOutbound。
+                let (_, rule_tag, rule_out) = &route_summary;
                 match (rule_tag.as_deref(), rule_out.as_deref()) {
                     (None, _) => crate::session::log_info(
                         conn_sid,
