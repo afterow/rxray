@@ -171,7 +171,10 @@ def run_case(label, alpn, mport, uport, interface, expect_ok, listen="127.0.0.1"
             return
         time.sleep(0.8)
         # 隧道里的目标用宿主非 loopback 地址：官方 masque 的 netstack 会丢 loopback 目标。
-        data = fetch(uport, b"masque-sockopt-probe", host=HOST)
+        # 预期失败的场景（如 B：eth0 到 loopback 无路由）只需确认拿不到正文，
+        # 不必等满默认 2×20s 的重试窗口——那是本套件 47s 里的主要空等。
+        data = fetch(uport, b"masque-sockopt-probe", host=HOST,
+                     tries=2 if expect_ok else 1, timeout=20 if expect_ok else 3)
         got = b"masque-sockopt-probe" in data
         what = f"mark={mark}" if mark is not None else f"interface={interface}"
         if expect_ok:
