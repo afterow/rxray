@@ -75,6 +75,13 @@ def outbound(kind, port):
                                    "tlsSettings": {"serverName": "localhost",
                                                    "pinnedPeerCertSha256": PIN, "alpn": ["h3"]},
                                    "hysteriaSettings": {"version": 2, "auth": "badauth"}}}
+    if kind == "hysteria_expired":
+        # 证书已过期（2020-2021），名字对得上：官方报 expired 文案，时间戳每次不同。
+        return {"protocol": "hysteria",
+                "settings": {"version": 2, "address": "127.0.0.1", "port": port},
+                "streamSettings": {"network": "hysteria", "security": "tls",
+                                   "tlsSettings": {"serverName": "localhost", "alpn": ["h3"]},
+                                   "hysteriaSettings": {"version": 2, "auth": "hysecret"}}}
     if kind == "hysteria_badsni":
         # auth 正确、pcs 为空、serverName 与证书 SAN 不一致：官方报 x509 名字不匹配。
         return {"protocol": "hysteria",
@@ -132,7 +139,31 @@ def run(binary, kind, port):
     return lines
 
 
-def start_hysteria_server(port):
+def make_expired_cert(d):
+    """生成一张 2020-01-01 ~ 2021-01-01 的自签 localhost 证书，返回 (crt, key)。"""
+    import datetime
+    from cryptography import x509
+    from cryptography.x509.oid import NameOID
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    key = ec.generate_private_key(ec.SECP256R1())
+    subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    cert = (x509.CertificateBuilder().subject_name(subj).issuer_name(subj)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(datetime.datetime(2020, 1, 1))
+            .not_valid_after(datetime.datetime(2021, 1, 1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+            .sign(key, hashes.SHA256()))
+    crt = os.path.join(d, "e.crt")
+    kp = os.path.join(d, "e.key")
+    open(crt, "wb").write(cert.public_bytes(serialization.Encoding.PEM))
+    open(kp, "wb").write(key.private_bytes(serialization.Encoding.PEM,
+                                           serialization.PrivateFormat.TraditionalOpenSSL,
+                                           serialization.NoEncryption()))
+    return crt, kp
+
+
+def start_hysteria_server(port, cert=None, key=None):
     """官方 hysteria 入站（auth=hysecret），给 bad-auth 用例当服务端。"""
     d = tempfile.mkdtemp()
     cfg = {
@@ -140,7 +171,8 @@ def start_hysteria_server(port):
         "inbounds": [{"tag": "hy-in", "protocol": "hysteria", "listen": "127.0.0.1", "port": port,
                       "settings": {"version": 2, "clients": [{"auth": "hysecret", "email": "u1"}]},
                       "streamSettings": {"network": "hysteria", "security": "tls",
-                                         "tlsSettings": {"certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
+                                         "tlsSettings": {"certificates": [{"certificateFile": cert or CERT,
+                                                                           "keyFile": key or KEY}]},
                                          "hysteriaSettings": {"version": 2, "auth": "hysecret"}}}],
         "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1/32"]}]}}],
     }
@@ -189,19 +221,31 @@ def main():
                       ("trojan", "proxy/trojan"), ("ss", "proxy/shadowsocks"),
                       ("masque", "proxy/masque"), ("wireguard", "proxy/wireguard"),
                       ("hysteria", "proxy/hysteria"), ("hysteria_badauth", "proxy/hysteria"),
-                      ("hysteria_badpin", "proxy/hysteria"), ("hysteria_badsni", "proxy/hysteria")):
+                      ("hysteria_badpin", "proxy/hysteria"), ("hysteria_badsni", "proxy/hysteria"),
+                      ("hysteria_expired", "proxy/hysteria")):
         port = free_port()
         hy = None
-        if kind in ("hysteria_badauth", "hysteria_badpin", "hysteria_badsni"):
-            hy = start_hysteria_server(port)
+        if kind in ("hysteria_badauth", "hysteria_badpin", "hysteria_badsni", "hysteria_expired"):
+            if kind == "hysteria_expired":
+                ec, ek = make_expired_cert(tempfile.mkdtemp())
+                hy = start_hysteria_server(port, ec, ek)
+            else:
+                hy = start_hysteria_server(port)
         off = run(OFFICIAL, kind, port)
         rx = run(RXRAY, kind, port)
         odead = [l for l in off if " is dead" in l]
         rdead = [l for l in rx if " is dead" in l]
         check(f"{kind} 双端 dead 行", bool(odead) and bool(rdead), f"off={len(odead)} rx={len(rdead)}")
         if odead and rdead:
-            check(f"{kind} 整行逐字一致", odead[-1] == rdead[-1],
-                  f"\noff={odead[-1][:400]}\nrx ={rdead[-1][:400]}")
+            if kind == "hysteria_expired":
+                # 过期文案里的 current time 每次不同，抹掉时间戳后比对。
+                import re as _re
+                norm = lambda x: _re.sub(r"current time \S+ is (after|before) \S+", r"current time <t> is \1 <cert>", x)
+                check(f"{kind} 整行逐字一致", norm(odead[-1]) == norm(rdead[-1]),
+                      f"\noff={odead[-1][:400]}\nrx ={rdead[-1][:400]}")
+            else:
+                check(f"{kind} 整行逐字一致", odead[-1] == rdead[-1],
+                      f"\noff={odead[-1][:400]}\nrx ={rdead[-1][:400]}")
             # hysteria 的 dead 是 HTTP 客户端 5s 超时（官方同样没有 outbound 包名前缀）。
             if kind in ("hysteria", "wireguard"):
                 check(f"{kind} 超时文案", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)" in rdead[-1])
