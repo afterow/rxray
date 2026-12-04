@@ -196,7 +196,8 @@ class ProxyShim:
         self.sock.close()
 
 
-def start(srv_port, sockopt, uport, mport, shim_port=None, shim_header=True, expect_start=True):
+def start(srv_port, sockopt, uport, mport, shim_port=None, shim_header=True, expect_start=True,
+          fetch_timeout=20, fetch_tries=3):
     shim = ProxyShim(shim_port, ("127.0.0.1", srv_port), shim_header) if shim_port else None
     srv_log = tempfile.NamedTemporaryFile("w", delete=False).name
     srv = subprocess.Popen([BIN, "run", "-c", write_cfg(server_cfg(srv_port, sockopt))],
@@ -208,14 +209,14 @@ def start(srv_port, sockopt, uport, mport, shim_port=None, shim_header=True, exp
         if shim:
             shim.close()
         return up, srv_log
-    if not wait_port(uport):
-        pass
+    # 这里原来先 wait_port(uport)，但客户端进程还没启动，uport 必然无监听，
+    # 每个场景白等满 20s（5 场景 = 100s，占本套件 108s 的绝大部分）。已删除。
     cli = subprocess.Popen([BIN, "run", "-c", write_cfg(client_cfg(uport, mport if not shim else shim_port))],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if not wait_port(uport):
         check("rxray 客户端起监听", False)
     time.sleep(0.6)
-    data = fetch(uport, b"200 OK")
+    data = fetch(uport, b"200 OK", tries=fetch_tries, timeout=fetch_timeout)
     for p in (cli, srv):
         p.terminate()
     time.sleep(0.3)
@@ -265,7 +266,8 @@ def main():
                   f"log={text[-200:]!r}")
 
         print("== D. 同 C 但服务端不开 acceptProxyProtocol（应失败） ==")
-        data, _ = start(SRV_D, {}, 39713, SRV_D, shim_port=SHIM_D)
+        # 本场景是「预期失败」：只需确认拿不到 200 OK，不必等满 3×20s 的默认重试窗口。
+        data, _ = start(SRV_D, {}, 39713, SRV_D, shim_port=SHIM_D, fetch_timeout=3, fetch_tries=2)
         check("[in-proxy-off] 多出来的 PROXY 头让握手失败", b"200 OK" not in data, f"data={data[:120]!r}")
     finally:
         web.shutdown()

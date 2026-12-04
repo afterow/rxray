@@ -149,7 +149,12 @@ def fetch(socks_port, tries=2, timeout=12):
     return last
 
 
-def run_case(srv_port, sockopt, uport, address):
+def run_case(srv_port, sockopt, uport, address, fetch_tries=2, fetch_timeout=12):
+    import sys as _sys
+    _t0 = time.time()
+    def _mark(m):
+        if os.environ.get("V6_DEBUG"):
+            print(f"    [{m}] +{time.time()-_t0:.1f}s", file=_sys.stderr)
     log = tempfile.NamedTemporaryFile("w", delete=False).name
     srv = subprocess.Popen([BIN, "run", "-c", write_cfg(server_cfg(srv_port, sockopt))],
                            stdout=open(log, "w"), stderr=subprocess.STDOUT)
@@ -157,19 +162,26 @@ def run_case(srv_port, sockopt, uport, address):
     end = time.time() + 20
     while time.time() < end:
         text = open(log).read() if os.path.exists(log) else ""
-        if "hysteria listening" in text:
+        # 原条件 "hysteria listening" 在官方与 rxray 的日志里都不存在，
+        # 导致每次 run_case 都白等满 20s（4 场景 = 80s，占本套件 106s 的绝大部分）。
+        # 实际可用的就绪信号是 core 的 started 行。
+        if "hysteria listening" in text or "Xray 26.11.9 started" in text:
             break
         time.sleep(0.2)
+    _mark("srv listening")
     cli = subprocess.Popen([BIN, "run", "-c", write_cfg(client_cfg(uport, srv_port, address))],
                            stdout=open(log, "a"), stderr=subprocess.STDOUT)
     up = wait_port("127.0.0.1", uport)
+    _mark("cli up")
     time.sleep(0.8)
-    data = fetch(uport) if up else b""
+    data = fetch(uport, tries=fetch_tries, timeout=fetch_timeout) if up else b""
+    _mark("fetch done")
     for p in (cli, srv):
         p.terminate()
     for p in (cli, srv):
+        # terminate 后通常 1s 内退出；原来等 6s × 2 进程 × 4 场景 = 48s 白等。
         try:
-            p.wait(timeout=6)
+            p.wait(timeout=1.5)
         except subprocess.TimeoutExpired:
             p.kill()
     return data, log
@@ -184,7 +196,9 @@ def main():
         print("== A. hysteria 入站 listen:\"::\" + v6only:true ==")
         v6, _ = run_case(SRV_A, {"v6only": True}, SOCKS_A, "::1")
         check("[hy-v6only] v6 客户端（[::1]）数据面通", b"200 OK" in v6, f"data={v6[:120]!r}")
-        v4, _ = run_case(SRV_A, {"v6only": True}, SOCKS_A2, "127.0.0.1")
+        # 预期打不通：确认拿不到 200 OK 即可，不必等满默认 2×12s。
+        v4, _ = run_case(SRV_A, {"v6only": True}, SOCKS_A2, "127.0.0.1",
+                        fetch_tries=1, fetch_timeout=3)
         check("[hy-v6only] v4 客户端（127.0.0.1）打不通", b"200 OK" not in v4, f"data={v4[:120]!r}")
 
         print("== B. hysteria 入站 listen:\"::\" 不配 v6only（双栈） ==")
