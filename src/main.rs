@@ -8057,7 +8057,7 @@ app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
                 observatory_proxy_probe(p, &url),
             )
             .await
-            .unwrap_or_else(|_| Err("i/o timeout".to_string()))
+            .unwrap_or_else(|_| Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")))
             {
                 Ok(()) => {
                     let secs = started.elapsed().as_secs_f64();
@@ -8183,7 +8183,7 @@ async fn observatory_proxy_probe(p: &std::sync::Arc<ProxyOut>, url: &str) -> Res
         let mut t = match tokio::time::timeout(std::time::Duration::from_secs(5), connector.connect(name, b)).await {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => return Err(observatory_tls_err_text(&e)),
-            Err(_) => return Err("i/o timeout".to_string()),
+            Err(_) => return Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")),
         };
         write_and_first_block(&mut t, &req, &mut buf).await
     } else {
@@ -8208,13 +8208,13 @@ async fn write_and_first_block<T: tokio::io::AsyncRead + tokio::io::AsyncWrite +
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     if tokio::time::timeout(std::time::Duration::from_secs(5), io.write_all(req.as_bytes()))
         .await
-        .map_err(|_| "i/o timeout".to_string())?
+        .map_err(|_| format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}"))?
         .is_err()
     {
         return Err("closed".to_string());
     }
     match tokio::time::timeout(std::time::Duration::from_secs(5), io.read(buf)).await {
-        Err(_) => Err("i/o timeout".to_string()),
+        Err(_) => Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")),
         Ok(Err(_)) | Ok(Ok(0)) => Err("closed".to_string()),
         Ok(Ok(_)) => Ok(buf.starts_with(b"HTTP/")),
     }
@@ -8270,7 +8270,7 @@ async fn observatory_misc_probe(m: MiscOutbound, url: &str, tag: &str) -> Result
         let mut b = match tokio::time::timeout(std::time::Duration::from_secs(5), connector.connect(name, b)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(observatory_tls_err_text(&e)),
-            Err(_) => return Err("i/o timeout".to_string()),
+            Err(_) => return Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")),
         };
         write_and_first_block(&mut b, &req, &mut buf).await
     } else {
@@ -8330,6 +8330,9 @@ fn observatory_url_parts(url: &str) -> Option<(String, String, String)> {
 
 /// https 探活的通用失败后缀（Go 的 error collector 在 TLS/HTTP 层失败时补的文案）。
 const HTTPS_FAIL: &str = "with outbound handler report underlying connection failed > app/observatory: failed to produce report";
+
+/// 官方 `http.Client` 的 5s 超时文案（hysteria 等慢出站的 dead 行就是它）。
+const GO_CLIENT_TIMEOUT: &str = "context deadline exceeded (Client.Timeout exceeded while awaiting headers)";
 
 fn observatory_tls_err_text(e: &std::io::Error) -> String {
     let s = e.to_string();
