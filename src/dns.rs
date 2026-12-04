@@ -432,6 +432,24 @@ impl Resolver {
         self.lookup_type(host, 1).await
     }
 
+    /// D8：仅查静态 `dns.hosts`（freedom 拨号前的 hosts 改写），**不**回退上游/系统解析。
+    /// 命中且有 A（IPv4）记录时返回 IP 列表；未配置、未命中或仅有 AAAA 时返回 `None`，
+    /// 由调用方回退到原有系统解析（resolv 配置）。与 `lookup_full` 的区别是同步、无缓存、
+    /// 不触发上游查询，保证「先查 hosts，命中即用，未命中才走 resolv」的优先级。
+    pub fn lookup_hosts(&self, host: &str) -> Option<Vec<IpAddr>> {
+        if self.hosts.is_empty() {
+            return None;
+        }
+        let name = host.trim_end_matches('.').to_ascii_lowercase();
+        match self.hosts.lookup(&name, 1) {
+            Some(Ok(ips)) => {
+                let v4: Vec<IpAddr> = ips.into_iter().filter(|ip| ip.is_ipv4()).collect();
+                if v4.is_empty() { None } else { Some(v4) }
+            }
+            _ => None,
+        }
+    }
+
     /// 按查询类型解析：`1` = A，`28` = AAAA（`dns` 出站本地作答要用）。
     pub async fn lookup_type(&self, host: &str, qtype: u16) -> Option<Vec<IpAddr>> {
         match self.lookup_full(host, qtype).await {
@@ -1010,6 +1028,26 @@ mod tests {
             ("c.test".into(), HostEntry::Ips(vec![ip("1.1.1.1")])),
         ]);
         assert_eq!(h.lookup("b.test", 1), Some(Ok(vec![ip("5.6.7.8")])));
+    }
+
+    #[test]
+    fn lookup_hosts_is_static_only_and_filters_v4() {
+        // D8：freedom 拨号前的静态 hosts 查询：命中返回 A 记录；大小写/尾点归一；
+        // 仅 AAAA 时按 A（qtype=1）过滤为空；未命中与空配置都返回 None，且不触发上游。
+        let hosts = Hosts::new(vec![
+            ("sniff-example.test".into(), HostEntry::Ips(vec![ip("127.0.0.1")])),
+            ("v6.test".into(), HostEntry::Ips(vec![ip("::1")])),
+        ]);
+        let r = Resolver::with_hosts(Vec::new(), hosts);
+        assert_eq!(r.lookup_hosts("sniff-example.test"), Some(vec![ip("127.0.0.1")]));
+        assert_eq!(r.lookup_hosts("SNIFF-EXAMPLE.TEST."), Some(vec![ip("127.0.0.1")]));
+        // 仅 AAAA 记录：A 查询过滤后为空 → None（调用方回退系统解析）。
+        assert_eq!(r.lookup_hosts("v6.test"), None);
+        // 未命中返回 None（同步方法不回退上游）。
+        assert_eq!(r.lookup_hosts("nx.example"), None);
+        // 无 hosts 配置返回 None。
+        let empty = Resolver::with_hosts(Vec::new(), Hosts::default());
+        assert_eq!(empty.lookup_hosts("anything.test"), None);
     }
 
     #[tokio::test]
