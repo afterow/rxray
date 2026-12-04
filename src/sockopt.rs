@@ -705,8 +705,35 @@ pub async fn dial_tcp_opts(
     if let Some(ip) = via {
         sock.bind(&SocketAddr::new(ip, 0).into())?;
     }
-    sock.connect(&addr.into())?;
+    // 非阻塞 connect：不可达地址会卡在 SYN_SENT，阻塞式 `connect` 会把 tokio worker 占死
+    // （批次 451：observatory 探活打到 10.255.255.1 后整个进程不再响应）。
     sock.set_nonblocking(true)?;
+    if let Err(e) = sock.connect(&addr.into()) {
+        let code = e.raw_os_error().unwrap_or(0);
+        if code != libc::EINPROGRESS && code != libc::EWOULDBLOCK && code != libc::EALREADY {
+            return Err(e);
+        }
+        let std_stream: std::net::TcpStream = sock.into();
+        let afd = tokio::io::unix::AsyncFd::new(std_stream)?;
+        loop {
+            let mut guard = afd.writable().await?;
+            let r = guard.try_io(|inner| {
+                if let Some(e) = socket2::SockRef::from(inner.get_ref()).take_error()? {
+                    return Err(e);
+                }
+                Ok(())
+            });
+            match r {
+                Ok(Ok(())) => break,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => continue,
+            }
+        }
+        let std_stream = afd.into_inner();
+        let stream = TcpStream::from_std(std_stream)?;
+        stream.set_nodelay(true).ok();
+        return Ok(stream);
+    }
     let std_stream: std::net::TcpStream = sock.into();
     std_stream.set_nodelay(true).ok();
     let stream = TcpStream::from_std(std_stream)?;

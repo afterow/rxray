@@ -7997,7 +7997,15 @@ async fn observatory_loop(
         if !selector.is_empty() {
             subjects.retain(|t| selector.iter().any(|s| s == t));
         }
-        let proxy_subjects: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
+        let proxy_subjects: Vec<std::sync::Arc<ProxyOut>> = if selector.is_empty() {
+            Vec::new()
+        } else {
+            ctx.proxies
+                .iter()
+                .filter(|p| selector.iter().any(|s| s == &p.tag))
+                .cloned()
+                .collect()
+        };
         let misc_subjects: Vec<(String, MiscOutbound)> = if selector.is_empty() {
             Vec::new()
         } else {
@@ -8038,6 +8046,36 @@ app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
                 }
             }
         }
+        // 代理出站（vless/vmess/trojan/ss）按官方做 HTTP 探活并打 alive/dead 行（批次 451）；
+        // 选路仍用上面的 TCP RTT，不让探活结果改写 `rtt_ms`（否则 `least_ping_route` 会回归）。
+        for p in proxy_subjects.iter() {
+            let tag = p.tag.clone();
+            let started = std::time::Instant::now();
+            // 不可达成员上的拨号可能卡很久（`least_ping_route` 会因此超时），整轮探活限 3s。
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                observatory_proxy_probe(p, &url),
+            )
+            .await
+            .unwrap_or_else(|_| Err("i/o timeout".to_string()))
+            {
+                Ok(()) => {
+                    let secs = started.elapsed().as_secs_f64();
+                    crate::log_line(
+                        LogLevel::Info,
+                        &format!("app/observatory: the outbound {tag} is alive:{secs}"),
+                    );
+                }
+                Err(e) => {
+                    crate::log_line(
+                        LogLevel::Info,
+                        &format!(
+                            "app/observatory: the outbound {tag} is dead: GET request failed:app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
+                        ),
+                    );
+                }
+            }
+        }
         // 代理出站同样按官方用 HTTP GET 探活（批次 449）：成功打 alive+RTT，失败打 dead +
         // `Get "<url>": <出站失败链>`，不再只做 TCP connect。
         for (tag, m) in misc_subjects.iter() {
@@ -8062,6 +8100,94 @@ app/observatory: outbound failed to relay connection > Get \"{url}\": {e}"
             }
         }
         tokio::time::sleep(interval).await;
+    }
+}
+
+/// 代理出站（vless/vmess/trojan/ss）的 observatory 探活（批次 451）：duplex 里跑 `handle`，
+/// 自己这端发 GET，失败链补 `app/proxyman/outbound: … > <pkg>: ` 前缀。
+async fn observatory_proxy_probe(p: &std::sync::Arc<ProxyOut>, url: &str) -> Result<(), String> {
+    let pkg = if p.trojan_password.is_some() {
+        "proxy/trojan"
+    } else if p.ss_server.is_some() {
+        "proxy/shadowsocks"
+    } else if p.vmess_security.is_some() {
+        "proxy/vmess/outbound"
+    } else {
+        "proxy/vless/outbound"
+    };
+    let (authority, host, path) = observatory_url_parts(url)
+        .ok_or_else(|| "unsupported protocol scheme".to_string())?;
+    let port = authority.rsplit_once(':').and_then(|(_, pp)| pp.parse::<u16>().ok()).unwrap_or(80);
+    let v = p.vnexts.first();
+    let server = match v.map(|v| v.server.clone()).or_else(|| p.ss_server.as_ref().map(|s| s.0.clone())) {
+        Some(s) => s,
+        None => return Err(format!("{pkg}: no server")),
+    };
+    let uuid = v.map(|v| v.uuid).unwrap_or([0u8; 16]);
+    let flow = v.map(|v| v.flow.clone()).unwrap_or_default();
+    let enc = v.and_then(|v| v.enc.clone());
+    let (_a, mut b) = tokio::io::duplex(16 * 1024);
+    let mut a = _a;
+    let failure: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let f2 = std::sync::Arc::clone(&failure);
+    let p2 = p.clone();
+    let host_for_conn = host.clone();
+    tokio::spawn(async move {
+        let req = socks::Request { host: host_for_conn, port, cmd: 1, socks4: false };
+        let r = handle(
+            &mut a,
+            &server,
+            &uuid,
+            &flow,
+            req,
+            p2.ss.clone(),
+            p2.mux_enabled,
+            p2.mux_concurrency,
+            "",
+            &p2.tag,
+            Reply::Silent,
+            Vec::new(),
+            p2.trojan_password.clone(),
+            p2.ss_server.clone(),
+            p2.vmess_security,
+            p2.vmess_experiments.clone(),
+            None,
+            enc,
+            crate::session::new_id(),
+        )
+        .await;
+        if let Err(e) = r {
+            *f2.lock().unwrap() = Some(e.to_string());
+        }
+    });
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+    );
+    let mut buf = [0u8; 256];
+    let ok = if url.starts_with("https://") {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg));
+        let name = match rustls::pki_types::ServerName::try_from(host.clone()) {
+            Ok(n) => n,
+            Err(_) => return Err("http: no Host in request URL".to_string()),
+        };
+        let mut t = match tokio::time::timeout(std::time::Duration::from_secs(5), connector.connect(name, b)).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => return Err(observatory_tls_err_text(&e)),
+            Err(_) => return Err("i/o timeout".to_string()),
+        };
+        write_and_first_block(&mut t, &req, &mut buf).await
+    } else {
+        write_and_first_block(&mut b, &req, &mut buf).await
+    };
+    match ok {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("io: read/write on closed pipe".to_string()),
+        Err(e) if e == "closed" => Err(proxy_dead_inner_pkg(url, &failure, pkg)),
+        Err(e) => Err(e),
     }
 }
 

@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""批次 451 e2e：observatory 对代理出站（vless/vmess/ss）的 dead 行逐字对齐。
+
+三个代理出站都指向一个没人监听的端口，probeURL 也指向不可达的 127.0.0.1:1。
+官方文案以 `proxy/vless/outbound:` / `proxy/vmess/outbound:` / `proxy/shadowsocks:` 的
+`failed to find an available destination` 链出现；本脚本对官方与 rxray 各跑一遍并整行比对。
+"""
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import time
+
+OFFICIAL = "/home/user/rxray/testenv/bin/xray"
+RXRAY = os.environ.get("RXRAY_BIN", "/home/user/rxray/target/debug/rxray")
+ASSET = "/home/user/rxray/testenv/bin"
+UUID = "b2f3d4c5-1111-2222-3333-444455556666"
+
+ok = 0
+fail = 0
+FAILS = []
+
+
+def check(label, cond, detail=""):
+    global ok, fail
+    if cond:
+        ok += 1
+    else:
+        fail += 1
+        FAILS.append(f"{label}: {detail}")
+        print(f"FAIL {label}: {detail}")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def outbound(kind, port):
+    if kind == "vless":
+        return {"protocol": "vless", "settings": {"vnext": [
+            {"address": "127.0.0.1", "port": port,
+             "users": [{"id": UUID, "encryption": "none"}]}]},
+            "streamSettings": {"network": "tcp"}}
+    if kind == "vmess":
+        return {"protocol": "vmess", "settings": {"vnext": [
+            {"address": "127.0.0.1", "port": port,
+             "users": [{"id": UUID, "security": "auto"}]}]},
+            "streamSettings": {"network": "tcp"}}
+    return {"protocol": "shadowsocks", "settings": {"servers": [
+        {"address": "127.0.0.1", "port": port, "method": "aes-128-gcm", "password": "pw"}]}}
+
+
+def run(binary, kind, port):
+    d = tempfile.mkdtemp()
+    log = os.path.join(d, "e.log")
+    cfg = {
+        "log": {"loglevel": "info", "access": "none", "error": log},
+        "observatory": {"subjectSelector": ["p1"], "probeURL": "http://127.0.0.1:1/",
+                        "probeInterval": "2s"},
+        "inbounds": [{"protocol": "socks", "port": free_port(), "listen": "127.0.0.1"}],
+        "outbounds": [dict(outbound(kind, port), tag="p1")],
+    }
+    f = os.path.join(d, "c.json")
+    open(f, "w").write(json.dumps(cfg))
+    p = subprocess.Popen([binary, "run", "-c", f], env={**os.environ, "XRAY_LOCATION_ASSET": ASSET},
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(5)
+    p.terminate()
+    try:
+        p.wait(6)
+    except subprocess.TimeoutExpired:
+        p.kill()
+    lines = []
+    for l in open(log).read().splitlines():
+        if "app/observatory:" in l:
+            lines.append(l[l.index("app/observatory:"):])
+    return lines
+
+
+def main():
+    for kind, pkg in (("vless", "proxy/vless/outbound"), ("vmess", "proxy/vmess/outbound"),
+                      ("ss", "proxy/shadowsocks")):
+        port = free_port()
+        off = run(OFFICIAL, kind, port)
+        rx = run(RXRAY, kind, port)
+        odead = [l for l in off if " is dead" in l]
+        rdead = [l for l in rx if " is dead" in l]
+        check(f"{kind} 双端 dead 行", bool(odead) and bool(rdead), f"off={len(odead)} rx={len(rdead)}")
+        if odead and rdead:
+            check(f"{kind} 整行逐字一致", odead[-1] == rdead[-1],
+                  f"\noff={odead[-1][:400]}\nrx ={rdead[-1][:400]}")
+            check(f"{kind} 包名", f"> {pkg}: " in rdead[-1], rdead[-1][:300])
+        check(f"{kind} 无误判 alive", not any(" is alive" in l for l in rx))
+    print(f"RESULT ok={ok} fail={fail}")
+    for f in FAILS:
+        print("  " + f)
+    raise SystemExit(0 if fail == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()
