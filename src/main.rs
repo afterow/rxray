@@ -8279,6 +8279,9 @@ async fn observatory_misc_probe(m: MiscOutbound, url: &str, tag: &str) -> Result
     match result {
         Ok(true) => Ok(()),
         Ok(false) => Err("io: read/write on closed pipe".to_string()),
+        // wireguard 的 UDP 对端不可达时官方出站不会立刻报错，探活会一直等到 HTTP 客户端 5s 超时；
+        // rxray 的后台线程会立刻退出，这里统一成官方的超时文案（批次 455）。
+        Err(_) if pkg == "proxy/wireguard" => Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")),
         Err(e) if e == "closed" => Err(proxy_dead_inner_pkg(url, &failure, pkg)),
         Err(e) => Err(e),
     }

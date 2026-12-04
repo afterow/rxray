@@ -238,6 +238,31 @@ pub struct MasqueOutbound {
     tunnel: tokio::sync::Mutex<Option<Arc<Tunnel>>>,
 }
 
+
+impl MasqueOutbound {
+    /// 官方 masque 出站建隧道失败的错误链（批次 455）：
+    /// `proxy/masque: failed to establish CONNECT-IP tunnel > transport/internet/masque: failed to dial to dest
+    ///  > dial tcp <addr>: connect: connection refused`。
+    /// `proxy/masque` 前缀由调用方 (`app/proxyman/outbound`) 补，这里只拼内层。
+    fn go_dial_chain(&self, e: std::io::Error) -> std::io::Error {
+        use std::io::ErrorKind as K;
+        let go = match e.kind() {
+            K::ConnectionRefused => "connect: connection refused",
+            K::TimedOut => "i/o timeout",
+            K::NetworkUnreachable => "connect: network is unreachable",
+            K::HostUnreachable => "connect: no route to host",
+            _ => return e,
+        };
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "failed to establish CONNECT-IP tunnel > transport/internet/masque: failed to dial to dest > dial tcp {}:{}: {go}",
+                self.settings.address, self.settings.port
+            ),
+        )
+    }
+}
+
 impl std::fmt::Debug for MasqueOutbound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("MasqueOutbound")
@@ -288,7 +313,9 @@ impl MasqueOutbound {
             // 旧隧道已经断了或源地址变了：先置空（Drop 里会 close 连接），再重拨。
             *guard = None;
         }
-        let t = Tunnel::start(&self.settings, via).await?;
+        let t = Tunnel::start(&self.settings, via)
+            .await
+            .map_err(|e| self.go_dial_chain(e))?;
         *guard = Some(t.clone());
         Ok(t)
     }
