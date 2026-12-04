@@ -51,6 +51,10 @@ def outbound(kind, port):
             {"address": "127.0.0.1", "port": port,
              "users": [{"id": UUID, "security": "auto"}]}]},
             "streamSettings": {"network": "tcp"}}
+    if kind == "trojan":
+        return {"protocol": "trojan", "settings": {"servers": [
+            {"address": "127.0.0.1", "port": port, "password": "pw"}]},
+            "streamSettings": {"network": "tcp"}}
     return {"protocol": "shadowsocks", "settings": {"servers": [
         {"address": "127.0.0.1", "port": port, "method": "aes-128-gcm", "password": "pw"}]}}
 
@@ -84,7 +88,7 @@ def run(binary, kind, port):
 
 def main():
     for kind, pkg in (("vless", "proxy/vless/outbound"), ("vmess", "proxy/vmess/outbound"),
-                      ("ss", "proxy/shadowsocks")):
+                      ("trojan", "proxy/trojan"), ("ss", "proxy/shadowsocks")):
         port = free_port()
         off = run(OFFICIAL, kind, port)
         rx = run(RXRAY, kind, port)
