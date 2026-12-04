@@ -18,6 +18,27 @@ fn go_verify_text(der: &[u8], name: &str) -> String {
     use x509_parser::prelude::*;
     let ok = X509Certificate::from_der(der).ok().map(|(_, c)| c);
     if let Some(cert) = ok {
+        // Go 先查有效期（链构建阶段就会报过期），文案带当前本地时间与证书 UTC 时刻。
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let not_before = cert.validity().not_before.timestamp();
+        let not_after = cert.validity().not_after.timestamp();
+        if now < not_before {
+            return format!(
+                "x509: certificate has expired or is not yet valid: current time {} is before {}",
+                go_rfc3339(now, true),
+                go_rfc3339(not_before, false)
+            );
+        }
+        if now > not_after {
+            return format!(
+                "x509: certificate has expired or is not yet valid: current time {} is after {}",
+                go_rfc3339(now, true),
+                go_rfc3339(not_after, false)
+            );
+        }
         let mut dns: Vec<String> = Vec::new();
         let mut ips: Vec<String> = Vec::new();
         if let Ok(Some(san)) = cert.subject_alternative_name() {
@@ -63,6 +84,37 @@ fn go_verify_text(der: &[u8], name: &str) -> String {
         }
     }
     "x509: certificate signed by unknown authority".to_string()
+}
+
+/// Go `time.Time.Format(time.RFC3339)`：UTC 打 `Z`，本地时间打 `+08:00` 这类偏移。
+fn go_rfc3339(secs: i64, local: bool) -> String {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let t = secs as libc::time_t;
+    let offset: i64 = if local {
+        unsafe {
+            libc::localtime_r(&t, &mut tm);
+            tm.tm_gmtoff as i64
+        }
+    } else {
+        unsafe {
+            libc::gmtime_r(&t, &mut tm);
+        }
+        0
+    };
+    let body = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    );
+    if offset == 0 {
+        return format!("{body}Z");
+    }
+    let (sign, off) = if offset < 0 { ('-', -offset) } else { ('+', offset) };
+    format!("{body}{sign}{:02}:{:02}", off / 3600, (off % 3600) / 60)
 }
 
 /// 官方 `errors.PrintRemovedFeatureError("allowInsecure", ...)` 的完整文案（含包前缀）。
