@@ -48,7 +48,7 @@ pub(crate) fn dns_servers_startup_error(cfg: &Config) -> Option<String> {
 /// 4. 相对路径依次在 `XRAY_LOCATION_CONFDIR`、`XRAY_LOCATION_CONFIG`、当前目录、可执行文件目录里找，
 ///    都找不到就是 `file does not exist`。
 ///    官方随后还会 parse/compile（语法错、缺 `HandleDNSQuery` 都在这一步报）；rxray 没有 Lua 前端，
-///    只做到「能解析出路径并读到内容」，脚本体不执行（见 KNOWN-DIFF）。
+///    只做到「能解析出路径并读到内容」，脚本体不执行。
 pub(crate) fn dns_script_prepare_error(cfg: &Config) -> Option<String> {
     let script = cfg.dns.as_ref()?.script.as_deref()?;
     if script.is_empty() {

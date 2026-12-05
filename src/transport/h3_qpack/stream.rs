@@ -10,16 +10,16 @@ use super::{
 // 4.3. Encoder Instructions
 pub enum EncoderInstruction {
     // 4.3.1. Set Dynamic Table Capacity
-    // An encoder informs the decoder of a change to the dynamic table capacity.
+    // 编码器把动态表容量的变更告知解码器。
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 0 | 0 | 1 |   Capacity (5+)   |
     // +---+---+---+-------------------+
     DynamicTableSizeUpdate,
     // 4.3.2. Insert With Name Reference
-    // An encoder adds an entry to the dynamic table where the field name
-    // matches the field name of an entry stored in the static or the dynamic
-    // table.
+    // 编码器往动态表插入一条表项，其字段名
+    // 与静态表或动态表中已有表项的字段名
+    // 相同。
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 1 | T |    Name Index (6+)    |
@@ -30,8 +30,8 @@ pub enum EncoderInstruction {
     // +-------------------------------+
     InsertWithNameRef,
     // 4.3.3. Insert With Literal Name
-    // An encoder adds an entry to the dynamic table where both the field name
-    // and the field value are represented as string literals.
+    // 编码器往动态表插入一条表项，字段名和
+    // 字段值都以字符串字面量表示。
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 0 | 1 | H | Name Length (5+)  |
@@ -44,7 +44,7 @@ pub enum EncoderInstruction {
     // +-------------------------------+
     InsertWithoutNameRef,
     // 4.3.4. Duplicate
-    // An encoder duplicates an existing entry in the dynamic table.
+    // 编码器把动态表中已有的一条表项再插一份。
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 0 | 0 | 0 |    Index (5+)     |
@@ -217,29 +217,29 @@ impl DynamicTableSizeUpdate {
 }
 
 // 4.4. Decoder Instructions
-// A decoder sends decoder instructions on the decoder stream to inform the encoder
-// about the processing of field sections and table updates to ensure consistency
-// of the dynamic table.
+// 解码器在解码器流上发送解码器指令，把字段段的
+// 处理情况与表更新告知编码器，以保证
+// 动态表的一致性。
 #[derive(Debug, PartialEq)]
 pub enum DecoderInstruction {
     // 4.4.1. Section Acknowledgement
-    // Acknowledge processing of an encoded field section whose declared Required
-    // Insert Count is not zero.
+    // 确认某个编码字段段已处理完毕，该段的 Required
+    // Insert Count 不为零。
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 1 |      Stream ID (7+)       |
     // +---+---------------------------+
     HeaderAck,
     // 4.4.2. Stream Cancellation
-    // When a stream is reset or reading is abandoned.
+    // 流被重置或读取被放弃时使用。
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 0 | 1 |     Stream ID (6+)    |
     // +---+---+-----------------------+
     StreamCancel,
     //  4.4.3. Insert Count Increment
-    //  Increases the Known Received Count to the total number of dynamic table
-    //  insertions and duplications processed so far.
+    //  把 Known Received Count 提升到目前处理过的
+    //  动态表插入与复制总数。
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 0 | 0 |     Increment (6+)    |

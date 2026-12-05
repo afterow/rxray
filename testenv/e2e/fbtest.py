@@ -86,14 +86,14 @@ def main():
                "go": {"xver2": 24751, "path": 24753, "alpn": 24755}}[MODE]
     ok = True
 
-    # xver:2 -> PROXY v2, IPv4 LOCAL, 12-byte address block ending with the inbound port
+    # xver:2 -> PROXY v2，IPv4 LOCAL，12 字节地址块，末两字节是入站端口
     tls_request(inbound["xver2"], "/")
     time.sleep(0.5)
     ok &= check("(xver2/v2)", 39184, lambda d: d.startswith(SIG2 + b"\x21\x11\x00\x0c")
                 and d[20:24] == bytes([127, 0, 0, 1])
                 and int.from_bytes(d[26:28], "big") == inbound["xver2"])
 
-    # path rules pick different fallbacks for /a and /b
+    # path 规则让 /a 与 /b 走不同的 fallback
     tls_request(inbound["path"], "/a")
     time.sleep(0.5)
     ok &= check("(path /a)", 39185, lambda d: d.startswith(b"GET /a "))
@@ -102,7 +102,7 @@ def main():
     time.sleep(0.5)
     ok &= check("(path /b)", 39186, lambda d: d.startswith(b"GET /b "))
 
-    # unmatched path falls through to the generic rule, which carries xver:1
+    # 未匹配的 path 落到不带 path 约束的通用规则，那条带 xver:1
     def is_v1_default(d):
         return (d.startswith(b"PROXY TCP4 127.0.0.1 127.0.0.1 ")
                 and ("%d\r\n" % inbound["path"]).encode() in d)
@@ -111,7 +111,7 @@ def main():
     time.sleep(0.5)
     ok &= check("(path default/xver1)", 39183, is_v1_default)
 
-    # alpn rules match the negotiated protocol
+    # alpn 规则按协商出来的协议匹配
     tls_request(inbound["alpn"], "/", alpn=["h2"])
     time.sleep(0.5)
     ok &= check("(alpn h2)", 39187, lambda d: d.startswith(b"GET / "))

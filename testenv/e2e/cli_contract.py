@@ -56,8 +56,8 @@ def main():
     if not os.path.exists(BIN):
         print(f"missing binary: {BIN} (run cargo build first)")
         return 2
-    # A leftover listener would silently serve the wrong origin/core and the
-    # assertions would pass against someone else's process.
+    # 残留的监听进程会用别人的 origin/core 静默应答，
+    # 断言就变成在验证别人的进程。
     for port in (SOCKS_PORT, METRICS_PORT, API_PORT, ORIGIN_PORT):
         if wait_port(port, 0.1):
             print(f"port {port} already in use; stop the stale process first")
@@ -114,7 +114,7 @@ def main():
     rc, out, _ = run_cmd(["run", "-test", "-c", malformed])
     check("malformed json rc=23", rc == 23, f"rc={rc}")
 
-    # legacy form: `rxray -test -c file` (no subcommand)
+    # 旧写法：`rxray -test -c file`（不带子命令）
     rc, out, _ = run_cmd(["-test", "-c", good])
     check("legacy -test rc=0", rc == 0, f"rc={rc}")
 
@@ -133,8 +133,8 @@ def main():
         text=True,
     )
     try:
-        # The origin is a separate process; if its bind failed every curl would
-        # return 000 and the counter assertions would look like core breakage.
+        # origin 是独立进程；它 bind 失败时每次 curl 都会返回
+        # 000，计数器断言看起来就像 core 挂了。
         check("origin http up", wait_port(ORIGIN_PORT, 3.0), f"port {ORIGIN_PORT}")
         check("socks inbound up", wait_port(SOCKS_PORT), f"port {SOCKS_PORT}")
         check("metrics endpoint up", wait_port(METRICS_PORT), f"port {METRICS_PORT}")
@@ -142,7 +142,7 @@ def main():
         if not (wait_port(METRICS_PORT, 0.1) and wait_port(API_PORT, 0.1)):
             print("（端口未起，跳过后面的 metrics/api 用例）")
         else:
-            # generate real traffic through the socks inbound
+            # 经 socks 入站造真实流量
             payload = os.path.join(workdir, "payload.bin")
             with open(payload, "wb") as f:
                 f.write(b"x" * 4096)
@@ -150,8 +150,8 @@ def main():
                 [
                     "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
                     "--socks5-hostname", f"127.0.0.1:{SOCKS_PORT}",
-                    # curl honours no_proxy even for SOCKS; the VM sets
-                    # no_proxy=127.0.0.1, which would bypass the core silently.
+                    # curl 对 SOCKS 也遵守 no_proxy；本机设了
+                    # no_proxy=127.0.0.1，会静默绕过 core。
                     "--noproxy", "",
                     f"http://127.0.0.1:{ORIGIN_PORT}/payload.bin",
                 ],
@@ -173,14 +173,14 @@ def main():
                       and direct["uplink"] > 0 and direct["downlink"] >= 4096,
                       f"{direct}")
 
-            # unknown path -> 404 like http.DefaultServeMux
+            # 未知路径 -> 与 http.DefaultServeMux 一样返回 404
             try:
                 s404, _ = http_get(f"http://127.0.0.1:{METRICS_PORT}/nope")
                 check("/nope 404", s404 == 404, f"status={s404}")
             except urllib.error.HTTPError as e:
                 check("/nope 404", e.code == 404, f"status={e.code}")
 
-            # api CLI against the gRPC StatsService
+            # 用 api CLI 访问 gRPC StatsService
             rc, out, err = run_cmd(["api", "statsquery", f"--server=127.0.0.1:{API_PORT}", "-pattern", "outbound>>>direct"])
             check("api statsquery rc=0", rc == 0, f"rc={rc} {err.strip()[:80]}")
             try:

@@ -1,8 +1,8 @@
-//! Shadowsocks legacy AEAD (`aes-128-gcm`, `aes-256-gcm`,
-//! `chacha20-ietf-poly1305`): master key from `EVP_BytesToKey(MD5)`, per
-//! connection subkey from `HKDF-SHA1(master, salt, "ss-subkey")`, then the
-//! classic framing `[sealed len][sealed payload]` where the length and the
-//! payload each keep their own little-endian nonce counter.
+//! Shadowsocks legacy AEAD（`aes-128-gcm`、`aes-256-gcm`、
+//! `chacha20-ietf-poly1305`）：主密钥由 `EVP_BytesToKey(MD5)` 派生，每
+//! 连接子密钥由 `HKDF-SHA1(master, salt, "ss-subkey")` 派生，之后是
+//! 经典分帧 `[sealed len][sealed payload]`，其中长度与
+//! 载荷各自维护自己的小端 nonce 计数器。
 
 use std::io;
 use std::pin::Pin;
@@ -46,7 +46,7 @@ impl Method {
         }
     }
 
-    /// Master key → per-connection AEAD key for `salt`.
+    /// 主密钥 → 针对 `salt` 的本次连接 AEAD 密钥。
     fn sinkey(self, password: &str, salt: &[u8]) -> LessSafeKey {
         let master = evp_bytes_to_key(password.as_bytes(), self.key_len());
         let sub = subkey(&master, salt, self);
@@ -56,8 +56,8 @@ impl Method {
     }
 }
 
-/// OpenSSL `EVP_BytesToKey` with MD5, no salt, single iteration — the key
-/// derivation every shadowsocks implementation shares.
+/// OpenSSL 的 `EVP_BytesToKey`（MD5、无盐、单次迭代）—— 各
+/// shadowsocks 实现共用的密钥派生方式。
 pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     use md5::{Digest, Md5};
     let mut out = Vec::with_capacity(key_len);
@@ -76,13 +76,13 @@ pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     out
 }
 
-/// HKDF-SHA1 with `salt` as the extract salt and `"ss-subkey"` as info.
+/// HKDF-SHA1，`salt` 作 extract 盐，info 为 `"ss-subkey"`。
 pub fn subkey(master: &[u8], salt: &[u8], method: Method) -> Vec<u8> {
     let prk_key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, salt);
     let prk = hmac::sign(&prk_key, master);
     let prk_key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, prk.as_ref());
-    // Only one block is needed: SHA1 output (20 bytes) is expanded with
-    // counter 0x01; longer keys are truncated from the same block set.
+    // 只需要一块：SHA1 输出 20 字节，用
+    // 计数器 0x01 扩展；更长的密钥从同一批块里截断。
     let mut out = Vec::with_capacity(32);
     let mut counter = 1u8;
     let mut prev: Vec<u8> = Vec::new();
@@ -105,29 +105,29 @@ fn nonce_bytes(counter: u64) -> [u8; 12] {
     n
 }
 
-/// A shadowsocks AEAD stream over a transport `S`.
+/// 运行在传输层 `S` 之上的 shadowsocks AEAD 流。
 ///
-/// Both directions are independent: whichever side writes first emits its own
-/// random salt (xray's `WriteTCPResponse` does the same), the peer reads that
-/// salt before the first frame, and each direction keeps its own nonce counter
-/// shared by length and payload frames.
+/// 两个方向彼此独立：先写的一侧先发出自己的
+/// 随机 salt（xray 的 `WriteTCPResponse` 也这样做），对端在首个帧
+/// 之前读到该 salt，每个方向各自维护 nonce 计数器，
+/// 由长度帧和载荷帧共用。
 pub struct SsIo<S> {
     inner: S,
     method: Method,
     master: Vec<u8>,
     rkey: Option<LessSafeKey>,
     wkey: Option<LessSafeKey>,
-    /// Nonce counter for received frames (length + payload share it).
+    /// 接收方向的 nonce 计数器（长度帧与载荷帧共用）。
     read_nonce: u64,
-    /// Nonce counter for sent frames.
+    /// 发送方向的 nonce 计数器。
     write_nonce: u64,
-    /// Sealed bytes waiting to reach `inner` (may begin with our salt).
+    /// 待写入 `inner` 的密文（开头可能是我们的 salt）。
     out: Vec<u8>,
-    /// Ciphertext read from `inner`, not yet decrypted.
+    /// 从 `inner` 读到、尚未解密的密文。
     in_buf: Vec<u8>,
-    /// Plaintext waiting to be handed to the reader.
+    /// 等待交给读方的明文。
     plain: Vec<u8>,
-    /// Payload length of the frame currently being collected (0 = reading len).
+    /// 当前正在收集的帧的载荷长度（0 表示正在读长度）。
     want: usize,
     eof: bool,
 }
@@ -177,7 +177,7 @@ impl<S> SsIo<S> {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "shadowsocks: bad tag"))
     }
 
-    /// Install the write key, emitting our salt at the head of `out`.
+    /// 装好写密钥，并把我们的 salt 写到 `out` 开头。
     fn start_write(&mut self) {
         if self.wkey.is_some() {
             return;
@@ -194,8 +194,8 @@ impl<S> SsIo<S> {
     }
 }
 
-/// Legacy AEAD UDP packet: random salt + `AEAD(subkey, nonce=0, plaintext)`.
-/// Each datagram is independent, hence the all-zero nonce (SIP002).
+/// legacy AEAD 的 UDP 包：随机 salt + `AEAD(subkey, nonce=0, plaintext)`。
+/// 每个数据报相互独立，因此 nonce 全零（SIP002）。
 pub fn seal_udp(method: Method, password: &str, plain: &[u8]) -> Vec<u8> {
     let mut salt = vec![0u8; method.key_len()];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut salt);
@@ -212,7 +212,7 @@ pub fn seal_udp(method: Method, password: &str, plain: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decrypt one legacy AEAD UDP packet; `None` = wrong key, truncated or corrupt.
+/// 解一个 legacy AEAD UDP 包；`None` 表示密钥不对、被截断或损坏。
 pub fn open_udp(method: Method, password: &str, packet: &[u8]) -> Option<Vec<u8>> {
     let klen = method.key_len();
     if packet.len() <= klen + 16 {
@@ -230,10 +230,10 @@ pub fn open_udp(method: Method, password: &str, packet: &[u8]) -> Option<Vec<u8>
     .map(|p| p.to_vec())
 }
 
-/// Server-side constructor (identical wire behaviour, kept for readability).
+/// 服务端构造（线上行为完全相同，保留以便阅读）。
 pub type ServerIo<S> = SsIo<S>;
 
-/// Server side: same type, the incoming salt is read lazily on first read.
+/// 服务端侧：同一类型，收到的 salt 在首次读取时惰性读入。
 /// 官方 `proxy/shadowsocks/protocol.go` 的 `Validator.Get` 单用户版本：
 /// 前 `key_len` 字节是 salt，随后 `2+16` 字节是带 tag 的长度帧；能解开即该用户存在，
 /// 解不开对应官方的 `ErrNotFound`（`failed to match an user > proxy/shadowsocks: Not Found`）。
@@ -260,7 +260,7 @@ pub async fn server<S: AsyncRead + AsyncWrite + Unpin>(
     SsIo::new(inner, method, password)
 }
 
-/// Client-side constructor used by the outbound path.
+/// 出站路径使用的客户端构造。
 pub async fn client<S: AsyncRead + AsyncWrite + Unpin>(
     inner: S,
     method: Method,
@@ -390,7 +390,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsIo<S> {
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        // Backpressure: cap how much sealed data may sit ahead of the socket.
+        // 背压：限制套接字前面可以堆积多少密文。
         if self.out.len() > 256 * 1024 {
             let pending = self.out.clone();
             match Pin::new(&mut self.inner).poll_write(cx, &pending) {
@@ -450,7 +450,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsIo<S> {
     }
 }
 
-/// SOCKS5-style target header used by shadowsocks: `ATYP + addr + port`.
+/// shadowsocks 使用的 SOCKS5 风格目标头：`ATYP + addr + port`。
 pub async fn write_header<W: AsyncWrite + Unpin>(
     w: &mut W,
     host: &str,
@@ -480,7 +480,7 @@ pub async fn write_header<W: AsyncWrite + Unpin>(
     w.write_all(&buf).await
 }
 
-/// Read the target header back on the server side.
+/// 服务端侧把目标头读回来。
 ///
 /// 官方 `proxy/shadowsocks/protocol.go:115-127`：地址解析失败统一包一层
 /// `failed to read address > <err>`——截断是 `unexpected EOF`，未知地址类型是
@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn key_derivation_is_stable() {
-        // EVP_BytesToKey("foobar", 32) is the well known shadowsocks vector.
+        // EVP_BytesToKey("foobar", 32) 是众所周知的 shadowsocks 向量。
         let k = evp_bytes_to_key(b"foobar", 32);
         assert_eq!(k.len(), 32);
         assert_eq!(
@@ -555,7 +555,7 @@ mod tests {
                 0x2f, 0x60, 0xbf, 0xdf
             ]
         );
-        // same password, different length prefix must differ only by truncation
+        // 同一口令、不同长度前缀，结果必须只差一个截断
         assert_eq!(evp_bytes_to_key(b"foobar", 16), k[..16].to_vec());
     }
 

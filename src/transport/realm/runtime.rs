@@ -6,7 +6,7 @@
 //! reader 负责把 STUN 应答、打洞包挑出来，剩下的原样交给上层。
 //!
 //! `portMapping`（批次 54）：NAT-PMP 分支已落地，映射到的外网地址会像官方 `insertAddr`
-//! 那样插进 `locals`；UPnP-IGD 的 SSDP 发现仍未做（见 KNOWN-DIFF #39）。
+//! 那样插进 `locals`；UPnP-IGD 的 SSDP 发现仍未做。
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -157,7 +157,7 @@ async fn send_to(inner: &Arc<dyn AsyncUdpSocket>, addr: SocketAddr, data: &[u8])
 }
 
 /// 服务端共享的 STUN 应答通道：heartbeat 与 events 两侧都可能触发重新 discover，
-/// 官方两边各自 `getlocals`，这里用同一把锁串行化（见 KNOWN-DIFF #41）。
+/// 官方两边各自 `getlocals`，这里用同一把锁串行化。
 type StunRx =
     Arc<tokio::sync::Mutex<mpsc::Receiver<([u8; stun::TRANSACTION_ID_SIZE], SocketAddr)>>>;
 
@@ -368,7 +368,7 @@ fn json_addresses(v: &serde_json::Value) -> Vec<String> {
 }
 
 /// `realm+http` 明文可用；`realm`（https）要求 `tlsConfig` 给出 pin/vcn
-/// （rxray 未实现系统根校验，见 KNOWN-DIFF #40），在建连前就报错，避免跑到信令才失败。
+/// （rxray 未实现系统根校验），在建连前就报错，避免跑到信令才失败。
 fn check_scheme(cfg: &RealmCfg) -> io::Result<()> {
     match cfg.scheme.as_str() {
         "http" => Ok(()),

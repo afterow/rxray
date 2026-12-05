@@ -1,11 +1,11 @@
-//! Shadowsocks 2022 UDP relay (SIP022 §3.2 and §4.1).
+//! Shadowsocks 2022 的 UDP 中继（SIP022 §3.2 与 §4.1）。
 //!
-//! Per packet: an 8-byte session id plus an 8-byte big-endian packet id form
-//! the "separate header". For the AES methods that header is encrypted with a
-//! raw AES block cipher under the PSK, the low 12 bytes of the encrypted header
-//! double as the AEAD nonce, and the session subkey is BLAKE3(PSK || session
-//! id). `2022-blake3-chacha20-poly1305` instead prefixes a random 24-byte nonce
-//! and encrypts the whole body with XChaCha20-Poly1305 under the PSK directly,
+//! 每个包：8 字节会话 id 加 8 字节大端包 id 构成
+//! 「独立头」。AES 系方法里该头用 PSK 下的裸 AES 分组密码
+//! 加密，加密后头部的低 12 字节兼作 AEAD nonce，会话子密钥为
+//! BLAKE3(PSK || 会话 id)。`2022-blake3-chacha20-poly1305` 则在
+//! 前置 24 字节随机 nonce，直接用 PSK 下的 XChaCha20-Poly1305 加密
+//! 整个 body，把会话与包 id 放在 body 里。
 //! carrying the session and packet ids inside the body.
 
 use std::collections::HashMap;
@@ -28,7 +28,7 @@ use crate::ss2022::Method;
 const TYPE_CLIENT: u8 = 0;
 const TYPE_SERVER: u8 = 1;
 const KEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
-/// A relay session must be remembered for at least 60 seconds.
+/// 中继会话至少需要记住 60 秒。
 const SESSION_IDLE: Duration = Duration::from_secs(90);
 
 fn now_secs() -> u64 {
@@ -54,7 +54,7 @@ fn subkey_of(psk: &[u8], session_id: &[u8], method: Method) -> LessSafeKey {
     let alg: &'static ring::aead::Algorithm = match method {
         Method::Aes128Gcm => &AES_128_GCM,
         Method::Aes256Gcm => &AES_256_GCM,
-        // XChaCha uses a different construction; this path is unused for it.
+        // XChaCha 用的是另一套构造；这条路径对它不使用。
         Method::ChaCha20Poly1305 => &AES_256_GCM,
     };
     LessSafeKey::new(UnboundKey::new(alg, &sub[..alg.key_len()]).expect("key length"))
@@ -92,7 +92,7 @@ fn xchacha(psk: &[u8]) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new_from_slice(psk).expect("xchacha key")
 }
 
-/// Encrypt one UDP packet. `body` is the plaintext main header + payload.
+/// 加密一个 UDP 包。`body` 是明文主头加载荷。
 pub fn seal_packet(
     method: Method,
     psk: &[u8],
@@ -143,7 +143,7 @@ pub fn seal_packet(
     }
 }
 
-/// Decrypt one UDP packet into `(session_id, packet_id, body)`.
+/// 解密一个 UDP 包为 `(session_id, packet_id, body)`。
 pub fn open_packet(
     method: Method,
     psk: &[u8],
@@ -246,7 +246,7 @@ fn read_addr(buf: &[u8]) -> Option<(String, u16, usize)> {
     }
 }
 
-/// Client-to-server plaintext: `type | ts | padlen | pad | addr | port | payload`.
+/// 客户端到服务端明文：`type | ts | padlen | pad | addr | port | payload`。
 fn client_body(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(64 + payload.len());
     b.push(TYPE_CLIENT);
@@ -257,7 +257,7 @@ fn client_body(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
     b
 }
 
-/// Server-to-client plaintext: `type | ts | client_sid | padlen | pad | addr | port | payload`.
+/// 服务端到客户端明文：`type | ts | client_sid | padlen | pad | addr | port | payload`。
 fn server_body(client_sid: [u8; 8], host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(72 + payload.len());
     b.push(TYPE_SERVER);
@@ -323,7 +323,7 @@ fn parse_server_body(body: &[u8]) -> io::Result<([u8; 8], String, u16, Vec<u8>)>
     Ok((sid, host, port, body[19 + pad + off..].to_vec()))
 }
 
-/// Sliding-window replay filter (64-packet window), per relay session.
+/// 滑动窗口重放过滤器（64 包窗口），按中继会话各自维护。
 #[derive(Default)]
 struct Window {
     max: u64,
@@ -332,7 +332,7 @@ struct Window {
 }
 
 impl Window {
-    /// Returns false for duplicates and packets older than the window.
+    /// 重复包或早于窗口的包返回 false。
     fn accept(&mut self, id: u64) -> bool {
         if !self.started {
             self.started = true;
@@ -486,7 +486,7 @@ pub fn serve_multi(
     )
 }
 
-/// Server side: one UDP listener, one outgoing socket per client session.
+/// 服务端：一个 UDP 监听，每个客户端会话一个对外套接字。
 pub fn serve(
     listen: String,
     method: Method,
@@ -684,7 +684,7 @@ fn serve_inner(
                 sessions.retain(|_, s| s.last.elapsed() < SESSION_IDLE);
                 continue;
             };
-            // 与 legacy ss 一致：每个数据报都复检 finalRules（roadmap 7-g-3）。
+            // 与 legacy ss 一致：每个数据报都复检 finalRules。
             if let Some((host_ip, _)) = resolve_target(&host, port).await {
                 if let Some(delay) = crate::finalrule::server_gate("udp", port, host_ip) {
                     tokio::time::sleep(delay).await;
@@ -693,7 +693,7 @@ fn serve_inner(
             }
             let target = format!("{host}:{port}");
             let _ = entry.out.send_to(&payload, target).await;
-            // Opportunistic cleanup; sessions outlive the 60s minimum.
+            // 顺带清理；会话寿命长于 60 秒下限。
             sessions.retain(|_, s| s.last.elapsed() < SESSION_IDLE);
         }
     });
@@ -711,8 +711,8 @@ async fn resolve_target(host: &str, port: u16) -> Option<(std::net::IpAddr, u16)
         .map(|a: SocketAddr| (a.ip(), a.port()))
 }
 
-/// Client side: send one datagram, replies arrive through the channel sink
-/// installed by [`Ss2022UdpClient`].
+/// 客户端：发一个数据报，回复经 [`Ss2022UdpClient`]
+/// 安装的通道 sink 返回。
 pub struct Ss2022UdpClient {
     tx: mpsc::UnboundedSender<(String, u16, Vec<u8>)>,
 }
@@ -723,8 +723,8 @@ impl Ss2022UdpClient {
     }
 }
 
-/// Spawn a client relay session: a UDP socket to the server, an uplink task and
-/// a receive loop returning every decrypted reply as `(host, port, payload)`.
+/// 派生一个客户端中继会话：到服务端的 UDP 套接字、一个上行任务，以及
+/// 一个把每个解密回复以 `(host, port, payload)` 返回的接收循环。
 pub async fn spawn_client(
     server: String,
     method: Method,
@@ -776,7 +776,7 @@ pub async fn spawn_client(
                 Err(_) => continue,
             };
             if sid == session_id {
-                // A server must never reuse the client session id.
+                // 服务端绝不能复用客户端的会话 id。
                 continue;
             }
             if !window.accept(pid) {

@@ -1,11 +1,11 @@
-//! TLS 1.3 cipher suites.
+//! TLS 1.3 的加密套件。
 //!
-//! The record layer and key schedule are parameterised by the negotiated suite:
-//! the PRK / transcript hash length is 32 bytes for SHA-256 suites and 48 for
-//! `TLS_AES_256_GCM_SHA384`, and the record cipher is AES-128-GCM / AES-256-GCM
-//! / ChaCha20-Poly1305. Every HKDF label, Finished MAC and transcript digest has
-//! to follow the suite's hash function, otherwise both ends derive different
-//! keys (the symptom is `record decrypt failed` or `finished mismatch`).
+//! 记录层与密钥调度都由协商出的套件参数化：
+//! SHA-256 类套件的 PRK / transcript 哈希是 32 字节，
+//! `TLS_AES_256_GCM_SHA384` 则是 48 字节，记录层密码为 AES-128-GCM / AES-256-GCM
+//! / ChaCha20-Poly1305。每个 HKDF 标签、Finished MAC 与 transcript 摘要都
+//! 必须跟随套件的哈希函数，否则两端会派生出不同的
+//! 密钥（症状是 `record decrypt failed` 或 `finished mismatch`）。
 
 use aes_gcm::aead::generic_array::GenericArray;
 use aes_gcm::aead::{Aead as _, KeyInit, Payload};
@@ -22,16 +22,16 @@ pub(crate) enum Suite {
 }
 
 impl Suite {
-    /// Official clients (Go `crypto/tls`, and therefore Xray) offer these three
-    /// in this order, so we advertise exactly the same list.
+    /// 官方客户端（Go 的 `crypto/tls`，也就是 Xray）按这个顺序
+    /// 提供这三个套件，因此我们通告完全相同的列表。
     pub(crate) const CLIENT_ORDER: [Suite; 3] = [
         Suite::Aes128GcmSha256,
         Suite::Aes256GcmSha384,
         Suite::Chacha20Poly1305Sha256,
     ];
 
-    /// Server preference order — mirrors Go's `crypto/tls` default cipher list,
-    /// which starts with `TLS_AES_128_GCM_SHA256`.
+    /// 服务端偏好顺序 —— 与 Go `crypto/tls` 的默认套件表一致，
+    /// 它以 `TLS_AES_128_GCM_SHA256` 开头。
     pub(crate) const SERVER_ORDER: [Suite; 3] = [
         Suite::Aes128GcmSha256,
         Suite::Aes256GcmSha384,
@@ -55,7 +55,7 @@ impl Suite {
         }
     }
 
-    /// Length of the transcript hash / HKDF PRK / Finished `verify_data`.
+    /// transcript 哈希 / HKDF PRK / Finished `verify_data` 的长度。
     pub(crate) const fn hash_len(self) -> usize {
         match self {
             Suite::Aes256GcmSha384 => 48,
@@ -98,8 +98,8 @@ impl Suite {
         }
     }
 
-    /// RFC 8446 7.1 HKDF-Expand-Label. `secret` is already a PRK, so it goes
-    /// straight into HKDF-Expand (`from_prk`), never through another Extract.
+    /// RFC 8446 7.1 的 HKDF-Expand-Label。`secret` 已经是 PRK，因此
+    /// 直接进 HKDF-Expand（`from_prk`），不再走一次 Extract。
     pub(crate) fn expand_label(
         self,
         secret: &[u8],
@@ -130,7 +130,7 @@ impl Suite {
     }
 }
 
-/// Record-layer AEAD, selected by the suite.
+/// 记录层 AEAD，由套件决定。
 // 变体尺寸差异只是不同 AEAD/密钥类型的内联缓冲，Box 化会改变热路径上的取用方式，
 // 这里保持直译。
 #[allow(clippy::large_enum_variant)]

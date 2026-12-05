@@ -1,5 +1,5 @@
-//! VMess server (inbound): AEAD authID match → sealed request header → sealed
-//! response header → chunked relay. Mirrors `proxy/vmess/encoding/server.go`.
+//! VMess 服务端（入站）：AEAD authID 匹配 → 封装请求头 → 封装
+//! 响应头 → 分块中继。对齐 `proxy/vmess/encoding/server.go`。
 
 use std::io;
 
@@ -53,7 +53,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     for u in users {
         let key = vmess::cmd_key(&u.uuid);
         if let Some((time, _)) = vmess::decode_auth_id(&key, &auth) {
-            // xray tolerates ±120s of clock drift.
+            // xray 容忍 ±120s 的时钟偏移。
             if (time - now_secs()).abs() <= 120 {
                 found = Some((key, u.email.clone(), u.level));
                 break;
@@ -136,8 +136,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
         }
     };
-    // Anti-replay: official keeps `(user, requestBodyKey, requestBodyIV)` for
-    // three minutes and drops a repeated request header.
+    // 防重放：官方把 `(user, requestBodyKey, requestBodyIV)` 保留
+    // 三分钟，重复出现的请求头直接丢弃。
     if !crate::session_history::check_session(&cmd_key, &header.body_key, &header.body_iv) {
         eprintln!("rxray: vmess duplicated session id (possible replay), connection dropped");
         return Err(io::Error::new(
@@ -164,7 +164,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         ));
     }
 
-    // Response header must be the first thing the client can read.
+    // 响应头必须是客户端能读到的第一样东西。
     let response =
         vmess::seal_response_header(&header.body_key, &header.body_iv, header.response_header, 0);
     stream.write_all(&response).await?;
@@ -184,9 +184,9 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         iv.copy_from_slice(&Sha256::digest(header.body_iv)[..16]);
         (k, iv)
     };
-    // Response body is encrypted with the response keys, but its chunk lengths
-    // are authenticated with the *request* body key/IV (official
-    // `EncodeResponseBody`).
+    // 响应体用响应密钥加密，但它的分块长度
+    // 用「请求体」的 key/IV 认证（官方
+    // `EncodeResponseBody`）。
     let mut writer = BodyWriter::new_with_len(
         header.security,
         &resp_key,
@@ -225,7 +225,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
     match header.command {
         vmess::CMD_MUX => {
-            // xray sends UDP over the mux protocol (`v1.mux.cool:666`, xudp).
+            // xray 走 mux 协议发 UDP（`v1.mux.cool:666`，xudp）。
             eprintln!("rxray: vmess mux transport accepted");
             let email_for_access = email.clone();
             let (ours, theirs) = tokio::io::duplex(256 * 1024);
@@ -330,7 +330,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     return Ok(());
                 }
             }
-            // One datagram per chunk body, no length prefix (xray `buf.Copy`).
+            // 每个 chunk body 一个数据报，无长度前缀（xray `buf.Copy`）。
             let addr = format!("{}:{}", host, port);
             let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
             sock.connect(&addr).await?;

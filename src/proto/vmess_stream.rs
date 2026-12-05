@@ -1,10 +1,10 @@
-//! VMess body framed as an `AsyncRead`/`AsyncWrite` stream.
+//! 把 VMess body 封装成 `AsyncRead`/`AsyncWrite` 流。
 //!
-//! The VMess body is a chunked, optionally masked unidirectional stream in each
-//! direction, which is not poll-friendly on its own: `BodyWriter`/`BodyReader`
-//! are `async fn` based. This adapter owns the socket, runs one task per
-//! direction and exposes the result as an ordinary byte stream, so a VMess
-//! connection can be handed to `mux::Worker` exactly like a VLESS one.
+//! VMess body 在每个方向上都是分块、可选掩码的单向流，
+//! 本身不适合直接 poll：`BodyWriter`/`BodyReader` 基于 `async fn`。
+//! 本适配层持有套接字，每个方向跑一个任务，
+//! 并把结果暴露成普通字节流，这样一个 VMess 连接
+//! 就能像 VLESS 一样交给 `mux::Worker`。
 
 use std::io;
 use std::pin::Pin;
@@ -23,8 +23,8 @@ pub struct VmessStream {
 }
 
 impl VmessStream {
-    /// Splits `stream` (already past the VMess request header) into a reader and
-    /// a writer task using the session keys returned by `client_handshake`.
+    /// 用 `client_handshake` 返回的会话密钥，把 `stream`
+    /// （已越过 VMess 请求头）拆成读端与写任务。
     pub fn spawn<S>(stream: S, keys: &SessionKeys, security: u8, option: u8) -> io::Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -55,8 +55,8 @@ impl VmessStream {
 
         let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
-            // xray keeps the response header buffered until the first downlink
-            // payload, so this must run concurrently with the writer task.
+            // xray 会把响应头缓存到首个下行载荷才发出，
+            // 因此这里必须与写任务并发运行。
             if read_response_header(&mut rd, &keys).await.is_err() {
                 return;
             }
@@ -155,8 +155,8 @@ mod tests {
 
     #[test]
     fn body_option_flags_roundtrip() {
-        // `VmessStream::spawn` must accept the same option bits the plain VMess
-        // path uses; constructing both codecs is the only pure check available
+        // `VmessStream::spawn` 必须接受与普通 VMess 路径相同的选项位；
+        // 在没有真实对端的情况下，构造两个编解码器是唯一可做的纯检查。
         // without a live peer.
         let keys = SessionKeys {
             cmd_key: [0u8; 16],

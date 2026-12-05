@@ -82,7 +82,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     });
     let vless_flow = if flow.is_empty() { None } else { Some(flow) };
     if mux_enabled {
-        // xray's mux: one worker connection carries up to `concurrency` sessions.
+        // xray 的 mux：一条 worker 连接最多承载 `concurrency` 个会话。
         // 官方 `common/mux/client.go:276-278`：dispatch 先打 `dispatching request to <target>`，
         // 首 payload 写失败再打 `failed to write first payload`（内层 EOF，因为会话已关）。
         // 两行共用一个 id，且不打 `failed to process outbound traffic`。
@@ -217,8 +217,8 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         return Ok(());
     }
     if let Some(security) = vmess_security {
-        // VMess AEAD: request header (sealed), sealed response header, then chunked
-        // unidirectional body in each direction.
+        // VMess AEAD：请求头（已封装）、封装后的响应头，然后是两个方向上
+        // 各自分块的单向 body。
         // 官方 `proxy/vmess/outbound/outbound.go:71`：`ExponentialBackoff(5, 200)`。
         let dest = server.to_string();
         let ss2 = ss.clone();
@@ -316,9 +316,9 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         };
         let down = async move {
             use tokio::io::AsyncWriteExt as _;
-            // The official server only flushes its buffered response header with
-            // the first downlink data, so request and response paths must run
-            // concurrently instead of waiting for the header before uploading.
+            // 官方服务端只在首批下行数据到来时才刷出缓存的响应头，
+            // 因此请求与响应路径必须并发执行，
+            // 而不是等头部到齐后再上传。
             crate::vmess::read_response_header(&mut sr, &keys).await?;
             let mut total = 0u64;
             let mut buf = Vec::with_capacity(8192);
@@ -507,7 +507,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             server,
         );
     }
-    // Vision peers pad the first blocks of the payload; strip them on the way back.
+    // Vision 对端会给载荷的前几个块加填充，回程时剥掉。
     let vision = vless_flow.is_some();
     let stream = if vision {
         let flag = match &stream {
@@ -543,11 +543,11 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         sw.write_all(&prelude).await?;
         sw.flush().await?;
     }
-    // Both directions run to completion: curl half-closes its write side after the
-    // request, so a finished upstream copy must not tear down the downstream one.
+    // 两个方向都跑到结束：curl 在请求后关闭写侧，
+    // 因此上游拷贝结束不能把下游也拆掉。
     let up = tokio::io::copy(&mut cr, &mut sw);
-    // Xray's VLESS server prepends a 2-byte acknowledgement (version 0, no addons)
-    // to the first downstream payload instead of sending it eagerly; strip it here.
+    // xray 的 VLESS 服务端不主动下发 2 字节确认（版本 0、无附加数据），
+    // 而是把它放在首个下行载荷前面；这里把它剥掉。
     let down = async {
         let mut hdr_left = 2usize;
         let mut buf = vec![0u8; 16 * 1024];
@@ -559,8 +559,8 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             }
             let mut off = 0usize;
             if hdr_left > 0 {
-                // Xray only prepends the ack on some paths; strip it solely when the
-                // bytes really are `00 00`, otherwise pass them through untouched.
+                // xray 只在部分路径上写确认字节；只有确实为
+                // `00 00` 时才剥，否则原样透传。
                 let take = hdr_left.min(n);
                 if buf[..take].iter().all(|b| *b == 0) {
                     hdr_left -= take;

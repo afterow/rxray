@@ -91,8 +91,8 @@ pub(crate) fn ws_cfg_from(w: Option<&config::WsSettings>) -> ws::WsConfig {
 }
 
 // ---------------------------------------------------------------------------
-// XHTTP `xmux`: share one HTTP/2 session across tunnels (maxConcurrency,
-// maxConnections, hMaxRequestTimes, hMaxReusableSecs).
+// XHTTP `xmux`：多条隧道共享一条 HTTP/2 会话（maxConcurrency、
+// maxConnections、hMaxRequestTimes、hMaxReusableSecs）。
 // ---------------------------------------------------------------------------
 
 pub(crate) enum XmuxConn {
@@ -140,8 +140,8 @@ pub(crate) fn xmux_pool(
     XMUX_POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Serialises connection creation per pool key so parallel tunnels reuse the
-/// first connection instead of each dialing its own.
+/// 按连接池键串行化建连，让并行隧道复用第一条
+/// 连接，而不是各自拨号。
 pub(crate) static XMUX_CREATE: std::sync::OnceLock<
     tokio::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 > = std::sync::OnceLock::new();
@@ -157,7 +157,7 @@ pub(crate) async fn xmux_create_lock(key: &str) -> std::sync::Arc<tokio::sync::M
     )
 }
 
-/// How a fresh pooled connection is established.
+/// 池中新连接的建立方式。
 pub(crate) fn tls_server_name(server: &str, ss: &StreamSettings) -> String {
     ss.reality_settings
         .as_ref()
@@ -166,7 +166,7 @@ pub(crate) fn tls_server_name(server: &str, ss: &StreamSettings) -> String {
         .unwrap_or_else(|| server.split(':').next().unwrap_or("localhost").to_string())
 }
 
-/// Split `host:port` (also `[v6]:port`) into its parts.
+/// 把 `host:port`（也支持 `[v6]:port`）拆成两部分。
 pub(crate) fn split_host_port(addr: &str) -> io::Result<(&str, u16)> {
     if let Some(rest) = addr.strip_prefix('[') {
         if let Some((host, port)) = rest.split_once("]:") {
@@ -195,7 +195,7 @@ pub(crate) fn split_host_port(addr: &str) -> io::Result<(&str, u16)> {
         })
 }
 
-/// Dial TCP + TLS/REALITY, then complete the h2 handshake.
+/// 拨 TCP + TLS/REALITY，然后完成 h2 握手。
 pub(crate) async fn dial_h2_conn(
     server: &str,
     ss: &StreamSettings,
@@ -408,7 +408,7 @@ pub(crate) async fn finish_xmux_tunnel(
     let stream = entry.conn.open(xcfg, mode, session).await?;
     entry.active.fetch_add(1, Ordering::SeqCst);
     entry.requests.fetch_add(1, Ordering::SeqCst);
-    // The slot is released when this tunnel's stream is dropped.
+    // 该隧道的流被丢弃时释放槽位。
     let slot = std::sync::Arc::clone(&entry.active);
     Ok(Transport::H2(Box::new(stream.with_pool_slot(slot))))
 }
@@ -747,7 +747,7 @@ pub(crate) async fn open_transport_inner(
     } else {
         xcfg.mode.clone()
     };
-    // XHTTP over HTTP/3: QUIC owns TLS, so no outer TCP/TLS layer is used.
+    // HTTP/3 上的 XHTTP：TLS 由 QUIC 负责，因此不使用外层 TCP/TLS。
     let use_h3 = network == "xhttp" && decide_xhttp_version(ss) == "3";
     let tcp = if use_h3 || network == "kcp" {
         None
@@ -869,7 +869,7 @@ pub(crate) async fn open_transport_inner(
                 Transport::Tls(tls)
             }
             "tls" => {
-                // Plain TLS 1.3 (no REALITY), same as official `security: "tls"`.
+                // 普通 TLS 1.3（无 REALITY），与官方 `security: "tls"` 一致。
                 // 证书校验统一走 pcs/vcn（官方 26.11.9 已删除 allowInsecure）。
                 let policy = match ss.tls_settings.as_ref() {
                     Some(t) => {
@@ -910,7 +910,7 @@ pub(crate) async fn open_transport_inner(
             stream = Transport::H2(Box::new(grpc::connect(stream, server, &service).await?));
         } else if network == "xhttp" {
             let session = xhttp::random_session();
-            // HTTP/2 kicks in whenever the transport rides on TLS/REALITY.
+            // 传输跑在 TLS/REALITY 上时就切到 HTTP/2。
             let use_h2 = decide_xhttp_version(ss) == "2";
             let use_xmux = use_h2
                 && ss
@@ -923,7 +923,7 @@ pub(crate) async fn open_transport_inner(
                 stream = open_xhttp_h2_xmux(server, ss, &xcfg, &mode, &session, via).await?;
             }
             let h2stream = if use_xmux {
-                // already built above
+                // 上面已经构造好了
                 return Ok(stream);
             } else {
                 match (mode.as_str(), use_h2) {
@@ -1003,7 +1003,7 @@ pub(crate) fn mux_pool_key(
     format!("{server}|{id}|{}|{:?}|via={via:?}", flow.unwrap_or(""), ss)
 }
 
-/// Reuse an existing multiplexed worker, or dial a fresh one and add it to the pool.
+/// 复用已有的多路复用 worker，或新拨一条并放进池里。
 pub(crate) async fn mux_acquire(
     server: &str,
     uuid: &[u8; 16],
@@ -1041,9 +1041,9 @@ pub(crate) async fn mux_acquire(
     Ok(worker)
 }
 
-/// Same as `mux_acquire`, but the worker connection is a VMess one: the mux
-/// request rides on `command = 0x03` with host `v1.mux.cool`, and the framed
-/// body is adapted into a byte stream by `vmess_stream`.
+/// 与 `mux_acquire` 相同，但 worker 连接是 VMess 的：mux
+/// 请求跑在 `command = 0x03`、host 为 `v1.mux.cool` 上，带帧的
+/// body 由 `vmess_stream` 适配成字节流。
 pub(crate) async fn mux_acquire_vmess(
     server: &str,
     uuid: &[u8; 16],

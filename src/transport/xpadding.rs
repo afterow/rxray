@@ -1,8 +1,8 @@
-//! Xray `xPadding` semantics (`transport/internet/splithttp/xpadding.go`).
+//! xray `xPadding` 语义（`transport/internet/splithttp/xpadding.go`）。
 //!
-//! Padding length is validated on the HPACK/QPACK *Huffman-encoded* byte length
-//! for `tokenish`, and on the raw length for `repeat-x`. The Huffman bit-length
-//! table below is RFC 7541 Appendix B (same table QPACK uses).
+//! 填充长度在 `tokenish` 下按 HPACK/QPACK「Huffman 编码后」的字节长度
+//! 校验，`repeat-x` 下按原始长度校验。下面的 Huffman 位长
+//! 表来自 RFC 7541 附录 B（QPACK 用的是同一张表）。
 
 pub const HUFF_BITS: [u8; 256] = [
     13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28,
@@ -17,7 +17,7 @@ pub const HUFF_BITS: [u8; 256] = [
     22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
 ];
 
-/// Huffman-encoded byte length of `s` (Go's `hpack.HuffmanEncodeLength`).
+/// `s` 的 Huffman 编码后字节长度（对应 Go 的 `hpack.HuffmanEncodeLength`）。
 pub fn huffman_len(s: &str) -> usize {
     let bits: usize = s.bytes().map(|b| HUFF_BITS[b as usize] as usize).sum();
     bits.div_ceil(8)
@@ -35,8 +35,8 @@ fn rand_string(n: usize) -> String {
         .collect()
 }
 
-/// `GenerateTokenishPaddingBase62`: grow/shrink a base62 string until its
-/// Huffman-encoded length is within ±2 bytes of `target`.
+/// `GenerateTokenishPaddingBase62`：增删 base62 字符串，
+/// 直到其 Huffman 编码长度落在 `target` 的 ±2 字节内。
 pub fn tokenish_padding(target: usize) -> String {
     let n = (((target as f64) / AVG_HUFFMAN_BYTES_PER_CHAR).ceil() as usize).max(1);
     let mut s = rand_string(n);
@@ -73,7 +73,7 @@ pub fn generate(method: &str, len: usize) -> String {
                 v
             }
         }
-        // `repeat-x` and anything unknown.
+        // `repeat-x` 及其它未知类型。
         _ => "X".repeat(len),
     }
 }
@@ -100,9 +100,9 @@ mod tests {
 
     #[test]
     fn huffman_len_matches_go() {
-        // 'X' is an 8-bit code in RFC 7541 Appendix B, so 13 chars stay 13 bytes.
+        // 'X' 在 RFC 7541 附录 B 中是 8 位码，所以 13 个字符仍是 13 字节。
         assert_eq!(huffman_len("XXXXXXXXXXXXX"), 13);
-        // '0' is 5 bits -> 16 chars give 80 bits -> 10 bytes.
+        // '0' 是 5 位 -> 16 个字符 80 位 -> 10 字节。
         assert_eq!(huffman_len("0000000000000000"), 10);
         assert_eq!(huffman_len(""), 0);
     }

@@ -1,7 +1,7 @@
-//! XHTTP over HTTP/2 (xray picks this automatically whenever the transport sits
-//! on TLS/REALITY: `decideHTTPVersion` returns `2`). Framing is the same
-//! `stream-one` model as `xhttp.rs`: one POST, request body = uplink, response
-//! body = downlink, just carried by h2 streams instead of chunked h1.
+//! 基于 HTTP/2 的 XHTTP（传输跑在 TLS/REALITY 上时 xray 会自动
+//! 选它：`decideHTTPVersion` 返回 `2`）。分帧仍是与 `xhttp.rs` 相同的
+//! `stream-one` 模型：一个 POST，请求体 = 上行，响应体 = 下行，
+//! 只是改由 h2 流承载，而不是 h1 分块。
 
 use std::io;
 
@@ -14,8 +14,8 @@ use crate::xhttp::{XhttpConfig, XhttpStream};
 
 const CHUNK_MAX: usize = 64 * 1024;
 
-/// A reused HTTP/2 connection: official xray's `xmux` shares one h2 session
-/// across many tunnels, each tunnel using its own stream(s).
+/// 一条复用的 HTTP/2 连接：官方 xray 的 `xmux` 让多个隧道共享一条 h2
+/// 会话，每个隧道用自己的流。
 pub struct H2Conn {
     send: h2::client::SendRequest<Bytes>,
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -207,8 +207,8 @@ impl H2Conn {
     }
 }
 
-/// One h2 stream carrying a `stream-one` tunnel: request body = uplink,
-/// response body = downlink.
+/// 承载 `stream-one` 隧道的一条 h2 流：请求体 = 上行，
+/// 响应体 = 下行。
 async fn stream_one_stream<F, Fut>(
     req: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
@@ -277,8 +277,8 @@ async fn stream_one_stream<F, Fut>(
     handler(stream, peer).await;
 }
 
-/// h2 server for `stream-one`: every stream on the connection is its own tunnel
-/// (the official client reuses one h2 session for many tunnels).
+/// `stream-one` 的 h2 服务端：连接上的每条流都是一个独立隧道
+/// （官方客户端会用一条 h2 会话跑多个隧道）。
 pub async fn serve_streams<S, F, Fut>(
     stream: S,
     trusted: std::sync::Arc<Vec<String>>,
@@ -311,9 +311,9 @@ where
     Ok(())
 }
 
-/// Multi-stream h2 server for XHTTP `packet-up` / `stream-up`: every request
-/// gets its own task, sessions are keyed by the path, and the downlink GET
-/// turns into the VLESS duplex stream.
+/// XHTTP `packet-up` / `stream-up` 的多流 h2 服务端：每个请求
+/// 各自一个任务，会话按路径区分，下行 GET
+/// 转成 VLESS 双工流。
 pub async fn serve_session<S, F, Fut>(
     stream: S,
     hub: std::sync::Arc<crate::xhttp::XhttpHub>,
@@ -426,7 +426,7 @@ async fn dispatch<F, Fut>(
     }
 
     if method == http::Method::POST {
-        // stream-up: the request body is the uplink.
+        // stream-up：请求体就是上行。
         let mut send = match respond.send_response(reply(200), false) {
             Ok(s) => s,
             Err(_) => return,
@@ -479,8 +479,8 @@ async fn dispatch<F, Fut>(
     let _ = respond.send_response(reply(405), true);
 }
 
-/// `packet-up` over h2: one long GET for the downlink plus one POST stream per
-/// packet on the same h2 connection.
+/// h2 上的 `packet-up`：一条长 GET 做下行，外加每个包一个 POST 流，
+/// 都跑在同一条 h2 连接上。
 pub async fn connect_packet_up<S>(
     stream: S,
     cfg: &XhttpConfig,
@@ -597,7 +597,7 @@ impl H2Conn {
                     }
                 }
             }
-            // Keep the h2 session (and the GET) alive until the tunnel tears down.
+            // 保持 h2 会话（连同这条 GET）存活，直到隧道拆除。
             std::mem::forget(send_request);
         });
 
@@ -605,8 +605,8 @@ impl H2Conn {
     }
 }
 
-/// `stream-up` over h2: POST body carries the uplink, a second stream on the
-/// same connection carries the downlink.
+/// h2 上的 `stream-up`：POST 体承载上行，同一连接上的
+/// 第二条流承载下行。
 pub async fn connect_stream_up<S>(
     stream: S,
     cfg: &XhttpConfig,

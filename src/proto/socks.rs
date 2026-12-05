@@ -6,7 +6,7 @@ use tokio::net::{TcpListener, TcpStream};
 pub struct Request {
     pub host: String,
     pub port: u16,
-    /// 1 = CONNECT, 3 = UDP ASSOCIATE.
+    /// 1 = CONNECT，3 = UDP ASSOCIATE。
     pub cmd: u8,
     /// SOCKS4 请求：成功应答在 `handshake_ex` 里已按 v4 格式写过，dispatch 阶段不能再写
     /// socks5 应答（官方 `handshake4` 写 `[0,90,...]` 后 dispatcher 直接接管）。
@@ -313,7 +313,7 @@ pub async fn reply_udp_bind(s: &mut TcpStream, addr: std::net::SocketAddr) -> io
     reply_addr(s, addr).await
 }
 
-/// Split a SOCKS5 UDP datagram: returns (host, port, payload).
+/// 拆一个 SOCKS5 UDP 数据报：返回 (host, port, payload)。
 pub fn parse_udp(d: &[u8]) -> Option<(String, u16, Vec<u8>)> {
     if d.len() < 4 || d[2] != 0 {
         return None;

@@ -12,7 +12,7 @@
 //! `stream_receive_window` / `receive_window` 是**固定值**、没有自动调谐。这里取
 //! 官方 `Max*`（默认值同样是 8 MiB / 20 MiB）作为固定值：等价于官方长连接
 //! 稳态下的上限，比取 Initial 更接近官方吞吐；代价是内存占用按上限预留，
-//! 且不会像 quic-go 那样在小流量时收缩。差异记在 KNOWN-DIFF #44。
+//! 且不会像 quic-go 那样在小流量时收缩。
 
 use std::time::Duration;
 

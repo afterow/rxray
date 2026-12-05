@@ -104,7 +104,7 @@ pub(crate) async fn async_main() {
             };
             // 官方行为（差分基线，批次 314 复验）：`-test`/`run` 在读配置**之前**就为每个文件打印
             // `Reading config`，所以读文件/解码/Build 失败也带着这些行。官方这条 Info 是异步日志，
-            // 失败退出时偶发丢失（见 KNOWN-DIFF），差分基线按「有行」录制，这里保持预打印。
+            // 失败退出时偶发丢失，差分基线按「有行」录制，这里保持预打印。
             // 批次 361：`.pb` 配置走 protobuf 通路，官方不经 `infra/conf.Build`，
             // 只做反序列化 + `core.New` 建 feature。官方 pb loader 也不打
             // `Reading config`（那是 json/yaml/toml 的 serial reader 打的），
@@ -153,8 +153,8 @@ pub(crate) async fn async_main() {
                     println!("Configuration OK.");
                 }
                 Err(e) => {
-                    // Official prints the warnings it already emitted before the
-                    // build fails, then exits 23 so systemd does not restart.
+                    // 官方在构建失败前会把已经发出的告警原样打印出来，
+                    // 然后以 23 退出，避免 systemd 重启。
                     flush_pending_warnings();
                     println!("Failed to start: {e}");
                     std::process::exit(23);

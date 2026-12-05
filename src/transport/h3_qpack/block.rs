@@ -3,28 +3,28 @@ use bytes::{Buf, BufMut};
 use super::{parse_error::ParseError, prefix_int, prefix_string};
 
 // 4.5. Field Line Representations
-// Single header field line. These representations reference the static table or
-// the dynamic table in a particular state, but do not modify that state.
+// 单个头字段行。这些表示要么引用静态表，要么引用某个特定状态下的
+// 动态表，但都不修改该状态。
 pub enum HeaderBlockField {
     // 4.5.2. Indexed Field Line
-    // Entry in the static table, or in the dynamic table with an absolute index
-    // less than the value of the Base.
+    // 静态表中的条目，或动态表中绝对索引小于 Base 值的
+    // 条目。
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 1 | T |      Index (6+)       |
     // +---+---+-----------------------+
     Indexed,
     // 4.5.3. Indexed Field Line With Post-Base Index
-    // Entry in the dynamic table with an absolute index greater than or equal
-    // to the value of the Base.
+    // 动态表中绝对索引大于等于 Base 值的条目。
+    //
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 0 | 0 | 0 | 1 |  Index (4+)   |
     // +---+---+---+---+---------------+
     IndexedWithPostBase,
     // 4.5.4. Literal Field Line With Name Reference
-    // Entry in the dynamic table with an absolute index greater than or equal
-    // to the value of the Base.
+    // 动态表中绝对索引大于等于 Base 值的条目。
+    //
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 0 | 1 | N | T |Name Index (4+)|
@@ -35,8 +35,8 @@ pub enum HeaderBlockField {
     // +-------------------------------+
     LiteralWithNameRef,
     // 4.5.5. Literal Field Line With Post-Base Name Reference
-    // The field name matches a name of an entry in the static table, or in the
-    // dynamic table with an absolute index less than the value of the Base.
+    // 字段名取自静态表，或取自动态表中绝对索引小于 Base
+    // 值的条目。
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 0 | 0 | 0 | 0 | N |NameIdx(3+)|
@@ -47,7 +47,7 @@ pub enum HeaderBlockField {
     // +-------------------------------+
     LiteralWithPostBaseNameRef,
     // 4.5.6. Literal Field Line With Literal Name
-    // Field name and field value are encoded as string literals.
+    // 字段名与字段值都按字符串字面量编码。
     //   0   1   2   3   4   5   6   7
     // +---+---+---+---+---+---+---+---+
     // | 0 | 0 | 1 | N | H |NameLen(3+)|
@@ -63,7 +63,7 @@ pub enum HeaderBlockField {
 }
 
 impl HeaderBlockField {
-    // Check how the next field is encoded according its first byte
+    // 按首字节判断下一个字段使用哪种编码
     pub fn decode(first: u8) -> Self {
         if first & 0b1000_0000 != 0 {
             HeaderBlockField::Indexed

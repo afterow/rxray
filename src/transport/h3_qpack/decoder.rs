@@ -71,7 +71,7 @@ pub struct Decoded {
     pub fields: Vec<HeaderField>,
     /// Whether one or more encoded fields were referencing the dynamic table
     pub dyn_ref: bool,
-    /// Decoded size, calculated as stated in "4.1.1.3. Header Size Constraints"
+    /// 解码后的体积，按「4.1.1.3. Header Size Constraints」计算。
     pub mem_size: u64,
 }
 
@@ -92,7 +92,7 @@ impl Decoder {
         Decoder { table }
     }
 
-    // Decode field lines received on Request of Push stream.
+    // 解码 Request 或 Push 流上收到的字段行。
     // https://www.rfc-editor.org/rfc/rfc9204.html#name-field-line-representations
     pub fn decode_header<T: Buf>(&self, buf: &mut T) -> Result<Decoded, DecoderError> {
         let (required_ref, base) = HeaderPrefix::decode(buf)?
@@ -219,7 +219,7 @@ impl Decoder {
     }
 }
 
-// Decode field lines received on Request or Push stream.
+// 解码 Request 或 Push 流上收到的字段行。
 // https://www.rfc-editor.org/rfc/rfc9204.html#name-field-line-representations
 pub fn decode_stateless<T: Buf>(buf: &mut T, max_size: u64) -> Result<Decoded, DecoderError> {
     let (required_ref, _base) = HeaderPrefix::decode(buf)?.get(0, 0)?;

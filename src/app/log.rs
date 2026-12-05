@@ -4,8 +4,8 @@
 
 use crate::*;
 
-/// Version line kept in the official shape (`Xray <ver> (<codename>) ...`) so
-/// v2rayN's `SemVerRegex` + `Match = "Xray"` both find what they look for.
+/// 版本行保持官方形状（`Xray <ver> (<codename>) ...`），
+/// 以便 v2rayN 的 `SemVerRegex` 与 `Match = "Xray"` 都能命中。
 pub(crate) const VERSION: &str = "0.1.0";
 
 /// 与官方 `core/version.go` 对齐的兼容版本号：v2rayN 与官方 CLI 都以
@@ -92,7 +92,7 @@ pub(crate) static WARN_QUEUE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::
 
 /// create-server 期（官方 `core.New` 建 client 时）才产生的 Warning。官方走异步 buffered
 /// logger，`-test` 以 exit(23) 结束时这条会被丢掉，成功路径才稳定可见，所以单独入队、
-/// 只在成功路径输出（KNOWN-DIFF #19 的第三类竞态）。
+/// 只在成功路径输出。
 pub(crate) static WARN_CREATE_QUEUE: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 

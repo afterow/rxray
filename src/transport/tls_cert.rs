@@ -1,9 +1,9 @@
-//! Serve a certificate loaded from `tlsSettings.certificates[]` (PEM chain + key).
+//! 提供从 `tlsSettings.certificates[]` 加载的证书（PEM 链 + 私钥）。
 //!
-//! Real REALITY clients never validate against a CA, so they use the per-connection
-//! ed25519/HMAC certificate. Plain `security: "tls"` peers do validate, so the
-//! configured certificate must be served verbatim and CertificateVerify must be
-//! signed by its own key (ECDSA P-256 / RSA-PSS / Ed25519).
+//! 真正的 REALITY 客户端从不做 CA 校验，因此用按连接生成的
+//! ed25519/HMAC 证书。普通 `security: "tls"` 的对端会校验，
+//! 所以配置里的证书必须原样下发，CertificateVerify 必须
+//! 用它自己的私钥签名（ECDSA P-256 / RSA-PSS / Ed25519）。
 
 use std::io;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use ring::signature::{EcdsaKeyPair, Ed25519KeyPair, RsaKeyPair};
 use ring::{rand as ring_rand, signature};
 
 pub struct ServerCert {
-    /// Leaf first, intermediates after (TLS sends the chain in this order).
+    /// 叶子证书在前，中间证书在后（TLS 按此顺序发送证书链）。
     pub chain: Vec<Vec<u8>>,
     key: Key,
 }
@@ -53,7 +53,7 @@ impl ServerCert {
             })?;
         let key = match key_der.secret_der() {
             d if d.first() == Some(&0x30) => {
-                // Try Ed25519 (PKCS#8 v1 with OID 1.3.101.112), then ECDSA P-256, then RSA.
+                // 先试 Ed25519（PKCS#8 v1，OID 1.3.101.112），再试 ECDSA P-256，最后 RSA。
                 if let Ok(kp) = Ed25519KeyPair::from_pkcs8_maybe_unchecked(d) {
                     Key::Ed25519(kp)
                 } else if let Ok(kp) = EcdsaKeyPair::from_pkcs8(
@@ -72,7 +72,7 @@ impl ServerCert {
                 }
             }
             _ => {
-                // raw ed25519 seed
+                // 原始 ed25519 种子
                 Key::Ed25519(
                     Ed25519KeyPair::from_seed_unchecked(key_der.secret_der()).map_err(|e| {
                         io::Error::new(io::ErrorKind::InvalidData, format!("ed25519 seed: {e}"))
@@ -83,7 +83,7 @@ impl ServerCert {
         Ok(Arc::new(ServerCert { chain, key }))
     }
 
-    /// `(scheme_id, signature)` for a CertificateVerify over `message`.
+    /// 对 `message` 做 CertificateVerify 用的 `(scheme_id, signature)`。
     pub fn sign(&self, message: &[u8]) -> io::Result<(u16, Vec<u8>)> {
         let rng = ring_rand::SystemRandom::new();
         match &self.key {

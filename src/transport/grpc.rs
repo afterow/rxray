@@ -1,10 +1,10 @@
-//! gRPC transport (`network: "grpc"`/`"gun"`). Xray speaks a bidirectional
-//! gRPC stream (`/<serviceName>/Tun`, `encoding.Hunk{bytes data=1}`) carried by
-//! HTTP/2 (h2c when there is no TLS/REALITY). Each chunk travels as one gRPC
-//! message: 1 byte flags, 4 byte big-endian length, then the protobuf Hunk.
+//! gRPC 传输（`network: "grpc"`/`"gun"`）。xray 说的是 gRPC
+//! 双向流（`/<serviceName>/Tun`，`encoding.Hunk{bytes data=1}`），由
+//! HTTP/2 承载（没有 TLS/REALITY 时走 h2c）。每个数据块是一个 gRPC
+//! 消息：1 字节标志、4 字节大端长度，然后是 protobuf 的 Hunk。
 //!
-//! Xray multiplexes several connections over one h2 session; we open one
-//! session per tunnel and mark it finished with `grpc-status: 0` trailers.
+//! xray 会在一条 h2 会话上复用多条连接；我们每个隧道开一条
+//! 会话，并用 `grpc-status: 0` trailer 标记结束。
 
 use std::io;
 
@@ -16,7 +16,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::xhttp::XhttpStream;
 
-/// Encode one payload chunk as a gRPC `Hunk` message.
+/// 把一个载荷块编码成 gRPC 的 `Hunk` 消息。
 fn encode_hunk(data: &[u8]) -> Bytes {
     let mut inner = Vec::with_capacity(data.len() + 6);
     inner.push(0x0A); // field 1, wire type 2 (bytes)
@@ -54,7 +54,7 @@ fn read_varint(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// Pull complete `Hunk` payloads out of a partial gRPC frame buffer.
+/// 从半包缓冲里取出完整的 `Hunk` 载荷。
 fn drain_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -67,7 +67,7 @@ fn drain_frames(buf: &mut Vec<u8>) -> Vec<Vec<u8>> {
         }
         let msg = buf[5..5 + msg_len].to_vec();
         buf.drain(..5 + msg_len);
-        // Decode the single `bytes data = 1` field of the Hunk message.
+        // 解析 Hunk 消息里唯一的 `bytes data = 1` 字段。
         if msg.first() != Some(&0x0A) {
             continue;
         }
@@ -208,8 +208,8 @@ where
     Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
 }
 
-/// One gRPC `/<service>/Tun` stream: request body hunks = uplink, response
-/// body hunks = downlink.
+/// 一条 gRPC `/<service>/Tun` 流：请求体中的 Hunk = 上行，
+/// 响应体中的 Hunk = 下行。
 async fn handle_stream<F, Fut>(
     req: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
@@ -302,8 +302,8 @@ async fn handle_stream<F, Fut>(
     handler(XhttpStream::from_parts(Some(up_tx), down_rx, None)).await;
 }
 
-/// gRPC server: every `Tun` stream on the h2 session is an independent tunnel
-/// (the official client reuses one h2 connection for many tunnels).
+/// gRPC 服务端：h2 会话上的每条 `Tun` 流都是独立隧道
+/// （官方客户端会用一条 h2 连接跑多个隧道）。
 pub async fn serve_session<S, F, Fut>(stream: S, service: String, handler: F) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,

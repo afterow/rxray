@@ -5,7 +5,7 @@
 //! `congestion.UseBBR` / `UseBrutal` 切换控制器；quinn 只允许在**连接创建前**通过
 //! `TransportConfig::congestion_controller_factory` 指定，因此这里按本地配置的
 //! `brutalUp/Down` 取 `min(up, down)` 作为 brutal 速率（官方是在拿到对端带宽后
-//! 才取 min 的，见 KNOWN-DIFF #8b）。
+//! 才取 min 的。
 
 use std::any::Any;
 use std::sync::Arc;

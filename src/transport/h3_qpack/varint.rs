@@ -4,11 +4,10 @@ use bytes::{Buf, BufMut};
 
 pub use super::coding::UnexpectedEnd;
 
-/// An integer less than 2^62
+/// 小于 2^62 的整数
 ///
-/// Values of this type are suitable for encoding as QUIC variable-length integer.
-// It would be neat if we could express to Rust that the top two bits are available for use as enum
-// discriminants
+/// 该类型的值适合编码为 QUIC 变长整数。
+// 如果能让 Rust 知道高两位可以当枚举判别值用就好了
 #[derive(Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct VarInt(pub(crate) u64);
 
@@ -21,17 +20,17 @@ impl Div<u64> for VarInt {
 }
 
 impl VarInt {
-    /// The largest representable value
+    /// 可表示的最大值
     pub const MAX: VarInt = VarInt((1 << 62) - 1);
-    /// The largest encoded value length
+    /// 编码后的最大字节数
     pub const MAX_SIZE: usize = 8;
 
-    /// Construct a `VarInt` infallibly
+    /// 无失败地构造一个 `VarInt`
     pub const fn from_u32(x: u32) -> Self {
         VarInt(x as u64)
     }
 
-    /// Succeeds iff `x` < 2^62
+    /// 当且仅当 `x` < 2^62 时成功
     pub fn from_u64(x: u64) -> Result<Self, VarIntBoundsExceeded> {
         if x < 2u64.pow(62) {
             Ok(VarInt(x))
@@ -40,21 +39,21 @@ impl VarInt {
         }
     }
 
-    /// Create a VarInt without ensuring it's in range
+    /// 直接构造 `VarInt`，不做范围检查
     ///
     /// # Safety
     ///
-    /// `x` must be less than 2^62.
+    /// `x` 必须小于 2^62。
     pub const unsafe fn from_u64_unchecked(x: u64) -> Self {
         VarInt(x)
     }
 
-    /// Extract the integer value
+    /// 取出整数值
     pub const fn into_inner(self) -> u64 {
         self.0
     }
 
-    /// Compute the number of bytes needed to encode this value
+    /// 计算该值编码所需的字节数
     pub fn size(self) -> usize {
         let x = self.0;
         if x < 2u64.pow(6) {
@@ -70,7 +69,7 @@ impl VarInt {
         }
     }
 
-    /// Length of an encoded value from its first byte
+    /// 由首字节推断编码后的长度
     pub fn encoded_size(first: u8) -> usize {
         2usize.pow((first >> 6) as u32)
     }
@@ -153,7 +152,7 @@ impl From<u32> for VarInt {
 
 impl std::convert::TryFrom<u64> for VarInt {
     type Error = VarIntBoundsExceeded;
-    /// Succeeds iff `x` < 2^62
+    /// 当且仅当 `x` < 2^62 时成功
     fn try_from(x: u64) -> Result<Self, VarIntBoundsExceeded> {
         VarInt::from_u64(x)
     }
@@ -161,7 +160,7 @@ impl std::convert::TryFrom<u64> for VarInt {
 
 impl std::convert::TryFrom<usize> for VarInt {
     type Error = VarIntBoundsExceeded;
-    /// Succeeds iff `x` < 2^62
+    /// 当且仅当 `x` < 2^62 时成功
     fn try_from(x: usize) -> Result<Self, VarIntBoundsExceeded> {
         VarInt::try_from(x as u64)
     }
@@ -198,6 +197,6 @@ impl<T: BufMut> BufMutExt for T {
         VarInt::from_u64(x).unwrap().encode(self);
     }
 }
-/// Error returned when constructing a `VarInt` from a value >= 2^62
+/// 由 >= 2^62 的值构造 `VarInt` 时返回的错误
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct VarIntBoundsExceeded(pub(crate) u64);

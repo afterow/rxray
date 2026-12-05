@@ -1,8 +1,8 @@
-//! Legacy shadowsocks (AEAD) UDP relay: SIP002 packet format.
+//! Legacy shadowsocks（AEAD）UDP 中继：SIP002 包格式。
 //!
-//! Every datagram is independent: `salt | AEAD(subkey, nonce=0, plaintext)`
-//! where `plaintext = ATYP addr port | payload`, and `subkey` is HKDF-SHA1 of
-//! the master key with the packet salt ("ss-subkey", as in the TCP stream).
+//! 每个数据报相互独立：`salt | AEAD(subkey, nonce=0, plaintext)`，
+//! 其中 `plaintext = ATYP addr port | payload`，`subkey` 是对主密钥与
+//! 包 salt 做 HKDF-SHA1（"ss-subkey"，与 TCP 流一致）。
 
 use crate::shadowsocks::{open_udp, seal_udp, Method};
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 
-/// SOCKS-style address header (`ATYP | addr | port`), no payload.
+/// SOCKS 风格地址头（`ATYP | addr | port`），不含载荷。
 pub fn encode_addr(host: &str, port: u16) -> Vec<u8> {
     let mut out = Vec::new();
     match host.parse::<std::net::IpAddr>() {
@@ -69,14 +69,14 @@ pub fn parse_addr(buf: &[u8]) -> Option<(String, u16, usize)> {
     }
 }
 
-/// Client-side session against one legacy shadowsocks server.
+/// 面向单个 legacy shadowsocks 服务端的客户端会话。
 ///
-/// Official `shadowsocks/client.go` dials the server with `network = UDP`
-/// (a connected socket) and keeps that socket for the whole association: every
-/// request is a self-contained `salt | AEAD(addr+payload)` datagram and every
-/// reply repeats the address header, so one fd serves mixed targets. Mirroring
-/// that gives both demultiplexing and one NAT entry per server instead of one
-/// socket per datagram.
+/// 官方 `shadowsocks/client.go` 以 `network = UDP` 连到服务端
+/// （已连接的套接字），并在整个关联期间复用该套接字：每个
+/// 请求都是自包含的 `salt | AEAD(addr+payload)` 数据报，每个
+/// 回复都重复带上地址头，因此一个 fd 就能服务多个目标。照此实现
+/// 既得到解复用，也能做到每个服务端只有一个 NAT 表项，而不是
+/// 每个数据报一个套接字。
 pub struct SsUdpClient {
     sock: Arc<UdpSocket>,
     method: Method,
@@ -155,8 +155,8 @@ impl SsUdpClient {
         Ok(client)
     }
 
-    /// Register the reply stream for one target; a later call for the same
-    /// target replaces the previous subscriber.
+    /// 为某个目标登记回复流；同一目标再次调用会
+    /// 替换掉先前的订阅者。
     pub async fn subscribe(
         &self,
         host: &str,
@@ -178,10 +178,10 @@ impl SsUdpClient {
     }
 }
 
-/// Session reuse: one upstream socket per `(client, target)` pair, aged out
-/// after `ttl` of inactivity (official shadowsocks default: 300s). Without
-/// this every datagram opened its own socket, so a 20-packet burst created 20
-/// sockets and 20 upstream NAT entries.
+/// 会话复用：每个 `(client, target)` 一条上游套接字，空闲 `ttl`
+/// 后回收（官方 shadowsocks 默认 300s）。没有它的话
+/// 每个数据报都会新开套接字，20 个包的突发就产生 20 个
+/// 套接字和 20 个上游 NAT 表项。
 pub struct Sessions {
     map: Mutex<HashMap<(SocketAddr, String, u16), Arc<Session>>>,
     created: AtomicU64,
@@ -220,8 +220,8 @@ impl Sessions {
         self.created.load(Ordering::Relaxed)
     }
 
-    /// Resolve `(peer, target)` to a live upstream socket without a per-packet
-    /// bind, then send one datagram through it.
+    /// 把 `(peer, target)` 解析成一条活跃上游套接字，不做逐包
+    /// 绑定，然后经它发一个数据报。
     pub async fn forward(
         &self,
         server: &Arc<UdpSocket>,
@@ -295,7 +295,7 @@ impl Sessions {
         sess.up.send(payload).await.is_ok()
     }
 
-    /// Drop idle sessions; their reader tasks notice `alive == false` and exit.
+    /// 回收空闲会话；其读任务会看到 `alive == false` 后退出。
     pub async fn sweep(&self) {
         let cutoff = now_ms().saturating_sub(self.ttl.as_millis() as u64);
         let mut map = self.map.lock().await;
@@ -309,7 +309,7 @@ impl Sessions {
     }
 }
 
-/// Server side: decrypt each datagram, relay it to the target, encrypt the reply.
+/// 服务端：逐包解密，中继到目标，再把回复加密。
 pub async fn serve(
     listen: String,
     method: Method,
@@ -359,8 +359,8 @@ pub async fn serve(
                     crate::trojan_server::UdpVerdict::Direct => {}
                 }
             }
-            // Per-packet finalRules check (roadmap 7-g-3): re-evaluated on every
-            // datagram, not once per session.
+            // 逐包做 finalRules 检查：每个数据报都重新
+            // 评估，而不是整个会话只评一次。
             if let Some((host_ip, _)) = resolve_target(&host, port).await {
                 if let Some(delay) = crate::finalrule::server_gate("udp", port, host_ip) {
                     tokio::time::sleep(delay).await;
@@ -435,8 +435,8 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// Minimal legacy-ss relay that echoes `addr | payload` straight back, so
-    /// tests can assert the client strips the reply header.
+    /// 极简 legacy-ss 中继，原样回写 `addr | payload`，
+    /// 便于测试断言客户端会剥掉回复头。
     async fn spawn_echo_ss(password: &'static str) -> (String, Arc<Mutex<HashSet<SocketAddr>>>) {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
@@ -464,8 +464,8 @@ mod tests {
         (addr.to_string(), peers)
     }
 
-    /// One connection must carry a burst of datagrams (one server-side peer),
-    /// and every reply must come back with its address header stripped.
+    /// 一条连接必须能承载一串数据报（对应一个服务端 peer），
+    /// 且每个回复都要带上地址头、再由客户端剥掉。
     #[tokio::test]
     async fn connect_binds_send_through_src() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -510,7 +510,7 @@ mod tests {
         );
     }
 
-    /// Replies for different targets are routed by the address header.
+    /// 不同目标的回复按地址头路由。
     #[tokio::test]
     async fn client_demuxes_by_target() {
         let (server, _) = spawn_echo_ss("pw").await;
@@ -525,8 +525,8 @@ mod tests {
         assert_eq!(b.recv().await.unwrap(), b"B".to_vec());
     }
 
-    /// A burst of 20 datagrams from one client to one target must create exactly
-    /// one upstream socket (roadmap 7-g-2 acceptance shape).
+    /// 单个客户端朝单个目标的 20 个数据报突发，必须只产生
+    /// 一条上游套接字。
     #[tokio::test]
     async fn concurrent_packets_reuse_one_socket() {
         let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();

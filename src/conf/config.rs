@@ -14,12 +14,12 @@ pub struct Config {
     pub dns: Option<DnsSettings>,
     #[serde(default)]
     pub api: Option<ApiSettings>,
-    /// v2rayN (and v2ray/Xray users) put the expvar HTTP endpoint here:
-    /// `"metrics": { "listen": "127.0.0.1:10085" }`.
+    /// v2rayN（以及 v2ray/Xray 用户）把 expvar HTTP 端点写在这里：
+    /// `"metrics": { "listen": "127.0.0.1:10085" }`。
     #[serde(default)]
     pub metrics: Option<MetricsSettings>,
-    /// Presence of `"stats": {}` enables the counters (they are always
-    /// recorded; this mirrors the official "stats is required" gate).
+    /// 出现 `"stats": {}` 就会启用计数器（计数本身一直在
+    /// 记录；这里对齐官方的「必须写 stats」门槛）。
     #[serde(default)]
     pub stats: Option<StatsSettings>,
     #[serde(default)]
@@ -121,8 +121,8 @@ pub struct MetricsSettings {
     pub tag: Option<String>,
 }
 
-/// `"stats": {}` — an empty object in every real config; fields are accepted
-/// and ignored so that `{}` and `{"stats": {}}` both parse.
+/// `"stats": {}` —— 实际配置里都是空对象；字段会被接受
+/// 但忽略，因此 `{}` 与 `{"stats": {}}` 都能解析。
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct StatsSettings {}
 
@@ -226,7 +226,7 @@ pub struct DnsSettings {
     #[serde(default, rename = "serveExpiredTTL")]
     pub serve_expired_ttl: u32,
     /// `dns.script`：Lua 脚本（官方 26.11.9 用 gopher-lua，脚本路径必须 `.lua`）。
-    /// rxray 只做 Build 期互斥校验与脚本路径解析/可读，脚本体不执行（批次 351，见 KNOWN-DIFF）。
+    /// rxray 只做 Build 期互斥校验与脚本路径解析/可读，脚本体不执行（批次 351）。
     #[serde(default, rename = "script")]
     pub script: Option<String>,
     /// `dns.tag`：没有写 `servers[].tag` 的 client 都继承它（批次 349）。
@@ -244,8 +244,8 @@ pub struct RoutingSettings {
     pub balancers: Vec<Balancer>,
 }
 
-/// Official `routing.balancers[]` entry: a rule can ask for `balancerTag`
-/// and the selected selector list decides which outbounds may serve it.
+/// 官方 `routing.balancers[]` 条目：规则可以指定 `balancerTag`，
+/// 再由选中的 selector 列表决定哪些出站可以服务它。
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct Balancer {
     #[serde(default)]
@@ -752,10 +752,10 @@ pub struct InSettings {
     /// `protocol: hysteria` 入站：官方 `HysteriaServerConfig.version`（只认 2）。
     #[serde(default)]
     pub version: Option<i32>,
-    /// VLESS inbound TLS fallback: non-VLESS TLS clients are relayed here.
+    /// VLESS 入站的 TLS fallback：非 VLESS 的 TLS 客户端会被中继到这里。
     #[serde(default)]
     pub fallbacks: Vec<Fallback>,
-    /// shadowsocks inbound: cipher name (`method`) and `password`.
+    /// shadowsocks 入站：加密方法名（`method`）与 `password`。
     #[serde(default)]
     pub method: Option<String>,
     #[serde(default)]
@@ -773,7 +773,7 @@ pub struct InSettings {
     pub users: Vec<User>,
     #[serde(default, deserialize_with = "de_lenient_string")]
     pub dest: Option<String>,
-    /// HTTP proxy inbound accounts (`{"user": "...", "pass": "..."}`).
+    /// HTTP 代理入站账号（`{"user": "...", "pass": "..."}`）。
     #[serde(default)]
     pub accounts: Vec<Account>,
     /// dokodemo-door fixed target；masque 入站是 `[]string` 形式的地址前缀
@@ -886,13 +886,13 @@ pub struct OutSettings {
     /// `hysteria` outbound: `version`（官方只认 2）。
     #[serde(default)]
     pub version: Option<i32>,
-    /// trojan outbound: `{"servers": [{"address", "port", "password"}]}`.
+    /// trojan 出站：`{"servers": [{"address", "port", "password"}]}`。
     #[serde(default)]
     pub servers: Option<Vec<TrojanServer>>,
-    /// freedom outbound: send all direct traffic to this `host:port` instead.
+    /// freedom 出站：把所有直连流量改发到这个 `host:port`。
     #[serde(default)]
     pub redirect: Option<String>,
-    /// socks / http outbound: single proxy endpoint + optional credentials；
+    /// socks / http 出站：单个代理端点 + 可选账号密码。
     /// vless/vmess 也有官方支持的「扁平写法」（v2rayN 生成的就是这种）：
     /// `{"address","port","id","flow","encryption"}`，与 `vnext` 等价。
     /// 类型是字符串（socks/http/dns 单地址）或数组（wireguard 多地址）。
@@ -919,13 +919,13 @@ pub struct OutSettings {
     /// 扁平 shadowsocks 出站：`method`（cipher）。
     #[serde(default)]
     pub method: Option<String>,
-    /// loopback outbound: re-enter routing under this inbound tag.
+    /// loopback 出站：以该入站 tag 重新进入路由。
     #[serde(default, rename = "inboundTag")]
     pub inbound_tag: Option<String>,
-    /// blackhole outbound: bytes sent before closing the connection.
+    /// blackhole 出站：关闭连接前先发送的字节数。
     #[serde(default)]
     pub response: Option<BlackholeResponse>,
-    /// freedom outbound: final-stage allow/block rules, matched in order.
+    /// freedom 出站：末段放行 / 阻断规则，按顺序匹配。
     #[serde(default, rename = "finalRules")]
     pub final_rules: Option<Vec<FinalRule>>,
     /// freedom outbound: 已移除的 `ipsBlocked`（Build 期打迁移 warning）。
@@ -954,7 +954,7 @@ pub struct OutSettings {
     pub rewrite_address: Option<AddressValue>,
     #[serde(default, rename = "rewritePort")]
     pub rewrite_port: Option<u16>,
-    /// `dns` outbound：`userLevel`（uint32）。
+    /// `dns` 出站：`userLevel`（uint32）。
     #[serde(default, rename = "userLevel")]
     pub user_level: Option<u32>,
     /// `dns` outbound：上游网络（`tcp` / `udp`），缺省跟随来源。
@@ -1069,21 +1069,21 @@ impl AddressValue {
     }
 }
 
-/// One `freedom.settings.finalRules` entry. Every present condition must match.
+/// 一条 `freedom.settings.finalRules` 条目。写出的条件必须全部命中。
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct FinalRule {
     #[serde(default)]
     pub action: Option<String>,
-    /// "tcp" | "udp" | "tcp,udp" | ["tcp", "udp"].
+    /// "tcp" | "udp" | "tcp,udp" | ["tcp", "udp"]。
     #[serde(default)]
     pub network: Option<NetworkSpec>,
     /// number | string, same syntax as routing `port` ("53,443", "1000-2000").
     #[serde(default)]
     pub port: Option<PortSpec>,
-    /// CIDR list; routing `ip` syntax, `geoip:*` is not supported and is ignored.
+    /// CIDR 列表；语法同路由 `ip`，不支持 `geoip:*`，会被忽略。
     #[serde(default)]
     pub ip: Option<Vec<String>>,
-    /// "30" | "30-90" seconds of blackhole before the connection is closed.
+    /// "30" | "30-90"：黑洞多少秒后再关闭连接。
     #[serde(default, rename = "blockDelay")]
     pub block_delay: Option<String>,
 }
@@ -1127,7 +1127,7 @@ impl PortSpec {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct BlackholeResponse {
-    /// `"none"` (close silently) or `"http"` (send an HTTP 403 page) or `"custom"`.
+    /// `"none"`（静默关闭）或 `"http"`（返回 HTTP 403 页面）或 `"custom"`。
     #[serde(default, rename = "type")]
     pub kind: Option<String>,
     /// `custom` 响应体：官方 base64 解码，失败报 `failed to decode custom response data: …`。
@@ -1180,7 +1180,7 @@ pub struct TrojanServer {
     pub port: Option<u16>,
     #[serde(default)]
     pub password: Option<String>,
-    /// shadowsocks outbound: cipher name next to `password`.
+    /// shadowsocks 出站：与 `password` 搭配的加密方法名。
     #[serde(default)]
     pub method: Option<String>,
     /// socks/http outbound 的 `servers[].users`（官方 `SocksRemoteConfig/HTTPRemoteConfig`）。
@@ -1221,7 +1221,7 @@ pub struct User {
     pub pass: Option<String>,
     #[serde(default, rename = "level")]
     pub level: Option<u32>,
-    /// trojan inbound clients use `password` instead of `id`.
+    /// trojan 入站客户端用 `password` 而不是 `id`。
     #[serde(default)]
     pub password: Option<String>,
     /// hysteria 协议入站/出站的账号口令（官方 `proxy/hysteria.Account.auth`）。
@@ -1230,15 +1230,15 @@ pub struct User {
     #[serde(default, deserialize_with = "de_string_or_empty")]
     #[allow(dead_code)]
     pub flow: String,
-    /// vmess users: body security (`auto` / `none` / `aes-128-gcm` / `chacha20-poly1305`).
+    /// vmess 用户：body 加密（`auto` / `none` / `aes-128-gcm` / `chacha20-poly1305`）。
     #[serde(default)]
     pub security: Option<String>,
-    /// Accepted for compatibility, AEAD-only builds ignore alterId.
+    /// 为兼容性接受；仅 AEAD 的构建会忽略 alterId。
     /// 官方 26.11.9 已弃用 `alterId`：任何 JSON 形态都静默忽略（批次 333）
     #[serde(default, rename = "alterId")]
     #[allow(dead_code)]
     pub alter_id: Option<serde_json::Value>,
-    /// vmess `experiments` (official `TestsEnabled`): `AuthenticatedLength` etc.
+    /// vmess `experiments`（官方 `TestsEnabled`）：`AuthenticatedLength` 等。
     #[serde(default)]
     pub experiments: Option<String>,
     /// vless 出站 users：`encryption`（`none` 或 `mlkem768x25519plus.` 的尾串）。
@@ -1460,8 +1460,8 @@ impl HysteriaStreamSettings {
     }
 }
 
-/// `streamSettings.sockopt`: socket-level knobs for outbound dials and inbound
-/// accepts. Unknown/unsupported values fall back to the default silently.
+/// `streamSettings.sockopt`：出站拨号与入站接受时的套接字级开关。
+/// 未知 / 不支持的值静默回落到默认值。
 /// `tcpSettings` / `rawSettings`：只解析 `header`（官方还可配 `acceptProxyProtocol`）。
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct TcpSettings {
@@ -1923,7 +1923,7 @@ pub struct RealitySettings {
     pub mldsa65_verify: Option<String>,
     #[allow(dead_code)]
     pub fingerprint: Option<String>,
-    // --- server side ---
+    // --- 服务端侧 ---
     /// 官方 `dest` 是 `json.RawMessage`：数字 / 字符串 / `null` 都参与 target 推导，
     /// 其余形态得到空串再报 `please fill in a valid value for "target"`（批次 328）。
     #[serde(default, deserialize_with = "de_present_value")]

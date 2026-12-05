@@ -590,7 +590,7 @@ impl HysteriaOutbound {
             .datagram_receive_buffer_size(Some(1 << 20))
             .datagram_send_buffer_size(1 << 20);
         // 官方 `quicParams` 的窗口/空闲超时/keep-alive（缺省 8 MiB / 20 MiB / 30s）。
-        // quinn 的窗口是固定值，取官方 `Max*` 作为上限近似，见 KNOWN-DIFF #44。
+        // quinn 的窗口是固定值，取官方 `Max*` 作为上限近似。
         crate::quic_params::apply(self.cfg.quic.as_ref(), &mut transport);
         // 官方给 `quic.Transport{DisableGSO}`（发送端批量发送）；quinn 的等价开关在
         // `TransportConfig::enable_segmentation_offload` 上，语义一致（关掉后每包一次 write）。

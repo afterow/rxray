@@ -1,9 +1,9 @@
-//! Shadowsocks 2022 (SIP022): BLAKE3 session subkeys, AEAD length/payload
-//! chunks, standalone stream headers, `2022-blake3-*` methods.
+//! Shadowsocks 2022（SIP022）：BLAKE3 会话子密钥、AEAD 长度与载荷
+//! 分块、独立流头、`2022-blake3-*` 系列方法。
 //!
-//! Wire format (per proxy stream):
-//!   salt | AEAD(fixed header) | AEAD(variable header) | [AEAD(len) AEAD(payload)]*
-//! and on the response side the fixed header doubles as the first length.
+//! 线上格式（按代理流）：
+//!   salt | AEAD(固定头) | AEAD(可变头) | [AEAD(len) AEAD(payload)]*
+//! 响应方向上的固定头同时充当第一个长度。
 
 use std::io;
 use std::pin::Pin;
@@ -16,8 +16,8 @@ use ring::aead::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-/// 2022 edition Alice/Bob methods. Unlike the legacy AEAD methods the PSK is
-/// taken verbatim (base64 in config), never derived from a password.
+/// 2022 版 Alice/Bob 方法。与 legacy AEAD 不同，PSK 是
+/// 原样使用的（配置里为 base64），绝不从口令派生。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Aes128Gcm,
@@ -56,7 +56,7 @@ impl Method {
 const KEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
 const IDENTITY_CONTEXT: &str = "shadowsocks 2022 identity subkey";
 
-/// `blake3::derive_key(context, psk || salt)`, truncated to the method's key size.
+/// `blake3::derive_key(context, psk || salt)`，按方法要求的密钥长度截断。
 fn session_key(psk: &[u8], salt: &[u8], method: Method) -> Vec<u8> {
     let mut km = Vec::with_capacity(psk.len() + salt.len());
     km.extend_from_slice(psk);
@@ -65,7 +65,7 @@ fn session_key(psk: &[u8], salt: &[u8], method: Method) -> Vec<u8> {
     out[..method.key_len()].to_vec()
 }
 
-/// `blake3::derive_key("shadowsocks 2022 identity subkey", psk || salt)`.
+/// `blake3::derive_key("shadowsocks 2022 identity subkey", psk || salt)`。
 fn identity_key(psk: &[u8], salt: &[u8], method: Method) -> Vec<u8> {
     let mut km = Vec::with_capacity(psk.len() + salt.len());
     km.extend_from_slice(psk);
@@ -74,7 +74,7 @@ fn identity_key(psk: &[u8], salt: &[u8], method: Method) -> Vec<u8> {
     out[..method.key_len()].to_vec()
 }
 
-/// `blake3_512(userPSK)[..16]`, the identity a EIH block carries.
+/// `blake3_512(userPSK)[..16]`，即 EIH 块携带的身份标识。
 pub(crate) fn psk_hash(psk: &[u8]) -> [u8; 16] {
     let mut h = blake3::Hasher::new();
     h.update(psk);
@@ -117,7 +117,7 @@ fn ecb_block(method: Method, key: &[u8], block: &mut [u8; 16], encrypt: bool) ->
     Ok(())
 }
 
-/// Splits the client PSK chain (`psk1:psk2`) and validates each key length.
+/// 拆分客户端 PSK 链（`psk1:psk2`）并校验每把密钥的长度。
 fn parse_psk_chain(password: &str, method: Method) -> io::Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     for part in password.split(':') {
@@ -133,7 +133,7 @@ fn parse_psk_chain(password: &str, method: Method) -> io::Result<Vec<Vec<u8>>> {
     Ok(out)
 }
 
-/// Base64 PSK as configured; accepts both standard and URL-safe alphabets.
+/// 配置中的 base64 PSK；标准与 URL-safe 两种字母表都接受。
 pub(crate) fn decode_psk(password: &str) -> io::Result<Vec<u8>> {
     for engine in [
         base64::engine::general_purpose::STANDARD,
@@ -152,7 +152,7 @@ pub(crate) fn decode_psk(password: &str) -> io::Result<Vec<u8>> {
 }
 
 fn nonce_bytes(counter: u64) -> [u8; 12] {
-    // u96 little-endian counter; only the low 64 bits are ever used here.
+    // u96 小端计数器；这里实际只用到低 64 位。
     let mut n = [0u8; 12];
     n[..8].copy_from_slice(&counter.to_le_bytes());
     n
@@ -265,22 +265,22 @@ fn read_addr(buf: &[u8]) -> Option<(String, u16, usize)> {
     }
 }
 
-/// One shadowsocks-2022 proxy stream (request or response direction).
+/// 一条 shadowsocks-2022 代理流（请求方向或响应方向）。
 pub struct Ss2022Io<S> {
     /// 多用户服务端：EIH 反查命中的 `users` 下标（用于 user 级统计）。
     pub chosen_user: Option<usize>,
     inner: S,
     method: Method,
     psk: Vec<u8>,
-    /// Client PSK chain (`master:user`); the last entry encrypts the session.
+    /// 客户端 PSK 链（`master:user`）；由最后一项加密会话。
     chain: Vec<Vec<u8>>,
-    /// Server-side multi-user master PSK (EIH key).
+    /// 服务端多用户 master PSK（EIH 密钥）。
     master: Option<Vec<u8>>,
-    /// Server-side user PSKs indexed by `psk_hash`.
+    /// 服务端用户 PSK，按 `psk_hash` 索引。
     users: Vec<Vec<u8>>,
     is_client: bool,
 
-    // write side
+    // 写侧
     wkey: Option<LessSafeKey>,
     wnonce: u64,
     out: Vec<u8>,
@@ -288,7 +288,7 @@ pub struct Ss2022Io<S> {
     peer_request_salt: Vec<u8>,
     w_header_sent: bool,
 
-    // read side
+    // 读侧
     rkey: Option<LessSafeKey>,
     rnonce: u64,
     in_buf: Vec<u8>,
@@ -379,15 +379,15 @@ impl<S> Ss2022Io<S> {
     }
 }
 
-/// Client constructor: PSK decoded, request header written by
-/// [`Ss2022Io::write_request_header`].
+/// 客户端构造：完成 PSK 解码，请求头由
+/// [`Ss2022Io::write_request_header`] 写出。
 pub fn client<S>(inner: S, method: Method, password: &str) -> io::Result<Ss2022Io<S>> {
     Ss2022Io::new(inner, method, password, true)
 }
 
-/// Client with an EIH PSK chain (`master:user`): the salt is followed by
-/// `AES-ECB(identitySubKey(psk[i], salt))` over `blake3_512(psk[i+1])[..16]`, and
-/// the session itself uses the last PSK.
+/// 带 EIH PSK 链（`master:user`）的客户端：salt 之后紧跟
+/// `AES-ECB(identitySubKey(psk[i], salt))` 作用于 `blake3_512(psk[i+1])[..16]`，
+/// 会话本身使用最后一把 PSK。
 pub fn client_chain<S>(inner: S, method: Method, password: &str) -> io::Result<Ss2022Io<S>> {
     if password.contains(':') {
         let chain = parse_psk_chain(password, method)?;
@@ -400,14 +400,14 @@ pub fn client_chain<S>(inner: S, method: Method, password: &str) -> io::Result<S
     }
 }
 
-/// Server constructor: header parsed by [`Ss2022Io::read_request_header`].
+/// 服务端构造：头部由 [`Ss2022Io::read_request_header`] 解析。
 pub fn server<S>(inner: S, method: Method, password: &str) -> io::Result<Ss2022Io<S>> {
     Ss2022Io::new(inner, method, password, false)
 }
 
-/// Multi-user server (official `MultiUserServerConfig`): `master` decrypts the
-/// one-hop EIH block, the recovered hash selects a user PSK, and that PSK
-/// derives the session keys together with the received salt.
+/// 多用户服务端（官方 `MultiUserServerConfig`）：`master` 解开
+/// 一跳 EIH 块，恢复出的哈希选中某个用户 PSK，该 PSK
+/// 与收到的 salt 一起派生会话密钥。
 pub fn server_multi<S>(
     inner: S,
     method: Method,
@@ -456,7 +456,7 @@ impl<S> Ss2022Io<S> {
             )
         })?;
         let session_psk = if let Some(master) = self.master.clone() {
-            // One-hop EIH: 16-byte AES block keyed by identitySubKey(master, salt).
+            // 一跳 EIH：16 字节 AES 块，密钥为 identitySubKey(master, salt)。
             let mut block = [0u8; 16];
             self.inner.read_exact(&mut block).await.map_err(|_| {
                 io::Error::new(
@@ -496,7 +496,7 @@ impl<S> Ss2022Io<S> {
         Ok(())
     }
 
-    /// Client: emit salt + fixed header + variable header (address and padding).
+    /// 客户端：写出 salt + 固定头 + 可变头（地址与填充）。
     pub async fn write_request_header(&mut self, host: &str, port: u16) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -505,7 +505,7 @@ impl<S> Ss2022Io<S> {
             return Ok(());
         }
         self.start_salt();
-        // EIH chain: one AES block per intermediate PSK, bound to this salt.
+        // EIH 链：每个中间 PSK 一个 AES 块，都绑定本次 salt。
         let salt = self.own_salt.clone();
         for i in 0..self.chain.len().saturating_sub(1) {
             let key = identity_key(&self.chain[i], &salt, self.method);
@@ -515,7 +515,7 @@ impl<S> Ss2022Io<S> {
         }
         let mut var = Vec::new();
         put_addr(&mut var, host, port);
-        // No payload yet: the spec requires non-zero padding in that case.
+        // 此时还没有载荷：规范要求这种情况下的填充非零。
         let pad_len: u16 = 16 + (rand::random::<u16>() % 48);
         var.extend_from_slice(&pad_len.to_be_bytes());
         let mut pad = vec![0u8; pad_len as usize];
@@ -539,7 +539,7 @@ impl<S> Ss2022Io<S> {
         Ok(())
     }
 
-    /// Server: read salt + both header chunks, returning the target address.
+    /// 服务端：读 salt 与两段头，返回目标地址。
     pub async fn read_request_header(&mut self) -> io::Result<(String, u16)>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -622,8 +622,8 @@ impl<S> Ss2022Io<S> {
         Ok((host, port))
     }
 
-    /// Client: consume the response salt + fixed header already present in
-    /// `in_buf`. The header's length field is the first payload chunk size.
+    /// 客户端：消费响应方向的 salt 与固定头，二者已经在
+    /// `in_buf` 里。固定头的长度字段就是第一个载荷块的大小。
     fn parse_response_header(&mut self) -> io::Result<()> {
         let klen = self.method.key_len();
         let salt_len = klen;
@@ -675,8 +675,8 @@ impl<S> Ss2022Io<S> {
         Ok(())
     }
 
-    /// Server: emit salt + response header; the fixed header's length field
-    /// is the first payload size, so the first payload travels with it.
+    /// 服务端：写出 salt 与响应头；固定头的长度字段
+    /// 就是第一个载荷大小，因此首个载荷随之一起发出。
     fn start_response(&mut self, first_len: usize) {
         self.start_salt();
         let mut fixed = Vec::with_capacity(11 + self.peer_request_salt.len());
@@ -711,8 +711,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for Ss2022Io<S> {
         if !self.r_header_done && !self.is_client {
             return Poll::Ready(Err(io::Error::other("ss2022: header not read yet")));
         }
-        // The server sends its header together with the first payload, so the
-        // client must not block waiting for it before reading data.
+        // 服务端把头部与首个载荷一起发出，因此
+        // 客户端不能在读数据前阻塞等待头部。
         while self.is_client && !self.r_header_done {
             let need = self.method.key_len() + 11 + 2 * self.method.key_len() + 16;
             if self.in_buf.len() >= need {
@@ -820,7 +820,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Ss2022Io<S> {
 
         let take = data.len().min(MAX_CHUNK);
         if !self.w_header_sent {
-            // Response side: header + first payload go out together.
+            // 响应方向：头部与首个载荷一起发出。
             self.start_response(take);
             let pay_ct = seal(self.w(), &data[..take], self.wnonce);
             self.wnonce += 1;
@@ -904,7 +904,7 @@ mod tests {
         assert_eq!(chain[0], vec![0x41u8; 32]);
         assert_eq!(chain[1], (0u8..32).collect::<Vec<u8>>());
 
-        // chacha methods are rejected for multi-user (official restriction).
+        // 多用户场景下 chacha 系方法被拒绝（官方限制）。
         assert!(ecb_block(Method::ChaCha20Poly1305, &key, &mut block, true).is_err());
     }
 

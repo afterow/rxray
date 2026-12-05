@@ -26,11 +26,11 @@ impl HuffmanDecoder {
     fn check_eof(&self, bit_pos: &mut BitWindow, input: &[u8]) -> Result<Option<u32>, Error> {
         use std::cmp::Ordering;
         match ((bit_pos.byte + 1) as usize).cmp(&input.len()) {
-            // Position is out-of-range
+            // 位置越界
             Ordering::Greater => {
                 return Ok(None);
             }
-            // Position is on the last byte
+            // 位置落在最后一个字节
             Ordering::Equal => {
                 let side = bit_pos.opposite_bit_window();
 
@@ -79,23 +79,23 @@ impl HuffmanDecoder {
     }
 }
 
-/// Read `len` bits from the `src` slice at the specified position
+/// 从 `src` 切片指定位置读取 `len` 个比特
 ///
-/// Never read more than 8 bits at a time. `bit_offset` may be larger than 8.
+/// 一次最多读 8 个比特。`bit_offset` 可能大于 8。
 fn read_bits(src: &[u8], mut byte_offset: u32, mut bit_offset: u32, len: u32) -> Result<u8, ()> {
     if len == 0 || len > 8 || src.len() as u32 * 8 < (byte_offset * 8) + bit_offset + len {
         return Err(());
     }
 
-    // Deal with `bit_offset` > 8
+    // 处理 `bit_offset` > 8 的情况
     byte_offset += bit_offset / 8;
     bit_offset -= (bit_offset / 8) * 8;
 
     Ok(if bit_offset + len <= 8 {
-        // Read all the bits from a single byte
+        // 从单个字节里读出所有比特
         (src[byte_offset as usize] << bit_offset) >> (8 - len)
     } else {
-        // The range of bits spans over 2 bytes
+        // 比特范围跨两个字节
         let mut result = (src[byte_offset as usize] as u16) << 8;
         result |= src[byte_offset as usize + 1] as u16;
         ((result << bit_offset) >> (16 - len)) as u8
@@ -103,7 +103,7 @@ fn read_bits(src: &[u8], mut byte_offset: u32, mut bit_offset: u32, len: u32) ->
 }
 
 macro_rules! bits_decode {
-    // general way
+    // 通用写法
     (
         lookup: $count:expr, [
         $($sym:expr,)*
@@ -117,7 +117,7 @@ macro_rules! bits_decode {
             ]
         }
     };
-    // 2-final
+    // 2 位终结
     ( $first:expr, $second:expr ) => {
         HuffmanDecoder {
             lookup: 1,
@@ -127,7 +127,7 @@ macro_rules! bits_decode {
             ]
         }
     };
-    // 4-final
+    // 4 位终结
     ( $first:expr, $second:expr, $third:expr, $fourth:expr ) => {
         HuffmanDecoder {
             lookup: 2,
@@ -139,7 +139,7 @@ macro_rules! bits_decode {
             ]
         }
     };
-    // 2-final-partial
+    // 2 位终结部分
     ( $first:expr, => $second:ident ) => {
         HuffmanDecoder {
             lookup: 1,
@@ -149,7 +149,7 @@ macro_rules! bits_decode {
             ]
         }
     };
-    // 2-partial
+    // 2 位部分
     ( => $first:ident, => $second:ident ) => {
         HuffmanDecoder {
             lookup: 1,
@@ -159,7 +159,7 @@ macro_rules! bits_decode {
             ]
         }
     };
-    // 4-partial
+    // 4 位部分
     ( => $first:ident, => $second:ident,
       => $third:ident, => $fourth:ident ) => {
         HuffmanDecoder {

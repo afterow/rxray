@@ -35,7 +35,7 @@ while True:
         continue
     print(f"negotiated {conn.cipher()[0]} {conn.version()}", flush=True)
     try:
-        # VLESS request: ver(1) uuid(16) addonlen(1) cmd(1) port(2) atyp(1) ...
+        # VLESS 请求：ver(1) uuid(16) addonlen(1) cmd(1) port(2) atyp(1) ...
         head = conn.recv(4096)
         print(f"vless head bytes={head[:18].hex()}", flush=True)
         conn.sendall(b"\x01\x00")

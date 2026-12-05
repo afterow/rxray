@@ -5,7 +5,7 @@
 //! `WANIPConnection/WANPPPConnection` 的设备，controlURL 优先按设备描述里的
 //! `<URLBase>` 再按 LOCATION 的 origin 解析（批次 84 / 9-103）。
 //!
-//! 仍有的简化（见 KNOWN-DIFF #39）：XML 用容错标签扫描而非完整 DOM，嵌套
+//! 仍有的简化：XML 用容错标签扫描而非完整 DOM，嵌套
 //! 命名空间前缀只做去前缀处理；SOAP 报文用最小 XML 拼接。
 
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};

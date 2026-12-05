@@ -33,12 +33,12 @@ impl HuffmanEncoder {
         end_range.forwards(bit_count);
         end_range.forwards(0);
 
-        // buffer still has enough space to work on
+        // 缓冲区仍有足够空间可用
         if self.buffer.len() > end_range.byte as usize {
             return;
         }
 
-        // optimisation to grow capacity before pushing data
+        // 优化：压入数据前先扩容
         if self.buffer.capacity() <= end_range.byte as usize {
             self.buffer.reserve(((7 * end_range.byte) / 4) as usize);
         }
@@ -46,8 +46,7 @@ impl HuffmanEncoder {
         let forward =
             end_range.byte as usize - self.buffer.len() + if end_range.bit > 0 { 1 } else { 0 };
         for _ in 0..forward {
-            // push filler value that will end huffman decoding if not
-            // modified
+            // 压入填充值；若后续未被改写，它会终止 huffman 解码
             self.buffer.push(255);
         }
     }
@@ -73,29 +72,29 @@ impl HuffmanEncoder {
     }
 }
 
-/// Write bits from `value` to the `out` slice
+/// 把 `value` 里的比特写入 `out` 切片
 ///
-/// Write the least significant `pos.count` bits from `value` to the position specified by
-/// `(pos.byte, pos.bit)`. Writes may span multiple bytes. `out` is expected to be long enough
-/// to write these bits; this is ensured by `HuffmanEncoder::ensure_free_space()`, which is
-/// always called prior to calling this function.
+/// 把 `value` 最低的 `pos.count` 个比特写到 `(pos.byte, pos.bit)` 指定的位置。
+/// 写入可能跨多个字节。`out` 需足够长
+/// 以容纳这些比特；这由 `HuffmanEncoder::ensure_free_space()` 保证，
+/// 该函数总会在调用本函数之前被调用。
 ///
-/// The bits to be written to are expected to be set to 1 when calling this function. Similarly,
-/// this function maintains the invariant that unused bits in the output bytes are set to 1.
+/// 调用时目标比特位应已置 1；同理，
+/// 本函数维持「输出字节中未使用的比特保持为 1」这一不变量。
 fn write_bits(out: &mut [u8], pos: &BitWindow, value: u8) {
     debug_assert!(pos.bit < 8);
     debug_assert!(pos.count <= 8);
     debug_assert!(pos.count > 0);
 
     if (pos.bit + pos.count) <= 8 {
-        // Bits to be written to fit in a single byte
+        // 待写入的比特落在一个字节内
         debug_assert_eq!(out[pos.byte as usize] | PAD_LEFT[pos.bit as usize], 255);
         let pad_left = out[pos.byte as usize] | PAD_RIGHT[(8 - pos.bit) as usize];
         let shifted = value << (8 - pos.bit - pos.count) | PAD_LEFT[pos.bit as usize];
         let pad_right = PAD_RIGHT[(8 - pos.count - pos.bit) as usize];
         out[pos.byte as usize] = (pad_left & shifted) | pad_right;
     } else {
-        // Bits to be written to span two bytes
+        // 待写入的比特跨两个字节
         debug_assert_eq!(out[pos.byte as usize] | PAD_LEFT[pos.bit as usize], 255);
         let split = 8 - pos.bit;
         let pad_left = out[pos.byte as usize] | PAD_RIGHT[split as usize];

@@ -1092,14 +1092,14 @@ mod tests {
         let dport: u16 = tport.parse().unwrap();
         let (sport, seq0) = (45001u16, 0x1111_2222u32);
 
-        // 1) SYN
+        // 1) 握手 SYN
         let syn = tcp_segment(src, dst, sport, dport, seq0, 0, 0x02, &[]);
         tun.send_ip(&syn).await.expect("send syn");
         let sa = recv_tcp(&mut tun, sport, dport, 0x02).await;
         let (server_seq, ack_no) = sa;
         assert_eq!(ack_no, seq0 + 1, "SYN-ACK 的 ack 应为 seq+1");
 
-        // 2) ACK
+        // 2) 握手 ACK
         let ack = tcp_segment(src, dst, sport, dport, seq0 + 1, server_seq + 1, 0x10, &[]);
         tun.send_ip(&ack).await.expect("send ack");
 

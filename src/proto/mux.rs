@@ -1,10 +1,10 @@
-//! xray mux ("MuxCool") protocol, ported from `common/mux`.
+//! xray 的 mux（"MuxCool"）协议，移植自 `common/mux`。
 //!
-//! Frame layout (all big-endian):
+//! 帧格式（全部大端）：
 //! `[meta_len u16][session_id u16][status u8][option u8]`
-//! `New` frames append `[network u8][port u16][addr_type u8 + addr]`
-//! (xray's address parser is `PortThenAddress`), and frames carrying payload
-//! append `[data_len u16][data]` where `option & 0x01` is set.
+//! `New` 帧追加 `[network u8][port u16][addr_type u8 + addr]`
+//! （xray 的地址解析器是 `PortThenAddress`）；带载荷的帧
+//! 追加 `[data_len u16][data]`，此时 `option & 0x01` 置位。
 
 use std::io;
 use std::pin::Pin;
@@ -25,7 +25,7 @@ pub const OPTION_ERROR: u8 = 0x02;
 pub const NETWORK_TCP: u8 = 0x01;
 pub const NETWORK_UDP: u8 = 0x02;
 
-/// The destination xray reserves for the mux dispatcher.
+/// xray 为 mux 分发器保留的目标地址。
 pub const MUX_COOL_HOST: &str = "v1.mux.cool";
 pub const MUX_COOL_PORT: u16 = 9527;
 
@@ -108,7 +108,7 @@ fn read_port_addr(meta: &[u8]) -> Option<(Target, usize)> {
     Some((Target { host, port }, off))
 }
 
-/// One parsed downlink/uplink frame.
+/// 一个解析完成的上行/下行帧。
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub session: u16,
@@ -119,7 +119,7 @@ pub struct Frame {
     pub data: Option<Vec<u8>>,
 }
 
-/// Build a frame; `data` adds `[len][payload]` and the data option bit.
+/// 构造帧；传入 `data` 时追加 `[len][payload]` 并置上数据选项位。
 pub fn encode_frame(
     session: u16,
     status: u8,
@@ -152,7 +152,7 @@ pub fn encode_frame(
     out
 }
 
-/// Incremental frame parser: feed bytes, pop complete frames.
+/// 增量帧解析器：喂入字节，弹出完整帧。
 #[derive(Default)]
 pub struct FrameParser {
     buf: Vec<u8>,
@@ -163,7 +163,7 @@ impl FrameParser {
         self.buf.extend_from_slice(data);
     }
 
-    /// Try to parse one frame out of the buffer.
+    /// 尝试从缓冲区里解析出一个帧。
     pub fn next(&mut self) -> Option<Frame> {
         if self.buf.len() < 2 {
             return None;
@@ -217,11 +217,11 @@ impl FrameParser {
 }
 
 // ---------------------------------------------------------------------------
-// Client: one mux worker connection carrying a single local session
+// 客户端：一条 mux 工作连接承载单个本地会话
 // ---------------------------------------------------------------------------
 
-/// Wraps the VLESS stream: the first write opens the mux session for `target`,
-/// later writes become `Keep` data frames, reads strip the frame metadata.
+/// 包在 VLESS 流外面：第一次写入会为 `target` 打开 mux 会话，
+/// 之后的写入变成 `Keep` 数据帧，读取时剥掉帧元数据。
 pub struct MuxClient<S> {
     inner: S,
     session: u16,
@@ -232,7 +232,7 @@ pub struct MuxClient<S> {
     pending: Vec<u8>,
     pos: usize,
     eof: bool,
-    // The VLESS response header (version 0, no addons) precedes mux frames.
+    // VLESS 响应头（版本 0，无附加数据）排在 mux 帧之前。
     hdr_left: usize,
 }
 
@@ -266,7 +266,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MuxClient<S> {
         } else {
             Some(me.target.clone())
         };
-        // xray splits stream payload into 8 KiB mux chunks.
+        // xray 把流载荷切成 8 KiB 的 mux 块。
         let chunk_len = buf.len().min(8 * 1024);
         let frame = encode_frame(
             me.session,
@@ -358,7 +358,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for MuxClient<S> {
 }
 
 // ---------------------------------------------------------------------------
-// Server: parse frames and dispatch each session to a TCP relay
+// 服务端：解析帧并把每个会话分发到 TCP 中继
 // ---------------------------------------------------------------------------
 
 struct Session {
@@ -375,7 +375,7 @@ async fn resolve(target: &Target) -> Option<std::net::SocketAddr> {
         .and_then(|mut it| it.next())
 }
 
-/// Serve one mux connection over any duplex stream.
+/// 在任意双工流上服务一条 mux 连接。
 ///
 /// `udp` 是入站侧的 `routing` 上下文：官方的 xudp 子流与普通 TCP 子流一样都过
 /// `dispatcher`，block / direct / 交给某个出站三种判定都要生效。
@@ -419,7 +419,7 @@ where
         while let Some(frame) = parser.next() {
             match frame.status {
                 STATUS_NEW if frame.network == NETWORK_UDP => {
-                    // Cone/UDP mux session (xray's xudp): one UDP socket per session.
+                    // Cone/UDP mux 会话（xray 的 xudp）：每个会话一个 UDP 套接字。
                     let target = match frame.target.clone() {
                         Some(t) => t,
                         None => continue,
@@ -556,8 +556,8 @@ where
                         Some(a) => a,
                         None => continue,
                     };
-                    // Server-side parity with vless/vmess/trojan: mux sub-streams
-                    // must respect the freedom finalRules policy too.
+                    // 与服务端 vless/vmess/trojan 保持一致：mux 子流
+                    // 也必须遵守 freedom finalRules 策略。
                     if crate::finalrule::server_gate("udp", addr.port(), addr.ip()).is_some() {
                         continue;
                     }
@@ -625,9 +625,9 @@ where
                             a.email.as_deref(),
                         );
                     }
-                    // Server-side parity with vless/vmess/trojan: blackhole the
-                    // sub-stream when freedom finalRules refuse the target, then
-                    // report END after blockDelay instead of dialling.
+                    // 与服务端 vless/vmess/trojan 保持一致：freedom finalRules
+                    // 拒绝目标时把子流黑洞掉，然后在
+                    // blockDelay 之后上报 END，而不是发起拨号。
                     let gate = crate::finalrule::server_gate("tcp", peer.port(), peer.ip());
                     if std::env::var_os("RXRAY_DBG").is_some() {
                         eprintln!("MDBG gate tcp {peer} -> {gate:?}");
@@ -753,8 +753,8 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Client worker pool: one VLESS mux stream carrying many sessions
-// (xray `mux.concurrency` — up to N sessions per worker connection).
+// 客户端工作池：一条 VLESS mux 流承载多个会话
+// （xray `mux.concurrency` —— 每个工作连接最多 N 个会话）。
 // ---------------------------------------------------------------------------
 
 use std::collections::HashMap;
@@ -768,18 +768,18 @@ pub struct Worker {
     sessions: Arc<std::sync::Mutex<HashMap<u16, UnboundedSender<Vec<u8>>>>>,
     next_session: AtomicU16,
     active: AtomicUsize,
-    /// Flips to false as soon as the read loop ends, so a worker whose
-    /// connection died is never picked from the pool again (otherwise a
-    /// pooled-but-dead worker swallows new sessions forever).
+    /// 读循环一结束就翻成 false，这样连接已死的 worker
+    /// 不会再被池子选中（否则一个还在池里但已死掉的 worker
+    /// 会永远吞掉新会话）。
     alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Worker {
-    /// Takes the stream after the mux request was already written.
+    /// 在 mux 请求已写出之后接管流。
     ///
-    /// `skip` bytes are dropped before frame parsing starts: the VLESS mux
-    /// request leaves a 2-byte trailer on the wire, while a VMess mux body
-    /// starts directly with the first frame.
+    /// 帧解析前先丢弃 `skip` 个字节：VLESS mux
+    /// 请求会在线上留下 2 字节尾部，而 VMess mux body
+    /// 直接从第一帧开始。
     pub async fn new(stream: MuxTransport, skip: usize) -> io::Result<Arc<Worker>> {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -1014,7 +1014,7 @@ mod tests {
 
     #[test]
     fn mux_command_carries_no_address() {
-        // xray sends `command = 3` and no port/address for mux.cool.
+        // mux.cool 下 xray 会发 `command = 3`，且不带端口/地址。
         let mut p = FrameParser::default();
         let f = encode_frame(1, STATUS_END, 0, None, None);
         p.push(&f);

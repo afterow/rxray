@@ -59,8 +59,8 @@ pub struct DynamicTableEncoder<'a> {
 impl<'a> Drop for DynamicTableEncoder<'a> {
     fn drop(&mut self) {
         if !self.commited {
-            // TODO maybe possible to replace and not clone here?
-            // HOW Err should be handled?
+            // TODO 这里或许可以替换，而不是 clone？
+            // Err 该怎么处理？
             self.table
                 .track_cancel(self.block_refs.iter().map(|(x, y)| (*x, *y)))
                 .ok();

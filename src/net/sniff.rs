@@ -245,7 +245,7 @@ pub fn parse_tls_sni(buf: &[u8]) -> Option<String> {
 }
 
 fn parse_client_hello(hs: &[u8]) -> Option<String> {
-    // handshake type 1 = ClientHello
+    // 握手类型 1 = ClientHello
     if hs.len() < 4 || hs[0] != 0x01 {
         return None;
     }
@@ -255,18 +255,18 @@ fn parse_client_hello(hs: &[u8]) -> Option<String> {
 
 /// ClientHello 的主体（不含 handshake 头）：TLS record 路径与 QUIC `CRYPTO` 帧共用。
 fn parse_client_hello_body(body: &[u8]) -> Option<String> {
-    // version(2) + random(32)
+    // 版本(2) + random(32)
     let mut pos = 34usize;
-    // session_id
+    // 会话 id（session_id）
     let sid_len = *body.get(pos)? as usize;
     pos += 1 + sid_len;
-    // cipher_suites
+    // 密码套件（cipher_suites）
     let cs_len = u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]) as usize;
     pos += 2 + cs_len;
-    // compression_methods
+    // 压缩方法（compression_methods）
     let cm_len = *body.get(pos)? as usize;
     pos += 1 + cm_len;
-    // extensions
+    // 扩展（extensions）
     if body.len() <= pos {
         return None;
     }
@@ -295,7 +295,7 @@ fn parse_client_hello_body(body: &[u8]) -> Option<String> {
                 if stop > list_end {
                     return None;
                 }
-                // name_type 0 = host_name
+                // name_type 0 = host_name（主机名）
                 if name_type == 0 {
                     let name = String::from_utf8_lossy(&data[start..stop]).to_ascii_lowercase();
                     if !name.is_empty() {
@@ -416,7 +416,7 @@ fn quic_initial_sni(buf: &[u8]) -> Option<Vec<u8>> {
     let packet_type = (buf[0] & 0x30) >> 4;
     let is_initial = packet_type == spec.initial_type;
     if is_initial {
-        // Only Initial packets carry a token.
+        // 只有 Initial 包才带 token。
         let token_len = quic_varint(buf, &mut pos)? as usize;
         pos += token_len;
         if pos > buf.len() {

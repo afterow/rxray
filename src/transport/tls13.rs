@@ -24,7 +24,7 @@ use crate::suite::{RecordAead, Suite};
 
 pub(crate) const MAX_PLAIN: usize = 1 << 14;
 
-/// Finished `verify_data = HMAC(finished_key, transcript_hash)` with the suite's hash.
+/// Finished 的 `verify_data = HMAC(finished_key, transcript_hash)`，哈希随套件而定。
 pub(crate) fn finished_mac(suite: Suite, key: &[u8], th: &[u8]) -> Vec<u8> {
     match suite {
         Suite::Aes256GcmSha384 => {
@@ -189,7 +189,7 @@ pub(crate) async fn read_record<R: AsyncRead + Unpin>(
                     eprintln!("CDBG raw23 len={} head={}", body.len(), hx(&body));
                 }
                 let plain = keys.decrypt(&body, &hdr)?;
-                // RFC 8446 5.2: plaintext = content || type || zeros(padding)
+                // RFC 8446 5.2：明文 = content || type || 补零(padding)
                 let mut end = plain.len();
                 while end > 0 && plain[end - 1] == 0 {
                     end -= 1;
@@ -219,8 +219,8 @@ pub(crate) async fn write_record<W: AsyncWrite + Unpin>(
     let mut plain = Vec::with_capacity(payload.len() + 1);
     plain.extend_from_slice(payload);
     plain.push(inner);
-    // TLS 1.3 passes the 5-byte record header as AEAD associated data, so the
-    // header (including the ciphertext length) has to be built first.
+    // TLS 1.3 把 5 字节记录头也作为 AEAD 的附加数据，因此必须先
+    // 生成头（其中包含密文长度）。
     let ct_len = plain.len() + 16;
     let mut hdr = [23u8, 3, 3, 0, 0];
     hdr[3] = (ct_len >> 8) as u8;
@@ -233,36 +233,36 @@ pub(crate) async fn write_record<W: AsyncWrite + Unpin>(
     w.flush().await
 }
 
-/// TLS 1.3 stream: record IO is done by two background tasks, while the
-/// public side is a pair of channels, so it can be split like a normal socket.
+/// TLS 1.3 流：记录层 IO 由两个后台任务负责，对外
+/// 暴露一对通道，因此可以像普通套接字一样被拆分。
 pub struct Tls13Stream {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
     pending: Vec<u8>,
-    /// XTLS Vision `Direct`: once set the reader task stops decrypting and hands
-    /// the raw TCP bytes upwards (the peer switched its downlink to raw).
+    /// XTLS Vision `Direct`：置位后读任务停止解密，直接把
+    /// 原始 TCP 字节上交（对端已把下行切到裸流）。
     raw_read: Arc<AtomicBool>,
-    /// Set by the vision client so the reader task can spot `CMD_DIRECT` in the
-    /// decrypted payload before it starts handing raw bytes upwards.
+    /// 由 vision 客户端置位，读任务据此能在解密后的载荷里
+    /// 发现 `CMD_DIRECT`，然后开始上交裸字节。
     vision_uuid: Arc<std::sync::Mutex<Option<[u8; 16]>>>,
-    /// SNI sent by the peer, when this stream was produced by a server handshake.
+    /// 对端发来的 SNI，仅当该流由服务端握手产生时存在。
     sni: Option<String>,
-    /// First ALPN protocol offered by the peer (the server echoes that one).
+    /// 对端提供的第一个 ALPN 协议（服务端回显的就是它）。
     alpn: Option<String>,
     /// 主动关闭信号：通知读侧任务放弃 socket（否则读半端会让 TCP 一直 ESTABLISHED）。
     close: Arc<tokio::sync::Notify>,
 }
 
 impl Tls13Stream {
-    /// Attaches the client-visible handshake metadata used by VLESS fallbacks.
+    /// 挂上 VLESS fallbacks 使用的客户端可见握手元数据。
     pub(crate) fn with_handshake_meta(mut self, sni: Option<String>, alpn: Option<String>) -> Self {
         self.sni = sni;
         self.alpn = alpn;
         self
     }
 
-    /// Called when a `CommandPaddingDirect` block has been consumed: everything
-    /// after it on this connection is raw.
+    /// 某个 `CommandPaddingDirect` 块被消费完时回调：此后本连接上
+    /// 的所有内容都是裸流。
     pub fn set_vision_uuid(&self, uuid: [u8; 16]) {
         *self.vision_uuid.lock().unwrap() = Some(uuid);
     }
@@ -305,8 +305,8 @@ impl Tls13Stream {
         tokio::spawn(async move {
             loop {
                 if raw_flag.load(Ordering::SeqCst) {
-                    // Vision direct copy: the peer no longer wraps the inner TLS in
-                    // the outer record layer, so pass bytes through untouched.
+                    // Vision direct 拷贝：对端不再把内层 TLS 包在
+                    // 外层记录层里，因此字节原样透传。
                     let mut buf = vec![0u8; 64 * 1024];
                     let read = tokio::select! {
                         r = rh.read(&mut buf) => r,
@@ -334,8 +334,8 @@ impl Tls13Stream {
                             raw_flag.store(true, Ordering::SeqCst);
                         }
                         if p.is_empty() {
-                            // Xray may emit zero-length application-data records; forwarding
-                            // them would look like EOF to the reader.
+                            // xray 可能发出零长度的应用数据记录，转发它们
+                            // 会被读方当成 EOF。
                             continue;
                         }
                         if std::env::var_os("RXRAY_DBG").is_some() {
@@ -469,7 +469,7 @@ fn build_client_hello(
         ext.extend_from_slice(&(body.len() as u16).to_be_bytes());
         ext.extend_from_slice(&body);
     }
-    // supported_groups: x25519, plus X25519MLKEM768 when a hybrid share is offered
+    // supported_groups：x25519，提供混合份额时再加 X25519MLKEM768
     let mut groups: Vec<u16> = Vec::new();
     if mlkem_ek.is_some() {
         groups.push(0x11ec);
@@ -491,11 +491,11 @@ fn build_client_hello(
             ext.extend_from_slice(&a.to_be_bytes());
         }
     }
-    // key_share: x25519 entry, plus X25519MLKEM768 (mlkem ek || x25519 pub)
+    // key_share：x25519 条目，外加 X25519MLKEM768（mlkem ek || x25519 pub）
     {
         let mut list = Vec::new();
-        // Upstream REALITY scans key shares in order and stops at the first
-        // X25519 entry, so the hybrid share has to come first.
+        // 上游 REALITY 按顺序扫描密钥份额，遇到第一个
+        // X25519 条目就停下，所以混合份额必须排在前面。
         if let Some(ek) = mlkem_ek {
             list.extend_from_slice(&0x11ecu16.to_be_bytes());
             list.extend_from_slice(&((ek.len() + 32) as u16).to_be_bytes());
@@ -523,7 +523,7 @@ fn build_client_hello(
         ext.extend_from_slice(&(list.len() as u16).to_be_bytes());
         ext.extend_from_slice(&list);
     }
-    // supported_versions: TLS 1.3
+    // supported_versions：TLS 1.3
     ext.extend_from_slice(&43u16.to_be_bytes());
     ext.extend_from_slice(&3u16.to_be_bytes());
     ext.push(2u8); // supported_versions vector length is a single byte
@@ -536,9 +536,9 @@ fn build_client_hello(
     msg.extend_from_slice(random);
     msg.push(32);
     msg.extend_from_slice(&[0u8; 32]); // session id placeholder
-                                       // RFC 8446 4.1.2: cipher_suites is a vector<uint16>, so its length field
-                                       // counts bytes, not suites. Advertise the same three suites, in the same
-                                       // order, that Go's crypto/tls (hence the official Xray) sends.
+                                       // RFC 8446 4.1.2：cipher_suites 是 vector<uint16>，其长度字段
+                                       // 按字节计数而不是套件个数。这里通告与 Go crypto/tls（也就是官方
+                                       // Xray）相同的三个套件，顺序也一致。
     let offered: Vec<Suite> = match std::env::var("RXRAY_CLIENT_SUITE") {
         Ok(v) => v
             .split(',')
@@ -602,11 +602,11 @@ fn seal_reality_session_id(
     Ok(auth_key)
 }
 
-/// Authenticate the REALITY server from its camouflage certificate.
+/// 用伪装证书认证 REALITY 服务端。
 ///
-/// Upstream overwrites the certificate's trailing signature field with
-/// `HMAC-SHA512(authKey, ed25519_pubkey)`; recomputing it is the whole point of
-/// not needing a CA. Returns the certificate's ed25519 public key.
+/// 上游会把证书末尾的签名字段覆盖为
+/// `HMAC-SHA512(authKey, ed25519_pubkey)`；重算这个值正是不依赖
+/// CA 的关键。返回证书里的 ed25519 公钥。
 fn verify_reality_cert(auth_key: &[u8; 32], der: &[u8]) -> io::Result<[u8; 32]> {
     fn bad(msg: &str) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
@@ -614,7 +614,7 @@ fn verify_reality_cert(auth_key: &[u8; 32], der: &[u8]) -> io::Result<[u8; 32]> 
     if der.len() < 64 + 32 {
         return Err(bad("reality: certificate too short"));
     }
-    // SPKI of ed25519: OID 1.3.101.112 (06 03 2b 65 70) then 03 21 00 <32 bytes>.
+    // ed25519 的 SPKI：先 OID 1.3.101.112（06 03 2b 65 70），再 03 21 00 <32 字节>。
     let oid: [u8; 5] = [0x06, 0x03, 0x2b, 0x65, 0x70];
     let mut pubkey = None;
     for i in 0..der.len().saturating_sub(5) {
@@ -641,7 +641,7 @@ fn verify_reality_cert(auth_key: &[u8; 32], der: &[u8]) -> io::Result<[u8; 32]> 
     Ok(pubkey)
 }
 
-/// Check the CertificateVerify signature with the REALITY certificate key.
+/// 用 REALITY 证书公钥校验 CertificateVerify 签名。
 fn verify_certificate_verify(
     pubkey: &[u8; 32],
     body: &[u8],
@@ -660,8 +660,8 @@ fn verify_certificate_verify(
     }
     let sig = ed25519_dalek::Signature::from_slice(&body[4..4 + sig_len])
         .map_err(|_| bad("reality: bad ed25519 signature"))?;
-    // RFC 8446 §4.4.3: Ed25519 signs
-    //   64 spaces + "TLS 1.3, server CertificateVerify" + 0x00 + Transcript-Hash
+    // RFC 8446 §4.4.3：Ed25519 的签名内容是
+    //   64 个空格 + "TLS 1.3, server CertificateVerify" + 0x00 + Transcript-Hash
     let mut signed = Vec::with_capacity(64 + 33 + 1 + 32);
     signed.extend_from_slice(&[0x20u8; 64]);
     signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
@@ -674,8 +674,8 @@ fn verify_certificate_verify(
 }
 
 fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
-    // `body` is a whole handshake message, so skip the 4-byte handshake header
-    // (msg_type + uint24 length) before the ServerHello fields.
+    // `body` 是完整的握手消息，因此先跳过 4 字节握手头
+    // （msg_type + uint24 长度），再读 ServerHello 各字段。
     let mut off = 4 + 2 + 32;
     let sid_len = body[off] as usize;
     off += 1 + sid_len;
@@ -766,8 +766,8 @@ pub async fn connect_with_alpn_policy<S: AsyncRead + AsyncWrite + Unpin + Send +
     handshake(stream, sni, reality, None, false, &alpn, Some(policy)).await
 }
 
-/// `insecure` skips certificate authentication entirely (official `allowInsecure`,
-/// useful for self-signed trojan/tls servers).
+/// `insecure` 完全跳过证书认证（对应官方 `allowInsecure`，
+/// 对自签的 trojan/tls 服务端有用）。
 pub async fn connect_insecure<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     sni: &str,
@@ -798,8 +798,8 @@ where
     rng.fill_bytes(&mut random);
     let eph_secret = StaticSecret::random_from_rng(OsRng);
     let eph_pub = PublicKey::from(&eph_secret);
-    // ML-KEM768 key share is advertised by default (matches Xray 26.x); set
-    // RXRAY_NO_MLKEM=1 to send a plain x25519-only ClientHello for diagnostics.
+    // 默认通告 ML-KEM768 密钥份额（与 Xray 26.x 一致）；设
+    // RXRAY_NO_MLKEM=1 可发只含 x25519 的 ClientHello 用于诊断。
     let hybrid = std::env::var_os("RXRAY_NO_MLKEM").is_none();
     let (mlkem_dk, mlkem_ek) = MlKem768::generate(&mut OsRng);
     let mlkem_ek_bytes = mlkem_ek.as_bytes();
@@ -863,10 +863,10 @@ where
     let suite = Suite::from_id(cipher_suite).ok_or_else(|| {
         io::Error::other(format!("tls: cipher {cipher_suite:#06x} not implemented"))
     })?;
-    // REALITY note: the REALITY server forwards a ClientHello whose session_id it
-    // may have rewritten; the upstream target echoes that rewritten id back. The
-    // handshake transcript must use the CH *as the ECDH peer saw it*, so adopt the
-    // echoed id when it differs from the one we sent.
+    // REALITY 注意：REALITY 服务端转发 ClientHello 时可能改写过 session_id，
+    // 上游目标会把改写后的 id 回显。握手 transcript 必须使用
+    // ECDH 对端看到的那个 CH，因此当回显 id 与我们发出的
+    // 不同时，采用回显的那个。
     if body.len() > 39 {
         let sid_len = body[38] as usize;
         if sid_len == 32 && body.len() >= 39 + 32 {
@@ -882,7 +882,7 @@ where
     }
     transcript.extend_from_slice(&body);
 
-    // Hybrid key share: X25519MLKEM768 = ML-KEM shared secret || X25519 shared secret
+    // 混合密钥份额：X25519MLKEM768 = ML-KEM 共享密钥 || X25519 共享密钥
     let shared: Vec<u8> = if share_group == 0x11ec && share_data.len() >= 32 {
         let ct_len = share_data.len() - 32;
         let ct = ml_kem::Ciphertext::<MlKem768>::try_from(&share_data[..ct_len])
@@ -912,7 +912,7 @@ where
     let hl = suite.hash_len();
     let zeros = vec![0u8; hl];
     let early = suite.hkdf_extract(&zeros, &zeros);
-    // RFC 8448: "derived" uses the empty-transcript hash as context, not an empty context
+    // RFC 8448："derived" 的 context 取空 transcript 的哈希，而不是空 context
     let empty_th = suite.transcript_hash(&[]);
     let derived = suite.expand_label(&early, "derived", &empty_th, hl);
     let hs_secret = suite.hkdf_extract(&derived, &shared);
@@ -967,11 +967,10 @@ where
     // 回一个协议名，客户端据此决定走 h2 还是 HTTP/1.1（官方 `http.Transport`
     // `ForceAttemptHTTP2` 也靠这个结果回落）。
     let mut negotiated_alpn: Option<String> = None;
-    // Handshake messages may span several records (the Certificate message is
-    // routinely 5 kB+), so accumulate plaintext across records and only consume
-    // a message once its full length is present. Parsing per record and
-    // `break`-ing on a partial message silently drops those bytes and makes the
-    // Finished MAC mismatch.
+    // 握手消息可能跨多条记录（Certificate 消息通常就有 5 kB 以上），
+    // 因此要跨记录累积明文，只有整条消息的长度都到齐后
+    // 才消费它。按记录逐条解析、遇到不完整消息就
+    // `break`，会静默丢字节并导致 Finished MAC 校验失败。
     let mut hsbuf: Vec<u8> = Vec::new();
     while !server_finished {
         let (ct, plain) = read_record(&mut stream, &mut rkeys).await?;
@@ -1014,8 +1013,8 @@ where
                 transcript.extend_from_slice(&msg);
                 server_finished = true;
             } else if mt == 11 {
-                // Certificate: context(0) + uint24 list len, entries are
-                // uint24 der len, der, uint16 extensions len.
+                // Certificate：context(0) + uint24 列表长度，条目为
+                // uint24 der 长度、der、uint16 扩展长度。
                 let body = &msg[4..];
                 if body.len() < 4 {
                     return Err(io::Error::new(
@@ -1079,8 +1078,8 @@ where
                     reality_cert_key = Some([0u8; 32]);
                     insecure = true;
                 } else if let Some(want) = pin {
-                    // pinnedPeerCertSha256: trust the leaf only if its SPKI-less
-                    // DER digest matches. No chain validation, same as upstream.
+                    // pinnedPeerCertSha256：仅当叶子证书不带 SPKI 的
+                    // DER 摘要匹配时才信任。不做链校验，与上游一致。
                     use sha2::Digest as _;
                     let got = sha2::Sha256::digest(&leaf);
                     if got[..] != want[..] {
@@ -1092,7 +1091,7 @@ where
                     reality_cert_key = Some([0u8; 32]);
                     insecure = true;
                 } else if insecure {
-                    // allowInsecure: accept whatever certificate the peer sent.
+                    // allowInsecure：对端给什么证书都接受。
                     reality_cert_key = Some([0u8; 32]);
                 } else {
                     reality_cert_key = Some(verify_reality_cert(&reality_auth_key, &leaf)?);
@@ -1114,7 +1113,7 @@ where
                         if off + len > end {
                             break;
                         }
-                        // extension 16 = application_layer_protocol_negotiation：
+                        // 扩展 16 = application_layer_protocol_negotiation（ALPN）：
                         // ProtocolNameList(2) + ProtocolName(len u8 + 名字)。
                         if kind == 16 {
                             negotiated_alpn = parse_alpn_extension(&msg[off..off + len]);
@@ -1178,7 +1177,7 @@ where
     Ok(out)
 }
 
-// Keep OwnedReadHalf/OwnedWriteHalf referenced for clarity of the split design.
+// 保留 OwnedReadHalf/OwnedWriteHalf 的引用，便于看清拆分设计。
 #[allow(dead_code)]
 type _Halves = (OwnedReadHalf, OwnedWriteHalf);
 

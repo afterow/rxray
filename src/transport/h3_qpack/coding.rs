@@ -7,10 +7,10 @@ pub struct UnexpectedEnd(pub usize);
 
 pub type Result<T> = ::std::result::Result<T, UnexpectedEnd>;
 
-// Trait for encoding / decoding helpers on basic types, such as `u16`, for
-// example: `buf.decode::<u16>()?`.
-// This enables to return `UnexpectedEnd` instead of panicking as the `Buf`
-// impls do when there is not enough bytes.
+// 基本类型（如 `u16`）的编解码辅助 trait，
+// 例如 `buf.decode::<u16>()?`。
+// 这样字节不足时可以返回 `UnexpectedEnd`，而不是像 `Buf`
+// 的实现那样直接 panic。
 
 pub trait Encode {
     fn encode<B: BufMut>(&self, buf: &mut B);

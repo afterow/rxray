@@ -4,10 +4,10 @@
 
 use crate::*;
 
-/// VMess inbound (AEAD header + chunked body). Plain TCP for now; the transport
-/// wrappers (ws/grpc/xhttp) plug in through the same `serve` entry point later.
-/// Trojan inbound: TLS (configured certificate) or plain TCP, then the
-/// `<hex sha224(password)>\r\n` header from `src/trojan_server.rs`.
+/// VMess 入站（AEAD 头 + 分块 body）。目前只有裸 TCP；
+/// ws/grpc/xhttp 等传输包装后续从同一个 `serve` 入口接入。
+/// Trojan 入站：TLS（用配置的证书）或裸 TCP，然后是
+/// `src/trojan_server.rs` 负责的 `<hex sha224(password)>\r\n` 头。
 pub(crate) async fn run_trojan_server(
     cfg: &Config,
     inbound: &config::Inbound,

@@ -4,8 +4,8 @@
 
 use crate::*;
 
-/// Structural checks the official core performs at `core.New` time. Keep them
-/// cheap but enough that a bad config fails before any listener is bound.
+/// 官方核心在 `core.New` 阶段做的结构检查。保持
+/// 轻量，但足以让坏配置在任何监听器绑定之前失败。
 /// 官方 `infra/conf/vless.go` 在 Build 期校验 `fallbacks`：xver 只接受 0/1/2、
 /// path 必须为空或以 `/` 开头、dest 必须能解析成可拨号地址（或 unix socket）。
 pub(crate) fn validate_fallbacks(fallbacks: &[config::Fallback]) -> Result<(), String> {
@@ -289,7 +289,7 @@ pub(crate) fn validate_mask_chain(
         if entry.kind == "noise" {
             // 官方 `udpmaskLoader` 只在 udp 链注册 noise；`NoiseMask.Build` 期就校验
             // reset/rand/randRange/packet 编码/exp 表达式。`script` 分支要 Lua 运行时，
-            // 这里显式拒绝（KNOWN-DIFF #4 只剩这一条）。
+            // 这里显式拒绝。
             if is_udp {
                 crate::noise_mask::NoiseCfg::from_settings(entry.settings.as_ref()).map_err(|e| {
                     // 官方 `PraseByteSlice` 的 hex/base64 报错是裸错误（没有 `infra/conf:` 前缀）。

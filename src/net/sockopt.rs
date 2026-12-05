@@ -1,6 +1,6 @@
-//! `streamSettings.sockopt` support: apply socket-level options on outbound
-//! dials, resolve the target with `sockopt.domainStrategy`, and read the
-//! optional PROXY protocol header on inbound accepts.
+//! `streamSettings.sockopt` 支持：在出站拨号上应用套接字级选项、
+//! 按 `sockopt.domainStrategy` 解析目标，以及读取入站接受时
+//! 可选的 PROXY protocol 头。
 
 use crate::config::{HappyEyeballs, Sockopt, StreamSettings};
 use std::io;
@@ -45,7 +45,7 @@ async fn resolve_with_config(host: &str, strategy: &str) -> Option<Vec<IpAddr>> 
     }
 }
 
-/// Resolve `host:port` honouring `sockopt.domainStrategy`.
+/// 按 `sockopt.domainStrategy` 解析 `host:port`。
 async fn resolve(host: &str, port: u16, strategy: Option<&str>) -> io::Result<Vec<SocketAddr>> {
     let strategy = strategy.unwrap_or("AsIs");
     if host.parse::<IpAddr>().is_ok() || strategy == "AsIs" {
@@ -340,7 +340,7 @@ fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
             Err(io::Error::last_os_error())
         }
     }
-    // `tcpFastOpen` on the client side means "send data in SYN" (TFO connect).
+    // 客户端侧的 `tcpFastOpen` 表示「数据随 SYN 发出」（TFO connect）。
     if opts.tcp_fast_open == Some(true) {
         let on: i32 = 1;
         if let Err(e) = unsafe { set(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN_CONNECT, &on) } {
@@ -700,7 +700,7 @@ fn apply_options(_sock: &socket2::Socket, _opts: &Sockopt) -> io::Result<()> {
     Ok(())
 }
 
-/// Dial `host:port` with the socket options from `ss.sockopt`.
+/// 用 `ss.sockopt` 里的套接字选项拨号 `host:port`。
 /// 出站 `sendThrough`：`via` 非空时把源地址绑到它（官方 `SenderConfig.Via` → `LocalAddr`）。
 pub async fn dial_tcp(
     host: &str,
@@ -818,8 +818,8 @@ pub async fn dial_tcp_opts(
     Ok(stream)
 }
 
-/// Parse a PROXY protocol v1 header. Returns the client address and the number
-/// of bytes consumed. `UNKNOWN` families are accepted with a `None` address.
+/// 解析 PROXY protocol v1 头。返回客户端地址与消耗的
+/// 字节数。`UNKNOWN` 族会被接受，此时地址为 `None`。
 pub fn parse_proxy_v1(buf: &[u8]) -> Option<(Option<SocketAddr>, usize)> {
     let end = buf.iter().position(|b| *b == b'\n')?;
     let line = std::str::from_utf8(&buf[..end])
@@ -840,8 +840,8 @@ pub fn parse_proxy_v1(buf: &[u8]) -> Option<(Option<SocketAddr>, usize)> {
     Some((Some(SocketAddr::new(ip, src_port)), end + 1))
 }
 
-/// Parse a PROXY protocol v2 header. Signature is
-/// `\r\n\r\n\0\r\nQUIT\n`; only TCP4/TCP6 are decoded.
+/// 解析 PROXY protocol v2 头。签名为
+/// `\r\n\r\n\0\r\nQUIT\n`；只解 TCP4 / TCP6。
 pub fn parse_proxy_v2(buf: &[u8]) -> Option<(Option<SocketAddr>, usize)> {
     const SIG: [u8; 12] = [
         b'\r', b'\n', b'\r', b'\n', 0, b'\r', b'\n', b'Q', b'U', b'I', b'T', b'\n',
@@ -875,8 +875,8 @@ pub fn parse_proxy_v2(buf: &[u8]) -> Option<(Option<SocketAddr>, usize)> {
     Some((addr, total))
 }
 
-/// Read and consume the PROXY protocol header from an inbound TCP stream when
-/// `sockopt.acceptProxyProtocol` is enabled. Returns the real client address.
+/// 当启用 `sockopt.acceptProxyProtocol` 时，从入站 TCP 流中
+/// 读取并消费 PROXY protocol 头。返回真实客户端地址。
 pub async fn accept_proxy_header(
     socket: &mut TcpStream,
     enabled: bool,
@@ -905,7 +905,7 @@ pub async fn accept_proxy_header(
             )),
         };
     }
-    // v2: the first byte is `\r`; read the remaining 15 bytes of the prefix.
+    // v2：首字节是 `\r`；再读掉前缀剩下的 15 字节。
     let mut buf = vec![first[0]];
     let mut rest = [0u8; 15];
     socket.read_exact(&mut rest).await?;
@@ -996,7 +996,7 @@ mod tests {
 
     #[test]
     fn domains_only_resolve_for_use_ip() {
-        // `AsIs` must leave the target untouched, i.e. produce no addresses.
+        // `AsIs` 必须保持目标不变，即不产出任何地址。
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

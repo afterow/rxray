@@ -5,8 +5,8 @@
 use crate::*;
 
 pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result<(), String> {
-    // `finalrule` policy is installed in `run()` for every server-style config
-    // (including pure shadowsocks / dokodemo), so it is already in place here.
+    // `finalrule` 策略在 `run()` 里对所有服务端式配置统一安装
+    // （包括纯 shadowsocks / dokodemo），因此这里已经就位。
     if let Some(inbound) = cfg.trojan_inbound() {
         return run_trojan_server(cfg, inbound, ctx).await;
     }
@@ -132,7 +132,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
     let rs = ss.reality_settings.as_ref();
     let private_key = match rs.and_then(|r| r.private_key.as_deref()) {
         Some(k) => StaticSecret::from(parse_reality_privkey(k)?),
-        // Plain TLS never uses the static key; REALITY needs it.
+        // 普通 TLS 从不使用静态密钥；REALITY 需要它。
         None if plain => StaticSecret::random_from_rng(rand::rngs::OsRng),
         None if matches!(ss.security.as_deref(), Some("tls")) => {
             StaticSecret::random_from_rng(rand::rngs::OsRng)
@@ -244,15 +244,15 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
         inbound.port.unwrap_or(0)
     );
     let xhttp_cfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
-    // packet-up / stream-up share one session id via the path, so they need a
-    // per-inbound hub. stream-one keeps the single-stream path.
+    // packet-up / stream-up 经 path 共享同一个会话 id，因此需要
+    // 按入站区分的 hub；stream-one 保持单流路径。
     let xhttp_hub =
         if net_is(ss, "xhttp") && matches!(xhttp_cfg.mode.as_str(), "packet-up" | "stream-up") {
             Some(Arc::new(xhttp::XhttpHub::new(xhttp_cfg.clone())))
         } else {
             None
         };
-    // XHTTP over HTTP/3: TLS lives inside QUIC, so the inbound listens on UDP.
+    // HTTP/3 上的 XHTTP：TLS 在 QUIC 内部，因此入站监听 UDP。
     let h3 = net_is(ss, "xhttp")
         && ss
             .tls_settings

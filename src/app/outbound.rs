@@ -103,8 +103,8 @@ pub(crate) fn parse_vless_enc(
     })
 }
 
-/// One vless outbound: a tag, its (possibly several) vnext entries, and the
-/// stream/mux settings shared by all of them.
+/// 一条 vless 出站：一个 tag、它的（可能多个）vnext 条目，以及
+/// 所有条目共用的 stream/mux 设置。
 pub(crate) struct ProxyOut {
     pub(crate) tag: String,
     pub(crate) vnexts: Vec<VnextClient>,
@@ -112,22 +112,22 @@ pub(crate) struct ProxyOut {
     pub(crate) mux_enabled: bool,
     pub(crate) mux_concurrency: usize,
     pub(crate) next: std::sync::atomic::AtomicUsize,
-    /// In-flight tunnels, used by `balancerTag` with `leastLoad`.
+    /// 在途隧道数，供 `balancerTag` 的 `leastLoad` 使用。
     pub(crate) inflight: std::sync::atomic::AtomicUsize,
-    /// Set for trojan outbounds: the server password (framed per connection).
+    /// trojan 出站使用：服务端口令（逐连接分帧）。
     pub(crate) trojan_password: Option<String>,
-    /// Set for shadowsocks outbounds: `(server, cipher, password)`.
+    /// shadowsocks 出站使用：`(server, cipher, password)`。
     pub(crate) ss_server: Option<(String, SsMethod, String)>,
-    /// Set for vmess outbounds: the body security byte (0 none / 1 aes-128-gcm / 3 chacha20-poly1305).
+    /// vmess 出站使用：body 的 security 字节（0 none / 1 aes-128-gcm / 3 chacha20-poly1305）。
     pub(crate) vmess_security: Option<u8>,
-    /// vmess `experiments` (official `TestsEnabled`), e.g. `AuthenticatedLength`.
+    /// vmess 的 `experiments`（官方 `TestsEnabled`），例如 `AuthenticatedLength`。
     pub(crate) vmess_experiments: Option<String>,
     /// 最近一次观测时延（毫秒；`u32::MAX` = 从未探测）。`observatory` 用
     /// TCP connect 近似官方 ping，`leastPing` 据它择小（批次 296）。
     pub(crate) rtt_ms: std::sync::atomic::AtomicU32,
 }
 
-/// Keeps the balancer's `leastLoad` accounting honest for a tunnel's lifetime.
+/// 隧道的整个生命周期内保持 balancer 的 `leastLoad` 记账准确。
 pub(crate) struct InflightGuard(pub(crate) std::sync::Arc<ProxyOut>);
 
 impl Drop for InflightGuard {
@@ -151,10 +151,10 @@ impl ProxyOut {
         InflightGuard(self.clone())
     }
 
-    /// Round-robin over vnext entries (xray's balancer does the same by default).
+    /// 在 vnext 条目之间轮询（xray 的 balancer 默认也是这么做）。
     pub(crate) fn pick(&self) -> VnextClient {
         if self.vnexts.is_empty() {
-            // shadowsocks/trojan outbounds carry no vnext entry.
+            // shadowsocks/trojan 出站没有 vnext 条目。
             return VnextClient {
                 server: String::new(),
                 uuid: [0u8; 16],
@@ -194,7 +194,7 @@ pub(crate) fn dial_retry_once(
     }
 }
 
-/// `direct` / freedom action: relay the socks stream straight to the target.
+/// `direct` / freedom 动作：把 socks 流直接中继到目标。
 pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     client: &mut C,
     req: &socks::Request,
@@ -437,7 +437,7 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
     Ok(())
 }
 
-/// Direct-mode UDP: real UDP sockets straight to each target, no proxy hop.
+/// 直连模式的 UDP：每个目标一个真实 UDP 套接字，不经过代理。
 /// SOCKS5 UDP ASSOCIATE 的出站通道：隧道型出站把每个目标包塞进自己的传输里。
 #[derive(Clone)]
 pub(crate) enum UdpVia {

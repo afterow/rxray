@@ -22,6 +22,6 @@ except (socket.timeout, ConnectionResetError, ConnectionAbortedError):
     pass
 s.close()
 print("replay: sent=%d received=%d" % (len(payload), len(received)))
-# Server must neither answer nor echo; anything received means the replay was
-# treated as a live session.
+# 服务端既不该应答也不该回显；只要收到字节，就说明这次重放被
+# 当成了正常会话。
 sys.exit(1 if received else 0)

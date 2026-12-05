@@ -4,7 +4,7 @@
 //! （`Connection: close`），语义等价，且不必维护连接池；SSE 走流式读取不关连接。
 //! `realm+http` 明文直连；`realm`（https）走仓库自研 tls13 客户端，按 `tlsConfig` 的
 //! `pinnedPeerCertSha256` / `verifyPeerCertByName` 校验 relay 证书（rxray 不做系统根校验，
-//! 无 pin 时显式拒绝，见 KNOWN-DIFF #40）。
+//! 无 pin 时显式拒绝。
 
 use std::io;
 use std::net::SocketAddr;
@@ -81,7 +81,7 @@ impl SignalClient {
     }
 
     /// https 用的证书策略；官方用 `tlsConfig.GetTLSConfig()`（系统根 + pcs/vcn），
-    /// rxray 只实现 pcs/vcn 两条（见 KNOWN-DIFF #40）。
+    /// rxray 只实现 pcs/vcn 两条。
     /// https 的策略前置检查（`new_client`/`new_server` 入口调用，让配置错误在打洞前暴露）。
     pub fn check_tls_policy(&self) -> io::Result<()> {
         self.policy().map(|_| ())
@@ -91,7 +91,7 @@ impl SignalClient {
         let ts = self.tls.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "realm: https 需要 tlsConfig 提供 pinnedPeerCertSha256 或 verifyPeerCertByName（rxray 未实现系统根校验，见 KNOWN-DIFF #40）",
+                "realm: https 需要 tlsConfig 提供 pinnedPeerCertSha256 或 verifyPeerCertByName（rxray 未实现系统根校验）",
             )
         })?;
         let mut pol = crate::peer_verify::TlsClientPolicy::from_settings(ts, Some(&self.host))

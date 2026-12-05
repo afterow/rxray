@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# 7-g-1 A/B: verify finalrule::server_gate blocks private/reserved targets
-# inside the VMess mux channel and on the shadowsocks inbound.
+# A/B 对照：验证 finalrule::server_gate 会拦下私网 / 保留地址目标，
+# 覆盖 VMess mux 通道内与 shadowsocks 入站两条路径。
 #
-# Design notes
-#  * The target must NOT be 127.0.0.1: the client short-circuits loopback
-#    targets and would answer without ever touching the proxy (a false 200).
-#    We use the box's link-local 169.254.x address, which is "private/reserved"
-#    for the gate but still routable locally.
-#  * Each case starts its own server/client pair so logs stay unambiguous.
+# 设计说明
+#  * 目标不能用 127.0.0.1：客户端对回环目标短路，
+#    根本不经过代理就直接应答（假的 200）。
+#    改用本机链路本地 169.254.x 地址，对门禁来说属于「私网 / 保留」，
+#    但本机仍可路由。
+#  * 每个用例自建一对服务端 / 客户端，日志才不会互相干扰。
 set -u
 cd "$(dirname "$0")/.." || exit 1
 RX=../target/debug/rxray
@@ -57,7 +57,7 @@ run_case() { # label cli_port srv_log code_expected marker
 
 fails=0
 
-# A: VMess mux, allow -> gated pass-through; empty -> blocked inside mux
+# A：VMess mux，allow -> 放行穿透；空 -> 在 mux 内被拦
 start vmess-allow  srv-vmess-allow.json
 start vmess-empty  srv-vmess-empty.json
 start cli-vmess-allow  cli-vmess-allow.json
@@ -65,7 +65,7 @@ start cli-vmess-empty  cli-vmess-empty.json
 run_case "mux/allow" 25499 vmess-allow.log 200 "mux transport accepted" || fails=$((fails+1))
 run_case "mux/empty" 25500 vmess-empty.log 000 "finalRules block" || fails=$((fails+1))
 
-# B: shadowsocks inbound, allow -> pass-through; empty -> blocked
+# B：shadowsocks 入站，allow -> 放行；空 -> 被拦
 start ss-allow  srv-ss-allow.json
 start ss-empty  srv-ss-empty.json
 start cli-ss-allow  cli-ss-allow.json
