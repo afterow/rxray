@@ -24,6 +24,25 @@ pub const SCRIPT_TIMEOUT: Duration = Duration::from_secs(6);
 #[derive(Clone, Debug)]
 pub struct LuaIps(pub Vec<IpAddr>);
 
+/// 单个地址（官方是 luar 包装的 `net.IP`，脚本里用 `:String()` / `:Equal()`）。
+#[derive(Clone, Debug)]
+pub struct LuaIp(pub IpAddr);
+
+impl UserData for LuaIp {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("String", |_, this, ()| Ok(this.0.to_string()));
+        methods.add_method("Equal", |_, this, other: Value| match other {
+            Value::UserData(ud) => match ud.borrow::<LuaIp>() {
+                Ok(o) => Ok(this.0 == o.0),
+                Err(_) => Ok(false),
+            },
+            _ => Ok(false),
+        });
+        methods.add_method("IsIPv4", |_, this, ()| Ok(this.0.is_ipv4()));
+        methods.add_method("IsIPv6", |_, this, ()| Ok(this.0.is_ipv6()));
+    }
+}
+
 impl UserData for LuaIps {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("Len", |_, this, ()| Ok(this.0.len()));
@@ -34,6 +53,15 @@ impl UserData for LuaIps {
                 .map(|ip| ip.to_string())
                 .collect::<Vec<_>>()
                 .join(","))
+        });
+        // 官方是 luar 包装的 Go slice：脚本里 `#ips` 取长度、`ips[1]` 取元素。
+        methods.add_meta_method(mlua::MetaMethod::Len, |_, this, ()| Ok(this.0.len()));
+        methods.add_meta_method(mlua::MetaMethod::Index, |_, this, idx: i64| {
+            let i = idx - 1;
+            if i < 0 || i as usize >= this.0.len() {
+                return Ok(None);
+            }
+            Ok(Some(LuaIp(this.0[i as usize])))
         });
     }
 }
@@ -320,6 +348,28 @@ fn register_modules(lua: &Lua, servers: Arc<dyn ServerQuery>) -> Result<(), mlua
             }
             let module = lua.create_table()?;
             module.set("Servers", list)?;
+            Ok(module)
+        })?,
+    )?;
+
+    preload.set(
+        "xray.geodata",
+        lua.create_function(|lua, ()| {
+            let module = lua.create_table()?;
+            module.set(
+                "BuildDomainMatcher",
+                lua.create_function(|lua, rules: mlua::Variadic<String>| {
+                    let list: Vec<String> = rules.into_iter().collect();
+                    lua.create_userdata(crate::lua_geodata::LuaDomainMatcher::new(&list))
+                })?,
+            )?;
+            module.set(
+                "BuildIPMatcher",
+                lua.create_function(|lua, rules: mlua::Variadic<String>| {
+                    let list: Vec<String> = rules.into_iter().collect();
+                    lua.create_userdata(crate::lua_geodata::LuaIpMatcher::new(&list))
+                })?,
+            )?;
             Ok(module)
         })?,
     )?;
