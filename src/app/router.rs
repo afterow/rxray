@@ -540,7 +540,10 @@ impl Ctx {
 
     /// 按出站 tag 得到实际目标：dokodemo / freedom 这类非代理出站要落到各自的
     /// 处理分支，代理出站才交回 `Target::Proxy`。
-    async fn target_for_tag(
+    ///
+    /// `pub(crate)`：DNS 上游的 `tcp://` / `https://`（不带 `+local`）用官方
+    /// `internet.Dial` 语义拨号——不查路由规则，直接走默认出站。
+    pub(crate) async fn target_for_tag(
         &self,
         tag: String,
         req: &mut socks::Request,

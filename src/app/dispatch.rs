@@ -763,3 +763,163 @@ where
         }
     }
 }
+
+/// DNS 上游经 dispatcher 拨号（官方 `internet.Dial(ctx, dest)`）。
+///
+/// `tcp://` / `https://` 这类不带 `+local` 的 DNS 服务器，官方不是直连，而是把
+/// 「拨到 DNS 服务器」这件事交给 dispatcher：照样走路由规则、照样可能经代理发出。
+/// 这里只负责建立一条到 `host:port` 的 TCP 流，查询报文由调用方写。
+///
+/// 覆盖的出站：freedom 直连、vless/vmess/trojan/ss 代理（duplex + `handle`，
+/// 与 observatory 探针同一套做法）、socks/http 中转出站、blackhole（拒绝）。
+pub(crate) async fn dial_through_dispatcher(
+    ctx: std::sync::Arc<Ctx>,
+    host: &str,
+    port: u16,
+) -> io::Result<crate::net::dns::DispatchStream> {
+    let mut req = socks::Request {
+        host: host.to_string(),
+        port,
+        cmd: 1,
+        socks4: false,
+    };
+    // 官方 `internet.Dial(ctx, dest)` 走的是 dispatcher 的 **默认出站**，不套路由规则
+    // （路由只在 `DispatchLink` 里做）。实测：默认出站是 socks 时，DNS 拨号直接用它，
+    // 日志是 `app/dispatcher: default route for tcp:<dest>`，没有 `taking detour`。
+    let tag = ctx
+        .first_outbound
+        .clone()
+        .unwrap_or_else(|| ctx.default_tag.clone());
+    let target = ctx
+        .target_for_tag(
+            tag,
+            &mut req,
+            "tcp",
+            "",
+            &crate::route::RouteMeta::default(),
+            0,
+        )
+        .await;
+    // 官方这条路径也过 dispatcher，日志与入站转发同款（DNS 拨号没有 session id）：
+    // `app/dispatcher: default route for tcp:<dest>` 或
+    // `app/dispatcher: taking detour [<tag>] for [tcp:<dest>]`，随后是拨号行。
+    let dest = format!("tcp:{host}:{port}");
+    crate::log_line(
+        crate::LogLevel::Info,
+        &format!("app/dispatcher: default route for {dest}"),
+    );
+    match &target {
+        Target::Direct | Target::DirectTag(_) => {
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!("transport/internet/tcp: dialing TCP to {dest}"),
+            );
+        }
+        Target::Proxy(p) => {
+            if let Some(server) = p.vnexts.first().map(|v| v.server.clone()) {
+                crate::log_line(
+                    crate::LogLevel::Info,
+                    &format!("transport/internet/tcp: dialing TCP to tcp:{server}"),
+                );
+            } else if let Some((addr, _, _)) = p.ss_server.as_ref() {
+                crate::log_line(
+                    crate::LogLevel::Info,
+                    &format!("transport/internet/tcp: dialing TCP to tcp:{addr}"),
+                );
+            }
+        }
+        Target::Misc(crate::app::router::MiscOutbound::Socks { addr, .. }, _)
+        | Target::Misc(crate::app::router::MiscOutbound::Http { addr, .. }, _) => {
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!("transport/internet/tcp: dialing TCP to tcp:{addr}"),
+            );
+        }
+        _ => {}
+    }
+    match target {
+        Target::Direct | Target::DirectTag(_) => {
+            let tcp = tokio::net::TcpStream::connect((host, port)).await?;
+            tcp.set_nodelay(true).ok();
+            Ok(Box::new(tcp))
+        }
+        Target::Proxy(p) => {
+            let host = host.to_string();
+            let chosen = p.pick();
+            let (near, mut far) = tokio::io::duplex(16 * 1024);
+            let server = chosen.server.clone();
+            let uuid = chosen.uuid;
+            let flow = chosen.flow.clone();
+            let enc = chosen.enc.clone();
+            let ss = p.ss.clone();
+            let trojan = p.trojan_password.clone();
+            let ss_server = p.ss_server.clone();
+            let vmess_security = p.vmess_security;
+            let vmess_experiments = p.vmess_experiments.clone();
+            let mux_enabled = p.mux_enabled;
+            let mux_concurrency = p.mux_concurrency;
+            let tag = p.tag.clone();
+            let via = ctx.via_for_conn(&tag, None, None);
+            let sid = crate::session::new_id();
+            let _ = p.inflight_guard();
+            tokio::spawn(async move {
+                let _ = crate::app::serve::handle(
+                    &mut far,
+                    &server,
+                    &uuid,
+                    &flow,
+                    socks::Request {
+                        host,
+                        port,
+                        cmd: 1,
+                        socks4: false,
+                    },
+                    ss,
+                    mux_enabled,
+                    mux_concurrency,
+                    "",
+                    &tag,
+                    Reply::Silent,
+                    Vec::new(),
+                    trojan,
+                    ss_server,
+                    vmess_security,
+                    vmess_experiments,
+                    via,
+                    enc,
+                    sid,
+                    None,
+                )
+                .await;
+            });
+            Ok(Box::new(near))
+        }
+        Target::Misc(crate::app::router::MiscOutbound::Socks { addr, user, pass }, _) => {
+            let hop = crate::sockopt::DialerHop {
+                kind: crate::sockopt::DialerHopKind::Socks,
+                addr,
+                user,
+                pass,
+            };
+            let s = crate::app::socksout::dial_via_dialer_hop(&hop, host, port).await?;
+            Ok(Box::new(s))
+        }
+        Target::Misc(crate::app::router::MiscOutbound::Http { addr, user, pass }, _) => {
+            let hop = crate::sockopt::DialerHop {
+                kind: crate::sockopt::DialerHopKind::Http,
+                addr,
+                user,
+                pass,
+            };
+            let s = crate::app::socksout::dial_via_dialer_hop(&hop, host, port).await?;
+            Ok(Box::new(s))
+        }
+        Target::Block | Target::BlockDelay(_) | Target::Misc(_, _) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "app/dispatcher: outbound does not support dialing",
+        )),
+        Target::MissingTag(tag) => Err(io::Error::other(format!(
+            "app/dispatcher: non existing outTag: {tag}"
+        ))),
+    }
+}
