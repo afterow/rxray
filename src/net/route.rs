@@ -115,7 +115,7 @@ fn expand_from_dat(file: &str, code: &str, attrs: &str) -> Vec<DomainPattern> {
 }
 
 /// `geosite:<code>[@attr]` / `ext:<file>:<code>[@attr]` / `ext-domain:` / `ext-site:`。
-fn expand_geosite(rest: &str) -> Vec<DomainPattern> {
+pub(crate) fn expand_geosite(rest: &str) -> Vec<DomainPattern> {
     let Some((file, code_with_attrs)) = rest.split_once(':') else {
         return Vec::new();
     };
@@ -508,12 +508,12 @@ fn cut_bangs(mut s: &str) -> (&str, bool) {
 }
 
 /// 一条 IP 规则：若干 CIDR 的并集，`reverse` 表示「不在并集里才算命中」。
-type IpRule = (Vec<(std::net::IpAddr, u8)>, bool);
+pub(crate) type IpRule = (Vec<(std::net::IpAddr, u8)>, bool);
 
 /// 官方 `geodata.ParseIPRules` 的运行期版本：`geoip:<code>` 就是
 /// `ext:geoip.dat:<code>`，读 `geoip.dat` 展成一条「CIDR 并集」规则，
 /// `!` 与条目 `reverse_match` 异或到整条规则上。
-fn parse_ip_rules(list: &[String]) -> Vec<IpRule> {
+pub(crate) fn parse_ip_rules(list: &[String]) -> Vec<IpRule> {
     let mut out = Vec::new();
     for rule in list {
         let (r, rev) = cut_bangs(rule);
@@ -546,7 +546,7 @@ fn push_geoip(file: &str, code: &str, rev: bool, out: &mut Vec<IpRule>) {
 }
 
 /// `IPMatcher.Match`：任一条规则命中即命中；反向规则是「整条并集取反」。
-fn ip_rules_match(rules: &[IpRule], ip: std::net::IpAddr) -> bool {
+pub(crate) fn ip_rules_match(rules: &[IpRule], ip: std::net::IpAddr) -> bool {
     rules
         .iter()
         .any(|(cidrs, rev)| cidrs.iter().any(|(net, len)| ip_in_net(ip, *net, *len)) ^ *rev)

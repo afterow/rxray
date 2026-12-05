@@ -2552,3 +2552,78 @@ mod dns_script_tests {
         assert!(err.contains("syntax") || err.contains("expected"), "{err}");
     }
 }
+
+#[cfg(test)]
+mod lua_geodata_tests {
+    use crate::*;
+    use std::sync::Arc;
+
+    struct NoServers;
+
+    impl crate::dns_script::ServerQuery for NoServers {
+        fn servers(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn query(
+            &self,
+            _idx: usize,
+            _domain: &str,
+            _ipv4: bool,
+            _ipv6: bool,
+            _fake: bool,
+        ) -> (Vec<std::net::IpAddr>, u32, Option<String>) {
+            (Vec::new(), 0, Some("no servers".to_string()))
+        }
+    }
+
+    fn run(src: &str) -> crate::dns_script::ScriptResult {
+        let e = crate::dns_script::DnsScript::new(src.to_string(), "[inline]".to_string())
+            .expect("脚本语法应通过");
+        e.query("probe.example", true, false, false, Arc::new(NoServers))
+    }
+
+    #[test]
+    fn domain_matcher_with_prefixes() {
+        // 无前缀按 Domain（后缀）匹配，full: 精确，keyword: 子串；Match 回 0 起下标。
+        let got = run(r#"
+            local g = require("xray.geodata")
+            local m = g.BuildDomainMatcher("domain:example.com", "full:exact.test", "keyword:cdn")
+            assert(m:MatchAny("a.example.com"))
+            assert(m:MatchAny("example.com"))
+            assert(not m:MatchAny("sub.exact.test"))
+            assert(m:MatchAny("exact.test"))
+            assert(m:MatchAny("x.cdn-edge.net"))
+            local idx = m:Match("a.example.com")
+            assert(#idx == 1 and idx[1] == 0, "idx mismatch")
+            local both = m:Match("cdn.example.com")
+            assert(#both == 2 and both[1] == 0 and both[2] == 2, "both mismatch")
+            function HandleDNSQuery(d, v4, v6, f) return nil, 0, nil end
+            "#);
+        assert_eq!(got, crate::dns_script::ScriptResult::Empty);
+    }
+
+    #[test]
+    fn ip_matcher_cidr_and_reverse() {
+        let got = run(r#"
+            local g = require("xray.geodata")
+            local m = g.BuildIPMatcher("10.0.0.0/8", "192.168.0.0/16")
+            assert(m:Match("10.2.3.4"))
+            assert(m:Match("192.168.1.1"))
+            assert(not m:Match("172.16.0.1"))
+            assert(m:AnyMatch({"172.16.0.1", "10.9.9.9"}))
+            assert(not m:Matches({"10.2.0.1", "172.16.0.1"}))
+            assert(m:Matches({"10.2.0.1", "192.168.1.1"}))
+            assert(not m:Matches({"10.2.0.1", "not-an-ip"}))
+            local hit, miss = m:FilterIPs({"10.2.0.1", "172.16.0.1", "junk"})
+            assert(hit:Len() == 1 and miss:Len() == 1)
+            assert(hit[1]:String() == "10.2.0.1")
+            -- 反向规则是整组并集取反，而不是逐条取反后相或
+            local neg = g.BuildIPMatcher("!10.1.0.0/16", "!10.2.0.0/16")
+            assert(not neg:Match("10.1.1.1") and not neg:Match("10.2.1.1"))
+            assert(neg:Match("10.3.1.1"))
+            function HandleDNSQuery(d, v4, v6, f) return nil, 0, nil end
+            "#);
+        assert_eq!(got, crate::dns_script::ScriptResult::Empty);
+    }
+}
