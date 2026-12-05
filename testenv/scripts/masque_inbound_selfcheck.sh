@@ -2,8 +2,12 @@
 # 9-6c 入站自测：rxray masque 入站（TLS h2 + CONNECT-IP）↔ rxray 自家 masque 出站。
 # 覆盖：监听 + TLS(ALPN h2) + Basic 认证 + ADDRESS_ASSIGN + ROUTE_ADVERTISEMENT + IPv4/UDP 数据面。
 set -u
-cd "$(dirname "$0")/.."
-BIN=./target/debug/rxray
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+TESTENV_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
+REPO_ROOT=$(cd "$TESTENV_DIR/.." && pwd)
+CERTS=$TESTENV_DIR/certs
+cd "$TESTENV_DIR"
+BIN=${RX_BIN:-$REPO_ROOT/target/debug/rxray}
 export PATH=/home/user/.cargo/bin:$PATH
 CFG_DIR=$(mktemp -d)
 HOST_IP=$(ip -4 addr | grep -oP 'inet \K\d+(\.\d+){3}' | grep -v '^127\.' | head -1)
@@ -21,8 +25,8 @@ cat > "$CFG_DIR/masque_in.json" <<JSON
       "tlsSettings": {
         "alpn": ["h2"],
         "certificates": [{
-          "certificateFile": "/home/user/ra-xray/cfg/cert.pem",
-          "keyFile": "/home/user/ra-xray/cfg/key.pem"
+          "certificateFile": "$CERTS/h3.crt",
+          "keyFile": "$CERTS/h3.key"
         }]
       }
     }
@@ -33,9 +37,14 @@ JSON
 
 $BIN run -c "$CFG_DIR/masque_in.json" > "$CFG_DIR/run.log" 2>&1 < /dev/null &
 SERVER_PID=$!
-sleep 1.5
-if ! grep -q "masque inbound listening" "$CFG_DIR/run.log"; then
-  echo "[FAIL] 入站未监听"; cat "$CFG_DIR/run.log"; kill $SERVER_PID 2>/dev/null; exit 1
+# 端口探测代替日志匹配：默认 loglevel 是 warning，listening 是 Info 级不会打印
+READY=0
+for _ in $(seq 1 50); do
+  if (exec 3<>/dev/tcp/127.0.0.1/39400) 2>/dev/null; then READY=1; exec 3>&- 2>/dev/null; break; fi
+  sleep 0.1
+done
+if [ "$READY" -ne 1 ]; then
+  echo "[FAIL] 入站未监听 39400"; cat "$CFG_DIR/run.log"; kill $SERVER_PID 2>/dev/null; exit 1
 fi
 echo "[i] 入站已监听 39400（echo 目标 $HOST_IP:39399），开始拨号"
 

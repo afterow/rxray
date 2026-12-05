@@ -3,12 +3,17 @@
 # 目标用宿主 IP 上的 HTTP 服务，链路全走 CONNECT-IP 隧道。
 set -u
 export PATH=/home/user/.cargo/bin:$PATH
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+TESTENV_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
+REPO_ROOT=$(cd "$TESTENV_DIR/.." && pwd)
+CERTS=$TESTENV_DIR/certs
+cd "$REPO_ROOT"
 HOST_IP=$(ip -4 addr | grep -oP 'inet \K\d+(\.\d+){3}' | grep -v '^127\.' | head -1)
 echo "[i] 目标 http 服务 ${HOST_IP}:39397，官方 masque 入站 127.0.0.1:39400，rxray socks 127.0.0.1:39410"
-python3 - "$HOST_IP" <<'PY'
+python3 - "$HOST_IP" "$CERTS" <<'PY'
 import json, os, subprocess, sys, tempfile, time, http.server, threading, socket
 
-ip = sys.argv[1]
+ip, certs = sys.argv[1], sys.argv[2]
 d = tempfile.mkdtemp()
 
 # 目标：一个只回 body 的 HTTP 服务
@@ -28,8 +33,8 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 cfg = {"inbounds": [{"listen": "127.0.0.1", "port": 39400, "protocol": "masque",
   "settings": {"address": ["10.0.0.1/24"], "users": [{"email": "u1", "pass": "p1"}]},
   "streamSettings": {"network": "masque", "security": "tls", "tlsSettings": {"alpn": ["h2"],
-    "certificates": [{"certificateFile": "/home/user/ra-xray/cfg/cert.pem",
-                      "keyFile": "/home/user/ra-xray/cfg/key.pem"}]}}}],
+    "certificates": [{"certificateFile": os.path.join(certs, "h3.crt"),
+                      "keyFile": os.path.join(certs, "h3.key")}]}}}],
   "outbounds": [{"protocol": "freedom"}]}
 sp = os.path.join(d, "server.json")
 json.dump(cfg, open(sp, "w"))
