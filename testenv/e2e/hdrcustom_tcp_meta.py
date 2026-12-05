@@ -23,7 +23,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 仓库根
-OFFICIAL = "/home/user/ra-xray/xray"
+OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(ROOT, "bin", "xray")
 RXRAY = os.path.join(ROOT, "target/debug/rxray")
 CERT = os.path.join(ROOT, "testenv/certs/h3.crt")
 KEY = os.path.join(ROOT, "testenv/certs/h3.key")

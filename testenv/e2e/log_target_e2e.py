@@ -10,7 +10,10 @@
 * `info`：去掉 `Reading config` 等启动/收尾噪声之后的 `[Info]` 行数 —— 用它验证默认
   Warning / `logLevel: "none"`（`proxy/socks: TCP Connect request` 已在批次 438 对齐，不再过滤）。
 """
-import json
+import os, json
+
+# 仓库根，兼容非本机路径（原来硬编码 /home/user/rxray）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import os
 import re
 import signal
@@ -21,8 +24,8 @@ import tempfile
 import threading
 import time
 
-OFFICIAL = "/home/user/rxray/testenv/bin/xray"
-RXRAY = os.environ.get("RXRAY_BIN", "/home/user/rxray/target/debug/rxray")
+OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(ROOT, "bin", "xray")
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 BIN = {"official": OFFICIAL, "rxray": RXRAY}
 
 ok = 0

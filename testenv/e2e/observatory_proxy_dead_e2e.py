@@ -5,7 +5,10 @@
 官方文案以 `proxy/vless/outbound:` / `proxy/vmess/outbound:` / `proxy/shadowsocks:` 的
 `failed to find an available destination` 链出现；本脚本对官方与 rxray 各跑一遍并整行比对。
 """
-import concurrent.futures
+import os, concurrent.futures
+
+# 仓库根，兼容非本机路径（原来硬编码 /home/user/rxray）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import json
 import os
 import socket
@@ -13,12 +16,12 @@ import subprocess
 import tempfile
 import time
 
-OFFICIAL = "/home/user/rxray/testenv/bin/xray"
-RXRAY = os.environ.get("RXRAY_BIN", "/home/user/rxray/target/debug/rxray")
-ASSET = "/home/user/rxray/testenv/bin"
+OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(ROOT, "bin", "xray")
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
+ASSET = os.environ.get("XRAY_LOCATION_ASSET") or os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-CERT = "/home/user/rxray/testenv/certs/h3.crt"
-KEY = "/home/user/rxray/testenv/certs/h3.key"
+CERT = os.path.join(ROOT, "certs", "h3.crt")
+KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
 ok = 0
