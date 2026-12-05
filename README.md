@@ -241,6 +241,7 @@ cargo build                # debug 构建（e2e 依赖 target/debug）
 约定：
 
 - 一批改动 = 一个分支 `b<批次号>`，提交即推送，门禁全绿后 `--no-ff` 合回 `master`。
+- `policy.levels.<level>` 的 `handshake` / `connIdle` / `uplinkOnly` / `downlinkOnly` / `bufferSize` 已能解析并按官方 `SessionDefault()`（60s / 300s / 1s / 1s / 512KB）取缺省；当前接入数据面的只有 `connIdle`（socks UDP 关联空闲回收），入站 TCP 的握手/空闲/单向下行的超时仍固定，属待补差距。
 - 行为差异必须有证据：官方源码位置或带时间戳的双侧日志。
 - 提交说明与文档用中文，代码注释用英文。
 

@@ -435,8 +435,8 @@ pub(crate) async fn relay_udp_via_socks_hop(
 /// `protocol.go:512-515`（REP≠0 → `server rejects request`）、`:483-485`（账密拒绝）。
 /// 一个 `(host,port)` 目标对应一条 ASSOCIATE（官方一个 outbound `Process` 对应一个
 /// `ob.Target`，不跨目标复用）。入站控制 TCP 是会话生命线：其关闭即结束整个关联
-/// （官方 `proxy/socks/server.go:185-190`），另加 300s 空闲回收（对齐官方 level0
-/// `ConnectionIdle=300s`，`features/policy/policy.go:131`）。
+/// （官方 `proxy/socks/server.go:185-190`），另加空闲回收（官方 level0
+/// `ConnectionIdle`，默认 300s，可由 `policy.levels."0".connIdle` 覆盖）。
 pub(crate) async fn handle_socks_udp_outbound(
     ctx: &Ctx,
     client: &mut TcpStream,
@@ -460,7 +460,8 @@ pub(crate) async fn handle_socks_udp_outbound(
     let mut tcpbuf = [0u8; 256];
     // 官方 level0 ConnectionIdle 默认 300s；每收到一个入站包就把空闲截止时间后移。
     // 用每轮 select 重建的 sleep_until，避免持久 Sleep 的 pin/reset 复杂度。
-    let mut idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    let conn_idle = crate::app::policy::timeouts(0).conn_idle;
+    let mut idle_deadline = tokio::time::Instant::now() + conn_idle;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(idle_deadline) => {
@@ -574,7 +575,7 @@ pub(crate) async fn handle_socks_udp_outbound(
                     }
                 }
                 // 收到入站包即刷新空闲截止时间。
-                idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+                idle_deadline = tokio::time::Instant::now() + conn_idle;
             }
         }
     }

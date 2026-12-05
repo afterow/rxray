@@ -58,6 +58,7 @@ pub(crate) mod udp;
 pub(crate) mod router;
 
 /// socks 出站握手与 UDP 中继。
+pub(crate) mod policy;
 pub(crate) mod socksout;
 
 /// 单连接服务入口 handle()。
