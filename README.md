@@ -134,13 +134,14 @@ JSON / protobuf 互转：
 | 编译告警 | `cargo clippy --all-targets -- -D warnings` | 0 warning |
 | 代码格式 | `cargo fmt --all --check` | 干净 |
 | 单元测试 | `cargo test --all-targets` | 825 passed / 0 failed / 13 ignored |
-| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 6 / 6（socks→freedom、vless、vmess、trojan、socks-udp、vless+tls） |
+| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 7 / 7（socks→freedom、vless、vmess、trojan、socks-udp、vless+tls、hysteria） |
+| masque 入站自测 | `bash testenv/scripts/masque_inbound_selfcheck.sh` | 9 / 9（分配、路由、UDP、TCP、ICMP4/6、分片、PTB、TTL） |
 | 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
 | 差分对拍 | 官方二进制与 rxray 同配置行为差分管线 | 927 / 927 |
 | 配置构建校验 | settings 字段级错误链用例 | 189 / 189 |
 | 端到端 | 全量 e2e（端口租约 + 并发 + 失败串行复跑） | 182 / 182 |
 
-前四项由 `.github/workflows/ci.yml` 在每次 push / PR 自动执行（合规门禁：clippy 告警即失败、格式必须干净）。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
+前五项由 `.github/workflows/ci.yml` 在每次 push / PR 自动执行（合规门禁：clippy 告警即失败、格式必须干净）。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
 
 对照基线是官方 release 二进制（放在 `testenv/bin/`，不入库）。差分不是"看起来一样"，而是逐行比对日志与线上字节。后三项的大型测试台依赖 `testenv/run.sh up` 拉起的数百个实例，需要多 GB 内存，不适合在 CI 里跑。
 

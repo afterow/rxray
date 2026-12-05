@@ -36,6 +36,12 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def wait_port(port: int, timeout: float = 10.0) -> bool:
     end = time.time() + timeout
     while time.time() < end:
@@ -111,6 +117,43 @@ def client_cfg(proto: str, in_port: int, out_port: int, tls: bool = False, udp: 
              "protocol": "socks", "settings": {"auth": "noauth", "udp": udp}}
         ],
         "outbounds": [outbound],
+    }
+
+
+def hysteria_server_cfg(port: int) -> dict:
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "tag": "hy-in", "listen": "127.0.0.1", "port": port, "protocol": "hysteria",
+            "settings": {"version": 2, "users": [{"email": "u1", "auth": PASSWORD}]},
+            "streamSettings": {
+                "network": "hysteria",
+                "security": "tls",
+                "tlsSettings": {"alpn": ["h3"],
+                                "certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
+                "hysteriaSettings": {"version": 2},
+            },
+        }],
+        "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+    }
+
+
+def hysteria_client_cfg(in_port: int, out_port: int) -> dict:
+    return {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": in_port,
+                      "protocol": "socks", "settings": {"auth": "noauth", "udp": False}}],
+        "outbounds": [{
+            "tag": "hy-out", "protocol": "hysteria",
+            "settings": {"version": 2, "address": "127.0.0.1", "port": out_port},
+            "streamSettings": {
+                "network": "hysteria",
+                "security": "tls",
+                "tlsSettings": {"serverName": "localhost", "alpn": ["h3"],
+                                "pinnedPeerCertSha256": cert_pin(CERT)},
+                "hysteriaSettings": {"version": 2, "auth": PASSWORD},
+            },
+        }],
     }
 
 
@@ -240,6 +283,12 @@ def main() -> int:
         srv = write_cfg(os.path.join(work, "tls-srv.json"), server_cfg("vless", tls_srv, tls=True))
         cli = write_cfg(os.path.join(work, "tls-cli.json"), client_cfg("vless", tls_cli, tls_srv, tls=True))
         add_http("vless+tls", [srv, cli], tls_cli)
+
+        # hysteria：QUIC over UDP，服务端另占一个 UDP 端口
+        hy_srv, hy_cli = free_udp_port(), free_port()
+        srv = write_cfg(os.path.join(work, "hy-srv.json"), hysteria_server_cfg(hy_srv))
+        cli = write_cfg(os.path.join(work, "hy-cli.json"), hysteria_client_cfg(hy_cli, hy_srv))
+        add_http("hysteria", [srv, cli], hy_cli)
 
         if only:
             cases = [c for c in cases if c[0] in only or c[0].split("+")[0] in only]
