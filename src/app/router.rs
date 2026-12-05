@@ -26,18 +26,18 @@ pub(crate) async fn write_conn_reply<C: AsyncWrite + Unpin>(
     }
 }
 
-/// How the inbound side acknowledges a new TCP tunnel.
+/// 入站侧在新建 TCP 隧道时如何应答。
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Reply {
     /// SOCKS5 success reply：`bnd` 是官方 `handshake5` 里填的 Gateway 地址（监听地址+端口）。
     Socks { bnd: Option<std::net::SocketAddr> },
-    /// HTTP proxy `200 Connection established`.
+    /// HTTP 代理的 `200 Connection established`。
     Http200,
-    /// Nothing to send: absolute-form requests already carried their head.
+    /// 无需发送：absolute-form 请求已经带上了完整的头。
     Silent,
 }
 
-/// Everything the per-connection dispatcher needs; shared by every inbound.
+/// 每连接分发器所需的全部信息；各入站共用。
 impl Ctx {
     /// freedom 出站 tag 对应的 `streamSettings.sockopt`；`"direct"`（无出站归属）没有。
     pub(crate) fn freedom_sockopt(&self, tag: &str) -> Option<&config::Sockopt> {
@@ -65,16 +65,16 @@ impl Ctx {
 pub(crate) struct Ctx {
     pub(crate) proxies: Vec<std::sync::Arc<ProxyOut>>,
     pub(crate) misc: Vec<(String, MiscOutbound)>,
-    /// freedom outbound `settings.redirect`: direct traffic goes there.
+    /// freedom 出站的 `settings.redirect`：直连流量发往这里。
     pub(crate) redirect: Option<(String, u16)>,
     pub(crate) freedom_tags: Vec<String>,
-    /// Tag of the first configured outbound, used when no routing rule matches.
+    /// 第一条配置的出站 tag，没有路由规则命中时使用。
     pub(crate) first_outbound: Option<String>,
     pub(crate) default_tag: String,
     pub(crate) router: Option<std::sync::Arc<route::Router>>,
     pub(crate) resolver: std::sync::Arc<dns::Resolver>,
     pub(crate) domain_strategy: String,
-    /// freedom `settings.finalRules`, merged over every freedom outbound.
+    /// freedom 的 `settings.finalRules`，合并覆盖到每个 freedom 出站上。
     pub(crate) final_rules: finalrule::RuleSet,
     /// freedom outbound `settings.fragment`（tag → 分段参数）。
     pub(crate) fragments: std::collections::HashMap<String, freedom_fragment::FragmentCfg>,
@@ -100,14 +100,14 @@ pub(crate) struct Ctx {
     pub(crate) freedom_dialer_tags: Vec<String>,
     /// 入站 tag → sniffing 运行期配置（`enabled` 为 false 的不放进来）。
     pub(crate) sniffings: std::collections::HashMap<String, sniff::SniffCfg>,
-    /// Inbound tags whose protocol is a proxy (vless/vmess/trojan/ss/…);
-    /// freedom's default policy only blocks private IPs for these.
+    /// 协议为代理类（vless/vmess/trojan/ss/…）的入站 tag；
+    /// freedom 的默认策略只对这类入站封锁私网地址。
     pub(crate) proxy_inbound_tags: Vec<String>,
 }
 
-/// Map a misc outbound to a dispatch target. Loopback re-enters routing under
-/// another inbound tag instead of dialing anything; the depth cap breaks
-/// `outbound -> loopback -> same outbound` cycles.
+/// 把 misc 出站映射为分发目标。Loopback 会以另一个入站 tag
+/// 重新进入路由，而不是去拨号；深度上限用于打断
+/// `outbound -> loopback -> 同一 outbound` 的环。
 pub(crate) async fn target_of_misc(
     ctx: &Ctx,
     tag: &str,
@@ -132,7 +132,7 @@ pub(crate) async fn target_of_misc(
 
 pub(crate) enum Target {
     Block,
-    /// Refused by freedom `finalRules`; stays open for `blockDelay` like xray.
+    /// 被 freedom `finalRules` 拒绝；与 xray 一样保持连接 `blockDelay` 时长。
     BlockDelay(std::time::Duration),
     /// 批次 467：路由命中了不存在的出站 tag。官方在 dispatcher 层打
     /// `app/dispatcher: non existing outTag: <tag>`（Warning）后关掉 link；本仓在
@@ -149,20 +149,20 @@ pub(crate) enum Target {
     Misc(MiscOutbound, String),
 }
 
-/// Non-proxy outbounds that still take part in routing.
+/// 仍然参与路由的非代理类出站。
 #[derive(Clone, Debug)]
 pub(crate) enum MiscOutbound {
-    /// `blackhole`: optionally answer with a canned response, then close.
+    /// `blackhole`：可选地回一段固定响应，然后关闭。
     Blackhole { response: Option<String> },
-    /// `loopback`: re-enter routing under another inbound tag (never dials).
+    /// `loopback`：以另一个入站 tag 重新进入路由（从不拨号）。
     Loopback { inbound: String },
-    /// `socks`: plain SOCKS5 outbound (TCP CONNECT only for now).
+    /// `socks`：普通 SOCKS5 出站（目前只支持 TCP CONNECT）。
     Socks {
         addr: String,
         user: Option<String>,
         pass: Option<String>,
     },
-    /// `http`: HTTP CONNECT outbound with optional Basic credentials.
+    /// `http`：HTTP CONNECT 出站，可选 Basic 凭据。
     Http {
         addr: String,
         user: Option<String>,
@@ -220,7 +220,7 @@ impl Ctx {
         )
     }
 
-    /// Routing + domainStrategy, exactly as the SOCKS loop used to do inline.
+    /// 路由与 domainStrategy，与原先内联在 SOCKS 循环里的做法一致。
     pub(crate) async fn resolve(
         &self,
         req: &mut socks::Request,
@@ -429,7 +429,7 @@ impl Ctx {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Target> + Send + 'a>> {
         Box::pin(async move {
             let Some(r) = self.router.as_ref() else {
-                // No `routing` section: xray sends everything to the first outbound.
+                // 没有 `routing` 段：xray 把全部流量发给第一条出站。
                 if let Some(tag) = self.first_outbound.as_deref() {
                     if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == tag) {
                         return target_of_misc(self, t, m, req, network, meta, depth).await;
@@ -555,9 +555,9 @@ impl Ctx {
         })
     }
 
-    /// Resolve a direct target for `finalRules`; `None` means "not resolved",
-    /// in which case only literal IPs can be matched (official behaviour when
-    /// `sockopt.domainStrategy` is AsIs).
+    /// 为 `finalRules` 解析直连目标；`None` 表示「未解析」，
+    /// 此时只能匹配字面 IP（`sockopt.domainStrategy` 为 AsIs 时的
+    /// 官方行为）。
     pub(crate) async fn screen_ips(&self, host: &str) -> Option<Vec<std::net::IpAddr>> {
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             return Some(vec![ip]);
@@ -569,8 +569,8 @@ impl Ctx {
         }
     }
 
-    /// Apply freedom `finalRules` and the built-in private-IP policy to a
-    /// direct target, returning `Target::BlockDelay` when it must be dropped.
+    /// 对直连目标套用 freedom `finalRules` 与内置私网策略，
+    /// 必须丢弃时返回 `Target::BlockDelay`。
     pub(crate) async fn direct_target(
         &self,
         host: &str,
@@ -968,8 +968,8 @@ impl Ctx {
                     return;
                 }
                 Target::BlockDelay(d) => {
-                    // Spirit of xray's `blockDelay`: keep the connection open,
-                    // send nothing, close after the delay.
+                    // 对应 xray 的 `blockDelay`：保持连接打开，
+                    // 不发送任何数据，延迟到点后关闭。
                     tokio::time::sleep(d).await;
                     return;
                 }
@@ -1211,7 +1211,7 @@ impl Ctx {
     }
 }
 
-/// blackhole / socks / http outbounds share one entry point.
+/// blackhole / socks / http 出站共用同一个入口。
 pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     client: &mut C,
     m: MiscOutbound,
@@ -1228,8 +1228,8 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
     use tokio::io::AsyncWriteExt as _;
     match m {
         MiscOutbound::Blackhole { response } => {
-            // xray-core first completes the inbound handshake, then appends the
-            // configured response body (if any) and closes.
+            // xray-core 先完成入站握手，然后追加
+            // 配置的响应体（如果有），最后关闭。
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => {
@@ -1249,7 +1249,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             let _ = client.flush().await;
             Ok(())
         }
-        // Loopback is resolved before dispatch; reaching here means a cycle.
+        // Loopback 在分发前就已解析；能走到这里说明成环。
         MiscOutbound::Loopback { .. } => Ok(()),
         MiscOutbound::Wireguard(ob) => {
             let dst = match req.host.parse::<std::net::IpAddr>() {
@@ -1319,7 +1319,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
         }
         MiscOutbound::Hysteria(ob) => {
             // 官方 `transport/internet/hysteria/dialer.go` 在真正拨 QUIC 时打
-            // `[<id>] transport/internet: dialing to udp:<server>`（Debug）；
+            // `[<id>] transport/internet: dialing to udp:<server>`（Debug）
             // 已有连接复用时不再重复（与官方连接复用语义一致）。
             if !ob.dialed_once() {
                 if let Some(sid) = sid {

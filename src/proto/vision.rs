@@ -1,15 +1,15 @@
-//! XTLS Vision (`flow: xtls-rprx-vision`) padding codec.
+//! XTLS Vision（`flow: xtls-rprx-vision`）的填充编解码。
 //!
-//! Wire format is Xray's `XtlsPadding` / `XtlsUnpadding` (proxy/proxy.go):
+//! 线上格式沿用 xray 的 `XtlsPadding` / `XtlsUnpadding`（proxy/proxy.go）：
 //!
 //! ```text
-//! [optional: user UUID 16 bytes, once per connection]
+//! [可选：用户 UUID 16 字节，每条连接一次]
 //! command(u8) | contentLen(u16 BE) | paddingLen(u16 BE) | content | padding
 //! ```
 //!
-//! `command`: 0 = another block follows, 1 = last padded block (raw afterwards),
-//! 2 = raw immediately. The receiver keeps the block state machine until the
-//! stream goes back to raw, so this mirrors Go's `TrafficState` field for field.
+//! `command`：0 = 后面还有块，1 = 最后一个填充块（之后转裸流），
+//! 2 = 立即裸流。接收方会一直维持块状态机，直到
+//! 流回到裸流模式，因此这里与 Go 的 `TrafficState` 字段一一对应。
 
 use std::io;
 use std::pin::Pin;
@@ -28,13 +28,13 @@ const INIT: i64 = -1;
 #[derive(Debug)]
 pub struct Unpad {
     uuid: [u8; 16],
-    /// 5 while a 5-byte block header is being consumed, 0 while payload/padding.
+    /// 消费 5 字节块头时置 5，处理载荷 / 填充时置 0。
     remaining_command: i64,
     current_command: u8,
     remaining_content: i64,
     remaining_padding: i64,
     buf: Vec<u8>,
-    /// Set when a `CMD_DIRECT` block terminates: the peer's downlink is raw.
+    /// `CMD_DIRECT` 块结束时置位：对端的下行已是裸流。
     directed: bool,
 }
 
@@ -55,11 +55,11 @@ impl Unpad {
         self.remaining_command < 0 && self.remaining_content < 0 && self.remaining_padding < 0
     }
 
-    /// Decode a chunk. Mirrors `XtlsUnpadding`: while the stream is in the
-    /// "initial" state it only enters padded mode when the chunk starts with the
-    /// 16-byte user UUID (plus room for a block header); otherwise bytes pass
-    /// through untouched, which is exactly how raw data after `CMD_END` travels.
-    /// Consumes the "downlink became raw" edge.
+    /// 解一个数据块。对应 `XtlsUnpadding`：流处于
+    /// "initial" 状态时，只有当前数据块以 16 字节
+    /// 用户 UUID（且留得下块头）开头才进入填充模式；否则字节
+    /// 原样透传，这正是 `CMD_END` 之后裸数据的走法。
+    /// 顺带消费「下行转裸流」这一次边沿。
     pub fn take_directed(&mut self) -> bool {
         std::mem::replace(&mut self.directed, false)
     }
@@ -72,8 +72,8 @@ impl Unpad {
             let n = self.buf.len().min(16);
             let looks_like_uuid = self.buf.len() >= n && self.buf[..n] == self.uuid[..n];
             if self.buf.len() < 21 && looks_like_uuid {
-                // Split UUID prefix: wait for the rest of the header instead of
-                // leaking it upstream (Go's version passes it through here).
+                // 拆分 UUID 前缀：等头部剩余字节到齐，而不是
+                // 把它泄漏到上游（Go 的实现这里会透传）。
                 return out;
             }
             if !(self.buf.len() >= 21 && self.buf[..16] == self.uuid[..]) {
@@ -121,7 +121,7 @@ impl Unpad {
                     if self.current_command == CMD_DIRECT {
                         self.directed = true;
                     }
-                    // Raw from here on: back to the initial state.
+                    // 此后都是裸流：回到初始状态。
                     self.remaining_command = INIT;
                     self.remaining_content = INIT;
                     self.remaining_padding = INIT;
@@ -134,8 +134,8 @@ impl Unpad {
     }
 }
 
-/// Build one padded block. `uuid_once` is consumed on the first block only,
-/// which is how the peer learns the user UUID for its own unpadder.
+/// 构造一个填充块。`uuid_once` 只在第一个块里发送，
+/// 对端据此得知用户 UUID 供自己的解填充器使用。
 #[allow(dead_code)]
 pub fn pad_block(
     uuid_once: &mut Option<[u8; 16]>,
@@ -162,9 +162,9 @@ pub const TLS13_SUPPORTED_VERSIONS: [u8; 6] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x0
 const TLS_HANDSHAKE_SERVER_HELLO: u8 = 0x02;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 
-/// Detects the inner TLS session inside a Vision stream, mirroring Go's
-/// `TrafficState` + `XtlsFilterTls`. Detection only observes: bytes are never
-/// dropped or rewritten, exactly like the official filter.
+/// 在 Vision 流中探测内层 TLS 会话，对应 Go 的
+/// `TrafficState` + `XtlsFilterTls`。探测只做观察：字节从不
+/// 被丢弃或改写，与官方过滤器完全一致。
 #[derive(Debug, Clone)]
 pub struct VisionState {
     pub is_tls: bool,
@@ -193,7 +193,7 @@ impl VisionState {
         }
     }
 
-    /// One payload chunk. Returns true when XTLS eligibility flipped on.
+    /// 送入一个载荷块。XTLS 资格位翻转时返回 true。
     pub fn filter_tls(&mut self, chunk: &[u8]) -> bool {
         if self.number_of_packet_to_filter <= 0 {
             return false;
@@ -251,9 +251,9 @@ impl VisionState {
     }
 }
 
-/// True when the decrypted Vision payload contains a `CMD_DIRECT` block. The
-/// TLS reader task uses this to stop decrypting before the peer starts sending
-/// raw bytes (the block itself is still delivered to the unpadder).
+/// 解密后的 Vision 载荷里含 `CMD_DIRECT` 块时返回 true。TLS
+/// 读任务据此在对端开始发裸字节之前停止解密
+/// （该块本身仍会交给解填充器）。
 pub fn payload_has_direct(payload: &[u8], uuid: Option<&[u8; 16]>) -> bool {
     let mut pos = 0usize;
     if let Some(uuid) = uuid {
@@ -285,21 +285,21 @@ pub fn payload_has_direct(payload: &[u8], uuid: Option<&[u8; 16]>) -> bool {
     }
 }
 
-/// Read-only view over a stream whose payload is Vision-padded.
+/// 对载荷做了 Vision 填充的流做只读封装。
 pub struct UnpadReader<S> {
     inner: S,
     unpad: Unpad,
     state: VisionState,
     pending: Vec<u8>,
-    /// When the peer did not ask for vision, bytes are passed through untouched.
+    /// 对端没要求 vision 时，字节原样透传。
     bypass: bool,
-    /// VLESS acknowledgement (`00 00`) arrives in-band right before the first
-    /// padded block, so it has to be dropped before the unpadder can see the
-    /// user UUID at the head of a chunk.
+    /// VLESS 的确认字节（`00 00`）会在第一个
+    /// 填充块之前随流到达，必须在解填充器看到
+    /// 数据块开头的用户 UUID 之前丢掉。
     ack_left: usize,
-    /// `rxray: vision detected tls1.3` is printed once per connection.
+    /// `rxray: vision detected tls1.3` 每条连接只打印一次。
     xtls_logged: bool,
-    /// Shared with `Tls13Stream`: setting it makes the reader task pass raw bytes.
+    /// 与 `Tls13Stream` 共享：置位后读任务改为透传裸字节。
     raw_downlink: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -335,8 +335,8 @@ impl<S> UnpadReader<S> {
         self.inner
     }
 
-    /// Enables the XTLS direct-copy hand-off: after a `CMD_DIRECT` block the
-    /// shared flag is set and the outer TLS reader switches to raw bytes.
+    /// 打开 XTLS 直接拷贝交接：`CMD_DIRECT` 块之后
+    /// 共享标志置位，外层 TLS 读方切换到裸字节模式。
     pub fn with_raw_downlink(
         mut self,
         flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -349,8 +349,8 @@ impl<S> UnpadReader<S> {
         &self.state
     }
 
-    /// Feeds a payload chunk to the TLS detector; the inner ServerHello travels
-    /// on the downlink, so both directions have to be observed.
+    /// 把载荷块喂给 TLS 探测器；内层 ServerHello 走
+    /// 下行方向，因此两个方向都要观察。
     fn observe(&mut self, chunk: &[u8]) {
         if self.bypass || chunk.is_empty() {
             return;
@@ -452,8 +452,8 @@ mod tests {
     use super::*;
 
     fn server_hello(cipher: [u8; 2], with_tls13: bool) -> Vec<u8> {
-        // Real ServerHellos are > 79 bytes; the official parser needs that
-        // much room to read the cipher suite at 43+sessionIdLen+1.
+        // 真实的 ServerHello 都大于 79 字节；官方解析器需要这么多
+        // 空间才能读到 43+sessionIdLen+1 处的 cipher suite。
         let filler = 40usize;
         let ext: [u8; 6] = if with_tls13 {
             [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]
@@ -517,7 +517,7 @@ mod tests {
         assert!(!st.filter_tls(&hello));
         assert!(st.is_tls);
         assert_eq!(st.number_of_packet_to_filter, 7);
-        // Once the budget runs out the filter is inert.
+        // 预算用完后过滤器即失效。
         for _ in 0..7 {
             st.filter_tls(&[0u8; 6]);
         }

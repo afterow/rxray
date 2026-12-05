@@ -1,15 +1,15 @@
-//! VMess AEAD anti-replay cache (official `encoding.SessionHistory`).
+//! VMess AEAD 防重放缓存（官方 `encoding.SessionHistory`）。
 //!
-//! Each AEAD request carries `(user, requestBodyKey, requestBodyIV)`. Official
-//! xray remembers that triple for three minutes and rejects a second request
-//! that repeats it, which defeats replaying a captured request header. The
-//! cache is global because all VMess inbounds share one server-side view.
+//! 每个 AEAD 请求都带 `(user, requestBodyKey, requestBodyIV)`。官方
+//! xray 会把该三元组记三分钟，重放同一三元组的第二个请求
+//! 会被拒，从而挡住重放抓到的请求头。该缓存是全局的，
+//! 因为所有 VMess 入站共用一份服务端视图。
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Official window: `time.Minute * 3`.
+/// 官方窗口：`time.Minute * 3`。
 pub const WINDOW: Duration = Duration::from_secs(180);
 
 type SessionKey = [u8; 48];
@@ -27,9 +27,9 @@ fn key_of(user: &[u8; 16], body_key: &[u8; 16], body_iv: &[u8; 16]) -> SessionKe
     k
 }
 
-/// Records the session, returning `false` when it was already seen inside the
-/// window (i.e. a replay). Expired entries are dropped on every call, which
-/// matches official's periodic cleanup closely enough for a 3 minute window.
+/// 记录会话；若窗口内已出现过（即重放）则返回 `false`。
+/// 每次调用都会清理过期条目，对 3 分钟窗口来说
+/// 这与官方的周期性清理足够接近。
 pub fn check_session(user: &[u8; 16], body_key: &[u8; 16], body_iv: &[u8; 16]) -> bool {
     check_at(key_of(user, body_key, body_iv), Instant::now(), WINDOW)
 }
@@ -53,15 +53,15 @@ mod tests {
         let user = [7u8; 16];
         let key = [8u8; 16];
         let iv = [9u8; 16];
-        // Drain any state left by other tests by using a unique triple per call.
+        // 每次调用用唯一三元组，排掉其它测试留下的状态。
         assert!(check_session(&user, &key, &iv));
         assert!(
             !check_session(&user, &key, &iv),
             "second request must be rejected"
         );
-        // A different body iv is a different session.
+        // body iv 不同即不同会话。
         assert!(check_session(&user, &key, &[10u8; 16]));
-        // A different user is a different session.
+        // user 不同即不同会话。
         assert!(check_session(&[11u8; 16], &key, &iv));
     }
 
@@ -71,7 +71,7 @@ mod tests {
         let now = Instant::now();
         assert!(check_at(key, now, WINDOW));
         assert!(!check_at(key, now + Duration::from_secs(1), WINDOW));
-        // `now + 200s` is past the entry's expiry, so it is pruned and accepted.
+        // `now + 200s` 已过该条目过期时间，因此会被清掉并接受。
         assert!(check_at(key, now + Duration::from_secs(200), WINDOW));
     }
 }

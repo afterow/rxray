@@ -74,7 +74,7 @@ pub(crate) fn parse_gen_flags(argv: &[String], allow_std: bool) -> Result<(Strin
     Ok((input, std_encoding))
 }
 
-/// Flags shared by `run` and the legacy (no-subcommand) form.
+/// `run` 与旧式（无子命令）形式共用的开关。
 pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command, String> {
     let mut paths: Vec<String> = Vec::new();
     let mut dump = false;
@@ -87,7 +87,7 @@ pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command
             Some((f, v)) => (f, Some(v.to_string())),
             None => (a, None),
         };
-        // `-c x.json` and `-c=x.json` are both accepted, like Go's flag pkg.
+        // `-c x.json` 与 `-c=x.json` 都接受，与 Go 的 flag 包一致。
         let take = |i: &mut usize, what: &str| -> Result<String, String> {
             if let Some(v) = inline.clone() {
                 return Ok(v);
@@ -121,10 +121,10 @@ pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command
     })
 }
 
-/// Parse argv (without the program name).
+/// 解析 argv（不含程序名）。
 pub(crate) fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
     let Some(first) = argv.first().cloned() else {
-        // Official: no arguments == `xray run`, config discovered from cwd.
+        // 官方行为：无参数等同于 `xray run`，配置从当前目录发现。
         return Ok(Command::Run(Vec::new()));
     };
     match first.as_str() {
@@ -147,7 +147,7 @@ pub(crate) fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
         "mldsa65" => Ok(Command::MlDsa65(parse_gen_flags(&argv[1..], false)?.0)),
         "vlessenc" => Ok(Command::VlessEnc),
         "base64" => Ok(Command::Base64(argv[1..].to_vec())),
-        // Legacy v4-compatible form: flags straight after the executable.
+        // 兼容 v4 的旧式写法：开关直接跟在可执行文件后面。
         _ if first.starts_with('-') => parse_run_flags(&argv, false),
         other => Err(format!("unknown command: {other}")),
     }
@@ -163,8 +163,8 @@ pub(crate) fn confdir_exts(format: &str) -> &'static [&'static str] {
     }
 }
 
-/// Find the config the official CLI would pick when no `-c` is given:
-/// `./config.json`, `./config.jsonc`, then `$XRAY_LOCATION_CONFIG/config.json`.
+/// 找出官方 CLI 在没有 `-c` 时会选的配置：
+/// `./config.json`、`./config.jsonc`，然后是 `$XRAY_LOCATION_CONFIG/config.json`。
 /// 官方 `getConfigFilePath(verbose)` 的探测顺序（批次 315）：
 ///
 /// 1. `-confdir` 是目录 → 收该目录（`-format` 决定后缀），打印 `Using confdir from arg: <dir>`；

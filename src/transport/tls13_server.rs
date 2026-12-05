@@ -1,15 +1,15 @@
-//! REALITY + TLS 1.3 **server** side.
+//! REALITY + TLS 1.3 的**服务端**实现。
 //!
-//! Mirrors github.com/XTLS/REALITY:
-//! * parse the ClientHello without any TLS library;
-//! * `authKey = HKDF-SHA256(ECDH(server_static_priv, client_share), salt=random[:20], info="REALITY")`;
-//! * unseal the 32-byte `session_id` (AES-256-GCM, nonce `random[20..32]`,
-//!   AAD = ClientHello with a zeroed session_id). A valid seal means "this peer knows the
-//!   REALITY secret" — anything after that is a normal TLS 1.3 handshake using a *fresh*
-//!   ephemeral key share (upstream does not reuse the static key for TLS ECDHE);
-//! * the certificate's signature field is the per-connection HMAC (see `cert.rs`);
-//! * peers that fail authentication are byte-copied to `dest`, i.e. the server looks like
-//!   a plain TLS website.
+//! 参照 github.com/XTLS/REALITY：
+//! * 不依赖任何 TLS 库解析 ClientHello；
+//! * `authKey = HKDF-SHA256(ECDH(server_static_priv, client_share), salt=random[:20], info="REALITY")`；
+//! * 解开 32 字节的 `session_id`（AES-256-GCM，nonce `random[20..32]`，
+//!   AAD 为 session_id 置零后的 ClientHello）。能解开就说明对端
+//!   掌握 REALITY 密钥 —— 之后走正常 TLS 1.3 握手，但使用**全新的**
+//!   临时密钥份额（上游不会把静态密钥复用到 TLS ECDHE）；
+//! * 证书的签名字段逐连接用 HMAC 生成（见 `cert.rs`）；
+//! * 认证失败的对端被逐字节转发到 `dest`，于是服务端看起来
+//!   就是一个普通 TLS 网站。
 
 use std::io;
 use std::sync::Arc;
@@ -82,20 +82,20 @@ pub struct RealityServerParams {
     pub dest: String,
     pub max_time_diff_secs: u64,
     pub cert: Arc<RealityCert>,
-    /// `security: "tls"`: serve this configured certificate chain instead of the
-    /// REALITY camouflage certificate, and skip REALITY authentication.
+    /// `security: "tls"`：返回这条配置好的证书链，而不是
+    /// REALITY 伪装证书，并跳过 REALITY 认证。
     pub tls_cert: Option<Arc<crate::tls_cert::ServerCert>>,
-    /// When set, the transport is `network: "ws"`: Upgrade after the REALITY handshake.
+    /// 置位时传输是 `network: "ws"`：REALITY 握手后转 Upgrade。
     pub ws: Option<crate::ws::WsConfig>,
-    /// `security: "none"`: plain TCP (used by the ws transport rig).
+    /// `security: "none"`：纯 TCP（ws 传输的测试台用）。
     pub plain: bool,
     /// `network: "httpupgrade"` 时是 path（官方 `httpupgradeSettings.path`，默认 `/`）。
     pub httpupgrade: Option<String>,
-    /// `network: "xhttp"`: HTTP/2 stream multiplexing over the same socket.
+    /// `network: "xhttp"`：在同一套接字上做 HTTP/2 流复用。
     pub xhttp: bool,
-    /// HTTP/2 framing for XHTTP (used when the transport rides on REALITY/TLS).
+    /// XHTTP 使用的 HTTP/2 分帧（传输跑在 REALITY/TLS 上时启用）。
     pub xhttp_h2: bool,
-    /// `network: "grpc"`: gRPC bidirectional stream over HTTP/2.
+    /// `network: "grpc"`：HTTP/2 上的 gRPC 双向流。
     pub grpc: Option<String>,
     /// `streamSettings.finalmask.tcp` 的整条链（配置第一项在最外层）。
     pub tcp_masks: Vec<InMaskStep>,
@@ -104,16 +104,16 @@ pub struct RealityServerParams {
     /// `sockopt.trustedXForwardedFor`：ws / httpupgrade / splithttp 入站握手时用它判定是否
     /// 采信 `X-Forwarded-For`（官方 `common/protocol/http.ApplyTrustedXForwardedFor`）。
     pub trusted_xff: Vec<String>,
-    /// `tlsSettings.alpn`: server-side preference list. The negotiated protocol is
-    /// the first entry here that the client also offered, which is also what
-    /// fallback `alpn` rules are matched against.
+    /// `tlsSettings.alpn`：服务端偏好列表。协商出的协议是这里
+    /// 第一个客户端也提供过的条目，fallback 的 `alpn` 规则
+    /// 同样按它匹配。
     pub alpn: Vec<String>,
 }
 
 pub enum Accepted {
-    /// Peer authenticated: an established TLS 1.3 stream.
+    /// 对端认证通过：已建立的 TLS 1.3 流。
     Proxy(Tls13Stream),
-    /// Peer failed REALITY auth and has been transparently forwarded to `dest`.
+    /// 对端 REALITY 认证失败，已被透明转发到 `dest`。
     Fallback,
 }
 
@@ -122,7 +122,7 @@ struct ClientHello {
     random: [u8; 32],
     session_id: [u8; 32],
     sni: Option<String>,
-    /// Every protocol the client offered, in client order.
+    /// 客户端提供的所有协议，按客户端顺序。
     alpn: Option<Vec<Vec<u8>>>,
     cipher_suites: Vec<u16>,
     x25519_share: Option<[u8; 32]>,
@@ -203,7 +203,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
                 }
             }
             16 => {
-                // ALPN: 2-byte list length, then entries of (1-byte length + protocol)
+                // ALPN：2 字节列表长度，其后每项为（1 字节长度 + 协议）
                 if body.len() >= 2 {
                     let total = u16::from_be_bytes([body[0], body[1]]) as usize;
                     let end2 = (2 + total).min(body.len());
@@ -224,7 +224,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
                 }
             }
             51 => {
-                // key_share: 2-byte client list length, then entries
+                // key_share：2 字节的客户端列表长度，其后是各项
                 let mut p = 2usize;
                 while p + 4 <= body.len() {
                     let group = u16::from_be_bytes([body[p], body[p + 1]]);
@@ -261,7 +261,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
     })
 }
 
-/// Result of unsealing the REALITY `session_id`.
+/// 解开 REALITY `session_id` 的结果。
 struct RealityAuth {
     auth_key: [u8; 32],
 }
@@ -296,7 +296,7 @@ fn try_reality_auth(
         return None;
     }
 
-    // Version is informational; time + shortId are what upstream enforces.
+    // 版本仅作参考，上游真正校验的是时间戳和 shortId。
     let ts = u32::from_be_bytes([plain[4], plain[5], plain[6], plain[7]]) as u64;
     if params.max_time_diff_secs > 0 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
@@ -355,11 +355,11 @@ fn build_server_hello(hello: &ClientHello, suite: Suite, group: u16, share: &[u8
     hs_message(2, &body)
 }
 
-/// Server-preference ALPN negotiation, mirroring Go's `negotiateALPN`: the first
-/// protocol in the server's configured list that the client also offered wins.
-/// Without a server list the client's first protocol is echoed (historic
-/// behaviour); an empty intersection yields no ALPN extension instead of a fatal
-/// alert, so plain TLS clients that offer nothing keep working.
+/// 服务端偏好优先的 ALPN 协商，对应 Go 的 `negotiateALPN`：服务端
+/// 配置列表里第一个客户端也提供了的协议胜出。
+/// 没有服务端列表时回显客户端的第一个协议（历史
+/// 行为）；交集为空时不发 ALPN 扩展而不是报致命
+/// 告警，这样不带 ALPN 的普通 TLS 客户端仍能正常工作。
 fn negotiate_alpn(server_alpn: &[String], client: Option<&Vec<Vec<u8>>>) -> Option<String> {
     let client = client?;
     if client.is_empty() {
@@ -396,7 +396,7 @@ fn build_encrypted_extensions(proto: Option<&str>) -> Vec<u8> {
 fn build_certificate(chain: &[Vec<u8>]) -> Vec<u8> {
     let mut entries = Vec::new();
     for der in chain {
-        // Each entry: `uint24 cert_data_len || DER || uint16 extensions_len`.
+        // 每项：`uint24 cert_data_len || DER || uint16 extensions_len`。
         entries.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
         entries.extend_from_slice(der);
         entries.extend_from_slice(&0u16.to_be_bytes());
@@ -440,7 +440,7 @@ fn finished(kind: u8, suite: Suite, secret: &[u8], transcript: &[u8]) -> Vec<u8>
     hs_message(kind, &body)
 }
 
-/// Splice a connection to `dest`, replaying the bytes already consumed.
+/// 把连接接到 `dest`，并重放已经读掉的字节。
 async fn fallback<S: AsyncRead + AsyncWrite + Unpin>(
     mut client: S,
     dest: &str,
@@ -570,9 +570,9 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             }
         };
     }
-    // ---- record 1: ClientHello (plaintext handshake) ----------------------------
-    // Anything that is not a TLS handshake (e.g. a plain HTTP request from a scanner)
-    // is forwarded to `dest` verbatim, so the port keeps its camo behaviour.
+    // ---- 记录 1：ClientHello（明文握手）---------------------------
+    // 任何不是 TLS 握手的内容（比如扫描器发来的普通 HTTP 请求）
+    // 都原样转发给 `dest`，端口因此保持伪装行为。
     let mut hdr = [0u8; 5];
     stream.read_exact(&mut hdr).await?;
     if hdr[0] != 22 || hdr[1] != 0x03 {
@@ -611,8 +611,8 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         }
     };
 
-    // X25519 public key of the client, either a standalone share or the tail of
-    // the X25519MLKEM768 share (upstream does exactly this).
+    // 客户端的 X25519 公钥，可能是独立份额，也可能是
+    // X25519MLKEM768 份额的尾部（上游就是这么做的）。
     let client_x25519: Option<[u8; 32]> = hello.x25519_share.or_else(|| {
         hello.mlkem_share.as_ref().and_then(|m| {
             if m.len() < 32 {
@@ -624,8 +624,8 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         })
     });
 
-    // Plain TLS (`security: "tls"`) has no REALITY session handshake: any client
-    // that sends a well-formed ClientHello is served the configured certificate.
+    // 普通 TLS（`security: "tls"`）没有 REALITY 会话握手：任何
+    // 发出合法 ClientHello 的客户端都会拿到配置好的证书。
     let auth = if params.tls_cert.is_some() {
         RealityAuth {
             auth_key: [0u8; 32],
@@ -652,10 +652,10 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         }
     }
 
-    // ---- TLS 1.3 handshake -----------------------------------------------------
-    // Server preference order, intersected with what the client offered
-    // (same behaviour as Go's crypto/tls). `RXRAY_SUITE=1302` pins one suite —
-    // test-only knob, so interop can be exercised per suite.
+    // ---- TLS 1.3 握手 -----------------------------------------------------
+    // 服务端偏好顺序，与客户端提供的取交集
+    // （与 Go 的 crypto/tls 行为一致）。`RXRAY_SUITE=1302` 可钉住单个套件 ——
+    // 仅测试用的开关，便于逐套件验证互通。
     let forced = std::env::var("RXRAY_SUITE").ok().and_then(|v| {
         u16::from_str_radix(v.trim_start_matches("0x"), 16)
             .ok()
@@ -676,10 +676,10 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let eph = StaticSecret::random_from_rng(OsRng);
     let eph_pub = PublicKey::from(&eph);
 
-    // Chrome/uTLS offers *two different* X25519 keys: one standalone `x25519` share
-    // and another inside the X25519MLKEM768 share. When the hybrid group is chosen,
-    // ECDHE must use the key that sits inside the hybrid share; using the standalone
-    // one yields a different `shared` and the peer fails with `bad record MAC`.
+    // Chrome/uTLS 会提供**两个不同的** X25519 公钥：一个独立的 `x25519` 份额，
+    // 另一个藏在 X25519MLKEM768 份额里。选中混合组时，
+    // ECDHE 必须用混合份额里的那个公钥；用独立的那个
+    // 会得到不同的 `shared`，对端报 `bad record MAC`。
     let hybrid_pub: Option<[u8; 32]> = hello.mlkem_share.as_ref().and_then(|m| {
         if m.len() < 32 {
             return None;
@@ -690,7 +690,7 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     });
     let x25519_shared = eph.diffie_hellman(&PublicKey::from(client_pub));
 
-    // Prefer the hybrid group when the client offered X25519MLKEM768.
+    // 客户端提供 X25519MLKEM768 时优先选混合组。
     let (share_group, share_out, shared): (u16, Vec<u8>, Vec<u8>) = if let Some(ref ml) =
         hello.mlkem_share
     {
@@ -743,7 +743,7 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let hl = suite.hash_len();
     let zeros = vec![0u8; hl];
     let early = suite.hkdf_extract(&zeros, &zeros);
-    // RFC 8448: "derived" uses the empty-transcript hash as context, not an empty context
+    // RFC 8448："derived" 的 context 取空 transcript 的哈希，而不是空 context
     let empty_th = suite.transcript_hash(&[]);
     let derived = suite.expand_label(&early, "derived", &empty_th, hl);
     let hs_secret = suite.hkdf_extract(&derived, &shared);
@@ -806,7 +806,7 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         eprintln!("SDBG flighthex={}", hx(&flight));
     }
 
-    // ---- client Finished -------------------------------------------------------
+    // ---- 客户端 Finished -------------------------------------------------------
     let need = suite.transcript_hash(&transcript);
     let mut done = false;
     while !done {
@@ -873,7 +873,7 @@ mod tests {
     use crate::cert::RealityCert;
 
     fn client_hello_bytes() -> Vec<u8> {
-        // minimal but structurally valid hello: random + 32B session id + one cipher + x25519 share
+        // 最小但结构合法的 hello：random + 32 字节 session id + 一个 cipher + x25519 份额
         let mut msg = Vec::new();
         msg.push(1u8);
         msg.extend_from_slice(&[0, 0, 0]);
@@ -970,7 +970,7 @@ mod tests {
 
     #[test]
     fn alpn_negotiation_uses_server_preference() {
-        // Server list order wins over the client's order, like Go's negotiateALPN.
+        // 服务端列表顺序压过客户端顺序，与 Go 的 negotiateALPN 一致。
         let server = vec!["h2".to_string(), "http/1.1".to_string()];
         let client = Some(vec![b"http/1.1".to_vec(), b"h2".to_vec()]);
         assert_eq!(
@@ -978,28 +978,28 @@ mod tests {
             Some("h2")
         );
 
-        // Only intersection members are accepted.
+        // 只有交集成员被接受。
         let client = Some(vec![b"http/1.1".to_vec()]);
         assert_eq!(
             negotiate_alpn(&server, client.as_ref()).as_deref(),
             Some("http/1.1")
         );
 
-        // No server list: echo the client's first protocol (historic behaviour).
+        // 没有服务端列表：回显客户端的第一个协议（历史行为）。
         let client = Some(vec![b"h2".to_vec()]);
         assert_eq!(negotiate_alpn(&[], client.as_ref()).as_deref(), Some("h2"));
 
-        // Nothing in common: negotiate nothing rather than kill the handshake.
+        // 没有共同协议：宁可不协商，也不要终止握手。
         let client = Some(vec![b"acme-tls/1".to_vec()]);
         assert_eq!(negotiate_alpn(&server, client.as_ref()), None);
 
-        // Client offered no ALPN at all.
+        // 客户端完全没有提供 ALPN。
         assert_eq!(negotiate_alpn(&server, None), None);
     }
 
     #[test]
     fn sealed_session_id_roundtrips_with_server_key() {
-        // client side (same math as src/tls13.rs) sealing, server side unsealing
+        // 客户端侧封装（算法同 src/tls13.rs），服务端侧解封
         let server_priv = StaticSecret::random_from_rng(OsRng);
         let server_pub = PublicKey::from(&server_priv);
         let client_eph = StaticSecret::random_from_rng(OsRng);
@@ -1062,7 +1062,7 @@ mod tests {
         let ok = try_reality_auth(&h, &params, pubk).expect("must authenticate");
         assert_ne!(ok.auth_key, [0u8; 32]);
 
-        // a server with a different shortId must reject the same hello
+        // shortId 不同的服务端必须拒掉同一个 hello
         let strict = RealityServerParams {
             http_obfs: false,
             private_key: StaticSecret::random_from_rng(OsRng),
@@ -1087,7 +1087,7 @@ mod tests {
             "wrong static key must fail"
         );
 
-        // same static key but unknown shortId
+        // 静态密钥相同但 shortId 未知
         let wrong_sid = RealityServerParams {
             http_obfs: false,
             private_key: StaticSecret::random_from_rng(OsRng),

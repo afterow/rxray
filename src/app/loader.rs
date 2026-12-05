@@ -68,7 +68,7 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
 
 /// `Config::load_text` 的 JSON 解析错误统一成官方错误链（批次 316）：
 /// `failed to decode config: &{Name:… Format:json} > failed to read config file|failed to parse remote JSON config > <serde>`
-/// （宽松/严格模式前缀不同；serde 措辞与 Go `encoding/json` 的差异见 KNOWN-DIFF）。
+/// （宽松/严格模式前缀不同；serde 措辞与 Go `encoding/json` 的差异一并记录在此）。
 pub(crate) fn wrap_json_parse_err(e: String, p: &str) -> String {
     match e.strip_prefix(&format!("parse {p}: ")) {
         Some(rest) => format!(

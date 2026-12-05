@@ -9,7 +9,7 @@
 //! - `reset` 是 `[min,max]` 秒，用来决定多久重新灌一次。
 //!
 //! 本仓库没有 Lua 运行时，所以只做 `noise` 数组这一支；`script` 仍然在配置期显式拒绝
-//! （KNOWN-DIFF #4）。噪声包用 `tokio::spawn` 发（quinn 的 `try_send` 是同步的，不能真睡），
+//! 。噪声包用 `tokio::spawn` 发（quinn 的 `try_send` 是同步的，不能真睡），
 //! 第一条同步发出去，其余按 delay 在后台按序发。
 
 use std::collections::HashMap;
@@ -95,7 +95,7 @@ impl NoiseCfg {
         if let Some(script) = obj.get("script").and_then(|v| v.as_str()) {
             if !script.trim().is_empty() {
                 return Err(
-                    "failed to compile the noise script > rxray has no Lua runtime (KNOWN-DIFF #4)"
+                    "failed to compile the noise script > rxray has no Lua runtime"
                         .to_string(),
                 );
             }

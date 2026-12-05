@@ -1,12 +1,12 @@
-//! XHTTP transport (`network: "xhttp"`, xray-core `transport/internet/splithttp`).
+//! XHTTP 传输（`network: "xhttp"`，对应 xray-core 的 `transport/internet/splithttp`）。
 //!
-//! Step 1 of the port: `stream-up` mode over HTTP/1.1. One `POST {path}{session}`
-//! whose chunked request body carries the uplink; the chunked response body
-//! carries the downlink. xray validates `x_padding` on every request (default
-//! range 100..1000, `repeat-x`), so the client appends it to the query string.
-//! The value is deliberately *not* sent through `Referer`: when a Referer is
-//! present the server also streams `X` keep-alive padding into the response
-//! body, which would corrupt the downlink.
+//! 移植的第一步：HTTP/1.1 上的 `stream-up` 模式。一个 `POST {path}{session}`
+//! 请求，分块请求体承载上行，分块响应体承载下行。
+//! xray 会校验每个请求的 `x_padding`（默认范围 100..1000，`repeat-x`），
+//! 因此客户端把它追加到查询串。
+//! 这个值刻意不走 `Referer` 传递：一旦请求带上 Referer，
+//! 服务端还会把 `X` 保活填充一并写进响应体，
+//! 从而破坏下行数据。
 
 use std::io;
 use std::pin::Pin;
@@ -27,17 +27,17 @@ pub const PLACEMENT_AUTO: &str = "auto";
 pub struct XhttpConfig {
     pub path: String,
     pub host: Option<String>,
-    /// `mode` from `xhttpSettings`; `stream-one` keeps the session out of the path
-    /// and uses the single POST response body as the downlink.
+    /// `xhttpSettings` 里的 `mode`；`stream-one` 会把会话放进路径，
+    /// 并以单个 POST 的响应体作为下行。
     pub mode: String,
-    /// `httpVersion` from `xhttpSettings` ("2" / "3"); empty means HTTP/1.1.
+    /// `xhttpSettings` 里的 `httpVersion`（"2" / "3"）；为空表示 HTTP/1.1。
     pub http_version: String,
-    /// Where the session / sequence id rides (`sessionPlacement` etc.).
+    /// 会话 / 序号放在哪里（`sessionPlacement` 等）。
     pub session_placement: String,
     pub session_key: String,
     pub seq_placement: String,
     pub seq_key: String,
-    /// `xPaddingBytes` normalized to 100..1000 when unset.
+    /// 未配置时按 100..1000 归一化的 `xPaddingBytes`。
     pub x_padding_from: i32,
     pub x_padding_to: i32,
     pub x_padding_placement: String,
@@ -45,34 +45,34 @@ pub struct XhttpConfig {
     pub x_padding_header: String,
     pub x_padding_method: String,
     pub x_padding_obfs: bool,
-    /// `uplinkDataPlacement` (body/header/cookie/auto) and its key.
+    /// `uplinkDataPlacement`（body/header/cookie/auto）及其键名。
     pub uplink_placement: String,
     pub uplink_key: String,
-    /// `uplinkHTTPMethod` (default POST); GET only allowed in packet-up.
+    /// `uplinkHTTPMethod`（默认 POST）；GET 只在 packet-up 下允许。
     pub uplink_method: String,
-    /// `uplinkChunkSize` range for header/cookie payload chunking.
+    /// `uplinkChunkSize`：header/cookie 载荷分块的大小范围。
     pub uplink_chunk_from: i32,
     pub uplink_chunk_to: i32,
-    /// custom request headers (`headers`)
+    /// 自定义请求头（`headers`）
     pub extra_headers: Vec<(String, String)>,
-    /// `noGRPCHeader`: skip `Content-Type: application/grpc` on stream bodies
+    /// `noGRPCHeader`：stream 类请求体上不写 `Content-Type: application/grpc`
     pub no_grpc_header: bool,
-    /// `noSSEHeader`: server side, skip `Content-Type: text/event-stream`
+    /// `noSSEHeader`：服务端不写 `Content-Type: text/event-stream`
     pub no_sse_header: bool,
-    /// `scMaxEachPostBytes` normalized to 1000000 when unset
+    /// 未配置时按 1000000 归一化的 `scMaxEachPostBytes`
     pub max_post_from: i32,
     pub max_post_to: i32,
-    /// `scMinPostsIntervalMs` normalized to 30 ms when unset
+    /// 未配置时按 30 ms 归一化的 `scMinPostsIntervalMs`
     pub min_interval_from: i32,
     pub min_interval_to: i32,
-    /// `serverMaxHeaderBytes`: cap on the request line + header block a server
-    /// accepts. 0 means the official default (4096).
+    /// `serverMaxHeaderBytes`：服务端可接受的请求行加头块的
+    /// 上限。0 表示官方默认值（4096）。
     pub server_max_header_bytes: usize,
-    /// `scMaxBufferedPosts`: how many uplinks the client may queue ahead of the
-    /// socket before `poll_write` applies back-pressure. 0 means 30.
+    /// `scMaxBufferedPosts`：在 `poll_write` 施加背压之前，客户端
+    /// 可以预坐在套接字前面的上行块数。0 表示 30。
     pub max_buffered_posts: usize,
-    /// `scStreamUpServerSecs`: server-side uplink idle window (seconds). 0/0
-    /// means the official default range 20-80; the lower bound is enforced.
+    /// `scStreamUpServerSecs`：服务端上行的空闲窗口（秒）。0/0
+    /// 表示官方默认区间 20-80；下界会被强制生效。
     pub stream_up_secs_from: i32,
     pub stream_up_secs_to: i32,
     /// `downloadSettings` 派生出的下载方向配置（官方 `transportConfiguration.DownloadSettings`）。
@@ -83,8 +83,8 @@ pub struct XhttpConfig {
     pub peer: Option<String>,
 }
 
-/// A concrete xhttp request target: path plus the query/header/cookie carry-ons
-/// that xray may use for `session`, `seq` and `x_padding`.
+/// 一个具体的 xhttp 请求目标：路径，加上 xray 可能用来承载
+/// `session`、`seq` 和 `x_padding` 的查询串 / 头 / cookie。
 #[derive(Debug, Clone, Default)]
 pub struct HttpTarget {
     pub path: String,
@@ -144,7 +144,7 @@ fn norm_meta_placement(p: &str) -> String {
 }
 
 impl XhttpConfig {
-    /// `scMaxEachPostBytes` clamped to a sane range (xray default 1 MB).
+    /// `scMaxEachPostBytes`，被夹到合理区间（xray 默认 1 MB）。
     pub fn max_post_bytes(&self) -> usize {
         let (from, to) = if self.max_post_to <= 0 {
             (1_000_000, 1_000_000)
@@ -170,7 +170,7 @@ impl XhttpConfig {
         !self.no_grpc_header
     }
 
-    /// `serverMaxHeaderBytes`: request line + header block budget, default 4096.
+    /// `serverMaxHeaderBytes`：请求行加头块的预算，默认 4096。
     pub fn header_budget(&self) -> usize {
         if self.server_max_header_bytes == 0 {
             4096
@@ -179,7 +179,7 @@ impl XhttpConfig {
         }
     }
 
-    /// `scMaxBufferedPosts`: uplink chunks queued ahead of the socket, default 30.
+    /// `scMaxBufferedPosts`：排在套接字前面的上行块数，默认 30。
     pub fn buffered_posts(&self) -> usize {
         if self.max_buffered_posts == 0 {
             30
@@ -188,7 +188,7 @@ impl XhttpConfig {
         }
     }
 
-    /// `scStreamUpServerSecs`: idle window for the server-side uplink, default 20-80.
+    /// `scStreamUpServerSecs`：服务端上行的空闲窗口，默认 20-80。
     pub fn stream_up_idle(&self) -> std::time::Duration {
         let from = if self.stream_up_secs_from <= 0 {
             20
@@ -318,8 +318,8 @@ impl XhttpConfig {
         (self.x_padding_placement.clone(), key, header)
     }
 
-    /// Build the request target the way official `FillStreamRequest` /
-    /// `FillPacketRequest` + `ApplyMetaToRequest` do.
+    /// 按官方 `FillStreamRequest` / `FillPacketRequest` 加
+    /// `ApplyMetaToRequest` 的方式构造请求目标。
     pub fn build_target(&self, session: Option<&str>, seq: Option<&str>) -> HttpTarget {
         let mut t = HttpTarget {
             path: self.normalized_path(),
@@ -369,9 +369,9 @@ impl XhttpConfig {
         t
     }
 
-    /// `GetRequestHeaderWithPayload` / `GetRequestCookiesWithPayload`: base64url
-    /// the payload and split it into `key-0`, `key-1`... headers or `key_0`
-    /// cookies, each chunk sized from `uplinkChunkSize`.
+    /// 对应 `GetRequestHeaderWithPayload` / `GetRequestCookiesWithPayload`：
+    /// 把载荷做 base64url 编码后拆成 `key-0`、`key-1`…… 的头，或 `key_0`
+    /// 开头的 cookie，每块大小取自 `uplinkChunkSize`。
     fn apply_payload(&self, t: &mut HttpTarget, payload: &[u8]) {
         use base64::Engine;
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
@@ -397,8 +397,8 @@ impl XhttpConfig {
         }
     }
 
-    /// Build a packet-up target: like `build_target` but with the uplink payload
-    /// carried in headers/cookies when `uplinkDataPlacement` says so.
+    /// 构造 packet-up 的目标：与 `build_target` 类似，但当
+    /// `uplinkDataPlacement` 指定时，上行载荷放在头 / cookie 里。
     pub fn build_packet_target(
         &self,
         session: Option<&str>,
@@ -415,8 +415,8 @@ impl XhttpConfig {
         }
     }
 
-    /// Server side: decode the uplink payload from headers/cookies/body per
-    /// `uplinkDataPlacement`. `body` is `None` when the request had no body.
+    /// 服务端侧：按 `uplinkDataPlacement` 从 header/cookie/body
+    /// 解出上行载荷。请求没有 body 时 `body` 为 `None`。
     pub fn extract_payload(
         &self,
         headers: &HashMap<String, String>,
@@ -491,7 +491,7 @@ impl XhttpConfig {
         }
     }
 
-    /// xray normalises the path to start and end with `/`.
+    /// xray 会把路径归一化为以 `/` 开头、以 `/` 结尾。
     pub fn normalized_path(&self) -> String {
         let mut p = if self.path.is_empty() {
             "/".to_string()
@@ -509,7 +509,7 @@ impl XhttpConfig {
 }
 
 impl XhttpConfig {
-    /// Build an absolute https URI plus the header list for a request.
+    /// 构造绝对 https URI，以及请求所需的头列表。
     pub fn http_request(
         &self,
         session: Option<&str>,
@@ -533,8 +533,8 @@ impl XhttpConfig {
         (uri, headers)
     }
 
-    /// packet-up request line: `(method, uri, headers)` with the payload placed
-    /// in headers/cookies when configured, else sent in the body by the caller.
+    /// packet-up 的请求行：`(method, uri, headers)`；配置了头 / cookie 承载时
+    /// 载荷放在头或 cookie 里，否则由调用方放进 body。
     pub fn http_packet_request(
         &self,
         session: Option<&str>,
@@ -597,7 +597,7 @@ impl XhttpConfig {
         } else {
             self.x_padding_header.clone()
         };
-        // cookie → header → query。
+        // 取值优先级：cookie → header → query。
         if let Some(cv) = Self::cookie_get(headers, &key) {
             if !cv.is_empty() {
                 return (cv, format!("cookie, key={key}"));
@@ -620,8 +620,8 @@ impl XhttpConfig {
         (String::new(), String::new())
     }
 
-    /// Server side of `ExtractMetaFromRequest` + `ExtractXPaddingFromRequest`.
-    /// Returns `(session, seq, padding)` or `None` when padding is invalid.
+    /// 对应 `ExtractMetaFromRequest` 加 `ExtractXPaddingFromRequest` 的服务端侧。
+    /// 返回 `(session, seq, padding)`；padding 非法时返回 `None`。
     pub fn extract_meta(
         &self,
         headers: &HashMap<String, String>,
@@ -765,7 +765,7 @@ async fn read_line<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xhttp: bad utf8"))
 }
 
-/// Reads one chunk of a chunked body. Returns `None` on the terminating zero chunk.
+/// 读取分块体中的一块。遇到结束的零长度块时返回 `None`。
 async fn read_chunk<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
     let line = read_line(r).await?;
     let size_str = line.split(';').next().unwrap_or("").trim();
@@ -786,23 +786,23 @@ async fn read_chunk<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec<u8
     Ok(Some(buf))
 }
 
-/// Duplex over one xhttp request: `tx` feeds the request body, `rx` yields response body.
+/// 单个 xhttp 请求上的双工：`tx` 写入请求体，`rx` 读取响应体。
 pub struct XhttpStream {
     tx: Option<UnboundedSender<Vec<u8>>>,
     rx: UnboundedReceiver<Vec<u8>>,
     pending: Option<Vec<u8>>,
-    /// Server side: keeps the writer task alive while the stream runs.
+    /// 服务端侧：流存活期间保持写任务不退出。
     _guard: Option<tokio::task::JoinHandle<()>>,
-    /// Client side xmux: counts this tunnel as active on the shared h2 session.
+    /// 客户端 xmux：把这条隧道计入共享的 h2 会话活跃数。
     pool_slot: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
-    /// Client side `scMaxBufferedPosts`: one slot per uplink chunk that may be
-    /// queued ahead of the socket. `poll_write` claims a slot, the writer task
-    /// releases it once the chunk hits the wire.
+    /// 客户端 `scMaxBufferedPosts`：每个可能排在套接字前面的
+    /// 上行块占一个槽位。`poll_write` 先占槽，写任务在块真正
+    /// 上线后归还。
     flow: Option<std::sync::Arc<BufferedPosts>>,
 }
 
-/// Slots for `scMaxBufferedPosts`; a plain counter rather than a semaphore so
-/// `poll_write` can claim one synchronously and park the task when full.
+/// `scMaxBufferedPosts` 的槽位；用普通计数器而不是信号量，
+/// 是为了让 `poll_write` 能同步占位，占满时挂起任务。
 #[derive(Debug)]
 pub struct BufferedPosts {
     cap: usize,
@@ -819,7 +819,7 @@ impl BufferedPosts {
         })
     }
 
-    /// Claim one slot without blocking; false means the buffer is full.
+    /// 不阻塞地占用一个槽位；返回 false 表示缓冲区已满。
     fn try_acquire(&self) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Relaxed};
         loop {
@@ -837,7 +837,7 @@ impl BufferedPosts {
         }
     }
 
-    /// Give the slot back after the chunk reached the socket.
+    /// 块送达套接字后归还槽位。
     fn release(&self) {
         use std::sync::atomic::Ordering::AcqRel;
         self.queued.fetch_sub(1, AcqRel);
@@ -867,7 +867,7 @@ impl XhttpStream {
         }
     }
 
-    /// Attribute this tunnel to a shared xmux connection slot.
+    /// 把这条隧道记到一个共享的 xmux 连接槽位上。
     pub fn with_pool_slot(mut self, slot: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
         self.pool_slot = Some(slot);
         self
@@ -924,11 +924,11 @@ impl AsyncWrite for XhttpStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let my = self;
-        // `scMaxBufferedPosts`: back-pressure before the chunk enters the queue.
+        // `scMaxBufferedPosts`：块进入队列前先施加背压。
         if let Some(flow) = my.flow.clone() {
             if !flow.try_acquire() {
                 flow.park(cx);
-                // Re-check after parking so a slot released in between is not lost.
+                // 挂起后重新检查，避免中间释放的槽位丢失。
                 if !flow.try_acquire() {
                     return Poll::Pending;
                 }
@@ -1066,9 +1066,9 @@ where
         eprintln!("XDBG head written");
     }
 
-    // The server only flushes its 200 (and any downlink) once the uplink body
-    // starts flowing, so the request body writer must run before we wait for
-    // the response head.
+    // 服务端只有在请求体开始流动后才刷出 200（以及下行数据），
+    // 所以必须先启动请求体写入任务，再去等
+    // 响应头。
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         while let Some(chunk) = up_rx.recv().await {
@@ -1082,9 +1082,9 @@ where
         let _ = finish_body(&mut wr).await;
     });
 
-    // The response head only arrives once uplink data starts flowing (the server
-    // flushes its 200 together with the first downlink bytes), so it is parsed
-    // lazily in the reader task instead of blocking here.
+    // 响应头同样要等上行数据开始流动才到达（服务端把 200 和
+    // 首批下行字节一起刷出），因此在读任务里惰性解析，
+    // 而不是在这里阻塞等待。
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         let status = match read_line(&mut rd).await {
@@ -1238,8 +1238,8 @@ fn head_block(status: &str, headers: &[(String, String)], tail: &str) -> String 
     head
 }
 
-/// Server side of `stream-one`: reads one chunked POST and streams both ways.
-/// `cfg` supplies `serverMaxHeaderBytes` and `scStreamUpServerSecs`.
+/// `stream-one` 的服务端侧：读一个分块 POST，双向流式转发。
+/// `cfg` 提供 `serverMaxHeaderBytes` 和 `scStreamUpServerSecs`。
 pub async fn accept_cfg<S>(stream: S, cfg: &XhttpConfig) -> io::Result<XhttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1255,7 +1255,7 @@ where
 }
 
 /// 官方 `common/protocol/http/headers.go::ApplyTrustedXForwardedFor` 的日志口径：
-/// Warning `received "X-Forwarded-For" from <peer> but "sockopt.trustedXForwardedFor" is not configured; ...`
+/// 告警文案：`received "X-Forwarded-For" from <peer> but "sockopt.trustedXForwardedFor" is not configured; ...`
 /// 与 Error `ignored potentially forged "X-Forwarded-For" from <peer>: <value>`，
 /// 都挂在 `context.Background()` 上（无 `[id]`），包名前缀是 `common/protocol/http`。
 pub(crate) fn apply_xff_lines(
@@ -1374,7 +1374,7 @@ where
         return Err(io::Error::other("xhttp: cors preflight handled"));
     }
     // 官方 `hub.go` 在 path 校验之后、meta 提取之前校验 `x_padding`，失败是
-    // `invalid padding (<placement>) length:<n>` + 400。
+    // `invalid padding (<placement>) length:<n>` 加 400。
     {
         let (value, placement) = cfg.extract_padding(&headers, target);
         if !cfg.padding_valid(&value) {
@@ -1446,7 +1446,7 @@ where
 
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
-    // `scStreamUpServerSecs`: drop the uplink once it goes idle that long.
+    // `scStreamUpServerSecs`：上行空闲超过该时长就断开。
     let idle = cfg.stream_up_idle();
     let has_body = chunked || content_length.unwrap_or(0) > 0;
     let reader = tokio::spawn(async move {
@@ -1551,8 +1551,8 @@ where
     })
 }
 
-/// `packet-up`: uplink is one POST per chunk (fresh connection each time),
-/// downlink is a single long-lived GET.
+/// `packet-up`：上行是每块一个 POST（每次新建连接），
+/// 下行是一条长连接的 GET。
 ///
 /// 无 TLS/REALITY 时每片上行的连接就是裸 TCP（`connect_packet_up`）；带了安全层
 /// 就必须走 `connect_packet_up_with`，让调用方提供「重新握手同一份安全层」的拨号器
@@ -1606,7 +1606,7 @@ where
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
     let cfg_for_task = cfg.clone();
     let session_for_task = session.to_string();
-    // `scMaxBufferedPosts` applies here too: one slot per queued chunk.
+    // `scMaxBufferedPosts` 在这里同样生效：每个排队的块占一个槽位。
     let flow = BufferedPosts::new(cfg.buffered_posts());
     let flow_w = flow.clone();
     tokio::spawn(async move {
@@ -1689,8 +1689,8 @@ where
     Ok(())
 }
 
-/// `stream-up`: uplink is one POST with a chunked body, downlink is one GET,
-/// both keyed by the session id in the path.
+/// `stream-up`：上行是一个分块体的 POST，下行是一个 GET，
+/// 两者都靠路径里的会话 id 关联。
 pub async fn connect_stream_up<S, D>(
     stream: S,
     cfg: &XhttpConfig,
@@ -1716,10 +1716,10 @@ where
     wr.write_all(head.as_bytes()).await?;
     wr.flush().await?;
 
-    // Response head is only flushed once the first body chunk arrives.
-    // `scMaxBufferedPosts` bounds how many chunks may sit between the caller and
-    // the socket: each accepted chunk burns one permit, each written chunk
-    // returns it.
+    // 响应头要等第一个 body 块到达后才刷出。
+    // `scMaxBufferedPosts` 限制了调用方与套接字之间
+    // 可以堆积的块数：每接收一块消耗一个许可，
+    // 每写出一块归还一个。
     let flow = BufferedPosts::new(cfg.buffered_posts());
     let flow_w = flow.clone();
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
@@ -1790,9 +1790,9 @@ impl Session {
     }
 }
 
-/// Server-side hub for XHTTP `packet-up` / `stream-up` over HTTP/1.1.
-/// Each request arrives on its own TCP connection, so the session id in the
-/// path is what glues the uplink POST(s) and the downlink GET together.
+/// XHTTP `packet-up` / `stream-up` 在 HTTP/1.1 上的服务端中枢。
+/// 每个请求各走各的 TCP 连接，靠路径里的
+/// 会话 id 把上行 POST 与下行 GET 粘在一起。
 /// 与 `ws::trusted_xff_addr` 同口径，输入是已小写化的 header map。
 pub(crate) fn xff_from_header_map(
     headers: &HashMap<String, String>,
@@ -1832,18 +1832,18 @@ impl XhttpHub {
             .clone()
     }
 
-    /// Push one uplink chunk into a session (packet-up / stream-up / h2 / h3).
+    /// 往某个会话里推一个上行块（packet-up / stream-up / h2 / h3）。
     pub async fn push(&self, id: &str, data: Vec<u8>) -> bool {
         self.session(id).await.up_tx.send(data).is_ok()
     }
 
-    /// Take the uplink receiver for a session when its downlink opens.
+    /// 会话的下行打开时，取走它的上行接收端。
     pub async fn open_down(&self, id: &str) -> Option<UnboundedReceiver<Vec<u8>>> {
         self.session(id).await.take_rx().await
     }
 
-    /// Handle one HTTP/1.1 request. Returns the duplex stream when the request
-    /// was the downlink GET; uplink posts are fully handled in place.
+    /// 处理一个 HTTP/1.1 请求。当请求是下行 GET 时返回双工流；
+    /// 上行 POST 就地处理完毕。
     /// `trusted`/`remote`/`peer_slot`：`sockopt.trustedXForwardedFor` 的来源改写
     /// （官方 splithttp/hub.go 对每个请求都做一次 `ApplyTrustedXForwardedFor`）。
     /// 改写结果写进 `peer_slot`，调用方在拿到 stream 后用它去打日志与接 proxy。
@@ -1893,7 +1893,7 @@ impl XhttpHub {
         }
         *peer_slot.lock().unwrap() = xff_from_header_map(&headers, trusted, remote);
 
-        // Padding validation + session/seq extraction (`xPadding*` config).
+        // 填充校验，加会话 / 序号提取（`xPadding*` 配置）。
         // 官方服务端：GET 属于下载方向，用 `downloadSettings` 那份 xhttp 配置解析
         // （path 前缀/session placement 可能都与主配置不同）；POST 仍用主配置。
         let meta_cfg: &XhttpConfig = if method == "GET" {
@@ -1919,7 +1919,7 @@ impl XhttpHub {
         let sess = self.session(&session_id).await;
 
         if seq.is_some() && (method == "POST" || method == "GET") {
-            // packet-up: payload rides in the body, or in headers/cookies.
+            // packet-up：载荷走 body，或走 header/cookie。
             let body = if matches!(self.cfg.uplink_placement(), "body" | "auto") {
                 let mut body = Vec::new();
                 if let Some(len) = headers
@@ -1963,11 +1963,11 @@ impl XhttpHub {
         }
 
         if method == "POST" {
-            // stream-up: the request body itself is the uplink.
+            // stream-up：请求体本身就是上行。
             wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
             wr.flush().await?;
             let up_tx = sess.up_tx.clone();
-            // `scStreamUpServerSecs`: close the uplink after that much silence.
+            // `scStreamUpServerSecs`：静默超过该时长就关闭上行。
             let idle = self.cfg.stream_up_idle();
             tokio::spawn(async move {
                 loop {
@@ -2153,7 +2153,7 @@ mod tests {
             let meta = cfg.extract_meta(&headers, "/x").unwrap();
             assert_eq!(meta.0, "sess");
             assert_eq!(meta.1.as_deref(), Some("7"));
-            // non-final chunks fill the configured range, the tail may be short
+            // 非末尾块填满配置的范围，尾部块可以不足
             let mut chunks: Vec<&(String, String)> = t
                 .headers
                 .iter()
@@ -2379,7 +2379,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n], b"abc");
-        // No further chunks: the 1s `scStreamUpServerSecs` window must end the uplink.
+        // 不再有更多块：`scStreamUpServerSecs` 的 1 秒窗口必须结束上行。
         tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
         let n2 = tokio::time::timeout(std::time::Duration::from_secs(1), s.read(&mut buf))
             .await

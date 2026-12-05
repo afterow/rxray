@@ -9,8 +9,8 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         return Err(e);
     }
     stats::configure(&cfg);
-    // `/debug/vars` (v2rayN's traffic display) is served for both client and
-    // server configs, so start it before any branch below.
+    // `/debug/vars`（v2rayN 的流量显示）在客户端与服务端配置下都会
+    // 提供，因此在下面任何分支之前就要启动它。
     if let Some(listen) = cfg.metrics.as_ref().and_then(|m| m.listen.clone()) {
         tokio::spawn(async move {
             if let Err(e) = metrics::serve(&listen).await {
@@ -18,8 +18,8 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
             }
         });
     }
-    // Stats gRPC (`xray api statsquery`) works for both client and server
-    // configs — official exposes it as a feature, not a server-only path.
+    // Stats gRPC（`xray api statsquery`）在客户端与服务端
+    // 配置下都可用 —— 官方把它当作通用能力，而不是仅服务端路径。
     if let Some(listen) = cfg.api.as_ref().and_then(|a| a.listen.clone()) {
         let api_state = std::sync::Arc::new(api::ApiState::from_raw(raw_cfg.as_ref()));
         tokio::spawn(async move {
@@ -29,11 +29,11 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         });
     }
 
-    // Server relay paths dial directly and need the freedom `finalRules`
-    // policy (plus the default private-IP block). Install it for every
-    // server-style config before any inbound starts — pure shadowsocks /
-    // dokodemo configs never reach `run_server`, and used to run without a
-    // policy, which silently disabled `finalrule::server_gate`.
+    // 服务端中继路径直接拨号，需要 freedom 的 `finalRules`
+    // 策略（以及默认的私网封禁）。在任何入站启动之前就为
+    // 每个服务端形态的配置装好它 —— 纯 shadowsocks /
+    // dokodemo 配置从不走 `run_server`，过去因此
+    // 没有策略，静默禁用了 `finalrule::server_gate`。
     let is_server = cfg
         .inbounds
         .iter()
@@ -67,16 +67,16 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     // 代理入站（vless/vmess/trojan）各自跑在独立任务里，最后要和其它入站一起 await，
     // 否则 `run()` 提前返回会让整个进程退出。官方是一个 config 起全部入站，这里同样
     // 按「一个代理入站一个任务」拆开，vless + vmess + trojan 可以同时监听。
-    // Client side: socks and http inbounds are both served below; only their
-    // tags differ. A config with neither is a hard error.
+    // 客户端侧：socks 与 http 入站都在下面提供，只有
+    // tag 不同。两者都没有则视为硬错误。
     let inbound = cfg
         .inbounds
         .first()
         .cloned()
         .ok_or_else(|| "no inbound in config".to_string())?;
     let proxies = build_proxies(&cfg)?;
-    // A config without vless outbounds is still valid (freedom-only, e.g. a
-    // redirect/blackhole box); proxy actions then fail per-connection.
+    // 没有 vless 出站的配置仍然合法（纯 freedom，例如
+    // redirect/blackhole 盒子）；这时代理动作按连接失败。
     let freedom_tags: Vec<String> = cfg
         .outbounds
         .iter()
@@ -146,7 +146,7 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     }
     apply_server_strategy((gv4, gv6), &mut dns_servers)?;
     // 批次 351：官方此时已经把 `dns.script` 交给 Lua 引擎作答；rxray 只做到路径解析，
-    // 脚本体不执行，这里明确告警并按 `servers` 正常解析（见 KNOWN-DIFF）。
+    // 脚本体不执行，这里明确告警并按 `servers` 正常解析。
     if cfg
         .dns
         .as_ref()
@@ -175,8 +175,8 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     // `sockopt.domainStrategy` 与 `happyEyeballs` 的解析必须走配置里的 DNS
     // （官方 `DialSystem` 用的就是 xray dns client，而不是系统解析器）。
     crate::sockopt::set_resolver(resolver.clone());
-    // freedom `finalRules` see the same order as the config, merged across
-    // freedom outbounds (routing keeps no per-outbound tag for `direct` here).
+    // freedom `finalRules` 看到的是与配置相同的顺序，跨多个
+    // freedom 出站合并（这里的 `direct` 在路由里不带 per-outbound tag）。
     // 官方 freedom：`sockopt.dialerProxy` 非空时它「不是最后一个出站」，自己的
     // `finalRules` 一律不建（有配置才打一条 warning）。这里按 tag 收集，后面
     // `direct_target` 会对这些出站跳过全部 finalRules / 默认私有地址策略。
@@ -224,7 +224,7 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
             })
             .collect::<Vec<_>>(),
     );
-    // The default "block private/reserved IPs" policy applies to proxy inbounds.
+    // 默认的「封禁私有 / 保留地址」策略只作用于代理类入站。
     let proxy_inbound_tags: Vec<String> = cfg
         .inbounds
         .iter()
@@ -255,7 +255,7 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
             let (h, p) = r.rsplit_once(':')?;
             Some((h.to_string(), p.parse::<u16>().ok()?))
         });
-    // Outbounds that plug into routing without a proxy handshake.
+    // 不经过代理握手就接入路由的出站。
     //
     // socks/http 出站端点：官方两种 JSON 写法二选一，`servers` 必须单成员。
     fn misc_proxy_endpoint(
@@ -422,7 +422,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         .map(|i| i.tag.clone().unwrap_or_else(|| "in".to_string()))
         .collect();
     // 官方 `SenderConfig.Via`：出站级源地址。`origin` / `srcip` 需要入站上下文，
-    // 本批先只支持 IP 与 `IP/前缀`（登记 KNOWN-DIFF #21）。
+    // 目前只支持 IP 与 `IP/前缀`。
     let send_throughs: std::collections::HashMap<String, send_through::SendThrough> = cfg
         .outbounds
         .iter()
@@ -623,7 +623,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         }
     }
 
-    // One listener per inbound; both socks and http share the same dispatcher.
+    // 每个入站一个监听；socks 与 http 共用同一个分发器。
     let mut tasks = Vec::new();
     for inb in &cfg.inbounds {
         // vless/vmess/trojan 入站由 `run_server`（独立任务）负责，这里不能重复绑端口。
@@ -912,7 +912,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 }));
             }
             // `tun` 入站：官方在 Handler.Init 里 NewTun（拿不到设备直接失败）。
-            // 本环境无 /dev/net/tun、无 CAP_NET_ADMIN，按 roadmap 9-4 只做配置加载 + 结构测试，
+            // 本环境无 /dev/net/tun、无 CAP_NET_ADMIN，因此只做配置加载 + 结构测试，
             // 数据面（用户态栈 + 路由回注）显式报未实现，避免「看起来起来了其实没用」。
             "tun" => {
                 let settings = inb.settings.clone().unwrap_or_default();
@@ -927,7 +927,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     }
                     Ok(()) => {
                         return Err(format!(
-                            "tun inbound {}: /dev/net/tun 可用，但用户态数据面尚未实现（roadmap 9-4 仅覆盖配置加载与结构测试）",
+                            "tun inbound {}: /dev/net/tun 可用，但用户态数据面尚未实现（当前仅覆盖配置加载与结构测试）",
                             tun.name
                         ))
                     }
@@ -953,7 +953,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 if network.contains("udp") {
                     let udp_mask = maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new);
                     // 必须把 handle 收进 tasks：否则 `run()` 在 tasks 为空时立即返回，
-                    // 运行时销毁，这个 UDP 监听连 bind 都来不及做（KNOWN-DIFF #54 的根因）。
+                    // 运行时销毁，这个 UDP 监听连 bind 都来不及做。
                     tasks.push(spawn_dokodemo_udp(
                         ctx.clone(),
                         listen.clone(),
@@ -1205,8 +1205,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     };
                                     match header {
                                         Ok((host, port)) => {
-                                            // Server-side parity with vless/vmess/trojan: shadowsocks
-                                            // inbound dials must pass the freedom finalRules gate.
+                                            // 与服务端 vless/vmess/trojan 保持一致：shadowsocks
+                                            // 入站的拨号也必须过 freedom finalRules 这道门。
                                             if let Some(peer) = tokio::net::lookup_host((host.as_str(), port))
                                                 .await
                                                 .ok()
@@ -1419,7 +1419,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     let mask = maskfilter::from_inbound(inb, true)?;
                     // 批次 472 取证（官方 transport/internet/masque/hub.go:86）：h2 监听打
                     // `transport/internet/masque: listening TCP for MASQUE over HTTP/2 on <addr>`，
-                    // 不再用泛化的 `transport/internet/tcp: listening tcp on`（KNOWN-DIFF 批次 435 残留）。
+                    // 不再用泛化的 `transport/internet/tcp: listening tcp on`。
                     crate::log_line(
                         crate::LogLevel::Info,
                         &format!("transport/internet/masque: listening TCP for MASQUE over HTTP/2 on {listen}"),
@@ -1716,7 +1716,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
                 // 官方在 inbound `listen` 阶段就构建 mask socket（`finalmask.NewServer`），
                 // 失败时错误链直接以 `Failed to start:` 终止启动。这里提前建，文案见
-                // `hysteria_server::prebuild_mask_socket` 与 KNOWN-DIFF #36。
+                // `hysteria_server::prebuild_mask_socket`。
                 let prebuilt = match hysteria_server::prebuild_mask_socket(
                     addr,
                     &settings.udp_layers,

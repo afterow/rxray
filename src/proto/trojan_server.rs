@@ -1,5 +1,5 @@
-//! Trojan server: `<56 hex chars>\r\n` + command + address + port + `\r\n`,
-//! then the payload; replies are raw bytes (no acknowledgement header).
+//! Trojan 服务端：`<56 hex chars>\r\n` + 命令 + 地址 + 端口 + `\r\n`，
+//! 然后是载荷；回复为裸字节（无确认头）。
 
 use std::io;
 use std::pin::Pin;
@@ -398,7 +398,7 @@ where
             Err(_) => return Ok(()),
         };
         // 官方 trojan 入站 UDP 走 `udp.NewDispatcher` 全量路由；这里至少让 `routing`
-        // 的 block / direct 判定生效（proxy 转发在服务端路径未接线，见 KNOWN-DIFF #15）。
+        // 的 block / direct 判定生效（proxy 转发在服务端路径尚未接线）。
         let meta = crate::route::RouteMeta {
             source: peer.map(|p| p.ip()),
             user: if email.is_empty() {

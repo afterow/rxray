@@ -1,6 +1,6 @@
-//! Client-side routing: official `routing.rules` with field matching
-//! (domain / ip / port / network / inboundTag) and `block` / `direct` /
-//! named-outbound actions.
+//! 客户端路由：官方的 `routing.rules`，支持字段匹配
+//! （domain / ip / port / network / inboundTag）以及 `block` / `direct` /
+//! 具名出站三类动作。
 
 use crate::config::{Config, RoutingRule};
 
@@ -9,20 +9,20 @@ pub enum Action {
     Block,
     Direct,
     Proxy(String),
-    /// Resolved by main via `Router::pick_balancer` (random / leastLoad).
+    /// 由主流程经 `Router::pick_balancer` 选出（random / leastLoad）。
     Balancer(String),
 }
 
-/// One parsed `domain` entry. Compiled once when the router is built, exactly
-/// like Xray's `strmatcher.MphMatcherGroup.AddPattern` (regexp is compiled at
-/// load time and reused by every match).
+/// 一条解析好的 `domain` 条目。路由构建时统一编译一次，
+/// 与 Xray 的 `strmatcher.MphMatcherGroup.AddPattern` 一致（regexp 在加载时
+/// 编译，之后每次匹配复用）。
 #[derive(Clone, Debug)]
 pub(crate) enum DomainPattern {
     Full(String),
     Keyword(String),
     Domain(String),
     Regex(regex::Regex),
-    /// Invalid regexp: Xray logs and skips the entry, so it never matches.
+    /// 正则无效：Xray 记日志并跳过该条目，因此它永不匹配。
     Invalid,
 }
 
@@ -44,7 +44,7 @@ impl DomainPattern {
             ("domain", pattern)
         };
         match kind {
-            // Xray keeps the regexp as written: matching is case-sensitive.
+            // Xray 保持正则原样：匹配区分大小写。
             "regexp" => match compile_regex(pat) {
                 Some(re) => DomainPattern::Regex(re),
                 None => DomainPattern::Invalid,
@@ -160,7 +160,7 @@ struct Rule {
     /// 官方 `Rule.Protocol`：**前缀**匹配嗅探协议（`http`/`tls`/`quic`）。
     protocols: Vec<String>,
     /// 官方 `Rule.Attributes`（批次 352）：键已小写、值是 `regexp.MustCompile` 后的正则。
-    /// 官方对非法正则直接 panic；rxray 的惯例是不 panic，这类条件被丢弃（见 KNOWN-DIFF）。
+    /// 官方对非法正则直接 panic；rxray 的惯例是不 panic，这类条件被丢弃。
     attrs: Vec<(String, regex::Regex)>,
     outbound: String,
     /// 官方 `Rule.RuleTag`：非空时命中后 dispatcher 打 `Hit route rule: [...]`（批次 440）。
@@ -324,7 +324,7 @@ impl Router {
         }
     }
 
-    /// First matching rule wins, exactly like xray's rule list.
+    /// 第一条命中的规则胜出，与 xray 的规则列表一致。
     pub fn route(&self, host: &str, port: u16, network: &str, inbound_tag: &str) -> Action {
         self.route_with(host, port, network, inbound_tag, &RouteMeta::default())
     }
@@ -353,8 +353,8 @@ impl Router {
         inbound_tag: &str,
         meta: &RouteMeta,
     ) -> (Action, bool, Option<String>) {
-        // Xray lowercases the input once (`ApplyDomain(strings.ToLower(domain))`);
-        // regexp patterns themselves stay untouched.
+        // Xray 对输入做一次小写化（`ApplyDomain(strings.ToLower(domain))`）；
+        // 正则模式本身不动。
         let host_lower = host.to_ascii_lowercase();
         let host_lower = host_lower.trim_end_matches('.');
         for rule in &self.rules {
@@ -426,9 +426,9 @@ impl Router {
             {
                 continue;
             }
-            // xray ANDs the field conditions: every specified field must hit,
-            // while a field that is absent imposes nothing. This also lets
-            // port-only / network-only / inboundTag-only rules match.
+            // xray 对字段条件是「与」的关系：写出的字段必须全部命中，
+            // 未写出的字段不施加任何约束。这也让
+            // 只写 port / network / inboundTag 的规则能成立。
             let domain_ok =
                 rule.domains.is_empty() || rule.domains.iter().any(|p| p.matches(host_lower));
             let ip_ok = if rule.nets.is_empty() {
@@ -453,7 +453,7 @@ impl Router {
         (Action::Proxy(self.default.clone()), false, None)
     }
 
-    /// Candidate outbound tags for a balancer, in selector order.
+    /// 某个 balancer 的候选出站 tag，按 selector 顺序。
     pub fn balancer_candidates(&self, tag: &str) -> (Vec<String>, String) {
         for (t, sel, strategy) in &self.balancers {
             if t == tag {
@@ -464,8 +464,8 @@ impl Router {
     }
 }
 
-/// Thin wrapper for tests and one-off checks. Production routing goes through
-/// `expand_domain_rule` at router build time, so regexps are compiled once.
+/// 测试与一次性检查用的薄封装。生产路径的路由在
+/// 构建期走 `expand_domain_rule`，因此正则只编译一次。
 fn domain_match(pattern: &str, host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     let host = host.trim_end_matches('.');
@@ -745,12 +745,12 @@ mod tests {
 
     #[test]
     fn regexp_stays_case_sensitive_while_domain_folds_case() {
-        // Xray lowercases the input but never the regexp, so an uppercase pattern
-        // cannot match once the input has been folded.
+        // Xray 只把输入转小写，不改正则本身，因此大写模式
+        // 在输入被折叠后无法命中。
         assert!(!DomainPattern::parse("regexp:^Ads\\.").matches("ads.example"));
         assert!(DomainPattern::parse("regexp:^ads\\.").matches("ads.example"));
         assert!(DomainPattern::parse("full:Ads.Example").matches("ads.example"));
-        // Invalid regexps are skipped like Xray does, never matched.
+        // 无效正则按 Xray 的做法跳过，永不匹配。
         assert!(!domain_match("regexp:[", "ads.example"));
         assert!(matches!(
             DomainPattern::parse("regexp:["),
@@ -944,10 +944,10 @@ mod tests {
         assert!(pats.is_empty()); // 不存在的 code 在 Build 期已被拒，运行期不展开
     }
 
-    /// 500 regexp rules, 500 non-matching lookups: Xray compiles the rule set once
-    /// at load. With per-match compilation this is 250k `regex::Regex::new` calls,
-    /// which takes seconds even in a debug build; with pre-compilation it is
-    /// 1k constructions + 250k cheap `is_match` calls.
+    /// 500 条正则规则、500 次不命中的查询：Xray 在加载时
+    /// 一次性编译整个规则集。若每次匹配都编译，就是 25 万次 `regex::Regex::new`，
+    /// 即便 debug 构建也要几秒；预编译后则只有
+    /// 1 千次构造 + 25 万次廉价的 `is_match`。
     #[test]
     fn regexp_rules_are_not_recompiled_per_match() {
         const N: usize = 500;
@@ -976,7 +976,7 @@ mod tests {
         };
         let started = std::time::Instant::now();
         for i in 0..N {
-            // None of these hit, so every lookup walks all 500 rules.
+            // 这些都不命中，因此每次查询都要走完 500 条规则。
             let a = r.route(&format!("miss{i}.example.com"), 443, "tcp", "socks-in");
             assert_eq!(
                 a,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# rxray <-> official Xray interop rig. All probes MUST use --noproxy '*'
+# rxray <-> 官方 Xray 互通测试台。所有探测必须带 --noproxy '*'
 set -u
 cd "$(dirname "$0")"
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY
@@ -123,15 +123,15 @@ up() {
   launch udp-echo python3 e2e/udp_echo.py
   (cd /home/user/rxray/testenv && nohup ./bin/xray run -c configs/go-server-trojan.json >logs/go-server-trojan.log 2>&1 &)
   launch rx-client-trojan-to-go $RX run -c configs/rx-client-trojan-to-go.json
-  # TLS server with configured certificate (src/tls_cert.rs) + both sides
+  # 配置证书的 TLS 服务端（src/tls_cert.rs），两侧都跑
   launch rx-server-tls $RX run -c configs/rx-server-tls.json
   launch rx-client-vless-tls-to-rx $RX run -c configs/rx-client-vless-tls-to-rx.json
   (cd /home/user/rxray/testenv && nohup ./bin/xray run -c configs/go-client-vless-tls-to-rx.json >logs/go-client-vless-tls-to-rx.log 2>&1 &)
-  # trojan inbound (TLS, configured certificate)
+  # trojan 入站（TLS，用配置的证书）
   launch rx-server-trojan $RX run -c configs/rx-server-trojan.json
   (cd /home/user/rxray/testenv && nohup ./bin/xray run -c configs/go-client-trojan-to-rx.json >logs/go-client-trojan-to-rx.log 2>&1 &)
   launch rx-client-trojan-to-rx $RX run -c configs/rx-client-trojan-to-rx.json
-  # shadowsocks legacy AEAD: our server + official server, both clients
+  # shadowsocks legacy AEAD：我们的服务端 + 官方服务端，两个客户端各自对接
   launch rx-server-ss $RX run -c configs/rx-server-ss.json
   (cd /home/user/rxray/testenv && nohup ./bin/xray run -c configs/go-server-ss.json >logs/go-server-ss.log 2>&1 &)
   (cd /home/user/rxray/testenv && nohup ./bin/xray run -c configs/go-client-ss-to-rx.json >logs/go-client-ss-to-rx.log 2>&1 &)
@@ -141,7 +141,7 @@ up() {
   launch rx-server-ss-cha $RX run -c configs/rx-server-ss-cha.json
   launch rx-client-ss-a128 $RX run -c configs/rx-client-ss-a128.json
   launch rx-client-ss-cha $RX run -c configs/rx-client-ss-cha.json
-  # Shadowsocks 2022 (blake3): three methods, official<->ours both directions
+  # Shadowsocks 2022（blake3）：三种方法，官方<->本仓双向
   launch go-server-ss2022-a256 $BIN run -c configs/go-server-ss2022-a256.json
   launch go-server-ss2022-a128 $BIN run -c configs/go-server-ss2022-a128.json
   launch go-server-ss2022-cha  $BIN run -c configs/go-server-ss2022-cha.json
@@ -157,7 +157,7 @@ up() {
   launch rx-client-ss2022-a256-to-go $RX run -c configs/rx-client-ss2022-a256-to-go.json
   launch rx-client-ss2022-a128-to-go $RX run -c configs/rx-client-ss2022-a128-to-go.json
   launch rx-client-ss2022-cha-to-go  $RX run -c configs/rx-client-ss2022-cha-to-go.json
-  # Stage 6: blackhole / loopback / socks / http outbounds.
+  # 第 6 阶段：blackhole / loopback / socks / http 出站。
   launch go-server-socks-auth $BIN run -c configs/go-server-socks-auth.json
   launch go-server-http-in    $BIN run -c configs/go-server-http-in.json
   launch rx-client-blackhole  $RX  run -c configs/rx-client-blackhole.json
@@ -169,13 +169,13 @@ up() {
   launch rx-client-socks-out-to-go $RX run -c configs/rx-client-socks-out-to-go.json
   launch rx-client-http-out-to-go  $RX run -c configs/rx-client-http-out-to-go.json
   launch rx-client-http-out-bad    $RX run -c configs/rx-client-http-out-bad.json
-  # Stage 5: sockopt
+  # 第 5 阶段：sockopt
   launch rx-client-sockopt $RX run -c configs/rx-client-sockopt.json
   launch rx-server-proxyproto $RX run -c configs/rx-server-proxyproto.json
   launch go-client-ss2022-a256-to-rx $BIN run -c configs/go-client-ss2022-a256-to-rx.json
   launch go-client-ss2022-a128-to-rx $BIN run -c configs/go-client-ss2022-a128-to-rx.json
   launch go-client-ss2022-cha-to-rx  $BIN run -c configs/go-client-ss2022-cha-to-rx.json
-  # Shadowsocks 2022 UDP relay (per-session subkeys), three methods both ways
+  # Shadowsocks 2022 UDP 中继（按会话子密钥），三种方法双向
   launch go-server-ss2022-udp-a256 $BIN run -c configs/go-server-ss2022-udp-a256.json
   launch rx-server-ss2022-udp-a256 $RX  run -c configs/rx-server-ss2022-udp-a256.json
   launch go-server-ss2022-udp-cha  $BIN run -c configs/go-server-ss2022-udp-cha.json
@@ -188,10 +188,10 @@ up() {
   launch go-client-ss2022-udp-cha-to-rx  $BIN run -c configs/go-client-ss2022-udp-cha-to-rx.json
   launch rx-client-ss2022-udp-a128-to-go $RX run -c configs/rx-client-ss2022-udp-a128-to-go.json
   launch go-client-ss2022-udp-a128-to-rx $BIN run -c configs/go-client-ss2022-udp-a128-to-rx.json
-  # VLESS+TLS inbound with fallbacks to a plain HTTP server
+  # VLESS+TLS 入站，fallback 到普通 HTTP 服务端
   launch rx-server-fallback $RX run -c configs/rx-server-fallback.json
   launch rx-client-fallback $RX run -c configs/rx-client-fallback.json
-  # stage 7-c: fallback xver=2 / path / alpn matrix (rx + official side by side)
+  # 第 7-c 阶段：fallback 的 xver=2 / path / alpn 组合矩阵（rx 与官方并排比）
   launch rx-server-fb-xver2 $RX  run -c configs/rx-server-fb-xver2.json
   launch go-server-fb-xver2 $BIN run -c configs/go-server-fb-xver2.json
   launch rx-server-fb-path  $RX  run -c configs/rx-server-fb-path.json
@@ -200,7 +200,7 @@ up() {
   launch go-server-fb-alpn  $BIN run -c configs/go-server-fb-alpn.json
   launch rx-client-fb-path  $RX  run -c configs/rx-client-fb-path.json
   launch rx-client-fb-alpn  $RX  run -c configs/rx-client-fb-alpn.json
-  # VMess AEAD (aes-128-gcm / none / chacha20-poly1305), both directions + our own pair
+  # VMess AEAD（aes-128-gcm / none / chacha20-poly1305），双向 + 本仓自己互连
   launch rx-server-vmess      $RX  run -c configs/rx-server-vmess.json
   launch go-server-vmess      $BIN run -c configs/go-server-vmess.json
   launch rx-server-vmess-none $RX  run -c configs/rx-server-vmess-none.json
@@ -351,7 +351,7 @@ EOF
       r=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY curl -s --max-time 15 -x "socks5h://127.0.0.1:$port" -o "$out" -w '%{http_code} %{size_download}' "$U")
       echo "$label $r md5=$(md5sum "$out" 2>/dev/null|cut -c1-8)"
     done
-    # Routing rules: block -> rejected, direct -> straight out, proxy -> vless hop.
+    # 路由规则：block -> 被拒，direct -> 直出，proxy -> 跳到 vless。
     for pair in "route/proxy:25440::39182" "route/direct:25440::39181"; do
       label=${pair%%:*}; rest=${pair#*:}; port=${rest%%:*}; rest=${rest#*:}; tport=${rest##*:}
       out=/tmp/route-$label; rm -f "$out" 2>/dev/null; out="/tmp/route-${label//\//-}"
@@ -361,14 +361,14 @@ EOF
     blk=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY curl -s --max-time 8 -x "socks5h://127.0.0.1:25440" -o /dev/null -w '%{http_code}' "http://blocked.test:39182/" 2>/dev/null)
     if [ "$blk" = "000" ]; then blk="BLOCKED"; fi
     echo "RX->GOp(route/block) $blk"
-    # DNS + domainStrategy: route.test resolves to 127.0.0.1 through dns.servers.
+    # DNS + domainStrategy：route.test 经 dns.servers 解析到 127.0.0.1。
     for pair in "dns/ipifnonmatch:25441:39182" "dns/useip:25442:39182"; do
       label=${pair%%:*}; rest=${pair#*:}; port=${rest%%:*}; tport=${rest##*:}
       out="/tmp/dns-${label//\//-}"
       r=$(env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY curl -s --max-time 15 -x "socks5h://127.0.0.1:$port" -o "$out" -w '%{http_code} %{size_download}' "http://route.test:$tport/")
       echo "RX->GOp($label) $r md5=$(md5sum "$out" 2>/dev/null|cut -c1-8)"
     done
-    # UDP faces (dokodemo-door / SOCKS5 UDP ASSOCIATE), payload echo check.
+    # UDP 面（dokodemo-door / SOCKS5 UDP ASSOCIATE），校验载荷回显。
     for pair in "GOp->RX(mux/udp):raw:24632" "RX->GOp(udp):socks:24633"; do
       label=${pair%%:*}; rest=${pair#*:}; mode=${rest%%:*}; port=${rest##*:}
       if [ "$mode" = raw ]; then
@@ -378,21 +378,21 @@ EOF
       fi
       echo "$label PING->$r"
     done
-    # Stats API: query rxray over gRPC with the official xray client.
-    # trojan outbound -> official trojan server (TLS, self-signed cert)
+    # Stats API：用官方 xray 客户端通过 gRPC 查询 rxray。
+    # trojan 出站 -> 官方 trojan 服务端（TLS，自签证书）
     TR=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25449" -o /tmp/tr -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX->GOs(trojan) $TR md5=$(md5sum /tmp/tr 2>/dev/null|cut -c1-8)"
-    # server-side TLS with configured cert: our client + official client
+    # 服务端用配置证书的 TLS：我们的客户端 + 官方客户端
     T1=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25450" -o /tmp/t1 -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX->RXs(tls-cert) $T1 md5=$(md5sum /tmp/t1 2>/dev/null|cut -c1-8)"
     T2=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25451" -o /tmp/t2 -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "GO->RXs(tls-cert) $T2 md5=$(md5sum /tmp/t2 2>/dev/null|cut -c1-8)"
-    # trojan inbound
+    # trojan 入站
     T3=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25452" -o /tmp/t3 -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "GO->RXs(trojan-in) $T3 md5=$(md5sum /tmp/t3 2>/dev/null|cut -c1-8)"
     T4=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25453" -o /tmp/t4 -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX->RXs(trojan-in) $T4 md5=$(md5sum /tmp/t4 2>/dev/null|cut -c1-8)"
-    # shadowsocks AEAD (aes-256-gcm) both directions + our own pair
+    # shadowsocks AEAD（aes-256-gcm）双向 + 本仓自己互连
     for pair in "25454:GO->RXs(ss)" "25455:RX->GOs(ss)" "25456:RX->RXs(ss)"; do
       port=${pair%%:*}; label=${pair#*:}
       V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/ssx -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
@@ -401,7 +401,7 @@ EOF
     FB=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25459" -o /tmp/fbo -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX->RXs(fallback/vless) $FB md5=$(md5sum /tmp/fbo 2>/dev/null|cut -c1-8)"
     echo "RX->RXs(fallback/tls) $(python3 e2e/fbprobe.py 24667)"
-    # VMess AEAD: official<->ours in both directions, three body securities, and ours<->ours
+    # VMess AEAD：官方<->本仓双向、三种 body 加密，以及本仓<->本仓
     for pair in "25470:RX->GOs(vmess/aes)" "25471:GO->RXs(vmess/aes)" "25472:GO->RXs(vmess/none)" "25473:RX->GOs(vmess/none)" "25474:RX->GOs(vmess/chacha)" "25475:GO->RXs(vmess/chacha)" "25476:RX->RXs(vmess/aes)" "25478:RX->RXs(vmess/chacha)"; do
       port=${pair%%:*}; label=${pair#*:}
       V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:$port" -o /tmp/vm -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
@@ -434,14 +434,14 @@ EOF
       r=$(python3 e2e/udp_probe.py "$mode" "$port" "127.0.0.1" 39191 2>&1 | tail -1)
       echo "$label PING->$r"
     done
-    # socks5 username/password + freedom redirect
+    # socks5 账号密码 + freedom redirect
     SA=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -x "socks5h://u2:p2@127.0.0.1:25447" -o /tmp/sa -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX(socks-auth/ok) $SA md5=$(md5sum /tmp/sa 2>/dev/null|cut -c1-8)"
     SB=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 8 -x "socks5h://u2:bad@127.0.0.1:25447" -o /dev/null -w "%{http_code}" "http://127.0.0.1:39182/")
     echo "RX(socks-auth/bad) $SB"
     FR=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -x "socks5h://127.0.0.1:25448" -o /tmp/fr -w "%{http_code} %{size_download}" "http://example.invalid/")
     echo "RX(freedom/redirect) $FR md5=$(md5sum /tmp/fr 2>/dev/null|cut -c1-8)"
-    # dokodemo-door: fixed-target TCP forward and fixed-target UDP relay.
+    # dokodemo-door：固定目标 TCP 转发与固定目标 UDP 中继。
     T=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -o /tmp/doko -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX(dokodemo/tcp) $T md5=$(md5sum /tmp/doko 2>/dev/null|cut -c1-8)"
     U=$(python3 - <<'EOF'
@@ -454,7 +454,7 @@ except Exception as e: print("FAIL:"+type(e).__name__)
 EOF
 )
     echo "RX(dokodemo/udp) PING->$U"
-    # HTTP proxy inbound: absolute-form GET with Basic auth, then a CONNECT tunnel.
+    # HTTP 代理入站：带 Basic 认证的绝对形式 GET，然后一条 CONNECT 隧道。
     H=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "http://u1:p1@127.0.0.1:25444" -o /tmp/httpin -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     D=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "http://u1:p1@127.0.0.1:25444" -o /tmp/httpind -w "%{http_code} %{size_download}" "http://127.0.0.1:39181/")
     echo "RX(http-in/direct) $D md5=$(md5sum /tmp/httpind 2>/dev/null|cut -c1-8)"
@@ -463,7 +463,7 @@ EOF
     echo "RX(http-in/connect) $C md5=$(md5sum /tmp/httpin2 2>/dev/null|cut -c1-8)"
     A=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "http://127.0.0.1:25444" -o /dev/null -w "%{http_code}" "http://127.0.0.1:39182/")
     echo "RX(http-in/noauth) $A"
-    # Balancer: 10 requests through one rule, selector must serve both outbounds.
+    # balancer：一条规则发 10 个请求，selector 必须把两个出站都用上。
     for i in $(seq 1 10); do env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 10 -x socks5h://127.0.0.1:25443 -o /dev/null "http://127.0.0.1:39182/"; done
     sleep 1
     BAL=$(env -u http_proxy -u https_proxy -u all_proxy ./bin/xray api statsquery -s 127.0.0.1:10087 -pattern "outbound>>>proxy-" 2>&1 | tr -d "\n ")
@@ -578,7 +578,7 @@ EOF
   test10)
     PX="env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY"
     U10="http://127.0.0.1:39182/"
-    # Fresh clients so the mux worker delta is exactly 1 per direction.
+    # 换新客户端，使每方向的 mux worker 增量恰好为 1。
     for spec in "25590:rx-client-vmess-mux-to-go:$RX" "25591:rx-client-vmess-mux-to-rx:$RX" "25498:go-client-vmess-mux-to-rx:$BIN"; do
       cport=${spec%%:*}; rest=${spec#*:}; cname=${rest%%:*}; cbin=${rest##*:}
       fuser -k ${cport}/tcp 2>/dev/null

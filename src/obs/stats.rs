@@ -1,19 +1,19 @@
-//! Traffic counters in xray's naming scheme
-//! (`inbound>>>tag>>>traffic>>>uplink` / `outbound>>>tag>>>traffic>>>downlink`).
+//! 流量计数器，沿用 xray 的命名方式
+//! （`inbound>>>tag>>>traffic>>>uplink` / `outbound>>>tag>>>traffic>>>downlink`）。
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-/// `policy.system.stats*` switches. Default on: rxray keeps counting unless a
-/// config explicitly disables a direction (official only creates the counters
-/// when `stats` is present, which every real config plus v2rayN does).
+/// `policy.system.stats*` 开关。默认开启：除非配置显式关掉某个方向，
+/// rxray 一直计数（官方只在写了 `stats` 时才建计数器，
+/// 而真实配置以及 v2rayN 都会写）。
 static IN_UP: AtomicBool = AtomicBool::new(true);
 static IN_DOWN: AtomicBool = AtomicBool::new(true);
 static OUT_UP: AtomicBool = AtomicBool::new(true);
 static OUT_DOWN: AtomicBool = AtomicBool::new(true);
 
-/// Apply `policy.system.{statsInbound,statsOutbound}{Uplink,Downlink}`.
+/// 应用 `policy.system.{statsInbound,statsOutbound}{Uplink,Downlink}`。
 pub fn configure(cfg: &crate::config::Config) {
     let sys = cfg.policy.as_ref().and_then(|p| p.system.as_ref());
     let flag = |v: Option<bool>| v.unwrap_or(true);
@@ -112,7 +112,7 @@ pub fn add_outbound(tag: &str, up: u64, down: u64) {
     record("outbound", tag, up, down);
 }
 
-/// `(name, value)` pairs matching a xray-style pattern; empty pattern matches all.
+/// 匹配 xray 风格模式的 `(name, value)` 列表；空模式匹配全部。
 pub fn query(pattern: &str, reset: bool) -> Vec<(String, u64)> {
     let mut out = Vec::new();
     let mut m = map().lock().unwrap();
@@ -134,7 +134,7 @@ pub fn query(pattern: &str, reset: bool) -> Vec<(String, u64)> {
     out
 }
 
-/// `(scope, tag, uplink, downlink)` for every counter, used by `/debug/vars`.
+/// 每个计数器的 `(scope, tag, uplink, downlink)`，供 `/debug/vars` 使用。
 pub fn visit() -> Vec<(String, String, u64, u64)> {
     let m = map().lock().unwrap();
     let mut out = Vec::new();

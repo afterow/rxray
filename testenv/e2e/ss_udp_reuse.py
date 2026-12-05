@@ -68,7 +68,7 @@ def main() -> int:
         except socket.timeout:
             break
         plain = unseal(master, pkt)
-        # reply repeats the target header
+        # 回复会重复带上目标地址头
         off = 1 + 4 + 2
         if plain[off:].startswith(b"PING"):
             got += 1

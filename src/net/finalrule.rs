@@ -1,11 +1,11 @@
-//! `freedom` final-stage rules: the `settings.finalRules` list plus the built-in
-//! default rule that `proxy/freedom` derives from the inbound tag.
+//! `freedom` 末段规则：`settings.finalRules` 列表，加上
+//! `proxy/freedom` 依据入站 tag 推导出的内置默认规则。
 //!
-//! Matching order and semantics follow `proxy/freedom/freedom.go`: explicit rules
-//! win, then `getDefaultFinalRule(inbound)` decides — `vless-reverse` blocks
-//! everything, protocol-named tags (`vless`/`vmess`/`trojan`/`hysteria`/
-//! `wireguard`/`masque` and `shadowsocks*`) block private/reserved IPs, and any
-//! other tag gets no default rule at all.
+//! 匹配顺序与语义遵循 `proxy/freedom/freedom.go`：显式规则
+//! 优先，之后由 `getDefaultFinalRule(inbound)` 决定 —— `vless-reverse` 封禁
+//! 一切，协议同名 tag（`vless`/`vmess`/`trojan`/`hysteria`/
+//! `wireguard`/`masque` 以及 `shadowsocks*`）封禁私网 / 保留地址，
+//! 其它 tag 干脆没有默认规则。
 
 use crate::config::{FinalRule, PortSpec};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -26,8 +26,8 @@ pub struct Decision {
     pub delay_max: u64,
 }
 
-/// Per-process server policy: the config's freedom `finalRules` plus the
-/// built-in "proxy inbounds may not reach private IPs" fallback.
+/// 进程级服务端策略：配置里的 freedom `finalRules`，加上
+/// 内置的「代理类入站不得访问私网」兜底。
 struct Policy {
     rules: RuleSet,
     /// 配置里存在协议名（`vless`/`vmess`/`trojan`/`shadowsocks*` 等）tag 的入站时，
@@ -56,7 +56,7 @@ pub fn default_rule_for_tag(tag: &str) -> DefaultRule {
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
 
-/// Install the server-side policy once at startup (one config per process).
+/// 启动时安装一次服务端策略（每进程一份配置）。
 pub fn install(rules: RuleSet, block_private: bool) {
     let _ = POLICY.set(Policy {
         rules,
@@ -64,8 +64,8 @@ pub fn install(rules: RuleSet, block_private: bool) {
     });
 }
 
-/// `Some(delay)` means the server must blackhole this target for `delay`
-/// before closing. Used by vless/vmess/trojan relay paths, which dial directly.
+/// `Some(delay)` 表示服务端必须把该目标黑洞 `delay` 时长
+/// 后再关闭。vless/vmess/trojan 的中继路径直接拨号，会用到它。
 pub fn server_gate(network: &str, port: u16, ip: IpAddr) -> Option<Duration> {
     let policy = POLICY.get()?;
     if let Some(d) = policy.rules.decide(network, port, &[ip]) {
@@ -144,7 +144,7 @@ struct CompiledRule {
     ips: Option<Vec<Cidr>>,
     delay_min: u64,
     delay_max: u64,
-    /// `ip` was present but nothing in it could be compiled (e.g. all `geoip:*`).
+    /// `ip` 写了但其中没有可编译的内容（比如全是 `geoip:*`）。
     never_matches: bool,
 }
 
@@ -155,8 +155,8 @@ struct Cidr {
 }
 
 impl RuleSet {
-    /// Build from `settings.finalRules`; unknown fields such as `geoip:*` are
-    /// ignored with a warning so a valid official config still loads.
+    /// 由 `settings.finalRules` 构建；`geoip:*` 之类未知字段
+    /// 会告警后忽略，这样合法的官方配置仍能加载。
     pub fn from_config(rules: &[FinalRule]) -> Self {
         let mut out = Vec::new();
         for (i, r) in rules.iter().enumerate() {
@@ -187,8 +187,8 @@ impl RuleSet {
                     }
                 }
                 if out.is_empty() {
-                    // Only geoip/unsupported entries: this rule can never match,
-                    // but it must not fall back to "matches every IP".
+                    // 只有 geoip / 不支持的条目：该规则永不匹配，
+                    // 但不能退化成「匹配所有 IP」。
                     never_matches = true;
                     None
                 } else {
@@ -213,7 +213,7 @@ impl RuleSet {
         self.rules.is_empty()
     }
 
-    /// First matching rule, or `None` when the fallback should decide.
+    /// 第一条命中的规则；需要由兜底决定时返回 `None`。
     pub fn decide(&self, network: &str, port: u16, ips: &[IpAddr]) -> Option<Decision> {
         for rule in &self.rules {
             if rule.never_matches {
@@ -230,7 +230,7 @@ impl RuleSet {
                 }
             }
             if let Some(cidrs) = &rule.ips {
-                // A domain resolving to several IPs is blocked if any of them is.
+                // 一个域名解析出多个 IP 时，只要有任意一个命中就封禁。
                 if !ips.iter().any(|ip| cidrs.iter().any(|c| c.contains(*ip))) {
                     continue;
                 }
@@ -245,7 +245,7 @@ impl RuleSet {
     }
 }
 
-/// Fallback policy: proxy inbounds may not reach private or reserved addresses.
+/// 兜底策略：代理类入站不得访问私有或保留地址。
 pub fn default_blocked(host_ip: IpAddr) -> bool {
     is_private_or_reserved(host_ip)
 }
@@ -334,7 +334,7 @@ fn parse_cidr(s: &str) -> Option<Cidr> {
     Some(Cidr { base, prefix })
 }
 
-/// `"53,443"` / `"1000-2000"` / `"53,1000-2000"`. An empty list means "any".
+/// `"53,443"` / `"1000-2000"` / `"53,1000-2000"`。空列表表示「任意」。
 fn parse_ports(text: &str) -> Option<Vec<(u16, u16)>> {
     let mut out = Vec::new();
     for part in text.split(',') {

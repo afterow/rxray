@@ -65,7 +65,7 @@ pub(crate) async fn handle_udp(
     let mut client_peer: Option<std::net::SocketAddr> = None;
     loop {
         tokio::select! {
-            // The control TCP connection bounds the association's lifetime.
+            // 控制用的 TCP 连接决定该关联的生命周期。
             r = client.read(&mut tcpbuf) => {
                 let _ = r;
                 return Ok(());
@@ -95,8 +95,8 @@ pub(crate) async fn handle_udp(
                     &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{host}:{port}"),
                 );
                 if !sessions.contains_key(&key) {
-                    // UDP routing: apply `network: udp` rules per target before
-                    // opening a relay session (xray decides per datagram path).
+                    // UDP 路由：建中继会话前按目标应用
+                    // `network: udp` 规则（xray 按数据报路径判定）。
                     let mut probe = socks::Request { host: host.clone(), port, cmd: 3, socks4: false };
                     match ctx.resolve(&mut probe, inbound_tag, "udp").await {
                         // 批次 467：`MissingTag` 按 block 兜底（该路径不置位 defer）。
@@ -172,9 +172,9 @@ pub(crate) async fn handle_udp(
                         });
                         udp::Client::from_tx(tx, local)
                     } else if let Some((saddr, SsMethod::Legacy(m), pw)) = ss_server.as_ref() {
-                        // One connected UDP socket to the server for this
-                        // association (official `dialer.Dial(net_udp)`), replies
-                        // demultiplexed by their address header.
+                        // 该关联用一条到服务端的已连接 UDP 套接字
+                        // （官方 `dialer.Dial(net_udp)`），回复
+                        // 按地址头解复用。
                         crate::log_line(
                             crate::LogLevel::Debug,
                             &format!("[{sid}] transport/internet: dialing to udp:{saddr}"),
@@ -310,7 +310,7 @@ pub(crate) async fn handle_udp(
     }
 }
 
-/// VMess UDP (command 0x02): one datagram per body chunk in each direction.
+/// VMess UDP（命令 0x02）：每个方向上每个 body chunk 一个数据报。
 /// 返回裸 payload 双向通道（回包不拼 SOCKS5 UDP 头）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_vmess_udp(
@@ -362,8 +362,8 @@ pub(crate) async fn open_vmess_udp(
             }
         };
         let down = async {
-            // xray buffers the response header until the first downlink payload,
-            // so the uplink must be allowed to fire before this read completes.
+            // xray 会把响应头缓存到首个下行载荷才发，
+            // 因此这次读取完成前必须允许上行先发出。
             if crate::vmess::read_response_header(&mut rd, &keys)
                 .await
                 .is_err()
@@ -593,8 +593,8 @@ pub(crate) async fn open_udp_outbound(
     })
 }
 
-/// dokodemo-door UDP: every client peer gets a VLESS UDP tunnel to the fixed
-/// target, and replies come straight back to that peer (no SOCKS header).
+/// dokodemo-door UDP：每个客户端 peer 都会得到一条到固定目标
+/// 的 VLESS UDP 隧道，回复直接回到该 peer（不带 SOCKS 头）。
 /// dokodemo-door UDP 的每来源会话：proxy 走 vless 隧道，direct 直接发 UDP 报文。
 pub(crate) enum DokoSession {
     Proxy(udp::Client),

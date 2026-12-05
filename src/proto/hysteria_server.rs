@@ -52,7 +52,7 @@ pub struct HysteriaServerSettings {
     /// 同一份 `quicParams`：窗口/空闲超时/keep-alive 还在用。
     pub quic: Option<crate::config::QuicParams>,
     /// 官方 `finalmask.filter` 在 hysteria（UDP 传输）上包的是 `ListenPacket`：
-    /// rxray 在 QUIC 连接建立后按来源地址丢连接（见 KNOWN-DIFF #48）。
+    /// rxray 在 QUIC 连接建立后按来源地址丢弃连接。
     pub filter: Option<std::sync::Arc<crate::maskfilter::MaskFilter>>,
 }
 
@@ -1387,7 +1387,7 @@ async fn proxy_forward_impl(
         ProxyDest::Unix { path } => path.clone(),
     };
     // 官方用 `http.DefaultTransport`（`ForceAttemptHTTP2: true`），https 上游会协商 h2；
-    // 这里同样提 `h2` + `http/1.1`，按服务端选中的协议分流（KNOWN-DIFF #45 的前半段）。
+    // 这里同样提 `h2` + `http/1.1`，按服务端选中的协议分流。
     let dial = || async {
         // 有代理时：http 目标直写代理（绝对 URI），https 目标先 CONNECT 再在隧道上做 TLS。
         if let Some(p) = &proxy {
@@ -2339,7 +2339,7 @@ pub struct Callbacks {
 /// 错误链的最后一段，主程序按 `Failed to start: app/proxyman/inbound: failed to listen TCP
 /// on <port> > transport/internet: failed to listen on address: <addr> > <inner>` 打印。
 /// 只有 `xicmp` 的失败文案需要照 Go `net.ListenPacket("ip4:icmp")` 的口径改写
-/// （见 `KNOWN-DIFF #36`），其余层沿用原始错误。
+/// 其余层沿用原始错误。
 pub async fn prebuild_mask_socket(
     addr: SocketAddr,
     layers: &[crate::finalmask_udp::UdpLayer],
@@ -2385,7 +2385,7 @@ pub async fn prebuild_mask_socket(
 }
 
 /// `finalmask.filter` 在 hysteria（UDP）上的等价判定：来源地址命中 blocked、或 allowed 非空
-/// 且不命中时丢掉这条 QUIC 连接（官方丢的是包，见 KNOWN-DIFF #48）。
+/// 且不命中时丢掉这条 QUIC 连接（官方丢的是包）。
 fn source_filtered(
     filter: Option<&crate::maskfilter::MaskFilter>,
     remote: std::net::SocketAddr,
@@ -2446,7 +2446,7 @@ pub async fn serve_with_socket(
     // 官方在连接建立后按协商结果切 CC；quinn 只能在建连前指定，按本地配置取。
     transport.congestion_controller_factory(cfg.cc.factory());
     // 官方 `quicParams` 的窗口/空闲超时/keep-alive（缺省 8 MiB / 20 MiB / 30s）。
-    // quinn 的窗口是固定值，取官方 `Max*` 作为上限近似，见 KNOWN-DIFF #44。
+    // quinn 的窗口是固定值，取官方 `Max*` 作为上限近似。
     crate::quic_params::apply(cfg.quic.as_ref(), &mut transport);
     // 官方 `quic.Transport{DisableGSO}` 的服务端等价（见 hysteria.rs 注释）。
     if cfg
@@ -3480,7 +3480,7 @@ mod proxy_tests {
     }
 
     /// HTTPS 上游且服务端只给 h2（ALPN 选 `h2`）：走 `http2::H2Conn::request`。
-    /// 官方 `http.DefaultTransport` 对 https 上游就是这样协商的（KNOWN-DIFF #45）。
+    /// 官方 `http.DefaultTransport` 对 https 上游就是这样协商的。
     #[test]
     fn proxy_env_parsing_and_no_proxy() {
         let p = parse_proxy_cfg("http://u:p@127.0.0.1:3128").unwrap();
@@ -4134,7 +4134,7 @@ mod proxy_tests {
     }
 
     /// HTTPS 上游（`insecure: true` 时跳过校验）：官方 `http.Transport` 走 TLS，rxray 用
-    /// `tls13::connect_insecure`。这里只验证 TLS 通道 + HTTP/1.1 往返（ALPN/h2 差异见 KNOWN-DIFF #45）。
+    /// `tls13::connect_insecure`。这里只验证 TLS 通道 + HTTP/1.1 往返（ALPN / h2 的差异在此不覆盖）。
     #[tokio::test(flavor = "multi_thread")]
     async fn proxy_forward_https_insecure() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};

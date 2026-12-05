@@ -1,10 +1,10 @@
-//! mKCP transport, ported from xray-core `transport/internet/kcp`.
+//! mKCP 传输，移植自 xray-core 的 `transport/internet/kcp`。
 //!
-//! The wire format is the KCP segment layout used by xray/xtaci: a 4 byte
-//! `conv/cmd/opt` prefix followed by either a data header (18 B + payload),
-//! an ack list (17 B + N×4) or a command-only header (16 B). Reliability,
-//! windows, RTO estimation and the ping/pong bookkeeping follow
-//! `connection.go`, `sending.go` and `receiving.go` one-to-one.
+//! 线上格式是 xray/xtaci 使用的 KCP 段布局：4 字节的
+//! `conv/cmd/opt` 前缀，之后要么是数据头（18 B + 载荷），
+//! 要么是 ack 列表（17 B + N×4），要么是仅命令头（16 B）。可靠性、
+//! 窗口、RTO 估计以及 ping/pong 记账都
+//! 与 `connection.go`、`sending.go`、`receiving.go` 一一对应。
 
 use std::collections::HashMap;
 use std::io;
@@ -68,7 +68,7 @@ impl KcpConfig {
     }
 }
 
-/// One parsed segment.
+/// 一个解析完成的段。
 #[derive(Debug, Clone)]
 pub enum Segment {
     Data {
@@ -173,7 +173,7 @@ fn serialize_cmd(
     b
 }
 
-/// Parse as many segments as possible out of one UDP datagram.
+/// 尽量从一个 UDP 数据报里解析出多个段。
 pub fn parse_packet(buf: &[u8]) -> Vec<Segment> {
     let mut out = Vec::new();
     let mut rest = buf;
@@ -342,7 +342,7 @@ struct Inner {
     last_incoming: u32,
     last_ping: u32,
 
-    // sending
+    // 发送侧
     send_window: Vec<SendEntry>,
     next_number: u32,
     first_unacked: u32,
@@ -353,7 +353,7 @@ struct Inner {
     first_unacked_updated: bool,
     closed_write: bool,
 
-    // receiving
+    // 接收侧
     recv_window: HashMap<u32, Vec<u8>>,
     recv_next: u32,
     recv_size: u32,
@@ -362,7 +362,7 @@ struct Inner {
 
     roundtrip: RoundTrip,
 
-    // output + read side
+    // 输出 + 读侧
     out: UnboundedSender<Vec<u8>>,
     down: UnboundedSender<Option<Vec<u8>>>,
 }
@@ -412,7 +412,7 @@ impl Inner {
         }
     }
 
-    // ---- sending window ----
+    // ---- 发送窗口 ----
 
     fn window_push(&mut self, number: u32, payload: Vec<u8>) {
         self.send_window.push(SendEntry {
@@ -539,7 +539,7 @@ impl Inner {
         }
     }
 
-    // ---- receiving + ack list ----
+    // ---- 接收 + ack 列表 ----
 
     fn acks_clear(&mut self, una: u32) {
         let before = self.acks.len();
@@ -601,8 +601,8 @@ impl Inner {
         if self.state == State::ReadyToClose && self.send_window.is_empty() {
             self.set_state(State::Terminating);
         }
-        // Half-closed peers keep the session alive until the peer terminates; an
-        // idle session is reaped below.
+        // 半关闭的对端会让会话一直存活到对端终止；
+        // 空闲会话在下面回收。
         if matches!(
             self.state,
             State::ReadyToClose | State::PeerClosed | State::PeerTerminating
@@ -663,7 +663,7 @@ impl Inner {
                     self.acks.push((number, ts, 0));
                     self.acks_dirty = true;
                     self.recv_window.entry(number).or_insert(payload);
-                    // drain contiguous data
+                    // 排空连续数据
                     while let Some(p) = self.recv_window.remove(&self.recv_next) {
                         self.recv_next += 1;
                         let _ = self.down.send(Some(p));
@@ -729,10 +729,10 @@ impl Inner {
     }
 }
 
-/// Read side shared between the conn and its stream façade.
+/// conn 与其 stream 外观共享的读侧。
 type DownRx = Arc<tokio::sync::Mutex<UnboundedReceiver<Option<Vec<u8>>>>>;
 
-/// A live KCP session over one UDP 4-tuple.
+/// 一个活跃的 KCP 会话（绑定一个 UDP 四元组）。
 pub struct KcpConn {
     inner: Arc<Mutex<Inner>>,
     down: DownRx,
@@ -786,7 +786,7 @@ impl KcpConn {
         (conn, seg_tx)
     }
 
-    /// Start the periodic flush timer (TTI cadence).
+    /// 启动周期性 flush 定时器（TTI 节拍）。
     pub fn spawn_driver(self: &Arc<Self>, tti: u32) {
         let c = self.clone();
         tokio::spawn(async move {
@@ -837,10 +837,10 @@ impl KcpConn {
     }
 
     fn close_write(&self) {
-        // xray's kcp rides inside a protocol that still expects a downlink after
-        // the uplink ends, so this is a *half* close: mark our write side closed
-        // (data then carries OPT_CLOSE) and keep the session readable until the
-        // peer terminates or it goes idle.
+        // xray 的 kcp 跑在仍然期望上行结束后还有下行的协议里，
+        // 所以这里是*半*关闭：标记写侧关闭
+        // （之后数据会带上 OPT_CLOSE），并保持会话可读到
+        // 对端终止或转为空闲。
         let mut inner = self.inner.lock().unwrap();
         inner.closed_write = true;
         inner.flush();
@@ -859,8 +859,8 @@ impl Drop for KcpConn {
                 let sn = inner.first_unacked;
                 let rcv = inner.recv_next;
                 let rto = inner.roundtrip.rto;
-                // One terminate is enough: duplicates make the peer discard
-                // whatever the last ACK-sequence still allowed in flight.
+                // 发一次终止就够：重复会让对端丢弃
+                // 最后一个 ACK 序号仍允许在途的数据。
                 let _ = inner
                     .out
                     .send(serialize_cmd(conv, CMD_TERMINATE, 0, sn, rcv, rto));
@@ -870,7 +870,7 @@ impl Drop for KcpConn {
     }
 }
 
-/// AsyncRead/AsyncWrite façade handed to the vless layer.
+/// 交给 vless 层的 AsyncRead/AsyncWrite 外观。
 pub struct KcpStream {
     conn: Arc<KcpConn>,
     down: DownRx,
@@ -951,9 +951,9 @@ impl AsyncWrite for KcpStream {
                 return Poll::Ready(Ok(()));
             }
         }
-        // Data is still unacknowledged. Dropping the connection now would send a
-        // TERMINATE that makes the peer discard it, so keep polling until the
-        // peer's ACKs drain the send window.
+        // 数据还有未确认的。此时丢弃连接会发出
+        // TERMINATE 让对端丢掉这些数据，因此要一直轮询到
+        // 对端的 ACK 把发送窗口排空。
         let waker = cx.waker().clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -980,12 +980,12 @@ impl AsyncWrite for KcpStream {
 }
 
 // ---------------------------------------------------------------------------
-// Socket glue: dial (client) and listen (server)
+// 套接字胶水层：拨号（客户端）与监听（服务端）
 // ---------------------------------------------------------------------------
 
 use tokio::net::UdpSocket;
 
-/// Dial one mKCP session to `addr` with a fresh conversation id.
+/// 用新的会话 id 向 `addr` 拨一条 mKCP 会话。
 pub async fn connect(
     addr: std::net::SocketAddr,
     cfg: KcpConfig,
@@ -1022,7 +1022,7 @@ pub async fn connect(
     Ok(KcpStream::new(conn))
 }
 
-/// Listen on `addr` and hand every new conversation to `handler`.
+/// 在 `addr` 上监听，并把每个新会话交给 `handler`。
 pub async fn serve<F, Fut>(addr: std::net::SocketAddr, cfg: KcpConfig, handler: F) -> io::Result<()>
 where
     F: Fn(KcpStream, std::net::SocketAddr) -> Fut + Send + Sync + 'static,

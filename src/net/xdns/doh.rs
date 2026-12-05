@@ -76,7 +76,7 @@ impl DohResolver {
         let Some(tls) = tls else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "empty tls config (xdns DoH 需要 tlsConfig，见 KNOWN-DIFF #44)",
+                "empty tls config (xdns DoH 需要 tlsConfig)",
             ));
         };
         let uri: http::Uri = url.parse().map_err(|e| {
@@ -209,16 +209,16 @@ async fn worker_loop(
 ) {
     // 官方 `http.Client` 会复用连接（keep-alive）。这里 h2 在 worker 内保持一条会话，
     // 出错就丢弃重连；协商不到 h2 时回落到 HTTP/1.1（一次查询一条连接，
-    // 与官方的连接池语义等价但更简单，见 KNOWN-DIFF #44）。
+    // 与官方的连接池语义等价但更简单）。
     let mut session: Option<h2::client::SendRequest<Bytes>> = None;
     // 官方 `http.Transport` 对 h2/h1.1 都复用连接；这里 h1.1 也按 worker 保一条
-    // keep-alive 连接，`Connection: close` 或应答被截断时丢弃重连（KNOWN-DIFF #44）。
+    // keep-alive 连接，`Connection: close` 或应答被截断时丢弃重连。
     let mut h1: Option<H1Conn> = None;
     // `http://` 官方只走 HTTP/1.1（明文没有 h2c 升级），直接进 h1 分支。
     let mut h1_mode = plain;
     loop {
         // 官方 `http.Transport` 的连接池有 `IdleConnTimeout`（默认 90s）：空闲到点就关连接，
-        // 下一次查询重拨。这里在每个 worker 上等价实现（`KNOWN-DIFF #44`）。
+        // 下一次查询重拨。这里在每个 worker 上等价实现。
         let has_conn = h1.is_some() || session.is_some();
         let p = tokio::select! {
             p = rx.recv() => match p {
@@ -723,7 +723,7 @@ fn h3_transport_config(quic: &crate::config::QuicParams) -> quinn::TransportConf
     tc.congestion_controller_factory(cc.factory());
     // 窗口/空闲超时/keep-alive 与 hysteria 共用同一套 `quicParams` 归一（官方
     // DoH h3 也是把 `quicParams` 直接塞进 `quic.Config`）。quinn 的窗口是固定值，
-    // 取官方 `Max*` 作为上限近似，见 KNOWN-DIFF #44。
+    // 取官方 `Max*` 作为上限近似。
     crate::quic_params::apply(Some(quic), &mut tc);
     if quic.disable_path_mtu_discovery.unwrap_or(false) {
         tc.mtu_discovery_config(None);
@@ -1327,7 +1327,7 @@ mod tests {
         let tc = h3_transport_config(&quic);
         let dbg = format!("{tc:?}");
         // quinn 只有固定窗口：取官方 `Max*`（131072 / 262144）作为上限近似，
-        // 见 `quic_params` 模块注释与 KNOWN-DIFF #44。
+        // 见 `quic_params` 模块注释。
         assert!(dbg.contains("stream_receive_window: 131072"), "{dbg}");
         assert!(dbg.contains("receive_window: 262144"), "{dbg}");
         assert!(dbg.contains("keep_alive_interval: Some(5s)"), "{dbg}");

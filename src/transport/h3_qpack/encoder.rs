@@ -110,9 +110,9 @@ impl Encoder {
             match instruction {
                 Action::Untrack(stream_id) => self.table.untrack_block(stream_id)?,
                 Action::StreamCancel(stream_id) => {
-                    // Untrack block twice, as this stream might have a trailer in addition to
-                    // the header. Failures are ignored as blocks might have been acked before
-                    // cancellation.
+                    // 对同一个块做两次 untrack：该流除头部之外可能还有
+                    // trailer。失败可以忽略，因为块可能在此之前已被 ack 或
+                    // 被取消。
                     if self.table.untrack_block(stream_id).is_ok() {
                         let _ = self.table.untrack_block(stream_id);
                     }
@@ -231,7 +231,7 @@ where
     Ok(size)
 }
 
-// Action to apply to the encoder table, given an instruction received from the decoder.
+// 依据解码器发来的指令，对编码器表执行的动作。
 #[derive(Debug, PartialEq)]
 enum Action {
     ReceivedRefIncrement(usize),

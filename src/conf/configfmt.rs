@@ -769,9 +769,9 @@ fn toml_value_to_json(v: &toml_edit::Value) -> Value {
 
 /// 把 `toml_edit` 的多行诊断压成官方 `go-toml` 的单行形态 `(line, col): <消息>`（批次 314）。
 ///
-/// 措辞仍不同（不同解析库），只把形态对齐，便于错误链单行阅读（见 KNOWN-DIFF）。
+/// 措辞仍不同（不同解析库），只把形态对齐，便于错误链单行阅读。
 /// 批次 471：对官方 oracle 已取证的三类语法错（缺 `=`、重复键、非法裸值）做**定点文案/坐标
-/// 映射**，对齐 pelletier/go-toml/v2 的末句；其余解析错仍走通用兜底（开放大类，见 KNOWN-DIFF）。
+/// 映射**，对齐 pelletier/go-toml/v2 的末句；其余解析错仍走通用兜底（开放大类）。
 fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     let msg = e.message().to_string();
     let Some(sp) = e.span() else {
@@ -881,7 +881,7 @@ pub enum ConfigReadError {
 /// - 原文**全空白**（含空文件、空 stdin）→ `Decode` 直接 EOF → `failed to read config file > EOF`；
 /// - 原文只有注释 → 剥完是空流，官方对空流视为空配置并成功（实测 `-test` 输出 Configuration OK），
 ///   这里等价成 `{}`；
-/// - 其余 → 返回剥完注释的文本，交给 `serde_json` 报语法错（错误文案见 KNOWN-DIFF）。
+/// - 其余 → 返回剥完注释的文本，交给 `serde_json` 报语法错（错误文案见下文说明）。
 pub fn decode_json_text(text: &str) -> Result<String, String> {
     if text.trim().is_empty() {
         return Err(if strict_json_enabled() {

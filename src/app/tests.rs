@@ -304,7 +304,7 @@ mod cli_tests {
 
     #[test]
     fn legacy_form_without_subcommand_is_run() {
-        // `xray -c cfg.json` — the v4-compatible path v2rayN-era configs use.
+        // `xray -c cfg.json` —— v2rayN 时代的配置走的就是这条 v4 兼容路径。
         assert_eq!(
             parse_args_from(args(&["-c", "cfg.json", "-format", "json"])).unwrap(),
             Command::Run(vec!["cfg.json".into()])
@@ -530,7 +530,7 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
                 "infra/conf: failed to build outbound config with tag direct > \
 infra/conf: failed to build stream settings for outbound detour > \
 infra/conf: failed to build mask with type noise > \
-infra/conf: failed to compile the noise script > rxray has no Lua runtime (KNOWN-DIFF #4)",
+infra/conf: failed to compile the noise script > rxray has no Lua runtime",
             ),
             (
                 "masque-warp",
@@ -1359,7 +1359,7 @@ mod dialer_proxy_tests {
         assert!(e.to_string().contains("server rejects account: 1"), "{e}");
     }
 
-    /// b474：ASSOCIATE REP=7 → `server rejects request: 7`（protocol.go:512-515）。
+    /// ASSOCIATE REP=7 → `server rejects request: 7`（protocol.go:512-515）。
     #[tokio::test]
     async fn socks_udp_associate_endpoint_rep_reject() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt as _};

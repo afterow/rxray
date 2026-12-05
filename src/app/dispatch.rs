@@ -61,8 +61,8 @@ pub(crate) fn mixed_sniff_access(
     })
 }
 
-/// Routing + dispatch for a client stream that is not a raw `TcpStream`
-/// (shadowsocks decrypts before routing; UDP associate stays socks-only).
+/// 客户端流的路由与分发（该流不是裸 `TcpStream`
+/// —— shadowsocks 先解密再路由；UDP associate 只走 socks）。
 pub(crate) async fn dispatch_stream<C>(
     ctx: std::sync::Arc<Ctx>,
     mut client: C,
@@ -514,8 +514,8 @@ pub(crate) async fn dispatch_stream_resolved<C>(
             }
             Ok(())
         }
-        // freedom `finalRules` refused this target: hold the tunnel idle (xray's
-        // blackhole) then close without answering the client.
+        // freedom `finalRules` 拒了这个目标：让隧道空转（xray 的
+        // 黑洞）后关闭，不给客户端任何应答。
         Target::BlockDelay(d) => {
             tokio::time::sleep(d).await;
             Ok(())
@@ -646,7 +646,7 @@ pub(crate) fn http_obfs_enabled(ss: &StreamSettings) -> bool {
         .unwrap_or(false)
 }
 
-/// Which inner protocol speaks on top of the accepted transport stream.
+/// 被接受的传输流之上跑的是哪种内层协议。
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ProxyKind {
     Vless,

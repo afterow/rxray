@@ -23,13 +23,13 @@ pub fn decode<B: Buf>(size: u8, buf: &mut B) -> Result<(u8, u64), Error> {
     assert!(size <= 8);
     let mut first = buf.get::<u8>()?;
 
-    // NOTE: following casts to u8 intend to trim the most significant bits, they are used as a
-    //       workaround for shiftoverflow errors when size == 8.
+    // 注意：下面转成 u8 的强制转换用于裁掉高位，
+    //       用来绕开 size == 8 时的移位溢出错误。
     let flags = ((first as usize) >> size) as u8;
     let mask = 0xFF >> (8 - size);
     first &= mask;
 
-    // if first < 2usize.pow(size) - 1
+    // 等价于 if first < 2usize.pow(size) - 1
     if first < mask {
         return Ok((flags, first as u64));
     }
@@ -55,12 +55,12 @@ pub fn decode<B: Buf>(size: u8, buf: &mut B) -> Result<(u8, u64), Error> {
 
 pub fn encode<B: BufMut>(size: u8, flags: u8, value: u64, buf: &mut B) {
     assert!(size <= 8);
-    // NOTE: following casts to u8 intend to trim the most significant bits, they are used as a
-    //       workaround for shiftoverflow errors when size == 8.
+    // 注意：下面转成 u8 的强制转换用于裁掉高位，
+    //       用来绕开 size == 8 时的移位溢出错误。
     let mask = !(0xFF << size) as u8;
     let flags = ((flags as usize) << size) as u8;
 
-    // if value < 2usize.pow(size) - 1
+    // 等价于 if value < 2usize.pow(size) - 1
     if value < (mask as u64) {
         buf.write(flags | value as u8);
         return;

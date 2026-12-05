@@ -1,18 +1,18 @@
-//! `/debug/vars` expvar endpoint — what v2rayN polls for its traffic display.
+//! `/debug/vars` expvar 端点 —— v2rayN 靠它显示流量。
 //!
-//! Official Xray ships this through `app/metrics`: `"metrics": {"listen": ...}`
-//! starts an HTTP server whose `stats` expvar value is
+//! 官方 Xray 通过 `app/metrics` 提供它：`"metrics": {"listen": ...}`
+//! 会起一个 HTTP 服务，其 `stats` expvar 值为
 //! `{"inbound": {tag: {uplink, downlink}}, "outbound": {...}, "user": {...}}`
-//! (`app/metrics/metrics.go:41-64`). v2rayN reads `stats.outbound` only
-//! (`ServiceLib/Services/Statistics/StatisticsXrayService.cs`), so the shape and
-//! the numeric values matter more than the surrounding expvar keys.
+//! （`app/metrics/metrics.go:41-64`）。v2rayN 只读 `stats.outbound`
+//! （`ServiceLib/Services/Statistics/StatisticsXrayService.cs`），因此形状与
+//! 具体数值比外围的 expvar 键更重要。
 
 use std::collections::BTreeMap;
 use std::io;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The `stats` value exactly as expvar marshals it.
+/// expvar 序列化出来的 `stats` 值。
 pub fn stats_json() -> serde_json::Value {
     let mut inbound: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let mut outbound: BTreeMap<String, serde_json::Value> = BTreeMap::new();
@@ -41,7 +41,7 @@ pub fn stats_json() -> serde_json::Value {
     })
 }
 
-/// Serve the expvar endpoint on `listen` until the process dies.
+/// 在 `listen` 上提供 expvar 端点，直到进程退出。
 pub async fn serve(listen: &str) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     println!("rxray: metrics listening on {listen}");
@@ -71,8 +71,8 @@ async fn serve_conn(mut client: tokio::net::TcpStream) -> io::Result<()> {
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("");
     let path = path.split('?').next().unwrap_or("");
-    // Official serves expvar from http.DefaultServeMux, so only /debug/vars
-    // exists (plus pprof, which we do not implement).
+    // 官方用 http.DefaultServeMux 提供 expvar，因此只有 /debug/vars
+    // 可用（外加 pprof，我们没有实现）。
     if !method.eq_ignore_ascii_case("GET") {
         return respond(
             &mut client,
@@ -139,7 +139,7 @@ mod tests {
         let out = &v["stats"]["outbound"]["metrics-test-out"];
         assert_eq!(out["uplink"], 100);
         assert_eq!(out["downlink"], 200);
-        // v2rayN requires the three buckets to exist even when empty.
+        // v2rayN 要求三个桶都存在，即使为空。
         assert!(v["stats"]["inbound"].is_object());
         assert!(v["stats"]["user"].is_object());
     }

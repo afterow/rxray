@@ -63,8 +63,8 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
                 .and_then(|u| u.security.as_deref())
                 .unwrap_or("auto");
             vmess_security = Some(match security {
-                // xray >= 26.x removed NONE/ZERO from the wire enum and upgrades
-                // `none` to aes-128-gcm; mirror that behaviour.
+                // xray >= 26.x 从线上枚举里删掉了 NONE/ZERO，并把
+                // `none` 升级成 aes-128-gcm；这里照此处理。
                 "none" | "zero" | "auto" => crate::vmess::SEC_AES128_GCM,
                 "aes-128-gcm" => crate::vmess::SEC_AES128_GCM,
                 "chacha20-poly1305" => crate::vmess::SEC_CHACHA20,

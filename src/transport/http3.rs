@@ -1,6 +1,6 @@
-//! XHTTP over HTTP/3 (QUIC). Xray selects version 3 only when the TLS ALPN
-//! list is exactly `h3`, so this path always has its own TLS over QUIC and does
-//! not reuse the custom TLS/REALITY stack.
+//! 基于 HTTP/3（QUIC）的 XHTTP。只有当 TLS ALPN
+//! 列表恰好是 `h3` 时 xray 才选版本 3，因此这条路径自带 QUIC 上的 TLS，
+//! 不复用自定义的 TLS/REALITY 栈。
 
 use std::io;
 use std::net::SocketAddr;
@@ -17,8 +17,8 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::xhttp::{XhttpConfig, XhttpStream};
 
-/// Accept exactly the peer certificate whose SHA-256 equals `pin` (Xray's
-/// `pinnedPeerCertSha256`), delegating signature checks to the ring provider.
+/// 只接受 SHA-256 等于 `pin` 的对端证书（对应 xray 的
+/// `pinnedPeerCertSha256`），签名校验交给 ring provider。
 #[derive(Debug)]
 struct PinnedCertVerifier {
     pin: [u8; 32],
@@ -65,7 +65,7 @@ impl ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
-/// Trust either a pinned peer certificate or the CA file at `ca_path`.
+/// 信任钉住的证书，或 `ca_path` 指定的 CA 文件。
 fn client_tls(ca_path: Option<&str>, pin: Option<&str>) -> io::Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     if let Some(pin) = pin {
@@ -368,8 +368,8 @@ impl H3Conn {
                     return;
                 }
             }
-            // stream-one keeps the request body open after the uplink half-closes;
-            // the tunnel ends when the whole QUIC connection goes away.
+            // stream-one 在上行半关闭后仍保持请求体打开；
+            // 整条 QUIC 连接断开时隧道才结束。
             std::mem::forget(send);
         });
 
@@ -502,7 +502,7 @@ pub(crate) fn load_key(path: &str) -> io::Result<PrivateKeyDer<'static>> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "h3: no private key"))
 }
 
-/// Server half: request body → uplink, downlink → response body (chunked by h3 DATA frames).
+/// 服务端半边：请求体 → 上行，下行 → 响应体（按 h3 DATA 帧分块）。
 fn server_stream(
     stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
 ) -> XhttpStream {
@@ -535,8 +535,8 @@ fn server_stream(
     XhttpStream::from_parts(Some(up_tx), down_rx, None)
 }
 
-/// Shared QUIC/h3 client bootstrap: keeps the endpoint and the connection
-/// driver alive (dropping either tears the tunnel down).
+/// 共享的 QUIC/h3 客户端引导：保持 endpoint 与连接
+/// 驱动器存活（丢掉任一个都会拆掉隧道）。
 type SendHandle = Arc<tokio::sync::Mutex<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>>;
 
 async fn client_open(
@@ -609,8 +609,8 @@ fn build_req(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: request: {e}")))
 }
 
-/// `packet-up` over h3: one GET for the downlink, one short POST stream per
-/// packet sharing the same QUIC connection.
+/// h3 上的 `packet-up`：一条 GET 做下行，每个包一条短 POST 流，
+/// 共用同一条 QUIC 连接。
 pub async fn connect_packet_up(
     addr: SocketAddr,
     server_name: &str,
@@ -753,7 +753,7 @@ impl H3Conn {
                     }
                 }
             }
-            // Keep the shared connection open for the downlink.
+            // 保持共享连接打开，供下行使用。
             std::mem::forget(handle.clone());
         });
 
@@ -819,7 +819,7 @@ impl H3Conn {
                 }
             }
             let _ = send.send_data(Bytes::new()).await;
-            // The downlink still has to drain, so don't end the request yet.
+            // 下行仍需排空，因此先不要结束请求。
             std::mem::forget(send);
             std::mem::forget(recv);
             std::mem::forget(handle.clone());
@@ -829,7 +829,7 @@ impl H3Conn {
     }
 }
 
-/// `stream-up` over h3: long GET downlink plus one long POST uplink.
+/// h3 上的 `stream-up`：长 GET 做下行，外加一条长 POST 做上行。
 pub async fn connect_stream_up(
     addr: SocketAddr,
     server_name: &str,
@@ -874,8 +874,8 @@ fn build_server_endpoint(
     quinn::Endpoint::server(server_cfg, addr)
 }
 
-/// Multi-stream h3 server for `packet-up` / `stream-up`: one QUIC connection
-/// carries the downlink GET plus every uplink POST as separate request streams.
+/// `packet-up` / `stream-up` 的多流 h3 服务端：一条 QUIC 连接
+/// 承载下行 GET 与所有上行 POST，各自是独立的请求流。
 pub async fn serve_hub<F, Fut>(
     addr: SocketAddr,
     cert_path: &str,

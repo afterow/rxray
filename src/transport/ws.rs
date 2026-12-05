@@ -1,8 +1,7 @@
-//! WebSocket transport (RFC 6455) for `network: "ws"`, mirroring xray-core's
-//! `transport/internet/websocket`: an HTTP/1.1 Upgrade first, then frames carry
-//! the VLESS payload. Client frames are masked, server frames are not; ping is
-//! answered with pong so Xray's heartbeat (`wsSettings.heartbeatPeriod`) stays
-//! happy.
+//! WebSocket 传输（RFC 6455），对应 `network: "ws"`，参照 xray-core 的
+//! `transport/internet/websocket`：先做一次 HTTP/1.1 Upgrade，之后由帧承载
+//! VLESS 载荷。客户端帧带掩码、服务端帧不带；收到 ping 回 pong，
+//! 这样 xray 的心跳（`wsSettings.heartbeatPeriod`）能正常保持。
 
 use std::collections::VecDeque;
 use std::io;
@@ -30,7 +29,7 @@ impl WsConfig {
     }
 }
 
-/// Minimal SHA-1 (only used for the `Sec-WebSocket-Accept` handshake value).
+/// 精简版 SHA-1（仅用于 `Sec-WebSocket-Accept` 握手值）。
 fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [
         0x6745_2301,
@@ -123,11 +122,11 @@ fn rand_key() -> String {
     base64(&buf)
 }
 
-/// Read the HTTP head of an Upgrade handshake.
+/// 读取 Upgrade 握手的 HTTP 头。
 ///
-/// Returns the head together with the bytes that arrived after `\r\n\r\n`: the
-/// 101 response and the first WebSocket frames can share a single TCP segment,
-/// so dropping the tail would lose frames and leave the tunnel hanging.
+/// 连同 `\r\n\r\n` 之后到达的字节一起返回：101 响应和
+/// 首批 WebSocket 帧可能落在同一个 TCP 段里，
+/// 丢掉尾部会丢帧并把隧道挂死。
 async fn read_http_head<S: AsyncRead + Unpin>(s: &mut S) -> io::Result<(String, Vec<u8>)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -331,7 +330,7 @@ pub fn write_sorted_headers(
     }
 }
 
-/// Perform the client-side Upgrade on an already-established (possibly TLS) stream.
+/// 在已建立（可能已过 TLS）的流上完成客户端侧 Upgrade。
 pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     cfg: &WsConfig,
@@ -388,7 +387,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(WsStream::new(stream, true))
 }
 
-/// Answer an incoming Upgrade request.
+/// 应答到来的 Upgrade 请求。
 pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     _cfg: &WsConfig,
@@ -412,8 +411,8 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(WsStream::new_with_leftover(stream, false, leftover))
 }
 
-/// `network: "httpupgrade"`: same Upgrade handshake as ws, but the body is
-/// plain byte stream (no frames), so this only returns after the 101.
+/// `network: "httpupgrade"`：Upgrade 握手与 ws 相同，但之后是
+/// 纯字节流（无帧），因此只在 101 之后返回。
 pub async fn connect_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     cfg: &WsConfig,
@@ -426,7 +425,7 @@ pub async fn connect_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(
     req.push_str("Upgrade: websocket\r\n");
     req.push_str("Connection: Upgrade\r\n");
     if let Some(ed) = early_data {
-        // Xray encodes early data as base64url into Sec-WebSocket-Protocol.
+        // xray 把早期数据以 base64url 编进 Sec-WebSocket-Protocol。
         req.push_str(&format!("Sec-WebSocket-Protocol: {}\r\n", base64url(ed)));
     }
     for (k, v) in &cfg.headers {
@@ -485,7 +484,7 @@ pub struct WsStream<S> {
     inbuf: Vec<u8>,
     frame: Option<FrameState>,
     pending: VecDeque<u8>,
-    /// Fragmented data accumulated across continuation frames.
+    /// 跨续帧累积的已分片数据。
     partial: Vec<u8>,
     pong: Option<Vec<u8>>,
     /// 已接收但还没全部写到 `inner` 的字节（帧或 pong）。
@@ -603,7 +602,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 }
                 return Poll::Ready(Ok(()));
             }
-            // Try to finish a frame from the buffer we already have.
+            // 尝试用已有缓冲区拼完一个帧。
             let mut progressed = false;
             loop {
                 if self.frame.is_none() {
@@ -693,8 +692,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 match f.opcode {
                     0x0..=0x2 => {
                         self.partial.extend_from_slice(&f.payload);
-                        // Single-frame payloads are the common case; without FIN bookkeeping
-                        // we flush what we have, which matches how Xray writes VLESS data.
+                        // 单帧载荷是常见情形；不做 FIN 记账，
+                        // 有多少就刷多少，与 xray 写 VLESS 数据的方式一致。
                         let data: Vec<u8> = std::mem::take(&mut self.partial);
                         self.pending.extend(data);
                     }
@@ -713,7 +712,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 continue;
             }
             if !progressed && self.inbuf.len() < 2 {
-                // fall through to read more
+                // 落到下面继续读更多数据
             }
             let mut chunk = [0u8; 16 * 1024];
             let mut rb = ReadBuf::new(&mut chunk);
@@ -825,7 +824,7 @@ mod tests {
 
     #[test]
     fn accept_key_matches_rfc_example() {
-        // RFC 6455 §1.3 example key/accept pair.
+        // RFC 6455 §1.3 的示例 key/accept 对。
         assert_eq!(
             accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="

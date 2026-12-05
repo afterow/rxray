@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# End-to-end interop matrix: rxray <-> official Xray (26.11.9).
-# Requires: official binaries at $XRAY, configs generated from the same keys.
-# Usage: XRAY=/tmp/xray/xray ./scripts/interop.sh
+# 端到端互通矩阵：rxray <-> 官方 Xray（26.11.9）。
+# 前置条件：官方二进制在 $XRAY，配置由同一套密钥生成。
+# 用法：XRAY=/tmp/xray/xray ./scripts/interop.sh
 set -euo pipefail
 XRAY=${XRAY:-/tmp/xray/xray}
 TARGET=${TARGET:-http://127.0.0.1:39181/}

@@ -1,5 +1,5 @@
-//! Minimal StatsService over gRPC (hand-rolled protobuf), so the official
-//! `xray api statsquery` client can read rxray's counters.
+//! 极简的 gRPC StatsService（手写 protobuf），让官方的
+//! `xray api statsquery` 客户端能读到 rxray 的计数器。
 
 use std::io;
 use std::sync::Arc;
@@ -55,7 +55,7 @@ fn read_varint(buf: &[u8], off: &mut usize) -> Option<u64> {
     }
 }
 
-/// Decode the two request messages we care about: `{ string, bool }`.
+/// 解析我们关心的两种请求消息：`{ string, bool }`。
 fn decode_request(buf: &[u8]) -> (String, bool) {
     let mut off = 0usize;
     let mut name = String::new();
@@ -110,7 +110,7 @@ fn grpc_frame(msg: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decode a `Stat` message: `{ string name = 1; int64 value = 2; }`.
+/// 解析 `Stat` 消息：`{ string name = 1; int64 value = 2; }`。
 fn decode_stat(buf: &[u8]) -> Option<(String, u64)> {
     let mut off = 0usize;
     let mut name = String::new();
@@ -141,7 +141,7 @@ fn decode_stat(buf: &[u8]) -> Option<(String, u64)> {
     Some((name, value))
 }
 
-/// Split a gRPC response body into `(name, value)` stats.
+/// 把 gRPC 响应体拆成 `(name, value)` 统计项。
 fn decode_response(body: &[u8]) -> Vec<(String, u64)> {
     let mut out = Vec::new();
     let mut off = 0usize;
@@ -151,7 +151,7 @@ fn decode_response(body: &[u8]) -> Vec<(String, u64)> {
         let Some(msg) = body.get(off + 5..off + 5 + len) else {
             break;
         };
-        // QueryStats wraps each entry as field 1 (embedded Stat).
+        // QueryStats 把每一项包在字段 1（内嵌的 Stat）里。
         let mut inner = msg;
         if field_one_len(msg).is_some() {
             inner = msg;
@@ -193,8 +193,8 @@ fn field_one_len(msg: &[u8]) -> Option<usize> {
     None
 }
 
-/// `xray api statsquery` / `xray api stats` — talk to the gRPC StatsService and
-/// print the same JSON shape the official CLI prints.
+/// `xray api statsquery` / `xray api stats` —— 连接 gRPC StatsService，
+/// 打印与官方 CLI 相同的 JSON 形状。
 pub async fn cli(method: &str, server: &str, name: &str, reset: bool) -> Result<String, String> {
     let (path, payload) = match method {
         "statsquery" => {
@@ -266,14 +266,14 @@ pub async fn cli(method: &str, server: &str, name: &str, reset: bool) -> Result<
     Ok(serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".to_string()))
 }
 
-/// Serve StatsService on `listen` (h2, no TLS — same as xray's `api` inbound).
+/// 在 `listen` 上提供 StatsService（h2、无 TLS —— 与 xray 的 `api` 入站一致）。
 /// 运行期可变的 api 快照：初始值由配置 pb 反解，写操作在此登记。
 #[derive(Default, Clone)]
 pub struct ApiData {
     pub inbounds: Vec<Value>,
     pub outbounds: Vec<Value>,
     pub rules: Vec<Value>,
-    /// (balancer tag, selectors)
+    /// （balancer tag, selectors）
     pub balancers: Vec<(String, Vec<String>)>,
     pub overrides: std::collections::HashMap<String, String>,
 }
@@ -403,7 +403,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                     Err(_) => break,
                 }
             }
-            // Strip the 5-byte gRPC prefix if present.
+            // 若存在 5 字节的 gRPC 前缀则剥掉。
             let payload = if buf.len() >= 5 && buf[0] == 0 {
                 &buf[5..]
             } else {

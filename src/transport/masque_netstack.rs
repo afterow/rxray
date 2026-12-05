@@ -913,7 +913,7 @@ mod tests {
     }
 
     /// 客户端把「数据 + FIN」几乎同时发完：握手完成后状态已经是 `CloseWait`，
-    /// `take_ready_flows` 必须把它当成待搬运连接（否则这条连接被永久跳过，见 KNOWN-DIFF #56）。
+    /// `take_ready_flows` 必须把它当成待搬运连接（否则这条连接被永久跳过）。
     #[test]
     fn close_wait_flow_is_taken_with_data_and_fin_together() {
         let nat = Arc::new(Mutex::new(NatTable {

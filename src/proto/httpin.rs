@@ -1,6 +1,6 @@
-//! HTTP proxy inbound (`"protocol": "http"`): supports `CONNECT host:port`
-//! tunnels and absolute-form requests (`GET http://host/path HTTP/1.1`),
-//! with optional `Basic` authentication from `settings.accounts`.
+//! HTTP 代理入站（`"protocol": "http"`）：支持 `CONNECT host:port`
+//! 隧道与绝对形式请求（`GET http://host/path HTTP/1.1`），
+//! 可选用 `settings.accounts` 的 `Basic` 认证。
 
 use std::io;
 
@@ -18,9 +18,9 @@ pub struct Handler {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
-    /// `CONNECT`: answer `200 Connection established`, then raw tunnel.
+    /// `CONNECT`：回 `200 Connection established`，随后转为裸隧道。
     Tunnel,
-    /// Absolute-form: forward the original request head to the origin.
+    /// 绝对形式：把原始请求头转发给源站。
     Forward,
 }
 
@@ -42,9 +42,9 @@ impl Handler {
         })
     }
 
-    /// Accepts one client: returns the request target, how to answer it, and
-    /// the raw bytes that must be replayed to the upstream (the head for
-    /// absolute-form requests, empty for CONNECT).
+    /// 接受一个客户端：返回请求目标、该怎么应答，
+    /// 以及必须回放给上游的原始字节（绝对形式请求为头部，
+    /// CONNECT 为空）。
     /// 挂上 `filter`（入站 tcp 链里的 `filter` 项）。
     pub fn with_filter(
         mut self,
@@ -204,7 +204,7 @@ impl Handler {
     }
 }
 
-/// Raw header block (without the request line) for credential extraction.
+/// 原始头部块（不含请求行），用于提取凭证。
 fn first_headers(head: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(head);
     let mut out = String::new();
@@ -339,10 +339,10 @@ fn method_and_host(head: &[u8], target: &str, mode: Mode) -> (String, String) {
     (method, host)
 }
 
-/// `(target, rewritten head, mode)`; target is `host:port` for CONNECT and the
-/// absolute URI for the forward case. For forward requests the head is rewritten
-/// into origin-form (`GET /path HTTP/1.1`) and hop-by-hop `Proxy-*` headers are
-/// dropped, which is what a real proxy sends upstream.
+/// 返回 `(target, 改写后的头部, mode)`；CONNECT 时 target 为 `host:port`，
+/// 转发时为目标绝对 URI。转发请求的头部会被改写成
+/// 源站形式（`GET /path HTTP/1.1`），并丢弃逐跳的 `Proxy-*`
+/// 头，这与真实代理发往上游的内容一致。
 /// 官方 `proxy/http/server.go` 往 `session.Content` 写的属性（批次 352）：
 /// `:method` 大写、`:path` 取 `URL.Path`（不含 query）、其余请求头小写键。
 /// `CONNECT` 走 `handleConnect`，官方那里**不写**属性，所以这里返回空表。
@@ -486,8 +486,8 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `CONNECT` targets are `host:port`; forward targets are `http://host[:port]/path`
-/// (or `https://`, though browsers only tunnel TLS with CONNECT).
+/// `CONNECT` 的目标是 `host:port`；转发目标是 `http://host[:port]/path`
+/// （或 `https://`，不过浏览器只对 CONNECT 隧道走 TLS）。
 fn split_target(target: &str) -> io::Result<(String, u16)> {
     let t = target.trim();
     if let Some(rest) = t

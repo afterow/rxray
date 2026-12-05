@@ -1,16 +1,16 @@
-//! VMess (AEAD header) — client and server side, interoperable with xtls/xray-core.
+//! VMess（AEAD 头）—— 客户端与服务端两侧实现，与 xtls/xray-core 互通。
 //!
-//! Layout mirrored from `proxy/vmess/{aead,encoding}`:
-//! * `authID` = AES-128-ECB(cmdKey→KDF16("AES Auth ID Encryption")) over
-//!   `time(8) || rand(4) || crc32(first 12)`.
-//! * request header plaintext = `version(1) iv(16) key(16) respHdr(1) option(1)
-//!   padLen<<4|security(1) reserved(1) cmd(1) [port(2) address] pad(n) fnv1a(4)`,
-//!   sealed as `[len:2+16 sealed with AAD=authID][nonce8][payload sealed with AAD=authID]`.
-//! * response header sealed with keys derived from `sha256(requestBodyKey/IV)[..16]`,
-//!   AAD empty, `[len][payload]`.
-//! * body chunks `[size][payload+tag][clear padding]`, size masked by SHAKE128(iv)
-//!   when `ChunkMasking`, padding from the same SHAKE stream when `GlobalPadding`,
-//!   size itself AEAD sealed when `AuthenticatedLength`.
+//! 布局参照 `proxy/vmess/{aead,encoding}`：
+//! * `authID` = AES-128-ECB(cmdKey→KDF16("AES Auth ID Encryption")) 作用于
+//!   `time(8) || rand(4) || crc32(前 12 字节)`。
+//! * 请求头明文 = `version(1) iv(16) key(16) respHdr(1) option(1)
+//!   padLen<<4|security(1) reserved(1) cmd(1) [port(2) address] pad(n) fnv1a(4)`，
+//!   封装为 `[len:2+16 以 AAD=authID 封装][nonce8][payload 以 AAD=authID 封装]`。
+//! * 响应头用 `sha256(requestBodyKey/IV)[..16]` 派生的密钥封装，
+//!   AAD 为空，格式为 `[len][payload]`。
+//! * body 分块 `[size][payload+tag][明文填充]`：`ChunkMasking` 时 size 由 SHAKE128(iv) 掩码，
+//!   `GlobalPadding` 时填充取自同一条 SHAKE 流，
+//!   `AuthenticatedLength` 时 size 本身也被 AEAD 封装。
 
 use std::io;
 
@@ -22,7 +22,7 @@ use sha3::Shake128;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 // ---------------------------------------------------------------------------
-// Go-compatible KDF
+// 与 Go 保持一致的 KDF
 // ---------------------------------------------------------------------------
 
 const KDF_SALT: &[u8] = b"VMess AEAD KDF";
@@ -38,12 +38,12 @@ pub const K_RESP_KEY: &[u8] = b"AEAD Resp Header Key";
 pub const K_RESP_IV: &[u8] = b"AEAD Resp Header IV";
 
 mod kdf {
-    //! Faithful emulation of Go's `crypto/hmac` when the hash factory keeps
-    //! handing back the *same* object (`vmessaead.KDF` nests `hmac.New` that
-    //! way). Go's `Sum` resets the outer hash before absorbing the opad, so with
-    //! inner == outer the shared state is wiped twice; `MarshalBinary` snapshots
-    //! make that observable. Reproducing the same bookkeeping gives byte-identical
-    //! output, verified against three vectors printed by a Go reference program.
+    //! 当哈希工厂一直返回**同一个**对象时（`vmessaead.KDF` 就是这样嵌套
+    //! `hmac.New` 的），忠实模拟 Go 的 `crypto/hmac`。
+    //! Go 的 `Sum` 会在吸收 opad 之前重置外层哈希，于是 inner 与 outer
+    //! 相同时，共享状态被清两次；`MarshalBinary` 快照
+    //! 让这一点可观察。复刻同样的记账即可得到逐字节一致的输出，
+    //! 已用 Go 参考程序打印的三组向量验证。
 
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -53,9 +53,9 @@ mod kdf {
     pub type NodeRef = Rc<RefCell<Node>>;
 
     pub enum Node {
-        /// Plain sha256 absorbing a list of chunks.
+        /// 普通 sha256，吸收一组数据块。
         Sha(Vec<Vec<u8>>),
-        /// HMAC; `inner`/`outer` may be the very same object.
+        /// HMAC；`inner`/`outer` 可能是同一个对象。
         Hmac {
             inner: NodeRef,
             outer: NodeRef,
@@ -92,7 +92,7 @@ mod kdf {
     }
 
     pub fn write(n: &NodeRef, data: &[u8]) {
-        // Take out of the borrow before recursing: inner may be `n`'s sibling.
+        // 递归前先结束借用：inner 可能是 `n` 的兄弟节点。
         let inner = match &*n.borrow() {
             Node::Sha(_) => None,
             Node::Hmac { inner, .. } => Some(inner.clone()),
@@ -207,8 +207,8 @@ mod kdf {
         let second = Rc::new(RefCell::new(Node::Sha(Vec::new())));
         let mut h = new_hmac(first, second, super::KDF_SALT);
         for v in path {
-            // Go nests with a factory that returns the previous HMAC for both
-            // inner and outer, hence one shared object.
+            // Go 用同一个工厂嵌套时，inner 和 outer 拿到的是同一个 HMAC，
+            // 也就是同一个共享对象。
             h = new_hmac(h.clone(), h.clone(), v);
         }
         write(&h, key);
@@ -228,7 +228,7 @@ pub fn kdf16(key: &[u8], path: &[&[u8]]) -> [u8; 16] {
 }
 
 // ---------------------------------------------------------------------------
-// Small helpers
+// 小工具
 // ---------------------------------------------------------------------------
 
 pub fn cmd_key(uuid: &[u8; 16]) -> [u8; 16] {
@@ -274,8 +274,8 @@ fn aes128_ecb_decrypt(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
     b.into()
 }
 
-/// AEAD used by VMess (AES-128-GCM for headers, AES-128-GCM or ChaCha20-Poly1305
-/// for the body). ring is already a dependency, so both variants live there.
+/// VMess 使用的 AEAD（头部 AES-128-GCM，
+/// body 用 AES-128-GCM 或 ChaCha20-Poly1305）。ring 已是依赖，两种变体都放在这里。
 #[derive(Clone)]
 pub struct AeadCipher {
     key: LessSafeKey,
@@ -342,7 +342,7 @@ pub fn create_auth_id(cmd_key: &[u8; 16], time: i64) -> [u8; 16] {
     aes128_ecb_encrypt(&key, &buf)
 }
 
-/// Decode an authID and check the crc; returns `(time, rand)`.
+/// 解出 authID 并校验 crc；返回 `(time, rand)`。
 pub fn decode_auth_id(cmd_key: &[u8; 16], auth_id: &[u8; 16]) -> Option<(i64, u32)> {
     let key = kdf16(cmd_key, &[K_AUTH_ID]);
     let plain = aes128_ecb_decrypt(&key, auth_id);
@@ -357,7 +357,7 @@ pub fn decode_auth_id(cmd_key: &[u8; 16], auth_id: &[u8; 16]) -> Option<(i64, u3
 }
 
 // ---------------------------------------------------------------------------
-// Request / response headers
+// 请求头与响应头
 // ---------------------------------------------------------------------------
 
 pub const OPT_CHUNK_STREAM: u8 = 0x01;
@@ -365,7 +365,7 @@ pub const OPT_CHUNK_MASKING: u8 = 0x04;
 pub const OPT_GLOBAL_PADDING: u8 = 0x08;
 pub const OPT_AUTH_LEN: u8 = 0x10;
 
-// On-wire values follow xray's `protocol.SecurityType` enum.
+// 线上取值遵循 xray 的 `protocol.SecurityType` 枚举。
 pub const SEC_UNKNOWN: u8 = 0x00;
 pub const SEC_AUTO: u8 = 0x02;
 pub const SEC_AES128_GCM: u8 = 0x03;
@@ -377,7 +377,7 @@ pub const CMD_TCP: u8 = 0x01;
 pub const CMD_UDP: u8 = 0x02;
 pub const CMD_MUX: u8 = 0x03;
 
-/// What the client keeps for the lifetime of the connection.
+/// 客户端在整个连接生命周期内保存的内容。
 #[derive(Clone, Debug)]
 pub struct SessionKeys {
     pub cmd_key: [u8; 16],
@@ -452,8 +452,8 @@ pub struct RequestHeader {
 }
 
 impl RequestHeader {
-    /// Full plaintext before sealing: static part then `port || address`, padding,
-    /// fnv1a checksum.
+    /// 封装前的完整明文：先是静态部分，然后 `port || address`、填充、
+    /// fnv1a 校验和。
     fn plaintext(&self) -> Vec<u8> {
         let padding_len = rand::random::<u8>() % 16;
         let mut out = Vec::with_capacity(64);
@@ -477,7 +477,7 @@ impl RequestHeader {
     }
 }
 
-/// Build + seal a request header (`SealVMessAEADHeader`).
+/// 构造并封装请求头（`SealVMessAEADHeader`）。
 pub fn seal_request_header(cmd_key: &[u8; 16], header: &RequestHeader) -> Vec<u8> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -488,8 +488,8 @@ pub fn seal_request_header(cmd_key: &[u8; 16], header: &RequestHeader) -> Vec<u8
 
     let mut nonce = [0u8; 8];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
-    // Go passes `string(authID[:])` straight into the KDF, i.e. the raw 16 byte
-    // value — not its hex form.
+    // Go 把 `string(authID[:])` 直接送进 KDF，也就是原始 16 字节
+    // 的值，而不是它的十六进制形式。
     let len_key = kdf16(cmd_key, &[K_HDR_LEN_KEY, &auth_id, &nonce]);
     let len_iv = kdf(cmd_key, &[K_HDR_LEN_IV, &auth_id, &nonce]);
     let len_aead = AeadCipher::aes128_gcm(&len_key).expect("header len key");
@@ -513,8 +513,8 @@ pub fn seal_request_header(cmd_key: &[u8; 16], header: &RequestHeader) -> Vec<u8
     out
 }
 
-/// Server view: given the 16 byte authID already read from the socket, open the
-/// rest of the sealed header.
+/// 服务端视角：给定已从套接字读到的 16 字节 authID，解开头部的
+/// 剩余封装。
 /// 官方 vmess AEAD 失败时会 drain 的文本（`server.go`：`errors.New("AEAD read failed").Base(errorReason)`，
 /// 内层是 Go GCM 的 `cipher: message authentication failed`）。
 pub const AEAD_READ_FAILED: &str = "cipher: message authentication failed";
@@ -611,7 +611,7 @@ fn parse_request_plaintext(buf: &[u8]) -> Option<RequestHeader> {
     })
 }
 
-/// Response header, sealed with `sha256` derived keys (`EncodeResponseHeader`).
+/// 响应头，用 `sha256` 派生的密钥封装（`EncodeResponseHeader`）。
 pub fn seal_response_header(
     body_key: &[u8; 16],
     body_iv: &[u8; 16],
@@ -673,7 +673,7 @@ fn open_response_header(
 }
 
 // ---------------------------------------------------------------------------
-// Body framing
+// body 分帧
 // ---------------------------------------------------------------------------
 
 struct ShakeMask {
@@ -696,7 +696,7 @@ impl ShakeMask {
     }
 }
 
-/// `GenerateChunkNonce`: big-endian counter spliced into the IV's first bytes.
+/// `GenerateChunkNonce`：把大端计数器拼进 IV 的前几个字节。
 struct ChunkNonce {
     iv: [u8; 16],
     count: u16,
@@ -750,13 +750,13 @@ fn sec_cipher(security: u8, key: &[u8; 16]) -> io::Result<Option<SecCipher>> {
     }
 }
 
-/// Chunk writer.
+/// 分块写入器。
 ///
-/// * security `none` + `ChunkStream` → `[masked len][payload]`, no padding
-///   (xray's `ChunkStreamWriter` ignores the padding generator in this mode).
-/// * security `none` without chunking → raw passthrough.
-/// * AEAD securities → `[len][payload+tag][clear padding]` where the padding
-///   length and the size mask are drawn from one SHAKE128 stream, pad first.
+/// * security 为 `none` 且 `ChunkStream` → `[掩码后的 len][payload]`，无填充
+///   （xray 的 `ChunkStreamWriter` 在该模式下忽略填充生成器）。
+/// * security 为 `none` 且不分块 → 原样透传。
+/// * AEAD 类 security → `[len][payload+tag][明文填充]`，填充长度
+///   与 size 掩码取自同一条 SHAKE128 流，先取填充。
 pub struct BodyWriter {
     chunk_stream: bool,
     plain: bool,
@@ -774,10 +774,10 @@ impl BodyWriter {
         Self::new_with_len(security, key, iv, key, iv, option)
     }
 
-    /// The response direction authenticates its chunk lengths with the
-    /// **request** body key/IV (official `DecodeResponseBody` /
-    /// `EncodeResponseBody` derive `KDF16(requestBodyKey, "auth_len")`), so the
-    /// length key must be passed in explicitly.
+    /// 响应方向用**请求**的 body key/IV 认证其分块长度（官方
+    /// `DecodeResponseBody` / `EncodeResponseBody` 会派生
+    /// `KDF16(requestBodyKey, "auth_len")`），因此长度密钥
+    /// 必须显式传入。
     pub fn new_with_len(
         security: u8,
         key: &[u8; 16],
@@ -837,7 +837,7 @@ impl BodyWriter {
             return stream.write_all(data).await;
         }
 
-        // Order matters: xray asks for the padding *before* the size mask.
+        // 顺序有讲究：xray 先取填充，再取 size 掩码。
         let pad = if self.padding {
             (self.mask_next() % 64) as usize
         } else {
@@ -869,7 +869,7 @@ impl BodyWriter {
     }
 }
 
-/// Reader counterpart of [`BodyWriter`].
+/// [`BodyWriter`] 的读取侧对应实现。
 pub struct BodyReader {
     chunk_stream: bool,
     plain: bool,
@@ -888,9 +888,9 @@ impl BodyReader {
         Self::new_with_len(security, key, iv, key, iv, option)
     }
 
-    /// See [`BodyWriter::new_with_len`]: the response reader uses the request
-    /// body key/IV for the authenticated length while decrypting the body with
-    /// the response keys.
+    /// 见 [`BodyWriter::new_with_len`]：响应读取方用请求的
+    /// body key/IV 处理认证长度，解密 body 则用
+    /// 响应密钥。
     pub fn new_with_len(
         security: u8,
         key: &[u8; 16],
@@ -918,7 +918,7 @@ impl BodyReader {
         self.mask.as_mut().map(|m| m.next16()).unwrap_or(0)
     }
 
-    /// Reads one chunk into `out`. Returns `Ok(false)` at the clean end marker.
+    /// 读取一块到 `out`。走到干净的结束标记时返回 `Ok(false)`。
     pub async fn read_chunk<S: AsyncRead + Unpin>(
         &mut self,
         stream: &mut S,
@@ -939,7 +939,7 @@ impl BodyReader {
         }
 
         let overhead = self.cipher.as_ref().map(|c| c.overhead).unwrap_or(0);
-        // pad is consumed from the SHAKE stream before the size mask
+        // 填充先于 size 掩码从 SHAKE 流中消费
         let pad = if self.padding {
             (self.mask_next() % 64) as usize
         } else {
@@ -992,8 +992,8 @@ impl BodyReader {
     }
 }
 
-/// Request option byte for a client session. `AuthenticatedLength` comes from
-/// the user's `experiments` string, mirroring official `TestsEnabled`.
+/// 客户端会话的请求 option 字节。`AuthenticatedLength` 来自
+/// 用户的 `experiments` 字符串，对应官方 `TestsEnabled`。
 pub fn body_option(security: u8, experiments: Option<&str>) -> u8 {
     let mut option = OPT_CHUNK_STREAM | OPT_CHUNK_MASKING;
     if security != SEC_NONE {
@@ -1008,7 +1008,7 @@ pub fn body_option(security: u8, experiments: Option<&str>) -> u8 {
     option
 }
 
-/// Client-side handshake: writes the request header and returns session keys.
+/// 客户端握手：写出请求头并返回会话密钥。
 pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     cmd_key: &[u8; 16],
@@ -1045,7 +1045,7 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     })
 }
 
-/// Reads and validates the sealed response header.
+/// 读取并校验封装后的响应头。
 pub async fn read_response_header<S: AsyncRead + Unpin>(
     stream: &mut S,
     keys: &SessionKeys,
@@ -1070,7 +1070,7 @@ pub async fn read_response_header<S: AsyncRead + Unpin>(
 }
 
 // ---------------------------------------------------------------------------
-// Tests
+// 测试
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1150,10 +1150,10 @@ mod tests {
         assert_ne!(opt & OPT_GLOBAL_PADDING, 0);
         let w = BodyWriter::new(SEC_AES128_GCM, &key, &iv, opt).expect("writer");
         assert!(w.auth_len && w.len_cipher.is_some());
-        // The AEAD length key must differ from the body key derivation.
+        // AEAD 长度密钥必须与 body 密钥的派生方式不同。
         let r = BodyReader::new(SEC_AES128_GCM, &key, &iv, opt).expect("reader");
         assert!(r.auth_len);
-        // Other experiments must not switch the length path on.
+        // 其它实验项不应把长度路径打开。
         let plain_opt = body_option(SEC_AES128_GCM, Some("NoTerminationSignal"));
         assert_eq!(plain_opt & OPT_AUTH_LEN, 0);
         assert!(
@@ -1161,9 +1161,9 @@ mod tests {
                 .unwrap()
                 .auth_len
         );
-        // The bit is still advertised with `none` (official sets it from the
-        // account), but both sides fall back to the plain length path because
-        // the AEAD length cipher is only wired for AEAD securities.
+        // security 为 `none` 时该位仍会被通告（官方由账号决定），
+        // 但两侧都会退回普通长度路径，因为
+        // AEAD 长度加密只对 AEAD 类 security 接通。
         let none_opt = body_option(SEC_NONE, Some("AuthenticatedLength"));
         assert_ne!(none_opt & OPT_AUTH_LEN, 0);
         assert!(
@@ -1192,7 +1192,7 @@ mod tests {
         let auth_id: [u8; 16] = sealed[..16].try_into().unwrap();
         assert!(decode_auth_id(&key, &auth_id).unwrap().0 > 0);
 
-        // Re-open synchronously through the same primitives the async path uses.
+        // 用异步路径相同的底层原语同步重开一次。
         let len_cipher = &sealed[16..34];
         let nonce: [u8; 8] = sealed[34..42].try_into().unwrap();
         let len_key = kdf16(&key, &[K_HDR_LEN_KEY, &auth_id, &nonce]);

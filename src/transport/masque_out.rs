@@ -671,7 +671,7 @@ async fn pump(
     let mut buf = vec![0u8; 4096];
     // 本机这一侧半关（读到 EOF）不能直接结束：要先把手里的数据推完，再给隧道发 FIN，
     // 之后继续只读隧道方向，直到对端也关。否则「客户端 shutdown(SHUT_WR)」永远不会
-    // 变成真实目标的 EOF（HTTP/1.0、部分 RPC 依赖它，见 KNOWN-DIFF #56）。
+    // 变成真实目标的 EOF（HTTP/1.0、部分 RPC 依赖它）。
     let mut eof = false;
     let mut sent_fin = false;
     let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3600);

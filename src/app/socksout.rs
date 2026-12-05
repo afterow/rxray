@@ -94,7 +94,7 @@ pub(crate) async fn dial_via_dialer_hop(
     Ok(tcp)
 }
 
-/// Minimal SOCKS5 client: greeting (with optional user/pass), CONNECT, reply.
+/// 极简 SOCKS5 客户端：打招呼（可选账号密码）、CONNECT、应答。
 pub(crate) async fn socks_out_handshake(
     tcp: &mut TcpStream,
     req: &socks::Request,
@@ -176,7 +176,7 @@ pub(crate) async fn socks_out_read_reply_addr(
             hdr[1]
         )));
     }
-    // Reply layout is VER REP RSV ATYP ADDR PORT: consume RSV before ATYP.
+    // 应答布局为 VER REP RSV ATYP ADDR PORT：先吃掉 RSV 再读 ATYP。
     let mut rsv_atyp = [0u8; 2];
     tcp.read_exact(&mut rsv_atyp).await?;
     let ip: IpAddr = match rsv_atyp[1] {

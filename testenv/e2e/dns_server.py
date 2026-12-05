@@ -29,7 +29,7 @@ while True:
     off = question_end(data, 12)
     qtype, qclass = struct.unpack(">HH", data[off:off + 4])
     question = data[12:off + 4]
-    # header: same id, response+RD+RA, 1 question, 1 answer if A
+    # 头部：同 id、response+RD+RA、1 个 question，是 A 查询就带 1 个 answer
     answers = 1 if qtype == 1 else 0
     hdr = data[:2] + struct.pack(">HHHHH", 0x8180, 1, answers, 0, 0)
     if answers:

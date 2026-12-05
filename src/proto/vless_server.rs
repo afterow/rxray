@@ -1,4 +1,4 @@
-//! VLESS server (inbound) — mirrors the wire format used by `src/vless.rs`.
+//! VLESS 服务端（入站）—— 线上格式与 `src/vless.rs` 一致。
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -66,7 +66,7 @@ pub async fn read_request<S: AsyncRead + Unpin>(
     if addon_len > 0 {
         let mut addon = vec![0u8; addon_len];
         stream.read_exact(&mut addon).await?;
-        // addons are a length-prefixed map: [len][key][len][value]
+        // addons 是带长度前缀的映射：[len][key][len][value]
         if let Some(flow_bytes) = parse_addon_flow(&addon) {
             flow = Some(flow_bytes);
         }
@@ -78,7 +78,7 @@ pub async fn read_request<S: AsyncRead + Unpin>(
         eprintln!("SDBG addon_len={addon_len} cmd={cmd:?}");
     }
     if cmd[0] == 3 {
-        // Command mux carries no port/address; the dispatcher is `v1.mux.cool`.
+        // 命令 mux 不带端口 / 地址；分发器为 `v1.mux.cool`。
         // 官方解析后 Port 保持 0（wire 上没有 port 字段），日志/access 都是 `v1.mux.cool:0`。
         let mut user = [0u8; 16];
         user.copy_from_slice(&head[1..17]);
@@ -145,21 +145,21 @@ pub async fn read_request<S: AsyncRead + Unpin>(
 }
 
 fn parse_addon_flow(addon: &[u8]) -> Option<String> {
-    // VLESS addons are protobuf: `Addons { string flow = 1; }`
+    // VLESS addons 是 protobuf：`Addons { string flow = 1; }`
     let mut off = 0usize;
     while off < addon.len() {
         let tag = addon[off];
         off += 1;
         match tag {
             0x0a => {
-                // field 1, wire type 2 (string)
+                // 字段 1，wire type 2（string）
                 if off >= addon.len() {
                     return None;
                 }
                 let mut len = addon[off] as usize;
                 off += 1;
                 if len & 0x80 != 0 {
-                    // multi-byte varint length (long flow names are not expected)
+                    // 多字节 varint 长度（不预期出现很长的 flow 名）
                     let mut shift = 7;
                     let mut val = len & 0x7f;
                     while off < addon.len() && addon[off] & 0x80 != 0 {
@@ -179,14 +179,14 @@ fn parse_addon_flow(addon: &[u8]) -> Option<String> {
                 return Some(String::from_utf8_lossy(&addon[off..off + len]).into_owned());
             }
             0x08 => {
-                // unknown varint field: skip
+                // 未知 varint 字段：跳过
                 while off < addon.len() && addon[off] & 0x80 != 0 {
                     off += 1;
                 }
                 off += 1;
             }
             other => {
-                // unknown field with wire type 2: skip length + payload
+                // 未知的 wire type 2 字段：跳过长度和载荷
                 let wt = other & 0x07;
                 if wt == 2 {
                     if off >= addon.len() {
@@ -304,9 +304,9 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     handle_request(stream, req, peer, local, udp, tcp, sid).await
 }
 
-/// A VLESS inbound with `settings.fallbacks`: a plain TLS client that speaks
-/// anything other than VLESS is relayed to the fallback whose `name`, `alpn`
-/// and `path` match, instead of being dropped.
+/// 带 `settings.fallbacks` 的 VLESS 入站：说不上 VLESS 的普通 TLS
+/// 客户端会被中继到 `name`、`alpn` 与 `path`
+/// 都匹配的 fallback，而不是被丢弃。
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_with_fallback<S>(
     mut stream: S,
@@ -353,7 +353,7 @@ where
                             "SDBG fallback none matched (name={sni:?} alpn={alpn:?} path={path:?})"
                         );
                     }
-                    // Official behaviour: no matching fallback closes the connection.
+                    // 官方行为：没有匹配的 fallback 就关闭连接。
                     return Ok(());
                 }
             };
@@ -368,8 +368,8 @@ where
     }
 }
 
-/// Picks the first fallback whose `name` (SNI), `alpn` and `path` constraints
-/// all hold; `None` inside a constraint means "no restriction".
+/// 选出第一个 `name`（SNI）、`alpn` 与 `path` 约束
+/// 都满足的 fallback；约束为 `None` 表示「不限」。
 /// 选中的 fallback 及官方会在 info 日志里打出的 `realPath`（只有 path 层有多项时才提取）。
 #[derive(Debug)]
 pub struct FallbackPick<'a> {
@@ -475,8 +475,8 @@ fn dedup<I: Iterator<Item = String>>(it: I) -> Vec<String> {
     out
 }
 
-/// Extracts the request path the way official VLESS does: look for `" /"` at
-/// offsets 4..=8 of the first payload chunk, then cut at `?` or space.
+/// 按官方 VLESS 的方式提取请求路径：在首个载荷块
+/// 偏移 4..=8 处找 `" /"`，再在 `?` 或空格处截断。
 pub fn http_path_of(first: &[u8]) -> Option<String> {
     if first.len() < 18 || first[4] == b'*' {
         return None;
@@ -520,7 +520,7 @@ fn proxy_v2_header(peer: Option<SocketAddr>, local: Option<SocketAddr>) -> Vec<u
                 out.extend_from_slice(&l.port().to_be_bytes());
             }
         },
-        // v2 + LOCAL + AF_UNSPEC + UNSPEC + 0 bytes, as official emits.
+        // v2 + LOCAL + AF_UNSPEC + UNSPEC + 0 字节，与官方产出一致。
         _ => out.extend_from_slice(&[0x20, 0x00, 0x00, 0x00]),
     }
     out
@@ -555,7 +555,7 @@ fn ip6_str(ip: IpAddr) -> String {
     }
 }
 
-/// Builds the PROXY header prepended to a fallback connection for `xver`.
+/// 为 `xver` 构造要前置到 fallback 连接上的 PROXY 头。
 pub fn fallback_prologue(
     xver: u8,
     peer: Option<SocketAddr>,
@@ -700,9 +700,9 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             &format!("proxy/vless/inbound: received request for {net}:{dest}"),
         );
     }
-    // `flow: xtls-rprx-vision` pads the first payload blocks (and prefixes the
-    // user UUID once); decode the uplink. Our downlink stays raw, which an
-    // official vision client passes straight through.
+    // `flow: xtls-rprx-vision` 会给首批载荷块加填充（并在开头
+    // 带上一次用户 UUID）；这里解上行。我们的下行保持裸流，官方
+    // vision 客户端会直接透传。
     // 内层字节计量（实时累加，覆盖 udp / mux / tcp 所有分支）。
     let metered = crate::stats::meter(stream, req.email.clone(), req.level);
     let mut stream = if req.flow.as_deref() == Some("xtls-rprx-vision") {
@@ -881,8 +881,8 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG dialing {addr}");
     }
-    // VLESS response header: version 0, no addons. Xray's client always reads this
-    // before accepting payload, so it must be sent right after a valid request.
+    // VLESS 响应头：版本 0、无 addons。xray 客户端在接收载荷前
+    // 一定会先读它，因此必须在请求合法后立即发送。
     stream.write_all(&[0u8, 0u8]).await?;
     stream.flush().await?;
 
@@ -945,7 +945,7 @@ mod tests {
 
     #[test]
     fn flow_addon_is_parsed() {
-        // protobuf: 0x0a (field1, string) + len 16 + "xtls-rprx-vision"
+        // protobuf：0x0a（field1，string）+ 长度 16 + "xtls-rprx-vision"
         let addon = [
             0x0au8, 16, b'x', b't', b'l', b's', b'-', b'r', b'p', b'r', b'x', b'-', b'v', b'i',
             b's', b'i', b'o', b'n',
@@ -1040,7 +1040,7 @@ mod tests {
             http_path_of(b"GET /b?q=1 HTTP/1.1\r\n\r\n").as_deref(),
             Some("/b")
         );
-        // h2c preface is not treated as a request line.
+        // h2c preface 不当作请求行处理。
         assert_eq!(http_path_of(b"PRI * HTTP/2.0\r\n\r\n"), None);
         assert_eq!(http_path_of(b"short"), None);
     }
@@ -1197,7 +1197,7 @@ mod tests {
             fb("10.0.0.3:3", Some("www.example.com"), None, None),
             fb("10.0.0.4:4", None, None, None),
         ];
-        // first rule matches h2 + /a, second matches /a for any ALPN.
+        // 第一条规则命中 h2 + /a，第二条对任意 ALPN 命中 /a。
         assert_eq!(
             select_fallback(&list, None, Some("H2"), Some("/a"))
                 .unwrap()
@@ -1216,7 +1216,7 @@ mod tests {
                 .dest,
             "10.0.0.3:3"
         );
-        // catch-all last entry
+        // 末条为兜底项
         assert_eq!(
             select_fallback(&list, None, None, None).unwrap().dest,
             "10.0.0.4:4"

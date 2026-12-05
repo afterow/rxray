@@ -5536,7 +5536,7 @@ common/geodata: unsupported address family"
         }
         // 批次 339：`expectedIPs`/`unexpectedIPs`/`expectIPs` 里的每条规则都过
         // `geodata.ParseIPRules`；`*` 先被摘掉（`actPrior`/`actUnprior`），其余必须是
-        // IP 或 CIDR（`geoip:`/`ext:` 形式 rxray 不校验，见 KNOWN-DIFF）。
+        // IP 或 CIDR（`geoip:`/`ext:` 形式 rxray 不校验）。
         let expected_empty = fields
             .iter()
             .find(|f| f.key.eq_ignore_ascii_case("expectedIPs"))

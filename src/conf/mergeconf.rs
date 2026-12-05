@@ -11,7 +11,7 @@
 //! - `outbounds[]`：按 `tag` 命中则原位替换，否则**前插**（文件名小写含 `tail` 时改 append）；
 //! - 其余键官方 `conf.Config` 没有对应字段，解码期直接丢弃。
 //!
-//! `-dump` 的输出去掉了官方反射序列化补出来的零值字段（见 KNOWN-DIFF），但顶层
+//! `-dump` 的输出去掉了官方反射序列化补出来的零值字段，但顶层
 //! section 集合、数组顺序、键序（字母序）与官方一致。
 
 use serde_json::{Map, Value};
@@ -297,7 +297,7 @@ fn normalize_log(v: &Value) -> Value {
 }
 
 /// 官方 `reflect.MarshalToJson` 的输出形态：4 空格缩进、map 键按字母序、末尾换行、
-/// 不转义 HTML。零值字段的补全不在本批范围内（见 KNOWN-DIFF）。
+/// 不转义 HTML。零值字段的补全不在本批范围内。
 pub fn dump_text(v: &Value) -> String {
     // 先按官方反射序列化规则补全零值字段 / 丢未知键，再做键序与 log 规范化。
     let normalized = crate::dumpnorm::normalize(v);
