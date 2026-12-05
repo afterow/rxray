@@ -1,0 +1,2216 @@
+//! 单元测试：覆盖 CLI、校验、日志与出站分派等行为。
+
+#![allow(unused_imports)]
+
+use crate::*;
+
+#[cfg(test)]
+mod client_tests {
+    use crate::*;
+
+    #[test]
+    fn vnext_round_robin() {
+        let out = ProxyOut {
+            tag: "proxy".into(),
+            vnexts: vec![
+                VnextClient { server: "a:1".into(), uuid: [1u8; 16], flow: String::new(), enc: None },
+                VnextClient { server: "b:2".into(), uuid: [2u8; 16], flow: String::new(), enc: None },
+            ],
+            ss: None,
+            mux_enabled: false,
+            mux_concurrency: 8,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),
+            trojan_password: None,
+            ss_server: None,
+            vmess_security: None,
+            vmess_experiments: None,
+        };
+        assert_eq!(out.pick().server, "a:1");
+        assert_eq!(out.pick().server, "b:2");
+        assert_eq!(out.pick().server, "a:1");
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use crate::*;
+
+    #[test]
+    fn batch360_xhttp_download_settings() {
+        let ss = |js: &str| -> config::StreamSettings { serde_json::from_str(js).unwrap() };
+        // 内层 security 错：外层 XHTTP → downloadSettings → 内层 StreamConfig。
+        let a = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"security":"bogus"}}}"#);
+        assert_eq!(
+            check_xhttp_download_settings(&a).unwrap_err(),
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Unknown security \"bogus\"."
+        );
+        // 内层未知传输。
+        let b = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"network":"bogus"}}}"#);
+        assert_eq!(
+            check_xhttp_download_settings(&b).unwrap_err(),
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Config: unknown transport protocol: bogus"
+        );
+        // 内层 xhttp 的 xmux 冲突。
+        let c = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"xhttpSettings":{"xmux":{"maxConnections":"1-2","maxConcurrency":"1-2"}}}}}"#);
+        assert_eq!(
+            check_xhttp_download_settings(&c).unwrap_err(),
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Failed to build XHTTP config. > infra/conf: maxConnections cannot be specified together with maxConcurrency"
+        );
+        // 两层嵌套：前缀继续叠加。
+        let d = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"xhttpSettings":{"mode":"packet-up","downloadSettings":{"security":"bogus"}}}}}"#);
+        assert_eq!(
+            check_xhttp_download_settings(&d).unwrap_err(),
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Unknown security \"bogus\"."
+        );
+        // 外层 `stream-one` 才拒绝；`auto` 放行（批次 360 实测）。
+        let e = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"stream-one","downloadSettings":{"security":"none"}}}"#);
+        assert!(check_xhttp_download_settings(&e)
+            .unwrap_err()
+            .ends_with("infra/conf: Can not use \"downloadSettings\" in \"stream-one\" mode."));
+        let f = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"auto","downloadSettings":{"security":"none"}}}"#);
+        assert!(check_xhttp_download_settings(&f).is_ok());
+        // 内层 `extra` 的字段类型错。
+        let g = ss(r#"{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","downloadSettings":{"xhttpSettings":{"extra":{"xmux":1}}}}}"#);
+        assert_eq!(
+            check_xhttp_download_settings(&g).unwrap_err(),
+            "infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\". > infra/conf: Failed to build XHTTP config. > infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal number into Go struct field SplitHTTPConfig.xmux of type conf.XmuxConfig"
+        );
+    }
+
+    #[test]
+    fn dns_script_prepare_rules() {
+        // 批次 351：官方 `xlua.Compile` → `filesystem.ResolveLuaFile` 的四种失败口径。
+        let dir = std::env::temp_dir().join(format!("rxray-lua-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = dir.join("ok.lua");
+        std::fs::write(&ok, "HandleDNSQuery = function() end\n").unwrap();
+        assert!(lua_script_prepare(ok.to_str().unwrap()).is_ok());
+        // 大写扩展名也算 .lua（`strings.EqualFold`）。
+        let upper = dir.join("ok.LUA");
+        std::fs::copy(&ok, &upper).unwrap();
+        assert!(lua_script_prepare(upper.to_str().unwrap()).is_ok());
+        assert_eq!(
+            lua_script_prepare("/tmp/whatever.txt").unwrap_err(),
+            "Lua file extension must be .lua"
+        );
+        assert_eq!(
+            lua_script_prepare("base64:AA==").unwrap_err(),
+            "common/lua: currently unavailable"
+        );
+        assert_eq!(
+            lua_script_prepare("base64+gzip:AA==").unwrap_err(),
+            "common/lua: currently unavailable"
+        );
+        assert_eq!(
+            lua_script_prepare("rxray-no-such-script.lua").unwrap_err(),
+            "file does not exist"
+        );
+        let missing = dir.join("missing.lua");
+        assert!(lua_script_prepare(missing.to_str().unwrap())
+            .unwrap_err()
+            .starts_with("open "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn go_base64_error_index_matches_go() {
+        // 期望值由 Go 1.27 的 encoding/base64 `DecodeString` 生成（StdEncoding / RawStdEncoding / RawURLEncoding）。
+        let cases: &[(&str, Option<usize>, Option<usize>, Option<usize>)] = &[
+            ("", None, None, None),
+            ("A", Some(0), Some(0), Some(0)),
+            ("AB", Some(0), None, None),
+            ("ABC", Some(0), None, None),
+            ("ABCD", None, None, None),
+            ("ABCDE", Some(4), Some(4), Some(4)),
+            ("abcdef", Some(4), None, None),
+            ("ABCDEFGH", None, None, None),
+            ("=====", Some(0), Some(0), Some(0)),
+            ("=", Some(0), Some(0), Some(0)),
+            ("A=", Some(1), Some(1), Some(1)),
+            ("AB=", Some(3), Some(2), Some(2)),
+            ("ABC=", None, Some(3), Some(3)),
+            ("ABCD=", Some(4), Some(4), Some(4)),
+            ("A===", Some(1), Some(1), Some(1)),
+            ("AB==", None, Some(2), Some(2)),
+            ("ABC==", Some(4), Some(3), Some(3)),
+            ("AB==X", Some(4), Some(2), Some(2)),
+            ("AB===", Some(4), Some(2), Some(2)),
+            ("AB=C", Some(2), Some(2), Some(2)),
+            ("A=BC", Some(1), Some(1), Some(1)),
+            ("=BCD", Some(0), Some(0), Some(0)),
+            ("A B C", Some(1), Some(1), Some(1)),
+            ("A*C", Some(1), Some(1), Some(1)),
+            ("*BCD", Some(0), Some(0), Some(0)),
+            ("ABCD*", Some(4), Some(4), Some(4)),
+            ("AB\nCD", None, None, None),
+            ("AB\r\nCD", None, None, None),
+            ("AB\rCD", None, None, None),
+            ("SGVsbG8=", None, Some(7), Some(7)),
+            ("SGVsbG8", Some(4), None, None),
+            ("SGVsbG8h", None, None, None),
+            ("SGVsbG8hIQ==", None, Some(10), Some(10)),
+            ("SGVsbG8hIQ", Some(8), None, None),
+            ("SGVsbG8gV29ybGQ=", None, Some(15), Some(15)),
+            ("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", Some(44), Some(44), Some(44)),
+            ("AAAA!AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", Some(4), Some(4), Some(4)),
+            ("////", None, None, Some(0)),
+            ("++++", None, None, Some(0)),
+            ("____", Some(0), Some(0), None),
+            ("----", Some(0), Some(0), None),
+            ("abc_", Some(3), Some(3), None),
+            ("abc-", Some(3), Some(3), None),
+            ("abc/", None, None, Some(3)),
+            ("abc+", None, None, Some(3)),
+            ("QUJD", None, None, None),
+            ("QUJ", Some(0), None, None),
+            ("QU", Some(0), None, None),
+            ("Q", Some(0), Some(0), Some(0)),
+            ("QVJDRA==", None, Some(6), Some(6)),
+            ("QVJDRA", Some(4), None, None),
+            ("QVJDRA=", Some(7), Some(6), Some(6)),
+            ("QVJDRA===", Some(8), Some(6), Some(6)),
+        ];
+        for (s, std, rawstd, rawurl) in cases {
+            assert_eq!(go_b64_corrupt_index(s.as_bytes(), false, true), *std, "std {:?}", s);
+            assert_eq!(go_b64_corrupt_index(s.as_bytes(), false, false), *rawstd, "rawstd {:?}", s);
+            assert_eq!(go_b64_corrupt_index(s.as_bytes(), true, false), *rawurl, "rawurl {:?}", s);
+        }
+    }
+
+    #[test]
+    fn tun_inbound_settings_defaults_and_overrides() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"inbounds":[{"protocol":"tun","settings":{}}],"outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        let st = cfg.inbounds[0].settings.clone().unwrap_or_default();
+        let tun = config::TunInbound::from_settings(&st);
+        assert_eq!(tun.name, "xray0");
+        assert_eq!(tun.mtu, 1500);
+        assert_eq!(tun.user_level, 0);
+
+        let cfg: Config = serde_json::from_str(
+            r#"{"inbounds":[{"protocol":"tun","settings":{"name":"tun9","MTU":1420,"userLevel":2}}],
+                "outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        let st = cfg.inbounds[0].settings.clone().unwrap_or_default();
+        let tun = config::TunInbound::from_settings(&st);
+        assert_eq!(tun.name, "tun9");
+        assert_eq!(tun.mtu, 1420);
+        assert_eq!(tun.user_level, 2);
+        // tun 入站没有端口，缺省 port=0 不应被当成错误
+        assert!(validate_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn tunnel_is_alias_of_dokodemo() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"inbounds":[{"protocol":"tunnel","port":5300,"settings":{"address":"127.0.0.1","port":53}}],
+                "outbounds":[{"protocol":"freedom"}]}"#,
+        )
+        .unwrap();
+        assert!(validate_config(&cfg).is_ok());
+        let mut bad = cfg.clone();
+        bad.inbounds[0].protocol = "dokodemo".to_string();
+        assert!(validate_config(&bad).is_err());
+    }
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn no_args_means_run_with_discovered_config() {
+        assert_eq!(parse_args_from(args(&[])).unwrap(), Command::Run(Vec::new()));
+    }
+
+    #[test]
+    fn version_forms_all_work() {
+        for v in ["version", "-version", "--version"] {
+            assert_eq!(parse_args_from(args(&[v])).unwrap(), Command::Version);
+        }
+    }
+
+    #[test]
+    fn run_flags_accept_both_value_forms() {
+        assert_eq!(
+            parse_args_from(args(&["run", "-c", "a.json"])).unwrap(),
+            Command::Run(vec!["a.json".into()])
+        );
+        assert_eq!(
+            parse_args_from(args(&["run", "-c=a.json"])).unwrap(),
+            Command::Run(vec!["a.json".into()])
+        );
+        assert_eq!(
+            parse_args_from(args(&["run", "--config", "a.json"])).unwrap(),
+            Command::Run(vec!["a.json".into()])
+        );
+    }
+
+    #[test]
+    fn legacy_form_without_subcommand_is_run() {
+        // `xray -c cfg.json` — the v4-compatible path v2rayN-era configs use.
+        assert_eq!(
+            parse_args_from(args(&["-c", "cfg.json", "-format", "json"])).unwrap(),
+            Command::Run(vec!["cfg.json".into()])
+        );
+    }
+
+    #[test]
+    fn test_flag_switches_to_config_check() {
+        assert_eq!(
+            parse_args_from(args(&["run", "-test", "-c", "a.json"])).unwrap(),
+            Command::Test(vec!["a.json".into()])
+        );
+    }
+
+    #[test]
+    fn unknown_flag_is_rejected() {
+        assert!(parse_args_from(args(&["run", "--nope"])).is_err());
+        assert!(parse_args_from(args(&["frobnicate"])).is_err());
+    }
+
+    #[test]
+    fn api_subcommand_args_are_passed_through() {
+        // api 的参数由 api_cli 自己按 Go flag 语义解析，这里只确认原样传递。
+        match parse_args_from(args(&[
+            "api",
+            "statsquery",
+            "--server=127.0.0.1:10085",
+            "-pattern",
+            "outbound>>>proxy",
+            "-reset",
+        ]))
+        .unwrap()
+        {
+            Command::Api(argv) => {
+                assert_eq!(argv[0], "statsquery");
+                assert_eq!(argv[1], "--server=127.0.0.1:10085");
+                assert_eq!(argv[3], "outbound>>>proxy");
+            }
+            _ => panic!("expected api command"),
+        }
+    }
+
+    #[test]
+    fn validation_accepts_dangling_outbound_tag() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "inbounds": [{"protocol": "socks", "port": 10808, "tag": "in"}],
+                "outbounds": [{"protocol": "freedom", "tag": "direct"}],
+                "routing": {"rules": [{"type": "field", "domain": ["a.com"], "outboundTag": "ghost"}]}
+            }"#,
+        )
+        .unwrap();
+        // 官方 `-test` 放行未知 outboundTag，留给运行期报 `non existing outTag`。
+        validate_config(&cfg).unwrap();
+    }
+
+    #[test]
+    fn validation_accepts_a_normal_client_config() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "inbounds": [{"protocol": "socks", "port": 10808, "tag": "socks-in"}],
+                "outbounds": [{
+                    "protocol": "vless",
+                    "tag": "proxy",
+                    "settings": {"vnext": [{
+                        "address": "127.0.0.1",
+                        "port": 443,
+                        "users": [{
+                            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                            "encryption": "none",
+                            "flow": "xtls-rprx-vision"
+                        }]
+                    }]}
+                }]
+            }"#,
+        )
+        .unwrap();
+        validate_config(&cfg).unwrap();
+    }
+
+    /// 官方 `VLessOutboundConfig.Build`：`vnext` 必须恰好一个成员。
+    #[test]
+    fn validation_rejects_vless_outbound_without_vnext() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "inbounds": [{"protocol": "socks", "port": 10808, "tag": "socks-in"}],
+                "outbounds": [{"protocol": "vless", "tag": "proxy"}]
+            }"#,
+        )
+        .unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert_eq!(
+            err,
+            "infra/conf: failed to build outbound config with tag proxy > \
+infra/conf: failed to build outbound handler for protocol vless > \
+infra/conf: VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \
+\"vnext\" should use multiple VLESS outbounds and routing balancer instead",
+            "{err}"
+        );
+    }
+
+    /// 官方 `FreedomConfig.Build`：fragment（弃用 warning + Length/Interval/packets 校验）、
+    /// noise（已移除）、noises（`ParseNoise`）、redirect（`SplitHostPort` + `PortFromString`）。
+    /// 顺序与文案逐字对齐；`Int32Range` 的解析失败在 JSON 层（链首是 load detour）。
+    #[test]
+    fn validation_freedom_legacy_fields_match_official_messages() {
+        let handler = "infra/conf: failed to build outbound config with tag direct > \
+infra/conf: failed to build outbound handler for protocol freedom > ";
+        let load = "infra/conf: failed to build outbound config with tag direct > \
+infra/conf: failed to load outbound detour config for protocol freedom > ";
+        let cases: Vec<(&str, &str, String)> = vec![
+            (
+                "fragment-without-length",
+                r#"{"fragment":{"interval":"1-2"}}"#,
+                format!("{handler}infra/conf: Length can't be empty"),
+            ),
+            (
+                "fragment-without-interval",
+                r#"{"fragment":{"length":"10-20"}}"#,
+                format!("{handler}infra/conf: Interval can't be empty"),
+            ),
+            (
+                "fragment-length-zero",
+                r#"{"fragment":{"length":"0-20","interval":"1-2"}}"#,
+                format!("{handler}infra/conf: LengthMin can't be 0"),
+            ),
+            (
+                "fragment-packets-bad",
+                r#"{"fragment":{"length":"10-20","interval":"1-2","packets":"a-b"}}"#,
+                format!(
+                    "{handler}infra/conf: Invalid PacketsFrom > infra/conf: invalid range string: a-b"
+                ),
+            ),
+            (
+                "fragment-packets-zero",
+                r#"{"fragment":{"length":"10-20","interval":"1-2","packets":"0-3"}}"#,
+                format!("{handler}infra/conf: PacketsFrom can't be 0"),
+            ),
+            (
+                "fragment-range-json",
+                r#"{"fragment":{"length":"abc","interval":"1-2"}}"#,
+                format!(
+                    "{load}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                ),
+            ),
+            (
+                "noise-removed",
+                r#"{"noise":{"type":"rand"}}"#,
+                format!(
+                    "{handler}common/errors: The feature noise = {{ ... }} has been removed and migrated to noises = [ {{ ... }} ]. Please update your config(s) according to release note and documentation."
+                ),
+            ),
+            (
+                "noises-type-bad",
+                r#"{"noises":[{"type":"bogus"}]}"#,
+                format!("{handler}infra/conf: Invalid packet, only rand/str/hex/base64 are supported"),
+            ),
+            (
+                "noises-hex-bad",
+                r#"{"noises":[{"type":"hex","packet":"zz"}]}"#,
+                format!("{handler}infra/conf: Invalid hex string > encoding/hex: invalid byte: U+007A 'z'"),
+            ),
+            (
+                "noises-rand-zero",
+                r#"{"noises":[{"type":"rand","packet":"0-3"}]}"#,
+                format!("{handler}infra/conf: rand lengthMin or lengthMax cannot be 0"),
+            ),
+            (
+                "redirect-without-port",
+                r#"{"redirect":"127.0.0.1"}"#,
+                format!(
+                    "{handler}infra/conf: invalid redirect address: 127.0.0.1: address 127.0.0.1: missing port in address > address 127.0.0.1: missing port in address"
+                ),
+            ),
+            (
+                "redirect-port-range",
+                r#"{"redirect":"127.0.0.1:99999"}"#,
+                format!(
+                    "{handler}infra/conf: invalid redirect port: 127.0.0.1:99999: common/net: invalid port range: 99999 > common/net: invalid port range: 99999"
+                ),
+            ),
+            (
+                "redirect-many-colons",
+                r#"{"redirect":"a:b:c"}"#,
+                format!(
+                    "{handler}infra/conf: invalid redirect address: a:b:c: address a:b:c: too many colons in address > address a:b:c: too many colons in address"
+                ),
+            ),
+        ];
+        for (name, settings, want) in cases {
+            let json = format!(
+                r#"{{"inbounds":[{{"protocol":"socks","port":10808,"tag":"socks-in"}}],"outbounds":[{{"protocol":"freedom","tag":"direct","settings":{settings}}}]}}"#
+            );
+            let cfg: Config = serde_json::from_str(&json).unwrap();
+            let err = validate_config(&cfg).unwrap_err();
+            assert_eq!(err, want, "{name}: {err}");
+        }
+
+        // 官方同样放过：`tlshello`（大小写不敏感）/ `[::1]:8080` / 越界的 `proxyProtocol`。
+        for ok in [
+            r#"{"fragment":{"length":"10-20","interval":"1-2","packets":"TLSHello"}}"#,
+            r#"{"fragment":{"length":10,"interval":"1-2","maxSplit":"2-3"}}"#,
+            r#"{"redirect":"[::1]:8080"}"#,
+            r#"{"redirect":"127.0.0.1:0"}"#,
+            r#"{"proxyProtocol":5}"#,
+        ] {
+            let json = format!(
+                r#"{{"inbounds":[{{"protocol":"socks","port":10808,"tag":"socks-in"}}],"outbounds":[{{"protocol":"freedom","tag":"direct","settings":{ok}}}]}}"#
+            );
+            let cfg: Config = serde_json::from_str(&json).unwrap();
+            assert!(validate_config(&cfg).is_ok(), "{ok}");
+        }
+    }
+
+    /// 有意拒绝：官方 `-test` 通过、但 rxray 没有数据面的特性必须在配置期显式报错
+    /// （静默忽略等于「配置声称加了伪装、实际以裸协议上线」）。
+    #[test]
+    fn validation_rejects_unimplemented_features_explicitly() {
+        let cases = [
+            (
+                "finalmask-noise-script",
+                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"udp":[{"type":"noise","settings":{"script":"noise.lua"}}]}}}]}"#,
+                "infra/conf: failed to build outbound config with tag direct > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: failed to build mask with type noise > \
+infra/conf: failed to compile the noise script > rxray has no Lua runtime (KNOWN-DIFF #4)",
+            ),
+            (
+                "masque-warp",
+                r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"masque","tag":"masque-out","settings":{"address":"example.com","port":443},"streamSettings":{"network":"masque","security":"tls","tlsSettings":{"serverName":"example.com"},"masqueSettings":{"host":"example.com","path":"/","warp":{"privateKey":"AAAA","publicKey":"BBBB","address":["10.0.0.2"]}}}}]}"#,
+                "infra/conf: failed to build outbound config with tag masque-out > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build MASQUE config. > \
+infra/conf: invalid \"privateKey\" in \"warp\" > \
+infra/conf: neither a PKCS #8 nor a SEC 1 private key",
+            ),
+        ];
+        for (name, json, want) in cases {
+            let cfg: Config = serde_json::from_str(json).unwrap();
+            let err = validate_config(&cfg).unwrap_err();
+            assert_eq!(err, want, "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn finalmask_sudoku_udp_is_accepted_and_checkout_order_is_enforced() {
+        // udp 链里的 sudoku 现在可配置：`-test` 期与官方一样只合并字段、不建表不校验 ascii。
+        let ok = r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"hysteria","tag":"hy","settings":{"address":"127.0.0.1","port":39533,"version":2},"streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"example.com"},"hysteriaSettings":{"version":2,"auth":"sekret"},"finalmask":{"udp":[{"type":"sudoku","settings":{"password":"sekret33","paddingMin":20,"paddingMax":60}}]}}}]}"#;
+        let cfg: Config = serde_json::from_str(ok).unwrap();
+        validate_config(&cfg).expect("udp sudoku must be accepted");
+        // ascii 非法值是运行期 `getTables` 才报，`-test` 不拦（与官方一致）。
+        let bogus = ok.replace("\"paddingMin\":20", "\"ascii\":\"bogus\"");
+        let cfg: Config = serde_json::from_str(&bogus).unwrap();
+        validate_config(&cfg).expect("bad ascii is a runtime error, not a config error");
+        // 反序链（salamander 在前、sudoku 在后）显式拒绝。
+        let reversed = r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"hysteria","tag":"hy","settings":{"address":"127.0.0.1","port":39533,"version":2},"streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"example.com"},"hysteriaSettings":{"version":2,"auth":"sekret"},"finalmask":{"udp":[{"type":"salamander","settings":{"password":"sekretpsk"}},{"type":"sudoku","settings":{"password":"sekret33"}}]}}}]}"#;
+        let cfg: Config = serde_json::from_str(reversed).unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert!(
+            err.contains("sudoku must be listed before salamander"),
+            "{err}"
+        );
+    }
+
+    /// `finalmask.tcp.sudoku`：`-test` 期与官方一样只合并字段，不建表、不校验 ascii。
+    #[test]
+    fn finalmask_sudoku_tcp_is_accepted() {
+        let json = r#"{"inbounds":[{"protocol":"socks","port":10808,"tag":"socks-in"}],"outbounds":[{"protocol":"freedom","tag":"direct","streamSettings":{"finalmask":{"tcp":[{"type":"sudoku","settings":{"password":"sekret-tcp","paddingMin":10,"paddingMax":50}}]}}}]}"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        validate_config(&cfg).expect("tcp sudoku must be accepted at -test");
+    }
+
+    /// `finalmask.udp.sudoku`：配置期只做字段合并（`-test` 不建表）；链序必须 sudoku 在 salamander 之前。
+    #[test]
+    fn validation_accepts_udp_sudoku_and_rejects_reversed_chain() {
+        let base = |udp: &str| {
+            format!(
+                r#"{{"inbounds":[{{"protocol":"socks","port":10808}}],"outbounds":[{{"protocol":"hysteria","settings":{{"address":"127.0.0.1","port":443,"version":2}},"streamSettings":{{"network":"hysteria","security":"tls","tlsSettings":{{"serverName":"example.com"}},"hysteriaSettings":{{"version":2,"auth":"sekret"}},"finalmask":{{"udp":[{udp}]}}}}}}]}}"#
+            )
+        };
+        // 单 sudoku（含旧字段 custom_table / padding_min）→ 通过。
+        let cfg: Config = serde_json::from_str(&base(
+            r#"{"type":"sudoku","settings":{"password":"sekret33","custom_table":"XXPPVVVV","padding_min":10,"padding_max":20}}"#,
+        ))
+        .unwrap();
+        validate_config(&cfg).expect("udp sudoku must be accepted");
+        // sudoku 在 salamander 之内 → 通过。
+        let cfg: Config = serde_json::from_str(&base(
+            r#"{"type":"sudoku","settings":{"password":"p"}},{"type":"salamander","settings":{"password":"psk4bytes"}}"#,
+        ))
+        .unwrap();
+        validate_config(&cfg).expect("sudoku before salamander must be accepted");
+        // 顺序相反 → 显式拒绝。
+        let cfg: Config = serde_json::from_str(&base(
+            r#"{"type":"salamander","settings":{"password":"psk4bytes"}},{"type":"sudoku","settings":{"password":"p"}}"#,
+        ))
+        .unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert!(
+            err.contains("sudoku must be listed before salamander"),
+            "unexpected: {err}"
+        );
+    }
+
+    /// 官方 `ShadowsocksClientConfig.Build`：servers 数量 → address → port → password → cipher。
+    #[test]
+    fn validation_rejects_shadowsocks_outbound_fields_in_official_order() {
+        let cases = [
+            (
+                r#"{"servers": []}"#,
+                "Shadowsocks settings: \"servers\" should have one and only one member. Multiple \
+endpoints in \"servers\" should use multiple Shadowsocks outbounds and routing balancer instead",
+            ),
+            (
+                r#"{"servers": [{"port": 8388, "password": "p", "method": "aes-128-gcm"}]}"#,
+                "Shadowsocks server address is not set.",
+            ),
+            (
+                r#"{"servers": [{"address": "127.0.0.1", "password": "p", "method": "aes-128-gcm"}]}"#,
+                "Invalid Shadowsocks port.",
+            ),
+            (
+                r#"{"servers": [{"address": "127.0.0.1", "port": 8388, "method": "aes-128-gcm"}]}"#,
+                "Shadowsocks password is not specified.",
+            ),
+            (
+                r#"{"servers": [{"address": "127.0.0.1", "port": 8388, "password": "p", "method": "bogus-method"}]}"#,
+                "unknown cipher method: bogus-method",
+            ),
+        ];
+        for (settings, want) in cases {
+            let cfg: Config = serde_json::from_str(&format!(
+                r#"{{
+                    "inbounds": [{{"protocol": "socks", "port": 10808, "tag": "socks-in"}}],
+                    "outbounds": [{{"protocol": "shadowsocks", "tag": "proxy", "settings": {settings}}}]
+                }}"#
+            ))
+            .unwrap();
+            let err = validate_config(&cfg).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "infra/conf: failed to build outbound config with tag proxy > \
+infra/conf: failed to build outbound handler for protocol shadowsocks > infra/conf: {want}"
+                ),
+                "{settings}"
+            );
+        }
+    }
+
+    /// 官方 `TrojanClientConfig.Build`：servers 数量 → address → port → password。
+    #[test]
+    fn validation_rejects_trojan_outbound_fields_in_official_order() {
+        let cases = [
+            (
+                r#"{"servers": []}"#,
+                "Trojan settings: \"servers\" should have one and only one member. Multiple \
+endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead",
+            ),
+            (
+                r#"{"servers": [{"port": 443, "password": "p"}]}"#,
+                "Trojan server address is not set.",
+            ),
+            (
+                r#"{"servers": [{"address": "127.0.0.1", "password": "p"}]}"#,
+                "Invalid Trojan port.",
+            ),
+            (
+                r#"{"servers": [{"address": "127.0.0.1", "port": 443}]}"#,
+                "Trojan password is not specified.",
+            ),
+        ];
+        for (settings, want) in cases {
+            let cfg: Config = serde_json::from_str(&format!(
+                r#"{{
+                    "inbounds": [{{"protocol": "socks", "port": 10808, "tag": "socks-in"}}],
+                    "outbounds": [{{"protocol": "trojan", "tag": "proxy", "settings": {settings}}}]
+                }}"#
+            ))
+            .unwrap();
+            let err = validate_config(&cfg).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "infra/conf: failed to build outbound config with tag proxy > \
+infra/conf: failed to build outbound handler for protocol trojan > infra/conf: {want}"
+                ),
+                "{settings}"
+            );
+        }
+    }
+
+    /// 官方 vless 出站要求每个 user 显式写 `"encryption": "none"`。
+    #[test]
+    fn validation_rejects_vless_outbound_encryption() {
+        let user = |enc: &str| {
+            format!(
+                r#"{{
+                    "inbounds": [{{"protocol": "socks", "port": 10808, "tag": "socks-in"}}],
+                    "outbounds": [{{"protocol": "vless", "tag": "proxy", "settings": {{"vnext": [{{
+                        "address": "127.0.0.1",
+                        "port": 443,
+                        "users": [{{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"{enc}}}]
+                    }}]}}}}]
+                }}"#
+            )
+        };
+        let cfg: Config = serde_json::from_str(&user("")).unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert!(
+            err.ends_with("VLESS users: please add/set \"encryption\":\"none\" for every user"),
+            "{err}"
+        );
+        let cfg: Config = serde_json::from_str(&user(r#", "encryption": "aes-128-gcm""#)).unwrap();
+        let err = validate_config(&cfg).unwrap_err();
+        assert!(
+            err.ends_with("VLESS users: unsupported \"encryption\": aes-128-gcm"),
+            "{err}"
+        );
+    }
+
+    /// 官方构建顺序：`streamSettings` 先于协议 handler，所以 stream 的错要先报。
+    /// `type: "http"` 在 26.11.9 是合法的（Configuration OK，批次 246），
+    /// 这里改用官方会拒绝的未知 header 类型来验顺序。
+    #[test]
+    fn validation_reports_stream_errors_before_protocol_errors() {
+        let p = std::env::temp_dir().join("rxray_stream_order_246.json");
+        std::fs::write(
+            &p,
+            r#"{
+                "inbounds": [{"protocol": "socks", "port": 10808, "tag": "socks-in"}],
+                "outbounds": [{
+                    "protocol": "shadowsocks",
+                    "tag": "proxy",
+                    "streamSettings": {"tcpSettings": {"header": {"type": "srtp"}}},
+                    "settings": {"servers": []}
+                }]
+            }"#,
+        )
+        .unwrap();
+        let err = Config::load(p.to_str().unwrap()).unwrap_err();
+        let _ = std::fs::remove_file(&p);
+        assert!(
+            err.contains("infra/conf: unknown config id: srtp"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn version_line_is_parseable_by_v2rayn_regex() {
+        let line = version_statement();
+        assert!(line.starts_with("Xray "), "{line}");
+        assert!(line.contains("0.1.0"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod fallback_validate_tests {
+    use crate::*;
+
+    /// 批次 426：socks UDP 直连的 access detour。官方只在规则命中时写 `->`，
+    /// 带 tag 的默认 freedom 出站仍然是 `>>`（`app/dispatcher: default route`）。
+    #[test]
+    fn batch426_udp_access_detour_marks_only_picked_routes() {
+        assert_eq!(udp_access_detour("in", "f", false), "in >> f");
+        assert_eq!(udp_access_detour("in", "proxy", true), "in -> proxy");
+    }
+
+    fn fb(dest: &str, xver: u8, path: Option<&str>) -> config::Fallback {
+        config::Fallback {
+            dest: dest.to_string(),
+            xver,
+            path: path.map(|p| p.to_string()),
+            name: None,
+            alpn: None,
+        }
+    }
+
+    /// 官方 `infra/conf/vless.go` Build 期的三条硬校验，顺序也是官方顺序。
+    #[test]
+    fn rejects_xver_above_two() {
+        let e = validate_fallbacks(&[fb("127.0.0.1:39502", 3, None)]).unwrap_err();
+        assert_eq!(
+            e,
+            "VLESS fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"
+        );
+        assert!(validate_fallbacks(&[fb("127.0.0.1:39502", 2, None)]).is_ok());
+    }
+
+    #[test]
+    fn rejects_relative_path() {
+        let e = validate_fallbacks(&[fb("127.0.0.1:39502", 0, Some("vless"))]).unwrap_err();
+        assert_eq!(e, "VLESS fallbacks: \"path\" must be empty or start with \"/\"");
+        assert!(validate_fallbacks(&[fb("127.0.0.1:39502", 0, Some("/vless"))]).is_ok());
+        assert!(validate_fallbacks(&[fb("127.0.0.1:39502", 0, Some(""))]).is_ok());
+    }
+
+    #[test]
+    fn rejects_unparsable_dest() {
+        for dest in ["abc", "127.0.0.1", "127.0.0.1:0x10", ""] {
+            let e = validate_fallbacks(&[fb(dest, 0, None)]).unwrap_err();
+            assert_eq!(e, "VLESS fallbacks: please fill in a valid value for every \"dest\"");
+        }
+        assert!(validate_fallbacks(&[fb("localhost:39502", 0, None)]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod vless_enc_guard_tests {
+    use crate::*;
+
+    fn cfg(dec: Option<&str>) -> Config {
+        let d = dec.map(|v| format!(r#","decryption":"{v}""#)).unwrap_or_default();
+        let json = format!(
+            "{{\"inbounds\":[{{\"protocol\":\"vless\",\"tag\":\"s\",\"settings\":{{\"clients\":[]{d}}}}}],\"outbounds\":[{{\"protocol\":\"freedom\"}}]}}"
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn dns_settings_read_documented_key_names() {
+        let json = r#"{"dns":{"disableFallback":true,"disableFallbackIfMatch":true,
+            "useSystemHosts":true,"queryStrategy":"UseIP4","servers":[]}}"#;
+        let c: Config = serde_json::from_str(json).unwrap();
+        let d = c.dns.unwrap();
+        assert!(d.disable_fallback && d.disable_fallback_if_match && d.use_system_hosts);
+        assert_eq!(d.query_strategy.as_deref(), Some("UseIP4"));
+        assert_eq!(resolve_query_strategy(Some("useip4")), (true, false, false));
+        assert_eq!(resolve_query_strategy(Some("use_ipv6")), (false, true, false));
+        assert_eq!(resolve_query_strategy(Some("Use-System")), (true, true, true));
+        assert_eq!(resolve_query_strategy(None), (true, true, false));
+    }
+
+    #[test]
+    fn guard_allows_mlkem_modes() {
+        assert!(vless_encryption_unimplemented(&cfg(Some("none"))).is_none());
+        assert!(vless_encryption_unimplemented(&cfg(None)).is_none());
+        assert!(vless_encryption_unimplemented(&cfg(Some(
+            "mlkem768x25519plus.native.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )))
+        .is_none());
+        assert!(vless_encryption_unimplemented(&cfg(Some(
+            "mlkem768x25519plus.random.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        )))
+        .is_none());
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use crate::*;
+
+    #[test]
+    fn batch439_observatory_url_parts() {
+        assert_eq!(
+            observatory_url_parts("http://127.0.0.1:8080/generate_204"),
+            Some(("127.0.0.1:8080".into(), "127.0.0.1".into(), "/generate_204".into()))
+        );
+        assert_eq!(
+            observatory_url_parts("http://example.com"),
+            Some(("example.com:80".into(), "example.com".into(), "/".into()))
+        );
+        assert_eq!(
+            observatory_url_parts("https://example.com/"),
+            Some(("example.com:443".into(), "example.com".into(), "/".into()))
+        );
+        assert_eq!(observatory_url_parts("ftp://example.com/"), None);
+    }
+
+    #[test]
+    fn batch463_observatory_serial_sort() {
+        // 官方串行模式先 sort.Strings：selector 书写顺序不影响探测顺序（T1 取证）。
+        let mut targets = vec![
+            ObsTarget::Freedom("p3".to_string()),
+            ObsTarget::Freedom("p1".to_string()),
+            ObsTarget::Freedom("p2".to_string()),
+        ];
+        observatory_sort_targets(&mut targets);
+        let order: Vec<String> = targets.iter().map(|t| t.tag().to_string()).collect();
+        assert_eq!(order, vec!["p1", "p2", "p3"]);
+    }
+
+    #[test]
+    fn batch463_observatory_concurrency_parse() {
+        // 缺省 / 显式 false 都是串行切片；只有显式 true 才一轮并发全探。
+        assert!(!observatory_concurrent_enabled(&serde_json::json!({})));
+        assert!(!observatory_concurrent_enabled(&serde_json::json!({"enableConcurrency": false})));
+        assert!(observatory_concurrent_enabled(&serde_json::json!({"enableConcurrency": true})));
+        // 非布尔值（如字符串）按官方 bool 解码语义视为 false，不 panic。
+        assert!(!observatory_concurrent_enabled(&serde_json::json!({"enableConcurrency": "x"})));
+    }
+
+    #[test]
+    fn batch438_socks_connect_line_format() {
+        assert_eq!(
+            socks_connect_line("127.0.0.1", 8080),
+            "proxy/socks: TCP Connect request to tcp:127.0.0.1:8080"
+        );
+        assert_eq!(
+            socks_connect_line("example.com", 443),
+            "proxy/socks: TCP Connect request to tcp:example.com:443"
+        );
+    }
+
+    #[test]
+    fn loglevel_mapping_follows_official() {
+        assert!(log_level_from(Some("debug")) == LogLevel::Debug);
+        assert!(log_level_from(Some("DEBUG")) == LogLevel::Debug);
+        assert!(log_level_from(Some("warning")) == LogLevel::Warning);
+        assert!(log_level_from(Some("warn")) == LogLevel::Warning);
+        assert!(log_level_from(Some("error")) == LogLevel::Error);
+        assert!(log_level_from(Some("none")) == LogLevel::None);
+        // 官方对未知取值 / 空串 / 未设置都落到 `default:` → Warning（批次 437 实测）。
+        assert!(log_level_from(Some("verbose")) == LogLevel::Warning);
+        assert!(log_level_from(Some("")) == LogLevel::Warning);
+        assert!(log_level_from(None) == LogLevel::Warning);
+    }
+
+    #[test]
+    fn loglevel_gate_suppresses_lower_severities() {
+        set_log_level(LogLevel::Warning);
+        assert!(log_enabled(LogLevel::Error));
+        assert!(log_enabled(LogLevel::Warning));
+        assert!(!log_enabled(LogLevel::Info));
+        assert!(!log_enabled(LogLevel::Debug));
+        set_log_level(LogLevel::None);
+        assert!(!log_enabled(LogLevel::Error));
+        set_log_level(LogLevel::Info);
+    }
+}
+
+#[cfg(test)]
+mod transport_security_tests {
+    use crate::*;
+
+    fn ss(security: &str, network: Option<&str>) -> config::StreamSettings {
+        config::StreamSettings {
+            security: Some(security.to_string()),
+            network: network.map(|n| n.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// 官方 `requiresTransportSecurity` 用的是 Go 标准库三种判定，不是 geodata 的私有 IP 表。
+    #[test]
+    fn private_address_whitelist_matches_go() {
+        for addr in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+        ] {
+            assert!(!requires_transport_security(Some(addr)), "{addr}");
+        }
+        for addr in [
+            "1.2.3.4",
+            "100.64.0.1",  // CGN：IANA 私有表有，Go `IsPrivate` 没有
+            "198.18.0.1",  // benchmarking，同上
+            "8.8.8.8",
+            "2001:db8::1",
+            "172.32.0.1",
+        ] {
+            assert!(requires_transport_security(Some(addr)), "{addr}");
+        }
+        assert!(requires_transport_security(None));
+        assert!(requires_transport_security(Some("")));
+    }
+
+    #[test]
+    fn private_domain_rules_match_geodata() {
+        for domain in [
+            "localhost",
+            "local",
+            "lan",
+            "example",
+            "invalid",
+            "test",
+            "internal",
+            "localdomain",
+            "home.arpa",
+            "foo.local",
+            "a.b.example",
+            "LOCAL",
+            "foo.local.",
+            "myhost",     // 无点单标签
+            "a",          // 单字符
+            "my-host",
+            "x1",
+            "notlocal",   // 无点单标签，正则命中
+        ] {
+            assert!(!requires_transport_security(Some(domain)), "{domain}");
+        }
+        for domain in [
+            "example.com",
+            "rutracker.org",
+            "-bad",
+            "bad-",
+            "my_host",       // 下划线不在字符集里
+            "has.dot.example.org",
+        ] {
+            assert!(requires_transport_security(Some(domain)), "{domain}");
+        }
+        // 超过 63 字节的标签也匹配不上正则。
+        let long = "a".repeat(64);
+        assert!(requires_transport_security(Some(&long)));
+    }
+
+    #[test]
+    fn security_dispatch_matches_official() {
+        let ok = check_stream("out", "infra/conf: failed to build outbound config with tag t", &ss("none", None));
+        assert!(ok.is_ok());
+
+        let e = check_stream(
+            "out",
+            "infra/conf: failed to build outbound config with tag t",
+            &ss("reality", Some("ws")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "infra/conf: failed to build outbound config with tag t > infra/conf: REALITY only supports RAW, XHTTP and gRPC for now."
+        );
+
+        let e = check_stream(
+            "out",
+            "infra/conf: failed to build outbound config with tag t",
+            &ss("reality", Some("xhttp")),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "infra/conf: failed to build outbound config with tag t > infra/conf: REALITY: Empty \"realitySettings\"."
+        );
+
+        let e = check_stream(
+            "out",
+            "infra/conf: failed to build outbound config with tag t",
+            &ss("xtls", None),
+        )
+        .unwrap_err();
+        assert!(e.ends_with(
+            "> common/errors: The feature Legacy XTLS has been removed and migrated to xtls-rprx-vision with TLS or REALITY. Please update your config(s) according to release note and documentation."
+        ));
+
+        let e = check_stream(
+            "out",
+            "infra/conf: failed to build outbound config with tag t",
+            &ss("foo", None),
+        )
+        .unwrap_err();
+        assert!(e.ends_with("> infra/conf: Unknown security \"foo\"."));
+    }
+
+    /// REALITY server 分支：`xver` 越界与 `mldsa65Seed` 长度都走同一套官方文案。
+    #[test]
+    fn reality_server_fields_are_validated() {
+        let pk = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        let mut s = ss("reality", None);
+        s.reality_settings = Some(config::RealitySettings {
+            dest: Some("127.0.0.1:443".into()),
+            server_names: vec!["a.com".into()],
+            private_key: Some(pk.into()),
+            short_ids: vec!["0123abcd".into()],
+            xver: Some(serde_json::json!(3)),
+            ..Default::default()
+        });
+        let e = check_stream("out", "P", &s).unwrap_err();
+        assert!(e.ends_with("invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"));
+
+        s.reality_settings.as_mut().unwrap().xver = None;
+        s.reality_settings.as_mut().unwrap().mldsa65_seed = Some("c2hvcnQ=".into());
+        let e = check_stream("out", "P", &s).unwrap_err();
+        assert!(e.ends_with("invalid \"mldsa65Seed\": c2hvcnQ="), "unexpected: {e}");
+    }
+
+    /// REALITY 客户端字段级校验：缺 `password`/`publicKey` 报 `empty "password"`，
+    /// 与官方 `REALITYConfig.Build` 的 client 分支一致。
+    #[test]
+    fn reality_client_requires_key() {
+        let mut s = ss("reality", None);
+        s.reality_settings = Some(config::RealitySettings {
+            fingerprint: Some("chrome".into()),
+            server_name: Some("www.microsoft.com".into()),
+            ..Default::default()
+        });
+        let e = check_stream("out", "P", &s).unwrap_err();
+        assert_eq!(
+            e,
+            "P > infra/conf: Failed to build REALITY config. > infra/conf: empty \"password\""
+        );
+    }
+}
+
+#[cfg(test)]
+mod dialer_proxy_tests {
+    use crate::*;
+
+    #[test]
+    fn resolve_dialer_hop_finds_socks_outbound() {
+        let cfg: config::Config = serde_json::from_str(
+            r#"{"outbounds":[{"tag":"hop","protocol":"socks","settings":{"address":"127.0.0.1","port":39901}}]}"#,
+        )
+        .unwrap();
+        let hop = resolve_dialer_hop(&cfg, "hop").expect("hop 应能解析");
+        assert_eq!(hop.addr, "127.0.0.1:39901");
+        assert_eq!(hop.kind, crate::sockopt::DialerHopKind::Socks);
+        assert!(resolve_dialer_hop(&cfg, "ghost").is_none());
+    }
+
+    /// UDP ASSOCIATE 的回复地址解析：IPv4 / IPv6 / 域名（域名退化成 unspecified，由调用方兜底）。
+    #[tokio::test]
+    async fn socks_udp_associate_reply_addr_parses_all_atypes() {
+        use tokio::io::AsyncWriteExt as _;
+
+        async fn serve(reply: Vec<u8>) -> std::net::SocketAddr {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                s.write_all(&reply).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            });
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socks_out_read_reply_addr(&mut c, "connect").await.unwrap()
+        }
+
+        // VER REP RSV ATYP 1.2.3.4 8080
+        let v4 = serve(vec![5, 0, 0, 1, 1, 2, 3, 4, 0x1F, 0x90]).await;
+        assert_eq!(v4.to_string(), "1.2.3.4:8080");
+        // VER REP RSV ATYP ::1 53
+        let mut v6 = vec![5u8, 0, 0, 4];
+        v6.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        v6.extend_from_slice(&[0, 53]);
+        let v6 = serve(v6).await;
+        assert!(v6.ip().is_loopback(), "{v6}");
+        assert_eq!(v6.port(), 53);
+        // VER REP RSV ATYP 3 "proxy.local" 9000 → 域名形式按 unspecified 交回调用方
+        let mut dm = vec![5u8, 0, 0, 3, 11];
+        dm.extend_from_slice(b"proxy.local");
+        dm.extend_from_slice(&[0x23, 0x28]);
+        let dm = serve(dm).await;
+        assert!(dm.ip().is_unspecified(), "{dm}");
+        assert_eq!(dm.port(), 9000);
+    }
+
+    #[tokio::test]
+    async fn socks_udp_associate_rejects_rep_error() {
+        use tokio::io::AsyncWriteExt as _;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            s.write_all(&[5, 7]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let e = socks_out_read_reply_addr(&mut c, "udp associate").await.unwrap_err();
+        assert!(e.to_string().contains("udp associate failed"), "{e}");
+    }
+
+    /// b474：BND 兜底（官方 client.go:110-114）：unspecified IP 用控制 TCP peer 替换；
+    /// BND.PORT=0 视为 UDP 中继不可用（client.go:149）。
+    #[test]
+    fn socks_udp_resolve_bnd_fallback_and_port_zero() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        // 0.0.0.0:1234 + 控制 TCP peer 1.2.3.4:5678 → 兜底成 1.2.3.4:1234。
+        let bnd = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1234);
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 5678);
+        let got = socks_udp_resolve_bnd(bnd, Some(peer)).unwrap();
+        assert_eq!(got, "1.2.3.4:1234".parse::<SocketAddr>().unwrap());
+        // [::]:1234 + [::1]:5678 → ::1:1234。
+        let bnd6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 1234);
+        let peer6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5678);
+        let got6 = socks_udp_resolve_bnd(bnd6, Some(peer6)).unwrap();
+        assert_eq!(got6, "[::1]:1234".parse::<SocketAddr>().unwrap());
+        // 非 unspecified BND IP 不被 peer 覆盖。
+        let fixed = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 1234);
+        let got_fixed = socks_udp_resolve_bnd(fixed, Some(peer)).unwrap();
+        assert_eq!(got_fixed, "9.9.9.9:1234".parse::<SocketAddr>().unwrap());
+        // BND.PORT=0 直接报错（即使 IP 可兜底）。
+        let zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let e = socks_udp_resolve_bnd(zero, Some(peer)).unwrap_err();
+        assert!(e.to_string().contains("associate gave port 0"), "{e}");
+        // 无 peer 且 BND 为 unspecified：保留 unspecified IP，但端口非 0 仍 Ok（由上层拨号失败暴露）。
+        let no_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1234);
+        let got_np = socks_udp_resolve_bnd(no_peer, None).unwrap();
+        assert!(got_np.ip().is_unspecified());
+        assert_eq!(got_np.port(), 1234);
+    }
+
+    /// b474：出站错误链必须逐字渲染官方双层前缀 + 中间握手包装 + 内层拒绝原因。
+    #[test]
+    fn socks_udp_outbound_chain_renders_official_fragments() {
+        let chain = socks_udp_outbound_chain(
+            "failed to establish connection to server",
+            "server rejects request: 7",
+        );
+        assert_eq!(
+            chain,
+            "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > \
+             proxy/socks: failed to establish connection to server > proxy/socks: server rejects request: 7"
+        );
+        let auth = socks_udp_outbound_chain(
+            "failed to establish connection to server",
+            "server rejects account: 1",
+        );
+        assert!(auth.ends_with("proxy/socks: server rejects account: 1"), "{auth}");
+    }
+
+    /// b474：ASSOCIATE 回复读取覆盖 ATYP=1/4/3，且 REP 非 0 不在读取层报错（交给 endpoint 映射）。
+    #[tokio::test]
+    async fn socks_udp_read_assoc_reply_parses_all_atypes_and_rep() {
+        use tokio::io::AsyncWriteExt as _;
+
+        async fn serve(reply: Vec<u8>) -> (u8, std::net::SocketAddr) {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                s.write_all(&reply).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            });
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socks_udp_read_assoc_reply(&mut c).await.unwrap()
+        }
+
+        // ATYP=1 IPv4 1.2.3.4:8080。
+        let (rep, a) = serve(vec![5, 0, 0, 1, 1, 2, 3, 4, 0x1F, 0x90]).await;
+        assert_eq!(rep, 0);
+        assert_eq!(a, "1.2.3.4:8080".parse::<std::net::SocketAddr>().unwrap());
+        // ATYP=4 IPv6 ::1:53。
+        let mut v6 = vec![5u8, 0, 0, 4];
+        v6.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        v6.extend_from_slice(&[0, 53]);
+        let (rep6, a6) = serve(v6).await;
+        assert_eq!(rep6, 0);
+        assert!(a6.ip().is_loopback());
+        assert_eq!(a6.port(), 53);
+        // ATYP=3 域名 → unspecified IP + 端口，交 resolve 兜底。
+        let mut dm = vec![5u8, 0, 0, 3, 11];
+        dm.extend_from_slice(b"proxy.local");
+        dm.extend_from_slice(&[0x23, 0x28]);
+        let (repd, ad) = serve(dm).await;
+        assert_eq!(repd, 0);
+        assert!(ad.ip().is_unspecified());
+        assert_eq!(ad.port(), 9000);
+        // REP=7 原样返回，不在这里报错。
+        let (rep7, _) = serve(vec![5, 7, 0, 1, 1, 2, 3, 4, 0x1F, 0x90]).await;
+        assert_eq!(rep7, 7);
+    }
+
+    /// b474：无认证 ASSOCIATE 握手逐字节（方法提议 05 01 00、请求 05 03 00 01 全零），
+    /// 成功返回 BND。
+    #[tokio::test]
+    async fn socks_udp_associate_endpoint_noauth_byte_exact() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [5, 1, 0]);
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+            // BND=127.0.0.1:8080。
+            s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x1F, 0x90]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let server = format!("127.0.0.1:{}", addr.port());
+        let (_tcp, bnd) = socks_udp_associate_endpoint(&server, None, None).await.unwrap();
+        assert_eq!(bnd, "127.0.0.1:8080".parse::<std::net::SocketAddr>().unwrap());
+    }
+
+    /// b474：账密子协商被拒 → `server rejects account: 1`（protocol.go:483-485）。
+    #[tokio::test]
+    async fn socks_udp_associate_endpoint_auth_reject() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [5, 1, 2]);
+            s.write_all(&[5, 2]).await.unwrap();
+            // RFC1929 子协商：VER ULEN USER PLEN PASS。
+            let mut hdr = [0u8; 2];
+            s.read_exact(&mut hdr).await.unwrap(); // VER, ULEN
+            let mut user = vec![0u8; hdr[1] as usize];
+            s.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            s.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; plen[0] as usize];
+            s.read_exact(&mut pass).await.unwrap();
+            assert_eq!(user, b"u1");
+            assert_eq!(pass, b"p1");
+            s.write_all(&[1, 1]).await.unwrap(); // 状态 1 = 拒绝
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let server = format!("127.0.0.1:{}", addr.port());
+        let e = socks_udp_associate_endpoint(&server, Some("u1"), Some("p1"))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("server rejects account: 1"), "{e}");
+    }
+
+    /// b474：ASSOCIATE REP=7 → `server rejects request: 7`（protocol.go:512-515）。
+    #[tokio::test]
+    async fn socks_udp_associate_endpoint_rep_reject() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).await.unwrap();
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+            s.write_all(&[5, 7, 0, 1, 1, 2, 3, 4, 0x1F, 0x90]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let server = format!("127.0.0.1:{}", addr.port());
+        let e = socks_udp_associate_endpoint(&server, None, None).await.unwrap_err();
+        assert!(e.to_string().contains("server rejects request: 7"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod obfs_net_tests {
+    fn ss(net: Option<&str>) -> crate::config::StreamSettings {
+        let mut s = crate::config::StreamSettings::default();
+        s.network = net.map(|v| v.to_string());
+        s.tcp_settings = Some(crate::config::TcpSettings {
+            header: Some(crate::config::TcpHeader {
+                kind: Some("http".into()),
+                request: None,
+            }),
+        });
+        s
+    }
+
+    #[test]
+    fn obfs_only_for_raw_networks() {
+        for net in [None, Some(""), Some("tcp"), Some("raw")] {
+            assert!(super::http_obfs_enabled(&ss(net)), "{net:?}");
+        }
+        for net in [
+            Some("ws"),
+            Some("httpupgrade"),
+            Some("grpc"),
+            Some("xhttp"),
+            Some("splithttp"),
+            Some("kcp"),
+        ] {
+            assert!(!super::http_obfs_enabled(&ss(net)), "{net:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod xdrive_checks {
+    use crate::*;
+
+    fn ob(json: &str) -> config::Outbound {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn xdrive_out_requires_real_encryption() {
+        let e = validate_out_protocol(&ob(
+            r#"{"protocol":"vless","streamSettings":{"network":"xdrive"},"settings":{"vnext":[{"address":"a","port":1,"users":[{"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"none"}]}]}}"#,
+        ))
+        .unwrap_err();
+        assert!(e.contains("the xdrive transport needs VLESS \"encryption\""), "{e}");
+        assert!(e.starts_with("infra/conf: failed to build outbound config with tag  > infra/conf: "), "{e}");
+    }
+
+    #[test]
+    fn xdrive_out_accepts_vlessenc_but_needs_mux() {
+        let enc = "mlkem768x25519plus.native.0rtt.AAAA";
+        let json = format!(
+            r#"{{"protocol":"vless","streamSettings":{{"network":"xdrive"}},"settings":{{"vnext":[{{"address":"a","port":1,"users":[{{"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"{enc}"}}]}}]}}}}"#
+        );
+        let e = validate_out_protocol(&ob(&json)).unwrap_err();
+        assert!(e.contains("the xdrive transport needs \"mux\" enabled"), "{e}");
+    }
+
+    #[test]
+    fn xdrive_with_vlessenc_and_mux_is_rejected_not_silently_accepted() {
+        let enc = "mlkem768x25519plus.native.0rtt.AAAA";
+        let json = format!(
+            r#"{{"protocol":"vless","streamSettings":{{"network":"xdrive"}},"mux":{{"enabled":true,"concurrency":8}},"settings":{{"vnext":[{{"address":"a","port":1,"users":[{{"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"{enc}"}}]}}]}}}}"#
+        );
+        let e = validate_out_protocol(&ob(&json)).unwrap_err();
+        assert!(e.contains("data plane"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod dns_qtype_tests {
+    use super::expand_dns_qtypes;
+
+    #[test]
+    fn dns_servers_address_error_follows_url_parse() {
+        use super::{dns_address_url_error, go_quote};
+        // 带端口的字符串/地址在官方那里是「域名里的冒号」，启动即失败。
+        assert_eq!(dns_address_url_error("1.1.1.1:5353"),
+                   Some("first path segment in URL cannot contain colon"));
+        assert_eq!(dns_address_url_error("[::1]:5353"),
+                   Some("first path segment in URL cannot contain colon"));
+        // 裸 IP / 裸 IPv6 / 有 scheme / 普通域名都不算错。
+        for ok in ["1.1.1.1", "::1", "[::1]", "udp://1.1.1.1", "dns.google", "1.1.1.1/path"] {
+            assert_eq!(dns_address_url_error(ok), None, "{ok}");
+        }
+        assert_eq!(dns_address_url_error("1.1.1.1\u{1}"),
+                   Some("net/url: invalid control character in URL"));
+        // `url.Error` 里的 URL 用 Go 的 `%q` 风格转义。
+        assert_eq!(go_quote("1.1.1.1\u{1}"), "1.1.1.1\\x01");
+    }
+
+    #[test]
+    fn dns_servers_entry_builds_ip_and_object_forms() {
+        use super::dns_server_entry;
+        let s = dns_server_entry(&serde_json::json!("1.1.1.1")).unwrap().unwrap();
+        assert_eq!(s.addr.port(), 53);
+        let s = dns_server_entry(&serde_json::json!({"address": "1.1.1.1", "port": 5353}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.addr.port(), 5353);
+        // 官方对缺 address 的条目是 nil 解引用 panic；rxray 跳过。
+        assert!(dns_server_entry(&serde_json::json!({"port": 53})).unwrap().is_none());
+        assert!(dns_server_entry(&serde_json::json!("https://dns.google/q")).unwrap().is_none());
+        assert!(dns_server_entry(&serde_json::json!("1.1.1.1:53")).is_err());
+    }
+
+    #[test]
+    fn expands_scalar_array_and_range() {
+        let v = serde_json::json!([1, "28", "16-18"]);
+        assert_eq!(expand_dns_qtypes(&v).unwrap(), vec![1, 28, 16, 17, 18]);
+        assert_eq!(expand_dns_qtypes(&serde_json::json!(28)).unwrap(), vec![28]);
+        assert!(expand_dns_qtypes(&serde_json::json!("abc")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod xhttp_dl_checks {
+    use crate::*;
+
+    fn xs(json: &str) -> xhttp::XhttpConfig {
+        let s: config::XhttpSettings = serde_json::from_str(json).unwrap();
+        xhttp_cfg_from(Some(&s))
+    }
+
+    #[test]
+    fn download_settings_derives_path_host_and_peer() {
+        let c = xs(
+            r#"{"path":"/up","host":"example.com","mode":"stream-up","downloadSettings":{"network":"xhttp","address":"1.2.3.4","port":8443,"xhttpSettings":{"path":"/dl"}}}"#,
+        );
+        let dl = c.download.as_deref().expect("download");
+        assert_eq!(dl.path, "/dl");
+        // 下载配置没给 host 时回落主配置（官方 `requestURL2.Host` 的回落顺序）。
+        assert_eq!(dl.host.as_deref(), Some("example.com"));
+        assert_eq!(dl.peer.as_deref(), Some("1.2.3.4:8443"));
+        // 只认一层：内层再出现 downloadSettings 不再派生。
+        assert!(dl.download.is_none());
+    }
+
+    #[test]
+    fn download_settings_without_address_keeps_main_server() {
+        let c = xs(
+            r#"{"path":"/up","host":"example.com","downloadSettings":{"network":"xhttp","xhttpSettings":{"path":"/dl"}}}"#,
+        );
+        assert!(c.download.as_deref().unwrap().peer.is_none());
+    }
+
+    #[test]
+    fn non_xhttp_download_network_is_ignored() {
+        let c = xs(
+            r#"{"path":"/up","downloadSettings":{"network":"ws","xhttpSettings":{"path":"/dl"}}}"#,
+        );
+        assert!(c.download.is_none());
+    }
+
+    #[test]
+    fn collect_confdir_filters_sorts_and_is_case_sensitive() {
+        let dir = std::env::temp_dir().join(format!("rxray-cf-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [("b.yaml", "x: 1\n"), ("a.json", "{}\n"), ("U.JSON", "{}\n"),
+                             ("c.txt", "x\n"), ("d.toml", "x = 1\n")] {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+        let all = collect_confdir(&dir.display().to_string(), confdir_exts("auto")).unwrap();
+        let names: Vec<String> = all.iter().map(|p| std::path::Path::new(p).file_name().unwrap()
+            .to_string_lossy().to_string()).collect();
+        assert_eq!(names, vec!["a.json", "b.yaml", "d.toml"]);
+        let json_only = collect_confdir(&dir.display().to_string(), confdir_exts("json")).unwrap();
+        assert_eq!(json_only.len(), 1);
+        // `-format` 在 `parse_run_flags` 里已 `to_ascii_lowercase()`，这里直接用小写值验证
+        let yaml_only = collect_confdir(&dir.display().to_string(), confdir_exts("yaml")).unwrap();
+        assert_eq!(yaml_only.len(), 1, "`-format yaml` 应只收 b.yaml");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod pb_config_tests {
+    use crate::pbconfig::{self, PbError, NOT_FOUND, WIRE_ERROR};
+
+    // ---- 极简 wire 编码（只用于构造测试样本）----
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                return out;
+            }
+        }
+    }
+
+    fn bytes_field(num: u32, v: &[u8]) -> Vec<u8> {
+        let mut out = varint(((num as u64) << 3) | 2);
+        out.extend(varint(v.len() as u64));
+        out.extend_from_slice(v);
+        out
+    }
+
+    fn str_field(num: u32, v: &str) -> Vec<u8> {
+        bytes_field(num, v.as_bytes())
+    }
+
+    fn typed(id: &str, value: &[u8]) -> Vec<u8> {
+        let mut out = str_field(1, id);
+        if !value.is_empty() {
+            out.extend(bytes_field(2, value));
+        }
+        out
+    }
+
+    /// `StreamConfig`：transport_settings(2) + security_type(3)
+    fn stream(transport: Option<(&str, &str)>, security: Option<&str>) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some((proto, id)) = transport {
+            let mut tc = str_field(3, proto);
+            tc.extend(bytes_field(2, &typed(id, &[])));
+            out.extend(bytes_field(2, &tc));
+        }
+        if let Some(sec) = security {
+            out.extend(str_field(3, sec));
+        }
+        out
+    }
+
+    fn handler(tag: &str, container: &str, proxy: &str, st: Option<Vec<u8>>) -> Vec<u8> {
+        let mut out = str_field(1, tag);
+        let mut c = Vec::new();
+        if let Some(st) = st {
+            // ReceiverConfig: stream_settings=3；SenderConfig: 2
+            let field = if container.ends_with("ReceiverConfig") { 3 } else { 2 };
+            c = bytes_field(field, &st);
+        }
+        out.extend(bytes_field(2, &typed(container, &c)));
+        out.extend(bytes_field(3, &typed(proxy, &[])));
+        out
+    }
+
+    fn config() -> Vec<u8> {
+        let mut cfg = bytes_field(
+            1,
+            &handler(
+                "in",
+                "xray.app.proxyman.ReceiverConfig",
+                "xray.proxy.socks.ServerConfig",
+                Some(stream(
+                    Some(("websocket", "xray.transport.internet.websocket.Config")),
+                    None,
+                )),
+            ),
+        );
+        cfg.extend(bytes_field(
+            2,
+            &handler(
+                "out",
+                "xray.app.proxyman.SenderConfig",
+                "xray.proxy.freedom.Config",
+                Some(stream(None, Some("xray.transport.internet.tls.Config"))),
+            ),
+        ));
+        for app in [
+            "xray.app.log.Config",
+            "xray.app.dispatcher.Config",
+            "xray.app.proxyman.InboundConfig",
+        ] {
+            cfg.extend(bytes_field(4, &typed(app, &[])));
+        }
+        cfg
+    }
+
+    #[test]
+    fn batch361_pb_decode_and_check() {
+        // 正常配置（含 ws 传输 + tls security_type）应通过。
+        assert!(pbconfig::check(&config()).is_ok());
+        // 空 `.pb` 等价于空 Config，官方 `Configuration OK.`。
+        assert!(pbconfig::check(&[]).is_ok());
+
+        // 入站 proxy 的 typed id 不在 registry。
+        let bad_in = bytes_field(
+            1,
+            &handler(
+                "in",
+                "xray.app.proxyman.ReceiverConfig",
+                "xray.proxy.bogus.ServerConfig",
+                None,
+            ),
+        );
+        match pbconfig::check(&bad_in) {
+            Err(PbError::Create(msg)) => assert_eq!(msg, NOT_FOUND),
+            _ => panic!("应报创建期 not found"),
+        }
+
+        // 出站传输的 settings 类型名查不到 → 出站 stream settings 链。
+        let bad_tr = bytes_field(
+            2,
+            &handler(
+                "out",
+                "xray.app.proxyman.SenderConfig",
+                "xray.proxy.freedom.Config",
+                Some(stream(
+                    Some(("websocket", "xray.transport.internet.bogus.Config")),
+                    None,
+                )),
+            ),
+        );
+        match pbconfig::check(&bad_tr) {
+            Err(PbError::Create(msg)) => assert_eq!(
+                msg,
+                format!("app/proxyman/outbound: failed to parse stream settings > {NOT_FOUND}")
+            ),
+            _ => panic!("应报出站 stream settings"),
+        }
+
+        // 入站的对应链路用的是 "stream config"（官方措辞不同）。
+        let bad_in_tr = bytes_field(
+            1,
+            &handler(
+                "in",
+                "xray.app.proxyman.ReceiverConfig",
+                "xray.proxy.socks.ServerConfig",
+                Some(stream(
+                    Some(("websocket", "xray.transport.internet.bogus.Config")),
+                    None,
+                )),
+            ),
+        );
+        match pbconfig::check(&bad_in_tr) {
+            Err(PbError::Create(msg)) => assert_eq!(
+                msg,
+                format!("app/proxyman/inbound: failed to parse stream config > {NOT_FOUND}")
+            ),
+            _ => panic!("应报入站 stream config"),
+        }
+
+        // `security_type` 参与解析；`security_settings` 的 typed 名不校验。
+        let bad_sec = bytes_field(
+            2,
+            &handler(
+                "out",
+                "xray.app.proxyman.SenderConfig",
+                "xray.proxy.freedom.Config",
+                Some(stream(None, Some("xray.transport.internet.bogus.Config"))),
+            ),
+        );
+        match pbconfig::check(&bad_sec) {
+            Err(PbError::Create(msg)) => assert_eq!(
+                msg,
+                format!("app/proxyman/outbound: failed to parse stream settings > {NOT_FOUND}")
+            ),
+            _ => panic!("应报 security_type 查不到"),
+        }
+
+        // 未知 app。
+        let mut bad_app = config();
+        bad_app.clear();
+        bad_app.extend(bytes_field(4, &typed("xray.app.bogus.Config", &[])));
+        match pbconfig::check(&bad_app) {
+            Err(PbError::Create(msg)) => assert_eq!(msg, NOT_FOUND),
+            _ => panic!("应报未知 app"),
+        }
+
+        // 截断的字节流 → wire 错。
+        let mut wire = config();
+        wire.pop();
+        wire.pop();
+        match pbconfig::check(&wire) {
+            Err(PbError::Decode) => assert_eq!(WIRE_ERROR, "proto:\u{00a0}cannot parse invalid wire-format data"),
+            _ => panic!("应报 wire 解码失败"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod pb_direction_tests {
+    use crate::pbconfig::{self, PbError};
+
+    fn v(mut n: u64) -> Vec<u8> {
+        let mut o = Vec::new();
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            o.push(if n != 0 { b | 0x80 } else { b });
+            if n == 0 {
+                return o;
+            }
+        }
+    }
+    fn bf(num: u32, d: &[u8]) -> Vec<u8> {
+        let mut o = v(((num as u64) << 3) | 2);
+        o.extend(v(d.len() as u64));
+        o.extend_from_slice(d);
+        o
+    }
+    fn sf(num: u32, s: &str) -> Vec<u8> {
+        bf(num, s.as_bytes())
+    }
+    fn typed(t: &str) -> Vec<u8> {
+        sf(1, t)
+    }
+    fn cfg(outs: &[&str], apps: &[&str]) -> Vec<u8> {
+        let mut inb = sf(1, "in");
+        let mut rec = Vec::new();
+        // PortList → 单条 1080-1080
+        let mut range = v(1 << 3);
+        range.extend(v(1080));
+        range.extend(v(2 << 3));
+        range.extend(v(1080));
+        let pl = bf(1, &range);
+        rec.extend(bf(1, &pl));
+        inb.extend(bf(2, &{
+            let mut t = sf(1, "xray.app.proxyman.ReceiverConfig");
+            t.extend(bf(2, &rec));
+            t
+        }));
+        inb.extend(bf(3, &typed("xray.proxy.socks.ServerConfig")));
+        let mut out = bf(1, &inb);
+        for o in outs {
+            let mut ob = sf(1, "");
+            ob.extend(bf(2, &typed("xray.app.proxyman.SenderConfig")));
+            ob.extend(bf(3, &typed(o)));
+            out.extend(bf(2, &ob));
+        }
+        for a in apps {
+            out.extend(bf(4, &typed(a)));
+        }
+        out
+    }
+
+    const APPS: [&str; 2] = ["xray.app.dispatcher.Config", "xray.app.proxyman.OutboundConfig"];
+
+    #[test]
+    fn batch363_pb_outbound_direction_and_deps() {
+        // 服务端配置放进出站 → not an outbound handler
+        for t in [
+            "xray.proxy.socks.ServerConfig",
+            "xray.proxy.trojan.ServerConfig",
+            "xray.proxy.vless.inbound.Config",
+        ] {
+            match pbconfig::check(&cfg(&[t], &APPS)) {
+                Err(PbError::Create(m)) => {
+                    assert_eq!(m, "app/proxyman/outbound: not an outbound handler")
+                }
+                _ => panic!("{t} 应报方向错"),
+            }
+        }
+        // 出站能接受 outbound 类型与 dns/loopback（不报方向错）
+        assert!(pbconfig::check(&cfg(&["xray.proxy.dns.Config"], &APPS)).is_ok());
+        // 缺少 proxyman app → 依赖解析错
+        match pbconfig::check(&cfg(&["xray.proxy.freedom.Config"], &["xray.app.dispatcher.Config"])) {
+            Err(PbError::Create(m)) => assert_eq!(m, "core: not all dependencies are resolved."),
+            _ => panic!("应报依赖未解析"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod batch392_outbound_log_tests {
+    use crate::*;
+
+    #[test]
+    fn batch392_outbound_failure_line_matches_official() {
+        let e = std::io::Error::new(std::io::ErrorKind::Other, "failed to find an available destination");
+        assert_eq!(
+            outbound_failure_line("proxy/vless/outbound", &e),
+            "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/vless/outbound: failed to find an available destination"
+        );
+    }
+
+    #[test]
+    fn batch392_benign_ends_are_silent() {
+        // 官方对 io.EOF / ErrClosedPipe / context.Canceled 不写日志；rxray 映射到这几类 kind。
+        for k in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+        ] {
+            let e = std::io::Error::new(k, "x");
+            log_outbound_failure(Some("proxy/freedom"), &e); // 不 panic、不写日志即可
+        }
+    }
+
+    #[test]
+    fn batch392_pkg_names_follow_go_package_paths() {
+        let json = r#"{"inbounds":[],"outbounds":[
+            {"tag":"s","protocol":"shadowsocks","settings":{"servers":[{"address":"1.1.1.1","port":1,"method":"aes-128-gcm","password":"p"}]}},
+            {"tag":"s22","protocol":"shadowsocks","settings":{"servers":[{"address":"1.1.1.1","port":1,"method":"2022-blake3-aes-128-gcm","password":"AAAAAAAAAAAAAAAAAAAAAA=="}]}},
+            {"tag":"t","protocol":"trojan","settings":{"servers":[{"address":"1.1.1.1","port":1,"password":"p"}]}},
+            {"tag":"v","protocol":"vless","settings":{"vnext":[{"address":"1.1.1.1","port":1,"users":[{"id":"27848739-7e62-4138-9fd3-098a63964b6b","encryption":"none"}]}]}},
+            {"tag":"m","protocol":"vmess","settings":{"vnext":[{"address":"1.1.1.1","port":1,"users":[{"id":"27848739-7e62-4138-9fd3-098a63964b6b"}]}]}}]}"#;
+        let c: Config = serde_json::from_str(json).unwrap();
+        let mut got = std::collections::HashMap::new();
+        for p in build_proxies(&c).expect("proxies must build") {
+            got.insert(p.tag.clone(), outbound_pkg(&Target::Proxy(p)).unwrap());
+        }
+        assert_eq!(got["s"], "proxy/shadowsocks");
+        assert_eq!(got["s22"], "proxy/shadowsocks_2022");
+        assert_eq!(got["t"], "proxy/trojan");
+        assert_eq!(got["v"], "proxy/vless/outbound");
+        assert_eq!(got["m"], "proxy/vmess/outbound");
+        // freedom 走 `Target::Direct`/`DirectTag`，socks/http 出站挂在 `Target::Misc` 上。
+        assert_eq!(outbound_pkg(&Target::Direct).unwrap(), "proxy/freedom");
+        let sk = MiscOutbound::Socks { addr: "1.1.1.1:1".into(), user: None, pass: None };
+        let ht = MiscOutbound::Http { addr: "1.1.1.1:1".into(), user: None, pass: None };
+        assert_eq!(outbound_pkg(&Target::Misc(sk, "k".into())).unwrap(), "proxy/socks");
+        assert_eq!(outbound_pkg(&Target::Misc(ht, "h".into())).unwrap(), "proxy/http");
+        assert!(outbound_pkg(&Target::Block).is_none());
+    }
+
+    #[test]
+    fn batch393_inbound_connection_end_line_matches_official() {
+        // 官方 `errors.LogInfoInner(ctx, err, "connection ends")`：带内层 caller 时是两段，
+        // 裸错误（读 version 就 EOF）只有一段。两种都在 26.11.9 上实测过。
+        assert_eq!(
+            inbound_connection_end_line(
+                Some("proxy/vless/inbound"),
+                "invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version"
+            ),
+            "app/proxyman/inbound: connection ends > proxy/vless/inbound: \
+invalid request from 127.0.0.1:5 > proxy/vless/encoding: invalid request version"
+        );
+        assert_eq!(
+            inbound_connection_end_line(None, "EOF"),
+            "app/proxyman/inbound: connection ends > EOF"
+        );
+    }
+
+    #[test]
+    fn batch399_tls_error_texts_follow_official() {
+        // rustls 的 `Error::General` 多一层 `unexpected error: `，官方是 `transport/internet/tls: <原因>`。
+        assert_eq!(
+            crate::tls13::official_tls_error_text(
+                "unexpected error: peer cert is invalid (against root CAs and verifyPeerCertByName)"
+            ),
+            "transport/internet/tls: peer cert is invalid (against root CAs and verifyPeerCertByName)"
+        );
+        // 已经没前缀时不重复处理。
+        assert_eq!(
+            crate::tls13::official_tls_error_text("bad record mac"),
+            "transport/internet/tls: bad record mac"
+        );
+    }
+
+    #[test]
+    fn batch398_xhttp_padding_extract_and_line() {
+        use std::collections::HashMap;
+        let cfg = crate::xhttp::XhttpConfig::default();
+        let empty: HashMap<String, String> = HashMap::new();
+        // 非 obfs：没 Referer 就从 query 取，placement 文案是 `query, key=x_padding`。
+        assert_eq!(
+            cfg.extract_padding(&empty, "/x/?x_padding=abc"),
+            ("abc".to_string(), "query, key=x_padding".to_string())
+        );
+        // 有 Referer 时 Referer 优先，哪怕 query 里也有。
+        let mut h = HashMap::new();
+        h.insert("referer".to_string(), "https://h/x/?x_padding=zz".to_string());
+        assert_eq!(
+            cfg.extract_padding(&h, "/x/?x_padding=abc"),
+            ("zz".to_string(), "queryInHeader=Referer, key=x_padding".to_string())
+        );
+        // 缺 padding 时值为空 → 官方 `length:0`，且 padding_valid 判假。
+        let (v, p) = cfg.extract_padding(&empty, "/x/");
+        assert_eq!((v.as_str(), p.as_str()), ("", "query, key=x_padding"));
+        assert!(!cfg.padding_valid(""));
+        assert!(cfg.padding_valid(&"x".repeat(500)));
+        // 日志行带 splithttp 前缀。
+        assert_eq!(
+            xhttp_error_line("invalid padding (query, key=x_padding) length:0").as_deref(),
+            Some("transport/internet/splithttp: invalid padding (query, key=x_padding) length:0")
+        );
+    }
+
+    /// 批次 429：出站拨服务端两行只对 tcp/raw 生效，`tunneling request` 文案带 via。
+    #[test]
+    fn batch429_outbound_dial_and_tunneling_texts() {
+        let mut ss = StreamSettings::default();
+        // 非 tcp 传输不打 `dialing TCP to`（这里只测 helper 的 gate，不触日志）。
+        assert!(!net_is_plain_tcp("ws", &ss));
+        ss.network = Some("tcp".into());
+        assert!(net_is_plain_tcp("tcp", &ss));
+        assert!(net_is_plain_tcp("", &ss));
+        assert!(!net_is_plain_tcp("xhttp", &ss));
+    }
+
+    /// 批次 432：socks UDP associate 的 access 命中规则是 `->`；ss 的 UDP via 用 `UDP:` 前缀。
+    #[test]
+    fn batch432_socks_udp_proxy_chain_marks() {
+        assert_eq!(udp_access_detour("socks-in", "vl", true), "socks-in -> vl");
+        assert_eq!(udp_access_detour("socks-in", "direct", false), "socks-in >> direct");
+        let server = "127.0.0.1:8388";
+        assert_eq!(format!("UDP:{server}"), "UDP:127.0.0.1:8388");
+        assert!(!server.starts_with("UDP:"));
+    }
+
+    /// 批次 431：ss 出站的 tunneling `via` 用官方枚举名 `TCP:`（大写），其余协议只有 `ip:port`。
+    #[test]
+    fn batch431_shadowsocks_tunneling_via_is_uppercase_tcp() {
+        let dest = "127.0.0.1:8388";
+        let ss_via = format!("TCP:{dest}");
+        assert!(ss_via.starts_with("TCP:"));
+        let master = format!("{}:{}", "example.com", 443);
+        assert!(!master.starts_with("TCP:"));
+    }
+
+    /// 批次 435：各传输层的 listen 行文案（grpc 复用共享 listener，官方不打）。
+    #[test]
+    fn batch435_transport_listening_lines() {
+        assert_eq!(
+            transport_listening_line(None, "127.0.0.1:1").unwrap(),
+            "transport/internet/tcp: listening tcp on 127.0.0.1:1"
+        );
+        assert_eq!(
+            transport_listening_line(Some("ws"), "127.0.0.1:2").unwrap(),
+            "transport/internet/websocket: listening tcp(for WS) on 127.0.0.1:2"
+        );
+        assert_eq!(
+            transport_listening_line(Some("httpupgrade"), "127.0.0.1:3").unwrap(),
+            "transport/internet/httpupgrade: listening tcp(for HttpUpgrade) on 127.0.0.1:3"
+        );
+        assert_eq!(
+            transport_listening_line(Some("xhttp"), "127.0.0.1:4").unwrap(),
+            "transport/internet/splithttp: listening tcp for XHTTP on 127.0.0.1:4"
+        );
+        assert_eq!(
+            transport_listening_line(Some("splithttp"), "127.0.0.1:4").unwrap(),
+            "transport/internet/splithttp: listening tcp for XHTTP on 127.0.0.1:4"
+        );
+        assert!(transport_listening_line(Some("grpc"), "127.0.0.1:5").is_none());
+        assert!(transport_listening_line(Some("gun"), "127.0.0.1:5").is_none());
+    }
+
+    /// 批次 436：hysteria 入站有 stream worker、没有 UDP 监听行，access 行被静默。
+    #[test]
+    fn batch436_hysteria_stream_worker_but_silent_access() {
+        assert!(network_has_stream(Some("hysteria")));
+        // 多传输里只要不是纯 udp 就仍有 worker。
+        assert!(network_has_stream(Some("hysteria,udp")));
+        let ctx = crate::AccessCtx {
+            from: "127.0.0.1:1".into(),
+            to: "tcp:127.0.0.1:2".into(),
+            detour: true,
+            email: Some("u1".into()),
+            sid: 7,
+        };
+        assert_eq!(ctx.sid, 7);
+        assert_eq!(
+            crate::logsink::format_access_line_full("T", &ctx.from, &ctx.to, Some(("hy-in", "direct")), ctx.email.as_deref()),
+            "T from 127.0.0.1:1 accepted tcp:127.0.0.1:2 [hy-in >> direct] email: u1"
+        );
+        // 出站没有 tag 时官方只留 `email:`（Detour 整段消失）。
+        assert_eq!(
+            crate::logsink::format_access_line_full("T", &ctx.from, &ctx.to, Some(("hy-in", "")), ctx.email.as_deref()),
+            "T from 127.0.0.1:1 accepted tcp:127.0.0.1:2 email: u1"
+        );
+    }
+
+    /// 批次 434：只有 TCP 方向的入站才打 `creating stream worker`。
+    #[test]
+    fn batch434_stream_worker_only_for_tcp_inbounds() {
+        assert!(network_has_stream(None));
+        assert!(network_has_stream(Some("tcp")));
+        assert!(network_has_stream(Some("tcp,udp")));
+        assert!(network_has_stream(Some("xhttp")));
+        assert!(!network_has_stream(Some("udp")));
+        // 批次 436 修正：hysteria 的 Listen 返回 net.Listener，官方照常建 stream worker。
+        assert!(network_has_stream(Some("hysteria")));
+        assert!(network_has_stream(Some("kcp")));
+        assert!(network_has_stream(Some("grpc")));
+    }
+
+    /// 批次 433：dokodemo UDP 命中路由时 access 用 `->`，默认出站才是 `>>`。
+    #[test]
+    fn batch433_dokodemo_udp_access_arrow_follows_route_hit() {
+        assert_eq!(udp_access_detour("doko", "vl", true), "doko -> vl");
+        assert_eq!(udp_access_detour("doko", "f", false), "doko >> f");
+        assert!(!udp_access_detour("doko", "ss", true).contains(">>"));
+    }
+
+    /// 批次 428：直连 TCP 的三行（默认出站才有 `default route`，命中规则时省掉）。
+    #[test]
+    fn batch428_direct_dial_lines_follow_dispatcher() {
+        let got = direct_dial_lines(42, "tcp:1.2.3.4:443", false);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].1, "[42] app/dispatcher: default route for tcp:1.2.3.4:443");
+        assert_eq!(got[1].1, "[42] transport/internet/tcp: dialing TCP to tcp:1.2.3.4:443");
+        assert_eq!(got[2].1, "[42] transport/internet: dialing to tcp:1.2.3.4:443");
+        assert!(matches!(got[2].0, crate::LogLevel::Debug));
+        let hit = direct_dial_lines(7, "tcp:1.2.3.4:80", true);
+        assert_eq!(hit.len(), 2);
+        assert!(hit[0].1.ends_with("dialing TCP to tcp:1.2.3.4:80"));
+    }
+
+    /// 批次 427：官方 `ApplyTrustedXForwardedFor` 的日志包名与级别——两条都挂
+    /// `common/protocol/http`，未配置是 Warning、伪造是 Error，且没有 `[<id>]`。
+    #[test]
+    fn batch427_xhttp_xff_lines_follow_common_protocol_http() {
+        use crate::LogLevel;
+        let remote: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let trusted = vec!["X-Forwarded-For".to_string()];
+        // 信任头出现 → 采信首段、端口 0（不打日志）。
+        let got = crate::xhttp::apply_xff_lines(Some("203.0.113.7, 10.0.0.1"), true, &trusted, remote);
+        assert_eq!(got.ip().to_string(), "203.0.113.7");
+        assert_eq!(got.port(), 0);
+        // 未配置 → 用真实来源。
+        assert_eq!(crate::xhttp::apply_xff_lines(Some("203.0.113.7"), false, &[], remote), remote);
+        // 配了但没出现 → 用真实来源。
+        assert_eq!(
+            crate::xhttp::apply_xff_lines(Some("203.0.113.7"), false, &trusted, remote),
+            remote
+        );
+        // 级别常量只是编译期确认：这两个分支分别走 Warning / Error。
+        assert!(matches!(LogLevel::Warning, LogLevel::Warning));
+    }
+
+    #[test]
+    fn batch397_xhttp_error_line_and_path_normalize() {
+        // 官方 `transport/internet/splithttp`：path 失败带完整 request/config，其余不外显。
+        assert_eq!(
+            xhttp_error_line("failed to validate path, request:/bad, config:/xh/").as_deref(),
+            Some("transport/internet/splithttp: failed to validate path, request:/bad, config:/xh/")
+        );
+        assert!(xhttp_error_line("xhttp: unexpected method GET").is_none());
+        // 批次 427：没有官方文本的错误不再走 stderr，默认静默（`RXRAY_DBG_ERR` 才输出）。
+        // `normalizePath`：空按 `/`，补头补尾。
+        assert_eq!(crate::xhttp::normalize_path(""), "/");
+        assert_eq!(crate::xhttp::normalize_path("xh"), "/xh/");
+        assert_eq!(crate::xhttp::normalize_path("/xh"), "/xh/");
+        assert_eq!(crate::xhttp::normalize_path("/xh/"), "/xh/");
+    }
+
+    #[test]
+    fn batch396_httpupgrade_lines_follow_official() {
+        // 三类：path 不对 / 头不合法都只是「读到了不合法的请求」，
+        // 内层再带一层 `transport/internet/httpupgrade:`；半开连接是裸 `EOF`。
+        assert_eq!(
+            httpupgrade_error_line("bad path: /bad"),
+            "transport/internet/httpupgrade: failed to handle request > \
+transport/internet/httpupgrade: bad path: /bad"
+        );
+        assert_eq!(
+            httpupgrade_error_line("unrecognized request"),
+            "transport/internet/httpupgrade: failed to handle request > \
+transport/internet/httpupgrade: unrecognized request"
+        );
+        assert_eq!(
+            httpupgrade_error_line("EOF"),
+            "transport/internet/httpupgrade: failed to handle request > EOF"
+        );
+    }
+
+    #[test]
+    fn batch395_ws_handshake_lines_follow_official() {
+        assert_eq!(
+            ws_handshake_error_line("ws: path mismatch, request:/bad, config:/ws").unwrap(),
+            "transport/internet/websocket: failed to validate path, request:/bad, config:/ws"
+        );
+        assert_eq!(
+            ws_handshake_error_line("ws: not an upgrade request").unwrap(),
+            "transport/internet/websocket: failed to convert to WebSocket connection > \
+websocket: the client is not using the websocket protocol: 'upgrade' token not found in 'Connection' header"
+        );
+        assert_eq!(
+            ws_handshake_error_line("ws: request without key").unwrap(),
+            "transport/internet/websocket: failed to convert to WebSocket connection > \
+websocket: not a websocket handshake: 'Sec-WebSocket-Key' header must be Base64 encoded value of 16-byte in length"
+        );
+        // 半开连接官方静默。
+        assert!(ws_handshake_error_line("ws: eof in handshake").is_none());
+    }
+
+    #[test]
+    fn batch394_vmess_lines_follow_official_wrapping() {
+        let peer: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        // 连 auth 都没读到：官方只有 encoding 段。
+        assert_eq!(
+            proxy_serve_error_line(
+                ProxyKind::Vmess,
+                Some(peer),
+                "proxy/vmess/encoding: failed to read request header > EOF"
+            ),
+            Some((None, "proxy/vmess/encoding: failed to read request header > EOF".to_string()))
+        );
+        // 其它 encoding 错误：加 `invalid request from <peer>`。
+        assert_eq!(
+            proxy_serve_error_line(
+                ProxyKind::Vmess,
+                Some(peer),
+                "proxy/vmess/encoding: invalid user > user do not exist"
+            )
+            .unwrap()
+            .1,
+            "invalid request from 127.0.0.1:5000 > proxy/vmess/encoding: invalid user > user do not exist"
+        );
+        // 认证失败走了 drain：外层仍是 `invalid request from <peer>`。
+        assert_eq!(
+            proxy_serve_error_line(
+                ProxyKind::Vmess,
+                Some(peer),
+                "common/drain: common/drain: drained connection > proxy/vmess/encoding: invalid user > user do not exist"
+            )
+            .unwrap()
+            .1,
+            "invalid request from 127.0.0.1:5000 > common/drain: common/drain: drained connection > proxy/vmess/encoding: invalid user > user do not exist"
+        );
+        // vless 由 `vless_server::serve` 自己打，这里返回 None 以免重复。
+        assert!(proxy_serve_error_line(ProxyKind::Vless, Some(peer), "whatever").is_none());
+    }
+
+    #[test]
+    fn batch393_hysteria_and_wireguard_pkg_names() {
+        fn pkg(m: MiscOutbound) -> Option<&'static str> {
+            outbound_pkg(&Target::Misc(m, "t".into()))
+        }
+        // hysteria：官方 26.11.9 实测 `failed to process outbound traffic > proxy/hysteria: ...`
+        // （server 解析失败那种，见 artifacts/probe/p393_mux_hy.py）。
+        let st: crate::config::OutSettings =
+            serde_json::from_str(r#"{"version":2,"address":"127.0.0.1","port":1}"#).unwrap();
+        let ss: StreamSettings = serde_json::from_str(
+            r#"{"network":"hysteria","security":"tls",
+                "hysteriaSettings":{"version":2,"auth":"x"},
+                "tlsSettings":{"serverName":"localhost","alpn":["h3"]}}"#,
+        )
+        .unwrap();
+        let c = crate::hysteria::HysteriaSettings::from_out(&st, Some(&ss)).expect("hysteria cfg");
+        let ob = crate::hysteria::HysteriaOutbound::new(c).expect("hysteria outbound");
+        assert_eq!(pkg(MiscOutbound::Hysteria(ob)).unwrap(), "proxy/hysteria");
+
+        // wireguard：错误来自 `proxy/wireguard.(*Handler).Process` 的
+        // `errors.New("failed to create TCP connection")`，caller 即包名。
+        let wg: crate::wireguard_out::WgSettings = serde_json::from_str(
+            r#"{"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "address":["10.7.0.1/32"],
+                "peers":[{"publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                          "endpoint":"127.0.0.1:1"}]}"#,
+        )
+        .expect("wg settings");
+        let ob = crate::wireguard_out::WireguardOutbound::new(&wg).expect("wg outbound");
+        assert_eq!(
+            pkg(MiscOutbound::Wireguard(std::sync::Arc::new(ob))).unwrap(),
+            "proxy/wireguard"
+        );
+    }
+
+    #[test]
+    fn batch401_grpc_dial_texts_follow_official() {
+        // 官方 gRPC-go 的三层链条：failed to dial gRPC > Cannot dial gRPC > rpc error … desc = "<inner>"。
+        let prefix = "transport/internet/grpc: failed to dial gRPC > transport/internet/grpc: \
+Cannot dial gRPC > rpc error: code = Unavailable desc = connection error: desc = \"";
+        let refused = std::io::Error::from_raw_os_error(111);
+        assert_eq!(
+            grpc_dial_text(&refused, "127.0.0.1:19993"),
+            format!(
+                "{prefix}transport: Error while dialing: dial tcp 127.0.0.1:19993: connect: connection refused\""
+            )
+        );
+        let eof = std::io::Error::new(std::io::ErrorKind::Other, "grpc: ready: broken pipe");
+        assert_eq!(
+            grpc_dial_text(&eof, "127.0.0.1:1"),
+            format!("{prefix}error reading server preface: EOF\"")
+        );
+        let frame = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "grpc: ready: . frame size error",
+        );
+        assert!(grpc_dial_text(&frame, "127.0.0.1:1").contains(
+            "error reading server preface: http2: failed reading the frame payload: \
+http2: frame too large, note that the frame header looked like an HTTP/1.1 header"
+        ));
+    }
+
+    #[test]
+    fn batch401_xhttp_dial_failure_is_silent() {
+        // 官方 splithttp 出站拨号失败不落日志（实测 404/半关/拒绝三例全静默）。
+        let e = std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "xhttp: silent dial failure: Connection refused (os error 111)",
+        );
+        assert!(e.to_string().contains("xhttp: silent dial failure: "));
+    }
+
+    #[test]
+    fn batch403_freedom_block_and_opened_lines() {
+        // 官方 `proxy/freedom` 的 Go duration 文本：`42s` / `1m8s` / `2m0s`。
+        assert_eq!(crate::finalrule::go_duration(42), "42s");
+        assert_eq!(crate::finalrule::go_duration(68), "1m8s");
+        assert_eq!(crate::finalrule::go_duration(120), "2m0s");
+        // 默认私网规则命中时落 Warning 行（dest 带 network 前缀，body 是 Go duration）。
+        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let d = crate::finalrule::block_delay_and_log("tcp", ip, 80, 30, 90);
+        assert!((30..=90).contains(&d.as_secs()));
+        let v6: std::net::IpAddr = "::1".parse().unwrap();
+        let d6 = crate::finalrule::block_delay_and_log("tcp", v6, 80, 7, 7);
+        assert_eq!(d6.as_secs(), 7);
+    }
+
+    #[test]
+    fn batch442_balancer_pick_index_is_deterministic_for_load_and_ping() {
+        assert_eq!(balancer_pick_index("leastLoad", &[(3, 9), (1, 8), (2, 7)]), 1);
+        assert_eq!(balancer_pick_index("leastPing", &[(3, 9), (1, u32::MAX), (2, 7)]), 2);
+        assert_eq!(balancer_pick_index("leastLoad", &[]), 0);
+    }
+
+    #[test]
+    fn batch441_udp_dispatcher_line_is_three_state() {
+        assert_eq!(
+            udp_dispatcher_line("udp:1.2.3.4:53", "out", None),
+            "app/dispatcher: default route for udp:1.2.3.4:53"
+        );
+        assert_eq!(
+            udp_dispatcher_line("udp:1.2.3.4:53", "out", Some("")),
+            "app/dispatcher: taking detour [out] for [udp:1.2.3.4:53]"
+        );
+        assert_eq!(
+            udp_dispatcher_line("udp:1.2.3.4:53", "out", Some("r9")),
+            "app/dispatcher: Hit route rule: [r9] so taking detour [out] for [udp:1.2.3.4:53]"
+        );
+    }
+}

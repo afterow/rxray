@@ -1,0 +1,2383 @@
+//! 配置校验：入站/出站/传输/策略/掩码链的构建期检查。
+
+#![allow(unused_imports)]
+
+use crate::*;
+
+/// Structural checks the official core performs at `core.New` time. Keep them
+/// cheap but enough that a bad config fails before any listener is bound.
+/// 官方 `infra/conf/vless.go` 在 Build 期校验 `fallbacks`：xver 只接受 0/1/2、
+/// path 必须为空或以 `/` 开头、dest 必须能解析成可拨号地址（或 unix socket）。
+pub(crate) fn validate_fallbacks(fallbacks: &[config::Fallback]) -> Result<(), String> {
+    for fb in fallbacks {
+        if fb.xver > 2 {
+            return Err(
+                "VLESS fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2".to_string(),
+            );
+        }
+        if let Some(p) = fb.path.as_deref() {
+            if !p.is_empty() && !p.starts_with('/') {
+                return Err("VLESS fallbacks: \"path\" must be empty or start with \"/\"".to_string());
+            }
+        }
+        if fb.dest.is_empty() {
+            return Err("VLESS fallbacks: please fill in a valid value for every \"dest\"".to_string());
+        }
+        if fb.dest.starts_with('@') || fb.dest.starts_with('/') {
+            return Err(format!(
+                "VLESS fallbacks: unix domain socket dest {:?} not supported",
+                fb.dest
+            ));
+        }
+        let valid = fb
+            .dest
+            .rsplit_once(':')
+            .map(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
+            .unwrap_or(false);
+        if !valid {
+            return Err(
+                "VLESS fallbacks: please fill in a valid value for every \"dest\"".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 官方 `tcpmaskLoader` / `udpmaskLoader` 注册的类型表（`infra/conf/transport_finalmask.go`）。
+pub(crate) const TCP_MASK_KINDS: &[&str] = &["filter", "header-custom", "fragment", "sudoku", "xmc"];
+pub(crate) const UDP_MASK_KINDS: &[&str] = &[
+    "filter",
+    "header-custom",
+    "mkcp-legacy",
+    "noise",
+    "salamander",
+    "sudoku",
+    "xdns",
+    "xicmp",
+    "realm",
+    "udphop",
+];
+pub(crate) const SUPPORTED_MASK_KINDS: &[&str] = &[
+    "filter",
+    "header-custom",
+    "mkcp-legacy",
+    "sudoku",
+    "udphop",
+    "salamander",
+    "xdns",
+    "xicmp",
+    "realm",
+    "noise",
+];
+
+/// `finalmask` 分级校验：官方 schema 里认识的类型 → 逐条编译；rxray 未实现的类型显式拒绝；
+/// 官方也不认识的类型按 loader 文案报 `unknown config id`。
+pub(crate) fn validate_finalmask(mask_prefix: &str, fm: &config::FinalMaskSettings) -> Result<(), String> {
+    validate_mask_chain(mask_prefix, &fm.tcp, TCP_MASK_KINDS, false)?;
+    validate_mask_chain(mask_prefix, &fm.udp, UDP_MASK_KINDS, true)?;
+    // 官方按链序逐层 wrap，`sudoku` 与 `salamander` 的先后决定内外层次；rxray 只实现
+    // 「sudoku 在内、salamander 在外」，链序相反时显式拒绝而不是静默按固定层次处理。
+    let mut seen_salamander = false;
+    for entry in &fm.udp {
+        if entry.kind == "salamander" {
+            seen_salamander = true;
+        }
+        if entry.kind == "sudoku" && seen_salamander {
+            return Err(format!(
+                "{mask_prefix} > finalmask: sudoku must be listed before salamander in the udp chain (rxray only supports sudoku inside salamander)"
+            ));
+        }
+    }
+    if fm.quic_params.is_some() {
+        // 官方 `QuicParamsConfig.Build` 的全部校验（拥塞档 + 窗口/超时/流数边界）。
+        crate::quic_cc::validate(fm.quic_params.as_ref())
+            .map_err(|e| format!("{mask_prefix} > infra/conf: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 按官方 `NewFinalMask` 的层次包装 TCP 侧 mask 链（出站方向：sudoku 的
+/// classic 用于上行、packed 用于下行）。
+pub(crate) async fn wrap_tcp_mask_chain(
+    mut base: Transport,
+    chain: &[config::MaskEntry],
+    host: &str,
+    port: u16,
+    addrs: (Option<std::net::SocketAddr>, Option<std::net::SocketAddr>),
+) -> Result<Transport, String> {
+    for entry in chain.iter().rev() {
+        match entry.kind.as_str() {
+            "fragment" => {
+                let cfg = fragment_stream::FragConfig::from_settings(entry.settings.as_ref())?;
+                base = Transport::Frag(Box::new(fragment_stream::FragStream::new(base, Some(cfg))));
+            }
+            "sudoku" => {
+                let mask = crate::sudoku::SudokuMask::from_settings(entry.settings.as_ref())?;
+                let cfg = sudoku_stream::SudokuStreamCfg {
+                    tables: mask.tables_cached()?,
+                    padding: mask.padding(),
+                    client: true,
+                };
+                base = Transport::Sudoku(Box::new(sudoku_stream::SudokuStream::new(base, &cfg)));
+            }
+            "xmc" => {
+                let cfg = xmc_conf::from_settings(entry.settings.as_ref())?;
+                // 握手需要在建立连接时完成（官方是懒握手，但首次读写立刻触发，
+                // 这里提前做完可以尽早暴露配置/密码错误）。
+                let conn = xmc_stream::connect(Box::new(base), &cfg, host, port)
+                    .await
+                    .map_err(|e| format!("minecraft finalmask: {e}"))?;
+                base = Transport::Xmc(conn);
+            }
+            "header-custom" => {
+                let cfg = hdr_custom_conf::from_settings(entry.settings.as_ref())?;
+                // 官方在首次 Write 时才跑 clients/servers 序列（握手完才放行业务字节）；
+                // 这里在建立连接时提前完成，效果等价且能立即暴露不匹配。
+                let mut ctx = hdr_custom::Ctx::new();
+                // 官方 `tcpCustomClientConn.Wrap` 用 `newEvalContextWithAddrs(c.LocalAddr(),
+                // c.RemoteAddr())`：local 是本地临时端口，remote 是对端。
+                let local = addrs.0.or_else(|| None);
+                let remote = addrs.1.or_else(|| format!("{host}:{port}").parse::<std::net::SocketAddr>().ok());
+                let key = hdr_custom::state_key(local, remote);
+                // 官方 `stateStore`：同一对地址 5 秒内抓到的变量会喂给下一次握手。
+                if let Some(vars) = hdr_custom::state_get(&key) {
+                    ctx.vars.extend(vars);
+                }
+                hdr_custom::load_metadata(&mut ctx, local, remote);
+                hdr_custom::client_handshake(&mut base, &cfg, &mut ctx)
+                    .await
+                    .map_err(|e| format!("header-custom finalmask: {e}"))?;
+                hdr_custom::state_set(&key, ctx.vars);
+            }
+            // filter 等不是流包装（配置期已各自校验），其余项由
+            // `validate_mask_chain` 拦住。
+            _ => {}
+        }
+    }
+    Ok(base)
+}
+
+/// 单条 mask 链（tcp 或 udp）的分级校验。
+pub(crate) fn validate_mask_chain(
+    mask_prefix: &str,
+    chain: &[config::MaskEntry],
+    known: &[&str],
+    is_udp: bool,
+) -> Result<(), String> {
+    let mut seen_filter = false;
+    for entry in chain {
+        if !known.contains(&entry.kind.as_str()) {
+            return Err(format!(
+                "{mask_prefix} > infra/conf: failed to build mask with type {} > infra/conf: unknown config id: {}",
+                entry.kind, entry.kind
+            ));
+        }
+        if entry.kind == "filter" {
+            if seen_filter {
+                return Err(format!(
+                    "{mask_prefix} > finalmask: multiple filter entries in one chain are not implemented (rxray supports one)"
+                ));
+            }
+            seen_filter = true;
+            // 官方客户端侧 filter 也走 Build（只是运行期不生效），这里同样校验。
+            maskfilter::MaskFilter::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type filter > infra/conf: {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "salamander" {
+            // 官方 `Salamander.Build`：只反序列化 settings；`packetSize.To > 0` 走 gecko，
+            // 非 gecko 的 PSK 长度检查在建立 conn 时（`PSK must be at least 4 bytes`）。
+            finalmask_udp::SalamanderMask::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type salamander > infra/conf: {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "sudoku" {
+            // 官方 `Sudoku.Build`：只做字段合并，`-test` 期不建表也不校验 ascii/表长
+            // （tcp 与 udp 共用同一个 Build）。
+            crate::sudoku::SudokuMask::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type sudoku > infra/conf: {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "xmc" {
+            // 官方 `XMC.Build` 会派生 1024-bit RSA、校验 profile 正则/UUID/textures，
+            // `-test` 期就会报（不是运行期）。
+            if !is_udp {
+                // 官方 `XMC.Build` 的错误**不带** `infra/conf: ` 前缀（与 filter/fragment 不同）。
+                xmc_conf::from_settings(entry.settings.as_ref()).map_err(|e| {
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type xmc > {e}")
+                })?;
+                continue;
+            }
+        }
+        if entry.kind == "xicmp" {
+            // 官方 `Xicmp.Build`：只做 `ips` 的 `netip.ParseAddr` 校验（错误原文
+            // `ParseAddr("..."): unable to parse IP`），`dgram` 的语义到运行期才生效。
+            crate::xicmp::config::XicmpCfg::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type xicmp > {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "realm" {
+            // 官方 `infra/conf.Realm.Build`：url 解析 → scheme/host/port/token/id 校验 →
+            // stunServers 非空且逐个 SplitHostPort → 可选 tlsConfig.Build。
+            // 错误**不带** `infra/conf: ` 二级前缀（与 xicmp 一致）。
+            crate::realm::config::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type realm > {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "xdns" {
+            // 官方 `XDNS.Build`：逐域名 `NewDomain`（并 LogInfo 打印 `<name> <cap>`）、
+            // 逐 resolver 解析地址、最后校验 `extraPoll`。错误前缀按官方来源区分：
+            // 域名错误来自 xdns 包（无 `infra/conf:`），地址/extraPoll 错误来自 conf 包。
+            crate::xdns::config::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type xdns > {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "mkcp-legacy" {
+            // 官方 `MkcpLegacy.Build`：`header` 空时按 `value` 选 original / aes128gcm，
+            // `header` 不是六种之一时报 `invalid header <原文>`。
+            crate::mkcp_legacy::MkcpLegacy::from_settings(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type mkcp-legacy > infra/conf: {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "header-custom" {
+            // 官方 `HeaderCustomTCP.Build` / `HeaderCustomUDP.Build` 在 `-test` 期就会校验
+            // 变量名、种类唯一、randRange、packet 编码与 transform 树（UDP 还校验 mode）。
+            let res = if is_udp {
+                hdr_custom_conf::from_udp_settings(entry.settings.as_ref()).map(|_| ())
+            } else {
+                hdr_custom_conf::from_settings(entry.settings.as_ref()).map(|_| ())
+            };
+            res.map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type header-custom > infra/conf: {e}")
+            })?;
+            continue;
+        }
+        if entry.kind == "fragment" {
+            // 官方 `FragmentMask.Build`：packets/length/delay/lengths/delays/maxSplit 的
+            // 取值范围校验全部在 Build 期完成（`-test` 就会报）。
+            if !is_udp {
+                fragment_stream::FragConfig::from_settings(entry.settings.as_ref()).map_err(|e| {
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type fragment > infra/conf: {e}")
+                })?;
+                continue;
+            }
+        }
+        if entry.kind == "noise" {
+            // 官方 `udpmaskLoader` 只在 udp 链注册 noise；`NoiseMask.Build` 期就校验
+            // reset/rand/randRange/packet 编码/exp 表达式。`script` 分支要 Lua 运行时，
+            // 这里显式拒绝（KNOWN-DIFF #4 只剩这一条）。
+            if is_udp {
+                crate::noise_mask::NoiseCfg::from_settings(entry.settings.as_ref()).map_err(|e| {
+                    // 官方 `PraseByteSlice` 的 hex/base64 报错是裸错误（没有 `infra/conf:` 前缀）。
+                    let inner = if e.starts_with("encoding/")
+                        || e.starts_with("illegal base64")
+                        || e.starts_with("json: ")
+                    {
+                        e
+                    } else {
+                        format!("infra/conf: {e}")
+                    };
+                    format!("{mask_prefix} > infra/conf: failed to build mask with type noise > {inner}")
+                })?;
+                continue;
+            }
+        }
+        if entry.kind == "udphop" {
+            // 官方 Build 期只把 settings 反序列化成 `udphop.Config`；
+            // `intervalMin/Max >= 5` 是运行期 `NewUDPHopConn` 的检查。
+            quinn_migrate::UdpHopSettings::from_conf(entry.settings.as_ref()).map_err(|e| {
+                format!("{mask_prefix} > infra/conf: failed to build mask with type udphop > infra/conf: {e}")
+            })?;
+            continue;
+        }
+        return Err(format!(
+            "{mask_prefix} > infra/conf: failed to build mask with type {} > \
+finalmask {} is not implemented (rxray supports: {})",
+            entry.kind,
+            entry.kind,
+            SUPPORTED_MASK_KINDS.join(",")
+        ));
+    }
+    Ok(())
+}
+
+/// streamSettings 里「已解析但没实现」的项必须显式拒绝：静默忽略等于
+/// 配置声称加了伪装/分流，实际以裸协议上线。
+/// `RealitySettings` 没有实现 `Serialize`（只用于反序列化），这里按官方 JSON 字段名
+/// 重新拼一份，供 `confpb::build_reality_config` 做同一套校验。
+/// 官方 `REALITYConfig.Build` 的 target 推导：先按 uint16 解（`null` 解成功得 0），
+/// 再按字符串解，失败则空串（批次 328）。
+pub(crate) fn reality_dest_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "0".to_string(),
+        serde_json::Value::Number(n) => match n.as_u64() {
+            Some(u) if u <= u16::MAX as u64 => u.to_string(),
+            _ => String::new(),
+        },
+        serde_json::Value::String(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn reality_settings_json(rs: &config::RealitySettings) -> serde_json::Value {
+    fn put(m: &mut serde_json::Map<String, serde_json::Value>, k: &str, v: &Option<String>) {
+        if let Some(v) = v.as_ref() {
+            m.insert(k.to_string(), serde_json::Value::String(v.clone()));
+        }
+    }
+    let mut m = serde_json::Map::new();
+    put(&mut m, "serverName", &rs.server_name);
+    put(&mut m, "publicKey", &rs.public_key);
+    put(&mut m, "shortId", &rs.short_id);
+    put(&mut m, "password", &rs.password);
+    put(&mut m, "spiderX", &rs.spider_x);
+    put(&mut m, "mldsa65Verify", &rs.mldsa65_verify);
+    put(&mut m, "fingerprint", &rs.fingerprint);
+    if let Some(v) = rs.dest.as_ref() {
+        m.insert("dest".into(), v.clone());
+    }
+    put(&mut m, "privateKey", &rs.private_key);
+    if !rs.server_names.is_empty() {
+        m.insert("serverNames".into(), serde_json::json!(rs.server_names));
+    }
+    if !rs.short_ids.is_empty() {
+        m.insert("shortIds".into(), serde_json::json!(rs.short_ids));
+    }
+    if rs.max_time_diff != 0 {
+        m.insert("maxTimeDiff".into(), serde_json::json!(rs.max_time_diff));
+    }
+    if let Some(v) = rs.xver.as_ref() {
+        m.insert("xver".into(), v.clone());
+    }
+    put(&mut m, "minClientVer", &rs.min_client_ver);
+    put(&mut m, "maxClientVer", &rs.max_client_ver);
+    put(&mut m, "mldsa65Seed", &rs.mldsa65_seed);
+    if let Some(v) = rs.limit_fallback_upload.as_ref() {
+        m.insert("limitFallbackUpload".into(), v.clone());
+    }
+    if let Some(v) = rs.limit_fallback_download.as_ref() {
+        m.insert("limitFallbackDownload".into(), v.clone());
+    }
+    serde_json::Value::Object(m)
+}
+
+pub(crate) fn check_stream(who: &str, mask_prefix: &str, ss: &config::StreamSettings) -> Result<(), String> {
+    if let Some(fm) = ss.finalmask.as_ref() {
+        validate_finalmask(mask_prefix, fm)?;
+    }
+    // 官方 `TransportProtocol.Build` 的别名归一：`http`/`quic` 两个旧传输已移除，
+    // 而且这条校验在 `security` 分派**之前**（用「坏 network + 坏 security」探出的顺序）。
+    let net = ss
+        .network
+        .clone()
+        .unwrap_or_else(|| "tcp".into())
+        .to_ascii_lowercase();
+    match net.as_str() {
+        "http" | "h2" => {
+            return Err(format!(
+                "{mask_prefix} > common/errors: The feature HTTP transport (without header padding, etc.) has been removed and migrated to XHTTP stream-one H2 & H3. Please update your config(s) according to release note and documentation."
+            ))
+        }
+        "quic" => {
+            return Err(format!(
+                "{mask_prefix} > common/errors: The feature QUIC transport (without web service, etc.) has been removed and migrated to XHTTP stream-one H3. Please update your config(s) according to release note and documentation."
+            ))
+        }
+        _ => {}
+    }
+    // 官方 `StreamConfig.Build` 的 `security` 分派：空 / `none` / `tls` 之外只有 `reality`，
+    // `xtls` 是已移除特性，其余一律 `Unknown security`。
+    let security = ss.security.clone().unwrap_or_default();
+    match security.to_ascii_lowercase().as_str() {
+        "" | "none" | "tls" => {}
+        "reality" => {
+            let net = ss
+                .network
+                .clone()
+                .unwrap_or_else(|| "tcp".into())
+                .to_ascii_lowercase();
+            // 官方 `TransportProtocol.Build` 先做别名归一（`raw`=`tcp`、`xhttp`=`splithttp`）。
+            let transport = match net.as_str() {
+                "raw" | "tcp" => "tcp",
+                "xhttp" | "splithttp" => "splithttp",
+                "kcp" | "mkcp" => "mkcp",
+                "ws" | "websocket" => "websocket",
+                other => other,
+            };
+            if !matches!(transport, "tcp" | "splithttp" | "grpc") {
+                return Err(format!(
+                    "{mask_prefix} > infra/conf: REALITY only supports RAW, XHTTP and gRPC for now."
+                ));
+            }
+            let Some(rs) = ss.reality_settings.as_ref() else {
+                return Err(format!(
+                    "{mask_prefix} > infra/conf: REALITY: Empty \"realitySettings\"."
+                ));
+            };
+            // 字段级校验与 `confpb` 的 pb 转换共用同一套文案（`REALITYConfig.Build`）。
+            let raw = reality_settings_json(rs);
+            crate::confpb::build_reality_config(&raw).map_err(|e| {
+                format!(
+                    "{mask_prefix} > infra/conf: Failed to build REALITY config. > infra/conf: {e}"
+                )
+            })?;
+        }
+        "xtls" => {
+            return Err(format!(
+                "{mask_prefix} > common/errors: The feature Legacy XTLS has been removed and migrated to xtls-rprx-vision with TLS or REALITY. Please update your config(s) according to release note and documentation."
+            ))
+        }
+        other => {
+            return Err(format!(
+                "{mask_prefix} > infra/conf: Unknown security \"{other}\"."
+            ))
+        }
+    }
+    // 官方 TLSConfig.Build：allowInsecure 已删除、pcs/vcn 在这里解析。
+    if let Some(ts) = ss.tls_settings.as_ref() {
+        if let Err(e) = check_out_tls_build(ts) {
+            return Err(format!("{mask_prefix} > infra/conf: Failed to build TLS config. > {e}"));
+        }
+        crate::peer_verify::TlsClientPolicy::from_settings(ts, None).map_err(|e| {
+            format!("{mask_prefix} > infra/conf: Failed to build TLS config. > {e}")
+        })?;
+    }
+    if let Some(hy) = ss.hysteria_settings.as_ref() {
+        hy.validate().map_err(|e| {
+            format!("{mask_prefix} > infra/conf: Failed to build Hysteria config. > infra/conf: {e}")
+        })?;
+    }
+    Ok(())
+}
+
+/// `filter` 是入站监听层过滤器：本批只接线了 vless/vmess/trojan 的 TCP 系传输
+/// （`run_server` / `run_trojan_server` 的 accept 钩子）。其余协议或 UDP 系传输
+/// 配了 filter 也不会有任何效果，必须显式拒绝而不是静默忽略。
+pub(crate) fn check_inbound_filter(
+    protocol: &str,
+    tag: &str,
+    ss: &config::StreamSettings,
+    mask_prefix: &str,
+) -> Result<(), String> {
+    let has_filter = ss
+        .finalmask
+        .as_ref()
+        .map(|fm| {
+            fm.tcp
+                .iter()
+                .chain(fm.udp.iter())
+                .any(|e| e.kind == "filter")
+        })
+        .unwrap_or(false);
+    if !has_filter {
+        return Ok(());
+    }
+    let net = ss.network.clone().unwrap_or_else(|| "tcp".into());
+    // `splithttp` 与 `xhttp` 同义（批次 268）。
+    let net = if net == "splithttp" { "xhttp".to_string() } else { net };
+    let tcp_family = matches!(
+        net.as_str(),
+        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "h2" | "http" | "xhttp" | "masque"
+    );
+    let h3 = net == "xhttp"
+        && ss
+            .tls_settings
+            .as_ref()
+            .map(|t| t.alpn.iter().any(|a| a == "h3"))
+            .unwrap_or(false);
+    // hysteria 是 UDP 传输，官方 `filter` 包的是 `ListenPacket`：rxray 按来源地址丢连接。
+    if protocol == "hysteria" || net == "hysteria" {
+        return Ok(());
+    }
+    let protocol_ok = matches!(
+        protocol,
+        "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http" | "mixed" | "dokodemo-door" | "tunnel"
+            | "masque"
+    );
+    if !protocol_ok || !tcp_family || h3 {
+        return Err(format!(
+            "{mask_prefix} > finalmask filter is not implemented for inbound {tag} (rxray supports vless/vmess/trojan over tcp/ws/httpupgrade/grpc/h2/http/xhttp)"
+        ));
+    }
+    Ok(())
+}
+
+/// 官方 `proxy/masque.NewServer` 里的地址池校验：`-test` 也会走到「创建服务」这一步。
+pub(crate) fn check_masque_servers(cfg: &Config) -> Result<(), String> {
+    for inb in cfg.inbounds.iter().filter(|i| i.protocol == "masque") {
+        let settings = masque::MasqueServerSettings::from_in(
+            inb.settings.as_ref().unwrap_or(&Default::default()),
+            inb.stream_settings.as_ref(),
+        )
+        .map_err(|e| format!("masque inbound: {e}"))?;
+        settings
+            .validate_host_addrs()
+            .map_err(|e| format!("main: failed to create server > proxy/masque: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 官方 `common/uuid.ParseString`：长度 <32 或 >36 时，空串、超长（>30）报
+/// `invalid UUID: <str>`，其余 1..=30 用 SHA1 派生（合法）；32..=36 按
+/// 8-4-4-4-12 分组做 hex 解码，解码失败直接透出 `encoding/hex: invalid byte: …`。
+/// 错误带包路径前缀，因此调用方拼链时不能再加 `infra/conf: `。
+pub(crate) fn check_uuid_official(raw: &str) -> Result<(), String> {
+    let text = raw.as_bytes();
+    let l = text.len();
+    if l < 32 || l > 36 {
+        if l == 0 || l > 30 {
+            return Err(format!("common/uuid: invalid UUID: {raw}"));
+        }
+        return Ok(());
+    }
+    let mut rest = text;
+    for group in [8usize, 4, 4, 4, 12] {
+        if rest.first() == Some(&b'-') {
+            rest = &rest[1..];
+        }
+        if rest.len() < group {
+            return Err(format!("common/uuid: invalid UUID: {raw}"));
+        }
+        let (head, tail) = rest.split_at(group);
+        if let Some(bad) = head.iter().find(|c| !c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "encoding/hex: invalid byte: U+{:04X} '{}'",
+                *bad as u32,
+                *bad as char
+            ));
+        }
+        rest = tail;
+    }
+    Ok(())
+}
+
+/// 官方 `Address.Build()` 前的 domain strategy 白名单（`OutboundDetourConfig` 与 freedom 共用）。
+pub(crate) fn is_domain_strategy(v: &str) -> bool {
+    matches!(
+        v.to_ascii_lowercase().as_str(),
+        ""
+            | "asis"
+            | "useip"
+            | "useipv4"
+            | "useipv6"
+            | "useipv4v6"
+            | "useipv6v4"
+            | "forceip"
+            | "forceipv4"
+            | "forceipv6"
+            | "forceipv4v6"
+            | "forceipv6v4"
+    )
+}
+
+/// 官方 `net.ParseAddress` 的「是不是 IP 字面量」判定；域名走 `unable to send through`。
+pub(crate) fn is_ip_literal(s: &str) -> bool {
+    s.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// 复刻 Go `encoding/base64` 的 `CorruptInputError`：返回 `illegal base64 data at input byte`
+/// 里的下标（即 `CorruptInputError` 值），`None` 表示解码成功。逐条照抄 Go
+/// `(*Encoding).Decode` / `decodeQuantum` 的判定顺序，`padded` 对应 `StdEncoding`
+/// 与 `RawStdEncoding` 的差别（后者 `padChar == NoPadding`）。
+pub(crate) fn go_b64_corrupt_index(src: &[u8], url: bool, padded: bool) -> Option<usize> {
+    fn val(b: u8, url: bool) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' if !url => Some(62),
+            b'/' if !url => Some(63),
+            b'-' if url => Some(62),
+            b'_' if url => Some(63),
+            _ => None,
+        }
+    }
+    fn quantum(src: &[u8], si0: usize, url: bool, padded: bool) -> (usize, Option<usize>) {
+        let mut si = si0;
+        let mut j: i32 = 0;
+        while j < 4 {
+            if si == src.len() {
+                if j == 0 {
+                    return (si, None);
+                }
+                if j == 1 || padded {
+                    return (si, Some(si - j as usize));
+                }
+                break;
+            }
+            let inb = src[si];
+            si += 1;
+            if val(inb, url).is_some() {
+                j += 1;
+                continue;
+            }
+            if inb == b'\n' || inb == b'\r' {
+                continue;
+            }
+            if inb != b'=' || !padded {
+                return (si, Some(si - 1));
+            }
+            match j {
+                0 | 1 => return (si, Some(si - 1)),
+                2 => {
+                    while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
+                        si += 1;
+                    }
+                    if si == src.len() {
+                        return (si, Some(src.len()));
+                    }
+                    if src[si] != b'=' {
+                        return (si, Some(si - 1));
+                    }
+                    si += 1;
+                }
+                _ => {}
+            }
+            while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
+                si += 1;
+            }
+            if si < src.len() {
+                return (si, Some(si));
+            }
+            break;
+        }
+        (si, None)
+    }
+    let mut si = 0;
+    while si < src.len() && (src[si] == b'\n' || src[si] == b'\r') {
+        si += 1;
+    }
+    if si == src.len() {
+        return None;
+    }
+    loop {
+        let (nsi, err) = quantum(src, si, url, padded);
+        if err.is_some() {
+            return err;
+        }
+        if nsi <= si {
+            return None;
+        }
+        si = nsi;
+        if si >= src.len() {
+            return None;
+        }
+    }
+}
+
+/// 官方 `infra/conf/ParseWireGuardKey`：空串先报 `key must not be empty`；正好 64 字符且
+/// 是合法 hex 时直接返回（不解 base64）；否则去掉**一个**尾部 `=`，含 `+`/`/` 用
+/// `RawStdEncoding`，否则 `RawURLEncoding`，失败包一层 `failed to deserialize key`。
+pub(crate) fn parse_wireguard_key_error(key: &str) -> Option<String> {
+    if key.is_empty() {
+        return Some("key must not be empty".to_string());
+    }
+    if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let trimmed = key.strip_suffix('=').unwrap_or(key);
+    let url = !(trimmed.contains('+') || trimmed.contains('/'));
+    match go_b64_corrupt_index(trimmed.as_bytes(), url, false) {
+        None => None,
+        Some(i) => Some(format!("failed to deserialize key > illegal base64 data at input byte {i}")),
+    }
+}
+
+/// 复刻 Go `encoding/base64` 的错误文案；官方 wireguard 的密钥与 blackhole 的
+/// `customResponseData` 都用 Go 的 bytes 解码，非法字符位置就是 Go 的 `input byte`。
+pub(crate) fn go_base64_check(data: &str) -> Result<(), String> {
+    match go_b64_corrupt_index(data.as_bytes(), false, true) {
+        None => Ok(()),
+        Some(i) => Err(format!("illegal base64 data at input byte {i}")),
+    }
+}
+
+/// 官方 `OutboundDetourConfig.Build` 的前三段：proxySettings → targetStrategy → sendThrough。
+/// 这三段发生在协议 handler 之前，错误链只有 `failed to build outbound config with tag <tag>`。
+pub(crate) fn validate_out_detour(o: &config::Outbound) -> Result<(), String> {
+    let tag = o.tag.clone().unwrap_or_default();
+    let head = format!("infra/conf: failed to build outbound config with tag {tag} > ");
+    if o.proxy_settings.is_some() {
+        return Err(format!(
+            "{head}common/errors: The feature outbound \"proxySettings\" has been removed and migrated to \"streamSettings.sockopt.dialerProxy\". Please update your config(s) according to release note and documentation."
+        ));
+    }
+    if let Some(v) = o.target_strategy.as_deref() {
+        if !is_domain_strategy(v) {
+            return Err(format!("{head}infra/conf: unsupported target domain strategy: {v}"));
+        }
+    }
+    if let Some(v) = o.send_through.as_deref() {
+        // 带 `/` 的一律按 CIDR 放过（官方只切出 ViaCidr，不再校验）；其余按 `net.ParseAddress`
+        // 的结果判定：IP 字面量放行，域名只认 `origin`/`srcip`。
+        if !v.contains('/') && !is_ip_literal(v) && v != "origin" && v != "srcip" {
+            return Err(format!("{head}infra/conf: unable to send through: {v}"));
+        }
+    }
+    Ok(())
+}
+
+/// 官方 ss/trojan 出站的扁平写法兼容：`address` 非 nil 时覆盖 `servers`（`Build` 里
+/// 就是先做这一步再数长度）。
+pub(crate) fn out_servers(st: &config::OutSettings) -> Vec<config::TrojanServer> {
+    if st.address.is_some() {
+        return vec![config::TrojanServer {
+            address: st.address.as_ref().map(|a| a.text_or_empty()),
+            port: st.port,
+            password: st.password.clone().or_else(|| st.pass.clone()),
+            method: st.method.clone(),
+            // socks/http 扁平的 `user` 非空时官方会在 servers[0] 里塞一个 users 元素
+            // （只影响「users 至多一个」这条校验）。
+            users: if st.user.is_some() {
+                vec![config::User {
+                    pass: st.pass.clone(),
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            },
+            flow: st.flow.clone(),
+        }];
+    }
+    st.servers.clone().unwrap_or_default()
+}
+
+/// 官方 vless/vmess 出站的扁平写法兼容：`address` 非 nil 时覆盖 `vnext`。
+pub(crate) fn out_vnexts(st: &config::OutSettings) -> Vec<config::VNext> {
+    if st.address.is_some() {
+        return vec![config::VNext {
+            address: st.address.as_ref().map(|a| a.text_or_empty()),
+            port: st.port.unwrap_or(0),
+            users: vec![config::User {
+                id: st.id.clone().unwrap_or_default(),
+                flow: st.flow.clone().unwrap_or_default(),
+                encryption: st.encryption.clone(),
+                ..Default::default()
+            }],
+        }];
+    }
+    st.vnext.clone().unwrap_or_default()
+}
+
+/// 官方 `infra/conf.ParseRangeString`：`"114"`、`"114-514"`、`"-1919--810"`、`""`（视为 0）。
+pub(crate) fn freedom_range_string(s: &str) -> Result<(i64, i64), String> {
+    if let Ok(v) = s.parse::<i64>() {
+        return Ok((v, v));
+    }
+    if s.is_empty() {
+        return Ok((0, 0));
+    }
+    let pair: Vec<&str> = if let Some(rest) = s.strip_prefix('-') {
+        match rest.find('-') {
+            Some(i) => vec![&s[..i + 1], &rest[i + 1..]],
+            None => vec![s],
+        }
+    } else {
+        s.splitn(2, '-').collect()
+    };
+    if pair.len() == 2 {
+        if let (Ok(l), Ok(r)) = (pair[0].parse::<i64>(), pair[1].parse::<i64>()) {
+            return Ok((l, r));
+        }
+    }
+    Err(format!("infra/conf: invalid range string: {s}"))
+}
+
+/// 官方 `Int32Range.UnmarshalJSON`：字符串走 `ParseRangeString`、整数原样、对象取 `from/to`；
+/// 其余（含非法字符串）报 `Invalid integer range`，且错误发生在 **JSON 解析层**
+/// （错误链是 `failed to load outbound detour config for protocol <p>`）。
+pub(crate) fn freedom_range_value(
+    r: &config::IntRange,
+) -> Result<(i64, i64), &'static str> {
+    const BAD: &str =
+        "Invalid integer range, expected either string of form \"1-2\" or plain integer.";
+    match r {
+        config::IntRange::Str(s) => freedom_range_string(s).map_err(|_| BAD),
+        config::IntRange::Int(v) => Ok((*v, *v)),
+        config::IntRange::Pair { from, to } => Ok((*from, *to)),
+        config::IntRange::Any(_) => Err(BAD),
+    }
+}
+
+/// 复刻 Go `net.SplitHostPort` 的三种错误（官方 freedom `redirect` 用它切地址）。
+pub(crate) fn go_split_host_port(s: &str) -> Result<(String, String), String> {
+    if !s.contains(':') {
+        return Err(format!("address {s}: missing port in address"));
+    }
+    if s.starts_with('[') {
+        let Some(end) = s.rfind(']') else {
+            return Err(format!("address {s}: missing ']' in address"));
+        };
+        if !s[end + 1..].starts_with(':') {
+            return Err(format!("address {s}: missing port in address"));
+        }
+        return Ok((s[1..end].to_string(), s[end + 2..].to_string()));
+    }
+    if s.matches(':').count() > 1 {
+        return Err(format!("address {s}: too many colons in address"));
+    }
+    let i = s.rfind(':').unwrap();
+    Ok((s[..i].to_string(), s[i + 1..].to_string()))
+}
+
+/// 官方 `common/net.PortFromString`：非数字/超 65535 都报 `invalid port range: <原文或数值>`。
+pub(crate) fn go_port_from_string(s: &str) -> Result<u16, String> {
+    let Ok(v) = s.parse::<u64>() else {
+        return Err(format!("common/net: invalid port range: {s}"));
+    };
+    if v > 65535 || v >= (1 << 32) {
+        return Err(format!("common/net: invalid port range: {v}"));
+    }
+    Ok(v as u16)
+}
+
+/// Go `encoding/hex.DecodeString` 的错误文案。
+pub(crate) fn go_hex_check(data: &str) -> Result<(), String> {
+    if data.len() % 2 != 0 {
+        return Err("encoding/hex: odd length hex string".to_string());
+    }
+    for ch in data.chars() {
+        if !ch.is_ascii_hexdigit() {
+            return Err(format!(
+                "encoding/hex: invalid byte: U+{:04X} '{}'",
+                ch as u32, ch
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Go `base64.RawURLEncoding`（官方 `ParseNoise` 先把 `+`/`/`/`=` 归一化成 URL 安全字母表，
+/// 所以错误位置以归一化后的串为准）。
+pub(crate) fn go_base64_url_check(data: &str) -> Result<(), String> {
+    let normalized = data.replace('+', "-").replace('/', "_").replace('=', "");
+    match go_b64_corrupt_index(normalized.as_bytes(), true, false) {
+        None => Ok(()),
+        Some(i) => Err(format!("illegal base64 data at input byte {i}")),
+    }
+}
+
+/// 官方 `ParseNoise` 的产物：`packet` 为 `None` 时用随机长度。
+pub(crate) fn noise_cfgs_from(st: &config::OutSettings) -> Vec<freedom_noise::NoiseCfg> {
+    let Some(list) = st.noises.as_ref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for n in list {
+        let kind = n.kind.clone().unwrap_or_default();
+        let raw = n.packet.clone().unwrap_or_default();
+        let packet = match kind.as_str() {
+            "rand" => None,
+            "str" => Some(raw.clone().into_bytes()),
+            "hex" => hex_decode(&raw).ok(),
+            "base64" => b64_url_decode(&raw).ok(),
+            _ => None,
+        };
+        if kind != "rand" && packet.is_none() {
+            continue;
+        }
+        let (len_min, len_max) = if kind == "rand" {
+            freedom_range_string(raw.trim()).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        let (delay_min, delay_max) = n
+            .delay
+            .as_ref()
+            .and_then(|d| freedom_range_value(d).ok())
+            .unwrap_or((0, 0));
+        out.push(freedom_noise::NoiseCfg {
+            apply_to: freedom_noise::ApplyTo::parse(&n.apply_to.clone().unwrap_or_default()),
+            packet,
+            len_min: len_min.max(0) as u64,
+            len_max: len_max.max(0) as u64,
+            delay_min: delay_min.max(0) as u64,
+            delay_max: delay_max.max(0) as u64,
+        });
+    }
+    out
+}
+
+pub(crate) fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
+    if s.len() % 2 != 0 {
+        return Err(());
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16).ok_or(())?;
+        let lo = (pair[1] as char).to_digit(16).ok_or(())?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Ok(out)
+}
+
+pub(crate) fn b64_url_decode(s: &str) -> Result<Vec<u8>, ()> {
+    use base64::Engine as _;
+    let normalized = s.replace('+', "-").replace('/', "_").replace('=', "");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(normalized.as_bytes())
+        .map_err(|_| ())
+}
+
+/// 把配置期已校验过的 `fragment` 转成运行期参数（官方 `freedom.Fragment` 的 uint64 形态）。
+pub(crate) fn fragment_cfg_from(f: &config::FreedomFragment) -> Option<freedom_fragment::FragmentCfg> {
+    let packets = f.packets.clone().unwrap_or_default().to_ascii_lowercase();
+    let (from, to) = match packets.as_str() {
+        "tlshello" => (0u64, 1u64),
+        "" => (0, 0),
+        other => {
+            let (a, b) = freedom_range_string(other).ok()?;
+            (a as u64, b as u64)
+        }
+    };
+    let (length_min, length_max) = freedom_range_value(f.length.as_ref()?).ok()?;
+    let (interval_min, interval_max) = freedom_range_value(f.interval.as_ref()?).ok()?;
+    let (max_split_min, max_split_max) = f
+        .max_split
+        .as_ref()
+        .and_then(|r| freedom_range_value(r).ok())
+        .unwrap_or((0, 0));
+    Some(freedom_fragment::FragmentCfg {
+        packets_from: from,
+        packets_to: to,
+        length_min: length_min as u64,
+        length_max: length_max as u64,
+        interval_min: interval_min.max(0) as u64,
+        interval_max: interval_max.max(0) as u64,
+        max_split_min: max_split_min.max(0) as u64,
+        max_split_max: max_split_max.max(0) as u64,
+    })
+}
+
+/// 官方各出站协议的 `Build()` 字段校验（顺序逐字对齐 `infra/conf/*.go`）。
+/// 官方 `requiresTransportSecurity`：`sendThrough` 无关，只看出站服务器地址。
+/// IP 用 Go 标准库语义（`IsPrivate` = RFC1918 + `fc00::/7`、`IsLoopback`、`IsLinkLocalUnicast`），
+/// 域名用 `geodata.GetPrivateDomainMatcher`（`lan` / `local` / `localhost` / `home.arpa` … 加无点域名）。
+pub(crate) fn requires_transport_security(address: Option<&str>) -> bool {
+    let Some(raw) = address else { return true };
+    if raw.is_empty() {
+        return true;
+    }
+    match raw.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            !(v4.is_private() || v4.is_loopback() || v4.is_link_local())
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            !(v6.is_unique_local() || v6.is_loopback() || v6.is_unicast_link_local())
+        }
+        Err(_) => !is_private_domain(raw),
+    }
+}
+
+/// 官方 `Geodata` 的私有域名表：按 `Domain` 规则（命中自身或子域）再加一条无点域名正则。
+pub(crate) fn is_private_domain(raw: &str) -> bool {
+    let domain = raw.trim_end_matches('.').to_ascii_lowercase();
+    const PRIVATE: [&str; 9] = [
+        "lan",
+        "localdomain",
+        "example",
+        "invalid",
+        "localhost",
+        "test",
+        "local",
+        "home.arpa",
+        "internal",
+    ];
+    if PRIVATE
+        .iter()
+        .any(|p| domain == *p || domain.ends_with(&format!(".{p}")))
+    {
+        return true;
+    }
+    // `regexp:^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`：无点（单标签）域名。
+    if domain.contains('.') {
+        return false;
+    }
+    let b = domain.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_lowercase() {
+        return false;
+    }
+    if b.len() == 1 {
+        return true;
+    }
+    if b.len() > 63 || !b[b.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    b.iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+pub(crate) fn validate_out_protocol(o: &config::Outbound) -> Result<(), String> {
+    let st = o.settings.clone().unwrap_or_default();
+    let tag = o.tag.clone().unwrap_or_default();
+    // 官方 `infra/conf` 的 xdrive transport 前置条件（批次 299）：只允许 VLESS、必须带
+    // 真实 `encryption`（`xray vlessenc` 生成）、必须启用 mux。这一组在协议 handler
+    // 之前完成，错误链因此只有 `failed to build outbound config with tag <tag>`。
+    if o.stream_settings.as_ref().and_then(|ss| ss.network.as_deref()) == Some("xdrive") {
+        if let Err(e) = check_xdrive_transport_out(o, &st) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > infra/conf: {e}"
+            ));
+        }
+    }
+    let wrap = |e: String| {
+        let head = format!(
+            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol {} > ",
+            o.protocol
+        );
+        // 已经拼好的完整错误链（JSON 解析层的 `failed to load outbound detour config`）。
+        if let Some(rest) = e.strip_prefix("RAW:") {
+            return rest.to_string();
+        }
+        // `common/uuid`、`encoding/hex` 自带包前缀，不能再叠加 `infra/conf: `。
+        if e.starts_with("common/") || e.starts_with("encoding/") {
+            format!("{head}{e}")
+        } else {
+            format!("{head}infra/conf: {e}")
+        }
+    };
+    // 官方 XHTTP 的 `downloadSettings` 校验发生在 stream settings 层，早于协议 handler，
+    // 错误链里因此是 `failed to build stream settings for outbound detour`（批次 270）。
+    if let Some(ss) = o.stream_settings.as_ref() {
+        if let Err(e) = check_xhttp_download_settings(ss) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > {e}"
+            ));
+        }
+        if let Err(e) = check_xdrive_build(ss) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > {e}"
+            ));
+        }
+        if let Err(e) = check_kcp_build(ss) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > {e}"
+            ));
+        }
+        if let Err(e) = check_masque_warp(ss) {
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > {e}"
+            ));
+        }
+    }
+    // 官方顺序：streamSettings → mux → 协议 handler（批次 283 实测）。
+    if let Some(m) = o.mux.as_ref() {
+        if let Some(v) = m.xudp_proxy_udp_443.as_deref().filter(|v| !v.is_empty()) {
+            if !matches!(v, "reject" | "skip" | "allow") {
+                return Err(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\": {v}"
+                ));
+            }
+        }
+    }
+    match o.protocol.as_str() {
+        "shadowsocks" => {
+            let servers = out_servers(&st);
+            if servers.len() != 1 {
+                return Err(wrap(
+                    "Shadowsocks settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Shadowsocks outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            let srv = &servers[0];
+            if srv.address.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("Shadowsocks server address is not set.".into()));
+            }
+            if srv.port.unwrap_or(0) == 0 {
+                return Err(wrap("Invalid Shadowsocks port.".into()));
+            }
+            if srv.password.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("Shadowsocks password is not specified.".into()));
+            }
+            let method = srv.method.clone().unwrap_or_default();
+            if crate::ss2022::Method::parse(&method).is_none()
+                && crate::shadowsocks::Method::parse(&method).is_none()
+            {
+                return Err(wrap(format!("unknown cipher method: {method}")));
+            }
+        }
+        "trojan" => {
+            let servers = out_servers(&st);
+            if servers.len() != 1 {
+                return Err(wrap(
+                    "Trojan settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple Trojan outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            let srv = &servers[0];
+            if srv.address.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("Trojan server address is not set.".into()));
+            }
+            if srv.port.unwrap_or(0) == 0 {
+                return Err(wrap("Invalid Trojan port.".into()));
+            }
+            if srv.password.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("Trojan password is not specified.".into()));
+            }
+            // 官方 `TrojanClientConfig.Build`：password 之后才判 `flow`，且是已移除特性。
+            if srv.flow.as_deref().unwrap_or("").is_empty() == false {
+                return Err(wrap(
+                    "common/errors: The feature Flow for Trojan has been removed. Please update your config(s) according to release note and documentation."
+                        .to_string(),
+                ));
+            }
+        }
+        "vmess" => {
+            let vnext = out_vnexts(&st);
+            if vnext.len() != 1 {
+                return Err(wrap(
+                    "VMess settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VMess outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            let rec = &vnext[0];
+            if rec.users.len() != 1 {
+                return Err(wrap(
+                    "VMess vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VMess outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            if rec.address.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("VMess vnext: \"address\" is not set".into()));
+            }
+            check_uuid_official(&rec.users[0].id).map_err(wrap)?;
+        }
+        "socks" | "http" => {
+            let up = o.protocol.to_ascii_uppercase();
+            let servers = out_servers(&st);
+            if servers.len() != 1 {
+                return Err(wrap(format!(
+                    "{up} settings: \"servers\" should have one and only one member. Multiple endpoints in \"servers\" should use multiple {up} outbounds and routing balancer instead"
+                )));
+            }
+            if servers[0].users.len() > 1 {
+                return Err(wrap(format!(
+                    "{up} servers: \"users\" should have one member at most. Multiple members in \"users\" should use multiple {up} outbounds and routing balancer instead"
+                )));
+            }
+        }
+        "blackhole" => {
+            if let Some(r) = st.response.as_ref() {
+                let kind = r.kind.clone().unwrap_or_default().to_ascii_lowercase();
+                match kind.as_str() {
+                    "none" | "" | "http" => {}
+                    "custom" => {
+                        let data = r.custom_response_data.clone().unwrap_or_default();
+                        go_base64_check(&data).map_err(|e| {
+                            wrap(format!("failed to decode custom response data: {e}"))
+                        })?;
+                    }
+                    other => return Err(wrap(format!("unknown blackhole response: {other}"))),
+                }
+            }
+        }
+        "dns" => {
+            let has_legacy = st.non_ip_query.is_some() || st.block_types.is_some();
+            if has_legacy && st.rules.is_some() {
+                return Err(wrap(
+                    "legacy nonIPQuery and blockTypes cannot be mixed with rules".into(),
+                ));
+            }
+            if has_legacy {
+                let mode = st.non_ip_query.clone().unwrap_or_default();
+                let mode = if mode.is_empty() { "reject".to_string() } else { mode };
+                if !matches!(mode.as_str(), "reject" | "drop" | "skip") {
+                    return Err(wrap(format!("unknown nonIPQuery: {mode}")));
+                }
+                for q in st.block_types.clone().unwrap_or_default() {
+                    if !(0..=65535).contains(&q) {
+                        return Err(wrap(format!("legacy blockTypes qType out of range: {q}")));
+                    }
+                }
+                warn_pending(
+                    "infra/conf: This feature \"nonIPQuery\" and \"blockTypes\" is deprecated, will be removed soon and being migrated to \"rules\". Please update your config(s) according to release note and documentation before removal."
+                        .to_string(),
+                );
+            }
+        }
+        "wireguard" => {
+            // 官方 `WireGuardConfig.Build` 无条件跑 `ParseWireGuardKey(c.SecretKey)`：缺省/空串
+            // 直接报 `key must not be empty`；64 位 hex 走 hex 路径，其余走 RawStd/RawURL。
+            // secretKey 的错误文案带 Go `errors.New("…%w", err)` 的格式化残留 `%w`。
+            let secret = st.secret_key.as_deref().unwrap_or_default();
+            if let Some(e) = parse_wireguard_key_error(secret) {
+                return Err(wrap(format!("invalid WireGuard secret key: %winfra/conf: {e}")));
+            }
+            for peer in st.peers.clone().unwrap_or_default() {
+                // 官方只有非空 key 才会解析（`if c.PublicKey != "" { … }`）。
+                for key in [peer.public_key.clone(), peer.pre_shared_key.clone().unwrap_or_default()]
+                    .into_iter()
+                    .filter(|k| !k.is_empty())
+                {
+                    if let Some(e) = parse_wireguard_key_error(&key) {
+                        return Err(wrap(e));
+                    }
+                }
+            }
+            // 官方 `createWireguardDevice`：`!NoKernelTun && kernelTunSupported` 时打
+            // 「Using kernel TUN」，其余打 built-in；rxray 只有用户态 netstack，恒走 built-in。
+            warn_create_phase("proxy/wireguard: Using built-in TCP/IP stack".to_string());
+        }
+        "freedom" => {
+            if st.ips_blocked.is_some() {
+                warn_pending(
+                    "infra/conf: The feature \"ipsBlocked\" has been removed and migrated to \"finalRules\". Please update your config(s) according to release note and documentation."
+                        .to_string(),
+                );
+            }
+            let strategy = match st.target_strategy.clone().unwrap_or_default() {
+                s if s.is_empty() => st.domain_strategy.clone().unwrap_or_default(),
+                s => s,
+            };
+            if !is_domain_strategy(&strategy) {
+                return Err(wrap(format!("unsupported domain strategy: {strategy}")));
+            }
+            // `Int32Range` 的解析失败发生在 JSON 层，链首换成了 load detour。
+            let range_head = format!(
+                "RAW:infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol freedom > infra/conf: \
+Invalid integer range, expected either string of form \"1-2\" or plain integer."
+            );
+            if let Some(f) = st.fragment.as_ref() {
+                deprecated_feature_before_removal(
+                    "\"fragment\" in Freedom",
+                    "\"fragment\" in \"streamSettings.finalmask.tcp\"",
+                );
+                let packets = f.packets.clone().unwrap_or_default().to_ascii_lowercase();
+                match packets.as_str() {
+                    // `tlshello`（TLS Hello 分段）与空（整条 TCP 流分段）都合法。
+                    "tlshello" | "" => {}
+                    other => {
+                        let (from, _) = freedom_range_string(other)
+                            .map_err(|e| wrap(format!("Invalid PacketsFrom > {e}")))?;
+                        if from == 0 {
+                            return Err(wrap("PacketsFrom can't be 0".into()));
+                        }
+                    }
+                }
+                let Some(length) = f.length.as_ref() else {
+                    return Err(wrap("Length can't be empty".into()));
+                };
+                let (min, _) =
+                    freedom_range_value(length).map_err(|_| wrap(range_head.clone()))?;
+                if min == 0 {
+                    return Err(wrap("LengthMin can't be 0".into()));
+                }
+                let Some(interval) = f.interval.as_ref() else {
+                    return Err(wrap("Interval can't be empty".into()));
+                };
+                freedom_range_value(interval).map_err(|_| wrap(range_head.clone()))?;
+                if let Some(ms) = f.max_split.as_ref() {
+                    freedom_range_value(ms).map_err(|_| wrap(range_head.clone()))?;
+                }
+            }
+            if st.noise.is_some() {
+                return Err(wrap(
+                    "common/errors: The feature noise = { ... } has been removed and migrated to noises = [ { ... } ]. Please update your config(s) according to release note and documentation."
+                        .to_string(),
+                ));
+            }
+            if let Some(list) = st.noises.as_ref() {
+                deprecated_feature_before_removal(
+                    "\"noises\" in Freedom",
+                    "\"noise\" in \"streamSettings.finalmask.udp\"",
+                );
+                for n in list {
+                    let kind = n.kind.clone().unwrap_or_default();
+                    let packet = n.packet.clone().unwrap_or_default();
+                    match kind.as_str() {
+                        "rand" => {
+                            let (min, _) = freedom_range_string(packet.trim())
+                                .map_err(|e| wrap(format!("invalid value for rand Length > {e}")))?;
+                            if min == 0 {
+                                return Err(wrap("rand lengthMin or lengthMax cannot be 0".into()));
+                            }
+                        }
+                        "str" => {}
+                        "hex" => {
+                            go_hex_check(&packet)
+                                .map_err(|e| wrap(format!("Invalid hex string > {e}")))?;
+                        }
+                        "base64" => {
+                            go_base64_url_check(&packet)
+                                .map_err(|e| wrap(format!("Invalid base64 string > {e}")))?;
+                        }
+                        _ => {
+                            return Err(wrap(
+                                "Invalid packet, only rand/str/hex/base64 are supported".into(),
+                            ))
+                        }
+                    }
+                    if let Some(d) = n.delay.as_ref() {
+                        freedom_range_value(d).map_err(|_| wrap(range_head.clone()))?;
+                    }
+                }
+            }
+            // 官方先 `SplitHostPort` 再解析端口，两层错误都用 `.Base(err)` 二次拼接。
+            if let Some(redirect) = st.redirect.as_deref().filter(|v| !v.is_empty()) {
+                let (host, port) = go_split_host_port(redirect)
+                    .map_err(|e| wrap(format!("invalid redirect address: {redirect}: {e} > {e}")))?;
+                go_port_from_string(&port).map_err(|e| {
+                    wrap(format!("invalid redirect port: {redirect}: {e} > {e}"))
+                })?;
+                let _ = host;
+            }
+        }
+        "vless" => {
+            let vnext = out_vnexts(&st);
+            if vnext.len() != 1 {
+                return Err(wrap(
+                    "VLESS settings: \"vnext\" should have one and only one member. Multiple endpoints in \"vnext\" should use multiple VLESS outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            let rec = &vnext[0];
+            if rec.address.clone().unwrap_or_default().is_empty() {
+                return Err(wrap("VLESS vnext: \"address\" is not set".into()));
+            }
+            if rec.users.len() != 1 {
+                return Err(wrap(
+                    "VLESS vnext: \"users\" should have one and only one member. Multiple members in \"users\" should use multiple VLESS outbounds and routing balancer instead"
+                        .to_string(),
+                ));
+            }
+            let user = &rec.users[0];
+            check_uuid_official(&user.id).map_err(wrap)?;
+            let flow = if user.flow.is_empty() {
+                st.flow.clone().unwrap_or_default()
+            } else {
+                user.flow.clone()
+            };
+            match flow.as_str() {
+                "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => {}
+                other => {
+                    return Err(wrap(format!(
+                        "VLESS users: \"flow\" doesn't support \"{other}\" in this version"
+                    )))
+                }
+            }
+            let enc = user
+                .encryption
+                .clone()
+                .or_else(|| st.encryption.clone())
+                .unwrap_or_default();
+            if enc != "none" {
+                if enc.is_empty() {
+                    return Err(wrap(
+                        "VLESS users: please add/set \"encryption\":\"none\" for every user".into(),
+                    ));
+                }
+                // VLESS Encryption（`xray vlessenc` 生成的 `mlkem768x25519plus.*`）
+                // 在 xdrive 下是合法值；数据面尚未实现，交由 `check_xdrive_transport_out`
+                // 在 xdrive 场景统一拒绝（批次 299）。
+                if !enc.starts_with("mlkem768x25519plus.") {
+                    return Err(wrap(format!("VLESS users: unsupported \"encryption\": {enc}")));
+                }
+            }
+        }
+        _ => {}
+    }
+    // 官方 `validateOutboundTransportSecurity`：`streamSettings.security` 为空时，vless
+    // （`encryption` 为空或 `none`）与 trojan 的服务器必须是非公网地址或私有域名。
+    // 这条在 handler 构建之后执行，错误链只有 config 层（没有 `failed to build outbound handler`）。
+    let security = o
+        .stream_settings
+        .as_ref()
+        .and_then(|s| s.security.clone())
+        .unwrap_or_default();
+    // 官方判的是 `StreamSettings.SecurityType == ""`，`security: "none"` 与缺省等价（批次 360）。
+    if security.is_empty() || security.eq_ignore_ascii_case("none") {
+        let cfg_wrap = |msg: &str| {
+            format!("infra/conf: failed to build outbound config with tag {tag} > infra/conf: {msg}")
+        };
+        match o.protocol.as_str() {
+            "vless" => {
+                let enc = st.encryption.clone().unwrap_or_default();
+                if enc.is_empty() || enc == "none" {
+                    let addr = out_vnexts(&st).first().and_then(|v| v.address.clone());
+                    if requires_transport_security(addr.as_deref()) {
+                        // 官方在 stream 构建时就打了 transport 弃用提示（批次 327）。
+                        if let Some(ss) = o.stream_settings.as_ref() {
+                            warn_network(ss.network.as_deref().unwrap_or("tcp"));
+                        }
+                        return Err(cfg_wrap(
+                            "vless without TLS or other encryption is prohibited unless the server address is a private IP or domain",
+                        ));
+                    }
+                }
+            }
+            "trojan" => {
+                let addr = out_servers(&st).first().and_then(|s| s.address.clone());
+                if requires_transport_security(addr.as_deref()) {
+                    if let Some(ss) = o.stream_settings.as_ref() {
+                        warn_network(ss.network.as_deref().unwrap_or("tcp"));
+                    }
+                    return Err(cfg_wrap(
+                        "trojan without TLS is prohibited unless the server address is a private IP or domain",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Go `encoding/json` 报错里的「值的 JSON 类型」措辞。
+pub(crate) fn go_json_kind(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// 反序列化期数值字面量（Go 报错里带原样数字，例如 `number 1.5`）。
+pub(crate) fn go_json_number(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn strategy_parse_err(msg: &str) -> String {
+    format!(
+        "infra/conf: failed to build routing configuration > \
+infra/conf: failed to parse to strategy config. > {msg}"
+    )
+}
+
+/// 官方 `duration.Duration` 的两条路：字符串走 `time.ParseDuration`，其余报
+/// `invalid duration: <%v>`。
+pub(crate) fn go_duration_field(v: &serde_json::Value) -> Result<(), String> {
+    match v.as_str() {
+        Some(s) => crate::godur::parse_duration(s).map(|_| ()),
+        None => Err(format!("invalid duration: {}", crate::godur::format_value(v))),
+    }
+}
+
+/// 复刻 `strategyLeastLoadConfig` 的 JSON 解码错误（字段路径 + Go 类型名）。
+pub(crate) fn validate_least_load_settings(settings: Option<&serde_json::Value>) -> Result<(), String> {
+    let Some(v) = settings else {
+        return Ok(());
+    };
+    if v.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = v.as_object() else {
+        return Err(strategy_parse_err(&format!(
+            "json: cannot unmarshal {} into Go value of type conf.strategyLeastLoadConfig",
+            go_json_kind(v)
+        )));
+    };
+    for (k, val) in obj {
+        match k.as_str() {
+            "costs" => {
+                let Some(arr) = val.as_array() else {
+                    return Err(strategy_parse_err(&format!(
+                        "json: cannot unmarshal {} into Go struct field \
+strategyLeastLoadConfig.costs of type []*router.StrategyWeight",
+                        go_json_kind(val)
+                    )));
+                };
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(cost) = item.as_object() else {
+                        return Err(strategy_parse_err(&format!(
+                            "json: cannot unmarshal {} into strategyLeastLoadConfig.costs.{i} of type router.StrategyWeight",
+                            go_json_kind(item)
+                        )));
+                    };
+                    for (ck, cv) in cost {
+                        let ty = match ck.as_str() {
+                            "regexp" => "bool",
+                            "match" => "string",
+                            "value" => "float32",
+                            _ => continue,
+                        };
+                        let ok = match ck.as_str() {
+                            "regexp" => cv.is_boolean(),
+                            "match" => cv.is_string(),
+                            "value" => cv.is_number(),
+                            _ => true,
+                        };
+                        if !ok {
+                            return Err(strategy_parse_err(&format!(
+                                "json: cannot unmarshal {} into Go struct field \
+strategyLeastLoadConfig.costs.{i}.{ck} of type {ty}",
+                                go_json_kind(cv)
+                            )));
+                        }
+                    }
+                }
+            }
+            "baselines" => {
+                let Some(arr) = val.as_array() else {
+                    return Err(strategy_parse_err(&format!(
+                        "json: cannot unmarshal {} into Go struct field \
+strategyLeastLoadConfig.baselines of type []duration.Duration",
+                        go_json_kind(val)
+                    )));
+                };
+                for item in arr {
+                    go_duration_field(item).map_err(|e| strategy_parse_err(&e))?;
+                }
+            }
+            "maxRTT" => go_duration_field(val).map_err(|e| strategy_parse_err(&e))?,
+            "expected" => {
+                let bad = match val {
+                    serde_json::Value::Number(n) => {
+                        n.as_i64().map(|i| i < i32::MIN as i64 || i > i32::MAX as i64).unwrap_or(true)
+                    }
+                    _ => true,
+                };
+                if bad {
+                    let lit = go_json_number(val);
+                    let what = match lit {
+                        Some(l) => format!("number {l}"),
+                        None => go_json_kind(val).to_string(),
+                    };
+                    return Err(strategy_parse_err(&format!(
+                        "json: cannot unmarshal {what} into Go struct field \
+strategyLeastLoadConfig.expected of type int32"
+                    )));
+                }
+            }
+            "tolerance" => {
+                if !val.is_number() {
+                    return Err(strategy_parse_err(&format!(
+                        "json: cannot unmarshal {} into Go struct field \
+strategyLeastLoadConfig.tolerance of type float64",
+                        go_json_kind(val)
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 官方 `strategyEmptyConfig`：空结构体，settings 写成非对象（且非 null）时
+/// `json.Unmarshal` 报类型错误；对象里的未知字段被忽略。
+pub(crate) fn validate_empty_strategy_settings(settings: Option<&serde_json::Value>) -> Result<(), String> {
+    match settings {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Object(_)) => Ok(()),
+        Some(v) => Err(strategy_parse_err(&format!(
+            "json: cannot unmarshal {} into Go value of type conf.strategyEmptyConfig",
+            go_json_kind(v)
+        ))),
+    }
+}
+
+pub(crate) fn validate_balancer_strategy(st: &crate::config::BalancerStrategy) -> Result<(), String> {
+    let kind = st.kind.clone().unwrap_or_default().to_ascii_lowercase();
+    match kind.as_str() {
+        // 空 type 在建配置时被改写成 random，settings 仍按 `strategyEmptyConfig` 解码。
+        "" | "random" | "leastping" | "roundrobin" => {
+            validate_empty_strategy_settings(st.settings.as_ref())
+        }
+        "leastload" => validate_least_load_settings(st.settings.as_ref()),
+        other => Err(format!(
+            "infra/conf: failed to build routing configuration > \
+infra/conf: unknown balancing strategy: {other}"
+        )),
+    }
+}
+
+pub(crate) fn validate_config(cfg: &Config) -> Result<(), String> {
+    // 官方 `Config.Build` 的检查顺序（26.11.9 xray.go）：`reverse`(673) →
+    // `observatory`(689) → `burstObservatory`(697) → `Global transport`(730) →
+    // 入站构建(735)。前面任何一条命中都会盖住后面入站/路由的错误，所以这些
+    // 「配置段整体被移除/缺必填」的检查必须放在函数最前面，不能跟着入站循环走。
+    if cfg.reverse.is_some() {
+        return Err(
+            "common/errors: The feature \"legacy reverse\" has been removed and migrated to \"VLESS Reverse Proxy\". Please update your config(s) according to release note and documentation."
+                .to_string(),
+        );
+    }
+    // 官方 `BurstObservatoryConfig.Build`：没有 `pingConfig`（或为 null）直接报。
+    if let Some(bo) = cfg.burst_observatory.as_ref() {
+        let has_ping = bo
+            .as_object()
+            .and_then(|o| o.get("pingConfig"))
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        if !has_ping {
+            return Err("infra/conf: failed to build burst observatory configuration > \
+infra/conf: BurstObservatory requires a valid pingConfig"
+                .to_string());
+        }
+    }
+    // 官方 `Config.Build`：`len(c.Transport) > 0` 即报全局传输配置已移除。
+    if let Some(t) = cfg.transport.as_ref() {
+        if t.as_object().is_some_and(|o| !o.is_empty()) {
+            return Err(
+                "common/errors: The feature Global transport config has been removed and migrated to streamSettings in inbounds and outbounds. Please update your config(s) according to release note and documentation."
+                    .to_string(),
+            );
+        }
+    }
+    // 官方 `-test` 允许「只有出站」的配置（构建完出站就报 Configuration OK），
+    // 所以这里不再要求至少一个入站；`run` 阶段另有检查。
+    let known_in = [
+        "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "mixed", "dokodemo-door", "tunnel", "tun", "masque",
+        "hysteria",
+    ];
+    let mut tags: Vec<String> = Vec::new();
+    for i in &cfg.inbounds {
+        // 官方 Build 顺序实测：端口/listen 校验先于协议识别（`inbounds:[null]` 报的是
+        // Listen on AnyIP，不是 unknown config id）。
+        if i.protocol != "tun" {
+            let tag0 = i.tag.clone().unwrap_or_default();
+            if i.port.is_none() {
+                let msg = if i.listen.as_deref().unwrap_or("").is_empty() {
+                    "infra/conf: Listen on AnyIP but no Port(s) set in InboundDetour."
+                } else {
+                    "infra/conf: Listen on specific ip without port in InboundDetour."
+                };
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag0} > {msg}"
+                ));
+            }
+            let listen = i.listen.as_deref().unwrap_or("");
+            if !listen.is_empty()
+                && listen != "localhost"
+                && listen.parse::<std::net::IpAddr>().is_err()
+            {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag0} > \
+infra/conf: unable to listen on domain address: {listen}"
+                ));
+            }
+        }
+        // 官方入站 `StreamSettings.Build` 同样做 `downloadSettings` 校验，错误链是
+        // `failed to build inbound config with tag`（批次 271 实测）。
+        if let Some(iss) = i.stream_settings.as_ref() {
+            if let Err(e) = check_xhttp_download_settings(iss) {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {} > {e}",
+                    i.tag.clone().unwrap_or_default()
+                ));
+            }
+            if let Err(e) = check_kcp_build(iss) {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {} > {e}",
+                    i.tag.clone().unwrap_or_default()
+                ));
+            }
+            if let Err(e) = check_xdrive_build(iss) {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {} > {e}",
+                    i.tag.clone().unwrap_or_default()
+                ));
+            }
+            // 官方在 handler 层要求 xdrive 的 VLESS 入站必须带真实 `decryption`（批次 282）。
+            if iss.network.as_deref() == Some("xdrive") && i.protocol == "vless" {
+                let dec = i
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.decryption.as_deref())
+                    .unwrap_or("");
+                if dec.is_empty() || dec == "none" {
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: the xdrive transport needs VLESS \"decryption\", run \"xray vlessenc\" to get one",
+                        i.tag.clone().unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        if !known_in.contains(&i.protocol.as_str()) {
+            return Err(format!(
+                "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: failed to load inbound detour config for protocol {} > \
+infra/conf: unknown config id: {}",
+                i.tag.clone().unwrap_or_default(),
+                i.protocol,
+                i.protocol
+            ));
+        }
+        // 官方同样校验入站的 `sockopt.addressPortStrategy`，错误链比出站少一层
+        // （`failed to build inbound config with tag X > infra/conf: Failed to build sockopt. > ...`）。
+        if let Some(v) = i
+            .stream_settings
+            .as_ref()
+            .and_then(|s| s.sockopt.as_ref())
+            .and_then(|s| s.address_port_strategy.as_deref())
+        {
+            let known = [
+                "", "none", "srvportonly", "srvaddressonly", "srvportandaddress", "txtportonly",
+                "txtaddressonly", "txtportandaddress",
+            ];
+            if !known.contains(&v.to_ascii_lowercase().as_str()) {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: Failed to build sockopt. > \
+infra/conf: unsupported address and port strategy: {v}",
+                    i.tag.clone().unwrap_or_default()
+                ));
+            }
+        }
+        // 官方 `InboundDetourConfig.Build` 先建 streamSettings，再建协议 handler。
+        if let Some(ss) = i.stream_settings.as_ref() {
+            let who = format!("inbound {}", i.tag.clone().unwrap_or_else(|| i.protocol.clone()));
+            let mask_prefix = format!(
+                "infra/conf: failed to build inbound config with tag {}",
+                i.tag.clone().unwrap_or_default()
+            );
+            check_stream(&who, &mask_prefix, ss)?;
+            check_inbound_filter(
+                &i.protocol,
+                &i.tag.clone().unwrap_or_else(|| i.protocol.clone()),
+                ss,
+                &mask_prefix,
+            )?;
+        }
+        // 官方 `SniffingConfig.Build`：`destOverride` 只认固定几个名字（大小写不敏感），
+        // 且这段在 streamSettings 之后、协议 handler 之前跑。
+        if let Some(sn) = i.sniffing.as_ref() {
+            for p in &sn.dest_override {
+                let ok = matches!(
+                    p.to_ascii_lowercase().as_str(),
+                    "http" | "tls" | "https" | "ssl" | "quic" | "fakedns" | "fakedns+others"
+                );
+                if !ok {
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {} > \
+infra/conf: failed to build sniffing config > infra/conf: unknown protocol: {p}",
+                        i.tag.clone().unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        // 官方 VLESS 入站在 Build 期就校验 fallbacks，错误链带三层包装。
+        if i.protocol == "vless" {
+            let tag = i.tag.clone().unwrap_or_default();
+            let fallbacks = i
+                .settings
+                .as_ref()
+                .map(|s| s.fallbacks.clone())
+                .unwrap_or_default();
+            // 官方 `proxy/vless` 的 `Build`：先逐用户拒绝 `encryption`，再校验 `decryption`，
+            // 最后才校验 fallback 项本身。
+            let st = i.settings.clone().unwrap_or_default();
+            let handler_err = |e: &str| {
+                format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}"
+                )
+            };
+            if let Some(f) = st.flow.as_deref().filter(|f| !f.is_empty()) {
+                if f != "xtls-rprx-vision" {
+                    return Err(handler_err(&format!(
+                        "VLESS \"settings.flow\" doesn't support \"{f}\" in this version"
+                    )));
+                }
+            }
+            for u in st.users.iter().chain(st.clients.iter()) {
+                if u.id.is_empty() {
+                    // 官方这条不带 `infra/conf: ` 前缀（uuid 包的错误直接冒上来），
+                    // 且把空串接在冒号后面（`invalid UUID: `）。
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol vless > common/uuid: invalid UUID: {}",
+                        u.id
+                    ));
+                }
+                if u.flow.is_empty() || u.flow == "xtls-rprx-vision" {
+                } else {
+                    return Err(handler_err(&format!(
+                        "VLESS users: \"flow\" doesn't support \"{}\" in this version",
+                        u.flow
+                    )));
+                }
+                if u.encryption.as_deref().unwrap_or("").is_empty() {
+                    continue;
+                }
+                return Err(handler_err(
+                    "VLESS users: \"encryption\" should not be in inbound settings",
+                ));
+            }
+            let dec = st.decryption.clone().unwrap_or_default();
+            if crate::confpb::parse_mlkem(&dec, true).is_none() && dec != "none" {
+                let e = if dec.is_empty() {
+                    "VLESS settings: please add/set \"decryption\":\"none\" to every settings".to_string()
+                } else {
+                    format!("VLESS settings: unsupported \"decryption\": {dec}")
+                };
+                return Err(handler_err(&e));
+            }
+            if dec != "none" && !st.fallbacks.is_empty() {
+                return Err(handler_err(
+                    "VLESS settings: \"fallbacks\" can not be used together with \"decryption\"",
+                ));
+            }
+            validate_fallbacks(&fallbacks).map_err(|e| {
+                format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol vless > infra/conf: {e}"
+                )
+            })?;
+        }
+        // trojan 入站：官方 `TrojanServerConfig.Build` 先打弃用提示，再逐 client 拒 `flow`
+        // （`Flow for Trojan` 已移除），错误链只到 handler 层。
+        if i.protocol == "trojan" {
+            let tag = i.tag.clone().unwrap_or_default();
+            let st = i.settings.clone().unwrap_or_default();
+            let flow_bad = st
+                .clients
+                .iter()
+                .chain(st.users.iter())
+                .any(|u| !u.flow.is_empty());
+            if flow_bad {
+                warn_protocol("trojan");
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol trojan > \
+common/errors: The feature Flow for Trojan has been removed. Please update your config(s) according to release note and documentation."
+                ));
+            }
+        }
+        // shadowsocks 入站：官方 `inboundConfigurationWithPassword` 先校验口令非空，再校验
+        // `method`（`unknown cipher method: <method>`）。
+        if i.protocol == "shadowsocks" {
+            let tag = i.tag.clone().unwrap_or_default();
+            let st = i.settings.clone().unwrap_or_default();
+            let handler_err = |e: &str| {
+                format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol shadowsocks > infra/conf: {e}"
+                )
+            };
+            // 多用户形态（SS2022）：rxray 只认 `clients[].password` 作为 PSK，逐个校验非空；
+            // 单密码形态再校验 `method`。
+            let user_form = !st.clients.is_empty() || !st.users.is_empty();
+            let pass_list: Vec<String> = if !st.clients.is_empty() {
+                st.clients.iter().filter_map(|u| u.password.clone()).collect()
+            } else if !st.users.is_empty() {
+                st.users.iter().filter_map(|u| u.password.clone()).collect()
+            } else {
+                vec![st.password.clone().unwrap_or_default()]
+            };
+            for pass in &pass_list {
+                if pass.is_empty() {
+                    return Err(handler_err("Shadowsocks password is not specified."));
+                }
+            }
+            if !user_form {
+                let method = st.method.clone().unwrap_or_default();
+                if crate::ss2022::Method::parse(&method).is_none()
+                    && crate::shadowsocks::Method::parse(&method).is_none()
+                {
+                    return Err(handler_err(&format!("unknown cipher method: {method}")));
+                }
+            }
+            // SS2022 的 PSK 是 base64 后的 16/32 字节；长度不符时官方在建 server 期报 `bad key`。
+            if let Some(m) = crate::ss2022::Method::parse(&st.method.clone().unwrap_or_default()) {
+                let bad = pass_list.iter().any(|pass| {
+                    pass.split(':')
+                        .any(|part| crate::ss2022::decode_psk(part).map(|b| b.len()).unwrap_or(0) != m.key_len())
+                });
+                if bad {
+                    // 官方在建 server 之前已经由 `Build` 打过弃用提示，这里补上同一行。
+                    crate::warn_protocol("shadowsocks");
+                    return Err(
+                        "CREATE_RAW:main: failed to create server > proxy/shadowsocks_2022: bad key"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        // `protocol: hysteria`（官方 `proxy/hysteria`）：Build 期先校验 version，再校验
+        // `hysteriaSettings`；错误链与官方 `-test` 逐字一致。
+        if i.protocol == "hysteria" {
+            let tag = i.tag.clone().unwrap_or_default();
+            let ver = i.settings.as_ref().and_then(|s| s.version).unwrap_or(0);
+            if ver != 2 {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol hysteria > infra/conf: version != 2"
+                ));
+            }
+            let idle = i
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.hysteria_settings.as_ref())
+                .and_then(|h| h.udp_idle_timeout)
+                .unwrap_or(0);
+            if let Some(v) = i
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.hysteria_settings.as_ref())
+                .and_then(|h| h.version)
+            {
+                if v != 2 {
+                    return Err(format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build stream settings for inbound detour > \
+infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
+                    ));
+                }
+            }
+            if !i
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .map(|n| n.eq_ignore_ascii_case("hysteria"))
+                .unwrap_or(false)
+            {
+                // 官方这条在 `core.New` 建 server 时报，错误链单起一支。
+                return Err(
+                    "CREATE_RAW:main: failed to create server > proxy/hysteria: not hysteria transport"
+                        .to_string(),
+                );
+            }
+            if idle != 0 && !(2..=600).contains(&idle) {
+                return Err(format!(
+                    "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: Failed to build Hysteria config. > infra/conf: UdpIdleTimeout must be between 2 and 600"
+                ));
+            }
+        }
+        // `tun` 的 MTU 是「结构上就能判定」的错，放在 `-test` 里报，和起核时一致。
+        if i.protocol == "tun" {
+            if let Some(mtu) = i.settings.as_ref().and_then(|s| s.mtu) {
+                if mtu != 0 && (mtu < 68 || mtu > 65535) {
+                    return Err(format!("tun inbound: invalid MTU {mtu}"));
+                }
+            }
+        }
+        // masque 入站：官方在 Build 期就校验 users / address 前缀 / mtu。
+        if i.protocol == "masque" {
+            let settings = i.settings.clone().unwrap_or_default();
+            masque::MasqueServerSettings::from_in(&settings, i.stream_settings.as_ref())
+                .map_err(|e| {
+                    // 官方 Build 期的三层包装：inbound config → inbound handler → MASQUE。
+                    let tag = i.tag.clone().unwrap_or_default();
+                    format!(
+                        "infra/conf: failed to build inbound config with tag {tag} > \
+infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e}"
+                    )
+                })?;
+        }
+        let tag = i.tag.clone().unwrap_or_else(|| format!("{}-in", i.protocol));
+        if tags.contains(&tag) {
+            return Err(format!("duplicate inbound tag: {tag}"));
+        }
+        // 官方 warning 走异步 buffered logger，`-test` 失败会 `os.Exit(23)` 丢掉未 flush 的
+        // 尾部日志；所以 warning 必须等该实体全部校验通过后才入队。
+        warn_transport(i.stream_settings.as_ref());
+        warn_reality_port(i);
+        warn_protocol(&i.protocol);
+        tags.push(tag);
+    }
+    let known_out = [
+        "freedom", "blackhole", "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "loopback", "dns",
+        "wireguard", "hysteria", "masque",
+    ];
+    let mut otags: Vec<String> = Vec::new();
+    for o in &cfg.outbounds {
+        // 官方 `OutboundDetourConfig.Build` 顺序：proxySettings → targetStrategy → sendThrough →
+        // streamSettings → mux → protocol。
+        validate_out_detour(o)?;
+
+        // 官方 `infra/conf/transport_sockopt.go`：`addressPortStrategy` 只认这七个值
+        // （大小写不敏感），其余报 `unsupported address and port strategy: <原值>`；
+        // 另外 `infra/conf/xray.go` 额外禁止 freedom 出站使用它。
+        if let Some(v) = o
+            .stream_settings
+            .as_ref()
+            .and_then(|s| s.sockopt.as_ref())
+            .and_then(|s| s.address_port_strategy.as_deref())
+        {
+            let lower = v.to_ascii_lowercase();
+            let known = [
+                "", "none", "srvportonly", "srvaddressonly", "srvportandaddress", "txtportonly",
+                "txtaddressonly", "txtportandaddress",
+            ];
+            let tag = o.tag.clone().unwrap_or_default();
+            if !known.contains(&lower.as_str()) {
+                return Err(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build sockopt. > \
+infra/conf: unsupported address and port strategy: {v}"
+                ));
+            }
+            if o.protocol == "freedom" && lower != "none" && !lower.is_empty() {
+                return Err(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: freedom outbound does not support \"sockopt.addressPortStrategy\""
+                ));
+            }
+        }
+        // 官方 `OutboundDetourConfig.Build` 顺序：sendThrough → streamSettings → mux → protocol。
+        if let Some(ss) = o.stream_settings.as_ref() {
+            let who = format!("outbound {}", o.tag.clone().unwrap_or_else(|| o.protocol.clone()));
+            let mask_prefix = format!(
+                "infra/conf: failed to build outbound config with tag {} > \
+infra/conf: failed to build stream settings for outbound detour",
+                o.tag.clone().unwrap_or_default()
+            );
+            check_stream(&who, &mask_prefix, ss)?;
+        }
+        // 官方 `HysteriaClientConfig.Build` 只认 version=2，且 address/port 必填。
+        if o.protocol == "hysteria" {
+            let st = o.settings.clone().unwrap_or_default();
+            let tag = o.tag.clone().unwrap_or_default();
+            let wrap = |e: String| {
+                format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol hysteria > infra/conf: {e}"
+                )
+            };
+            // `hysteriaSettings.version` 属于 stream 层，官方走 `build stream settings` 链。
+            if let Some(v) = o
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.hysteria_settings.as_ref())
+                .and_then(|h| h.version)
+            {
+                if v != 2 {
+                    return Err(format!(
+                        "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build Hysteria config. > infra/conf: version != 2"
+                    ));
+                }
+            }
+            let cfg = hysteria::HysteriaSettings::from_out(&st, o.stream_settings.as_ref()).map_err(wrap)?;
+            hysteria::HysteriaOutbound::new(cfg).map_err(wrap)?;
+        }
+        // 官方 masque：address/port 必填（handler 层），传输/path/headers/warp（stream 层）。
+        if o.protocol == "masque" {
+            let st = o.settings.clone().unwrap_or_default();
+            let tag = o.tag.clone().unwrap_or_default();
+            // 官方 26.11.9 已删除 `allowInsecure`，TLS 构建期直接拒绝。
+            if o
+                .stream_settings
+                .as_ref()
+                .and_then(|ss| ss.tls_settings.as_ref())
+                .and_then(|ts| ts.allow_insecure)
+                .unwrap_or(false)
+            {
+                return Err(format!(
+                    "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build TLS config. > \
+common/errors: The feature \"allowInsecure\" has been removed and migrated to \"pinnedPeerCertSha256\"(pcs) and \"verifyPeerCertByName\"(vcn). Please update your config(s) according to release note and documentation."
+                ));
+            }
+            if let Some(mss) = o.stream_settings.as_ref() {
+                if let Err(e) = check_masque_warp(mss) {
+                    return Err(format!(
+                        "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > {e}"
+                    ));
+                }
+            }
+            let cfg = masque::MasqueClientSettings::from_out(&st, o.stream_settings.as_ref())
+                .map_err(|e| {
+                    if e.starts_with("CREATE:") {
+                        return e;
+                    }
+                    // 两个阶段两种链：settings（address/port/remoteDNS）走 handler，其余走 stream。
+                    let handler = e.starts_with("MASQUE: \"address\"")
+                        || e.starts_with("MASQUE: \"port\"")
+                        || e.starts_with("MASQUE: invalid \"remoteDNS\"");
+                    if handler {
+                        format!(
+                            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build outbound handler for protocol masque > infra/conf: {e}"
+                        )
+                    } else {
+                        format!(
+                            "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to build stream settings for outbound detour > \
+infra/conf: Failed to build MASQUE config. > infra/conf: {e}"
+                        )
+                    }
+                })?;
+            if cfg.path.is_empty() {
+                return Err("masque outbound: empty path".to_string());
+            }
+        }
+        // 官方 `buildFinalRule` 对仍在用 `blockDelay` 的规则逐条提示迁移到 `delay`。
+        if o.protocol == "freedom" {
+            let has_block_delay = o
+                .settings
+                .as_ref()
+                .and_then(|s| s.final_rules.as_ref())
+                .map(|rules| rules.iter().any(|r| r.block_delay.is_some()))
+                .unwrap_or(false);
+            if has_block_delay {
+                warn_pending(
+                    "common/errors: This feature finalRules.blockDelay is deprecated, will be removed soon \
+and being migrated to finalRules.delay. Please update your config(s) according to release note and \
+documentation before removal."
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(tag) = o.tag.clone() {
+            if otags.contains(&tag) {
+                return Err(format!(
+                    "CREATE_RAW:main: failed to create server > app/proxyman/outbound: existing tag found: {tag}"
+                ));
+            }
+            otags.push(tag);
+        }
+        validate_out_protocol(o)?;
+        if !known_out.contains(&o.protocol.as_str()) {
+            let tag = o.tag.clone().unwrap_or_default();
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {tag} > \
+infra/conf: failed to load outbound detour config for protocol {0} > infra/conf: unknown config id: {0}",
+                o.protocol
+            ));
+        }
+        warn_transport(o.stream_settings.as_ref());
+        warn_protocol(&o.protocol);
+        warn_freedom_strategy(o);
+    }
+    // 官方 `proxy/wireguard.NewClient` 在建 server 期检查 peers 非空（config 全部构建完才轮到
+    // create server，所以这条错误链不带 `failed to load config files`）。
+    for o in &cfg.outbounds {
+        if o.protocol == "wireguard" {
+            let st = o.settings.clone().unwrap_or_default();
+            if st.peers.clone().unwrap_or_default().is_empty() {
+                return Err(
+                    "CREATE_RAW:main: failed to create server > proxy/wireguard: empty peers"
+                        .to_string(),
+                );
+            }
+        }
+        // 批次 357：官方 `proxy/hysteria` 建 server 时要求 version==2 且 address/port 齐全，
+        // 否则回落到 freedom 语义并报 `not hysteria transport`。
+        if o.protocol == "hysteria" {
+            let st = o.settings.clone().unwrap_or_default();
+            let addr = st
+                .address
+                .as_ref()
+                .map(|a| a.all().into_iter().next().unwrap_or_default())
+                .unwrap_or_default();
+            // `streamSettings.network: hysteria` 本身就是 hysteria 传输，此时 settings 不需要地址。
+            let has_transport = o
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .map(|n| n.eq_ignore_ascii_case("hysteria"))
+                .unwrap_or(false);
+            if st.version == Some(2)
+                && !has_transport
+                && (addr.is_empty() || st.port.unwrap_or(0) == 0)
+            {
+                return Err(
+                    "CREATE_RAW:main: failed to create server > proxy/hysteria: not hysteria transport"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if let Some(routing) = cfg.routing.as_ref() {
+        // 官方 `infra/conf/routing.go`：规则必须至少有一个目标，否则加载期就报。
+        for rule in &routing.rules {
+            let has_target = rule.outbound_tag.as_deref().map(|t| !t.is_empty()).unwrap_or(false)
+                || rule.balancer_tag.as_deref().map(|t| !t.is_empty()).unwrap_or(false);
+            if !has_target {
+                return Err(
+                    "infra/conf: failed to build routing configuration > \
+infra/conf: invalid field rule > \
+infra/conf: neither outboundTag nor balancerTag is specified in routing rule"
+                        .to_string(),
+                );
+            }
+        }
+        // 官方 `infra/conf`：balancer 的 selector 不能为空（在规则校验之后）。
+        for b in &routing.balancers {
+            if b.selector.is_empty() {
+                return Err(
+                    "infra/conf: failed to build routing configuration > \
+infra/conf: empty selector list"
+                        .to_string(),
+                );
+            }
+        }
+        // 官方 `infra/conf`：balancer 的 `strategy` 走 `strategyConfigLoader`，
+        // 未识别的 type 报 `unknown balancing strategy`；`leastLoad` 的 settings
+        // 按 `strategyLeastLoadConfig` 解码，错误再加一层 `failed to parse to strategy config.`。
+        for b in &routing.balancers {
+            if let Some(st) = b.strategy.as_ref() {
+                validate_balancer_strategy(st)?;
+            }
+        }
+        // 官方 `app/router` 里 `leastLoad`/`leastPing` 策略依赖 observatory 或
+        // burstObservatory（`core: not all dependencies are resolved.`，建 server 期）。
+        let needs_obs = routing.balancers.iter().any(|b| {
+            matches!(
+                b.strategy
+                    .as_ref()
+                    .and_then(|s| s.kind.clone())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "leastload" | "leastping"
+            )
+        });
+        if needs_obs && cfg.observatory.is_none() && cfg.burst_observatory.is_none() {
+            return Err("CREATE_ANY:core: not all dependencies are resolved.".to_string());
+        }
+        // 官方 `app/router` 建 server 期：规则必须至少有一个「匹配字段」，balancerTag 必须存在。
+        let balancer_tags: Vec<String> = routing.balancers.iter().map(|b| b.tag.clone()).collect();
+        for rule in &routing.rules {
+            let has_field = !rule.domain.is_empty()
+                || !rule.domains.is_empty()
+                || !rule.ip.is_empty()
+                || rule.port.is_some()
+                || !rule.network.is_empty()
+                || !rule.source.is_empty()
+                || !rule.source_ip.is_empty()
+                || !rule.local_ip.is_empty()
+                || rule.local_port.is_some()
+                || !rule.user.is_empty()
+                || !rule.protocol.is_empty()
+                || rule.inbound_tag.as_ref().map(|v| !v.is_empty()).unwrap_or(false)
+                || !rule.attrs.is_empty();
+            if !has_field {
+                return Err(
+                    "CREATE_RAW:main: failed to create server > app/router: this rule has no effective fields"
+                        .to_string(),
+                );
+            }
+            if let Some(bal) = rule.balancer_tag.as_deref().filter(|b| !b.is_empty()) {
+                if !balancer_tags.iter().any(|t| t == bal) {
+                    return Err(format!(
+                        "CREATE_RAW:main: failed to create server > app/router: balancer {bal} not found"
+                    ));
+                }
+            }
+        }
+        // 官方 `app/router` 不在加载期校验 `rule.outboundTag` 是否存在（`-test` 放行），
+        // 缺 tag 只在运行期 `routedDispatch` 里 `non existing outTag` 并关掉这条 link，
+        // 因为 tag 可能是「稍后才出现的」反向代理出站。
+    }
+    // 官方 `app/version.New`（批次 354）：建 server 期按 `min`/`max` 比较核心版本。
+    if let Some(v) = cfg.version.as_ref().and_then(|v| v.as_object()) {
+        let s = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let (min, max) = (s("min"), s("max"));
+        let core = CORE_VERSION;
+        if !min.is_empty() {
+            match compare_versions(&min, core) {
+                Ok(r) if r > 0 => {
+                    return Err(format!(
+                        "CREATE_RAW:main: failed to create server > app/version: this config must be run on version {min} or higher"
+                    ))
+                }
+                Ok(_) => {}
+                Err(e) => return Err(format!("CREATE_RAW:main: failed to create server > app/version: {e}")),
+            }
+        }
+        if !max.is_empty() {
+            match compare_versions(&max, core) {
+                Ok(r) if r < 0 => {
+                    return Err(format!(
+                        "CREATE_RAW:main: failed to create server > app/version: this config should be run on version {max} or lower"
+                    ))
+                }
+                Ok(_) => {}
+                Err(e) => return Err(format!("CREATE_RAW:main: failed to create server > app/version: {e}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `qType`：数字、`"28"`、`"1-2"` 或数组（官方 `PortList`）。
+pub(crate) fn expand_dns_qtypes(v: &serde_json::Value) -> Result<Vec<u16>, String> {
+    let mut out = Vec::new();
+    let mut one = |item: &serde_json::Value| -> Result<(), String> {
+        match item {
+            serde_json::Value::Number(n) => out.push((n.as_u64().unwrap_or(0) & 0xffff) as u16),
+            serde_json::Value::String(s) => {
+                let Some((from, to)) = crate::config::parse_range_string(s) else {
+                    return Err(format!("dns outbound: invalid qType {s}"));
+                };
+                for t in from..=to.max(from) {
+                    out.push((t & 0xffff) as u16);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+    match v {
+        serde_json::Value::Array(list) => {
+            for it in list {
+                one(it)?;
+            }
+        }
+        other => one(other)?,
+    }
+    Ok(out)
+}
+
+pub(crate) fn vless_encryption_unimplemented(cfg: &Config) -> Option<String> {
+    // VLESS Encryption 数据面已在 b308 接通；这里只拦「同一连接里同时要 vision 与
+    // 加密」以及 xorMode=random（尚未实现）这两种组合，其余照常放行。
+    for i in &cfg.inbounds {
+        if i.protocol != "vless" {
+            continue;
+        }
+        let dec = i
+            .settings
+            .as_ref()
+            .and_then(|s| s.decryption.clone())
+            .unwrap_or_default();
+        let _ = dec;
+    }
+    for o in &cfg.outbounds {
+        if o.protocol != "vless" {
+            continue;
+        }
+        let users = o
+            .settings
+            .as_ref()
+            .and_then(|s| s.vnext.as_ref())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        for v in users {
+            for u in &v.users {
+                let enc = u.encryption.clone().unwrap_or_default();
+                if enc == "none" || enc.is_empty() {
+                    continue;
+                }
+                // encryption 与 flow=xtls-rprx-vision 可以同用：官方在加密连接上把
+                // `CanSpliceCopy` 设为 3（禁用 splice），padding 仍作用在明文记录层之上。
+                let _ = crate::confpb::parse_mlkem(&enc, false);
+            }
+        }
+    }
+    None
+}

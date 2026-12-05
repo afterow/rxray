@@ -1,0 +1,281 @@
+//! 入站服务端：trojan 入站与 hysteria 入站配置。
+
+#![allow(unused_imports)]
+
+use crate::*;
+
+/// VMess inbound (AEAD header + chunked body). Plain TCP for now; the transport
+/// wrappers (ws/grpc/xhttp) plug in through the same `serve` entry point later.
+/// Trojan inbound: TLS (configured certificate) or plain TCP, then the
+/// `<hex sha224(password)>\r\n` header from `src/trojan_server.rs`.
+pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sync::Arc<Ctx>) -> Result<(), String> {
+    // trojan 入站 UDP 的目标判定复用 `routing`（block/direct 生效）；proxy 分支未接线。
+    let proxies = build_proxies(cfg)?;
+    let router = route::Router::from_config(&cfg).map(|r| {
+        std::sync::Arc::new(trojan_server::UdpRouter {
+            router: r,
+            direct_tags: cfg
+                .outbounds
+                .iter()
+                .filter(|o| o.protocol == "freedom")
+                .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
+                .collect(),
+            proxies: proxies.clone(),
+        })
+    });
+    let served_tag = inbound.tag.clone().unwrap_or_else(|| "trojan".to_string());
+    // 官方 `InboundDetourConfig.Build` 允许缺省 `streamSettings`（等价 tcp + 无传输安全）。
+    let default_ss = config::StreamSettings::default();
+    let ss = inbound.stream_settings.as_ref().unwrap_or(&default_ss);
+    let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
+    if !matches!(network.as_str(), "tcp" | "raw") {
+        return Err(format!("trojan inbound: transport {network} not supported yet"));
+    }
+    let security = ss.security.clone().unwrap_or_else(|| "none".into());
+    let tls_mode = security == "tls";
+    let reality_mode = security == "reality";
+    if !matches!(security.as_str(), "tls" | "none" | "reality") {
+        return Err(format!("trojan inbound: security {security} not supported"));
+    }
+    let passwords: Vec<trojan_server::TrojanUser> = inbound
+        .settings
+        .as_ref()
+        .map(|s| {
+            s.clients
+                .iter()
+                .filter_map(|c| {
+                    let password = c.password.clone().or_else(|| {
+                        if c.id.is_empty() {
+                            None
+                        } else {
+                            Some(c.id.clone())
+                        }
+                    })?;
+                    Some(trojan_server::TrojanUser {
+                        password,
+                        email: c.email.clone().unwrap_or_default(),
+                        level: c.level.unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if passwords.is_empty() {
+        return Err("trojan inbound: no clients".to_string());
+    }
+    let passwords = std::sync::Arc::new(passwords);
+    // 官方 `TrojanServerConfig.Fallbacks`：首包判定失败时转给 fallback（批次 378）。
+    let trojan_fallbacks = std::sync::Arc::new(
+        inbound.settings.as_ref().map(|s| s.fallbacks.clone()).unwrap_or_default(),
+    );
+
+    let tls_cert = if tls_mode {
+        let cert = ss
+            .tls_settings
+            .as_ref()
+            .and_then(|t| t.certificates.first())
+            .ok_or_else(|| "trojan tls: tlsSettings.certificates[0] required".to_string())?;
+        let cert_file = cert
+            .certificate_file
+            .clone()
+            .ok_or_else(|| "trojan tls: certificateFile required".to_string())?;
+        let key_file = cert
+            .key_file
+            .clone()
+            .ok_or_else(|| "trojan tls: keyFile required".to_string())?;
+        Some(tls_cert::ServerCert::load(&cert_file, &key_file).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let params = if tls_mode || reality_mode {
+        let rs = ss.reality_settings.as_ref();
+        let private_key = match rs.and_then(|r| r.private_key.as_deref()) {
+            Some(k) => StaticSecret::from(parse_reality_privkey(k)?),
+            None if tls_mode => StaticSecret::random_from_rng(rand::rngs::OsRng),
+            None => return Err("trojan reality: privateKey required".to_string()),
+        };
+        Some(std::sync::Arc::new(tls13_server::RealityServerParams {
+            private_key,
+            short_ids: rs
+                .map(|r| r.short_ids.as_slice())
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|s| hex::decode(s).ok())
+                .collect(),
+            server_names: rs.map(|r| r.server_names.clone()).unwrap_or_default(),
+            dest: rs
+                .and_then(|r| r.dest.as_ref())
+                .map(reality_dest_text)
+                .filter(|s| !s.is_empty())
+                .or_else(|| inbound.settings.as_ref().and_then(|s| s.dest.clone()))
+                .unwrap_or_else(|| "127.0.0.1:1".to_string()),
+            max_time_diff_secs: rs.map(|r| r.max_time_diff).unwrap_or(0),
+            cert: std::sync::Arc::new(crate::cert::RealityCert::generate().map_err(|e| e.to_string())?),
+            tls_cert,
+            plain: false,
+            ws: None,
+            httpupgrade: None,
+            xhttp: false,
+            xhttp_h2: false,
+            trusted_xff: Vec::new(),
+            http_obfs: http_obfs_enabled(&ss),
+            grpc: None,
+            tcp_masks: tls13_server::tcp_mask_steps(
+                    ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+                )
+                .map_err(|e| format!("infra/conf: {e}"))?,
+            alpn: ss.tls_settings.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
+        }))
+    } else {
+        None
+    };
+
+    let listen = format!(
+        "{}:{}",
+        inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
+        inbound.port.unwrap_or(0)
+    );
+    let mask = maskfilter::from_inbound(inbound, true)?;
+    let listener = TcpListener::bind(&listen)
+        .await
+        .map_err(|e| format!("bind {listen}: {e}"))?;
+    log_transport_listening(ss.network.as_deref(), &listen);
+    let accept_proxy = inbound
+        .stream_settings
+        .as_ref()
+        .and_then(|s| s.sockopt.as_ref())
+        .and_then(|s| s.accept_proxy_protocol)
+        .unwrap_or(false);
+    loop {
+        let (mut socket, mut peer) = match maskfilter::accept_checked(&listener, mask.as_ref()).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("rxray: trojan accept error: {e}");
+                continue;
+            }
+        };
+        socket.set_nodelay(true).ok();
+        if accept_proxy {
+            match sockopt::accept_proxy_header(&mut socket, true).await {
+                Ok(Some(real)) => eprintln!("rxray: trojan PROXY src {real} (peer {peer})"),
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("rxray: trojan bad PROXY header from {peer}: {e}");
+                    continue;
+                }
+            }
+        }
+        let passwords = passwords.clone();
+        let trojan_fallbacks = trojan_fallbacks.clone();
+        let params = params.clone();
+        let router = router.clone();
+        let served_tag = served_tag.clone();
+        let ctx_conn = ctx.clone();
+        tokio::spawn(async move {
+            // 入站连接的本地侧地址：`localIP`/`localPort` 规则与 `sendThrough: origin` 都要它。
+            let conn_local = socket.local_addr().ok();
+            let addrs = tls13_server::MaskAddrs {
+                local: socket.local_addr().ok(),
+                remote: socket.peer_addr().ok(),
+            };
+            let stream = match params.as_ref() {
+                None => Some(SocketOrTls::Raw(socket)),
+                Some(p) => match tls13_server::accept_with_addrs(
+                    socket,
+                    p,
+                    addrs,
+                )
+                .await
+                {
+                    Ok(tls13_server::Accepted::Proxy(s)) => Some(SocketOrTls::Tls(Box::new(s))),
+                    Ok(tls13_server::Accepted::Fallback) => None,
+                    Err(e) => {
+                        eprintln!("rxray: trojan tls error: {e}");
+                        None
+                    }
+                },
+            };
+            let Some(stream) = stream else { return };
+            let res = match stream {
+                SocketOrTls::Raw(s) => {
+                    trojan_server::serve(s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone())), &trojan_fallbacks, None).await
+                }
+                SocketOrTls::Tls(s) => {
+                    let sni = s.sni().map(|x| x.to_string());
+                    let alpn = s.alpn().map(|x| x.to_string());
+                    trojan_server::serve(*s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone())), &trojan_fallbacks, Some((sni.as_deref().unwrap_or(""), alpn.as_deref()))).await
+                }
+            };
+            if let Err(e) = res {
+                eprintln!("rxray: trojan error: {e}");
+            }
+        });
+    }
+}
+
+/// `protocol: hysteria` 入站的运行期配置（官方 `proxy/hysteria.Server` + `hysteria.Config`）。
+pub(crate) fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::HysteriaServerSettings, String> {
+    let ss = inb
+        .stream_settings
+        .as_ref()
+        .ok_or_else(|| "hysteria inbound: streamSettings is required".to_string())?;
+    if ss.network.as_deref() != Some("hysteria") {
+        return Err("main: failed to create server > proxy/hysteria: not hysteria transport".to_string());
+    }
+    let tls = ss
+        .tls_settings
+        .as_ref()
+        .ok_or_else(|| "hysteria inbound: tlsSettings is required".to_string())?;
+    let cert_file = tls
+        .certificates
+        .first()
+        .and_then(|c| c.certificate_file.clone())
+        .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].certificateFile required".to_string())?;
+    let key_file = tls
+        .certificates
+        .first()
+        .and_then(|c| c.key_file.clone())
+        .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].keyFile required".to_string())?;
+    let hs = ss.hysteria_settings.clone().unwrap_or_default();
+    let masq = hs.masquerade.clone().unwrap_or_default();
+    // 官方 `HysteriaServerConfig.Clients` 是多用户字段（`users` 是旧名）：clients 非空时优先。
+    let users: Vec<hysteria_server::HysteriaUser> = inb
+        .settings
+        .as_ref()
+        .map(|s| {
+            let list = if s.clients.is_empty() { &s.users } else { &s.clients };
+            list.iter()
+                .map(|u| hysteria_server::HysteriaUser {
+                    auth: u.auth.clone().or_else(|| u.password.clone()).unwrap_or_default(),
+                    email: u.email.clone(),
+                    level: u.level.unwrap_or(0),
+                })
+                .filter(|u| !u.auth.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let cc = crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))?;
+    let quic_params = ss.finalmask.as_ref().and_then(|f| f.quic_params.clone());
+    let udp_layers = ss
+        .finalmask
+        .as_ref()
+        .map(|f| crate::finalmask_udp::layers_from_chain(&f.udp))
+        .transpose()?
+        .unwrap_or_default();
+    // 官方 hysteria 是 UDP 传输：`filter` 只可能出现在 `finalmask.udp` 链上。
+    let filter = maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new);
+    Ok(hysteria_server::HysteriaServerSettings {
+        auth: hs.auth.clone().unwrap_or_default(),
+        users,
+        protocol_mode: true,
+        udp_idle: hs.udp_idle_timeout.filter(|v| *v > 0).unwrap_or(60) as u64,
+        masquerade: masq,
+        cert_file,
+        key_file,
+        udp_layers,
+        cc,
+        quic: quic_params,
+        filter,
+    })
+}
