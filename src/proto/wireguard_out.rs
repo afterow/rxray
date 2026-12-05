@@ -129,6 +129,8 @@ struct WgDevice {
     ip: IpAddress,
     prefix: u8,
     gateway: Ipv4Address,
+    /// WARP 握手头的保留位，默认全零。
+    reserved: [u8; 3],
 }
 
 impl WgDevice {
@@ -179,6 +181,10 @@ impl WgDevice {
             ip,
             prefix,
             gateway,
+            reserved: match s.reserved.as_deref() {
+                Some([a, b, c]) => [*a, *b, *c],
+                _ => [0u8; 3],
+            },
         })
     }
 }
@@ -308,9 +314,6 @@ impl WireguardOutbound {
         {
             return Err("wireguard: \"reserved\" 只能是空或 3 字节".to_string());
         }
-        if s.reserved.as_ref().is_some_and(|r| !r.is_empty()) {
-            return Err("wireguard: reserved（WARP 握手扰动）未实现".to_string());
-        }
         match s.domain_strategy.as_deref().unwrap_or("") {
             "" | "forceip" | "forceipv4" | "forceipv6" | "forceipv4v6" | "forceipv6v4" => {}
             other => return Err(format!("wireguard: 不支持 domainStrategy {other}")),
@@ -345,6 +348,7 @@ impl WireguardOutbound {
             ip: self.dev.ip,
             prefix: self.dev.prefix,
             gateway: self.dev.gateway,
+            reserved: self.dev.reserved,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         std::thread::Builder::new()
@@ -585,6 +589,7 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
     let mut sessions: Vec<Session> = Vec::new();
 
     let mut ini = noise::Initiator::new(dev.secret, dev.peer_pub, dev.psk, 0x0000_0001);
+    ini.set_reserved(dev.reserved);
     let mut keypair: Option<noise::Keypair> = None;
     let mut last_init = SystemTime::now() - Duration::from_secs(10);
     let mut next_port: u16 = 49152;
@@ -919,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_reserved_and_bad_strategy() {
+    fn accepts_three_byte_reserved_and_rejects_other_lengths() {
         let mut s = WgSettings {
             secret_key: "00".repeat(32),
             peers: Some(vec![WgPeer {
@@ -934,9 +939,13 @@ mod tests {
         s.domain_strategy = Some("bogus".into());
         assert!(WireguardOutbound::new(&s).is_err());
         s.domain_strategy = None;
-        s.reserved = Some(vec![1, 2, 3]);
-        assert!(WireguardOutbound::new(&s).is_err());
+        // WARP：3 字节保留位合法，并写进握手头。
+        s.reserved = Some(vec![0x23, 0x4a, 0xbe]);
+        let out = WireguardOutbound::new(&s).expect("3-byte reserved accepted");
+        assert_eq!(out.dev.reserved, [0x23, 0x4a, 0xbe]);
         s.reserved = Some(vec![1, 2]);
+        assert!(WireguardOutbound::new(&s).is_err());
+        s.reserved = Some(vec![1, 2, 3, 4]);
         assert!(WireguardOutbound::new(&s).is_err());
     }
 
