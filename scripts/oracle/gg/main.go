@@ -10,7 +10,7 @@ import (
 )
 
 func main() {
-	cert, err := tls.LoadX509KeyPair("../../testenv/ossl/c.pem", "../../testenv/ossl/k.pem")
+	cert, err := tls.LoadX509KeyPair("../../../testenv/ossl/c.pem", "../../../testenv/ossl/k.pem")
 	if err != nil { panic(err) }
 	sl, _ := os.Create("/tmp/gg_s.keys")
 	cl, _ := os.Create("/tmp/gg_c.keys")

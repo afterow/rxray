@@ -18,7 +18,7 @@ func (t teeConn) Read(b []byte) (int, error) {
 }
 
 func main() {
-	cert, _ := tls.LoadX509KeyPair("../../testenv/ossl/c.pem", "../../testenv/ossl/k.pem")
+	cert, _ := tls.LoadX509KeyPair("../../../testenv/ossl/c.pem", "../../../testenv/ossl/k.pem")
 	sl, _ := os.Create("/tmp/gg2_s.keys")
 	cl, _ := os.Create("/tmp/gg2_c.keys")
 	lf, _ := os.Create("/tmp/gg2_recv.bin")
