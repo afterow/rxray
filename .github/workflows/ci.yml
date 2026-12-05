@@ -83,8 +83,8 @@ jobs:
 
       - name: 安装 e2e 的 python 依赖
         run: |
-          # DoH(h2c) 用例需要 python h2 包
-          python3 -m pip install --quiet h2
+          # DoH(h2c) 用例需要 h2，DoQ 用例需要 aioquic
+          python3 -m pip install --quiet h2 aioquic
 
       - name: 跑完整 e2e（串行）
         run: |
