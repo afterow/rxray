@@ -164,6 +164,15 @@ def main():
     r2 = subprocess.run([BIN, "run", "-test", "-c", badpath], capture_output=True, text=True)
     check("reserved not-3-bytes rejected", r2.returncode != 0 and "reserved" in (r2.stderr + r2.stdout))
 
+    # 正例：WARP 的 3 字节 reserved 只改握手头，结构校验应通过（真连需要 WARP 端点）。
+    warp = json.loads(json.dumps(cfg))
+    warp["outbounds"][0]["settings"]["reserved"] = base64.b64encode(b"\x23\x4a\xbe").decode()
+    warppath = os.path.join(workdir, "wireguard_outbound_warp.json")
+    with open(warppath, "w") as f:
+        json.dump(warp, f, indent=2)
+    r3 = subprocess.run([BIN, "run", "-test", "-c", warppath], capture_output=True, text=True)
+    check("3-byte reserved accepted", r3.returncode == 0, r3.stderr.strip())
+
     print("[4] 启动 rxray")
     errlog = open(os.path.join(ROOT, "logs", "wireguard-outbound-rxray.log"), "w")
     proc = subprocess.Popen(
