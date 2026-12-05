@@ -2,12 +2,17 @@
 # 9-6b-3 验收：SOCKS5 UDP ASSOCIATE → masque 出站隧道 → 官方 masque 入站 → 宿主 UDP echo。
 set -u
 export PATH=/home/user/.cargo/bin:$PATH
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+TESTENV_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
+REPO_ROOT=$(cd "$TESTENV_DIR/.." && pwd)
+CERTS=$TESTENV_DIR/certs
+cd "$REPO_ROOT"
 HOST_IP=$(ip -4 addr | grep -oP 'inet \K\d+(\.\d+){3}' | grep -v '^127\.' | head -1)
 echo "[i] UDP echo ${HOST_IP}:39399，官方 masque 入站 127.0.0.1:39400，rxray socks 127.0.0.1:39410"
-python3 - "$HOST_IP" <<'PY'
+python3 - "$HOST_IP" "$CERTS" <<'PY'
 import json, os, socket, struct, subprocess, sys, tempfile, threading, time
 
-ip = sys.argv[1]
+ip, certs = sys.argv[1], sys.argv[2]
 d = tempfile.mkdtemp()
 
 # 宿主 UDP echo
@@ -27,8 +32,8 @@ threading.Thread(target=serve, daemon=True).start()
 cfg = {"inbounds": [{"listen": "127.0.0.1", "port": 39400, "protocol": "masque",
   "settings": {"address": ["10.0.0.1/24"], "users": [{"email": "u1", "pass": "p1"}]},
   "streamSettings": {"network": "masque", "security": "tls", "tlsSettings": {"alpn": ["h2"],
-    "certificates": [{"certificateFile": "/home/user/ra-xray/cfg/cert.pem",
-                      "keyFile": "/home/user/ra-xray/cfg/key.pem"}]}}}],
+    "certificates": [{"certificateFile": os.path.join(certs, "h3.crt"),
+                      "keyFile": os.path.join(certs, "h3.key")}]}}}],
   "outbounds": [{"protocol": "freedom"}]}
 sp = os.path.join(d, "server.json"); json.dump(cfg, open(sp, "w"))
 sproc = subprocess.Popen(["./testenv/bin/xray", "run", "-c", sp],

@@ -10,13 +10,20 @@
 # `V6_TARGET_ADDR=<该环境本机 v6 地址>`（ULA/全局 v6 均可），再跑本脚本；默认 ::1 仍会命中官方 loopback 过滤。
 set -u
 export PATH=/home/user/.cargo/bin:$PATH
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+TESTENV_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
+REPO_ROOT=$(cd "$TESTENV_DIR/.." && pwd)
+CERTS=$TESTENV_DIR/certs
+cd "$REPO_ROOT"
 TARGET_V6="${V6_TARGET_ADDR:-::1}"
 export TARGET_V6
+export CERTS
 echo "[i] 官方 masque 入站双栈地址池，目标 [$TARGET_V6]:39398(TCP)/39397(UDP)，rxray socks 127.0.0.1:39410"
 python3 - <<'PY'
 import json, os, socket, struct, subprocess, tempfile, threading, time, sys
 
 d = tempfile.mkdtemp()
+certs = os.environ["CERTS"]
 
 target = os.environ.get("TARGET_V6", "::1")
 target_bin = socket.inet_pton(socket.AF_INET6, target)
@@ -49,8 +56,8 @@ threading.Thread(target=udp_echo, daemon=True).start()
 cfg = {"inbounds": [{"listen": "127.0.0.1", "port": 39400, "protocol": "masque",
   "settings": {"address": ["10.0.0.1/24", "fd00::1/64"], "users": [{"email": "u1", "pass": "p1"}]},
   "streamSettings": {"network": "masque", "security": "tls", "tlsSettings": {"alpn": ["h2"],
-    "certificates": [{"certificateFile": "/home/user/ra-xray/cfg/cert.pem",
-                      "keyFile": "/home/user/ra-xray/cfg/key.pem"}]}}}],
+    "certificates": [{"certificateFile": os.path.join(certs, "h3.crt"),
+                      "keyFile": os.path.join(certs, "h3.key")}]}}}],
   "outbounds": [{"protocol": "freedom", "settings": {}}]}
 sp = os.path.join(d, "server.json"); json.dump(cfg, open(sp, "w"))
 sproc = subprocess.Popen(["./testenv/bin/xray", "run", "-c", sp],
