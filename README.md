@@ -141,7 +141,7 @@ JSON / protobuf 互转：
 | 配置构建校验 | settings 字段级错误链用例 | 189 / 189 |
 | 端到端 | `python3 testenv/run_e2e.py`（194 条串行，本机约 55 分钟） | 见下方「端到端脚本怎么跑」；本轮前 88 条 88 / 88 |
 
-前五项由 `.github/workflows/ci.yml` 在每次 push / PR 自动执行（合规门禁：clippy 告警即失败、格式必须干净）。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
+前五项在提交前本机手工执行（合规门禁：clippy 告警即失败、格式必须干净）；仓库不再附带 CI 配置。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
 
 对照基线是官方 release 二进制（放在 `testenv/bin/`，不入库）。差分不是"看起来一样"，而是逐行比对日志与线上字节。后三项的大型测试台依赖 `testenv/run.sh up` 拉起的数百个实例，需要多 GB 内存，不适合在 CI 里跑。
 
