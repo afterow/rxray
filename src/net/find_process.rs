@@ -60,6 +60,11 @@ fn norm_v4(ip: IpAddr) -> IpAddr {
 }
 
 fn is_local(ip: IpAddr) -> bool {
+    // loopback（127.0.0.0/8、::1）按定义就是本机地址，不依赖接口枚举——
+    // 容器里 lo 可能只配了 IPv4，getifaddrs 枚举不到 ::1。
+    if ip.is_loopback() {
+        return true;
+    }
     // IPv4-mapped IPv6 与实际地址要能互相比较（`::ffff:127.0.0.1` 与 `127.0.0.1`）。
     let want = norm_v4(ip);
     local_addrs().iter().map(|a| norm_v4(*a)).any(|a| a == want)
