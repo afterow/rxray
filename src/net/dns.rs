@@ -316,6 +316,9 @@ pub struct Resolver {
     serve_expired_ttl: u32,
     /// 缓存按官方「每个 client 一份」建模：key 带上 server 下标。
     cache: std::sync::Arc<Mutex<HashMap<(usize, String, u16), (Vec<IpAddr>, u32, Instant)>>>,
+    /// `dns.script` 的 Lua 引擎；配了它就不再走上游串行/并行解析。
+    /// 用 `OnceLock` 是为了能在 `Arc<Resolver>` 建好之后（启动校验阶段）再挂上去。
+    script: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::dns_script::DnsScript>>>,
 }
 
 impl Resolver {
@@ -363,6 +366,97 @@ impl Resolver {
             serve_stale: false,
             serve_expired_ttl: 0,
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            script: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// 挂上 `dns.script` 的引擎（官方 `DNS.script`）。
+    pub fn set_script(&self, script: std::sync::Arc<crate::dns_script::DnsScript>) {
+        let _ = self.script.set(script);
+    }
+
+    pub fn has_script(&self) -> bool {
+        self.script.get().is_some()
+    }
+
+    /// 脚本 `Server:Query` 的桥（需要 `Arc<Resolver>` 自身，所以由启动流程构造后复用）。
+    pub fn script_servers(
+        self: &std::sync::Arc<Self>,
+    ) -> std::sync::Arc<dyn crate::dns_script::ServerQuery> {
+        std::sync::Arc::new(ScriptServers {
+            resolver: self.clone(),
+        })
+    }
+
+    /// servery 的对外名字：`servers[].tag`，没有 tag 时用地址（官方 `client.Name()`）。
+    pub fn server_tags(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .map(|s| {
+                if s.tag.is_empty() {
+                    s.addr.to_string()
+                } else {
+                    s.tag.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// 只查指定的第 `idx` 台服务器（脚本 `Server:Query` 用），带 `expectedIPs` 等过滤。
+    pub async fn lookup_one_server(&self, idx: usize, name: &str, qtype: u16) -> Lookup {
+        let Some(server) = self.servers.get(idx) else {
+            return Lookup::Fail;
+        };
+        let ipv4 = matches!(qtype, 1);
+        let Some((ips, ttl, rcode)) = self.query(server, name, qtype).await else {
+            return Lookup::Fail;
+        };
+        if rcode != 0 {
+            return Lookup::Rcode(rcode);
+        }
+        if (ipv4 && !server.v4) || (!ipv4 && !server.v6) {
+            return Lookup::Empty;
+        }
+        let ips: Vec<IpAddr> = ips.into_iter().filter(|ip| ip.is_ipv4() == ipv4).collect();
+        let ips = server.apply_ip_filters(ips);
+        if ips.is_empty() {
+            return Lookup::Empty;
+        }
+        Lookup::Ips(ips, ttl.unwrap_or(60).max(1) as u32)
+    }
+
+    /// 交给 `dns.script` 作答：脚本是同步的，整段丢到阻塞线程里跑，
+    /// 脚本内部的 `Server:Query` 再用 `block_on` 回到上游查询。
+    async fn lookup_script(
+        &self,
+        script: std::sync::Arc<crate::dns_script::DnsScript>,
+        name: &str,
+        qtype: u16,
+    ) -> Lookup {
+        let Some(bridge) = script.servers().or_else(|| {
+            crate::sockopt::resolver().map(|r| {
+                std::sync::Arc::new(ScriptServers { resolver: r })
+                    as std::sync::Arc<dyn crate::dns_script::ServerQuery>
+            })
+        }) else {
+            return Lookup::Fail;
+        };
+        let ipv4 = matches!(qtype, 1);
+        let domain = name.to_string();
+        let joined =
+            tokio::task::spawn_blocking(move || script.query(&domain, ipv4, !ipv4, false, bridge))
+                .await;
+        match joined {
+            Ok(crate::dns_script::ScriptResult::Ips(ips, ttl)) => Lookup::Ips(ips, ttl.max(1)),
+            Ok(crate::dns_script::ScriptResult::Empty) => Lookup::Empty,
+            Ok(crate::dns_script::ScriptResult::Error(e)) => {
+                crate::app::log::log_line(
+                    crate::app::log::LogLevel::Warning,
+                    &format!("app/dns: DNS script error: {e}"),
+                );
+                Lookup::Fail
+            }
+            Err(_) => Lookup::Fail,
         }
     }
 
@@ -508,6 +602,18 @@ impl Resolver {
                 None => {}
             }
         }
+        // 官方 `DNS.LookupIP`：hosts 未命中时，配了 `dns.script` 就完全交给脚本；
+        // 脚本自己用 `xray.dns.Servers` 决定怎么查（不再走下面的串行/并行解析）。
+        if let Some(script) = self.script.get().cloned() {
+            return self.lookup_script(script, &name, qtype).await;
+        }
+        self.lookup_servers_only(&name, qtype).await
+    }
+
+    /// hosts 之后的默认解析：按 `order` 走缓存、serveStale、并行/串行上游。
+    async fn lookup_servers_only(&self, name: &str, qtype: u16) -> Lookup {
+        let name = name.to_string();
+        let want_v4 = matches!(qtype, 1);
         let order = self.order(&name);
         let now = Instant::now();
         // 官方每个 client 一份缓存：这里先按顺序看各自有没有未过期记录。
@@ -885,6 +991,62 @@ fn skip_name(msg: &[u8], mut off: usize) -> Option<usize> {
 fn rand_u16() -> u16 {
     use rand::Rng;
     rand::thread_rng().gen()
+}
+
+/// 脚本里 `xray.dns.Servers[i]:Query(...)` 的桥：按 server 下标做同步查询。
+struct ScriptServers {
+    resolver: std::sync::Arc<Resolver>,
+}
+
+impl crate::dns_script::ServerQuery for ScriptServers {
+    fn servers(&self) -> Vec<String> {
+        self.resolver.server_tags()
+    }
+
+    fn query(
+        &self,
+        idx: usize,
+        domain: &str,
+        ipv4: bool,
+        ipv6: bool,
+        fake: bool,
+    ) -> (Vec<IpAddr>, u32, Option<String>) {
+        let Some(server) = self.resolver.servers.get(idx) else {
+            return (Vec::new(), 0, Some("server index out of range".to_string()));
+        };
+        // 官方：`fake` 为真时不问 FakeDNS 服务器，直接回 `ErrEmptyResponse`。
+        if fake && server.tag.eq_ignore_ascii_case("FakeDNS") {
+            return (Vec::new(), 0, Some("empty response".to_string()));
+        }
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(h) => h,
+            Err(_) => return (Vec::new(), 0, Some("no runtime for DNS script".to_string())),
+        };
+        let mut ips: Vec<IpAddr> = Vec::new();
+        let mut ttl: u32 = 0;
+        // 两个地址族都开时官方一次请求带两组问题；这里分别查 A / AAAA 再合并。
+        for (want, qt) in [(ipv4, 1u16), (ipv6, 28u16)] {
+            if !want {
+                continue;
+            }
+            match handle.block_on(self.resolver.lookup_one_server(idx, domain, qt)) {
+                Lookup::Ips(mut got, t) => {
+                    ttl = ttl.max(t);
+                    ips.append(&mut got);
+                }
+                Lookup::Rcode(rc) => return (Vec::new(), 0, Some(format!("rcode {rc}"))),
+                Lookup::Empty | Lookup::Fail => {
+                    if ips.is_empty() {
+                        return (Vec::new(), 0, Some("empty response".to_string()));
+                    }
+                }
+            }
+        }
+        if ips.is_empty() {
+            return (Vec::new(), 0, Some("empty response".to_string()));
+        }
+        (ips, ttl, None)
+    }
 }
 
 impl std::fmt::Debug for Resolver {

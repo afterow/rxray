@@ -63,6 +63,31 @@ pub(crate) fn dns_script_prepare_error(cfg: &Config) -> Option<String> {
 }
 
 pub(crate) fn lua_script_prepare(script: &str) -> Result<(), String> {
+    let path = lua_script_path(script)?;
+    std::fs::read(&path).map(|_| ()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("open {}: no such file or directory", path.display())
+        } else {
+            format!("open {}: {e}", path.display())
+        }
+    })
+}
+
+/// 读出脚本源码与 chunk 名（官方 `Compile` 里 `os.ReadFile(name)` + `name` 作为 chunk 名）。
+pub(crate) fn lua_script_load(script: &str) -> Result<(String, String), String> {
+    let path = lua_script_path(script)?;
+    let bytes = std::fs::read(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("open {}: no such file or directory", path.display())
+        } else {
+            format!("open {}: {e}", path.display())
+        }
+    })?;
+    let src = String::from_utf8(bytes).map_err(|_| format!("{}: invalid UTF-8", path.display()))?;
+    Ok((src, path.display().to_string()))
+}
+
+fn lua_script_path(script: &str) -> Result<std::path::PathBuf, String> {
     if script.starts_with("base64:") || script.starts_with("base64+gzip:") {
         return Err("common/lua: currently unavailable".to_string());
     }
@@ -75,17 +100,8 @@ pub(crate) fn lua_script_prepare(script: &str) -> Result<(), String> {
     if !ext_ok {
         return Err("Lua file extension must be .lua".to_string());
     }
-    let read = |p: &std::path::Path| {
-        std::fs::read(p).map(|_| ()).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                format!("open {}: no such file or directory", p.display())
-            } else {
-                format!("open {}: {e}", p.display())
-            }
-        })
-    };
     if path.is_absolute() {
-        return read(path);
+        return Ok(path.to_path_buf());
     }
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     for key in ["XRAY_LOCATION_CONFDIR", "XRAY_LOCATION_CONFIG"] {
@@ -104,7 +120,7 @@ pub(crate) fn lua_script_prepare(script: &str) -> Result<(), String> {
     for dir in dirs {
         let cand = dir.join(script);
         if cand.exists() {
-            return read(&cand);
+            return Ok(cand);
         }
     }
     Err("file does not exist".to_string())

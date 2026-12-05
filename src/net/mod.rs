@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod dns;
+pub(crate) mod dns_script;
 pub(crate) mod finalrule;
 pub(crate) mod geoip;
 pub(crate) mod geosite;
