@@ -251,7 +251,7 @@ impl DnsScript {
             let list: Vec<IpAddr> = list
                 .into_iter()
                 .filter(|ip| !ipv4 || ip.is_ipv4())
-                .filter(|ip| !(ipv6 && !ipv4) || ip.is_ipv6())
+                .filter(|ip| !ipv6 || ipv4 || ip.is_ipv6())
                 .collect();
             let _ = want_v4;
             if list.is_empty() {
