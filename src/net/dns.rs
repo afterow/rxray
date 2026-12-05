@@ -389,6 +389,21 @@ pub(crate) type DispatchDial = std::sync::Arc<
         + Sync,
 >;
 
+/// UDP 上游的 dispatch 回调（官方 `nameserver_udp.go`：`udp.NewDispatcher(dispatcher, …)`
+/// 的 `Dispatch`，走完整路由，可被规则指到代理出站）。
+/// 第四个参数是等待回包的时长；返回 `Ok(None)` 表示「该目标不需要代发，按直连处理」。
+pub(crate) type DispatchUdp = std::sync::Arc<
+    dyn Fn(
+            String,
+            u16,
+            Vec<u8>,
+            Duration,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<Option<Vec<u8>>>> + Send>,
+        > + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct Resolver {
     servers: Vec<DnsServer>,
@@ -423,6 +438,8 @@ pub struct Resolver {
     /// 非 `+local` 的 DNS 上游经 dispatcher 拨号（官方 `internet.Dial`）。
     /// `OnceLock` 因为 `Arc<Resolver>` 建好、`Ctx` 就绪之后才能挂上。
     dial: std::sync::Arc<std::sync::OnceLock<DispatchDial>>,
+    /// UDP 上游经 dispatcher 代发（官方 `udp.Dispatcher`）。没挂之前一律直连。
+    udp_dial: std::sync::Arc<std::sync::OnceLock<DispatchUdp>>,
     /// DoQ 连接：一条 QUIC 连接上开多条双向流，按 server 下标懒建并复用。
     doq: std::sync::Arc<
         std::sync::Mutex<
@@ -442,6 +459,7 @@ pub struct Resolver {
 #[derive(Clone)]
 pub(crate) struct QueryState {
     dial: Option<DispatchDial>,
+    udp_dial: Option<DispatchUdp>,
     doh: std::sync::Arc<
         std::sync::Mutex<
             HashMap<
@@ -472,6 +490,7 @@ impl Resolver {
     fn qstate(&self) -> QueryState {
         QueryState {
             dial: self.dial.get().cloned(),
+            udp_dial: self.udp_dial.get().cloned(),
             doh: self.doh.clone(),
             doq: self.doq.clone(),
             fake_pools: self.fake_pools.clone(),
@@ -482,6 +501,11 @@ impl Resolver {
     /// 没挂之前，`tcp://` / `https://` 退回直连（与 `+local` 同路径）。
     pub fn bind_dial(&self, f: DispatchDial) {
         let _ = self.dial.set(f);
+    }
+
+    /// 挂上「UDP 上游经 dispatcher 代发」的回调。
+    pub fn bind_udp_dial(&self, f: DispatchUdp) {
+        let _ = self.udp_dial.set(f);
     }
 
     pub fn new(servers: Vec<DnsServer>) -> Self {
@@ -530,6 +554,7 @@ impl Resolver {
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
             script: std::sync::Arc::new(std::sync::OnceLock::new()),
             dial: std::sync::Arc::new(std::sync::OnceLock::new()),
+            udp_dial: std::sync::Arc::new(std::sync::OnceLock::new()),
             doh: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             doq: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             fake_pools: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -1169,7 +1194,15 @@ async fn query_with(
         None,
     );
     let start = Instant::now();
-    let res = query_addr(server.addr, server.timeout, host, qtype, server.client_ip).await;
+    let res = query_addr(
+        server.addr,
+        server.timeout,
+        host,
+        qtype,
+        server.client_ip,
+        st.udp_dial.as_ref(),
+    )
+    .await;
     if let Some((ips, _ttl, rcode)) = res.as_ref() {
         if *rcode == 0 && !ips.is_empty() {
             // 官方 `ClassicNameServer.QueryIP` 的 `log.Record(DNSLog{Status: got answer:})`。
@@ -1249,12 +1282,24 @@ async fn query_addr(
     host: &str,
     qtype: u16,
     client_ip: Option<IpAddr>,
+    udp_dial: Option<&DispatchUdp>,
 ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
     {
         let server = addr;
         // 官方 ClassicNameServer：ID 递增。
         let id = next_req_id();
         let msg = build_query_bytes(id, host, qtype, client_ip);
+
+        // 官方 `nameserver_udp.go` 走 `udp.NewDispatcher(dispatcher, handler).Dispatch(...)`，
+        // 即这一刻真正的出站由 dispatcher 决定（可能被规则指到代理）。回调拿到 `None`
+        // 表示目标就是直连，仍走下面的本地 socket。
+        if let Some(cb) = udp_dial {
+            if let Ok(Some(reply)) =
+                cb(server.ip().to_string(), server.port(), msg.clone(), timeout).await
+            {
+                return parse_reply(&reply, id);
+            }
+        }
 
         let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
         sock.connect(server).await.ok()?;

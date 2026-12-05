@@ -929,3 +929,40 @@ pub(crate) async fn dial_through_dispatcher(
         ))),
     }
 }
+
+/// UDP 上游（`dns.servers` 里不带 scheme 的地址）经 dispatcher 代发一次往返。
+///
+/// 官方 `app/dns/nameserver_udp.go` 用 `udp.NewDispatcher(dispatcher, s.HandleResponse)`
+/// 加 `Dispatch(toDnsContext(...), dest, payload)`：出站由 dispatcher/路由决定，
+/// 因此默认出站是代理时，DNS 查询会跟着走代理（含对方 UDP relay），而不是本地直连。
+///
+/// 返回 `Ok(None)` 表示「这个目标不需要代发」（直连 / 黑洞 / socks 出站暂未接），
+/// 调用方仍按原来的本地 socket 直连；返回 `Ok(Some(空))` 表示已代发但没有回包。
+pub(crate) async fn udp_roundtrip_through_dispatcher(
+    ctx: std::sync::Arc<Ctx>,
+    host: &str,
+    port: u16,
+    payload: Vec<u8>,
+    wait: std::time::Duration,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut req = socks::Request {
+        host: host.to_string(),
+        port,
+        cmd: 1,
+        socks4: false,
+    };
+    let target = ctx.resolve(&mut req, "", "udp").await;
+    match target {
+        Target::Proxy(p) => {
+            let mut out = crate::app::udp::open_udp_outbound(&p, host, port, "", None).await?;
+            out.send(payload);
+            match tokio::time::timeout(wait, out.recv()).await {
+                Ok(Some(reply)) => Ok(Some(reply)),
+                // 超时或通道被关：已经代发过，不再回退直连（否则要再等一轮超时）。
+                _ => Ok(Some(Vec::new())),
+            }
+        }
+        // 直连、黑洞、以及尚未接 UDP 的非代理出站，都交回本地 socket 处理。
+        _ => Ok(None),
+    }
+}

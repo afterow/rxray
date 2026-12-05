@@ -605,6 +605,29 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         ));
     }
 
+    // UDP 上游（`dns.servers` 里的裸地址）在官方是 `udp.Dispatcher.Dispatch`：
+    // 出站由 dispatcher 决定，默认出站是代理时会跟着走代理。这里同样回填一个回调。
+    {
+        let ctx_udp = ctx.clone();
+        ctx.resolver.bind_udp_dial(std::sync::Arc::new(
+            move |host: String, port: u16, payload: Vec<u8>, wait: std::time::Duration| {
+                let c = ctx_udp.clone();
+                Box::pin(async move {
+                    crate::app::dispatch::udp_roundtrip_through_dispatcher(
+                        c, &host, port, payload, wait,
+                    )
+                    .await
+                })
+                    as std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<Output = std::io::Result<Option<Vec<u8>>>>
+                                + Send,
+                        >,
+                    >
+            },
+        ));
+    }
+
     // observatory / burstObservatory：周期观测成员时延，供 `leastPing` 择小（批次 296）。
     {
         fn sel_list(v: &serde_json::Value, key: &str) -> Vec<String> {
