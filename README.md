@@ -55,6 +55,7 @@ rxray 是一个自研的 Xray 兼容内核，同时提供客户端与服务端�
 
 - 路由：`routing.rules`（domain / ip / port / network / inboundTag / attrs / ruleTag）、balancer、多 vnext 轮询
 - DNS：`dns.servers`（UDP / `localhost` / `fakedns` / `tcp://` / `tcp+local://` / `https://` / `https+local://` / `h2c://` / `h2c+local://` / `quic+local://`）、`domainStrategy`（IPIfNonMatch / UseIP）、`dns.hosts`、`dns.script`；`tcp://` 按官方 `internet.Dial` 语义经默认出站拨号，`https://` / `h2c://` 按 `dispatcher.Dispatch` 走完整路由（带 `+local` 的一律直连）
+- DNS 已核对到的剩余差异（有意保留，未实现）：DoH 的 ClientHello 没有复刻 uTLS `HelloChrome_Auto` 指纹（用自研 TLS 1.3 的默认套件与扩展顺序）；UDP 上游不带 EDNS0 padding（官方每次请求随机填 100–300 字节）
 - Mux（`common/mux` MuxCool，`command=3`）+ UDP（`command=2`）
 - 可观测性：`api` 子命令、stats / metrics、observatory 探活
 - 配置工具链：`-test` / `-dump` 解码期校验、`convert json|pb`、build 期 settings 校验
