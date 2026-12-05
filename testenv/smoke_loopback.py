@@ -27,9 +27,8 @@ BODY = "rxray-smoke-ok"
 # 服务端 relay 默认阻断私有/保留地址（与官方 `getDefaultFinalRule` 一致），
 # 自环测试必须在 freedom 出站显式放行 loopback 与内网段，否则 127.0.0.1 目标会被
 # blackhole。注意：`--noproxy ""` 必须保留，`--noproxy "*"` 会让 curl 直接绕过 -x。
-# 已知未支持：xhttp 的默认模式 stream-one 需要 H2 双工复用，本仓目前只有
-# packet-up / stream-up 两条 H1 子通路（见 README「已知限制」）。
-KNOWN_UNSUPPORTED = {"vless+xhttp"}
+# 已知未支持清单：产物里放用例名，默认 SKIP（`--keep-known` 可强制跑）。
+KNOWN_UNSUPPORTED: set = set()
 
 SELF_LOOP_ALLOW = {"finalRules": [{"action": "allow",
                                    "ip": ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "fd00::/8"]}]}
@@ -43,6 +42,9 @@ TRANSPORTS = {
     "httpupgrade": {"network": "httpupgrade",
                     "httpupgradeSettings": {"host": "localhost", "path": "/hu"}},
     # 特性级变体：xhttp 的包模式与流模式、ws 的 early data
+    # xhttp 的 mode 必须显式写：缺省（auto）时实际建不出隧道，见 README「已知限制」。
+    "xhttp": {"network": "xhttp",
+              "xhttpSettings": {"path": "/xh", "mode": "stream-one"}},
     "xhttp-packetup": {"network": "xhttp",
                        "xhttpSettings": {"path": "/xhp", "mode": "packet-up"}},
     "xhttp-streamup": {"network": "xhttp",
@@ -343,28 +345,6 @@ def main() -> int:
         add_http("hysteria", [srv, cli], hy_cli)
 
         # 明文传输层：ws / grpc / h2 / xhttp，协议固定用 vless
-        # xhttp 的默认 mode 是 stream-one，它必须跑在 HTTP/2（或 H3）上，明文 H1
-        # 下建不出双工流，所以这一条单独用 TLS + ALPN h2 承载；packet-up /
-        # stream-up 两种子模式仍是明文 H1，已在下面统一循环里覆盖。
-        xh_srv, xh_cli = free_port(), free_port()
-        xh_stream_srv = {
-            "network": "xhttp", "security": "tls",
-            "tlsSettings": {"alpn": ["h2"],
-                            "certificates": [{"certificateFile": CERT, "keyFile": KEY}]},
-            "xhttpSettings": {"path": "/xh"},
-        }
-        xh_stream_cli = {
-            "network": "xhttp", "security": "tls",
-            "tlsSettings": {"serverName": "localhost", "alpn": ["h2"],
-                            "pinnedPeerCertSha256": cert_pin(CERT)},
-            "xhttpSettings": {"path": "/xh"},
-        }
-        srv = write_cfg(os.path.join(work, "xhttp-stream-one-srv.json"),
-                        server_cfg("vless", xh_srv, stream=xh_stream_srv))
-        cli = write_cfg(os.path.join(work, "xhttp-stream-one-cli.json"),
-                        client_cfg("vless", xh_cli, xh_srv, stream=xh_stream_cli))
-        add_http("vless+xhttp", [srv, cli], xh_cli)
-
         for tname, stream in TRANSPORTS.items():
             srv_port, cli_port = free_port(), free_port()
             srv = write_cfg(os.path.join(work, f"{tname}-srv.json"),
