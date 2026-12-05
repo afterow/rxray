@@ -145,7 +145,7 @@ fn mac1_key(peer_public: &[u8; 32]) -> [u8; 32] {
     blake2s(&[LABEL_MAC1, peer_public.as_slice()].concat())
 }
 
-fn set_macs(msg: &mut Vec<u8>, peer_public: &[u8; 32]) {
+fn set_macs(msg: &mut [u8], peer_public: &[u8; 32]) {
     let smac1 = msg.len() - MAC1_OFF_TAIL;
     let key = mac1_key(peer_public);
     let mac1 = keyed_blake2s_128(&key, &msg[..smac1]);

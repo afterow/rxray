@@ -63,7 +63,7 @@ pub fn cmd_uuid(input: &str) -> String {
         b[8] = (b[8] & 0x3f) | 0x80;
         return fmt_uuid(&b);
     }
-    let len = input.as_bytes().len();
+    let len = input.len();
     if len > 30 {
         return "Input must be within 30 bytes.".to_string();
     }

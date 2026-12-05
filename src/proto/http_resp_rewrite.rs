@@ -140,7 +140,7 @@ pub fn rewrite_head(raw: &[u8]) -> Vec<u8> {
         .into_iter()
         .filter(|(k, _)| !hop_by_hop(k) && !k.eq_ignore_ascii_case("content-length"))
         .collect();
-    kept.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    kept.sort_by_key(|a| a.0.to_ascii_lowercase());
     let mut out = String::with_capacity(raw.len() + 96);
     out.push_str(status);
     out.push_str("\r\n");

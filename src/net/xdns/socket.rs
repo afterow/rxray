@@ -915,8 +915,7 @@ impl AsyncUdpSocket for XdnsServerSocket {
         if let Some(id) = client_id_from_addr(&transmit.destination) {
             let _hex: String = transmit.contents.iter().take(6).map(|b| format!("{:02x}", b)).collect();
             self.inner.send.push(id, transmit.contents.to_vec());
-        } else {
-        }
+        } 
         Ok(())
     }
 
@@ -1161,7 +1160,7 @@ mod tests {
         let r = crate::xdns::resp::Resp::new(&msg, d.clone(), 4096);
         let mut body = Vec::new();
         body.extend_from_slice(&[0xC0, 120u8]);
-        body.extend(std::iter::repeat(0x5Au8).take(1200));
+        body.extend(std::iter::repeat_n(0x5Au8, 1200));
         let packed = r.encode(&body);
         // 用不压缩序列化对照：官方 `dnsmessage` 就是这么发的，会超过 4096。
         let mut plain = Message::unpack(&packed).unwrap();

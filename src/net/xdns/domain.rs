@@ -11,7 +11,7 @@ pub fn decoded_len(n: usize) -> usize {
 
 /// 官方 `base32Encoding.EncodedLen`（`NoPadding`）。
 pub fn encoded_len(n: usize) -> usize {
-    n / 5 * 8 + (n % 5 * 8 + 4) / 5
+    n / 5 * 8 + (n % 5 * 8).div_ceil(5)
 }
 
 /// `base32.StdEncoding.WithPadding(NoPadding).Encode`：输出大写字母。

@@ -712,9 +712,7 @@ fn sec_cipher(security: u8, key: &[u8; 16]) -> io::Result<Option<SecCipher>> {
             aead: AeadCipher::aes128_gcm(key)?,
             overhead: 16,
         })),
-        other => Err(invalid(match other {
-            _ => "security type",
-        })),
+        _ => Err(invalid("security type")),
     }
 }
 

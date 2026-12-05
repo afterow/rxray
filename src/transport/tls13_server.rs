@@ -154,7 +154,7 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: truncated ciphers"));
     }
     let mut cipher_suites = Vec::with_capacity(cs_len / 2);
-    for c in raw[off..off + cs_len].chunks_exact(2) {
+    for c in raw[off..off + cs_len].as_chunks::<2>().0 {
         cipher_suites.push(u16::from_be_bytes([c[0], c[1]]));
     }
     off += cs_len;

@@ -174,8 +174,7 @@ fn build_client_endpoint(
     } else {
         let servers = obj
             .get("servers")
-            .and_then(|v| v.as_array())
-            .map(|a| a.clone())
+            .and_then(|v| v.as_array()).cloned()
             .unwrap_or_default();
         if servers.len() != 1 {
             return Err(format!(
@@ -191,8 +190,7 @@ fn build_client_endpoint(
         let port = rec.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
         let users = rec
             .get("users")
-            .and_then(|v| v.as_array())
-            .map(|a| a.clone())
+            .and_then(|v| v.as_array()).cloned()
             .unwrap_or_default();
         if users.len() > 1 {
             return Err(format!(
@@ -6722,7 +6720,7 @@ fn xdns_domain_len(name: &str) -> Result<usize, String> {
     }
     let mut total = 1usize;
     for label in name.split('.') {
-        if label.is_empty() || label.len() > 63 || label.as_bytes().len() > 63 {
+        if label.is_empty() || label.len() > 63 || label.len() > 63 {
             return Err("dnsmessage: bad name".into());
         }
         total += 1 + label.len();
