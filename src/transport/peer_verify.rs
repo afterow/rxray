@@ -91,10 +91,10 @@ fn go_verify_text(der: &[u8], name: &str) -> String {
 fn go_rfc3339(secs: i64, local: bool) -> String {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let t = secs as libc::time_t;
-    let offset: i64 = if local {
+    let offset = if local {
         unsafe {
             libc::localtime_r(&t, &mut tm);
-            tm.tm_gmtoff as i64
+            tm.tm_gmtoff
         }
     } else {
         unsafe {
