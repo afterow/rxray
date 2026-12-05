@@ -1123,74 +1123,6 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn oneof_encodes_by_go_group_name() {
-        let v: Value = serde_json::from_str(r#"{"TargetTag":{"Tag":"direct"}}"#).unwrap();
-        let b = encode_message("xray.app.router.RoutingRule", &v).unwrap();
-        assert_eq!(b, vec![10, 6, 100, 105, 114, 101, 99, 116]);
-    }
-
-    use super::*;
-    use base64::Engine as _;
-
-    fn dump(type_name: &str, b64: &str, inject: bool) -> String {
-        let value = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .unwrap();
-        let v = dump_typed_message(type_name, &value, inject).expect("dump");
-        to_json_string(&v)
-    }
-
-    #[test]
-    fn ss_account_matches_official_output() {
-        // 官方 `xray convert json` 的真值（键按字典序、枚举转名字、4 空格缩进）。
-        assert_eq!(
-            dump("xray.proxy.shadowsocks.Account", "CgMxMTEQBg==", false),
-            "{\n    \"cipherType\": \"AES_256_GCM\",\n    \"password\": \"111\"\n}"
-        );
-    }
-
-    #[test]
-    fn oneof_uses_wrapper_names_like_go() {
-        // router.Config{rule{tag, portList, attributes, networks[TCP,UDP]}}
-        let out = dump(
-            "xray.app.router.Config",
-            "EigKBmRpcmVjdHIOCgQIUBBQCgYI6AcQ0A96CgoFbGV2ZWwSATFoAmgD",
-            false,
-        );
-        eprintln!("{out}");
-        assert!(out.contains("\"TargetTag\": {\n                \"Tag\": \"direct\"\n            }"));
-        assert!(out.contains("\"portList\": \"80,1000-2000\""));
-        assert!(out.contains("\"attributes\": {\n                \"level\": \"1\"\n            }"));
-    }
-
-    #[test]
-    fn ipv6_and_domain_serialization() {
-        assert_eq!(
-            dump("xray.common.net.IPOrDomain", "ChAgAQ24AAAAAAAAAAAAAAAB", false),
-            "\"[2001:db8::1]\""
-        );
-    }
-
-    #[test]
-    fn map_field_and_type_injection() {
-        let out = dump(
-            "xray.app.stats.command.GetStatsOnlineIpListResponse",
-            "CgF4EgsKBzEuMi4zLjQQBQ==",
-            true,
-        );
-        eprintln!("{out}");
-        assert!(out.contains("\"_TypedMessage_\": \"xray.app.stats.command.GetStatsOnlineIpListResponse\""));
-        assert!(out.contains("\"ips\": {\n        \"1.2.3.4\": 5\n    }"));
-    }
-
-    #[test]
-    fn unknown_type_fails_like_official() {
-        assert!(dump_typed_message("xray.foo.Bar", &[0x0a, 0x01, 0x61], false).is_none());
-    }
-}
 
 fn flag_value(
     argv: &[String],
@@ -1318,4 +1250,73 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
     std::fs::write(&outpbfile, &bytes)
         .map_err(|e| format!("failed to create proto file: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn oneof_encodes_by_go_group_name() {
+        let v: Value = serde_json::from_str(r#"{"TargetTag":{"Tag":"direct"}}"#).unwrap();
+        let b = encode_message("xray.app.router.RoutingRule", &v).unwrap();
+        assert_eq!(b, vec![10, 6, 100, 105, 114, 101, 99, 116]);
+    }
+
+    use super::*;
+    use base64::Engine as _;
+
+    fn dump(type_name: &str, b64: &str, inject: bool) -> String {
+        let value = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let v = dump_typed_message(type_name, &value, inject).expect("dump");
+        to_json_string(&v)
+    }
+
+    #[test]
+    fn ss_account_matches_official_output() {
+        // 官方 `xray convert json` 的真值（键按字典序、枚举转名字、4 空格缩进）。
+        assert_eq!(
+            dump("xray.proxy.shadowsocks.Account", "CgMxMTEQBg==", false),
+            "{\n    \"cipherType\": \"AES_256_GCM\",\n    \"password\": \"111\"\n}"
+        );
+    }
+
+    #[test]
+    fn oneof_uses_wrapper_names_like_go() {
+        // router.Config{rule{tag, portList, attributes, networks[TCP,UDP]}}
+        let out = dump(
+            "xray.app.router.Config",
+            "EigKBmRpcmVjdHIOCgQIUBBQCgYI6AcQ0A96CgoFbGV2ZWwSATFoAmgD",
+            false,
+        );
+        eprintln!("{out}");
+        assert!(out.contains("\"TargetTag\": {\n                \"Tag\": \"direct\"\n            }"));
+        assert!(out.contains("\"portList\": \"80,1000-2000\""));
+        assert!(out.contains("\"attributes\": {\n                \"level\": \"1\"\n            }"));
+    }
+
+    #[test]
+    fn ipv6_and_domain_serialization() {
+        assert_eq!(
+            dump("xray.common.net.IPOrDomain", "ChAgAQ24AAAAAAAAAAAAAAAB", false),
+            "\"[2001:db8::1]\""
+        );
+    }
+
+    #[test]
+    fn map_field_and_type_injection() {
+        let out = dump(
+            "xray.app.stats.command.GetStatsOnlineIpListResponse",
+            "CgF4EgsKBzEuMi4zLjQQBQ==",
+            true,
+        );
+        eprintln!("{out}");
+        assert!(out.contains("\"_TypedMessage_\": \"xray.app.stats.command.GetStatsOnlineIpListResponse\""));
+        assert!(out.contains("\"ips\": {\n        \"1.2.3.4\": 5\n    }"));
+    }
+
+    #[test]
+    fn unknown_type_fails_like_official() {
+        assert!(dump_typed_message("xray.foo.Bar", &[0x0a, 0x01, 0x61], false).is_none());
+    }
 }

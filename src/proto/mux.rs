@@ -706,68 +706,6 @@ where
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn new_frame_round_trip() {
-        let t = Target::new("example.com", 443);
-        let f = encode_frame(7, STATUS_NEW, OPTION_DATA, Some(&t), Some(b"hello"));
-        let mut p = FrameParser::default();
-        p.push(&f);
-        let got = p.next().expect("frame");
-        assert_eq!(got.session, 7);
-        assert_eq!(got.status, STATUS_NEW);
-        assert_eq!(got.option, OPTION_DATA);
-        let target = got.target.expect("target");
-        assert_eq!(target.host, "example.com");
-        assert_eq!(target.port, 443);
-        assert_eq!(got.data.expect("data"), b"hello");
-    }
-
-    /// 批次 377：`New` 帧在 target 之后可能跟 source/local（官方 reverse-mux 才读，
-    /// `common/mux/server.go:338` 传 `IsReverseMuxFromContext` 为 false）。rxray 按 meta_len
-    /// 定界，必须正确跳过后面的 source/local 并照常解析 payload。
-    #[test]
-    fn batch377_new_frame_with_source_and_local() {
-        let t = Target::new("127.0.0.1", 8080);
-        let mut meta = Vec::new();
-        meta.extend_from_slice(&1u16.to_be_bytes());
-        meta.push(STATUS_NEW);
-        meta.push(OPTION_DATA);
-        meta.push(NETWORK_TCP);
-        put_port_addr(&mut meta, &t);
-        // source: tcp 10.1.2.3:55555，local: tcp 10.9.9.9:443
-        meta.push(NETWORK_TCP);
-        put_port_addr(&mut meta, &Target::new("10.1.2.3", 55555));
-        meta.push(NETWORK_TCP);
-        put_port_addr(&mut meta, &Target::new("10.9.9.9", 443));
-        let mut f = Vec::new();
-        f.extend_from_slice(&(meta.len() as u16).to_be_bytes());
-        f.extend_from_slice(&meta);
-        f.extend_from_slice(&2u16.to_be_bytes());
-        f.extend_from_slice(b"hi");
-        let mut p = FrameParser::default();
-        p.push(&f);
-        let got = p.next().expect("frame");
-        let target = got.target.expect("target");
-        assert_eq!((target.host.as_str(), target.port), ("127.0.0.1", 8080));
-        assert_eq!(got.data.expect("data"), b"hi");
-        assert!(p.next().is_none());
-    }
-
-    #[test]
-    fn mux_command_carries_no_address() {
-        // xray sends `command = 3` and no port/address for mux.cool.
-        let mut p = FrameParser::default();
-        let f = encode_frame(1, STATUS_END, 0, None, None);
-        p.push(&f);
-        let got = p.next().expect("frame");
-        assert_eq!(got.status, STATUS_END);
-        assert!(got.target.is_none());
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Client worker pool: one VLESS mux stream carrying many sessions
@@ -960,5 +898,68 @@ impl AsyncRead for MuxSession {
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_frame_round_trip() {
+        let t = Target::new("example.com", 443);
+        let f = encode_frame(7, STATUS_NEW, OPTION_DATA, Some(&t), Some(b"hello"));
+        let mut p = FrameParser::default();
+        p.push(&f);
+        let got = p.next().expect("frame");
+        assert_eq!(got.session, 7);
+        assert_eq!(got.status, STATUS_NEW);
+        assert_eq!(got.option, OPTION_DATA);
+        let target = got.target.expect("target");
+        assert_eq!(target.host, "example.com");
+        assert_eq!(target.port, 443);
+        assert_eq!(got.data.expect("data"), b"hello");
+    }
+
+    /// 批次 377：`New` 帧在 target 之后可能跟 source/local（官方 reverse-mux 才读，
+    /// `common/mux/server.go:338` 传 `IsReverseMuxFromContext` 为 false）。rxray 按 meta_len
+    /// 定界，必须正确跳过后面的 source/local 并照常解析 payload。
+    #[test]
+    fn batch377_new_frame_with_source_and_local() {
+        let t = Target::new("127.0.0.1", 8080);
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&1u16.to_be_bytes());
+        meta.push(STATUS_NEW);
+        meta.push(OPTION_DATA);
+        meta.push(NETWORK_TCP);
+        put_port_addr(&mut meta, &t);
+        // source: tcp 10.1.2.3:55555，local: tcp 10.9.9.9:443
+        meta.push(NETWORK_TCP);
+        put_port_addr(&mut meta, &Target::new("10.1.2.3", 55555));
+        meta.push(NETWORK_TCP);
+        put_port_addr(&mut meta, &Target::new("10.9.9.9", 443));
+        let mut f = Vec::new();
+        f.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+        f.extend_from_slice(&meta);
+        f.extend_from_slice(&2u16.to_be_bytes());
+        f.extend_from_slice(b"hi");
+        let mut p = FrameParser::default();
+        p.push(&f);
+        let got = p.next().expect("frame");
+        let target = got.target.expect("target");
+        assert_eq!((target.host.as_str(), target.port), ("127.0.0.1", 8080));
+        assert_eq!(got.data.expect("data"), b"hi");
+        assert!(p.next().is_none());
+    }
+
+    #[test]
+    fn mux_command_carries_no_address() {
+        // xray sends `command = 3` and no port/address for mux.cool.
+        let mut p = FrameParser::default();
+        let f = encode_frame(1, STATUS_END, 0, None, None);
+        p.push(&f);
+        let got = p.next().expect("frame");
+        assert_eq!(got.status, STATUS_END);
+        assert!(got.target.is_none());
     }
 }

@@ -269,36 +269,6 @@ impl std::fmt::Debug for MasqueOutbound {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn v6_connect_emits_a_packet() {
-        let v4 = Ipv4Address::from(std::net::Ipv4Addr::new(10, 0, 0, 2));
-        let v6 = smoltcp::wire::Ipv6Address::from("fd00::2".parse::<std::net::Ipv6Addr>().unwrap());
-        let mut core = Core::new(v4, Some(v6));
-        let dst: std::net::SocketAddr = "[::1]:39398".parse().unwrap();
-        let h = core.connect(dst, 41000).expect("socket");
-        core.poll();
-        let out = core.drain_tx();
-        assert!(!out.is_empty(), "v6 SYN 没有产生任何包（state={:?}）", core.state(h));
-        assert_eq!(out[0][0] >> 4, 6);
-    }
-
-    #[test]
-    fn ip_total_len_handles_both_families() {
-        let mut v4 = vec![0u8; 24];
-        v4[0] = 0x45;
-        v4[2..4].copy_from_slice(&28u16.to_be_bytes());
-        assert_eq!(ip_total_len(&v4), 24); // 截断到实际长度
-
-        let mut v6 = vec![0u8; 60];
-        v6[0] = 0x60;
-        v6[4..6].copy_from_slice(&20u16.to_be_bytes());
-        assert_eq!(ip_total_len(&v6), 60);
-    }
-}
 
 impl MasqueOutbound {
     /// 取一条可用隧道：缓存里那条还活着**且源地址相同**就直接复用，否则丢掉重拨。
@@ -745,4 +715,35 @@ async fn local_addresses_v6_first(tun: &MasqueH2) -> Option<[u8; 16]> {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v6_connect_emits_a_packet() {
+        let v4 = Ipv4Address::from(std::net::Ipv4Addr::new(10, 0, 0, 2));
+        let v6 = smoltcp::wire::Ipv6Address::from("fd00::2".parse::<std::net::Ipv6Addr>().unwrap());
+        let mut core = Core::new(v4, Some(v6));
+        let dst: std::net::SocketAddr = "[::1]:39398".parse().unwrap();
+        let h = core.connect(dst, 41000).expect("socket");
+        core.poll();
+        let out = core.drain_tx();
+        assert!(!out.is_empty(), "v6 SYN 没有产生任何包（state={:?}）", core.state(h));
+        assert_eq!(out[0][0] >> 4, 6);
+    }
+
+    #[test]
+    fn ip_total_len_handles_both_families() {
+        let mut v4 = vec![0u8; 24];
+        v4[0] = 0x45;
+        v4[2..4].copy_from_slice(&28u16.to_be_bytes());
+        assert_eq!(ip_total_len(&v4), 24); // 截断到实际长度
+
+        let mut v6 = vec![0u8; 60];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&20u16.to_be_bytes());
+        assert_eq!(ip_total_len(&v6), 60);
+    }
 }
