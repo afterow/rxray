@@ -999,8 +999,10 @@ mod tests {
         (req, body)
     }
 
-    const H3_CERT: &str = "/home/user/rxray/testenv/certs/h3.crt";
-    const H3_KEY: &str = "/home/user/rxray/testenv/certs/h3.key";
+    // CARGO_MANIFEST_DIR 指向仓库根（Cargo.toml 所在目录）。
+    // 用相对路径避免作者本机 /home/user/rxray 硬编码路径（见 b476/b479 修复记录）。
+    const H3_CERT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testenv/certs/h3.crt");
+    const H3_KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testenv/certs/h3.key");
     const H3_PIN: &str = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be";
 
     /// 进程内 HTTP/3 DoH 服务端：收请求体、原样回写（等价真实 DoH 的 h3 端点）。
