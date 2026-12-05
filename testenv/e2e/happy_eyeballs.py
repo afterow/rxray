@@ -22,6 +22,9 @@ import http.server
 import json
 import os
 import socket
+import sys as _sys, os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from _ipv6_required import check as _ipv6_required; _ipv6_required()
 import socketserver
 import struct
 import subprocess
