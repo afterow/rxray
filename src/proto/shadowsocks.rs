@@ -553,7 +553,7 @@ mod tests {
         let (a, b) = tokio::io::duplex(4096);
         let method = Method::Aes256Gcm;
         let mut cli = client(a, method, "secret").await.expect("client");
-        let mut srv = ServerIo::new(b, method, "secret".into());
+        let mut srv = ServerIo::new(b, method, "secret");
         let payload = vec![7u8; 5000];
         let w = payload.clone();
         let reader = tokio::spawn(async move {

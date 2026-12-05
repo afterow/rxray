@@ -2246,9 +2246,9 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
             match l {
                 Some(l) => {
                     l.name == "windnsclient"
-                        || (l.name == "" || l.name == "udp" || l.name == "all")
+                        || (l.name.is_empty() || l.name == "udp" || l.name == "all")
                             && (l.low == 0 || (l.low <= 53 && 53 <= l.high))
-                        || (l.name == "" || l.name == "tcp" || l.name == "all")
+                        || (l.name.is_empty() || l.name == "tcp" || l.name == "all")
                             && (l.low == 0 || (l.low <= 53 && 53 <= l.high))
                 }
                 None => false,
@@ -3238,7 +3238,7 @@ fn b64_std(text: &str) -> Option<Vec<u8>> {
 
 /// 复刻 Go 的 `hex.Decode` 到固定长度缓冲区：解码结果放前段，其余补 0。
 fn hex_fixed(text: &str, len: usize) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 || text.len() > len * 2 {
+    if !text.len().is_multiple_of(2) || text.len() > len * 2 {
         return None;
     }
     let decoded = hex::decode(text).ok()?;
@@ -7877,7 +7877,7 @@ fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
                     ns.insert("id".into(), json!(id));
                 }
             }
-            let client_ip = get_ci(obj, "clientIp").and_then(|v| v.as_str()).map(|s| resolve_env_address(s));
+            let client_ip = get_ci(obj, "clientIp").and_then(|v| v.as_str()).map(resolve_env_address);
             if let Some(ci) = &client_ip {
                 ns.insert("clientIp".into(), Value::Array(ip_bytes(ci)?));
             }
@@ -7991,7 +7991,7 @@ fn host_mapping(src: &Value) -> Result<Value, String> {
         Value::String(text) => vec![resolve_env_address(text)],
         Value::Array(items) => items
             .iter()
-            .filter_map(|x| x.as_str().map(|s| resolve_env_address(s)))
+            .filter_map(|x| x.as_str().map(resolve_env_address))
             .collect(),
         Value::Null => Vec::new(),
         _ => return Err("invalid address".to_string()),

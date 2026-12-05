@@ -167,7 +167,7 @@ impl Handler {
                     method, req_host, access_to
                 ),
             );
-            return Ok(Some((s, req, parsed.2, parsed.1, parsed.3, access_to, sid)));
+            Ok(Some((s, req, parsed.2, parsed.1, parsed.3, access_to, sid)))
         }
     }
 }
@@ -372,7 +372,7 @@ fn parse(head: &[u8]) -> Option<(String, Vec<u8>, Mode, Vec<(String, String)>)> 
         (":path".to_string(), path_of(&target)),
     ];
     for (n, v) in raw_headers {
-        if HOP.contains(&n.as_str()) || dropped.iter().any(|d| *d == n) {
+        if HOP.contains(&n.as_str()) || dropped.contains(&n) {
             continue;
         }
         // 官方 `request.Header.Get(key)` 取第一条同名列。

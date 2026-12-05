@@ -386,7 +386,7 @@ pub fn select_fallback_ex<'a>(
     let mut name = sni.unwrap_or("").to_ascii_lowercase();
     if (names.len() > 1 || !names.iter().any(|n| n.is_empty()))
         && !name.is_empty()
-        && !names.iter().any(|n| *n == name)
+        && !names.contains(&name)
     {
         let mut best = String::new();
         for n in &names {
@@ -396,10 +396,10 @@ pub fn select_fallback_ex<'a>(
         }
         name = best;
     }
-    if !names.iter().any(|n| *n == name) {
+    if !names.contains(&name) {
         name = String::new();
     }
-    if !names.iter().any(|n| *n == name) {
+    if !names.contains(&name) {
         return Err("failed to find the default \"name\" config");
     }
     let group1: Vec<&crate::config::Fallback> =
@@ -407,10 +407,10 @@ pub fn select_fallback_ex<'a>(
 
     let alpns = dedup(group1.iter().map(|f| alpn_of(f)));
     let mut alpn = alpn.unwrap_or("").to_ascii_lowercase();
-    if !alpns.iter().any(|a| *a == alpn) {
+    if !alpns.contains(&alpn) {
         alpn = String::new();
     }
-    if !alpns.iter().any(|a| *a == alpn) {
+    if !alpns.contains(&alpn) {
         return Err("failed to find the default \"alpn\" config");
     }
     let group2: Vec<&crate::config::Fallback> =
@@ -421,10 +421,10 @@ pub fn select_fallback_ex<'a>(
     // 官方只在 path 层有多项时提取请求行里的 path，并立刻打 `realPath = <path>`。
     let real_path = if multi { path.map(str::to_string) } else { None };
     let mut want_path = real_path.clone().unwrap_or_default();
-    if !paths.iter().any(|p| *p == want_path) {
+    if !paths.contains(&want_path) {
         want_path = String::new();
     }
-    if !paths.iter().any(|p| *p == want_path) {
+    if !paths.contains(&want_path) {
         return Err("failed to find the default \"path\" config");
     }
     // 官方 map 同一 key 后写覆盖前写，等价于取配置里最后一条。

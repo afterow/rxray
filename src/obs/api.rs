@@ -359,7 +359,7 @@ pub async fn serve(listen: &str, state: Arc<ApiState>) -> io::Result<()> {
 async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::Result<()> {
     let mut conn = h2::server::handshake(client)
         .await
-        .map_err(|e| io::Error::other(e))?;
+        .map_err(io::Error::other)?;
     while let Some(req) = conn.accept().await {
         let (req, mut respond) = match req {
             Ok(v) => v,
@@ -764,7 +764,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                     let mut seen: Vec<String> = d
                         .rules
                         .iter()
-                        .map(|r| rule_tag_of(r))
+                        .map(rule_tag_of)
                         .filter(|t| !t.is_empty())
                         .collect();
                     for rule in new_rules {
@@ -831,7 +831,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                         let candidates: Vec<String> = d
                             .outbounds
                             .iter()
-                            .map(|o| tag_of(o))
+                            .map(tag_of)
                             .filter(|t| {
                                 selectors
                                     .iter()

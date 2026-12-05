@@ -1605,7 +1605,7 @@ fn base64_first_error(s: &str) -> Option<usize> {
             return Some(i);
         }
     }
-    if b.len() % 4 != 0 {
+    if !b.len().is_multiple_of(4) {
         return Some(b.len() - 1);
     }
     None

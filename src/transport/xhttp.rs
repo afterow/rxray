@@ -1078,9 +1078,7 @@ impl XhttpConfig {
             Some(origin) => out.push(("Access-Control-Allow-Origin".into(), origin.clone())),
             None => out.push(("Access-Control-Allow-Origin".into(), "*".into())),
         }
-        let cookie_placed = [self.session_placement.as_str(), self.seq_placement.as_str(), self.x_padding_placement.as_str(), self.uplink_placement()]
-            .iter()
-            .any(|p| *p == PLACEMENT_COOKIE);
+        let cookie_placed = [self.session_placement.as_str(), self.seq_placement.as_str(), self.x_padding_placement.as_str(), self.uplink_placement()].contains(&PLACEMENT_COOKIE);
         if cookie_placed {
             out.push(("Access-Control-Allow-Credentials".into(), "true".into()));
         }

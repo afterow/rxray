@@ -1285,7 +1285,7 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
         let mut merged: Option<Value> = None;
         for (idx, path) in positional.iter().enumerate() {
             let f = if path == "stdin:" { "json" } else { format_of(path) };
-            if f == "" {
+            if f.is_empty() {
                 return Err(format!("Failed to get format of {path}"));
             }
             if f == "protobuf" {

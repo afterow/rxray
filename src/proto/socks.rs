@@ -22,8 +22,8 @@ pub struct Request {
 ///   - 无动态后缀的精确文案（认证/方法/UDP/BIND/SOCKS4 鉴权）；
 ///   - 带 Go err 文本或数值后缀的错误族，用前缀匹配（读头/读方法/读账密/读请求/读地址/
 ///     SOCKS4a 域名/未知命令/SOCKS4 不支持命令）。
-/// `unknown Socks version` 由调用方在写 rejected 前过滤（首字节非 5/4 实际走 HTTP 回退），
-/// 这里再显式排除一次，避免未来调用方误纳入。
+///     `unknown Socks version` 由调用方在写 rejected 前过滤（首字节非 5/4 实际走 HTTP 回退），
+///     这里再显式排除一次，避免未来调用方误纳入。
 pub fn handshake_writes_ends(msg: &str) -> bool {
     if msg.starts_with("unknown Socks version") {
         return false;

@@ -655,7 +655,7 @@ async fn events_loop(
     local: SocketAddr,
     family: Family,
 ) {
-    let sig = SignalClient::new(&cfg);
+    let sig = SignalClient::new(cfg);
     let mut backoff = Duration::from_secs(1);
     loop {
         let stream = match sig.events(&cfg.id, sid).await {

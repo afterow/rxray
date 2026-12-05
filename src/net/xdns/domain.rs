@@ -56,7 +56,7 @@ pub fn base32_decode(src: &[u8]) -> Result<Vec<u8>, ()> {
 
 pub fn to_lower(b: &mut [u8]) {
     for c in b.iter_mut() {
-        if (b'A'..=b'Z').contains(c) {
+        if c.is_ascii_uppercase() {
             *c += b'a' - b'A';
         }
     }
@@ -64,7 +64,7 @@ pub fn to_lower(b: &mut [u8]) {
 
 pub fn to_upper(b: &mut [u8]) {
     for c in b.iter_mut() {
-        if (b'a'..=b'z').contains(c) {
+        if c.is_ascii_lowercase() {
             *c -= b'a' - b'A';
         }
     }
@@ -152,7 +152,7 @@ impl Domain {
         }
         let total = encoded_len(cap);
         let mut len_max = name.len() + 1 + total + total / label_limit as usize;
-        if total % label_limit as usize > 0 {
+        if !total.is_multiple_of(label_limit as usize) {
             len_max += 1;
         }
         Ok(Self { name, len_limit, label_limit, types, edns0, cap, len_max })
@@ -177,8 +177,8 @@ impl Domain {
             j -= 1;
             let ca = a[i];
             let cb = b[j];
-            let la = if (b'A'..=b'Z').contains(&ca) { ca + 32 } else { ca };
-            let lb = if (b'A'..=b'Z').contains(&cb) { cb + 32 } else { cb };
+            let la = if ca.is_ascii_uppercase() { ca + 32 } else { ca };
+            let lb = if cb.is_ascii_uppercase() { cb + 32 } else { cb };
             if la != lb {
                 return false;
             }

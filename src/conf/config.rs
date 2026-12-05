@@ -1955,7 +1955,7 @@ pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
             if f.is_empty() { "json" } else { f }
         };
         let at = if use_doc {
-            crate::jsonspan::line_char(&text, pos)
+            crate::jsonspan::line_char(text, pos)
                 .map(|(l, c)| format!("at line {l} char {c} "))
                 .unwrap_or_default()
         } else {
@@ -1964,7 +1964,7 @@ pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
                 .unwrap_or_default()
         };
         // 官方回显输入键名（`Config.routing.RULES`）；这里按原文把路径重拼一遍（批次 354）。
-        let msg = crate::jsonspan::recase_path(&text, &msg);
+        let msg = crate::jsonspan::recase_path(text, &msg);
         return Some(format!(
             "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
 infra/conf/serial: failed to read config file {at}> {msg}"

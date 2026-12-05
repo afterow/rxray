@@ -11,7 +11,7 @@ use crate::*;
 pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sync::Arc<Ctx>) -> Result<(), String> {
     // trojan 入站 UDP 的目标判定复用 `routing`（block/direct 生效）；proxy 分支未接线。
     let proxies = build_proxies(cfg)?;
-    let router = route::Router::from_config(&cfg).map(|r| {
+    let router = route::Router::from_config(cfg).map(|r| {
         std::sync::Arc::new(trojan_server::UdpRouter {
             router: r,
             direct_tags: cfg
@@ -119,7 +119,7 @@ pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, c
             xhttp: false,
             xhttp_h2: false,
             trusted_xff: Vec::new(),
-            http_obfs: http_obfs_enabled(&ss),
+            http_obfs: http_obfs_enabled(ss),
             grpc: None,
             tcp_masks: tls13_server::tcp_mask_steps(
                     ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),

@@ -399,7 +399,7 @@ impl Ctx {
                 if self.freedom_tags.iter().any(|t| t == tag) {
                     let (h, p) = (req.host.clone(), req.port);
                     let t = tag;
-                    return self.direct_target(&h, p, network, inbound_tag, Some(&t)).await;
+                    return self.direct_target(&h, p, network, inbound_tag, Some(t)).await;
                 }
             }
             if let Some((t, m)) = self.misc.first() {

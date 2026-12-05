@@ -294,7 +294,7 @@ impl ClientInner {
                 return None;
             }
             let mut frag_n = p.len() / chunk;
-            if p.len() % chunk > 0 {
+            if !p.len().is_multiple_of(chunk) {
                 frag_n += 1;
             }
             // 官方把多片拆成多次独立的 `send` 调用；这里合成一个查询批次返回
@@ -398,7 +398,7 @@ impl ClientInner {
         }
         let frag_id = self.frag_id.fetch_add(1, Ordering::Relaxed) as u8;
         let mut frag_n = p.len() / chunk;
-        if p.len() % chunk > 0 {
+        if !p.len().is_multiple_of(chunk) {
             frag_n += 1;
         }
         let mut rest = p;
@@ -841,7 +841,7 @@ impl ServerInner {
         // 官方 `send` 是「从 channel 逐个取、装不下就 Stash 一个然后 break」：没取走的包还留在
         // channel 里。rxray 是一次性取空队列，所以装不下的包必须原序放回队首，否则会丢包
         // （早期版本用「stash 只存 1 个」实现，导致 1200 字节的 QUIC 包被吞掉、握手不成立）。
-        let all: Vec<Vec<u8>> = slot.stash.into_iter().chain(slot.queue.into_iter()).collect();
+        let all: Vec<Vec<u8>> = slot.stash.into_iter().chain(slot.queue).collect();
         let mut left = resp.cap as i64;
         let mut taken = 0usize;
         while taken < all.len() {
@@ -1150,7 +1150,7 @@ mod tests {
         use crate::xdns::dns::{Message, Question, CLASS_INET, TYPE_TXT};
         let d = Arc::new(crate::xdns::domain::Domain::new("a.example.com", 255, 63, vec![16], 4096).unwrap());
         let mut msg = Message::default();
-        msg.questions.push(Question { name: d.encode(&vec![7u8; 147]), qtype: TYPE_TXT, qclass: CLASS_INET });
+        msg.questions.push(Question { name: d.encode(&[7u8; 147]), qtype: TYPE_TXT, qclass: CLASS_INET });
         msg.additionals.push(crate::xdns::dns::Resource {
             name: crate::xdns::dns::Name::root(),
             rtype: crate::xdns::dns::TYPE_OPT,

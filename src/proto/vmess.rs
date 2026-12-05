@@ -1142,7 +1142,7 @@ mod tests {
         };
         let sealed = seal_request_header(&key, &header);
         let auth_id: [u8; 16] = sealed[..16].try_into().unwrap();
-        assert_eq!(decode_auth_id(&key, &auth_id).unwrap().0 > 0, true);
+        assert!(decode_auth_id(&key, &auth_id).unwrap().0 > 0);
 
         // Re-open synchronously through the same primitives the async path uses.
         let len_cipher = &sealed[16..34];

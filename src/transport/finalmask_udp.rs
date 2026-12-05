@@ -738,7 +738,7 @@ fn decode_frame(data: &[u8]) -> Option<(FrameHeader, &[u8])> {
         pad_len: u16::from_be_bytes([data[3], data[4]]),
     };
     let total = h.total_chunks as usize;
-    if total < GECKO_MIN_CHUNKS || total > GECKO_MAX_CHUNKS || h.chunk_idx as usize >= total {
+    if !(GECKO_MIN_CHUNKS..=GECKO_MAX_CHUNKS).contains(&total) || h.chunk_idx as usize >= total {
         return None;
     }
     let off = GECKO_HEADER + h.pad_len as usize;

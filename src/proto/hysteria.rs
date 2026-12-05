@@ -654,7 +654,7 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
             (status, udp, cc_rx, Some(send_request))
         };
         if status != STATUS_AUTH_OK {
-            let _ = conn.close(0x101u32.into(), b"auth failed");
+            conn.close(0x101u32.into(), b"auth failed");
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 // 官方 `proxy/hysteria` 把鉴权失败归到「找不到可用目的地」，内层是
@@ -803,7 +803,7 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
 
     pub async fn close(&self) {
         if let Some(c) = self.inner.lock().await.take() {
-            let _ = c.conn.close(0x100u32.into(), b"");
+            c.conn.close(0x100u32.into(), b"");
         }
     }
 }

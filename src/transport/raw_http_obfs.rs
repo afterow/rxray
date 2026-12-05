@@ -97,7 +97,7 @@ fn rand_bool() -> bool {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    n % 2 == 0
+    n.is_multiple_of(2)
 }
 
 pub struct HttpObfsStream<S> {

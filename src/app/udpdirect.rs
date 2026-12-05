@@ -340,7 +340,7 @@ pub(crate) async fn handle_udp_direct(
                                     let relay = Arc::clone(&socks_sock);
                                     let peer = Arc::clone(&client_peer);
                                     let dst = format!("{host}:{port}");
-                                    let own = ctx.resolver.is_own_link(&inbound_tag);
+                                    let own = ctx.resolver.is_own_link(inbound_tag);
                                     tokio::spawn(async move {
                                         dns_out::serve_udp((*d).clone(), route, relay, peer, dst, rx, own).await;
                                     });

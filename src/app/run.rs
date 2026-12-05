@@ -358,7 +358,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             "masque" => {
                 let mut cfg = masque::MasqueClientSettings::from_out(&st, ob.stream_settings.as_ref())?;
                 if let Some(dp) = cfg.dialer_proxy_tag.clone() {
-                    cfg.dialer_hop = resolve_dialer_hop(&dialer_cfg, &dp);
+                    cfg.dialer_hop = resolve_dialer_hop(dialer_cfg, &dp);
                 }
                 misc.push((tag, MiscOutbound::Masque(std::sync::Arc::new(masque_out::MasqueOutbound::new(cfg)))));
             }
@@ -1186,7 +1186,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 ss_local.map(|l| (l, ss_peer)),
                                             )
                                             .await;
-                                            let _ = end;
+                                            end;
                                             // 官方两种收尾（同 id）：出站失败后是 `io: read/write on closed pipe`，
                                             // 正常 relay 被客户端关闭是 `context canceled`（26.11.9 实测）。
                                             let tail = if outbound_failure_count() > before {
@@ -1232,7 +1232,6 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                     );
                                                 }
                                             }
-                                            return;
                                         }
                                     }
                                 });
@@ -1314,7 +1313,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     )
                     .map_err(|e| format!("infra/conf: {e}"))?,
                         alpn: vec!["h2".to_string()],
-                        http_obfs: http_obfs_enabled(&ss),
+                        http_obfs: http_obfs_enabled(ss),
                     });
                     // 官方 `hub.go` 的 h2 监听走 `internet.ListenTCP(ctx, addr, listen, SocketSettings)`：
                     // listener 本身也要吃 `sockopt`（mark / interface），interface 失败整体失败。

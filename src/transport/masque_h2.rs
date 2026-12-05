@@ -945,7 +945,7 @@ mod tests {
             .expect("timeout waiting SYN-ACK")
             .expect("recv");
         // 回包：src=dst 目标、dst=我们，TCP 标志含 SYN|ACK
-        assert_eq!(reply.len() >= 40, true, "reply too short: {}", reply.len());
+        assert!(reply.len() >= 40, "reply too short: {}", reply.len());
         let ihl = ((reply[0] & 0x0f) as usize) << 2;
         assert!(reply[9] == 6, "not TCP: proto {}", reply[9]);
         let flags = reply[ihl + 13];

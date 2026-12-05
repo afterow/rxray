@@ -152,7 +152,7 @@ pub fn parse_mask_address(c: &str) -> Result<(i32, i32), String> {
             }
         }
     }
-    if m4 % 8 != 0 || m4 > 32 || m4 < 0 {
+    if m4 % 8 != 0 || !(0..=32).contains(&m4) {
         return Err("Log Mask: ipv4 mask must be divisible by 8 and between 0-32".to_string());
     }
     Ok((m4, m6))
@@ -753,7 +753,7 @@ mod tests {
     #[test]
     fn batch368_dns_line_format() {
         // 官方 `common/log/dns.go` 的 `DNSLog.String()`。
-        let ips = vec!["127.0.0.1".to_string(), "::1".to_string()];
+        let ips = ["127.0.0.1".to_string(), "::1".to_string()];
         let mut line = format!(
             "{} {} {} -> [{}]",
             "UDP:127.0.0.1:15354",

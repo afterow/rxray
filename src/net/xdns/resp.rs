@@ -94,7 +94,7 @@ impl Resp {
                 let mut frag_n = if rest.is_empty() { 0 } else { 1 };
                 if rest.len() as i64 - 2 > 0 {
                     frag_n += (rest.len() - 2) / 3;
-                    if (rest.len() - 2) % 3 > 0 {
+                    if !(rest.len() - 2).is_multiple_of(3) {
                         frag_n += 1;
                     }
                 }
@@ -125,7 +125,7 @@ impl Resp {
                 let mut frag_n = if rest.is_empty() { 0 } else { 1 };
                 if rest.len() as i64 - (cap as i64 - 2) > 0 {
                     frag_n += (rest.len() - (cap - 2)) / (cap - 1);
-                    if (rest.len() - (cap - 2)) % (cap - 1) > 0 {
+                    if !(rest.len() - (cap - 2)).is_multiple_of(cap - 1) {
                         frag_n += 1;
                     }
                 }
@@ -178,7 +178,7 @@ impl Resp {
                 let mut frag_n = if rest.is_empty() { 0 } else { 1 };
                 if rest.len() as i64 - 14 > 0 {
                     frag_n += (rest.len() - 14) / 15;
-                    if (rest.len() - 14) % 15 > 0 {
+                    if !(rest.len() - 14).is_multiple_of(15) {
                         frag_n += 1;
                     }
                 }
