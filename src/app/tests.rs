@@ -2727,3 +2727,44 @@ end
         assert!(matches!(action, route::Action::Block), "{action:?}");
     }
 }
+
+#[cfg(test)]
+mod dns_server_kind_tests {
+    use crate::*;
+
+    #[test]
+    fn fakedns_and_localhost_are_kinds() {
+        let f = app::dnsconf::dns_server_from_address("fakedns", None)
+            .expect("fakedns 应能解析")
+            .expect("fakedns 不是跳过项");
+        assert_eq!(f.kind, net::dns::ServerKind::Fake);
+        // 官方 `EqualFold(u.String(), "localhost")`
+        let l = app::dnsconf::dns_server_from_address("LocalHost", None)
+            .expect("localhost 应能解析")
+            .expect("localhost 不是跳过项");
+        assert_eq!(l.kind, net::dns::ServerKind::Local);
+    }
+
+    #[test]
+    fn tcp_schemes_default_to_port_53() {
+        let t = app::dnsconf::dns_server_from_address("tcp://1.1.1.1", None)
+            .expect("tcp 应能解析")
+            .expect("tcp 不是跳过项");
+        assert_eq!(t.kind, net::dns::ServerKind::Tcp);
+        assert_eq!(t.addr.to_string(), "1.1.1.1:53");
+
+        let tl = app::dnsconf::dns_server_from_address("tcp+local://127.0.0.1:5353", None)
+            .expect("tcp+local 应能解析")
+            .expect("tcp+local 不是跳过项");
+        assert_eq!(tl.kind, net::dns::ServerKind::Tcp);
+        assert_eq!(tl.addr.to_string(), "127.0.0.1:5353");
+
+        // IPv6 方括号写法
+        let v6 = app::dnsconf::dns_server_from_address("tcp://[::1]:5353", None)
+            .expect("v6 应能解析")
+            .expect("v6 不是跳过项");
+        assert_eq!(v6.addr.to_string(), "[::1]:5353");
+        // 域名主机名暂不支持（官方交给 dispatcher 解析）
+        assert!(app::dnsconf::parse_tcp_dns_addr("dns.example.com", None).is_none());
+    }
+}

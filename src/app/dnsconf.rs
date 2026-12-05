@@ -426,8 +426,29 @@ pub(crate) fn dns_server_from_address(
     // 官方 `strings.EqualFold(u.String(), "fakedns")`：只认整串，据此接上 `fakeDns` 池。
     if base.eq_ignore_ascii_case("fakedns") && port.is_none() {
         let mut s = dns::DnsServer::new(std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
-        s.fake = true;
+        s.kind = dns::ServerKind::Fake;
         s.endpoint = "fakedns".to_string();
+        return Ok(Some(s));
+    }
+    // 官方 `strings.EqualFold(u.String(), "localhost")`：交给系统解析器。
+    if base.eq_ignore_ascii_case("localhost") && port.is_none() {
+        let mut s = dns::DnsServer::new(std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+        s.kind = dns::ServerKind::Local;
+        s.endpoint = "localhost".to_string();
+        return Ok(Some(s));
+    }
+    // `tcp://` 走代理、`tcp+local://` 直连；rxray 的 DNS 查询没有 dispatcher 引用，
+    // 两者都直连（差异记在提交说明里）。
+    if let Some(rest) = base
+        .strip_prefix("tcp+local://")
+        .or_else(|| base.strip_prefix("tcp://"))
+    {
+        let Some(addr) = parse_tcp_dns_addr(rest, port) else {
+            return Ok(None);
+        };
+        let mut s = dns::DnsServer::new(addr);
+        s.kind = dns::ServerKind::Tcp;
+        s.endpoint = dns_endpoint_text(base, port);
         return Ok(Some(s));
     }
     // DoH/DoT/localhost 这几类官方有专门实现，rxray 还不支持，按原来的做法跳过。
@@ -536,6 +557,28 @@ pub(crate) fn dns_address_url_error(addr: &str) -> Option<&'static str> {
         return Some("first path segment in URL cannot contain colon");
     }
     None
+}
+
+/// `tcp://` 后面的 `host[:port]`（支持 `[::1]:53`），缺端口按 53。
+pub(crate) fn parse_tcp_dns_addr(rest: &str, port: Option<u16>) -> Option<std::net::SocketAddr> {
+    let rest = rest.trim_end_matches('/');
+    let (host, host_port) = if let Some(stripped) = rest.strip_prefix('[') {
+        let (inside, tail) = stripped.split_once(']')?;
+        let p = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        (inside, p)
+    } else if let Some((h, p)) = rest.rsplit_once(':') {
+        match p.parse::<u16>() {
+            Ok(p) => (h, Some(p)),
+            Err(_) => (rest, None),
+        }
+    } else {
+        (rest, None)
+    };
+    let ip: std::net::IpAddr = host.parse().ok()?;
+    Some(std::net::SocketAddr::new(
+        ip,
+        port.or(host_port).unwrap_or(53),
+    ))
 }
 
 pub(crate) fn parse_dns_server(addr: &str) -> Option<dns::DnsServer> {
