@@ -826,93 +826,6 @@ fn split_host_port(target: &str) -> (String, u16) {
     (target.to_string(), 443)
 }
 
-/// 起一次 `openssl s_client` 握手，返回合并后的输出；`sni=None` 时不发 SNI。
-async fn openssl_handshake(ip: &str, port: u16, sni: Option<&str>) -> Result<String, String> {
-    use tokio::process::Command;
-    let mut cmd = Command::new("openssl");
-    cmd.arg("s_client")
-        .arg("-connect")
-        .arg(format!("{ip}:{port}"))
-        .arg("-showcerts")
-        .arg("-alpn")
-        .arg("h2,http/1.1");
-    match sni {
-        Some(d) => {
-            cmd.arg("-servername").arg(d);
-        }
-        None => {
-            cmd.arg("-noservername");
-        }
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
-        .await
-        .map_err(|_| "tls handshake timeout after 10s".to_string())?
-        .map_err(|e| format!("failed to run openssl: {e}"))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    Ok(text)
-}
-
-fn pem_blocks(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut in_block = false;
-    for line in text.lines() {
-        if line.trim() == "-----BEGIN CERTIFICATE-----" {
-            in_block = true;
-            current.clear();
-        }
-        if in_block {
-            current.push_str(line.trim());
-            current.push('\n');
-            if line.trim() == "-----END CERTIFICATE-----" {
-                out.push(current.clone());
-                in_block = false;
-            }
-        }
-    }
-    out
-}
-
-fn openssl_field<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix(prefix) {
-            return Some(rest.trim());
-        }
-    }
-    None
-}
-
-fn tls_version_string(text: &str) -> Option<String> {
-    // openssl 3.0：`New, TLSv1.3, Cipher is ...` / `Protocol  : TLSv1.3`
-    if let Some(v) = openssl_field(text, "Protocol") {
-        if let Some(rest) = v.strip_prefix(':') {
-            let name = rest.trim();
-            return Some(name.replace("TLSv1.", "TLS 1."));
-        }
-    }
-    if let Some(line) = text
-        .lines()
-        .find(|l| l.trim_start().starts_with("New, TLSv1."))
-    {
-        if let Some(rest) = line.split("New, ").nth(1) {
-            if let Some(v) = rest.split(',').next() {
-                return Some(v.trim().replace("TLSv1.", "TLS 1."));
-            }
-        }
-    }
-    None
-}
-
-fn verify_code(text: &str) -> Option<i64> {
-    let v = openssl_field(text, "Verify return code:")?;
-    v.split_whitespace().next()?.parse().ok()
-}
-
 fn dns_matches(pattern: &str, host: &str) -> bool {
     if pattern == host {
         return true;
@@ -1030,17 +943,10 @@ fn public_key_algorithm_name(oid: &str) -> String {
     .to_string()
 }
 
-fn chain_certs(text: &str) -> Vec<ChainCert> {
-    let mut out = Vec::new();
-    for pem in pem_blocks(text) {
-        let der = match x509_parser::pem::parse_x509_pem(pem.as_bytes()) {
-            Ok((_, p)) => p.contents,
-            Err(_) => continue,
-        };
-        let (_, cert) = match x509_parser::parse_x509_certificate(&der) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
+/// 由 DER 解析出 `tls ping` 需要的证书字段。
+fn cert_from_der(der: &[u8]) -> Option<ChainCert> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    {
         let cn = common_name_of(&cert);
         let dns_names: Vec<String> = cert
             .subject_alternative_name()
@@ -1084,16 +990,15 @@ fn chain_certs(text: &str) -> Vec<ChainCert> {
                     .collect()
             })
             .unwrap_or_default();
-        out.push(ChainCert {
-            der,
+        Some(ChainCert {
+            der: der.to_vec(),
             cn,
             dns_names,
             ip_addresses,
             sig_alg,
             pub_alg,
-        });
+        })
     }
-    out
 }
 
 fn print_rows(rows: &[(String, String)]) {
@@ -1103,7 +1008,11 @@ fn print_rows(rows: &[(String, String)]) {
     }
 }
 
-/// 执行 `xray tls ping [-ip <ip>] <domain[:port]>`（TLS 握手借用系统 openssl）。
+/// 执行 `xray tls ping [-ip <ip>] <domain[:port]>`。
+///
+/// 握手用本仓的 TLS 1.3 客户端，而不是系统的 `openssl s_client`：ClientHello 带
+/// ML-KEM768 混合份额，与官方 `utls` 的 Chrome 指纹一样能谈成 `X25519MLKEM768`，
+/// 所以 `TLS Post-Quantum key exchange` 一栏与官方一致（openssl 3.0 只会给 X25519）。
 pub async fn cmd_tls_ping(opts: &PingOpts) -> Result<(), String> {
     let (domain, port) = split_host_port(&opts.target);
     println!("TLS ping:  {}", opts.target);
@@ -1135,79 +1044,82 @@ pub async fn cmd_tls_ping(opts: &PingOpts) -> Result<(), String> {
     ] {
         println!("-------------------");
         println!("{label}");
-        let text = match openssl_handshake(&ip_text, port, sni.as_deref()).await {
+        let addr = format!("{ip_text}:{port}");
+        let tcp = match tokio::net::TcpStream::connect(&addr).await {
             Ok(t) => t,
             Err(e) => {
-                if sni.is_some() {
-                    println!("Handshake failure:  {e}");
-                    continue;
-                }
-                return Err(format!("Failed to dial tcp: {e}"));
+                println!("Handshake failure:  {e}");
+                continue;
             }
         };
-        let certs = chain_certs(&text);
-        let verify = verify_code(&text);
-        let verified = sni.is_none() || verify == Some(0);
-        if !verified || certs.is_empty() {
-            let _allowed: Vec<String> = certs
-                .iter()
-                .find(|c| !c.dns_names.is_empty())
-                .map(|c| c.dns_names.clone())
-                .unwrap_or_default();
-            let reason = go_verify_error(verify.unwrap_or(-1), &domain, certs.first());
-            println!("Handshake failure:  tls: failed to verify certificate: {reason}");
+        // 与官方 `tls ping` 一致：只关心握手本身能否完成，不校验链。
+        let tls = match crate::transport::tls13::connect_insecure(
+            tcp,
+            sni.as_deref().unwrap_or(""),
+            None,
+            None,
+            true,
+        )
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                println!("Handshake failure:  {e}");
+                continue;
+            }
+        };
+        let certs: Vec<ChainCert> = tls
+            .peer_certs()
+            .iter()
+            .filter_map(|der| cert_from_der(der))
+            .collect();
+        let group = match tls.kex_group() {
+            Some(0x11ec) => "X25519MLKEM768".to_string(),
+            Some(0x001d) => "X25519".to_string(),
+            Some(0x0017) => "CurveP256".to_string(),
+            Some(0x0018) => "CurveP384".to_string(),
+            Some(other) => format!("0x{other:04x}"),
+            None => "RSA Exchange".to_string(),
+        };
+        drop(tls);
+        if certs.is_empty() {
+            println!("Handshake failure:  tls: server sent no certificate");
             continue;
         }
         println!("Handshake succeeded");
         let mut rows: Vec<(String, String)> = Vec::new();
-        let version = tls_version_string(&text).unwrap_or_else(|| "TLS 1.3".to_string());
-        rows.push(("TLS Version:".to_string(), version));
-        let curve = openssl_field(&text, "Server Temp Key:").unwrap_or("");
-        let curve_name = curve.split(',').next().unwrap_or("").trim().to_string();
-        let pq = curve_name.contains("MLKEM") || curve_name.contains("Kyber");
+        rows.push(("TLS Version:".to_string(), "TLS 1.3".to_string()));
+        let pq = group.contains("MLKEM") || group.contains("Kyber");
         rows.push((
             "TLS Post-Quantum key exchange:".to_string(),
-            format!(
-                "{pq} ({})",
-                if curve_name.is_empty() {
-                    "RSA Exchange".to_string()
-                } else {
-                    curve_name
-                }
-            ),
+            format!("{pq} ({group})"),
         ));
         let total: usize = certs.iter().map(|c| c.der.len()).sum();
         rows.push((
             "Certificate chain's total length:".to_string(),
             format!("{total} (certs count: {})", certs.len()),
         ));
-        if let Some(leaf) = certs.iter().find(|c| !c.dns_names.is_empty()) {
+        let leaf = &certs[0];
+        rows.push((
+            "Cert's signature algorithm:".to_string(),
+            leaf.sig_alg.clone(),
+        ));
+        rows.push((
+            "Cert's publicKey algorithm:".to_string(),
+            leaf.pub_alg.clone(),
+        ));
+        rows.push((
+            "Cert's leaf SHA256:".to_string(),
+            hex::encode(sha2::Sha256::digest(&leaf.der)),
+        ));
+        for ca in certs.iter().skip(1) {
             rows.push((
-                "Cert's signature algorithm:".to_string(),
-                leaf.sig_alg.clone(),
+                format!("Cert's CA <{}> SHA256:", ca.cn),
+                hex::encode(sha2::Sha256::digest(&ca.der)),
             ));
-            rows.push((
-                "Cert's publicKey algorithm:".to_string(),
-                leaf.pub_alg.clone(),
-            ));
-            rows.push((
-                "Cert's leaf SHA256:".to_string(),
-                hex::encode(sha2::Sha256::digest(&leaf.der)),
-            ));
-            for ca in certs.iter().filter(|c| c.dns_names.is_empty()) {
-                rows.push((
-                    format!("Cert's CA <{}> SHA256:", ca.cn),
-                    hex::encode(sha2::Sha256::digest(&ca.der)),
-                ));
-            }
-            let names = leaf
-                .dns_names
-                .iter()
-                .map(|n| n.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
-            rows.push(("Cert's allowed domains:".to_string(), format!("[{names}]")));
         }
+        let names = leaf.dns_names.join(" ");
+        rows.push(("Cert's allowed domains:".to_string(), format!("[{names}]")));
         print_rows(&rows);
     }
     println!("-------------------");
@@ -1288,30 +1200,6 @@ mod tests {
         let ku = cert.key_usage().unwrap().unwrap();
         assert!(ku.value.key_cert_sign());
         assert!(cert.basic_constraints().unwrap().unwrap().value.ca);
-    }
-
-    #[test]
-    fn ping_parses_openssl_fields() {
-        let sample = "CONNECTED(00000003)\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nCertificate chain\n"
-            .to_string()
-            + "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
-            + "    Protocol  : TLSv1.3\n    Server Temp Key: X25519, 253 bits\nVerify return code: 0 (ok)\n";
-        assert_eq!(tls_version_string(&sample).as_deref(), Some("TLS 1.3"));
-        assert_eq!(
-            openssl_field(&sample, "Server Temp Key:"),
-            Some("X25519, 253 bits")
-        );
-        assert_eq!(verify_code(&sample), Some(0));
-        assert_eq!(pem_blocks(&sample).len(), 1);
-        assert_eq!(
-            split_host_port("example.com:443"),
-            ("example.com".to_string(), 443)
-        );
-        assert_eq!(
-            split_host_port("example.com"),
-            ("example.com".to_string(), 443)
-        );
-        assert_eq!(split_host_port("[::1]:8443"), ("[::1]".to_string(), 8443));
     }
 
     #[test]

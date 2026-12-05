@@ -249,12 +249,27 @@ pub struct Tls13Stream {
     sni: Option<String>,
     /// 对端提供的第一个 ALPN 协议（服务端回显的就是它）。
     alpn: Option<String>,
+    /// 服务端证书链（叶证书在前）。只有 `tls ping` 这类诊断入口会用到，
+    /// 普通连接留空，不额外占用内存。
+    peer_certs: Vec<Vec<u8>>,
+    /// 协商出的密钥交换组（IANA codepoint），用于判断是否谈成了 PQ 混合。
+    kex_group: Option<u16>,
     /// 主动关闭信号：通知读侧任务放弃 socket（否则读半端会让 TCP 一直 ESTABLISHED）。
     close: Arc<tokio::sync::Notify>,
 }
 
 impl Tls13Stream {
     /// 挂上 VLESS fallbacks 使用的客户端可见握手元数据。
+    /// 服务端证书链（叶证书在前）；未捕获时为空。
+    pub fn peer_certs(&self) -> &[Vec<u8>] {
+        &self.peer_certs
+    }
+
+    /// 握手协商出的密钥交换组（IANA codepoint）；未捕获时为 `None`。
+    pub fn kex_group(&self) -> Option<u16> {
+        self.kex_group
+    }
+
     pub(crate) fn with_handshake_meta(mut self, sni: Option<String>, alpn: Option<String>) -> Self {
         self.sni = sni;
         self.alpn = alpn;
@@ -382,6 +397,8 @@ impl Tls13Stream {
             vision_uuid,
             sni: None,
             alpn: None,
+            peer_certs: Vec::new(),
+            kex_group: None,
             close,
         }
     }
@@ -458,7 +475,9 @@ fn build_client_hello(
     alpn: &[String],
 ) -> Vec<u8> {
     let mut ext = Vec::new();
-    {
+    // RFC 6066 不允许空的 `host_name`：没有 SNI 时整个扩展都不下发，
+    // 否则服务端会直接回 `handshake_failure`（`tls ping` 的「无 SNI」轮就靠这条）。
+    if !sni.is_empty() {
         let name = sni.as_bytes();
         let mut body = Vec::with_capacity(name.len() + 5);
         body.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
@@ -860,6 +879,8 @@ where
         ));
     }
     let (cipher_suite, share_group, share_data) = parse_server_hello(&body)?;
+    // `tls ping` 要报告实际谈成的密钥交换组（x25519 / X25519MLKEM768）。
+    let kex_group: Option<u16> = Some(share_group);
     let suite = Suite::from_id(cipher_suite).ok_or_else(|| {
         io::Error::other(format!("tls: cipher {cipher_suite:#06x} not implemented"))
     })?;
@@ -967,6 +988,8 @@ where
     // 回一个协议名，客户端据此决定走 h2 还是 HTTP/1.1（官方 `http.Transport`
     // `ForceAttemptHTTP2` 也靠这个结果回落）。
     let mut negotiated_alpn: Option<String> = None;
+    // 诊断用：保留服务端证书链（叶证书在前），握手结束挂到流上。
+    let mut peer_certs: Vec<Vec<u8>> = Vec::new();
     // 握手消息可能跨多条记录（Certificate 消息通常就有 5 kB 以上），
     // 因此要跨记录累积明文，只有整条消息的长度都到齐后
     // 才消费它。按记录逐条解析、遇到不完整消息就
@@ -1049,6 +1072,9 @@ where
                         "reality: empty certificate list",
                     )
                 })?;
+                peer_certs.clear();
+                peer_certs.push(leaf.clone());
+                peer_certs.extend(chain.iter().cloned());
                 if let Some(pol) = policy.filter(|p| !p.is_empty()) {
                     let leaf_der = rustls::pki_types::CertificateDer::from(leaf.clone());
                     let chain_der: Vec<rustls::pki_types::CertificateDer<'_>> = chain
@@ -1174,6 +1200,8 @@ where
         TrafficKeys::from_secret(suite, &client_app),
     );
     out.alpn = negotiated_alpn;
+    out.peer_certs = peer_certs;
+    out.kex_group = kex_group;
     Ok(out)
 }
 
