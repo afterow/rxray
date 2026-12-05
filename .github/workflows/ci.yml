@@ -76,12 +76,12 @@ jobs:
           retention-days: 7
 
   # ── 完整 e2e（手动触发：Actions → CI → Run workflow）─────────────────
-  # 串行 203 条约 55 分钟。日常 push 不跑：私网环境下个别用例会假失败，
-  # 把真问题的信号淹掉；需要全量回归时手动起一次。
+  # 四分片并行（约 15 分钟；串行要 55 分钟以上）。日常 push 不跑：私网环境下
+  # 个别用例会假失败，把真问题的信号淹掉；需要全量回归时手动起一次。
   e2e:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
@@ -106,11 +106,11 @@ jobs:
           # DoH(h2c) 用例需要 h2，DoQ 用例需要 aioquic
           python3 -m pip install --quiet h2 aioquic
 
-      - name: 跑完整 e2e（串行）
+      - name: 跑完整 e2e（四分片并行）
         run: |
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
               -u ALL_PROXY -u all_proxy \
-              python3 testenv/run_e2e.py -j 1
+              python3 testenv/run_e2e.py -j 4
 
       - name: 上传 e2e 日志作为 artifact
         if: always()
