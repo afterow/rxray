@@ -762,13 +762,15 @@ impl Resolver {
         order: Vec<usize>,
         want_v4: bool,
     ) -> Lookup {
+        // 并行/刷新路径同样要按 kind 分派：Fake/Local/Tcp server 不能直接走裸 UDP。
+        let fake_pools = self.fake_pools();
         let mut set = tokio::task::JoinSet::new();
         for idx in order {
             let server = self.servers[idx].clone();
             let host = name.to_string();
+            let fake_pools = fake_pools.clone();
             set.spawn(async move {
-                let r =
-                    query_addr(server.addr, server.timeout, &host, qtype, server.client_ip).await;
+                let r = query_server(&server, fake_pools, &host, qtype).await;
                 (idx, server, r)
             });
         }
@@ -821,9 +823,9 @@ impl Resolver {
             return;
         };
         let cache = self.cache.clone();
+        let fake_pools = self.fake_pools();
         tokio::spawn(async move {
-            let Some((ips, ttl, rcode)) =
-                query_addr(server.addr, server.timeout, &name, qtype, server.client_ip).await
+            let Some((ips, ttl, rcode)) = query_server(&server, fake_pools, &name, qtype).await
             else {
                 return;
             };
@@ -850,88 +852,101 @@ impl Resolver {
         host: &str,
         qtype: u16,
     ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
-        if server.kind == ServerKind::Fake {
-            // 官方 `FakeDNSServer.QueryIP`：ttl 固定 1，池没挂上就是错误。
-            let Some(pools) = self.fake_pools() else {
-                crate::logsink::write_dns(
-                    "FakeDNS",
-                    "Unable to locate a fake DNS Engine",
-                    &format!("{}.", host.trim_end_matches('.')),
-                    &[],
-                    None,
-                );
-                return None;
-            };
-            let v4 = qtype == 1;
-            let v6 = qtype == 28;
-            let ips = pools.get_fake_ip_for_domain3(host, v4, v6);
-            if ips.is_empty() {
-                return Some((Vec::new(), None, 0));
-            }
+        query_server(server, self.fake_pools(), host, qtype).await
+    }
+}
+
+/// 按 `server.kind` 分派的单次查询：Fake→假地址池、Local→系统解析器、Tcp→DNS over TCP，
+/// 其余→经典 UDP。串行 `query`、并行 `parallel_lookup` 与 `serveStale` 后台刷新都必须
+/// 走它——否则 Fake/Local/Tcp 这类 server 会被当成 UDP 发到占位地址 `0.0.0.0:0`，
+/// 在并行查询或缓存刷新时静默失效（fakeDns 被绕过、localhost/tcp 配置不生效）。
+async fn query_server(
+    server: &DnsServer,
+    fake_pools: Option<std::sync::Arc<crate::fakedns::FakeDnsPools>>,
+    host: &str,
+    qtype: u16,
+) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+    if server.kind == ServerKind::Fake {
+        // 官方 `FakeDNSServer.QueryIP`：ttl 固定 1，池没挂上就是错误。
+        let Some(pools) = fake_pools else {
             crate::logsink::write_dns(
                 "FakeDNS",
-                "got answer:",
+                "Unable to locate a fake DNS Engine",
                 &format!("{}.", host.trim_end_matches('.')),
-                &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                &[],
                 None,
             );
-            return Some((ips, Some(1), 0));
+            return None;
+        };
+        let v4 = qtype == 1;
+        let v6 = qtype == 28;
+        let ips = pools.get_fake_ip_for_domain3(host, v4, v6);
+        if ips.is_empty() {
+            return Some((Vec::new(), None, 0));
         }
-        if server.kind == ServerKind::Local {
-            // 官方 `LocalNameServer`：直接问系统解析器，TTL 用 `dns.DefaultTTL`（300）。
-            let ips = lookup_local(host, qtype).await;
-            if ips.is_empty() {
-                return Some((Vec::new(), None, 0));
-            }
+        crate::logsink::write_dns(
+            "FakeDNS",
+            "got answer:",
+            &format!("{}.", host.trim_end_matches('.')),
+            &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+            None,
+        );
+        return Some((ips, Some(1), 0));
+    }
+    if server.kind == ServerKind::Local {
+        // 官方 `LocalNameServer`：直接问系统解析器，TTL 用 `dns.DefaultTTL`（300）。
+        let ips = lookup_local(host, qtype).await;
+        if ips.is_empty() {
+            return Some((Vec::new(), None, 0));
+        }
+        crate::logsink::write_dns(
+            "localhost",
+            "got answer:",
+            &format!("{}.", host.trim_end_matches('.')),
+            &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+            Some(Instant::now().saturating_duration_since(Instant::now())),
+        );
+        return Some((ips, Some(300), 0));
+    }
+    if server.kind == ServerKind::Tcp {
+        return query_tcp(
+            server.addr,
+            server.host.as_deref(),
+            server.timeout,
+            host,
+            qtype,
+            server.client_ip,
+        )
+        .await;
+    }
+    // 官方 `toDnsContext`：DNS 客户端查上游前挂 `AccessMessage{From: "DNS", To: addr}`，
+    // dispatcher 再补 Detour `<xray.system.uuid> >> <默认出站>`（批次 371）。
+    crate::logsink::write_access_detour(
+        &crate::log_timestamp(),
+        "DNS",
+        &format!("udp:{}", server.addr),
+        Some(&format!(
+            "{} >> {}",
+            crate::logsink::dns_system_tag(),
+            crate::logsink::dns_default_out()
+        )),
+        None,
+    );
+    let start = Instant::now();
+    let res = query_addr(server.addr, server.timeout, host, qtype, server.client_ip).await;
+    if let Some((ips, _ttl, rcode)) = res.as_ref() {
+        if *rcode == 0 && !ips.is_empty() {
+            // 官方 `ClassicNameServer.QueryIP` 的 `log.Record(DNSLog{Status: got answer:})`。
             crate::logsink::write_dns(
-                "localhost",
+                &format!("UDP:{}", server.addr),
                 "got answer:",
                 &format!("{}.", host.trim_end_matches('.')),
                 &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
-                Some(Instant::now().saturating_duration_since(Instant::now())),
+                Some(start.elapsed()),
             );
-            return Some((ips, Some(300), 0));
         }
-        if server.kind == ServerKind::Tcp {
-            return query_tcp(
-                server.addr,
-                server.host.as_deref(),
-                server.timeout,
-                host,
-                qtype,
-                server.client_ip,
-            )
-            .await;
-        }
-        // 官方 `toDnsContext`：DNS 客户端查上游前挂 `AccessMessage{From: "DNS", To: addr}`，
-        // dispatcher 再补 Detour `<xray.system.uuid> >> <默认出站>`（批次 371）。
-        crate::logsink::write_access_detour(
-            &crate::log_timestamp(),
-            "DNS",
-            &format!("udp:{}", server.addr),
-            Some(&format!(
-                "{} >> {}",
-                crate::logsink::dns_system_tag(),
-                crate::logsink::dns_default_out()
-            )),
-            None,
-        );
-        let start = Instant::now();
-        let res = query_addr(server.addr, server.timeout, host, qtype, server.client_ip).await;
-        if let Some((ips, _ttl, rcode)) = res.as_ref() {
-            if *rcode == 0 && !ips.is_empty() {
-                // 官方 `ClassicNameServer.QueryIP` 的 `log.Record(DNSLog{Status: got answer:})`。
-                crate::logsink::write_dns(
-                    &format!("UDP:{}", server.addr),
-                    "got answer:",
-                    &format!("{}.", host.trim_end_matches('.')),
-                    &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
-                    Some(start.elapsed()),
-                );
-            }
-        }
-        res
     }
+    res
 }
 
 /// 官方 `IPRecord.getIPs` 的 `ttl := int32(math.Ceil(time.Until(Expire).Seconds()))`：
@@ -1499,6 +1514,41 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(r.lookup_full("x.test", 1).await, Lookup::Fail);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn parallel_lookup_honors_server_kind_fake_instead_of_raw_udp() {
+        // 回归：parallel_lookup / spawn_refresh 曾直接调裸 UDP 的 `query_addr`，把
+        // `fakedns` server 发到占位地址 0.0.0.0:0 → 并行模式下 fakeDns 被静默绕过，
+        // 只剩不可达的 UDP server 时直接 Lookup::Fail。并行路径必须按 kind 分派。
+        use crate::fakedns::{FakeDnsPool, FakeDnsPools};
+        let mut fake = DnsServer::new("0.0.0.0:0".parse().unwrap());
+        fake.kind = ServerKind::Fake;
+        let unreachable = DnsServer::new("127.0.0.1:1".parse().unwrap());
+        let pools = std::sync::Arc::new(FakeDnsPools::new(vec![FakeDnsPool::new(
+            "10.111.0.0/16",
+            65535,
+        )
+        .unwrap()]));
+        let mut r = Resolver::with_hosts(vec![fake, unreachable], Hosts::default());
+        r.set_parallel(true);
+        r.set_fake_pools(pools.clone());
+        match r.lookup_full("parallel-fake.test", 1).await {
+            Lookup::Ips(ips, _) => {
+                assert_eq!(ips.len(), 1, "并行模式应从 fakedns 拿到假地址：{ips:?}");
+                assert!(pools.any_contains(ips[0]), "假地址应落在池内：{}", ips[0]);
+            }
+            other => panic!("并行模式应回 fakedns 假地址，实际得到 {other:?}"),
+        }
+        // 串行为对照组：同样应拿到池内地址。
+        let mut serial =
+            Resolver::with_hosts(vec![DnsServer::new("0.0.0.0:0".parse().unwrap())], Hosts::default());
+        serial.servers[0].kind = ServerKind::Fake;
+        serial.set_fake_pools(pools);
+        match serial.lookup_full("serial-fake.test", 1).await {
+            Lookup::Ips(ips, _) => assert_eq!(ips.len(), 1),
+            other => panic!("串行模式应回 fakedns 假地址，实际得到 {other:?}"),
+        }
     }
 
     #[test]
