@@ -146,6 +146,48 @@ pub(crate) fn pb_test(paths: &[String]) -> Result<(), String> {
     }
 }
 
+/// `.pb` 的运行期加载：wire 解码 → JSON 值 → 复用 JSON 通路的 `Config` 构建与校验。
+///
+/// 官方运行期走 `proto` 注册表把 `xray.core.Config` 展开成 handler，这里等价地
+/// 借 `pbjson` 的 schema 把同一份字节 dump 成 JSON，再交给 `Config::load_text`，
+/// 保证 `.pb` 与 `.json` 两条入口对同一配置得到同一份内部结构。
+pub(crate) fn pb_runtime_config(paths: &[String]) -> Result<Config, String> {
+    let label = paths.join(" ");
+    let load_err =
+        |inner: String| format!("main: failed to load config files: [{label}] > {inner}");
+    if paths.len() > 1 {
+        return Err(load_err(crate::pbconfig::only_one_error()));
+    }
+    let p = &paths[0];
+    let bytes = crate::pbjson::read_input(p).map_err(|e| {
+        load_err(
+            e.strip_prefix("failed to load config: ")
+                .unwrap_or(&e)
+                .to_string(),
+        )
+    })?;
+    // 先跑与 `-test` 同一套结构校验：wire 解码失败、创建期类型 id 查不到的链路
+    // 与官方逐字一致，不必等 dump 阶段再报。
+    match crate::pbconfig::check(&bytes) {
+        Ok(()) => {}
+        Err(crate::pbconfig::PbError::Decode) => {
+            return Err(load_err(crate::pbconfig::WIRE_ERROR.to_string()))
+        }
+        Err(crate::pbconfig::PbError::Create(inner)) => {
+            return Err(format!("main: failed to create server > {inner}"))
+        }
+    }
+    let value = crate::pb2conf::config_from_pb(&bytes).map_err(load_err)?;
+    let text = serde_json::to_string(&value).map_err(|e| load_err(e.to_string()))?;
+    // 排障用：`RXRAY_PB_DEBUG=1` 时把 pb 翻译出的中间 JSON 打到 stderr。
+    if std::env::var_os("RXRAY_PB_DEBUG").is_some() {
+        eprintln!("{text}");
+    }
+    let cfg = Config::load_text(text, p).map_err(load_err)?;
+    validate_config(&cfg).map_err(|e| wrap_validate_err(e, &label))?;
+    Ok(cfg)
+}
+
 /// 单文件 / 多文件统一的加载入口（批次 312 起支持 `-c a.json -c b.json` 合并）。
 pub(crate) fn load_checked_paths(paths: &[String]) -> Result<Config, String> {
     let label = paths.join(" ");

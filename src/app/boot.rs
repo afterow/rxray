@@ -171,20 +171,17 @@ pub(crate) async fn async_main() {
                     std::process::exit(23);
                 }
             };
-            // 批次 361：`.pb` 的运行期（pb → 内部 handler 的映射）尚未实现，
-            // 先做与 `-test` 相同的校验并明确报缺口，不伪造官方错误文案。
-            if pb_requested(&paths) {
-                if let Err(e) = pb_test(&paths) {
-                    println!("Failed to start: {e}");
-                    std::process::exit(23);
-                }
-                eprintln!("rxray: protobuf 配置的运行期尚未实现（当前仅支持 -test 校验）");
-                std::process::exit(1);
-            }
             for p in &paths {
                 print_serial_log(p);
             }
-            let cfg = match load_checked_paths(&paths) {
+            // `.pb` 与 `.json` 走同一份内部结构：pb 先按 schema dump 成 JSON 再构建，
+            // 这样后面的 `core.New` 等价流程（日志、DNS、入站出站）只有一份实现。
+            let loaded = if pb_requested(&paths) {
+                pb_runtime_config(&paths)
+            } else {
+                load_checked_paths(&paths)
+            };
+            let cfg = match loaded {
                 Ok(c) => c,
                 Err(e) => {
                     flush_pending_warnings();
