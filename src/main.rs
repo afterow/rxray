@@ -1,9 +1,8 @@
 //! rxray 入口：模块声明、全局预导入与进程启动。
 //!
 //! 各协议/传输模块保留官方完整表面（常量、构造器、setter、未接线的分支），
-//! 不全部从启动路径可达，故在 crate 级放行 `dead_code`；运行期 `app/` 仍
-//! 单独开回该 lint，避免真正的死代码被一并掩盖。
-#![allow(dead_code)]
+//! 不全部从启动路径可达，故 `dead_code` 在六个分组模块内各自放行；crate 根与
+//! 运行期 `app/` 不加放行，真正的死代码仍会在这里报出来。
 // clippy：协议/传输模块按官方 Go 实现直译，函数签名天然是「多参数 + 深嵌套泛型」，
 // 拆成参数结构体或类型别名只会离官方代码更远，这两类签名类 lint 在 crate 级放行。
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]

@@ -1,5 +1,9 @@
 //! 网络支撑：路由、DNS、geo 数据、套接字选项与嗅探。
 
+// 本组按官方实现保留完整表面（常量、构造器、setter、未接线分支），
+// 运行期不一定全部从启动路径可达，故在此组级放行 `dead_code`。
+#![allow(dead_code)]
+
 pub(crate) mod dns;
 pub(crate) mod finalrule;
 pub(crate) mod geoip;
