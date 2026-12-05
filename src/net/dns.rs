@@ -192,9 +192,26 @@ fn cidr_match(net: IpAddr, bits: u8, ip: IpAddr) -> bool {
     }
 }
 
+/// DNS 服务器的取址方式：官方 `NewServer` 按地址 scheme 分派。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerKind {
+    /// `1.1.1.1` / `1.1.1.1:5353`：经典 UDP。
+    Udp,
+    /// `"fakedns"`：不查上游，直接回假地址池里的地址（`addr` 只是占位）。
+    Fake,
+    /// `"localhost"`：交给系统解析器（`getaddrinfo`）。
+    Local,
+    /// `tcp://` / `tcp+local://`：DNS over TCP（RFC 7766，2 字节长度前缀）。
+    Tcp,
+}
+
 #[derive(Clone, Debug)]
 pub struct DnsServer {
     pub addr: SocketAddr,
+    /// 取址方式（`fake` 曾经是独立布尔，`localhost` / TCP 也需要同一处分支）。
+    pub kind: ServerKind,
+    /// `tcp://dns.example.com` 这类主机名：`addr` 是占位，查询前用系统解析补齐。
+    pub host: Option<String>,
     /// `servers[].domains`：非空时这个 server 只服务命中的域名（官方按 `Domain_Substr` 解析）。
     pub domains: Vec<crate::route::DomainPattern>,
     /// `servers[].skipFallback`：不参与兜底查询（只在域名规则命中时才用）。
@@ -234,6 +251,8 @@ impl DnsServer {
     pub fn new(addr: SocketAddr) -> Self {
         DnsServer {
             addr,
+            kind: ServerKind::Udp,
+            host: None,
             domains: Vec::new(),
             skip_fallback: false,
             expected: None,
@@ -316,6 +335,11 @@ pub struct Resolver {
     serve_expired_ttl: u32,
     /// 缓存按官方「每个 client 一份」建模：key 带上 server 下标。
     cache: std::sync::Arc<Mutex<HashMap<(usize, String, u16), (Vec<IpAddr>, u32, Instant)>>>,
+    /// `dns.script` 的 Lua 引擎；配了它就不再走上游串行/并行解析。
+    /// 用 `OnceLock` 是为了能在 `Arc<Resolver>` 建好之后（启动校验阶段）再挂上去。
+    script: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::dns_script::DnsScript>>>,
+    /// 顶层 `fakeDns` 的池（官方 `FakeDNSEngine`），`servers: ["fakedns"]` 用它作答。
+    fake_pools: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::fakedns::FakeDnsPools>>>,
 }
 
 impl Resolver {
@@ -363,6 +387,108 @@ impl Resolver {
             serve_stale: false,
             serve_expired_ttl: 0,
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            script: std::sync::Arc::new(std::sync::OnceLock::new()),
+            fake_pools: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// 挂上 `fakeDns` 的池（官方 `FakeDNSEngine` 特性）。
+    pub fn set_fake_pools(&self, pools: std::sync::Arc<crate::fakedns::FakeDnsPools>) {
+        let _ = self.fake_pools.set(pools);
+    }
+
+    /// 供 `destOverride: ["fakedns"]` 反查域名。
+    pub fn fake_pools(&self) -> Option<std::sync::Arc<crate::fakedns::FakeDnsPools>> {
+        self.fake_pools.get().cloned()
+    }
+
+    /// 挂上 `dns.script` 的引擎（官方 `DNS.script`）。
+    pub fn set_script(&self, script: std::sync::Arc<crate::dns_script::DnsScript>) {
+        let _ = self.script.set(script);
+    }
+
+    pub fn has_script(&self) -> bool {
+        self.script.get().is_some()
+    }
+
+    /// 脚本 `Server:Query` 的桥（需要 `Arc<Resolver>` 自身，所以由启动流程构造后复用）。
+    pub fn script_servers(
+        self: &std::sync::Arc<Self>,
+    ) -> std::sync::Arc<dyn crate::dns_script::ServerQuery> {
+        std::sync::Arc::new(ScriptServers {
+            resolver: self.clone(),
+        })
+    }
+
+    /// servery 的对外名字：`servers[].tag`，没有 tag 时用地址（官方 `client.Name()`）。
+    pub fn server_tags(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .map(|s| {
+                if s.tag.is_empty() {
+                    s.addr.to_string()
+                } else {
+                    s.tag.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// 只查指定的第 `idx` 台服务器（脚本 `Server:Query` 用），带 `expectedIPs` 等过滤。
+    pub async fn lookup_one_server(&self, idx: usize, name: &str, qtype: u16) -> Lookup {
+        let Some(server) = self.servers.get(idx) else {
+            return Lookup::Fail;
+        };
+        let ipv4 = matches!(qtype, 1);
+        let Some((ips, ttl, rcode)) = self.query(server, name, qtype).await else {
+            return Lookup::Fail;
+        };
+        if rcode != 0 {
+            return Lookup::Rcode(rcode);
+        }
+        if (ipv4 && !server.v4) || (!ipv4 && !server.v6) {
+            return Lookup::Empty;
+        }
+        let ips: Vec<IpAddr> = ips.into_iter().filter(|ip| ip.is_ipv4() == ipv4).collect();
+        let ips = server.apply_ip_filters(ips);
+        if ips.is_empty() {
+            return Lookup::Empty;
+        }
+        Lookup::Ips(ips, ttl.unwrap_or(60).max(1) as u32)
+    }
+
+    /// 交给 `dns.script` 作答：脚本是同步的，整段丢到阻塞线程里跑，
+    /// 脚本内部的 `Server:Query` 再用 `block_on` 回到上游查询。
+    async fn lookup_script(
+        &self,
+        script: std::sync::Arc<crate::dns_script::DnsScript>,
+        name: &str,
+        qtype: u16,
+    ) -> Lookup {
+        let Some(bridge) = script.servers().or_else(|| {
+            crate::sockopt::resolver().map(|r| {
+                std::sync::Arc::new(ScriptServers { resolver: r })
+                    as std::sync::Arc<dyn crate::dns_script::ServerQuery>
+            })
+        }) else {
+            return Lookup::Fail;
+        };
+        let ipv4 = matches!(qtype, 1);
+        let domain = name.to_string();
+        let joined =
+            tokio::task::spawn_blocking(move || script.query(&domain, ipv4, !ipv4, false, bridge))
+                .await;
+        match joined {
+            Ok(crate::dns_script::ScriptResult::Ips(ips, ttl)) => Lookup::Ips(ips, ttl.max(1)),
+            Ok(crate::dns_script::ScriptResult::Empty) => Lookup::Empty,
+            Ok(crate::dns_script::ScriptResult::Error(e)) => {
+                crate::app::log::log_line(
+                    crate::app::log::LogLevel::Warning,
+                    &format!("app/dns: DNS script error: {e}"),
+                );
+                Lookup::Fail
+            }
+            Err(_) => Lookup::Fail,
         }
     }
 
@@ -508,6 +634,18 @@ impl Resolver {
                 None => {}
             }
         }
+        // 官方 `DNS.LookupIP`：hosts 未命中时，配了 `dns.script` 就完全交给脚本；
+        // 脚本自己用 `xray.dns.Servers` 决定怎么查（不再走下面的串行/并行解析）。
+        if let Some(script) = self.script.get().cloned() {
+            return self.lookup_script(script, &name, qtype).await;
+        }
+        self.lookup_servers_only(&name, qtype).await
+    }
+
+    /// hosts 之后的默认解析：按 `order` 走缓存、serveStale、并行/串行上游。
+    async fn lookup_servers_only(&self, name: &str, qtype: u16) -> Lookup {
+        let name = name.to_string();
+        let want_v4 = matches!(qtype, 1);
         let order = self.order(&name);
         let now = Instant::now();
         // 官方每个 client 一份缓存：这里先按顺序看各自有没有未过期记录。
@@ -712,6 +850,59 @@ impl Resolver {
         host: &str,
         qtype: u16,
     ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+        if server.kind == ServerKind::Fake {
+            // 官方 `FakeDNSServer.QueryIP`：ttl 固定 1，池没挂上就是错误。
+            let Some(pools) = self.fake_pools() else {
+                crate::logsink::write_dns(
+                    "FakeDNS",
+                    "Unable to locate a fake DNS Engine",
+                    &format!("{}.", host.trim_end_matches('.')),
+                    &[],
+                    None,
+                );
+                return None;
+            };
+            let v4 = qtype == 1;
+            let v6 = qtype == 28;
+            let ips = pools.get_fake_ip_for_domain3(host, v4, v6);
+            if ips.is_empty() {
+                return Some((Vec::new(), None, 0));
+            }
+            crate::logsink::write_dns(
+                "FakeDNS",
+                "got answer:",
+                &format!("{}.", host.trim_end_matches('.')),
+                &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                None,
+            );
+            return Some((ips, Some(1), 0));
+        }
+        if server.kind == ServerKind::Local {
+            // 官方 `LocalNameServer`：直接问系统解析器，TTL 用 `dns.DefaultTTL`（300）。
+            let ips = lookup_local(host, qtype).await;
+            if ips.is_empty() {
+                return Some((Vec::new(), None, 0));
+            }
+            crate::logsink::write_dns(
+                "localhost",
+                "got answer:",
+                &format!("{}.", host.trim_end_matches('.')),
+                &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                Some(Instant::now().saturating_duration_since(Instant::now())),
+            );
+            return Some((ips, Some(300), 0));
+        }
+        if server.kind == ServerKind::Tcp {
+            return query_tcp(
+                server.addr,
+                server.host.as_deref(),
+                server.timeout,
+                host,
+                qtype,
+                server.client_ip,
+            )
+            .await;
+        }
         // 官方 `toDnsContext`：DNS 客户端查上游前挂 `AccessMessage{From: "DNS", To: addr}`，
         // dispatcher 再补 Detour `<xray.system.uuid> >> <默认出站>`（批次 371）。
         crate::logsink::write_access_detour(
@@ -821,52 +1012,132 @@ async fn query_addr(
             .await
             .ok()?
             .ok()?;
-        let reply = &buf[..n];
-        if reply.len() < 12 || reply[0..2] != id.to_be_bytes() {
+        parse_reply(&buf[..n], id)
+    }
+}
+
+/// 解析一条 DNS 应答：A/AAAA 记录、最小 TTL、rCode。UDP 与 TCP 共用。
+fn parse_reply(reply: &[u8], id: u16) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+    if reply.len() < 12 || reply[0..2] != id.to_be_bytes() {
+        return None;
+    }
+    let rcode = reply[3] & 0x0f;
+    let qd = u16::from_be_bytes([reply[4], reply[5]]) as usize;
+    let an = u16::from_be_bytes([reply[6], reply[7]]) as usize;
+    let mut off = 12usize;
+    for _ in 0..qd {
+        off = skip_name(reply, off)?;
+        off += 4;
+    }
+    let mut out = Vec::new();
+    let mut ttl_min: Option<u64> = None;
+    for _ in 0..an {
+        off = skip_name(reply, off)?;
+        if off + 10 > reply.len() {
             return None;
         }
-        let rcode = reply[3] & 0x0f;
-        let qd = u16::from_be_bytes([reply[4], reply[5]]) as usize;
-        let an = u16::from_be_bytes([reply[6], reply[7]]) as usize;
-        let mut off = 12usize;
-        for _ in 0..qd {
-            off = skip_name(reply, off)?;
-            off += 4;
+        let rtype = u16::from_be_bytes([reply[off], reply[off + 1]]);
+        let ttl = u32::from_be_bytes([
+            reply[off + 4],
+            reply[off + 5],
+            reply[off + 6],
+            reply[off + 7],
+        ]) as u64;
+        let rdlen = u16::from_be_bytes([reply[off + 8], reply[off + 9]]) as usize;
+        off += 10;
+        if rtype == 1 && rdlen == 4 && off + 4 <= reply.len() {
+            out.push(IpAddr::V4(std::net::Ipv4Addr::new(
+                reply[off],
+                reply[off + 1],
+                reply[off + 2],
+                reply[off + 3],
+            )));
+            ttl_min = Some(ttl_min.map_or(ttl, |t| t.min(ttl)));
+        } else if rtype == 28 && rdlen == 16 && off + 16 <= reply.len() {
+            let mut oct = [0u8; 16];
+            oct.copy_from_slice(&reply[off..off + 16]);
+            out.push(IpAddr::V6(std::net::Ipv6Addr::from(oct)));
+            ttl_min = Some(ttl_min.map_or(ttl, |t| t.min(ttl)));
         }
-        let mut out = Vec::new();
-        let mut ttl_min: Option<u64> = None;
-        for _ in 0..an {
-            off = skip_name(reply, off)?;
-            if off + 10 > reply.len() {
-                return None;
-            }
-            let rtype = u16::from_be_bytes([reply[off], reply[off + 1]]);
-            let ttl = u32::from_be_bytes([
-                reply[off + 4],
-                reply[off + 5],
-                reply[off + 6],
-                reply[off + 7],
-            ]) as u64;
-            let rdlen = u16::from_be_bytes([reply[off + 8], reply[off + 9]]) as usize;
-            off += 10;
-            if rtype == 1 && rdlen == 4 && off + 4 <= reply.len() {
-                out.push(IpAddr::V4(std::net::Ipv4Addr::new(
-                    reply[off],
-                    reply[off + 1],
-                    reply[off + 2],
-                    reply[off + 3],
-                )));
-                ttl_min = Some(ttl_min.map_or(ttl, |t| t.min(ttl)));
-            } else if rtype == 28 && rdlen == 16 && off + 16 <= reply.len() {
-                let mut oct = [0u8; 16];
-                oct.copy_from_slice(&reply[off..off + 16]);
-                out.push(IpAddr::V6(std::net::Ipv6Addr::from(oct)));
-                ttl_min = Some(ttl_min.map_or(ttl, |t| t.min(ttl)));
-            }
-            off += rdlen;
-        }
-        Some((out, ttl_min, rcode as u16))
+        off += rdlen;
     }
+    Some((out, ttl_min, rcode as u16))
+}
+
+/// 官方 `LocalNameServer`：`getaddrinfo` 阻塞，丢到阻塞线程池里跑。
+async fn lookup_local(host: &str, qtype: u16) -> Vec<IpAddr> {
+    let name = format!("{}:0", host.trim_end_matches('.'));
+    let want_v4 = qtype == 1;
+    let res = tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        name.to_socket_addrs()
+            .map(|it| it.map(|s| s.ip()).collect::<Vec<IpAddr>>())
+    })
+    .await;
+    match res {
+        Ok(Ok(ips)) => ips
+            .into_iter()
+            .filter(|ip| ip.is_ipv4() == want_v4)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// DNS over TCP（RFC 7766）：2 字节长度前缀 + 同一条标准查询报文。
+async fn query_tcp(
+    addr: SocketAddr,
+    host_name: Option<&str>,
+    timeout: Duration,
+    host: &str,
+    qtype: u16,
+    client_ip: Option<IpAddr>,
+) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // 官方 `net.ParseAddress(url.Hostname())` 后由 dispatcher 解析域名；这里用系统解析器，
+    // 按顺序试每个地址（`localhost` 常同时解出 127.0.0.1 与 ::1，桩可能只监听一个族）。
+    let addrs: Vec<SocketAddr> = match host_name {
+        Some(name) => lookup_local(name, 1)
+            .await
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, addr.port()))
+            .collect(),
+        None => vec![addr],
+    };
+    let id = rand_u16();
+    let msg = build_query_bytes(id, host, qtype, client_ip);
+    let fut = async {
+        let mut sock = None;
+        for a in &addrs {
+            if let Ok(s) = tokio::net::TcpStream::connect(a).await {
+                sock = Some(s);
+                break;
+            }
+        }
+        let mut sock = sock?;
+        sock.set_nodelay(true).ok();
+        let mut framed = Vec::with_capacity(msg.len() + 2);
+        framed.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&msg);
+        sock.write_all(&framed).await.ok()?;
+        let mut len = [0u8; 2];
+        sock.read_exact(&mut len).await.ok()?;
+        let mut body = vec![0u8; u16::from_be_bytes(len) as usize];
+        sock.read_exact(&mut body).await.ok()?;
+        parse_reply(&body, id)
+    };
+    let res = tokio::time::timeout(timeout, fut).await.ok().flatten();
+    if let Some((ips, _ttl, rcode)) = res.as_ref() {
+        if *rcode == 0 && !ips.is_empty() {
+            crate::logsink::write_dns(
+                &format!("TCP:{addr}"),
+                "got answer:",
+                &format!("{}.", host.trim_end_matches('.')),
+                &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                None,
+            );
+        }
+    }
+    res
 }
 
 fn skip_name(msg: &[u8], mut off: usize) -> Option<usize> {
@@ -885,6 +1156,62 @@ fn skip_name(msg: &[u8], mut off: usize) -> Option<usize> {
 fn rand_u16() -> u16 {
     use rand::Rng;
     rand::thread_rng().gen()
+}
+
+/// 脚本里 `xray.dns.Servers[i]:Query(...)` 的桥：按 server 下标做同步查询。
+struct ScriptServers {
+    resolver: std::sync::Arc<Resolver>,
+}
+
+impl crate::dns_script::ServerQuery for ScriptServers {
+    fn servers(&self) -> Vec<String> {
+        self.resolver.server_tags()
+    }
+
+    fn query(
+        &self,
+        idx: usize,
+        domain: &str,
+        ipv4: bool,
+        ipv6: bool,
+        fake: bool,
+    ) -> (Vec<IpAddr>, u32, Option<String>) {
+        let Some(server) = self.resolver.servers.get(idx) else {
+            return (Vec::new(), 0, Some("server index out of range".to_string()));
+        };
+        // 官方：`fake` 为真时不问 FakeDNS 服务器，直接回 `ErrEmptyResponse`。
+        if fake && server.tag.eq_ignore_ascii_case("FakeDNS") {
+            return (Vec::new(), 0, Some("empty response".to_string()));
+        }
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(h) => h,
+            Err(_) => return (Vec::new(), 0, Some("no runtime for DNS script".to_string())),
+        };
+        let mut ips: Vec<IpAddr> = Vec::new();
+        let mut ttl: u32 = 0;
+        // 两个地址族都开时官方一次请求带两组问题；这里分别查 A / AAAA 再合并。
+        for (want, qt) in [(ipv4, 1u16), (ipv6, 28u16)] {
+            if !want {
+                continue;
+            }
+            match handle.block_on(self.resolver.lookup_one_server(idx, domain, qt)) {
+                Lookup::Ips(mut got, t) => {
+                    ttl = ttl.max(t);
+                    ips.append(&mut got);
+                }
+                Lookup::Rcode(rc) => return (Vec::new(), 0, Some(format!("rcode {rc}"))),
+                Lookup::Empty | Lookup::Fail => {
+                    if ips.is_empty() {
+                        return (Vec::new(), 0, Some("empty response".to_string()));
+                    }
+                }
+            }
+        }
+        if ips.is_empty() {
+            return (Vec::new(), 0, Some("empty response".to_string()));
+        }
+        (ips, ttl, None)
+    }
 }
 
 impl std::fmt::Debug for Resolver {

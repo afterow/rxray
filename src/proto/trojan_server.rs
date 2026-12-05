@@ -401,6 +401,7 @@ where
         // 的 block / direct 判定生效（proxy 转发在服务端路径尚未接线）。
         let meta = crate::route::RouteMeta {
             source: peer.map(|p| p.ip()),
+            source_port: peer.map(|p| p.port()).unwrap_or(0),
             user: if email.is_empty() {
                 None
             } else {

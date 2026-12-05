@@ -5,10 +5,15 @@
 #![allow(dead_code)]
 
 pub(crate) mod dns;
+pub(crate) mod dns_script;
+pub(crate) mod fakedns;
 pub(crate) mod finalrule;
+pub(crate) mod find_process;
 pub(crate) mod geoip;
 pub(crate) mod geosite;
+pub(crate) mod lua_geodata;
 pub(crate) mod route;
+pub(crate) mod route_script;
 pub(crate) mod sniff;
 pub(crate) mod sockopt;
 pub(crate) mod xdns;

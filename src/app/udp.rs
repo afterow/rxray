@@ -713,6 +713,20 @@ pub(crate) fn spawn_dokodemo_udp(
                         None,
                     );
                 }
+                // dokodemo UDP 命中 `dns` 出站：官方把 link 直接交给 dns 出站的 UDP
+                // handler，一问一答在本地完成，不产生真实上游套接字。
+                if let Target::Misc(MiscOutbound::Dns(d), _) = &target {
+                    match d.process(&buf[..n]).await {
+                        crate::proto::dns_out::Verdict::Reply(bytes)
+                        | crate::proto::dns_out::Verdict::ReplyStop(bytes) => {
+                            if let Err(e) = socket.send_to(&bytes, peer).await {
+                                eprintln!("rxray: dokodemo udp dns reply {peer}: {e}");
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 if matches!(target, Target::Direct | Target::DirectTag(_)) {
                     let ip = match ctx
                         .screen_ips(&req.host)

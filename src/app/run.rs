@@ -93,6 +93,17 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     crate::logsink::set_default_out_tag(default_tag.clone());
     let first_outbound = Some(default_tag.clone());
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
+    // `routing.script`：官方 `Router.Start` 里建状态池、执行脚本顶层并校验
+    // `HandleRoute`，失败即启动失败（退出码 255，与前一批 dns.script 的处理一致）。
+    if let Some(r) = &router {
+        r.bind_script();
+        if let Err(e) = r.start_script() {
+            println!(
+                "Failed to start: app/router: failed to initialize routing script > app/router: {e}"
+            );
+            std::process::exit(255);
+        }
+    }
     let _inbound_tag = inbound
         .tag
         .clone()
@@ -145,16 +156,24 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         gv6 &= r6;
     }
     apply_server_strategy((gv4, gv6), &mut dns_servers)?;
-    // 批次 351：官方此时已经把 `dns.script` 交给 Lua 引擎作答；rxray 只做到路径解析，
-    // 脚本体不执行，这里明确告警并按 `servers` 正常解析。
-    if cfg
-        .dns
-        .as_ref()
-        .and_then(|d| d.script.as_deref())
-        .is_some_and(|v| !v.is_empty())
-    {
-        eprintln!("rxray: dns.script 数据面（Lua 引擎）未实现，已忽略脚本体，按 servers 解析");
-    }
+    // 官方 `app/dns.New` + `DNS.Start`：编译脚本、建状态池，并校验脚本定义了
+    // `HandleDNSQuery`；任何一步失败都按启动失败处理（退出码 23）。
+    let dns_script = match cfg.dns.as_ref().and_then(|d| d.script.as_deref()) {
+        Some(script) if !script.is_empty() => {
+            let loaded = crate::app::dnsconf::lua_script_load(script)
+                .and_then(|(src, name)| crate::dns_script::DnsScript::new(src, name));
+            match loaded {
+                Ok(engine) => Some(std::sync::Arc::new(engine)),
+                Err(e) => {
+                    println!(
+                        "Failed to start: main: failed to create server > app/dns: failed to prepare DNS script > {e}"
+                    );
+                    std::process::exit(23);
+                }
+            }
+        }
+        _ => None,
+    };
     let mut dns_resolver = dns::Resolver::with_strategy(
         dns_servers,
         dns_hosts,
@@ -171,7 +190,25 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         cfg.dns.as_ref().is_some_and(|d| d.serve_stale),
         cfg.dns.as_ref().map(|d| d.serve_expired_ttl).unwrap_or(0),
     );
+    // 顶层 `fakeDns`：官方 `FakeDNSEngine`，池建不起来就是启动失败。
+    if let Some(v) = cfg.fake_dns.as_ref() {
+        match crate::fakedns::FakeDnsPools::from_config(v) {
+            Ok(pools) => dns_resolver.set_fake_pools(std::sync::Arc::new(pools)),
+            Err(e) => {
+                println!("Failed to start: app/dns/fakedns: {e}");
+                std::process::exit(255);
+            }
+        }
+    }
     let resolver = std::sync::Arc::new(dns_resolver);
+    // 官方 `DNS.Start`：建状态池时执行脚本顶层并校验 `HandleDNSQuery`，失败即启动失败。
+    if let Some(engine) = dns_script {
+        if let Err(e) = engine.init(resolver.script_servers()) {
+            println!("Failed to start: app/dns: failed to initialize DNS script > app/dns: {e}");
+            std::process::exit(255);
+        }
+        resolver.set_script(engine);
+    }
     // `sockopt.domainStrategy` 与 `happyEyeballs` 的解析必须走配置里的 DNS
     // （官方 `DialSystem` 用的就是 xray dns client，而不是系统解析器）。
     crate::sockopt::set_resolver(resolver.clone());
@@ -538,6 +575,13 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         sniffings,
         proxy_inbound_tags,
     });
+    // `xray.router.PickOutbound` 需要 `Ctx` 才有在途计数与 observatory 时延：
+    // Router 只持弱引用，Ctx 建好后回填。
+    if let Some(r) = &ctx.router {
+        let weak =
+            std::sync::Arc::downgrade(&(ctx.clone() as std::sync::Arc<dyn route::BalancerPicker>));
+        r.bind_picker(weak);
+    }
 
     // observatory / burstObservatory：周期观测成员时延，供 `leastPing` 择小（批次 296）。
     {

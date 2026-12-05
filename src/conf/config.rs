@@ -46,6 +46,10 @@ pub struct Config {
     /// 核心版本（批次 354）。
     #[serde(default)]
     pub version: Option<serde_json::Value>,
+    /// `"fakeDns": {...}` / `[{...}]` — 官方 `FakeDnsPoolMulti`：假地址池，
+    /// 由 `dns.servers: ["fakedns"]` 与 `destOverride: ["fakedns"]` 使用。
+    #[serde(default, rename = "fakeDns")]
+    pub fake_dns: Option<serde_json::Value>,
 }
 
 /// 官方 `[]conf.InboundDetourConfig` 等切片字段：`null` 解成 nil slice（空列表），
@@ -236,6 +240,10 @@ pub struct DnsSettings {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct RoutingSettings {
+    /// `routing.script`：Lua 脚本路径（必须 `.lua`）。官方要求它与 `rules` /
+    /// `domainStrategy` 互斥，配了就完全由脚本决定出站。
+    #[serde(default, rename = "script")]
+    pub script: Option<String>,
     #[serde(default, rename = "domainStrategy")]
     pub domain_strategy: Option<String>,
     #[serde(default, deserialize_with = "de_null_vec_rules")]

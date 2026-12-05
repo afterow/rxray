@@ -524,6 +524,20 @@ impl Ctx {
         Some(tags[idx].0.to_string())
     }
 
+    /// `xray.router.PickOutbound`：与规则里的 balancer 走同一套候选与统计。
+    fn pick_for_script(&self, tag: &str) -> Result<String, String> {
+        let Some(router) = &self.router else {
+            return Err("router is not initialized".to_string());
+        };
+        if !router.has_balancer(tag) {
+            return Err(format!("balancer {tag} not found"));
+        }
+        let (selector, strategy) = router.balancer_candidates(tag);
+        let seq = router.balancer_round_robin_seq(tag).unwrap_or(0);
+        self.balancer_tag(&selector, &strategy, seq)
+            .ok_or_else(|| format!("balancer {tag} has no available outbound"))
+    }
+
     /// 按出站 tag 得到实际目标：dokodemo / freedom 这类非代理出站要落到各自的
     /// 处理分支，代理出站才交回 `Target::Proxy`。
     async fn target_for_tag(
@@ -650,7 +664,8 @@ impl Ctx {
         let local = client.local_addr().ok();
         let local_ip = local.map(|a| a.ip());
         let local_port = local.map(|a| a.port()).unwrap_or(0);
-        let source_ip = client.peer_addr().ok().map(|a| a.ip());
+        let peer = client.peer_addr().ok();
+        let source_ip = peer.map(|a| a.ip());
         // access 日志要用带端口的完整来源地址（官方 `from tcp:ip:port`）。
         let source_addr = client.peer_addr().ok();
         // 批次 473：mux fetch 行需要客户端 socket 的真实两端地址（禁止硬编码）；
@@ -673,6 +688,7 @@ impl Ctx {
             // 与 `dispatch_stream` 相同：source 恒有、protocol 仅嗅探命中后可用（批次 286）。
             let mut meta = crate::route::RouteMeta {
                 source: source_ip,
+                source_port: peer.map(|a| a.port()).unwrap_or(0),
                 local_ip,
                 local_port,
                 sid: Some(conn_sid),
@@ -714,13 +730,23 @@ impl Ctx {
                             }
                         }
                     }
-                    let hit =
-                        sniff::detect(&peeked, &sn).filter(|d| !sniff::excluded(d, &req.host, &sn));
+                    let fake_pools = ctx.resolver.fake_pools();
+                    let hit = sniff::detect_target(&peeked, &sn, &req.host, fake_pools.as_deref())
+                        .filter(|d| !sniff::excluded(d, &req.host, &sn));
                     meta.protocol = hit.as_ref().map(|d| d.protocol.as_str().to_string());
                     // D7：仅隧道内 HTTP 嗅探命中（B3/B5，值为 127.0.0.1）才打 sniffed domain；
                     // B6 明文绝对 URI 已被 httpin 消费请求行、peek 为空 → hit=None，故不产生该行
                     // （b469c 脚本有反向守卫：B6 必须 0 条 sniffed domain）。
                     if let Some(d) = hit.as_ref() {
+                        if d.protocol == sniff::Protocol::FakeDns {
+                            crate::session::log_info(
+                                conn_sid,
+                                &format!(
+                                    "app/dispatcher: fake dns got domain: {} for ip: {}",
+                                    d.domain, req.host
+                                ),
+                            );
+                        }
                         crate::session::log_info(
                             conn_sid,
                             &format!("app/dispatcher: sniffed domain: {}", d.domain),
@@ -1505,5 +1531,11 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             let _ = tokio::io::copy_bidirectional(client, &mut tcp).await;
             Ok(())
         }
+    }
+}
+
+impl crate::route::BalancerPicker for Ctx {
+    fn pick(&self, tag: &str) -> Result<String, String> {
+        self.pick_for_script(tag)
     }
 }

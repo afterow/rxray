@@ -102,7 +102,9 @@ pub(crate) async fn dispatch_stream<C>(
                     }
                 }
             }
-            let hit = sniff::detect(&peeked, &sn).filter(|d| !sniff::excluded(d, &req.host, &sn));
+            let fake_pools = ctx.resolver.fake_pools();
+            let hit = sniff::detect_target(&peeked, &sn, &req.host, fake_pools.as_deref())
+                .filter(|d| !sniff::excluded(d, &req.host, &sn));
             meta.protocol = hit.as_ref().map(|d| d.protocol.as_str().to_string());
             let original = req.host.clone();
             match hit {

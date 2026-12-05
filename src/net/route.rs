@@ -115,7 +115,7 @@ fn expand_from_dat(file: &str, code: &str, attrs: &str) -> Vec<DomainPattern> {
 }
 
 /// `geosite:<code>[@attr]` / `ext:<file>:<code>[@attr]` / `ext-domain:` / `ext-site:`。
-fn expand_geosite(rest: &str) -> Vec<DomainPattern> {
+pub(crate) fn expand_geosite(rest: &str) -> Vec<DomainPattern> {
     let Some((file, code_with_attrs)) = rest.split_once(':') else {
         return Vec::new();
     };
@@ -171,6 +171,9 @@ struct Rule {
 #[derive(Default, Clone, Debug)]
 pub struct RouteMeta {
     pub source: Option<std::net::IpAddr>,
+    /// 客户端源端口（官方 `routing.Context.GetSourcePort()`）。入站能拿到
+    /// `peer_addr` 时填，拿不到就是 0（`routing.script` 与 `FindProcess` 用）。
+    pub source_port: u16,
     /// 入站连接在本地这一侧绑定的地址/端口（官方 `routing.Context.GetLocalIPs/GetLocalPort`）。
     pub local_ip: Option<std::net::IpAddr>,
     pub local_port: u16,
@@ -216,18 +219,66 @@ pub fn balancer_override(tag: &str) -> Option<String> {
     map.get(tag).cloned()
 }
 
+/// `Weak::<dyn Trait>::new()` 造不出空指针，这里用一个永不成功的占位实现。
+struct CtxPickerStub;
+
+impl BalancerPicker for CtxPickerStub {
+    fn pick(&self, tag: &str) -> Result<String, String> {
+        Err(format!("balancer {tag} not found"))
+    }
+}
+
+/// `xray.router.PickOutbound` 的选路能力：由 `app::Ctx` 实现（它才有在途计数与
+/// observatory 时延），`Router` 只保存一个弱引用。
+pub trait BalancerPicker: Send + Sync {
+    fn pick(&self, tag: &str) -> Result<String, String>;
+}
+
 pub struct Router {
     rules: Vec<Rule>,
     default: String,
     balancers: Vec<(String, Vec<String>, String)>,
     /// `roundRobin` 策略的轮转计数，按 balancer tag 分开记。
     rr_seq: std::collections::HashMap<String, std::sync::atomic::AtomicUsize>,
+    /// 全部出站 tag（`xray.router.PickOutbound` 过滤 balancer 候选用）。
+    outbound_tags: Vec<String>,
+    /// 脚本 `PickOutbound` 优先走它（带真实在途数/时延）。
+    picker: std::sync::Mutex<std::sync::Weak<dyn BalancerPicker>>,
+    /// `routing.script`：配了就完全由脚本选路，`rules` 不再参与
+    /// （官方 `Router.PickRoute` 的 `if r.script != nil` 分支）。
+    script: Option<std::sync::Arc<crate::route_script::RouteScript>>,
 }
 
 impl Router {
     pub fn from_config(cfg: &Config) -> Option<Router> {
         let routing = cfg.routing.as_ref()?;
-        if routing.rules.is_empty() {
+        // 只配了 `routing.script` 也是合法路由：官方这时完全不看 rules。
+        let script = match routing.script.as_deref() {
+            Some(path) if !path.is_empty() => {
+                let (src, name) = match crate::app::dnsconf::lua_script_load(path) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::log_line(
+                            crate::LogLevel::Error,
+                            &format!("app/router: failed to prepare routing script > {e}"),
+                        );
+                        return None;
+                    }
+                };
+                match crate::route_script::RouteScript::new(src, name) {
+                    Ok(s) => Some(std::sync::Arc::new(s)),
+                    Err(e) => {
+                        crate::log_line(
+                            crate::LogLevel::Error,
+                            &format!("app/router: failed to prepare routing script > {e}"),
+                        );
+                        return None;
+                    }
+                }
+            }
+            _ => None,
+        };
+        if routing.rules.is_empty() && script.is_none() {
             return None;
         }
         let balancers = routing
@@ -306,7 +357,7 @@ impl Router {
                 })
             })
             .collect();
-        if rules.is_empty() {
+        if rules.is_empty() && script.is_none() {
             None
         } else {
             // Xray 未命中任何规则时落到 `outbound.Manager.GetDefaultHandler()`，
@@ -331,13 +382,41 @@ impl Router {
                 })
                 .map(|b| (b.tag.clone(), std::sync::atomic::AtomicUsize::new(0)))
                 .collect();
+            let outbound_tags = cfg
+                .outbounds
+                .iter()
+                .map(|o| o.tag.clone().unwrap_or_else(|| o.protocol.clone()))
+                .collect();
             Some(Router {
                 rules,
                 default,
                 balancers,
                 rr_seq,
+                outbound_tags,
+                picker: std::sync::Mutex::new(std::sync::Weak::<CtxPickerStub>::new()),
+                script,
             })
         }
+    }
+
+    /// 把 Router 自己回填给脚本（`xray.router.PickOutbound` 需要）。
+    pub fn bind_script(self: &std::sync::Arc<Self>) {
+        if let Some(script) = &self.script {
+            script.bind_router(self);
+        }
+    }
+
+    /// 配了 `routing.script` 时执行脚本顶层并校验 `HandleRoute`（官方 `Router.Start`）。
+    pub fn start_script(&self) -> Result<(), String> {
+        match &self.script {
+            Some(script) => script.init(),
+            None => Ok(()),
+        }
+    }
+
+    /// 是否有路由脚本（`run` 用来决定启动失败的分支）。
+    pub fn has_script(&self) -> bool {
+        self.script.is_some()
     }
 
     /// 第一条命中的规则胜出，与 xray 的规则列表一致。
@@ -359,6 +438,86 @@ impl Router {
             .0
     }
 
+    /// `routing.script` 的选路：脚本返回 `(outboundTag, ruleTag)`，空 tag 视作
+    /// 「没有可用路由」，与官方 `ErrNoClue` 一样落到默认出站。
+    fn route_by_script(
+        &self,
+        script: &std::sync::Arc<crate::route_script::RouteScript>,
+        host: &str,
+        port: u16,
+        network: &str,
+        inbound_tag: &str,
+        meta: &RouteMeta,
+    ) -> (Action, bool, Option<String>) {
+        let host = host.trim_end_matches('.');
+        let target_ip = host.parse::<std::net::IpAddr>().ok();
+        let ctx = crate::route_script::RouteCtx {
+            inbound_tag: inbound_tag.to_string(),
+            source_port: meta.source_port,
+            target_port: port,
+            local_port: meta.local_port,
+            target_domain: if target_ip.is_some() {
+                String::new()
+            } else {
+                host.to_ascii_lowercase()
+            },
+            network: crate::route_script::RouteCtx::network_from_str(network),
+            protocol: meta.protocol.clone().unwrap_or_default(),
+            user: meta.user.clone().unwrap_or_default(),
+            vless_route: 0,
+            skip_dns_resolve: false,
+            source_ips: meta.source.into_iter().collect(),
+            target_ips: target_ip.into_iter().collect(),
+            local_ips: meta.local_ip.into_iter().collect(),
+            attributes: meta.attrs.clone().unwrap_or_default(),
+        };
+        match script.route(&ctx) {
+            Ok((Some(tag), rule_tag)) => (Action::Proxy(tag), true, rule_tag),
+            Ok((None, _)) => (Action::Proxy(self.default.clone()), false, None),
+            Err(e) => {
+                crate::log_line(
+                    crate::LogLevel::Warning,
+                    &format!("app/router: failed to pick route > {e}"),
+                );
+                (Action::Block, false, None)
+            }
+        }
+    }
+
+    /// `xray.router.PickOutbound(tag)`：按 balancer 名选一个出站。
+    ///
+    /// 脚本这条路径拿不到 `Ctx` 的在途数/时延，所以候选只按 selector 顺序过滤
+    /// 真实存在的出站；`roundRobin` 轮转，其余策略按轮转序号取模（近似 random）。
+    pub fn bind_picker(&self, picker: std::sync::Weak<dyn BalancerPicker>) {
+        if let Ok(mut g) = self.picker.lock() {
+            *g = picker;
+        }
+    }
+
+    pub fn pick_balancer(&self, tag: &str) -> Result<String, String> {
+        if let Some(p) = self.picker.lock().ok().and_then(|g| g.upgrade()) {
+            return p.pick(tag);
+        }
+        let (selector, strategy) = self.balancer_candidates(tag);
+        if selector.is_empty() {
+            return Err(format!("balancer {tag} not found"));
+        }
+        let candidates: Vec<&String> = selector
+            .iter()
+            .filter(|t| self.outbound_tags.iter().any(|o| o == *t))
+            .collect();
+        if candidates.is_empty() {
+            return Err(format!("balancer {tag} has no available outbound"));
+        }
+        let seq = self
+            .balancer_round_robin_seq(tag)
+            .unwrap_or_else(|| (self.rules.len() + tag.len()) % candidates.len());
+        // 没有 observatory 数据可参考，random / leastLoad 也只能按轮转取，
+        // 保证同一次配置下不会把脚本的 `PickOutbound` 固定在同一个出站。
+        let _ = strategy;
+        Ok(candidates[seq % candidates.len()].clone())
+    }
+
     /// 同 [`Router::route_with`]，但额外告诉调用方「是否真的命中了一条规则」——
     /// 官方 `PickRoute` 命中规则才置 `isPickRoute`（access 用 `->`），没命中走默认出站（`>>`）。
     pub fn route_with_rule(
@@ -369,6 +528,9 @@ impl Router {
         inbound_tag: &str,
         meta: &RouteMeta,
     ) -> (Action, bool, Option<String>) {
+        if let Some(script) = &self.script {
+            return self.route_by_script(script, host, port, network, inbound_tag, meta);
+        }
         // Xray 对输入做一次小写化（`ApplyDomain(strings.ToLower(domain))`）；
         // 正则模式本身不动。
         let host_lower = host.to_ascii_lowercase();
@@ -478,6 +640,12 @@ impl Router {
         v
     }
 
+    /// 配置里是否真有这个 balancer（`PickOutbound` 报错要区分「没这个 balancer」
+    /// 与「balancer 没有可用出站」）。
+    pub fn has_balancer(&self, tag: &str) -> bool {
+        self.balancers.iter().any(|(t, _, _)| t == tag)
+    }
+
     /// 某个 balancer 的候选出站 tag，按 selector 顺序。
     pub fn balancer_candidates(&self, tag: &str) -> (Vec<String>, String) {
         for (t, sel, strategy) in &self.balancers {
@@ -508,12 +676,12 @@ fn cut_bangs(mut s: &str) -> (&str, bool) {
 }
 
 /// 一条 IP 规则：若干 CIDR 的并集，`reverse` 表示「不在并集里才算命中」。
-type IpRule = (Vec<(std::net::IpAddr, u8)>, bool);
+pub(crate) type IpRule = (Vec<(std::net::IpAddr, u8)>, bool);
 
 /// 官方 `geodata.ParseIPRules` 的运行期版本：`geoip:<code>` 就是
 /// `ext:geoip.dat:<code>`，读 `geoip.dat` 展成一条「CIDR 并集」规则，
 /// `!` 与条目 `reverse_match` 异或到整条规则上。
-fn parse_ip_rules(list: &[String]) -> Vec<IpRule> {
+pub(crate) fn parse_ip_rules(list: &[String]) -> Vec<IpRule> {
     let mut out = Vec::new();
     for rule in list {
         let (r, rev) = cut_bangs(rule);
@@ -546,7 +714,7 @@ fn push_geoip(file: &str, code: &str, rev: bool, out: &mut Vec<IpRule>) {
 }
 
 /// `IPMatcher.Match`：任一条规则命中即命中；反向规则是「整条并集取反」。
-fn ip_rules_match(rules: &[IpRule], ip: std::net::IpAddr) -> bool {
+pub(crate) fn ip_rules_match(rules: &[IpRule], ip: std::net::IpAddr) -> bool {
     rules
         .iter()
         .any(|(cidrs, rev)| cidrs.iter().any(|(net, len)| ip_in_net(ip, *net, *len)) ^ *rev)
@@ -999,6 +1167,9 @@ mod tests {
             default: "direct".into(),
             balancers: vec![],
             rr_seq: Default::default(),
+            outbound_tags: vec!["direct".into()],
+            picker: std::sync::Mutex::new(std::sync::Weak::<CtxPickerStub>::new()),
+            script: None,
         };
         let started = std::time::Instant::now();
         for i in 0..N {
