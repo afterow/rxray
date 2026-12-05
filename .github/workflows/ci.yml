@@ -20,6 +20,11 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      # ubuntu-latest 默认 net.ipv4.ping_group_range="1 0"（关闭非特权 ping socket），
+      # dgram_loopback_kernel_echo 会 EACCES。打开范围后该用例真跑收发。
+      - name: Enable unprivileged ICMP sockets
+        run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+
       - name: cargo fmt
         run: cargo fmt --all --check
 
