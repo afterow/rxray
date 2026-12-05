@@ -203,6 +203,8 @@ pub enum ServerKind {
     Local,
     /// `tcp://` / `tcp+local://`：DNS over TCP（RFC 7766，2 字节长度前缀）。
     Tcp,
+    /// `https://` / `https+local://` / `h2c://` / `h2c+local://`：DoH。
+    Doh,
 }
 
 #[derive(Clone, Debug)]
@@ -212,6 +214,8 @@ pub struct DnsServer {
     pub kind: ServerKind,
     /// `tcp://dns.example.com` 这类主机名：`addr` 是占位，查询前用系统解析补齐。
     pub host: Option<String>,
+    /// DoH 的完整 URL（`https://dns.google/dns-query`）。
+    pub url: Option<String>,
     /// `servers[].domains`：非空时这个 server 只服务命中的域名（官方按 `Domain_Substr` 解析）。
     pub domains: Vec<crate::route::DomainPattern>,
     /// `servers[].skipFallback`：不参与兜底查询（只在域名规则命中时才用）。
@@ -253,6 +257,7 @@ impl DnsServer {
             addr,
             kind: ServerKind::Udp,
             host: None,
+            url: None,
             domains: Vec::new(),
             skip_fallback: false,
             expected: None,
@@ -338,6 +343,15 @@ pub struct Resolver {
     /// `dns.script` 的 Lua 引擎；配了它就不再走上游串行/并行解析。
     /// 用 `OnceLock` 是为了能在 `Arc<Resolver>` 建好之后（启动校验阶段）再挂上去。
     script: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::dns_script::DnsScript>>>,
+    /// DoH 客户端：真连一次就要 TLS + h2，按时懒建、按 server 下标复用。
+    doh: std::sync::Arc<
+        std::sync::Mutex<
+            HashMap<
+                usize,
+                std::sync::Arc<tokio::sync::Mutex<Option<crate::net::xdns::doh::DohResolver>>>,
+            >,
+        >,
+    >,
     /// 顶层 `fakeDns` 的池（官方 `FakeDNSEngine`），`servers: ["fakedns"]` 用它作答。
     fake_pools: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::fakedns::FakeDnsPools>>>,
 }
@@ -388,6 +402,7 @@ impl Resolver {
             serve_expired_ttl: 0,
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
             script: std::sync::Arc::new(std::sync::OnceLock::new()),
+            doh: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             fake_pools: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -440,7 +455,7 @@ impl Resolver {
             return Lookup::Fail;
         };
         let ipv4 = matches!(qtype, 1);
-        let Some((ips, ttl, rcode)) = self.query(server, name, qtype).await else {
+        let Some((ips, ttl, rcode)) = self.query(idx, server, name, qtype).await else {
             return Lookup::Fail;
         };
         if rcode != 0 {
@@ -715,7 +730,7 @@ impl Resolver {
         let mut empty = false;
         for idx in order {
             let server = &self.servers[idx];
-            let Some((ips, ttl, rcode)) = self.query(server, &name, qtype).await else {
+            let Some((ips, ttl, rcode)) = self.query(idx, server, &name, qtype).await else {
                 continue;
             };
             if rcode != 0 {
@@ -846,6 +861,7 @@ impl Resolver {
 
     async fn query(
         &self,
+        idx: usize,
         server: &DnsServer,
         host: &str,
         qtype: u16,
@@ -891,6 +907,12 @@ impl Resolver {
                 Some(Instant::now().saturating_duration_since(Instant::now())),
             );
             return Some((ips, Some(300), 0));
+        }
+        if server.kind == ServerKind::Doh {
+            let url = server.url.clone()?;
+            return self
+                .query_doh(idx, &url, server, host, qtype, server.client_ip)
+                .await;
         }
         if server.kind == ServerKind::Tcp {
             return query_tcp(
@@ -1081,6 +1103,130 @@ async fn lookup_local(host: &str, qtype: u16) -> Vec<IpAddr> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+impl Resolver {
+    /// DoH：`POST <url>`，`content-type/accept: application/dns-message`（官方
+    /// `nameserver_doh.go` 用 `http2.Transport`，这里复用 `xdns` 里那套 h2/h1 客户端）。
+    async fn query_doh(
+        &self,
+        idx: usize,
+        url: &str,
+        server: &DnsServer,
+        host: &str,
+        qtype: u16,
+        client_ip: Option<IpAddr>,
+    ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+        // `h2c://`：官方 `http2.Transport` 明文 prior-knowledge，不能用 HTTP/1.1，
+        // 这里单独走一条「每次新建连接」的 h2 路径。
+        if let Some(rest) = url.strip_prefix("http://") {
+            return query_h2c(rest, server.timeout, host, qtype, client_ip).await;
+        }
+        let cell = {
+            let mut g = self.doh.lock().unwrap_or_else(|e| e.into_inner());
+            g.entry(idx)
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(None)))
+                .clone()
+        };
+        let mut guard = cell.lock().await;
+        if guard.is_none() {
+            // 官方 DoH 不带 `tlsConfig`，用系统 CA；`{}` 走默认校验，不跳过验证。
+            let tls = serde_json::json!({});
+            match crate::net::xdns::doh::DohResolver::connect(url, Some(&tls), None, 1).await {
+                Ok(c) => *guard = Some(c),
+                Err(e) => {
+                    eprintln!("rxray: DNS DoH connect {url}: {e}");
+                    return None;
+                }
+            }
+        }
+        let client = guard.as_ref()?;
+        let id = rand_u16();
+        let msg = build_query_bytes(id, host, qtype, client_ip);
+        client.send(&msg);
+        let mut buf = vec![0u8; 4096];
+        let read = tokio::time::timeout(server.timeout, client.recv(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
+        let res = parse_reply(&buf[..read], id);
+        if let Some((ips, _ttl, rcode)) = res.as_ref() {
+            if *rcode == 0 && !ips.is_empty() {
+                crate::logsink::write_dns(
+                    url,
+                    "got answer:",
+                    &format!("{}.", host.trim_end_matches('.')),
+                    &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                    None,
+                );
+            }
+        }
+        res
+    }
+}
+
+/// 明文 HTTP/2 的 DoH（`h2c://`）：prior knowledge 直连，POST 一条查询。
+async fn query_h2c(
+    authority: &str,
+    timeout: Duration,
+    host: &str,
+    qtype: u16,
+    client_ip: Option<IpAddr>,
+) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+    use bytes::Bytes;
+    let uri: http::Uri = format!("http://{authority}").parse().ok()?;
+    let h = uri.host()?.to_string();
+    let port = uri.port_u16().unwrap_or(80);
+    let fut = async {
+        let tcp = tokio::net::TcpStream::connect((h.as_str(), port))
+            .await
+            .ok()?;
+        tcp.set_nodelay(true).ok();
+        let (mut send, conn) = h2::client::handshake(tcp).await.ok()?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let id = rand_u16();
+        let msg = build_query_bytes(id, host, qtype, client_ip);
+        let req = http::Request::builder()
+            .method("POST")
+            .uri(uri.clone())
+            .header("accept", "application/dns-message")
+            .header("content-type", "application/dns-message")
+            .body(())
+            .ok()?;
+        let (resp_fut, mut up) = send.send_request(req, false).ok()?;
+        up.send_data(Bytes::from(msg), true).ok()?;
+        let resp = resp_fut.await.ok()?;
+        if resp.status() != http::StatusCode::OK {
+            return None;
+        }
+        let mut body = resp.into_body();
+        let mut out = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.ok()?;
+            let len = chunk.len();
+            out.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(len);
+            if out.len() >= 4096 {
+                break;
+            }
+        }
+        parse_reply(&out, id)
+    };
+    let res = tokio::time::timeout(timeout, fut).await.ok().flatten();
+    if let Some((ips, _ttl, rcode)) = res.as_ref() {
+        if *rcode == 0 && !ips.is_empty() {
+            crate::logsink::write_dns(
+                &format!("h2c://{authority}"),
+                "got answer:",
+                &format!("{}.", host.trim_end_matches('.')),
+                &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                None,
+            );
+        }
+    }
+    res
 }
 
 /// DNS over TCP（RFC 7766）：2 字节长度前缀 + 同一条标准查询报文。

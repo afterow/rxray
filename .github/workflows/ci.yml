@@ -81,6 +81,11 @@ jobs:
           chmod +x xray
           ./xray version
 
+      - name: 安装 e2e 的 python 依赖
+        run: |
+          # DoH(h2c) 用例需要 python h2 包
+          python3 -m pip install --quiet h2
+
       - name: 跑完整 e2e（串行）
         run: |
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
