@@ -60,7 +60,7 @@ ok = False
 try:
     ok = True
     for i in range(2):
-        s = subprocess.run(["curl", "-s", "--max-time", "15", "--socks5-hostname",
+        s = subprocess.run(["curl", "-s", "--noproxy", "", "--max-time", "15", "--socks5-hostname",
                             "127.0.0.1:39410", f"http://{ip}:39397/"],
                            capture_output=True, text=True)
         ok = ok and "masque-out-ok" in s.stdout
