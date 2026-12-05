@@ -123,9 +123,14 @@ fn rand_key() -> String {
     base64(&buf)
 }
 
-async fn read_http_head<S: AsyncRead + Unpin>(s: &mut S) -> io::Result<String> {
+/// Read the HTTP head of an Upgrade handshake.
+///
+/// Returns the head together with the bytes that arrived after `\r\n\r\n`: the
+/// 101 response and the first WebSocket frames can share a single TCP segment,
+/// so dropping the tail would lose frames and leave the tunnel hanging.
+async fn read_http_head<S: AsyncRead + Unpin>(s: &mut S) -> io::Result<(String, Vec<u8>)> {
     let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
+    let mut chunk = [0u8; 4096];
     loop {
         let n = s.read(&mut chunk).await?;
         if n == 0 {
@@ -135,8 +140,11 @@ async fn read_http_head<S: AsyncRead + Unpin>(s: &mut S) -> io::Result<String> {
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            return Ok(String::from_utf8_lossy(&buf).to_string());
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = pos + 4;
+            let leftover = buf[end..].to_vec();
+            buf.truncate(end);
+            return Ok((String::from_utf8_lossy(&buf).to_string(), leftover));
         }
         if buf.len() > 16 * 1024 {
             return Err(io::Error::new(
@@ -207,7 +215,7 @@ pub async fn accept_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
     trusted: &[String],
     remote: std::net::SocketAddr,
 ) -> io::Result<(WsStream<S>, std::net::SocketAddr)> {
-    let head = read_http_head(&mut stream).await?;
+    let (head, leftover) = read_http_head(&mut stream).await?;
     let peer = trusted_xff_addr(&head, trusted, remote);
     // 官方 `transport/internet/websocket` 的顺序：先 gorilla 的 `Upgrade()`（检查 Connection/Upgrade/Key），
     // 再做 path 校验（`failed to validate path, request:<path>, config:<cfg>`）。
@@ -237,7 +245,7 @@ pub async fn accept_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
-    Ok((WsStream::new(stream, false), peer))
+    Ok((WsStream::new_with_leftover(stream, false, leftover), peer))
 }
 
 /// `accept_httpupgrade` + `sockopt.trustedXForwardedFor`。
@@ -249,7 +257,7 @@ pub async fn accept_httpupgrade_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> io::Result<(S, std::net::SocketAddr)> {
     // 官方 `transport/internet/httpupgrade`：读头失败原样上抛（外层是 `failed to handle request > EOF`），
     // 头不合法是 `unrecognized request`，path 不对是 `bad path: <path>`。
-    let head = read_http_head(&mut stream).await.map_err(|e| {
+    let (head, _leftover) = read_http_head(&mut stream).await.map_err(|e| {
         if e.kind() == io::ErrorKind::UnexpectedEof {
             io::Error::new(io::ErrorKind::UnexpectedEof, "EOF")
         } else {
@@ -352,7 +360,9 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    let head = read_http_head(&mut stream).await?;
+    // httpupgrade 在 101 之后才开跑业务流，`leftover` 理论上为空；这里暂不包装
+    // Prefixed（会把返回类型变成 WsStream 之外的类型），有需要时再补。
+    let (head, _leftover) = read_http_head(&mut stream).await?;
     let status = head.lines().next().unwrap_or("");
     if !status.contains("101") {
         return Err(io::Error::new(
@@ -383,7 +393,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     _cfg: &WsConfig,
 ) -> io::Result<WsStream<S>> {
-    let head = read_http_head(&mut stream).await?;
+    let (head, leftover) = read_http_head(&mut stream).await?;
     let key = header_value(&head, "sec-websocket-key")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ws: request without key"))?;
     let upgrade = header_value(&head, "upgrade").unwrap_or_default();
@@ -399,7 +409,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
-    Ok(WsStream::new(stream, false))
+    Ok(WsStream::new_with_leftover(stream, false, leftover))
 }
 
 /// `network: "httpupgrade"`: same Upgrade handshake as ws, but the body is
@@ -425,7 +435,7 @@ pub async fn connect_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
-    let head = read_http_head(&mut stream).await?;
+    let (head, _leftover) = read_http_head(&mut stream).await?;
     let status = head.lines().next().unwrap_or("");
     if !status.contains("101") {
         return Err(io::Error::new(
@@ -437,7 +447,8 @@ pub async fn connect_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 pub async fn accept_httpupgrade<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> io::Result<S> {
-    let head = read_http_head(&mut stream).await?;
+    // 同上：httpupgrade 的 101 之后才有业务数据，`leftover` 期望为空。
+    let (head, _leftover) = read_http_head(&mut stream).await?;
     let upgrade = header_value(&head, "upgrade").unwrap_or_default();
     if !upgrade.eq_ignore_ascii_case("websocket") {
         return Err(io::Error::new(
@@ -477,19 +488,66 @@ pub struct WsStream<S> {
     /// Fragmented data accumulated across continuation frames.
     partial: Vec<u8>,
     pong: Option<Vec<u8>>,
+    /// 已接收但还没全部写到 `inner` 的字节（帧或 pong）。
+    outbuf: Vec<u8>,
+    /// `outbuf` 中已经写出去的前缀长度。
+    out_off: usize,
+    /// 收到 close 帧：先把已解析出的数据交付完，再对外报 EOF。
+    eof: bool,
 }
 
 impl<S> WsStream<S> {
     fn new(inner: S, mask_writes: bool) -> Self {
+        Self::new_with_leftover(inner, mask_writes, Vec::new())
+    }
+
+    /// 握手阶段多读出来的字节（101 响应后紧跟的首个帧）必须回灌到读缓冲，
+    /// 否则隧道会卡在等一个已经被丢掉的帧上。
+    fn new_with_leftover(inner: S, mask_writes: bool, leftover: Vec<u8>) -> Self {
         Self {
             inner,
             mask_writes,
-            inbuf: Vec::new(),
+            inbuf: leftover,
             frame: None,
             pending: VecDeque::new(),
             partial: Vec::new(),
             pong: None,
+            outbuf: Vec::new(),
+            out_off: 0,
+            eof: false,
         }
+    }
+
+    /// 把 `outbuf` 里剩下的字节尽量写出去；未写完时返回 `Pending`。
+    fn drive_outbuf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        while self.out_off < self.outbuf.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.outbuf[self.out_off..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "ws: write zero",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => self.out_off += n,
+            }
+        }
+        self.outbuf.clear();
+        self.out_off = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    /// 追加待发送字节；已被写出去的前缀先回收，避免 `outbuf` 无限增长。
+    fn queue(&mut self, bytes: &[u8]) {
+        if self.out_off > 0 {
+            self.outbuf.drain(..self.out_off);
+            self.out_off = 0;
+        }
+        self.outbuf.extend_from_slice(bytes);
     }
 
     #[allow(dead_code)]
@@ -520,7 +578,7 @@ fn frame_bytes(mask: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for WsStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -532,6 +590,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for WsStream<S> {
                 for _ in 0..take {
                     if let Some(b) = self.pending.pop_front() {
                         buf.put_slice(&[b]);
+                    }
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if self.eof {
+                if let Some(f) = self.frame.take() {
+                    if !f.payload.is_empty() {
+                        self.pending.extend(f.payload);
+                        continue;
                     }
                 }
                 return Poll::Ready(Ok(()));
@@ -631,7 +698,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for WsStream<S> {
                         let data: Vec<u8> = std::mem::take(&mut self.partial);
                         self.pending.extend(data);
                     }
-                    0x8 => return Poll::Ready(Ok(())), // close
+                    // 官方对 close 帧也只是收尾：这里先记下 EOF，等 `pending`
+                    // 里已经解析好的数据交出去后再返回，否则最后一帧的数据会被吞掉。
+                    0x8 => self.eof = true,
                     0x9 => {
                         self.pong = Some(frame_bytes(self.mask_writes, 0xA, &f.payload));
                     }
@@ -664,58 +733,65 @@ impl<S: AsyncRead + Unpin> AsyncRead for WsStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let frame = frame_bytes(self.mask_writes, 0x2, buf);
-        let pong = self.pong.take();
         let this = self.get_mut();
-        let mut wrote = 0usize;
-        if let Some(p) = pong {
-            match Pin::new(&mut this.inner).poll_write(cx, &p) {
-                Poll::Pending => {
-                    this.pong = Some(p);
-                    return Poll::Pending;
-                }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // 上一帧还有尾巴没发完时先发完，宁可让调用方重试本次写入，也不能把
+        // 已构造好的帧丢掉（`poll_write` 部分写后遇 Pending 曾直接 break 并
+        // 上报「全部写入」，字节就永久丢了，隧道会卡在少几个字节上）。
+        if !this.outbuf.is_empty() {
+            match this.drive_outbuf(cx) {
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(n)) if n < p.len() => {
-                    this.pong = Some(p[n..].to_vec());
-                    return Poll::Ready(Ok(0));
-                }
-                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Ok(())) => {}
             }
         }
-        loop {
-            match Pin::new(&mut this.inner).poll_write(cx, &frame[wrote..]) {
-                Poll::Pending => {
-                    if wrote == 0 {
-                        return Poll::Pending;
-                    }
-                    break;
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(n)) => {
-                    wrote += n;
-                    if wrote >= frame.len() {
-                        break;
-                    }
-                }
+        if let Some(p) = this.pong.take() {
+            this.queue(&p);
+        }
+        let frame = frame_bytes(this.mask_writes, 0x2, buf);
+        this.queue(&frame);
+        match this.drive_outbuf(cx) {
+            // 数据已经收下（进了 outbuf），剩余部分由后续 write/flush 推进。
+            Poll::Pending => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                let _ = Pin::new(&mut this.inner).poll_flush(cx);
+                Poll::Ready(Ok(buf.len()))
             }
         }
-        let _ = Pin::new(&mut this.inner).poll_flush(cx);
-        Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match this.drive_outbuf(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let close = frame_bytes(self.mask_writes, 0x8, &[]);
-        let inner = &mut self.inner;
-        let _ = Pin::new(inner).poll_write(cx, &close);
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let close = frame_bytes(this.mask_writes, 0x8, &[]);
+        this.queue(&close);
+        match this.drive_outbuf(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 

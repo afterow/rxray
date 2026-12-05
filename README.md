@@ -134,7 +134,7 @@ JSON / protobuf 互转：
 | 编译告警 | `cargo clippy --all-targets -- -D warnings` | 0 warning |
 | 代码格式 | `cargo fmt --all --check` | 干净 |
 | 单元测试 | `cargo test --all-targets` | 825 passed / 0 failed / 13 ignored |
-| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 17 / 17（协议：socks→freedom、vless、vmess、trojan、socks-udp、hysteria；传输/特性：vless+tls、vision、ws、ws-early、grpc、xhttp（默认/packet-up/stream-up）、httpupgrade；出站链：socks-out、http-out） |
+| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 18 passed / 0 failed / 1 skipped（协议：socks→freedom、vless、vmess、trojan、socks-udp、hysteria；传输/特性：vless+tls、vision、ws、ws-early、grpc、xhttp（packet-up/stream-up）、httpupgrade；出站链：socks-out、http-out；路由规则：freedom-allow、freedom-block） |
 | masque 入站自测 | `bash testenv/scripts/masque_inbound_selfcheck.sh` | 9 / 9（分配、路由、UDP、TCP、ICMP4/6、分片、PTB、TTL） |
 | 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
 | 差分对拍 | 官方二进制与 rxray 同配置行为差分管线 | 927 / 927 |
@@ -144,6 +144,17 @@ JSON / protobuf 互转：
 前五项由 `.github/workflows/ci.yml` 在每次 push / PR 自动执行（合规门禁：clippy 告警即失败、格式必须干净）。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
 
 对照基线是官方 release 二进制（放在 `testenv/bin/`，不入库）。差分不是"看起来一样"，而是逐行比对日志与线上字节。后三项的大型测试台依赖 `testenv/run.sh up` 拉起的数百个实例，需要多 GB 内存，不适合在 CI 里跑。
+
+### 冒烟脚本的两个坑（改动 `smoke_loopback.py` 前务必读）
+
+1. **`curl` 不能加 `--noproxy '*'`**：那是「所有主机都不用代理」，会把 `-x socks5h://…` 一起绕过去，请求直接打在本地 http.server 上，于是全部用例都会假阳性通过。脚本统一用 `--noproxy ''` 强制走代理。
+2. **服务端 freedom 默认阻断私有地址**：与官方 `getDefaultFinalRule` 一致，服务端 relay 到 `127.0.0.1` 会被 blackhole 30–90 秒。自环配置必须显式 `finalRules: [{"action": "allow", "ip": ["127.0.0.0/8", …]}]`（脚本里是 `SELF_LOOP_ALLOW`）。
+
+### 已知限制
+
+- `vless+xhttp`（xhttp 默认 mode，即 stream-one）走 H2 双工时服务端把后续帧当成新的 vless 请求，报 `invalid request version`；`packet-up` / `stream-up` 两种 H1 子模式正常。脚本里该用例默认 SKIP，`--keep-known` 可强制运行。
+- `wireguard` 出站需要 `/dev/net/tun`，容器内无法验证。
+- 全量 e2e（243 个实例）需要多 GB 内存，本机 3G 可用内存跑不动。
 
 ## 仓库结构
 
@@ -164,7 +175,7 @@ testenv/        对照测试台（官方二进制 + 探针 + 互通台）
   certs/        自签证书与密钥
   bin/          官方对照二进制挂载点（不入库）
   run.sh        互通台启动脚本（up / down）
-  smoke_loopback.py  本机自环冒烟：六条链路各取一次真实响应，不依赖官方二进制
+  smoke_loopback.py  本机自环冒烟：19 条用例（协议 / 传输 / 出站链 / 路由规则），不依赖官方二进制
   smoke_interop.py   与官方 Xray 的双向 REALITY 互通冒烟
 docs/           自研内核文档（阶段 0 审计、兼容矩阵）+ 官方文档快照
   self-hosted-xray-rust/  能力审计、兼容矩阵、错误矩阵等自研文档
