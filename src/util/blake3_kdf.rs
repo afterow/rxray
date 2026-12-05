@@ -93,7 +93,7 @@ fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flag
 
 fn words_from_block(bytes: &[u8]) -> [u32; 16] {
     let mut w = [0u32; 16];
-    for i in 0..16 {
+    for (i, slot) in w.iter_mut().enumerate() {
         let at = i * 4;
         let mut v = [0u8; 4];
         if at + 4 <= bytes.len() {
@@ -102,7 +102,7 @@ fn words_from_block(bytes: &[u8]) -> [u32; 16] {
             let n = bytes.len() - at;
             v[..n].copy_from_slice(&bytes[at..at + n]);
         }
-        w[i] = u32::from_le_bytes(v);
+        *slot = u32::from_le_bytes(v);
     }
     w
 }

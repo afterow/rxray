@@ -245,22 +245,20 @@ fn sort_for_dump(v: &Value, raw: bool) -> Value {
 fn normalize_log(v: &Value) -> Value {
     // `LogConfig` 的键序是字母序：access / dnsLog / error / logLevel / maskAddress
     let mut out = Map::new();
-    for key in ["access"] {
-        if let Some(s) = v.get(key).and_then(Value::as_str) {
-            if !s.is_empty() {
-                out.insert(key.to_string(), Value::String(s.to_string()));
-            }
+    let key = "access";
+    if let Some(s) = v.get(key).and_then(Value::as_str) {
+        if !s.is_empty() {
+            out.insert(key.to_string(), Value::String(s.to_string()));
         }
     }
     out.insert(
         "dnsLog".to_string(),
         v.get("dnsLog").cloned().unwrap_or(Value::Bool(false)),
     );
-    for key in ["error"] {
-        if let Some(s) = v.get(key).and_then(Value::as_str) {
-            if !s.is_empty() {
-                out.insert(key.to_string(), Value::String(s.to_string()));
-            }
+    let key = "error";
+    if let Some(s) = v.get(key).and_then(Value::as_str) {
+        if !s.is_empty() {
+            out.insert(key.to_string(), Value::String(s.to_string()));
         }
     }
     let lvl = v
@@ -271,11 +269,10 @@ fn normalize_log(v: &Value) -> Value {
     if !lvl.is_empty() {
         out.insert("logLevel".to_string(), Value::String(lvl.to_string()));
     }
-    for key in ["maskAddress"] {
-        if let Some(s) = v.get(key).and_then(Value::as_str) {
-            if !s.is_empty() {
-                out.insert(key.to_string(), Value::String(s.to_string()));
-            }
+    let key = "maskAddress";
+    if let Some(s) = v.get(key).and_then(Value::as_str) {
+        if !s.is_empty() {
+            out.insert(key.to_string(), Value::String(s.to_string()));
         }
     }
     Value::Object(out)

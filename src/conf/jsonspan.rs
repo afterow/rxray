@@ -1061,16 +1061,15 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
                 if let Some(f) = bf.iter().find(|f| f.key.eq_ignore_ascii_case("pingConfig")).filter(|f| !is_null(&f.value)) {
                     match &f.value.kind {
                         Kind::Object(inner) => {
-                            for (k, go) in [("destination", "string")] {
-                                if let Some(g) = inner.iter().find(|g| g.key.eq_ignore_ascii_case(k)).filter(|g| !is_null(&g.value)) {
-                                    if !matches!(g.value.kind, Kind::Leaf("string")) {
-                                        out.push(type_err_raw(
-                                            raw,
-                                            &g.value,
-                                            &format!("Config.burstObservatory.pingConfig.{k}"),
-                                            go,
-                                        ));
-                                    }
+                            let (k, go) = ("destination", "string");
+                            if let Some(g) = inner.iter().find(|g| g.key.eq_ignore_ascii_case(k)).filter(|g| !is_null(&g.value)) {
+                                if !matches!(g.value.kind, Kind::Leaf("string")) {
+                                    out.push(type_err_raw(
+                                        raw,
+                                        &g.value,
+                                        &format!("Config.burstObservatory.pingConfig.{k}"),
+                                        go,
+                                    ));
                                 }
                             }
                         }
