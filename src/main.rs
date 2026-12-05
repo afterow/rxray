@@ -6727,7 +6727,13 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         .unwrap_or(false);
                     // 官方 `filter` 包 tcp `Listener`：masque 入站（h2 over TLS）同样适用。
                     let mask = maskfilter::from_inbound(inb, true)?;
-                    log_tcp_listening(&listen);
+                    // 批次 472 取证（官方 transport/internet/masque/hub.go:86）：h2 监听打
+                    // `transport/internet/masque: listening TCP for MASQUE over HTTP/2 on <addr>`，
+                    // 不再用泛化的 `transport/internet/tcp: listening tcp on`（KNOWN-DIFF 批次 435 残留）。
+                    crate::log_line(
+                        crate::LogLevel::Info,
+                        &format!("transport/internet/masque: listening TCP for MASQUE over HTTP/2 on {listen}"),
+                    );
                     tasks.push(tokio::spawn(async move {
                         loop {
                             let (mut c, peer) = match maskfilter::accept_checked(&l, mask.as_ref()).await {
@@ -6765,7 +6771,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 .await;
                                 match accepted {
                                   Ok(Ok(tls13_server::Accepted::Proxy(stream))) => {
-                                      if let Err(e) = masque_h2_server::serve(stream, settings, pool).await {
+                                      if let Err(e) = masque_h2_server::serve(stream, settings, pool, peer).await {
                                           eprintln!("rxray: masque/h2: {e}");
                                       }
                                   }
@@ -6781,7 +6787,13 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     let addr: std::net::SocketAddr = listen
                         .parse()
                         .map_err(|e| format!("masque h3 listen {listen}: {e}"))?;
-                    log_udp_listening(&listen);
+                    // 批次 472 取证（官方 transport/internet/masque/hub.go:79）：h3(QUIC) 监听打
+                    // `transport/internet/masque: listening UDP for MASQUE over HTTP/3 on <addr>`，
+                    // 不再用泛化的 `transport/internet/udp: listening UDP on`。
+                    crate::log_line(
+                        crate::LogLevel::Info,
+                        &format!("transport/internet/masque: listening UDP for MASQUE over HTTP/3 on {listen}"),
+                    );
                     let quic_h3 = inb.stream_settings.as_ref().and_then(|s| s.quic_params.clone());
                     // 官方 `hub.go` 的 `finalmask.filter` 包的是 `ListenPacket`，h3（QUIC）同样生效；
                     // 早先这里只给 h2 的 TCP 监听挂了 filter，h3 上「配置期通过、运行期不生效」。
@@ -11718,6 +11730,14 @@ fn spawn_dokodemo_udp(
                         },
                     };
                     let dest_addr = std::net::SocketAddr::new(ip, req.port);
+                    // 批次 472 取证（官方 dokodemo UDP direct，Debug 级）：`default route` 之后、
+                    // `freedom: connection opened` 之前有一行
+                    // `[<sid>] transport/internet: dialing to udp:<dest>`；UDP 包转发没有 TCP 的
+                    // `transport/internet/tcp: dialing TCP to` 与 `proxy: CopyRawConn splice`。
+                    crate::log_line(
+                        crate::LogLevel::Debug,
+                        &format!("[{sid}] transport/internet: dialing to udp:{}:{}", dest.0, dest.1),
+                    );
                     // 官方 freedom 的 UDP 走 `net.ListenUDP("udp", nil)`，local endpoint 是 `[::]:<port>`
                     // （双栈）；这里跟着用 `[::]:0`，日志与官方一致，IPv4 目标靠 dual-stack 映射。
                     let local_bind: std::net::SocketAddr = "[::]:0".parse().unwrap();
