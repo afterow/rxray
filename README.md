@@ -134,7 +134,7 @@ JSON / protobuf 互转：
 | 编译告警 | `cargo clippy --all-targets -- -D warnings` | 0 warning |
 | 代码格式 | `cargo fmt --all --check` | 干净 |
 | 单元测试 | `cargo test --all-targets` | 825 passed / 0 failed / 13 ignored |
-| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 18 passed / 0 failed / 1 skipped（协议：socks→freedom、vless、vmess、trojan、socks-udp、hysteria；传输/特性：vless+tls、vision、ws、ws-early、grpc、xhttp（packet-up/stream-up）、httpupgrade；出站链：socks-out、http-out；路由规则：freedom-allow、freedom-block） |
+| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 19 / 19（协议：socks→freedom、vless、vmess、trojan、socks-udp、hysteria；传输/特性：vless+tls、vision、ws、ws-early、grpc、xhttp（stream-one/packet-up/stream-up）、httpupgrade；出站链：socks-out、http-out；路由规则：freedom-allow、freedom-block） |
 | masque 入站自测 | `bash testenv/scripts/masque_inbound_selfcheck.sh` | 9 / 9（分配、路由、UDP、TCP、ICMP4/6、分片、PTB、TTL） |
 | 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
 | 差分对拍 | 官方二进制与 rxray 同配置行为差分管线 | 927 / 927 |
@@ -152,7 +152,7 @@ JSON / protobuf 互转：
 
 ### 已知限制
 
-- `vless+xhttp`（xhttp 默认 mode，即 stream-one）走 H2 双工时服务端把后续帧当成新的 vless 请求，报 `invalid request version`；`packet-up` / `stream-up` 两种 H1 子模式正常。脚本里该用例默认 SKIP，`--keep-known` 可强制运行。
+- xhttp 的 `mode` 必须显式写 `stream-one` / `packet-up` / `stream-up`：缺省（官方语义是 `auto`）时服务端读完请求头直接 EOF，隧道建不起来。冒烟里的三条 xhttp 用例都带了显式 mode。
 - `wireguard` 出站需要 `/dev/net/tun`，容器内无法验证。
 - 全量 e2e（243 个实例）需要多 GB 内存，本机 3G 可用内存跑不动。
 
