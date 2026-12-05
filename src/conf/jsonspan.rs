@@ -3689,6 +3689,7 @@ fn settings_shape_error(
             "num" => !matches!(f.value.kind, Kind::Leaf("number")),
             "map" => !matches!(f.value.kind, Kind::Object(_)),
             "strlist" => !string_list_ok(raw, &f.value),
+            "b64orarr" => !matches!(f.value.kind, Kind::Array(_) | Kind::Leaf("string")),
             _ => false,
         };
         if *form == "map" {
@@ -4063,7 +4064,10 @@ fn outbound_settings_shape_error(
                 ("address", "arr", "[]string"),
                 ("mtu", "num", "int32"),
                 ("peers", "arr", "[]*conf.WireGuardPeerConfig"),
-                ("reserved", "arr", "[]uint8"),
+                // 官方 `WireGuardConfig.reserved` 是 protobuf `bytes`，JSON 侧
+                // `encoding/json` 对 `[]byte` 只认 base64 字符串；数组形式（数字）同样可解，
+                // 长度不是 3 时才在 build handler 阶段报 `"reserved" should be empty or 3 bytes`。
+                ("reserved", "b64orarr", "[]uint8"),
                 ("remoteDNS", "arr", "[]string"),
             ],
         ),
@@ -4143,6 +4147,38 @@ fn outbound_settings_shape_error(
             "{head}{detour}json: cannot unmarshal {kind} into Go struct field {ty}.{} of type {want}",
             f.key
         ));
+    }
+    // 官方 `infra/conf/wireguard.go` 在 build handler 阶段校验保留位长度：
+    // `"reserved" should be empty or 3 bytes`（base64 字符串与数字数组两种写法都常见）。
+    if proto == "wireguard" {
+        if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("reserved")) {
+            if !is_null(&f.value) {
+                use base64::Engine as _;
+                let n: Option<usize> = match &f.value.kind {
+                    // 元素类型不对时交给后面 `reserved.0 of type uint8` 那条报错，
+                    // 这里只数「全都是数字」的数组。
+                    Kind::Array(items) => items
+                        .iter()
+                        .all(|it| is_null(it) || matches!(it.kind, Kind::Leaf("number")))
+                        .then_some(items.len()),
+                    Kind::Leaf("string") => node_str(raw, &f.value)
+                        .and_then(|t| {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(t.trim())
+                                .ok()
+                        })
+                        .map(|b| b.len()),
+                    _ => None,
+                };
+                if let Some(n) = n {
+                    if n != 0 && n != 3 {
+                        return Some(format!(
+                            "{head}infra/conf: failed to build outbound handler for protocol wireguard > infra/conf: \"reserved\" should be empty or 3 bytes"
+                        ));
+                    }
+                }
+            }
+        }
     }
     // 批次 358：`socks`/`http` 出站 `servers[]` 元素的字段类型（官方 `SocksRemoteConfig` / `HTTPRemoteConfig`）。
     if proto == "socks" || proto == "http" {

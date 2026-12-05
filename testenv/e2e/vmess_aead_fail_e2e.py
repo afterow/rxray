@@ -214,6 +214,16 @@ def main():
     echo = free_port(22891)
     threading.Thread(target=echo_server, args=(echo, stop), daemon=True).start()
 
+    # `BehaviorSeedLimitedDrainer` 的 DrainSize 是按 `behaviorSeed` 随机出来的
+    # （`54 + detRoll(3266) + Roll(Roll(64)+1)`）。读满打印 `drained connection`，
+    # 对端先关则打印 `unable to drain connection > EOF` —— 取决于双方的时序与这个
+    # 随机值，两种都是官方行为，不能只认一种。
+    def drain_ok(actual, tail):
+        return actual in (
+            f"common/drain: common/drain: unable to drain connection > EOF > {tail}",
+            f"common/drain: common/drain: drained connection > {tail}",
+        )
+
     tails = {
         "aead_len": "proxy/vmess/encoding: AEAD read failed > cipher: message authentication failed",
         "aead_payload": "proxy/vmess/encoding: AEAD read failed > cipher: message authentication failed",
@@ -229,13 +239,12 @@ def main():
             check(f"{which} {case} 有 rejected 行", len(rej) == 1, str(rej))
             if rej:
                 check(f"{which} {case} rejected 文本",
-                      rej[0].split("rejected  ", 1)[-1] == f"common/drain: common/drain: unable to drain connection > EOF > {tail}",
+                      drain_ok(rej[0].split("rejected  ", 1)[-1], tail),
                       rej[0])
             check(f"{which} {case} 有收尾行", len(ends) == 1, str(ends))
             if ends:
                 check(f"{which} {case} 收尾文本",
-                      ends[0].split("invalid request from ", 1)[-1].split(" > ", 1)[-1]
-                      == f"common/drain: common/drain: unable to drain connection > EOF > {tail}",
+                      drain_ok(ends[0].split("invalid request from ", 1)[-1].split(" > ", 1)[-1], tail),
                       ends[0])
             check(f"{which} {case} 无 tunneling/accepted",
                   not rows(lines, "tunneling request") and not rows(lines, "accepted "),

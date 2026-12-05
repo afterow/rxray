@@ -200,7 +200,6 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
             }
         }
     }
-    dns_resolver.log_created();
     let resolver = std::sync::Arc::new(dns_resolver);
     // 官方 `DNS.Start`：建状态池时执行脚本顶层并校验 `HandleDNSQuery`，失败即启动失败。
     if let Some(engine) = dns_script {
