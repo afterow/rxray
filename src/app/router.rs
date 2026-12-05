@@ -730,13 +730,23 @@ impl Ctx {
                             }
                         }
                     }
-                    let hit =
-                        sniff::detect(&peeked, &sn).filter(|d| !sniff::excluded(d, &req.host, &sn));
+                    let fake_pools = ctx.resolver.fake_pools();
+                    let hit = sniff::detect_target(&peeked, &sn, &req.host, fake_pools.as_deref())
+                        .filter(|d| !sniff::excluded(d, &req.host, &sn));
                     meta.protocol = hit.as_ref().map(|d| d.protocol.as_str().to_string());
                     // D7：仅隧道内 HTTP 嗅探命中（B3/B5，值为 127.0.0.1）才打 sniffed domain；
                     // B6 明文绝对 URI 已被 httpin 消费请求行、peek 为空 → hit=None，故不产生该行
                     // （b469c 脚本有反向守卫：B6 必须 0 条 sniffed domain）。
                     if let Some(d) = hit.as_ref() {
+                        if d.protocol == sniff::Protocol::FakeDns {
+                            crate::session::log_info(
+                                conn_sid,
+                                &format!(
+                                    "app/dispatcher: fake dns got domain: {} for ip: {}",
+                                    d.domain, req.host
+                                ),
+                            );
+                        }
                         crate::session::log_info(
                             conn_sid,
                             &format!("app/dispatcher: sniffed domain: {}", d.domain),
