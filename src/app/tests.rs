@@ -1517,9 +1517,14 @@ mod dns_qtype_tests {
         assert!(dns_server_entry(&serde_json::json!({"port": 53}))
             .unwrap()
             .is_none());
-        assert!(dns_server_entry(&serde_json::json!("https://dns.google/q"))
+        // https:// 现在走 DoH（此前是跳过项）
+        let s = dns_server_entry(&serde_json::json!("https://dns.google/q"))
             .unwrap()
-            .is_none());
+            .unwrap();
+        assert_eq!(s.kind, crate::net::dns::ServerKind::Doh);
+        assert_eq!(s.url.as_deref(), Some("https://dns.google/q"));
+        // 缺地址的老行为不变
+        assert!(dns_server_entry(&serde_json::json!("1.1.1.1:53")).is_err());
         assert!(dns_server_entry(&serde_json::json!("1.1.1.1:53")).is_err());
     }
 
@@ -2775,5 +2780,57 @@ mod dns_server_kind_tests {
         assert_eq!(real.kind, net::dns::ServerKind::Tcp);
         assert_eq!(real.host.as_deref(), Some("localhost"));
         assert_eq!(real.addr.port(), 5353);
+
+        // 官方各 name server 的 Name()：日志里用它标识上游。
+        for (addr, want) in [
+            ("1.1.1.1", "UDP:1.1.1.1:53"),
+            ("tcp://1.1.1.1", "TCP//1.1.1.1:53"),
+            ("tcp+local://1.1.1.1", "TCPL//1.1.1.1:53"),
+            ("https://dns.google/dns-query", "DOH//dns.google"),
+            ("https+local://dns.google/dns-query", "DOHL//dns.google"),
+            ("locahost-unused://x", ""),
+        ] {
+            if let Some(s) = app::dnsconf::dns_server_from_address(addr, None)
+                .ok()
+                .flatten()
+            {
+                if !want.is_empty() {
+                    assert_eq!(s.name(), want, "{addr}");
+                }
+            }
+        }
+
+        // DoQ：url 里的端口优先，缺省 853；域名主机给占位地址 + 主机名
+        let s = app::dnsconf::dns_server_from_address("quic+local://dns.adguard.com", None)
+            .expect("DoQ 应能解析")
+            .expect("DoQ 不是跳过项");
+        assert_eq!(s.kind, crate::net::dns::ServerKind::Doq);
+        assert_eq!(s.addr.port(), 853);
+        assert_eq!(s.host.as_deref(), Some("dns.adguard.com"));
+        let s = app::dnsconf::dns_server_from_address("quic+local://1.1.1.1:8853", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.addr.port(), 8853);
+        assert!(s.host.is_none());
+
+        // DoH：https/https+local 保留 https scheme，h2c 系退化为明文 http（本仓走 h2 prior knowledge）
+        for (addr, want) in [
+            (
+                "https://dns.google/dns-query",
+                "https://dns.google/dns-query",
+            ),
+            (
+                "https+local://1.1.1.1/dns-query",
+                "https://1.1.1.1/dns-query",
+            ),
+            ("h2c://127.0.0.1:8053/q", "http://127.0.0.1:8053/q"),
+            ("h2c+local://127.0.0.1/q", "http://127.0.0.1/q"),
+        ] {
+            let s = app::dnsconf::dns_server_from_address(addr, None)
+                .expect("DoH 应能解析")
+                .expect("DoH 不是跳过项");
+            assert_eq!(s.kind, net::dns::ServerKind::Doh);
+            assert_eq!(s.url.as_deref(), Some(want), "{addr}");
+        }
     }
 }

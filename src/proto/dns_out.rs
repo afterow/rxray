@@ -287,7 +287,15 @@ impl DnsOutbound {
                     crate::dns::Lookup::Empty => Verdict::Reply(build_response(&q, 0, &[])),
                     crate::dns::Lookup::Rcode(rc) => Verdict::Reply(build_response(&q, rc, &[])),
                     crate::dns::Lookup::Fail => {
-                        eprintln!("rxray: dns outbound ip query failed for {}", q.name);
+                        // 官方 `proxy/dns` 的 `handleIPQuery` 失败链：
+                        // `proxy/dns: ip query > app/dns: returning nil for domain X > app/dns: record not found`。
+                        crate::log_line(
+                            crate::LogLevel::Info,
+                            &format!(
+                                "proxy/dns: ip query > app/dns: returning nil for domain {} > app/dns: record not found",
+                                q.name.trim_end_matches('.')
+                            ),
+                        );
                         Verdict::Drop
                     }
                 }
