@@ -42,13 +42,19 @@ async fn read_varint<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<u64> {
 pub async fn read_tcp_request<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<String> {
     let addr_len = read_varint(r).await?;
     if addr_len == 0 || addr_len > MAX_ADDRESS_LENGTH {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid address length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid address length",
+        ));
     }
     let mut addr = vec![0u8; addr_len as usize];
     r.read_exact(&mut addr).await?;
     let padding_len = read_varint(r).await?;
     if padding_len > MAX_PADDING_LENGTH {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid padding length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid padding length",
+        ));
     }
     if padding_len > 0 {
         let mut pad = vec![0u8; padding_len as usize];
@@ -72,7 +78,10 @@ pub async fn read_tcp_response<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(b
     r.read_exact(&mut status).await?;
     let msg_len = read_varint(r).await?;
     if msg_len > MAX_MESSAGE_LENGTH {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid message length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid message length",
+        ));
     }
     let mut msg = vec![0u8; msg_len as usize];
     if msg_len > 0 {
@@ -80,7 +89,10 @@ pub async fn read_tcp_response<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(b
     }
     let padding_len = read_varint(r).await?;
     if padding_len > MAX_PADDING_LENGTH {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid padding length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid padding length",
+        ));
     }
     if padding_len > 0 {
         let mut pad = vec![0u8; padding_len as usize];
@@ -90,7 +102,11 @@ pub async fn read_tcp_response<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(b
 }
 
 /// 官方 `WriteTCPResponse`。
-pub async fn write_tcp_response<W: AsyncWrite + Unpin>(w: &mut W, ok: bool, msg: &str) -> io::Result<()> {
+pub async fn write_tcp_response<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    ok: bool,
+    msg: &str,
+) -> io::Result<()> {
     let mut buf = Vec::with_capacity(msg.len() + 8);
     buf.push(if ok { 0 } else { 1 });
     varint_put(&mut buf, msg.len() as u64);
@@ -218,8 +234,11 @@ pub type UdpRouter = Arc<
 
 /// proxy 出站的裸 payload 往返：`(目标, 上行 payload) -> 回包`。
 pub type UdpForwarder = Arc<
-    dyn Fn(String, u16, Vec<u8>)
-        -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>>
+    dyn Fn(
+            String,
+            u16,
+            Vec<u8>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>>
         + Send
         + Sync,
 >;
@@ -236,8 +255,12 @@ enum UdpRoute {
 /// `BlockDelay` 在这里就把延迟吃掉（官方 hint 语义是「挂起到超时后丢弃」），
 /// 之后不再建 socket / 不再转发，因此不会回任何包。
 async fn udp_route_of(router: Option<&UdpRouter>, target: &str) -> UdpRoute {
-    let Some(router) = router else { return UdpRoute::Direct };
-    let Some((host, port)) = split_host_port(target) else { return UdpRoute::Direct };
+    let Some(router) = router else {
+        return UdpRoute::Direct;
+    };
+    let Some((host, port)) = split_host_port(target) else {
+        return UdpRoute::Direct;
+    };
     match router(host, port).await {
         UdpVerdict::Allow => UdpRoute::Direct,
         UdpVerdict::Forward => UdpRoute::Forward,
@@ -269,8 +292,16 @@ pub async fn serve_udp_session(
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hysteria udp idle"))?
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "hysteria udp closed"))?;
-        let Some(msg) = parse_udp_message(&raw) else { continue };
-        if let Some((addr, data)) = df.feed(msg.packet_id, msg.frag_id, msg.frag_count, msg.addr, msg.data) {
+        let Some(msg) = parse_udp_message(&raw) else {
+            continue;
+        };
+        if let Some((addr, data)) = df.feed(
+            msg.packet_id,
+            msg.frag_id,
+            msg.frag_count,
+            msg.addr,
+            msg.data,
+        ) {
             break (addr, data);
         }
     };
@@ -294,7 +325,9 @@ pub async fn serve_udp_session(
                 );
                 return Ok(());
             };
-            let Some((host, port)) = split_host_port(&target) else { return Ok(()) };
+            let Some((host, port)) = split_host_port(&target) else {
+                return Ok(());
+            };
             if let Some(resp) = fwd(host.clone(), port, first.1).await {
                 let msg = UdpMessage {
                     session_id,
@@ -313,10 +346,16 @@ pub async fn serve_udp_session(
                     Ok(None) => break,
                     Ok(Some(raw)) => raw,
                 };
-                let Some(msg) = parse_udp_message(&raw) else { continue };
-                let Some((_, data)) =
-                    df.feed(msg.packet_id, msg.frag_id, msg.frag_count, msg.addr, msg.data)
-                else {
+                let Some(msg) = parse_udp_message(&raw) else {
+                    continue;
+                };
+                let Some((_, data)) = df.feed(
+                    msg.packet_id,
+                    msg.frag_id,
+                    msg.frag_count,
+                    msg.addr,
+                    msg.data,
+                ) else {
                     continue;
                 };
                 if let Some(resp) = fwd(host.clone(), port, data).await {
@@ -353,10 +392,16 @@ pub async fn serve_udp_session(
                     Ok(None) => break,
                     Ok(Some(raw)) => raw,
                 };
-                let Some(msg) = parse_udp_message(&raw) else { continue };
-                if let Some((_, data)) =
-                    df.feed(msg.packet_id, msg.frag_id, msg.frag_count, msg.addr, msg.data)
-                {
+                let Some(msg) = parse_udp_message(&raw) else {
+                    continue;
+                };
+                if let Some((_, data)) = df.feed(
+                    msg.packet_id,
+                    msg.frag_id,
+                    msg.frag_count,
+                    msg.addr,
+                    msg.data,
+                ) {
                     if sock.send(&data).await.is_err() {
                         break;
                     }
@@ -453,7 +498,10 @@ where
     stream.flush().await?;
     // 官方 `proxy/hysteria/server.go:156`：`errors.LogInfo(ctx, "tunnelling request to ", dest)`
     // （注意是 "tunnelling"，比其它入站的 "tunneling" 多一个 l，批次 436 逐字取证）。
-    crate::session::log_info(sid, &format!("proxy/hysteria: tunnelling request to tcp:{host}:{port}"));
+    crate::session::log_info(
+        sid,
+        &format!("proxy/hysteria: tunnelling request to tcp:{host}:{port}"),
+    );
     dispatch(stream, host, port).await;
     Ok(())
 }
@@ -473,14 +521,23 @@ mod tests {
     async fn tcp_response_roundtrip() {
         let (mut a, mut b) = tokio::io::duplex(4096);
         write_tcp_response(&mut a, true, "").await.unwrap();
-        assert_eq!(read_tcp_response(&mut b).await.unwrap(), (true, String::new()));
+        assert_eq!(
+            read_tcp_response(&mut b).await.unwrap(),
+            (true, String::new())
+        );
         write_tcp_response(&mut a, false, "boom").await.unwrap();
-        assert_eq!(read_tcp_response(&mut b).await.unwrap(), (false, "boom".to_string()));
+        assert_eq!(
+            read_tcp_response(&mut b).await.unwrap(),
+            (false, "boom".to_string())
+        );
     }
 
     #[test]
     fn tcp_target_split() {
-        assert_eq!(split_host_port("example.com:443"), Some(("example.com".into(), 443)));
+        assert_eq!(
+            split_host_port("example.com:443"),
+            Some(("example.com".into(), 443))
+        );
         assert_eq!(split_host_port("[::1]:8080"), Some(("::1".into(), 8080)));
         assert_eq!(split_host_port("1.2.3.4:80"), Some(("1.2.3.4".into(), 80)));
         assert_eq!(split_host_port("no-port"), None);
@@ -491,20 +548,32 @@ mod tests {
     #[tokio::test]
     async fn udp_router_gate() {
         let deny: UdpRouter = Arc::new(|_h, _p| Box::pin(async { UdpVerdict::Deny }));
-        assert_eq!(udp_route_of(Some(&deny), "1.2.3.4:53").await, UdpRoute::Drop);
+        assert_eq!(
+            udp_route_of(Some(&deny), "1.2.3.4:53").await,
+            UdpRoute::Drop
+        );
 
         let allow: UdpRouter = Arc::new(|_h, _p| Box::pin(async { UdpVerdict::Allow }));
-        assert_eq!(udp_route_of(Some(&allow), "1.2.3.4:53").await, UdpRoute::Direct);
+        assert_eq!(
+            udp_route_of(Some(&allow), "1.2.3.4:53").await,
+            UdpRoute::Direct
+        );
 
         // proxy 出站：交给转发回调，而不是直连目标。
         let forward: UdpRouter = Arc::new(|_h, _p| Box::pin(async { UdpVerdict::Forward }));
-        assert_eq!(udp_route_of(Some(&forward), "1.2.3.4:53").await, UdpRoute::Forward);
+        assert_eq!(
+            udp_route_of(Some(&forward), "1.2.3.4:53").await,
+            UdpRoute::Forward
+        );
 
         let delay: UdpRouter = Arc::new(|_h, _p| {
             Box::pin(async { UdpVerdict::DenyDelay(std::time::Duration::from_millis(5)) })
         });
         let t0 = std::time::Instant::now();
-        assert_eq!(udp_route_of(Some(&delay), "1.2.3.4:53").await, UdpRoute::Drop);
+        assert_eq!(
+            udp_route_of(Some(&delay), "1.2.3.4:53").await,
+            UdpRoute::Drop
+        );
         assert!(t0.elapsed() >= std::time::Duration::from_millis(5));
 
         assert_eq!(udp_route_of(None, "1.2.3.4:53").await, UdpRoute::Direct);
@@ -553,7 +622,13 @@ mod tests {
         let mut df = Defragger::default();
         let mut out = None;
         for f in &frags {
-            if let Some((addr, assembled)) = df.feed(f.packet_id, f.frag_id, f.frag_count, f.addr.clone(), f.data.clone()) {
+            if let Some((addr, assembled)) = df.feed(
+                f.packet_id,
+                f.frag_id,
+                f.frag_count,
+                f.addr.clone(),
+                f.data.clone(),
+            ) {
                 out = Some((addr, assembled));
             }
         }

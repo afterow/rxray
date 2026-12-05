@@ -46,7 +46,9 @@ pub fn binding_request(txid: &[u8; TRANSACTION_ID_SIZE]) -> Vec<u8> {
 }
 
 /// 解析 binding success response：返回 `(transaction id, mapped addr)`。
-pub fn parse_binding_response(packet: &[u8]) -> Result<([u8; TRANSACTION_ID_SIZE], SocketAddr), String> {
+pub fn parse_binding_response(
+    packet: &[u8],
+) -> Result<([u8; TRANSACTION_ID_SIZE], SocketAddr), String> {
     if packet.len() < 20 {
         return Err("not a STUN binding success response".to_string());
     }
@@ -179,7 +181,11 @@ fn finish_mapped(ip: IpAddr, port: i32) -> Result<SocketAddr, String> {
 
 /// 官方 `resolveSTUNServers`：按 `family` 与本地地址挑 `ip`/`ip4`/`ip6`，
 /// 同名服务器只取解析结果里的第一个，按 `host:port` 去重。
-pub fn resolve_servers(local: Option<IpAddr>, servers: &[String], family: Family) -> Vec<SocketAddr> {
+pub fn resolve_servers(
+    local: Option<IpAddr>,
+    servers: &[String],
+    family: Family,
+) -> Vec<SocketAddr> {
     use std::net::ToSocketAddrs;
 
     let v4_only = match family {
@@ -269,7 +275,10 @@ pub fn candidate_punch_addrs(
 
 /// 官方 `expandSymmetricNATCandidates`：同一 IP 的端口组「可预测」（相邻差 ≤ 4）
 /// 时向后扩 4 个端口，每 IP 最多补 32 个。
-pub fn expand_symmetric_nat_candidates(candidates: &[SocketAddr], seen: &[SocketAddr]) -> Vec<SocketAddr> {
+pub fn expand_symmetric_nat_candidates(
+    candidates: &[SocketAddr],
+    seen: &[SocketAddr],
+) -> Vec<SocketAddr> {
     const PORT_GAP: u16 = 4;
     const EXTRA_PORTS: u16 = 4;
     const MAX_PER_HOST: usize = 32;

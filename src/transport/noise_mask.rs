@@ -32,9 +32,18 @@ use crate::finalmask_udp::InnerPoller;
 enum Seg {
     Bytes(Vec<u8>),
     /// `RANDOM`：长度在 `[min,max]` 内随机。
-    Random { min: u64, max: u64 },
-    Ascii { min: u64, max: u64 },
-    Digit { min: u64, max: u64 },
+    Random {
+        min: u64,
+        max: u64,
+    },
+    Ascii {
+        min: u64,
+        max: u64,
+    },
+    Digit {
+        min: u64,
+        max: u64,
+    },
     Timestamp,
     Counter,
     Nonce,
@@ -66,10 +75,13 @@ fn rand_between(min: u64, max: u64) -> u64 {
 
 /// 官方 `crypto.RandBytesBetween(buf, min, max)`：逐字节取 `[min,max]` 的随机值。
 fn fill_range(buf: &mut [u8], min: u8, max: u8) {
-    
     let mut rng = rand::thread_rng();
     for b in buf.iter_mut() {
-        *b = if max <= min { min } else { rng.gen_range(min..=max) };
+        *b = if max <= min {
+            min
+        } else {
+            rng.gen_range(min..=max)
+        };
     }
 }
 
@@ -83,7 +95,8 @@ impl NoiseCfg {
         if let Some(script) = obj.get("script").and_then(|v| v.as_str()) {
             if !script.trim().is_empty() {
                 return Err(
-                    "failed to compile the noise script > rxray has no Lua runtime (KNOWN-DIFF #4)".to_string(),
+                    "failed to compile the noise script > rxray has no Lua runtime (KNOWN-DIFF #4)"
+                        .to_string(),
                 );
             }
         }
@@ -154,7 +167,10 @@ fn build_seg(seg: &Seg) -> Vec<u8> {
                 .unwrap_or(0);
             secs.to_be_bytes().to_vec()
         }
-        Seg::Counter => COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_be_bytes().to_vec(),
+        Seg::Counter => COUNTER
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_be_bytes()
+            .to_vec(),
         Seg::Nonce => {
             let mut out = [0u8; 8];
             rand::thread_rng().fill_bytes(&mut out);
@@ -173,8 +189,14 @@ fn clamp_range(r: (i64, i64), what: &str) -> Result<(u64, u64), String> {
 }
 
 fn parse_item(raw: &Value) -> Result<Item, String> {
-    let obj = raw.as_object().ok_or_else(|| "noise item must be an object".to_string())?;
-    let ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "noise item must be an object".to_string())?;
+    let ty = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
     let delay = match obj.get("delay") {
         Some(v) => clamp_range(crate::finalmask_udp::int32_range(v)?, "delay")?,
         None => (0, 0),
@@ -194,7 +216,11 @@ fn parse_item(raw: &Value) -> Result<Item, String> {
                 }
             })?;
         let segments = parse_exp(exp)?;
-        return Ok(Item { segments: Some(segments), delay, ..Item::default() });
+        return Ok(Item {
+            segments: Some(segments),
+            delay,
+            ..Item::default()
+        });
     }
     let rand = match obj.get("rand") {
         Some(v) => Some(clamp_range(crate::finalmask_udp::int32_range(v)?, "rand")?),
@@ -214,10 +240,18 @@ fn parse_item(raw: &Value) -> Result<Item, String> {
         Some(v) => Some(parse_packet(v, &ty)?),
         None => None,
     };
-    if packet.as_ref().map(|p| !p.is_empty()).unwrap_or(false) && rand.map(|r| r.1 > 0).unwrap_or(false) {
+    if packet.as_ref().map(|p| !p.is_empty()).unwrap_or(false)
+        && rand.map(|r| r.1 > 0).unwrap_or(false)
+    {
         return Err("len(item.Packet) > 0 && item.Rand.To > 0".to_string());
     }
-    Ok(Item { rand, rand_range, packet, delay, segments: None })
+    Ok(Item {
+        rand,
+        rand_range,
+        packet,
+        delay,
+        segments: None,
+    })
 }
 
 /// 官方 `PraseByteSlice`：`""`/`array` 走 JSON 字节数组，`str`/`hex`/`base64` 走字符串。
@@ -237,9 +271,15 @@ fn parse_packet(v: &Value, ty: &str) -> Result<Vec<u8>, String> {
             let arr = v.as_array().ok_or_else(|| go_unmarshal(v, "[]uint8"))?;
             let mut out = Vec::with_capacity(arr.len());
             for (i, item) in arr.iter().enumerate() {
-                let n = item.as_i64().filter(|n| (0..=255).contains(n)).ok_or_else(|| {
-                    format!("json: cannot unmarshal number {} into .{i} of type uint8", raw_number(item))
-                })?;
+                let n = item
+                    .as_i64()
+                    .filter(|n| (0..=255).contains(n))
+                    .ok_or_else(|| {
+                        format!(
+                            "json: cannot unmarshal number {} into .{i} of type uint8",
+                            raw_number(item)
+                        )
+                    })?;
                 out.push(n as u8);
             }
             Ok(out)
@@ -253,7 +293,9 @@ fn parse_packet(v: &Value, ty: &str) -> Result<Vec<u8>, String> {
                     use base64::Engine as _;
                     base64::engine::general_purpose::STANDARD
                         .decode(s)
-                        .map_err(|_| format!("illegal base64 data at input byte {}", first_bad_base64(s)))
+                        .map_err(|_| {
+                            format!("illegal base64 data at input byte {}", first_bad_base64(s))
+                        })
                 }
             }
         }
@@ -374,7 +416,10 @@ fn build_exp_seg(key: &str, arg: &str) -> Result<Seg, String> {
     match key {
         "b" => {
             let joined: String = arg.split_whitespace().collect::<Vec<_>>().join("");
-            let t = joined.strip_prefix("0x").or_else(|| joined.strip_prefix("0X")).unwrap_or(&joined);
+            let t = joined
+                .strip_prefix("0x")
+                .or_else(|| joined.strip_prefix("0X"))
+                .unwrap_or(&joined);
             if t.is_empty() {
                 return Err("empty bytes in noise exp".to_string());
             }
@@ -432,7 +477,11 @@ impl std::fmt::Debug for NoiseSocket {
 
 impl NoiseSocket {
     pub fn new(inner: Arc<dyn AsyncUdpSocket>, cfg: Arc<NoiseCfg>) -> Arc<Self> {
-        Arc::new(Self { inner, cfg, next: Mutex::new(HashMap::new()) })
+        Arc::new(Self {
+            inner,
+            cfg,
+            next: Mutex::new(HashMap::new()),
+        })
     }
 
     /// 该不该现在灌：没有记录、或已经过了 `next` 时刻。顺带刷新 `next`。

@@ -9,9 +9,9 @@ pub mod config;
 pub mod portmap;
 pub mod punch;
 pub mod runtime;
-pub mod upnp;
-pub mod xmldom;
 pub mod signal;
 pub mod stun;
+pub mod upnp;
+pub mod xmldom;
 
 pub use runtime::{new_client, new_server};

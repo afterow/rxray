@@ -110,7 +110,13 @@ mod kdf {
     pub fn reset(n: &NodeRef) {
         let fields = match &*n.borrow() {
             Node::Sha(_) => None,
-            Node::Hmac { inner, outer, ipad, opad, marshaled } => Some((
+            Node::Hmac {
+                inner,
+                outer,
+                ipad,
+                opad,
+                marshaled,
+            } => Some((
                 inner.clone(),
                 outer.clone(),
                 ipad.clone(),
@@ -137,7 +143,13 @@ mod kdf {
         reset(&outer);
         write(&outer, &opad);
         let om = snapshot(&outer);
-        if let Node::Hmac { ipad, opad, marshaled, .. } = &mut *n.borrow_mut() {
+        if let Node::Hmac {
+            ipad,
+            opad,
+            marshaled,
+            ..
+        } = &mut *n.borrow_mut()
+        {
             *ipad = im;
             *opad = om;
             *marshaled = true;
@@ -147,9 +159,13 @@ mod kdf {
     pub fn sum(n: &NodeRef) -> [u8; 32] {
         let fields = match &*n.borrow() {
             Node::Sha(parts) => return sha_parts(parts),
-            Node::Hmac { inner, outer, opad, marshaled, .. } => {
-                (inner.clone(), outer.clone(), opad.clone(), *marshaled)
-            }
+            Node::Hmac {
+                inner,
+                outer,
+                opad,
+                marshaled,
+                ..
+            } => (inner.clone(), outer.clone(), opad.clone(), *marshaled),
         };
         let (inner, outer, opad, marshaled) = fields;
         let d = sum(&inner);
@@ -177,7 +193,13 @@ mod kdf {
     fn new_hmac(inner: NodeRef, outer: NodeRef, key: &[u8]) -> NodeRef {
         let (ipad, opad) = pads(key);
         write(&inner, &ipad);
-        Rc::new(RefCell::new(Node::Hmac { inner, outer, ipad, opad, marshaled: false }))
+        Rc::new(RefCell::new(Node::Hmac {
+            inner,
+            outer,
+            ipad,
+            opad,
+            marshaled: false,
+        }))
     }
 
     pub fn kdf(key: &[u8], path: &[&[u8]]) -> [u8; 32] {
@@ -268,12 +290,16 @@ impl std::fmt::Debug for AeadCipher {
 impl AeadCipher {
     pub fn aes128_gcm(key: &[u8; 16]) -> io::Result<Self> {
         let k = UnboundKey::new(&AES_128_GCM, key).map_err(|_| invalid("aes-gcm key"))?;
-        Ok(AeadCipher { key: LessSafeKey::new(k) })
+        Ok(AeadCipher {
+            key: LessSafeKey::new(k),
+        })
     }
 
     pub fn chacha20_poly1305(key: &[u8; 32]) -> io::Result<Self> {
         let k = UnboundKey::new(&CHACHA20_POLY1305, key).map_err(|_| invalid("chacha key"))?;
-        Ok(AeadCipher { key: LessSafeKey::new(k) })
+        Ok(AeadCipher {
+            key: LessSafeKey::new(k),
+        })
     }
 
     fn seal(&self, nonce: &[u8], plain: &[u8], aad: &[u8]) -> io::Result<Vec<u8>> {
@@ -404,7 +430,11 @@ fn read_addr(buf: &[u8]) -> Option<(String, u16, usize)> {
             if buf.len() < 4 + n {
                 return None;
             }
-            Some((String::from_utf8_lossy(&buf[4..4 + n]).to_string(), port, 4 + n))
+            Some((
+                String::from_utf8_lossy(&buf[4..4 + n]).to_string(),
+                port,
+                4 + n,
+            ))
         }
         _ => None,
     }
@@ -471,7 +501,9 @@ pub fn seal_request_header(cmd_key: &[u8; 16], header: &RequestHeader) -> Vec<u8
     let key = kdf16(cmd_key, &[K_HDR_KEY, &auth_id, &nonce]);
     let iv = kdf(cmd_key, &[K_HDR_IV, &auth_id, &nonce]);
     let aead = AeadCipher::aes128_gcm(&key).expect("header key");
-    let cipher = aead.seal(&iv[..12], &plaintext, &auth_id).expect("seal header");
+    let cipher = aead
+        .seal(&iv[..12], &plaintext, &auth_id)
+        .expect("seal header");
 
     let mut out = Vec::with_capacity(16 + 18 + 8 + cipher.len());
     out.extend_from_slice(&auth_id);
@@ -652,7 +684,9 @@ impl ShakeMask {
     fn new(seed: &[u8; 16]) -> Self {
         let mut h = Shake128::default();
         h.update(seed);
-        ShakeMask { reader: h.finalize_xof() }
+        ShakeMask {
+            reader: h.finalize_xof(),
+        }
     }
 
     fn next16(&mut self) -> u16 {
@@ -768,7 +802,11 @@ impl BodyWriter {
         Ok(BodyWriter {
             chunk_stream,
             plain: cipher.is_none() && !chunk_stream,
-            mask: if option & OPT_CHUNK_MASKING != 0 { Some(ShakeMask::new(iv)) } else { None },
+            mask: if option & OPT_CHUNK_MASKING != 0 {
+                Some(ShakeMask::new(iv))
+            } else {
+                None
+            },
             padding: option & OPT_GLOBAL_PADDING != 0 && cipher.is_some(),
             auth_len,
             cipher,
@@ -932,7 +970,10 @@ impl BodyReader {
         while got < size {
             let n = stream.read(&mut raw[got..]).await?;
             if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "vmess: body eof"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "vmess: body eof",
+                ));
             }
             got += n;
         }
@@ -940,7 +981,8 @@ impl BodyReader {
         let body = match &self.cipher {
             Some(c) => {
                 let nonce = self.nonce.next();
-                c.aead.open(&nonce, payload, &[])
+                c.aead
+                    .open(&nonce, payload, &[])
                     .map_err(|_| invalid("open"))?
             }
             None => payload.to_vec(),
@@ -957,7 +999,10 @@ pub fn body_option(security: u8, experiments: Option<&str>) -> u8 {
     if security != SEC_NONE {
         option |= OPT_GLOBAL_PADDING;
     }
-    if experiments.map(|e| e.contains("AuthenticatedLength")).unwrap_or(false) {
+    if experiments
+        .map(|e| e.contains("AuthenticatedLength"))
+        .unwrap_or(false)
+    {
         option |= OPT_AUTH_LEN;
     }
     option
@@ -1067,7 +1112,6 @@ mod tests {
         assert_eq!(t, 1_700_000_000);
     }
 
-
     #[tokio::test]
     async fn batch421_open_header_maps_aead_and_eof_texts() {
         use tokio::io::AsyncWriteExt as _;
@@ -1112,15 +1156,21 @@ mod tests {
         // Other experiments must not switch the length path on.
         let plain_opt = body_option(SEC_AES128_GCM, Some("NoTerminationSignal"));
         assert_eq!(plain_opt & OPT_AUTH_LEN, 0);
-        assert!(!BodyWriter::new(SEC_AES128_GCM, &key, &iv, plain_opt)
-            .unwrap()
-            .auth_len);
+        assert!(
+            !BodyWriter::new(SEC_AES128_GCM, &key, &iv, plain_opt)
+                .unwrap()
+                .auth_len
+        );
         // The bit is still advertised with `none` (official sets it from the
         // account), but both sides fall back to the plain length path because
         // the AEAD length cipher is only wired for AEAD securities.
         let none_opt = body_option(SEC_NONE, Some("AuthenticatedLength"));
         assert_ne!(none_opt & OPT_AUTH_LEN, 0);
-        assert!(!BodyWriter::new(SEC_NONE, &key, &iv, none_opt).unwrap().auth_len);
+        assert!(
+            !BodyWriter::new(SEC_NONE, &key, &iv, none_opt)
+                .unwrap()
+                .auth_len
+        );
     }
 
     #[test]
@@ -1173,7 +1223,10 @@ mod tests {
         eprintln!("pIV    {}", hex(&kdf(&iv, &[K_RESP_IV])[..12]));
         let sealed = seal_response_header(&bk, &biv, 0x11, 0x0d);
         eprintln!("hdr    {}", hex(&sealed));
-        assert_eq!(hex(&sealed), "faae2d3bbbc144a292a5e70794df227a02bded15c546c9871d4ac02ec183c66f8f4510fd2110");
+        assert_eq!(
+            hex(&sealed),
+            "faae2d3bbbc144a292a5e70794df227a02bded15c546c9871d4ac02ec183c66f8f4510fd2110"
+        );
     }
 
     #[test]

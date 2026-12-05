@@ -31,9 +31,7 @@ fn seed() -> u32 {
 
 /// 非 0 的 32 位 id，进程级随机起点 + 连续分配并用 xorshift 打散，避免日志里出现连号。
 pub fn new_id() -> u32 {
-    let mut x = NEXT
-        .fetch_add(1, Ordering::Relaxed)
-        .wrapping_add(seed());
+    let mut x = NEXT.fetch_add(1, Ordering::Relaxed).wrapping_add(seed());
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
@@ -46,18 +44,12 @@ pub fn new_id() -> u32 {
 
 /// 官方 errors 打印 `[<id>] message`。
 pub fn log_info(id: u32, message: &str) {
-    crate::log_line(
-        crate::LogLevel::Info,
-        &format!("[{id}] {message}"),
-    );
+    crate::log_line(crate::LogLevel::Info, &format!("[{id}] {message}"));
 }
 
 /// 官方 errors 的 Warning 行同样带 `[<id>]` 前缀（批次 444）。
 pub fn log_warning(id: u32, message: &str) {
-    crate::log_line(
-        crate::LogLevel::Warning,
-        &format!("[{id}] {message}"),
-    );
+    crate::log_line(crate::LogLevel::Warning, &format!("[{id}] {message}"));
 }
 
 #[cfg(test)]

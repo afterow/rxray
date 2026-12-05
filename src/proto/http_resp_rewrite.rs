@@ -51,12 +51,18 @@ impl<S> RespRewriter<S> {
 
     /// 带上游 host：解析失败时日志要写 `failed to read response from <host>`。
     pub fn new_with_host(inner: S, host: impl Into<String>) -> Self {
-        Self { host: host.into(), ..Self::new(inner) }
+        Self {
+            host: host.into(),
+            ..Self::new(inner)
+        }
     }
 
     /// 带连接的 ctx id：日志行 id 与入站其余行一致（官方 `responseDone` 用的就是连接 ctx）。
     pub fn new_with_sid(inner: S, host: impl Into<String>, sid: u32) -> Self {
-        Self { sid, ..Self::new_with_host(inner, host) }
+        Self {
+            sid,
+            ..Self::new_with_host(inner, host)
+        }
     }
 }
 
@@ -108,7 +114,13 @@ pub fn validate_status_line(raw: &[u8]) -> Result<(), String> {
 fn hop_by_hop(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "te" | "trailer" | "upgrade"
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "upgrade"
     )
 }
 
@@ -212,8 +224,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for RespRewriter<S> {
                         crate::LogLevel::Warning,
                         &format!(
                             "[{}] proxy/http: failed to read response from {} > {err}",
-                            me.sid,
-                            me.host
+                            me.sid, me.host
                         ),
                     );
                     me.head = Some(OFFICIAL_503.as_bytes().to_vec());
@@ -298,7 +309,8 @@ mod tests {
 
     #[test]
     fn rewrite_drops_target_connection_and_without_length_passes_headers_through() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-A: 1\r\n\r\n";
+        let raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-A: 1\r\n\r\n";
         let got = String::from_utf8(rewrite_head(raw)).unwrap();
         // 没有 Content-Length：不加三件套（官方置 Close=true），hop-by-hop 仍然删掉。
         assert_eq!(got, "HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\n");

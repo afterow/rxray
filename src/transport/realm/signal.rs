@@ -52,7 +52,11 @@ pub struct StatusError {
 impl std::fmt::Display for StatusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if !self.error.is_empty() || !self.message.is_empty() {
-            write!(f, "realm server returned {}: {}: {}", self.status, self.error, self.message)
+            write!(
+                f,
+                "realm server returned {}: {}: {}",
+                self.status, self.error, self.message
+            )
         } else {
             write!(f, "realm server returned {}", self.status)
         }
@@ -112,7 +116,10 @@ impl SignalClient {
         let hp = self.hostport();
         let mut list = tokio::net::lookup_host(hp.clone()).await?;
         list.next().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::AddrNotAvailable, format!("no address for {hp}"))
+            io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no address for {hp}"),
+            )
         })
     }
 
@@ -128,7 +135,9 @@ impl SignalClient {
         let addr = self.addr().await?;
         let conn = tokio::time::timeout(TIMEOUT, TcpStream::connect(addr))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "realm signal connect timeout"))??;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "realm signal connect timeout")
+            })??;
         let _ = conn.set_nodelay(true);
         if self.scheme == "https" {
             let policy = self.policy()?;
@@ -180,7 +189,9 @@ impl SignalClient {
     }
 
     pub async fn deregister(&self, realm_id: &str, session_id: &str) -> io::Result<()> {
-        self.do_json("DELETE", realm_id, "", session_id, None, 204).await.map(|_| ())
+        self.do_json("DELETE", realm_id, "", session_id, None, 204)
+            .await
+            .map(|_| ())
     }
 
     pub async fn heartbeat(
@@ -209,8 +220,15 @@ impl SignalClient {
             meta.nonce_hex(),
             meta.obfs_hex()
         );
-        self.do_json("POST", realm_id, "connect", &self.token, Some(body.into_bytes()), 200)
-            .await
+        self.do_json(
+            "POST",
+            realm_id,
+            "connect",
+            &self.token,
+            Some(body.into_bytes()),
+            200,
+        )
+        .await
     }
 
     pub async fn connect_response(
@@ -243,19 +261,29 @@ impl SignalClient {
                     rb = rb.header("host", host);
                 }
                 let req = rb.body(()).map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("realm/h2: events: {e}"))
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("realm/h2: events: {e}"),
+                    )
                 })?;
                 let (resp, _) = send.send_request(req, true).map_err(h2_send_err)?;
                 let resp = tokio::time::timeout(TIMEOUT, resp)
                     .await
-                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "realm/h2: events timeout"))?
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "realm/h2: events timeout")
+                    })?
                     .map_err(|e| io::Error::other(format!("realm/h2: events: {e}")))?;
                 let status = resp.status().as_u16();
                 if status != 200 {
                     let body = read_h2_body(resp.into_body(), MAX_ERROR_BODY).await;
                     return Err(status_error(status, &body));
                 }
-                return Ok(EventStream { src: SseSource::H2 { body: resp.into_body(), buf: Vec::new() } });
+                return Ok(EventStream {
+                    src: SseSource::H2 {
+                        body: resp.into_body(),
+                        buf: Vec::new(),
+                    },
+                });
             }
         };
         conn.write_all(
@@ -274,7 +302,9 @@ impl SignalClient {
             let _ = read_body_limited(&mut reader, &mut buf, MAX_ERROR_BODY, false, None).await;
             return Err(status_error(status, &buf));
         }
-        Ok(EventStream { src: SseSource::H1(reader.lines()) })
+        Ok(EventStream {
+            src: SseSource::H1(reader.lines()),
+        })
     }
 
     async fn do_json(
@@ -314,9 +344,10 @@ impl SignalClient {
         conn.flush().await?;
 
         let (status, headers, mut reader) = read_head(conn).await?;
-        let chunked = headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"));
+        let chunked = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        });
         // 官方 `net/http` 默认 keep-alive：有 `Content-Length` 就按它精确读，
         // 不能等到 EOF（对端不关连接时永远等不到）。
         let content_len: Option<usize> = headers
@@ -325,13 +356,21 @@ impl SignalClient {
             .and_then(|(_, v)| v.trim().parse().ok());
         let mut buf = Vec::new();
         if status != expect {
-            let _ = read_body_limited(&mut reader, &mut buf, MAX_ERROR_BODY, chunked, content_len).await;
+            let _ = read_body_limited(&mut reader, &mut buf, MAX_ERROR_BODY, chunked, content_len)
+                .await;
             return Err(status_error(status, &buf));
         }
         if expect == 204 {
             return Ok(Value::Null);
         }
-        read_body_limited(&mut reader, &mut buf, 16 * 1024 * 1024, chunked, content_len).await?;
+        read_body_limited(
+            &mut reader,
+            &mut buf,
+            16 * 1024 * 1024,
+            chunked,
+            content_len,
+        )
+        .await?;
         if buf.is_empty() {
             return Ok(Value::Null);
         }
@@ -371,7 +410,10 @@ impl SignalClient {
             Some(b) => (false, Bytes::from(b.clone())),
         };
         let req = rb.body(()).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("realm/h2: {method} {path}: {e}"))
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("realm/h2: {method} {path}: {e}"),
+            )
         })?;
         let (resp, mut body_send) = send.send_request(req, end_of_stream).map_err(h2_send_err)?;
         if !end_of_stream {
@@ -434,16 +476,22 @@ fn status_error(status: u16, body: &[u8]) -> io::Error {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let err = StatusError {
         status,
-        error: v.get("error").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-        message: v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        error: v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        message: v
+            .get("message")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
     };
     io::Error::other(err.to_string())
 }
 
 /// 读状态行与头部，返回 (status, headers, body reader)。
-async fn read_head(
-    conn: Conn,
-) -> io::Result<(u16, Vec<(String, String)>, BufReader<Conn>)> {
+async fn read_head(conn: Conn) -> io::Result<(u16, Vec<(String, String)>, BufReader<Conn>)> {
     let mut reader = BufReader::new(conn);
     let mut line = String::new();
     tokio::time::timeout(TIMEOUT, reader.read_line(&mut line))
@@ -552,9 +600,7 @@ impl SseSource {
                 }
                 match body.data().await {
                     Some(Ok(d)) => buf.extend_from_slice(&d),
-                    Some(Err(e)) => {
-                        return Err(io::Error::other(format!("realm/h2 sse: {e}")))
-                    }
+                    Some(Err(e)) => return Err(io::Error::other(format!("realm/h2 sse: {e}"))),
                     None => {
                         if buf.is_empty() {
                             return Ok(None);
@@ -619,7 +665,10 @@ pub fn path_escape(s: &str) -> String {
     for b in s.chars() {
         let c = b as u32;
         let keep = b.is_ascii_alphanumeric()
-            || matches!(b, '-' | '_' | '.' | '~' | '$' | '&' | '+' | ',' | ':' | '=' | '@');
+            || matches!(
+                b,
+                '-' | '_' | '.' | '~' | '$' | '&' | '+' | ',' | ':' | '=' | '@'
+            );
         if keep && c < 128 {
             out.push(b);
         } else if c < 128 {
@@ -653,23 +702,40 @@ mod tests {
         // subPath 由调用方自带转义（官方 `connects/` + `url.PathEscape(nonce)`），这里不再转
         assert_eq!(c.path("a/b", "connects/n%201"), "/v1/a%2Fb/connects/n%201");
         assert_eq!(c.hostport(), "127.0.0.1:9000");
-        let v6 = SignalClient { host: "::1".into(), ..c.clone() };
+        let v6 = SignalClient {
+            host: "::1".into(),
+            ..c.clone()
+        };
         assert_eq!(v6.hostport(), "[::1]:9000");
     }
 
     #[test]
     fn status_error_display() {
         assert_eq!(
-            StatusError { status: 404, error: "not_found".into(), message: "no session".into() }
-                .to_string(),
+            StatusError {
+                status: 404,
+                error: "not_found".into(),
+                message: "no session".into()
+            }
+            .to_string(),
             "realm server returned 404: not_found: no session"
         );
         assert_eq!(
-            StatusError { status: 401, error: String::new(), message: String::new() }.to_string(),
+            StatusError {
+                status: 401,
+                error: String::new(),
+                message: String::new()
+            }
+            .to_string(),
             "realm server returned 401"
         );
         assert_eq!(
-            StatusError { status: 500, error: "x".into(), message: String::new() }.to_string(),
+            StatusError {
+                status: 500,
+                error: "x".into(),
+                message: String::new()
+            }
+            .to_string(),
             "realm server returned 500: x: "
         );
     }
@@ -681,7 +747,9 @@ mod tests {
         use crate::tls_cert::ServerCert;
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-        params.distinguished_name.push(rcgen::DnType::CommonName, "localhost");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "localhost");
         let cert = params.self_signed(&key).unwrap();
         let der = cert.der().to_vec();
         let pin = {
@@ -699,7 +767,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let auth = crate::tls13_server::RealityServerParams {
-        http_obfs: false,
+            http_obfs: false,
             private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
             short_ids: vec![],
             server_names: vec![],
@@ -719,59 +787,64 @@ mod tests {
         };
         let auth = std::sync::Arc::new(auth);
         tokio::spawn(async move {
-          loop {
-            let Ok((sock, _)) = listener.accept().await else { return };
-            let auth = auth.clone();
-            tokio::spawn(async move {
-            let crate::tls13_server::Accepted::Proxy(tls) =
-                crate::tls13_server::accept(sock, auth.as_ref()).await.unwrap()
-            else {
-                panic!("realm/h2 test: TLS handshake failed");
-            };
-            let mut conn = h2::server::handshake(tls).await.unwrap();
-            // SSE 流要一直挂着：把 SendStream 存起来，别在循环末尾 drop（drop 会 RST_STREAM）。
-            let mut sse_keepalive: Vec<h2::SendStream<Bytes>> = Vec::new();
-            while let Some(Ok((req, mut respond))) = conn.accept().await {
-                let method = req.method().as_str().to_string();
-                let path = req.uri().path().to_string();
-                if path.ends_with("/events") {
-                    assert_eq!(path, "/v1/r1/events");
-                    let mut send = respond
-                        .send_response(
-                            http::Response::builder()
-                                .status(200)
-                                .header("content-type", "text/event-stream")
-                                .body(())
-                                .unwrap(),
-                            false,
-                        )
-                        .unwrap();
-                    let frame = b"event: punch\ndata: {\"nonce\":\"aa\",\"address\":\"1.2.3.4:5\",\"obfs\":\"bb\"}\n\n";
-                    send.send_data(Bytes::from_static(&frame[..]) as Bytes, false).unwrap();
-                    sse_keepalive.push(send);
-                    continue;
-                }
-                let (status, body) = if method == "POST" && path == "/v1/r1" {
-                    (200, "{\"sessionId\":\"s1\"}".to_string())
-                } else if method == "POST" && path.starts_with("/v1/r1/connects/") {
-                    (204, String::new())
-                } else {
-                    (404, "{\"error\":\"not_found\"}".to_string())
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
                 };
-                let mut send = respond
-                    .send_response(
-                        http::Response::builder()
-                            .status(status)
-                            .header("content-type", "application/json")
-                            .body(())
-                            .unwrap(),
-                        false,
-                    )
-                    .unwrap();
-                send.send_data(Bytes::from(body), true).unwrap();
+                let auth = auth.clone();
+                tokio::spawn(async move {
+                    let crate::tls13_server::Accepted::Proxy(tls) =
+                        crate::tls13_server::accept(sock, auth.as_ref())
+                            .await
+                            .unwrap()
+                    else {
+                        panic!("realm/h2 test: TLS handshake failed");
+                    };
+                    let mut conn = h2::server::handshake(tls).await.unwrap();
+                    // SSE 流要一直挂着：把 SendStream 存起来，别在循环末尾 drop（drop 会 RST_STREAM）。
+                    let mut sse_keepalive: Vec<h2::SendStream<Bytes>> = Vec::new();
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let method = req.method().as_str().to_string();
+                        let path = req.uri().path().to_string();
+                        if path.ends_with("/events") {
+                            assert_eq!(path, "/v1/r1/events");
+                            let mut send = respond
+                                .send_response(
+                                    http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "text/event-stream")
+                                        .body(())
+                                        .unwrap(),
+                                    false,
+                                )
+                                .unwrap();
+                            let frame = b"event: punch\ndata: {\"nonce\":\"aa\",\"address\":\"1.2.3.4:5\",\"obfs\":\"bb\"}\n\n";
+                            send.send_data(Bytes::from_static(&frame[..]) as Bytes, false)
+                                .unwrap();
+                            sse_keepalive.push(send);
+                            continue;
+                        }
+                        let (status, body) = if method == "POST" && path == "/v1/r1" {
+                            (200, "{\"sessionId\":\"s1\"}".to_string())
+                        } else if method == "POST" && path.starts_with("/v1/r1/connects/") {
+                            (204, String::new())
+                        } else {
+                            (404, "{\"error\":\"not_found\"}".to_string())
+                        };
+                        let mut send = respond
+                            .send_response(
+                                http::Response::builder()
+                                    .status(status)
+                                    .header("content-type", "application/json")
+                                    .body(())
+                                    .unwrap(),
+                                false,
+                            )
+                            .unwrap();
+                        send.send_data(Bytes::from(body), true).unwrap();
+                    }
+                });
             }
-            });
-          }
         });
 
         let ts: crate::config::TlsSettings = serde_json::from_value(serde_json::json!({
@@ -787,7 +860,9 @@ mod tests {
         };
         let reg = c.register("r1", &[]).await.expect("h2 register");
         assert_eq!(reg.get("sessionId").and_then(|v| v.as_str()), Some("s1"));
-        c.connect_response("r1", "s1", "abc", &[]).await.expect("h2 204");
+        c.connect_response("r1", "s1", "abc", &[])
+            .await
+            .expect("h2 204");
         let mut events = c.events("r1", "s1").await.expect("h2 sse");
         let ev = events.next().await.expect("sse read").expect("one event");
         assert_eq!(ev.get("nonce").and_then(|v| v.as_str()), Some("aa"));
@@ -818,7 +893,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let auth = std::sync::Arc::new(crate::tls13_server::RealityServerParams {
-        http_obfs: false,
+            http_obfs: false,
             private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
             short_ids: vec![],
             server_names: vec![],
@@ -839,7 +914,9 @@ mod tests {
         tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
             let crate::tls13_server::Accepted::Proxy(mut tls) =
-                crate::tls13_server::accept(sock, auth.as_ref()).await.unwrap()
+                crate::tls13_server::accept(sock, auth.as_ref())
+                    .await
+                    .unwrap()
             else {
                 panic!("realm/h1 test: TLS handshake failed");
             };
@@ -907,7 +984,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let auth = std::sync::Arc::new(crate::tls13_server::RealityServerParams {
-        http_obfs: false,
+                http_obfs: false,
                 private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
                 short_ids: vec![],
                 server_names: vec![],
@@ -938,14 +1015,20 @@ mod tests {
                 other.der().clone()
             };
             roots.add(trust).unwrap();
-            let pol = crate::peer_verify::TlsClientPolicy::with_system_roots_from("localhost", roots);
-            let sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let pol =
+                crate::peer_verify::TlsClientPolicy::with_system_roots_from("localhost", roots);
+            let sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
             let res = crate::tls13::connect_policy(sock, "localhost", None, &pol, vec![]).await;
             if trust_own_ca {
                 res.expect("CA-signed leaf must pass system-root verification");
             } else {
                 let err = res.err().expect("unknown CA must be rejected").to_string();
-                assert!(err.contains("x509: certificate signed by unknown authority"), "{err}");
+                assert!(
+                    err.contains("x509: certificate signed by unknown authority"),
+                    "{err}"
+                );
             }
         }
     }

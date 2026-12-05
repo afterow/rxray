@@ -82,7 +82,11 @@ impl OsIcmp {
             let inbox = inbox.clone();
             let stop = stop.clone();
             std::thread::Builder::new()
-                .name(if v6_side { "xicmp-rx6".into() } else { "xicmp-rx4".into() })
+                .name(if v6_side {
+                    "xicmp-rx6".into()
+                } else {
+                    "xicmp-rx4".into()
+                })
                 .spawn(move || recv_loop(socks, v6_side, dgram, inbox, stop))?;
         }
         // 发送线程。
@@ -149,7 +153,11 @@ impl Drop for OsIcmp {
 }
 
 fn recv_loop(socks: Arc<Socks>, v6: bool, dgram: bool, inbox: Inbox, stop: Arc<AtomicBool>) {
-    let sock = if v6 { socks.v6.clone() } else { socks.v4.clone() };
+    let sock = if v6 {
+        socks.v6.clone()
+    } else {
+        socks.v4.clone()
+    };
     let Some(sock) = sock else { return };
     let fd = sock.as_raw_fd();
     loop {
@@ -187,10 +195,7 @@ fn send_loop(socks: Arc<Socks>, dgram: bool, rx: mpsc::Receiver<SendReq>, stop: 
         match rx.recv_timeout(Duration::from_millis(5)) {
             Ok(req) => {
                 if let Err(e) = send_one(&socks, dgram, &req) {
-                    crate::log_line(
-                        crate::LogLevel::Error,
-                        &format!("xicmp: send err {e}"),
-                    );
+                    crate::log_line(crate::LogLevel::Error, &format!("xicmp: send err {e}"));
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -201,7 +206,11 @@ fn send_loop(socks: Arc<Socks>, dgram: bool, rx: mpsc::Receiver<SendReq>, stop: 
 
 fn send_one(socks: &Socks, dgram: bool, req: &SendReq) -> io::Result<()> {
     let v6 = req.dst.is_ipv6();
-    let sock = if v6 { socks.v6.as_ref() } else { socks.v4.as_ref() };
+    let sock = if v6 {
+        socks.v6.as_ref()
+    } else {
+        socks.v4.as_ref()
+    };
     let Some(sock) = sock else {
         return Err(io::Error::other("xicmp: no socket"));
     };
@@ -225,11 +234,15 @@ fn send_one(socks: &Socks, dgram: bool, req: &SendReq) -> io::Result<()> {
             let ch = cmsg.as_mut_ptr() as *mut libc::cmsghdr;
             if !v6 {
                 let IpAddr::V4(v4) = src else {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "xicmp: family mismatch"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "xicmp: family mismatch",
+                    ));
                 };
                 (*ch).cmsg_level = libc::IPPROTO_IP;
                 (*ch).cmsg_type = libc::IP_PKTINFO;
-                (*ch).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
+                (*ch).cmsg_len =
+                    libc::CMSG_LEN(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
                 let pi = libc::CMSG_DATA(ch) as *mut libc::in_pktinfo;
                 (*pi).ipi_ifindex = 0;
                 (*pi).ipi_spec_dst = libc::in_addr {
@@ -237,23 +250,27 @@ fn send_one(socks: &Socks, dgram: bool, req: &SendReq) -> io::Result<()> {
                 };
                 (*pi).ipi_addr = libc::in_addr { s_addr: 0 };
                 mh.msg_control = ch as *mut _;
-                mh.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32)
-                    as _;
+                mh.msg_controllen =
+                    libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as u32) as _;
             } else {
                 let IpAddr::V6(v6a) = src else {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "xicmp: family mismatch"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "xicmp: family mismatch",
+                    ));
                 };
                 (*ch).cmsg_level = libc::IPPROTO_IPV6;
                 (*ch).cmsg_type = libc::IPV6_PKTINFO;
-                (*ch).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
+                (*ch).cmsg_len =
+                    libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
                 let pi = libc::CMSG_DATA(ch) as *mut libc::in6_pktinfo;
                 (*pi).ipi6_addr = libc::in6_addr {
                     s6_addr: v6a.octets(),
                 };
                 (*pi).ipi6_ifindex = 0;
                 mh.msg_control = ch as *mut _;
-                mh.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as u32)
-                    as _;
+                mh.msg_controllen =
+                    libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as u32) as _;
             }
         }
     }
@@ -301,7 +318,11 @@ fn set_pktinfo6(s: &Socket) -> io::Result<()> {
 
 /// 一次 `recvmsg`：返回 `(icmp 报文, 源地址, 目的地址)`。
 /// raw IPv4 的 `recv` 带 IP 头（Linux），按 `ihl` 剥掉；dgram 与 IPv6 不带。
-fn recv_one(fd: libc::c_int, v6: bool, dgram: bool) -> io::Result<Option<(Vec<u8>, IpAddr, IpAddr)>> {
+fn recv_one(
+    fd: libc::c_int,
+    v6: bool,
+    dgram: bool,
+) -> io::Result<Option<(Vec<u8>, IpAddr, IpAddr)>> {
     let mut buf = vec![0u8; UDPSIZE + 64];
     let mut cmsg = vec![0u8; 256];
     let mut name = [0u8; 128];
@@ -340,8 +361,9 @@ fn recv_one(fd: libc::c_int, v6: bool, dgram: bool) -> io::Result<Option<(Vec<u8
                 dst = IpAddr::V4(Ipv4Addr::from(oct));
             } else if v6 && level == libc::IPPROTO_IPV6 && ty == libc::IPV6_PKTINFO {
                 let pi = ptr as *const libc::in6_pktinfo;
-                let oct: [u8; 16] =
-                    std::ptr::read_unaligned(std::ptr::addr_of!((*pi).ipi6_addr).cast::<[u8; 16]>());
+                let oct: [u8; 16] = std::ptr::read_unaligned(
+                    std::ptr::addr_of!((*pi).ipi6_addr).cast::<[u8; 16]>(),
+                );
                 dst = IpAddr::V6(Ipv6Addr::from(oct));
             }
             ch = libc::CMSG_NXTHDR(&mh, ch);

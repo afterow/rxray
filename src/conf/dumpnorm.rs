@@ -105,7 +105,11 @@ fn norm_range(v: &Value) -> Value {
 fn norm_port(v: &Value) -> Value {
     if let Some(n) = v.as_u64() {
         // `PortList.UnmarshalJSON` 对数字 0 不追加区间 → 输出空串
-        return if n == 0 { Value::String(String::new()) } else { Value::from(n) };
+        return if n == 0 {
+            Value::String(String::new())
+        } else {
+            Value::from(n)
+        };
     }
     if let Some(s) = v.as_str() {
         let t = s.trim();
@@ -257,7 +261,10 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
     let synth;
     let obj: &Map<String, Value> = if let Some(o) = v.as_object() {
         o
-    } else if let Some(s) = v.as_str().filter(|_| schema.iter().any(|f| f.name == "address")) {
+    } else if let Some(s) = v
+        .as_str()
+        .filter(|_| schema.iter().any(|f| f.name == "address"))
+    {
         // 官方 `NameServerConfig.UnmarshalJSON` 允许 `"8.8.8.8"` 这种字符串形式
         let mut m = Map::new();
         m.insert("address".to_string(), Value::String(s.to_string()));
@@ -271,7 +278,10 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
         let got = find(obj, f.name);
         match (&f.kind, got) {
             (Kind::Bool, Some(x)) => {
-                out.insert(f.name.to_string(), Value::Bool(x.as_bool().unwrap_or(false)));
+                out.insert(
+                    f.name.to_string(),
+                    Value::Bool(x.as_bool().unwrap_or(false)),
+                );
             }
             (Kind::Bool, None) => {
                 out.insert(f.name.to_string(), Value::Bool(false));
@@ -377,468 +387,1459 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
 
 /// `LimitFallback`（无 json tag，键名是 Go 字段名原样）。
 static LIMIT_FALLBACK: &[Field] = &[
-    Field { name: "AfterBytes", kind: Kind::Int },
-    Field { name: "BytesPerSec", kind: Kind::Int },
-    Field { name: "BurstBytesPerSec", kind: Kind::Int },
+    Field {
+        name: "AfterBytes",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "BytesPerSec",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "BurstBytesPerSec",
+        kind: Kind::Int,
+    },
 ];
 
 pub static REALITY: &[Field] = &[
-    Field { name: "masterKeyLog", kind: Kind::Str },
-    Field { name: "show", kind: Kind::Bool },
-    Field { name: "target", kind: Kind::Raw },
-    Field { name: "dest", kind: Kind::Raw },
-    Field { name: "type", kind: Kind::Str },
-    Field { name: "xver", kind: Kind::Int },
-    Field { name: "serverNames", kind: Kind::StrList },
-    Field { name: "privateKey", kind: Kind::Str },
-    Field { name: "minClientVer", kind: Kind::Str },
-    Field { name: "maxClientVer", kind: Kind::Str },
-    Field { name: "maxTimeDiff", kind: Kind::Int },
-    Field { name: "shortIds", kind: Kind::StrList },
-    Field { name: "mldsa65Seed", kind: Kind::Str },
-    Field { name: "limitFallbackUpload", kind: Kind::ObjVal(LIMIT_FALLBACK) },
-    Field { name: "limitFallbackDownload", kind: Kind::ObjVal(LIMIT_FALLBACK) },
-    Field { name: "fingerprint", kind: Kind::Str },
-    Field { name: "serverName", kind: Kind::Str },
-    Field { name: "password", kind: Kind::Str },
-    Field { name: "publicKey", kind: Kind::Str },
-    Field { name: "shortId", kind: Kind::Str },
-    Field { name: "mldsa65Verify", kind: Kind::Str },
-    Field { name: "spiderX", kind: Kind::Str },
+    Field {
+        name: "masterKeyLog",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "show",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "target",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "dest",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "type",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "xver",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "serverNames",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "privateKey",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "minClientVer",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "maxClientVer",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "maxTimeDiff",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "shortIds",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "mldsa65Seed",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "limitFallbackUpload",
+        kind: Kind::ObjVal(LIMIT_FALLBACK),
+    },
+    Field {
+        name: "limitFallbackDownload",
+        kind: Kind::ObjVal(LIMIT_FALLBACK),
+    },
+    Field {
+        name: "fingerprint",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "serverName",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "password",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "publicKey",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "shortId",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "mldsa65Verify",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "spiderX",
+        kind: Kind::Str,
+    },
 ];
 
 static XMUX: &[Field] = &[
-    Field { name: "maxConcurrency", kind: Kind::Range },
-    Field { name: "maxConnections", kind: Kind::Range },
-    Field { name: "cMaxReuseTimes", kind: Kind::Range },
-    Field { name: "hMaxRequestTimes", kind: Kind::Range },
-    Field { name: "hMaxReusableSecs", kind: Kind::Range },
-    Field { name: "hKeepAlivePeriod", kind: Kind::Int },
+    Field {
+        name: "maxConcurrency",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "maxConnections",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "cMaxReuseTimes",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "hMaxRequestTimes",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "hMaxReusableSecs",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "hKeepAlivePeriod",
+        kind: Kind::Int,
+    },
 ];
 
 pub static XHTTP: &[Field] = &[
-    Field { name: "host", kind: Kind::Str },
-    Field { name: "path", kind: Kind::Str },
-    Field { name: "mode", kind: Kind::Str },
-    Field { name: "headers", kind: Kind::Raw },
-    Field { name: "xPaddingBytes", kind: Kind::Range },
-    Field { name: "xPaddingObfsMode", kind: Kind::Bool },
-    Field { name: "xPaddingKey", kind: Kind::Str },
-    Field { name: "xPaddingHeader", kind: Kind::Str },
-    Field { name: "xPaddingPlacement", kind: Kind::Str },
-    Field { name: "xPaddingMethod", kind: Kind::Str },
-    Field { name: "uplinkHTTPMethod", kind: Kind::Str },
-    Field { name: "sessionIDPlacement", kind: Kind::Str },
-    Field { name: "sessionIDKey", kind: Kind::Str },
-    Field { name: "sessionIDTable", kind: Kind::Str },
-    Field { name: "sessionIDLength", kind: Kind::Range },
-    Field { name: "seqPlacement", kind: Kind::Str },
-    Field { name: "seqKey", kind: Kind::Str },
-    Field { name: "uplinkDataPlacement", kind: Kind::Str },
-    Field { name: "uplinkDataKey", kind: Kind::Str },
-    Field { name: "uplinkChunkSize", kind: Kind::Range },
-    Field { name: "noGRPCHeader", kind: Kind::Bool },
-    Field { name: "noSSEHeader", kind: Kind::Bool },
-    Field { name: "scMaxEachPostBytes", kind: Kind::Range },
-    Field { name: "scMinPostsIntervalMs", kind: Kind::Range },
-    Field { name: "scMaxBufferedPosts", kind: Kind::Int },
-    Field { name: "scStreamUpServerSecs", kind: Kind::Range },
-    Field { name: "serverMaxHeaderBytes", kind: Kind::Int },
-    Field { name: "xmux", kind: Kind::ObjVal(XMUX) },
-    Field { name: "downloadSettings", kind: Kind::Raw },
-    Field { name: "h2Params", kind: Kind::Raw },
-    Field { name: "extra", kind: Kind::Raw },
+    Field {
+        name: "host",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "path",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "mode",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "headers",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "xPaddingBytes",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "xPaddingObfsMode",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "xPaddingKey",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "xPaddingHeader",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "xPaddingPlacement",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "xPaddingMethod",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "uplinkHTTPMethod",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "sessionIDPlacement",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "sessionIDKey",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "sessionIDTable",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "sessionIDLength",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "seqPlacement",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "seqKey",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "uplinkDataPlacement",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "uplinkDataKey",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "uplinkChunkSize",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "noGRPCHeader",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "noSSEHeader",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "scMaxEachPostBytes",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "scMinPostsIntervalMs",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "scMaxBufferedPosts",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "scStreamUpServerSecs",
+        kind: Kind::Range,
+    },
+    Field {
+        name: "serverMaxHeaderBytes",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "xmux",
+        kind: Kind::ObjVal(XMUX),
+    },
+    Field {
+        name: "downloadSettings",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "h2Params",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "extra",
+        kind: Kind::Raw,
+    },
 ];
 
 pub static KCP: &[Field] = &[
-    Field { name: "mtu", kind: Kind::Raw },
-    Field { name: "tti", kind: Kind::Raw },
-    Field { name: "uplinkCapacity", kind: Kind::Raw },
-    Field { name: "downlinkCapacity", kind: Kind::Raw },
-    Field { name: "cwndMultiplier", kind: Kind::Raw },
-    Field { name: "maxSendingWindow", kind: Kind::Raw },
-    Field { name: "header", kind: Kind::Raw },
-    Field { name: "seed", kind: Kind::Str },
+    Field {
+        name: "mtu",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "tti",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "uplinkCapacity",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "downlinkCapacity",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "cwndMultiplier",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "maxSendingWindow",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "header",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "seed",
+        kind: Kind::Str,
+    },
 ];
 
 pub static GRPC: &[Field] = &[
-    Field { name: "authority", kind: Kind::Str },
-    Field { name: "serviceName", kind: Kind::Str },
-    Field { name: "multiMode", kind: Kind::Bool },
-    Field { name: "idle_timeout", kind: Kind::Int },
-    Field { name: "health_check_timeout", kind: Kind::Int },
-    Field { name: "permit_without_stream", kind: Kind::Bool },
-    Field { name: "initial_windows_size", kind: Kind::Int },
-    Field { name: "user_agent", kind: Kind::Str },
+    Field {
+        name: "authority",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "serviceName",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "multiMode",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "idle_timeout",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "health_check_timeout",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "permit_without_stream",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "initial_windows_size",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "user_agent",
+        kind: Kind::Str,
+    },
 ];
 
 pub static SOCKOPT: &[Field] = &[
-    Field { name: "mark", kind: Kind::Int },
-    Field { name: "tcpFastOpen", kind: Kind::Raw },
-    Field { name: "tproxy", kind: Kind::Str },
-    Field { name: "acceptProxyProtocol", kind: Kind::Bool },
-    Field { name: "domainStrategy", kind: Kind::StrPtr },
-    Field { name: "dialerProxy", kind: Kind::Str },
-    Field { name: "tcpKeepAliveInterval", kind: Kind::Int },
-    Field { name: "tcpKeepAliveIdle", kind: Kind::Int },
-    Field { name: "tcpCongestion", kind: Kind::Str },
-    Field { name: "tcpWindowClamp", kind: Kind::Int },
-    Field { name: "tcpMaxSeg", kind: Kind::Int },
-    Field { name: "penetrate", kind: Kind::Bool },
-    Field { name: "tcpUserTimeout", kind: Kind::Int },
-    Field { name: "v6only", kind: Kind::Bool },
-    Field { name: "interface", kind: Kind::Str },
-    Field { name: "tcpMptcp", kind: Kind::Bool },
-    Field { name: "customSockopt", kind: Kind::CustomSockoptList },
-    Field { name: "addressPortStrategy", kind: Kind::Str },
-    Field { name: "happyEyeballs", kind: Kind::Raw },
-    Field { name: "trustedXForwardedFor", kind: Kind::StrList },
+    Field {
+        name: "mark",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "tcpFastOpen",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "tproxy",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "acceptProxyProtocol",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "domainStrategy",
+        kind: Kind::StrPtr,
+    },
+    Field {
+        name: "dialerProxy",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "tcpKeepAliveInterval",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "tcpKeepAliveIdle",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "tcpCongestion",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "tcpWindowClamp",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "tcpMaxSeg",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "penetrate",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "tcpUserTimeout",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "v6only",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "interface",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "tcpMptcp",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "customSockopt",
+        kind: Kind::CustomSockoptList,
+    },
+    Field {
+        name: "addressPortStrategy",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "happyEyeballs",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "trustedXForwardedFor",
+        kind: Kind::StrList,
+    },
 ];
 
 pub static SNIFFING: &[Field] = &[
-    Field { name: "enabled", kind: Kind::Bool },
-    Field { name: "destOverride", kind: Kind::StrList },
-    Field { name: "domainsExcluded", kind: Kind::StrList },
-    Field { name: "ipsExcluded", kind: Kind::StrList },
-    Field { name: "metadataOnly", kind: Kind::Bool },
-    Field { name: "routeOnly", kind: Kind::Bool },
+    Field {
+        name: "enabled",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "destOverride",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "domainsExcluded",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "ipsExcluded",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "metadataOnly",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "routeOnly",
+        kind: Kind::Bool,
+    },
 ];
 
 pub static MUX: &[Field] = &[
-    Field { name: "enabled", kind: Kind::Bool },
-    Field { name: "concurrency", kind: Kind::Int },
-    Field { name: "xudpConcurrency", kind: Kind::Int },
-    Field { name: "xudpProxyUDP443", kind: Kind::Str },
+    Field {
+        name: "enabled",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "concurrency",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "xudpConcurrency",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "xudpProxyUDP443",
+        kind: Kind::Str,
+    },
 ];
 
 pub static POLICY_LEVEL: &[Field] = &[
-    Field { name: "handshake", kind: Kind::Raw },
-    Field { name: "connIdle", kind: Kind::Raw },
-    Field { name: "uplinkOnly", kind: Kind::Raw },
-    Field { name: "downlinkOnly", kind: Kind::Raw },
-    Field { name: "statsUserUplink", kind: Kind::Bool },
-    Field { name: "statsUserDownlink", kind: Kind::Bool },
-    Field { name: "statsUserOnline", kind: Kind::Bool },
-    Field { name: "bufferSize", kind: Kind::Raw },
+    Field {
+        name: "handshake",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "connIdle",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "uplinkOnly",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "downlinkOnly",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "statsUserUplink",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "statsUserDownlink",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "statsUserOnline",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "bufferSize",
+        kind: Kind::Raw,
+    },
 ];
 
 static DNS_SERVER: &[Field] = &[
-    Field { name: "id", kind: Kind::Str },
-    Field { name: "address", kind: Kind::Addr },
-    Field { name: "clientIp", kind: Kind::Addr },
-    Field { name: "port", kind: Kind::Int },
-    Field { name: "skipFallback", kind: Kind::Bool },
-    Field { name: "domains", kind: Kind::StrList },
-    Field { name: "expectedIPs", kind: Kind::StrList },
-    Field { name: "expectIPs", kind: Kind::StrList },
-    Field { name: "queryStrategy", kind: Kind::Str },
-    Field { name: "tag", kind: Kind::Str },
-    Field { name: "timeoutMs", kind: Kind::Int },
-    Field { name: "disableCache", kind: Kind::Raw },
-    Field { name: "serveStale", kind: Kind::Raw },
-    Field { name: "serveExpiredTTL", kind: Kind::Raw },
-    Field { name: "finalQuery", kind: Kind::Bool },
-    Field { name: "unexpectedIPs", kind: Kind::StrList },
+    Field {
+        name: "id",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "address",
+        kind: Kind::Addr,
+    },
+    Field {
+        name: "clientIp",
+        kind: Kind::Addr,
+    },
+    Field {
+        name: "port",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "skipFallback",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "domains",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "expectedIPs",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "expectIPs",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "queryStrategy",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "tag",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "timeoutMs",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "disableCache",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "serveStale",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "serveExpiredTTL",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "finalQuery",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "unexpectedIPs",
+        kind: Kind::StrList,
+    },
 ];
 
 pub static DNS: &[Field] = &[
-    Field { name: "servers", kind: Kind::ObjList(DNS_SERVER) },
-    Field { name: "script", kind: Kind::Str },
-    Field { name: "hosts", kind: Kind::Raw },
-    Field { name: "clientIp", kind: Kind::Addr },
-    Field { name: "tag", kind: Kind::Str },
-    Field { name: "queryStrategy", kind: Kind::Str },
-    Field { name: "disableCache", kind: Kind::Bool },
-    Field { name: "serveStale", kind: Kind::Bool },
-    Field { name: "serveExpiredTTL", kind: Kind::Int },
-    Field { name: "disableFallback", kind: Kind::Bool },
-    Field { name: "disableFallbackIfMatch", kind: Kind::Bool },
-    Field { name: "enableParallelQuery", kind: Kind::Bool },
-    Field { name: "useSystemHosts", kind: Kind::Bool },
+    Field {
+        name: "servers",
+        kind: Kind::ObjList(DNS_SERVER),
+    },
+    Field {
+        name: "script",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "hosts",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "clientIp",
+        kind: Kind::Addr,
+    },
+    Field {
+        name: "tag",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "queryStrategy",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "disableCache",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "serveStale",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "serveExpiredTTL",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "disableFallback",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "disableFallbackIfMatch",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "enableParallelQuery",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "useSystemHosts",
+        kind: Kind::Bool,
+    },
 ];
 
 static TLS_CERT: &[Field] = &[
-    Field { name: "certificateFile", kind: Kind::Str },
-    Field { name: "certificate", kind: Kind::StrList },
-    Field { name: "keyFile", kind: Kind::Str },
-    Field { name: "key", kind: Kind::StrList },
-    Field { name: "usage", kind: Kind::Str },
-    Field { name: "ocspStapling", kind: Kind::Int },
-    Field { name: "oneTimeLoading", kind: Kind::Bool },
-    Field { name: "buildChain", kind: Kind::Bool },
+    Field {
+        name: "certificateFile",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "certificate",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "keyFile",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "key",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "usage",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "ocspStapling",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "oneTimeLoading",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "buildChain",
+        kind: Kind::Bool,
+    },
 ];
 
 pub static TLS: &[Field] = &[
-    Field { name: "allowInsecure", kind: Kind::Bool },
-    Field { name: "certificates", kind: Kind::ObjList(TLS_CERT) },
-    Field { name: "serverName", kind: Kind::Str },
-    Field { name: "alpn", kind: Kind::StrList },
-    Field { name: "enableSessionResumption", kind: Kind::Bool },
-    Field { name: "disableSystemRoot", kind: Kind::Bool },
-    Field { name: "minVersion", kind: Kind::Str },
-    Field { name: "maxVersion", kind: Kind::Str },
-    Field { name: "cipherSuites", kind: Kind::Str },
-    Field { name: "fingerprint", kind: Kind::Str },
-    Field { name: "rejectUnknownSni", kind: Kind::Bool },
-    Field { name: "curvePreferences", kind: Kind::StrList },
-    Field { name: "masterKeyLog", kind: Kind::Str },
-    Field { name: "pinnedPeerCertSha256", kind: Kind::Str },
-    Field { name: "verifyPeerCertByName", kind: Kind::Str },
-    Field { name: "echServerKeys", kind: Kind::Str },
-    Field { name: "echConfigList", kind: Kind::Str },
-    Field { name: "echSockopt", kind: Kind::ObjRef(SOCKOPT) },
-    Field { name: "useSystemCA", kind: Kind::Bool },
+    Field {
+        name: "allowInsecure",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "certificates",
+        kind: Kind::ObjList(TLS_CERT),
+    },
+    Field {
+        name: "serverName",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "alpn",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "enableSessionResumption",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "disableSystemRoot",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "minVersion",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "maxVersion",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "cipherSuites",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "fingerprint",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "rejectUnknownSni",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "curvePreferences",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "masterKeyLog",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "pinnedPeerCertSha256",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "verifyPeerCertByName",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "echServerKeys",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "echConfigList",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "echSockopt",
+        kind: Kind::ObjRef(SOCKOPT),
+    },
+    Field {
+        name: "useSystemCA",
+        kind: Kind::Bool,
+    },
 ];
 
 pub static WS: &[Field] = &[
-    Field { name: "host", kind: Kind::Str },
-    Field { name: "path", kind: Kind::Str },
-    Field { name: "headers", kind: Kind::Raw },
-    Field { name: "acceptProxyProtocol", kind: Kind::Bool },
-    Field { name: "heartbeatPeriod", kind: Kind::Int },
+    Field {
+        name: "host",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "path",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "headers",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "acceptProxyProtocol",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "heartbeatPeriod",
+        kind: Kind::Int,
+    },
 ];
 
 pub static HTTPUPGRADE: &[Field] = &[
-    Field { name: "host", kind: Kind::Str },
-    Field { name: "path", kind: Kind::Str },
-    Field { name: "headers", kind: Kind::Raw },
-    Field { name: "acceptProxyProtocol", kind: Kind::Bool },
+    Field {
+        name: "host",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "path",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "headers",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "acceptProxyProtocol",
+        kind: Kind::Bool,
+    },
 ];
 
-
 pub static TCP: &[Field] = &[
-    Field { name: "header", kind: Kind::Raw },
-    Field { name: "acceptProxyProtocol", kind: Kind::Bool },
+    Field {
+        name: "header",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "acceptProxyProtocol",
+        kind: Kind::Bool,
+    },
 ];
 
 pub static WARP: &[Field] = &[
-    Field { name: "privateKey", kind: Kind::Str },
-    Field { name: "publicKey", kind: Kind::Str },
-    Field { name: "address", kind: Kind::StrList },
+    Field {
+        name: "privateKey",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "publicKey",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "address",
+        kind: Kind::StrList,
+    },
 ];
 
 pub static MASQUE: &[Field] = &[
-    Field { name: "host", kind: Kind::Str },
-    Field { name: "path", kind: Kind::Str },
-    Field { name: "user", kind: Kind::Str },
-    Field { name: "pass", kind: Kind::Str },
-    Field { name: "headers", kind: Kind::Raw },
-    Field { name: "warp", kind: Kind::ObjRef(WARP) },
-    Field { name: "xmux", kind: Kind::ObjVal(XMUX) },
+    Field {
+        name: "host",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "path",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "user",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "pass",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "headers",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "warp",
+        kind: Kind::ObjRef(WARP),
+    },
+    Field {
+        name: "xmux",
+        kind: Kind::ObjVal(XMUX),
+    },
 ];
 
 static XDRIVE_S3: &[Field] = &[
-    Field { name: "endpoint", kind: Kind::Str },
-    Field { name: "region", kind: Kind::Str },
-    Field { name: "bucket", kind: Kind::Str },
-    Field { name: "pathStyle", kind: Kind::Raw },
+    Field {
+        name: "endpoint",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "region",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "bucket",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "pathStyle",
+        kind: Kind::Raw,
+    },
 ];
 
 pub static XDRIVE: &[Field] = &[
-    Field { name: "remoteFolder", kind: Kind::Str },
-    Field { name: "service", kind: Kind::Str },
-    Field { name: "secrets", kind: Kind::StrList },
-    Field { name: "segmentBytes", kind: Kind::Int },
-    Field { name: "flushIntervalMs", kind: Kind::Int },
-    Field { name: "pollIntervalMs", kind: Kind::Int },
-    Field { name: "maxPollIntervalMs", kind: Kind::Int },
-    Field { name: "sessionTtlSeconds", kind: Kind::Int },
-    Field { name: "concurrency", kind: Kind::Int },
-    Field { name: "eagerWindowMs", kind: Kind::Int },
-    Field { name: "holeTimeoutMs", kind: Kind::Int },
-    Field { name: "template", kind: Kind::Raw },
-    Field { name: "s3", kind: Kind::ObjRef(XDRIVE_S3) },
-    Field { name: "xmux", kind: Kind::ObjVal(XMUX) },
+    Field {
+        name: "remoteFolder",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "service",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "secrets",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "segmentBytes",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "flushIntervalMs",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "pollIntervalMs",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "maxPollIntervalMs",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "sessionTtlSeconds",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "concurrency",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "eagerWindowMs",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "holeTimeoutMs",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "template",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "s3",
+        kind: Kind::ObjRef(XDRIVE_S3),
+    },
+    Field {
+        name: "xmux",
+        kind: Kind::ObjVal(XMUX),
+    },
 ];
 
 pub static QUIC_PARAMS: &[Field] = &[
-    Field { name: "congestion", kind: Kind::Str },
-    Field { name: "debug", kind: Kind::Bool },
-    Field { name: "bbrProfile", kind: Kind::Str },
-    Field { name: "brutalUp", kind: Kind::Str },
-    Field { name: "brutalDown", kind: Kind::Str },
-    Field { name: "brutalDisableLossCompensation", kind: Kind::Bool },
-    Field { name: "initStreamReceiveWindow", kind: Kind::Int },
-    Field { name: "maxStreamReceiveWindow", kind: Kind::Int },
-    Field { name: "initConnectionReceiveWindow", kind: Kind::Int },
-    Field { name: "maxConnectionReceiveWindow", kind: Kind::Int },
-    Field { name: "maxIdleTimeout", kind: Kind::Int },
-    Field { name: "keepAlivePeriod", kind: Kind::Int },
-    Field { name: "disablePathMTUDiscovery", kind: Kind::Bool },
-    Field { name: "disableChromeParrot", kind: Kind::Bool },
-    Field { name: "disableGSO", kind: Kind::Bool },
-    Field { name: "maxIncomingStreams", kind: Kind::Int },
-    Field { name: "disableStatelessReset", kind: Kind::Bool },
+    Field {
+        name: "congestion",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "debug",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "bbrProfile",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "brutalUp",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "brutalDown",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "brutalDisableLossCompensation",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "initStreamReceiveWindow",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "maxStreamReceiveWindow",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "initConnectionReceiveWindow",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "maxConnectionReceiveWindow",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "maxIdleTimeout",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "keepAlivePeriod",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "disablePathMTUDiscovery",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "disableChromeParrot",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "disableGSO",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "maxIncomingStreams",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "disableStatelessReset",
+        kind: Kind::Bool,
+    },
 ];
 
 pub static FINALMASK: &[Field] = &[
-    Field { name: "tcp", kind: Kind::Raw },
-    Field { name: "udp", kind: Kind::Raw },
-    Field { name: "quicParams", kind: Kind::ObjRef(QUIC_PARAMS) },
+    Field {
+        name: "tcp",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "udp",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "quicParams",
+        kind: Kind::ObjRef(QUIC_PARAMS),
+    },
 ];
 
 static STRATEGY: &[Field] = &[
-    Field { name: "type", kind: Kind::Str },
-    Field { name: "settings", kind: Kind::Raw },
+    Field {
+        name: "type",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "settings",
+        kind: Kind::Raw,
+    },
 ];
 
 static BALANCER: &[Field] = &[
-    Field { name: "tag", kind: Kind::Str },
-    Field { name: "selector", kind: Kind::StrListFlex },
-    Field { name: "strategy", kind: Kind::ObjVal(STRATEGY) },
-    Field { name: "fallbackTag", kind: Kind::Str },
+    Field {
+        name: "tag",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "selector",
+        kind: Kind::StrListFlex,
+    },
+    Field {
+        name: "strategy",
+        kind: Kind::ObjVal(STRATEGY),
+    },
+    Field {
+        name: "fallbackTag",
+        kind: Kind::Str,
+    },
 ];
 
 pub static ROUTING: &[Field] = &[
-    Field { name: "rules", kind: Kind::Raw },
-    Field { name: "domainStrategy", kind: Kind::StrPtr },
-    Field { name: "balancers", kind: Kind::ObjList(BALANCER) },
-    Field { name: "script", kind: Kind::Str },
+    Field {
+        name: "rules",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "domainStrategy",
+        kind: Kind::StrPtr,
+    },
+    Field {
+        name: "balancers",
+        kind: Kind::ObjList(BALANCER),
+    },
+    Field {
+        name: "script",
+        kind: Kind::Str,
+    },
 ];
 
 pub static OBSERVATORY: &[Field] = &[
-    Field { name: "subjectSelector", kind: Kind::StrList },
-    Field { name: "probeURL", kind: Kind::Str },
-    Field { name: "probeInterval", kind: Kind::Duration },
-    Field { name: "enableConcurrency", kind: Kind::Bool },
+    Field {
+        name: "subjectSelector",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "probeURL",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "probeInterval",
+        kind: Kind::Duration,
+    },
+    Field {
+        name: "enableConcurrency",
+        kind: Kind::Bool,
+    },
 ];
 
 static HEALTH_CHECK: &[Field] = &[
-    Field { name: "destination", kind: Kind::Str },
-    Field { name: "connectivity", kind: Kind::Str },
-    Field { name: "interval", kind: Kind::Duration },
-    Field { name: "sampling", kind: Kind::Int },
-    Field { name: "timeout", kind: Kind::Duration },
-    Field { name: "httpMethod", kind: Kind::Str },
+    Field {
+        name: "destination",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "connectivity",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "interval",
+        kind: Kind::Duration,
+    },
+    Field {
+        name: "sampling",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "timeout",
+        kind: Kind::Duration,
+    },
+    Field {
+        name: "httpMethod",
+        kind: Kind::Str,
+    },
 ];
 
 pub static BURST_OBSERVATORY: &[Field] = &[
-    Field { name: "subjectSelector", kind: Kind::StrList },
-    Field { name: "pingConfig", kind: Kind::ObjRef(HEALTH_CHECK) },
+    Field {
+        name: "subjectSelector",
+        kind: Kind::StrList,
+    },
+    Field {
+        name: "pingConfig",
+        kind: Kind::ObjRef(HEALTH_CHECK),
+    },
 ];
 
 pub static METRICS: &[Field] = &[
-    Field { name: "tag", kind: Kind::Str },
-    Field { name: "listen", kind: Kind::Str },
+    Field {
+        name: "tag",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "listen",
+        kind: Kind::Str,
+    },
 ];
 
 pub static SYSTEM_POLICY: &[Field] = &[
-    Field { name: "statsInboundUplink", kind: Kind::Bool },
-    Field { name: "statsInboundDownlink", kind: Kind::Bool },
-    Field { name: "statsOutboundUplink", kind: Kind::Bool },
-    Field { name: "statsOutboundDownlink", kind: Kind::Bool },
+    Field {
+        name: "statsInboundUplink",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "statsInboundDownlink",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "statsOutboundUplink",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "statsOutboundDownlink",
+        kind: Kind::Bool,
+    },
 ];
 
 static GEODATA_ASSET: &[Field] = &[
-    Field { name: "url", kind: Kind::Str },
-    Field { name: "file", kind: Kind::Str },
+    Field {
+        name: "url",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "file",
+        kind: Kind::Str,
+    },
 ];
 
 pub static GEODATA: &[Field] = &[
-    Field { name: "cron", kind: Kind::StrPtr },
-    Field { name: "outbound", kind: Kind::Str },
-    Field { name: "assets", kind: Kind::ObjList(GEODATA_ASSET) },
+    Field {
+        name: "cron",
+        kind: Kind::StrPtr,
+    },
+    Field {
+        name: "outbound",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "assets",
+        kind: Kind::ObjList(GEODATA_ASSET),
+    },
 ];
 
 pub static API: &[Field] = &[
-    Field { name: "tag", kind: Kind::Str },
-    Field { name: "listen", kind: Kind::Str },
-    Field { name: "services", kind: Kind::StrList },
+    Field {
+        name: "tag",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "listen",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "services",
+        kind: Kind::StrList,
+    },
 ];
 
 static REVERSE_ITEM: &[Field] = &[
-    Field { name: "tag", kind: Kind::Str },
-    Field { name: "domain", kind: Kind::Str },
+    Field {
+        name: "tag",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "domain",
+        kind: Kind::Str,
+    },
 ];
 
 pub static REVERSE: &[Field] = &[
-    Field { name: "bridges", kind: Kind::ObjValList(REVERSE_ITEM) },
-    Field { name: "portals", kind: Kind::ObjValList(REVERSE_ITEM) },
+    Field {
+        name: "bridges",
+        kind: Kind::ObjValList(REVERSE_ITEM),
+    },
+    Field {
+        name: "portals",
+        kind: Kind::ObjValList(REVERSE_ITEM),
+    },
 ];
 
 pub static VERSION: &[Field] = &[
-    Field { name: "min", kind: Kind::Str },
-    Field { name: "max", kind: Kind::Str },
+    Field {
+        name: "min",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "max",
+        kind: Kind::Str,
+    },
 ];
 
 pub static INBOUND: &[Field] = &[
-    Field { name: "protocol", kind: Kind::Str },
-    Field { name: "port", kind: Kind::Port },
-    Field { name: "listen", kind: Kind::Addr },
-    Field { name: "settings", kind: Kind::Raw },
-    Field { name: "tag", kind: Kind::Str },
-    Field { name: "streamSettings", kind: Kind::ObjRef(STREAM_SETTINGS) },
-    Field { name: "sniffing", kind: Kind::ObjRef(SNIFFING) },
+    Field {
+        name: "protocol",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "port",
+        kind: Kind::Port,
+    },
+    Field {
+        name: "listen",
+        kind: Kind::Addr,
+    },
+    Field {
+        name: "settings",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "tag",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "streamSettings",
+        kind: Kind::ObjRef(STREAM_SETTINGS),
+    },
+    Field {
+        name: "sniffing",
+        kind: Kind::ObjRef(SNIFFING),
+    },
 ];
 
 pub static OUTBOUND: &[Field] = &[
-    Field { name: "protocol", kind: Kind::Str },
-    Field { name: "sendThrough", kind: Kind::StrPtr },
-    Field { name: "tag", kind: Kind::Str },
-    Field { name: "settings", kind: Kind::Raw },
-    Field { name: "streamSettings", kind: Kind::ObjRef(STREAM_SETTINGS) },
-    Field { name: "proxySettings", kind: Kind::Raw },
-    Field { name: "mux", kind: Kind::ObjRef(MUX) },
-    Field { name: "targetStrategy", kind: Kind::Str },
+    Field {
+        name: "protocol",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "sendThrough",
+        kind: Kind::StrPtr,
+    },
+    Field {
+        name: "tag",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "settings",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "streamSettings",
+        kind: Kind::ObjRef(STREAM_SETTINGS),
+    },
+    Field {
+        name: "proxySettings",
+        kind: Kind::Raw,
+    },
+    Field {
+        name: "mux",
+        kind: Kind::ObjRef(MUX),
+    },
+    Field {
+        name: "targetStrategy",
+        kind: Kind::Str,
+    },
 ];
 
 /// 官方 `infra/conf.Masquerade`（值 struct，dump 总是输出，零值也补）。
 static MASQUERADE: &[Field] = &[
-    Field { name: "type", kind: Kind::Str },
-    Field { name: "dir", kind: Kind::Str },
-    Field { name: "url", kind: Kind::Str },
-    Field { name: "rewriteHost", kind: Kind::Bool },
-    Field { name: "xForwarded", kind: Kind::Bool },
-    Field { name: "insecure", kind: Kind::Bool },
-    Field { name: "content", kind: Kind::Str },
-    Field { name: "headers", kind: Kind::StrMap },
-    Field { name: "statusCode", kind: Kind::Int },
+    Field {
+        name: "type",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "dir",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "url",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "rewriteHost",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "xForwarded",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "insecure",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "content",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "headers",
+        kind: Kind::StrMap,
+    },
+    Field {
+        name: "statusCode",
+        kind: Kind::Int,
+    },
 ];
 
 /// 官方 `infra/conf.HysteriaConfig`（`streamSettings.hysteriaSettings`，批次 317）。
 static HYSTERIA: &[Field] = &[
-    Field { name: "version", kind: Kind::Int },
-    Field { name: "auth", kind: Kind::Str },
-    Field { name: "udpIdleTimeout", kind: Kind::Int },
-    Field { name: "masquerade", kind: Kind::ObjVal(MASQUERADE) },
+    Field {
+        name: "version",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "auth",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "udpIdleTimeout",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "masquerade",
+        kind: Kind::ObjVal(MASQUERADE),
+    },
 ];
 
 pub static STREAM_SETTINGS: &[Field] = &[
-    Field { name: "address", kind: Kind::Addr },
-    Field { name: "port", kind: Kind::Int },
-    Field { name: "method", kind: Kind::StrPtr },
-    Field { name: "network", kind: Kind::StrPtr },
-    Field { name: "security", kind: Kind::Str },
-    Field { name: "finalmask", kind: Kind::ObjRef(FINALMASK) },
-    Field { name: "tlsSettings", kind: Kind::ObjRef(TLS) },
-    Field { name: "realitySettings", kind: Kind::ObjRef(REALITY) },
-    Field { name: "rawSettings", kind: Kind::ObjRef(TCP) },
-    Field { name: "tcpSettings", kind: Kind::ObjRef(TCP) },
-    Field { name: "xhttpSettings", kind: Kind::ObjRef(XHTTP) },
-    Field { name: "splithttpSettings", kind: Kind::ObjRef(XHTTP) },
-    Field { name: "kcpSettings", kind: Kind::ObjRef(KCP) },
-    Field { name: "grpcSettings", kind: Kind::ObjRef(GRPC) },
-    Field { name: "wsSettings", kind: Kind::ObjRef(WS) },
-    Field { name: "httpupgradeSettings", kind: Kind::ObjRef(HTTPUPGRADE) },
-    Field { name: "hysteriaSettings", kind: Kind::ObjRef(HYSTERIA) },
-    Field { name: "masqueSettings", kind: Kind::ObjRef(MASQUE) },
-    Field { name: "xdriveSettings", kind: Kind::ObjRef(XDRIVE) },
-    Field { name: "sockopt", kind: Kind::ObjRef(SOCKOPT) },
+    Field {
+        name: "address",
+        kind: Kind::Addr,
+    },
+    Field {
+        name: "port",
+        kind: Kind::Int,
+    },
+    Field {
+        name: "method",
+        kind: Kind::StrPtr,
+    },
+    Field {
+        name: "network",
+        kind: Kind::StrPtr,
+    },
+    Field {
+        name: "security",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "finalmask",
+        kind: Kind::ObjRef(FINALMASK),
+    },
+    Field {
+        name: "tlsSettings",
+        kind: Kind::ObjRef(TLS),
+    },
+    Field {
+        name: "realitySettings",
+        kind: Kind::ObjRef(REALITY),
+    },
+    Field {
+        name: "rawSettings",
+        kind: Kind::ObjRef(TCP),
+    },
+    Field {
+        name: "tcpSettings",
+        kind: Kind::ObjRef(TCP),
+    },
+    Field {
+        name: "xhttpSettings",
+        kind: Kind::ObjRef(XHTTP),
+    },
+    Field {
+        name: "splithttpSettings",
+        kind: Kind::ObjRef(XHTTP),
+    },
+    Field {
+        name: "kcpSettings",
+        kind: Kind::ObjRef(KCP),
+    },
+    Field {
+        name: "grpcSettings",
+        kind: Kind::ObjRef(GRPC),
+    },
+    Field {
+        name: "wsSettings",
+        kind: Kind::ObjRef(WS),
+    },
+    Field {
+        name: "httpupgradeSettings",
+        kind: Kind::ObjRef(HTTPUPGRADE),
+    },
+    Field {
+        name: "hysteriaSettings",
+        kind: Kind::ObjRef(HYSTERIA),
+    },
+    Field {
+        name: "masqueSettings",
+        kind: Kind::ObjRef(MASQUE),
+    },
+    Field {
+        name: "xdriveSettings",
+        kind: Kind::ObjRef(XDRIVE),
+    },
+    Field {
+        name: "sockopt",
+        kind: Kind::ObjRef(SOCKOPT),
+    },
 ];
 
 /// 对 dump 出的合并配置做 schema 规范化（就地改 `value` 的副本并返回）。
 pub static TOP_SECTIONS: &[&str] = &[
-    "transport", "env", "log", "routing", "dns", "inbounds", "outbounds", "policy", "api",
-    "metrics", "stats", "reverse", "fakeDns", "observatory", "burstObservatory", "version",
+    "transport",
+    "env",
+    "log",
+    "routing",
+    "dns",
+    "inbounds",
+    "outbounds",
+    "policy",
+    "api",
+    "metrics",
+    "stats",
+    "reverse",
+    "fakeDns",
+    "observatory",
+    "burstObservatory",
+    "version",
     "geodata",
 ];
 
 static LOG: &[Field] = &[
-    Field { name: "access", kind: Kind::Str },
-    Field { name: "error", kind: Kind::Str },
-    Field { name: "logLevel", kind: Kind::Str },
-    Field { name: "dnsLog", kind: Kind::Bool },
-    Field { name: "maskAddress", kind: Kind::Str },
+    Field {
+        name: "access",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "error",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "logLevel",
+        kind: Kind::Str,
+    },
+    Field {
+        name: "dnsLog",
+        kind: Kind::Bool,
+    },
+    Field {
+        name: "maskAddress",
+        kind: Kind::Str,
+    },
 ];
 
 pub fn normalize(v: &Value) -> Value {
@@ -854,7 +1855,12 @@ pub fn normalize(v: &Value) -> Value {
         let new_val = match k.as_str() {
             "inbounds" | "outbounds" => {
                 if let Value::Array(items) = val {
-                    Value::Array(items.iter().map(|i| normalize_host(i, k == "outbounds")).collect())
+                    Value::Array(
+                        items
+                            .iter()
+                            .map(|i| normalize_host(i, k == "outbounds"))
+                            .collect(),
+                    )
                 } else {
                     val.clone()
                 }
@@ -983,7 +1989,10 @@ mod tests {
 
     #[test]
     fn dns_servers_accept_string_and_object_forms() {
-        let out = apply_schema(&json!({"servers": ["8.8.8.8", {"address": "127.0.0.1", "port": 5353}]}), DNS);
+        let out = apply_schema(
+            &json!({"servers": ["8.8.8.8", {"address": "127.0.0.1", "port": 5353}]}),
+            DNS,
+        );
         assert_eq!(out["servers"][0]["address"], "8.8.8.8");
         assert_eq!(out["servers"][0]["port"], 0);
         assert_eq!(out["servers"][0]["finalQuery"], false);
@@ -996,7 +2005,10 @@ mod tests {
 
     #[test]
     fn sniffing_and_policy_fill_defaults() {
-        let s = apply_schema(&json!({"enabled": true, "destOverride": ["http", "tls"]}), SNIFFING);
+        let s = apply_schema(
+            &json!({"enabled": true, "destOverride": ["http", "tls"]}),
+            SNIFFING,
+        );
         assert_eq!(s["metadataOnly"], false);
         assert_eq!(s["routeOnly"], false);
         // nil 的 StringList 不输出
@@ -1086,7 +2098,10 @@ mod tests {
 
     #[test]
     fn geodata_api_reverse_version_schemas() {
-        let g = apply_schema(&json!({"cron": "", "outbound": "", "assets": [{"url": "https://a"}]}), GEODATA);
+        let g = apply_schema(
+            &json!({"cron": "", "outbound": "", "assets": [{"url": "https://a"}]}),
+            GEODATA,
+        );
         assert_eq!(g["cron"], "");
         assert!(g.get("outbound").is_none());
         assert_eq!(g["assets"][0]["file"], Value::Null);
@@ -1096,7 +2111,10 @@ mod tests {
         assert_eq!(a["listen"], Value::Null);
         assert!(a.get("listen").is_none());
 
-        let r = apply_schema(&json!({"bridges": [{"tag": "b1", "domain": "a.com"}], "portals": []}), REVERSE);
+        let r = apply_schema(
+            &json!({"bridges": [{"tag": "b1", "domain": "a.com"}], "portals": []}),
+            REVERSE,
+        );
         assert_eq!(r["bridges"][0]["domain"], "a.com");
         assert_eq!(r["portals"], json!([]));
 
@@ -1137,7 +2155,11 @@ mod tests {
         assert_eq!(full["auth"], "k");
         assert_eq!(full["masquerade"]["content"], "c");
         assert_eq!(full["masquerade"]["rewriteHost"], true);
-        let keys: Vec<&String> = full["masquerade"]["headers"].as_object().unwrap().keys().collect();
+        let keys: Vec<&String> = full["masquerade"]["headers"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
         assert_eq!(keys, vec!["a", "b"], "map[string]string 键应字母序");
     }
 }

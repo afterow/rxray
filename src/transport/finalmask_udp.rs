@@ -4,13 +4,12 @@
 //! gecko（`packetSize` > 0，分片 + 重组）见批次33；`sudoku` 的 UDP 外观变换见批次34。
 
 use std::{
-    fmt,
-    io,
+    fmt, io,
     net::SocketAddr,
-    time::Duration,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use blake2::{
@@ -81,7 +80,6 @@ impl Salamander {
         }
         body.len()
     }
-
 }
 /// 官方 `Salamander.Build`：`packetSize.to > 0` 走 gecko，其余只带 password。
 #[derive(Debug, Clone)]
@@ -117,7 +115,6 @@ impl SalamanderMask {
             gecko: None,
         })
     }
-
 }
 /// 官方 `Int32Range.UnmarshalJSON` + `ensureOrder`：字符串 `"1-2"`/`"1"`/`""` 或整数，
 /// 其余（对象、数组、小数、超 i32）一律 `Invalid integer range`。
@@ -156,7 +153,8 @@ pub(crate) fn parse_range_string(s: &str) -> Option<(i64, i64)> {
             Some((format!("{}-{}", parts[0], parts[1]), parts[2].to_string()))
         }
     } else {
-        s.split_once('-').map(|(a, b)| (a.to_string(), b.to_string()))
+        s.split_once('-')
+            .map(|(a, b)| (a.to_string(), b.to_string()))
     };
     let (a, b) = pair?;
     Some((a.parse().ok()?, b.parse().ok()?))
@@ -217,13 +215,11 @@ impl PlainUdpSocket {
             state,
         }))
     }
-
 }
 impl fmt::Debug for PlainUdpSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PlainUdpSocket").finish()
     }
-
 }
 impl AsyncUdpSocket for PlainUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
@@ -232,7 +228,8 @@ impl AsyncUdpSocket for PlainUdpSocket {
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         self.io.try_io(tokio::io::Interest::WRITABLE, || {
-            self.state.send(quinn::udp::UdpSockRef::from(&self.io), transmit)
+            self.state
+                .send(quinn::udp::UdpSockRef::from(&self.io), transmit)
         })
     }
 
@@ -249,7 +246,8 @@ impl AsyncUdpSocket for PlainUdpSocket {
                 Poll::Pending => return Poll::Pending,
             }
             match self.io.try_io(tokio::io::Interest::READABLE, || {
-                self.state.recv(quinn::udp::UdpSockRef::from(&self.io), bufs, meta)
+                self.state
+                    .recv(quinn::udp::UdpSockRef::from(&self.io), bufs, meta)
             }) {
                 Ok(n) => return Poll::Ready(Ok(n)),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -261,7 +259,6 @@ impl AsyncUdpSocket for PlainUdpSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.io.local_addr()
     }
-
 }
 struct PlainPoller {
     sock: Arc<PlainUdpSocket>,
@@ -271,13 +268,11 @@ impl fmt::Debug for PlainPoller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PlainPoller").finish()
     }
-
 }
 impl UdpPoller for PlainPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.sock.io.poll_send_ready(cx)
     }
-
 }
 /// UDP 侧的 `finalmask` 层：包级混淆/编解码，按配置链**正序**（链前 = 内层）逐层包裹。
 #[derive(Clone, Debug)]
@@ -350,7 +345,10 @@ pub fn layers_from_chain(chain: &[crate::config::MaskEntry]) -> Result<Vec<UdpLa
 /// 链里出现 realm 且它不在最内层（`layers` 末项）时返回 true。
 pub fn realm_not_innermost(layers: &[UdpLayer]) -> bool {
     let has_realm = layers.iter().any(|l| matches!(l, UdpLayer::Realm(_)));
-    let innermost_is_realm = layers.last().map(|l| matches!(l, UdpLayer::Realm(_))).unwrap_or(false);
+    let innermost_is_realm = layers
+        .last()
+        .map(|l| matches!(l, UdpLayer::Realm(_)))
+        .unwrap_or(false);
     has_realm && !innermost_is_realm
 }
 
@@ -406,7 +404,9 @@ pub async fn wrap_layers(
             }
             UdpLayer::Noise(cfg) => crate::noise_mask::NoiseSocket::new(sock, cfg.clone()),
             UdpLayer::HeaderCustom(cfg) => match cfg.mode {
-                crate::hdr_custom_conf::UdpMode::Prefix => HeaderCustomSocket::new(sock, cfg.clone(), is_client)?,
+                crate::hdr_custom_conf::UdpMode::Prefix => {
+                    HeaderCustomSocket::new(sock, cfg.clone(), is_client)?
+                }
                 crate::hdr_custom_conf::UdpMode::Standalone => {
                     StandaloneSocket::new(sock, cfg.clone(), is_client)?
                 }
@@ -427,7 +427,6 @@ impl fmt::Debug for SalamanderSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SalamanderSocket").finish()
     }
-
 }
 impl SalamanderSocket {
     pub fn new(inner: Arc<dyn AsyncUdpSocket>, mask: &SalamanderMask) -> io::Result<Arc<Self>> {
@@ -455,7 +454,6 @@ impl SalamanderSocket {
         };
         self.inner.try_send(&inner)
     }
-
 }
 impl AsyncUdpSocket for SalamanderSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
@@ -563,7 +561,6 @@ impl AsyncUdpSocket for SalamanderSocket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
-
 }
 const GECKO_FLAG_FRAGMENT: u8 = 0x80;
 const GECKO_HEADER: usize = 5;
@@ -606,8 +603,16 @@ struct GeckoState {
 impl GeckoState {
     /// 官方 `NewGeckoConnClient` 的运行期校验：0 → 默认值，再判 `min>0 && min<=max && max<=2048`。
     fn new(from: u16, to: u16) -> io::Result<Self> {
-        let min_pkt = if from == 0 { GECKO_DEFAULT_MIN_PKT } else { from as usize };
-        let max_pkt = if to == 0 { GECKO_DEFAULT_MAX_PKT } else { to as usize };
+        let min_pkt = if from == 0 {
+            GECKO_DEFAULT_MIN_PKT
+        } else {
+            from as usize
+        };
+        let max_pkt = if to == 0 {
+            GECKO_DEFAULT_MAX_PKT
+        } else {
+            to as usize
+        };
         if min_pkt == 0 || min_pkt > max_pkt || max_pkt > GECKO_BUFFER_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -644,12 +649,7 @@ impl GeckoState {
         lo - base + rand_intn(self.max_pkt - lo + 1)
     }
 
-    fn accept_chunk(
-        &self,
-        addr: SocketAddr,
-        h: FrameHeader,
-        payload: &[u8],
-    ) -> Option<Vec<u8>> {
+    fn accept_chunk(&self, addr: SocketAddr, h: FrameHeader, payload: &[u8]) -> Option<Vec<u8>> {
         let mut inner = self.inner.lock().unwrap();
         Self::gc_locked(&mut inner);
         let key = (addr, h.msg_id);
@@ -724,7 +724,6 @@ impl GeckoState {
             }
         }
     }
-
 }
 /// 官方 `decodeFrame`：`0x80` 标志 + `msgID` + `chunkIdx:4|totalChunks:4` + padLen。
 fn decode_frame(data: &[u8]) -> Option<(FrameHeader, &[u8])> {
@@ -766,13 +765,11 @@ impl fmt::Debug for InnerPoller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InnerPoller").finish()
     }
-
 }
 impl UdpPoller for InnerPoller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.get_mut().inner.as_mut().poll_writable(cx)
     }
-
 }
 
 // ------------------------------------------------------- sudoku（UDP 外观变换）
@@ -795,7 +792,10 @@ impl fmt::Debug for SudokuSocket {
 }
 
 impl SudokuSocket {
-    pub fn new(inner: Arc<dyn AsyncUdpSocket>, mask: &crate::sudoku::SudokuMask) -> io::Result<Arc<Self>> {
+    pub fn new(
+        inner: Arc<dyn AsyncUdpSocket>,
+        mask: &crate::sudoku::SudokuMask,
+    ) -> io::Result<Arc<Self>> {
         let tables = mask
             .build_tables()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -917,12 +917,30 @@ pub struct StandaloneSocket {
     read: usize,
     /// 客户端：已完成握手的对端（官方 `stateStore` 的 5s TTL）。
     established: std::sync::Mutex<
-        std::collections::HashMap<String, (std::collections::HashMap<String, Vec<u8>>, std::time::Instant)>,
+        std::collections::HashMap<
+            String,
+            (
+                std::collections::HashMap<String, Vec<u8>>,
+                std::time::Instant,
+            ),
+        >,
     >,
     /// 客户端：握手期间暂存的业务包。
-    pending: std::sync::Mutex<std::collections::HashMap<String, Vec<(SocketAddr, Vec<u8>, Option<quinn::udp::EcnCodepoint>, Option<usize>)>>>,
+    pending: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            Vec<(
+                SocketAddr,
+                Vec<u8>,
+                Option<quinn::udp::EcnCodepoint>,
+                Option<usize>,
+            )>,
+        >,
+    >,
     /// 客户端：握手包里 `capture` 到的变量，供应答的 `match` 当初始值。
-    hello_vars: std::sync::Mutex<std::collections::HashMap<String, std::collections::HashMap<String, Vec<u8>>>>,
+    hello_vars: std::sync::Mutex<
+        std::collections::HashMap<String, std::collections::HashMap<String, Vec<u8>>>,
+    >,
 }
 
 /// 官方 `udpCustomStandaloneClientConn.queue` 的深度。
@@ -987,7 +1005,10 @@ impl StandaloneSocket {
 
     fn established_set(&self, key: &str, vars: std::collections::HashMap<String, Vec<u8>>) {
         if let Ok(mut map) = self.established.lock() {
-            map.insert(key.to_string(), (vars, std::time::Instant::now() + UDP_STATE_TTL));
+            map.insert(
+                key.to_string(),
+                (vars, std::time::Instant::now() + UDP_STATE_TTL),
+            );
         }
     }
 
@@ -1027,11 +1048,7 @@ impl StandaloneSocket {
 
     /// 握手完成后补发暂存的业务包（裸发）。
     fn flush_pending(&self, key: &str) {
-        let taken = self
-            .pending
-            .lock()
-            .ok()
-            .and_then(|mut q| q.remove(key));
+        let taken = self.pending.lock().ok().and_then(|mut q| q.remove(key));
         if let Some(list) = taken {
             for (dest, contents, ecn, segment_size) in list {
                 let t = Transmit {
@@ -1052,7 +1069,11 @@ impl StandaloneSocket {
             return false;
         }
         let key = udp_state_key(addr);
-        let initial = self.hello_vars.lock().ok().and_then(|m| m.get(&key).cloned());
+        let initial = self
+            .hello_vars
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&key).cloned());
         match crate::hdr_custom::match_items(&self.recv_items, data, self.read, initial.as_ref()) {
             Some(vars) => {
                 self.established_set(&key, vars);
@@ -1071,7 +1092,8 @@ impl StandaloneSocket {
         if data.len() != self.read {
             return;
         }
-        let Some(vars) = crate::hdr_custom::match_items(&self.recv_items, data, self.read, None) else {
+        let Some(vars) = crate::hdr_custom::match_items(&self.recv_items, data, self.read, None)
+        else {
             return;
         };
         let local = self.inner.local_addr().ok();
@@ -1089,7 +1111,6 @@ impl StandaloneSocket {
             src_ip: None,
         };
         let _ = self.inner.try_send(&t);
-    
     }
 }
 
@@ -1104,7 +1125,10 @@ impl AsyncUdpSocket for StandaloneSocket {
             // 服务端发送方向完全裸传（握手应答由 `try_answer_handshake` 单独发）。
             return self.inner.try_send(transmit);
         }
-        if self.established_get(&udp_state_key(transmit.destination)).is_some() {
+        if self
+            .established_get(&udp_state_key(transmit.destination))
+            .is_some()
+        {
             return self.inner.try_send(transmit);
         }
         self.begin_handshake(transmit)
@@ -1131,7 +1155,8 @@ impl AsyncUdpSocket for StandaloneSocket {
                     }
                 } else {
                     let matched = len == self.read
-                        && crate::hdr_custom::match_items(&self.recv_items, &raw, self.read, None).is_some();
+                        && crate::hdr_custom::match_items(&self.recv_items, &raw, self.read, None)
+                            .is_some();
                     if matched {
                         self.try_answer_handshake(meta[i].addr, &raw);
                         continue;
@@ -1160,8 +1185,6 @@ impl AsyncUdpSocket for StandaloneSocket {
     }
 }
 
-
-
 // ------------------------------------------------- finalmask.udp.header-custom
 
 /// 官方 `header-custom` 的 UDP 侧两种形态。rxray 目前实现 `prefix`（每包加头）；
@@ -1176,7 +1199,15 @@ pub struct HeaderCustomSocket {
     send_len: usize,
     /// 接收时要剥掉的字节数（官方 `read`）。
     read: usize,
-    state: std::sync::Mutex<std::collections::HashMap<String, (std::collections::HashMap<String, Vec<u8>>, std::time::Instant)>>,
+    state: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            (
+                std::collections::HashMap<String, Vec<u8>>,
+                std::time::Instant,
+            ),
+        >,
+    >,
     vars: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
 }
 
@@ -1188,7 +1219,9 @@ const UDP_STATE_TTL: Duration = Duration::from_secs(5);
 
 impl fmt::Debug for HeaderCustomSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HeaderCustomSocket").field("client", &self.is_client).finish()
+        f.debug_struct("HeaderCustomSocket")
+            .field("client", &self.is_client)
+            .finish()
     }
 }
 
@@ -1320,7 +1353,12 @@ impl AsyncUdpSocket for HeaderCustomSocket {
                 let key = udp_state_key(meta[i].addr);
                 let initial = self.state_get(&key);
                 let raw = bufs[i][..len].to_vec();
-                if let Some(vars) = crate::hdr_custom::match_items(&self.recv_items, &raw, self.read, initial.as_ref()) {
+                if let Some(vars) = crate::hdr_custom::match_items(
+                    &self.recv_items,
+                    &raw,
+                    self.read,
+                    initial.as_ref(),
+                ) {
                     if let Ok(mut v) = self.vars.lock() {
                         *v = vars.clone();
                     }
@@ -1353,7 +1391,11 @@ impl AsyncUdpSocket for HeaderCustomSocket {
 mod tests {
     use super::*;
 
-    fn udp_cfg(mode: &str, client: serde_json::Value, server: serde_json::Value) -> Arc<crate::hdr_custom_conf::HdrCustomUdpCfg> {
+    fn udp_cfg(
+        mode: &str,
+        client: serde_json::Value,
+        server: serde_json::Value,
+    ) -> Arc<crate::hdr_custom_conf::HdrCustomUdpCfg> {
         Arc::new(
             crate::hdr_custom_conf::from_udp_settings(Some(&serde_json::json!({
                 "mode": mode, "client": client, "server": server
@@ -1362,7 +1404,10 @@ mod tests {
         )
     }
 
-    async fn recv_once(sock: &dyn AsyncUdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    async fn recv_once(
+        sock: &dyn AsyncUdpSocket,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
         let mut meta = [RecvMeta::default()];
         let mut bufs = [std::io::IoSliceMut::new(buf)];
         std::future::poll_fn(move |cx| {
@@ -1379,7 +1424,9 @@ mod tests {
             match sock.try_send(t) {
                 Ok(()) => return,
                 // 测试跑在 current_thread runtime 上，必须让出线程让 IO driver 推进 readiness。
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
                 Err(e) => panic!("try_send failed: {e}"),
             }
         }
@@ -1403,7 +1450,11 @@ mod tests {
         peer.send_to(&hello, srv_addr).await.unwrap();
 
         let mut buf = [0u8; 2048];
-        let handed_up = tokio::time::timeout(Duration::from_millis(400), recv_once(srv.as_ref(), &mut buf)).await;
+        let handed_up = tokio::time::timeout(
+            Duration::from_millis(400),
+            recv_once(srv.as_ref(), &mut buf),
+        )
+        .await;
         assert!(handed_up.is_err(), "握手包不该被交给上层");
 
         let mut resp = [0u8; 64];
@@ -1417,10 +1468,13 @@ mod tests {
 
         // 普通包裸传交给上层。
         peer.send_to(b"plain-payload", srv_addr).await.unwrap();
-        let (n, from) = tokio::time::timeout(Duration::from_millis(400), recv_once(srv.as_ref(), &mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (n, from) = tokio::time::timeout(
+            Duration::from_millis(400),
+            recv_once(srv.as_ref(), &mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(&buf[..n], b"plain-payload");
         assert_eq!(from, peer.local_addr().unwrap());
     }
@@ -1451,16 +1505,24 @@ mod tests {
         send_retry(cli.as_ref(), &t).await;
         let mut buf = [0u8; 2048];
         // 握手包直接落在裸 socket 上（服务端侧的 StandaloneSocket 还没被 poll）。
-        let (n, from) = tokio::time::timeout(Duration::from_millis(400), recv_once(srv_raw.as_ref(), &mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (n, from) = tokio::time::timeout(
+            Duration::from_millis(400),
+            recv_once(srv_raw.as_ref(), &mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(n, 6);
         assert_eq!(&buf[4..6], b"HC");
         assert_eq!(from, cli_addr);
         let hello = buf[..6].to_vec();
         assert!(
-            tokio::time::timeout(Duration::from_millis(250), recv_once(srv_raw.as_ref(), &mut buf)).await.is_err(),
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                recv_once(srv_raw.as_ref(), &mut buf)
+            )
+            .await
+            .is_err(),
             "握手完成前不该有业务包"
         );
 
@@ -1477,21 +1539,32 @@ mod tests {
         send_retry(srv_raw.as_ref(), &rt).await;
         let mut sink = [0u8; 2048];
         assert!(
-            tokio::time::timeout(Duration::from_millis(400), recv_once(cli.as_ref(), &mut sink)).await.is_err(),
+            tokio::time::timeout(
+                Duration::from_millis(400),
+                recv_once(cli.as_ref(), &mut sink)
+            )
+            .await
+            .is_err(),
             "握手应答不该被交给上层"
         );
-        let (n2, _) = tokio::time::timeout(Duration::from_millis(500), recv_once(srv_raw.as_ref(), &mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (n2, _) = tokio::time::timeout(
+            Duration::from_millis(500),
+            recv_once(srv_raw.as_ref(), &mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(&buf[..n2], b"business-1");
 
         // 握手完成后就是裸传：不再出现 6 字节头。
         send_retry(cli.as_ref(), &t).await;
-        let (n3, _) = tokio::time::timeout(Duration::from_millis(400), recv_once(srv_raw.as_ref(), &mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (n3, _) = tokio::time::timeout(
+            Duration::from_millis(400),
+            recv_once(srv_raw.as_ref(), &mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(&buf[..n3], b"business-1");
     }
 
@@ -1505,7 +1578,10 @@ mod tests {
                 "url": "realm://t@127.0.0.1:8080/id", "stunServers": ["127.0.0.1:3478"]
             })),
         };
-        let sal = MaskEntry { kind: "salamander".to_string(), settings: Some(serde_json::json!({"password": "p"})) };
+        let sal = MaskEntry {
+            kind: "salamander".to_string(),
+            settings: Some(serde_json::json!({"password": "p"})),
+        };
         // 正序链：第一项最外层、末项最内层（官方 `slices.Reverse` 后逐层 wrap）。
         let layers = layers_from_chain(&[realm.clone(), sal.clone()]).unwrap();
         assert_eq!(layers.len(), 2);
@@ -1545,7 +1621,8 @@ mod tests {
         assert_eq!(m.password, "pw");
         // gecko 分支（packetSize）本批显式拒绝。
         // 官方 `Int32Range` 只吃字符串/整数：对象形式直接 Invalid integer range。
-        let v: serde_json::Value = serde_json::json!({"password":"pw","packetSize":{"from":512,"to":1200}});
+        let v: serde_json::Value =
+            serde_json::json!({"password":"pw","packetSize":{"from":512,"to":1200}});
         let err = match SalamanderMask::from_settings(Some(&v)) {
             Err(e) => e,
             Ok(_) => panic!("object packetSize must be rejected"),

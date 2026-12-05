@@ -393,5 +393,3 @@ impl HpackStringEncode for Vec<u8> {
         encoder.ends()
     }
 }
-
-

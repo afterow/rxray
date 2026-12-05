@@ -73,7 +73,10 @@ impl Schema {
                                     .get("repeated")
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(false),
-                                ty: f.get("type").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                                ty: f
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string()),
                                 is_map: f.get("map").and_then(|v| v.as_bool()).unwrap_or(false),
                                 map_value: f
                                     .get("mapValue")
@@ -309,7 +312,8 @@ fn is_zero(kind: &str, value: &Value) -> bool {
 }
 
 fn decode_ip_or_domain(fields: &BTreeMap<i32, Vec<(usize, Raw)>>) -> Option<Value> {
-    if let Some((_, Raw::Bytes(ip))) = fields.get(&1).and_then(|v| v.first()).map(|(o, r)| (*o, r)) {
+    if let Some((_, Raw::Bytes(ip))) = fields.get(&1).and_then(|v| v.first()).map(|(o, r)| (*o, r))
+    {
         let text = match ip.len() {
             4 => std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]).to_string(),
             16 => {
@@ -321,7 +325,9 @@ fn decode_ip_or_domain(fields: &BTreeMap<i32, Vec<(usize, Raw)>>) -> Option<Valu
         };
         return Some(Value::String(text));
     }
-    if let Some((_, Raw::Bytes(domain))) = fields.get(&2).and_then(|v| v.first()).map(|(o, r)| (*o, r)) {
+    if let Some((_, Raw::Bytes(domain))) =
+        fields.get(&2).and_then(|v| v.first()).map(|(o, r)| (*o, r))
+    {
         if !domain.is_empty() {
             return Some(Value::String(String::from_utf8_lossy(domain).to_string()));
         }
@@ -434,7 +440,11 @@ pub(crate) fn decode_message(type_name: &str, buf: &[u8], inject: bool) -> Optio
 
     let mut out = Map::new();
     let mut nums: Vec<i32> = match schema.order.get(type_name) {
-        Some(o) => o.iter().copied().filter(|n| fields.contains_key(n)).collect(),
+        Some(o) => o
+            .iter()
+            .copied()
+            .filter(|n| fields.contains_key(n))
+            .collect(),
         None => fields.keys().copied().collect(),
     };
     for n in fields.keys() {
@@ -563,8 +573,7 @@ pub fn dump_message_for_api(type_name: &str, value: &[u8]) -> Option<Value> {
 
 /// 某个 proto 全名是否存在于内嵌 schema（等同于官方 `proto` 注册表能否解析出该类型）。
 pub fn schema_has(type_name: &str) -> bool {
-    Schema::get().messages.contains_key(type_name)
-        || type_name == "xray.common.serial.TypedMessage"
+    Schema::get().messages.contains_key(type_name) || type_name == "xray.common.serial.TypedMessage"
 }
 
 /// 顶层入口：把 TypedMessage 的 (type, value) dump 成 JSON 值；无法解析时返回 None。
@@ -577,7 +586,10 @@ pub fn dump_typed_message(type_name: &str, value: &[u8], inject: bool) -> Option
     let mut v = decode_message(type_name, value, inject)?;
     if inject {
         if let Value::Object(map) = &mut v {
-            map.insert("_TypedMessage_".to_string(), Value::String(type_name.to_string()));
+            map.insert(
+                "_TypedMessage_".to_string(),
+                Value::String(type_name.to_string()),
+            );
         }
     }
     // 官方 dump 走 `json.Marshal`：对象键按字典序输出。
@@ -644,8 +656,13 @@ fn zigzag_encode(v: i64) -> u64 {
 fn number_i64(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| {
         v.as_u64().map(|u| u as i64).or_else(|| {
-            v.as_f64()
-                .and_then(|f| if f.fract() == 0.0 { Some(f as i64) } else { None })
+            v.as_f64().and_then(|f| {
+                if f.fract() == 0.0 {
+                    Some(f as i64)
+                } else {
+                    None
+                }
+            })
         })
     })
 }
@@ -682,10 +699,7 @@ fn encode_scalar(out: &mut Vec<u8>, num: i32, def: &FieldDef, v: &Value) -> Resu
             if arr.is_empty() {
                 return Ok(false);
             }
-            let bytes: Vec<u8> = arr
-                .iter()
-                .map(|x| x.as_u64().unwrap_or(0) as u8)
-                .collect();
+            let bytes: Vec<u8> = arr.iter().map(|x| x.as_u64().unwrap_or(0) as u8).collect();
             put_len_field(out, num, &bytes);
             Ok(true)
         }
@@ -767,7 +781,10 @@ fn encode_scalar(out: &mut Vec<u8>, num: i32, def: &FieldDef, v: &Value) -> Resu
             Ok(true)
         }
         "uint32" | "uint64" => {
-            let n = v.as_u64().or_else(|| number_i64(v).map(|x| x as u64)).unwrap_or(0);
+            let n = v
+                .as_u64()
+                .or_else(|| number_i64(v).map(|x| x as u64))
+                .unwrap_or(0);
             if n == 0 {
                 return Ok(false);
             }
@@ -1069,10 +1086,12 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
             None => (a, None),
         };
         match flag.trim_start_matches('-') {
-            "t" | "type" if flag.starts_with('-') => inject = match inline {
-                Some(v) => matches!(v.as_str(), "true" | "1" | ""),
-                None => true,
-            },
+            "t" | "type" if flag.starts_with('-') => {
+                inject = match inline {
+                    Some(v) => matches!(v.as_str(), "true" | "1" | ""),
+                    None => true,
+                }
+            }
             _ if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("flag provided but not defined: {flag}"))
             }
@@ -1084,8 +1103,8 @@ fn run_convert_json(args: &[String]) -> Result<(), String> {
         return Err("empty input list".to_string());
     }
     let raw = read_input(&positional[0])?;
-    let parsed: Value =
-        serde_json::from_slice(&raw).map_err(|e| format!("failed to unmarshal config: {}", go_json_error(&e)))?;
+    let parsed: Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("failed to unmarshal config: {}", go_json_error(&e)))?;
     let type_name = parsed
         .get("type")
         .and_then(|v| v.as_str())
@@ -1123,7 +1142,6 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     }
 }
 
-
 fn flag_value(
     argv: &[String],
     i: &mut usize,
@@ -1159,7 +1177,9 @@ fn merge_configs(base: &mut Value, next: &Value) {
     for (k, v) in n {
         if k == "inbounds" || k == "outbounds" {
             // 官方 Override 对这两段是追加。
-            if let (Some(arr), Some(add)) = (b.get_mut(k).and_then(|x| x.as_array_mut()), v.as_array()) {
+            if let (Some(arr), Some(add)) =
+                (b.get_mut(k).and_then(|x| x.as_array_mut()), v.as_array())
+            {
                 arr.extend(add.iter().cloned());
                 continue;
             }
@@ -1207,7 +1227,7 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
     }
 
     let has_pb = positional.iter().any(|p| format_of(p) == "protobuf");
-    
+
     let bytes: Vec<u8> = if has_pb {
         if positional.len() != 1 {
             return Err("Only one protobuf config file is allowed".to_string());
@@ -1216,7 +1236,11 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
     } else {
         let mut merged: Option<Value> = None;
         for (idx, path) in positional.iter().enumerate() {
-            let f = if path == "stdin:" { "json" } else { format_of(path) };
+            let f = if path == "stdin:" {
+                "json"
+            } else {
+                format_of(path)
+            };
             if f.is_empty() {
                 return Err(format!("Failed to get format of {path}"));
             }
@@ -1247,8 +1271,7 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
             None => return Err("failed to marshal proto config to json.".to_string()),
         }
     }
-    std::fs::write(&outpbfile, &bytes)
-        .map_err(|e| format!("failed to create proto file: {e}"))?;
+    std::fs::write(&outpbfile, &bytes).map_err(|e| format!("failed to create proto file: {e}"))?;
     Ok(())
 }
 
@@ -1290,7 +1313,9 @@ mod tests {
             false,
         );
         eprintln!("{out}");
-        assert!(out.contains("\"TargetTag\": {\n                \"Tag\": \"direct\"\n            }"));
+        assert!(
+            out.contains("\"TargetTag\": {\n                \"Tag\": \"direct\"\n            }")
+        );
         assert!(out.contains("\"portList\": \"80,1000-2000\""));
         assert!(out.contains("\"attributes\": {\n                \"level\": \"1\"\n            }"));
     }
@@ -1298,7 +1323,11 @@ mod tests {
     #[test]
     fn ipv6_and_domain_serialization() {
         assert_eq!(
-            dump("xray.common.net.IPOrDomain", "ChAgAQ24AAAAAAAAAAAAAAAB", false),
+            dump(
+                "xray.common.net.IPOrDomain",
+                "ChAgAQ24AAAAAAAAAAAAAAAB",
+                false
+            ),
             "\"[2001:db8::1]\""
         );
     }
@@ -1311,7 +1340,9 @@ mod tests {
             true,
         );
         eprintln!("{out}");
-        assert!(out.contains("\"_TypedMessage_\": \"xray.app.stats.command.GetStatsOnlineIpListResponse\""));
+        assert!(out.contains(
+            "\"_TypedMessage_\": \"xray.app.stats.command.GetStatsOnlineIpListResponse\""
+        ));
         assert!(out.contains("\"ips\": {\n        \"1.2.3.4\": 5\n    }"));
     }
 

@@ -88,9 +88,8 @@ fn cached_key(password: &str) -> Result<Arc<RsaKey>, String> {
     if let Some(k) = cache.lock().unwrap().get(password) {
         return Ok(k.clone());
     }
-    let key = Arc::new(
-        RsaKey::derive(password).map_err(|e| format!("derive minecraft rsa key: {e}"))?,
-    );
+    let key =
+        Arc::new(RsaKey::derive(password).map_err(|e| format!("derive minecraft rsa key: {e}"))?);
     cache
         .lock()
         .unwrap()
@@ -125,8 +124,9 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XmcConfig, 
             ));
         }
         let uuid_str = get_str(p, "uuid");
-        let uuid = parse_uuid(&uuid_str)
-            .map_err(|e| format!("build minecraft profile {i}: invalid minecraft profile UUID: {e}"))?;
+        let uuid = parse_uuid(&uuid_str).map_err(|e| {
+            format!("build minecraft profile {i}: invalid minecraft profile UUID: {e}")
+        })?;
         let textures_value = get_str(p, "texturesValue");
         let textures_signature = get_str(p, "texturesSignature");
         if textures_value.is_empty() || textures_signature.is_empty() {
@@ -164,8 +164,7 @@ mod tests {
         assert!(parse_uuid("00000000000040008000000000000001").is_ok());
         assert_eq!(parse_uuid("abc").unwrap_err(), "invalid UUID length: 3");
         assert_eq!(
-            parse_uuid("00000000x0000-4000-8000-000000000001")
-                .unwrap_err(),
+            parse_uuid("00000000x0000-4000-8000-000000000001").unwrap_err(),
             "invalid UUID format"
         );
     }

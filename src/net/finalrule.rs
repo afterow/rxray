@@ -8,8 +8,8 @@
 //! other tag gets no default rule at all.
 
 use crate::config::{FinalRule, PortSpec};
-use std::sync::OnceLock;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +46,9 @@ pub enum DefaultRule {
 pub fn default_rule_for_tag(tag: &str) -> DefaultRule {
     match tag {
         "vless-reverse" => DefaultRule::BlockAll,
-        "vless" | "vmess" | "trojan" | "hysteria" | "wireguard" | "masque" => DefaultRule::BlockPrivate,
+        "vless" | "vmess" | "trojan" | "hysteria" | "wireguard" | "masque" => {
+            DefaultRule::BlockPrivate
+        }
         t if t.starts_with("shadowsocks") => DefaultRule::BlockPrivate,
         _ => DefaultRule::None,
     }
@@ -56,7 +58,10 @@ static POLICY: OnceLock<Policy> = OnceLock::new();
 
 /// Install the server-side policy once at startup (one config per process).
 pub fn install(rules: RuleSet, block_private: bool) {
-    let _ = POLICY.set(Policy { rules, block_private });
+    let _ = POLICY.set(Policy {
+        rules,
+        block_private,
+    });
 }
 
 /// `Some(delay)` means the server must blackhole this target for `delay`
@@ -66,9 +71,13 @@ pub fn server_gate(network: &str, port: u16, ip: IpAddr) -> Option<Duration> {
     if let Some(d) = policy.rules.decide(network, port, &[ip]) {
         return match d.action {
             Action::Allow => None,
-            Action::Block => {
-                Some(block_delay_and_log(network, ip, port, d.delay_min, d.delay_max))
-            }
+            Action::Block => Some(block_delay_and_log(
+                network,
+                ip,
+                port,
+                d.delay_min,
+                d.delay_max,
+            )),
         };
     }
     if policy.block_private && default_blocked(ip) {
@@ -160,7 +169,10 @@ impl RuleSet {
                 }
             };
             let networks = r.network.as_ref().map(|n| {
-                n.all().iter().map(|s| s.to_ascii_lowercase()).collect::<Vec<_>>()
+                n.all()
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect::<Vec<_>>()
             });
             let ports = r.port.as_ref().and_then(|p| parse_ports(&p.text()));
             let mut never_matches = false;
@@ -169,7 +181,9 @@ impl RuleSet {
                 for item in list {
                     match parse_cidr(item) {
                         Some(c) => out.push(c),
-                        None => eprintln!("rxray: finalRules[{i}]: unsupported ip {item:?}, ignored"),
+                        None => {
+                            eprintln!("rxray: finalRules[{i}]: unsupported ip {item:?}, ignored")
+                        }
                     }
                 }
                 if out.is_empty() {
@@ -182,7 +196,15 @@ impl RuleSet {
                 }
             });
             let (delay_min, delay_max) = parse_delay(r.block_delay.as_deref());
-            out.push(CompiledRule { action, networks, ports, ips, delay_min, delay_max, never_matches });
+            out.push(CompiledRule {
+                action,
+                networks,
+                ports,
+                ips,
+                delay_min,
+                delay_max,
+                never_matches,
+            });
         }
         RuleSet { rules: out }
     }
@@ -213,7 +235,11 @@ impl RuleSet {
                     continue;
                 }
             }
-            return Some(Decision { action: rule.action, delay_min: rule.delay_min, delay_max: rule.delay_max });
+            return Some(Decision {
+                action: rule.action,
+                delay_min: rule.delay_min,
+                delay_max: rule.delay_max,
+            });
         }
         None
     }
@@ -375,8 +401,24 @@ mod tests {
 
     #[test]
     fn private_ranges() {
-        for s in ["127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.1", "169.254.1.1", "0.0.0.0", "100.64.0.1", "224.0.0.1", "::1", "fc00::1", "fe80::1", "::ffff:127.0.0.1"] {
-            assert!(is_private_or_reserved(ip(s)), "{s} should be private/reserved");
+        for s in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.20.0.1",
+            "192.168.1.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "100.64.0.1",
+            "224.0.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                is_private_or_reserved(ip(s)),
+                "{s} should be private/reserved"
+            );
         }
         for s in ["8.8.8.8", "1.1.1.1", "2606:4700::1111"] {
             assert!(!is_private_or_reserved(ip(s)), "{s} should be public");
@@ -396,18 +438,22 @@ mod tests {
 
     #[test]
     fn network_and_port_filters() {
-        let set = RuleSet::from_config(&rule(
-            r#"[{"action":"block","network":["udp"],"port":53}]"#,
-        ));
+        let set =
+            RuleSet::from_config(&rule(r#"[{"action":"block","network":["udp"],"port":53}]"#));
         assert!(set.decide("tcp", 53, &[ip("1.2.3.4")]).is_none());
         assert!(set.decide("udp", 443, &[ip("1.2.3.4")]).is_none());
-        assert_eq!(set.decide("udp", 53, &[ip("1.2.3.4")]).unwrap().action, Action::Block);
+        assert_eq!(
+            set.decide("udp", 53, &[ip("1.2.3.4")]).unwrap().action,
+            Action::Block
+        );
     }
 
     #[test]
     fn any_ip_of_domain_can_block() {
         let set = RuleSet::from_config(&rule(r#"[{"action":"block","ip":["10.0.0.0/8"]}]"#));
-        let d = set.decide("tcp", 80, &[ip("1.1.1.1"), ip("10.9.9.9")]).unwrap();
+        let d = set
+            .decide("tcp", 80, &[ip("1.1.1.1"), ip("10.9.9.9")])
+            .unwrap();
         assert_eq!(d.action, Action::Block);
     }
 
@@ -443,8 +489,21 @@ mod tests {
     /// 选择默认规则：代理协议阻断私有地址，`socks`/`http`/`dokodemo-door`/`tun` 不阻断。
     #[test]
     fn default_rule_follows_inbound_protocol_name() {
-        for name in ["vless", "vmess", "trojan", "hysteria", "wireguard", "masque", "shadowsocks", "shadowsocks-2022"] {
-            assert_eq!(default_rule_for_tag(name), DefaultRule::BlockPrivate, "{name}");
+        for name in [
+            "vless",
+            "vmess",
+            "trojan",
+            "hysteria",
+            "wireguard",
+            "masque",
+            "shadowsocks",
+            "shadowsocks-2022",
+        ] {
+            assert_eq!(
+                default_rule_for_tag(name),
+                DefaultRule::BlockPrivate,
+                "{name}"
+            );
         }
         assert_eq!(default_rule_for_tag("vless-reverse"), DefaultRule::BlockAll);
         for name in ["socks", "http", "dokodemo-door", "tun", ""] {

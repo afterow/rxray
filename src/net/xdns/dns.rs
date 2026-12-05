@@ -337,12 +337,22 @@ impl Message {
             let qtype = u16::from_be_bytes([buf[off], buf[off + 1]]);
             let qclass = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
             off += 4;
-            questions.push(Question { name, qtype, qclass });
+            questions.push(Question {
+                name,
+                qtype,
+                qclass,
+            });
         }
         let (answers, off) = read_resources(buf, off, an)?;
         let (authorities, off) = read_resources(buf, off, ns)?;
         let (additionals, _) = read_resources(buf, off, ar)?;
-        Ok(Self { header, questions, answers, authorities, additionals })
+        Ok(Self {
+            header,
+            questions,
+            answers,
+            authorities,
+            additionals,
+        })
     }
 }
 
@@ -378,7 +388,11 @@ fn pack_resource(rr: &Resource, out: &mut Vec<u8>, mut table: Option<&mut Vec<(V
     out[len_pos..len_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
 }
 
-fn read_resources(buf: &[u8], mut off: usize, count: usize) -> Result<(Vec<Resource>, usize), String> {
+fn read_resources(
+    buf: &[u8],
+    mut off: usize,
+    count: usize,
+) -> Result<(Vec<Resource>, usize), String> {
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let (name, next) = read_name(buf, off, 0)?;
@@ -421,7 +435,13 @@ fn read_resources(buf: &[u8], mut off: usize, count: usize) -> Result<(Vec<Resou
             _ => RData::Unknown(buf[off..off + rdlen].to_vec()),
         };
         off += rdlen;
-        out.push(Resource { name, rtype, class, ttl, rdata });
+        out.push(Resource {
+            name,
+            rtype,
+            class,
+            ttl,
+            rdata,
+        });
     }
     Ok((out, off))
 }

@@ -38,10 +38,7 @@ pub(crate) async fn observatory_loop(
             )
             .await;
             let ms = if ok.is_ok() {
-                started
-                    .elapsed()
-                    .as_millis()
-                    .min(u32::MAX as u128 - 1) as u32
+                started.elapsed().as_millis().min(u32::MAX as u128 - 1) as u32
             } else {
                 u32::MAX
             };
@@ -193,7 +190,10 @@ pub(crate) fn observatory_concurrent_enabled(obs: &serde_json::Value) -> bool {
 
 /// 代理出站（vless/vmess/trojan/ss）的 observatory 探活（批次 451）：duplex 里跑 `handle`，
 /// 自己这端发 GET，失败链补 `app/proxyman/outbound: … > <pkg>: ` 前缀。
-pub(crate) async fn observatory_proxy_probe(p: &std::sync::Arc<ProxyOut>, url: &str) -> Result<(), String> {
+pub(crate) async fn observatory_proxy_probe(
+    p: &std::sync::Arc<ProxyOut>,
+    url: &str,
+) -> Result<(), String> {
     let pkg = if p.trojan_password.is_some() {
         "proxy/trojan"
     } else if p.ss_server.is_some() {
@@ -203,11 +203,17 @@ pub(crate) async fn observatory_proxy_probe(p: &std::sync::Arc<ProxyOut>, url: &
     } else {
         "proxy/vless/outbound"
     };
-    let (authority, host, path) = observatory_url_parts(url)
-        .ok_or_else(|| "unsupported protocol scheme".to_string())?;
-    let port = authority.rsplit_once(':').and_then(|(_, pp)| pp.parse::<u16>().ok()).unwrap_or(80);
+    let (authority, host, path) =
+        observatory_url_parts(url).ok_or_else(|| "unsupported protocol scheme".to_string())?;
+    let port = authority
+        .rsplit_once(':')
+        .and_then(|(_, pp)| pp.parse::<u16>().ok())
+        .unwrap_or(80);
     let v = p.vnexts.first();
-    let server = match v.map(|v| v.server.clone()).or_else(|| p.ss_server.as_ref().map(|s| s.0.clone())) {
+    let server = match v
+        .map(|v| v.server.clone())
+        .or_else(|| p.ss_server.as_ref().map(|s| s.0.clone()))
+    {
         Some(s) => s,
         None => return Err(format!("{pkg}: no server")),
     };
@@ -222,7 +228,12 @@ pub(crate) async fn observatory_proxy_probe(p: &std::sync::Arc<ProxyOut>, url: &
     let p2 = p.clone();
     let host_for_conn = host.clone();
     tokio::spawn(async move {
-        let req = socks::Request { host: host_for_conn, port, cmd: 1, socks4: false };
+        let req = socks::Request {
+            host: host_for_conn,
+            port,
+            cmd: 1,
+            socks4: false,
+        };
         let r = handle(
             &mut a,
             &server,
@@ -257,13 +268,20 @@ pub(crate) async fn observatory_proxy_probe(p: &std::sync::Arc<ProxyOut>, url: &
     let ok = if url.starts_with("https://") {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg));
         let name = match rustls::pki_types::ServerName::try_from(host.clone()) {
             Ok(n) => n,
             Err(_) => return Err("http: no Host in request URL".to_string()),
         };
-        let mut t = match tokio::time::timeout(std::time::Duration::from_secs(5), connector.connect(name, b)).await {
+        let mut t = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connector.connect(name, b),
+        )
+        .await
+        {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => return Err(observatory_tls_err_text(&e)),
             Err(_) => return Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")),
@@ -283,16 +301,21 @@ pub(crate) async fn observatory_proxy_probe(p: &std::sync::Arc<ProxyOut>, url: &
 /// socks/http 等 `MiscOutbound` 的 observatory 探活（批次 449）：与代理出站同法，
 /// 通过 `handle_misc` 的 duplex 发 HTTP GET。
 /// 往探活连接写 GET 并读首块；`Ok(true)` 表示首块是 HTTP 响应，`Err("closed")` 表示对端关闭。
-pub(crate) async fn write_and_first_block<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+pub(crate) async fn write_and_first_block<
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+>(
     io: &mut T,
     req: &str,
     buf: &mut [u8],
 ) -> Result<bool, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if tokio::time::timeout(std::time::Duration::from_secs(5), io.write_all(req.as_bytes()))
-        .await
-        .map_err(|_| format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}"))?
-        .is_err()
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        io.write_all(req.as_bytes()),
+    )
+    .await
+    .map_err(|_| format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}"))?
+    .is_err()
     {
         return Err("closed".to_string());
     }
@@ -303,23 +326,35 @@ pub(crate) async fn write_and_first_block<T: tokio::io::AsyncRead + tokio::io::A
     }
 }
 
-pub(crate) async fn observatory_misc_probe(m: MiscOutbound, url: &str, tag: &str) -> Result<(), String> {
+pub(crate) async fn observatory_misc_probe(
+    m: MiscOutbound,
+    url: &str,
+    tag: &str,
+) -> Result<(), String> {
     // 官方 http.Client 的 5s 超时是从发起请求算起的；wireguard 的失败判定也要占满这 5s
     // （批次 457：复刻 UDP 层真实等待，而不是立刻返回超时文案）。
     let probe_started = std::time::Instant::now();
     // 包名走 `outbound_pkg`（批次 453）：hysteria/masque/wireguard 也是代理出站，
     // 官方 dead 行里是 `proxy/hysteria` 这类真实包路径，不能统一写 `proxy/unknown`。
     let pkg = outbound_pkg(&Target::Misc(m.clone(), tag.to_string())).unwrap_or("proxy/unknown");
-    let (_authority, host, path) = observatory_url_parts(url)
-        .ok_or_else(|| "unsupported protocol scheme".to_string())?;
-    let port = _authority.rsplit_once(':').and_then(|(_, pp)| pp.parse::<u16>().ok()).unwrap_or(80);
+    let (_authority, host, path) =
+        observatory_url_parts(url).ok_or_else(|| "unsupported protocol scheme".to_string())?;
+    let port = _authority
+        .rsplit_once(':')
+        .and_then(|(_, pp)| pp.parse::<u16>().ok())
+        .unwrap_or(80);
     let (mut a, mut b) = tokio::io::duplex(16 * 1024);
     let failure: std::sync::Arc<std::sync::Mutex<Option<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let f2 = std::sync::Arc::clone(&failure);
     let host_for_tls = host.clone();
     tokio::spawn(async move {
-        let req = socks::Request { host, port, cmd: 1, socks4: false };
+        let req = socks::Request {
+            host,
+            port,
+            cmd: 1,
+            socks4: false,
+        };
         let r = handle_misc(
             &mut a,
             m,
@@ -353,7 +388,12 @@ pub(crate) async fn observatory_misc_probe(m: MiscOutbound, url: &str, tag: &str
             Ok(n) => n,
             Err(_) => return Err("http: no Host in request URL".to_string()),
         };
-        let mut b = match tokio::time::timeout(std::time::Duration::from_secs(5), connector.connect(name, b)).await {
+        let mut b = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connector.connect(name, b),
+        )
+        .await
+        {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(observatory_tls_err_text(&e)),
             Err(_) => return Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")),
@@ -402,7 +442,6 @@ app/observatory: underlying connection error > {wrapped}"
     )
 }
 
-
 /// 把 `http://host[:port]/path` 拆成 `(authority, host, path)`；非 http 返回 None。
 pub(crate) fn observatory_url_parts(url: &str) -> Option<(String, String, String)> {
     let (rest, default_port) = if let Some(r) = url.strip_prefix("http://") {
@@ -420,7 +459,10 @@ pub(crate) fn observatory_url_parts(url: &str) -> Option<(String, String, String
     } else {
         format!("{authority}:{default_port}")
     };
-    let host = authority.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or_else(|| authority.clone());
+    let host = authority
+        .rsplit_once(':')
+        .map(|(h, _)| h.to_string())
+        .unwrap_or_else(|| authority.clone());
     Some((authority, host, path.to_string()))
 }
 
@@ -428,15 +470,22 @@ pub(crate) fn observatory_url_parts(url: &str) -> Option<(String, String, String
 pub(crate) const HTTPS_FAIL: &str = "with outbound handler report underlying connection failed > app/observatory: failed to produce report";
 
 /// 官方 `http.Client` 的 5s 超时文案（hysteria 等慢出站的 dead 行就是它）。
-pub(crate) const GO_CLIENT_TIMEOUT: &str = "context deadline exceeded (Client.Timeout exceeded while awaiting headers)";
+pub(crate) const GO_CLIENT_TIMEOUT: &str =
+    "context deadline exceeded (Client.Timeout exceeded while awaiting headers)";
 
 pub(crate) fn observatory_tls_err_text(e: &std::io::Error) -> String {
     let s = e.to_string();
     let low = s.to_lowercase();
     // Go：服务端用明文 HTTP 回 https 探活 → `http: server gave HTTP response to HTTPS client`。
-    let go = if low.contains("corrupt message") || low.contains("invalid content") || low.contains("unexpected eof") {
+    let go = if low.contains("corrupt message")
+        || low.contains("invalid content")
+        || low.contains("unexpected eof")
+    {
         "http: server gave HTTP response to HTTPS client".to_string()
-    } else if low.contains("certificate") || low.contains("unknown issuer") || low.contains("invalid peer certificate") {
+    } else if low.contains("certificate")
+        || low.contains("unknown issuer")
+        || low.contains("invalid peer certificate")
+    {
         "x509: certificate signed by unknown authority".to_string()
     } else {
         format!("remote error: tls: {s}")
@@ -459,10 +508,13 @@ pub(crate) async fn observatory_https_after_tls(
         .await
         .map_err(|e| format!("write request: {e}"))?;
     let mut buf = Vec::new();
-    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut buf))
-        .await
-        .map_err(|_| "i/o timeout".to_string())?
-        .map_err(|e| format!("read response: {e}"))?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_end(&mut buf),
+    )
+    .await
+    .map_err(|_| "i/o timeout".to_string())?
+    .map_err(|e| format!("read response: {e}"))?;
     if buf.starts_with(b"HTTP/") {
         Ok(())
     } else {
@@ -472,8 +524,8 @@ pub(crate) async fn observatory_https_after_tls(
 
 /// `app/observatory` 的探活请求：GET `probeURL`（http/https），超时与官方一致（5s）。
 pub(crate) async fn observatory_http_probe(url: &str) -> Result<(), String> {
-    let (authority, host, path) = observatory_url_parts(url)
-        .ok_or_else(|| "unsupported protocol scheme".to_string())?;
+    let (authority, host, path) =
+        observatory_url_parts(url).ok_or_else(|| "unsupported protocol scheme".to_string())?;
     let mut stream = match tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::net::TcpStream::connect(&authority),

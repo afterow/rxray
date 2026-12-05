@@ -93,7 +93,8 @@ pub(crate) static WARN_QUEUE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::
 /// create-server 期（官方 `core.New` 建 client 时）才产生的 Warning。官方走异步 buffered
 /// logger，`-test` 以 exit(23) 结束时这条会被丢掉，成功路径才稳定可见，所以单独入队、
 /// 只在成功路径输出（KNOWN-DIFF #19 的第三类竞态）。
-pub(crate) static WARN_CREATE_QUEUE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static WARN_CREATE_QUEUE: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn warn_pending(message: String) {
     WARN_QUEUE.lock().unwrap().push(message);
@@ -188,12 +189,9 @@ pub(crate) fn warn_transport(ss: Option<&config::StreamSettings>) {
     };
     warn_network(ss.network.as_deref().unwrap_or("tcp"));
     // 批次 324：`headers.host` 迁移提示（官方 ws/httpupgrade/xhttp 三处一致）。
-    for ws in [
-        ss.ws_settings.as_ref(),
-        ss.httpupgrade_settings.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
+    for ws in [ss.ws_settings.as_ref(), ss.httpupgrade_settings.as_ref()]
+        .into_iter()
+        .flatten()
     {
         if ws.headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
             deprecated_feature_before_removal("\"host\" in \"headers\"", "independent \"host\"");
@@ -213,14 +211,8 @@ pub(crate) fn warn_protocol(protocol: &str) {
             "Shadowsocks (with no Forward Secrecy, etc.)",
             "VLESS Encryption",
         ),
-        "vmess" => deprecation(
-            "VMess (with no Forward Secrecy, etc.)",
-            "VLESS Encryption",
-        ),
-        "trojan" => deprecation(
-            "Trojan (with no Flow, etc.)",
-            "VLESS with Flow & Seed",
-        ),
+        "vmess" => deprecation("VMess (with no Forward Secrecy, etc.)", "VLESS Encryption"),
+        "trojan" => deprecation("Trojan (with no Flow, etc.)", "VLESS with Flow & Seed"),
         _ => {}
     }
 }
@@ -240,7 +232,10 @@ pub(crate) fn flush_pending_warnings() {
     // （实测 `-test` 两条 warning 仍在），所以这里临时把阈值降到 Warning。
     let prev = LOG_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
     if prev != LogLevel::Warning as u8 {
-        LOG_LEVEL.store(LogLevel::Warning as u8, std::sync::atomic::Ordering::Relaxed);
+        LOG_LEVEL.store(
+            LogLevel::Warning as u8,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     for m in drained {
         log_line(LogLevel::Warning, &m);
@@ -322,7 +317,12 @@ pub(crate) fn inbound_has_stream(inbound: &crate::config::Inbound) -> bool {
         .settings
         .as_ref()
         .and_then(|s| s.network.as_deref())
-        .or_else(|| inbound.stream_settings.as_ref().and_then(|s| s.network.as_deref()));
+        .or_else(|| {
+            inbound
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+        });
     network_has_stream(net)
 }
 
@@ -333,7 +333,11 @@ pub(crate) fn inbound_has_stream(inbound: &crate::config::Inbound) -> bool {
 /// 早先把 `hysteria` 归进纯 UDP 集合是错的。
 pub(crate) fn network_has_stream(net: Option<&str>) -> bool {
     let Some(net) = net else { return true };
-    let parts: Vec<&str> = net.split(',').map(|n| n.trim()).filter(|n| !n.is_empty()).collect();
+    let parts: Vec<&str> = net
+        .split(',')
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
     if parts.is_empty() {
         return true;
     }
@@ -347,21 +351,33 @@ pub(crate) fn network_has_stream(net: Option<&str>) -> bool {
 
 /// 官方 `transport/internet/tcp` 绑定成功后的一行（Info）。
 pub(crate) fn log_tcp_listening(listen: &str) {
-    log_line(LogLevel::Info, &format!("transport/internet/tcp: listening tcp on {listen}"));
+    log_line(
+        LogLevel::Info,
+        &format!("transport/internet/tcp: listening tcp on {listen}"),
+    );
 }
 
 /// 官方 `transport/internet/udp` 绑定成功后的一行（Info）。
 pub(crate) fn log_udp_listening(listen: &str) {
-    log_line(LogLevel::Info, &format!("transport/internet/udp: listening UDP on {listen}"));
+    log_line(
+        LogLevel::Info,
+        &format!("transport/internet/udp: listening UDP on {listen}"),
+    );
 }
 
 /// 各传输层绑定 TCP 后的官方 listen 行；`grpc` 复用共享 listener，官方不打任何行。
 pub(crate) fn transport_listening_line(net: Option<&str>, listen: &str) -> Option<String> {
     let net = net.unwrap_or("tcp").trim();
     let line = match net {
-        "ws" | "websocket" => format!("transport/internet/websocket: listening tcp(for WS) on {listen}"),
-        "httpupgrade" => format!("transport/internet/httpupgrade: listening tcp(for HttpUpgrade) on {listen}"),
-        "xhttp" | "splithttp" => format!("transport/internet/splithttp: listening tcp for XHTTP on {listen}"),
+        "ws" | "websocket" => {
+            format!("transport/internet/websocket: listening tcp(for WS) on {listen}")
+        }
+        "httpupgrade" => {
+            format!("transport/internet/httpupgrade: listening tcp(for HttpUpgrade) on {listen}")
+        }
+        "xhttp" | "splithttp" => {
+            format!("transport/internet/splithttp: listening tcp for XHTTP on {listen}")
+        }
         "grpc" | "gun" => return None,
         _ => format!("transport/internet/tcp: listening tcp on {listen}"),
     };
@@ -409,7 +425,12 @@ pub(crate) fn emit_dns_clients(cfg: &Config) {
         let (addr, port) = match v {
             serde_json::Value::String(a) => (a.as_str(), None),
             serde_json::Value::Object(o) => match o.get("address").and_then(|a| a.as_str()) {
-                Some(a) => (a, o.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok())),
+                Some(a) => (
+                    a,
+                    o.get("port")
+                        .and_then(|p| p.as_u64())
+                        .and_then(|p| u16::try_from(p).ok()),
+                ),
                 None => continue,
             },
             _ => continue,
@@ -426,7 +447,10 @@ pub(crate) fn emit_dns_clients(cfg: &Config) {
             let port = port.unwrap_or(53);
             log_line(
                 LogLevel::Info,
-                &format!("app/dns: DNS: created UDP client initialized for {}", std::net::SocketAddr::new(ip, port)),
+                &format!(
+                    "app/dns: DNS: created UDP client initialized for {}",
+                    std::net::SocketAddr::new(ip, port)
+                ),
             );
         }
     }
@@ -437,7 +461,10 @@ pub(crate) fn emit_dns_clients(cfg: &Config) {
 pub(crate) fn emit_inbound_debug(cfg: &Config) {
     let stats = cfg.stats.is_some();
     for inbound in &cfg.inbounds {
-        let listen = inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
+        let listen = inbound
+            .listen
+            .clone()
+            .unwrap_or_else(|| "0.0.0.0".to_string());
         let port = inbound.port.unwrap_or(0);
         if stats {
             crate::stats::announce_inbound(inbound.tag.as_deref().unwrap_or("in"));

@@ -359,13 +359,21 @@ impl SudokuMask {
         let mut custom_tables: Vec<String> = obj
             .get("customTables")
             .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         if custom_tables.is_empty() {
             custom_tables = obj
                 .get("custom_tables")
                 .and_then(|x| x.as_array())
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default();
         }
         let mut padding_min = u("paddingMin");
@@ -413,7 +421,13 @@ fn build_custom_layout(pattern: &str) -> Result<Layout, String> {
     for b in &x_bits {
         x_mask |= 1 << b;
     }
-    let c = CustomLayout { x_mask, x_bits, p_bits, v_bits, padding: Vec::new() };
+    let c = CustomLayout {
+        x_mask,
+        x_bits,
+        p_bits,
+        v_bits,
+        padding: Vec::new(),
+    };
     // padding 池：枚举 dropX × val × pos，取 popcount>=5 的组字节（去重后升序）。
     let mut padding = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -593,7 +607,9 @@ fn build_table(password: &str, layout: Layout) -> Table {
     let patterns = base_patterns();
     let mut order: Vec<usize> = (0..patterns.len()).collect();
     let hash = Sha256::digest(password.as_bytes());
-    let seed = i64::from_be_bytes([hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]]);
+    let seed = i64::from_be_bytes([
+        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+    ]);
     GoRand::new(seed).shuffle(order.len(), |i, j| order.swap(i, j));
 
     let mut decode: HashMap<u32, u8> = HashMap::with_capacity(1 << 16);
@@ -611,7 +627,11 @@ fn build_table(password: &str, layout: Layout) -> Table {
             slot.push(hints);
         }
     }
-    Table { encode, decode, layout }
+    Table {
+        encode,
+        decode,
+        layout,
+    }
 }
 
 // ------------------------------------------------------------------ 编解码
@@ -706,7 +726,11 @@ fn pick_padding_chance(rng: &mut impl rand::Rng, pmin: u8, pmax: u8) -> u8 {
 }
 
 /// 一个 datagram 的编码（每个包重置 `tableIndex`）。
-pub fn encode_datagram(tables: &[Table], padding: (u8, u8), input: &[u8]) -> Result<Vec<u8>, String> {
+pub fn encode_datagram(
+    tables: &[Table],
+    padding: (u8, u8),
+    input: &[u8],
+) -> Result<Vec<u8>, String> {
     if input.is_empty() {
         return Ok(Vec::new());
     }
@@ -770,7 +794,11 @@ mod tests {
     fn round_trip_ascii_and_entropy() {
         for ascii in ["", "ascii"] {
             let t = tables("sekret", ascii);
-            for payload in [vec![0u8; 1], (0..=255u8).collect::<Vec<_>>(), vec![0x16, 0x03, 0x01]] {
+            for payload in [
+                vec![0u8; 1],
+                (0..=255u8).collect::<Vec<_>>(),
+                vec![0x16, 0x03, 0x01],
+            ] {
                 let enc = encode_datagram(&t, (0, 0), &payload).unwrap();
                 let dec = decode_datagram(&t, &enc).expect("decode");
                 assert_eq!(dec, payload, "ascii={ascii}");
@@ -852,7 +880,10 @@ mod tests {
         }
         let asc = tables("sekret1", "ascii");
         let wire = hex_decode("6976414e5c74476e426d775a5a42716b5c534778");
-        assert_eq!(decode_datagram(&asc, &wire).as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(
+            decode_datagram(&asc, &wire).as_deref(),
+            Some(b"hello".as_slice())
+        );
     }
 
     fn hex_decode(s: &str) -> Vec<u8> {
@@ -863,9 +894,17 @@ mod tests {
 
     #[test]
     fn padding_bounds_are_clamped() {
-        let m = SudokuMask { padding_min: 120, padding_max: 10, ..Default::default() };
+        let m = SudokuMask {
+            padding_min: 120,
+            padding_max: 10,
+            ..Default::default()
+        };
         assert_eq!(m.padding(), (100, 100));
-        let m = SudokuMask { padding_min: 10, padding_max: 200, ..Default::default() };
+        let m = SudokuMask {
+            padding_min: 10,
+            padding_max: 200,
+            ..Default::default()
+        };
         assert_eq!(m.padding(), (10, 100));
     }
 }

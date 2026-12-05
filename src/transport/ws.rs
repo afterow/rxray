@@ -32,7 +32,13 @@ impl WsConfig {
 
 /// Minimal SHA-1 (only used for the `Sec-WebSocket-Accept` handshake value).
 fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u64) * 8;
     msg.push(0x80);
@@ -90,8 +96,16 @@ fn base64(data: &[u8]) -> String {
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(T[(n >> 18) as usize & 63] as char);
         out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -115,14 +129,20 @@ async fn read_http_head<S: AsyncRead + Unpin>(s: &mut S) -> io::Result<String> {
     loop {
         let n = s.read(&mut chunk).await?;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ws: eof in handshake"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "ws: eof in handshake",
+            ));
         }
         buf.extend_from_slice(&chunk[..n]);
         if buf.windows(4).any(|w| w == b"\r\n\r\n") {
             return Ok(String::from_utf8_lossy(&buf).to_string());
         }
         if buf.len() > 16 * 1024 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ws: handshake too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ws: handshake too large",
+            ));
         }
     }
 }
@@ -175,9 +195,7 @@ pub fn trusted_xff_addr(
             "received \"X-Forwarded-For\" from {remote} but \"sockopt.trustedXForwardedFor\" is not configured; ignoring it and using the real remote address"
         );
     } else {
-        eprintln!(
-            "ignored potentially forged \"X-Forwarded-For\" from {remote}: {value}"
-        );
+        eprintln!("ignored potentially forged \"X-Forwarded-For\" from {remote}: {value}");
     }
     remote
 }
@@ -203,9 +221,8 @@ pub async fn accept_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
             "ws: not an upgrade request",
         ));
     }
-    let key = header_value(&head, "sec-websocket-key").ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "ws: request without key")
-    })?;
+    let key = header_value(&head, "sec-websocket-key")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ws: request without key"))?;
     let want = cfg.path_or_default();
     let got = request_path(&head).unwrap_or_default();
     if got != want {
@@ -264,7 +281,6 @@ pub async fn accept_httpupgrade_with_xff<S: AsyncRead + AsyncWrite + Unpin>(
     Ok((stream, peer))
 }
 
-
 /// 官方 26.11.9 的浏览器指纹头模板（ws / httpupgrade / xhttp 共用，批次 266 抓包）。
 /// `mode` 是 `Sec-Fetch-Mode` 的值：ws 用 `websocket`、xhttp 用 `cors`。
 pub fn browser_fingerprint_headers(mode: &str, key: &str) -> Vec<(&'static str, String)> {
@@ -274,7 +290,11 @@ pub fn browser_fingerprint_headers(mode: &str, key: &str) -> Vec<(&'static str, 
         ("Cache-Control", "no-cache".to_string()),
         ("DNT", "1".to_string()),
         ("Pragma", "no-cache".to_string()),
-        ("Sec-CH-UA", "\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\"".to_string()),
+        (
+            "Sec-CH-UA",
+            "\"Chromium\";v=\"152\", \"Not?A_Brand\";v=\"24\", \"Google Chrome\";v=\"152\""
+                .to_string(),
+        ),
         ("Sec-CH-UA-Mobile", "?0".to_string()),
         ("Sec-CH-UA-Platform", "\"Windows\"".to_string()),
         ("Sec-Fetch-Dest", "empty".to_string()),
@@ -286,7 +306,11 @@ pub fn browser_fingerprint_headers(mode: &str, key: &str) -> Vec<(&'static str, 
 }
 
 /// 按 Go `http.Header` 的字典序写下这些头（Host 单独一行，不参与排序）。
-pub fn write_sorted_headers(buf: &mut String, headers: &[(&'static str, String)], overrides: &std::collections::BTreeMap<String, String>) {
+pub fn write_sorted_headers(
+    buf: &mut String,
+    headers: &[(&'static str, String)],
+    overrides: &std::collections::BTreeMap<String, String>,
+) {
     let mut map: std::collections::BTreeMap<String, String> = headers
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))
@@ -305,7 +329,8 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     cfg: &WsConfig,
 ) -> io::Result<WsStream<S>> {
     let key = rand_key();
-    let mut overrides: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut overrides: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     for (k, v) in &cfg.headers {
         overrides.insert(k.clone(), v.clone());
     }
@@ -318,7 +343,11 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     let mut req = String::new();
     req.push_str(&format!("GET {} HTTP/1.1\r\n", cfg.path_or_default()));
     req.push_str(&format!("Host: {host}\r\n"));
-    write_sorted_headers(&mut req, &browser_fingerprint_headers("websocket", &key), &overrides);
+    write_sorted_headers(
+        &mut req,
+        &browser_fingerprint_headers("websocket", &key),
+        &overrides,
+    );
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
@@ -355,9 +384,8 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     _cfg: &WsConfig,
 ) -> io::Result<WsStream<S>> {
     let head = read_http_head(&mut stream).await?;
-    let key = header_value(&head, "sec-websocket-key").ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "ws: request without key")
-    })?;
+    let key = header_value(&head, "sec-websocket-key")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ws: request without key"))?;
     let upgrade = header_value(&head, "upgrade").unwrap_or_default();
     if !upgrade.eq_ignore_ascii_case("websocket") {
         return Err(io::Error::new(
@@ -525,7 +553,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for WsStream<S> {
                         if self.inbuf.len() < 4 {
                             break;
                         }
-                        (u16::from_be_bytes([self.inbuf[2], self.inbuf[3]]) as usize, 4, 0)
+                        (
+                            u16::from_be_bytes([self.inbuf[2], self.inbuf[3]]) as usize,
+                            4,
+                            0,
+                        )
                     } else {
                         if self.inbuf.len() < 10 {
                             break;
@@ -574,8 +606,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for WsStream<S> {
                     if f.masked {
                         let key = mask.unwrap_or([0; 4]);
                         let base = f.payload.len();
-                        f.payload
-                            .extend(chunk.iter().enumerate().map(|(i, b)| b ^ key[(base + i) % 4]));
+                        f.payload.extend(
+                            chunk
+                                .iter()
+                                .enumerate()
+                                .map(|(i, b)| b ^ key[(base + i) % 4]),
+                        );
                     } else {
                         f.payload.extend_from_slice(&chunk);
                     }
@@ -696,10 +732,17 @@ mod tests {
         assert_eq!(got.port(), 0);
         // 没配信任头 / 配了别的头：官方都不采信，保持真实来源。
         assert_eq!(trusted_xff_addr(head, &[], remote), remote);
-        assert_eq!(trusted_xff_addr(head, &["X-Real-IP".to_string()], remote), remote);
+        assert_eq!(
+            trusted_xff_addr(head, &["X-Real-IP".to_string()], remote),
+            remote
+        );
         // 头不存在时也保持真实来源。
         assert_eq!(
-            trusted_xff_addr("GET /ws HTTP/1.1\r\nHost: x\r\n\r\n", &["X-Forwarded-For".to_string()], remote),
+            trusted_xff_addr(
+                "GET /ws HTTP/1.1\r\nHost: x\r\n\r\n",
+                &["X-Forwarded-For".to_string()],
+                remote
+            ),
             remote
         );
     }

@@ -100,7 +100,9 @@ pub enum Segment {
 impl Segment {
     fn conv(&self) -> u16 {
         match self {
-            Segment::Data { conv, .. } | Segment::Ack { conv, .. } | Segment::Cmd { conv, .. } => *conv,
+            Segment::Data { conv, .. } | Segment::Ack { conv, .. } | Segment::Cmd { conv, .. } => {
+                *conv
+            }
         }
     }
     fn is_close(&self) -> bool {
@@ -118,7 +120,14 @@ fn put_u32(b: &mut Vec<u8>, v: u32) {
     b.extend_from_slice(&v.to_be_bytes());
 }
 
-fn serialize_data(conv: u16, opt: u8, ts: u32, number: u32, sending_next: u32, payload: &[u8]) -> Vec<u8> {
+fn serialize_data(
+    conv: u16,
+    opt: u8,
+    ts: u32,
+    number: u32,
+    sending_next: u32,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut b = Vec::with_capacity(18 + payload.len());
     put_u16(&mut b, conv);
     b.push(CMD_DATA);
@@ -146,7 +155,14 @@ fn serialize_ack(conv: u16, opt: u8, window: u32, next: u32, ts: u32, numbers: &
     b
 }
 
-fn serialize_cmd(conv: u16, cmd: u8, opt: u8, sending_next: u32, receiving_next: u32, peer_rto: u32) -> Vec<u8> {
+fn serialize_cmd(
+    conv: u16,
+    cmd: u8,
+    opt: u8,
+    sending_next: u32,
+    receiving_next: u32,
+    peer_rto: u32,
+) -> Vec<u8> {
     let mut b = Vec::with_capacity(16);
     put_u16(&mut b, conv);
     b.push(cmd);
@@ -180,7 +196,14 @@ pub fn parse_packet(buf: &[u8]) -> Vec<Segment> {
                 }
                 let payload = rest[14..14 + len].to_vec();
                 rest = &rest[14 + len..];
-                out.push(Segment::Data { conv, opt, ts, number, sending_next, payload });
+                out.push(Segment::Data {
+                    conv,
+                    opt,
+                    ts,
+                    number,
+                    sending_next,
+                    payload,
+                });
             }
             CMD_ACK => {
                 if rest.len() < 13 {
@@ -196,10 +219,22 @@ pub fn parse_packet(buf: &[u8]) -> Vec<Segment> {
                 let mut numbers = Vec::with_capacity(count);
                 for i in 0..count {
                     let o = 13 + i * 4;
-                    numbers.push(u32::from_be_bytes([rest[o], rest[o + 1], rest[o + 2], rest[o + 3]]));
+                    numbers.push(u32::from_be_bytes([
+                        rest[o],
+                        rest[o + 1],
+                        rest[o + 2],
+                        rest[o + 3],
+                    ]));
                 }
                 rest = &rest[13 + count * 4..];
-                out.push(Segment::Ack { conv, opt, receiving_window: window, receiving_next: next, timestamp: ts, numbers });
+                out.push(Segment::Ack {
+                    conv,
+                    opt,
+                    receiving_window: window,
+                    receiving_next: next,
+                    timestamp: ts,
+                    numbers,
+                });
             }
             _ => {
                 if rest.len() < 12 {
@@ -209,7 +244,14 @@ pub fn parse_packet(buf: &[u8]) -> Vec<Segment> {
                 let receiving_next = u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]);
                 let peer_rto = u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
                 rest = &rest[12..];
-                out.push(Segment::Cmd { conv, cmd, opt, sending_next, receiving_next, peer_rto });
+                out.push(Segment::Cmd {
+                    conv,
+                    cmd,
+                    opt,
+                    sending_next,
+                    receiving_next,
+                    peer_rto,
+                });
             }
         }
     }
@@ -227,7 +269,11 @@ struct RoundTrip {
 
 impl RoundTrip {
     fn new(tti: u32) -> Self {
-        RoundTrip { rto: 100, min_rtt: tti, ..Default::default() }
+        RoundTrip {
+            rto: 100,
+            min_rtt: tti,
+            ..Default::default()
+        }
     }
 
     fn update_peer_rto(&mut self, rto: u32, current: u32) {
@@ -331,7 +377,11 @@ impl Inner {
     }
 
     fn ping(&mut self, current: u32, cmd: u8) {
-        let opt = if self.state == State::ReadyToClose { OPT_CLOSE } else { 0 };
+        let opt = if self.state == State::ReadyToClose {
+            OPT_CLOSE
+        } else {
+            0
+        };
         let data = serialize_cmd(
             self.conv,
             cmd,
@@ -365,7 +415,13 @@ impl Inner {
     // ---- sending window ----
 
     fn window_push(&mut self, number: u32, payload: Vec<u8>) {
-        self.send_window.push(SendEntry { number, payload, ts: 0, timeout: 0, transmit: 0 });
+        self.send_window.push(SendEntry {
+            number,
+            payload,
+            ts: 0,
+            timeout: 0,
+            transmit: 0,
+        });
     }
 
     fn window_len(&self) -> u32 {
@@ -378,7 +434,11 @@ impl Inner {
 
     fn find_first_unacked(&mut self) {
         let first = self.first_unacked;
-        let now = self.send_window.first().map(|e| e.number).unwrap_or(self.next_number);
+        let now = self
+            .send_window
+            .first()
+            .map(|e| e.number)
+            .unwrap_or(self.next_number);
         self.first_unacked = now;
         if first != now {
             self.first_unacked_updated = true;
@@ -441,7 +501,11 @@ impl Inner {
             e.timeout = current.wrapping_add(rto);
             e.ts = current;
             e.transmit += 1;
-            let opt = if state == State::ReadyToClose { OPT_CLOSE } else { 0 };
+            let opt = if state == State::ReadyToClose {
+                OPT_CLOSE
+            } else {
+                0
+            };
             let seg = serialize_data(conv, opt, e.ts, e.number, self.first_unacked, &e.payload);
             payloads.push(seg);
             in_flight += 1;
@@ -512,7 +576,11 @@ impl Inner {
         let conv = self.conv;
         let window = self.recv_next.wrapping_add(self.recv_size);
         let next = self.recv_next;
-        let opt = if self.state == State::ReadyToClose { OPT_CLOSE } else { 0 };
+        let opt = if self.state == State::ReadyToClose {
+            OPT_CLOSE
+        } else {
+            0
+        };
         for c in chunks {
             let seg = serialize_ack(conv, opt, window, next, ts, &c);
             self.emit(seg);
@@ -535,8 +603,10 @@ impl Inner {
         }
         // Half-closed peers keep the session alive until the peer terminates; an
         // idle session is reaped below.
-        if matches!(self.state, State::ReadyToClose | State::PeerClosed | State::PeerTerminating)
-            && current.wrapping_sub(self.last_incoming) >= 60000
+        if matches!(
+            self.state,
+            State::ReadyToClose | State::PeerClosed | State::PeerTerminating
+        ) && current.wrapping_sub(self.last_incoming) >= 60000
         {
             self.set_state(State::Terminated);
         }
@@ -577,7 +647,14 @@ impl Inner {
                 }
             }
             match seg {
-                Segment::Data { opt: _, ts, number, sending_next, payload, .. } => {
+                Segment::Data {
+                    opt: _,
+                    ts,
+                    number,
+                    sending_next,
+                    payload,
+                    ..
+                } => {
                     let idx = number.wrapping_sub(self.recv_next);
                     if idx >= self.recv_size {
                         continue;
@@ -592,7 +669,14 @@ impl Inner {
                         let _ = self.down.send(Some(p));
                     }
                 }
-                Segment::Ack { opt: _, receiving_window, receiving_next, timestamp, numbers, .. } => {
+                Segment::Ack {
+                    opt: _,
+                    receiving_window,
+                    receiving_next,
+                    timestamp,
+                    numbers,
+                    ..
+                } => {
                     if self.remote_next < receiving_window {
                         self.remote_next = receiving_window;
                     }
@@ -613,14 +697,23 @@ impl Inner {
                     if maxack_removed {
                         self.handle_fast_ack(maxack, self.roundtrip.rto);
                         if current.wrapping_sub(timestamp) < 10000 {
-                            self.roundtrip.update(current.wrapping_sub(timestamp), current);
+                            self.roundtrip
+                                .update(current.wrapping_sub(timestamp), current);
                         }
                     }
                 }
-                Segment::Cmd { cmd, sending_next, receiving_next, peer_rto, .. } => {
+                Segment::Cmd {
+                    cmd,
+                    sending_next,
+                    receiving_next,
+                    peer_rto,
+                    ..
+                } => {
                     if cmd == CMD_TERMINATE {
                         match self.state {
-                            State::Active | State::PeerClosed => self.set_state(State::PeerTerminating),
+                            State::Active | State::PeerClosed => {
+                                self.set_state(State::PeerTerminating)
+                            }
                             State::ReadyToClose => self.set_state(State::Terminating),
                             State::Terminating => self.set_state(State::Terminated),
                             _ => {}
@@ -646,7 +739,11 @@ pub struct KcpConn {
 }
 
 impl KcpConn {
-    fn new(conv: u16, cfg: KcpConfig, out: UnboundedSender<Vec<u8>>) -> (Arc<KcpConn>, UnboundedSender<Segment>) {
+    fn new(
+        conv: u16,
+        cfg: KcpConfig,
+        out: UnboundedSender<Vec<u8>>,
+    ) -> (Arc<KcpConn>, UnboundedSender<Segment>) {
         let (down_tx, down_rx) = unbounded_channel();
         let inner = Inner {
             conv,
@@ -674,7 +771,10 @@ impl KcpConn {
             out,
             down: down_tx,
         };
-        let conn = Arc::new(KcpConn { inner: Arc::new(Mutex::new(inner)), down: Arc::new(tokio::sync::Mutex::new(down_rx)) });
+        let conn = Arc::new(KcpConn {
+            inner: Arc::new(Mutex::new(inner)),
+            down: Arc::new(tokio::sync::Mutex::new(down_rx)),
+        });
         let (seg_tx, mut seg_rx) = unbounded_channel::<Segment>();
         let c = conn.clone();
         tokio::spawn(async move {
@@ -719,7 +819,8 @@ impl KcpConn {
             let mut attempts = 0u8;
             loop {
                 let mut inner = self.inner.lock().unwrap();
-                if !inner.closed_write && (inner.window_len() <= inner.window_size || attempts >= 8) {
+                if !inner.closed_write && (inner.window_len() <= inner.window_size || attempts >= 8)
+                {
                     let number = inner.next_number;
                     inner.next_number += 1;
                     inner.window_push(number, chunk.clone());
@@ -760,7 +861,9 @@ impl Drop for KcpConn {
                 let rto = inner.roundtrip.rto;
                 // One terminate is enough: duplicates make the peer discard
                 // whatever the last ACK-sequence still allowed in flight.
-                let _ = inner.out.send(serialize_cmd(conv, CMD_TERMINATE, 0, sn, rcv, rto));
+                let _ = inner
+                    .out
+                    .send(serialize_cmd(conv, CMD_TERMINATE, 0, sn, rcv, rto));
                 let _ = current;
             }
         }
@@ -779,12 +882,22 @@ pub struct KcpStream {
 impl KcpStream {
     pub fn new(conn: Arc<KcpConn>) -> Self {
         let down = conn.down.clone();
-        KcpStream { conn, down, current: Vec::new(), pos: 0, eof: false }
+        KcpStream {
+            conn,
+            down,
+            current: Vec::new(),
+            pos: 0,
+            eof: false,
+        }
     }
 }
 
 impl AsyncRead for KcpStream {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let me = self.get_mut();
         loop {
             if me.pos < me.current.len() {
@@ -820,7 +933,11 @@ impl AsyncRead for KcpStream {
 }
 
 impl AsyncWrite for KcpStream {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         match self.conn.write_payload(buf) {
             Ok(n) => Poll::Ready(Ok(n)),
             Err(e) => Poll::Ready(Err(e)),
@@ -921,9 +1038,14 @@ where
             Err(_) => break,
         };
         let segments = parse_packet(&buf[..n]);
-        let Some(first) = segments.first() else { continue };
+        let Some(first) = segments.first() else {
+            continue;
+        };
         let conv = first.conv();
-        if let Segment::Cmd { cmd: CMD_TERMINATE, .. } = first {
+        if let Segment::Cmd {
+            cmd: CMD_TERMINATE, ..
+        } = first
+        {
             if !sessions.contains_key(&(peer, conv)) {
                 continue;
             }
@@ -961,7 +1083,14 @@ mod tests {
         let data = serialize_data(7, 0, 11, 42, 40, b"hello kcp");
         let segs = parse_packet(&data);
         match &segs[0] {
-            Segment::Data { conv, ts, number, sending_next, payload, .. } => {
+            Segment::Data {
+                conv,
+                ts,
+                number,
+                sending_next,
+                payload,
+                ..
+            } => {
                 assert_eq!(*conv, 7);
                 assert_eq!(*ts, 11);
                 assert_eq!(*number, 42);
@@ -975,7 +1104,14 @@ mod tests {
         let ack = serialize_ack(7, 1, 40, 43, 9, &[40, 41, 42]);
         let segs = parse_packet(&ack);
         match &segs[0] {
-            Segment::Ack { conv, opt, receiving_window, receiving_next, numbers, .. } => {
+            Segment::Ack {
+                conv,
+                opt,
+                receiving_window,
+                receiving_next,
+                numbers,
+                ..
+            } => {
                 assert_eq!(*conv, 7);
                 assert_eq!(*opt, 1);
                 assert_eq!(*receiving_window, 40);
@@ -989,7 +1125,14 @@ mod tests {
         let cmd = serialize_cmd(9, CMD_PING, 0, 5, 6, 120);
         let segs = parse_packet(&cmd);
         match &segs[0] {
-            Segment::Cmd { conv, cmd, sending_next, receiving_next, peer_rto, .. } => {
+            Segment::Cmd {
+                conv,
+                cmd,
+                sending_next,
+                receiving_next,
+                peer_rto,
+                ..
+            } => {
                 assert_eq!(*conv, 9);
                 assert_eq!(*cmd, CMD_PING);
                 assert_eq!(*sending_next, 5);

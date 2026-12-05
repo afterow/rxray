@@ -55,7 +55,10 @@ mod tests {
         let iv = [9u8; 16];
         // Drain any state left by other tests by using a unique triple per call.
         assert!(check_session(&user, &key, &iv));
-        assert!(!check_session(&user, &key, &iv), "second request must be rejected");
+        assert!(
+            !check_session(&user, &key, &iv),
+            "second request must be rejected"
+        );
         // A different body iv is a different session.
         assert!(check_session(&user, &key, &[10u8; 16]));
         // A different user is a different session.

@@ -87,7 +87,10 @@ impl Ctx {
     }
 
     fn sizes(&self) -> HashMap<String, usize> {
-        self.vars.iter().map(|(k, v)| (k.clone(), v.len())).collect()
+        self.vars
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect()
     }
 
     fn metadata_u64(&mut self, name: &str, value: u64) {
@@ -96,7 +99,11 @@ impl Ctx {
 }
 
 /// 按官方 `loadMetadata` 的口径填 `local_*` / `remote_*` 与 `src_*`/`dst_*` 别名。
-pub fn load_metadata(ctx: &mut Ctx, local: Option<std::net::SocketAddr>, remote: Option<std::net::SocketAddr>) {
+pub fn load_metadata(
+    ctx: &mut Ctx,
+    local: Option<std::net::SocketAddr>,
+    remote: Option<std::net::SocketAddr>,
+) {
     if let Some(addr) = local {
         load_one(ctx, "local", addr);
         if let std::net::IpAddr::V4(ip) = addr.ip() {
@@ -250,8 +257,12 @@ pub fn evaluate_expr(expr: &Expr, ctx: &mut Ctx) -> Result<Val, String> {
             }
             Ok(Val::Bytes(source[..length as usize].to_vec()))
         }
-        "add" => eval_u64_binop(&expr.args, "add", ctx, |l, r| l.checked_add(r).ok_or_else(|| "add overflow".to_string())),
-        "sub" => eval_u64_binop(&expr.args, "sub", ctx, |l, r| l.checked_sub(r).ok_or_else(|| "sub underflow".to_string())),
+        "add" => eval_u64_binop(&expr.args, "add", ctx, |l, r| {
+            l.checked_add(r).ok_or_else(|| "add overflow".to_string())
+        }),
+        "sub" => eval_u64_binop(&expr.args, "sub", ctx, |l, r| {
+            l.checked_sub(r).ok_or_else(|| "sub underflow".to_string())
+        }),
         "and" => eval_u64_binop(&expr.args, "and", ctx, |l, r| Ok(l & r)),
         "or" => eval_u64_binop(&expr.args, "or", ctx, |l, r| Ok(l | r)),
         "shl" => eval_u64_binop(&expr.args, "shl", ctx, |l, r| {
@@ -468,7 +479,10 @@ fn state_store() -> &'static StateStore {
 
 const STATE_TTL: Duration = Duration::from_secs(5);
 
-pub fn state_key(local: Option<std::net::SocketAddr>, remote: Option<std::net::SocketAddr>) -> String {
+pub fn state_key(
+    local: Option<std::net::SocketAddr>,
+    remote: Option<std::net::SocketAddr>,
+) -> String {
     let l = local.map(|a| a.to_string()).unwrap_or_default();
     let r = remote.map(|a| a.to_string()).unwrap_or_default();
     format!("{l}|{r}")
@@ -491,7 +505,16 @@ pub fn state_get(key: &str) -> Option<HashMap<String, Vec<u8>>> {
 
 pub fn state_set(key: &str, vars: HashMap<String, Vec<u8>>) {
     if let Ok(mut map) = state_store().entries.lock() {
-        map.insert(key.to_string(), (Ctx { vars, metadata: HashMap::new() }, Instant::now() + STATE_TTL));
+        map.insert(
+            key.to_string(),
+            (
+                Ctx {
+                    vars,
+                    metadata: HashMap::new(),
+                },
+                Instant::now() + STATE_TTL,
+            ),
+        );
     }
 }
 
@@ -506,7 +529,10 @@ pub fn evaluate_items(items: &[Item], ctx: &mut Ctx) -> Result<Vec<u8>, String> 
 
 /// 官方 `measureUDPItemsWithFallback`：`fallback` 是发送侧 `capture` 的尺寸表，
 /// 接收序列里 `reuse` 这些变量时靠它算长度。
-pub fn measure_items(items: &[Item], fallback: Option<&HashMap<String, usize>>) -> Result<usize, String> {
+pub fn measure_items(
+    items: &[Item],
+    fallback: Option<&HashMap<String, usize>>,
+) -> Result<usize, String> {
     let mut sizes: HashMap<String, usize> = fallback.cloned().unwrap_or_default();
     let mut total = 0usize;
     for item in items.iter() {
@@ -590,7 +616,9 @@ pub async fn write_sequence<W: AsyncWrite + Unpin>(
     for item in seq.items.iter() {
         if item.delay_max > 0 {
             if !merged.is_empty() {
-                w.write_all(&merged).await.map_err(|e| format!("write header: {e}"))?;
+                w.write_all(&merged)
+                    .await
+                    .map_err(|e| format!("write header: {e}"))?;
                 merged.clear();
             }
             let ms = rand_between(item.delay_min, item.delay_max);
@@ -601,7 +629,9 @@ pub async fn write_sequence<W: AsyncWrite + Unpin>(
         merged.extend_from_slice(&evaluate_item(item, ctx)?);
     }
     if !merged.is_empty() {
-        w.write_all(&merged).await.map_err(|e| format!("write header: {e}"))?;
+        w.write_all(&merged)
+            .await
+            .map_err(|e| format!("write header: {e}"))?;
     }
     Ok(())
 }
@@ -697,7 +727,10 @@ mod tests {
     use super::*;
 
     fn bytes_expr(items: Vec<ExprArg>) -> Expr {
-        Expr { op: "concat".to_string(), args: items }
+        Expr {
+            op: "concat".to_string(),
+            args: items,
+        }
     }
 
     #[test]
@@ -712,45 +745,113 @@ mod tests {
                 ExprArg::Bytes(b"ab".to_vec()),
             ],
         };
-        assert_eq!(evaluate_expr(&pad, &mut ctx).unwrap(), Val::Bytes(b"Aabab".to_vec()));
+        assert_eq!(
+            evaluate_expr(&pad, &mut ctx).unwrap(),
+            Val::Bytes(b"Aabab".to_vec())
+        );
         // slice(pad,1,2) -> "ab"
         let slice = Expr {
             op: "slice".to_string(),
-            args: vec![ExprArg::Expr(Box::new(pad)), ExprArg::U64(1), ExprArg::U64(2)],
+            args: vec![
+                ExprArg::Expr(Box::new(pad)),
+                ExprArg::U64(1),
+                ExprArg::U64(2),
+            ],
         };
-        assert_eq!(evaluate_expr(&slice, &mut ctx).unwrap(), Val::Bytes(b"ab".to_vec()));
+        assert_eq!(
+            evaluate_expr(&slice, &mut ctx).unwrap(),
+            Val::Bytes(b"ab".to_vec())
+        );
         // be16(0x1234) / le16(0x1234)
-        let be = Expr { op: "be16".to_string(), args: vec![ExprArg::U64(0x1234)] };
-        assert_eq!(evaluate_expr(&be, &mut ctx).unwrap(), Val::Bytes(vec![0x12, 0x34]));
-        let le = Expr { op: "le64".to_string(), args: vec![ExprArg::U64(1)] };
-        assert_eq!(evaluate_expr(&le, &mut ctx).unwrap(), Val::Bytes(vec![1, 0, 0, 0, 0, 0, 0, 0]));
+        let be = Expr {
+            op: "be16".to_string(),
+            args: vec![ExprArg::U64(0x1234)],
+        };
+        assert_eq!(
+            evaluate_expr(&be, &mut ctx).unwrap(),
+            Val::Bytes(vec![0x12, 0x34])
+        );
+        let le = Expr {
+            op: "le64".to_string(),
+            args: vec![ExprArg::U64(1)],
+        };
+        assert_eq!(
+            evaluate_expr(&le, &mut ctx).unwrap(),
+            Val::Bytes(vec![1, 0, 0, 0, 0, 0, 0, 0])
+        );
         // add/sub/shl/shr/xor
-        let add = Expr { op: "add".to_string(), args: vec![ExprArg::U64(2), ExprArg::U64(3)] };
+        let add = Expr {
+            op: "add".to_string(),
+            args: vec![ExprArg::U64(2), ExprArg::U64(3)],
+        };
         assert_eq!(evaluate_expr(&add, &mut ctx).unwrap(), Val::U64(5));
-        let sub = Expr { op: "sub".to_string(), args: vec![ExprArg::U64(2), ExprArg::U64(3)] };
-        assert!(evaluate_expr(&sub, &mut ctx).unwrap_err().contains("sub underflow"));
-        let shl = Expr { op: "shl".to_string(), args: vec![ExprArg::U64(1), ExprArg::U64(64)] };
-        assert!(evaluate_expr(&shl, &mut ctx).unwrap_err().contains("shift out of range"));
-        let xor = Expr { op: "xor16".to_string(), args: vec![ExprArg::U64(0x1234), ExprArg::U64(0xFFFF)] };
+        let sub = Expr {
+            op: "sub".to_string(),
+            args: vec![ExprArg::U64(2), ExprArg::U64(3)],
+        };
+        assert!(evaluate_expr(&sub, &mut ctx)
+            .unwrap_err()
+            .contains("sub underflow"));
+        let shl = Expr {
+            op: "shl".to_string(),
+            args: vec![ExprArg::U64(1), ExprArg::U64(64)],
+        };
+        assert!(evaluate_expr(&shl, &mut ctx)
+            .unwrap_err()
+            .contains("shift out of range"));
+        let xor = Expr {
+            op: "xor16".to_string(),
+            args: vec![ExprArg::U64(0x1234), ExprArg::U64(0xFFFF)],
+        };
         assert_eq!(evaluate_expr(&xor, &mut ctx).unwrap(), Val::U64(0xEDCB));
         // truncate + 越界
-        let tr = Expr { op: "truncate".to_string(), args: vec![ExprArg::Bytes(b"abcd".to_vec()), ExprArg::U64(2)] };
-        assert_eq!(evaluate_expr(&tr, &mut ctx).unwrap(), Val::Bytes(b"ab".to_vec()));
-        let bad = Expr { op: "truncate".to_string(), args: vec![ExprArg::Bytes(b"ab".to_vec()), ExprArg::U64(3)] };
-        assert!(evaluate_expr(&bad, &mut ctx).unwrap_err().contains("truncate out of bounds"));
+        let tr = Expr {
+            op: "truncate".to_string(),
+            args: vec![ExprArg::Bytes(b"abcd".to_vec()), ExprArg::U64(2)],
+        };
+        assert_eq!(
+            evaluate_expr(&tr, &mut ctx).unwrap(),
+            Val::Bytes(b"ab".to_vec())
+        );
+        let bad = Expr {
+            op: "truncate".to_string(),
+            args: vec![ExprArg::Bytes(b"ab".to_vec()), ExprArg::U64(3)],
+        };
+        assert!(evaluate_expr(&bad, &mut ctx)
+            .unwrap_err()
+            .contains("truncate out of bounds"));
         // 未知 op / 未知变量
-        let nope = Expr { op: "nope".to_string(), args: vec![ExprArg::U64(1)] };
-        assert!(evaluate_expr(&nope, &mut ctx).unwrap_err().contains("unsupported expr op: nope"));
-        let var = Expr { op: "concat".to_string(), args: vec![ExprArg::Var("missing".to_string())] };
-        assert!(evaluate_expr(&var, &mut ctx).unwrap_err().contains("unknown variable: missing"));
+        let nope = Expr {
+            op: "nope".to_string(),
+            args: vec![ExprArg::U64(1)],
+        };
+        assert!(evaluate_expr(&nope, &mut ctx)
+            .unwrap_err()
+            .contains("unsupported expr op: nope"));
+        let var = Expr {
+            op: "concat".to_string(),
+            args: vec![ExprArg::Var("missing".to_string())],
+        };
+        assert!(evaluate_expr(&var, &mut ctx)
+            .unwrap_err()
+            .contains("unknown variable: missing"));
     }
 
     #[test]
     fn udp_items_roundtrip_and_match() {
         // 发送序列：4B 固定随机（capture txid）+ "HC" + be16(0x1234)
         let items = vec![
-            Item { rand: 4, rand_min: 0x41, rand_max: 0x41, save: "txid".into(), ..Default::default() },
-            Item { packet: b"HC".to_vec(), ..Default::default() },
+            Item {
+                rand: 4,
+                rand_min: 0x41,
+                rand_max: 0x41,
+                save: "txid".into(),
+                ..Default::default()
+            },
+            Item {
+                packet: b"HC".to_vec(),
+                ..Default::default()
+            },
             Item {
                 expr: Some(Expr {
                     op: "be16".to_string(),
@@ -771,9 +872,19 @@ mod tests {
         // 注意 `reuse` 依赖尺寸表：首次匹配时 `vars` 为空，只有同序列里已 capture 的
         // 变量才有尺寸（官方的 `matchUDPItems` 同样只认 `ctx.vars`）。
         let recv = vec![
-            Item { packet: b"HC".to_vec(), ..Default::default() },
-            Item { rand: 4, save: "tag".into(), ..Default::default() },
-            Item { var: "tag".into(), ..Default::default() },
+            Item {
+                packet: b"HC".to_vec(),
+                ..Default::default()
+            },
+            Item {
+                rand: 4,
+                save: "tag".into(),
+                ..Default::default()
+            },
+            Item {
+                var: "tag".into(),
+                ..Default::default()
+            },
         ];
         let data = [b"HC".as_slice(), &[0x41u8; 8]].concat();
         let vars = match_items(&recv, &data, 10, None).unwrap();
@@ -792,14 +903,25 @@ mod tests {
         // concat(bytes(3), be16(x), slice("abcd",1,2), pad("a",4,"b")) = 3+2+2+4
         let e = bytes_expr(vec![
             ExprArg::Bytes(vec![1, 2, 3]),
-            ExprArg::Expr(Box::new(Expr { op: "be16".to_string(), args: vec![ExprArg::U64(0x0100)] })),
+            ExprArg::Expr(Box::new(Expr {
+                op: "be16".to_string(),
+                args: vec![ExprArg::U64(0x0100)],
+            })),
             ExprArg::Expr(Box::new(Expr {
                 op: "slice".to_string(),
-                args: vec![ExprArg::Bytes(b"abcd".to_vec()), ExprArg::U64(1), ExprArg::U64(2)],
+                args: vec![
+                    ExprArg::Bytes(b"abcd".to_vec()),
+                    ExprArg::U64(1),
+                    ExprArg::U64(2),
+                ],
             })),
             ExprArg::Expr(Box::new(Expr {
                 op: "pad".to_string(),
-                args: vec![ExprArg::Bytes(b"a".to_vec()), ExprArg::U64(4), ExprArg::Bytes(b"b".to_vec())],
+                args: vec![
+                    ExprArg::Bytes(b"a".to_vec()),
+                    ExprArg::U64(4),
+                    ExprArg::Bytes(b"b".to_vec()),
+                ],
             })),
         ]);
         assert_eq!(measure_expr(&e, &mut sizes).unwrap(), 11);
@@ -809,14 +931,26 @@ mod tests {
 
     #[test]
     fn tcp_handshake_roundtrip_reuses_capture() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let cfg = HdrCustomCfg {
                 clients: vec![Sequence {
-                    items: vec![Item { rand: 2, rand_min: 0x2a, rand_max: 0x2a, save: "txid".into(), ..Default::default() }],
+                    items: vec![Item {
+                        rand: 2,
+                        rand_min: 0x2a,
+                        rand_max: 0x2a,
+                        save: "txid".into(),
+                        ..Default::default()
+                    }],
                 }],
                 servers: vec![Sequence {
-                    items: vec![Item { var: "txid".into(), ..Default::default() }],
+                    items: vec![Item {
+                        var: "txid".into(),
+                        ..Default::default()
+                    }],
                 }],
                 errors: vec![],
             };
@@ -839,16 +973,43 @@ mod tests {
 
     #[test]
     fn tcp_handshake_rejects_mismatched_server_sequence() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let cli_cfg = HdrCustomCfg {
-                clients: vec![Sequence { items: vec![Item { rand: 2, rand_min: 0x2a, rand_max: 0x2a, save: "txid".into(), ..Default::default() }] }],
-                servers: vec![Sequence { items: vec![Item { var: "txid".into(), ..Default::default() }] }],
+                clients: vec![Sequence {
+                    items: vec![Item {
+                        rand: 2,
+                        rand_min: 0x2a,
+                        rand_max: 0x2a,
+                        save: "txid".into(),
+                        ..Default::default()
+                    }],
+                }],
+                servers: vec![Sequence {
+                    items: vec![Item {
+                        var: "txid".into(),
+                        ..Default::default()
+                    }],
+                }],
                 errors: vec![],
             };
             let srv_cfg = HdrCustomCfg {
-                clients: vec![Sequence { items: vec![Item { rand: 2, save: "txid".into(), ..Default::default() }] }],
-                servers: vec![Sequence { items: vec![Item { packet: vec![1, 2], ..Default::default() }] }],
+                clients: vec![Sequence {
+                    items: vec![Item {
+                        rand: 2,
+                        save: "txid".into(),
+                        ..Default::default()
+                    }],
+                }],
+                servers: vec![Sequence {
+                    items: vec![Item {
+                        packet: vec![1, 2],
+                        ..Default::default()
+                    }],
+                }],
                 errors: vec![],
             };
             let (mut a, mut b) = tokio::io::duplex(4096);
@@ -866,7 +1027,10 @@ mod tests {
     }
 
     fn expr_be16_metadata(name: &str) -> Expr {
-        Expr { op: "be16".to_string(), args: vec![ExprArg::Metadata(name.to_string())] }
+        Expr {
+            op: "be16".to_string(),
+            args: vec![ExprArg::Metadata(name.to_string())],
+        }
     }
 
     #[test]
@@ -874,27 +1038,53 @@ mod tests {
         // 官方 `tcpCustomClientConn.Wrap` / `tcpCustomServerConn.Handshake` 都用
         // `newEvalContextWithAddrs(LocalAddr(), RemoteAddr())` 建 ctx，所以
         // `be16(remote_port)` 在客户端写、`be16(local_port)` 在服务端读必须得到同一串字节。
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let cfg = HdrCustomCfg {
-                clients: vec![Sequence { items: vec![Item { expr: Some(expr_be16_metadata("remote_port")), ..Default::default() }] }],
-                servers: vec![Sequence { items: vec![Item { packet: b"pong".to_vec(), ..Default::default() }] }],
+                clients: vec![Sequence {
+                    items: vec![Item {
+                        expr: Some(expr_be16_metadata("remote_port")),
+                        ..Default::default()
+                    }],
+                }],
+                servers: vec![Sequence {
+                    items: vec![Item {
+                        packet: b"pong".to_vec(),
+                        ..Default::default()
+                    }],
+                }],
                 errors: vec![],
             };
             let (mut a, mut b) = tokio::io::duplex(4096);
             let cfg2 = cfg.clone();
             let srv_cfg = HdrCustomCfg {
-                clients: vec![Sequence { items: vec![Item { expr: Some(expr_be16_metadata("local_port")), ..Default::default() }] }],
+                clients: vec![Sequence {
+                    items: vec![Item {
+                        expr: Some(expr_be16_metadata("local_port")),
+                        ..Default::default()
+                    }],
+                }],
                 servers: cfg.servers.clone(),
                 errors: vec![],
             };
             let srv = tokio::spawn(async move {
                 let mut ctx = Ctx::new();
-                load_metadata(&mut ctx, "127.0.0.1:12345".parse().ok(), "127.0.0.1:50413".parse().ok());
+                load_metadata(
+                    &mut ctx,
+                    "127.0.0.1:12345".parse().ok(),
+                    "127.0.0.1:50413".parse().ok(),
+                );
                 server_handshake(&mut b, &srv_cfg, &mut ctx).await
             });
             let mut ctx = Ctx::new();
-            load_metadata(&mut ctx, "127.0.0.1:50413".parse().ok(), "127.0.0.1:12345".parse().ok());
+            load_metadata(
+                &mut ctx,
+                "127.0.0.1:50413".parse().ok(),
+                "127.0.0.1:12345".parse().ok(),
+            );
             // `servers` 序列在握手阶段就被读掉（官方 `client_handshake` 同款），
             // 所以这里只要两侧都成功即说明 2 字节头部按 metadata 对齐了。
             client_handshake(&mut a, &cfg2, &mut ctx).await.unwrap();
@@ -906,13 +1096,37 @@ mod tests {
     fn metadata_aliases_match_official_direction() {
         // local → dst_*、remote → src_*（官方 `loadIPPortMetadata` 的别名方向）。
         let mut ctx = Ctx::new();
-        load_metadata(&mut ctx, "10.0.0.1:1111".parse().ok(), "10.0.0.2:2222".parse().ok());
+        load_metadata(
+            &mut ctx,
+            "10.0.0.1:1111".parse().ok(),
+            "10.0.0.2:2222".parse().ok(),
+        );
         assert_eq!(ctx.metadata.get("dst_port_u16"), Some(&Val::U64(1111)));
         assert_eq!(ctx.metadata.get("src_port_u16"), Some(&Val::U64(2222)));
-        assert_eq!(ctx.metadata.get("local_ip4_u32").and_then(|v| v.as_u64().ok()), Some(0x0a00_0001));
-        assert_eq!(ctx.metadata.get("dst_ip4_u32").and_then(|v| v.as_u64().ok()), Some(0x0a00_0001));
-        assert_eq!(ctx.metadata.get("remote_ip4_u32").and_then(|v| v.as_u64().ok()), Some(0x0a00_0002));
-        assert_eq!(ctx.metadata.get("src_ip4_u32").and_then(|v| v.as_u64().ok()), Some(0x0a00_0002));
+        assert_eq!(
+            ctx.metadata
+                .get("local_ip4_u32")
+                .and_then(|v| v.as_u64().ok()),
+            Some(0x0a00_0001)
+        );
+        assert_eq!(
+            ctx.metadata
+                .get("dst_ip4_u32")
+                .and_then(|v| v.as_u64().ok()),
+            Some(0x0a00_0001)
+        );
+        assert_eq!(
+            ctx.metadata
+                .get("remote_ip4_u32")
+                .and_then(|v| v.as_u64().ok()),
+            Some(0x0a00_0002)
+        );
+        assert_eq!(
+            ctx.metadata
+                .get("src_ip4_u32")
+                .and_then(|v| v.as_u64().ok()),
+            Some(0x0a00_0002)
+        );
     }
 
     #[test]

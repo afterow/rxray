@@ -35,22 +35,30 @@ fn parse_byte_slice(data: Option<&Value>, typ: &str) -> Result<Vec<u8>, String> 
                 }
                 Ok(out)
             }
-            Some(_) => Err("json: cannot unmarshal non-array into Go value of type []uint8".to_string()),
+            Some(_) => {
+                Err("json: cannot unmarshal non-array into Go value of type []uint8".to_string())
+            }
         },
         "str" => match data {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::String(s)) => Ok(s.as_bytes().to_vec()),
-            Some(_) => Err("json: cannot unmarshal non-string into Go value of type string".to_string()),
+            Some(_) => {
+                Err("json: cannot unmarshal non-string into Go value of type string".to_string())
+            }
         },
         "hex" => match data {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::String(s)) => decode_hex(s),
-            Some(_) => Err("json: cannot unmarshal non-string into Go value of type string".to_string()),
+            Some(_) => {
+                Err("json: cannot unmarshal non-string into Go value of type string".to_string())
+            }
         },
         "base64" => match data {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::String(s)) => decode_base64(s),
-            Some(_) => Err("json: cannot unmarshal non-string into Go value of type string".to_string()),
+            Some(_) => {
+                Err("json: cannot unmarshal non-string into Go value of type string".to_string())
+            }
         },
         _ => Err("unknown type".to_string()),
     }
@@ -158,9 +166,21 @@ fn raw_item(v: &Value) -> Result<RawItem, String> {
         delay,
         rand,
         rand_range,
-        capture: obj.get("capture").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-        typ: obj.get("type").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-        reuse: obj.get("reuse").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        capture: obj
+            .get("capture")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        typ: obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        reuse: obj
+            .get("reuse")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
         transform: obj.get("transform").cloned().filter(|v| !v.is_null()),
         packet: obj.get("packet").cloned(),
     })
@@ -168,10 +188,14 @@ fn raw_item(v: &Value) -> Result<RawItem, String> {
 
 /// 官方 `buildCustomTransform`。
 fn build_transform(v: &Value) -> Result<Expr, String> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| "json: cannot unmarshal non-object into Go value of type CustomTransform".to_string())?;
-    let op = obj.get("op").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let obj = v.as_object().ok_or_else(|| {
+        "json: cannot unmarshal non-object into Go value of type CustomTransform".to_string()
+    })?;
+    let op = obj
+        .get("op")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
     if op.is_empty() {
         return Err("transform op is required".to_string());
     }
@@ -188,14 +212,26 @@ fn build_transform(v: &Value) -> Result<Expr, String> {
 
 /// 官方 `buildCustomTransformArg`（`transform arg must set exactly one value`）。
 fn build_transform_arg(v: &Value) -> Result<ExprArg, String> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| "json: cannot unmarshal non-object into Go value of type CustomTransformArg".to_string())?;
-    let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let obj = v.as_object().ok_or_else(|| {
+        "json: cannot unmarshal non-object into Go value of type CustomTransformArg".to_string()
+    })?;
+    let typ = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
     let bytes = obj.get("bytes").filter(|v| !v.is_null());
     let u64v = obj.get("u64").filter(|v| !v.is_null());
-    let reuse = obj.get("reuse").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    let metadata = obj.get("metadata").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let reuse = obj
+        .get("reuse")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let metadata = obj
+        .get("metadata")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
     let transform = obj.get("transform").filter(|v| !v.is_null());
 
     let mut kinds = 0;
@@ -222,9 +258,9 @@ fn build_transform_arg(v: &Value) -> Result<ExprArg, String> {
         return Ok(ExprArg::Bytes(parse_byte_slice(bytes, &typ)?));
     }
     if let Some(v) = u64v {
-        let n = v
-            .as_u64()
-            .ok_or_else(|| "json: cannot unmarshal number into Go value of type uint64".to_string())?;
+        let n = v.as_u64().ok_or_else(|| {
+            "json: cannot unmarshal number into Go value of type uint64".to_string()
+        })?;
         return Ok(ExprArg::U64(n));
     }
     if !reuse.is_empty() {
@@ -283,9 +319,10 @@ pub fn from_settings(settings: Option<&Value>) -> Result<HdrCustomCfg, String> {
             Some(Value::Array(seqs)) => {
                 let mut out = Vec::with_capacity(seqs.len());
                 for seq in seqs {
-                    let items = seq
-                        .as_array()
-                        .ok_or_else(|| "json: cannot unmarshal non-array into Go value of type []TCPItem".to_string())?;
+                    let items = seq.as_array().ok_or_else(|| {
+                        "json: cannot unmarshal non-array into Go value of type []TCPItem"
+                            .to_string()
+                    })?;
                     let mut parsed = Vec::with_capacity(items.len());
                     for item in items {
                         parsed.push(raw_item(item)?);
@@ -294,7 +331,12 @@ pub fn from_settings(settings: Option<&Value>) -> Result<HdrCustomCfg, String> {
                 }
                 out
             }
-            Some(_) => return Err("json: cannot unmarshal non-array into Go value of type [][]TCPItem".to_string()),
+            Some(_) => {
+                return Err(
+                    "json: cannot unmarshal non-array into Go value of type [][]TCPItem"
+                        .to_string(),
+                )
+            }
         });
     }
     let errors_chain = chains.pop().unwrap_or_default();
@@ -342,7 +384,10 @@ pub struct HdrCustomUdpCfg {
     pub server: Vec<Item>,
 }
 
-fn parse_sequence_chain(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<RawItem>, String> {
+fn parse_sequence_chain(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<RawItem>, String> {
     match obj.get(key) {
         Some(Value::Null) | None => Ok(Vec::new()),
         Some(Value::Array(items)) => {
@@ -352,7 +397,9 @@ fn parse_sequence_chain(obj: &serde_json::Map<String, Value>, key: &str) -> Resu
             }
             Ok(out)
         }
-        Some(_) => Err("json: cannot unmarshal non-array into Go value of type []UDPItem".to_string()),
+        Some(_) => {
+            Err("json: cannot unmarshal non-array into Go value of type []UDPItem".to_string())
+        }
     }
 }
 
@@ -423,22 +470,43 @@ mod tests {
     #[test]
     fn rejects_invalid_specs() {
         let mixed = json!({"clients": [[{"packet": [1, 2], "rand": 4}]]});
-        assert_eq!(from_settings(Some(&mixed)).unwrap_err(), "exactly one item kind must be set");
+        assert_eq!(
+            from_settings(Some(&mixed)).unwrap_err(),
+            "exactly one item kind must be set"
+        );
         let capture_only = json!({"clients": [[{"capture": "x"}]]});
-        assert_eq!(from_settings(Some(&capture_only)).unwrap_err(), "exactly one item kind must be set");
+        assert_eq!(
+            from_settings(Some(&capture_only)).unwrap_err(),
+            "exactly one item kind must be set"
+        );
         let bad_name = json!({"clients": [[{"rand": 1, "capture": "1bad"}]]});
-        assert_eq!(from_settings(Some(&bad_name)).unwrap_err(), "invalid variable name");
+        assert_eq!(
+            from_settings(Some(&bad_name)).unwrap_err(),
+            "invalid variable name"
+        );
         let bad_range = json!({"clients": [[{"rand": 1, "randRange": "0-300"}]]});
-        assert_eq!(from_settings(Some(&bad_range)).unwrap_err(), "invalid randRange");
+        assert_eq!(
+            from_settings(Some(&bad_range)).unwrap_err(),
+            "invalid randRange"
+        );
         let bad_type = json!({"clients": [[{"packet": [1], "type": "bogus"}]]});
         assert_eq!(from_settings(Some(&bad_type)).unwrap_err(), "unknown type");
         let no_op = json!({"clients": [[{"transform": {"args": [{"u64": 1}]}}]]});
-        assert_eq!(from_settings(Some(&no_op)).unwrap_err(), "transform op is required");
+        assert_eq!(
+            from_settings(Some(&no_op)).unwrap_err(),
+            "transform op is required"
+        );
         let no_args = json!({"clients": [[{"transform": {"op": "be16", "args": []}}]]});
-        assert_eq!(from_settings(Some(&no_args)).unwrap_err(), "transform args are required");
+        assert_eq!(
+            from_settings(Some(&no_args)).unwrap_err(),
+            "transform args are required"
+        );
         let two_values = json!({"clients": [[{"transform": {"op": "be16",
             "args": [{"u64": 1, "reuse": "x"}]}}]]});
-        assert_eq!(from_settings(Some(&two_values)).unwrap_err(), "transform arg must set exactly one value");
+        assert_eq!(
+            from_settings(Some(&two_values)).unwrap_err(),
+            "transform arg must set exactly one value"
+        );
     }
 
     #[test]
@@ -466,7 +534,10 @@ mod tests {
             "exactly one item kind must be set"
         );
         assert_eq!(
-            from_udp_settings(Some(&json!({"server": [{"rand": 1, "randRange": "9-300"}]}))).unwrap_err(),
+            from_udp_settings(Some(
+                &json!({"server": [{"rand": 1, "randRange": "9-300"}]})
+            ))
+            .unwrap_err(),
             "invalid randRange"
         );
     }

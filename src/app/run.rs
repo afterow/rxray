@@ -93,7 +93,10 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     crate::logsink::set_default_out_tag(default_tag.clone());
     let first_outbound = Some(default_tag.clone());
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
-    let _inbound_tag = inbound.tag.clone().unwrap_or_else(|| "socks-in".to_string());
+    let _inbound_tag = inbound
+        .tag
+        .clone()
+        .unwrap_or_else(|| "socks-in".to_string());
     // dns.servers：官方 `NameServerConfig.Address` 是 `conf.Address`，字符串写法整体
     // 当作一个地址（`net.ParseAddress`），**不做 `host:port` 切分**；对象写法才是
     // `address` + `port`。地址不是 IP 时官方把它当域名交给 `url.Parse`，带冒号又不像
@@ -114,7 +117,11 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     // 官方 `defaultTag`：`servers[].tag` 为空时用顶层 `dns.tag`，再为空就随机生成
     // （只用于 `IsOwnLink` 相等比较，这里用下标保证不与任何入站 tag 撞车）。
     {
-        let top_tag = cfg.dns.as_ref().and_then(|d| d.tag.clone()).unwrap_or_default();
+        let top_tag = cfg
+            .dns
+            .as_ref()
+            .and_then(|d| d.tag.clone())
+            .unwrap_or_default();
         for (idx, server) in dns_servers.iter_mut().enumerate() {
             if server.tag.is_empty() {
                 server.tag = if top_tag.is_empty() {
@@ -152,7 +159,9 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         dns_servers,
         dns_hosts,
         cfg.dns.as_ref().is_some_and(|d| d.disable_fallback),
-        cfg.dns.as_ref().is_some_and(|d| d.disable_fallback_if_match),
+        cfg.dns
+            .as_ref()
+            .is_some_and(|d| d.disable_fallback_if_match),
         gv4,
         gv6,
     );
@@ -187,7 +196,11 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         if hop.is_some() {
             eprintln!("rxray: redirecting dials of outbound {tag} to {proxy}");
         }
-        if o.settings.as_ref().and_then(|s| s.final_rules.as_ref()).is_some_and(|r| !r.is_empty()) {
+        if o.settings
+            .as_ref()
+            .and_then(|s| s.final_rules.as_ref())
+            .is_some_and(|r| !r.is_empty())
+        {
             eprintln!(
                 "rxray: The \"finalRules\" setting is ignored when \"sockopt.dialerProxy\" is set, since freedom is not the final outbound."
             );
@@ -221,7 +234,11 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
                 "vless" | "vmess" | "trojan" | "shadowsocks" | "wireguard" | "hysteria"
             )
         })
-        .map(|i| i.tag.clone().unwrap_or_else(|| format!("{}-in", i.protocol)))
+        .map(|i| {
+            i.tag
+                .clone()
+                .unwrap_or_else(|| format!("{}-in", i.protocol))
+        })
         .collect();
     let domain_strategy = cfg
         .routing
@@ -304,7 +321,10 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
             }
             "hysteria" => {
                 let c = hysteria::HysteriaSettings::from_out(&st, ob.stream_settings.as_ref())?;
-                misc.push((tag, MiscOutbound::Hysteria(hysteria::HysteriaOutbound::new(c)?)));
+                misc.push((
+                    tag,
+                    MiscOutbound::Hysteria(hysteria::HysteriaOutbound::new(c)?),
+                ));
             }
             "dns" => {
                 // 官方 `nonIPQuery` 只认 reject/drop/skip（空串按 reject），
@@ -348,16 +368,22 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 ));
             }
             "wireguard" => {
-                let wg = wireguard_out::WgSettings::from_out(&st).map_err(|e| format!("outbound {tag}: {e}"))?;
-                let ob = wireguard_out::WireguardOutbound::new(&wg).map_err(|e| format!("outbound {tag}: {e}"))?;
+                let wg = wireguard_out::WgSettings::from_out(&st)
+                    .map_err(|e| format!("outbound {tag}: {e}"))?;
+                let ob = wireguard_out::WireguardOutbound::new(&wg)
+                    .map_err(|e| format!("outbound {tag}: {e}"))?;
                 misc.push((tag, MiscOutbound::Wireguard(std::sync::Arc::new(ob))));
             }
             "masque" => {
-                let mut cfg = masque::MasqueClientSettings::from_out(&st, ob.stream_settings.as_ref())?;
+                let mut cfg =
+                    masque::MasqueClientSettings::from_out(&st, ob.stream_settings.as_ref())?;
                 if let Some(dp) = cfg.dialer_proxy_tag.clone() {
                     cfg.dialer_hop = resolve_dialer_hop(dialer_cfg, &dp);
                 }
-                misc.push((tag, MiscOutbound::Masque(std::sync::Arc::new(masque_out::MasqueOutbound::new(cfg)))));
+                misc.push((
+                    tag,
+                    MiscOutbound::Masque(std::sync::Arc::new(masque_out::MasqueOutbound::new(cfg))),
+                ));
             }
             _ => {}
         }
@@ -373,10 +399,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             continue;
         };
         if let Some(c) = fragment_cfg_from(f) {
-            fragments.insert(
-                ob.tag.clone().unwrap_or_else(|| "freedom".to_string()),
-                c,
-            );
+            fragments.insert(ob.tag.clone().unwrap_or_else(|| "freedom".to_string()), c);
         }
     }
     let noises: Vec<freedom_noise::NoiseCfg> = cfg
@@ -422,7 +445,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             let st = o.stream_settings.as_ref()?;
             let tcp = st.tcp_settings.as_ref()?;
             let h = tcp.header.as_ref()?;
-            if !h.kind.as_deref().map(|k| k.eq_ignore_ascii_case("http")).unwrap_or(false) {
+            if !h
+                .kind
+                .as_deref()
+                .map(|k| k.eq_ignore_ascii_case("http"))
+                .unwrap_or(false)
+            {
                 return None;
             }
             // 无 tag 的出站由路由默认落 `"direct"`，与 `handle_direct` 的入参一致。
@@ -442,15 +470,18 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         })
         .collect();
     // 官方 `filter` 在 udp 链上包 `PacketConn`：socks/mixed 的 UDP associate 一样要看来源地址。
-    let udp_filters: std::collections::HashMap<String, std::sync::Arc<maskfilter::MaskFilter>> = cfg
-        .inbounds
-        .iter()
-        .filter(|i| matches!(i.protocol.as_str(), "socks" | "mixed"))
-        .filter_map(|i| {
-            let f = maskfilter::from_inbound(i, false).ok().flatten()?;
-            Some((i.tag.clone().unwrap_or_else(|| "in".to_string()), std::sync::Arc::new(f)))
-        })
-        .collect();
+    let udp_filters: std::collections::HashMap<String, std::sync::Arc<maskfilter::MaskFilter>> =
+        cfg.inbounds
+            .iter()
+            .filter(|i| matches!(i.protocol.as_str(), "socks" | "mixed"))
+            .filter_map(|i| {
+                let f = maskfilter::from_inbound(i, false).ok().flatten()?;
+                Some((
+                    i.tag.clone().unwrap_or_else(|| "in".to_string()),
+                    std::sync::Arc::new(f),
+                ))
+            })
+            .collect();
     let sniffings: std::collections::HashMap<String, sniff::SniffCfg> = cfg
         .inbounds
         .iter()
@@ -513,7 +544,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         fn sel_list(v: &serde_json::Value, key: &str) -> Vec<String> {
             v.get(key)
                 .and_then(|x| x.as_array())
-                .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default()
         }
         fn interval_of(v: &serde_json::Value, path: &[&str]) -> std::time::Duration {
@@ -533,10 +568,15 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             let ctx_obs = ctx.clone();
             let sel = sel_list(obs, "subjectSelector");
             let iv = interval_of(obs, &["probeInterval"]);
-            let url = obs.get("probeURL").and_then(|v| v.as_str()).map(str::to_string);
+            let url = obs
+                .get("probeURL")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             // 批次 463：官方 `enableConcurrency` 决定串行切片轮询还是一轮并发全探。
             let concurrent = observatory_concurrent_enabled(obs);
-            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv, url, concurrent).await; });
+            tokio::spawn(async move {
+                observatory_loop(ctx_obs, sel, iv, url, concurrent).await;
+            });
         }
         if let Some(obs) = cfg.burst_observatory.as_ref() {
             let ctx_obs = ctx.clone();
@@ -544,7 +584,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             let iv = interval_of(obs, &["pingConfig", "interval"]);
             // burstObservatory 复用同一近似循环；其单成员配置下串行/并发节拍一致，
             // 这里按默认串行切片调度（批次 463）。
-            tokio::spawn(async move { observatory_loop(ctx_obs, sel, iv, None, false).await; });
+            tokio::spawn(async move {
+                observatory_loop(ctx_obs, sel, iv, None, false).await;
+            });
         }
     }
 
@@ -581,7 +623,6 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         }
     }
 
-
     // One listener per inbound; both socks and http share the same dispatcher.
     let mut tasks = Vec::new();
     for inb in &cfg.inbounds {
@@ -597,11 +638,19 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 let l = TcpListener::bind(&listen)
                     .await
                     .map_err(|e| format!("bind {listen}: {e}"))?;
-                log_line(LogLevel::Info, &format!("transport/internet/tcp: listening tcp on {listen}"));
+                log_line(
+                    LogLevel::Info,
+                    &format!("transport/internet/tcp: listening tcp on {listen}"),
+                );
                 let accounts = inb
                     .settings
                     .as_ref()
-                    .map(|s| s.accounts.iter().map(|a| (a.user.clone(), a.pass.clone())).collect::<Vec<_>>())
+                    .map(|s| {
+                        s.accounts
+                            .iter()
+                            .map(|a| (a.user.clone(), a.pass.clone()))
+                            .collect::<Vec<_>>()
+                    })
                     .unwrap_or_default();
                 // 官方 `inbound.Gateway` = 监听配置，CONNECT 成功响应直接回它（listen 缺省 0.0.0.0）。
                 let bnd = listen.parse::<std::net::SocketAddr>().ok();
@@ -610,11 +659,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 let ctx = ctx.clone();
                 // 官方 `ServerConfig.UdpEnabled`：没写 `settings.udp: true` 时 UDP ASSOCIATE
                 // 在握手阶段就回 0x07 并写 rejected 行（`UDP is not enabled.`）。
-                let udp_ok = inb
-                    .settings
-                    .as_ref()
-                    .and_then(|s| s.udp)
-                    .unwrap_or(false);
+                let udp_ok = inb.settings.as_ref().and_then(|s| s.udp).unwrap_or(false);
                 // 官方 socks 入站在首字节不是 `0x05` / `0x04` 时把连接回退给 HTTP 解析
                 // （`proxy/socks` 内嵌的 http handler；失败时报 `proxy/http: failed to read http request …`）。
                 let h = std::sync::Arc::new(
@@ -716,7 +761,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 let accounts: Vec<(String, String)> = inb
                     .settings
                     .as_ref()
-                    .map(|s| s.accounts.iter().map(|a| (a.user.clone(), a.pass.clone())).collect())
+                    .map(|s| {
+                        s.accounts
+                            .iter()
+                            .map(|a| (a.user.clone(), a.pass.clone()))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let h = std::sync::Arc::new(
                     httpin::Handler::detached(accounts.clone())
@@ -726,11 +776,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 let bnd = listen.parse::<std::net::SocketAddr>().ok();
                 let mask = maskfilter::from_inbound(inb, true)?;
                 // mixed 的 socks 部分按本入站的 `settings.udp` 决定 UDP ASSOCIATE。
-                let udp_ok = inb
-                    .settings
-                    .as_ref()
-                    .and_then(|s| s.udp)
-                    .unwrap_or(false);
+                let udp_ok = inb.settings.as_ref().and_then(|s| s.udp).unwrap_or(false);
                 let ctx = ctx.clone();
                 tasks.push(tokio::spawn(async move {
                     loop {
@@ -822,7 +868,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 let users = inb
                     .settings
                     .as_ref()
-                    .map(|s| s.accounts.iter().map(|a| (a.user.clone(), a.pass.clone())).collect())
+                    .map(|s| {
+                        s.accounts
+                            .iter()
+                            .map(|a| (a.user.clone(), a.pass.clone()))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let h = std::sync::Arc::new(
                     httpin::Handler::bind(&listen, users)
@@ -840,7 +891,20 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     httpin::Mode::Tunnel => Reply::Http200,
                                     httpin::Mode::Forward => Reply::Silent,
                                 };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false, Some(hs_sid), false);
+                                ctx.spawn_dispatch(
+                                    c,
+                                    r,
+                                    tag.clone(),
+                                    reply,
+                                    pre,
+                                    attrs,
+                                    false,
+                                    false,
+                                    Some(url),
+                                    false,
+                                    Some(hs_sid),
+                                    false,
+                                );
                             }
                             Err(e) => eprintln!("rxray: http accept error: {e}"),
                         }
@@ -872,10 +936,17 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             // 官方把 `tunnel` 直接映射到 DokodemoConfig（`infra/conf/xray.go`）。
             "dokodemo-door" | "tunnel" => {
                 let settings = inb.settings.clone().unwrap_or_default();
-                let addr = settings.address.as_ref().map(|a| a.text_or_empty()).unwrap_or_default();
+                let addr = settings
+                    .address
+                    .as_ref()
+                    .map(|a| a.text_or_empty())
+                    .unwrap_or_default();
                 let port = settings.port.unwrap_or(0);
                 if addr.is_empty() || port == 0 {
-                    eprintln!("rxray: {} {listen}: missing settings.address/port", inb.protocol);
+                    eprintln!(
+                        "rxray: {} {listen}: missing settings.address/port",
+                        inb.protocol
+                    );
                     continue;
                 }
                 let network = settings.network.clone().unwrap_or_else(|| "tcp".into());
@@ -928,12 +999,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             }
             "shadowsocks" => {
                 let settings = inb.settings.clone().unwrap_or_default();
-                let method = settings
-                    .method
-                    .as_deref()
-                    .and_then(SsMethod::parse);
+                let method = settings.method.as_deref().and_then(SsMethod::parse);
                 let Some(method) = method else {
-                    eprintln!("rxray: shadowsocks {listen}: unsupported method {:?}", settings.method);
+                    eprintln!(
+                        "rxray: shadowsocks {listen}: unsupported method {:?}",
+                        settings.method
+                    );
                     continue;
                 };
                 let password = settings.password.clone().unwrap_or_default();
@@ -946,7 +1017,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     .iter()
                     .filter_map(|u| {
                         u.password.clone().map(|psk| {
-                            (psk, u.email.clone().unwrap_or_default(), u.level.unwrap_or(0))
+                            (
+                                psk,
+                                u.email.clone().unwrap_or_default(),
+                                u.level.unwrap_or(0),
+                            )
                         })
                     })
                     .collect();
@@ -1002,7 +1077,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             let listen2 = listen.clone();
                             let password2 = password.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = ss_udp::serve(listen2, m, password2, udp_ctx_child).await {
+                                if let Err(e) =
+                                    ss_udp::serve(listen2, m, password2, udp_ctx_child).await
+                                {
                                     eprintln!("rxray: shadowsocks udp: {e}");
                                 }
                             });
@@ -1259,7 +1336,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     .tls_settings
                     .as_ref()
                     .and_then(|t| t.certificates.first())
-                    .ok_or_else(|| "masque inbound: tlsSettings.certificates[0] required".to_string())?;
+                    .ok_or_else(|| {
+                        "masque inbound: tlsSettings.certificates[0] required".to_string()
+                    })?;
                 let cert_file = cert
                     .certificate_file
                     .clone()
@@ -1279,7 +1358,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     .unwrap_or_default();
                 let (h2, h3) = masque::server_versions(&alpn);
                 // 官方 `hub.go`：`h2` 开 TCP/h2 监听，`h3` 开 QUIC 监听（同一地址端口，UDP）。
-                let pool = std::sync::Arc::new(masque_h2_server::MasquePool::new(&settings.address));
+                let pool =
+                    std::sync::Arc::new(masque_h2_server::MasquePool::new(&settings.address));
                 // h3 分支要用的副本必须先取，h2 分支会把 settings/pool 移进监听任务。
                 let settings_h3 = settings.clone();
                 let pool_h3 = pool.clone();
@@ -1305,9 +1385,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         trusted_xff: Vec::new(),
                         grpc: None,
                         tcp_masks: tls13_server::tcp_mask_steps(
-                        ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
-                    )
-                    .map_err(|e| format!("infra/conf: {e}"))?,
+                            ss.finalmask
+                                .as_ref()
+                                .map(|f| f.tcp.as_slice())
+                                .unwrap_or(&[]),
+                        )
+                        .map_err(|e| format!("infra/conf: {e}"))?,
                         alpn: vec!["h2".to_string()],
                         http_obfs: http_obfs_enabled(ss),
                     });
@@ -1318,11 +1401,13 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         .map_err(|e| format!("masque inbound: bad listen {listen}: {e}"))?;
                     let std_l = crate::sockopt::bind_tcp_listener(
                         listen_addr,
-                        ss.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
+                        ss.sockopt
+                            .as_ref()
+                            .unwrap_or(&crate::config::Sockopt::default()),
                     )
                     .map_err(|e| format!("bind {listen}: {e}"))?;
-                    let l = TcpListener::from_std(std_l)
-                        .map_err(|e| format!("bind {listen}: {e}"))?;
+                    let l =
+                        TcpListener::from_std(std_l).map_err(|e| format!("bind {listen}: {e}"))?;
                     // 官方对 inbound 的统一包装：`sockopt.acceptProxyProtocol` 时先吃掉 PROXY 头，
                     // 再交给 TLS 层（masque h2 同样适用）。
                     let accept_proxy = ss
@@ -1341,13 +1426,14 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     );
                     tasks.push(tokio::spawn(async move {
                         loop {
-                            let (mut c, peer) = match maskfilter::accept_checked(&l, mask.as_ref()).await {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    eprintln!("rxray: masque accept error: {e}");
-                                    continue;
-                                }
-                            };
+                            let (mut c, peer) =
+                                match maskfilter::accept_checked(&l, mask.as_ref()).await {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        eprintln!("rxray: masque accept error: {e}");
+                                        continue;
+                                    }
+                                };
                             if accept_proxy {
                                 match sockopt::accept_proxy_header(&mut c, true).await {
                                     Ok(Some(real)) => {
@@ -1355,7 +1441,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     }
                                     Ok(None) => {}
                                     Err(e) => {
-                                        eprintln!("rxray: masque bad PROXY header from {peer}: {e}");
+                                        eprintln!(
+                                            "rxray: masque bad PROXY header from {peer}: {e}"
+                                        );
                                         continue;
                                     }
                                 }
@@ -1375,14 +1463,19 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 )
                                 .await;
                                 match accepted {
-                                  Ok(Ok(tls13_server::Accepted::Proxy(stream))) => {
-                                      if let Err(e) = masque_h2_server::serve(stream, settings, pool, peer).await {
-                                          eprintln!("rxray: masque/h2: {e}");
-                                      }
-                                  }
-                                  Ok(Ok(tls13_server::Accepted::Fallback)) => {}
-                                  Ok(Err(e)) => eprintln!("rxray: masque tls accept: {e}"),
-                                  Err(_) => eprintln!("rxray: masque tls handshake timed out (10s)"),
+                                    Ok(Ok(tls13_server::Accepted::Proxy(stream))) => {
+                                        if let Err(e) =
+                                            masque_h2_server::serve(stream, settings, pool, peer)
+                                                .await
+                                        {
+                                            eprintln!("rxray: masque/h2: {e}");
+                                        }
+                                    }
+                                    Ok(Ok(tls13_server::Accepted::Fallback)) => {}
+                                    Ok(Err(e)) => eprintln!("rxray: masque tls accept: {e}"),
+                                    Err(_) => {
+                                        eprintln!("rxray: masque tls handshake timed out (10s)")
+                                    }
                                 }
                             });
                         }
@@ -1399,7 +1492,10 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         crate::LogLevel::Info,
                         &format!("transport/internet/masque: listening UDP for MASQUE over HTTP/3 on {listen}"),
                     );
-                    let quic_h3 = inb.stream_settings.as_ref().and_then(|s| s.quic_params.clone());
+                    let quic_h3 = inb
+                        .stream_settings
+                        .as_ref()
+                        .and_then(|s| s.quic_params.clone());
                     // 官方 `hub.go` 的 `finalmask.filter` 包的是 `ListenPacket`，h3（QUIC）同样生效；
                     // 早先这里只给 h2 的 TCP 监听挂了 filter，h3 上「配置期通过、运行期不生效」。
                     let filter_h3 = maskfilter::from_inbound(inb, false)
@@ -1438,49 +1534,66 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 let ctx_tcp = ctx.clone();
                 let tag_tcp = tag.clone();
                 let on_tcp = Arc::new(
-                    move |stream: hysteria_server::QuicStream, peer: std::net::SocketAddr, email: Option<String>| {
+                    move |stream: hysteria_server::QuicStream,
+                          peer: std::net::SocketAddr,
+                          email: Option<String>| {
                         let ctx = ctx_tcp.clone();
                         let tag = tag_tcp.clone();
                         tokio::spawn(async move {
                             let sid = crate::session::new_id();
-                            let dispatch = move |s: hysteria_server::QuicStream, host: String, port: u16| {
-                                let ctx = ctx.clone();
-                                let tag = tag.clone();
-                                async move {
-                                    let to = format!("tcp:{host}:{port}");
-                                    dispatch_stream(
-                                        ctx,
-                                        s,
-                                        socks::Request { host, port, cmd: 1, socks4: false },
-                                        tag,
-                                        // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
-                                       // `origin` 在这种入站上退化为不绑源地址。
-                                        (None, Some(peer.ip())),
-                                        0,
-                                        None,
-                                        Some(crate::AccessCtx {
-                                            from: crate::logsink::fmt_addr(peer.ip(), peer.port()),
-                                            to,
-                                            email: email.clone(),
-                                            sid,
-                                            // 官方 hysteria 入站同样写 access 行，且带 `[hy-in >> <out>]`
-                                            // （批次 436 用 access 文件取证；出站无 tag 时只剩 `email: u1`）。
-                                            detour: true,
-                                        }),
-                                        // hysteria 走 QUIC/UDP，无 TCP 语义的客户端 socket，传 None。
-                                        None,
-                                    )
-                                    .await;
-                                }
-                            };
+                            let dispatch =
+                                move |s: hysteria_server::QuicStream, host: String, port: u16| {
+                                    let ctx = ctx.clone();
+                                    let tag = tag.clone();
+                                    async move {
+                                        let to = format!("tcp:{host}:{port}");
+                                        dispatch_stream(
+                                            ctx,
+                                            s,
+                                            socks::Request {
+                                                host,
+                                                port,
+                                                cmd: 1,
+                                                socks4: false,
+                                            },
+                                            tag,
+                                            // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
+                                            // `origin` 在这种入站上退化为不绑源地址。
+                                            (None, Some(peer.ip())),
+                                            0,
+                                            None,
+                                            Some(crate::AccessCtx {
+                                                from: crate::logsink::fmt_addr(
+                                                    peer.ip(),
+                                                    peer.port(),
+                                                ),
+                                                to,
+                                                email: email.clone(),
+                                                sid,
+                                                // 官方 hysteria 入站同样写 access 行，且带 `[hy-in >> <out>]`
+                                                // （批次 436 用 access 文件取证；出站无 tag 时只剩 `email: u1`）。
+                                                detour: true,
+                                            }),
+                                            // hysteria 走 QUIC/UDP，无 TCP 语义的客户端 socket，传 None。
+                                            None,
+                                        )
+                                        .await;
+                                    }
+                                };
                             if let Err(e) =
-                                hysteria_proxy::serve_tcp_session(stream, Some(peer), sid, dispatch).await
+                                hysteria_proxy::serve_tcp_session(stream, Some(peer), sid, dispatch)
+                                    .await
                             {
                                 eprintln!("rxray: hysteria error: {e}");
                             }
                         });
                     },
-                ) as Arc<dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr, Option<String>) + Send + Sync>;
+                )
+                    as Arc<
+                        dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr, Option<String>)
+                            + Send
+                            + Sync,
+                    >;
                 // UDP 会话同样要过 routing（官方 `udpSessionManager` → `DispatchLink`）。
                 let ctx_udp = ctx.clone();
                 let tag_udp = tag.clone();
@@ -1488,7 +1601,12 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     let ctx = ctx_udp.clone();
                     let tag = tag_udp.clone();
                     Box::pin(async move {
-                        let mut req = socks::Request { host, port, cmd: 3, socks4: false };
+                        let mut req = socks::Request {
+                            host,
+                            port,
+                            cmd: 3,
+                            socks4: false,
+                        };
                         match ctx.resolve(&mut req, &tag, "udp").await {
                             Target::Block => hysteria_proxy::UdpVerdict::Deny,
                             Target::BlockDelay(d) => hysteria_proxy::UdpVerdict::DenyDelay(d),
@@ -1502,20 +1620,31 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             Target::Proxy(_) => hysteria_proxy::UdpVerdict::Forward,
                             _ => hysteria_proxy::UdpVerdict::Allow,
                         }
-                    }) as std::pin::Pin<Box<dyn std::future::Future<Output = hysteria_proxy::UdpVerdict> + Send>>
+                    })
+                        as std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<Output = hysteria_proxy::UdpVerdict> + Send,
+                            >,
+                        >
                 });
                 // 会话内按目标缓存出站通道：hysteria 一个 UDP session 固定一个目标。
-                let out_udp: Arc<tokio::sync::Mutex<std::collections::HashMap<(String, u16), OutUdp>>> =
-                    Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+                let out_udp: Arc<
+                    tokio::sync::Mutex<std::collections::HashMap<(String, u16), OutUdp>>,
+                > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
                 let ctx_fwd = ctx.clone();
                 let tag_fwd = tag.clone();
-                let forwarder: hysteria_proxy::UdpForwarder = Arc::new(
-                    move |host: String, port: u16, data: Vec<u8>| {
+                let forwarder: hysteria_proxy::UdpForwarder =
+                    Arc::new(move |host: String, port: u16, data: Vec<u8>| {
                         let ctx = ctx_fwd.clone();
                         let tag = tag_fwd.clone();
                         let cache = out_udp.clone();
                         Box::pin(async move {
-                            let mut req = socks::Request { host: host.clone(), port, cmd: 3, socks4: false };
+                            let mut req = socks::Request {
+                                host: host.clone(),
+                                port,
+                                cmd: 3,
+                                socks4: false,
+                            };
                             let Target::Proxy(p) = ctx.resolve(&mut req, &tag, "udp").await else {
                                 return None;
                             };
@@ -1532,7 +1661,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                         crate::log_line(
                                             crate::LogLevel::Info,
                                             &format!(
-                                                "rxray: hysteria udp {host}:{port} via outbound {}", p.tag
+                                                "rxray: hysteria udp {host}:{port} via outbound {}",
+                                                p.tag
                                             ),
                                         );
                                         g.insert(key.clone(), c);
@@ -1542,7 +1672,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                         return None;
                                     }
                                     Err(_) => {
-                                        eprintln!("rxray: hysteria udp forward {host}:{port}: timed out");
+                                        eprintln!(
+                                            "rxray: hysteria udp forward {host}:{port}: timed out"
+                                        );
                                         return None;
                                     }
                                 }
@@ -1553,9 +1685,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 .await
                                 .ok()
                                 .flatten()
-                        }) as std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>>
-                    },
-                );
+                        })
+                            as std::pin::Pin<
+                                Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>,
+                            >
+                    });
                 let on_udp = Arc::new(
                     move |conn: quinn::Connection,
                           id: u32,
@@ -1606,12 +1740,17 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                 // 没有 `transport/internet/udp` 的 `listening UDP on` 行（批次 436 实测）。
                 let hy_opts = hy_opts.clone();
                 tasks.push(tokio::spawn(async move {
-                    if let Err(e) =
-                        hysteria_server::serve_with_socket(addr, settings, hysteria_server::Callbacks {
+                    if let Err(e) = hysteria_server::serve_with_socket(
+                        addr,
+                        settings,
+                        hysteria_server::Callbacks {
                             on_tcp: Some(on_tcp),
                             on_udp: Some(on_udp),
-                        }, prebuilt, &hy_opts)
-                        .await
+                        },
+                        prebuilt,
+                        &hy_opts,
+                    )
+                    .await
                     {
                         eprintln!("rxray: hysteria serve {addr}: {e}");
                     }

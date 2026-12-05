@@ -85,11 +85,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> XmcIo<S> {
     where
         S: AsyncRead + AsyncWrite,
     {
-        let read_crypt = self.read_crypt.ok_or_else(|| "crypto not enabled".to_string())?;
-        let write_crypt = self.write_crypt.ok_or_else(|| "crypto not enabled".to_string())?;
+        let read_crypt = self
+            .read_crypt
+            .ok_or_else(|| "crypto not enabled".to_string())?;
+        let write_crypt = self
+            .write_crypt
+            .ok_or_else(|| "crypto not enabled".to_string())?;
         let (rh, wh) = tokio::io::split(self.stream);
         Ok((
-            CryptoReader { inner: rh, cipher: read_crypt },
+            CryptoReader {
+                inner: rh,
+                cipher: read_crypt,
+            },
             CryptoWriter {
                 inner: wh,
                 cipher: write_crypt,
@@ -241,9 +248,15 @@ impl XmcConfig {
             return Err("bad encrypt request packet id".into());
         }
         let mut r = FieldReader::new(&packet.data);
-        let _server_id = r.string().map_err(|e| format!("read encryption request fields: {e}"))?;
-        let public_key = r.bytes().map_err(|e| format!("read encryption request fields: {e}"))?;
-        let verify_token = r.bytes().map_err(|e| format!("read encryption request fields: {e}"))?;
+        let _server_id = r
+            .string()
+            .map_err(|e| format!("read encryption request fields: {e}"))?;
+        let public_key = r
+            .bytes()
+            .map_err(|e| format!("read encryption request fields: {e}"))?;
+        let verify_token = r
+            .bytes()
+            .map_err(|e| format!("read encryption request fields: {e}"))?;
         let expect = self.key.pkix_public_der();
         if public_key != expect {
             return Err("server public key mismatch".into());
@@ -264,8 +277,8 @@ impl XmcConfig {
             .map_err(|e| format!("encrypt shared secret: {e}"))?;
         let mut token = verify_token;
         token.extend_from_slice(self.password.as_bytes());
-        let encrypted_token =
-            RsaKey::encrypt_with(&n, &e, &token).map_err(|e| format!("encrypt verify token: {e}"))?;
+        let encrypted_token = RsaKey::encrypt_with(&n, &e, &token)
+            .map_err(|e| format!("encrypt verify token: {e}"))?;
 
         io.write_packet(
             0x01,
@@ -294,8 +307,8 @@ impl XmcConfig {
         if packet.id != 0x02 {
             return Err(format!("bad login finished packet id: {}", packet.id));
         }
-        let received = read_login_success(&packet)
-            .map_err(|e| format!("read login finished fields: {e}"))?;
+        let received =
+            read_login_success(&packet).map_err(|e| format!("read login finished fields: {e}"))?;
         if received != selected {
             return Err("login profile mismatch".into());
         }
@@ -303,7 +316,8 @@ impl XmcConfig {
             .write_packet_with_length(0x03, &[])
             .await
             .map_err(|e| format!("write login acknowledged: {e}"))?;
-        let schedule = xmc_padding::client_schedule().map_err(|e| format!("select padding profile: {e}"))?;
+        let schedule =
+            xmc_padding::client_schedule().map_err(|e| format!("select padding profile: {e}"))?;
         xmc_padding::run_schedule(io, true, ack_len, &schedule)
             .await
             .map_err(|e| format!("run startup padding: {e}"))?;
@@ -324,17 +338,28 @@ impl XmcConfig {
             return Err("bad handshake packet id".into());
         }
         let mut r = FieldReader::new(&packet.data);
-        let _protocol_version = r.varint().map_err(|e| format!("read handshake packet: {e}"))?;
-        let _server_address = r.string().map_err(|e| format!("read handshake packet: {e}"))?;
-        let _server_port = r.ushort().map_err(|e| format!("read handshake packet: {e}"))?;
-        let next_state = r.varint().map_err(|e| format!("read handshake packet: {e}"))?;
+        let _protocol_version = r
+            .varint()
+            .map_err(|e| format!("read handshake packet: {e}"))?;
+        let _server_address = r
+            .string()
+            .map_err(|e| format!("read handshake packet: {e}"))?;
+        let _server_port = r
+            .ushort()
+            .map_err(|e| format!("read handshake packet: {e}"))?;
+        let next_state = r
+            .varint()
+            .map_err(|e| format!("read handshake packet: {e}"))?;
         match next_state {
             1 => {
                 if !allow_ping {
                     return Err("ping".into());
                 }
                 for _ in 0..2 {
-                    let pkt = io.read_packet().await.map_err(|e| format!("read packet: {e}"))?;
+                    let pkt = io
+                        .read_packet()
+                        .await
+                        .map_err(|e| format!("read packet: {e}"))?;
                     match pkt.id {
                         0 => {
                             io.write_packet(0, &[xmc_protocol::field_string(STATUS_RESPONSE)])
@@ -343,7 +368,8 @@ impl XmcConfig {
                         }
                         1 => {
                             let mut fr = FieldReader::new(&pkt.data);
-                            let payload = fr.long().map_err(|e| format!("read ping packet: {e}"))?;
+                            let payload =
+                                fr.long().map_err(|e| format!("read ping packet: {e}"))?;
                             io.write_packet(1, &[xmc_protocol::field_long(payload)])
                                 .await
                                 .map_err(|e| format!("write ping response: {e}"))?;
@@ -370,8 +396,12 @@ impl XmcConfig {
             return Err("bad login start packet id".into());
         }
         let mut r = FieldReader::new(&packet.data);
-        let username = r.string().map_err(|e| format!("read login start packet: {e}"))?;
-        let uuid = r.uuid().map_err(|e| format!("read login start packet: {e}"))?;
+        let username = r
+            .string()
+            .map_err(|e| format!("read login start packet: {e}"))?;
+        let uuid = r
+            .uuid()
+            .map_err(|e| format!("read login start packet: {e}"))?;
         let profile = self
             .profiles
             .iter()
@@ -404,8 +434,12 @@ impl XmcConfig {
             return Err("bad encrypt response packet id".into());
         }
         let mut r = FieldReader::new(&packet.data);
-        let encrypted_secret = r.bytes().map_err(|e| format!("read encrypt response: {e}"))?;
-        let encrypted_token = r.bytes().map_err(|e| format!("read encrypt response: {e}"))?;
+        let encrypted_secret = r
+            .bytes()
+            .map_err(|e| format!("read encrypt response: {e}"))?;
+        let encrypted_token = r
+            .bytes()
+            .map_err(|e| format!("read encrypt response: {e}"))?;
         let shared_secret = self
             .key
             .decrypt_pkcs1(&encrypted_secret)
@@ -477,7 +511,8 @@ impl XmcConfig {
                 pkt.data.len()
             ));
         }
-        let schedule = xmc_padding::server_schedule().map_err(|e| format!("select padding profile: {e}"))?;
+        let schedule =
+            xmc_padding::server_schedule().map_err(|e| format!("select padding profile: {e}"))?;
         xmc_padding::run_schedule(io, false, ack_len, &schedule)
             .await
             .map_err(|e| format!("run startup padding: {e}"))?;
@@ -631,7 +666,11 @@ pub fn spawn_packet_stream<R, W>(
     reader: R,
     writer: W,
     is_client: bool,
-) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)
+) -> (
+    tokio::io::DuplexStream,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+)
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -718,10 +757,11 @@ where
             let mut payload = Vec::with_capacity(n + 4);
             payload.extend_from_slice(&channel);
             payload.extend_from_slice(&buf[..n]);
-            let frame = match xmc_protocol::encode_packet(local_custom_payload_id(is_client), &[payload]) {
-                Ok(f) => f,
-                Err(_) => return,
-            };
+            let frame =
+                match xmc_protocol::encode_packet(local_custom_payload_id(is_client), &[payload]) {
+                    Ok(f) => f,
+                    Err(_) => return,
+                };
             let mut w = writer_writer_side.lock().await;
             if w.write_all(&frame).await.is_err() || w.flush().await.is_err() {
                 return;

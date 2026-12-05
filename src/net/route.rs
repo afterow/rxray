@@ -316,7 +316,11 @@ impl Router {
                 .first()
                 .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
                 .unwrap_or_else(|| "direct".to_string());
-            Some(Router { rules, default, balancers })
+            Some(Router {
+                rules,
+                default,
+                balancers,
+            })
         }
     }
 
@@ -335,7 +339,8 @@ impl Router {
         inbound_tag: &str,
         meta: &RouteMeta,
     ) -> Action {
-        self.route_with_rule(host, port, network, inbound_tag, meta).0
+        self.route_with_rule(host, port, network, inbound_tag, meta)
+            .0
     }
 
     /// 同 [`Router::route_with`]，但额外告诉调用方「是否真的命中了一条规则」——
@@ -353,7 +358,8 @@ impl Router {
         let host_lower = host.to_ascii_lowercase();
         let host_lower = host_lower.trim_end_matches('.');
         for rule in &self.rules {
-            if !rule.inbound_tags.is_empty() && !rule.inbound_tags.iter().any(|t| t == inbound_tag) {
+            if !rule.inbound_tags.is_empty() && !rule.inbound_tags.iter().any(|t| t == inbound_tag)
+            {
                 continue;
             }
             if !rule.network.is_empty() && !rule.network.iter().any(|n| n == network) {
@@ -376,7 +382,9 @@ impl Router {
                 continue;
             }
             if !rule.sources.is_empty() {
-                let hit = meta.source.is_some_and(|ip| ip_rules_match(&rule.sources, ip));
+                let hit = meta
+                    .source
+                    .is_some_and(|ip| ip_rules_match(&rule.sources, ip));
                 if !hit {
                     continue;
                 }
@@ -413,14 +421,16 @@ impl Router {
                     continue;
                 }
             }
-            if !rule.ports.is_empty() && !rule.ports.iter().any(|(lo, hi)| port >= *lo && port <= *hi) {
+            if !rule.ports.is_empty()
+                && !rule.ports.iter().any(|(lo, hi)| port >= *lo && port <= *hi)
+            {
                 continue;
             }
             // xray ANDs the field conditions: every specified field must hit,
             // while a field that is absent imposes nothing. This also lets
             // port-only / network-only / inboundTag-only rules match.
-            let domain_ok = rule.domains.is_empty()
-                || rule.domains.iter().any(|p| p.matches(host_lower));
+            let domain_ok =
+                rule.domains.is_empty() || rule.domains.iter().any(|p| p.matches(host_lower));
             let ip_ok = if rule.nets.is_empty() {
                 true
             } else {
@@ -512,9 +522,9 @@ fn push_geoip(file: &str, code: &str, rev: bool, out: &mut Vec<IpRule>) {
 
 /// `IPMatcher.Match`：任一条规则命中即命中；反向规则是「整条并集取反」。
 fn ip_rules_match(rules: &[IpRule], ip: std::net::IpAddr) -> bool {
-    rules.iter().any(|(cidrs, rev)| {
-        cidrs.iter().any(|(net, len)| ip_in_net(ip, *net, *len)) ^ *rev
-    })
+    rules
+        .iter()
+        .any(|(cidrs, rev)| cidrs.iter().any(|(net, len)| ip_in_net(ip, *net, *len)) ^ *rev)
 }
 
 fn parse_cidr(s: &str) -> Option<(std::net::IpAddr, u8)> {
@@ -531,11 +541,19 @@ fn parse_cidr(s: &str) -> Option<(std::net::IpAddr, u8)> {
 fn ip_in_net(ip: std::net::IpAddr, net: std::net::IpAddr, len: u8) -> bool {
     match (ip, net) {
         (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => {
-            let mask = if len == 0 { 0 } else { u32::MAX << (32 - len as u32) };
+            let mask = if len == 0 {
+                0
+            } else {
+                u32::MAX << (32 - len as u32)
+            };
             (u32::from(a) & mask) == (u32::from(b) & mask)
         }
         (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => {
-            let mask = if len == 0 { 0 } else { u128::MAX << (128 - len as u32) };
+            let mask = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - len as u32)
+            };
             (u128::from(a) & mask) == (u128::from(b) & mask)
         }
         _ => false,
@@ -563,13 +581,16 @@ mod tests {
     /// 批次 440：`ruleTag` 解析与 `route_with_rule` 的第三个返回值。
     #[test]
     fn batch440_rule_tag_is_reported() {
-        let cfg: Config = serde_json::from_str(r#"{
+        let cfg: Config = serde_json::from_str(
+            r#"{
             "outbounds": [{"protocol":"freedom","tag":"out"},{"protocol":"freedom","tag":"alt"}],
             "routing": {"rules":[
                 {"inboundTag":["in"],"outboundTag":"alt","ruleTag":"r2"},
                 {"domain":["plain.example"],"outboundTag":"out"}
             ]}
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let r = Router::from_config(&cfg).unwrap();
         assert_eq!(
             r.route_with_rule("x.test", 443, "tcp", "in", &RouteMeta::default()),
@@ -594,8 +615,14 @@ mod tests {
                         "rules":[{"port":"443","balancerTag":"lb"},{"port":"80","outboundTag":"block"}]}
         }"#).unwrap();
         let r = Router::from_config(&cfg).unwrap();
-        assert_eq!(r.route("anything.test", 443, "tcp", "socks-in"), Action::Balancer("lb".into()));
-        assert_eq!(r.route("anything.test", 80, "tcp", "socks-in"), Action::Block);
+        assert_eq!(
+            r.route("anything.test", 443, "tcp", "socks-in"),
+            Action::Balancer("lb".into())
+        );
+        assert_eq!(
+            r.route("anything.test", 80, "tcp", "socks-in"),
+            Action::Block
+        );
         assert_eq!(r.balancer_candidates("lb").1, "random");
     }
 
@@ -609,7 +636,10 @@ mod tests {
         }"#).unwrap();
         let r = Router::from_config(&cfg).unwrap();
         assert_eq!(r.default, "proxy");
-        assert_eq!(r.route("normal.example", 443, "tcp", "socks"), Action::Proxy("proxy".into()));
+        assert_eq!(
+            r.route("normal.example", 443, "tcp", "socks"),
+            Action::Proxy("proxy".into())
+        );
         assert_eq!(r.route("ads.example", 443, "tcp", "socks"), Action::Block);
     }
 
@@ -633,22 +663,60 @@ mod tests {
             protocol: Some("tls".into()),
             ..Default::default()
         };
-        assert_eq!(r.route_with("a.example", 443, "tcp", "in", &meta), Action::Proxy("proxy".into()));
+        assert_eq!(
+            r.route_with("a.example", 443, "tcp", "in", &meta),
+            Action::Proxy("proxy".into())
+        );
         // user 不匹配 → 落到第二条（只有 source）
-        let meta2 = RouteMeta { source: Some(src), user: Some("b@x".into()), protocol: Some("http".into()), ..Default::default() };
-        assert_eq!(r.route_with("a.example", 443, "tcp", "in", &meta2), Action::Direct);
+        let meta2 = RouteMeta {
+            source: Some(src),
+            user: Some("b@x".into()),
+            protocol: Some("http".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.route_with("a.example", 443, "tcp", "in", &meta2),
+            Action::Direct
+        );
         // regexp: 前缀用户
-        let meta3 = RouteMeta { source: Some(src), user: Some("svc-1".into()), protocol: Some("tls".into()), ..Default::default() };
-        assert_eq!(r.route_with("a.example", 443, "tcp", "in", &meta3), Action::Proxy("proxy".into()));
+        let meta3 = RouteMeta {
+            source: Some(src),
+            user: Some("svc-1".into()),
+            protocol: Some("tls".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.route_with("a.example", 443, "tcp", "in", &meta3),
+            Action::Proxy("proxy".into())
+        );
         // 源地址不在 CIDR → 两条都跳过，命中 protocol http 规则
-        let meta4 = RouteMeta { source: Some("192.168.1.5".parse().unwrap()), user: None, protocol: Some("http".into()), ..Default::default() };
-        assert_eq!(r.route_with("a.example", 80, "tcp", "in", &meta4), Action::Block);
+        let meta4 = RouteMeta {
+            source: Some("192.168.1.5".parse().unwrap()),
+            user: None,
+            protocol: Some("http".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.route_with("a.example", 80, "tcp", "in", &meta4),
+            Action::Block
+        );
         // protocol 前缀匹配（官方 HasPrefix）
-        let meta5 = RouteMeta { source: None, user: None, protocol: Some("http/1.1".into()), ..Default::default() };
-        assert_eq!(r.route_with("a.example", 80, "tcp", "in", &meta5), Action::Block);
+        let meta5 = RouteMeta {
+            source: None,
+            user: None,
+            protocol: Some("http/1.1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.route_with("a.example", 80, "tcp", "in", &meta5),
+            Action::Block
+        );
         // 没有嗅探结果时 protocol 规则不命中，按默认回落到第一个出站
         let meta6 = RouteMeta::default();
-        assert_eq!(r.route_with("a.example", 80, "tcp", "in", &meta6), Action::Proxy("direct".into()));
+        assert_eq!(
+            r.route_with("a.example", 80, "tcp", "in", &meta6),
+            Action::Proxy("direct".into())
+        );
     }
 
     #[test]
@@ -659,9 +727,20 @@ mod tests {
         assert!(domain_match("full:a.example.com", "a.example.com"));
         assert!(domain_match("keyword:tracker", "x.tracker.io"));
         assert!(domain_match("regexp:^ads\\.", "ads.example"));
-        assert!(ip_in_net("10.1.2.3".parse().unwrap(), "10.1.0.0".parse().unwrap(), 16));
-        assert!(!ip_in_net("10.2.2.3".parse().unwrap(), "10.1.0.0".parse().unwrap(), 16));
-        assert_eq!(parse_ports("80,443,1000-2000"), vec![(80, 80), (443, 443), (1000, 2000)]);
+        assert!(ip_in_net(
+            "10.1.2.3".parse().unwrap(),
+            "10.1.0.0".parse().unwrap(),
+            16
+        ));
+        assert!(!ip_in_net(
+            "10.2.2.3".parse().unwrap(),
+            "10.1.0.0".parse().unwrap(),
+            16
+        ));
+        assert_eq!(
+            parse_ports("80,443,1000-2000"),
+            vec![(80, 80), (443, 443), (1000, 2000)]
+        );
     }
 
     #[test]
@@ -673,7 +752,10 @@ mod tests {
         assert!(DomainPattern::parse("full:Ads.Example").matches("ads.example"));
         // Invalid regexps are skipped like Xray does, never matched.
         assert!(!domain_match("regexp:[", "ads.example"));
-        assert!(matches!(DomainPattern::parse("regexp:["), DomainPattern::Invalid));
+        assert!(matches!(
+            DomainPattern::parse("regexp:["),
+            DomainPattern::Invalid
+        ));
     }
 
     #[test]
@@ -702,33 +784,51 @@ mod tests {
     #[test]
     fn local_ip_and_local_port_conditions() {
         std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
-        let cfg: Config = serde_json::from_str(r#"{
+        let cfg: Config = serde_json::from_str(
+            r#"{
             "inbounds": [{"protocol":"socks","port":1080,"tag":"socks-in"}],
             "outbounds": [{"protocol":"freedom","tag":"direct"}],
             "routing": {"rules": [
                 {"localIP":["geoip:private"],"localPort":1080,"outboundTag":"block"},
                 {"localIP":["10.0.0.0/8"],"outboundTag":"block"}
             ]}
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let r = Router::from_config(&cfg).unwrap();
         let hit = RouteMeta {
             local_ip: Some("127.0.0.1".parse().unwrap()),
             local_port: 1080,
             ..Default::default()
         };
-        let wrong_port = RouteMeta { local_port: 2080, ..hit.clone() };
+        let wrong_port = RouteMeta {
+            local_port: 2080,
+            ..hit.clone()
+        };
         let wrong_ip = RouteMeta {
             local_ip: Some("1.1.1.1".parse().unwrap()),
             local_port: 1080,
             ..Default::default()
         };
         let unknown = RouteMeta::default();
-        assert!(matches!(r.route_with("a.test", 443, "tcp", "socks-in", &hit), Action::Block));
+        assert!(matches!(
+            r.route_with("a.test", 443, "tcp", "socks-in", &hit),
+            Action::Block
+        ));
         // 两条规则都不命中时落默认出站。
-        assert!(matches!(r.route_with("a.test", 443, "tcp", "socks-in", &wrong_port), Action::Proxy(_)));
-        assert!(matches!(r.route_with("a.test", 443, "tcp", "socks-in", &wrong_ip), Action::Proxy(_)));
+        assert!(matches!(
+            r.route_with("a.test", 443, "tcp", "socks-in", &wrong_port),
+            Action::Proxy(_)
+        ));
+        assert!(matches!(
+            r.route_with("a.test", 443, "tcp", "socks-in", &wrong_ip),
+            Action::Proxy(_)
+        ));
         // 拿不到本地地址时 `localIP` 一律不命中（官方 `GetLocalIPs()` 返回 nil）。
-        assert!(matches!(r.route_with("a.test", 443, "tcp", "socks-in", &unknown), Action::Proxy(_)));
+        assert!(matches!(
+            r.route_with("a.test", 443, "tcp", "socks-in", &unknown),
+            Action::Proxy(_)
+        ));
     }
 
     #[test]
@@ -736,20 +836,31 @@ mod tests {
         // 批次 352：官方 `AttributeMatcher` —— 键小写、值按正则**部分**匹配，
         // 且配置里每个键都必须存在；上下文没有属性时整条规则不命中。
         std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
-        let cfg: Config = serde_json::from_str(r#"{
+        let cfg: Config = serde_json::from_str(
+            r#"{
             "inbounds": [{"protocol":"socks","port":1080,"tag":"socks-in"}],
             "outbounds": [{"protocol":"freedom","tag":"direct"}],
             "routing": {"rules": [
                 {"attrs":{":path":"^/blocked$","User-Agent":"curl"},"outboundTag":"block"}
             ]}
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let r = Router::from_config(&cfg).unwrap();
         let mk = |pairs: &[(&str, &str)]| RouteMeta {
-            attrs: Some(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()),
+            attrs: Some(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
             ..Default::default()
         };
         let hit = mk(&[(":path", "/blocked"), ("user-agent", "curl/8.5.0")]);
-        assert!(matches!(r.route_with("a.test", 80, "tcp", "socks-in", &hit), Action::Block));
+        assert!(matches!(
+            r.route_with("a.test", 80, "tcp", "socks-in", &hit),
+            Action::Block
+        ));
         // 正则只要求部分命中，且值区分大小写（`curl` 匹配不到 `Curl`）。
         let bad_case = mk(&[(":path", "/blocked"), ("user-agent", "Curl/8.5.0")]);
         assert!(matches!(
@@ -770,10 +881,16 @@ mod tests {
         ));
         // 完全没有属性（官方 `GetAttributes() == nil`）时一律不命中。
         let none = RouteMeta::default();
-        assert!(matches!(r.route_with("a.test", 80, "tcp", "socks-in", &none), Action::Proxy(_)));
+        assert!(matches!(
+            r.route_with("a.test", 80, "tcp", "socks-in", &none),
+            Action::Proxy(_)
+        ));
         // 属性键大小写不敏感（官方在匹配前把键 `ToLower`）。
         let upper = mk(&[(":PATH", "/blocked"), ("USER-AGENT", "curl")]);
-        assert!(matches!(r.route_with("a.test", 80, "tcp", "socks-in", &upper), Action::Block));
+        assert!(matches!(
+            r.route_with("a.test", 80, "tcp", "socks-in", &upper),
+            Action::Block
+        ));
     }
 
     #[test]
@@ -781,16 +898,31 @@ mod tests {
         // 批次 350：trojan / vless / vmess 入站回填本地地址后，`localIP` 里的裸地址
         // （不带前缀，按 /32 解析）只能命中该地址本身，不能因为「有这条规则」就命中。
         std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
-        let cfg: Config = serde_json::from_str(r#"{
+        let cfg: Config = serde_json::from_str(
+            r#"{
             "inbounds": [{"protocol":"trojan","port":443,"tag":"in"}],
             "outbounds": [{"protocol":"freedom","tag":"direct"}],
             "routing": {"rules": [{"localIP":["203.0.113.9"],"outboundTag":"block"}]}
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let r = Router::from_config(&cfg).unwrap();
-        let mine = RouteMeta { local_ip: Some("203.0.113.9".parse().unwrap()), ..Default::default() };
-        let loopback = RouteMeta { local_ip: Some("127.0.0.1".parse().unwrap()), ..Default::default() };
-        assert!(matches!(r.route_with("a.test", 443, "tcp", "in", &mine), Action::Block));
-        assert!(matches!(r.route_with("a.test", 443, "tcp", "in", &loopback), Action::Proxy(_)));
+        let mine = RouteMeta {
+            local_ip: Some("203.0.113.9".parse().unwrap()),
+            ..Default::default()
+        };
+        let loopback = RouteMeta {
+            local_ip: Some("127.0.0.1".parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            r.route_with("a.test", 443, "tcp", "in", &mine),
+            Action::Block
+        ));
+        assert!(matches!(
+            r.route_with("a.test", 443, "tcp", "in", &loopback),
+            Action::Proxy(_)
+        ));
     }
 
     #[test]
@@ -819,7 +951,9 @@ mod tests {
     #[test]
     fn regexp_rules_are_not_recompiled_per_match() {
         const N: usize = 500;
-        let domains: Vec<DomainPattern> = (0..N).map(|i| DomainPattern::parse(&format!("regexp:^site{i}\\.example\\.com$"))).collect();
+        let domains: Vec<DomainPattern> = (0..N)
+            .map(|i| DomainPattern::parse(&format!("regexp:^site{i}\\.example\\.com$")))
+            .collect();
         let r = Router {
             rules: vec![Rule {
                 domains,
@@ -844,19 +978,17 @@ mod tests {
         for i in 0..N {
             // None of these hit, so every lookup walks all 500 rules.
             let a = r.route(&format!("miss{i}.example.com"), 443, "tcp", "socks-in");
-            assert_eq!(a, Action::Proxy("direct".into()), "miss{i} must fall through");
+            assert_eq!(
+                a,
+                Action::Proxy("direct".into()),
+                "miss{i} must fall through"
+            );
         }
         let elapsed = started.elapsed();
-        eprintln!(
-            "route bench: {} rules x {} lookups in {:?}",
-            N,
-            N,
-            elapsed
-        );
+        eprintln!("route bench: {} rules x {} lookups in {:?}", N, N, elapsed);
         assert!(
             elapsed < std::time::Duration::from_secs(3),
             "500x500 matches took {elapsed:?}; regexps are being recompiled per match"
         );
     }
 }
-

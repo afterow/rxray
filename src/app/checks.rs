@@ -96,7 +96,9 @@ pub(crate) fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), Strin
         return Ok(());
     };
     let fail = |d: String| -> Result<(), String> {
-        Err(format!("infra/conf: Failed to build MASQUE config. > infra/conf: {d}"))
+        Err(format!(
+            "infra/conf: Failed to build MASQUE config. > infra/conf: {d}"
+        ))
     };
     let nonempty = |v: &Option<String>| v.as_deref().map(|x| !x.is_empty()).unwrap_or(false);
     if nonempty(&ms.user) || nonempty(&ms.pass) {
@@ -108,7 +110,11 @@ pub(crate) fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), Strin
     if pk.is_empty() {
         return fail("invalid \"privateKey\" in \"warp\" > infra/conf: empty key".to_string());
     }
-    let body = if pk.contains("-----BEGIN") { warp_pem_body(&pk) } else { pk.clone() };
+    let body = if pk.contains("-----BEGIN") {
+        warp_pem_body(&pk)
+    } else {
+        pk.clone()
+    };
     if let Some(pos) = warp_b64_illegal(&body) {
         return fail(format!(
             "invalid \"privateKey\" in \"warp\" > infra/conf: neither PEM nor base64 > illegal base64 data at input byte {pos}"
@@ -121,10 +127,16 @@ pub(crate) fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), Strin
                 .to_string(),
         );
     }
-    let has_ec = der.windows(9).any(|w| w == [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
-    let has_p256 = der.windows(10).any(|w| w == [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
+    let has_ec = der
+        .windows(9)
+        .any(|w| w == [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
+    let has_p256 = der
+        .windows(10)
+        .any(|w| w == [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
     if !has_ec || !has_p256 {
-        return fail("invalid \"privateKey\" in \"warp\" > infra/conf: not an ECDSA P-256 key".to_string());
+        return fail(
+            "invalid \"privateKey\" in \"warp\" > infra/conf: not an ECDSA P-256 key".to_string(),
+        );
     }
     // publicKey
     let pubk = w.public_key.clone().unwrap_or_default();
@@ -132,7 +144,11 @@ pub(crate) fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), Strin
     if pubk.is_empty() {
         return fail("invalid \"publicKey\" in \"warp\" > infra/conf: empty key".to_string());
     }
-    let pbody = if pubk.contains("-----BEGIN") { warp_pem_body(&pubk) } else { pubk.clone() };
+    let pbody = if pubk.contains("-----BEGIN") {
+        warp_pem_body(&pubk)
+    } else {
+        pubk.clone()
+    };
     if let Some(pos) = warp_b64_illegal(&pbody) {
         return fail(format!(
             "invalid \"publicKey\" in \"warp\" > infra/conf: neither PEM nor base64 > illegal base64 data at input byte {pos}"
@@ -140,7 +156,9 @@ pub(crate) fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), Strin
     }
     let pder = warp_b64_decode(&pbody).unwrap_or_default();
     if !pder.windows(4).any(|w| w == [0x03, 0x42, 0x00, 0x04]) {
-        return fail("invalid \"publicKey\" in \"warp\" > infra/conf: not a PKIX public key".to_string());
+        return fail(
+            "invalid \"publicKey\" in \"warp\" > infra/conf: not a PKIX public key".to_string(),
+        );
     }
     // address
     let addrs = w.address.clone().unwrap_or_default();
@@ -167,12 +185,18 @@ pub(crate) fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), Strin
         }
         if ip.is_ipv4() {
             if v4 {
-                return fail("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address".to_string());
+                return fail(
+                    "\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address"
+                        .to_string(),
+                );
             }
             v4 = true;
         } else {
             if v6 {
-                return fail("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address".to_string());
+                return fail(
+                    "\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address"
+                        .to_string(),
+                );
             }
             v6 = true;
         }
@@ -203,7 +227,8 @@ pub(crate) fn check_xdrive_transport_out(
         .unwrap_or_default();
     if enc.is_empty() || enc == "none" {
         return Err(
-            "the xdrive transport needs VLESS \"encryption\", run \"xray vlessenc\" to get one".into(),
+            "the xdrive transport needs VLESS \"encryption\", run \"xray vlessenc\" to get one"
+                .into(),
         );
     }
     let mux_ok = o
@@ -330,7 +355,10 @@ pub(crate) fn check_xhttp_download_settings(ss: &config::StreamSettings) -> Resu
 
 /// `xhttpSettings.extra`（官方按 `SplitHTTPConfig` 自身二次反序列化）的字段级校验。
 /// 顶层由 `jsonspan` 处理；`downloadSettings` 内层的 `extra` 走这里（批次 360）。
-pub(crate) fn xhttp_extra_fields_check(extra: &serde_json::Value, ex_head: &str) -> Result<(), String> {
+pub(crate) fn xhttp_extra_fields_check(
+    extra: &serde_json::Value,
+    ex_head: &str,
+) -> Result<(), String> {
     let Some(map) = extra.as_object() else {
         return Ok(());
     };
@@ -435,7 +463,10 @@ pub(crate) fn xhttp_build_check(xs: &config::XhttpSettings, pfx: &str) -> Result
     // 官方 `SplitHTTPConfig.Build` 的校验顺序：先 `mode`，再 `stream-one + downloadSettings`。
     let mode_check = xs.mode.clone().unwrap_or_default();
     if !(mode_check.is_empty()
-        || matches!(mode_check.as_str(), "auto" | "packet-up" | "stream-up" | "stream-one"))
+        || matches!(
+            mode_check.as_str(),
+            "auto" | "packet-up" | "stream-up" | "stream-one"
+        ))
     {
         return Err(format!(
             "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported mode: {mode_check}"
@@ -444,14 +475,22 @@ pub(crate) fn xhttp_build_check(xs: &config::XhttpSettings, pfx: &str) -> Result
     // 官方 `SplitHTTPConfig.Build` 的枚举校验顺序：padding placement → padding method
     // → uplinkDataPlacement → uplinkHTTPMethod → sessionIDPlacement → seqPlacement → downloadSettings。
     let pad_place = xs.x_padding_placement.as_deref().unwrap_or("");
-    let pad_place = if pad_place.is_empty() { "queryInHeader" } else { pad_place };
+    let pad_place = if pad_place.is_empty() {
+        "queryInHeader"
+    } else {
+        pad_place
+    };
     if !matches!(pad_place, "cookie" | "header" | "query" | "queryInHeader") {
         return Err(format!(
             "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported padding placement: {pad_place}"
         ));
     }
     let pad_method = xs.x_padding_method.as_deref().unwrap_or("");
-    let pad_method = if pad_method.is_empty() { "repeat-x" } else { pad_method };
+    let pad_method = if pad_method.is_empty() {
+        "repeat-x"
+    } else {
+        pad_method
+    };
     if !matches!(pad_method, "repeat-x" | "tokenish") {
         return Err(format!(
             "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported padding method: {pad_method}"
@@ -474,7 +513,11 @@ pub(crate) fn xhttp_build_check(xs: &config::XhttpSettings, pfx: &str) -> Result
         }
     }
     let method = xs.uplink_http_method.as_deref().unwrap_or("");
-    let method = if method.is_empty() { "POST".to_string() } else { method.to_uppercase() };
+    let method = if method.is_empty() {
+        "POST".to_string()
+    } else {
+        method.to_uppercase()
+    };
     if method == "GET" && mode_check != "packet-up" {
         return Err(format!(
             "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: uplinkHTTPMethod can be GET only in packet-up mode"
@@ -600,7 +643,9 @@ pub(crate) fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpC
         }
         None => outer,
     };
-    let pad = s.x_padding_bytes.unwrap_or(config::RangeConfig { from: 0, to: 0 });
+    let pad = s
+        .x_padding_bytes
+        .unwrap_or(config::RangeConfig { from: 0, to: 0 });
     xhttp::XhttpConfig {
         path: s.path.clone().unwrap_or_else(|| "/".to_string()),
         host: s.host.clone(),
@@ -629,20 +674,41 @@ pub(crate) fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpC
             .unwrap_or_default(),
         no_grpc_header: s.no_grpc_header,
         no_sse_header: s.no_sse_header,
-        max_post_from: s.sc_max_each_post_bytes.as_ref().map(|r| r.from).unwrap_or(0),
+        max_post_from: s
+            .sc_max_each_post_bytes
+            .as_ref()
+            .map(|r| r.from)
+            .unwrap_or(0),
         max_post_to: s.sc_max_each_post_bytes.as_ref().map(|r| r.to).unwrap_or(0),
-        min_interval_from: s.sc_min_posts_interval_ms.as_ref().map(|r| r.from).unwrap_or(0),
-        min_interval_to: s.sc_min_posts_interval_ms.as_ref().map(|r| r.to).unwrap_or(0),
+        min_interval_from: s
+            .sc_min_posts_interval_ms
+            .as_ref()
+            .map(|r| r.from)
+            .unwrap_or(0),
+        min_interval_to: s
+            .sc_min_posts_interval_ms
+            .as_ref()
+            .map(|r| r.to)
+            .unwrap_or(0),
         server_max_header_bytes: s.server_max_header_bytes.max(0) as usize,
         max_buffered_posts: s.sc_max_buffered_posts.max(0) as usize,
-        stream_up_secs_from: s.sc_stream_up_server_secs.as_ref().map(|r| r.from).unwrap_or(0),
-        stream_up_secs_to: s.sc_stream_up_server_secs.as_ref().map(|r| r.to).unwrap_or(0),
+        stream_up_secs_from: s
+            .sc_stream_up_server_secs
+            .as_ref()
+            .map(|r| r.from)
+            .unwrap_or(0),
+        stream_up_secs_to: s
+            .sc_stream_up_server_secs
+            .as_ref()
+            .map(|r| r.to)
+            .unwrap_or(0),
         peer: None,
         download: match s.download_settings.as_deref() {
             // 官方 `DownloadSettings` 是一份完整 `StreamSettings`：其 `xhttpSettings`
             // 供下载方向（GET）使用；`network` 必须是 xhttp（空视为默认 xhttp）。
-            Some(ds) if ds.network.clone().unwrap_or_default() == "xhttp"
-                || ds.network.clone().unwrap_or_default().is_empty() =>
+            Some(ds)
+                if ds.network.clone().unwrap_or_default() == "xhttp"
+                    || ds.network.clone().unwrap_or_default().is_empty() =>
             {
                 let mut dl = xhttp_cfg_from_plain(ds.xhttp_settings.as_ref());
                 if dl.host.as_deref().map(|h| h.is_empty()).unwrap_or(true) {

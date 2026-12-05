@@ -68,7 +68,10 @@ impl DohResolver {
         idle: Duration,
     ) -> io::Result<Self> {
         if worker < 1 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid worker"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid worker",
+            ));
         }
         let Some(tls) = tls else {
             return Err(io::Error::new(
@@ -96,21 +99,25 @@ impl DohResolver {
         };
         let host = uri
             .host()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "xdns: DoH url missing host"))?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "xdns: DoH url missing host")
+            })?
             .to_string();
         let port = uri.port_u16().unwrap_or(if plain { 80 } else { 443 });
         // 官方只在 `nextProtocol == ["h3"]` 时才走 http3.Transport，其余走 h2 / h1.1。
         let h3 = !plain
             && tls
-            .get("nextProtocol")
-            .and_then(|v| v.as_array())
-            .map(|np| {
-                let list: Vec<&str> = np.iter().filter_map(|v| v.as_str()).collect();
-                list.len() == 1 && list[0] == "h3"
-            })
-            .unwrap_or(false);
-        let settings: crate::config::TlsSettings = serde_json::from_value(tls.clone())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: tlsConfig: {e}")))?;
+                .get("nextProtocol")
+                .and_then(|v| v.as_array())
+                .map(|np| {
+                    let list: Vec<&str> = np.iter().filter_map(|v| v.as_str()).collect();
+                    list.len() == 1 && list[0] == "h3"
+                })
+                .unwrap_or(false);
+        let settings: crate::config::TlsSettings =
+            serde_json::from_value(tls.clone()).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: tlsConfig: {e}"))
+            })?;
         let policy = TlsClientPolicy::from_settings(&settings, Some(&host))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // 官方只在 h3 分支读 `quicConfig`；这里的解析失败在配置期已由 QuicParamsConfig.Build
@@ -121,7 +128,9 @@ impl DohResolver {
         let addr = tokio::net::lookup_host((host.as_str(), port))
             .await?
             .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "xdns: no DoH address"))?;
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "xdns: no DoH address")
+            })?;
 
         let (resp_tx, resp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let retry_at = Arc::new(Mutex::new(Instant::now()));
@@ -137,15 +146,29 @@ impl DohResolver {
             let quic_params = quic_params.clone();
             tokio::spawn(async move {
                 if h3 {
-                    worker_loop_h3(uri, host, addr, policy, quic_params, idle, retry_at, resp_tx, rx)
-                        .await;
+                    worker_loop_h3(
+                        uri,
+                        host,
+                        addr,
+                        policy,
+                        quic_params,
+                        idle,
+                        retry_at,
+                        resp_tx,
+                        rx,
+                    )
+                    .await;
                 } else {
-                    worker_loop(uri, host, addr, policy, plain, idle, retry_at, resp_tx, rx)
-                        .await;
+                    worker_loop(uri, host, addr, policy, plain, idle, retry_at, resp_tx, rx).await;
                 }
             });
         }
-        Ok(Self { addr, senders, next: AtomicUsize::new(0), rx: tokio::sync::Mutex::new(resp_rx) })
+        Ok(Self {
+            addr,
+            senders,
+            next: AtomicUsize::new(0),
+            rx: tokio::sync::Mutex::new(resp_rx),
+        })
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -301,11 +324,7 @@ enum Dial {
 
 /// 官方 `http.Transport{ForceAttemptHTTP2: true}`：先按 h2 协商，协商不到就回落 HTTP/1.1。
 /// rxray 把 `h2` 与 `http/1.1` 一起放进 ALPN，再按服务端回的那一个决定走哪条路径。
-async fn dial(
-    addr: &SocketAddr,
-    host: &str,
-    policy: &TlsClientPolicy,
-) -> io::Result<Dial> {
+async fn dial(addr: &SocketAddr, host: &str, policy: &TlsClientPolicy) -> io::Result<Dial> {
     let tcp = tokio::net::TcpStream::connect(addr).await?;
     let _ = tcp.set_nodelay(true);
     let tls = crate::tls13::connect_policy(
@@ -340,8 +359,8 @@ async fn dial_h1(
     if plain {
         return Ok(BufReader::new(Box::new(tcp)));
     }
-    let stream = crate::tls13::connect_policy(tcp, host, None, policy, vec!["http/1.1".to_string()])
-        .await?;
+    let stream =
+        crate::tls13::connect_policy(tcp, host, None, policy, vec!["http/1.1".to_string()]).await?;
     Ok(BufReader::new(Box::new(stream)))
 }
 
@@ -426,7 +445,9 @@ where
         if l.is_empty() {
             break;
         }
-        let Some((k, v)) = l.split_once(':') else { continue };
+        let Some((k, v)) = l.split_once(':') else {
+            continue;
+        };
         let k = k.to_ascii_lowercase();
         let v = v.trim();
         match k.as_str() {
@@ -571,8 +592,12 @@ async fn dial_h3(
     tls.dangerous()
         .set_certificate_verifier(policy.verifier(provider.clone()));
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: DoH h3 tls: {e}")))?;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("xdns: DoH h3 tls: {e}"),
+        )
+    })?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
     cfg.transport_config(Arc::new(h3_transport_config(quic)));
 
@@ -621,7 +646,12 @@ async fn post_h3(
         .header("content-type", "application/dns-message")
         .header("user-agent", "")
         .body(())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: DoH h3 request: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("xdns: DoH h3 request: {e}"),
+            )
+        })?;
     let stream = {
         let mut guard = send.lock().await;
         guard
@@ -655,8 +685,7 @@ async fn post_h3(
                     }
                 }
             }
-            return Err(io::Error::other(format!("xdns: DoH code {other}"),
-            ));
+            return Err(io::Error::other(format!("xdns: DoH code {other}")));
         }
     }
     let mut out = Vec::with_capacity(MAX_BODY);
@@ -672,9 +701,7 @@ async fn post_h3(
                 }
             }
             Ok(None) => break,
-            Err(e) => {
-                return Err(io::Error::other(format!("xdns: DoH h3 read: {e}")))
-            }
+            Err(e) => return Err(io::Error::other(format!("xdns: DoH h3 read: {e}"))),
         }
     }
     Ok(out)
@@ -761,13 +788,12 @@ fn parse_http_date_secs(v: &str) -> Option<i64> {
 }
 
 fn build_secs(day: &str, month: &str, year: &str, time: &str) -> Option<i64> {
-    let day: i64 = day.trim().trim_start_matches('0').parse().ok().or_else(|| {
-        if day.trim().is_empty() {
-            Some(1)
-        } else {
-            None
-        }
-    })?;
+    let day: i64 = day
+        .trim()
+        .trim_start_matches('0')
+        .parse()
+        .ok()
+        .or_else(|| if day.trim().is_empty() { Some(1) } else { None })?;
     let month = match month.to_ascii_lowercase().as_str() {
         "jan" => 1,
         "feb" => 2,
@@ -825,7 +851,12 @@ async fn post(
         .header("content-type", "application/dns-message")
         .header("user-agent", "")
         .body(())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: DoH request: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("xdns: DoH request: {e}"),
+            )
+        })?;
     let (resp_fut, mut up) = send
         .send_request(req, false)
         .map_err(|e| io::Error::other(format!("xdns: DoH send: {e}")))?;
@@ -847,13 +878,12 @@ async fn post(
                     *g = at;
                 }
             }
-            return Err(io::Error::other(format!("xdns: DoH code {}", resp.status()),
-            ));
+            return Err(io::Error::other(format!(
+                "xdns: DoH code {}",
+                resp.status()
+            )));
         }
-        other => {
-            return Err(io::Error::other(format!("xdns: DoH code {other}"),
-            ))
-        }
+        other => return Err(io::Error::other(format!("xdns: DoH code {other}"))),
     }
     let mut body = resp.into_body();
     let mut out = Vec::with_capacity(MAX_BODY);
@@ -868,9 +898,7 @@ async fn post(
                     break;
                 }
             }
-            Some(Err(e)) => {
-                return Err(io::Error::other(format!("xdns: DoH read: {e}")))
-            }
+            Some(Err(e)) => return Err(io::Error::other(format!("xdns: DoH read: {e}"))),
             None => break,
         }
     }
@@ -886,7 +914,9 @@ mod tests {
         let ls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = ls.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            let Ok((sock, _)) = ls.accept().await else { return };
+            let Ok((sock, _)) = ls.accept().await else {
+                return;
+            };
             let mut conn = h2::server::handshake(sock).await.unwrap();
             // h2 服务端靠持续轮询 `accept()` 驱动连接，响应体在 handler 里发。
             while let Some(res) = conn.accept().await {
@@ -943,7 +973,9 @@ mod tests {
             // 读到请求头结束（够覆盖本用例的小请求）。
             let mut got = Vec::new();
             loop {
-                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap();
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap();
                 if n == 0 {
                     break;
                 }
@@ -952,7 +984,9 @@ mod tests {
                     break;
                 }
             }
-            tokio::io::AsyncWriteExt::write_all(&mut sock, response).await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut sock, response)
+                .await
+                .unwrap();
             got
         });
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -995,13 +1029,16 @@ mod tests {
                 c2.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let Ok(conn) = connecting.await else { return };
-                    let Ok(mut h3) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+                    let Ok(mut h3) =
+                        h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
                     else {
                         return;
                     };
                     while let Ok(Some(resolver)) = h3.accept().await {
                         tokio::spawn(async move {
-                            let Ok((req, mut stream)) = resolver.resolve_request().await else { return };
+                            let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                                return;
+                            };
                             assert_eq!(req.method(), http::Method::POST);
                             assert_eq!(
                                 req.headers().get("content-type").unwrap(),
@@ -1048,7 +1085,10 @@ mod tests {
             "{wday}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
             d,
             MONTHS[(m - 1) as usize],
-            y, tod / 3600, (tod % 3600) / 60, tod % 60
+            y,
+            tod / 3600,
+            (tod % 3600) / 60,
+            tod % 60
         );
         let at = retry_after_instant(&stamp).unwrap();
         assert!(at >= now + Duration::from_secs(55), "{stamp} -> {at:?}");
@@ -1085,13 +1125,17 @@ mod tests {
     #[tokio::test]
     async fn h1_idle_timeout_drops_and_redials() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let addr = l.local_addr().unwrap();
         let conns = Arc::new(AtomicUsize::new(0));
         let c2 = conns.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = l.accept().await else { return };
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
                 c2.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     loop {
@@ -1107,7 +1151,10 @@ mod tests {
                                     break;
                                 }
                             }
-                            if AsyncReadExt::read_exact(&mut r, &mut [0u8; 1]).await.is_err() {
+                            if AsyncReadExt::read_exact(&mut r, &mut [0u8; 1])
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -1120,7 +1167,8 @@ mod tests {
             }
         });
 
-        let settings: crate::config::TlsSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        let settings: crate::config::TlsSettings =
+            serde_json::from_value(serde_json::json!({})).unwrap();
         let policy = TlsClientPolicy::from_settings(&settings, Some("localhost")).unwrap();
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1138,11 +1186,23 @@ mod tests {
             rx,
         ));
         tx.send(b"x".to_vec()).unwrap();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(2), resp_rx.recv()).await.unwrap().unwrap(), b"ok");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), resp_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"ok"
+        );
         // 空闲超过 120ms → 连接被关。
         tokio::time::sleep(Duration::from_millis(300)).await;
         tx.send(b"x".to_vec()).unwrap();
-        assert_eq!(tokio::time::timeout(Duration::from_secs(2), resp_rx.recv()).await.unwrap().unwrap(), b"ok");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), resp_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"ok"
+        );
         assert_eq!(conns.load(Ordering::SeqCst), 2, "idle 后应重拨一次");
         h.abort();
     }
@@ -1152,7 +1212,9 @@ mod tests {
     #[tokio::test]
     async fn h1_keep_alive_reuses_one_connection() {
         use tokio::io::AsyncBufReadExt as _;
-        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let addr = l.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             let (mut s, _) = l.accept().await.unwrap();
@@ -1169,14 +1231,18 @@ mod tests {
                         }
                     }
                     // 请求体固定 1 字节（下面发的 p 都是 b"x"）。
-                    AsyncReadExt::read_exact(&mut r, &mut [0u8; 1]).await.unwrap();
+                    AsyncReadExt::read_exact(&mut r, &mut [0u8; 1])
+                        .await
+                        .unwrap();
                 }
                 let body = format!("r{i}");
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/dns-message\r\ncontent-length: {}\r\n\r\n{body}",
                     body.len()
                 );
-                AsyncWriteExt::write_all(&mut s, resp.as_bytes()).await.unwrap();
+                AsyncWriteExt::write_all(&mut s, resp.as_bytes())
+                    .await
+                    .unwrap();
             }
             // 保持连接不关，让客户端有复用的机会。
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1185,8 +1251,12 @@ mod tests {
         let mut io = BufReader::new(tcp);
         let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
         let ra = Arc::new(Mutex::new(Instant::now()));
-        let (b0, k0) = h1_exchange(&mut io, "localhost", &uri, b"x", &ra).await.unwrap();
-        let (b1, k1) = h1_exchange(&mut io, "localhost", &uri, b"x", &ra).await.unwrap();
+        let (b0, k0) = h1_exchange(&mut io, "localhost", &uri, b"x", &ra)
+            .await
+            .unwrap();
+        let (b1, k1) = h1_exchange(&mut io, "localhost", &uri, b"x", &ra)
+            .await
+            .unwrap();
         assert_eq!(b0, b"r0");
         assert_eq!(b1, b"r1");
         assert!(k0 && k1, "keep={k0},{k1}");
@@ -1197,7 +1267,9 @@ mod tests {
     #[tokio::test]
     async fn h1_connection_close_is_not_reused() {
         use tokio::io::AsyncBufReadExt as _;
-        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let addr = l.local_addr().unwrap();
         let srv = tokio::spawn(async move {
             let (mut s, _) = l.accept().await.unwrap();
@@ -1211,7 +1283,9 @@ mod tests {
                         break;
                     }
                 }
-                AsyncReadExt::read_exact(&mut r, &mut [0u8; 1]).await.unwrap();
+                AsyncReadExt::read_exact(&mut r, &mut [0u8; 1])
+                    .await
+                    .unwrap();
             }
             AsyncWriteExt::write_all(
                 &mut s,
@@ -1224,7 +1298,9 @@ mod tests {
         let mut io = BufReader::new(tcp);
         let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
         let ra = Arc::new(Mutex::new(Instant::now()));
-        let (body, keep) = h1_exchange(&mut io, "localhost", &uri, b"x", &ra).await.unwrap();
+        let (body, keep) = h1_exchange(&mut io, "localhost", &uri, b"x", &ra)
+            .await
+            .unwrap();
         assert_eq!(body, b"ok");
         assert!(!keep);
         srv.abort();
@@ -1255,7 +1331,10 @@ mod tests {
         assert!(dbg.contains("stream_receive_window: 131072"), "{dbg}");
         assert!(dbg.contains("receive_window: 262144"), "{dbg}");
         assert!(dbg.contains("keep_alive_interval: Some(5s)"), "{dbg}");
-        assert!(dbg.contains("max_idle_timeout: Some(10000)"), "maxIdleTimeout 未落盘: {dbg}");
+        assert!(
+            dbg.contains("max_idle_timeout: Some(10000)"),
+            "maxIdleTimeout 未落盘: {dbg}"
+        );
         assert!(dbg.contains("mtu_discovery_config: None"), "{dbg}");
         let (send, _conn, _endpoint) = dial_h3(&addr, "localhost", &policy, &quic).await.unwrap();
         let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
@@ -1270,20 +1349,33 @@ mod tests {
         let mk = |v: serde_json::Value| -> crate::config::QuicParams {
             serde_json::from_value(v).unwrap()
         };
-        assert_eq!(h3_cc_plan(&mk(serde_json::json!({}))).describe(), "bbr(standard)");
-        assert_eq!(h3_cc_plan(&mk(serde_json::json!({"congestion": "reno"}))).describe(), "reno");
         assert_eq!(
-            h3_cc_plan(&mk(serde_json::json!({"congestion": "bbr", "bbrProfile": "conservative"})))
-                .describe(),
+            h3_cc_plan(&mk(serde_json::json!({}))).describe(),
+            "bbr(standard)"
+        );
+        assert_eq!(
+            h3_cc_plan(&mk(serde_json::json!({"congestion": "reno"}))).describe(),
+            "reno"
+        );
+        assert_eq!(
+            h3_cc_plan(&mk(
+                serde_json::json!({"congestion": "bbr", "bbrProfile": "conservative"})
+            ))
+            .describe(),
             "bbr(conservative)"
         );
         assert_eq!(
-            h3_cc_plan(&mk(serde_json::json!({"brutalUp": "50 mbps", "brutalDown": "20 mbps"})))
-                .describe(),
+            h3_cc_plan(&mk(
+                serde_json::json!({"brutalUp": "50 mbps", "brutalDown": "20 mbps"})
+            ))
+            .describe(),
             "brutal(2621440 B/s)"
         );
         // 非法档位在配置期已拒（`quic_cc::plan` 返回 Err），这里退默认档而不是 panic。
-        assert_eq!(h3_cc_plan(&mk(serde_json::json!({"congestion": "nope"}))).describe(), "bbr(standard)");
+        assert_eq!(
+            h3_cc_plan(&mk(serde_json::json!({"congestion": "nope"}))).describe(),
+            "bbr(standard)"
+        );
     }
 
     #[tokio::test]
@@ -1320,13 +1412,19 @@ mod tests {
             .unwrap();
         r.send(&[1, 2, 3]);
         let mut buf = [0u8; 64];
-        let n = tokio::time::timeout(Duration::from_secs(2), r.recv(&mut buf)).await.unwrap().unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), r.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&buf[..n], &[1, 2, 3]);
         assert_eq!(conns.load(Ordering::SeqCst), 1);
         // 空闲超过 200ms → QUIC 连接被丢。
         tokio::time::sleep(Duration::from_millis(450)).await;
         r.send(&[4, 5]);
-        let n = tokio::time::timeout(Duration::from_secs(2), r.recv(&mut buf)).await.unwrap().unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), r.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&buf[..n], &[4, 5]);
         assert_eq!(conns.load(Ordering::SeqCst), 2, "h3 空闲后应重拨一次");
     }
@@ -1339,7 +1437,10 @@ mod tests {
         .await;
         let head = String::from_utf8_lossy(&req);
         assert!(head.starts_with("POST /dns-query HTTP/1.1\r\n"), "{head}");
-        assert!(head.contains("content-type: application/dns-message"), "{head}");
+        assert!(
+            head.contains("content-type: application/dns-message"),
+            "{head}"
+        );
         assert!(head.contains("content-length: 3"), "{head}");
         assert_eq!(body, b"hello");
     }
@@ -1359,7 +1460,9 @@ mod tests {
             let mut buf = vec![0u8; 1024];
             let mut got = Vec::new();
             loop {
-                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap();
+                let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf)
+                    .await
+                    .unwrap();
                 if n == 0 {
                     break;
                 }
@@ -1399,9 +1502,11 @@ mod tests {
         assert!(err.to_string().starts_with("empty tls config"));
         // `http://` 现在按官方语义接受（明文 HTTP/1.1，跳过 TLS/h2/h3）。
         let tls = serde_json::json!({"pinnedPeerCertSha256": H3_PIN});
-        assert!(DohResolver::connect("http://127.0.0.1/dns-query", Some(&tls), None, 4)
-            .await
-            .is_ok());
+        assert!(
+            DohResolver::connect("http://127.0.0.1/dns-query", Some(&tls), None, 4)
+                .await
+                .is_ok()
+        );
         // 其它 scheme 仍拒绝。
         let err = DohResolver::connect("ftp://127.0.0.1/dns-query", Some(&tls), None, 4)
             .await
@@ -1409,8 +1514,10 @@ mod tests {
         assert!(err.to_string().contains("http:// or https://"));
         // `nextProtocol == ["h3"]` 现在走 h3（连接懒建，这里只校验不再拒绝）。
         let tls = serde_json::json!({"nextProtocol": ["h3"], "pinnedPeerCertSha256": H3_PIN});
-        assert!(DohResolver::connect("https://127.0.0.1/dns-query", Some(&tls), None, 4)
-            .await
-            .is_ok());
+        assert!(
+            DohResolver::connect("https://127.0.0.1/dns-query", Some(&tls), None, 4)
+                .await
+                .is_ok()
+        );
     }
 }

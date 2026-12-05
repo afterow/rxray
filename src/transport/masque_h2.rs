@@ -26,7 +26,10 @@ struct LastFrame {
 
 impl LastFrame {
     fn new() -> Self {
-        Self { base: std::time::Instant::now(), last_ms: std::sync::atomic::AtomicU64::new(0) }
+        Self {
+            base: std::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     fn refresh(&self) {
@@ -83,7 +86,14 @@ pub struct MasqueH2 {
 impl Drop for MasqueH2 {
     fn drop(&mut self) {
         match &mut self.link {
-            Link::H2 { keepalive, closer, driver, writer, reader, .. } => {
+            Link::H2 {
+                keepalive,
+                closer,
+                driver,
+                writer,
+                reader,
+                ..
+            } => {
                 if let Some(k) = keepalive.take() {
                     k.abort();
                 }
@@ -93,7 +103,9 @@ impl Drop for MasqueH2 {
                 writer.abort();
                 reader.abort();
             }
-            Link::H3 { conn, tasks, ctrl, .. } => {
+            Link::H3 {
+                conn, tasks, ctrl, ..
+            } => {
                 ctrl.take();
                 for t in tasks.drain(..) {
                     t.abort();
@@ -127,7 +139,9 @@ impl MasqueH2 {
                 crate::sockopt::dial_tcp_opts(
                     &s.address,
                     s.port,
-                    s.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
+                    s.sockopt
+                        .as_ref()
+                        .unwrap_or(&crate::config::Sockopt::default()),
                     via,
                 )
                 .await?
@@ -157,7 +171,8 @@ impl MasqueH2 {
         // 官方 masque 客户端没有 `allowSelfSigned` 字段（rxray 扩展，默认 true）：
         // 只要没有显式的 pcs/vcn 规则，就按 `allowSelfSigned` 决定是否跳过链校验，
         // 不能被「官方默认装系统根」的 policy 顶掉（否则自签名服务端永远握手失败）。
-        let use_policy = !s.policy.is_empty() && (!s.allow_self_signed || s.policy.has_explicit_rules());
+        let use_policy =
+            !s.policy.is_empty() && (!s.allow_self_signed || s.policy.has_explicit_rules());
         let tls = if !use_policy {
             crate::tls13::connect_with_alpn(
                 tcp,
@@ -169,12 +184,20 @@ impl MasqueH2 {
             )
             .await?
         } else {
-            crate::tls13::connect_with_alpn_policy(tcp, &sni, None, &s.policy, vec!["h2".to_string()])
-                .await?
+            crate::tls13::connect_with_alpn_policy(
+                tcp,
+                &sni,
+                None,
+                &s.policy,
+                vec!["h2".to_string()],
+            )
+            .await?
         };
         if let Some(p) = tls.alpn() {
             if p != "h2" {
-                return Err(io::Error::other(format!("the server negotiated {p:?} instead of h2")));
+                return Err(io::Error::other(format!(
+                    "the server negotiated {p:?} instead of h2"
+                )));
             }
         }
 
@@ -268,7 +291,10 @@ impl MasqueH2 {
         // encode_address_request 返回的已经是完整 capsule（type+len+payload），
         // 这里绝不能再套一层 encode_capsule，否则官方会把内层长度字节当成 ipVersion。
         let cap = masque::encode_address_request(&reqs);
-        debug_assert_eq!(cap[0], 2, "ADDRESS_REQUEST capsule type must lead the buffer");
+        debug_assert_eq!(
+            cap[0], 2,
+            "ADDRESS_REQUEST capsule type must lead the buffer"
+        );
         uplink
             .send_data(Bytes::from(cap), false)
             .map_err(|e| io::Error::other(format!("masque/h2: address request: {e}")))?;
@@ -344,7 +370,15 @@ impl MasqueH2 {
         });
 
         Ok(Self {
-            link: Link::H2 { up_tx, down, driver, writer, reader, keepalive, closer },
+            link: Link::H2 {
+                up_tx,
+                down,
+                driver,
+                writer,
+                reader,
+                keepalive,
+                closer,
+            },
             local,
             routes,
         })
@@ -353,7 +387,10 @@ impl MasqueH2 {
     /// masque 出站 h3：QUIC（ALPN `h3`）→ 控制流 SETTINGS（必须声明 extended CONNECT 与
     /// DATAGRAM）→ 单条 extended CONNECT 请求（`:protocol: connect-ip`）→ 请求流 DATA 帧上跑
     /// capsule，IP 包走 QUIC DATAGRAM。对齐官方 `dialer.go` 的 h3 分支。
-    pub async fn dial_h3(s: &MasqueClientSettings, via: Option<std::net::IpAddr>) -> io::Result<Self> {
+    pub async fn dial_h3(
+        s: &MasqueClientSettings,
+        via: Option<std::net::IpAddr>,
+    ) -> io::Result<Self> {
         // 官方 `redirect()` 对 UDP 也成立（走 `ConnectionOutputMultiUDP`）；rxray 的 h3
         // 目前只支持直拨，链式 UDP 还没接，明确报错而不是静默忽略。
         if let Some(tag) = s.dialer_proxy_tag.as_deref() {
@@ -377,13 +414,18 @@ impl MasqueH2 {
             h3_keep,
             s.quic.as_ref(),
             // 挂了 finalmask / sockopt 的 QUIC socket 拿不到真实 MTU，这里显式抬初始 MTU。
-            if s.udp_layers.is_empty() && !s.sockopt_active() && via.is_none() { None } else { Some(1500) },
+            if s.udp_layers.is_empty() && !s.sockopt_active() && via.is_none() {
+                None
+            } else {
+                Some(1500)
+            },
         )?;
         let dest: std::net::SocketAddr = match format!("{}:{}", s.address, s.port).parse() {
             Ok(a) => a,
             Err(_) => {
                 let mut it = tokio::net::lookup_host(format!("{}:{}", s.address, s.port)).await?;
-                it.next().ok_or_else(|| io::Error::other("masque/h3: bad address"))?
+                it.next()
+                    .ok_or_else(|| io::Error::other("masque/h3: bad address"))?
             }
         };
         let bind: std::net::SocketAddr = if dest.is_ipv6() {
@@ -402,7 +444,9 @@ impl MasqueH2 {
             let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
                 crate::finalmask_udp::PlainUdpSocket::bind_with_opts_via(
                     bind,
-                    s.sockopt.as_ref().unwrap_or(&crate::config::Sockopt::default()),
+                    s.sockopt
+                        .as_ref()
+                        .unwrap_or(&crate::config::Sockopt::default()),
                     via,
                 )?;
             if !s.udp_layers.is_empty() {
@@ -411,7 +455,10 @@ impl MasqueH2 {
                     &format!("masque h3 出站: finalmask udp 链 {} 层", s.udp_layers.len()),
                 );
             }
-            let dest_info = crate::finalmask_udp::WrapDest { ip: Some(dest.ip()), is_domain: false };
+            let dest_info = crate::finalmask_udp::WrapDest {
+                ip: Some(dest.ip()),
+                is_domain: false,
+            };
             let raw = crate::finalmask_udp::wrap_layers(raw, &s.udp_layers, true, dest_info)
                 .await
                 .map_err(|e| io::Error::other(format!("masque/h3: finalmask: {e}")))?;
@@ -483,13 +530,18 @@ impl MasqueH2 {
             let mut status = None;
             for f in &decoded.fields {
                 if f.name.as_ref() == b":status" {
-                    status = String::from_utf8_lossy(&f.value).to_string().parse::<u16>().ok();
+                    status = String::from_utf8_lossy(&f.value)
+                        .to_string()
+                        .parse::<u16>()
+                        .ok();
                 }
             }
             break status.unwrap_or(0);
         };
         if status != 200 {
-            return Err(io::Error::other(format!("CONNECT-IP request failed: HTTP {status}")));
+            return Err(io::Error::other(format!(
+                "CONNECT-IP request failed: HTTP {status}"
+            )));
         }
 
         // 申请地址：官方固定申请 0.0.0.0/32 与 ::/128。
@@ -503,9 +555,9 @@ impl MasqueH2 {
             .map_err(|e| io::Error::other(format!("masque/h3: address request: {e}")))?;
 
         let ctx = send.id().index() / 4;
-        let max_datagram = conn
-            .max_datagram_size()
-            .ok_or_else(|| io::Error::other("the tunnel can only carry 0-byte packets, less than 1280"))?;
+        let max_datagram = conn.max_datagram_size().ok_or_else(|| {
+            io::Error::other("the tunnel can only carry 0-byte packets, less than 1280")
+        })?;
         let max_packet = h3_max_packet_size(max_datagram, ctx)?;
         let local = Arc::new(Mutex::new(Vec::<IpPrefix>::new()));
         let routes = Arc::new(Mutex::new(Vec::<masque::IpRoute>::new()));
@@ -517,7 +569,9 @@ impl MasqueH2 {
         let down_d = down_tx.clone();
         tasks.push(tokio::spawn(async move {
             while let Ok(dg) = conn_d.read_datagram().await {
-                let Some((_, n)) = read_varint(&dg) else { continue };
+                let Some((_, n)) = read_varint(&dg) else {
+                    continue;
+                };
                 if dg.len() < n + 1 || dg[n] != 0 {
                     continue;
                 }
@@ -534,7 +588,8 @@ impl MasqueH2 {
         tasks.push(tokio::spawn(async move {
             let mut buf: Vec<u8> = Vec::new();
             loop {
-                let Some((ty, payload)) = read_h3_frame(&mut recv, &mut buf).await.ok().flatten() else {
+                let Some((ty, payload)) = read_h3_frame(&mut recv, &mut buf).await.ok().flatten()
+                else {
                     break;
                 };
                 if ty != FRAME_DATA {
@@ -619,9 +674,17 @@ impl MasqueH2 {
             Link::H2 { up_tx, .. } => {
                 let cap = masque::compose_datagram(packet)
                     .map_err(|e| io::Error::other(format!("masque/h2: datagram: {e}")))?;
-                up_tx.send(cap).map_err(|_| io::Error::other("masque/h2: tunnel closed"))
+                up_tx
+                    .send(cap)
+                    .map_err(|_| io::Error::other("masque/h2: tunnel closed"))
             }
-            Link::H3 { conn, ctx, down_tx, max_packet, .. } => {
+            Link::H3 {
+                conn,
+                ctx,
+                down_tx,
+                max_packet,
+                ..
+            } => {
                 // h3 DATAGRAM 载荷：`[quarter-stream-id varint][context id 0][IP 包]`。
                 let ip = masque::compose_ip_packet(packet)
                     .map_err(|e| io::Error::other(format!("masque/h3: datagram: {e}")))?;
@@ -645,12 +708,14 @@ impl MasqueH2 {
     /// 取下一个从隧道回来的 IP 包。
     pub async fn recv_ip(&mut self) -> io::Result<Vec<u8>> {
         match &mut self.link {
-            Link::H2 { down, .. } => {
-                down.recv().await.ok_or_else(|| io::Error::other("masque/h2: tunnel closed"))
-            }
-            Link::H3 { down, .. } => {
-                down.recv().await.ok_or_else(|| io::Error::other("masque/h3: tunnel closed"))
-            }
+            Link::H2 { down, .. } => down
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::other("masque/h2: tunnel closed")),
+            Link::H3 { down, .. } => down
+                .recv()
+                .await
+                .ok_or_else(|| io::Error::other("masque/h3: tunnel closed")),
         }
     }
 }
@@ -714,8 +779,16 @@ mod tests {
             let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
             out.push(T[(b[0] >> 2) as usize] as char);
             out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
-            out.push(if c.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
-            out.push(if c.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+            out.push(if c.len() > 1 {
+                T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if c.len() > 2 {
+                T[(b[2] & 63) as usize] as char
+            } else {
+                '='
+            });
         }
         out
     }
@@ -801,7 +874,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert!(!local.is_empty(), "no ADDRESS_ASSIGN received");
-        eprintln!("assigned: {:?}", local.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        eprintln!(
+            "assigned: {:?}",
+            local.iter().map(|p| p.to_string()).collect::<Vec<_>>()
+        );
 
         let src = match local.iter().find(|p| p.is_v4()) {
             Some(p) => [p.ip[0], p.ip[1], p.ip[2], p.ip[3]],
@@ -815,7 +891,11 @@ mod tests {
             .await
             .expect("timeout waiting echo")
             .expect("recv");
-        assert!(reply.ends_with(b"masque-ok"), "echo mismatch: {} bytes", reply.len());
+        assert!(
+            reply.ends_with(b"masque-ok"),
+            "echo mismatch: {} bytes",
+            reply.len()
+        );
         eprintln!("echo ok: {} bytes", reply.len());
     }
 
@@ -832,7 +912,10 @@ mod tests {
             allow_self_signed: true,
             headers: {
                 let mut h = std::collections::HashMap::new();
-                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", base64_of(b"u1:p1")),
+                );
                 h
             },
             ..Default::default()
@@ -848,7 +931,10 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert!(!local.is_empty(), "no ADDRESS_ASSIGN received");
-        eprintln!("assigned: {:?}", local.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        eprintln!(
+            "assigned: {:?}",
+            local.iter().map(|p| p.to_string()).collect::<Vec<_>>()
+        );
         let routes = tun.routes();
         assert!(!routes.is_empty(), "no ROUTE_ADVERTISEMENT received");
         eprintln!("routes: {} 条", routes.len());
@@ -868,7 +954,10 @@ mod tests {
             allow_self_signed: true,
             headers: {
                 let mut h = std::collections::HashMap::new();
-                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", base64_of(b"u1:p1")),
+                );
                 h
             },
             ..Default::default()
@@ -896,7 +985,11 @@ mod tests {
             .await
             .expect("timeout waiting echo")
             .expect("recv");
-        assert!(reply.ends_with(b"masque-in-ok"), "echo mismatch: {} bytes", reply.len());
+        assert!(
+            reply.ends_with(b"masque-in-ok"),
+            "echo mismatch: {} bytes",
+            reply.len()
+        );
         eprintln!("inbound echo ok: {} bytes", reply.len());
     }
 
@@ -914,7 +1007,10 @@ mod tests {
             allow_self_signed: true,
             headers: {
                 let mut h = std::collections::HashMap::new();
-                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", base64_of(b"u1:p1")),
+                );
                 h
             },
             ..Default::default()
@@ -969,7 +1065,10 @@ mod tests {
             allow_self_signed: true,
             headers: {
                 let mut h = std::collections::HashMap::new();
-                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", base64_of(b"u1:p1")),
+                );
                 h
             },
             ..Default::default()
@@ -979,7 +1078,9 @@ mod tests {
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
-            if !local.is_empty() { break; }
+            if !local.is_empty() {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let src = match local.iter().find(|p| p.is_v4()) {
@@ -1004,7 +1105,16 @@ mod tests {
 
         // 3) PSH+ACK 数据
         let payload = b"masque-tcp-ok";
-        let data = tcp_segment(src, dst, sport, dport, seq0 + 1, server_seq + 1, 0x18, payload);
+        let data = tcp_segment(
+            src,
+            dst,
+            sport,
+            dport,
+            seq0 + 1,
+            server_seq + 1,
+            0x18,
+            payload,
+        );
         tun.send_ip(&data).await.expect("send data");
 
         // 4) 等回显（可能先收到 ACK 再收到数据）
@@ -1013,7 +1123,9 @@ mod tests {
             let (sseq, sack, flags, pl) = recv_tcp_packet(&mut tun, sport, dport, true).await;
             let _ = (sseq, sack, flags);
             got.extend_from_slice(&pl);
-            if got.ends_with(payload) { break; }
+            if got.ends_with(payload) {
+                break;
+            }
         }
         assert!(got.ends_with(payload), "TCP 回显不匹配: {:?}", got);
         eprintln!("inbound tcp echo ok: {} bytes", got.len());
@@ -1035,7 +1147,10 @@ mod tests {
             allow_self_signed: true,
             headers: {
                 let mut h = std::collections::HashMap::new();
-                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", base64_of(b"u1:p1")),
+                );
                 h
             },
             ..Default::default()
@@ -1045,7 +1160,9 @@ mod tests {
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
-            if local.iter().any(|p| !p.is_v4()) { break; }
+            if local.iter().any(|p| !p.is_v4()) {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let src6 = match local.iter().find(|p| !p.is_v4()) {
@@ -1054,7 +1171,10 @@ mod tests {
                 v.copy_from_slice(&p.ip);
                 v
             }
-            None => panic!("no v6 assignment: {:?}", local.iter().map(|p| p.to_string()).collect::<Vec<_>>()),
+            None => panic!(
+                "no v6 assignment: {:?}",
+                local.iter().map(|p| p.to_string()).collect::<Vec<_>>()
+            ),
         };
         let mut dst6 = [0u8; 16];
         dst6[15] = 1; // ::1
@@ -1064,7 +1184,11 @@ mod tests {
             .await
             .expect("timeout waiting v6 echo")
             .expect("recv");
-        assert!(reply.ends_with(b"masque-v6-ok"), "v6 echo mismatch: {} bytes", reply.len());
+        assert!(
+            reply.ends_with(b"masque-v6-ok"),
+            "v6 echo mismatch: {} bytes",
+            reply.len()
+        );
         eprintln!("inbound v6 echo ok: {} bytes", reply.len());
     }
 
@@ -1081,7 +1205,10 @@ mod tests {
             allow_self_signed: true,
             headers: {
                 let mut h = std::collections::HashMap::new();
-                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", base64_of(b"u1:p1")),
+                );
                 h
             },
             ..Default::default()
@@ -1091,7 +1218,9 @@ mod tests {
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
-            if local.iter().any(|p| p.is_v4()) { break; }
+            if local.iter().any(|p| p.is_v4()) {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let src = match local.iter().find(|p| p.is_v4()) {
@@ -1144,7 +1273,10 @@ mod tests {
             allow_self_signed: true,
             headers: {
                 let mut h = std::collections::HashMap::new();
-                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", base64_of(b"u1:p1")),
+                );
                 h
             },
             ..Default::default()
@@ -1154,7 +1286,9 @@ mod tests {
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
-            if local.iter().any(|p| p.is_v4()) { break; }
+            if local.iter().any(|p| p.is_v4()) {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let src = match local.iter().find(|p| p.is_v4()) {
@@ -1176,7 +1310,11 @@ mod tests {
 
     fn ipv4_fragment(original: &[u8], start: usize, end: usize, more: bool) -> Vec<u8> {
         let ihl = ((original[0] & 0x0f) as usize) * 4;
-        assert_eq!((start - ihl) % 8, 0, "fragment offset must be 8-byte aligned");
+        assert_eq!(
+            (start - ihl) % 8,
+            0,
+            "fragment offset must be 8-byte aligned"
+        );
         let mut packet = original[..ihl].to_vec();
         packet[2..4].copy_from_slice(&((ihl + end - start) as u16).to_be_bytes());
         let offset = ((start - ihl) / 8) as u16;
@@ -1188,7 +1326,13 @@ mod tests {
         packet
     }
 
-    fn udp_packet6(src: [u8; 16], dst: [u8; 16], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+    fn udp_packet6(
+        src: [u8; 16],
+        dst: [u8; 16],
+        sport: u16,
+        dport: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let plen = 8 + payload.len();
         let mut pkt = vec![0u8; 40];
         pkt[0] = 0x60;
@@ -1227,7 +1371,10 @@ mod tests {
             allow_self_signed: true,
             headers: {
                 let mut h = std::collections::HashMap::new();
-                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", base64_of(b"u1:p1")),
+                );
                 h
             },
             ..Default::default()
@@ -1237,10 +1384,16 @@ mod tests {
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
-            if local.iter().any(|p| p.is_v4()) { break; }
+            if local.iter().any(|p| p.is_v4()) {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        let src = local.iter().find(|p| p.is_v4()).map(|p| p.ip.clone()).expect("v4 assignment");
+        let src = local
+            .iter()
+            .find(|p| p.is_v4())
+            .map(|p| p.ip.clone())
+            .expect("v4 assignment");
         let mut pkt = vec![0u8; 20];
         pkt[0] = 0x45;
         pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
@@ -1261,7 +1414,10 @@ mod tests {
         assert!(reply.len() >= 28, "short reply {}B", reply.len());
         assert_eq!(reply[9], 1, "reply proto != icmp");
         assert_eq!((reply[20], reply[21]), (3, 3), "icmp type/code mismatch");
-        eprintln!("inbound icmp unreachable ok: type=3 code=3, {} bytes", reply.len());
+        eprintln!(
+            "inbound icmp unreachable ok: type=3 code=3, {} bytes",
+            reply.len()
+        );
     }
 
     /// 入站 ICMP echo 真实透传自测（9-6c-6）：v4 打 `10.0.0.1`、v6 打 `fd00::1`，要拿到 id/seq/载荷一致的 echo reply。
@@ -1276,7 +1432,10 @@ mod tests {
             allow_self_signed: true,
             headers: {
                 let mut h = std::collections::HashMap::new();
-                h.insert("Authorization".to_string(), format!("Basic {}", base64_of(b"u1:p1")));
+                h.insert(
+                    "Authorization".to_string(),
+                    format!("Basic {}", base64_of(b"u1:p1")),
+                );
                 h
             },
             ..Default::default()
@@ -1286,10 +1445,16 @@ mod tests {
         let mut local = Vec::new();
         for _ in 0..50 {
             local = tun.local_addresses();
-            if local.iter().any(|p| p.is_v4()) { break; }
+            if local.iter().any(|p| p.is_v4()) {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        let src4 = local.iter().find(|p| p.is_v4()).map(|p| p.ip.clone()).expect("v4 assignment");
+        let src4 = local
+            .iter()
+            .find(|p| p.is_v4())
+            .map(|p| p.ip.clone())
+            .expect("v4 assignment");
         let mut pkt = vec![0u8; 20];
         pkt[0] = 0x45;
         pkt[2..4].copy_from_slice(&36u16.to_be_bytes());
@@ -1313,7 +1478,11 @@ mod tests {
             .expect("recv");
         assert_eq!(reply[9], 1, "reply proto != icmp");
         assert_eq!((reply[20], reply[21]), (0, 0), "不是 echo reply");
-        assert_eq!((reply[24], reply[25], reply[26], reply[27]), (0x12, 0x34, 0x00, 0x01), "id/seq 被改写");
+        assert_eq!(
+            (reply[24], reply[25], reply[26], reply[27]),
+            (0x12, 0x34, 0x00, 0x01),
+            "id/seq 被改写"
+        );
         assert_eq!(&reply[28..], b"abcdefgh", "载荷不一致");
         eprintln!("inbound icmp4 echo ok: {} bytes", reply.len());
 
@@ -1346,18 +1515,17 @@ mod tests {
             .expect("recv");
         assert_eq!(r6[6], 58, "reply next_header != icmpv6");
         assert_eq!((r6[40], r6[41]), (129, 0), "不是 echo reply");
-        assert_eq!((r6[44], r6[45], r6[46], r6[47]), (0xab, 0xcd, 0x00, 0x02), "id/seq 被改写");
+        assert_eq!(
+            (r6[44], r6[45], r6[46], r6[47]),
+            (0xab, 0xcd, 0x00, 0x02),
+            "id/seq 被改写"
+        );
         assert_eq!(&r6[48..], b"rxray-v6-echo", "载荷不一致");
         eprintln!("inbound icmp6 echo ok: {} bytes", r6.len());
     }
 
     /// 收一个满足 flags 掩码的 TCP 包，返回 (seq, ack)。
-    async fn recv_tcp(
-        tun: &mut MasqueH2,
-        sport: u16,
-        dport: u16,
-        flags_mask: u8,
-    ) -> (u32, u32) {
+    async fn recv_tcp(tun: &mut MasqueH2, sport: u16, dport: u16, flags_mask: u8) -> (u32, u32) {
         let (seq, ack, _, _) = recv_tcp_packet(tun, sport, dport, true).await;
         let _ = flags_mask;
         (seq, ack)
@@ -1387,7 +1555,8 @@ mod tests {
                 continue;
             }
             let seq = u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
-            let ack = u32::from_be_bytes([pkt[ihl + 8], pkt[ihl + 9], pkt[ihl + 10], pkt[ihl + 11]]);
+            let ack =
+                u32::from_be_bytes([pkt[ihl + 8], pkt[ihl + 9], pkt[ihl + 10], pkt[ihl + 11]]);
             let flags = pkt[ihl + 13];
             let mut payload = pkt[ihl + thl..].to_vec();
             let total = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
@@ -1481,7 +1650,6 @@ mod tests {
     }
 }
 
-
 /// extended CONNECT 的请求头：`:path`/`:scheme`/`:authority` 三者 quic-go 服务端都要求非空，
 /// 额外头一律转小写（官方 h2 分支同样 `strings.ToLower`，大写字段名会被判 MESSAGE_ERROR）。
 fn h3_request_fields(
@@ -1507,7 +1675,6 @@ fn h3_request_fields(
     }
     fields
 }
-
 
 fn varint_len(v: u64) -> usize {
     if v < 64 {
@@ -1603,7 +1770,11 @@ mod h3_client_tests {
 
     fn server_settings() -> Arc<MasqueServerSettings> {
         Arc::new(MasqueServerSettings {
-            users: vec![MasqueServerUser { email: "u1".into(), pass: "p1".into(), level: 0 }],
+            users: vec![MasqueServerUser {
+                email: "u1".into(),
+                pass: "p1".into(),
+                level: 0,
+            }],
             path: "/.well-known/masque/ip/*/*/".into(),
             path_query: Vec::new(),
             udp_layers: Vec::new(),
@@ -1673,16 +1844,21 @@ mod h3_client_tests {
         tokio::spawn(async move {
             let mut b = vec![0u8; 2048];
             loop {
-                let Ok((n, peer)) = echo.recv_from(&mut b).await else { return };
+                let Ok((n, peer)) = echo.recv_from(&mut b).await else {
+                    return;
+                };
                 let mut out = b"echo:".to_vec();
                 out.extend_from_slice(&b[..n]);
                 let _ = echo.send_to(&out, peer).await;
             }
         });
 
-        let endpoint = crate::masque_h3::endpoint("127.0.0.1:0".parse().unwrap(), CERT, KEY).unwrap();
+        let endpoint =
+            crate::masque_h3::endpoint("127.0.0.1:0".parse().unwrap(), CERT, KEY).unwrap();
         let addr = endpoint.local_addr().unwrap();
-        let pool = Arc::new(crate::masque_h2_server::MasquePool::new(&server_settings().address));
+        let pool = Arc::new(crate::masque_h2_server::MasquePool::new(
+            &server_settings().address,
+        ));
         let srv = server_settings();
         tokio::spawn(async move {
             let _ = crate::masque_h3::serve_endpoint(endpoint, srv, pool).await;
@@ -1700,14 +1876,23 @@ mod h3_client_tests {
         }
         assert_eq!(local.expect("ADDRESS_ASSIGN").ip, vec![10, 0, 0, 2]);
 
-        let pkt = udp_packet(echo_addr.ip().to_string().parse().unwrap(), echo_addr.port(), 41000, b"hi-out-h3");
+        let pkt = udp_packet(
+            echo_addr.ip().to_string().parse().unwrap(),
+            echo_addr.port(),
+            41000,
+            b"hi-out-h3",
+        );
         tun.send_ip(&pkt).await.expect("DATAGRAM 上行");
         let reply = tokio::time::timeout(std::time::Duration::from_secs(5), tun.recv_ip())
             .await
             .expect("回程超时")
             .expect("回程包");
         assert_eq!(reply[9], 17, "回程应当是 UDP");
-        assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 41000, "回程目的端口应是我们");
+        assert_eq!(
+            u16::from_be_bytes([reply[22], reply[23]]),
+            41000,
+            "回程目的端口应是我们"
+        );
         let body = &reply[28..];
         assert_eq!(body, b"echo:hi-out-h3");
     }
@@ -1731,15 +1916,20 @@ mod h3_client_tests {
     #[test]
     fn h3_request_fields_are_lowercase_and_complete() {
         let mut s = client_settings(1);
-        s.headers.insert("Authorization".into(), "Basic dTE6cDE=".into());
+        s.headers
+            .insert("Authorization".into(), "Basic dTE6cDE=".into());
         let fields = h3_request_fields(&s, "localhost");
-        let names: Vec<String> =
-            fields.iter().map(|f| String::from_utf8_lossy(&f.name).to_string()).collect();
+        let names: Vec<String> = fields
+            .iter()
+            .map(|f| String::from_utf8_lossy(&f.name).to_string())
+            .collect();
         for need in [":method", ":authority", ":path", ":scheme", ":protocol"] {
             assert!(names.contains(&need.to_string()), "缺少 {need}");
         }
         assert!(names.contains(&"authorization".to_string()));
-        assert!(names.iter().all(|n| !n.chars().any(|c| c.is_ascii_uppercase())));
+        assert!(names
+            .iter()
+            .all(|n| !n.chars().any(|c| c.is_ascii_uppercase())));
     }
 
     /// 官方 `usesHTTP2`：ALPN 含 h2 且不含 h3 才算 h2，其余一律 h3。

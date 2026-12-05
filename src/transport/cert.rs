@@ -159,7 +159,11 @@ mod tests {
         let mut other = AUTH_KEY;
         other[0] ^= 0xff;
         let b = cert.certificate(&other);
-        assert_ne!(a[a.len() - 64..], b[b.len() - 64..], "cert must be per-connection");
+        assert_ne!(
+            a[a.len() - 64..],
+            b[b.len() - 64..],
+            "cert must be per-connection"
+        );
         // body (everything but signature) is stable
         assert_eq!(a[..a.len() - 64], b[..b.len() - 64]);
     }

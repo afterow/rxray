@@ -29,7 +29,9 @@ pub(crate) fn parse_vless_enc_keys(tail: &str, allowed: &[usize]) -> Option<Vec<
         if seg.len() < 20 {
             continue;
         }
-        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(seg).ok()?;
+        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(seg)
+            .ok()?;
         if !allowed.contains(&b.len()) {
             return None;
         }
@@ -44,16 +46,22 @@ pub(crate) fn parse_vless_enc_keys(tail: &str, allowed: &[usize]) -> Option<Vec<
 /// VLESS Encryption 出站实例：按参数串共享，以便同一条出站复用 0-RTT 票据。
 pub(crate) static VLESS_ENC_CLIENTS: std::sync::OnceLock<
     std::sync::Mutex<
-        std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<vless_enc::ClientInstance>>>,
+        std::collections::HashMap<
+            String,
+            std::sync::Arc<tokio::sync::Mutex<vless_enc::ClientInstance>>,
+        >,
     >,
 > = std::sync::OnceLock::new();
 
-pub(crate) fn enc_client_for(spec: &VlessEncSpec) -> io::Result<std::sync::Arc<tokio::sync::Mutex<vless_enc::ClientInstance>>> {
+pub(crate) fn enc_client_for(
+    spec: &VlessEncSpec,
+) -> io::Result<std::sync::Arc<tokio::sync::Mutex<vless_enc::ClientInstance>>> {
     let key = format!(
         "{:?}|{}|{}|{}",
         spec.keys, spec.xor_mode, spec.seconds, spec.padding
     );
-    let m = VLESS_ENC_CLIENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let m =
+        VLESS_ENC_CLIENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut g = m
         .lock()
         .map_err(|_| io::Error::other("vless enc: client cache poisoned"))?;
@@ -83,12 +91,7 @@ pub(crate) fn parse_vless_enc(
     use base64::Engine as _;
     let parts = crate::confpb::parse_mlkem(encryption, false);
     let (tail, xor, secs, pad) = match parts {
-        Some(p) => (
-            p.tail.clone(),
-            p.xor_mode,
-            p.seconds,
-            p.padding.clone(),
-        ),
+        Some(p) => (p.tail.clone(), p.xor_mode, p.seconds, p.padding.clone()),
         None => (encryption.to_string(), 0, 0, String::new()),
     };
     let keys = parse_vless_enc_keys(&tail, &[32, 1184])?;
@@ -129,10 +132,11 @@ pub(crate) struct InflightGuard(pub(crate) std::sync::Arc<ProxyOut>);
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.0.inflight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .inflight
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
-
 
 impl ProxyOut {
     /// 当前在途会话数（`balancerTag` + `leastLoad` 用；UDP 服务端路径也会挂 guard）。
@@ -142,7 +146,8 @@ impl ProxyOut {
 
     /// 把一次会话记成 in-flight，`Drop` 时自动减回去。
     pub(crate) fn inflight_guard(self: &std::sync::Arc<Self>) -> InflightGuard {
-        self.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inflight
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         InflightGuard(self.clone())
     }
 
@@ -150,11 +155,21 @@ impl ProxyOut {
     pub(crate) fn pick(&self) -> VnextClient {
         if self.vnexts.is_empty() {
             // shadowsocks/trojan outbounds carry no vnext entry.
-            return VnextClient { server: String::new(), uuid: [0u8; 16], flow: String::new(), enc: None };
+            return VnextClient {
+                server: String::new(),
+                uuid: [0u8; 16],
+                flow: String::new(),
+                enc: None,
+            };
         }
         let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let v = &self.vnexts[idx % self.vnexts.len()];
-        VnextClient { server: v.server.clone(), uuid: v.uuid, flow: v.flow.clone(), enc: v.enc.clone() }
+        VnextClient {
+            server: v.server.clone(),
+            uuid: v.uuid,
+            flow: v.flow.clone(),
+            enc: v.enc.clone(),
+        }
     }
 }
 
@@ -296,7 +311,8 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
                 })?
             }
             None => {
-                return Err(io::Error::other("there is no outbound handler for dialerProxy",
+                return Err(io::Error::other(
+                    "there is no outbound handler for dialerProxy",
                 ))
             }
         }
@@ -370,7 +386,10 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
     // HTTP forward（rewrite_http_resp）走响应头重写拷贝，官方该路径不打 CopyRawConn splice
     // （b469c B6 官方日志止于 freedom opened；B3/B5 裸隧道才有 splice）。
     if !rewrite_http_resp {
-        crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy: CopyRawConn splice"));
+        crate::log_line(
+            crate::LogLevel::Debug,
+            &format!("[{sid}] proxy: CopyRawConn splice"),
+        );
     }
     let mut up: Transport = Transport::Tcp(up);
     if let Some(req) = obfs {
@@ -472,7 +491,12 @@ pub(crate) fn balancer_pick_index(strategy: &str, cands: &[(u64, u32)]) -> usize
         return 0;
     }
     if strategy == "leastLoad" {
-        return cands.iter().enumerate().min_by_key(|(_, (l, _))| *l).map(|(i, _)| i).unwrap_or(0);
+        return cands
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (l, _))| *l)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
     }
     if strategy == "leastPing" {
         let best = cands

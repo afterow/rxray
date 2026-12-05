@@ -53,7 +53,13 @@ fn round(state: &mut [u32; 16], m: &[u32; 16]) {
     g(state, 3, 4, 9, 14, m[14], m[15]);
 }
 
-fn compress(cv: &[u32; 8], block: &[u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+fn compress(
+    cv: &[u32; 8],
+    block: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
     let mut state = [
         cv[0],
         cv[1],
@@ -126,7 +132,13 @@ fn chunk_cv(data: &[u8], counter: u64, key: &[u32; 8], flags: u32, root: bool) -
                 fl |= ROOT;
             }
         }
-        let out = compress(&cv, &words_from_block(block), counter, block.len() as u32, fl);
+        let out = compress(
+            &cv,
+            &words_from_block(block),
+            counter,
+            block.len() as u32,
+            fl,
+        );
         cv.copy_from_slice(&out[..8]);
         first = false;
         pos = end;
@@ -137,7 +149,13 @@ fn chunk_cv(data: &[u8], counter: u64, key: &[u32; 8], flags: u32, root: bool) -
     cv
 }
 
-fn parent_out(left: &[u32; 8], right: &[u32; 8], key: &[u32; 8], flags: u32, root: bool) -> [u32; 16] {
+fn parent_out(
+    left: &[u32; 8],
+    right: &[u32; 8],
+    key: &[u32; 8],
+    flags: u32,
+    root: bool,
+) -> [u32; 16] {
     let mut block = [0u32; 16];
     block[..8].copy_from_slice(left);
     block[8..].copy_from_slice(right);
@@ -178,7 +196,12 @@ fn hash_root_words(input: &[u8], key: &[u32; 8], flags: u32) -> [u32; 16] {
     }
     let left_len = left_subtree_len(input.len() as u64) as usize;
     let lcv = subtree_cv(&input[..left_len], 0, key, flags);
-    let rcv = subtree_cv(&input[left_len..], (left_len / CHUNK_LEN) as u64, key, flags);
+    let rcv = subtree_cv(
+        &input[left_len..],
+        (left_len / CHUNK_LEN) as u64,
+        key,
+        flags,
+    );
     parent_out(&lcv, &rcv, key, flags, true)
 }
 
@@ -258,19 +281,32 @@ mod tests {
 
     #[test]
     fn hash32_matches_blake3_crate() {
-        for len in [0usize, 1, 2, 63, 64, 65, 127, 1023, 1024, 1025, 2048, 2049, 3072, 4096, 5120, 6144, 7168, 8000, 8192, 9000] {
+        for len in [
+            0usize, 1, 2, 63, 64, 65, 127, 1023, 1024, 1025, 2048, 2049, 3072, 4096, 5120, 6144,
+            7168, 8000, 8192, 9000,
+        ] {
             let data: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
             assert_eq!(hash32(&data), *blake3::hash(&data).as_bytes(), "len={len}");
             let key = [7u8; 32];
-            assert_eq!(keyed_hash(&key, &data), *blake3::keyed_hash(&key, &data).as_bytes(), "keyed len={len}");
+            assert_eq!(
+                keyed_hash(&key, &data),
+                *blake3::keyed_hash(&key, &data).as_bytes(),
+                "keyed len={len}"
+            );
         }
     }
 
     #[test]
     fn derive_key_raw_matches_crate_for_ascii_contexts() {
         let aaa = [b'a'; 200];
-        let contexts: [&[u8]; 6] =
-            [b"VLESS", b"", b"x", b"context-1234567890", b"aaaaaaaa", &aaa];
+        let contexts: [&[u8]; 6] = [
+            b"VLESS",
+            b"",
+            b"x",
+            b"context-1234567890",
+            b"aaaaaaaa",
+            &aaa,
+        ];
         for ctx in contexts {
             for len in [0usize, 1, 32, 64, 1024, 1120, 8000] {
                 let material: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(11)).collect();
@@ -290,6 +326,9 @@ mod tests {
         let a = derive_key_raw(&ctx, b"payload");
         let b = derive_key_raw(&ctx, b"payload");
         assert_eq!(a, b);
-        assert_ne!(a, derive_key_raw(&[0x17u8, 3, 3, 0, 0x11, 0xff, 0x01], b"payload"));
+        assert_ne!(
+            a,
+            derive_key_raw(&[0x17u8, 3, 3, 0, 0x11, 0xff, 0x01], b"payload")
+        );
     }
 }

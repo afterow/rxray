@@ -48,7 +48,9 @@ fn go_verify_text(der: &[u8], name: &str) -> String {
                     GeneralName::IPAddress(b) => {
                         let raw: &[u8] = b;
                         if raw.len() == 4 {
-                            ips.push(std::net::Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]).to_string());
+                            ips.push(
+                                std::net::Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]).to_string(),
+                            );
                         } else if raw.len() == 16 {
                             let mut oct = [0u8; 16];
                             oct.copy_from_slice(raw);
@@ -64,8 +66,7 @@ fn go_verify_text(der: &[u8], name: &str) -> String {
         } else {
             dns.iter().any(|p| {
                 p == name
-                    || (p.starts_with("*.") && name.ends_with(&p[1..])
-                        && name.len() > p.len() - 1)
+                    || (p.starts_with("*.") && name.ends_with(&p[1..]) && name.len() > p.len() - 1)
             })
         };
         if !matched {
@@ -113,7 +114,11 @@ fn go_rfc3339(secs: i64, local: bool) -> String {
     if offset == 0 {
         return format!("{body}Z");
     }
-    let (sign, off) = if offset < 0 { ('-', -offset) } else { ('+', offset) };
+    let (sign, off) = if offset < 0 {
+        ('-', -offset)
+    } else {
+        ('+', offset)
+    };
     format!("{body}{sign}{:02}:{:02}", off / 3600, (off % 3600) / 60)
 }
 
@@ -208,7 +213,12 @@ impl TlsClientPolicy {
         // 官方 `config.go` 的 `RootCAs` 始终装系统根：pcs/vcn 都为空时走标准校验，
         // vcn 没有 pin 时也拿它当 CAs 验链。
         let system_roots = Some(system_roots());
-        Ok(Self { pcs, vcn, server_name, system_roots })
+        Ok(Self {
+            pcs,
+            vcn,
+            server_name,
+            system_roots,
+        })
     }
 
     /// 是否有显式的校验规则（pin 或 verifyPeerCertByName）；系统根是官方默认装的，不算。
@@ -265,9 +275,13 @@ pub fn system_roots() -> RootCertStore {
         ],
     };
     for path in candidates {
-        let Ok(data) = std::fs::read(&path) else { continue };
+        let Ok(data) = std::fs::read(&path) else {
+            continue;
+        };
         let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut std::io::Cursor::new(data)).flatten().collect();
+            rustls_pemfile::certs(&mut std::io::Cursor::new(data))
+                .flatten()
+                .collect();
         if !certs.is_empty() {
             let _ = store.add_parsable_certificates(certs);
             break;
@@ -301,10 +315,7 @@ impl std::fmt::Debug for PeerVerifier {
 }
 
 impl PeerVerifier {
-    fn webpki(
-        &self,
-        roots: RootCertStore,
-    ) -> Option<Arc<dyn ServerCertVerifier>> {
+    fn webpki(&self, roots: RootCertStore) -> Option<Arc<dyn ServerCertVerifier>> {
         rustls::client::WebPkiServerVerifier::builder_with_provider(
             Arc::new(roots),
             self.provider.clone(),
@@ -419,13 +430,15 @@ impl ServerCertVerifier for PeerVerifier {
                     ServerName::IpAddress(ip) => {
                         let std_ip = std::net::IpAddr::from(ip);
                         std_ip.to_string()
-                    },
+                    }
                     _ => self.server_name.clone(),
                 },
                 Err(_) => self.server_name.clone(),
             };
             let detail = go_verify_text(end_entity.as_ref(), &name_text);
-            return Err(TlsError::General(format!("tls: failed to verify certificate: {detail}")));
+            return Err(TlsError::General(format!(
+                "tls: failed to verify certificate: {detail}"
+            )));
         }
 
         // 走到这里说明 pcs/vcn/系统根都没有，调用方不该装这个 verifier。
@@ -478,7 +491,8 @@ mod tests {
 
     #[test]
     fn allow_insecure_is_rejected_with_official_message() {
-        let err = TlsClientPolicy::from_settings(&ts(r#"{"allowInsecure":true}"#), None).unwrap_err();
+        let err =
+            TlsClientPolicy::from_settings(&ts(r#"{"allowInsecure":true}"#), None).unwrap_err();
         assert_eq!(err, REMOVED_ALLOW_INSECURE);
         // 显式 false 不报错（官方只拒 true）。
         assert!(TlsClientPolicy::from_settings(&ts(r#"{"allowInsecure":false}"#), None).is_ok());
@@ -490,10 +504,16 @@ mod tests {
             decode_hex_go("zzzz").unwrap_err(),
             "encoding/hex: invalid byte: U+007A 'z'"
         );
-        assert_eq!(decode_hex_go("abc").unwrap_err(), "encoding/hex: odd length hex string");
+        assert_eq!(
+            decode_hex_go("abc").unwrap_err(),
+            "encoding/hex: odd length hex string"
+        );
         let err = TlsClientPolicy::from_settings(&ts(r#"{"pinnedPeerCertSha256":"abcd"}"#), None)
             .unwrap_err();
-        assert_eq!(err, "infra/conf: incorrect pinnedPeerCertSha256 length: abcd");
+        assert_eq!(
+            err,
+            "infra/conf: incorrect pinnedPeerCertSha256 length: abcd"
+        );
     }
 
     #[test]
@@ -518,7 +538,10 @@ mod tests {
             Some("hysteria"),
         )
         .unwrap();
-        assert_eq!(p.vcn, vec!["example.com".to_string(), "foo.com".to_string()]);
+        assert_eq!(
+            p.vcn,
+            vec!["example.com".to_string(), "foo.com".to_string()]
+        );
         assert!(p.pcs.is_empty());
         assert!(!p.is_empty());
         assert_eq!(p.server_name, "hysteria");
@@ -532,7 +555,8 @@ mod tests {
 
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut ca_p = CertificateParams::new(vec![]).unwrap();
-        ca_p.distinguished_name.push(DnType::CommonName, "rxray-vcn-ca");
+        ca_p.distinguished_name
+            .push(DnType::CommonName, "rxray-vcn-ca");
         ca_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let ca = ca_p.self_signed(&ca_key).unwrap();
         let leaf_key = rcgen::KeyPair::generate().unwrap();
@@ -556,15 +580,16 @@ mod tests {
         // 无关 CA：即便 vcn 名字对，也必须报「against root CAs and verifyPeerCertByName」。
         let mut other_roots = RootCertStore::empty();
         let other_key = rcgen::KeyPair::generate().unwrap();
-        other_roots.add(
-            CertificateParams::new(vec![])
-                .unwrap()
-                .self_signed(&other_key)
-                .unwrap()
-                .der()
-                .clone(),
-        )
-        .unwrap();
+        other_roots
+            .add(
+                CertificateParams::new(vec![])
+                    .unwrap()
+                    .self_signed(&other_key)
+                    .unwrap()
+                    .der()
+                    .clone(),
+            )
+            .unwrap();
         let pol = TlsClientPolicy::with_system_roots_from("localhost", other_roots);
         let mut pol = pol;
         pol.vcn = vec!["localhost".to_string()];
@@ -573,12 +598,16 @@ mod tests {
             .verify_server_cert(&certs[0], &[], &name, &[], UnixTime::now())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("against root CAs and verifyPeerCertByName"), "{err}");
+        assert!(
+            err.contains("against root CAs and verifyPeerCertByName"),
+            "{err}"
+        );
     }
 
     #[test]
     fn default_settings_get_system_roots() {
-        let p = TlsClientPolicy::from_settings(&ts(r#"{"serverName":"example.com"}"#), None).unwrap();
+        let p =
+            TlsClientPolicy::from_settings(&ts(r#"{"serverName":"example.com"}"#), None).unwrap();
         assert!(!p.is_empty(), "未配 pcs/vcn 时必须装系统根校验，而不是放行");
         assert!(p.system_roots.is_some());
         assert_eq!(p.server_name, "example.com");
@@ -589,7 +618,10 @@ mod tests {
             Some("localhost"),
         )
         .unwrap();
-        assert!(p.system_roots.is_some(), "官方 RootCAs 始终装系统根，pcs 只是额外覆盖");
+        assert!(
+            p.system_roots.is_some(),
+            "官方 RootCAs 始终装系统根，pcs 只是额外覆盖"
+        );
         assert!(!p.is_empty());
     }
 
@@ -625,14 +657,16 @@ mod tests {
         let dns = ServerName::try_from("localhost").unwrap();
         let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_700_000_000));
         assert!(
-            v.verify_server_cert(leaf.der(), &[], &dns, &[], now).is_ok(),
+            v.verify_server_cert(leaf.der(), &[], &dns, &[], now)
+                .is_ok(),
             "system roots should trust the CA-signed leaf"
         );
         let err = v
             .verify_server_cert(other_leaf.der(), &[], &dns, &[], now)
             .unwrap_err();
         assert!(
-            err.to_string().contains("x509: certificate signed by unknown authority"),
+            err.to_string()
+                .contains("x509: certificate signed by unknown authority"),
             "unexpected error: {err}"
         );
     }
@@ -641,7 +675,9 @@ mod tests {
     fn system_roots_are_not_explicit_rules() {
         let p = TlsClientPolicy::with_system_roots("localhost");
         assert!(!p.is_empty(), "系统根仍然是一个 verifier");
-        assert!(!p.has_explicit_rules(), "系统根不算显式规则，allowSelfSigned 应能跳过它");
+        assert!(
+            !p.has_explicit_rules(),
+            "系统根不算显式规则，allowSelfSigned 应能跳过它"
+        );
     }
 }
-

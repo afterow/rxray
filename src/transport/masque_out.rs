@@ -65,12 +65,21 @@ impl Device for Dev {
     fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok<'_>)> {
         let pkt = self.rx.pop_front()?;
         let mtu = self.mtu;
-        Some((RxTok(pkt), TxTok { queue: &mut self.tx, mtu }))
+        Some((
+            RxTok(pkt),
+            TxTok {
+                queue: &mut self.tx,
+                mtu,
+            },
+        ))
     }
 
     fn transmit(&mut self, _t: Instant) -> Option<TxTok<'_>> {
         let mtu = self.mtu;
-        Some(TxTok { queue: &mut self.tx, mtu })
+        Some(TxTok {
+            queue: &mut self.tx,
+            mtu,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -91,10 +100,16 @@ impl Core {
     fn new(local_ip: Ipv4Address, local_ip6: Option<smoltcp::wire::Ipv6Address>) -> Self {
         let mut cfg = Config::new(HardwareAddress::Ip);
         cfg.random_seed = 0x0bad_c0de;
-        let mut dev = Dev { rx: VecDeque::new(), tx: VecDeque::new(), mtu: MTU };
+        let mut dev = Dev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+            mtu: MTU,
+        };
         let mut iface = Interface::new(cfg, &mut dev, Instant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
-            addrs.push(IpCidr::new(IpAddress::Ipv4(local_ip), 32)).unwrap();
+            addrs
+                .push(IpCidr::new(IpAddress::Ipv4(local_ip), 32))
+                .unwrap();
             if let Some(v6) = local_ip6 {
                 addrs.push(IpCidr::new(IpAddress::Ipv6(v6), 64)).unwrap();
             }
@@ -104,11 +119,17 @@ impl Core {
         if let Some(v6) = local_ip6 {
             let _ = iface.routes_mut().add_default_ipv6_route(v6);
         }
-        Core { iface, sockets: SocketSet::new(Vec::new()), dev }
+        Core {
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+            dev,
+        }
     }
 
     fn poll(&mut self) {
-        let _ = self.iface.poll(Instant::now(), &mut self.dev, &mut self.sockets);
+        let _ = self
+            .iface
+            .poll(Instant::now(), &mut self.dev, &mut self.sockets);
     }
 
     fn connect(&mut self, dst: SocketAddr, local_port: u16) -> Option<SocketHandle> {
@@ -135,7 +156,10 @@ impl Core {
     }
 
     fn send(&mut self, h: SocketHandle, data: &[u8]) -> usize {
-        self.sockets.get_mut::<tcp::Socket>(h).send_slice(data).unwrap_or(0)
+        self.sockets
+            .get_mut::<tcp::Socket>(h)
+            .send_slice(data)
+            .unwrap_or(0)
     }
 
     fn recv(&mut self, h: SocketHandle, max: usize, out: &mut Vec<u8>) {
@@ -186,7 +210,8 @@ pub struct UdpTunnel {
     local_ip6: Option<[u8; 16]>,
     tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
-    sessions: Arc<Mutex<std::collections::HashMap<u16, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
+    sessions:
+        Arc<Mutex<std::collections::HashMap<u16, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
 }
 
 impl UdpTunnel {
@@ -198,9 +223,13 @@ impl UdpTunnel {
     pub async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
         let dport = self.dst.port();
         let pkt = match self.dst.ip() {
-            std::net::IpAddr::V4(v4) => {
-                crate::masque::build_ipv4_udp(&self.local_ip, &v4.octets(), self.lport, dport, payload)
-            }
+            std::net::IpAddr::V4(v4) => crate::masque::build_ipv4_udp(
+                &self.local_ip,
+                &v4.octets(),
+                self.lport,
+                dport,
+                payload,
+            ),
             std::net::IpAddr::V6(v6) => {
                 let Some(local6) = self.local_ip6 else {
                     return Err(std::io::Error::new(
@@ -238,7 +267,6 @@ pub struct MasqueOutbound {
     tunnel: tokio::sync::Mutex<Option<Arc<Tunnel>>>,
 }
 
-
 impl MasqueOutbound {
     /// 官方 masque 出站建隧道失败的错误链（批次 455）：
     /// `proxy/masque: failed to establish CONNECT-IP tunnel > transport/internet/masque: failed to dial to dest
@@ -269,7 +297,6 @@ impl std::fmt::Debug for MasqueOutbound {
     }
 }
 
-
 impl MasqueOutbound {
     /// 取一条可用隧道：缓存里那条还活着**且源地址相同**就直接复用，否则丢掉重拨。
     /// 官方每次 `Dial` 都把 `Outbound.Gateway`（`sendThrough`）交给系统拨号器，
@@ -291,11 +318,18 @@ impl MasqueOutbound {
     }
 
     pub fn new(settings: MasqueClientSettings) -> Self {
-        MasqueOutbound { settings, tunnel: tokio::sync::Mutex::new(None) }
+        MasqueOutbound {
+            settings,
+            tunnel: tokio::sync::Mutex::new(None),
+        }
     }
 
     /// 拨一个 UDP 目标：返回隧道会话，`send` 走隧道、`recv` 收回包。
-    pub async fn connect_udp(&self, dst: SocketAddr, via: Option<std::net::IpAddr>) -> std::io::Result<UdpTunnel> {
+    pub async fn connect_udp(
+        &self,
+        dst: SocketAddr,
+        via: Option<std::net::IpAddr>,
+    ) -> std::io::Result<UdpTunnel> {
         let t = self.tunnel(via).await?;
         if dst.is_ipv6() && t.local_ip6.is_none() {
             return Err(std::io::Error::new(
@@ -303,8 +337,7 @@ impl MasqueOutbound {
                 format!("masque 出站未拿到 IPv6 分配，无法访问 {dst}"),
             ));
         }
-        let lport = 41000
-            + (t.next_lport.fetch_add(1, Ordering::Relaxed) % 20000);
+        let lport = 41000 + (t.next_lport.fetch_add(1, Ordering::Relaxed) % 20000);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         t.udp.lock().unwrap().insert(lport, tx.clone());
         Ok(UdpTunnel {
@@ -319,7 +352,11 @@ impl MasqueOutbound {
     }
 
     /// 拨一个目标：返回一条本机 TCP 流，数据由隧道承载。
-    pub async fn connect(&self, dst: SocketAddr, via: Option<std::net::IpAddr>) -> std::io::Result<TcpStream> {
+    pub async fn connect(
+        &self,
+        dst: SocketAddr,
+        via: Option<std::net::IpAddr>,
+    ) -> std::io::Result<TcpStream> {
         let t = self.tunnel(via).await?;
         if dst.is_ipv6() && t.local_ip6.is_none() {
             return Err(std::io::Error::new(
@@ -352,7 +389,10 @@ impl Tunnel {
         self.alive.load(Ordering::Relaxed)
     }
 
-    async fn start(settings: &MasqueClientSettings, via: Option<std::net::IpAddr>) -> std::io::Result<Arc<Tunnel>> {
+    async fn start(
+        settings: &MasqueClientSettings,
+        via: Option<std::net::IpAddr>,
+    ) -> std::io::Result<Arc<Tunnel>> {
         let mut tun = if settings.uses_http2() {
             MasqueH2::dial(settings, via).await?
         } else {
@@ -372,14 +412,25 @@ impl Tunnel {
         })?;
         let local_ip = match IpAddress::from(to_ip_addr(&local.ip)) {
             IpAddress::Ipv4(v4) => v4,
-            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not ipv4")),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "not ipv4",
+                ))
+            }
         };
         let local_octets = match local.ip.len() {
             4 => [local.ip[0], local.ip[1], local.ip[2], local.ip[3]],
-            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not ipv4")),
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "not ipv4",
+                ))
+            }
         };
         let local6 = local_addresses_v6_first(&tun).await;
-        let local6_addr = local6.map(|v| smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v)));
+        let local6_addr =
+            local6.map(|v| smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v)));
         let _ = local6_addr;
         let core = Arc::new(Mutex::new(Core::new(local_ip, local6_addr)));
         let l = TcpListener::bind("127.0.0.1:0").await?;
@@ -391,43 +442,55 @@ impl Tunnel {
         let tx_keep = tx.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_pump = alive.clone();
-        let udp_sessions: Arc<Mutex<std::collections::HashMap<u16, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>> =
-            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let udp_sessions: Arc<
+            Mutex<std::collections::HashMap<u16, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
+        > = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let udp_for_rx = udp_sessions.clone();
         tokio::spawn(async move {
             'outer: loop {
                 while let Ok(p) = tx_rx.try_recv() {
                     if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
-                        eprintln!("[dbg] send {}B head={:02x?}", p.len(), &p[..p.len().min(12)]);
+                        eprintln!(
+                            "[dbg] send {}B head={:02x?}",
+                            p.len(),
+                            &p[..p.len().min(12)]
+                        );
                     }
                     if let Err(e) = tun.send_ip(&p).await {
                         eprintln!("rxray: masque 出站隧道写失败: {e}");
                         break 'outer;
                     }
                 }
-                let pkt = match tokio::time::timeout(std::time::Duration::from_millis(20), tun.recv_ip()).await {
-                    Ok(Ok(p)) => p,
-                    Ok(Err(e)) => {
-                        eprintln!("rxray: masque 出站隧道读失败: {e}");
-                        break 'outer;
-                    }
-                    Err(_) => {
-                        // 没有数据不代表隧道还活着：对端关掉 h2 流 / QUIC 连接后 recv 可能一直
-                        // 拿不到东西，必须主动问一下传输层。
-                        if !tun.is_alive() {
-                            eprintln!("rxray: masque 出站隧道已关闭");
+                let pkt =
+                    match tokio::time::timeout(std::time::Duration::from_millis(20), tun.recv_ip())
+                        .await
+                    {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(e)) => {
+                            eprintln!("rxray: masque 出站隧道读失败: {e}");
                             break 'outer;
                         }
-                        continue;
-                    }
-                };
+                        Err(_) => {
+                            // 没有数据不代表隧道还活着：对端关掉 h2 流 / QUIC 连接后 recv 可能一直
+                            // 拿不到东西，必须主动问一下传输层。
+                            if !tun.is_alive() {
+                                eprintln!("rxray: masque 出站隧道已关闭");
+                                break 'outer;
+                            }
+                            continue;
+                        }
+                    };
                 let body = if pkt.len() > 1 && (pkt[1] >> 4 == 4 || pkt[1] >> 4 == 6) {
                     &pkt[1..]
                 } else {
                     &pkt[..]
                 };
                 if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
-                    eprintln!("[dbg] rx {}B head={:02x?}", body.len(), &body[..body.len().min(12)]);
+                    eprintln!(
+                        "[dbg] rx {}B head={:02x?}",
+                        body.len(),
+                        &body[..body.len().min(12)]
+                    );
                 }
                 // UDP 回包按 dport 命中会话表，其余包继续进 smoltcp 栈（TCP 路径不变）。
                 if let Some(udp) = crate::masque::parse_ipv4_udp(body) {
@@ -438,7 +501,12 @@ impl Tunnel {
                 }
                 if let Some(udp) = crate::masque::parse_ipv6_udp(body) {
                     if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
-                        eprintln!("[dbg] rx v6 udp sport={} dport={} {}B", udp.sport, udp.dport, udp.payload.len());
+                        eprintln!(
+                            "[dbg] rx v6 udp sport={} dport={} {}B",
+                            udp.sport,
+                            udp.dport,
+                            udp.payload.len()
+                        );
                     }
                     if let Some(sess) = udp_for_rx.lock().unwrap().get(&udp.dport) {
                         let _ = sess.send(udp.payload);
@@ -559,12 +627,14 @@ impl Tunnel {
                         match st {
                             tcp::State::Established => break,
                             tcp::State::Closed | tcp::State::Listen | tcp::State::SynSent
-                                if (tokio::time::Instant::now() > deadline || matches!(st, tcp::State::Closed)) => {
-                                    eprintln!("rxray: masque 出站连接 {dst} 失败（{st:?}）");
-                                    let mut c = core.lock().unwrap();
-                                    c.close(h);
-                                    return;
-                                    }
+                                if (tokio::time::Instant::now() > deadline
+                                    || matches!(st, tcp::State::Closed)) =>
+                            {
+                                eprintln!("rxray: masque 出站连接 {dst} 失败（{st:?}）");
+                                let mut c = core.lock().unwrap();
+                                c.close(h);
+                                return;
+                            }
                             _ => {}
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -609,7 +679,9 @@ async fn pump(
             break;
         }
         if !eof {
-            match tokio::time::timeout(std::time::Duration::from_millis(5), real.read(&mut buf)).await {
+            match tokio::time::timeout(std::time::Duration::from_millis(5), real.read(&mut buf))
+                .await
+            {
                 Ok(Ok(0)) => {
                     eof = true;
                     deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -637,9 +709,21 @@ async fn pump(
             let st = c.state(h);
             // 对端（服务端）已经关了读方向：栈里再也不会来数据，本机这一侧要跟着收尾，
             // 否则 socks 客户端永远等不到 EOF（目标先关的典型场景）。
-            let peer_fin = matches!(st, tcp::State::CloseWait | tcp::State::LastAck
-                | tcp::State::Closing | tcp::State::Closed | tcp::State::TimeWait) && out.is_empty();
-            (out, matches!(st, tcp::State::Closed | tcp::State::TimeWait), st, c.drain_tx(), peer_fin)
+            let peer_fin = matches!(
+                st,
+                tcp::State::CloseWait
+                    | tcp::State::LastAck
+                    | tcp::State::Closing
+                    | tcp::State::Closed
+                    | tcp::State::TimeWait
+            ) && out.is_empty();
+            (
+                out,
+                matches!(st, tcp::State::Closed | tcp::State::TimeWait),
+                st,
+                c.drain_tx(),
+                peer_fin,
+            )
         };
         for p in tx_pkts {
             let _ = tx.send(p);
@@ -729,7 +813,11 @@ mod tests {
         let h = core.connect(dst, 41000).expect("socket");
         core.poll();
         let out = core.drain_tx();
-        assert!(!out.is_empty(), "v6 SYN 没有产生任何包（state={:?}）", core.state(h));
+        assert!(
+            !out.is_empty(),
+            "v6 SYN 没有产生任何包（state={:?}）",
+            core.state(h)
+        );
         assert_eq!(out[0][0] >> 4, 6);
     }
 

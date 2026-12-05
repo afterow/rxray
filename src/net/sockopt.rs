@@ -52,7 +52,10 @@ async fn resolve(host: &str, port: u16, strategy: Option<&str>) -> io::Result<Ve
         return Ok(vec![]);
     }
     if let Some(ips) = resolve_with_config(host, strategy).await {
-        return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
+        return Ok(ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect());
     }
     let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
@@ -69,10 +72,7 @@ async fn resolve(host: &str, port: u16, strategy: Option<&str>) -> io::Result<Ve
 /// 官方 `sortIPs`（RFC 8305）：v4/v6 交替穿插，`prioritizeIPv6` 决定谁先；
 /// 只有一种地址族时原样返回。
 pub fn sort_ips(ips: Vec<IpAddr>, prioritize_ipv6: bool, interleave: u32) -> Vec<IpAddr> {
-    let (ip4, ip6): (Vec<IpAddr>, Vec<IpAddr>) = ips
-        .iter()
-        .cloned()
-        .partition(|ip| ip.is_ipv4());
+    let (ip4, ip6): (Vec<IpAddr>, Vec<IpAddr>) = ips.iter().cloned().partition(|ip| ip.is_ipv4());
     if ip4.is_empty() || ip6.is_empty() {
         return ips;
     }
@@ -107,7 +107,11 @@ pub fn sort_ips(ips: Vec<IpAddr>, prioritize_ipv6: bool, interleave: u32) -> Vec
 }
 
 /// 官方 `tcpTryDial`：一个目标 IP 的一次连接尝试（含出站 socket 选项与 `sendThrough`）。
-fn tcp_try_dial(addr: SocketAddr, opts: &Sockopt, via: Option<IpAddr>) -> io::Result<std::net::TcpStream> {
+fn tcp_try_dial(
+    addr: SocketAddr,
+    opts: &Sockopt,
+    via: Option<IpAddr>,
+) -> io::Result<std::net::TcpStream> {
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -142,10 +146,17 @@ fn race_dial_blocking(
         he.prioritize_ipv6,
         he.interleave,
     );
-    let sorted: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(*ip, addrs[0].port())).collect();
+    let sorted: Vec<SocketAddr> = ips
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, addrs[0].port()))
+        .collect();
     eprintln!(
         "rxray: happy eyeballs racing dial for {host} with IPs [{}]",
-        sorted.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")
+        sorted
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
 
     let (tx, rx) = mpsc::channel::<(usize, io::Result<std::net::TcpStream>)>();
@@ -160,7 +171,11 @@ fn race_dial_blocking(
 
     loop {
         // 起拨：还有目标、有并发空位、且距离上次起拨已过 tryDelayMs。
-        if winner.is_none() && next < sorted.len() && active < max_try && (active == 0 || last_start.elapsed() >= delay) {
+        if winner.is_none()
+            && next < sorted.len()
+            && active < max_try
+            && (active == 0 || last_start.elapsed() >= delay)
+        {
             let addr = sorted[next];
             let idx = next;
             next += 1;
@@ -241,7 +256,10 @@ fn apply_custom_sockopt(sock: &socket2::Socket, network: &str, opts: &Sockopt) -
             continue;
         }
         if c.opt.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "customSockopt: no opt"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "customSockopt: no opt",
+            ));
         }
         let level: i32 = if c.level.is_empty() {
             6 // 官方默认 TCP
@@ -264,7 +282,10 @@ fn apply_custom_sockopt(sock: &socket2::Socket, network: &str, opts: &Sockopt) -
                 if rc != 0 {
                     return Err(io::Error::new(
                         io::Error::last_os_error().kind(),
-                        format!("failed to set CustomSockoptInt {opt} {v}: {}", io::Error::last_os_error()),
+                        format!(
+                            "failed to set CustomSockoptInt {opt} {v}: {}",
+                            io::Error::last_os_error()
+                        ),
                     ));
                 }
             }
@@ -282,7 +303,11 @@ fn apply_custom_sockopt(sock: &socket2::Socket, network: &str, opts: &Sockopt) -
                 if rc != 0 {
                     return Err(io::Error::new(
                         io::Error::last_os_error().kind(),
-                        format!("failed to set CustomSockoptString {opt} {}: {}", c.value, io::Error::last_os_error()),
+                        format!(
+                            "failed to set CustomSockoptString {opt} {}: {}",
+                            c.value,
+                            io::Error::last_os_error()
+                        ),
                     ));
                 }
             }
@@ -366,7 +391,11 @@ fn apply_options(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> {
                 )
             };
             if rc != 0 {
-                eprintln!("rxray: sockopt tcpCongestion {}: {}", cong, io::Error::last_os_error());
+                eprintln!(
+                    "rxray: sockopt tcpCongestion {}: {}",
+                    cong,
+                    io::Error::last_os_error()
+                );
             }
         }
     }
@@ -421,7 +450,10 @@ fn apply_mark_and_dev(sock: &socket2::Socket, opts: &Sockopt) -> io::Result<()> 
         };
         if rc != 0 {
             let e = io::Error::last_os_error();
-            return Err(io::Error::new(e.kind(), format!("sockopt interface {dev}: {e} (needs CAP_NET_ADMIN)")));
+            return Err(io::Error::new(
+                e.kind(),
+                format!("sockopt interface {dev}: {e} (needs CAP_NET_ADMIN)"),
+            ));
         }
     }
     Ok(())
@@ -508,12 +540,22 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
             || opts.tcp_keep_alive_interval.is_some();
         if keepalive {
             if let Some(idle) = opts.tcp_keep_alive_idle {
-                if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, idle.max(1) as i32) {
+                if let Err(e) = set_i32(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPIDLE,
+                    idle.max(1) as i32,
+                ) {
                     eprintln!("rxray: sockopt tcpKeepAliveIdle: {e}");
                 }
             }
             if let Some(interval) = opts.tcp_keep_alive_interval {
-                if let Err(e) = set_i32(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, interval.max(1) as i32) {
+                if let Err(e) = set_i32(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    interval.max(1) as i32,
+                ) {
                     eprintln!("rxray: sockopt tcpKeepAliveInterval: {e}");
                 }
             }
@@ -533,7 +575,10 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
                 )
             };
             if rc != 0 {
-                eprintln!("rxray: sockopt tcpUserTimeout: {}", io::Error::last_os_error());
+                eprintln!(
+                    "rxray: sockopt tcpUserTimeout: {}",
+                    io::Error::last_os_error()
+                );
             }
         }
         if let Some(mss) = opts.tcp_max_seg {
@@ -554,7 +599,11 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
                     )
                 };
                 if rc != 0 {
-                    eprintln!("rxray: sockopt tcpCongestion {}: {}", cong, io::Error::last_os_error());
+                    eprintln!(
+                        "rxray: sockopt tcpCongestion {}: {}",
+                        cong,
+                        io::Error::last_os_error()
+                    );
                 }
             }
         }
@@ -576,10 +625,18 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
-    fn apply_inbound(_sock: &socket2::Socket, _opts: &Sockopt, _addr: SocketAddr) -> io::Result<()> {
+    fn apply_inbound(
+        _sock: &socket2::Socket,
+        _opts: &Sockopt,
+        _addr: SocketAddr,
+    ) -> io::Result<()> {
         Ok(())
     }
-    let domain = if addr.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
     let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     sock.set_reuse_address(true)?;
     apply_inbound(&sock, opts, addr)?;
@@ -591,7 +648,10 @@ pub fn bind_tcp_listener(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::ne
 
 /// 入站语义的 UDP 绑定：比 `bind_udp` 多一个 `v6only`（官方只在 `applyInboundSocketOptions`
 /// 设 `IPV6_V6ONLY`，出站不设）。`IPV6_V6ONLY` 必须在 `bind` 之前设，所以走同一个内部函数。
-pub(crate) fn bind_udp_inbound(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::net::UdpSocket> {
+pub(crate) fn bind_udp_inbound(
+    addr: SocketAddr,
+    opts: &Sockopt,
+) -> io::Result<std::net::UdpSocket> {
     bind_udp_impl(addr, opts, true)
 }
 
@@ -600,8 +660,16 @@ pub(crate) fn bind_udp(addr: SocketAddr, opts: &Sockopt) -> io::Result<std::net:
     bind_udp_impl(addr, opts, false)
 }
 
-fn bind_udp_impl(addr: SocketAddr, opts: &Sockopt, inbound: bool) -> io::Result<std::net::UdpSocket> {
-    let domain = if addr.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
+fn bind_udp_impl(
+    addr: SocketAddr,
+    opts: &Sockopt,
+    inbound: bool,
+) -> io::Result<std::net::UdpSocket> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     #[cfg(target_os = "linux")]
     if inbound && opts.v6only == Some(true) && addr.is_ipv6() {
@@ -654,8 +722,12 @@ pub async fn resolve_direct_addr(host: &str, port: u16, opts: &Sockopt) -> io::R
         }
     }
     let mut it = tokio::net::lookup_host(join_host_port(host, port)).await?;
-    it.next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}:{port}")))
+    it.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cannot resolve {host}:{port}"),
+        )
+    })
 }
 
 /// 只要一份 `sockopt` 的版本：masque 这类传输自己保存了 `streamSettings.sockopt`，
@@ -672,7 +744,9 @@ pub async fn dial_tcp_opts(
             Ok(addrs) => {
                 let he = opts.happy_eyeballs.clone().filter(|h| h.races());
                 // 官方只在 TCP、无 dialerProxy、≥2 个 IP 时竞速。
-                if let Some(he) = he.filter(|_| addrs.len() >= 2 && opts.dialer_proxy.as_deref().unwrap_or("").is_empty()) {
+                if let Some(he) = he.filter(|_| {
+                    addrs.len() >= 2 && opts.dialer_proxy.as_deref().unwrap_or("").is_empty()
+                }) {
                     let host_s = host.to_string();
                     let opts_c = opts.clone();
                     let stream = tokio::task::spawn_blocking(move || {
@@ -683,17 +757,25 @@ pub async fn dial_tcp_opts(
                     return TcpStream::from_std(stream);
                 }
                 if let Some(a) = addrs.first() {
-                    eprintln!("rxray: sockopt domainStrategy {}: {host} -> {a}", opts.domain_strategy.as_deref().unwrap_or(""));
+                    eprintln!(
+                        "rxray: sockopt domainStrategy {}: {host} -> {a}",
+                        opts.domain_strategy.as_deref().unwrap_or("")
+                    );
                     target = a.to_string();
                 }
             }
-            Err(e) => eprintln!("rxray: sockopt domainStrategy {}: {e}", opts.domain_strategy.as_deref().unwrap_or("")),
+            Err(e) => eprintln!(
+                "rxray: sockopt domainStrategy {}: {e}",
+                opts.domain_strategy.as_deref().unwrap_or("")
+            ),
         }
     }
     let addr: SocketAddr = tokio::net::lookup_host(&target)
         .await?
         .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {target}")))?;
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {target}"))
+        })?;
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
@@ -740,7 +822,9 @@ pub async fn dial_tcp_opts(
 /// of bytes consumed. `UNKNOWN` families are accepted with a `None` address.
 pub fn parse_proxy_v1(buf: &[u8]) -> Option<(Option<SocketAddr>, usize)> {
     let end = buf.iter().position(|b| *b == b'\n')?;
-    let line = std::str::from_utf8(&buf[..end]).ok()?.trim_end_matches('\r');
+    let line = std::str::from_utf8(&buf[..end])
+        .ok()?
+        .trim_end_matches('\r');
     let mut parts = line.split(' ');
     if parts.next()? != "PROXY" {
         return None;
@@ -759,7 +843,9 @@ pub fn parse_proxy_v1(buf: &[u8]) -> Option<(Option<SocketAddr>, usize)> {
 /// Parse a PROXY protocol v2 header. Signature is
 /// `\r\n\r\n\0\r\nQUIT\n`; only TCP4/TCP6 are decoded.
 pub fn parse_proxy_v2(buf: &[u8]) -> Option<(Option<SocketAddr>, usize)> {
-    const SIG: [u8; 12] = [b'\r', b'\n', b'\r', b'\n', 0, b'\r', b'\n', b'Q', b'U', b'I', b'T', b'\n'];
+    const SIG: [u8; 12] = [
+        b'\r', b'\n', b'\r', b'\n', 0, b'\r', b'\n', b'Q', b'U', b'I', b'T', b'\n',
+    ];
     if buf.len() < 16 || buf[..12] != SIG {
         return None;
     }
@@ -813,7 +899,10 @@ pub async fn accept_proxy_header(
         }
         return match parse_proxy_v1(&buf) {
             Some((addr, _)) => Ok(addr),
-            None => Err(io::Error::new(io::ErrorKind::InvalidData, "bad PROXY v1 header")),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad PROXY v1 header",
+            )),
         };
     }
     // v2: the first byte is `\r`; read the remaining 15 bytes of the prefix.
@@ -821,8 +910,15 @@ pub async fn accept_proxy_header(
     let mut rest = [0u8; 15];
     socket.read_exact(&mut rest).await?;
     buf.extend_from_slice(&rest);
-    if buf[..12] != [b'\r', b'\n', b'\r', b'\n', 0, b'\r', b'\n', b'Q', b'U', b'I', b'T', b'\n'] {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad PROXY v2 signature"));
+    if buf[..12]
+        != [
+            b'\r', b'\n', b'\r', b'\n', 0, b'\r', b'\n', b'Q', b'U', b'I', b'T', b'\n',
+        ]
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad PROXY v2 signature",
+        ));
     }
     let len = u16::from_be_bytes([buf[14], buf[15]]) as usize;
     let mut tail = vec![0u8; len];
@@ -830,7 +926,10 @@ pub async fn accept_proxy_header(
     buf.extend_from_slice(&tail);
     match parse_proxy_v2(&buf) {
         Some((addr, _)) => Ok(addr),
-        None => Err(io::Error::new(io::ErrorKind::InvalidData, "bad PROXY v2 header")),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad PROXY v2 header",
+        )),
     }
 }
 
@@ -859,15 +958,18 @@ mod tests {
         assert_eq!(he.max_concurrent_try, 4);
         assert_eq!(he.try_delay_ms, 0);
         assert!(!he.races(), "tryDelayMs=0 时官方不竞速");
-        let he: crate::config::HappyEyeballs =
-            serde_json::from_str(r#"{"tryDelayMs":100,"maxConcurrentTry":2,"prioritizeIPv6":true}"#).unwrap();
+        let he: crate::config::HappyEyeballs = serde_json::from_str(
+            r#"{"tryDelayMs":100,"maxConcurrentTry":2,"prioritizeIPv6":true}"#,
+        )
+        .unwrap();
         assert!(he.races());
         assert!(he.prioritize_ipv6);
     }
 
     #[test]
     fn v1_ipv4() {
-        let (addr, used) = parse_proxy_v1(b"PROXY TCP4 192.0.2.1 198.51.100.2 1234 443\r\n").unwrap();
+        let (addr, used) =
+            parse_proxy_v1(b"PROXY TCP4 192.0.2.1 198.51.100.2 1234 443\r\n").unwrap();
         assert_eq!(addr.unwrap().to_string(), "192.0.2.1:1234");
         assert_eq!(used, 44);
     }
@@ -881,7 +983,9 @@ mod tests {
 
     #[test]
     fn v2_ipv4() {
-        let mut buf = vec![b'\r', b'\n', b'\r', b'\n', 0, b'\r', b'\n', b'Q', b'U', b'I', b'T', b'\n'];
+        let mut buf = vec![
+            b'\r', b'\n', b'\r', b'\n', 0, b'\r', b'\n', b'Q', b'U', b'I', b'T', b'\n',
+        ];
         buf.extend_from_slice(&[0x21, 0x11, 0x00, 0x0c]); // v2 PROXY, TCP4, 12 bytes
         buf.extend_from_slice(&[192, 0, 2, 1, 198, 51, 100, 2]);
         buf.extend_from_slice(&[0x04, 0xd2, 0x01, 0xbb]);
@@ -893,9 +997,15 @@ mod tests {
     #[test]
     fn domains_only_resolve_for_use_ip() {
         // `AsIs` must leave the target untouched, i.e. produce no addresses.
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
-            assert!(resolve("localhost", 80, Some("AsIs")).await.unwrap().is_empty());
+            assert!(resolve("localhost", 80, Some("AsIs"))
+                .await
+                .unwrap()
+                .is_empty());
             let addrs = resolve("localhost", 80, Some("UseIP")).await.unwrap();
             assert!(!addrs.is_empty());
         });
@@ -904,11 +1014,24 @@ mod tests {
     #[test]
     fn udp_bind_honours_interface_and_mark_is_nonfatal() {
         // 官方口径：interface 失败让拨号整体失败；mark 失败只记日志。
-        let o = crate::config::Sockopt { mark: Some(1234), interface: Some("lo".into()), ..Default::default() };
-        assert!(bind_udp("127.0.0.1:0".parse().unwrap(), &o).is_ok(), "interface=lo 应能绑定（mark 无权限时只告警）");
-        let bad = crate::config::Sockopt { interface: Some("definitely-no-such-if0".into()), ..Default::default() };
+        let o = crate::config::Sockopt {
+            mark: Some(1234),
+            interface: Some("lo".into()),
+            ..Default::default()
+        };
+        assert!(
+            bind_udp("127.0.0.1:0".parse().unwrap(), &o).is_ok(),
+            "interface=lo 应能绑定（mark 无权限时只告警）"
+        );
+        let bad = crate::config::Sockopt {
+            interface: Some("definitely-no-such-if0".into()),
+            ..Default::default()
+        };
         let e = bind_udp("127.0.0.1:0".parse().unwrap(), &bad).unwrap_err();
-        assert!(e.to_string().contains("sockopt interface"), "未知网卡应报 interface 失败（官方 BindError 等价）：{e}");
+        assert!(
+            e.to_string().contains("sockopt interface"),
+            "未知网卡应报 interface 失败（官方 BindError 等价）：{e}"
+        );
     }
 
     #[test]
@@ -938,9 +1061,15 @@ mod tests {
     fn sockopt_is_active_only_counts_mark_and_interface() {
         let empty = crate::config::Sockopt::default();
         assert!(!crate::masque::sockopt_is_active(&empty));
-        let blank = crate::config::Sockopt { interface: Some(String::new()), ..Default::default() };
+        let blank = crate::config::Sockopt {
+            interface: Some(String::new()),
+            ..Default::default()
+        };
         assert!(!crate::masque::sockopt_is_active(&blank));
-        let mk = crate::config::Sockopt { mark: Some(7), ..Default::default() };
+        let mk = crate::config::Sockopt {
+            mark: Some(7),
+            ..Default::default()
+        };
         assert!(crate::masque::sockopt_is_active(&mk));
     }
 

@@ -43,7 +43,11 @@ pub struct XicmpClientSocket {
 
 impl XicmpClientSocket {
     /// `dest_ip`/`dest_is_domain` 来自上层（hysteria 出站）的原始目标。
-    pub fn new(cfg: &XicmpCfg, dest_ip: Option<IpAddr>, dest_is_domain: bool) -> io::Result<Arc<Self>> {
+    pub fn new(
+        cfg: &XicmpCfg,
+        dest_ip: Option<IpAddr>,
+        dest_is_domain: bool,
+    ) -> io::Result<Arc<Self>> {
         let ips = cfg.ip_addrs();
         if dest_is_domain && ips.is_empty() {
             return Err(io::Error::other(ERR_EMPTY_IPS));
@@ -164,7 +168,11 @@ impl AsyncUdpSocket for XicmpClientSocket {
         let mut body = Vec::with_capacity(8 + payload.len());
         body.extend_from_slice(&self.client_id);
         body.extend_from_slice(payload);
-        let ty = if ip.is_ipv4() { V4_ECHO } else { V6_ECHO_REQUEST };
+        let ty = if ip.is_ipv4() {
+            V4_ECHO
+        } else {
+            V6_ECHO_REQUEST
+        };
         self.io.send(ip, ty, self.id, seq, &body)?;
         if let Ok(mut p) = self.peer.lock() {
             *p = Some(transmit.destination);
@@ -190,7 +198,11 @@ impl AsyncUdpSocket for XicmpClientSocket {
                 Poll::Ready(Some(f)) => {
                     // 只认本族的 echo reply（官方 recv4 看 `ICMPTypeEchoReply`、
                     // recv6 看 `ICMPTypeEchoReply`(129)）。
-                    let expect = if f.src.is_ipv4() { V4_ECHO_REPLY } else { V6_ECHO_REPLY };
+                    let expect = if f.src.is_ipv4() {
+                        V4_ECHO_REPLY
+                    } else {
+                        V6_ECHO_REPLY
+                    };
                     if f.ty != expect {
                         continue;
                     }
@@ -319,7 +331,11 @@ impl AsyncUdpSocket for XicmpServerSocket {
                 r.last = now;
             }
         }
-        let ty = if rec.addr.is_ipv4() { V4_ECHO_REPLY } else { V6_ECHO_REPLY };
+        let ty = if rec.addr.is_ipv4() {
+            V4_ECHO_REPLY
+        } else {
+            V6_ECHO_REPLY
+        };
         self.io
             .send_req_with_src(rec.addr, Some(rec.dst), ty, rec.id, rec.seq, payload)
     }
@@ -340,7 +356,11 @@ impl AsyncUdpSocket for XicmpServerSocket {
                     )))
                 }
                 Poll::Ready(Some(f)) => {
-                    let expect = if f.src.is_ipv4() { V4_ECHO } else { V6_ECHO_REQUEST };
+                    let expect = if f.src.is_ipv4() {
+                        V4_ECHO
+                    } else {
+                        V6_ECHO_REQUEST
+                    };
                     if f.ty != expect {
                         continue;
                     }
@@ -382,7 +402,6 @@ impl AsyncUdpSocket for XicmpServerSocket {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,10 +433,7 @@ mod tests {
     /// 服务端按 clientID 记会话、回裸 payload，客户端只认 reply。
     #[test]
     fn loop_roundtrip_preserves_payload_and_id_seq() {
-        let p = loop_pair(
-            "10.0.0.1".parse().unwrap(),
-            "10.0.0.2".parse().unwrap(),
-        );
+        let p = loop_pair("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
         let cli = XicmpClientSocket::with_io(
             p.client_io,
             p.client_inbox,
@@ -466,7 +482,8 @@ mod tests {
             &cfg(&[], false),
             "10.0.0.2".parse().unwrap(),
         );
-        let srv = XicmpServerSocket::with_io(p.server_io, p.server_inbox, &cfg(&["10.9.9.9"], false));
+        let srv =
+            XicmpServerSocket::with_io(p.server_io, p.server_inbox, &cfg(&["10.9.9.9"], false));
         let dst: SocketAddr = "10.0.0.2:443".parse().unwrap();
         cli.try_send(&transmit(dst, b"x")).unwrap();
         let mut buf = [0u8; 2048];
@@ -534,8 +551,7 @@ mod tests {
 
         let rc = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert = CertificateDer::from(rc.cert.der().to_vec());
-        let key =
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(rc.key_pair.serialize_der()));
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(rc.key_pair.serialize_der()));
         let srv_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -588,7 +604,9 @@ mod tests {
 
         let conn = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            client_ep.connect("127.0.0.1:4433".parse().unwrap(), "localhost").unwrap(),
+            client_ep
+                .connect("127.0.0.1:4433".parse().unwrap(), "localhost")
+                .unwrap(),
         )
         .await
         .expect("15s 内完成握手")
@@ -596,10 +614,11 @@ mod tests {
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         send.write_all(b"hello-xicmp-icmp-echo").await.unwrap();
         send.finish().ok();
-        let echoed = tokio::time::timeout(std::time::Duration::from_secs(10), recv.read_to_end(256))
-            .await
-            .expect("10s 内收到回显")
-            .unwrap();
+        let echoed =
+            tokio::time::timeout(std::time::Duration::from_secs(10), recv.read_to_end(256))
+                .await
+                .expect("10s 内收到回显")
+                .unwrap();
         assert_eq!(echoed, b"hello-xicmp-icmp-echo");
         conn.close(0u32.into(), b"done");
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;

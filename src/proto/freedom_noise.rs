@@ -11,8 +11,7 @@
 
 use std::net::IpAddr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ApplyTo {
     /// 官方 `applyTo: "ip"`（也接受 `""` 与 `all`）。
     #[default]
@@ -49,7 +48,6 @@ pub struct NoiseCfg {
     pub delay_max: u64,
 }
 
-
 impl NoiseCfg {
     /// 该噪声对目标地址生效时返回要发送的字节；`applyTo` 不匹配返回 `None`。
     pub fn payload_for(&self, ip: IpAddr) -> Option<Vec<u8>> {
@@ -71,8 +69,8 @@ impl NoiseCfg {
         if self.delay_min == 0 && self.delay_max == 0 {
             return 0;
         }
-        super::freedom_fragment::rand_between(self.delay_min as i64, self.delay_max as i64)
-            .max(0) as u64
+        super::freedom_fragment::rand_between(self.delay_min as i64, self.delay_max as i64).max(0)
+            as u64
     }
 }
 
@@ -103,9 +101,15 @@ mod tests {
     #[test]
     fn fixed_packet_vs_random_length() {
         let fixed = cfg(ApplyTo::All, Some(b"hello".to_vec()), (0, 0));
-        assert_eq!(fixed.payload_for("1.1.1.1".parse().unwrap()).unwrap(), b"hello");
+        assert_eq!(
+            fixed.payload_for("1.1.1.1".parse().unwrap()).unwrap(),
+            b"hello"
+        );
         let rnd = cfg(ApplyTo::All, None, (7, 7));
-        assert_eq!(rnd.payload_for("1.1.1.1".parse().unwrap()).unwrap().len(), 7);
+        assert_eq!(
+            rnd.payload_for("1.1.1.1".parse().unwrap()).unwrap().len(),
+            7
+        );
         let mut r = cfg(ApplyTo::All, None, (3, 5));
         r.delay_min = 10;
         r.delay_max = 10;

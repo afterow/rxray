@@ -61,13 +61,19 @@ fn decode_request(buf: &[u8]) -> (String, bool) {
     let mut name = String::new();
     let mut reset = false;
     while off < buf.len() {
-        let Some(key) = read_varint(buf, &mut off) else { break };
+        let Some(key) = read_varint(buf, &mut off) else {
+            break;
+        };
         let field = (key >> 3) as u8;
         let wire = (key & 7) as u8;
         match (field, wire) {
             (1, 2) => {
-                let Some(len) = read_varint(buf, &mut off) else { break };
-                let Some(slice) = buf.get(off..off + len as usize) else { break };
+                let Some(len) = read_varint(buf, &mut off) else {
+                    break;
+                };
+                let Some(slice) = buf.get(off..off + len as usize) else {
+                    break;
+                };
                 name = String::from_utf8_lossy(slice).into_owned();
                 off += len as usize;
             }
@@ -76,7 +82,9 @@ fn decode_request(buf: &[u8]) -> (String, bool) {
                 read_varint(buf, &mut off);
             }
             (_, 2) => {
-                let Some(len) = read_varint(buf, &mut off) else { break };
+                let Some(len) = read_varint(buf, &mut off) else {
+                    break;
+                };
                 off += len as usize;
             }
             (_, 5) => off += 4,
@@ -138,8 +146,11 @@ fn decode_response(body: &[u8]) -> Vec<(String, u64)> {
     let mut out = Vec::new();
     let mut off = 0usize;
     while off + 5 <= body.len() {
-        let len = u32::from_be_bytes([body[off + 1], body[off + 2], body[off + 3], body[off + 4]]) as usize;
-        let Some(msg) = body.get(off + 5..off + 5 + len) else { break };
+        let len = u32::from_be_bytes([body[off + 1], body[off + 2], body[off + 3], body[off + 4]])
+            as usize;
+        let Some(msg) = body.get(off + 5..off + 5 + len) else {
+            break;
+        };
         // QueryStats wraps each entry as field 1 (embedded Stat).
         let mut inner = msg;
         if field_one_len(msg).is_some() {
@@ -147,10 +158,16 @@ fn decode_response(body: &[u8]) -> Vec<(String, u64)> {
         }
         let mut o = 0usize;
         while o < inner.len() {
-            let Some(key) = read_varint(inner, &mut o) else { break };
+            let Some(key) = read_varint(inner, &mut o) else {
+                break;
+            };
             if (key >> 3) as u8 == 1 && (key & 7) as u8 == 2 {
-                let Some(l) = read_varint(inner, &mut o) else { break };
-                let Some(stat) = inner.get(o..o + l as usize) else { break };
+                let Some(l) = read_varint(inner, &mut o) else {
+                    break;
+                };
+                let Some(stat) = inner.get(o..o + l as usize) else {
+                    break;
+                };
                 if let Some(pair) = decode_stat(stat) {
                     out.push(pair);
                 }
@@ -213,11 +230,17 @@ pub async fn cli(method: &str, server: &str, name: &str, reset: bool) -> Result<
         .header("te", "trailers")
         .body(())
         .map_err(|e| format!("request: {e}"))?;
-    let (resp, mut send) = h2.send_request(req, false).map_err(|e| format!("send: {e}"))?;
+    let (resp, mut send) = h2
+        .send_request(req, false)
+        .map_err(|e| format!("send: {e}"))?;
     send.send_data(Bytes::from(grpc_frame(&payload)), true)
         .map_err(|e| format!("send body: {e}"))?;
     let resp = resp.await.map_err(|e| format!("response: {e}"))?;
-    let status = resp.headers().get("grpc-status").and_then(|v| v.to_str().ok()).unwrap_or("0");
+    let status = resp
+        .headers()
+        .get("grpc-status")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("0");
     if status != "0" {
         return Err(format!("grpc-status {status}"));
     }
@@ -381,7 +404,11 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                 }
             }
             // Strip the 5-byte gRPC prefix if present.
-            let payload = if buf.len() >= 5 && buf[0] == 0 { &buf[5..] } else { &buf[..] };
+            let payload = if buf.len() >= 5 && buf[0] == 0 {
+                &buf[5..]
+            } else {
+                &buf[..]
+            };
             let (name, reset) = decode_request(payload);
 
             let mut msg = Vec::new();
@@ -405,7 +432,9 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                 "/xray.app.stats.command.StatsService/GetStatsOnline" => {
                     // 官方：`GetOnlineMap(name)` 为 nil → NotFound。名字形如
                     // `user>>>email>>>online`，value 是在线 IP 数。
-                    match online_email_of(&name).and_then(|email| crate::stats::online_count(&email).map(|n| (email, n))) {
+                    match online_email_of(&name)
+                        .and_then(|email| crate::stats::online_count(&email).map(|n| (email, n)))
+                    {
                         Some((_, n)) => {
                             let stat = stat_message(&name, n as u64);
                             put_message(1, &stat, &mut msg);
@@ -417,7 +446,9 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                     }
                 }
                 "/xray.app.stats.command.StatsService/GetStatsOnlineIpList" => {
-                    match online_email_of(&name).and_then(|email| crate::stats::online_ips(&email).map(|ips| (email, ips))) {
+                    match online_email_of(&name)
+                        .and_then(|email| crate::stats::online_ips(&email).map(|ips| (email, ips)))
+                    {
                         Some((_, ips)) => {
                             put_string(1, &name, &mut msg);
                             for (ip, last_seen) in ips {
@@ -499,7 +530,12 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                 "/xray.app.proxyman.command.HandlerService/GetInboundUsers" => {
                     let tag = read_string_field(payload, 1).unwrap_or_default();
                     let email = read_string_field(payload, 2).unwrap_or_default();
-                    let inbound = state.data().inbounds.iter().find(|i| tag_of(i) == tag).cloned();
+                    let inbound = state
+                        .data()
+                        .inbounds
+                        .iter()
+                        .find(|i| tag_of(i) == tag)
+                        .cloned();
                     match inbound {
                         None => {
                             status = 2;
@@ -508,7 +544,8 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                         Some(inbound) => match crate::confpb::inbound_users_for_api(&inbound) {
                             None => {
                                 status = 2;
-                                err = "app/proxyman/command: proxy is not a UserManager".to_string();
+                                err =
+                                    "app/proxyman/command: proxy is not a UserManager".to_string();
                             }
                             Some(users) => {
                                 let list: Vec<Value> = if email.is_empty() {
@@ -537,7 +574,12 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                 }
                 "/xray.app.proxyman.command.HandlerService/GetInboundUsersCount" => {
                     let tag = read_string_field(payload, 1).unwrap_or_default();
-                    let inbound = state.data().inbounds.iter().find(|i| tag_of(i) == tag).cloned();
+                    let inbound = state
+                        .data()
+                        .inbounds
+                        .iter()
+                        .find(|i| tag_of(i) == tag)
+                        .cloned();
                     match inbound {
                         None => {
                             status = 2;
@@ -546,7 +588,8 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                         Some(inbound) => match crate::confpb::inbound_users_for_api(&inbound) {
                             None => {
                                 status = 2;
-                                err = "app/proxyman/command: proxy is not a UserManager".to_string();
+                                err =
+                                    "app/proxyman/command: proxy is not a UserManager".to_string();
                             }
                             Some(users) => {
                                 put_tagged(1, 0, &mut msg);
@@ -586,7 +629,8 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                         }
                         None => {
                             status = 2;
-                            err = "common: not enough information for making a decision".to_string();
+                            err =
+                                "common: not enough information for making a decision".to_string();
                         }
                     }
                 }
@@ -633,8 +677,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             .and_then(|u| u.as_array())
                             .map(|list| {
                                 list.iter().any(|u| {
-                                    u.get("email").and_then(|e| e.as_str())
-                                        == Some(email.as_str())
+                                    u.get("email").and_then(|e| e.as_str()) == Some(email.as_str())
                                 })
                             })
                             .unwrap_or(false);
@@ -645,21 +688,20 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             let _ = user;
                             let _ = &d;
                         } else {
-                        let users = d.inbounds[pos]
-                            .as_object_mut()
-                            .and_then(|o| o.get_mut("proxySettings"))
-                            .and_then(|p| p.as_object_mut())
-                            .map(|p| {
-                                p.entry("users")
-                                    .or_insert_with(|| Value::Array(Vec::new()))
-                            });
-                        match users.and_then(|u| u.as_array_mut()) {
-                            Some(list) => list.push(user),
-                            None => {
-                                status = 13;
-                                err = "app/proxyman/command: cannot add user".to_string();
+                            let users = d.inbounds[pos]
+                                .as_object_mut()
+                                .and_then(|o| o.get_mut("proxySettings"))
+                                .and_then(|p| p.as_object_mut())
+                                .map(|p| {
+                                    p.entry("users").or_insert_with(|| Value::Array(Vec::new()))
+                                });
+                            match users.and_then(|u| u.as_array_mut()) {
+                                Some(list) => list.push(user),
+                                None => {
+                                    status = 13;
+                                    err = "app/proxyman/command: cannot add user".to_string();
+                                }
                             }
-                        }
                         }
                     } else if op_type.ends_with("RemoveUserOperation") {
                         let email = op
@@ -673,8 +715,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             .and_then(|u| u.as_array())
                             .map(|list| {
                                 list.iter().any(|u| {
-                                    u.get("email").and_then(|e| e.as_str())
-                                        == Some(email.as_str())
+                                    u.get("email").and_then(|e| e.as_str()) == Some(email.as_str())
                                 })
                             })
                             .unwrap_or(false);
@@ -687,8 +728,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                                 .and_then(|u| u.as_array_mut())
                             {
                                 list.retain(|u| {
-                                    u.get("email").and_then(|e| e.as_str())
-                                        != Some(email.as_str())
+                                    u.get("email").and_then(|e| e.as_str()) != Some(email.as_str())
                                 });
                             }
                         } else {
@@ -791,8 +831,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             .or_else(|| rule.get("outboundTag").and_then(|v| v.as_str()))
                             .unwrap_or("")
                             .to_string();
-                        d.rules
-                            .push(json!({"ruleTag": rule_tag, "tag": out_tag}));
+                        d.rules.push(json!({"ruleTag": rule_tag, "tag": out_tag}));
                     }
                     if let Some(bs) = config.get("balancingRule").and_then(|v| v.as_array()) {
                         for b in bs {
@@ -885,7 +924,9 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                 }
             }
             let trailers_only = status != 0;
-            let Ok(mut send) = respond.send_response(resp, trailers_only) else { return };
+            let Ok(mut send) = respond.send_response(resp, trailers_only) else {
+                return;
+            };
             if !trailers_only {
                 let framed = grpc_frame(&msg);
                 let _ = send.send_data(Bytes::from(framed), false);
@@ -899,11 +940,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
 }
 
 /// 供分支内提前返回的错误响应（AlterInbound 的 handler 不存在早退路径）。
-async fn reply_now(
-    status: u64,
-    err: &str,
-    mut respond: h2::server::SendResponse<Bytes>,
-) {
+async fn reply_now(status: u64, err: &str, mut respond: h2::server::SendResponse<Bytes>) {
     let mut resp = http::Response::builder()
         .status(200)
         .header("content-type", "application/grpc")
@@ -935,7 +972,6 @@ fn encode_into(
     }
 }
 
-
 /// 从 `user>>>email>>>online` 里取 email；不是这张表的名字则返回 `None`
 /// （官方 `GetOnlineMap` 对其它前缀同样返回 nil）。
 fn online_email_of(name: &str) -> Option<String> {
@@ -948,11 +984,17 @@ fn online_email_of(name: &str) -> Option<String> {
 }
 
 fn tag_of(v: &Value) -> String {
-    v.get("tag").and_then(|t| t.as_str()).unwrap_or("").to_string()
+    v.get("tag")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn rule_tag_of(v: &Value) -> String {
-    v.get("ruleTag").and_then(|t| t.as_str()).unwrap_or("").to_string()
+    v.get("ruleTag")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 /// 是否支持用户管理的入站协议（官方 `proxy.UserManager`）。
@@ -990,7 +1032,6 @@ fn inbound_proto_name(inbound: &Value) -> &'static str {
     "inbound"
 }
 
-
 /// 进程近似 runtime 统计。官方是 Go runtime.MemStats，rxray 用本进程数值填充，
 /// 键集与顺序保持一致（值无法一致，属已知限制）。
 fn sys_stats_message(out: &mut Vec<u8>) {
@@ -999,16 +1040,22 @@ fn sys_stats_message(out: &mut Vec<u8>) {
     let start = START.get_or_init(std::time::Instant::now);
     let rss = std::fs::read_to_string("/proc/self/statm")
         .ok()
-        .and_then(|t| t.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
+        .and_then(|t| {
+            t.split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u64>().ok())
+        })
         .map(|pages| pages * 4096)
         .unwrap_or(1)
         .max(1);
     let threads = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|t| {
-            t.lines()
-                .find(|l| l.starts_with("Threads:"))
-                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
+            t.lines().find(|l| l.starts_with("Threads:")).and_then(|l| {
+                l.split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
         })
         .unwrap_or(1)
         .max(1);

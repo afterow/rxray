@@ -92,7 +92,10 @@ pub fn new_aead(ctx: &[u8], key: &[u8], use_aes: bool) -> Aead {
     } else {
         Cipher::ChaCha(ChaCha20Poly1305::new_from_slice(&k).expect("chacha key"))
     };
-    Aead { cipher, nonce: [0u8; 12] }
+    Aead {
+        cipher,
+        nonce: [0u8; 12],
+    }
 }
 
 impl Aead {
@@ -107,7 +110,10 @@ impl Aead {
     pub fn seal(&mut self, plaintext: &[u8], ad: &[u8]) -> Vec<u8> {
         increase_nonce(&mut self.nonce);
         let nonce = aes_gcm::Nonce::from(self.nonce);
-        let payload = Payload { msg: plaintext, aad: ad };
+        let payload = Payload {
+            msg: plaintext,
+            aad: ad,
+        };
         match &self.cipher {
             Cipher::Aes(c) => c.encrypt(&nonce, payload).expect("aes seal"),
             Cipher::ChaCha(c) => c.encrypt(&nonce, payload).expect("chacha seal"),
@@ -116,16 +122,27 @@ impl Aead {
 
     pub fn seal_with_nonce(&mut self, nonce: [u8; 12], plaintext: &[u8], ad: &[u8]) -> Vec<u8> {
         let n = aes_gcm::Nonce::from(nonce);
-        let payload = Payload { msg: plaintext, aad: ad };
+        let payload = Payload {
+            msg: plaintext,
+            aad: ad,
+        };
         match &self.cipher {
             Cipher::Aes(c) => c.encrypt(&n, payload).expect("aes seal"),
             Cipher::ChaCha(c) => c.encrypt(&n, payload).expect("chacha seal"),
         }
     }
 
-    pub fn open_with_nonce(&mut self, nonce: [u8; 12], ciphertext: &[u8], ad: &[u8]) -> io::Result<Vec<u8>> {
+    pub fn open_with_nonce(
+        &mut self,
+        nonce: [u8; 12],
+        ciphertext: &[u8],
+        ad: &[u8],
+    ) -> io::Result<Vec<u8>> {
         let n = aes_gcm::Nonce::from(nonce);
-        let payload = Payload { msg: ciphertext, aad: ad };
+        let payload = Payload {
+            msg: ciphertext,
+            aad: ad,
+        };
         let out = match &self.cipher {
             Cipher::Aes(c) => c.decrypt(&n, payload),
             Cipher::ChaCha(c) => c.decrypt(&n, payload),
@@ -136,7 +153,10 @@ impl Aead {
     pub fn open(&mut self, ciphertext: &[u8], ad: &[u8]) -> io::Result<Vec<u8>> {
         increase_nonce(&mut self.nonce);
         let nonce = aes_gcm::Nonce::from(self.nonce);
-        let payload = Payload { msg: ciphertext, aad: ad };
+        let payload = Payload {
+            msg: ciphertext,
+            aad: ad,
+        };
         let out = match &self.cipher {
             Cipher::Aes(c) => c.decrypt(&nonce, payload),
             Cipher::ChaCha(c) => c.decrypt(&nonce, payload),
@@ -174,7 +194,12 @@ pub fn new_ctr_stream(key: &[u8], iv: &[u8]) -> Ctr {
     counter[..n].copy_from_slice(&iv[..n]);
     // Go `cipher.NewCTR(block, iv)`：第一块密钥流就是 E(iv)，计数器随后自增。
     // 因此计数从 iv 本身开始，首次 `apply_keystream` 时才生成 E(iv)。
-    Ctr { cipher, counter, ks: [0u8; 16], pos: 16 }
+    Ctr {
+        cipher,
+        counter,
+        ks: [0u8; 16],
+        pos: 16,
+    }
 }
 
 impl Ctr {
@@ -269,7 +294,11 @@ impl<S> XorConn<S> {
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for XorConn<S> {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let me = self.get_mut();
         let filled = buf.filled().len();
         let res = Pin::new(&mut me.inner).poll_read(cx, buf);
@@ -285,7 +314,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for XorConn<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for XorConn<S> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
         let mut buf = data.to_vec();
         if !buf.is_empty() {
@@ -327,9 +360,12 @@ pub fn parse_padding(padding: &str) -> Result<(Vec<[i64; 3]>, Vec<[i64; 3]>), St
             return Err(format!("invalid padding lent/gap parameter: {s}"));
         }
         let y = [
-            x[0].parse::<i64>().map_err(|_| format!("invalid padding lent/gap parameter: {s}"))?,
-            x[1].parse::<i64>().map_err(|_| format!("invalid padding lent/gap parameter: {s}"))?,
-            x[2].parse::<i64>().map_err(|_| format!("invalid padding lent/gap parameter: {s}"))?,
+            x[0].parse::<i64>()
+                .map_err(|_| format!("invalid padding lent/gap parameter: {s}"))?,
+            x[1].parse::<i64>()
+                .map_err(|_| format!("invalid padding lent/gap parameter: {s}"))?,
+            x[2].parse::<i64>()
+                .map_err(|_| format!("invalid padding lent/gap parameter: {s}"))?,
         ];
         if i == 0 && (y[0] < 100 || y[1] < 18 + 17 || y[2] < 18 + 17) {
             return Err("first padding length must not be smaller than 35".to_string());
@@ -404,7 +440,10 @@ mod tests {
         encode_header(&mut h, 16);
         assert!(decode_header(&h).is_err());
         let bad = [1u8, 2, 3, 0, 20];
-        assert_eq!(decode_header(&bad).unwrap_err(), "invalid header: [1 2 3 0 20]");
+        assert_eq!(
+            decode_header(&bad).unwrap_err(),
+            "invalid header: [1 2 3 0 20]"
+        );
     }
 
     #[test]
@@ -471,8 +510,13 @@ mod tests {
         let iv = [7u8; 16];
         let (a, b) = tokio::io::duplex(4096);
         let mut tx: XorConn<_> = XorConn::new(a, new_ctr_stream(&key, &iv), None, 0, 0);
-        let mut rx: XorConn<_> =
-            XorConn::new(b, new_ctr_stream(&key, &iv), Some(new_ctr_stream(&key, &iv)), 0, 0);
+        let mut rx: XorConn<_> = XorConn::new(
+            b,
+            new_ctr_stream(&key, &iv),
+            Some(new_ctr_stream(&key, &iv)),
+            0,
+            0,
+        );
 
         // 一条记录：头 5 + 8 字节明文 + 16 tag
         let mut hdr = [0u8; 5];
@@ -536,10 +580,17 @@ fn b32(bytes: &[u8]) -> ml_kem::B32 {
 
 fn mlkem_ek_from_bytes(bytes: &[u8]) -> io::Result<Ek768> {
     if bytes.len() != MLKEM_PUB {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "vless enc: bad mlkem public key"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "vless enc: bad mlkem public key",
+        ));
     }
-    let enc = ml_kem::Encoded::<Ek768>::try_from(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "vless enc: bad mlkem public key"))?;
+    let enc = ml_kem::Encoded::<Ek768>::try_from(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "vless enc: bad mlkem public key",
+        )
+    })?;
     Ok(<Ek768 as EncodedSizeUser>::from_bytes(&enc))
 }
 
@@ -550,7 +601,10 @@ fn mlkem_ek_bytes(ek: &Ek768) -> Vec<u8> {
 /// 服务端 `mlkem.NewDecapsulationKey768(seed)`：seed = d ‖ z。
 fn mlkem_dk_from_seed(seed: &[u8]) -> io::Result<Dk768> {
     if seed.len() != 64 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "vless enc: bad mlkem seed"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "vless enc: bad mlkem seed",
+        ));
     }
     let (dk, _ek) = MlKem768::generate_deterministic(&b32(&seed[..32]), &b32(&seed[32..]));
     Ok(dk)
@@ -589,9 +643,17 @@ pub struct ClientInstance {
 
 impl ClientInstance {
     /// `Init`：`keys_raw` 每项 32 字节（X25519 公钥）或 1184 字节（ML-KEM 公钥）。
-    pub fn init(keys_raw: Vec<Vec<u8>>, xor_mode: u32, seconds: u32, padding: &str) -> io::Result<Self> {
+    pub fn init(
+        keys_raw: Vec<Vec<u8>>,
+        xor_mode: u32,
+        seconds: u32,
+        padding: &str,
+    ) -> io::Result<Self> {
         if keys_raw.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "vless enc: empty keys"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vless enc: empty keys",
+            ));
         }
         let mut keys = Vec::with_capacity(keys_raw.len());
         let mut hash32s = Vec::with_capacity(keys_raw.len());
@@ -606,7 +668,10 @@ impl ClientInstance {
                 keys.push(ClientKey::MlKem(mlkem_ek_from_bytes(k)?));
                 relays_len += MLKEM_CT + 32;
             } else {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "vless enc: bad key length"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "vless enc: bad key length",
+                ));
             }
             hash32s.push(*blake3::hash(k).as_bytes());
         }
@@ -646,7 +711,13 @@ pub struct ServerInstance {
 
 impl ServerInstance {
     /// `Init`：`keys_raw` 每项 32 字节（X25519 私钥）或 64 字节（ML-KEM 种子）。
-    pub fn new(keys_raw: Vec<Vec<u8>>, xor_mode: u32, seconds_from: i64, seconds_to: i64, padding: &str) -> io::Result<Self> {
+    pub fn new(
+        keys_raw: Vec<Vec<u8>>,
+        xor_mode: u32,
+        seconds_from: i64,
+        seconds_to: i64,
+        padding: &str,
+    ) -> io::Result<Self> {
         Self::init(keys_raw, xor_mode, seconds_from, seconds_to, padding)
     }
 
@@ -658,7 +729,10 @@ impl ServerInstance {
         padding: &str,
     ) -> io::Result<Self> {
         if keys_raw.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "vless enc: empty keys"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vless enc: empty keys",
+            ));
         }
         let mut keys = Vec::with_capacity(keys_raw.len());
         let mut keys_bytes = Vec::with_capacity(keys_raw.len());
@@ -668,7 +742,7 @@ impl ServerInstance {
             if k.len() == 32 {
                 let mut a = [0u8; 32];
                 a.copy_from_slice(k);
-                
+
                 let sk = x25519_dalek::StaticSecret::from(a);
                 let pk = x25519_dalek::PublicKey::from(&sk);
                 keys_bytes.push(pk.as_bytes().to_vec());
@@ -680,7 +754,10 @@ impl ServerInstance {
                 keys.push(ServerKey::MlKem(dk));
                 relays_len += MLKEM_CT + 32;
             } else {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "vless enc: bad key length"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "vless enc: bad key length",
+                ));
             }
             hash32s.push(*blake3::hash(keys_bytes.last().unwrap()).as_bytes());
         }
@@ -801,7 +878,6 @@ impl XorState {
             off += need;
         }
     }
-
 }
 
 pub struct CommonConn<S> {
@@ -860,7 +936,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
             let chunk = &data[n..n + take];
             let mut header = [0u8; 5];
             encode_header(&mut header, take + RECORD_TAG_LEN);
-            let max = self.aead.as_ref().map(|a| a.nonce_is_max()).unwrap_or(false);
+            let max = self
+                .aead
+                .as_ref()
+                .map(|a| a.nonce_is_max())
+                .unwrap_or(false);
             let ct = self.aead.as_mut().expect("aead").seal(chunk, &header);
             let mut rec = Vec::with_capacity(5 + ct.len());
             rec.extend_from_slice(&header);
@@ -907,7 +987,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
             while self.rnd_len < 16 {
                 let n = self.io.read(&mut self.rnd[self.rnd_len..]).await?;
                 if n == 0 {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "vless enc: eof"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "vless enc: eof",
+                    ));
                 }
                 if let Some(x) = self.xor.as_mut() {
                     x.in_xor(&mut self.rnd[self.rnd_len..self.rnd_len + n]);
@@ -920,7 +1003,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
         if let Some(pad) = self.peer_padding.take() {
             let mut got = vec![0u8; pad.len()];
             self.read_raw(&mut got).await?;
-            self.peer_aead.as_mut().expect("peer aead").open(&got, &[])?;
+            self.peer_aead
+                .as_mut()
+                .expect("peer aead")
+                .open(&got, &[])?;
         }
         let mut header = [0u8; 5];
         self.read_raw(&mut header).await?;
@@ -928,14 +1014,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
             Ok(l) => l,
             Err(e) => {
                 if e.starts_with("invalid header: ") {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "new handshake needed"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "new handshake needed",
+                    ));
                 }
                 return Err(io::Error::new(io::ErrorKind::InvalidData, e));
             }
         };
         let mut ct = vec![0u8; l];
         self.read_raw(&mut ct).await?;
-        let max = self.peer_aead.as_ref().map(|a| a.nonce_is_max()).unwrap_or(false);
+        let max = self
+            .peer_aead
+            .as_ref()
+            .map(|a| a.nonce_is_max())
+            .unwrap_or(false);
         let mut new_peer = None;
         if max {
             let mut ctx = Vec::with_capacity(5 + l);
@@ -943,7 +1036,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
             ctx.extend_from_slice(&ct);
             new_peer = Some(new_aead(&ctx, &self.united_key, self.use_aes));
         }
-        let plain = self.peer_aead.as_mut().expect("peer aead").open(&ct, &header)?;
+        let plain = self
+            .peer_aead
+            .as_mut()
+            .expect("peer aead")
+            .open(&ct, &header)?;
         if let Some(a) = new_peer {
             self.peer_aead = Some(a);
         }
@@ -973,7 +1070,8 @@ impl ClientInstance {
 
         let iv_and_relays = 16 + self.relays_len;
         let pfs_len = 18 + MLKEM_PUB + 32 + 16; // 1250
-        let (pad_l, padding_lens, padding_gaps) = create_padding(&self.padding_lens, &self.padding_gaps);
+        let (pad_l, padding_lens, padding_gaps) =
+            create_padding(&self.padding_lens, &self.padding_gaps);
         let padding_len = 18 + pad_l + if 18 + pad_l >= 35 { 16 } else { 0 };
         let mut hello = vec![0u8; iv_and_relays + pfs_len + padding_len];
         let mut iv = [0u8; 16];
@@ -999,9 +1097,9 @@ impl ClientInstance {
                 ClientKey::MlKem(ek) => {
                     let mut m = [0u8; 32];
                     rand::thread_rng().fill(&mut m);
-                    let (ct, ss) = ek
-                        .encapsulate_deterministic(&b32(&m))
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vless enc: {e:?}")))?;
+                    let (ct, ss) = ek.encapsulate_deterministic(&b32(&m)).map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidInput, format!("vless enc: {e:?}"))
+                    })?;
                     hello[relays_off..relays_off + MLKEM_CT].copy_from_slice(ct.as_slice());
                     nfs_key = ss.as_slice().to_vec();
                 }
@@ -1017,7 +1115,8 @@ impl ClientInstance {
                 break;
             }
             let mut ctr = new_ctr_stream(&nfs_key, &iv);
-            hello[relays_off + index..relays_off + index + 32].copy_from_slice(&self.hash32s[j + 1]);
+            hello[relays_off + index..relays_off + index + 32]
+                .copy_from_slice(&self.hash32s[j + 1]);
             ctr.apply_keystream(&mut hello[relays_off + index..relays_off + index + 32]);
             last_ctr = Some(ctr);
             relays_off += index + 32;
@@ -1042,7 +1141,11 @@ impl ClientInstance {
                     let ticket_ct = nfs_aead_seal_default(&mut nfs_aead, &self.ticket);
                     hello[iv_and_relays + 18..iv_and_relays + 18 + 32].copy_from_slice(&ticket_ct);
                     c.pre_write = hello[..iv_and_relays + 18 + 32].to_vec();
-                    c.aead = Some(new_aead(&hello[iv_and_relays + 18..iv_and_relays + 18 + 32], &c.united_key, use_aes));
+                    c.aead = Some(new_aead(
+                        &hello[iv_and_relays + 18..iv_and_relays + 18 + 32],
+                        &c.united_key,
+                        use_aes,
+                    ));
                     c.need_peer_random = true;
                     return Ok(c);
                 }
@@ -1052,7 +1155,8 @@ impl ClientInstance {
         // 1-RTT：本端 PFS 公钥（ML-KEM 封装公钥 ‖ X25519 公钥）。
         let mut mlkem_seed = [0u8; 64];
         rand::thread_rng().fill(&mut mlkem_seed);
-        let (mlkem_dk, mlkem_ek) = MlKem768::generate_deterministic(&b32(&mlkem_seed[..32]), &b32(&mlkem_seed[32..]));
+        let (mlkem_dk, mlkem_ek) =
+            MlKem768::generate_deterministic(&b32(&mlkem_seed[..32]), &b32(&mlkem_seed[32..]));
         let rng = rand::rngs::OsRng;
         // 服务端强校验：末字节最高位必须为 0，否则对整个公钥的一个 bit 的改动都无法被发现。
         let x_sk = loop {
@@ -1071,7 +1175,11 @@ impl ClientInstance {
         hello[pfs_off + 18..pfs_off + 18 + pub_ct.len()].copy_from_slice(&pub_ct);
 
         let pad_off = pfs_off + pfs_len;
-        let pad_ct_len = if padding_len >= 35 { padding_len - 18 } else { 0 };
+        let pad_ct_len = if padding_len >= 35 {
+            padding_len - 18
+        } else {
+            0
+        };
         let pad_len_ct = nfs_aead_seal_default(&mut nfs_aead, &encode_length(pad_ct_len));
         hello[pad_off..pad_off + 18].copy_from_slice(&pad_len_ct);
         if padding_len >= 35 {
@@ -1106,10 +1214,18 @@ impl ClientInstance {
         io.read_exact(&mut enc_pfs).await?;
         let peer_pfs = nfs_aead.open_with_nonce(MAX_NONCE, &enc_pfs, &[])?;
         if peer_pfs.len() != MLKEM_CT + 32 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "vless enc: bad server pfs key"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vless enc: bad server pfs key",
+            ));
         }
-        let mlkem_ct = ml_kem::Ciphertext::<MlKem768>::try_from(&peer_pfs[..MLKEM_CT])
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vless enc: bad mlkem ciphertext"))?;
+        let mlkem_ct =
+            ml_kem::Ciphertext::<MlKem768>::try_from(&peer_pfs[..MLKEM_CT]).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "vless enc: bad mlkem ciphertext",
+                )
+            })?;
         let mlkem_ss = mlkem_dk
             .decapsulate(&mlkem_ct)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vless enc: decapsulate"))?;
@@ -1139,7 +1255,11 @@ impl ClientInstance {
         c.io.read_exact(&mut enc_len).await?;
         let len_plain = c.peer_aead.as_mut().unwrap().open(&enc_len, &[])?;
         let pad_len = decode_length(&len_plain[..2]);
-        c.peer_padding = if pad_len == 0 { None } else { Some(vec![0u8; pad_len]) };
+        c.peer_padding = if pad_len == 0 {
+            None
+        } else {
+            Some(vec![0u8; pad_len])
+        };
         if self.xor_mode == 2 {
             c.xor = Some(XorState::new(
                 new_ctr_stream(&c.united_key, &iv),
@@ -1205,10 +1325,15 @@ impl ServerInstance {
                 }
                 ServerKey::MlKem(dk) => {
                     let ct = ml_kem::Ciphertext::<MlKem768>::try_from(&head[off..off + MLKEM_CT])
-                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vless enc: bad mlkem ciphertext"))?;
-                    let ss = dk
-                        .decapsulate(&ct)
-                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vless enc: decapsulate"))?;
+                        .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "vless enc: bad mlkem ciphertext",
+                        )
+                    })?;
+                    let ss = dk.decapsulate(&ct).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "vless enc: decapsulate")
+                    })?;
                     nfs_key = ss.as_slice().to_vec();
                 }
             }
@@ -1219,7 +1344,10 @@ impl ServerInstance {
             let mut ctr = new_ctr_stream(&nfs_key, &iv);
             ctr.apply_keystream(&mut head[off..off + 32]);
             if head[off..off + 32] != self.hash32s[j + 1] {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected hash32"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected hash32",
+                ));
             }
             off += 32;
             // 保留这个已前进 32 字节的实例：下一轮顶部要用它的 32..64 段解链式掩码。
@@ -1234,9 +1362,9 @@ impl ServerInstance {
             Err(_) => {
                 use_aes = !use_aes;
                 nfs_aead = new_aead(&iv, &nfs_key, use_aes);
-                nfs_aead
-                    .open(&enc_len, &[])
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "vless enc: aead open failed"))?
+                nfs_aead.open(&enc_len, &[]).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "vless enc: aead open failed")
+                })?
             }
         };
         let length = decode_length(&len_plain[..2]);
@@ -1244,7 +1372,10 @@ impl ServerInstance {
         // 0-RTT
         if length == 32 {
             if self.seconds_from == 0 && self.seconds_to == 0 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "0-RTT is not allowed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "0-RTT is not allowed",
+                ));
             }
             let mut enc_ticket = vec![0u8; 32];
             io.read_exact(&mut enc_ticket).await?;
@@ -1274,13 +1405,19 @@ impl ServerInstance {
         }
 
         if length < MLKEM_PUB + 32 + 16 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "too short length"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too short length",
+            ));
         }
         let mut enc_pfs = vec![0u8; length];
         io.read_exact(&mut enc_pfs).await?;
         let peer_pfs = nfs_aead.open(&enc_pfs, &[])?;
         if peer_pfs.len() < MLKEM_PUB + 32 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "vless enc: bad client pfs key"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vless enc: bad client pfs key",
+            ));
         }
         let ek = mlkem_ek_from_bytes(&peer_pfs[..MLKEM_PUB])?;
         let mut m = [0u8; 32];
@@ -1288,7 +1425,8 @@ impl ServerInstance {
         let (mlkem_ct, mlkem_ss) = ek
             .encapsulate_deterministic(&b32(&m))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("vless enc: {e:?}")))?;
-        let peer_x = XPub::from(<[u8; 32]>::try_from(&peer_pfs[MLKEM_PUB..MLKEM_PUB + 32]).unwrap());
+        let peer_x =
+            XPub::from(<[u8; 32]>::try_from(&peer_pfs[MLKEM_PUB..MLKEM_PUB + 32]).unwrap());
         let rng = rand::rngs::OsRng;
         let x_sk = XSecret::random_from_rng(rng);
         let x_ss = x_sk.diffie_hellman(&peer_x);
@@ -1301,7 +1439,11 @@ impl ServerInstance {
         c.united_key = pfs_key.clone();
         c.united_key.extend_from_slice(&nfs_key);
         c.aead = Some(new_aead(&pfs_pub, &c.united_key, use_aes));
-        c.peer_aead = Some(new_aead(&peer_pfs[..MLKEM_PUB + 32], &c.united_key, use_aes));
+        c.peer_aead = Some(new_aead(
+            &peer_pfs[..MLKEM_PUB + 32],
+            &c.united_key,
+            use_aes,
+        ));
 
         let mut ticket = [0u8; 16];
         rand::thread_rng().fill(&mut ticket);
@@ -1315,7 +1457,8 @@ impl ServerInstance {
             self.sessions.insert(ticket, pfs_key.clone());
         }
 
-        let (pad_l, padding_lens, padding_gaps) = create_padding(&self.padding_lens, &self.padding_gaps);
+        let (pad_l, padding_lens, padding_gaps) =
+            create_padding(&self.padding_lens, &self.padding_gaps);
         let padding_len = 18 + pad_l + if 18 + pad_l >= 35 { 16 } else { 0 };
         let pfs_exchange_len = MLKEM_CT + 32 + 16; // 1136
         let hello_len = pfs_exchange_len + 32 + padding_len;
@@ -1325,8 +1468,16 @@ impl ServerInstance {
         let ticket_ct = c.aead.as_mut().unwrap().seal(&ticket, &[]);
         hello[pfs_exchange_len..pfs_exchange_len + 32].copy_from_slice(&ticket_ct);
         let pad_off = pfs_exchange_len + 32;
-        let pad_ct_len = if padding_len >= 35 { padding_len - 18 } else { 0 };
-        let len_ct = c.aead.as_mut().unwrap().seal(&encode_length(pad_ct_len), &[]);
+        let pad_ct_len = if padding_len >= 35 {
+            padding_len - 18
+        } else {
+            0
+        };
+        let len_ct = c
+            .aead
+            .as_mut()
+            .unwrap()
+            .seal(&encode_length(pad_ct_len), &[]);
         hello[pad_off..pad_off + 18].copy_from_slice(&len_ct);
         if padding_len >= 35 {
             let mut buf = vec![0u8; padding_len - 34];
@@ -1374,7 +1525,6 @@ impl ServerInstance {
     }
 }
 
-
 /// 把 `CommonConn` 与一条明文 `DuplexStream` 双向桥接：记录层在后台跑，上层按普通流读写。
 pub async fn pump<S>(mut conn: CommonConn<S>, io: tokio::io::DuplexStream) -> io::Result<()>
 where
@@ -1421,10 +1571,7 @@ mod handshake_tests {
         }
         let dk = mlkem_dk_from_seed(&seed).unwrap();
         let ek_bytes = mlkem_ek_bytes(dk.encapsulation_key());
-        (
-            vec![sk_bytes.to_vec(), seed.to_vec()],
-            vec![xpub, ek_bytes],
-        )
+        (vec![sk_bytes.to_vec(), seed.to_vec()], vec![xpub, ek_bytes])
     }
 
     #[tokio::test]
@@ -1455,7 +1602,9 @@ mod handshake_tests {
     async fn second_handshake_uses_0rtt_ticket() {
         use std::sync::Arc;
         let (srv_keys, cli_keys) = server_material();
-        let srv = Arc::new(tokio::sync::Mutex::new(ServerInstance::init(srv_keys, 0, 300, 600, "").unwrap()));
+        let srv = Arc::new(tokio::sync::Mutex::new(
+            ServerInstance::init(srv_keys, 0, 300, 600, "").unwrap(),
+        ));
         let mut cli = ClientInstance::init(cli_keys, 0, 300, "").unwrap();
 
         // 第一次：1-RTT，随后拿到票据。

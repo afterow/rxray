@@ -73,7 +73,11 @@ impl FragConfig {
         };
 
         let mut lengths: Vec<(i64, i64)> = Vec::new();
-        if let Some(list) = obj.get("lengths").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        if let Some(list) = obj
+            .get("lengths")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+        {
             for item in list {
                 lengths.push(crate::finalmask_udp::int32_range(item)?);
             }
@@ -93,7 +97,11 @@ impl FragConfig {
         }
 
         let mut delays: Vec<(i64, i64)> = Vec::new();
-        if let Some(list) = obj.get("delays").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        if let Some(list) = obj
+            .get("delays")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+        {
             for item in list {
                 delays.push(crate::finalmask_udp::int32_range(item)?);
             }
@@ -205,7 +213,11 @@ impl<S> FragStream<S> {
                     hello.extend_from_slice(&seg);
                 } else {
                     let d = cfg.delay_for_segment(split);
-                    let delay_ms = if d.1 > 0 { rand_between(d).max(0) as u64 } else { 0 };
+                    let delay_ms = if d.1 > 0 {
+                        rand_between(d).max(0) as u64
+                    } else {
+                        0
+                    };
                     segs.push(seg);
                     delays.push(delay_ms);
                 }
@@ -244,10 +256,18 @@ impl<S> FragStream<S> {
                 to
             };
             // 长度区间可能是 0，必须至少推进一个字节，否则会死循环。
-            let to = if to <= from { (from + 1).min(p.len()) } else { to };
+            let to = if to <= from {
+                (from + 1).min(p.len())
+            } else {
+                to
+            };
             segs.push(p[from..to].to_vec());
             let d = cfg.delay_for_segment(split);
-            delays.push(if d.1 > 0 { rand_between(d).max(0) as u64 } else { 0 });
+            delays.push(if d.1 > 0 {
+                rand_between(d).max(0) as u64
+            } else {
+                0
+            });
             from = to;
             split += 1;
             if from >= p.len() {
@@ -325,9 +345,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragStream<S> {
                             st.idx += 1;
                             st.off = 0;
                             if delay > 0 {
-                                st.sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(
-                                    delay,
-                                ))));
+                                st.sleep = Some(Box::pin(tokio::time::sleep(
+                                    Duration::from_millis(delay),
+                                )));
                             }
                         }
                         false
@@ -374,7 +394,9 @@ mod tests {
         );
         // packets 非 tlshello/空：走 ParseRangeString，from==0 被拒。
         assert_eq!(
-            cfg(json!({"packets": "1-3", "length": "5-10"})).unwrap().packets_from,
+            cfg(json!({"packets": "1-3", "length": "5-10"}))
+                .unwrap()
+                .packets_from,
             1
         );
         assert_eq!(

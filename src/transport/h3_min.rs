@@ -48,12 +48,16 @@ async fn write_frame(w: &mut SendStream, kind: u64, payload: &[u8]) -> io::Resul
 
 async fn read_varint(r: &mut RecvStream) -> io::Result<u64> {
     let mut b = [0u8; 1];
-    r.read_exact(&mut b).await.map_err(|e| io::Error::other(format!("h3 read: {e}")))?;
+    r.read_exact(&mut b)
+        .await
+        .map_err(|e| io::Error::other(format!("h3 read: {e}")))?;
     let len = (b[0] >> 6) as usize + 1;
     let mut v = (b[0] & 0x3f) as u64;
     for _ in 1..len {
         let mut c = [0u8; 1];
-        r.read_exact(&mut c).await.map_err(|e| io::Error::other(format!("h3 read: {e}")))?;
+        r.read_exact(&mut c)
+            .await
+            .map_err(|e| io::Error::other(format!("h3 read: {e}")))?;
         v = (v << 8) | c[0] as u64;
     }
     Ok(v)
@@ -63,11 +67,16 @@ async fn read_frame(r: &mut RecvStream) -> io::Result<(u64, Vec<u8>)> {
     let kind = read_varint(r).await?;
     let len = read_varint(r).await?;
     if len > 1 << 20 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
     }
     let mut buf = vec![0u8; len as usize];
     if len > 0 {
-        r.read_exact(&mut buf).await.map_err(|e| io::Error::other(format!("h3 read: {e}")))?;
+        r.read_exact(&mut buf)
+            .await
+            .map_err(|e| io::Error::other(format!("h3 read: {e}")))?;
     }
     Ok((kind, buf))
 }
@@ -174,7 +183,10 @@ pub async fn request(conn: &Connection, fields: &[(String, String)]) -> io::Resu
 /// 官方客户端（`quic-go`）与 `h3` crate 都只用静态表，这里提供动态表路径用于：
 /// - 验证 rxray 服务端的 QPACK 动态表解码（encoder 单向流插入 + HEADERS 相对索引）；
 /// - 排查对端动态表实现问题（`RXRAY_H3_DYNAMIC_TABLE=1` 时出站会走这条路径）。
-pub async fn request_dynamic(conn: &Connection, fields: &[(String, String)]) -> io::Result<Response> {
+pub async fn request_dynamic(
+    conn: &Connection,
+    fields: &[(String, String)],
+) -> io::Result<Response> {
     // 控制流：声明本端解码器能收下的动态表容量（同时也表示允许对端用动态表）。
     let mut ctl = conn.open_uni().await?;
     let mut buf = Vec::with_capacity(16);
@@ -203,9 +215,9 @@ pub async fn request_dynamic(conn: &Connection, fields: &[(String, String)]) -> 
     let mut encoder = crate::h3_qpack::Encoder::new(4096, 100);
     let mut block = Vec::new();
     let mut ebuf = Vec::new();
-    encoder.encode(sid, &mut block, &mut ebuf, hf.iter()).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("qpack encode: {e}"))
-    })?;
+    encoder
+        .encode(sid, &mut block, &mut ebuf, hf.iter())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("qpack encode: {e}")))?;
 
     // encoder 单向流：把「插入表项」指令送过去，HEADERS 里只留相对索引。
     let mut enc = conn.open_uni().await?;
@@ -296,7 +308,9 @@ mod tests {
         assert!(back.iter().any(|(k, v)| k == ":method" && v == "POST"));
         assert!(back.iter().any(|(k, v)| k == ":path" && v == "/auth"));
         // HTTP/3 要求字段名小写，编码时统一转换。
-        assert!(back.iter().any(|(k, v)| k == "hysteria-auth" && v == "sekret"));
+        assert!(back
+            .iter()
+            .any(|(k, v)| k == "hysteria-auth" && v == "sekret"));
     }
 
     #[test]

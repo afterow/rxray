@@ -231,8 +231,6 @@ where
     Ok(size)
 }
 
-
-
 // Action to apply to the encoder table, given an instruction received from the decoder.
 #[derive(Debug, PartialEq)]
 enum Action {
@@ -304,5 +302,3 @@ impl From<ParseError> for EncoderError {
         }
     }
 }
-
-

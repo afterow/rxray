@@ -33,7 +33,10 @@ impl PortMapCfg {
     /// 官方 `PortMapConfig.withDefaults`：0 取默认，负数报
     /// `invalid port mapping config: <字段> must not be negative`。
     pub fn from_secs(timeout: i64, lifetime: i64) -> Result<Self, String> {
-        let mut c = Self { timeout: DEFAULT_TIMEOUT, lifetime: DEFAULT_LIFETIME };
+        let mut c = Self {
+            timeout: DEFAULT_TIMEOUT,
+            lifetime: DEFAULT_LIFETIME,
+        };
         if timeout == 0 {
             // 保持默认。
         } else if timeout < 0 {
@@ -104,7 +107,9 @@ fn pmp_error(code: u16) -> &'static str {
 
 impl NatPmp {
     pub fn new(gw: Ipv4Addr) -> Self {
-        Self { gw: SocketAddrV4::new(gw, PMP_PORT) }
+        Self {
+            gw: SocketAddrV4::new(gw, PMP_PORT),
+        }
     }
 
     /// 显式端口（单测把 mock 网关绑到随机端口时用）。
@@ -117,11 +122,18 @@ impl NatPmp {
     }
 
     /// 发一条请求并校验应答头（版本 0、opcode 高位置 1、result 0），返回剩余载荷。
-    async fn exchange(&self, req: &[u8], expect: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+    async fn exchange(
+        &self,
+        req: &[u8],
+        expect: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
         let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .await
             .map_err(|e| e.to_string())?;
-        sock.connect(SocketAddr::V4(self.gw)).await.map_err(|e| e.to_string())?;
+        sock.connect(SocketAddr::V4(self.gw))
+            .await
+            .map_err(|e| e.to_string())?;
         let deadline = Instant::now() + timeout;
         let mut wait = Duration::from_millis(250);
         loop {
@@ -198,7 +210,9 @@ impl NatPmp {
 
     /// opcode 1 + lifetime 0：删除映射。
     pub async fn delete_udp(&self, internal_port: u16, timeout: Duration) -> Result<(), String> {
-        self.map_udp(internal_port, Duration::ZERO, timeout).await.map(|_| ())
+        self.map_udp(internal_port, Duration::ZERO, timeout)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -220,7 +234,11 @@ pub struct PortMapper {
 
 impl PortMapper {
     /// 官方 `NewPortMapper`：先 `DiscoverGateway`（官方先 UPnP 后 NAT-PMP），再立刻 `Renew`。
-    pub async fn new(cfg: PortMapCfg, internal_port: u16, local_ip: IpAddr) -> Result<Self, String> {
+    pub async fn new(
+        cfg: PortMapCfg,
+        internal_port: u16,
+        local_ip: IpAddr,
+    ) -> Result<Self, String> {
         match UpnpGateway::discover(local_ip, cfg.timeout).await {
             Ok(gw) => {
                 let mut m = Self::from_gateway(Gateway::Upnp(gw), cfg, internal_port)?;
@@ -257,7 +275,12 @@ impl PortMapper {
                 "invalid port mapping config: invalid internal port {internal_port}"
             ));
         }
-        Ok(Self { gateway, internal_port, cfg, external: None })
+        Ok(Self {
+            gateway,
+            internal_port,
+            cfg,
+            external: None,
+        })
     }
 
     /// `with_gateway` 的完整地址版（单测 mock 绑随机端口）。
@@ -267,7 +290,9 @@ impl PortMapper {
         internal_port: u16,
     ) -> Result<Self, String> {
         if internal_port == 0 {
-            return Err(format!("invalid port mapping config: invalid internal port {internal_port}"));
+            return Err(format!(
+                "invalid port mapping config: invalid internal port {internal_port}"
+            ));
         }
         let mut m = Self::from_gateway(Gateway::Pmp(NatPmp::at(gw)), cfg, internal_port)?;
         m.renew().await?;
@@ -312,7 +337,9 @@ impl PortMapper {
         };
         let (ext_ip, ext_port) = ext;
         if ext_ip.is_unspecified() || ext_ip.is_loopback() {
-            return Err(format!("gateway returned unusable external address: {ext_ip}"));
+            return Err(format!(
+                "gateway returned unusable external address: {ext_ip}"
+            ));
         }
         let addr = SocketAddr::new(ext_ip, ext_port);
         let changed = self.external != Some(addr);
@@ -358,14 +385,18 @@ impl PortMapper {
 mod tests {
     use super::*;
 
-    const ROUTE: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+    const ROUTE: &str =
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
 eth0\t00000000\t0101160A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
 eth0\t0000FFFF\t0101160A\t0003\t0\t0\t1\t0000FFFF\t0\t0\t0\n";
 
     #[test]
     fn default_gateway_is_decoded_host_order() {
         // 0x0A160101 = 10.22.1.1（/proc/net/route 存的是主机序十六进制）。
-        assert_eq!(parse_default_gateway(ROUTE), Some("10.22.1.1".parse().unwrap()));
+        assert_eq!(
+            parse_default_gateway(ROUTE),
+            Some("10.22.1.1".parse().unwrap())
+        );
         assert_eq!(parse_default_gateway("Iface\tDestination\n"), None);
     }
 
@@ -382,11 +413,17 @@ eth0\t0000FFFF\t0101160A\t0003\t0\t0\t1\t0000FFFF\t0\t0\t0\n";
             PortMapCfg::from_secs(3, -5).unwrap_err(),
             "invalid port mapping config: lifetime must not be negative"
         );
-        assert_eq!(PortMapCfg::from_secs(3, 60).unwrap().lifetime, Duration::from_secs(60));
+        assert_eq!(
+            PortMapCfg::from_secs(3, 60).unwrap().lifetime,
+            Duration::from_secs(60)
+        );
     }
 
     /// 进程内 mock 网关：按 opcode 回 NAT-PMP 应答，可指定外网 IP 与授予的 lifetime。
-    async fn mock_gateway(ext: Ipv4Addr, granted: u32) -> (SocketAddrV4, tokio::task::JoinHandle<()>) {
+    async fn mock_gateway(
+        ext: Ipv4Addr,
+        granted: u32,
+    ) -> (SocketAddrV4, tokio::task::JoinHandle<()>) {
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let gw = match sock.local_addr().unwrap() {
             SocketAddr::V4(a) => a,
@@ -395,14 +432,21 @@ eth0\t0000FFFF\t0101160A\t0003\t0\t0\t1\t0000FFFF\t0\t0\t0\n";
         let h = tokio::spawn(async move {
             let mut buf = vec![0u8; 32];
             loop {
-                let Ok((n, peer)) = sock.recv_from(&mut buf).await else { return };
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    return;
+                };
                 if n < 2 {
                     continue;
                 }
                 let op = buf[1];
                 let mut out: Vec<u8> = vec![0, op | 0x80, 0, 0, 0, 0, 0, 0];
                 match op {
-                    0 => out.extend_from_slice(&[ext.octets()[0], ext.octets()[1], ext.octets()[2], ext.octets()[3]]),
+                    0 => out.extend_from_slice(&[
+                        ext.octets()[0],
+                        ext.octets()[1],
+                        ext.octets()[2],
+                        ext.octets()[3],
+                    ]),
                     1 => {
                         let internal = u16::from_be_bytes([buf[4], buf[5]]);
                         out.extend_from_slice(&internal.to_be_bytes());
@@ -420,10 +464,16 @@ eth0\t0000FFFF\t0101160A\t0003\t0\t0\t1\t0000FFFF\t0\t0\t0\n";
     #[tokio::test]
     async fn pmp_maps_udp_port_and_reports_external_addr() {
         let (gw, h) = mock_gateway("203.0.113.7".parse().unwrap(), 600).await;
-        let cfg = PortMapCfg { timeout: Duration::from_secs(1), lifetime: Duration::from_secs(600) };
+        let cfg = PortMapCfg {
+            timeout: Duration::from_secs(1),
+            lifetime: Duration::from_secs(600),
+        };
         let mut m = PortMapper::with_gateway_addr(gw, cfg, 12345).await.unwrap();
         assert_eq!(m.gateway_type(), "NAT-PMP");
-        assert_eq!(m.external_addr(), Some("203.0.113.7:12345".parse().unwrap()));
+        assert_eq!(
+            m.external_addr(),
+            Some("203.0.113.7:12345".parse().unwrap())
+        );
         // 第二次续期地址没变 → changed=false，仍是同一地址。
         let (changed, addr) = m.renew().await.unwrap();
         assert!(!changed);
@@ -437,11 +487,17 @@ eth0\t0000FFFF\t0101160A\t0003\t0\t0\t1\t0000FFFF\t0\t0\t0\n";
     async fn upnp_gateway_maps_and_reports_external_addr() {
         let (base, h, _log) = crate::realm::upnp::test_support::mock_igd().await;
         let gw = UpnpGateway::new(format!("{base}/ctl/IPConn"), "10.0.0.2".parse().unwrap());
-        let cfg = PortMapCfg { timeout: Duration::from_secs(2), lifetime: Duration::from_secs(600) };
+        let cfg = PortMapCfg {
+            timeout: Duration::from_secs(2),
+            lifetime: Duration::from_secs(600),
+        };
         let mut m = PortMapper::with_upnp_gateway(gw, cfg, 12345).await.unwrap();
         assert_eq!(m.gateway_type(), "UPnP");
         // UPnP 没有「建议外网端口」的协商，外网端口沿用内网端口。
-        assert_eq!(m.external_addr(), Some("203.0.113.9:12345".parse().unwrap()));
+        assert_eq!(
+            m.external_addr(),
+            Some("203.0.113.9:12345".parse().unwrap())
+        );
         let (changed, _) = m.renew().await.unwrap();
         assert!(!changed);
         m.close().await.unwrap();
@@ -451,9 +507,17 @@ eth0\t0000FFFF\t0101160A\t0003\t0\t0\t1\t0000FFFF\t0\t0\t0\n";
     #[tokio::test]
     async fn pmp_rejects_loopback_external_address() {
         let (gw, h) = mock_gateway(Ipv4Addr::LOCALHOST, 600).await;
-        let cfg = PortMapCfg { timeout: Duration::from_secs(1), lifetime: Duration::from_secs(600) };
-        let err = PortMapper::with_gateway_addr(gw, cfg, 12345).await.unwrap_err();
-        assert!(err.contains("gateway returned unusable external address: 127.0.0.1"), "{err}");
+        let cfg = PortMapCfg {
+            timeout: Duration::from_secs(1),
+            lifetime: Duration::from_secs(600),
+        };
+        let err = PortMapper::with_gateway_addr(gw, cfg, 12345)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("gateway returned unusable external address: 127.0.0.1"),
+            "{err}"
+        );
         h.abort();
     }
 }

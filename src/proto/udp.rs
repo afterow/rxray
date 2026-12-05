@@ -213,11 +213,7 @@ impl Raw {
 }
 
 /// 把 `stream` 当成 vless 形态的 framed UDP 通道，产出裸 payload 双向通道。
-pub async fn spawn_raw<S>(
-    stream: S,
-    inbound_tag: String,
-    outbound_tag: String,
-) -> io::Result<Raw>
+pub async fn spawn_raw<S>(stream: S, inbound_tag: String, outbound_tag: String) -> io::Result<Raw>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -263,11 +259,17 @@ where
         }
     });
 
-    Ok(Raw { tx: tx_up, rx: rx_down })
+    Ok(Raw {
+        tx: tx_up,
+        rx: rx_down,
+    })
 }
 
 impl Client {
-    pub(crate) fn from_tx(tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>, local: SocketAddr) -> Self {
+    pub(crate) fn from_tx(
+        tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        local: SocketAddr,
+    ) -> Self {
         Client { tx, local }
     }
 
@@ -296,10 +298,14 @@ mod tests {
         raw.send(b"up".to_vec());
         let mut server = b;
         let mut head = [0u8; 2];
-        AsyncReadExt::read_exact(&mut server, &mut head).await.unwrap();
+        AsyncReadExt::read_exact(&mut server, &mut head)
+            .await
+            .unwrap();
         assert_eq!(head, [0, 2]);
         let mut body = [0u8; 2];
-        AsyncReadExt::read_exact(&mut server, &mut body).await.unwrap();
+        AsyncReadExt::read_exact(&mut server, &mut body)
+            .await
+            .unwrap();
         assert_eq!(&body, b"up");
         // 下行首帧前的 2 字节头与 `spawn_client` 保持一致。
         server.write_all(&[0, 0]).await.unwrap();

@@ -49,10 +49,8 @@ impl FragManager {
             _ => {
                 if map.len() >= FRAG_COUNT {
                     // 官方 `tryRemove` 扔掉 deadline 最早的那组
-                    if let Some(oldest) = map
-                        .iter()
-                        .min_by_key(|(_, e)| e.deadline)
-                        .map(|(k, _)| *k)
+                    if let Some(oldest) =
+                        map.iter().min_by_key(|(_, e)| e.deadline).map(|(k, _)| *k)
                     {
                         map.remove(&oldest);
                     }
@@ -104,9 +102,15 @@ mod tests {
     #[test]
     fn assembles_in_order_and_rejects_dups() {
         let m = FragManager::new();
-        let key = FragKey { client_id: [0xAA; 8], frag_id: 7 };
+        let key = FragKey {
+            client_id: [0xAA; 8],
+            frag_id: 7,
+        };
         assert!(m.feed(key, 1, 2, b"world").is_none());
-        assert_eq!(m.feed(key, 0, 2, b"hello").as_deref(), Some(&b"helloworld"[..]));
+        assert_eq!(
+            m.feed(key, 0, 2, b"hello").as_deref(),
+            Some(&b"helloworld"[..])
+        );
         // 片号越界 / 总数不一致直接丢弃
         assert!(m.feed(key, 5, 2, b"x").is_none());
         assert!(m.feed(key, 0, 3, b"x").is_none());
@@ -118,7 +122,10 @@ mod tests {
     #[test]
     fn enforces_total_size() {
         let m = FragManager::new();
-        let key = FragKey { client_id: [1; 8], frag_id: 1 };
+        let key = FragKey {
+            client_id: [1; 8],
+            frag_id: 1,
+        };
         assert!(m.feed(key, 0, 2, &vec![0u8; 4096]).is_none());
         assert!(m.feed(key, 1, 2, b"x").is_none());
     }

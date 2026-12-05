@@ -26,11 +26,14 @@ pub(crate) async fn handle_udp_direct(
     // target -> connected socket that pumps replies back to the SOCKS client
     let mut sessions: HashMap<(String, u16), Arc<tokio::net::UdpSocket>> = HashMap::new();
     // `dns` 出站会话：目标 -> 报文队列（应答由 serve_udp 自己写回 SOCKS 客户端）。
-    let mut dns_sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut dns_sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> =
+        HashMap::new();
     // `sockopt.dialerProxy` 的 UDP 会话：目标 -> SOCKS5 UDP ASSOCIATE 中继队列。
-    let mut hop_sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut hop_sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> =
+        HashMap::new();
     // `wireguard` 出站会话：目标 -> 隧道内 UDP 队列。
-    let mut wg_sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut wg_sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> =
+        HashMap::new();
     let mut buf = vec![0u8; 65536];
     let mut tcpbuf = [0u8; 256];
     // 官方 socks UDP associate 的整个 socket 共用一个 ctx/logger，所以整条会话共用一个 id。

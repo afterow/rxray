@@ -29,7 +29,10 @@ pub fn parse(raw: &str) -> Option<SendThrough> {
         if u32::from(prefix) > bits {
             return None;
         }
-        return Some(SendThrough::Ip { ip, prefix: Some(prefix) });
+        return Some(SendThrough::Ip {
+            ip,
+            prefix: Some(prefix),
+        });
     }
     match raw {
         "origin" => return Some(SendThrough::Origin),
@@ -46,7 +49,10 @@ impl SendThrough {
     pub fn resolve(self) -> Option<IpAddr> {
         match self {
             SendThrough::Ip { ip, prefix: None } => Some(ip),
-            SendThrough::Ip { ip, prefix: Some(p) } => Some(random_in_cidr(ip, p)),
+            SendThrough::Ip {
+                ip,
+                prefix: Some(p),
+            } => Some(random_in_cidr(ip, p)),
             SendThrough::Origin | SendThrough::SrcIp => None,
         }
     }
@@ -59,13 +65,21 @@ pub fn random_in_cidr(base: IpAddr, prefix: u8) -> IpAddr {
     let mut rng = rand::thread_rng();
     match base {
         IpAddr::V4(v4) => {
-            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix)) };
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(prefix))
+            };
             let net = u32::from(v4) & mask;
             let rnd: u32 = rng.gen();
             IpAddr::V4(std::net::Ipv4Addr::from(net | (rnd & !mask)))
         }
         IpAddr::V6(v6) => {
-            let mask = if prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(prefix)) };
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(prefix))
+            };
             let net = u128::from(v6) & mask;
             let rnd: u128 = rng.gen();
             IpAddr::V6(std::net::Ipv6Addr::from(net | (rnd & !mask)))
@@ -100,10 +114,7 @@ pub fn wildcard_for(remote: SocketAddr) -> SocketAddr {
 
 /// TCP 拨号并按 `sendThrough` 绑源地址。`via` 为 `None` 时直接 `connect`，
 /// 保持此前「字符串目标交给系统解析」的行为。
-pub async fn tcp_connect(
-    to: &str,
-    via: Option<IpAddr>,
-) -> std::io::Result<tokio::net::TcpStream> {
+pub async fn tcp_connect(to: &str, via: Option<IpAddr>) -> std::io::Result<tokio::net::TcpStream> {
     let Some(via) = via else {
         return tokio::net::TcpStream::connect(to).await;
     };
@@ -157,7 +168,10 @@ pub fn go_dial_err(dest: &str, e: &std::io::Error) -> String {
 /// 官方出站拨号错误的完整内层文本：`transport/internet/tcp: failed to dial to dest > dial tcp ...`
 /// （`transport/internet/tcp/dialer.go` 的包装，出站层见 `proxy/*/client.go`）。
 pub fn go_dial_err_wrapped(dest: &str, e: &std::io::Error) -> String {
-    format!("transport/internet/tcp: failed to dial to dest > {}", go_dial_err(dest, e))
+    format!(
+        "transport/internet/tcp: failed to dial to dest > {}",
+        go_dial_err(dest, e)
+    )
 }
 
 /// 官方 `retry.ExponentialBackoff(5, 100)` 的通用版：最多 5 次，失败后 sleep
@@ -209,9 +223,9 @@ where
 
 async fn resolve_first(to: &str) -> std::io::Result<SocketAddr> {
     let mut addrs = tokio::net::lookup_host(to).await?;
-    addrs
-        .next()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("no address for {to}")))
+    addrs.next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("no address for {to}"))
+    })
 }
 
 #[cfg(test)]
@@ -222,11 +236,17 @@ mod tests {
     fn parses_ip_cidr_and_special_domains() {
         assert_eq!(
             parse("10.0.0.1"),
-            Some(SendThrough::Ip { ip: "10.0.0.1".parse().unwrap(), prefix: None })
+            Some(SendThrough::Ip {
+                ip: "10.0.0.1".parse().unwrap(),
+                prefix: None
+            })
         );
         assert_eq!(
             parse("::1"),
-            Some(SendThrough::Ip { ip: "::1".parse().unwrap(), prefix: None })
+            Some(SendThrough::Ip {
+                ip: "::1".parse().unwrap(),
+                prefix: None
+            })
         );
         assert_eq!(parse("origin"), Some(SendThrough::Origin));
         assert_eq!(parse("srcip"), Some(SendThrough::SrcIp));
@@ -234,7 +254,10 @@ mod tests {
         assert_eq!(parse("10.0.0.0/33"), None);
         assert_eq!(
             parse("10.0.0.0/24"),
-            Some(SendThrough::Ip { ip: "10.0.0.0".parse().unwrap(), prefix: Some(24) })
+            Some(SendThrough::Ip {
+                ip: "10.0.0.0".parse().unwrap(),
+                prefix: Some(24)
+            })
         );
     }
 
@@ -259,8 +282,14 @@ mod tests {
             };
             assert_eq!(value & mask, base_value & mask, "{ip}");
         }
-        assert_eq!(random_in_cidr("10.1.2.3".parse().unwrap(), 32), "10.1.2.3".parse::<IpAddr>().unwrap());
-        assert_eq!(random_in_cidr("::1".parse().unwrap(), 128), "::1".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            random_in_cidr("10.1.2.3".parse().unwrap(), 32),
+            "10.1.2.3".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            random_in_cidr("::1".parse().unwrap(), 128),
+            "::1".parse::<IpAddr>().unwrap()
+        );
     }
 
     #[test]
@@ -268,12 +297,24 @@ mod tests {
         let local: IpAddr = "169.254.125.226".parse().unwrap();
         let source: IpAddr = "9.106.176.246".parse().unwrap();
         let fixed: SendThrough = parse("192.168.1.7").unwrap();
-        assert_eq!(pick_via(Some(&SendThrough::Origin), Some(local), Some(source)), Some(local));
-        assert_eq!(pick_via(Some(&SendThrough::SrcIp), Some(local), Some(source)), Some(source));
-        assert_eq!(pick_via(Some(&fixed), Some(local), Some(source)), Some("192.168.1.7".parse().unwrap()));
+        assert_eq!(
+            pick_via(Some(&SendThrough::Origin), Some(local), Some(source)),
+            Some(local)
+        );
+        assert_eq!(
+            pick_via(Some(&SendThrough::SrcIp), Some(local), Some(source)),
+            Some(source)
+        );
+        assert_eq!(
+            pick_via(Some(&fixed), Some(local), Some(source)),
+            Some("192.168.1.7".parse().unwrap())
+        );
         assert_eq!(pick_via(None, Some(local), Some(source)), None);
         // 入站拿不到地址（QUIC 入站）时 `origin` 退化为不绑，与官方取不到 OriginAddr 一致。
-        assert_eq!(pick_via(Some(&SendThrough::Origin), None, Some(source)), None);
+        assert_eq!(
+            pick_via(Some(&SendThrough::Origin), None, Some(source)),
+            None
+        );
         assert_eq!(pick_via(Some(&SendThrough::SrcIp), Some(local), None), None);
     }
 
@@ -321,7 +362,9 @@ mod tests {
             let e = std::io::Error::from_raw_os_error(errno);
             assert_eq!(
                 go_dial_err_wrapped("127.0.0.1:1", &e),
-                format!("transport/internet/tcp: failed to dial to dest > dial tcp 127.0.0.1:1: {want}")
+                format!(
+                    "transport/internet/tcp: failed to dial to dest > dial tcp 127.0.0.1:1: {want}"
+                )
             );
         }
         // 没有 errno 的错误保留原文（如 DNS 失败）。
@@ -347,7 +390,10 @@ mod tests {
             let attempt = tries;
             async move {
                 if attempt < 3 {
-                    Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "nope"))
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "nope",
+                    ))
                 } else {
                     tokio::net::TcpStream::connect(addr).await
                 }
@@ -395,6 +441,8 @@ mod tests {
             .unwrap();
         assert_eq!(c.local_addr().unwrap().ip().to_string(), "127.0.0.1");
         // 目标族与源地址族不一致时 bind 会失败，与 Go `net.Dialer` 的 LocalAddr 行为一致。
-        assert!(tcp_connect(&addr.to_string(), Some("::1".parse().unwrap())).await.is_err());
+        assert!(tcp_connect(&addr.to_string(), Some("::1".parse().unwrap()))
+            .await
+            .is_err());
     }
 }

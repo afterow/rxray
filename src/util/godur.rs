@@ -195,7 +195,11 @@ pub fn format_value(v: &Value) -> String {
         Value::Number(n) => {
             // Go 把 JSON 数字解成 float64；%v 打印最短表示，整数不带小数点。
             if let Some(i) = n.as_i64() {
-                if n.to_string().parse::<f64>().map(|f| f == i as f64).unwrap_or(false) {
+                if n.to_string()
+                    .parse::<f64>()
+                    .map(|f| f == i as f64)
+                    .unwrap_or(false)
+                {
                     return i.to_string();
                 }
             }
@@ -247,7 +251,10 @@ mod tests {
 
     #[test]
     fn matches_go_errors() {
-        assert_eq!(parse_duration(""), Err("time: invalid duration \"\"".to_string()));
+        assert_eq!(
+            parse_duration(""),
+            Err("time: invalid duration \"\"".to_string())
+        );
         assert_eq!(
             parse_duration("30x"),
             Err("time: unknown unit \"x\" in duration \"30x\"".to_string())

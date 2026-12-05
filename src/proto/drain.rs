@@ -64,7 +64,10 @@ impl Drainer {
     }
 
     /// 读掉剩余字节：读满返回 `Ok(())`，对端提前关闭返回官方内层错误文本。
-    pub async fn drain<S: tokio::io::AsyncRead + Unpin>(&mut self, stream: &mut S) -> Result<(), String> {
+    pub async fn drain<S: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut S,
+    ) -> Result<(), String> {
         use tokio::io::AsyncReadExt as _;
         if self.remaining <= 0 {
             return Ok(());

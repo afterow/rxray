@@ -40,7 +40,6 @@ fn initial() -> &'static ([u8; 32], [u8; 32]) {
 }
 
 pub fn blake2s(data: &[u8]) -> [u8; 32] {
-    
     let mut h = <Blake2s256 as blake2::Digest>::new();
     blake2::Digest::update(&mut h, data);
     blake2::Digest::finalize(h).into()
@@ -56,7 +55,11 @@ fn keyed_blake2s_128(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
 /// `hmac` crate 不接受 BLAKE2s 的 `Lazy` buffer 种类，所以手写等价实现。
 fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
-    let mut k = if key.len() > BLOCK { blake2s(key).to_vec() } else { key.to_vec() };
+    let mut k = if key.len() > BLOCK {
+        blake2s(key).to_vec()
+    } else {
+        key.to_vec()
+    };
     k.resize(BLOCK, 0);
     let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
     let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
@@ -90,13 +93,25 @@ fn mix_hash(h: &[u8; 32], data: &[u8]) -> [u8; 32] {
 
 fn aead_seal(key: &[u8; 32], plaintext: &[u8], ad: &[u8]) -> Vec<u8> {
     ChaCha20Poly1305::new(Key::from_slice(key))
-        .encrypt(Nonce::from_slice(&ZERO_NONCE), chacha20poly1305::aead::Payload { msg: plaintext, aad: ad })
+        .encrypt(
+            Nonce::from_slice(&ZERO_NONCE),
+            chacha20poly1305::aead::Payload {
+                msg: plaintext,
+                aad: ad,
+            },
+        )
         .expect("chacha20poly1305 seal")
 }
 
 fn aead_open(key: &[u8; 32], ciphertext: &[u8], ad: &[u8]) -> Option<Vec<u8>> {
     ChaCha20Poly1305::new(Key::from_slice(key))
-        .decrypt(Nonce::from_slice(&ZERO_NONCE), chacha20poly1305::aead::Payload { msg: ciphertext, aad: ad })
+        .decrypt(
+            Nonce::from_slice(&ZERO_NONCE),
+            chacha20poly1305::aead::Payload {
+                msg: ciphertext,
+                aad: ad,
+            },
+        )
         .ok()
 }
 
@@ -119,7 +134,9 @@ pub fn public_of(sk: &[u8; 32]) -> [u8; 32] {
 }
 
 fn dh(sk: &[u8; 32], pk: &[u8; 32]) -> Option<[u8; 32]> {
-    let ss = StaticSecret::from(*sk).diffie_hellman(&PublicKey::from(*pk)).to_bytes();
+    let ss = StaticSecret::from(*sk)
+        .diffie_hellman(&PublicKey::from(*pk))
+        .to_bytes();
     if ss.iter().all(|b| *b == 0) {
         None // 官方 `errInvalidPublicKey`
     } else {
@@ -186,7 +203,13 @@ impl Keypair {
         nonce[4..].copy_from_slice(&self.send_counter.to_le_bytes());
         let ct = self
             .send
-            .encrypt(Nonce::from_slice(&nonce), chacha20poly1305::aead::Payload { msg: payload, aad: &[] })
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                chacha20poly1305::aead::Payload {
+                    msg: payload,
+                    aad: &[],
+                },
+            )
             .expect("chacha20poly1305 seal");
         msg.extend_from_slice(&ct);
         self.send_counter += 1;
@@ -205,17 +228,24 @@ impl Keypair {
         if receiver != self.local_index as usize {
             return None;
         }
-        let counter = u64::from_le_bytes([msg[8], msg[9], msg[10], msg[11], msg[12], msg[13], msg[14], msg[15]]);
+        let counter = u64::from_le_bytes([
+            msg[8], msg[9], msg[10], msg[11], msg[12], msg[13], msg[14], msg[15],
+        ]);
         if self.seen_any && counter <= self.highest_recv.saturating_sub(64) {
             return None; // 官方窗口的保守等价：太旧的直接丢
         }
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        let pt = self.recv.decrypt(
-            Nonce::from_slice(&nonce),
-            chacha20poly1305::aead::Payload { msg: &msg[TRANSPORT_HEADER..], aad: &[] },
-        )
-        .ok()?;
+        let pt = self
+            .recv
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                chacha20poly1305::aead::Payload {
+                    msg: &msg[TRANSPORT_HEADER..],
+                    aad: &[],
+                },
+            )
+            .ok()?;
         if counter > self.highest_recv || !self.seen_any {
             self.highest_recv = counter;
         }
@@ -224,7 +254,12 @@ impl Keypair {
     }
 }
 
-fn derive_keypair(chain: &[u8; 32], initiator: bool, local_index: u32, remote_index: u32) -> Keypair {
+fn derive_keypair(
+    chain: &[u8; 32],
+    initiator: bool,
+    local_index: u32,
+    remote_index: u32,
+) -> Keypair {
     let (t0, t1) = kdf2(chain, &[]);
     let (send_key, recv_key) = if initiator { (t0, t1) } else { (t1, t0) };
     Keypair {
@@ -253,7 +288,12 @@ pub struct Initiator {
 }
 
 impl Initiator {
-    pub fn new(static_sk: [u8; 32], peer_pub: [u8; 32], psk: Option<[u8; 32]>, local_index: u32) -> Self {
+    pub fn new(
+        static_sk: [u8; 32],
+        peer_pub: [u8; 32],
+        psk: Option<[u8; 32]>,
+        local_index: u32,
+    ) -> Self {
         let mut sk = static_sk;
         clamp(&mut sk);
         Initiator {
@@ -306,7 +346,9 @@ impl Initiator {
     }
 
     pub fn consume_response(&mut self, msg: &[u8]) -> Option<Keypair> {
-        if msg.len() != RESPONSE_SIZE || u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) != TYPE_RESPONSE {
+        if msg.len() != RESPONSE_SIZE
+            || u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) != TYPE_RESPONSE
+        {
             return None;
         }
         let receiver = u32::from_le_bytes([msg[8], msg[9], msg[10], msg[11]]);
@@ -329,7 +371,12 @@ impl Initiator {
         aead_open(&key, empty, &hash)?;
         // 回应报文的发送方索引（`msg[4..8]`）才是对端索引；`msg[8..12]` 是回指自己的 receiver 字段
         self.peer_index = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
-        Some(derive_keypair(&chain, true, self.local_index, self.peer_index))
+        Some(derive_keypair(
+            &chain,
+            true,
+            self.local_index,
+            self.peer_index,
+        ))
     }
 }
 
@@ -371,7 +418,9 @@ impl Responder {
 
     /// 校验 mac1 与密文，返回发起方索引。`allowed_peers` 限定可接入的静态公钥。
     pub fn consume_initiation(&mut self, msg: &[u8], allowed_peers: &[[u8; 32]]) -> Option<u32> {
-        if msg.len() != INITIATION_SIZE || u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) != TYPE_INITIATION {
+        if msg.len() != INITIATION_SIZE
+            || u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) != TYPE_INITIATION
+        {
             return None;
         }
         if !check_mac1(msg, &self.static_pub) {
@@ -462,7 +511,9 @@ mod tests {
         assert_eq!(&msg1[..4], &[1u8, 0, 0, 0]);
 
         let mut resp = Responder::new(b_sk, Some(psk), 0x2222_2222);
-        let sender = resp.consume_initiation(&msg1, &[a_pub]).expect("initiation accepted");
+        let sender = resp
+            .consume_initiation(&msg1, &[a_pub])
+            .expect("initiation accepted");
         assert_eq!(sender, 0x1111_1111);
 
         let msg2 = resp.create_response();
@@ -477,7 +528,10 @@ mod tests {
         let (mut a, mut b) = handshake();
         let data = b"hello wireguard";
         let pkt = a.seal(data);
-        assert_eq!(u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]), TYPE_TRANSPORT);
+        assert_eq!(
+            u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]),
+            TYPE_TRANSPORT
+        );
         let (ctr, pt) = b.open(&pkt).expect("b decrypts");
         assert_eq!(ctr, 0);
         assert_eq!(pt, data);
@@ -524,7 +578,10 @@ mod tests {
         let mut resp = Responder::new(b_sk, Some([2u8; 32]), 2);
         assert!(resp.consume_initiation(&msg1, &[a_pub]).is_some());
         let msg2 = resp.create_response();
-        assert!(ini.consume_response(&msg2).is_none(), "psk 不同必须认证失败");
+        assert!(
+            ini.consume_response(&msg2).is_none(),
+            "psk 不同必须认证失败"
+        );
     }
 
     // ---- 以下为「与官方 wireguard-go 互测」的钩子，默认跳过 ----
@@ -536,13 +593,19 @@ mod tests {
     }
 
     fn unhex(s: &str) -> Vec<u8> {
-        (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect()
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
     }
 
     fn csum(b: &[u8]) -> u16 {
         let mut sum: u32 = 0;
         for c in b.chunks(2) {
-            sum += if c.len() == 2 { (c[0] as u32) << 8 | c[1] as u32 } else { (c[0] as u32) << 8 };
+            sum += if c.len() == 2 {
+                (c[0] as u32) << 8 | c[1] as u32
+            } else {
+                (c[0] as u32) << 8
+            };
         }
         while sum >> 16 != 0 {
             sum = (sum & 0xffff) + (sum >> 16);
@@ -582,7 +645,8 @@ mod tests {
         let our_pub = public_of(&sk);
 
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
-        sock.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
         let our_port = sock.local_addr().unwrap().port();
 
         let mut child = Command::new(&go_bin)
@@ -618,9 +682,13 @@ mod tests {
         sock.send_to(&msg1, &go_addr).expect("send initiation");
 
         let mut buf = vec![0u8; 2048];
-        let n = sock.recv(&mut buf).expect("wireguard-go 没有回应 handshake response");
+        let n = sock
+            .recv(&mut buf)
+            .expect("wireguard-go 没有回应 handshake response");
         let response = buf[..n].to_vec();
-        let mut kp = ini.consume_response(&response).expect("官方 response 验证失败");
+        let mut kp = ini
+            .consume_response(&response)
+            .expect("官方 response 验证失败");
 
         // 发一个合法的 IPv4 ICMP echo request；wireguard-go 会校验内层源地址必须落在 allowed_ip
         let ping = icmp_echo_request();
@@ -636,7 +704,11 @@ mod tests {
         assert_eq!(pt[20], 0, "回包不是 echo reply");
         assert_eq!(&pt[12..16], &[10, 0, 0, 1], "回包源地址不对");
         assert_eq!(&pt[16..20], &[10, 0, 0, 2], "回包目的地址不对");
-        assert_eq!(&pt[24..28], &[0x12, 0x34, 0x00, 0x01], "echo id/seq 未原样带回");
+        assert_eq!(
+            &pt[24..28],
+            &[0x12, 0x34, 0x00, 0x01],
+            "echo id/seq 未原样带回"
+        );
 
         let _ = child.kill();
         // 收掉子进程，避免测试结束后留下僵尸（clippy::zombie_processes）。
@@ -654,6 +726,9 @@ mod tests {
         let msg1 = ini.create_initiation();
         let mut resp = Responder::new(b_sk, None, 4);
         assert!(resp.consume_initiation(&msg1, &[a_pub]).is_some());
-        assert!(resp.consume_initiation(&msg1, &[a_pub]).is_none(), "同一时间戳必须拒绝");
+        assert!(
+            resp.consume_initiation(&msg1, &[a_pub]).is_none(),
+            "同一时间戳必须拒绝"
+        );
     }
 }

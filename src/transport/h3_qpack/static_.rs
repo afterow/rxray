@@ -308,5 +308,3 @@ const PREDEFINED_HEADERS: [HeaderField; 99] = decl_fields![
     (b"x-frame-options", b"deny"),
     (b"x-frame-options", b"sameorigin")
 ];
-
-

@@ -119,7 +119,11 @@ const PADDING_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVW
 pub fn rand_padding(min: usize, max: usize) -> String {
     use rand::Rng;
     let mut rng = rand::thread_rng();
-    let n = if max > min { rng.gen_range(min..max) } else { min };
+    let n = if max > min {
+        rng.gen_range(min..max)
+    } else {
+        min
+    };
     (0..n)
         .map(|_| PADDING_CHARS[rng.gen_range(0..PADDING_CHARS.len())] as char)
         .collect()
@@ -178,7 +182,10 @@ async fn read_tcp_response<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(bool,
     r.read_exact(&mut status).await?;
     let msg_len = read_varint(r).await?;
     if msg_len > 2048 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid message length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid message length",
+        ));
     }
     let mut msg = vec![0u8; msg_len as usize];
     if msg_len > 0 {
@@ -186,7 +193,10 @@ async fn read_tcp_response<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(bool,
     }
     let pad_len = read_varint(r).await?;
     if pad_len > MAX_PADDING_LENGTH {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid padding length"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid padding length",
+        ));
     }
     if pad_len > 0 {
         let mut pad = vec![0u8; pad_len as usize];
@@ -219,7 +229,12 @@ impl ServerCertVerifier for AnyCert {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls12_signature(
@@ -228,7 +243,12 @@ impl ServerCertVerifier for AnyCert {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -269,7 +289,12 @@ impl ServerCertVerifier for PinnedCert {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls12_signature(
@@ -278,11 +303,18 @@ impl ServerCertVerifier for PinnedCert {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -347,7 +379,10 @@ pub struct HysteriaSettings {
 impl HysteriaSettings {
     /// 官方 `HysteriaClientConfig.Build`：`version` 必须等于 2；`address`/`port` 必填；
     /// 鉴权串来自 `streamSettings.hysteriaSettings.auth`。
-    pub fn from_out(st: &crate::config::OutSettings, ss: Option<&crate::config::StreamSettings>) -> Result<Self, String> {
+    pub fn from_out(
+        st: &crate::config::OutSettings,
+        ss: Option<&crate::config::StreamSettings>,
+    ) -> Result<Self, String> {
         if st.version.unwrap_or(0) != 2 {
             return Err("version != 2".to_string());
         }
@@ -374,9 +409,11 @@ impl HysteriaSettings {
             None => crate::peer_verify::TlsClientPolicy::default(),
         };
         let alpn = tls.map(|t| t.alpn.clone()).unwrap_or_default();
-        let udp_hop = ss
-            .and_then(|s| s.finalmask.as_ref())
-            .and_then(|fm| crate::quinn_migrate::from_mask_chain(&fm.udp).ok().flatten());
+        let udp_hop = ss.and_then(|s| s.finalmask.as_ref()).and_then(|fm| {
+            crate::quinn_migrate::from_mask_chain(&fm.udp)
+                .ok()
+                .flatten()
+        });
         // 非法 udphop 在 `validate_config` 的 finalmask 校验里按官方链报错，这里只取合法值。
         let udp_layers = ss
             .and_then(|s| s.finalmask.as_ref())
@@ -417,7 +454,11 @@ pub struct HysteriaOutbound {
 
 impl std::fmt::Debug for HysteriaOutbound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HysteriaOutbound({}:{})", self.cfg.address, self.cfg.port)
+        write!(
+            f,
+            "HysteriaOutbound({}:{})",
+            self.cfg.address, self.cfg.port
+        )
     }
 }
 
@@ -437,7 +478,8 @@ struct Conn {
     next_udp: Arc<std::sync::atomic::AtomicU32>,
 }
 
-type UdpRoutes = Arc<tokio::sync::Mutex<std::collections::HashMap<u32, tokio::sync::mpsc::Sender<Vec<u8>>>>>;
+type UdpRoutes =
+    Arc<tokio::sync::Mutex<std::collections::HashMap<u32, tokio::sync::mpsc::Sender<Vec<u8>>>>>;
 
 impl HysteriaOutbound {
     pub fn new(cfg: HysteriaSettings) -> Result<Arc<Self>, String> {
@@ -485,7 +527,12 @@ impl HysteriaOutbound {
                 std::net::ToSocketAddrs::to_socket_addrs(&hp)
                     .map(|mut it| it.next().unwrap_or_else(|| "0.0.0.0:0".parse().unwrap()))
             })
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria address: {e}")))?;
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("hysteria address: {e}"),
+                )
+            })?;
 
         // `sendThrough`：固定源地址就绑它，否则按目标族绑通配地址。
         let bind = match self.cfg.via {
@@ -510,10 +557,13 @@ impl HysteriaOutbound {
             is_domain: self.cfg.address.parse::<std::net::IpAddr>().is_err(),
         };
         let raw: Arc<dyn quinn::AsyncUdpSocket> =
-            crate::finalmask_udp::wrap_layers(raw, &self.cfg.udp_layers, true, dest).await
+            crate::finalmask_udp::wrap_layers(raw, &self.cfg.udp_layers, true, dest)
+                .await
                 .map_err(|e| io::Error::other(e.to_string()))?;
         let raw = match self.cfg.filter.clone() {
-            Some(f) => crate::udp_filter::FilteredSocket::new(raw, f) as Arc<dyn quinn::AsyncUdpSocket>,
+            Some(f) => {
+                crate::udp_filter::FilteredSocket::new(raw, f) as Arc<dyn quinn::AsyncUdpSocket>
+            }
             None => raw,
         };
         // 官方默认开 `ChromeParrot`（`disableChromeParrot` 未置位时）：客户端源 CID 全部零长度。
@@ -526,8 +576,12 @@ impl HysteriaOutbound {
             Arc::new(quinn::TokioRuntime),
         )?;
         let tls = client_tls(&self.cfg.server_name, &self.cfg.policy, &self.cfg.alpn)?;
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria quic tls: {e}")))?;
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("hysteria quic tls: {e}"),
+            )
+        })?;
         let mut transport = quinn::TransportConfig::default();
         // 官方客户端是 quic-go 缺省 100；`quicParams.maxIncomingStreams` 给了 ≥8 时以配置为准。
         let max_in = crate::quic_params::max_incoming_streams(self.cfg.quic.as_ref(), 100);
@@ -540,7 +594,13 @@ impl HysteriaOutbound {
         crate::quic_params::apply(self.cfg.quic.as_ref(), &mut transport);
         // 官方给 `quic.Transport{DisableGSO}`（发送端批量发送）；quinn 的等价开关在
         // `TransportConfig::enable_segmentation_offload` 上，语义一致（关掉后每包一次 write）。
-        if self.cfg.quic.as_ref().and_then(|q| q.disable_gso).unwrap_or(false) {
+        if self
+            .cfg
+            .quic
+            .as_ref()
+            .and_then(|q| q.disable_gso)
+            .unwrap_or(false)
+        {
             transport.enable_segmentation_offload(false);
         }
         // 握手期的初始 CC 用本地 `brutalUp/Down`（官方握手期也是默认 CC）；
@@ -566,11 +626,13 @@ impl HysteriaOutbound {
                 if let Some(pos) = text.find("tls: failed to verify certificate:") {
                     // 官方：`failed to find an available destination > INTERNAL_ERROR (local): <TLS 文案>`。
                     let inner = &text[pos..];
-                    return io::Error::other(format!("failed to find an available destination > INTERNAL_ERROR (local): {inner}"),
-                    );
+                    return io::Error::other(format!(
+                        "failed to find an available destination > INTERNAL_ERROR (local): {inner}"
+                    ));
                 }
                 if text.contains("peer cert is unrecognized (against pinnedPeerCertSha256)") {
-                    io::Error::other("failed to find an available destination > INTERNAL_ERROR (local): \
+                    io::Error::other(
+                        "failed to find an available destination > INTERNAL_ERROR (local): \
 transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)",
                     )
                 } else {
@@ -579,8 +641,12 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
             })?;
         // 官方 `transport/internet/hysteria/dialer.go:201`：`errors.LogDebug(ctx, "ECHAccepted ", conn.ConnectionState().TLS.ECHAccepted)`。
         // rxray 的客户端 TLS 不带 ECH，取值恒为 false（逐字对齐官方文案与空格）。
-        crate::log_line(crate::LogLevel::Debug, "transport/internet/hysteria: ECHAccepted false");
-        self.dialed.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::log_line(
+            crate::LogLevel::Debug,
+            "transport/internet/hysteria: ECHAccepted false",
+        );
+        self.dialed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
 
         // ---- HTTP/3 鉴权
         let routes: UdpRoutes = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
@@ -627,10 +693,18 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
                 .method(http::Method::POST)
                 .uri(format!("https://{URL_HOST}{URL_PATH}"))
                 .header(HEADER_AUTH, &self.cfg.auth)
-                .header(HEADER_CC_RX, self.cfg.cc.down_bytes_per_second().to_string())
+                .header(
+                    HEADER_CC_RX,
+                    self.cfg.cc.down_bytes_per_second().to_string(),
+                )
                 .header(HEADER_PADDING, &padding)
                 .body(())
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria request: {e}")))?;
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("hysteria request: {e}"),
+                    )
+                })?;
             let mut stream = send_request
                 .send_request(req)
                 .await
@@ -713,7 +787,11 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
         Ok(Conn {
             _endpoint: endpoint,
             conn,
-            _h3: h3_keep.map(|send_request| Box::new(H3KeepAlive { _send: send_request })),
+            _h3: h3_keep.map(|send_request| {
+                Box::new(H3KeepAlive {
+                    _send: send_request,
+                })
+            }),
             udp_enabled,
             routes,
             next_udp: Arc::new(std::sync::atomic::AtomicU32::new(1)),
@@ -725,9 +803,9 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
         self.ensure().await?;
         let conn = {
             let slot = self.inner.lock().await;
-            slot.as_ref().map(|c| c.conn.clone()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "hysteria 连接未建立")
-            })?
+            slot.as_ref()
+                .map(|c| c.conn.clone())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "hysteria 连接未建立"))?
         };
         let (mut send, mut recv) = conn
             .open_bi()
@@ -738,17 +816,23 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
         let mut head = Vec::new();
         varint_put(&mut head, FRAME_TCP_REQUEST);
         head.extend_from_slice(&encode_tcp_request(&addr, &padding));
-        send.write_all(&head)
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("hysteria write: {e}")))?;
+        send.write_all(&head).await.map_err(|e| {
+            io::Error::new(io::ErrorKind::BrokenPipe, format!("hysteria write: {e}"))
+        })?;
         send.flush().await.ok();
 
         let (ok, msg) = read_tcp_response(&mut recv).await?;
         if !ok {
-            return Err(io::Error::other(format!("hysteria 服务端拒绝 {addr}: {msg}"),
-            ));
+            return Err(io::Error::other(format!(
+                "hysteria 服务端拒绝 {addr}: {msg}"
+            )));
         }
-        Ok(HystStream { send, recv, pending_first: false, _keep: None })
+        Ok(HystStream {
+            send,
+            recv,
+            pending_first: false,
+            _keep: None,
+        })
     }
 
     /// transport 层裸流：官方 `client.tcp()` 只 `OpenStream()`，首块写入时由 `interConn.Write`
@@ -757,15 +841,20 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
         self.ensure().await?;
         let conn = {
             let slot = self.inner.lock().await;
-            slot.as_ref().map(|c| c.conn.clone()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "hysteria 连接未建立")
-            })?
+            slot.as_ref()
+                .map(|c| c.conn.clone())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "hysteria 连接未建立"))?
         };
         let (send, recv) = conn
             .open_bi()
             .await
             .map_err(|e| io::Error::other(format!("hysteria open stream: {e}")))?;
-        Ok(HystStream { send, recv, pending_first: true, _keep: Some(Arc::clone(self)) })
+        Ok(HystStream {
+            send,
+            recv,
+            pending_first: true,
+            _keep: Some(Arc::clone(self)),
+        })
     }
 
     /// 开一个 UDP 会话：每个会话一个 32 位 id，数据以 QUIC datagram 收发。
@@ -773,16 +862,18 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
         self.ensure().await?;
         let (conn, id, rx) = {
             let slot = self.inner.lock().await;
-            let c = slot
-                .as_ref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "hysteria 连接未建立"))?;
+            let c = slot.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "hysteria 连接未建立")
+            })?;
             if !c.udp_enabled {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "hysteria 服务端未开启 UDP（Hysteria-UDP: false）",
                 ));
             }
-            let id = c.next_udp.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let id = c
+                .next_udp
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
             c.routes.lock().await.insert(id, tx);
             (c.conn.clone(), id, rx)
@@ -832,7 +923,14 @@ pub struct Defragger {
 
 impl Defragger {
     /// 喂入一条消息；返回 `Some` 表示这一包已经完整（不分片消息原样返回）。
-    pub fn feed(&mut self, pkt_id: u16, frag_id: u8, frag_count: u8, addr: String, data: Vec<u8>) -> Option<(String, Vec<u8>)> {
+    pub fn feed(
+        &mut self,
+        pkt_id: u16,
+        frag_id: u8,
+        frag_count: u8,
+        addr: String,
+        data: Vec<u8>,
+    ) -> Option<(String, Vec<u8>)> {
         if frag_count <= 1 {
             return Some((addr, data));
         }
@@ -905,11 +1003,17 @@ impl HystUdp {
         }
         let max_payload = MAX_DATAGRAM_FRAME_SIZE.saturating_sub(self.header_size());
         if max_payload == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "hysteria UDP 头超过帧上限"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hysteria UDP 头超过帧上限",
+            ));
         }
         let frag_count = data.len().div_ceil(max_payload);
         if frag_count > u8::MAX as usize {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "hysteria UDP 分片过多"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hysteria UDP 分片过多",
+            ));
         }
         let packet_id = {
             use rand::Rng;
@@ -932,11 +1036,13 @@ impl HystUdp {
                     ))
                 }
             };
-            let Some((packet_id, frag_id, frag_count, addr, data)) = decode_udp_message(&raw) else {
+            let Some((packet_id, frag_id, frag_count, addr, data)) = decode_udp_message(&raw)
+            else {
                 continue;
             };
             // 官方 `UDPReader`：先 `ParseUDPMessage`，再 `Defragger.Feed`；不完整的包丢弃。
-            let Some((addr, data)) = self.df.feed(packet_id, frag_id, frag_count, addr, data) else {
+            let Some((addr, data)) = self.df.feed(packet_id, frag_id, frag_count, addr, data)
+            else {
                 continue;
             };
             if addr != self.addr {
@@ -1003,7 +1109,8 @@ impl AsyncWrite for HystStream {
         if self.pending_first {
             let mut prefix = Vec::with_capacity(2);
             varint_put(&mut prefix, FRAME_TCP_REQUEST);
-            match tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.send), cx, &prefix) {
+            match tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.send), cx, &prefix)
+            {
                 std::task::Poll::Ready(Ok(_)) => {
                     self.pending_first = false;
                 }
@@ -1039,7 +1146,9 @@ mod defrag_tests {
     #[test]
     fn unfragmented_passes_through() {
         let mut d = Defragger::default();
-        let (addr, data) = d.feed(0, 0, 1, "1.2.3.4:53".into(), b"one".to_vec()).unwrap();
+        let (addr, data) = d
+            .feed(0, 0, 1, "1.2.3.4:53".into(), b"one".to_vec())
+            .unwrap();
         assert_eq!(addr, "1.2.3.4:53");
         assert_eq!(data, b"one".to_vec());
     }
@@ -1086,7 +1195,17 @@ mod tests {
 
     #[test]
     fn varint_roundtrip_all_sizes() {
-        for v in [0u64, 1, 63, 64, 16383, 16384, 1073741823, 1073741824, 1 << 40] {
+        for v in [
+            0u64,
+            1,
+            63,
+            64,
+            16383,
+            16384,
+            1073741823,
+            1073741824,
+            1 << 40,
+        ] {
             let mut buf = Vec::new();
             let n = varint_put(&mut buf, v);
             assert_eq!(n, varint_len(v));
@@ -1167,17 +1286,44 @@ mod tests {
     #[test]
     fn hysteria_settings_validation_matches_official() {
         use crate::config::HysteriaStreamSettings;
-        let hy = HysteriaStreamSettings { version: Some(1), ..Default::default() };
+        let hy = HysteriaStreamSettings {
+            version: Some(1),
+            ..Default::default()
+        };
         assert_eq!(hy.validate().unwrap_err(), "version != 2");
-        let hy = HysteriaStreamSettings { version: None, ..Default::default() };
+        let hy = HysteriaStreamSettings {
+            version: None,
+            ..Default::default()
+        };
         assert_eq!(hy.validate().unwrap_err(), "version != 2");
-        let hy = HysteriaStreamSettings { version: Some(2), udp_idle_timeout: Some(1), ..Default::default() };
-        assert_eq!(hy.validate().unwrap_err(), "UdpIdleTimeout must be between 2 and 600");
-        let hy = HysteriaStreamSettings { version: Some(2), udp_idle_timeout: Some(601), ..Default::default() };
-        assert_eq!(hy.validate().unwrap_err(), "UdpIdleTimeout must be between 2 and 600");
+        let hy = HysteriaStreamSettings {
+            version: Some(2),
+            udp_idle_timeout: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            hy.validate().unwrap_err(),
+            "UdpIdleTimeout must be between 2 and 600"
+        );
+        let hy = HysteriaStreamSettings {
+            version: Some(2),
+            udp_idle_timeout: Some(601),
+            ..Default::default()
+        };
+        assert_eq!(
+            hy.validate().unwrap_err(),
+            "UdpIdleTimeout must be between 2 and 600"
+        );
         for t in [0i64, 2, 600] {
-            let hy = HysteriaStreamSettings { version: Some(2), udp_idle_timeout: Some(t), ..Default::default() };
-            assert!(hy.validate().is_ok(), "udpIdleTimeout {t} should be accepted");
+            let hy = HysteriaStreamSettings {
+                version: Some(2),
+                udp_idle_timeout: Some(t),
+                ..Default::default()
+            };
+            assert!(
+                hy.validate().is_ok(),
+                "udpIdleTimeout {t} should be accepted"
+            );
         }
     }
 

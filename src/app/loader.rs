@@ -39,13 +39,20 @@ pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
     let fmt = crate::configfmt::config_format(p);
     if fmt == "json" {
         let raw = crate::pbjson::read_input(p).map_err(|e| {
-            let inner = e.strip_prefix("failed to load config: ").unwrap_or(&e).to_string();
+            let inner = e
+                .strip_prefix("failed to load config: ")
+                .unwrap_or(&e)
+                .to_string();
             format!("infra/conf/serial: failed to read config: &{{Name:{p} Format:json}} > {inner}")
         })?;
         // 空文件/空 stdin → `failed to read config file > EOF`；纯注释 → `{}`（批次 314）；
         // `xray.json.strict=true` 时不剥注释、空输入报 `failed to parse remote JSON config`（批次 316）
-        let text = crate::configfmt::decode_json_text(&String::from_utf8_lossy(&raw))
-            .map_err(|e| format!("infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {e}"))?;
+        let text =
+            crate::configfmt::decode_json_text(&String::from_utf8_lossy(&raw)).map_err(|e| {
+                format!(
+                    "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {e}"
+                )
+            })?;
         return Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p));
     }
     match crate::configfmt::read_config_json(p) {
@@ -95,7 +102,9 @@ pub(crate) fn wrap_validate_err(e: String, label: &str) -> String {
 
 /// 是否走 protobuf 通路：`-format protobuf`，或任一配置文件后缀解析成 protobuf（批次 361）。
 pub(crate) fn pb_requested(paths: &[String]) -> bool {
-    paths.iter().any(|p| effective_config_format(p) == "protobuf")
+    paths
+        .iter()
+        .any(|p| effective_config_format(p) == "protobuf")
 }
 
 /// 官方 `getConfigFormat`：`-format` 非 auto 时优先，否则看扩展名（批次 361）。
@@ -111,18 +120,26 @@ pub(crate) fn effective_config_format(p: &str) -> String {
 /// 「创建期类型 id 查不到」三类，链路各不相同。
 pub(crate) fn pb_test(paths: &[String]) -> Result<(), String> {
     let label = paths.join(" ");
-    let load_err = |inner: String| format!("main: failed to load config files: [{label}] > {inner}");
+    let load_err =
+        |inner: String| format!("main: failed to load config files: [{label}] > {inner}");
     if paths.len() > 1 {
         return Err(load_err(crate::pbconfig::only_one_error()));
     }
     let p = &paths[0];
     // `stdin:` 是官方的特殊路径：`-c` 缺省、或 confdir 收不到文件时都会落到这里，
     // 直接读标准输入（`pbjson::read_input` 已处理该前缀）。
-    let bytes = crate::pbjson::read_input(p)
-        .map_err(|e| load_err(e.strip_prefix("failed to load config: ").unwrap_or(&e).to_string()))?;
+    let bytes = crate::pbjson::read_input(p).map_err(|e| {
+        load_err(
+            e.strip_prefix("failed to load config: ")
+                .unwrap_or(&e)
+                .to_string(),
+        )
+    })?;
     match crate::pbconfig::check(&bytes) {
         Ok(()) => Ok(()),
-        Err(crate::pbconfig::PbError::Decode) => Err(load_err(crate::pbconfig::WIRE_ERROR.to_string())),
+        Err(crate::pbconfig::PbError::Decode) => {
+            Err(load_err(crate::pbconfig::WIRE_ERROR.to_string()))
+        }
         Err(crate::pbconfig::PbError::Create(inner)) => {
             Err(format!("main: failed to create server > {inner}"))
         }

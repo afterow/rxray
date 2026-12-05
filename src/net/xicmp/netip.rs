@@ -36,12 +36,7 @@ pub fn go_quote(s: &str) -> String {
 
 fn fail(inp: &str, msg: &str, at: Option<&str>) -> String {
     match at {
-        Some(a) => format!(
-            "ParseAddr({}): {} (at {})",
-            go_quote(inp),
-            msg,
-            go_quote(a)
-        ),
+        Some(a) => format!("ParseAddr({}): {} (at {})", go_quote(inp), msg, go_quote(a)),
         None => format!("ParseAddr({}): {}", go_quote(inp), msg),
     }
 }
@@ -67,7 +62,12 @@ fn parse_ipv4(inp: &str) -> Result<[u8; 4], String> {
     Ok(fields)
 }
 
-fn parse_ipv4_fields(inp: &str, off: usize, end: usize, fields: &mut [u8; 4]) -> Result<(), String> {
+fn parse_ipv4_fields(
+    inp: &str,
+    off: usize,
+    end: usize,
+    fields: &mut [u8; 4],
+) -> Result<(), String> {
     let s = &inp[off..end];
     let bytes = s.as_bytes();
     let mut val: u32 = 0;
@@ -204,7 +204,11 @@ fn parse_ipv6(inp: &str) -> Result<[u8; 16], String> {
         if s.as_bytes()[0] != b':' {
             return Err(fail(inp, "unexpected character, want colon", Some(s)));
         } else if s.len() == 1 {
-            return Err(fail(inp, "colon must be followed by more characters", Some(s)));
+            return Err(fail(
+                inp,
+                "colon must be followed by more characters",
+                Some(s),
+            ));
         }
         s = &s[1..];
         if s.as_bytes()[0] == b':' {
@@ -249,7 +253,10 @@ mod tests {
     /// 这些期望值全部来自官方二进制 `xray run -test`（Xray 26.11.9）的真值。
     #[test]
     fn matches_official_error_texts() {
-        assert_eq!(parse_addr("1.2.3").unwrap_err(), "ParseAddr(\"1.2.3\"): IPv4 address too short");
+        assert_eq!(
+            parse_addr("1.2.3").unwrap_err(),
+            "ParseAddr(\"1.2.3\"): IPv4 address too short"
+        );
         assert_eq!(
             parse_addr("").unwrap_err(),
             "ParseAddr(\"\"): unable to parse IP"

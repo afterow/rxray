@@ -17,10 +17,22 @@ static OUT_DOWN: AtomicBool = AtomicBool::new(true);
 pub fn configure(cfg: &crate::config::Config) {
     let sys = cfg.policy.as_ref().and_then(|p| p.system.as_ref());
     let flag = |v: Option<bool>| v.unwrap_or(true);
-    IN_UP.store(flag(sys.and_then(|s| s.stats_inbound_uplink)), Ordering::Relaxed);
-    IN_DOWN.store(flag(sys.and_then(|s| s.stats_inbound_downlink)), Ordering::Relaxed);
-    OUT_UP.store(flag(sys.and_then(|s| s.stats_outbound_uplink)), Ordering::Relaxed);
-    OUT_DOWN.store(flag(sys.and_then(|s| s.stats_outbound_downlink)), Ordering::Relaxed);
+    IN_UP.store(
+        flag(sys.and_then(|s| s.stats_inbound_uplink)),
+        Ordering::Relaxed,
+    );
+    IN_DOWN.store(
+        flag(sys.and_then(|s| s.stats_inbound_downlink)),
+        Ordering::Relaxed,
+    );
+    OUT_UP.store(
+        flag(sys.and_then(|s| s.stats_outbound_uplink)),
+        Ordering::Relaxed,
+    );
+    OUT_DOWN.store(
+        flag(sys.and_then(|s| s.stats_outbound_downlink)),
+        Ordering::Relaxed,
+    );
     configure_levels(cfg);
 }
 
@@ -38,8 +50,14 @@ fn map() -> &'static Mutex<HashMap<String, Counter>> {
 
 fn record(scope: &str, tag: &str, up: u64, down: u64) {
     let (allow_up, allow_down) = match scope {
-        "inbound" => (IN_UP.load(Ordering::Relaxed), IN_DOWN.load(Ordering::Relaxed)),
-        "outbound" => (OUT_UP.load(Ordering::Relaxed), OUT_DOWN.load(Ordering::Relaxed)),
+        "inbound" => (
+            IN_UP.load(Ordering::Relaxed),
+            IN_DOWN.load(Ordering::Relaxed),
+        ),
+        "outbound" => (
+            OUT_UP.load(Ordering::Relaxed),
+            OUT_DOWN.load(Ordering::Relaxed),
+        ),
         _ => (true, true),
     };
     if (up == 0 || !allow_up) && (down == 0 || !allow_down) {
@@ -58,7 +76,10 @@ fn record(scope: &str, tag: &str, up: u64, down: u64) {
 
 /// 启动期官方 `app/stats: create new counter inbound>>><tag>>>traffic>>><dir>`（Debug）。
 pub fn announce_inbound(tag: &str) {
-    for (dir, on) in [("uplink", IN_UP.load(Ordering::Relaxed)), ("downlink", IN_DOWN.load(Ordering::Relaxed))] {
+    for (dir, on) in [
+        ("uplink", IN_UP.load(Ordering::Relaxed)),
+        ("downlink", IN_DOWN.load(Ordering::Relaxed)),
+    ] {
         if on {
             crate::log_line(
                 crate::LogLevel::Debug,
@@ -70,7 +91,10 @@ pub fn announce_inbound(tag: &str) {
 
 /// 启动期官方 `app/stats: create new counter outbound>>><tag>>>traffic>>><dir>`（Debug）。
 pub fn announce_outbound(tag: &str) {
-    for (dir, on) in [("uplink", OUT_UP.load(Ordering::Relaxed)), ("downlink", OUT_DOWN.load(Ordering::Relaxed))] {
+    for (dir, on) in [
+        ("uplink", OUT_UP.load(Ordering::Relaxed)),
+        ("downlink", OUT_DOWN.load(Ordering::Relaxed)),
+    ] {
         if on {
             crate::log_line(
                 crate::LogLevel::Debug,
@@ -115,7 +139,9 @@ pub fn visit() -> Vec<(String, String, u64, u64)> {
     let m = map().lock().unwrap();
     let mut out = Vec::new();
     for (key, c) in m.iter() {
-        let Some((scope, tag)) = key.split_once(">>>") else { continue };
+        let Some((scope, tag)) = key.split_once(">>>") else {
+            continue;
+        };
         out.push((
             scope.to_string(),
             tag.to_string(),
@@ -134,7 +160,11 @@ pub fn get(name: &str, reset: bool) -> Option<u64> {
     let mut m = map().lock().unwrap();
     for (key, c) in m.iter_mut() {
         if name.contains("uplink") && name.starts_with(key.as_str()) {
-            return Some(if reset { c.uplink.swap(0, Ordering::Relaxed) } else { c.uplink.load(Ordering::Relaxed) });
+            return Some(if reset {
+                c.uplink.swap(0, Ordering::Relaxed)
+            } else {
+                c.uplink.load(Ordering::Relaxed)
+            });
         }
         if name.contains("downlink") && name.starts_with(key.as_str()) {
             return Some(if reset {
@@ -146,8 +176,6 @@ pub fn get(name: &str, reset: bool) -> Option<u64> {
     }
     Some(0)
 }
-
-
 
 // ---------------------------------------------------------------------------
 // 内层字节计量（user 流量）
@@ -200,7 +228,11 @@ fn bump_key(key: &str, up: u64, down: u64) {
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let before = buf.filled().len();
         let r = Pin::new(&mut this.inner).poll_read(cx, buf);
@@ -216,7 +248,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         let r = Pin::new(&mut this.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = &r {
@@ -271,9 +307,13 @@ fn levels() -> &'static Mutex<HashMap<u32, UserFlags>> {
 fn configure_levels(cfg: &crate::config::Config) {
     let mut m = levels().lock().unwrap();
     m.clear();
-    let Some(policy) = cfg.policy.as_ref() else { return };
+    let Some(policy) = cfg.policy.as_ref() else {
+        return;
+    };
     for (k, v) in policy.levels.iter() {
-        let Ok(level) = k.parse::<u32>() else { continue };
+        let Ok(level) = k.parse::<u32>() else {
+            continue;
+        };
         m.insert(
             level,
             UserFlags {
@@ -286,7 +326,12 @@ fn configure_levels(cfg: &crate::config::Config) {
 }
 
 fn flags_of(level: u32) -> UserFlags {
-    levels().lock().unwrap().get(&level).copied().unwrap_or_default()
+    levels()
+        .lock()
+        .unwrap()
+        .get(&level)
+        .copied()
+        .unwrap_or_default()
 }
 
 /// 用户数据面计数；`level` 取自入站用户的 `level`（缺省 0）。
@@ -342,11 +387,19 @@ impl OnlineGuard {
                 .or_default()
                 .insert(ip.to_string(), now_secs());
         }
-        Self { email: email.to_string(), ip: ip.to_string(), active: true }
+        Self {
+            email: email.to_string(),
+            ip: ip.to_string(),
+            active: true,
+        }
     }
 
     pub fn disabled() -> Self {
-        Self { email: String::new(), ip: String::new(), active: false }
+        Self {
+            email: String::new(),
+            ip: String::new(),
+            active: false,
+        }
     }
 }
 
@@ -372,7 +425,11 @@ pub fn tracks_online(level: u32) -> bool {
 
 /// `GetStatsOnline` 的 value：在线 IP 数；没有这张表时返回 `None`（官方 NotFound）。
 pub fn online_count(email: &str) -> Option<usize> {
-    online_table().lock().unwrap().get(email).map(|ips| ips.len())
+    online_table()
+        .lock()
+        .unwrap()
+        .get(email)
+        .map(|ips| ips.len())
 }
 
 /// `GetStatsOnlineIpList`：`ip -> lastSeen`（Unix 秒）。
@@ -387,7 +444,11 @@ pub fn online_ips(email: &str) -> Option<Vec<(String, i64)>> {
 /// `GetAllOnlineUsers`：当前有在线 IP 的邮箱列表（按字典序）。
 pub fn all_online_users() -> Vec<String> {
     let m = online_table().lock().unwrap();
-    let mut v: Vec<String> = m.iter().filter(|(_, ips)| !ips.is_empty()).map(|(e, _)| e.clone()).collect();
+    let mut v: Vec<String> = m
+        .iter()
+        .filter(|(_, ips)| !ips.is_empty())
+        .map(|(e, _)| e.clone())
+        .collect();
     v.sort();
     v
 }
@@ -408,7 +469,12 @@ pub fn users_stats(include_traffic: bool) -> Vec<UserStat> {
             .map(|(email, ips)| {
                 let mut v: Vec<(String, i64)> = ips.iter().map(|(k, v)| (k.clone(), *v)).collect();
                 v.sort();
-                UserStat { email: email.clone(), ips: v, uplink: 0, downlink: 0 }
+                UserStat {
+                    email: email.clone(),
+                    ips: v,
+                    uplink: 0,
+                    downlink: 0,
+                }
             })
             .collect()
     };
@@ -440,8 +506,14 @@ mod tests {
         configure(&cfg);
         add_user("level0-user", 0, 7, 9);
         let got = query("user>>>level0-user", false);
-        assert!(got.iter().any(|(n, v)| n.ends_with("uplink") && *v == 7), "{got:?}");
-        assert!(got.iter().any(|(n, v)| n.ends_with("downlink") && *v == 9), "{got:?}");
+        assert!(
+            got.iter().any(|(n, v)| n.ends_with("uplink") && *v == 7),
+            "{got:?}"
+        );
+        assert!(
+            got.iter().any(|(n, v)| n.ends_with("downlink") && *v == 9),
+            "{got:?}"
+        );
         // 未配置的 level：写入被丢弃。
         add_user("level1-user", 1, 7, 9);
         assert!(query("user>>>level1-user", false).is_empty());

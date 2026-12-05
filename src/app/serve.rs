@@ -16,7 +16,10 @@ pub(crate) fn log_outbound_tcp_dial(sid: u32, server: &str, ss: &StreamSettings)
     if !net_is_plain_tcp(ss.network.as_deref().unwrap_or(""), ss) {
         return;
     }
-    crate::session::log_info(sid, &format!("transport/internet/tcp: dialing TCP to tcp:{server}"));
+    crate::session::log_info(
+        sid,
+        &format!("transport/internet/tcp: dialing TCP to tcp:{server}"),
+    );
     crate::log_line(
         crate::LogLevel::Debug,
         &format!("[{sid}] transport/internet: dialing to tcp:{server}"),
@@ -26,7 +29,10 @@ pub(crate) fn log_outbound_tcp_dial(sid: u32, server: &str, ss: &StreamSettings)
 /// 官方各 proxy 出站请求头写完后的 `tunneling request to <network>:<dest> via <server>`
 /// （vless/vmess/trojan/ss 的动词都是单 l 的 `tunneling`）。
 pub(crate) fn log_tunneling_request(sid: u32, pkg: &str, dest: &str, server: &str) {
-    crate::session::log_info(sid, &format!("{pkg}: tunneling request to {dest} via {server}"));
+    crate::session::log_info(
+        sid,
+        &format!("{pkg}: tunneling request to {dest} via {server}"),
+    );
 }
 
 pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -85,14 +91,27 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             mux_id,
             &format!(
                 "common/mux: dispatching request to tcp:{}:{}",
-                if req.host.contains(':') { format!("[{}]", req.host) } else { req.host.clone() },
+                if req.host.contains(':') {
+                    format!("[{}]", req.host)
+                } else {
+                    req.host.clone()
+                },
                 req.port
             ),
         );
         let acquired = match vmess_security {
             Some(security) => {
-            mux_acquire_vmess(server, uuid, &ss, security, vmess_experiments.clone(), mux_concurrency, via).await
-        },
+                mux_acquire_vmess(
+                    server,
+                    uuid,
+                    &ss,
+                    security,
+                    vmess_experiments.clone(),
+                    mux_concurrency,
+                    via,
+                )
+                .await
+            }
             None => mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency, via).await,
         };
         let worker = match acquired {
@@ -124,9 +143,13 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             Reply::Socks { .. } => socks::reply_ok(client).await?,
             Reply::Http200 => {
                 use tokio::io::AsyncWriteExt as _;
-                client.write_all(b"HTTP/1.1 200 Connection established
+                client
+                    .write_all(
+                        b"HTTP/1.1 200 Connection established
 
-").await?;
+",
+                    )
+                    .await?;
             }
             Reply::Silent => {}
         }
@@ -235,39 +258,42 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         );
         let key = crate::vmess::cmd_key(uuid);
         let option = crate::vmess::body_option(security, vmess_experiments.as_deref());
-        let keys =
-            crate::vmess::client_handshake(
-                &mut tcp,
-                &key,
-                &req.host,
-                req.port,
-                security,
-                option,
-                crate::vmess::CMD_TCP,
-            )
-            .await?;
+        let keys = crate::vmess::client_handshake(
+            &mut tcp,
+            &key,
+            &req.host,
+            req.port,
+            security,
+            option,
+            crate::vmess::CMD_TCP,
+        )
+        .await?;
 
         match reply {
             Reply::Socks { .. } => socks::reply_ok(client).await?,
             Reply::Http200 => {
                 use tokio::io::AsyncWriteExt as _;
-                client.write_all(b"HTTP/1.1 200 Connection established
+                client
+                    .write_all(
+                        b"HTTP/1.1 200 Connection established
 
-").await?;
+",
+                    )
+                    .await?;
             }
             Reply::Silent => {}
         }
 
-        let mut up_writer = crate::vmess::BodyWriter::new(security, &keys.body_key, &keys.body_iv, option)?;
-        let mut down_reader =
-            crate::vmess::BodyReader::new_with_len(
-                security,
-                &keys.response_body_key,
-                &keys.response_body_iv,
-                &keys.body_key,
-                &keys.body_iv,
-                option,
-            )?;
+        let mut up_writer =
+            crate::vmess::BodyWriter::new(security, &keys.body_key, &keys.body_iv, option)?;
+        let mut down_reader = crate::vmess::BodyReader::new_with_len(
+            security,
+            &keys.response_body_key,
+            &keys.response_body_iv,
+            &keys.body_key,
+            &keys.body_iv,
+            option,
+        )?;
         let (mut cr, mut cw) = tokio::io::split(&mut *client);
         let (mut sr, mut sw) = tokio::io::split(tcp);
         let up = async move {
@@ -336,7 +362,10 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         })
         .await
         .map_err(|e| {
-            io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+            io::Error::new(
+                e.kind(),
+                format!("failed to find an available destination > {e}"),
+            )
         })?;
         tcp.set_nodelay(true).ok();
         let mut stream: SsStream<TcpStream> = match method {
@@ -374,7 +403,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 tokio::io::split(&mut stream)
             };
             let up = tokio::io::copy(&mut cr, &mut sw2);
-            let down = async { 
+            let down = async {
                 let mut buf = vec![0u8; 16 * 1024];
                 let mut total = 0u64;
                 use tokio::io::AsyncReadExt as _;
@@ -418,7 +447,10 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         })
         .await
         .map_err(|e| {
-            io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+            io::Error::new(
+                e.kind(),
+                format!("failed to find an available destination > {e}"),
+            )
         })?
     } else {
         let dest = server.to_string();
@@ -438,7 +470,10 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         })
         .await
         .map_err(|e| {
-            io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+            io::Error::new(
+                e.kind(),
+                format!("failed to find an available destination > {e}"),
+            )
         })?
     };
     if let Some(spec) = enc.as_ref() {

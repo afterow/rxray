@@ -40,7 +40,9 @@ pub fn head_from_request(req: Option<&serde_json::Value>) -> Vec<u8> {
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty())
         .unwrap_or("/");
-    let headers = req.and_then(|r| r.get("headers")).and_then(|v| v.as_object());
+    let headers = req
+        .and_then(|r| r.get("headers"))
+        .and_then(|v| v.as_object());
     let mut s = String::new();
     s.push_str(&format!("{method} {path} HTTP/{version}\r\n"));
     match headers.filter(|h| !h.is_empty()) {
@@ -49,13 +51,21 @@ pub fn head_from_request(req: Option<&serde_json::Value>) -> Vec<u8> {
             let mut keys: Vec<&String> = h.keys().collect();
             keys.sort();
             for k in keys {
-                if let Some(first) = h[k].as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) {
+                if let Some(first) = h[k]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                {
                     s.push_str(&format!("{k}: {first}\r\n"));
                 }
             }
         }
         None => {
-            let host = if rand_bool() { "www.baidu.com" } else { "www.bing.com" };
+            let host = if rand_bool() {
+                "www.baidu.com"
+            } else {
+                "www.bing.com"
+            };
             let mode = match rand_u8() % 3 {
                 0 => "cors",
                 1 => "same-origin",
@@ -121,7 +131,11 @@ impl<S: AsyncRead + Unpin> HttpObfsStream<S> {
         Self {
             inner,
             client,
-            pending_head: if client { Some(head_from_request(req)) } else { None },
+            pending_head: if client {
+                Some(head_from_request(req))
+            } else {
+                None
+            },
             // 服务端必须显式 `strip_head()`；客户端从不剥。
             stripped: false,
             carry: Vec::new(),
@@ -181,7 +195,6 @@ impl<S: AsyncRead + Unpin> HttpObfsStream<S> {
         }
     }
 }
-
 
 /// 官方 obfs 失败响应的固定头（`Date` 为当前 UTC，RFC1123 格式）。
 pub fn bad_request_response() -> Vec<u8> {
@@ -284,11 +297,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> HttpObfsStream<S> {
         self.inner.write_all(data).await?;
         self.inner.flush().await
     }
-
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for HttpObfsStream<S> {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let me = self.get_mut();
         if !me.carry.is_empty() {
             let take = me.carry.len().min(buf.remaining());
@@ -301,7 +317,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for HttpObfsStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for HttpObfsStream<S> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
         if let Some(head) = me.pending_head.as_mut() {
             while !head.is_empty() {
@@ -414,9 +434,15 @@ mod tests {
     fn http_date_format() {
         // 2026-11-29 07:03:34 UTC 是周日。
         assert_eq!(civil_from_days(20_786), (2026, 11, 29));
-        assert_eq!(http_date_from_secs(1_795_935_814), "Sun, 29 Nov 2026 07:03:34 GMT");
+        assert_eq!(
+            http_date_from_secs(1_795_935_814),
+            "Sun, 29 Nov 2026 07:03:34 GMT"
+        );
         // 闰年边界：2024-02-29 00:00:00 UTC
-        assert_eq!(http_date_from_secs(1_709_164_800), "Thu, 29 Feb 2024 00:00:00 GMT");
+        assert_eq!(
+            http_date_from_secs(1_709_164_800),
+            "Thu, 29 Feb 2024 00:00:00 GMT"
+        );
     }
 
     #[test]

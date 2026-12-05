@@ -34,7 +34,9 @@ pub struct RealmCfg {
 /// 官方 `Realm.Build`。`settings` 是配置期链校验传进来的整个 mask 对象
 /// （`{"type":"realm","settings":{…}}`），先剥内层。
 pub fn from_settings(settings: Option<&Value>) -> Result<RealmCfg, String> {
-    let mut v = settings.cloned().unwrap_or(Value::Object(Default::default()));
+    let mut v = settings
+        .cloned()
+        .unwrap_or(Value::Object(Default::default()));
     if let Some(inner) = v.get("settings") {
         if inner.is_object() {
             v = inner.clone();
@@ -45,7 +47,8 @@ pub fn from_settings(settings: Option<&Value>) -> Result<RealmCfg, String> {
     })?;
 
     let url = opt_string(obj, "url", "Realm.url")?.unwrap_or_default();
-    let stun_servers = opt_string_list(obj, "stunServers", "Realm.stunServers")?.unwrap_or_default();
+    let stun_servers =
+        opt_string_list(obj, "stunServers", "Realm.stunServers")?.unwrap_or_default();
     let tls_config = obj.get("tlsConfig").filter(|x| !x.is_null()).cloned();
     let ip_mode = opt_string(obj, "ipMode", "Realm.ipMode")?.unwrap_or_default();
     let port_mapping = parse_port_mapping(obj.get("portMapping"))?;
@@ -68,7 +71,11 @@ pub fn from_settings(settings: Option<&Value>) -> Result<RealmCfg, String> {
     }
 
     let port = if u.port.is_empty() {
-        if scheme == "http" { "80".to_string() } else { "443".to_string() }
+        if scheme == "http" {
+            "80".to_string()
+        } else {
+            "443".to_string()
+        }
     } else {
         u.port.clone()
     };
@@ -350,7 +357,9 @@ fn validate_tls_config(tc: &Value) -> Result<(), String> {
         && fingerprint != "unsafe"
         && !crate::confpb::known_fingerprint(&fingerprint)
     {
-        return Err(format!("infra/conf: unknown \"fingerprint\": {fingerprint}"));
+        return Err(format!(
+            "infra/conf: unknown \"fingerprint\": {fingerprint}"
+        ));
     }
     let pcs = texts
         .iter()
@@ -360,7 +369,9 @@ fn validate_tls_config(tc: &Value) -> Result<(), String> {
     for item in pcs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let decoded = crate::peer_verify::decode_hex_go(&item.replace(':', ""))?;
         if decoded.len() != 32 {
-            return Err(format!("infra/conf: incorrect pinnedPeerCertSha256 length: {item}"));
+            return Err(format!(
+                "infra/conf: incorrect pinnedPeerCertSha256 length: {item}"
+            ));
         }
     }
     // alpn 里带 fromMitm 时只允许一个元素。
@@ -481,9 +492,7 @@ fn parse_url_inner(raw: &str) -> Result<GoUrl, String> {
 
     let mut path = rest;
     if let Some(after) = rest.strip_prefix("//") {
-        let end = after
-            .find(['/', '?', '#'])
-            .unwrap_or(after.len());
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
         let authority = &after[..end];
         path = &after[end..];
 
@@ -619,7 +628,10 @@ pub fn path_unescape(s: &str) -> Result<String, String> {
                     i += 3;
                 }
                 _ => {
-                    return Err(format!("invalid URL escape \"{}\"", &s[i..i + 3.min(bytes.len() - i)]));
+                    return Err(format!(
+                        "invalid URL escape \"{}\"",
+                        &s[i..i + 3.min(bytes.len() - i)]
+                    ));
                 }
             }
         } else {
@@ -834,9 +846,11 @@ mod tests {
             "infra/conf: empty stunServers"
         );
         assert_eq!(
-            cfg(serde_json::json!({"url": "realm://tok@127.0.0.1/myid", "stunServers": ["1.2.3.4"]}))
-                .err()
-                .unwrap(),
+            cfg(
+                serde_json::json!({"url": "realm://tok@127.0.0.1/myid", "stunServers": ["1.2.3.4"]})
+            )
+            .err()
+            .unwrap(),
             "address 1.2.3.4: missing port in address"
         );
         // 官方 `SplitHostPort` 只校验「能不能切开」，端口不是数字也放行。

@@ -210,7 +210,10 @@ pub fn cmd_vlessenc() -> String {
 
     let dec_x = format!("mlkem768x25519plus.native.600s.{server_key}");
     let enc_x = format!("mlkem768x25519plus.native.0rtt.{client_key}");
-    let dec_pq = format!("mlkem768x25519plus.native.600s.{}", URL_SAFE_NO_PAD.encode(seed));
+    let dec_pq = format!(
+        "mlkem768x25519plus.native.600s.{}",
+        URL_SAFE_NO_PAD.encode(seed)
+    );
     let enc_pq = format!(
         "mlkem768x25519plus.native.0rtt.{}",
         URL_SAFE_NO_PAD.encode(&client_pq)
@@ -348,7 +351,10 @@ pub fn run_base64_cli(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        other => Err(format!("unknown base64 subcommand: {other}\n{}", base64_usage())),
+        other => Err(format!(
+            "unknown base64 subcommand: {other}\n{}",
+            base64_usage()
+        )),
     }
 }
 
@@ -375,7 +381,9 @@ mod tests {
         let s = cmd_uuid("");
         let bytes: Vec<u8> = s
             .split('-')
-            .flat_map(|g| (0..g.len() / 2).map(move |i| u8::from_str_radix(&g[i * 2..i * 2 + 2], 16).unwrap()))
+            .flat_map(|g| {
+                (0..g.len() / 2).map(move |i| u8::from_str_radix(&g[i * 2..i * 2 + 2], 16).unwrap())
+            })
             .collect();
         assert_eq!(bytes.len(), 16);
         assert_eq!(bytes[6] & 0xf0, 0x40);

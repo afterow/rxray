@@ -6,10 +6,14 @@ use crate::*;
 
 /// 按 `sockopt.dialerProxy` 的 tag 找中转出站（官方 `obm.GetHandler(tag)`）。
 /// 只认能直接承载 TCP 的明文代理；找不到返回 `None`，由调用方按官方文案报错。
-pub(crate) fn resolve_dialer_hop(cfg: &config::Config, tag: &str) -> Option<crate::sockopt::DialerHop> {
-    let ob = cfg.outbounds.iter().find(|o| {
-        o.tag.as_deref().unwrap_or(o.protocol.as_str()) == tag
-    })?;
+pub(crate) fn resolve_dialer_hop(
+    cfg: &config::Config,
+    tag: &str,
+) -> Option<crate::sockopt::DialerHop> {
+    let ob = cfg
+        .outbounds
+        .iter()
+        .find(|o| o.tag.as_deref().unwrap_or(o.protocol.as_str()) == tag)?;
     let st = ob.settings.clone().unwrap_or_default();
     let a = st.address.as_ref().and_then(|a| a.text())?;
     let p = st.port?;
@@ -33,13 +37,26 @@ pub(crate) async fn dial_via_dialer_hop(
     host: &str,
     port: u16,
 ) -> io::Result<TcpStream> {
-    let mut tcp = tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(&hop.addr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("dialerProxy: {} timed out", hop.addr)))??;
+    let mut tcp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        TcpStream::connect(&hop.addr),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("dialerProxy: {} timed out", hop.addr),
+        )
+    })??;
     tcp.set_nodelay(true).ok();
     match hop.kind {
         crate::sockopt::DialerHopKind::Socks => {
-            let req = socks::Request { host: host.to_string(), port, cmd: 1, socks4: false };
+            let req = socks::Request {
+                host: host.to_string(),
+                port,
+                cmd: 1,
+                socks4: false,
+            };
             socks_out_handshake(&mut tcp, &req, hop.user.as_deref(), hop.pass.as_deref()).await?;
         }
         crate::sockopt::DialerHopKind::Http => {
@@ -62,9 +79,15 @@ pub(crate) async fn dial_via_dialer_hop(
                 }
                 buf.push(b[0]);
             }
-            let status = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string();
+            let status = String::from_utf8_lossy(&buf)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
             if !status.contains(" 200") {
-                return Err(io::Error::other(format!("dialerProxy: proxy answered {status}")));
+                return Err(io::Error::other(format!(
+                    "dialerProxy: proxy answered {status}"
+                )));
             }
         }
     }
@@ -98,15 +121,26 @@ pub(crate) async fn socks_out_handshake(
 }
 
 /// 方法协商（`proxy/socks/client.go` 的 handshake5 前半段）：可选用户名密码认证。
-pub(crate) async fn socks_out_negotiate(tcp: &mut TcpStream, user: Option<&str>, pass: Option<&str>) -> io::Result<()> {
-    let methods: &[u8] = if user.is_some() { &[0x00, 0x02] } else { &[0x00] };
+pub(crate) async fn socks_out_negotiate(
+    tcp: &mut TcpStream,
+    user: Option<&str>,
+    pass: Option<&str>,
+) -> io::Result<()> {
+    let methods: &[u8] = if user.is_some() {
+        &[0x00, 0x02]
+    } else {
+        &[0x00]
+    };
     let mut greet = vec![5u8, methods.len() as u8];
     greet.extend_from_slice(methods);
     tcp.write_all(&greet).await?;
     let mut resp = [0u8; 2];
     tcp.read_exact(&mut resp).await?;
     if resp[0] != 5 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "socks out: bad version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "socks out: bad version",
+        ));
     }
     if resp[1] == 0x02 {
         let u = user.unwrap_or("");
@@ -137,8 +171,10 @@ pub(crate) async fn socks_out_read_reply_addr(
     let mut hdr = [0u8; 2];
     tcp.read_exact(&mut hdr).await?;
     if hdr[1] != 0 {
-        return Err(io::Error::other(format!("socks out: {what} failed ({} )", hdr[1]),
-        ));
+        return Err(io::Error::other(format!(
+            "socks out: {what} failed ({} )",
+            hdr[1]
+        )));
     }
     // Reply layout is VER REP RSV ATYP ADDR PORT: consume RSV before ATYP.
     let mut rsv_atyp = [0u8; 2];
@@ -168,7 +204,12 @@ pub(crate) async fn socks_out_read_reply_addr(
                 u16::from_be_bytes(port),
             )));
         }
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "socks out: bad atyp")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "socks out: bad atyp",
+            ))
+        }
     };
     let mut port = [0u8; 2];
     tcp.read_exact(&mut port).await?;
@@ -247,7 +288,8 @@ pub(crate) fn socks_udp_resolve_bnd(
         }
     }
     if bnd.port() == 0 {
-        return Err(io::Error::other("failed to create UDP connection: associate gave port 0",
+        return Err(io::Error::other(
+            "failed to create UDP connection: associate gave port 0",
         ));
     }
     Ok(bnd)
@@ -280,7 +322,10 @@ pub(crate) async fn socks_udp_associate_endpoint(
     )
     .await
     .map_err(|_| {
-        io::Error::new(io::ErrorKind::TimedOut, format!("dialerProxy: {server} timed out"))
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("dialerProxy: {server} timed out"),
+        )
     })??;
     tcp.set_nodelay(true).ok();
     // 方法提议：账密时只提议 0x02，无认证只提议 0x00（官方 client.go:442-445 单方法）。
@@ -291,7 +336,10 @@ pub(crate) async fn socks_udp_associate_endpoint(
     let mut resp = [0u8; 2];
     tcp.read_exact(&mut resp).await?;
     if resp[0] != 5 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "socks out: bad version"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "socks out: bad version",
+        ));
     }
     if resp[1] == 0x02 {
         let u = user.unwrap_or("");
@@ -306,8 +354,10 @@ pub(crate) async fn socks_udp_associate_endpoint(
         tcp.read_exact(&mut ar).await?;
         if ar[1] != 0 {
             // 官方 protocol.go:484：`server rejects account: <code>`。
-            return Err(io::Error::other(format!("server rejects account: {}", ar[1]),
-            ));
+            return Err(io::Error::other(format!(
+                "server rejects account: {}",
+                ar[1]
+            )));
         }
     } else if resp[1] != 0x00 {
         return Err(io::Error::other("socks out: no acceptable method"));
@@ -318,8 +368,7 @@ pub(crate) async fn socks_udp_associate_endpoint(
     let (rep, bnd) = socks_udp_read_assoc_reply(&mut tcp).await?;
     if rep != 0 {
         // 官方 protocol.go:514：`server rejects request: <resp>`（resp 为原始 REP 数值）。
-        return Err(io::Error::other(format!("server rejects request: {rep}"),
-        ));
+        return Err(io::Error::other(format!("server rejects request: {rep}")));
     }
     let peer = tcp.peer_addr().ok();
     let bnd = socks_udp_resolve_bnd(bnd, peer)?;
@@ -341,7 +390,9 @@ pub(crate) async fn relay_udp_via_socks_hop(
             return;
         }
     };
-    let Ok(udp) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else { return };
+    let Ok(udp) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+        return;
+    };
     if udp.connect(bnd).await.is_err() {
         return;
     }
@@ -404,8 +455,7 @@ pub(crate) async fn handle_socks_udp_outbound(
     socks::reply_udp_bind(client, local).await?;
     let client_peer = Arc::new(Mutex::new(None::<std::net::SocketAddr>));
     // 目标 -> 该目标的出站 ASSOCIATE 上行队列（每目标一条关联）。
-    let mut sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> =
-        HashMap::new();
+    let mut sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut buf = vec![0u8; 65536];
     let mut tcpbuf = [0u8; 256];
     // 官方 level0 ConnectionIdle 默认 300s；每收到一个入站包就把空闲截止时间后移。

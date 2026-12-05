@@ -31,19 +31,30 @@ pub struct DelayRange {
 
 impl DelayRange {
     pub const fn ms(min: u64, max: u64) -> Self {
-        Self { min_ms: min, max_ms: max }
+        Self {
+            min_ms: min,
+            max_ms: max,
+        }
     }
-    const ZERO: DelayRange = Self { min_ms: 0, max_ms: 0 };
+    const ZERO: DelayRange = Self {
+        min_ms: 0,
+        max_ms: 0,
+    };
 
     fn pick(&self) -> Result<Duration, String> {
         if self.max_ms < self.min_ms {
-            return Err(format!("invalid range: {:?}-{:?}", self.min_ms, self.max_ms));
+            return Err(format!(
+                "invalid range: {:?}-{:?}",
+                self.min_ms, self.max_ms
+            ));
         }
         if self.min_ms == self.max_ms {
             return Ok(Duration::from_millis(self.min_ms));
         }
         let mut rng = rand::thread_rng();
-        Ok(Duration::from_millis(rng.gen_range(self.min_ms..=self.max_ms)))
+        Ok(Duration::from_millis(
+            rng.gen_range(self.min_ms..=self.max_ms),
+        ))
     }
 }
 
@@ -121,10 +132,13 @@ fn play_start_variant(chunks: &[usize]) -> PaddingVariant {
 
 fn registry_variant() -> PaddingVariant {
     const CHUNKS: [usize; 30] = [
-        1590, 226, 329, 229, 186, 151, 78, 81, 79, 235, 67, 67, 78, 71, 82, 74, 982, 117, 1118, 1038,
-        970, 400, 239, 49, 50, 95, 65, 104, 32320, 2,
+        1590, 226, 329, 229, 186, 151, 78, 81, 79, 235, 67, 67, 78, 71, 82, 74, 982, 117, 1118,
+        1038, 970, 400, 239, 49, 50, 95, 65, 104, 32320, 2,
     ];
-    paced_variant(&CHUNKS, &[(28, DelayRange::ms(1, 4)), (29, DelayRange::ms(44, 61))])
+    paced_variant(
+        &CHUNKS,
+        &[(28, DelayRange::ms(1, 4)), (29, DelayRange::ms(44, 61))],
+    )
 }
 
 fn startup_schedule() -> Vec<PaddingTurn> {
@@ -161,9 +175,7 @@ fn startup_schedule() -> Vec<PaddingTurn> {
         PaddingTurn {
             direction: Direction::ServerToClient,
             variants: vec![
-                play_start_variant(&[
-                    4941, 252, 259, 267, 268, 251, 303, 259, 264, 54, 346,
-                ]),
+                play_start_variant(&[4941, 252, 259, 267, 268, 251, 303, 259, 264, 54, 346]),
                 play_start_variant(&[
                     4941, 262, 284, 272, 260, 260, 313, 264, 151, 224, 207, 215, 224, 390,
                 ]),
@@ -179,9 +191,7 @@ fn startup_schedule() -> Vec<PaddingTurn> {
                     4941, 257, 275, 291, 260, 260, 325, 269, 70, 230, 226, 207, 221, 352,
                 ]),
                 play_start_variant(&[4941, 252, 273, 262, 252, 254, 306, 93]),
-                play_start_variant(&[
-                    4941, 273, 270, 269, 258, 256, 322, 221, 207, 215, 438,
-                ]),
+                play_start_variant(&[4941, 273, 270, 269, 258, 256, 322, 221, 207, 215, 438]),
                 play_start_variant(&[
                     4941, 259, 275, 274, 250, 258, 308, 267, 154, 233, 209, 207, 213, 393,
                 ]),
@@ -249,14 +259,25 @@ struct PlayBurst {
 }
 
 const CLIENT_PLAY_BURSTS: [PlayBurst; 3] = [
-    PlayBurst { play_index: 0, regular: (6, 44), burst: (877, 883) },
-    PlayBurst { play_index: 2, regular: (6, 45), burst: (884, 887) },
-    PlayBurst { play_index: 10, regular: (2, 19), burst: (851, 851) },
+    PlayBurst {
+        play_index: 0,
+        regular: (6, 44),
+        burst: (877, 883),
+    },
+    PlayBurst {
+        play_index: 2,
+        regular: (6, 45),
+        burst: (884, 887),
+    },
+    PlayBurst {
+        play_index: 10,
+        regular: (2, 19),
+        burst: (851, 851),
+    },
 ];
 
-const CLIENT_PLAY_BURST_CHOICES: [usize; 20] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2,
-];
+const CLIENT_PLAY_BURST_CHOICES: [usize; 20] =
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2];
 
 fn play_join_schedule() -> Vec<PaddingTurn> {
     vec![
@@ -302,22 +323,70 @@ struct ServerPlayBranches {
 }
 
 const SERVER_PLAY_BRANCHES: [ServerPlayBranches; 16] = [
-    ServerPlayBranches { small: (346, 18812), large: (51702, 58638) },
-    ServerPlayBranches { small: (388, 20689), large: (51445, 61077) },
-    ServerPlayBranches { small: (575, 20915), large: (41428, 65584) },
-    ServerPlayBranches { small: (86, 2772), large: (41428, 63563) },
-    ServerPlayBranches { small: (42, 26813), large: (51983, 51983) },
-    ServerPlayBranches { small: (309, 19484), large: (24837, 25083) },
-    ServerPlayBranches { small: (74, 40686), large: (63885, 63885) },
-    ServerPlayBranches { small: (30, 44114), large: (66128, 66128) },
-    ServerPlayBranches { small: (26, 1464), large: (9941, 35818) },
-    ServerPlayBranches { small: (35, 42885), large: (52194, 59407) },
-    ServerPlayBranches { small: (37, 47553), large: (61765, 65328) },
-    ServerPlayBranches { small: (26, 1121), large: (16162, 60622) },
-    ServerPlayBranches { small: (11, 45629), large: (60808, 60808) },
-    ServerPlayBranches { small: (55, 10035), large: (30237, 62027) },
-    ServerPlayBranches { small: (427, 52536), large: (64014, 65622) },
-    ServerPlayBranches { small: (35, 22708), large: (38987, 59401) },
+    ServerPlayBranches {
+        small: (346, 18812),
+        large: (51702, 58638),
+    },
+    ServerPlayBranches {
+        small: (388, 20689),
+        large: (51445, 61077),
+    },
+    ServerPlayBranches {
+        small: (575, 20915),
+        large: (41428, 65584),
+    },
+    ServerPlayBranches {
+        small: (86, 2772),
+        large: (41428, 63563),
+    },
+    ServerPlayBranches {
+        small: (42, 26813),
+        large: (51983, 51983),
+    },
+    ServerPlayBranches {
+        small: (309, 19484),
+        large: (24837, 25083),
+    },
+    ServerPlayBranches {
+        small: (74, 40686),
+        large: (63885, 63885),
+    },
+    ServerPlayBranches {
+        small: (30, 44114),
+        large: (66128, 66128),
+    },
+    ServerPlayBranches {
+        small: (26, 1464),
+        large: (9941, 35818),
+    },
+    ServerPlayBranches {
+        small: (35, 42885),
+        large: (52194, 59407),
+    },
+    ServerPlayBranches {
+        small: (37, 47553),
+        large: (61765, 65328),
+    },
+    ServerPlayBranches {
+        small: (26, 1121),
+        large: (16162, 60622),
+    },
+    ServerPlayBranches {
+        small: (11, 45629),
+        large: (60808, 60808),
+    },
+    ServerPlayBranches {
+        small: (55, 10035),
+        large: (30237, 62027),
+    },
+    ServerPlayBranches {
+        small: (427, 52536),
+        large: (64014, 65622),
+    },
+    ServerPlayBranches {
+        small: (35, 22708),
+        large: (38987, 59401),
+    },
 ];
 
 const SERVER_PLAY_BRANCH_MASKS: [u32; 20] = [
@@ -352,7 +421,11 @@ pub fn client_schedule() -> Result<Vec<PaddingTurn>, String> {
     let selected = CLIENT_PLAY_BURST_CHOICES[choice];
     let mut schedule = full_schedule();
     for (i, burst) in CLIENT_PLAY_BURSTS.iter().enumerate() {
-        let length_range = if i == selected { burst.burst } else { burst.regular };
+        let length_range = if i == selected {
+            burst.burst
+        } else {
+            burst.regular
+        };
         let turn = &mut schedule[startup_len() + burst.play_index];
         turn.send_min_length = length_range.0;
         turn.send_max_length = length_range.1;
@@ -380,9 +453,14 @@ pub fn server_schedule() -> Result<Vec<PaddingTurn>, String> {
 
 fn turn_bounds(turn: &PaddingTurn) -> Result<(usize, usize), String> {
     if turn.variants.is_empty() {
-        if turn.min_length < 1 || turn.max_length < turn.min_length || turn.max_length > MAX_PADDING_TURN_LENGTH
+        if turn.min_length < 1
+            || turn.max_length < turn.min_length
+            || turn.max_length > MAX_PADDING_TURN_LENGTH
         {
-            return Err(format!("invalid range: {}-{}", turn.min_length, turn.max_length));
+            return Err(format!(
+                "invalid range: {}-{}",
+                turn.min_length, turn.max_length
+            ));
         }
         return Ok((turn.min_length, turn.max_length));
     }
@@ -428,7 +506,10 @@ fn turn_bounds(turn: &PaddingTurn) -> Result<(usize, usize), String> {
     Ok((min_length, max_length))
 }
 
-fn validate_schedule(schedule: &[PaddingTurn], first_turn_prefix_length: usize) -> Result<(), String> {
+fn validate_schedule(
+    schedule: &[PaddingTurn],
+    first_turn_prefix_length: usize,
+) -> Result<(), String> {
     if schedule.is_empty() {
         return Err("empty padding schedule".into());
     }
@@ -452,13 +533,18 @@ fn validate_schedule(schedule: &[PaddingTurn], first_turn_prefix_length: usize) 
             ));
         }
         if !turn.variants.is_empty() && turn.write_chunk_length != 0 {
-            return Err(format!("padding turn {i} combines variants with generated write chunks"));
+            return Err(format!(
+                "padding turn {i} combines variants with generated write chunks"
+            ));
         }
-        let (min_length, max_length) = turn_bounds(turn).map_err(|e| format!("padding turn {i}: {e}"))?;
+        let (min_length, max_length) =
+            turn_bounds(turn).map_err(|e| format!("padding turn {i}: {e}"))?;
         let has_send_range = turn.send_min_length != 0 || turn.send_max_length != 0;
         if has_send_range {
             if !turn.variants.is_empty() {
-                return Err(format!("padding turn {i} combines variants with a send range"));
+                return Err(format!(
+                    "padding turn {i} combines variants with a send range"
+                ));
             }
             if turn.send_min_length < min_length
                 || turn.send_max_length < turn.send_min_length
@@ -492,19 +578,26 @@ fn validate_schedule(schedule: &[PaddingTurn], first_turn_prefix_length: usize) 
     Ok(())
 }
 
-fn trim_prefix(variant: &PaddingVariant, prefix_length: usize) -> Result<(Vec<usize>, Vec<DelayRange>), String> {
+fn trim_prefix(
+    variant: &PaddingVariant,
+    prefix_length: usize,
+) -> Result<(Vec<usize>, Vec<DelayRange>), String> {
     let mut remaining = prefix_length;
     let mut first_chunk = 0;
     while first_chunk < variant.chunks.len() && remaining > 0 {
         let chunk = variant.chunks[first_chunk];
         if remaining < chunk {
-            return Err(format!("prefix length {prefix_length} splits chunk {first_chunk}"));
+            return Err(format!(
+                "prefix length {prefix_length} splits chunk {first_chunk}"
+            ));
         }
         remaining -= chunk;
         first_chunk += 1;
     }
     if remaining != 0 || first_chunk == variant.chunks.len() {
-        return Err(format!("prefix length {prefix_length} leaves no padding record"));
+        return Err(format!(
+            "prefix length {prefix_length} leaves no padding record"
+        ));
     }
     let chunks = variant.chunks[first_chunk..].to_vec();
     let mut delays = vec![DelayRange::ZERO; chunks.len()];
@@ -514,7 +607,10 @@ fn trim_prefix(variant: &PaddingVariant, prefix_length: usize) -> Result<(Vec<us
     Ok((chunks, delays))
 }
 
-fn select_variant(turn: &PaddingTurn, prefix_length: usize) -> Result<(usize, Vec<usize>, Vec<DelayRange>), String> {
+fn select_variant(
+    turn: &PaddingTurn,
+    prefix_length: usize,
+) -> Result<(usize, Vec<usize>, Vec<DelayRange>), String> {
     if turn.variants.is_empty() {
         let (mut minimum, mut maximum) = (turn.min_length, turn.max_length);
         if turn.send_min_length != 0 || turn.send_max_length != 0 {
@@ -570,7 +666,9 @@ async fn write_turn<W: PaddingIo + Unpin>(
         .checked_sub(prefix_length)
         .ok_or_else(|| format!("target length {target_length} leaves an invalid record length"))?;
     if record_length < 1 {
-        return Err(format!("target length {target_length} leaves an invalid record length {record_length}"));
+        return Err(format!(
+            "target length {target_length} leaves an invalid record length {record_length}"
+        ));
     }
     let mut header = Vec::new();
     crate::xmc_protocol::write_varint(&mut header, record_length as i32);
@@ -620,7 +718,9 @@ async fn write_turn<W: PaddingIo + Unpin>(
         written += chunk_length;
     }
     if written != record_length {
-        return Err(format!("padding chunks total {written}, want {record_length}"));
+        return Err(format!(
+            "padding chunks total {written}, want {record_length}"
+        ));
     }
     Ok(())
 }
@@ -662,7 +762,9 @@ async fn read_turn<R: PaddingIo + Unpin>(
     let total_length = prefix_length + record_length as usize;
     if !accepts_length(turn, total_length) {
         if !turn.variants.is_empty() {
-            return Err(format!("padding turn length {total_length} is not an allowed variant"));
+            return Err(format!(
+                "padding turn length {total_length} is not an allowed variant"
+            ));
         }
         return Err(format!(
             "padding turn length {total_length} is outside {}-{}",

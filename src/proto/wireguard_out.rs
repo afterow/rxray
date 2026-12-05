@@ -73,8 +73,13 @@ impl WgSettings {
             Some(serde_json::Value::Array(a)) => {
                 let mut bytes = Vec::with_capacity(a.len());
                 for v in a {
-                    let n = v.as_u64().ok_or_else(|| "wireguard reserved: 数组元素不是整数".to_string())?;
-                    bytes.push(u8::try_from(n).map_err(|_| "wireguard reserved: 元素超出 0-255".to_string())?);
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| "wireguard reserved: 数组元素不是整数".to_string())?;
+                    bytes.push(
+                        u8::try_from(n)
+                            .map_err(|_| "wireguard reserved: 元素超出 0-255".to_string())?,
+                    );
                 }
                 Some(bytes)
             }
@@ -100,14 +105,16 @@ pub fn parse_key(s: &str) -> Result<[u8; 32], String> {
     if t.len() == 64 {
         let mut out = [0u8; 32];
         for i in 0..32 {
-            out[i] = u8::from_str_radix(&t[i * 2..i * 2 + 2], 16).map_err(|e| format!("bad hex key: {e}"))?;
+            out[i] = u8::from_str_radix(&t[i * 2..i * 2 + 2], 16)
+                .map_err(|e| format!("bad hex key: {e}"))?;
         }
         return Ok(out);
     }
     let raw = base64::engine::general_purpose::STANDARD
         .decode(t)
         .map_err(|e| format!("key 既不是 64 位 hex 也不是 base64: {e}"))?;
-    raw.try_into().map_err(|_| "密钥长度不是 32 字节".to_string())
+    raw.try_into()
+        .map_err(|_| "密钥长度不是 32 字节".to_string())
 }
 
 /// 设备参数（解析后）。
@@ -132,9 +139,12 @@ impl WgDevice {
         let peer = peers
             .first()
             .ok_or_else(|| "wireguard: peers 至少需要一项".to_string())?;
-        let peer_pub = parse_key(&peer.public_key).map_err(|e| format!("wireguard peer publicKey: {e}"))?;
+        let peer_pub =
+            parse_key(&peer.public_key).map_err(|e| format!("wireguard peer publicKey: {e}"))?;
         let psk = match peer.pre_shared_key.as_deref() {
-            Some(v) if !v.is_empty() => Some(parse_key(v).map_err(|e| format!("wireguard preSharedKey: {e}"))?),
+            Some(v) if !v.is_empty() => {
+                Some(parse_key(v).map_err(|e| format!("wireguard preSharedKey: {e}"))?)
+            }
             _ => None,
         };
         let endpoint = peer
@@ -151,7 +161,9 @@ impl WgDevice {
             .address
             .clone()
             .unwrap_or_else(|| vec!["10.0.0.1".to_string(), "fd59:7153:2388:b5fd::1".to_string()]);
-        let first = addr.first().ok_or_else(|| "wireguard: address 为空".to_string())?;
+        let first = addr
+            .first()
+            .ok_or_else(|| "wireguard: address 为空".to_string())?;
         let (ip, prefix) = parse_cidr(first)?;
         let gateway = match ip {
             IpAddress::Ipv4(a) => Ipv4Address::new(a.0[0], a.0[1], a.0[2], a.0[3] ^ 1),
@@ -227,10 +239,13 @@ impl Device for TunDev {
     fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok<'_>)> {
         let pkt = self.rx.pop_front()?;
         let mtu = self.mtu;
-        Some((RxTok(pkt), TxTok {
-            queue: &mut self.tx,
-            mtu,
-        }))
+        Some((
+            RxTok(pkt),
+            TxTok {
+                queue: &mut self.tx,
+                mtu,
+            },
+        ))
     }
 
     fn transmit(&mut self, _t: Instant) -> Option<TxTok<'_>> {
@@ -287,7 +302,10 @@ impl std::fmt::Debug for WireguardOutbound {
 
 impl WireguardOutbound {
     pub fn new(s: &WgSettings) -> Result<WireguardOutbound, String> {
-        if s.reserved.as_ref().is_some_and(|r| !r.is_empty() && r.len() != 3) {
+        if s.reserved
+            .as_ref()
+            .is_some_and(|r| !r.is_empty() && r.len() != 3)
+        {
             return Err("wireguard: \"reserved\" 只能是空或 3 字节".to_string());
         }
         if s.reserved.as_ref().is_some_and(|r| !r.is_empty()) {
@@ -343,19 +361,28 @@ impl WireguardOutbound {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (back_tx, back_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
-        d.tx
-            .send(Cmd::Tcp {
-                dst,
-                out: out_rx,
-                back: back_tx,
-                ready: ready_tx,
-            })
-            .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "wireguard 后台线程已退出"))?;
+        d.tx.send(Cmd::Tcp {
+            dst,
+            out: out_rx,
+            back: back_tx,
+            ready: ready_tx,
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "wireguard 后台线程已退出"))?;
         match tokio::time::timeout(Duration::from_secs(15), ready_rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(e))) => return Err(e),
-            Ok(Err(_)) => return Err(io::Error::new(io::ErrorKind::NotConnected, "wireguard 会话被丢弃")),
-            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "wireguard TCP 建连超时")),
+            Ok(Err(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "wireguard 会话被丢弃",
+                ))
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "wireguard TCP 建连超时",
+                ))
+            }
         }
         Ok(WgStream {
             out: out_tx,
@@ -371,21 +398,33 @@ impl WireguardOutbound {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (back_tx, back_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
-        d.tx
-            .send(Cmd::Udp {
-                dst,
-                out: out_rx,
-                back: back_tx,
-                ready: ready_tx,
-            })
-            .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "wireguard 后台线程已退出"))?;
+        d.tx.send(Cmd::Udp {
+            dst,
+            out: out_rx,
+            back: back_tx,
+            ready: ready_tx,
+        })
+        .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "wireguard 后台线程已退出"))?;
         match tokio::time::timeout(Duration::from_secs(5), ready_rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(e))) => return Err(e),
-            Ok(Err(_)) => return Err(io::Error::new(io::ErrorKind::NotConnected, "wireguard 会话被丢弃")),
-            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "wireguard UDP 会话超时")),
+            Ok(Err(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "wireguard 会话被丢弃",
+                ))
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "wireguard UDP 会话超时",
+                ))
+            }
         }
-        Ok(WgUdp { out: out_tx, back: back_rx })
+        Ok(WgUdp {
+            out: out_tx,
+            back: back_rx,
+        })
     }
 }
 
@@ -455,11 +494,17 @@ impl AsyncWrite for WgStream {
         }
         match self.out.send(buf.to_vec()) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(_) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "wireguard 会话已关闭"))),
+            Err(_) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "wireguard 会话已关闭",
+            ))),
         }
     }
 
-    fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
         std::task::Poll::Ready(Ok(()))
     }
 
@@ -488,7 +533,10 @@ impl WgUdp {
     pub async fn recv(&mut self) -> io::Result<Vec<u8>> {
         match self.back.recv().await {
             Some(v) => Ok(v),
-            None => Err(io::Error::new(io::ErrorKind::NotConnected, "wireguard UDP 会话已关闭")),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "wireguard UDP 会话已关闭",
+            )),
         }
     }
 }
@@ -548,7 +596,11 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
         loop {
             match sock.recv(&mut buf) {
                 Ok(n) => {
-                    let kind = if n >= 4 { u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) } else { 0 };
+                    let kind = if n >= 4 {
+                        u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])
+                    } else {
+                        0
+                    };
                     dbg_log(format!("udp recv type={kind} len={n}"));
                     match kind {
                         noise::TYPE_RESPONSE => {
@@ -563,7 +615,11 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
                         noise::TYPE_TRANSPORT => {
                             if let Some(kp) = keypair.as_mut() {
                                 if let Some((_ctr, pt)) = kp.open(&buf[..n]) {
-                                    dbg_log(format!("decrypt ok len={} hex={}", pt.len(), pt.iter().map(|b| format!("{:02x}", b)).collect::<String>()));
+                                    dbg_log(format!(
+                                        "decrypt ok len={} hex={}",
+                                        pt.len(),
+                                        pt.iter().map(|b| format!("{:02x}", b)).collect::<String>()
+                                    ));
                                     tun.rx.push_back(pt);
                                 } else {
                                     dbg_log("decrypt FAILED".to_string());
@@ -586,9 +642,18 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
         }
 
         // 3) 驱动 netstack
-        let poll_res = iface.poll(Instant::from_millis(started.elapsed().as_millis() as i64), &mut tun, &mut sockets);
+        let poll_res = iface.poll(
+            Instant::from_millis(started.elapsed().as_millis() as i64),
+            &mut tun,
+            &mut sockets,
+        );
         if !tun.rx.is_empty() || !tun.tx.is_empty() {
-            dbg_log(format!("after poll rx_left={} tx_left={} res={:?}", tun.rx.len(), tun.tx.len(), poll_res));
+            dbg_log(format!(
+                "after poll rx_left={} tx_left={} res={:?}",
+                tun.rx.len(),
+                tun.tx.len(),
+                poll_res
+            ));
         }
 
         // 4) 把 netstack 发出的 IP 包封成 wireguard transport
@@ -597,7 +662,11 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
             let pkt = pkt[..n.min(pkt.len())].to_vec();
             if let Some(kp) = keypair.as_mut() {
                 let sealed = kp.seal(&pkt);
-                dbg_log(format!("tx ip len={} proto={}", pkt.len(), pkt.get(9).copied().unwrap_or(0)));
+                dbg_log(format!(
+                    "tx ip len={} proto={}",
+                    pkt.len(),
+                    pkt.get(9).copied().unwrap_or(0)
+                ));
                 let _ = sock.send(&sealed);
             }
         }
@@ -606,9 +675,18 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
         while keypair.is_some() {
             let Ok(cmd) = cmds.try_recv() else { break };
             match cmd {
-                Cmd::Tcp { dst, out, back, ready } => {
+                Cmd::Tcp {
+                    dst,
+                    out,
+                    back,
+                    ready,
+                } => {
                     let port = next_port;
-                    next_port = if next_port >= 61000 { 49152 } else { next_port + 1 };
+                    next_port = if next_port >= 61000 {
+                        49152
+                    } else {
+                        next_port + 1
+                    };
                     let mut s = tcp::Socket::new(
                         tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
                         tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
@@ -628,17 +706,31 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
                             });
                         }
                         Err(e) => {
-                            let _ = ready
-                                .send(Err(io::Error::other(format!("tcp connect: {e}"))));
+                            let _ = ready.send(Err(io::Error::other(format!("tcp connect: {e}"))));
                         }
                     }
                 }
-                Cmd::Udp { dst, out, back, ready } => {
+                Cmd::Udp {
+                    dst,
+                    out,
+                    back,
+                    ready,
+                } => {
                     let port = next_port;
-                    next_port = if next_port >= 61000 { 49152 } else { next_port + 1 };
+                    next_port = if next_port >= 61000 {
+                        49152
+                    } else {
+                        next_port + 1
+                    };
                     let mut s = udp::Socket::new(
-                        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0u8; 16 * 1024]),
-                        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0u8; 16 * 1024]),
+                        udp::PacketBuffer::new(
+                            vec![udp::PacketMetadata::EMPTY; 8],
+                            vec![0u8; 16 * 1024],
+                        ),
+                        udp::PacketBuffer::new(
+                            vec![udp::PacketMetadata::EMPTY; 8],
+                            vec![0u8; 16 * 1024],
+                        ),
                     );
                     match s.bind(port) {
                         Ok(()) => {
@@ -698,13 +790,21 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
             }
 
             let s = sockets.get_mut::<tcp::Socket>(sess.handle);
-            dbg_log(format!("tcp state={:?} can_recv={} can_send={}", s.state(), s.can_recv(), s.can_send()));
+            dbg_log(format!(
+                "tcp state={:?} can_recv={} can_send={}",
+                s.state(),
+                s.can_recv(),
+                s.can_send()
+            ));
             if let Some(r) = sess.ready.take() {
                 let st = s.state();
                 if st == tcp::State::Established {
                     let _ = r.send(Ok(()));
                 } else if matches!(st, tcp::State::Closed) {
-                    let _ = r.send(Err(io::Error::new(io::ErrorKind::ConnectionRefused, "wireguard tcp 连接被拒绝")));
+                    let _ = r.send(Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "wireguard tcp 连接被拒绝",
+                    )));
                     finished.push(idx);
                     continue;
                 } else {
@@ -763,7 +863,11 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
                 s.close();
                 let _ = sess.back.send(Vec::new());
                 finished.push(idx);
-            } else if matches!(st, tcp::State::Closed | tcp::State::TimeWait | tcp::State::Listen) || sess.closed {
+            } else if matches!(
+                st,
+                tcp::State::Closed | tcp::State::TimeWait | tcp::State::Listen
+            ) || sess.closed
+            {
                 let _ = sess.back.send(Vec::new());
                 finished.push(idx);
             }
@@ -907,7 +1011,10 @@ mod tests {
             .unwrap();
         let body = rt.block_on(async {
             use tokio::io::AsyncReadExt as _;
-            let mut s = ob.connect_tcp("10.0.0.1:80".parse().unwrap()).await.expect("tcp connect");
+            let mut s = ob
+                .connect_tcp("10.0.0.1:80".parse().unwrap())
+                .await
+                .expect("tcp connect");
             let mut buf = Vec::new();
             tokio::time::timeout(std::time::Duration::from_secs(20), s.read_to_end(&mut buf))
                 .await

@@ -37,7 +37,10 @@ pub struct Target {
 
 impl Target {
     pub fn new(host: &str, port: u16) -> Self {
-        Target { host: host.to_string(), port }
+        Target {
+            host: host.to_string(),
+            port,
+        }
     }
 }
 
@@ -73,7 +76,8 @@ fn read_port_addr(meta: &[u8]) -> Option<(Target, usize)> {
             if meta.len() < off + 4 {
                 return None;
             }
-            let ip = std::net::Ipv4Addr::new(meta[off], meta[off + 1], meta[off + 2], meta[off + 3]);
+            let ip =
+                std::net::Ipv4Addr::new(meta[off], meta[off + 1], meta[off + 2], meta[off + 3]);
             off += 4;
             ip.to_string()
         }
@@ -116,11 +120,21 @@ pub struct Frame {
 }
 
 /// Build a frame; `data` adds `[len][payload]` and the data option bit.
-pub fn encode_frame(session: u16, status: u8, option: u8, target: Option<&Target>, data: Option<&[u8]>) -> Vec<u8> {
+pub fn encode_frame(
+    session: u16,
+    status: u8,
+    option: u8,
+    target: Option<&Target>,
+    data: Option<&[u8]>,
+) -> Vec<u8> {
     let mut meta = Vec::new();
     meta.extend_from_slice(&session.to_be_bytes());
     meta.push(status);
-    let opt = if data.is_some() { option | OPTION_DATA } else { option };
+    let opt = if data.is_some() {
+        option | OPTION_DATA
+    } else {
+        option
+    };
     meta.push(opt);
     if status == STATUS_NEW {
         meta.push(NETWORK_TCP);
@@ -191,7 +205,14 @@ impl FrameParser {
             consumed += 2 + dlen;
         }
         self.buf.drain(..consumed);
-        Some(Frame { session, status, option, network, target, data })
+        Some(Frame {
+            session,
+            status,
+            option,
+            network,
+            target,
+            data,
+        })
     }
 }
 
@@ -233,13 +254,27 @@ impl<S> MuxClient<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for MuxClient<S> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
         let status = if me.started { STATUS_KEEP } else { STATUS_NEW };
-        let target = if me.started { None } else { Some(me.target.clone()) };
+        let target = if me.started {
+            None
+        } else {
+            Some(me.target.clone())
+        };
         // xray splits stream payload into 8 KiB mux chunks.
         let chunk_len = buf.len().min(8 * 1024);
-        let frame = encode_frame(me.session, status, 0, target.as_ref(), Some(&buf[..chunk_len]));
+        let frame = encode_frame(
+            me.session,
+            status,
+            0,
+            target.as_ref(),
+            Some(&buf[..chunk_len]),
+        );
         match Pin::new(&mut me.inner).poll_write(cx, &frame) {
             Poll::Ready(Ok(_)) => {
                 me.started = true;
@@ -263,7 +298,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MuxClient<S> {
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for MuxClient<S> {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let me = self.get_mut();
         loop {
             if me.pos < me.pending.len() {
@@ -476,7 +515,8 @@ where
                                     target.host, target.port, p.tag
                                 ),
                             );
-                            let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                            let (up_tx, mut up_rx) =
+                                tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                             let w_down = writer.clone();
                             let sess = frame.session;
                             let guard = p.inflight_guard();
@@ -610,9 +650,12 @@ where
                     let upstream = match crate::send_through::retry(|| {
                         let dest = dest.clone();
                         async move {
-                            TcpStream::connect(peer)
-                                .await
-                                .map_err(|e| io::Error::new(e.kind(), crate::send_through::go_dial_err_wrapped(&dest, &e)))
+                            TcpStream::connect(peer).await.map_err(|e| {
+                                io::Error::new(
+                                    e.kind(),
+                                    crate::send_through::go_dial_err_wrapped(&dest, &e),
+                                )
+                            })
                         }
                     })
                     .await
@@ -623,7 +666,10 @@ where
                                 e.kind(),
                                 format!("failed to open connection to tcp:{dest} > {e}"),
                             );
-                            crate::session::log_info(sid, &crate::outbound_failure_line("proxy/freedom", &wrapped));
+                            crate::session::log_info(
+                                sid,
+                                &crate::outbound_failure_line("proxy/freedom", &wrapped),
+                            );
                             // 官方紧接着打 `common/mux: session <n> ends. > io: read/write on closed pipe`。
                             crate::session::log_info(
                                 sid,
@@ -706,14 +752,13 @@ where
     Ok(())
 }
 
-
 // ---------------------------------------------------------------------------
 // Client worker pool: one VLESS mux stream carrying many sessions
 // (xray `mux.concurrency` — up to N sessions per worker connection).
 // ---------------------------------------------------------------------------
 
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub type MuxTransport = crate::Transport;
@@ -843,21 +888,32 @@ impl Drop for MuxSession {
 }
 
 impl AsyncWrite for MuxSession {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
         let chunk_len = buf.len().min(8 * 1024);
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
         let status = if me.started { STATUS_KEEP } else { STATUS_NEW };
-        let target = if me.started { None } else { Some(me.target.clone()) };
+        let target = if me.started {
+            None
+        } else {
+            Some(me.target.clone())
+        };
         let frame = encode_frame(me.id, status, 0, target.as_ref(), Some(&buf[..chunk_len]));
         match me.worker.out.send(frame) {
             Ok(()) => {
                 me.started = true;
                 Poll::Ready(Ok(chunk_len))
             }
-            Err(_) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "mux: worker closed"))),
+            Err(_) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mux: worker closed",
+            ))),
         }
     }
 
@@ -874,7 +930,11 @@ impl AsyncRead for MuxSession {
     // poll_read 的循环体当前每个分支都直接 return，clippy 判定「不会循环」；
     // 保留 loop 形态与官方 Read 实现一致，后续补分支时才是真正的循环。
     #[allow(clippy::never_loop)]
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let me = self.get_mut();
         loop {
             if let Some(p) = me.pending.take() {

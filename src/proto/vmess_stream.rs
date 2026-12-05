@@ -25,12 +25,7 @@ pub struct VmessStream {
 impl VmessStream {
     /// Splits `stream` (already past the VMess request header) into a reader and
     /// a writer task using the session keys returned by `client_handshake`.
-    pub fn spawn<S>(
-        stream: S,
-        keys: &SessionKeys,
-        security: u8,
-        option: u8,
-    ) -> io::Result<Self>
+    pub fn spawn<S>(stream: S, keys: &SessionKeys, security: u8, option: u8) -> io::Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -79,7 +74,12 @@ impl VmessStream {
             }
         });
 
-        Ok(VmessStream { up: up_tx, down: down_rx, pending: None, eof: false })
+        Ok(VmessStream {
+            up: up_tx,
+            down: down_rx,
+            pending: None,
+            eof: false,
+        })
     }
 }
 
@@ -87,7 +87,11 @@ impl AsyncRead for VmessStream {
     // poll_read 的循环体当前每个分支都直接 return，clippy 判定「不会循环」；
     // 保留 loop 形态与官方 Read 实现一致，后续补分支时才是真正的循环。
     #[allow(clippy::never_loop)]
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let me = self.get_mut();
         loop {
             if let Some(p) = me.pending.take() {
@@ -121,11 +125,18 @@ impl AsyncRead for VmessStream {
 }
 
 impl AsyncWrite for VmessStream {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
         match me.up.send(buf.to_vec()) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(_) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "vmess: stream closed"))),
+            Err(_) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "vmess: stream closed",
+            ))),
         }
     }
 
@@ -156,7 +167,13 @@ mod tests {
             response_body_iv: [0u8; 16],
         };
         let option = crate::vmess::OPT_CHUNK_STREAM | crate::vmess::OPT_CHUNK_MASKING;
-        assert!(BodyWriter::new(crate::vmess::SEC_AES128_GCM, &keys.body_key, &keys.body_iv, option).is_ok());
+        assert!(BodyWriter::new(
+            crate::vmess::SEC_AES128_GCM,
+            &keys.body_key,
+            &keys.body_iv,
+            option
+        )
+        .is_ok());
         assert!(BodyReader::new(
             crate::vmess::SEC_AES128_GCM,
             &keys.response_body_key,

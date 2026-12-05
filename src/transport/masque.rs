@@ -38,7 +38,10 @@ impl IpPrefix {
             return Err(format!("invalid IP length {}", ip.len()));
         }
         if bits as usize > ip.len() * 8 {
-            return Err(format!("prefix length {bits} exceeds IP address length {}", ip.len() * 8));
+            return Err(format!(
+                "prefix length {bits} exceeds IP address length {}",
+                ip.len() * 8
+            ));
         }
         // 官方要求低位必须已被前缀长度覆盖（prefix == prefix.Masked()）。
         let masked = mask_prefix(&ip, bits);
@@ -59,7 +62,6 @@ impl IpPrefix {
         }
         next_addr(&mask_prefix(&self.ip, self.bits))
     }
-
 }
 
 impl std::fmt::Display for IpPrefix {
@@ -90,7 +92,11 @@ pub(crate) fn last_addr(ip: &[u8], bits: u8) -> Vec<u8> {
         if keep >= 8 {
             continue;
         }
-        let mask = if keep == 0 { 0xff } else { !(0xffu16 << (8 - keep)) as u8 };
+        let mask = if keep == 0 {
+            0xff
+        } else {
+            !(0xffu16 << (8 - keep)) as u8
+        };
         *b |= mask;
     }
     out
@@ -114,7 +120,10 @@ pub fn format_addr(ip: &[u8]) -> String {
         16 => {
             let mut parts = Vec::new();
             for i in 0..8 {
-                parts.push(format!("{:x}", u16::from_be_bytes([ip[i * 2], ip[i * 2 + 1]])));
+                parts.push(format!(
+                    "{:x}",
+                    u16::from_be_bytes([ip[i * 2], ip[i * 2 + 1]])
+                ));
             }
             parts.join(":")
         }
@@ -155,13 +164,18 @@ pub fn parse_capsules(buf: &[u8]) -> Result<Vec<Capsule>, String> {
         pos += n;
         let len = len as usize;
         if len > MAX_CAPSULE_PAYLOAD {
-            return Err(format!("capsule: payload {len} exceeds {MAX_CAPSULE_PAYLOAD}"));
+            return Err(format!(
+                "capsule: payload {len} exceeds {MAX_CAPSULE_PAYLOAD}"
+            ));
         }
         let end = pos.checked_add(len).ok_or("capsule: length overflow")?;
         if end > buf.len() {
             return Err("capsule: truncated payload".to_string());
         }
-        out.push(Capsule { type_id, payload: buf[pos..end].to_vec() });
+        out.push(Capsule {
+            type_id,
+            payload: buf[pos..end].to_vec(),
+        });
         pos = end;
     }
     Ok(out)
@@ -169,7 +183,8 @@ pub fn parse_capsules(buf: &[u8]) -> Result<Vec<Capsule>, String> {
 
 /// 编码一条 capsule。
 pub fn encode_capsule(type_id: u64, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(varint_len(type_id) + varint_len(payload.len() as u64) + payload.len());
+    let mut out =
+        Vec::with_capacity(varint_len(type_id) + varint_len(payload.len() as u64) + payload.len());
     varint_put(&mut out, type_id);
     varint_put(&mut out, payload.len() as u64);
     out.extend_from_slice(payload);
@@ -223,7 +238,8 @@ pub fn parse_address_request(payload: &[u8]) -> Result<Vec<(u64, IpPrefix)>, Str
     let mut out = Vec::new();
     while pos < payload.len() {
         if out.len() >= 8192 {
-            return Err(CAPSULE_LIMIT.to_string() + ": ADDRESS_REQUEST capsule contains too many addresses (maximum 8192)");
+            return Err(CAPSULE_LIMIT.to_string()
+                + ": ADDRESS_REQUEST capsule contains too many addresses (maximum 8192)");
         }
         let (id, prefix) = parse_addr_entry(payload, &mut pos)?;
         if id == 0 {
@@ -247,7 +263,8 @@ pub fn parse_address_assign(payload: &[u8]) -> Result<Vec<AssignedAddress>, Stri
     let mut out = Vec::new();
     while pos < payload.len() {
         if out.len() >= 8192 {
-            return Err(CAPSULE_LIMIT.to_string() + ": ADDRESS_ASSIGN capsule contains too many addresses (maximum 8192)");
+            return Err(CAPSULE_LIMIT.to_string()
+                + ": ADDRESS_ASSIGN capsule contains too many addresses (maximum 8192)");
         }
         let (request_id, prefix) = parse_addr_entry(payload, &mut pos)?;
         out.push(AssignedAddress { request_id, prefix });
@@ -271,7 +288,8 @@ pub fn parse_route_advertisement(payload: &[u8]) -> Result<Vec<IpRoute>, String>
     let mut out = Vec::new();
     while pos < payload.len() {
         if out.len() >= 8192 {
-            return Err(CAPSULE_LIMIT.to_string() + ": ROUTE_ADVERTISEMENT capsule contains too many routes (maximum 8192)");
+            return Err(CAPSULE_LIMIT.to_string()
+                + ": ROUTE_ADVERTISEMENT capsule contains too many routes (maximum 8192)");
         }
         let ver = payload[pos];
         pos += 1;
@@ -293,9 +311,20 @@ pub fn parse_route_advertisement(payload: &[u8]) -> Result<Vec<IpRoute>, String>
             return Err("start IP is greater than end IP".to_string());
         }
         if let Some(prev) = out.last() {
-            check_route_order(prev, &IpRoute { start: start.clone(), end: end.clone(), ip_protocol })?;
+            check_route_order(
+                prev,
+                &IpRoute {
+                    start: start.clone(),
+                    end: end.clone(),
+                    ip_protocol,
+                },
+            )?;
         }
-        out.push(IpRoute { start, end, ip_protocol });
+        out.push(IpRoute {
+            start,
+            end,
+            ip_protocol,
+        });
     }
     Ok(out)
 }
@@ -305,7 +334,9 @@ pub fn parse_route_advertisement(payload: &[u8]) -> Result<Vec<IpRoute>, String>
 fn check_route_order(prev: &IpRoute, next: &IpRoute) -> Result<(), String> {
     let prev_family = prev.start.len();
     let next_family = next.start.len();
-    let cmp = prev_family.cmp(&next_family).then(prev.ip_protocol.cmp(&next.ip_protocol));
+    let cmp = prev_family
+        .cmp(&next_family)
+        .then(prev.ip_protocol.cmp(&next.ip_protocol));
     match cmp {
         std::cmp::Ordering::Greater => Err(format!(
             "routes are not ordered by IP version and IP protocol: {}-{} (protocol {}) precedes {}-{} (protocol {})",
@@ -360,12 +391,15 @@ pub fn is_rejected(prefix: &IpPrefix) -> bool {
 /// 收到新 `ADDRESS_ASSIGN` 后，只要本地某个地址不再被任何「非拒绝」前缀覆盖，
 /// 就说明代理撤回了地址 → 隧道必须关闭。
 pub fn withdrawn_local(local: &[IpPrefix], assigned: &[AssignedAddress]) -> Option<IpPrefix> {
-    local.iter().find(|p| {
-        let addr = p.local_addr();
-        !assigned
-            .iter()
-            .any(|a| !is_rejected(&a.prefix) && prefix_contains(&a.prefix, &addr))
-    }).cloned()
+    local
+        .iter()
+        .find(|p| {
+            let addr = p.local_addr();
+            !assigned
+                .iter()
+                .any(|a| !is_rejected(&a.prefix) && prefix_contains(&a.prefix, &addr))
+        })
+        .cloned()
 }
 
 fn ipv4_checksum(header: &[u8]) -> u16 {
@@ -513,7 +547,11 @@ impl MasqueServerSettings {
         let mut users = Vec::new();
         let mut emails: Vec<String> = Vec::new();
         // 官方 `Build`：`clients` 非空时覆盖 `users`。
-        let list = if s.clients.is_empty() { &s.users } else { &s.clients };
+        let list = if s.clients.is_empty() {
+            &s.users
+        } else {
+            &s.clients
+        };
         for u in list {
             let email = u.email.clone().unwrap_or_default();
             if email.is_empty() {
@@ -531,7 +569,11 @@ impl MasqueServerSettings {
                 return Err(format!(r#"MASQUE: duplicate "email" {email}"#));
             }
             emails.push(key);
-            users.push(MasqueServerUser { email, pass, level: u.level.unwrap_or(0) });
+            users.push(MasqueServerUser {
+                email,
+                pass,
+                level: u.level.unwrap_or(0),
+            });
         }
         let addrs = s.address.as_ref().map(|a| a.all()).unwrap_or_default();
         if addrs.is_empty() {
@@ -542,18 +584,23 @@ impl MasqueServerSettings {
         let mut v6 = false;
         for a in &addrs {
             // 官方 `netip.ParsePrefix` 保留配置里的主机地址，池用的是 `Masked()`。
-            let (server, bits) = parse_server_addr(a).map_err(|e| format!(r#"MASQUE: invalid "address" {a} > {e}"#))?;
+            let (server, bits) = parse_server_addr(a)
+                .map_err(|e| format!(r#"MASQUE: invalid "address" {a} > {e}"#))?;
             let masked = mask_prefix(&server, bits);
             let prefix = IpPrefix::new(masked.clone(), bits)?;
             if (prefix.is_v4() && v4) || (!prefix.is_v4() && v6) {
-                return Err(r#"MASQUE: "address" takes at most one IPv4 and one IPv6 prefix"#.to_string());
+                return Err(
+                    r#"MASQUE: "address" takes at most one IPv4 and one IPv6 prefix"#.to_string(),
+                );
             }
             v4 |= prefix.is_v4();
             v6 |= !prefix.is_v4();
             prefixes.push(MasqueServerAddress { prefix, server });
         }
         // 官方顺序实测：`users`/`email` 与 `address` 都先于 `security: "tls"`（批次 282）。
-        let security = stream.and_then(|st| st.security.clone()).unwrap_or_default();
+        let security = stream
+            .and_then(|st| st.security.clone())
+            .unwrap_or_default();
         if security != "tls" {
             return Err(r#"MASQUE requires "security": "tls""#.to_string());
         }
@@ -573,14 +620,26 @@ impl MasqueServerSettings {
         }
         // 官方 `proxy/masque.NewServer`：`mtu == 0` 时回落到 `masque.MinPacketSize`（1280）。
         // 配置构建期不报错（`-test` 对 mtu=0 仍是 `Configuration OK.`），运行时才取默认值。
-        let mtu = if mtu == 0 { MIN_PACKET_SIZE as u32 } else { mtu };
+        let mtu = if mtu == 0 {
+            MIN_PACKET_SIZE as u32
+        } else {
+            mtu
+        };
         let udp_layers = stream
             .and_then(|st| st.finalmask.as_ref())
             .map(|fm| crate::finalmask_udp::layers_from_chain(&fm.udp))
             .transpose()?
             .unwrap_or_default();
         let sockopt = stream.and_then(|st| st.sockopt.clone());
-        Ok(Self { users, path, path_query, address: prefixes, mtu, udp_layers, sockopt })
+        Ok(Self {
+            users,
+            path,
+            path_query,
+            address: prefixes,
+            mtu,
+            udp_layers,
+            sockopt,
+        })
     }
 
     /// 官方在 `proxy/masque.NewServer` 里才检查「前缀内必须是可用主机地址」
@@ -676,7 +735,9 @@ pub fn split_path_and_query(raw: &str) -> (String, Vec<(String, Vec<String>)>) {
 
 /// 解析 `a.b.c.d/n` 或 `[::]/n` 为「主机地址 + 前缀长度」，不要求低位全零。
 pub fn parse_server_addr(s: &str) -> Result<(Vec<u8>, u8), String> {
-    let (addr, bits) = s.rsplit_once('/').ok_or_else(|| format!("netip.ParsePrefix({s:?}): no '/'"))?;
+    let (addr, bits) = s
+        .rsplit_once('/')
+        .ok_or_else(|| format!("netip.ParsePrefix({s:?}): no '/'"))?;
     let bits: u8 = bits
         .parse()
         .map_err(|_| format!("netip.ParsePrefix({s:?}): bad prefix length {bits}"))?;
@@ -684,13 +745,18 @@ pub fn parse_server_addr(s: &str) -> Result<(Vec<u8>, u8), String> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .parse()
-        .map_err(|_| format!("netip.ParsePrefix({s:?}): ParseAddr({addr:?}): unable to parse IP"))?;
+        .map_err(|_| {
+            format!("netip.ParsePrefix({s:?}): ParseAddr({addr:?}): unable to parse IP")
+        })?;
     let bytes = match ip {
         std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
         std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
     };
     if bits as usize > bytes.len() * 8 {
-        return Err(format!("prefix length {bits} exceeds IP address length {}", bytes.len() * 8));
+        return Err(format!(
+            "prefix length {bits} exceeds IP address length {}",
+            bytes.len() * 8
+        ));
     }
     Ok((bytes, bits))
 }
@@ -757,7 +823,9 @@ fn normalize_path(path: &str) -> Result<String, String> {
         .replace("{&target,ipproto}", "&target=*&ipproto=*")
         .replace("{&ipproto,target}", "&ipproto=*&target=*");
     if !replaced.starts_with('/') || replaced.contains('{') || replaced.contains('}') {
-        return Err(format!("invalid \"path\": {path}, only the variables {{target}} and {{ipproto}} are supported"));
+        return Err(format!(
+            "invalid \"path\": {path}, only the variables {{target}} and {{ipproto}} are supported"
+        ));
     }
     Ok(replaced)
 }
@@ -782,7 +850,10 @@ impl MasqueClientSettings {
             return h.clone();
         }
         let server_name = self.sni.clone().unwrap_or_else(|| self.address.clone());
-        let name = server_name.trim_start_matches('[').trim_end_matches(']').to_string();
+        let name = server_name
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         if self.port == 443 {
             if name.parse::<std::net::Ipv6Addr>().is_ok() {
                 return format!("[{name}]");
@@ -792,13 +863,18 @@ impl MasqueClientSettings {
         crate::sockopt::join_host_port(&name, self.port)
     }
 
-    pub fn from_out(settings: &OutSettings, stream: Option<&StreamSettings>) -> Result<Self, String> {
+    pub fn from_out(
+        settings: &OutSettings,
+        stream: Option<&StreamSettings>,
+    ) -> Result<Self, String> {
         let address = settings
             .address
             .as_ref()
             .and_then(|a| a.text())
             .ok_or_else(|| "MASQUE: \"address\" is not set".to_string())?;
-        let port = settings.port.ok_or_else(|| "MASQUE: \"port\" is not set".to_string())?;
+        let port = settings
+            .port
+            .ok_or_else(|| "MASQUE: \"port\" is not set".to_string())?;
         let mut out = Self {
             address,
             port,
@@ -888,12 +964,11 @@ impl MasqueClientSettings {
                         "host" | "capsule-protocol" => {
                             return Err(format!("\"headers\" can't contain \"{k}\""));
                         }
-                        "authorization"
-                            if (ms.user.is_some() || ms.pass.is_some()) => {
-                                return Err(format!(
+                        "authorization" if (ms.user.is_some() || ms.pass.is_some()) => {
+                            return Err(format!(
                                     "\"headers\" can't contain \"{k}\" when \"user\" or \"pass\" is set"
                                 ));
-                            }
+                        }
                         _ => {}
                     }
                     out.headers.insert(k, v);
@@ -918,7 +993,11 @@ impl MasqueClientSettings {
                 .transpose()?
                 .unwrap_or_default();
             // 官方 `masque/dialer.go`：`FinalMask.DialTCP` —— h2 分支的 TCP 连接同样过链。
-            out.tcp_masks = st.finalmask.as_ref().map(|fm| fm.tcp.clone()).unwrap_or_default();
+            out.tcp_masks = st
+                .finalmask
+                .as_ref()
+                .map(|fm| fm.tcp.clone())
+                .unwrap_or_default();
         }
         Ok(out)
     }
@@ -973,8 +1052,20 @@ fn base64_encode(input: &[u8]) -> String {
 /// 请求地址时官方固定申请 `0.0.0.0/32` 与 `::/128`。
 pub fn default_address_requests() -> Vec<(u64, IpPrefix)> {
     vec![
-        (1, IpPrefix { ip: vec![0, 0, 0, 0], bits: 32 }),
-        (2, IpPrefix { ip: vec![0; 16], bits: 128 }),
+        (
+            1,
+            IpPrefix {
+                ip: vec![0, 0, 0, 0],
+                bits: 32,
+            },
+        ),
+        (
+            2,
+            IpPrefix {
+                ip: vec![0; 16],
+                bits: 128,
+            },
+        ),
     ]
 }
 
@@ -985,28 +1076,54 @@ mod tests {
 
     #[test]
     fn authority_matches_official_rules() {
-        let base = MasqueClientSettings { address: "example.com".into(), port: 443, ..Default::default() };
+        let base = MasqueClientSettings {
+            address: "example.com".into(),
+            port: 443,
+            ..Default::default()
+        };
         assert_eq!(base.authority(), "example.com");
-        let with_host = MasqueClientSettings { host: Some("cdn.example".into()), ..base.clone() };
+        let with_host = MasqueClientSettings {
+            host: Some("cdn.example".into()),
+            ..base.clone()
+        };
         assert_eq!(with_host.authority(), "cdn.example");
-        let v6 = MasqueClientSettings { address: "::1".into(), ..base.clone() };
+        let v6 = MasqueClientSettings {
+            address: "::1".into(),
+            ..base.clone()
+        };
         assert_eq!(v6.authority(), "[::1]");
-        let v6_port = MasqueClientSettings { address: "::1".into(), port: 8443, ..base.clone() };
+        let v6_port = MasqueClientSettings {
+            address: "::1".into(),
+            port: 8443,
+            ..base.clone()
+        };
         assert_eq!(v6_port.authority(), "[::1]:8443");
-        let v4_port = MasqueClientSettings { address: "127.0.0.1".into(), port: 8080, ..base };
+        let v4_port = MasqueClientSettings {
+            address: "127.0.0.1".into(),
+            port: 8080,
+            ..base
+        };
         assert_eq!(v4_port.authority(), "127.0.0.1:8080");
         // 显式 `serverName` 带方括号时按官方去括号后再拼
-        let sni = MasqueClientSettings { sni: Some("[2001:db8::1]".into()), port: 8443, ..Default::default() };
+        let sni = MasqueClientSettings {
+            sni: Some("[2001:db8::1]".into()),
+            port: 8443,
+            ..Default::default()
+        };
         assert_eq!(sni.authority(), "[2001:db8::1]:8443");
     }
 
     #[test]
     fn address_assign_roundtrip() {
         let assigned = vec![
-            AssignedAddress { request_id: 1, prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap() },
+            AssignedAddress {
+                request_id: 1,
+                prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(),
+            },
             AssignedAddress {
                 request_id: 2,
-                prefix: IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 64).unwrap(),
+                prefix: IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 64)
+                    .unwrap(),
             },
         ];
         let buf = encode_address_assign(&assigned);
@@ -1024,7 +1141,11 @@ mod tests {
         assert_eq!(parse_address_request(&caps[0].payload).unwrap(), reqs);
 
         let mut payload = Vec::new();
-        encode_addr_entry(0, &IpPrefix::new(vec![0, 0, 0, 0], 32).unwrap(), &mut payload);
+        encode_addr_entry(
+            0,
+            &IpPrefix::new(vec![0, 0, 0, 0], 32).unwrap(),
+            &mut payload,
+        );
         assert!(parse_address_request(&payload).is_err());
     }
 
@@ -1037,8 +1158,14 @@ mod tests {
 
     #[test]
     fn local_addr_masks_and_steps() {
-        assert_eq!(IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap().local_addr(), vec![10, 0, 0, 1]);
-        assert_eq!(IpPrefix::new(vec![10, 0, 0, 7], 32).unwrap().local_addr(), vec![10, 0, 0, 7]);
+        assert_eq!(
+            IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap().local_addr(),
+            vec![10, 0, 0, 1]
+        );
+        assert_eq!(
+            IpPrefix::new(vec![10, 0, 0, 7], 32).unwrap().local_addr(),
+            vec![10, 0, 0, 7]
+        );
     }
 
     #[test]
@@ -1072,26 +1199,43 @@ mod tests {
             v4([10, 0, 0, 128], [10, 0, 1, 255], 0),
         ]))
         .unwrap_err();
-        assert!(err.contains("overlap or are not in ascending order"), "{err}");
+        assert!(
+            err.contains("overlap or are not in ascending order"),
+            "{err}"
+        );
         // 协议降序
         let err = parse_route_advertisement(&payload(&[
             v4([10, 0, 0, 0], [10, 0, 0, 255], 6),
             v4([10, 0, 1, 0], [10, 0, 1, 255], 0),
         ]))
         .unwrap_err();
-        assert!(err.contains("not ordered by IP version and IP protocol"), "{err}");
+        assert!(
+            err.contains("not ordered by IP version and IP protocol"),
+            "{err}"
+        );
         // v6 在 v4 之后
         let err = parse_route_advertisement(&payload(&[
-            IpRoute { start: vec![0xfd; 16], end: vec![0xff; 16], ip_protocol: 0 },
+            IpRoute {
+                start: vec![0xfd; 16],
+                end: vec![0xff; 16],
+                ip_protocol: 0,
+            },
             v4([10, 0, 0, 0], [10, 0, 0, 255], 0),
         ]))
         .unwrap_err();
-        assert!(err.contains("not ordered by IP version and IP protocol"), "{err}");
+        assert!(
+            err.contains("not ordered by IP version and IP protocol"),
+            "{err}"
+        );
         // 合法：v4 两段升序、再 v6
         let ok = vec![
             v4([10, 0, 0, 0], [10, 0, 0, 255], 0),
             v4([10, 0, 1, 0], [10, 0, 1, 255], 0),
-            IpRoute { start: vec![0xfd; 16], end: vec![0xff; 16], ip_protocol: 0 },
+            IpRoute {
+                start: vec![0xfd; 16],
+                end: vec![0xff; 16],
+                ip_protocol: 0,
+            },
         ];
         assert_eq!(parse_route_advertisement(&payload(&ok)).unwrap(), ok);
     }
@@ -1101,7 +1245,11 @@ mod tests {
         // ADDRESS_ASSIGN：8193 条即超上限
         let mut payload = Vec::new();
         for i in 0..8193u64 {
-            encode_addr_entry(i + 1, &IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(), &mut payload);
+            encode_addr_entry(
+                i + 1,
+                &IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(),
+                &mut payload,
+            );
         }
         let err = parse_address_assign(&payload).unwrap_err();
         assert_eq!(
@@ -1123,30 +1271,51 @@ mod tests {
             IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 128).unwrap(),
         ];
         let kept = vec![
-            AssignedAddress { request_id: 0, prefix: IpPrefix::new(vec![10, 0, 0, 2], 32).unwrap() },
             AssignedAddress {
                 request_id: 0,
-                prefix: IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 128).unwrap(),
+                prefix: IpPrefix::new(vec![10, 0, 0, 2], 32).unwrap(),
+            },
+            AssignedAddress {
+                request_id: 0,
+                prefix: IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 128)
+                    .unwrap(),
             },
         ];
         assert!(withdrawn_local(&local, &kept).is_none());
         // 只留下 v4：v6 地址被撤回
-        let v4_only = vec![
-            AssignedAddress { request_id: 0, prefix: IpPrefix::new(vec![10, 0, 0, 2], 32).unwrap() },
-        ];
+        let v4_only = vec![AssignedAddress {
+            request_id: 0,
+            prefix: IpPrefix::new(vec![10, 0, 0, 2], 32).unwrap(),
+        }];
         let gone = withdrawn_local(&local, &v4_only).expect("v6 withdrawal");
         assert_eq!(gone.local_addr().len(), 16);
         // 拒绝前缀不算覆盖
-        let rejected = vec![AssignedAddress { request_id: 1, prefix: rejected_prefix(false) }];
+        let rejected = vec![AssignedAddress {
+            request_id: 1,
+            prefix: rejected_prefix(false),
+        }];
         assert!(withdrawn_local(&local, &rejected).is_some());
         // 前缀覆盖地址（而非等于地址）
         let via_prefix = vec![
-            AssignedAddress { request_id: 1, prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap() },
-            AssignedAddress { request_id: 1, prefix: IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 64).unwrap() },
+            AssignedAddress {
+                request_id: 1,
+                prefix: IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(),
+            },
+            AssignedAddress {
+                request_id: 1,
+                prefix: IpPrefix::new(vec![0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 64)
+                    .unwrap(),
+            },
         ];
         assert!(withdrawn_local(&local, &via_prefix).is_none());
-        assert!(prefix_contains(&IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(), &[10, 0, 0, 2]));
-        assert!(!prefix_contains(&IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(), &[10, 0, 1, 2]));
+        assert!(prefix_contains(
+            &IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(),
+            &[10, 0, 0, 2]
+        ));
+        assert!(!prefix_contains(
+            &IpPrefix::new(vec![10, 0, 0, 0], 24).unwrap(),
+            &[10, 0, 1, 2]
+        ));
         assert!(is_rejected(&rejected_prefix(true)));
     }
 
@@ -1165,7 +1334,11 @@ mod tests {
         assert_eq!(caps[0].type_id, CAPSULE_DATAGRAM);
         let body = parse_datagram_capsule(&caps[0].payload).unwrap();
         assert_eq!(body[8], 63);
-        assert_eq!(ipv4_checksum(&body[..20]), 0, "重算后的头校验和必须自校验为 0");
+        assert_eq!(
+            ipv4_checksum(&body[..20]),
+            0,
+            "重算后的头校验和必须自校验为 0"
+        );
     }
 
     #[test]
@@ -1236,9 +1409,15 @@ mod tests {
         assert!(MasqueClientSettings::from_out(&o, Some(&bad)).is_err());
     }
 
-    fn in_cfg(address: Option<&[&str]>, mtu: Option<u32>, users: Vec<crate::config::User>) -> crate::config::InSettings {
+    fn in_cfg(
+        address: Option<&[&str]>,
+        mtu: Option<u32>,
+        users: Vec<crate::config::User>,
+    ) -> crate::config::InSettings {
         crate::config::InSettings {
-            address: address.map(|a| crate::config::AddressValue::Many(a.iter().map(|s| s.to_string()).collect())),
+            address: address.map(|a| {
+                crate::config::AddressValue::Many(a.iter().map(|s| s.to_string()).collect())
+            }),
             mtu,
             users,
             ..Default::default()
@@ -1246,7 +1425,11 @@ mod tests {
     }
 
     fn stream(network: &str, security: &str) -> crate::config::StreamSettings {
-        crate::config::StreamSettings { network: Some(network.into()), security: Some(security.into()), ..Default::default() }
+        crate::config::StreamSettings {
+            network: Some(network.into()),
+            security: Some(security.into()),
+            ..Default::default()
+        }
     }
 
     fn user(email: &str, pass: &str) -> crate::config::User {
@@ -1271,7 +1454,11 @@ mod tests {
 
     #[test]
     fn server_settings_accept_host_prefix() {
-        let s = in_cfg(Some(&["10.0.0.1/24", "fd00::1/120"]), Some(1280), vec![user("u1", "p1")]);
+        let s = in_cfg(
+            Some(&["10.0.0.1/24", "fd00::1/120"]),
+            Some(1280),
+            vec![user("u1", "p1")],
+        );
         let st = stream("masque", "tls");
         let cfg = MasqueServerSettings::from_in(&s, Some(&st)).unwrap();
         assert_eq!(cfg.address.len(), 2);
@@ -1284,8 +1471,16 @@ mod tests {
     #[test]
     fn server_settings_require_masque_transport_and_tls() {
         let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("u1", "p1")]);
-        assert!(MasqueServerSettings::from_in(&s, Some(&stream("tcp", "tls"))).unwrap_err().contains("not masque transport"));
-        assert!(MasqueServerSettings::from_in(&s, Some(&stream("masque", "none"))).unwrap_err().contains("security"));
+        assert!(
+            MasqueServerSettings::from_in(&s, Some(&stream("tcp", "tls")))
+                .unwrap_err()
+                .contains("not masque transport")
+        );
+        assert!(
+            MasqueServerSettings::from_in(&s, Some(&stream("masque", "none")))
+                .unwrap_err()
+                .contains("security")
+        );
     }
 
     #[test]
@@ -1307,15 +1502,29 @@ mod tests {
         let (path, q) = split_path_and_query(DEFAULT_PATH);
         assert_eq!(path, "/.well-known/masque/ip/*/*/");
         assert!(q.is_empty());
-        let m = MasqueServerSettings { path, path_query: q, ..Default::default() };
+        let m = MasqueServerSettings {
+            path,
+            path_query: q,
+            ..Default::default()
+        };
         assert!(m.path_matches("/.well-known/masque/ip/*/*/", None));
         assert!(m.path_matches("/.well-known/masque/ip/*/*/", Some("")));
-        assert!(!m.path_matches("/.well-known/masque/ip/*/*", None), "少一个斜杠不匹配");
-        assert!(!m.path_matches("/.well-known/masque/ip/*/*/", Some("a=1")), "多带查询不匹配");
+        assert!(
+            !m.path_matches("/.well-known/masque/ip/*/*", None),
+            "少一个斜杠不匹配"
+        );
+        assert!(
+            !m.path_matches("/.well-known/masque/ip/*/*/", Some("a=1")),
+            "多带查询不匹配"
+        );
 
         // 带查询的模板：键集合一致、值逐项相等才算命中（顺序无关，值顺序有关）。
         let (path, q) = split_path_and_query("/masque/ip?target=*&ipproto=*");
-        let m = MasqueServerSettings { path, path_query: q, ..Default::default() };
+        let m = MasqueServerSettings {
+            path,
+            path_query: q,
+            ..Default::default()
+        };
         assert!(m.path_matches("/masque/ip", Some("target=*&ipproto=*")));
         assert!(m.path_matches("/masque/ip", Some("ipproto=*&target=*")));
         assert!(!m.path_matches("/masque/ip", Some("target=*")));
@@ -1324,25 +1533,40 @@ mod tests {
 
         // percent 解码对齐 Go `url.Path`。
         let (path, q) = split_path_and_query("/a%20b");
-        let m = MasqueServerSettings { path, path_query: q, ..Default::default() };
+        let m = MasqueServerSettings {
+            path,
+            path_query: q,
+            ..Default::default()
+        };
         assert!(m.path_matches("/a%20b", None));
         assert!(m.path_matches("/a b", None));
     }
 
     #[test]
     fn server_versions_match_official() {
-        assert_eq!(server_versions(&[]), (false, true), "没写 alpn 默认 h3-only");
+        assert_eq!(
+            server_versions(&[]),
+            (false, true),
+            "没写 alpn 默认 h3-only"
+        );
         assert_eq!(server_versions(&["h2".into()]), (true, false));
         assert_eq!(server_versions(&["h3".into()]), (false, true));
         assert_eq!(server_versions(&["h2".into(), "h3".into()]), (true, true));
-        assert_eq!(server_versions(&["H2".into()]), (true, false), "大小写不敏感");
+        assert_eq!(
+            server_versions(&["H2".into()]),
+            (true, false),
+            "大小写不敏感"
+        );
     }
 
     #[test]
     fn mtu_zero_defaults_to_min_packet_size() {
         let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("u1", "p1")]);
         let cfg = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
-        assert_eq!(cfg.mtu, MIN_PACKET_SIZE as u32, "缺省 mtu 必须是官方 MinPacketSize");
+        assert_eq!(
+            cfg.mtu, MIN_PACKET_SIZE as u32,
+            "缺省 mtu 必须是官方 MinPacketSize"
+        );
         let s = in_cfg(Some(&["10.0.0.1/24"]), Some(0), vec![user("u1", "p1")]);
         let cfg = MasqueServerSettings::from_in(&s, Some(&stream("masque", "tls"))).unwrap();
         assert_eq!(cfg.mtu, MIN_PACKET_SIZE as u32, "显式 mtu=0 同样回落");
@@ -1355,17 +1579,35 @@ mod tests {
     fn server_settings_validate_users_and_mtu() {
         let st = stream("masque", "tls");
         let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("", "p")]);
-        assert_eq!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err(), r#"MASQUE: "email" is empty"#);
+        assert_eq!(
+            MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err(),
+            r#"MASQUE: "email" is empty"#
+        );
         let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("a:b", "p")]);
-        assert!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err().contains("invalid \"email\""));
+        assert!(MasqueServerSettings::from_in(&s, Some(&st))
+            .unwrap_err()
+            .contains("invalid \"email\""));
         let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("a", "")]);
-        assert!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err().contains("is empty"));
-        let s = in_cfg(Some(&["10.0.0.1/24"]), None, vec![user("a", "p"), user("A", "q")]);
-        assert!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err().contains("duplicate"));
+        assert!(MasqueServerSettings::from_in(&s, Some(&st))
+            .unwrap_err()
+            .contains("is empty"));
+        let s = in_cfg(
+            Some(&["10.0.0.1/24"]),
+            None,
+            vec![user("a", "p"), user("A", "q")],
+        );
+        assert!(MasqueServerSettings::from_in(&s, Some(&st))
+            .unwrap_err()
+            .contains("duplicate"));
         let s = in_cfg(Some(&["10.0.0.1/24"]), Some(1000), vec![user("u1", "p1")]);
-        assert!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err().contains("between 1280 and 65535"));
+        assert!(MasqueServerSettings::from_in(&s, Some(&st))
+            .unwrap_err()
+            .contains("between 1280 and 65535"));
         let s = in_cfg(None, None, vec![user("u1", "p1")]);
-        assert_eq!(MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err(), r#"MASQUE: "address" is not set"#);
+        assert_eq!(
+            MasqueServerSettings::from_in(&s, Some(&st)).unwrap_err(),
+            r#"MASQUE: "address" is not set"#
+        );
     }
 
     #[test]
@@ -1408,21 +1650,30 @@ mod tests {
         assert_eq!(s.keep_alive, Some(Duration::from_secs(45)));
         // hKeepAlivePeriod: 0 也回落到 45s
         let ms = MasqueStreamSettings {
-            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(0), ..Default::default() }),
+            xmux: Some(crate::config::MasqueXmuxSettings {
+                h_keep_alive_period: Some(0),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let s = out_with(Some(ms), None);
         assert_eq!(s.keep_alive, Some(Duration::from_secs(45)));
         // 正数按秒
         let ms = MasqueStreamSettings {
-            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(20), ..Default::default() }),
+            xmux: Some(crate::config::MasqueXmuxSettings {
+                h_keep_alive_period: Some(20),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let s = out_with(Some(ms), None);
         assert_eq!(s.keep_alive, Some(Duration::from_secs(20)));
         // 负数关闭（官方 `keepAlivePeriod <= 0` 不起保活任务）
         let ms = MasqueStreamSettings {
-            xmux: Some(crate::config::MasqueXmuxSettings { h_keep_alive_period: Some(-1), ..Default::default() }),
+            xmux: Some(crate::config::MasqueXmuxSettings {
+                h_keep_alive_period: Some(-1),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let s = out_with(Some(ms), None);
@@ -1431,7 +1682,10 @@ mod tests {
 
     #[test]
     fn allow_self_signed_false_requires_pin() {
-        let ms = MasqueStreamSettings { allow_self_signed: Some(false), ..Default::default() };
+        let ms = MasqueStreamSettings {
+            allow_self_signed: Some(false),
+            ..Default::default()
+        };
         let st = StreamSettings {
             network: Some("masque".into()),
             security: Some("tls".into()),
@@ -1459,7 +1713,10 @@ mod tests {
             certificates: vec![],
             fingerprint: None,
         };
-        let ms = MasqueStreamSettings { allow_self_signed: Some(false), ..Default::default() };
+        let ms = MasqueStreamSettings {
+            allow_self_signed: Some(false),
+            ..Default::default()
+        };
         let s = out_with(Some(ms), Some(ts));
         assert!(!s.allow_self_signed);
         assert_eq!(s.pin.unwrap()[0], 0xaa);
@@ -1526,7 +1783,13 @@ pub(crate) fn parse_ipv4_udp(packet: &[u8]) -> Option<UdpPacket> {
     })
 }
 
-pub(crate) fn build_ipv4_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn build_ipv4_udp(
+    src: &[u8],
+    dst: &[u8],
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     let total = 20 + 8 + payload.len();
     let mut pkt = vec![0u8; 20];
     pkt[0] = 0x45;
@@ -1576,7 +1839,13 @@ mod udp_shared_tests {
 
     #[test]
     fn ipv4_udp_build_parse_roundtrip() {
-        let pkt = build_ipv4_udp(&[10, 0, 0, 2], &[192, 168, 1, 5], 41234, 39399, b"rxray-udp");
+        let pkt = build_ipv4_udp(
+            &[10, 0, 0, 2],
+            &[192, 168, 1, 5],
+            41234,
+            39399,
+            b"rxray-udp",
+        );
         let back = parse_ipv4_udp(&pkt).expect("parse");
         assert_eq!((back.sport, back.dport), (41234, 39399));
         assert_eq!(back.src, vec![10, 0, 0, 2]);
@@ -1615,7 +1884,13 @@ fn base64_first_error(s: &str) -> Option<usize> {
     None
 }
 
-pub(crate) fn build_ipv6_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn build_ipv6_udp(
+    src: &[u8],
+    dst: &[u8],
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     let plen = 8 + payload.len();
     let mut pkt = vec![0u8; 40];
     pkt[0] = 0x60;
@@ -1638,7 +1913,11 @@ pub(crate) fn build_ipv6_udp(src: &[u8], dst: &[u8], sport: u16, dport: u16, pay
     pseudo.extend_from_slice(&pkt[40..]);
     let ck = {
         let s = ipv4_hdr_checksum(&pseudo);
-        if s == 0 { 0xffff } else { s }
+        if s == 0 {
+            0xffff
+        } else {
+            s
+        }
     };
     let off = 40 + 6;
     pkt[off..off + 2].copy_from_slice(&ck.to_be_bytes());
@@ -1690,10 +1969,14 @@ mod masque_finalmask_tests {
             serde_json::from_str(r#"{"address":"127.0.0.1","port":1}"#).unwrap();
         let cli = MasqueClientSettings::from_out(&out_settings, Some(&st)).unwrap();
         assert_eq!(cli.udp_layers.len(), 1);
-        assert!(matches!(cli.udp_layers[0], crate::finalmask_udp::UdpLayer::Salamander { .. }));
+        assert!(matches!(
+            cli.udp_layers[0],
+            crate::finalmask_udp::UdpLayer::Salamander { .. }
+        ));
 
         // 空 / 缺省 finalmask：一条链都不建，运行期就走原生 socket（保留 DPLPMTUD）。
-        let st2: StreamSettings = serde_json::from_str(r#"{"network":"masque","security":"tls"}"#).unwrap();
+        let st2: StreamSettings =
+            serde_json::from_str(r#"{"network":"masque","security":"tls"}"#).unwrap();
         let cli2 = MasqueClientSettings::from_out(&out_settings, Some(&st2)).unwrap();
         assert!(cli2.udp_layers.is_empty());
 

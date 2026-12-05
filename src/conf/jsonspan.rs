@@ -81,7 +81,11 @@ impl<'a> Parser<'a> {
                     }
                     self.i += 1;
                     let value = self.value()?;
-                    fields.push(Field { key, key_end, value });
+                    fields.push(Field {
+                        key,
+                        key_end,
+                        value,
+                    });
                     self.ws();
                     match self.b.get(self.i) {
                         Some(b',') => self.i += 1,
@@ -92,7 +96,11 @@ impl<'a> Parser<'a> {
                         _ => return None,
                     }
                 }
-                Some(Node { kind: Kind::Object(fields), start, end: self.i })
+                Some(Node {
+                    kind: Kind::Object(fields),
+                    start,
+                    end: self.i,
+                })
             }
             b'[' => {
                 let start = self.i;
@@ -115,19 +123,35 @@ impl<'a> Parser<'a> {
                         _ => return None,
                     }
                 }
-                Some(Node { kind: Kind::Array(items), start, end: self.i })
+                Some(Node {
+                    kind: Kind::Array(items),
+                    start,
+                    end: self.i,
+                })
             }
             b'"' => {
                 let start = self.i;
                 let end = self.string_end()?;
-                Some(Node { kind: Kind::Leaf("string"), start, end })
+                Some(Node {
+                    kind: Kind::Leaf("string"),
+                    start,
+                    end,
+                })
             }
             b't' | b'f' => {
                 let start = self.i;
-                let word = if c == b't' { b"true".as_slice() } else { b"false".as_slice() };
+                let word = if c == b't' {
+                    b"true".as_slice()
+                } else {
+                    b"false".as_slice()
+                };
                 if self.b[self.i..].starts_with(word) {
                     self.i += word.len();
-                    Some(Node { kind: Kind::Leaf("bool"), start, end: self.i })
+                    Some(Node {
+                        kind: Kind::Leaf("bool"),
+                        start,
+                        end: self.i,
+                    })
                 } else {
                     None
                 }
@@ -136,7 +160,11 @@ impl<'a> Parser<'a> {
                 let start = self.i;
                 if self.b[self.i..].starts_with(b"null") {
                     self.i += 4;
-                    Some(Node { kind: Kind::Leaf("null"), start, end: self.i })
+                    Some(Node {
+                        kind: Kind::Leaf("null"),
+                        start,
+                        end: self.i,
+                    })
                 } else {
                     None
                 }
@@ -144,21 +172,31 @@ impl<'a> Parser<'a> {
             _ => {
                 let start = self.i;
                 while self.i < self.b.len()
-                    && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+                    && matches!(
+                        self.b[self.i],
+                        b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+                    )
                 {
                     self.i += 1;
                 }
                 if self.i == start {
                     return None;
                 }
-                Some(Node { kind: Kind::Leaf("number"), start, end: self.i })
+                Some(Node {
+                    kind: Kind::Leaf("number"),
+                    start,
+                    end: self.i,
+                })
             }
         }
     }
 }
 
 pub fn parse(raw: &str) -> Option<Node> {
-    let mut p = Parser { b: raw.as_bytes(), i: 0 };
+    let mut p = Parser {
+        b: raw.as_bytes(),
+        i: 0,
+    };
     p.ws();
     p.value()
 }
@@ -270,7 +308,15 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
         "finalQuery",
         "unexpectedIPs",
     ];
-    const INBOUND: &[&str] = &["protocol", "port", "listen", "settings", "tag", "streamSettings", "sniffing"];
+    const INBOUND: &[&str] = &[
+        "protocol",
+        "port",
+        "listen",
+        "settings",
+        "tag",
+        "streamSettings",
+        "sniffing",
+    ];
     const OUTBOUND: &[&str] = &[
         "protocol",
         "sendThrough",
@@ -291,7 +337,12 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
     const API: &[&str] = &["tag", "listen", "services"];
     const METRICS: &[&str] = &["tag", "listen"];
     const REVERSE: &[&str] = &["bridges", "portals"];
-    const OBSERVATORY: &[&str] = &["subjectSelector", "probeURL", "probeInterval", "enableConcurrency"];
+    const OBSERVATORY: &[&str] = &[
+        "subjectSelector",
+        "probeURL",
+        "probeInterval",
+        "enableConcurrency",
+    ];
     const BURST_OBSERVATORY: &[&str] = &["subjectSelector", "pingConfig"];
     const VERSION: &[&str] = &["min", "max"];
     const GEODATA: &[&str] = &["cron", "outbound", "assets"];
@@ -373,7 +424,13 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
         "spiderX",
     ];
     // `headers` 是用户数据（header 名），不递归。
-    const WS: &[&str] = &["host", "path", "headers", "acceptProxyProtocol", "heartbeatPeriod"];
+    const WS: &[&str] = &[
+        "host",
+        "path",
+        "headers",
+        "acceptProxyProtocol",
+        "heartbeatPeriod",
+    ];
     const GRPC: &[&str] = &[
         "authority",
         "serviceName",
@@ -559,7 +616,15 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
     ];
     const FRAGMENT_CFG: &[&str] = &["packets", "length", "interval", "maxSplit"];
     const NOISE_CFG: &[&str] = &["type", "packet", "delay", "applyTo"];
-    const FINAL_RULE_CFG: &[&str] = &["action", "network", "port", "ip", "delay", "logLevel", "blockDelay"];
+    const FINAL_RULE_CFG: &[&str] = &[
+        "action",
+        "network",
+        "port",
+        "ip",
+        "delay",
+        "logLevel",
+        "blockDelay",
+    ];
     const PEER_CFG: &[&str] = &[
         "publicKey",
         "preSharedKey",
@@ -640,7 +705,9 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
         ("version", VERSION),
         ("geodata", GEODATA),
     ] {
-        let Some(child) = root.get_mut(key) else { continue };
+        let Some(child) = root.get_mut(key) else {
+            continue;
+        };
         if let Some(m) = as_obj(child) {
             canon_keys(m, names);
         }
@@ -674,7 +741,9 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
     }
     for key in ["inbounds", "outbounds"] {
         let names = if key == "inbounds" { INBOUND } else { OUTBOUND };
-        let Some(list) = root.get_mut(key) else { continue };
+        let Some(list) = root.get_mut(key) else {
+            continue;
+        };
         for item in objects(list) {
             let Some(m) = as_obj(item) else { continue };
             canon_keys(m, names);
@@ -844,7 +913,10 @@ fn field<'n>(node: &'n Node, key: &str) -> Option<&'n Node> {
 /// 记的是原文键）。这里按大小写不敏感找到实际键，找不到就退回规范名。
 fn key_of(node: &Node, canonical: &str) -> String {
     if let Kind::Object(fields) = &node.kind {
-        if let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case(canonical)) {
+        if let Some(f) = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case(canonical))
+        {
             return f.key.clone();
         }
     }
@@ -861,7 +933,11 @@ fn type_err(node: &Node, path: &str, go_type: &str, struct_prefix: bool) -> (usi
         format!(
             "json: cannot unmarshal {} into {}{} of type {}",
             kind_name(&node.kind),
-            if struct_prefix { "Go struct field " } else { "" },
+            if struct_prefix {
+                "Go struct field "
+            } else {
+                ""
+            },
             path,
             go_type
         ),
@@ -929,9 +1005,7 @@ fn type_err_int(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, St
     };
     (
         err_offset(node),
-        format!(
-            "json: cannot unmarshal {kind} into Go struct field {path} of type {go_type}"
-        ),
+        format!("json: cannot unmarshal {kind} into Go struct field {path} of type {go_type}"),
     )
 }
 
@@ -939,16 +1013,17 @@ fn type_err_raw(raw: &str, node: &Node, path: &str, go_type: &str) -> (usize, St
     let kind = go_kind_text(raw, node, go_type);
     (
         err_offset(node),
-        format!(
-            "json: cannot unmarshal {kind} into Go struct field {path} of type {go_type}"
-        ),
+        format!("json: cannot unmarshal {kind} into Go struct field {path} of type {go_type}"),
     )
 }
 
-
-
-
-fn string_list_field(raw: &str, parent: &Node, key: &str, path: &str, out: &mut Vec<(usize, String)>) {
+fn string_list_field(
+    raw: &str,
+    parent: &Node,
+    key: &str,
+    path: &str,
+    out: &mut Vec<(usize, String)>,
+) {
     let Some(f) = field(parent, key).filter(|f| !is_null(f)) else {
         return;
     };
@@ -1030,7 +1105,12 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
     if let Some(p) = field(&root, "policy").filter(|n| matches!(n.kind, Kind::Object(_))) {
         if let Some(f) = field(p, "system").filter(|f| !is_null(f)) {
             if !matches!(f.kind, Kind::Object(_)) {
-                out.push(type_err_raw(raw, f, "Config.policy.system", "conf.SystemPolicy"));
+                out.push(type_err_raw(
+                    raw,
+                    f,
+                    "Config.policy.system",
+                    "conf.SystemPolicy",
+                ));
             } else if let Kind::Object(sf) = &f.kind {
                 for k in [
                     "statsInboundUplink",
@@ -1038,7 +1118,11 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
                     "statsOutboundUplink",
                     "statsOutboundDownlink",
                 ] {
-                    if let Some(g) = sf.iter().find(|g| g.key.eq_ignore_ascii_case(k)).filter(|g| !is_null(&g.value)) {
+                    if let Some(g) = sf
+                        .iter()
+                        .find(|g| g.key.eq_ignore_ascii_case(k))
+                        .filter(|g| !is_null(&g.value))
+                    {
                         if !kind_matches(raw, &g.value, "bool") {
                             out.push(type_err_raw(
                                 raw,
@@ -1054,15 +1138,34 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
     }
     if let Some(b) = field(&root, "burstObservatory").filter(|f| !is_null(f)) {
         if !matches!(b.kind, Kind::Object(_)) {
-            out.push(type_err_raw(raw, b, "Config.burstObservatory", "conf.BurstObservatoryConfig"));
+            out.push(type_err_raw(
+                raw,
+                b,
+                "Config.burstObservatory",
+                "conf.BurstObservatoryConfig",
+            ));
         } else {
-            string_list_field(raw, b, "subjectSelector", "Config.burstObservatory.subjectSelector", &mut out);
+            string_list_field(
+                raw,
+                b,
+                "subjectSelector",
+                "Config.burstObservatory.subjectSelector",
+                &mut out,
+            );
             if let Kind::Object(bf) = &b.kind {
-                if let Some(f) = bf.iter().find(|f| f.key.eq_ignore_ascii_case("pingConfig")).filter(|f| !is_null(&f.value)) {
+                if let Some(f) = bf
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("pingConfig"))
+                    .filter(|f| !is_null(&f.value))
+                {
                     match &f.value.kind {
                         Kind::Object(inner) => {
                             let (k, go) = ("destination", "string");
-                            if let Some(g) = inner.iter().find(|g| g.key.eq_ignore_ascii_case(k)).filter(|g| !is_null(&g.value)) {
+                            if let Some(g) = inner
+                                .iter()
+                                .find(|g| g.key.eq_ignore_ascii_case(k))
+                                .filter(|g| !is_null(&g.value))
+                            {
                                 if !matches!(g.value.kind, Kind::Leaf("string")) {
                                     out.push(type_err_raw(
                                         raw,
@@ -1086,10 +1189,24 @@ pub fn misc_decode_error(raw: &str) -> Vec<(usize, String)> {
     }
     if let Some(o) = field(&root, "observatory").filter(|f| !is_null(f)) {
         if !matches!(o.kind, Kind::Object(_)) {
-            out.push(type_err_raw(raw, o, "Config.observatory", "conf.ObservatoryConfig"));
+            out.push(type_err_raw(
+                raw,
+                o,
+                "Config.observatory",
+                "conf.ObservatoryConfig",
+            ));
         } else {
-            string_list_field(raw, o, "subjectSelector", "Config.observatory.subjectSelector", &mut out);
-            for (k, go, is_str) in [("probeUrl", "string", true), ("enableConcurrency", "bool", false)] {
+            string_list_field(
+                raw,
+                o,
+                "subjectSelector",
+                "Config.observatory.subjectSelector",
+                &mut out,
+            );
+            for (k, go, is_str) in [
+                ("probeUrl", "string", true),
+                ("enableConcurrency", "bool", false),
+            ] {
                 if let Some(f) = field(o, k).filter(|f| !is_null(f)) {
                     let ok = if is_str {
                         matches!(f.kind, Kind::Leaf("string"))
@@ -1137,9 +1254,9 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
         // `clientIP` 走地址解析：`at line 1 char 1` 固定，无 `Config` 路径。
         // `clientIp`（NameServerConfig 以外的大写变体见下）同属 `*Address`，文案一致。
         for key in ["clientIP", "clientIp"] {
-        if let Some(f) = field(dns, key).filter(|f| !is_null(f)) {
-            if !matches!(f.kind, Kind::Leaf("string")) {
-                out.push((
+            if let Some(f) = field(dns, key).filter(|f| !is_null(f)) {
+                if !matches!(f.kind, Kind::Leaf("string")) {
+                    out.push((
                     0,
                     Some(addr_char(raw, f)),
                     false,
@@ -1149,8 +1266,8 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
                         kind_name(&f.kind)
                     ),
                 ));
+                }
             }
-        }
         }
         // `hosts`：非对象时 char 是「该 token 的长度」（标量）或 1（数组）；值非法时无 at。
         if let Some(f) = field(dns, "hosts").filter(|f| !is_null(f)) {
@@ -1234,8 +1351,10 @@ pub fn dns_routing_decode_error(raw: &str) -> Vec<(usize, Option<u32>, bool, Str
                         let Kind::Object(ef) = &it.kind else {
                             continue;
                         };
-                        if let Some(t) =
-                            ef.iter().find(|x| x.key.eq_ignore_ascii_case("tag")).filter(|x| !is_null(&x.value))
+                        if let Some(t) = ef
+                            .iter()
+                            .find(|x| x.key.eq_ignore_ascii_case("tag"))
+                            .filter(|x| !is_null(&x.value))
                         {
                             if !matches!(t.value.kind, Kind::Leaf("string")) {
                                 out.push((
@@ -1312,7 +1431,12 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                     continue;
                 }
                 if !matches!(e.value.kind, Kind::Leaf("string")) {
-                    errs.push(type_err(&e.value, &format!("Config.log.{}", e.key), "string", true));
+                    errs.push(type_err(
+                        &e.value,
+                        &format!("Config.log.{}", e.key),
+                        "string",
+                        true,
+                    ));
                 }
             }
         }
@@ -1354,12 +1478,7 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                 continue;
             }
             if !matches!(item.kind, Kind::Object(_)) {
-                errs.push(type_err(
-                    item,
-                    &format!("Config.{key}.{i}"),
-                    go_elem,
-                    false,
-                ));
+                errs.push(type_err(item, &format!("Config.{key}.{i}"), go_elem, false));
                 continue;
             }
             if let Some(p) = field(item, "protocol").filter(|p| !is_null(p)) {
@@ -1508,7 +1627,12 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
             errs.push(type_err(n, "Config.routing", "conf.RouterConfig", true));
         } else if let Some(v) = field(n, "rules").filter(|v| !is_null(v)) {
             if !matches!(v.kind, Kind::Array(_)) {
-                errs.push(type_err(v, "Config.routing.rules", "[]jsontext.Value", true));
+                errs.push(type_err(
+                    v,
+                    "Config.routing.rules",
+                    "[]jsontext.Value",
+                    true,
+                ));
             }
         }
     }
@@ -1595,18 +1719,13 @@ fn scan_number(seg: &str) -> Result<u64, TErr> {
     }
     if i < b.len() {
         return Err(TErr::Json(
-            format!(
-                "invalid character '{}' after top-level value",
-                b[i] as char
-            ),
+            format!("invalid character '{}' after top-level value", b[i] as char),
             (i + 1) as u32,
         ));
     }
     if float || neg {
         return Err(TErr::Json(
-            format!(
-                "json: cannot unmarshal number {seg} into Go value of type uint32"
-            ),
+            format!("json: cannot unmarshal number {seg} into Go value of type uint32"),
             i as u32,
         ));
     }
@@ -1705,7 +1824,10 @@ fn port_kind_issue(v: &Node, raw: &str) -> Option<(String, Option<u32>)> {
                     || raw.contains('.')
                     || raw.contains('e')
                     || raw.contains('E')
-                    || raw.parse::<u64>().map(|n| n > u32::MAX as u64).unwrap_or(true);
+                    || raw
+                        .parse::<u64>()
+                        .map(|n| n > u32::MAX as u64)
+                        .unwrap_or(true);
                 bad.then(|| {
                     (
                         format!("json: cannot unmarshal number {raw} into Go value of type uint32"),
@@ -1766,11 +1888,7 @@ pub fn inbound_port_error(raw: &str) -> Option<(usize, Option<u32>, String)> {
             Kind::Leaf("string") => {
                 let s = raw[f.value.start + 1..f.value.end - 1].to_string();
                 if let Err((outer, inner, c)) = parse_port_string(&s) {
-                    return Some((
-                        f.value.start,
-                        c,
-                        format!("infra/conf: {outer} > {inner}"),
-                    ));
+                    return Some((f.value.start, c, format!("infra/conf: {outer} > {inner}")));
                 }
             }
             Kind::Leaf("null") => {}
@@ -1802,7 +1920,6 @@ fn string_list_like(n: &Node) -> bool {
         _ => false,
     }
 }
-
 
 /// 数字字面量是否为整数（Go 解 `int64` 时 `1.5` 会失败）。
 fn int_literal(raw: &str, n: &Node) -> bool {
@@ -1960,7 +2077,10 @@ fn int16_ok(raw: &str, n: &Node) -> bool {
         return false;
     }
     let t = &raw[n.start..n.end];
-    is_int_text(t) && t.parse::<i64>().map(|v| (-32768..=32767).contains(&v)).unwrap_or(false)
+    is_int_text(t)
+        && t.parse::<i64>()
+            .map(|v| (-32768..=32767).contains(&v))
+            .unwrap_or(false)
 }
 
 /// 地址解析特例的 `char`：官方取**值文本长度**（容器固定 1）。
@@ -2182,12 +2302,19 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 ("acceptProxyProtocol", "bool", "bool"),
                 ("penetrate", "bool", "bool"),
                 ("addressPortStrategy", "string", "string"),
-                ("customSockopt", "[]*conf.CustomSockoptConfig", "customsockopt"),
+                (
+                    "customSockopt",
+                    "[]*conf.CustomSockoptConfig",
+                    "customsockopt",
+                ),
                 ("happyEyeballs", "conf.HappyEyeballsConfig", "happy"),
             ],
         ),
     ];
-    for (key, prefix) in [("inbounds", "Config.inbounds"), ("outbounds", "Config.outbounds")] {
+    for (key, prefix) in [
+        ("inbounds", "Config.inbounds"),
+        ("outbounds", "Config.outbounds"),
+    ] {
         let Some(n) = field(&root, key).filter(|n| !is_null(n)) else {
             continue;
         };
@@ -2198,7 +2325,10 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
             let Kind::Object(fields) = &item.kind else {
                 continue;
             };
-            let Some(ss) = fields.iter().find(|f| f.key.eq_ignore_ascii_case("streamSettings")) else {
+            let Some(ss) = fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("streamSettings"))
+            else {
                 continue;
             };
             if !matches!(ss.value.kind, Kind::Object(_)) {
@@ -2239,7 +2369,10 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     unreachable!()
                 };
                 for (fname, gotype, expect) in *fields {
-                    let Some(f) = sub_fields.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
+                    let Some(f) = sub_fields
+                        .iter()
+                        .find(|f| f.key.eq_ignore_ascii_case(fname))
+                    else {
                         continue;
                     };
                     if is_null(&f.value) {
@@ -2248,9 +2381,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     // RangeConfig：合法是整数或 "a-b"/"a" 形式的字符串，错误文案不带 `at`。
                     if *expect == "range" {
                         let ok = match &f.value.kind {
-                            Kind::Leaf("number") => {
-                                is_int_text(&raw[f.value.start..f.value.end])
-                            }
+                            Kind::Leaf("number") => is_int_text(&raw[f.value.start..f.value.end]),
                             Kind::Leaf("string") => {
                                 let t = &raw[f.value.start..f.value.end];
                                 crate::config::parse_range_string(t.trim_matches('"')).is_some()
@@ -2279,13 +2410,18 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                         }
                         if let Kind::Object(entries) = &f.value.kind {
                             for ent in entries {
-                                if matches!(ent.value.kind, Kind::Leaf("string")) || is_null(&ent.value) {
+                                if matches!(ent.value.kind, Kind::Leaf("string"))
+                                    || is_null(&ent.value)
+                                {
                                     continue;
                                 }
                                 errs.push(type_err_raw(
                                     raw,
                                     &ent.value,
-                                    &format!("{prefix}.{i}.streamSettings.{sub}.{fname}.{}", ent.key),
+                                    &format!(
+                                        "{prefix}.{i}.streamSettings.{sub}.{fname}.{}",
+                                        ent.key
+                                    ),
                                     "string",
                                 ));
                             }
@@ -2392,7 +2528,8 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                             ("interleave", "uint32"),
                             ("maxConcurrentTry", "uint32"),
                         ] {
-                            let Some(hv) = ef.iter().find(|x| x.key.eq_ignore_ascii_case(hf)) else {
+                            let Some(hv) = ef.iter().find(|x| x.key.eq_ignore_ascii_case(hf))
+                            else {
                                 continue;
                             };
                             if is_null(&hv.value) || kind_matches(raw, &hv.value, htype) {
@@ -2422,7 +2559,10 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
             // `hysteriaSettings.masquerade` 是第二层的**值** struct（`conf.Masquerade`，批次 318）：
             // 字段 `type/dir/url/content` string、`rewriteHost/xForwarded/insecure` bool、
             // `headers` map[string]string、`statusCode` int32。
-            if let Some(h) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case("hysteriaSettings")) {
+            if let Some(h) = ss_fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("hysteriaSettings"))
+            {
                 if let Kind::Object(hf) = &h.value.kind {
                     if let Some(m) = hf
                         .iter()
@@ -2443,7 +2583,8 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 ("content", "string", "string"),
                                 ("statusCode", "int32", "int32"),
                             ] {
-                                let Some(f) = mf.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
+                                let Some(f) = mf.iter().find(|f| f.key.eq_ignore_ascii_case(fname))
+                                else {
                                     continue;
                                 };
                                 if is_null(&f.value) {
@@ -2499,7 +2640,10 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 .filter(|f| matches!(f.value.kind, Kind::Object(_)))
             {
                 if let Kind::Object(tf) = &tls.value.kind {
-                    if let Some(certs) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("certificates")) {
+                    if let Some(certs) = tf
+                        .iter()
+                        .find(|f| f.key.eq_ignore_ascii_case("certificates"))
+                    {
                         if !is_null(&certs.value) {
                             if let Kind::Array(items) = &certs.value.kind {
                                 for (j, it) in items.iter().enumerate() {
@@ -2527,7 +2671,9 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                         ("oneTimeLoading", "bool", "bool"),
                                         ("buildChain", "bool", "bool"),
                                     ] {
-                                        let Some(f) = cf.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
+                                        let Some(f) =
+                                            cf.iter().find(|f| f.key.eq_ignore_ascii_case(fname))
+                                        else {
                                             continue;
                                         };
                                         if is_null(&f.value) {
@@ -2543,7 +2689,9 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                         }
                                     }
                                     for fname in ["certificate", "key"] {
-                                        let Some(f) = cf.iter().find(|f| f.key.eq_ignore_ascii_case(fname)) else {
+                                        let Some(f) =
+                                            cf.iter().find(|f| f.key.eq_ignore_ascii_case(fname))
+                                        else {
                                             continue;
                                         };
                                         if is_null(&f.value) {
@@ -2578,7 +2726,9 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 errs.push(type_err_raw(
                                     raw,
                                     &certs.value,
-                                    &format!("{prefix}.{i}.streamSettings.tlsSettings.certificates"),
+                                    &format!(
+                                        "{prefix}.{i}.streamSettings.tlsSettings.certificates"
+                                    ),
                                     "[]*conf.TLSCertConfig",
                                 ));
                             }
@@ -2594,7 +2744,10 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                 let Kind::Object(sub_fields) = &obj.value.kind else {
                     continue;
                 };
-                let Some(xm) = sub_fields.iter().find(|f| f.key.eq_ignore_ascii_case("xmux")) else {
+                let Some(xm) = sub_fields
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("xmux"))
+                else {
                     continue;
                 };
                 if is_null(&xm.value) {
@@ -2629,9 +2782,7 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                     if expect == "range" {
                         // 官方 `Int32Range`：整数、`"114"`、`""`、`"-1"`、`"-10--5"`、`"1-2"` 都合法（批次 332）
                         let ok = match &f.value.kind {
-                            Kind::Leaf("number") => {
-                                is_int_text(&raw[f.value.start..f.value.end])
-                            }
+                            Kind::Leaf("number") => is_int_text(&raw[f.value.start..f.value.end]),
                             Kind::Leaf("string") => {
                                 let t = &raw[f.value.start..f.value.end];
                                 crate::config::parse_range_string(t.trim_matches('"')).is_some()
@@ -2657,7 +2808,10 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
             }
             // `realitySettings.limitFallbackUpload` / `.limitFallbackDownload`（`conf.LimitFallback`）：
             // 三个字段都是 `uint64`，负数/字符串/浮点在解码期就被拒。
-            if let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case("realitySettings")) {
+            if let Some(obj) = ss_fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("realitySettings"))
+            {
                 if let Kind::Object(rf) = &obj.value.kind {
                     for lf in ["limitFallbackUpload", "limitFallbackDownload"] {
                         let Some(f) = rf.iter().find(|f| f.key.eq_ignore_ascii_case(lf)) else {
@@ -2675,9 +2829,12 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                             ));
                             continue;
                         }
-                        let Kind::Object(sub) = &f.value.kind else { unreachable!() };
+                        let Kind::Object(sub) = &f.value.kind else {
+                            unreachable!()
+                        };
                         for name in ["afterBytes", "bytesPerSec", "burstBytesPerSec"] {
-                            let Some(x) = sub.iter().find(|x| x.key.eq_ignore_ascii_case(name)) else {
+                            let Some(x) = sub.iter().find(|x| x.key.eq_ignore_ascii_case(name))
+                            else {
                                 continue;
                             };
                             if is_null(&x.value) {
@@ -2699,7 +2856,10 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
             }
             // `sockopt.happyEyeballs` 是匿名结构体，Go 的错误文案直接把 struct 打印在
             // `Go value of type` 后、且不带 `Go struct field `；`at line/char` 是 char 1。
-            if let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case("sockopt")) {
+            if let Some(obj) = ss_fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("sockopt"))
+            {
                 if let Kind::Object(sf) = &obj.value.kind {
                     if let Some(he) = sf
                         .iter()
@@ -2760,7 +2920,8 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 continue;
                             };
                             // 元素内的 `type` 是普通 struct 字段（带 Go struct field 前缀）。
-                            if let Some(t) = ef.iter().find(|f| f.key.eq_ignore_ascii_case("type")) {
+                            if let Some(t) = ef.iter().find(|f| f.key.eq_ignore_ascii_case("type"))
+                            {
                                 if !is_null(&t.value)
                                     && !matches!(t.value.kind, Kind::Leaf("string"))
                                 {
@@ -2795,7 +2956,8 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
                                 ("maxIdleTimeout", "int64", "int64"),
                                 ("debug", "bool", "bool"),
                             ] {
-                                let Some(v) = qp.iter().find(|x| x.key.eq_ignore_ascii_case(fname)) else {
+                                let Some(v) = qp.iter().find(|x| x.key.eq_ignore_ascii_case(fname))
+                                else {
                                     continue;
                                 };
                                 if is_null(&v.value) {
@@ -2826,7 +2988,9 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
 /// 入站「端口/listen → streamSettings → 协议 → settings」，出站「streamSettings → 协议 settings」，
 /// stream 内部顺序 `tcpSettings.header`(RAW) → `xhttpSettings.extra`(XHTTP) → `sockopt.tcpFastOpen`。
 fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Option<String> {
-    let ss = fields.iter().find(|f| f.key.eq_ignore_ascii_case("streamSettings"))?;
+    let ss = fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("streamSettings"))?;
     let Kind::Object(ss_fields) = &ss.value.kind else {
         return None;
     };
@@ -2838,7 +3002,10 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
         )
     };
     // 批次 255：network 值校验（官方在 Build 期，`infra/conf: failed to build ...` 之下、无 at）。
-    if let Some(f) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case("network")) {
+    if let Some(f) = ss_fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("network"))
+    {
         if let Kind::Leaf("string") = f.value.kind {
             let v = node_str(raw, &f.value).unwrap_or_default();
             let lv = v.to_ascii_lowercase();
@@ -2891,12 +3058,17 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
             }
         }
     }
-    if let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case("tcpSettings")) {
+    if let Some(obj) = ss_fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("tcpSettings"))
+    {
         if let Kind::Object(tf) = &obj.value.kind {
             if let Some(h) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("header")) {
                 let raw_tcp = format!("{head}infra/conf: Failed to build RAW config. > infra/conf: invalid TCP header config > ");
                 if is_null(&h.value) {
-                    return Some(format!("{raw_tcp}infra/conf: type not found in JSON context"));
+                    return Some(format!(
+                        "{raw_tcp}infra/conf: type not found in JSON context"
+                    ));
                 }
                 let Kind::Object(hf) = &h.value.kind else {
                     return Some(format!(
@@ -2905,7 +3077,9 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
                     ));
                 };
                 let Some(t) = hf.iter().find(|f| f.key.eq_ignore_ascii_case("type")) else {
-                    return Some(format!("{raw_tcp}infra/conf: type not found in JSON context"));
+                    return Some(format!(
+                        "{raw_tcp}infra/conf: type not found in JSON context"
+                    ));
                 };
                 if is_null(&t.value) {
                     return Some(format!("{raw_tcp}infra/conf: unknown config id: "));
@@ -2925,9 +3099,9 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
                         // 每个值是 `*conf.StringList`（批次 331）。
                         let sl_ok = |n: &Node| match &n.kind {
                             Kind::Leaf("string") => true,
-                            Kind::Array(items) => {
-                                items.iter().all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string")))
-                            }
+                            Kind::Array(items) => items
+                                .iter()
+                                .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
                             _ => false,
                         };
                         for sect in ["request", "response"] {
@@ -3003,123 +3177,133 @@ fn stream_build_for(raw: &str, fields: &[Field], tag: &str, inbound: bool) -> Op
         }
     }
     for key in ["xhttpSettings", "splithttpSettings"] {
-    if let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case(key)) {
-        if let Kind::Object(tf) = &obj.value.kind {
-            if let Some(e) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("extra")) {
-                if !is_null(&e.value) && !matches!(e.value.kind, Kind::Object(_)) {
-                    return Some(format!(
+        if let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case(key)) {
+            if let Kind::Object(tf) = &obj.value.kind {
+                if let Some(e) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("extra")) {
+                    if !is_null(&e.value) && !matches!(e.value.kind, Kind::Object(_)) {
+                        return Some(format!(
                         "{head}infra/conf: Failed to build XHTTP config. > \
 infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {} into Go value of type conf.SplitHTTPConfig",
                         kind_name(&e.value.kind)
                     ));
-                }
-                // 批次 327：`extra` 是按 `SplitHTTPConfig` 自身反序列化的，字段类型错误
-                // 走 Build 期 `Failed to unmarshal "extra".` 链（不是解码期）。
-                if let Kind::Object(ef) = &e.value.kind {
-                    let ex_head = format!(
-                        "{head}infra/conf: Failed to build XHTTP config. > \
+                    }
+                    // 批次 327：`extra` 是按 `SplitHTTPConfig` 自身反序列化的，字段类型错误
+                    // 走 Build 期 `Failed to unmarshal "extra".` 链（不是解码期）。
+                    if let Kind::Object(ef) = &e.value.kind {
+                        let ex_head = format!(
+                            "{head}infra/conf: Failed to build XHTTP config. > \
 infra/conf: Failed to unmarshal \"extra\". > "
-                    );
-                    for f in ef {
-                        if is_null(&f.value) {
-                            continue;
-                        }
-                        let key = f.key.as_str();
-                        let want = match key {
-                            "noGRPCHeader" | "noSSEHeader" | "xPaddingObfsMode" => Some("bool"),
-                            "xPaddingPlacement" | "xPaddingMethod" | "xPaddingKey"
-                            | "xPaddingHeader" | "seqPlacement" | "uplinkDataPlacement" => {
-                                Some("string")
+                        );
+                        for f in ef {
+                            if is_null(&f.value) {
+                                continue;
                             }
-                            "serverMaxHeaderBytes" => Some("int32"),
-                            "scMaxBufferedPosts" => Some("int64"),
-                            "xmux" => {
-                                if matches!(f.value.kind, Kind::Object(_)) {
-                                    None
-                                } else {
-                                    return Some(format!(
+                            let key = f.key.as_str();
+                            let want = match key {
+                                "noGRPCHeader" | "noSSEHeader" | "xPaddingObfsMode" => Some("bool"),
+                                "xPaddingPlacement"
+                                | "xPaddingMethod"
+                                | "xPaddingKey"
+                                | "xPaddingHeader"
+                                | "seqPlacement"
+                                | "uplinkDataPlacement" => Some("string"),
+                                "serverMaxHeaderBytes" => Some("int32"),
+                                "scMaxBufferedPosts" => Some("int64"),
+                                "xmux" => {
+                                    if matches!(f.value.kind, Kind::Object(_)) {
+                                        None
+                                    } else {
+                                        return Some(format!(
                                         "{ex_head}json: cannot unmarshal {} into Go struct field SplitHTTPConfig.xmux of type conf.XmuxConfig",
                                         kind_name(&f.value.kind)
                                     ));
+                                    }
                                 }
-                            }
-                            "downloadSettings" => {
-                                if matches!(f.value.kind, Kind::Object(_)) {
-                                    None
-                                } else {
-                                    return Some(format!(
+                                "downloadSettings" => {
+                                    if matches!(f.value.kind, Kind::Object(_)) {
+                                        None
+                                    } else {
+                                        return Some(format!(
                                         "{ex_head}json: cannot unmarshal {} into Go struct field SplitHTTPConfig.downloadSettings of type conf.StreamConfig",
                                         kind_name(&f.value.kind)
                                     ));
+                                    }
                                 }
-                            }
-                            "xPaddingBytes" | "scMaxEachPostBytes" | "scMinPostsIntervalMs"
-                            | "scStreamUpServerSecs" | "uplinkChunkSize" => {
-                                if !int32_range_ok(raw, &f.value) {
-                                    return Some(format!(
+                                "xPaddingBytes"
+                                | "scMaxEachPostBytes"
+                                | "scMinPostsIntervalMs"
+                                | "scStreamUpServerSecs"
+                                | "uplinkChunkSize" => {
+                                    if !int32_range_ok(raw, &f.value) {
+                                        return Some(format!(
                                         "{ex_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
                                     ));
+                                    }
+                                    None
                                 }
-                                None
-                            }
-                            _ => None,
-                        };
-                        if let Some(want) = want {
-                            let ok = match want {
-                                "bool" => matches!(f.value.kind, Kind::Leaf("bool")),
-                                "string" => matches!(f.value.kind, Kind::Leaf("string")),
-                                "int32" | "int64" => {
-                                    matches!(f.value.kind, Kind::Leaf("number"))
-                                        && !raw[f.value.start..f.value.end]
-                                            .contains(['.', 'e', 'E'])
-                                }
-                                _ => true,
+                                _ => None,
                             };
-                            if !ok {
-                                return Some(format!(
+                            if let Some(want) = want {
+                                let ok = match want {
+                                    "bool" => matches!(f.value.kind, Kind::Leaf("bool")),
+                                    "string" => matches!(f.value.kind, Kind::Leaf("string")),
+                                    "int32" | "int64" => {
+                                        matches!(f.value.kind, Kind::Leaf("number"))
+                                            && !raw[f.value.start..f.value.end]
+                                                .contains(['.', 'e', 'E'])
+                                    }
+                                    _ => true,
+                                };
+                                if !ok {
+                                    return Some(format!(
                                     "{ex_head}json: cannot unmarshal {} into Go struct field SplitHTTPConfig.{key} of type {want}",
                                     kind_name(&f.value.kind)
                                 ));
+                                }
                             }
                         }
-                    }
-                    // 类型都通过后再验 placement/method 的取值白名单。
-                    for (key, what) in [
-                        ("xPaddingPlacement", "padding placement"),
-                        ("xPaddingMethod", "padding method"),
-                        ("seqPlacement", "seq placement"),
-                        ("uplinkDataPlacement", "uplink data placement"),
-                    ] {
-                        let Some(f) = ef.iter().find(|f| f.key.eq_ignore_ascii_case(key)) else {
-                            continue;
-                        };
-                        let Some(v) = node_str(raw, &f.value) else {
-                            continue;
-                        };
-                        let ok = match key {
-                            "xPaddingPlacement" | "seqPlacement" | "uplinkDataPlacement" => {
-                                matches!(v.as_str(), "" | "query" | "cookie" | "header")
-                            }
-                            _ => matches!(v.as_str(), "" | "repeat-x" | "tokenish"),
-                        };
-                        if !ok {
-                            return Some(format!(
+                        // 类型都通过后再验 placement/method 的取值白名单。
+                        for (key, what) in [
+                            ("xPaddingPlacement", "padding placement"),
+                            ("xPaddingMethod", "padding method"),
+                            ("seqPlacement", "seq placement"),
+                            ("uplinkDataPlacement", "uplink data placement"),
+                        ] {
+                            let Some(f) = ef.iter().find(|f| f.key.eq_ignore_ascii_case(key))
+                            else {
+                                continue;
+                            };
+                            let Some(v) = node_str(raw, &f.value) else {
+                                continue;
+                            };
+                            let ok = match key {
+                                "xPaddingPlacement" | "seqPlacement" | "uplinkDataPlacement" => {
+                                    matches!(v.as_str(), "" | "query" | "cookie" | "header")
+                                }
+                                _ => matches!(v.as_str(), "" | "repeat-x" | "tokenish"),
+                            };
+                            if !ok {
+                                return Some(format!(
                                 "{head}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported {what}: {v}"
                             ));
+                            }
                         }
                     }
                 }
             }
         }
     }
-    }
-    if let Some(obj) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case("sockopt")) {
+    if let Some(obj) = ss_fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("sockopt"))
+    {
         if let Kind::Object(tf) = &obj.value.kind {
-            if let Some(t) = tf.iter().find(|f| f.key.eq_ignore_ascii_case("tcpFastOpen")) {
-                let ok = matches!(
-                    t.value.kind,
-                    Kind::Leaf("bool") | Kind::Leaf("number")
-                ) || is_null(&t.value);
+            if let Some(t) = tf
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("tcpFastOpen"))
+            {
+                let ok = matches!(t.value.kind, Kind::Leaf("bool") | Kind::Leaf("number"))
+                    || is_null(&t.value);
                 if !ok {
                     return Some(format!(
                         "{head}infra/conf: Failed to build sockopt. > infra/conf: tcpFastOpen: only boolean and integer value is acceptable"
@@ -3129,7 +3313,10 @@ infra/conf: Failed to unmarshal \"extra\". > "
         }
     }
     // finalmask 的 mask 构建在 sockopt 之后（实测顺序）。
-    if let Some(fm) = ss_fields.iter().find(|f| f.key.eq_ignore_ascii_case("finalmask")) {
+    if let Some(fm) = ss_fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("finalmask"))
+    {
         if let Kind::Object(ff) = &fm.value.kind {
             for (fname, table) in [
                 (
@@ -3173,9 +3360,8 @@ infra/conf: Failed to unmarshal \"extra\". > "
                         .filter(|f| !is_null(&f.value))
                         .and_then(|f| node_str(raw, &f.value))
                         .unwrap_or_default();
-                    let mask_head = format!(
-                        "{head}infra/conf: failed to build mask with type {ty} > "
-                    );
+                    let mask_head =
+                        format!("{head}infra/conf: failed to build mask with type {ty} > ");
                     // type 缺失/null：官方一律 `unknown config id:`（尾空格）。
                     if ty.is_empty() {
                         return Some(format!("{mask_head}infra/conf: unknown config id: "));
@@ -3191,7 +3377,11 @@ infra/conf: Failed to unmarshal \"extra\". > "
                     };
                     if let Kind::Object(sf) = &st.value.kind {
                         // settings 内部字段（批次 252）：各 mask 的 unmarshal 层类型错误。
-                        let sub = |k: &str| sf.iter().find(|f| f.key.eq_ignore_ascii_case(k)).filter(|f| !is_null(&f.value));
+                        let sub = |k: &str| {
+                            sf.iter()
+                                .find(|f| f.key.eq_ignore_ascii_case(k))
+                                .filter(|f| !is_null(&f.value))
+                        };
                         match ty.as_str() {
                             "fragment" => {
                                 if let Some(f) = sub("lengths") {
@@ -3238,8 +3428,10 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                 }
                                 if let Some(f) = sub("maxSplit") {
                                     let txt = node_str(raw, &f.value).unwrap_or_default();
-                                    let ok = matches!(f.value.kind, Kind::Leaf("string") | Kind::Leaf("number"))
-                                        && is_int_text(txt.as_str());
+                                    let ok = matches!(
+                                        f.value.kind,
+                                        Kind::Leaf("string") | Kind::Leaf("number")
+                                    ) && is_int_text(txt.as_str());
                                     if !ok {
                                         return Some(format!(
                                             "{mask_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
@@ -3280,10 +3472,17 @@ infra/conf: Failed to unmarshal \"extra\". > "
                                     let ok = lv.is_empty()
                                         || matches!(
                                             lv.as_str(),
-                                            "srtp" | "dtls" | "utp" | "wireguard" | "dns" | "wechat"
+                                            "srtp"
+                                                | "dtls"
+                                                | "utp"
+                                                | "wireguard"
+                                                | "dns"
+                                                | "wechat"
                                         );
                                     if !ok {
-                                        return Some(format!("{mask_head}infra/conf: invalid header {v}"));
+                                        return Some(format!(
+                                            "{mask_head}infra/conf: invalid header {v}"
+                                        ));
                                     }
                                 }
                             }
@@ -3461,9 +3660,7 @@ fn settings_shape_error(
                 ],
             ),
         ],
-        "socks" | "http" => &[
-            ("accounts", &[("user", "string"), ("pass", "string")]),
-        ],
+        "socks" | "http" => &[("accounts", &[("user", "string"), ("pass", "string")])],
         "trojan" => &[(
             "clients",
             &[
@@ -3542,7 +3739,9 @@ fn settings_shape_error(
         let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(arr)) else {
             continue;
         };
-        let Kind::Array(items) = &f.value.kind else { continue };
+        let Kind::Array(items) = &f.value.kind else {
+            continue;
+        };
         for (i, it) in items.iter().enumerate() {
             let Kind::Object(cf) = &it.kind else { continue };
             for (col, want) in cols.iter() {
@@ -3598,12 +3797,15 @@ fn inbound_settings_fields_error(
     tag: &str,
     proto: &str,
 ) -> Option<String> {
-    let st = fields.iter().find(|f| f.key.eq_ignore_ascii_case("settings"))?;
+    let st = fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("settings"))?;
     let Kind::Object(sf) = &st.value.kind else {
         return None;
     };
     let head = format!("infra/conf: failed to build inbound config with tag {tag} > ");
-    let detour = format!("infra/conf: failed to load inbound detour config for protocol {proto} > ");
+    let detour =
+        format!("infra/conf: failed to load inbound detour config for protocol {proto} > ");
     let handler = format!("infra/conf: failed to build inbound handler for protocol {proto} > ");
     if let Some(msg) = settings_shape_error(raw, sf, proto, &head, &detour) {
         return Some(msg);
@@ -3647,9 +3849,7 @@ fn inbound_settings_fields_error(
                             );
                         }
                         if is_null(&id.value) {
-                            return Some(format!(
-                                "{head}{handler}common/uuid: invalid UUID: "
-                            ));
+                            return Some(format!("{head}{handler}common/uuid: invalid UUID: "));
                         }
                         if !matches!(id.value.kind, Kind::Leaf("string")) {
                             return Some(format!(
@@ -3667,9 +3867,9 @@ fn inbound_settings_fields_error(
                 if let Kind::Array(items) = &cl.value.kind {
                     for (i, it) in items.iter().enumerate() {
                         let Kind::Object(cf) = &it.kind else { continue };
-                        if let Some(pw) = cf.iter().find(|f| f.key.eq_ignore_ascii_case("password")) {
-                            if !is_null(&pw.value)
-                                && !matches!(pw.value.kind, Kind::Leaf("string"))
+                        if let Some(pw) = cf.iter().find(|f| f.key.eq_ignore_ascii_case("password"))
+                        {
+                            if !is_null(&pw.value) && !matches!(pw.value.kind, Kind::Leaf("string"))
                             {
                                 return Some(format!(
                                     "{head}{detour}json: cannot unmarshal {} into Go struct field TrojanServerConfig.clients.{i}.{} of type string",
@@ -3798,9 +3998,16 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
             return Some(msg);
         }
         // 批次 257：xdrive / masque transport 的协议限制（Build 期，紧跟 stream 构建之后）。
-        if let Some(ss) = fields.iter().find(|f| f.key.eq_ignore_ascii_case("streamSettings")) {
+        if let Some(ss) = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("streamSettings"))
+        {
             if let Kind::Object(sf) = &ss.value.kind {
-                if let Some(n) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("network")).and_then(|f| node_str(raw, &f.value)) {
+                if let Some(n) = sf
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("network"))
+                    .and_then(|f| node_str(raw, &f.value))
+                {
                     let nw = n.to_ascii_lowercase();
                     if nw == "xdrive" && proto != "vless" {
                         return Some(format!(
@@ -3816,7 +4023,10 @@ pub fn inbound_build_error(raw: &str) -> Option<String> {
             }
         }
         if let Some(go) = inbound_settings_type(&proto) {
-            if let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case("settings")) {
+            if let Some(f) = fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("settings"))
+            {
                 if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
                     return Some(format!(
                         "infra/conf: failed to build inbound config with tag {tag} > \
@@ -3900,7 +4110,8 @@ fn outbound_settings_shape_error(
         _ => return None,
     };
     let head = format!("infra/conf: failed to build outbound config with tag {tag} > ");
-    let detour = format!("infra/conf: failed to load outbound detour config for protocol {proto} > ");
+    let detour =
+        format!("infra/conf: failed to load outbound detour config for protocol {proto} > ");
     for f in sf {
         let Some((_, form, want)) = specs.iter().find(|(k, _, _)| f.key.eq_ignore_ascii_case(k))
         else {
@@ -4015,7 +4226,8 @@ fn outbound_settings_shape_error(
                             .find(|f| f.key.eq_ignore_ascii_case("users"))
                             .map(|f| &f.value);
                         // `users` 多于一个成员时官方先报成员数错，不再逐元素解析。
-                        let one = matches!(users.map(|n| &n.kind), Some(Kind::Array(u)) if u.len() == 1);
+                        let one =
+                            matches!(users.map(|n| &n.kind), Some(Kind::Array(u)) if u.len() == 1);
                         if let (true, Some(Kind::Array(ul))) = (one, users.map(|n| &n.kind)) {
                             let u = &ul[0];
                             match &u.kind {
@@ -4026,14 +4238,15 @@ fn outbound_settings_shape_error(
                                             if is_null(&f.value) {
                                                 continue;
                                             }
-                                            let ok = matches!(f.value.kind, Kind::Leaf("number")) && {
-                                                let t = &raw[f.value.start..f.value.end];
-                                                is_int_text(t)
-                                                    && !t.starts_with('-')
-                                                    && t.parse::<u64>()
-                                                        .map(|v| v <= u32::MAX as u64)
-                                                        .unwrap_or(false)
-                                            };
+                                            let ok = matches!(f.value.kind, Kind::Leaf("number"))
+                                                && {
+                                                    let t = &raw[f.value.start..f.value.end];
+                                                    is_int_text(t)
+                                                        && !t.starts_with('-')
+                                                        && t.parse::<u64>()
+                                                            .map(|v| v <= u32::MAX as u64)
+                                                            .unwrap_or(false)
+                                                };
                                             if !ok {
                                                 return Some(format!(
                                                     "{user_pref}json: cannot unmarshal {} into Go struct field User.{} of type uint32",
@@ -4223,7 +4436,10 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
                 "infra/conf: failed to build outbound config with tag {tag} > infra/conf: failed to load outbound detour config for protocol  > infra/conf: unknown config id: "
             ));
         }
-        if let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case("settings")) {
+        if let Some(f) = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("settings"))
+        {
             if !is_null(&f.value) && matches!(f.value.kind, Kind::Object(_)) {
                 if let Some(msg) = proto_settings_error(raw, &f.value, &proto, &tag) {
                     return Some(msg);
@@ -4249,7 +4465,10 @@ pub fn outbound_settings_error(raw: &str) -> Option<String> {
             }
         }
         if let Some(go) = outbound_settings_type(&proto) {
-            if let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case("settings")) {
+            if let Some(f) = fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("settings"))
+            {
                 if !is_null(&f.value) && !matches!(f.value.kind, Kind::Object(_)) {
                     emit_stream_warning(raw, fields);
                     return Some(format!(
@@ -4470,9 +4689,9 @@ infra/conf: failed to build outbound handler for protocol dns > {inner}"
                                 }
                                 let ok = match &g.value.kind {
                                     Kind::Leaf("string") => true,
-                                    Kind::Array(list) => list
-                                        .iter()
-                                        .all(|x| is_null(x) || matches!(x.kind, Kind::Leaf("string"))),
+                                    Kind::Array(list) => list.iter().all(|x| {
+                                        is_null(x) || matches!(x.kind, Kind::Leaf("string"))
+                                    }),
                                     _ => false,
                                 };
                                 if !ok {
@@ -4491,11 +4710,16 @@ infra/conf: failed to build outbound handler for protocol dns > {inner}"
         }
     }
     // Build 阶段：legacy 与 rules 互斥 → 弃用提示 → 逐条规则校验
-    let rules_node = sf.iter().find(|f| f.key.eq_ignore_ascii_case("rules")).map(|f| &f.value);
+    let rules_node = sf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case("rules"))
+        .map(|f| &f.value);
     let has_rules = rules_node.map(|n| !is_null(n)).unwrap_or(false);
     if legacy {
         if has_rules {
-            return Some(handler("infra/conf: legacy nonIPQuery and blockTypes cannot be mixed with rules"));
+            return Some(handler(
+                "infra/conf: legacy nonIPQuery and blockTypes cannot be mixed with rules",
+            ));
         }
         if let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("nonIPQuery")) {
             if let Some(s) = node_str(raw, &f.value) {
@@ -4555,7 +4779,14 @@ fn dns_qtype_bad_char(text: &str) -> (char, &'static str) {
             seen_digit = seen_digit || c.is_ascii_digit();
             continue;
         }
-        return (c, if seen_digit { "after top-level value" } else { "looking for beginning of value" });
+        return (
+            c,
+            if seen_digit {
+                "after top-level value"
+            } else {
+                "looking for beginning of value"
+            },
+        );
     }
     ('\0', "looking for beginning of value")
 }
@@ -4649,7 +4880,12 @@ infra/conf: failed to load outbound detour config for protocol freedom > {inner}
             .all(|i| is_null(i) || matches!(i.kind, Kind::Leaf("string"))),
         _ => false,
     };
-    let list_err = |n: &Node| load(&format!("infra/conf: unknown format of a string list: {}", &raw[n.start..n.end]));
+    let list_err = |n: &Node| {
+        load(&format!(
+            "infra/conf: unknown format of a string list: {}",
+            &raw[n.start..n.end]
+        ))
+    };
     // PortList：数字（整数）或字符串；数组/布尔/对象/浮点按元素报 uint32 解码错
     let port_check = |n: &Node| -> Option<String> {
         if is_null(n) {
@@ -4809,7 +5045,11 @@ fn proto_settings_error(raw: &str, settings: &Node, proto: &str, tag: &str) -> O
     let (key, struct_ty, elem_ty) = match proto {
         "vmess" => ("vnext", "VMessOutboundConfig", "conf.VMessOutboundTarget"),
         "vless" => ("vnext", "VLessOutboundConfig", "conf.VLessOutboundVnext"),
-        "shadowsocks" => ("servers", "ShadowsocksClientConfig", "conf.ShadowsocksServerTarget"),
+        "shadowsocks" => (
+            "servers",
+            "ShadowsocksClientConfig",
+            "conf.ShadowsocksServerTarget",
+        ),
         "trojan" => ("servers", "TrojanClientConfig", "conf.TrojanServerTarget"),
         _ => return None,
     };
@@ -4867,7 +5107,10 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
             }
         }
     }
-    let node = sf.iter().find(|f| f.key.eq_ignore_ascii_case(key)).map(|f| &f.value)?;
+    let node = sf
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case(key))
+        .map(|f| &f.value)?;
     if is_null(node) {
         return None;
     }
@@ -4992,7 +5235,11 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
                             if ok {
                                 continue;
                             }
-                            let owner = if proto == "vmess" { "VMessAccount" } else { "Account" };
+                            let owner = if proto == "vmess" {
+                                "VMessAccount"
+                            } else {
+                                "Account"
+                            };
                             let path = if fname == "level" {
                                 "User.level".to_string()
                             } else {
@@ -5029,7 +5276,9 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
             let bad_port = ef
                 .iter()
                 .find(|f| f.key.eq_ignore_ascii_case("port"))
-                .map(|f| is_null(&f.value) || node_num(raw, &f.value).map(|n| n == 0).unwrap_or(false))
+                .map(|f| {
+                    is_null(&f.value) || node_num(raw, &f.value).map(|n| n == 0).unwrap_or(false)
+                })
                 .unwrap_or(true);
             if bad_port {
                 let msg = if proto == "shadowsocks" {
@@ -5088,9 +5337,7 @@ fn domain_rule_error(rule: &str) -> Option<String> {
                 // 自定义规则里只有 `dotless:` 会报错（`parseCustomDomainRule`）。
                 if let Some(sub) = rule.strip_prefix("dotless:") {
                     if sub.contains('.') {
-                        return Some(
-                            "substr in dotless rule should not contain a dot".to_string(),
-                        );
+                        return Some("substr in dotless rule should not contain a dot".to_string());
                     }
                 }
                 return None;
@@ -5172,8 +5419,8 @@ fn ip_rule_error(rule: &str) -> Option<String> {
         Ok(b) => b,
         Err(_) => {
             return Some(format!(
-                "invalid CIDR prefix length: {p} > strconv.ParseUint: parsing \"{p}\": invalid syntax"
-            ))
+            "invalid CIDR prefix length: {p} > strconv.ParseUint: parsing \"{p}\": invalid syntax"
+        ))
         }
     };
     if bits > max {
@@ -5199,7 +5446,10 @@ pub fn dns_build_error(raw: &str) -> Option<String> {
                     })
                     .unwrap_or(false)
             };
-            if flag("disableFallback") || flag("disableFallbackIfMatch") || flag("enableParallelQuery") {
+            if flag("disableFallback")
+                || flag("disableFallbackIfMatch")
+                || flag("enableParallelQuery")
+            {
                 return Some(
                     "infra/conf: failed to build DNS configuration > infra/conf: DNS script cannot be \
 used with disableFallback, disableFallbackIfMatch or enableParallelQuery"
@@ -5209,7 +5459,9 @@ used with disableFallback, disableFallbackIfMatch or enableParallelQuery"
             if let Some(servers) = field(dns, "servers") {
                 if let Kind::Array(items) = &servers.kind {
                     for (i, item) in items.iter().enumerate() {
-                        let Kind::Object(fields) = &item.kind else { continue };
+                        let Kind::Object(fields) = &item.kind else {
+                            continue;
+                        };
                         let has_domains = fields
                             .iter()
                             .find(|f| f.key.eq_ignore_ascii_case("domains"))
@@ -5225,7 +5477,10 @@ used with disableFallback, disableFallbackIfMatch or enableParallelQuery"
                             fields
                                 .iter()
                                 .find(|f| f.key.eq_ignore_ascii_case(k))
-                                .map(|f| matches!(&f.value.kind, Kind::Leaf("bool")) && &raw[f.value.start..f.value.end] == "true")
+                                .map(|f| {
+                                    matches!(&f.value.kind, Kind::Leaf("bool"))
+                                        && &raw[f.value.start..f.value.end] == "true"
+                                })
                                 .unwrap_or(false)
                         };
                         if has_domains || on("skipFallback") || on("finalQuery") {
@@ -5265,9 +5520,9 @@ cannot be used with domains, skipFallback or finalQuery in server {i}"
             .filter(|f| matches!(f.key.as_str(), "expectedIPs" | "unexpectedIPs"))
         {
             let empty = match &f.value.kind {
-                Kind::Array(items) => items.iter().any(|x| {
-                    is_null(x) || node_str(raw, x).map(|v| v.is_empty()).unwrap_or(false)
-                }),
+                Kind::Array(items) => items
+                    .iter()
+                    .any(|x| is_null(x) || node_str(raw, x).map(|v| v.is_empty()).unwrap_or(false)),
                 _ => false,
             };
             if empty {
@@ -5315,10 +5570,9 @@ common/geodata: {err}"
                 }
             }
         }
-        let Some(f) = fields
-            .iter()
-            .find(|f| f.key.eq_ignore_ascii_case("clientIP") || f.key.eq_ignore_ascii_case("clientIp"))
-        else {
+        let Some(f) = fields.iter().find(|f| {
+            f.key.eq_ignore_ascii_case("clientIP") || f.key.eq_ignore_ascii_case("clientIp")
+        }) else {
             continue;
         };
         let Kind::Leaf("string") = f.value.kind else {
@@ -5353,7 +5607,11 @@ pub fn rules_build_error(raw: &str) -> Option<String> {
             continue;
         };
         // 批次 256：`attrs` 是非对象时，官方在规则 unmarshal 阶段就报（文案无任何前缀、无 at）。
-        if let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case("attrs")).filter(|f| !is_null(&f.value)) {
+        if let Some(f) = fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("attrs"))
+            .filter(|f| !is_null(&f.value))
+        {
             if !matches!(f.value.kind, Kind::Object(_)) {
                 return Some(format!(
                     "infra/conf: failed to build routing configuration > \
@@ -5377,7 +5635,9 @@ RawFieldRule.attrs.{} of type string",
             }
         }
         for f in fields {
-            if (f.key.eq_ignore_ascii_case("outboundTag") || f.key.eq_ignore_ascii_case("balancerTag") || f.key.eq_ignore_ascii_case("ruleTag"))
+            if (f.key.eq_ignore_ascii_case("outboundTag")
+                || f.key.eq_ignore_ascii_case("balancerTag")
+                || f.key.eq_ignore_ascii_case("ruleTag"))
                 && !is_null(&f.value)
                 && !matches!(f.value.kind, Kind::Leaf("string"))
             {
@@ -5453,7 +5713,8 @@ infra/conf: invalid field rule > {inner}"
                         }
                         if let Kind::Object(hm) = &g.value.kind {
                             for h in hm {
-                                if is_null(&h.value) || matches!(h.value.kind, Kind::Leaf("string")) {
+                                if is_null(&h.value) || matches!(h.value.kind, Kind::Leaf("string"))
+                                {
                                     continue;
                                 }
                                 return Some(wrap(format!(
@@ -5468,9 +5729,9 @@ infra/conf: invalid field rule > {inner}"
             }
         }
         for port_key in ["port", "sourcePort"] {
-        let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case(port_key)) else {
-            continue;
-        };
+            let Some(f) = fields.iter().find(|f| f.key.eq_ignore_ascii_case(port_key)) else {
+                continue;
+            };
             let msg = match &f.value.kind {
                 Kind::Leaf("null") => None,
                 Kind::Leaf("string") => {
@@ -5479,8 +5740,12 @@ infra/conf: invalid field rule > {inner}"
                         .err()
                         .map(|(outer, inner, _)| format!("infra/conf: {outer} > {inner}"))
                 }
-                _ => port_kind_issue(&f.value, raw)
-                    .map(|(inner, _)| format!("infra/conf: invalid port: {} > {inner}", &raw[f.value.start..f.value.end])),
+                _ => port_kind_issue(&f.value, raw).map(|(inner, _)| {
+                    format!(
+                        "infra/conf: invalid port: {} > {inner}",
+                        &raw[f.value.start..f.value.end]
+                    )
+                }),
             };
             if let Some(m) = msg {
                 return Some(format!(
@@ -5493,8 +5758,7 @@ infra/conf: invalid field rule > {m}"
             if matches!(
                 f.key.as_str(),
                 "domain" | "ip" | "network" | "inboundTag" | "source" | "user" | "protocol"
-            )
-                && !is_null(&f.value)
+            ) && !is_null(&f.value)
             {
                 let ok = match &f.value.kind {
                     Kind::Leaf("string") => true,
@@ -5514,12 +5778,17 @@ infra/conf: invalid field rule > infra/conf: unknown format of a string list: {}
             }
         }
         // 批次 329：`ip` / `source` 走 geodata 解析，空规则报 unsupported address family。
-        for f in fields.iter().filter(|f| matches!(f.key.as_str(), "ip" | "source")) {
+        for f in fields
+            .iter()
+            .filter(|f| matches!(f.key.as_str(), "ip" | "source"))
+        {
             let empty = match &f.value.kind {
-                Kind::Leaf("string") => node_str(raw, &f.value).map(|v| v.is_empty()).unwrap_or(false),
-                Kind::Array(items) => items.iter().any(|x| {
-                    is_null(x) || node_str(raw, x).map(|v| v.is_empty()).unwrap_or(false)
-                }),
+                Kind::Leaf("string") => node_str(raw, &f.value)
+                    .map(|v| v.is_empty())
+                    .unwrap_or(false),
+                Kind::Array(items) => items
+                    .iter()
+                    .any(|x| is_null(x) || node_str(raw, x).map(|v| v.is_empty()).unwrap_or(false)),
                 _ => false,
             };
             if empty {
@@ -5533,7 +5802,10 @@ common/geodata: unsupported address family"
         }
         // 批次 345：`domain`/`domains` 的每条规则走 `geodata.ParseDomainRules`，
         // `geosite:`/`ext:` 在 Build 期就要 `checkFile`，`dotless:` 也会校验。
-        for f in fields.iter().filter(|f| matches!(f.key.as_str(), "domain" | "domains")) {
+        for f in fields
+            .iter()
+            .filter(|f| matches!(f.key.as_str(), "domain" | "domains"))
+        {
             let items: Vec<&Node> = match &f.value.kind {
                 Kind::Leaf("string") => vec![&f.value],
                 Kind::Array(items) => items.iter().collect(),
@@ -5554,7 +5826,10 @@ common/geodata: {inner}"
         }
         // 批次 344：`ip`/`sourceIP` 的每条规则走 `geodata.ParseIPRules`，
         // `geoip:`/`ext:` 在 Build 期就要 `checkFile`。
-        for f in fields.iter().filter(|f| matches!(f.key.as_str(), "ip" | "source" | "sourceIP" | "localIP")) {
+        for f in fields
+            .iter()
+            .filter(|f| matches!(f.key.as_str(), "ip" | "source" | "sourceIP" | "localIP"))
+        {
             let items: Vec<&Node> = match &f.value.kind {
                 Kind::Leaf("string") => vec![&f.value],
                 Kind::Array(items) => items.iter().collect(),
@@ -5701,7 +5976,11 @@ pub fn policy_decode_error(raw: &str) -> Option<(usize, String)> {
             let digits = e.key.chars().all(|c| c.is_ascii_digit()) && !e.key.is_empty();
             // 官方实测：纯数字但超 uint32 上限、以及带小数点（如 "1.5"）的键，
             // 报错不带 `Go struct field ` 前缀；非数字键（"abc"、"‑1"）则带。
-            let prefix = if digits || e.key.contains('.') { "" } else { "Go struct field " };
+            let prefix = if digits || e.key.contains('.') {
+                ""
+            } else {
+                "Go struct field "
+            };
             return Some((
                 e.key_end,
                 format!(
@@ -5716,10 +5995,10 @@ pub fn policy_decode_error(raw: &str) -> Option<(usize, String)> {
                 return Some((
                     err_offset(&e.value),
                     format!(
-                        "json: cannot unmarshal {} into Config.policy.levels.{} of type conf.Policy",
-                        kind_name(other),
-                        e.key
-                    ),
+                    "json: cannot unmarshal {} into Config.policy.levels.{} of type conf.Policy",
+                    kind_name(other),
+                    e.key
+                ),
                 ))
             }
         }
@@ -5861,7 +6140,9 @@ Config.routing.balancers.0.strategy.type of type string"
         let r = r#"{"outbounds":[{"protocol":"wireguard","settings":{"secretKey":"aGVsbG8=","reserved":["x"]}}]}"#;
         let e = outbound_settings_error(r).expect("wg reserved element type");
         assert!(
-            e.ends_with("json: cannot unmarshal string into WireGuardConfig.reserved.0 of type uint8"),
+            e.ends_with(
+                "json: cannot unmarshal string into WireGuardConfig.reserved.0 of type uint8"
+            ),
             "{e}"
         );
 
@@ -5918,22 +6199,31 @@ Config.routing.balancers.0.strategy.type of type string"
         let dk = r#"{"inbounds":[{"port":1080,"protocol":"dokodemo-door","settings":{"ADDRESS":"1.1.1.1","PORT":80,"PORTMAP":{"80":1}}}]}"#;
         let e = inbound_build_error(dk).expect("portMap value type");
         assert!(
-            e.ends_with("json: cannot unmarshal number into DokodemoConfig.PORTMAP.80 of type string"),
+            e.ends_with(
+                "json: cannot unmarshal number into DokodemoConfig.PORTMAP.80 of type string"
+            ),
             "{e}"
         );
         let nd = r#"{"inbounds":[{"port":1080,"protocol":"dokodemo-door","settings":{"ADDRESS":"1.1.1.1","PORT":80,"NETWORK":1}}]}"#;
         let e = inbound_build_error(nd).expect("network string list");
-        assert!(e.ends_with("infra/conf: unknown format of a string list: 1"), "{e}");
+        assert!(
+            e.ends_with("infra/conf: unknown format of a string list: 1"),
+            "{e}"
+        );
         let tun = r#"{"inbounds":[{"protocol":"tun","settings":{"NAME":1}}]}"#;
         let e = inbound_build_error(tun).expect("tun name type");
         assert!(
-            e.ends_with("json: cannot unmarshal number into Go struct field TunConfig.NAME of type string"),
+            e.ends_with(
+                "json: cannot unmarshal number into Go struct field TunConfig.NAME of type string"
+            ),
             "{e}"
         );
         let seed = r#"{"inbounds":[{"port":1080,"protocol":"vless","settings":{"DECRYPTION":"none","TESTSEED":["a"]}}]}"#;
         let e = inbound_build_error(seed).expect("testseed element type");
         assert!(
-            e.ends_with("json: cannot unmarshal string into VLessInboundConfig.TESTSEED.0 of type uint32"),
+            e.ends_with(
+                "json: cannot unmarshal string into VLessInboundConfig.TESTSEED.0 of type uint32"
+            ),
             "{e}"
         );
     }
@@ -5964,8 +6254,12 @@ Config.routing.balancers.0.strategy.type of type string"
 
         // `streamSettings.tlsSettings` 的字符串字段类型错误，路径回显输入大小写。
         let raw2 = r#"{"inbounds":[{"port":1080,"protocol":"vless","settings":{},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"SERVERNAME":1}}}]}"#;
-        let (pos, msg) = stream_settings_error(raw2).expect("uppercase serverName must be validated");
-        assert!(msg.contains("tlsSettings.serverName of type string"), "{msg}");
+        let (pos, msg) =
+            stream_settings_error(raw2).expect("uppercase serverName must be validated");
+        assert!(
+            msg.contains("tlsSettings.serverName of type string"),
+            "{msg}"
+        );
         assert_eq!(
             recase_path(raw2, &msg),
             "json: cannot unmarshal number into Go struct field Config.inbounds.0.streamSettings.tlsSettings.SERVERNAME of type string",
@@ -6086,7 +6380,8 @@ Config.routing.balancers.0.strategy.type of type string"
     /// （差分 `policy-decode-*`，批次 238）。
     #[test]
     fn policy_decode_errors_match_official() {
-        const HEAD: &str = r#"{"log":{"loglevel":"warning"},"outbounds":[{"protocol":"freedom","tag":"proxy"}],"#;
+        const HEAD: &str =
+            r#"{"log":{"loglevel":"warning"},"outbounds":[{"protocol":"freedom","tag":"proxy"}],"#;
         let cases: [(&str, usize, &str); 7] = [
             (
                 r#""policy":5}"#,
@@ -6309,7 +6604,8 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                         out.push((
                             err_offset(&ent.value),
                             false,
-                            "infra/conf: invalid DNS hosts > infra/conf: invalid address".to_string(),
+                            "infra/conf: invalid DNS hosts > infra/conf: invalid address"
+                                .to_string(),
                         ));
                         break;
                     }
@@ -6365,7 +6661,13 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                 out.push((
                     err_offset(servers),
                     true,
-                    type_err_raw(raw, servers, "Config.dns.servers", "[]*conf.NameServerConfig").1,
+                    type_err_raw(
+                        raw,
+                        servers,
+                        "Config.dns.servers",
+                        "[]*conf.NameServerConfig",
+                    )
+                    .1,
                 ));
             }
         }
@@ -6408,13 +6710,15 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
         }
         let ok = match &f.kind {
             Kind::Object(_) => pool_ok(raw, f),
-            Kind::Array(items) => items
-                .iter()
-                .all(|x| is_null(x) || pool_ok(raw, x)),
+            Kind::Array(items) => items.iter().all(|x| is_null(x) || pool_ok(raw, x)),
             _ => false,
         };
         if !ok {
-            out.push((err_offset(f), false, "infra/conf: invalid fakedns config".to_string()));
+            out.push((
+                err_offset(f),
+                false,
+                "infra/conf: invalid fakedns config".to_string(),
+            ));
         }
     }
 
@@ -6600,7 +6904,12 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                 _ => out.push((
                     err_offset(assets),
                     true,
-                    simple_type_err(raw, assets, "Config.geodata.assets", "[]*conf.GeodataAssetConfig"),
+                    simple_type_err(
+                        raw,
+                        assets,
+                        "Config.geodata.assets",
+                        "[]*conf.GeodataAssetConfig",
+                    ),
                 )),
             }
         }
@@ -6677,7 +6986,12 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                     out.push((
                         err_offset(&f.value),
                         true,
-                        simple_type_err(raw, &f.value, &format!("Config.reverse.{key}.{i}.{k}"), "string"),
+                        simple_type_err(
+                            raw,
+                            &f.value,
+                            &format!("Config.reverse.{key}.{i}.{k}"),
+                            "string",
+                        ),
                     ));
                 }
             }
@@ -6691,7 +7005,6 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
 fn simple_type_err(raw: &str, node: &Node, path: &str, go_type: &str) -> String {
     type_err_raw(raw, node, path, go_type).1
 }
-
 
 /// `[]string` 元素/整体的官方文案：元素错不带 `Go struct field`（批次 319）。
 fn strlist_err(raw: &str, node: &Node, path: &str) -> Vec<(usize, String)> {
@@ -6742,9 +7055,7 @@ mod batch318_tests {
     use super::*;
 
     fn ss(ss: &str) -> String {
-        format!(
-            r#"{{"inbounds":[{{"protocol":"vless","port":1,"streamSettings":{ss}}}]}}"#
-        )
+        format!(r#"{{"inbounds":[{{"protocol":"vless","port":1,"streamSettings":{ss}}}]}}"#)
     }
 
     #[test]
@@ -6839,7 +7150,10 @@ mod rules_tests {
             r#"{"routing":{"rules":[{"type":"field","webhook":{"headers":{"k":1}}}]}}"#,
         )
         .unwrap();
-        assert!(e.ends_with("RawFieldRule.webhook.headers.k of type string"), "{e}");
+        assert!(
+            e.ends_with("RawFieldRule.webhook.headers.k of type string"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -6848,13 +7162,13 @@ mod rules_tests {
             "infra/conf: failed to build routing configuration > infra/conf: invalid router rule > \
 json: cannot unmarshal number into Go struct field RouterRule.outboundTag of type string"
         ));
-        assert!(err(r#"{"balancerTag": {}}"#)
-            .contains("RouterRule.balancerTag of type string"));
+        assert!(err(r#"{"balancerTag": {}}"#).contains("RouterRule.balancerTag of type string"));
         assert!(err(r#"{"domain": 5}"#).ends_with(
             "infra/conf: invalid field rule > infra/conf: unknown format of a string list: 5"
         ));
-        assert!(err(r#"{"domain": ["x", 5]}"#)
-            .ends_with("unknown format of a string list: [\"x\", 5]"));
+        assert!(
+            err(r#"{"domain": ["x", 5]}"#).ends_with("unknown format of a string list: [\"x\", 5]")
+        );
         // tag 字段整体先于 string list
         assert!(err(r#"{"domain": 5, "outboundTag": 5}"#).contains("invalid router rule"));
         // 多个字段违规时按文档顺序取首个
@@ -6952,7 +7266,9 @@ mod dns_tests {
         // 放行：字符串地址、合法字段、未知字段、null 元素
         assert!(dns_server_error(&cfg(r#""8.8.8.8""#)).is_none());
         assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","port":53,"port":0}"#)).is_none());
-        assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","domains":"example.com"}"#)).is_none());
+        assert!(
+            dns_server_error(&cfg(r#"{"address":"8.8.8.8","domains":"example.com"}"#)).is_none()
+        );
         assert!(dns_server_error(&cfg(r#"{"address":"8.8.8.8","unknownX":1}"#)).is_none());
         assert!(dns_server_error(&cfg("null")).is_none());
         // clientIP 非法 IP 是 Build 期错误
@@ -6977,14 +7293,18 @@ mod elem_tests {
             msg,
             "json: cannot unmarshal number into Go struct field Config.outbounds.0.tag of type string"
         );
-        assert!(schema_decode_error(r#"{"outbounds":[{"protocol":"freedom","streamSettings":5}]}"#)
-            .unwrap()
-            .1
-            .contains("Config.outbounds.0.streamSettings of type conf.StreamConfig"));
-        assert!(schema_decode_error(r#"{"outbounds":[{"protocol":"freedom","mux":{"enabled":5}}]}"#)
-            .unwrap()
-            .1
-            .contains("Config.outbounds.0.mux.enabled of type bool"));
+        assert!(schema_decode_error(
+            r#"{"outbounds":[{"protocol":"freedom","streamSettings":5}]}"#
+        )
+        .unwrap()
+        .1
+        .contains("Config.outbounds.0.streamSettings of type conf.StreamConfig"));
+        assert!(schema_decode_error(
+            r#"{"outbounds":[{"protocol":"freedom","mux":{"enabled":5}}]}"#
+        )
+        .unwrap()
+        .1
+        .contains("Config.outbounds.0.mux.enabled of type bool"));
         assert!(schema_decode_error(
             r#"{"outbounds":[{"protocol":"freedom","mux":{"concurrency":"x"}}]}"#
         )
@@ -7022,13 +7342,17 @@ mod elem_tests {
         .unwrap()
         .1
         .contains("cannot unmarshal number 5.5 into Go struct field .interleave of type uint32"));
-        assert!(schema_decode_error(r#"{"inbounds":[{"port":1080,"sniffing":{"enabled":"yes"}}]}"#)
-            .unwrap()
-            .1
-            .contains("Config.inbounds.0.sniffing.enabled of type bool"));
+        assert!(schema_decode_error(
+            r#"{"inbounds":[{"port":1080,"sniffing":{"enabled":"yes"}}]}"#
+        )
+        .unwrap()
+        .1
+        .contains("Config.inbounds.0.sniffing.enabled of type bool"));
 
         // listen 非字符串走地址解析：固定 char 1、不带 Config.<路径>
-        let (_, _, msg) = inbound_listen_error(r#"{"inbounds":[{"protocol":"socks","port":1080,"listen":5}]}"#).unwrap();
+        let (_, _, msg) =
+            inbound_listen_error(r#"{"inbounds":[{"protocol":"socks","port":1080,"listen":5}]}"#)
+                .unwrap();
         assert_eq!(
             msg,
             "infra/conf: invalid address: 5 > json: cannot unmarshal number into Go value of type string"
@@ -7055,9 +7379,15 @@ mod elem_tests {
                 .unwrap(),
             "infra/conf: failed to build outbound config with tag  > infra/conf: failed to load outbound detour config for protocol freedom > json: cannot unmarshal number into Go value of type conf.FreedomConfig"
         );
-        assert!(outbound_settings_error(r#"{"outbounds":[{"protocol":"freedom","settings":{}}]}"#).is_none());
-        assert!(inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#).is_none()
-            || inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#).is_some());
+        assert!(
+            outbound_settings_error(r#"{"outbounds":[{"protocol":"freedom","settings":{}}]}"#)
+                .is_none()
+        );
+        assert!(
+            inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#).is_none()
+                || inbound_build_error(r#"{"inbounds":[{"protocol":"tun","settings":5}]}"#)
+                    .is_some()
+        );
     }
 }
 
@@ -7084,14 +7414,16 @@ mod stream_tests {
             .ends_with("Config.outbounds.0.streamSettings.tlsSettings of type conf.TLSConfig"));
         assert!(e(r#"{"sockopt":5}"#)
             .ends_with("Config.outbounds.0.streamSettings.sockopt of type conf.SocketConfig"));
-        assert!(e(r#"{"xhttpSettings":5}"#)
-            .ends_with("Config.outbounds.0.streamSettings.xhttpSettings of type conf.SplitHTTPConfig"));
+        assert!(e(r#"{"xhttpSettings":5}"#).ends_with(
+            "Config.outbounds.0.streamSettings.xhttpSettings of type conf.SplitHTTPConfig"
+        ));
         assert!(e(r#"{"finalmask":5}"#)
             .ends_with("Config.outbounds.0.streamSettings.finalmask of type conf.FinalMask"));
         assert!(e(r#"{"tlsSettings":{"serverName":5}}"#)
             .ends_with("Config.outbounds.0.streamSettings.tlsSettings.serverName of type string"));
-        assert!(e(r#"{"httpupgradeSettings":5}"#)
-            .ends_with("Config.outbounds.0.streamSettings.httpupgradeSettings of type conf.HttpUpgradeConfig"));
+        assert!(e(r#"{"httpupgradeSettings":5}"#).ends_with(
+            "Config.outbounds.0.streamSettings.httpupgradeSettings of type conf.HttpUpgradeConfig"
+        ));
         assert!(e(r#"{"sockopt":{"mark":"x"}}"#)
             .ends_with("Config.outbounds.0.streamSettings.sockopt.mark of type int32"));
         // 放行：字符串 network、null、httpSettings 未知字段
@@ -7138,9 +7470,11 @@ mod deep_stream_tests {
         assert!(d(r#"{"sockopt":{"domainStrategy":5}}"#)
             .ends_with("streamSettings.sockopt.domainStrategy of type string"));
         // 浮点到 int32 保留字面量
-        assert!(d(r#"{"sockopt":{"mark":5.5}}"#)
-            .ends_with("Go struct field Config.outbounds.0.streamSettings.sockopt.mark of type int32")
-            && d(r#"{"sockopt":{"mark":5.5}}"#).contains("number 5.5"));
+        assert!(
+            d(r#"{"sockopt":{"mark":5.5}}"#).ends_with(
+                "Go struct field Config.outbounds.0.streamSettings.sockopt.mark of type int32"
+            ) && d(r#"{"sockopt":{"mark":5.5}}"#).contains("number 5.5")
+        );
         // alpn 走 string list 文案（无 at / 无 Config 路径）
         assert_eq!(
             d(r#"{"tlsSettings":{"alpn":5}}"#),
@@ -7192,8 +7526,9 @@ mod header_tests {
     #[test]
     fn tcp_header_and_split_http_match_official() {
         // type 缺失 / null / 非字符串 / 未知
-        assert!(b(r#"{"tcpSettings":{"header":{}}}"#)
-            .ends_with("infra/conf: invalid TCP header config > infra/conf: type not found in JSON context"));
+        assert!(b(r#"{"tcpSettings":{"header":{}}}"#).ends_with(
+            "infra/conf: invalid TCP header config > infra/conf: type not found in JSON context"
+        ));
         assert!(b(r#"{"tcpSettings":{"header":{"type":null}}}"#)
             .ends_with("infra/conf: unknown config id: "));
         assert!(b(r#"{"tcpSettings":{"header":{"type":5}}}"#)
@@ -7202,21 +7537,37 @@ mod header_tests {
             .ends_with("infra/conf: unknown config id: srtp"));
         assert!(b(r#"{"tcpSettings":{"header":{"type":"http"}}}"#).is_empty());
         // http 分支 request
-        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":5}}}"#)
-            .ends_with("Go struct field Authenticator.request of type conf.AuthenticatorRequest"));
-        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":{"method":5}}}}"#)
-            .ends_with("Go struct field Authenticator.request.method of type string"));
-        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":{"headers":"x"}}}}"#)
-            .ends_with("Go struct field Authenticator.request.headers of type map[string]*conf.StringList"));
-        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":{"path":5}}}}"#)
-            .ends_with("infra/conf: unknown format of a string list: 5"));
+        assert!(
+            b(r#"{"tcpSettings":{"header":{"type":"http","request":5}}}"#).ends_with(
+                "Go struct field Authenticator.request of type conf.AuthenticatorRequest"
+            )
+        );
+        assert!(
+            b(r#"{"tcpSettings":{"header":{"type":"http","request":{"method":5}}}}"#)
+                .ends_with("Go struct field Authenticator.request.method of type string")
+        );
+        assert!(
+            b(r#"{"tcpSettings":{"header":{"type":"http","request":{"headers":"x"}}}}"#).ends_with(
+                "Go struct field Authenticator.request.headers of type map[string]*conf.StringList"
+            )
+        );
+        assert!(
+            b(r#"{"tcpSettings":{"header":{"type":"http","request":{"path":5}}}}"#)
+                .ends_with("infra/conf: unknown format of a string list: 5")
+        );
         // 批次 331：response 分支与 headers 值（*conf.StringList）
-        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","response":{"status":5}}}}"#)
-            .ends_with("Go struct field Authenticator.response.status of type string"));
-        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","request":{"headers":{"Host":[1]}}}}}"#)
-            .ends_with("infra/conf: unknown format of a string list: [1]"));
-        assert!(b(r#"{"tcpSettings":{"header":{"type":"http","response":{"headers":{"X":5}}}}}"#)
-            .ends_with("infra/conf: unknown format of a string list: 5"));
+        assert!(
+            b(r#"{"tcpSettings":{"header":{"type":"http","response":{"status":5}}}}"#)
+                .ends_with("Go struct field Authenticator.response.status of type string")
+        );
+        assert!(b(
+            r#"{"tcpSettings":{"header":{"type":"http","request":{"headers":{"Host":[1]}}}}}"#
+        )
+        .ends_with("infra/conf: unknown format of a string list: [1]"));
+        assert!(
+            b(r#"{"tcpSettings":{"header":{"type":"http","response":{"headers":{"X":5}}}}}"#)
+                .ends_with("infra/conf: unknown format of a string list: 5")
+        );
         // `[]string` 里 null 解成空串
         assert!(
             b(r#"{"tcpSettings":{"header":{"type":"http","request":{"path":[null]}}}}"#).is_empty()
@@ -7300,7 +7651,9 @@ mod xhttp_finalmask_tests {
         let path = "Config.outbounds.0.streamSettings.finalmask";
         assert_eq!(
             d(r#"{"finalmask":{"tcp":5}}"#),
-            format!("json: cannot unmarshal number into Go struct field {path}.tcp of type []conf.Mask")
+            format!(
+                "json: cannot unmarshal number into Go struct field {path}.tcp of type []conf.Mask"
+            )
         );
         // 元素：路径不带 `Go struct field `
         assert_eq!(
@@ -7340,21 +7693,32 @@ mod mask_tests {
         assert!(d(r#"{"finalmask":{"udp":[{"type":5}]}}"#)
             .ends_with("streamSettings.finalmask.udp.0.type of type string"));
         // type 缺失/null → Build 期 unknown config id（尾空格）
-        assert!(b(r#"{"finalmask":{"tcp":[{"type":null}]}}"#)
-            .ends_with("infra/conf: failed to build mask with type  > infra/conf: unknown config id: "));
-        assert!(b(r#"{"finalmask":{"tcp":[{}]}}"#)
-            .ends_with("infra/conf: failed to build mask with type  > infra/conf: unknown config id: "));
+        assert!(b(r#"{"finalmask":{"tcp":[{"type":null}]}}"#).ends_with(
+            "infra/conf: failed to build mask with type  > infra/conf: unknown config id: "
+        ));
+        assert!(b(r#"{"finalmask":{"tcp":[{}]}}"#).ends_with(
+            "infra/conf: failed to build mask with type  > infra/conf: unknown config id: "
+        ));
         // settings 非对象：按类型表映射到 conf.<X>
         assert!(b(r#"{"finalmask":{"tcp":[{"type":"fragment","settings":"x"}]}}"#)
             .ends_with("failed to build mask with type fragment > json: cannot unmarshal string into Go value of type conf.FragmentMask"));
-        assert!(b(r#"{"finalmask":{"udp":[{"type":"xdns","settings":"x"}]}}"#)
-            .ends_with("of type conf.XDNS"));
-        assert!(b(r#"{"finalmask":{"udp":[{"type":"mkcp-legacy","settings":"x"}]}}"#)
-            .ends_with("of type conf.MkcpLegacy"));
-        assert!(b(r#"{"finalmask":{"tcp":[{"type":"filter","settings":"x"}]}}"#)
-            .ends_with("of type conf.Filter"));
-        assert!(b(r#"{"finalmask":{"tcp":[{"type":"sni","settings":"x"}]}}"#)
-            .ends_with("failed to build mask with type sni > infra/conf: unknown config id: sni"));
+        assert!(
+            b(r#"{"finalmask":{"udp":[{"type":"xdns","settings":"x"}]}}"#)
+                .ends_with("of type conf.XDNS")
+        );
+        assert!(
+            b(r#"{"finalmask":{"udp":[{"type":"mkcp-legacy","settings":"x"}]}}"#)
+                .ends_with("of type conf.MkcpLegacy")
+        );
+        assert!(
+            b(r#"{"finalmask":{"tcp":[{"type":"filter","settings":"x"}]}}"#)
+                .ends_with("of type conf.Filter")
+        );
+        assert!(
+            b(r#"{"finalmask":{"tcp":[{"type":"sni","settings":"x"}]}}"#).ends_with(
+                "failed to build mask with type sni > infra/conf: unknown config id: sni"
+            )
+        );
         // settings 是对象：不在这里抢跑内部校验
         assert!(b(r#"{"finalmask":{"tcp":[{"type":"filter","settings":{}}]}}"#).is_empty());
     }
@@ -7378,13 +7742,17 @@ mod mask_tests {
 mod dns_routing_tests {
     use super::*;
     fn d(c: &str) -> Vec<String> {
-        dns_routing_decode_error(c).into_iter().map(|(_, _, _, m)| m).collect()
+        dns_routing_decode_error(c)
+            .into_iter()
+            .map(|(_, _, _, m)| m)
+            .collect()
     }
 
     #[test]
     fn dns_top_fields_match_official() {
-        assert!(d(r#"{"dns":{"tag":5}}"#)[0]
-            .ends_with("Go struct field Config.dns.tag of type string"));
+        assert!(
+            d(r#"{"dns":{"tag":5}}"#)[0].ends_with("Go struct field Config.dns.tag of type string")
+        );
         assert!(d(r#"{"dns":{"disableCache":"x"}}"#)[0]
             .ends_with("Go struct field Config.dns.disableCache of type bool"));
         assert!(d(r#"{"dns":{"disableFallback":"x"}}"#)[0]
@@ -7426,20 +7794,31 @@ mod dns_routing_tests {
     }
 }
 
-
 #[cfg(test)]
 mod misc_tests {
     use super::*;
 
     #[test]
     fn log_and_api_types() {
-        let got = misc_decode_error(r#"{"log":{"access":5,"dnsLog":"x","maskAddress":5},"api":{"tag":5,"services":[5]}}"#);
+        let got = misc_decode_error(
+            r#"{"log":{"access":5,"dnsLog":"x","maskAddress":5},"api":{"tag":5,"services":[5]}}"#,
+        );
         let msgs: Vec<String> = got.iter().map(|(_, m)| m.clone()).collect();
-        assert!(msgs.iter().any(|m| m.contains("Config.log.access of type string")));
-        assert!(msgs.iter().any(|m| m.contains("Config.log.dnsLog of type bool")));
-        assert!(msgs.iter().any(|m| m.contains("Config.log.maskAddress of type string")));
-        assert!(msgs.iter().any(|m| m.contains("Config.api.tag of type string")));
-        assert!(msgs.iter().any(|m| m.contains("Config.api.services.0 of type string")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.log.access of type string")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.log.dnsLog of type bool")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.log.maskAddress of type string")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.api.tag of type string")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.api.services.0 of type string")));
     }
 
     #[test]
@@ -7448,14 +7827,24 @@ mod misc_tests {
             r#"{"stats":5,"policy":{"system":5},"burstObservatory":{"pingConfig":"x"}}"#,
         );
         let msgs: Vec<String> = got.iter().map(|(_, m)| m.clone()).collect();
-        assert!(msgs.iter().any(|m| m.contains("Config.stats of type conf.StatsConfig")));
-        assert!(msgs.iter().any(|m| m.contains("Config.policy.system of type conf.SystemPolicy")));
-        assert!(msgs.iter().any(|m| m.contains("Config.burstObservatory.pingConfig of type conf.HealthCheckSettings")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.stats of type conf.StatsConfig")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.policy.system of type conf.SystemPolicy")));
+        assert!(msgs
+            .iter()
+            .any(|m| m
+                .contains("Config.burstObservatory.pingConfig of type conf.HealthCheckSettings")));
     }
 
     #[test]
     fn misc_ok_configs() {
-        assert!(misc_decode_error(r#"{"api":{"tag":"a","services":["StatsService"]},"stats":{}}"#).is_empty());
+        assert!(
+            misc_decode_error(r#"{"api":{"tag":"a","services":["StatsService"]},"stats":{}}"#)
+                .is_empty()
+        );
     }
 }
 
@@ -7469,8 +7858,12 @@ mod observatory_tests {
             r#"{"burstObservatory":{"subjectSelector":5,"pingConfig":{"destination":5}}}"#,
         );
         let msgs: Vec<String> = got.iter().map(|(_, m)| m.clone()).collect();
-        assert!(msgs.iter().any(|m| m.contains("Config.burstObservatory.subjectSelector of type []string")));
-        assert!(msgs.iter().any(|m| m.contains("Config.burstObservatory.pingConfig.destination of type string")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.burstObservatory.subjectSelector of type []string")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.burstObservatory.pingConfig.destination of type string")));
     }
 
     #[test]
@@ -7479,10 +7872,18 @@ mod observatory_tests {
             r#"{"observatory":{"subjectSelector":[5],"probeUrl":5,"enableConcurrency":"x"}}"#,
         );
         let msgs: Vec<String> = got.iter().map(|(_, m)| m.clone()).collect();
-        assert!(msgs.iter().any(|m| m.contains("Config.observatory.subjectSelector.0 of type string")));
-        assert!(msgs.iter().any(|m| m.contains("Config.observatory.probeUrl of type string")));
-        assert!(msgs.iter().any(|m| m.contains("Config.observatory.enableConcurrency of type bool")));
-        assert!(!msgs.iter().any(|m| m.contains("Go struct field") && m.contains("subjectSelector.0")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.observatory.subjectSelector.0 of type string")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.observatory.probeUrl of type string")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.observatory.enableConcurrency of type bool")));
+        assert!(!msgs
+            .iter()
+            .any(|m| m.contains("Go struct field") && m.contains("subjectSelector.0")));
     }
 
     #[test]
@@ -7510,9 +7911,15 @@ mod mask_settings_tests {
 
     #[test]
     fn addr_char_is_value_len() {
-        let (_, ch, _) = inbound_listen_error(r#"{"inbounds":[{"port":1,"protocol":"dokodemo-door","settings":{},"listen":true}]}"#).unwrap();
+        let (_, ch, _) = inbound_listen_error(
+            r#"{"inbounds":[{"port":1,"protocol":"dokodemo-door","settings":{},"listen":true}]}"#,
+        )
+        .unwrap();
         assert_eq!(ch, 4);
-        let (_, ch2, _) = inbound_listen_error(r#"{"inbounds":[{"port":1,"protocol":"dokodemo-door","settings":{},"listen":123}]}"#).unwrap();
+        let (_, ch2, _) = inbound_listen_error(
+            r#"{"inbounds":[{"port":1,"protocol":"dokodemo-door","settings":{},"listen":123}]}"#,
+        )
+        .unwrap();
         assert_eq!(ch2, 3);
     }
 
@@ -7520,20 +7927,34 @@ mod mask_settings_tests {
     fn attrs_and_strategy_fields() {
         let e = rules_build_error(r#"{"routing":{"rules":[{"attrs":7}]}}"#).unwrap_or_default();
         assert!(e.contains("infra/conf: invalid field rule > json: cannot unmarshal number into Go struct field RawFieldRule.attrs of type map[string]string"), "{}", e);
-        let d = dns_routing_decode_error(r#"{"dns":{"queryStrategy":7},"routing":{"domainStrategy":7}}"#);
-        let msgs: Vec<String> = d.into_iter().map(|(_,_,_,m)| m).collect();
-        assert!(msgs.iter().any(|m| m.contains("Config.dns.queryStrategy of type string")));
-        assert!(msgs.iter().any(|m| m.contains("Config.routing.domainStrategy of type string")));
+        let d = dns_routing_decode_error(
+            r#"{"dns":{"queryStrategy":7},"routing":{"domainStrategy":7}}"#,
+        );
+        let msgs: Vec<String> = d.into_iter().map(|(_, _, _, m)| m).collect();
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.dns.queryStrategy of type string")));
+        assert!(msgs
+            .iter()
+            .any(|m| m.contains("Config.routing.domainStrategy of type string")));
     }
 
     #[test]
     fn network_value_whitelist() {
         let cfg = r#"{"inbounds":[{"port":10000,"protocol":"dokodemo-door","settings":{},"streamSettings":{"network":"bogus"}}]}"#;
         let got = inbound_build_error(cfg).unwrap_or_default();
-        assert!(got.contains("infra/conf: Config: unknown transport protocol: bogus"), "{}", got);
+        assert!(
+            got.contains("infra/conf: Config: unknown transport protocol: bogus"),
+            "{}",
+            got
+        );
         let cfg2 = r#"{"inbounds":[{"port":10000,"protocol":"dokodemo-door","settings":{},"streamSettings":{"network":"h2"}}]}"#;
         let got2 = inbound_build_error(cfg2).unwrap_or_default();
-        assert!(got2.contains("has been removed and migrated to XHTTP stream-one H2 & H3"), "{}", got2);
+        assert!(
+            got2.contains("has been removed and migrated to XHTTP stream-one H2 & H3"),
+            "{}",
+            got2
+        );
     }
 
     #[test]
@@ -7551,15 +7972,19 @@ mod mask_settings_tests {
         assert!(inbound_build_error(&udp("salamander", r#"{"password":5}"#))
             .unwrap_or_default()
             .ends_with("into Go struct field Salamander.password of type string"));
-        assert!(inbound_build_error(&tcp(r#"{"lengths":["1-3"],"delays":"x"}"#))
-            .unwrap_or_default()
-            .ends_with("into Go struct field FragmentMask.delays of type []conf.Int32Range"));
+        assert!(
+            inbound_build_error(&tcp(r#"{"lengths":["1-3"],"delays":"x"}"#))
+                .unwrap_or_default()
+                .ends_with("into Go struct field FragmentMask.delays of type []conf.Int32Range")
+        );
         assert!(inbound_build_error(&udp("mkcp-legacy", r#"{"header":5}"#))
             .unwrap_or_default()
             .ends_with("into Go struct field MkcpLegacy.header of type string"));
-        assert!(inbound_build_error(&udp("mkcp-legacy", r#"{"header":"wechat-video"}"#))
-            .unwrap_or_default()
-            .ends_with("infra/conf: invalid header wechat-video"));
+        assert!(
+            inbound_build_error(&udp("mkcp-legacy", r#"{"header":"wechat-video"}"#))
+                .unwrap_or_default()
+                .ends_with("infra/conf: invalid header wechat-video")
+        );
         assert!(inbound_build_error(&udp("xdns", r#"{"domains":[5]}"#))
             .unwrap_or_default()
             .ends_with("into XDNS.domains.0 of type conf.XDNSDomain"));
@@ -7598,8 +8023,10 @@ mod batch319_tests {
         );
         assert!(msgs(r#"{"policy":{"levels":{"0":{"bufferSize":"4"}}}}"#)
             .iter()
-            .any(|m| m.contains("Config.policy.levels.0.bufferSize of type int32")
-                && m.contains("Go struct field ")));
+            .any(
+                |m| m.contains("Config.policy.levels.0.bufferSize of type int32")
+                    && m.contains("Go struct field ")
+            ));
     }
 
     #[test]
@@ -7630,9 +8057,8 @@ mod batch319_tests {
 
     #[test]
     fn section_type_names_match_official() {
-        assert!(msgs(r#"{"dns":{"servers":{}}}"#)
-            .iter()
-            .any(|m| m.contains("into Go struct field Config.dns.servers of type []*conf.NameServerConfig")));
+        assert!(msgs(r#"{"dns":{"servers":{}}}"#).iter().any(|m| m
+            .contains("into Go struct field Config.dns.servers of type []*conf.NameServerConfig")));
         assert!(msgs(r#"{"version":{"min":5}}"#)
             .iter()
             .any(|m| m.contains("Config.version.min of type string")));
@@ -7679,7 +8105,11 @@ mod batch321_tests {
             r#"{"fakeDns":5}"#,
             r#"{"fakeDns":"x"}"#,
         ] {
-            assert_eq!(msgs(raw), vec!["infra/conf: invalid fakedns config"], "{raw}");
+            assert_eq!(
+                msgs(raw),
+                vec!["infra/conf: invalid fakedns config"],
+                "{raw}"
+            );
         }
         for raw in [
             r#"{"fakeDns":{}}"#,
@@ -7694,7 +8124,9 @@ mod batch321_tests {
     #[test]
     fn dns_hosts_nil_value_is_allowed() {
         assert!(msgs(r#"{"dns":{"hosts":{"a.com":null}}}"#).is_empty());
-        let out = dumpnorm::normalize(&serde_json::json!({"dns":{"hosts":{"a.com":null,"b.com":"1.2.3.4"}}}));
+        let out = dumpnorm::normalize(
+            &serde_json::json!({"dns":{"hosts":{"a.com":null,"b.com":"1.2.3.4"}}}),
+        );
         assert_eq!(out["dns"]["hosts"]["Hosts"]["b.com"], serde_json::json!({}));
         assert!(out["dns"]["hosts"]["Hosts"].get("a.com").is_none());
     }
@@ -7707,7 +8139,9 @@ mod batch322_tests {
     const UUID: &str = "b2c3d4e5-6789-4abc-8def-0123456789ab";
 
     fn ib(proto: &str, settings: &str) -> String {
-        format!(r#"{{"inbounds":[{{"tag":"in","protocol":"{proto}","port":1234,"settings":{settings}}}]}}"#)
+        format!(
+            r#"{{"inbounds":[{{"tag":"in","protocol":"{proto}","port":1234,"settings":{settings}}}]}}"#
+        )
     }
 
     #[test]
@@ -7738,7 +8172,11 @@ mod batch322_tests {
             .unwrap()
             .ends_with("failed to load inbound detour config for protocol shadowsocks > infra/conf: unknown format of a string list: 1"));
         // `network` 数组/字符串合法
-        assert!(inbound_build_error(&ib("shadowsocks", r#"{"method":"aes-128-gcm","password":"p","network":["tcp","udp"]}"#)).is_none());
+        assert!(inbound_build_error(&ib(
+            "shadowsocks",
+            r#"{"method":"aes-128-gcm","password":"p","network":["tcp","udp"]}"#
+        ))
+        .is_none());
         assert!(inbound_build_error(&ib("vless", r#"{"decryption":"none"}"#)).is_none());
     }
 
@@ -7886,7 +8324,9 @@ infra/conf: failed to load outbound detour config for protocol freedom > ";
 infra/conf: failed to load outbound detour config for protocol dns > ";
         let handler = "infra/conf: failed to build outbound config with tag out > \
 infra/conf: failed to build outbound handler for protocol dns > ";
-        let ob = |s: &str| format!(r#"{{"outbounds":[{{"tag":"out","protocol":"dns","settings":{s}}}]}}"#);
+        let ob = |s: &str| {
+            format!(r#"{{"outbounds":[{{"tag":"out","protocol":"dns","settings":{s}}}]}}"#)
+        };
         assert_eq!(
             outbound_settings_error(&ob(r#"{"address":"1.1.1.1","network":1}"#)).unwrap(),
             format!("{load}json: cannot unmarshal number into Go struct field DNSOutboundConfig.network of type conf.Network")
@@ -7899,32 +8339,52 @@ infra/conf: failed to build outbound handler for protocol dns > ";
             outbound_settings_error(&ob(r#"{"address":"1.1.1.1","port":1.5}"#)).unwrap(),
             format!("{load}json: cannot unmarshal number 1.5 into Go struct field DNSOutboundConfig.port of type uint16")
         );
-        assert!(outbound_settings_error(&ob(r#"{"address":"1.1.1.1","blockTypes":["x"]}"#))
-            .unwrap()
-            .ends_with("into DNSOutboundConfig.blockTypes.0 of type int32"));
-        assert!(outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":1}"#))
-            .unwrap()
-            .ends_with("DNSOutboundConfig.rules of type []*conf.DNSOutboundRuleConfig"));
-        assert!(outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":[1]}"#))
-            .unwrap()
-            .ends_with("into DNSOutboundConfig.rules.0 of type conf.DNSOutboundRuleConfig"));
+        assert!(
+            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","blockTypes":["x"]}"#))
+                .unwrap()
+                .ends_with("into DNSOutboundConfig.blockTypes.0 of type int32")
+        );
+        assert!(
+            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":1}"#))
+                .unwrap()
+                .ends_with("DNSOutboundConfig.rules of type []*conf.DNSOutboundRuleConfig")
+        );
+        assert!(
+            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":[1]}"#))
+                .unwrap()
+                .ends_with("into DNSOutboundConfig.rules.0 of type conf.DNSOutboundRuleConfig")
+        );
         // `rCode: 70000` 是合法 uint32，留给 Build 阶段的 `rCode out of range`
         assert_eq!(
-            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":[{"action":"drop","rCode":70000}]}"#)).unwrap(),
+            outbound_settings_error(&ob(
+                r#"{"address":"1.1.1.1","rules":[{"action":"drop","rCode":70000}]}"#
+            ))
+            .unwrap(),
             format!("{handler}infra/conf: rCode out of range: 70000")
         );
         // 语义阶段
         assert_eq!(
-            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":[{"action":"reject"}]}"#)).unwrap(),
+            outbound_settings_error(&ob(
+                r#"{"address":"1.1.1.1","rules":[{"action":"reject"}]}"#
+            ))
+            .unwrap(),
             format!("{handler}infra/conf: unknown action: reject")
         );
         assert_eq!(
-            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","rules":[{"action":"drop","rCode":70000}]}"#)).unwrap(),
+            outbound_settings_error(&ob(
+                r#"{"address":"1.1.1.1","rules":[{"action":"drop","rCode":70000}]}"#
+            ))
+            .unwrap(),
             format!("{handler}infra/conf: rCode out of range: 70000")
         );
         assert_eq!(
-            outbound_settings_error(&ob(r#"{"address":"1.1.1.1","nonIPQuery":"reject","rules":[{"action":"drop"}]}"#)).unwrap(),
-            format!("{handler}infra/conf: legacy nonIPQuery and blockTypes cannot be mixed with rules")
+            outbound_settings_error(&ob(
+                r#"{"address":"1.1.1.1","nonIPQuery":"reject","rules":[{"action":"drop"}]}"#
+            ))
+            .unwrap(),
+            format!(
+                "{handler}infra/conf: legacy nonIPQuery and blockTypes cannot be mixed with rules"
+            )
         );
         assert_eq!(
             outbound_settings_error(&ob(r#"{"address":"1.1.1.1","nonIPQuery":"zzz"}"#)).unwrap(),
@@ -7938,12 +8398,14 @@ infra/conf: failed to build outbound handler for protocol dns > ";
 
     #[test]
     fn null_protocol_reports_unknown_config_id() {
-        let in_null = inbound_build_error(r#"{"inbounds":[{"tag":"in","protocol":null,"port":1}]}"#).unwrap();
+        let in_null =
+            inbound_build_error(r#"{"inbounds":[{"tag":"in","protocol":null,"port":1}]}"#).unwrap();
         assert_eq!(
             in_null,
             "infra/conf: failed to build inbound config with tag in > infra/conf: failed to load inbound detour config for protocol  > infra/conf: unknown config id: "
         );
-        let out_null = outbound_settings_error(r#"{"outbounds":[{"tag":"d","protocol":null}]}"#).unwrap();
+        let out_null =
+            outbound_settings_error(r#"{"outbounds":[{"tag":"d","protocol":null}]}"#).unwrap();
         assert_eq!(
             out_null,
             "infra/conf: failed to build outbound config with tag d > infra/conf: failed to load outbound detour config for protocol  > infra/conf: unknown config id: "
@@ -7951,21 +8413,20 @@ infra/conf: failed to build outbound handler for protocol dns > ";
     }
 }
 
-    #[test]
-    fn dns_script_conflicts() {
-        // 批次 351：官方 `DNSConfig.Build` 的两条互斥文案（第二条带 server 下标）。
-        let a = r#"{"dns":{"script":"a.lua","servers":["1.1.1.1"],"disableFallbackIfMatch":true}}"#;
-        assert_eq!(
+#[test]
+fn dns_script_conflicts() {
+    // 批次 351：官方 `DNSConfig.Build` 的两条互斥文案（第二条带 server 下标）。
+    let a = r#"{"dns":{"script":"a.lua","servers":["1.1.1.1"],"disableFallbackIfMatch":true}}"#;
+    assert_eq!(
             dns_build_error(a).unwrap(),
             "infra/conf: failed to build DNS configuration > infra/conf: DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery"
         );
-        let b = r#"{"dns":{"script":"a.lua","servers":[{"address":"1.1.1.1"},"2.2.2.2",{"address":"3.3.3.3","finalQuery":true}]}}"#;
-        assert_eq!(
+    let b = r#"{"dns":{"script":"a.lua","servers":[{"address":"1.1.1.1"},"2.2.2.2",{"address":"3.3.3.3","finalQuery":true}]}}"#;
+    assert_eq!(
             dns_build_error(b).unwrap(),
             "infra/conf: failed to build DNS configuration > infra/conf: DNS script cannot be used with domains, skipFallback or finalQuery in server 2"
         );
-        // `script` 为空串时不做任何互斥校验。
-        let c = r#"{"dns":{"script":"","servers":["1.1.1.1"],"disableFallback":true}}"#;
-        assert!(dns_build_error(c).is_none());
-    }
-
+    // `script` 为空串时不做任何互斥校验。
+    let c = r#"{"dns":{"script":"","servers":["1.1.1.1"],"disableFallback":true}}"#;
+    assert!(dns_build_error(c).is_none());
+}

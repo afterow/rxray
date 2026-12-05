@@ -32,9 +32,7 @@ impl XicmpCfg {
         // （`{"type":"xicmp","settings":{...}}`），运行期拿到的是内层 settings。
         // 与 xdns 一样的处理：有 `settings` 子对象就进去。
         let s = match settings {
-            Some(v) if v.get("settings").map(|x| x.is_object()).unwrap_or(false) => {
-                &v["settings"]
-            }
+            Some(v) if v.get("settings").map(|x| x.is_object()).unwrap_or(false) => &v["settings"],
             Some(v) => v,
             None => &serde_json::Value::Null,
         };
@@ -101,7 +99,8 @@ mod tests {
         let c = XicmpCfg::from_settings(Some(&serde_json::json!({}))).unwrap();
         assert!(c.ips.is_empty());
         // 非法 IP 报官方的 netip 文案。
-        let err = XicmpCfg::from_settings(Some(&serde_json::json!({"ips": ["1.2.3"]}))).unwrap_err();
+        let err =
+            XicmpCfg::from_settings(Some(&serde_json::json!({"ips": ["1.2.3"]}))).unwrap_err();
         assert_eq!(err, "ParseAddr(\"1.2.3\"): IPv4 address too short");
         // Go 的 json 反序列化文案。
         let err = XicmpCfg::from_settings(Some(&serde_json::json!({"dgram": "true"}))).unwrap_err();
@@ -109,7 +108,8 @@ mod tests {
             err,
             "json: cannot unmarshal string into Go struct field Xicmp.dgram of type bool"
         );
-        let err = XicmpCfg::from_settings(Some(&serde_json::json!({"ips": "1.2.3.4"}))).unwrap_err();
+        let err =
+            XicmpCfg::from_settings(Some(&serde_json::json!({"ips": "1.2.3.4"}))).unwrap_err();
         assert_eq!(
             err,
             "json: cannot unmarshal string into Go struct field Xicmp.ips of type []string"

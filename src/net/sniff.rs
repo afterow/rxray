@@ -31,9 +31,21 @@ impl SniffCfg {
     pub fn from_cfg(c: &crate::config::SniffingCfg) -> Self {
         Self {
             enabled: c.enabled,
-            dest_override: c.dest_override.iter().map(|p| p.to_ascii_lowercase()).collect(),
-            domains_excluded: c.domains_excluded.iter().map(|p| p.to_ascii_lowercase()).collect(),
-            ips_excluded: c.ips_excluded.iter().map(|p| p.trim().to_string()).collect(),
+            dest_override: c
+                .dest_override
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .collect(),
+            domains_excluded: c
+                .domains_excluded
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .collect(),
+            ips_excluded: c
+                .ips_excluded
+                .iter()
+                .map(|p| p.trim().to_string())
+                .collect(),
             route_only: c.route_only,
             metadata_only: c.metadata_only,
         }
@@ -101,7 +113,10 @@ pub fn detect_udp(buf: &[u8], cfg: &SniffCfg) -> Option<Sniffed> {
     if !cfg.enabled || cfg.metadata_only || !cfg.allows(Protocol::Quic) {
         return None;
     }
-    parse_quic_sni(buf).map(|domain| Sniffed { protocol: Protocol::Quic, domain })
+    parse_quic_sni(buf).map(|domain| Sniffed {
+        protocol: Protocol::Quic,
+        domain,
+    })
 }
 
 /// `domainsExcluded` / `ipsExcluded`：命中就不改写目标（官方 `shouldOverride` 的语义）。
@@ -109,7 +124,9 @@ pub fn excluded(d: &Sniffed, original_host: &str, cfg: &SniffCfg) -> bool {
     let domain = d.domain.to_ascii_lowercase();
     // 官方 `strmatcher.Domain`：相等或作为子域命中。
     for pat in &cfg.domains_excluded {
-        let pat = pat.trim_start_matches("domain:").trim_start_matches("full:");
+        let pat = pat
+            .trim_start_matches("domain:")
+            .trim_start_matches("full:");
         if domain == pat || domain.ends_with(&format!(".{pat}")) {
             return true;
         }
@@ -136,16 +153,13 @@ const HTTP_METHODS: [&str; 9] = [
 /// 请求行不是 HTTP 方法时返回 `None`（官方在 `beginWithHTTPMethod` 就退出，不写 attribute）。
 pub fn http_attrs(buf: &[u8]) -> Option<Vec<(String, String)>> {
     const METHODS: [&str; 7] = ["get", "post", "head", "put", "delete", "options", "connect"];
-    let head_len = buf
-        .iter()
-        .position(|b| *b == b'\n')
-        .unwrap_or(buf.len());
+    let head_len = buf.iter().position(|b| *b == b'\n').unwrap_or(buf.len());
     let (head_line, rest) = buf.split_at(head_len);
     // 官方逐字符序比对方法名，长度不够直接 `ErrNoClue`。
     let method = std::str::from_utf8(head_line).ok()?;
-    let ok = METHODS.iter().any(|m| {
-        method.len() >= m.len() && method[..m.len()].eq_ignore_ascii_case(m)
-    });
+    let ok = METHODS
+        .iter()
+        .any(|m| method.len() >= m.len() && method[..m.len()].eq_ignore_ascii_case(m));
     if !ok {
         return None;
     }
@@ -155,7 +169,9 @@ pub fn http_attrs(buf: &[u8]) -> Option<Vec<(String, String)>> {
             break;
         }
         let line = String::from_utf8_lossy(line);
-        let Some((k, v)) = line.split_once(':') else { continue };
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
         out.push((k.to_ascii_lowercase(), v.trim().to_string()));
     }
     let parts: Vec<&str> = method.split(' ').collect();
@@ -168,9 +184,9 @@ pub fn http_attrs(buf: &[u8]) -> Option<Vec<(String, String)>> {
 
 /// 官方 `http.SniffHTTP`：请求行必须是已知方法，再取 `Host` 头（小写、去端口）。
 pub fn parse_http_host(buf: &[u8]) -> Option<String> {
-    let first = HTTP_METHODS.iter().find(|m| {
-        buf.len() > m.len() && buf.starts_with(m.as_bytes()) && buf[m.len()] == b' '
-    })?;
+    let first = HTTP_METHODS
+        .iter()
+        .find(|m| buf.len() > m.len() && buf.starts_with(m.as_bytes()) && buf[m.len()] == b' ')?;
     debug_assert!(!first.is_empty());
     let mut host: Option<String> = None;
     for line in buf.split(|b| *b == b'\n').skip(1) {
@@ -178,12 +194,16 @@ pub fn parse_http_host(buf: &[u8]) -> Option<String> {
         if line.is_empty() {
             break;
         }
-        let Some(colon) = line.iter().position(|b| *b == b':') else { continue };
+        let Some(colon) = line.iter().position(|b| *b == b':') else {
+            continue;
+        };
         let key = String::from_utf8_lossy(&line[..colon]).to_ascii_lowercase();
         if key != "host" {
             continue;
         }
-        let value = String::from_utf8_lossy(&line[colon + 1..]).trim().to_ascii_lowercase();
+        let value = String::from_utf8_lossy(&line[colon + 1..])
+            .trim()
+            .to_ascii_lowercase();
         if value.is_empty() {
             continue;
         }
@@ -305,8 +325,8 @@ const QUIC_VERSIONS: [QuicVersion; 3] = [
         ver: 0xff00_001d,
         initial_type: 0,
         salt: [
-            0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61, 0x11, 0xe0, 0x43,
-            0x90, 0xa8, 0x99,
+            0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61,
+            0x11, 0xe0, 0x43, 0x90, 0xa8, 0x99,
         ],
         label: "quic",
     },
@@ -314,8 +334,8 @@ const QUIC_VERSIONS: [QuicVersion; 3] = [
         ver: 0x0000_0001,
         initial_type: 0,
         salt: [
-            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb,
-            0x7f, 0x0a,
+            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
+            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
         ],
         label: "quic",
     },
@@ -323,8 +343,8 @@ const QUIC_VERSIONS: [QuicVersion; 3] = [
         ver: 0x6b33_43cf,
         initial_type: 1,
         salt: [
-            0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d, 0xcb, 0xf9, 0xbd,
-            0x2e, 0xd9,
+            0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26,
+            0x9d, 0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
         ],
         label: "quicv2",
     },
@@ -580,7 +600,11 @@ impl<C: AsyncWrite + Unpin> AsyncWrite for Prefixed<C> {
 }
 
 /// 嗅探用的 `Peek`：最多读 `limit` 字节，读到能识别或超时就停（官方对首包做带超时的 Peek）。
-pub async fn peek<C: AsyncRead + Unpin>(client: &mut C, limit: usize, wait: std::time::Duration) -> Vec<u8> {
+pub async fn peek<C: AsyncRead + Unpin>(
+    client: &mut C,
+    limit: usize,
+    wait: std::time::Duration,
+) -> Vec<u8> {
     use tokio::io::AsyncReadExt as _;
     let mut buf = Vec::with_capacity(limit.min(1024));
     while buf.len() < limit {
@@ -699,7 +723,10 @@ mod tests {
         assert!(detect(&tls, &cfg(&["http"])).is_none());
         // 空 destOverride 不改写（官方 sniffer 结果不会覆盖目标）
         assert!(detect(&tls, &cfg(&[])).is_none());
-        assert_eq!(detect(&tls, &cfg(&["https"])).map(|d| d.protocol), Some(Protocol::Tls));
+        assert_eq!(
+            detect(&tls, &cfg(&["https"])).map(|d| d.protocol),
+            Some(Protocol::Tls)
+        );
         let mut off = cfg(&["tls"]);
         off.enabled = false;
         assert!(detect(&tls, &off).is_none());
@@ -708,21 +735,46 @@ mod tests {
     /// RFC 9001 A.1 的初始密钥向量：锁死盐、HKDF-Expand-Label 与 label 拼接。
     #[test]
     fn rfc9001_initial_keys() {
-        let dcid: Vec<u8> = vec![0x83,0x94,0xc8,0xf0,0x3e,0x51,0x57,0x08];
-        let salt = [0x38,0x76,0x2c,0xf7,0xf5,0x59,0x34,0xb3,0x4d,0x17,0x9a,0xe6,0xa4,0xc8,0x0c,0xad,0xcc,0xbb,0x7f,0x0a];
+        let dcid: Vec<u8> = vec![0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        let salt = [
+            0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
+            0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+        ];
         let isec = hkdf_extract(&salt, &dcid);
         let sec = hkdf_expand_label(&isec, "client in", 32);
         let key = hkdf_expand_label(&sec, "quic key", 16);
         let iv = hkdf_expand_label(&sec, "quic iv", 12);
         let hp = hkdf_expand_label(&sec, "quic hp", 16);
-        assert_eq!(key, vec![0x1f,0x36,0x96,0x13,0xdd,0x76,0xd5,0x46,0x77,0x30,0xef,0xcb,0xe3,0xb1,0xa2,0x2d]);
-        assert_eq!(iv, vec![0xfa,0x04,0x4b,0x2f,0x42,0xa3,0xfd,0x3b,0x46,0xfb,0x25,0x5c]);
-        assert_eq!(hp, vec![0x9f,0x50,0x44,0x9e,0x04,0xa0,0xe8,0x10,0x28,0x3a,0x1e,0x99,0x33,0xad,0xed,0xd2]);
+        assert_eq!(
+            key,
+            vec![
+                0x1f, 0x36, 0x96, 0x13, 0xdd, 0x76, 0xd5, 0x46, 0x77, 0x30, 0xef, 0xcb, 0xe3, 0xb1,
+                0xa2, 0x2d
+            ]
+        );
+        assert_eq!(
+            iv,
+            vec![0xfa, 0x04, 0x4b, 0x2f, 0x42, 0xa3, 0xfd, 0x3b, 0x46, 0xfb, 0x25, 0x5c]
+        );
+        assert_eq!(
+            hp,
+            vec![
+                0x9f, 0x50, 0x44, 0x9e, 0x04, 0xa0, 0xe8, 0x10, 0x28, 0x3a, 0x1e, 0x99, 0x33, 0xad,
+                0xed, 0xd2
+            ]
+        );
     }
 
     /// 真实构造的 QUIC v1 Initial（CRYPTO 帧里带 ClientHello，SNI=sniff.example.com）。
     fn quic_sample() -> Vec<u8> {
-        vec![198,0,0,0,1,8,17,17,17,17,17,17,17,17,4,34,34,34,34,0,64,94,243,115,248,183,251,99,244,206,59,32,74,45,7,169,161,6,135,144,181,43,115,96,143,191,210,17,226,107,223,15,118,171,108,50,27,19,173,195,95,171,141,183,3,13,190,252,244,132,155,13,205,178,98,152,160,47,225,247,36,177,27,89,85,120,180,230,34,233,84,94,140,101,167,39,221,235,121,160,201,187,238,227,194,117,31,53,51,179,41,211,247,170,7,188]
+        vec![
+            198, 0, 0, 0, 1, 8, 17, 17, 17, 17, 17, 17, 17, 17, 4, 34, 34, 34, 34, 0, 64, 94, 243,
+            115, 248, 183, 251, 99, 244, 206, 59, 32, 74, 45, 7, 169, 161, 6, 135, 144, 181, 43,
+            115, 96, 143, 191, 210, 17, 226, 107, 223, 15, 118, 171, 108, 50, 27, 19, 173, 195, 95,
+            171, 141, 183, 3, 13, 190, 252, 244, 132, 155, 13, 205, 178, 98, 152, 160, 47, 225,
+            247, 36, 177, 27, 89, 85, 120, 180, 230, 34, 233, 84, 94, 140, 101, 167, 39, 221, 235,
+            121, 160, 201, 187, 238, 227, 194, 117, 31, 53, 51, 179, 41, 211, 247, 170, 7, 188,
+        ]
     }
 
     /// 整包解析：CRYPTO 帧里的 ClientHello 取 SNI。
@@ -736,9 +788,12 @@ mod tests {
     #[test]
     fn detect_udp_respects_dest_override() {
         let pkt = quic_sample();
-        assert_eq!(detect_udp(&pkt, &cfg(&["quic"]))
-            .map(|d| d.domain)
-            .as_deref(), Some("sniff.example.com"));
+        assert_eq!(
+            detect_udp(&pkt, &cfg(&["quic"]))
+                .map(|d| d.domain)
+                .as_deref(),
+            Some("sniff.example.com")
+        );
         // `destOverride` 不含 quic 时不改写
         assert!(detect_udp(&pkt, &cfg(&["tls"])).is_none());
         assert!(detect_udp(&pkt, &cfg(&[])).is_none());
@@ -750,7 +805,10 @@ mod tests {
 
     #[test]
     fn exclusions_skip_override() {
-        let d = Sniffed { protocol: Protocol::Tls, domain: "a.example.com".into() };
+        let d = Sniffed {
+            protocol: Protocol::Tls,
+            domain: "a.example.com".into(),
+        };
         let mut c = cfg(&["tls"]);
         c.domains_excluded = vec!["example.com".into()];
         assert!(excluded(&d, "1.2.3.4", &c));

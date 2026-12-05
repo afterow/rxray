@@ -27,7 +27,11 @@ pub enum Mode {
 impl Handler {
     /// `mixed` 入站用：listener 由调用方持有，这里只保留解析/认证逻辑。
     pub async fn detached(users: Vec<(String, String)>) -> io::Result<Handler> {
-        Ok(Handler { listener: TcpListener::bind("127.0.0.1:0").await?, users, filter: None })
+        Ok(Handler {
+            listener: TcpListener::bind("127.0.0.1:0").await?,
+            users,
+            filter: None,
+        })
     }
 
     pub async fn bind(listen: &str, users: Vec<(String, String)>) -> io::Result<Handler> {
@@ -42,14 +46,25 @@ impl Handler {
     /// the raw bytes that must be replayed to the upstream (the head for
     /// absolute-form requests, empty for CONNECT).
     /// 挂上 `filter`（入站 tcp 链里的 `filter` 项）。
-    pub fn with_filter(mut self, filter: Option<std::sync::Arc<crate::maskfilter::MaskFilter>>) -> Self {
+    pub fn with_filter(
+        mut self,
+        filter: Option<std::sync::Arc<crate::maskfilter::MaskFilter>>,
+    ) -> Self {
         self.filter = filter;
         self
     }
 
     pub async fn accept(
         &self,
-    ) -> io::Result<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>, String, u32)> {
+    ) -> io::Result<(
+        TcpStream,
+        socks::Request,
+        Mode,
+        Vec<u8>,
+        Vec<(String, String)>,
+        String,
+        u32,
+    )> {
         loop {
             let (s, peer) = self.listener.accept().await?;
             if self.filter.as_ref().is_some_and(|f| f.rejects(peer.ip())) {
@@ -73,7 +88,17 @@ impl Handler {
         // Debug 行（D1）。纯 http 入站与 standalone socks 入站回退传 `None`：
         // 内部照旧 `new_id()` 分配，且不打该 Debug 行（本批范围只含 mixed）。
         fallback_sid: Option<u32>,
-    ) -> io::Result<Option<(TcpStream, socks::Request, Mode, Vec<u8>, Vec<(String, String)>, String, u32)>> {
+    ) -> io::Result<
+        Option<(
+            TcpStream,
+            socks::Request,
+            Mode,
+            Vec<u8>,
+            Vec<(String, String)>,
+            String,
+            u32,
+        )>,
+    > {
         {
             let mut head = Vec::new();
             let mut buf = [0u8; 1024];
@@ -96,7 +121,9 @@ impl Handler {
             if fallback_sid.is_some() {
                 crate::log_line(
                     crate::LogLevel::Debug,
-                    &format!("[{sid}] proxy/socks: Not Socks request, try to parse as HTTP request"),
+                    &format!(
+                        "[{sid}] proxy/socks: Not Socks request, try to parse as HTTP request"
+                    ),
                 );
             }
             let _first_line = String::from_utf8_lossy(&head)
@@ -114,9 +141,9 @@ impl Handler {
                 }
             };
             if !self.users.is_empty() {
-                let ok = first_headers(&head).and_then(|h| basic_user(&h)).is_some_and(|(u, p)| {
-                    self.users.iter().any(|(eu, ep)| *eu == u && *ep == p)
-                });
+                let ok = first_headers(&head)
+                    .and_then(|h| basic_user(&h))
+                    .is_some_and(|(u, p)| self.users.iter().any(|(eu, ep)| *eu == u && *ep == p));
                 if !ok {
                     // 官方 `proxy/http/server.go` 的 407：realm 固定 `proxy`、无 Content-Length。
                     let _ = s
@@ -150,7 +177,12 @@ impl Handler {
                     return Ok(None);
                 }
             };
-            let req = socks::Request { host, port, cmd: 1, socks4: false };
+            let req = socks::Request {
+                host,
+                port,
+                cmd: 1,
+                socks4: false,
+            };
             // 官方 `AccessMessage.To = request.URL`：CONNECT 是 authority form
             // （`//host:port`），plain-http 是客户端发来的绝对 URI。
             let access_to = if matches!(parsed.2, Mode::Tunnel) {
@@ -365,7 +397,11 @@ fn parse(head: &[u8]) -> Option<(String, Vec<u8>, Mode, Vec<(String, String)>)> 
     let dropped: Vec<String> = raw_headers
         .iter()
         .filter(|(n, _)| n == "connection")
-        .flat_map(|(_, v)| v.split(',').map(|t| t.trim().to_ascii_lowercase()).collect::<Vec<_>>())
+        .flat_map(|(_, v)| {
+            v.split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
         .collect();
     let mut attrs: Vec<(String, String)> = vec![
         (":method".to_string(), method.to_ascii_uppercase()),
@@ -405,7 +441,9 @@ fn basic_user(headers: &str) -> Option<(String, String)> {
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("proxy-authorization") {
                 let value = value.trim();
-                let b64 = value.strip_prefix("Basic ").or_else(|| value.strip_prefix("basic "))?;
+                let b64 = value
+                    .strip_prefix("Basic ")
+                    .or_else(|| value.strip_prefix("basic "))?;
                 let decoded = base64_decode(b64)?;
                 let text = String::from_utf8(decoded).ok()?;
                 let (u, p) = text.split_once(':')?;
@@ -438,7 +476,11 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
         if bits >= 8 {
             bits -= 8;
             out.push((buf >> bits) as u8);
-            if bits == 0 { buf = 0; } else { buf &= (1 << bits) - 1; }
+            if bits == 0 {
+                buf = 0;
+            } else {
+                buf &= (1 << bits) - 1;
+            }
         }
     }
     Some(out)
@@ -448,7 +490,10 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 /// (or `https://`, though browsers only tunnel TLS with CONNECT).
 fn split_target(target: &str) -> io::Result<(String, u16)> {
     let t = target.trim();
-    if let Some(rest) = t.strip_prefix("http://").or_else(|| t.strip_prefix("https://")) {
+    if let Some(rest) = t
+        .strip_prefix("http://")
+        .or_else(|| t.strip_prefix("https://"))
+    {
         let authority = rest.split('/').next().unwrap_or(rest);
         return split_host_port(authority, if t.starts_with("https") { 443 } else { 80 });
     }
@@ -460,10 +505,17 @@ fn split_host_port(authority: &str, default_port: u16) -> io::Result<(String, u1
         Some((h, p)) => (h.to_string(), p.parse::<u16>().ok()),
         None => (authority.to_string(), None),
     };
-    let port = port.or(if default_port > 0 { Some(default_port) } else { None });
+    let port = port.or(if default_port > 0 {
+        Some(default_port)
+    } else {
+        None
+    });
     match port {
         Some(p) => Ok((host, p)),
-        None => Err(io::Error::new(io::ErrorKind::InvalidInput, "http: missing port")),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "http: missing port",
+        )),
     }
 }
 
@@ -482,20 +534,36 @@ mod tests {
 
         // `request to Method [...] Host [...]`：CONNECT 的 Host 是完整 authority。
         assert_eq!(
-            method_and_host(b"CONNECT 1.2.3.4:443 HTTP/1.1\r\nHost: x\r\n\r\n", "1.2.3.4:443", Mode::Tunnel),
+            method_and_host(
+                b"CONNECT 1.2.3.4:443 HTTP/1.1\r\nHost: x\r\n\r\n",
+                "1.2.3.4:443",
+                Mode::Tunnel
+            ),
             ("CONNECT".to_string(), "1.2.3.4:443".to_string())
         );
         assert_eq!(
-            method_and_host(b"GET http://a.com/b HTTP/1.1\r\nHost: a.com\r\n\r\n", "http://a.com/b", Mode::Forward),
+            method_and_host(
+                b"GET http://a.com/b HTTP/1.1\r\nHost: a.com\r\n\r\n",
+                "http://a.com/b",
+                Mode::Forward
+            ),
             ("GET".to_string(), "a.com".to_string())
         );
         // 批次 446：绝对 URI 的端口来自 URL，Host 头不参与；origin-form 才用 Host 头。
         assert_eq!(
-            method_and_host(b"GET http://a.com:8080/b HTTP/1.1\r\nHost: b.com\r\n\r\n", "http://a.com:8080/b", Mode::Forward),
+            method_and_host(
+                b"GET http://a.com:8080/b HTTP/1.1\r\nHost: b.com\r\n\r\n",
+                "http://a.com:8080/b",
+                Mode::Forward
+            ),
             ("GET".to_string(), "a.com:8080".to_string())
         );
         assert_eq!(
-            method_and_host(b"GET /b HTTP/1.1\r\nHost: b.com:81\r\n\r\n", "/b", Mode::Forward),
+            method_and_host(
+                b"GET /b HTTP/1.1\r\nHost: b.com:81\r\n\r\n",
+                "/b",
+                Mode::Forward
+            ),
             ("GET".to_string(), "b.com:81".to_string())
         );
         // 批次 447：origin-form 的 URL 原样保留（官方 `with URL [/x]`），Host 头缺省为空。
@@ -510,7 +578,8 @@ mod tests {
 
     #[test]
     fn parses_connect_and_forward() {
-        let (t, pre, m, _) = parse(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n").unwrap();
+        let (t, pre, m, _) =
+            parse(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n").unwrap();
         assert_eq!(t, "example.test:443");
         assert_eq!(m, Mode::Tunnel);
         assert!(pre.is_empty());
@@ -518,19 +587,30 @@ mod tests {
         assert!(a.iter().any(|(k, v)| k == ":method" && v == "GET"));
         assert!(a.iter().any(|(k, v)| k == ":path" && v == "/a"));
         assert!(a.iter().any(|(k, v)| k == "user-agent" && v == "ua"));
-        assert!(!a.iter().any(|(k, _)| k == "proxy-connection" || k == "x-drop" || k == "connection"));
+        assert!(!a
+            .iter()
+            .any(|(k, _)| k == "proxy-connection" || k == "x-drop" || k == "connection"));
         assert_eq!(t, "http://example.test/a?x=1");
         assert_eq!(m, Mode::Forward);
         let rewritten = String::from_utf8(pre).unwrap();
         assert!(rewritten.starts_with("GET /a?x=1 HTTP/1.1\r\n"));
         assert!(!rewritten.contains("Proxy-Connection"));
-        assert_eq!(split_target("http://h.test:8080/x").unwrap(), ("h.test".into(), 8080));
-        assert_eq!(split_target("h.test:1080").unwrap(), ("h.test".into(), 1080));
+        assert_eq!(
+            split_target("http://h.test:8080/x").unwrap(),
+            ("h.test".into(), 8080)
+        );
+        assert_eq!(
+            split_target("h.test:1080").unwrap(),
+            ("h.test".into(), 1080)
+        );
     }
 
     #[test]
     fn decodes_basic_credentials() {
-        assert_eq!(basic_user("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n").unwrap(), ("user".into(), "pass".into()));
+        assert_eq!(
+            basic_user("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n").unwrap(),
+            ("user".into(), "pass".into())
+        );
     }
 
     /// b469b 门禁修复：malformed 行按原始字节做 Go `%q`。具名转义（\a\b\t\n\v\f\r）、
@@ -554,6 +634,9 @@ mod tests {
         // 双引号与反斜杠必须转义。
         assert_eq!(go_quote_bytes(b"a\"b\\c"), r#""a\"b\\c""#);
         // 0x00..0x06、0x0e..0x1f 无具名转义，统一 \xNN（b469b A5 夹具 00..05 不回归）。
-        assert_eq!(go_quote_bytes(b"\x00\x01\x02\x03\x04\x05"), r#""\x00\x01\x02\x03\x04\x05""#);
+        assert_eq!(
+            go_quote_bytes(b"\x00\x01\x02\x03\x04\x05"),
+            r#""\x00\x01\x02\x03\x04\x05""#
+        );
     }
 }

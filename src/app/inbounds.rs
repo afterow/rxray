@@ -8,7 +8,11 @@ use crate::*;
 /// wrappers (ws/grpc/xhttp) plug in through the same `serve` entry point later.
 /// Trojan inbound: TLS (configured certificate) or plain TCP, then the
 /// `<hex sha224(password)>\r\n` header from `src/trojan_server.rs`.
-pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, ctx: std::sync::Arc<Ctx>) -> Result<(), String> {
+pub(crate) async fn run_trojan_server(
+    cfg: &Config,
+    inbound: &config::Inbound,
+    ctx: std::sync::Arc<Ctx>,
+) -> Result<(), String> {
     // trojan 入站 UDP 的目标判定复用 `routing`（block/direct 生效）；proxy 分支未接线。
     let proxies = build_proxies(cfg)?;
     let router = route::Router::from_config(cfg).map(|r| {
@@ -29,7 +33,9 @@ pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, c
     let ss = inbound.stream_settings.as_ref().unwrap_or(&default_ss);
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     if !matches!(network.as_str(), "tcp" | "raw") {
-        return Err(format!("trojan inbound: transport {network} not supported yet"));
+        return Err(format!(
+            "trojan inbound: transport {network} not supported yet"
+        ));
     }
     let security = ss.security.clone().unwrap_or_else(|| "none".into());
     let tls_mode = security == "tls";
@@ -66,7 +72,11 @@ pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, c
     let passwords = std::sync::Arc::new(passwords);
     // 官方 `TrojanServerConfig.Fallbacks`：首包判定失败时转给 fallback（批次 378）。
     let trojan_fallbacks = std::sync::Arc::new(
-        inbound.settings.as_ref().map(|s| s.fallbacks.clone()).unwrap_or_default(),
+        inbound
+            .settings
+            .as_ref()
+            .map(|s| s.fallbacks.clone())
+            .unwrap_or_default(),
     );
 
     let tls_cert = if tls_mode {
@@ -111,7 +121,9 @@ pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, c
                 .or_else(|| inbound.settings.as_ref().and_then(|s| s.dest.clone()))
                 .unwrap_or_else(|| "127.0.0.1:1".to_string()),
             max_time_diff_secs: rs.map(|r| r.max_time_diff).unwrap_or(0),
-            cert: std::sync::Arc::new(crate::cert::RealityCert::generate().map_err(|e| e.to_string())?),
+            cert: std::sync::Arc::new(
+                crate::cert::RealityCert::generate().map_err(|e| e.to_string())?,
+            ),
             tls_cert,
             plain: false,
             ws: None,
@@ -122,10 +134,17 @@ pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, c
             http_obfs: http_obfs_enabled(ss),
             grpc: None,
             tcp_masks: tls13_server::tcp_mask_steps(
-                    ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
-                )
-                .map_err(|e| format!("infra/conf: {e}"))?,
-            alpn: ss.tls_settings.as_ref().map(|t| t.alpn.clone()).unwrap_or_default(),
+                ss.finalmask
+                    .as_ref()
+                    .map(|f| f.tcp.as_slice())
+                    .unwrap_or(&[]),
+            )
+            .map_err(|e| format!("infra/conf: {e}"))?,
+            alpn: ss
+                .tls_settings
+                .as_ref()
+                .map(|t| t.alpn.clone())
+                .unwrap_or_default(),
         }))
     } else {
         None
@@ -181,13 +200,7 @@ pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, c
             };
             let stream = match params.as_ref() {
                 None => Some(SocketOrTls::Raw(socket)),
-                Some(p) => match tls13_server::accept_with_addrs(
-                    socket,
-                    p,
-                    addrs,
-                )
-                .await
-                {
+                Some(p) => match tls13_server::accept_with_addrs(socket, p, addrs).await {
                     Ok(tls13_server::Accepted::Proxy(s)) => Some(SocketOrTls::Tls(Box::new(s))),
                     Ok(tls13_server::Accepted::Fallback) => None,
                     Err(e) => {
@@ -199,12 +212,34 @@ pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, c
             let Some(stream) = stream else { return };
             let res = match stream {
                 SocketOrTls::Raw(s) => {
-                    trojan_server::serve(s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone())), &trojan_fallbacks, None).await
+                    trojan_server::serve(
+                        s,
+                        &passwords,
+                        Some(peer),
+                        conn_local,
+                        router.clone(),
+                        &served_tag,
+                        Some((ctx_conn.clone(), served_tag.clone())),
+                        &trojan_fallbacks,
+                        None,
+                    )
+                    .await
                 }
                 SocketOrTls::Tls(s) => {
                     let sni = s.sni().map(|x| x.to_string());
                     let alpn = s.alpn().map(|x| x.to_string());
-                    trojan_server::serve(*s, &passwords, Some(peer), conn_local, router.clone(), &served_tag, Some((ctx_conn.clone(), served_tag.clone())), &trojan_fallbacks, Some((sni.as_deref().unwrap_or(""), alpn.as_deref()))).await
+                    trojan_server::serve(
+                        *s,
+                        &passwords,
+                        Some(peer),
+                        conn_local,
+                        router.clone(),
+                        &served_tag,
+                        Some((ctx_conn.clone(), served_tag.clone())),
+                        &trojan_fallbacks,
+                        Some((sni.as_deref().unwrap_or(""), alpn.as_deref())),
+                    )
+                    .await
                 }
             };
             if let Err(e) = res {
@@ -215,13 +250,17 @@ pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, c
 }
 
 /// `protocol: hysteria` 入站的运行期配置（官方 `proxy/hysteria.Server` + `hysteria.Config`）。
-pub(crate) fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteria_server::HysteriaServerSettings, String> {
+pub(crate) fn hysteria_inbound_settings(
+    inb: &config::Inbound,
+) -> Result<hysteria_server::HysteriaServerSettings, String> {
     let ss = inb
         .stream_settings
         .as_ref()
         .ok_or_else(|| "hysteria inbound: streamSettings is required".to_string())?;
     if ss.network.as_deref() != Some("hysteria") {
-        return Err("main: failed to create server > proxy/hysteria: not hysteria transport".to_string());
+        return Err(
+            "main: failed to create server > proxy/hysteria: not hysteria transport".to_string(),
+        );
     }
     let tls = ss
         .tls_settings
@@ -231,12 +270,16 @@ pub(crate) fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteri
         .certificates
         .first()
         .and_then(|c| c.certificate_file.clone())
-        .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].certificateFile required".to_string())?;
+        .ok_or_else(|| {
+            "hysteria inbound: tlsSettings.certificates[0].certificateFile required".to_string()
+        })?;
     let key_file = tls
         .certificates
         .first()
         .and_then(|c| c.key_file.clone())
-        .ok_or_else(|| "hysteria inbound: tlsSettings.certificates[0].keyFile required".to_string())?;
+        .ok_or_else(|| {
+            "hysteria inbound: tlsSettings.certificates[0].keyFile required".to_string()
+        })?;
     let hs = ss.hysteria_settings.clone().unwrap_or_default();
     let masq = hs.masquerade.clone().unwrap_or_default();
     // 官方 `HysteriaServerConfig.Clients` 是多用户字段（`users` 是旧名）：clients 非空时优先。
@@ -244,10 +287,18 @@ pub(crate) fn hysteria_inbound_settings(inb: &config::Inbound) -> Result<hysteri
         .settings
         .as_ref()
         .map(|s| {
-            let list = if s.clients.is_empty() { &s.users } else { &s.clients };
+            let list = if s.clients.is_empty() {
+                &s.users
+            } else {
+                &s.clients
+            };
             list.iter()
                 .map(|u| hysteria_server::HysteriaUser {
-                    auth: u.auth.clone().or_else(|| u.password.clone()).unwrap_or_default(),
+                    auth: u
+                        .auth
+                        .clone()
+                        .or_else(|| u.password.clone())
+                        .unwrap_or_default(),
                     email: u.email.clone(),
                     level: u.level.unwrap_or(0),
                 })

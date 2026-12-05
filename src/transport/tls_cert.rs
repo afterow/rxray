@@ -35,12 +35,22 @@ impl ServerCert {
             .map(|c| c.to_vec())
             .collect();
         if chain.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "certificate file has no CERTIFICATE block"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "certificate file has no CERTIFICATE block",
+            ));
         }
         let mut rd = std::io::BufReader::new(&key_pem[..]);
         let key_der = rustls_pemfile::private_key(&mut rd)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("read private key: {e}")))?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "key file has no PRIVATE KEY block"))?;
+            .map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("read private key: {e}"))
+            })?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "key file has no PRIVATE KEY block",
+                )
+            })?;
         let key = match key_der.secret_der() {
             d if d.first() == Some(&0x30) => {
                 // Try Ed25519 (PKCS#8 v1 with OID 1.3.101.112), then ECDSA P-256, then RSA.
@@ -55,7 +65,10 @@ impl ServerCert {
                 } else if let Ok(kp) = RsaKeyPair::from_pkcs8(d) {
                     Key::Rsa(kp)
                 } else {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported private key type"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported private key type",
+                    ));
                 }
             }
             _ => {
@@ -83,13 +96,8 @@ impl ServerCert {
             }
             Key::Rsa(kp) => {
                 let mut sig = vec![0u8; kp.public().modulus_len()];
-                kp.sign(
-                    &signature::RSA_PSS_SHA256,
-                    &rng,
-                    message,
-                    &mut sig,
-                )
-                .map_err(|_| io::Error::other("rsa sign failed"))?;
+                kp.sign(&signature::RSA_PSS_SHA256, &rng, message, &mut sig)
+                    .map_err(|_| io::Error::other("rsa sign failed"))?;
                 Ok((0x0804, sig))
             }
         }
