@@ -33,9 +33,9 @@ LOG_DIR = os.path.join(ROOT, "testenv", "artifacts", "e2e-logs")
 # 非独立用例：有的是被别的脚本 import 的公共模块（dns_outbound / dns_server /
 # tls_www），有的是要外部 rig 或命令行参数的探针（fbprobe / fbtest / udp_echo /
 # udp_echo_delay / udp_probe / vmess_replay / vmess_tee / ss_udp_reuse /
-# xhttp_limits），还有交互式排查工具（bisect / cli_contract）。
+# xhttp_limits），还有交互式排查工具（bisect_debug / cli_contract）。
 SKIP = {
-    "bisect.py",
+    "bisect_debug.py",
     "cli_contract.py",
     "dns_outbound.py",
     "dns_server.py",

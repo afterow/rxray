@@ -41,7 +41,10 @@ rxray 侧（D7/D8 修复后回归，默认二进制即 target/debug/rxray）：
 启动的进程（pgrep 用 `xra[y]`/`rxra[y]` 字符类写法核对，**禁止 pkill -f 裸匹配**）；
 启动时仅清理 cmdline 含本脚本临时配置前缀 `b469c-` 的历史孤儿，绝不触碰并行线进程。
 """
-import argparse
+import os, argparse
+
+# 仓库根，兼容非本机路径（原来硬编码 /home/user/rxray）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import base64
 import json
 import os

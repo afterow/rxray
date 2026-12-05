@@ -8,8 +8,11 @@ balancer 命中时是该次 `PickOutbound()` 选出的成员，freedom 规则命
 """
 import json, os, re, signal, socket, subprocess, sys, tempfile, threading, time
 
-OFFICIAL = "/home/user/rxray/testenv/bin/xray"
-RXRAY = os.environ.get("RXRAY_BIN", "/home/user/rxray/target/debug/rxray")
+# 仓库根，兼容非本机路径（原来硬编码 /home/user/rxray）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(ROOT, "bin", "xray")
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 TS = re.compile(r"\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}\.\d+")
 INFO = re.compile(r"\[(Info|Warning)\] ")
 SID = re.compile(r"\[\d+\] ")
