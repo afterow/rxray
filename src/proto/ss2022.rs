@@ -90,18 +90,18 @@ fn ecb_block(method: Method, key: &[u8], block: &mut [u8; 16], encrypt: bool) ->
             let c = aes::Aes128::new_from_slice(key).map_err(|_| invalid("ss2022: bad identity key"))?;
             let mut b = aes::cipher::generic_array::GenericArray::from_mut_slice(block);
             if encrypt {
-                c.encrypt_block(&mut b);
+                c.encrypt_block(b);
             } else {
-                c.decrypt_block(&mut b);
+                c.decrypt_block(b);
             }
         }
         Method::Aes256Gcm => {
             let c = aes::Aes256::new_from_slice(key).map_err(|_| invalid("ss2022: bad identity key"))?;
             let mut b = aes::cipher::generic_array::GenericArray::from_mut_slice(block);
             if encrypt {
-                c.encrypt_block(&mut b);
+                c.encrypt_block(b);
             } else {
-                c.decrypt_block(&mut b);
+                c.decrypt_block(b);
             }
         }
         Method::ChaCha20Poly1305 => {

@@ -44,7 +44,7 @@ pub(crate) fn warp_b64_illegal(s: &str) -> Option<usize> {
             return Some(i);
         }
     }
-    if b.len() % 4 != 0 {
+    if !b.len().is_multiple_of(4) {
         return Some(0);
     }
     None

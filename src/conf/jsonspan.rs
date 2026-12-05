@@ -1480,9 +1480,9 @@ pub fn schema_decode_error(raw: &str) -> Option<(usize, String)> {
                             continue;
                         };
                         // 官方是 `int16`：浮点与越界都报 `number <字面量>`（批次 330）
-                        if !int16_ok(&raw, c) {
+                        if !int16_ok(raw, c) {
                             errs.push(type_err_int(
-                                &raw,
+                                raw,
                                 c,
                                 &format!("Config.outbounds.{i}.mux.{mk}"),
                                 "int16",
@@ -2830,7 +2830,6 @@ pub fn stream_settings_error(raw: &str) -> Option<(usize, String)> {
 }
 
 /// `inbounds[]` 的 Build 期错误：端口缺失/null（AnyIP / specific ip）先于 settings 解析。
-
 /// `streamSettings` 的 **Build 期**三项校验（批次 245）。官方顺序：
 /// 入站「端口/listen → streamSettings → 协议 → settings」，出站「streamSettings → 协议 settings」，
 /// stream 内部顺序 `tcpSettings.header`(RAW) → `xhttpSettings.extra`(XHTTP) → `sockopt.tcpFastOpen`。
@@ -4813,7 +4812,7 @@ fn range_ok(raw: &str, n: &Node) -> bool {
     match &n.kind {
         Kind::Leaf("number") => is_int_text(&raw[n.start..n.end]),
         Kind::Leaf("string") => {
-            crate::config::parse_range_string(&raw[n.start..n.end].trim_matches('"')).is_some()
+            crate::config::parse_range_string(raw[n.start..n.end].trim_matches('"')).is_some()
         }
         _ => false,
     }
@@ -5064,7 +5063,6 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
 }
 
 /// `dns.servers[].clientIP` 是非法 IP 时的 Build 期错误（无 line/char）。
-
 /// `routing.balancers[]` 的 Build 期错误：tag 为空/缺失（批次 249）。
 pub fn balancer_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
@@ -6346,7 +6344,7 @@ pub fn sections_decode_error(raw: &str) -> Vec<(usize, bool, String)> {
                 }
             }
         }
-        if let Some(servers) = field(&dns, "servers") {
+        if let Some(servers) = field(dns, "servers") {
             if let Kind::Array(items) = &servers.kind {
                 for it in items.iter().filter(|x| !is_null(x)) {
                     if matches!(it.kind, Kind::Leaf("string")) {

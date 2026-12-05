@@ -91,7 +91,7 @@ pub const NOT_OUTBOUND: &[&str] = &[
 pub const WIRE_ERROR: &str = "proto:\u{00a0}cannot parse invalid wire-format data";
 
 pub fn is_registered(id: &str) -> bool {
-    REGISTERED.iter().any(|x| *x == id)
+    REGISTERED.contains(&id)
 }
 
 // ---------------------------------------------------------------- wire 读取

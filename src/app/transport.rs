@@ -731,7 +731,7 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
         let base = wrap_tcp_mask_chain(
             base,
             ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
-            &host_part,
+            host_part,
             port_part,
             addrs,
         )

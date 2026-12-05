@@ -5,8 +5,8 @@
 //!   TLS handshake（首字节 `0x16`），按 TLS record 边界重组 record 头逐段发出；
 //! - `packets: ""`（`0,0`）：每条写都切；
 //! - `packets: "a-b"`：只在第 a..=b 条写上切。
-//! 每段长度在 `[lengthMin, lengthMax]` 里随机，段数上限 `[maxSplitMin, maxSplitMax]`，
-//! 段间隔在 `[intervalMin, intervalMax]` 毫秒随机。
+//!   每段长度在 `[lengthMin, lengthMax]` 里随机，段数上限 `[maxSplitMin, maxSplitMax]`，
+//!   段间隔在 `[intervalMin, intervalMax]` 毫秒随机。
 //!
 //! rxray 的写路径是异步的，所以这里把「等待间隔」做成 `tokio::time::Sleep`，在
 //! `poll_write` 里用 waker 推动；一次 `poll_write` 只有在**整块数据的分段全部发出**后

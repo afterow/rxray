@@ -57,7 +57,7 @@ fn parse_byte_slice(data: Option<&Value>, typ: &str) -> Result<Vec<u8>, String> 
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("encoding/hex: odd length hex string".to_string());
     }
     let mut out = Vec::with_capacity(s.len() / 2);

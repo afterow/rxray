@@ -441,7 +441,7 @@ where
                             let opened = tokio::time::timeout(
                                 std::time::Duration::from_secs(10),
                                 crate::open_udp_outbound(
-                                    &p,
+                                    p,
                                     &target.host,
                                     target.port,
                                     udp.as_ref().map(|(_, t)| t.as_str()).unwrap_or(""),

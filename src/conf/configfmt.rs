@@ -705,7 +705,7 @@ fn toml_item_to_json(item: &toml_edit::Item) -> Value {
         toml_edit::Item::Value(v) => toml_value_to_json(v),
         toml_edit::Item::Table(t) => toml_table_to_json(t),
         toml_edit::Item::ArrayOfTables(a) => {
-            Value::Array(a.iter().map(|t| toml_table_to_json(t)).collect())
+            Value::Array(a.iter().map(toml_table_to_json).collect())
         }
         toml_edit::Item::None => Value::Null,
     }
@@ -1009,8 +1009,8 @@ pub fn override_config(base: &mut Value, next: &Value, fn_name: &str) {
     }
     // env 是逐键合并
     if let Some(Value::Object(env_next)) = get_ci(n, "env") {
-        let key = if b.keys().any(|k| k.to_ascii_lowercase() == "env") {
-            b.keys().find(|k| k.to_ascii_lowercase() == "env").cloned().unwrap()
+        let key = if b.keys().any(|k| k.eq_ignore_ascii_case("env")) {
+            b.keys().find(|k| k.eq_ignore_ascii_case("env")).cloned().unwrap()
         } else {
             "env".to_string()
         };
@@ -1026,7 +1026,7 @@ pub fn override_config(base: &mut Value, next: &Value, fn_name: &str) {
         if !in_next.is_empty() {
             let key = b
                 .keys()
-                .find(|k| k.to_ascii_lowercase() == "inbounds")
+                .find(|k| k.eq_ignore_ascii_case("inbounds"))
                 .cloned()
                 .unwrap_or_else(|| "inbounds".to_string());
             let slot = b.entry(key).or_insert_with(|| Value::Array(Vec::new()));
@@ -1049,7 +1049,7 @@ pub fn override_config(base: &mut Value, next: &Value, fn_name: &str) {
         if !ob_next.is_empty() {
             let key = b
                 .keys()
-                .find(|k| k.to_ascii_lowercase() == "outbounds")
+                .find(|k| k.eq_ignore_ascii_case("outbounds"))
                 .cloned()
                 .unwrap_or_else(|| "outbounds".to_string());
             let slot = b.entry(key).or_insert_with(|| Value::Array(Vec::new()));

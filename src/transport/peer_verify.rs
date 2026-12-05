@@ -125,7 +125,7 @@ according to release note and documentation.";
 /// 复刻 Go `encoding/hex.DecodeString` 的错误文案。
 pub fn decode_hex_go(s: &str) -> Result<Vec<u8>, String> {
     let bytes = s.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("encoding/hex: odd length hex string".to_string());
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);

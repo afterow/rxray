@@ -982,7 +982,7 @@ impl ClientInstance {
             match &self.keys[j] {
                 ClientKey::X25519(pk) => {
                     let mut rng = rand::rngs::OsRng;
-                    let eph = XSecret::random_from_rng(&mut rng);
+                    let eph = XSecret::random_from_rng(rng);
                     let pub_bytes = XPub::from(&eph).to_bytes();
                     hello[relays_off..relays_off + 32].copy_from_slice(&pub_bytes);
                     nfs_key = eph.diffie_hellman(&XPub::from(*pk)).to_bytes().to_vec();
@@ -1047,7 +1047,7 @@ impl ClientInstance {
         let mut rng = rand::rngs::OsRng;
         // 服务端强校验：末字节最高位必须为 0，否则对整个公钥的一个 bit 的改动都无法被发现。
         let x_sk = loop {
-            let candidate = XSecret::random_from_rng(&mut rng);
+            let candidate = XSecret::random_from_rng(rng);
             if XPub::from(&candidate).to_bytes()[31] < 128 {
                 break candidate;
             }
@@ -1281,7 +1281,7 @@ impl ServerInstance {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("vless enc: {e:?}")))?;
         let peer_x = XPub::from(<[u8; 32]>::try_from(&peer_pfs[MLKEM_PUB..MLKEM_PUB + 32]).unwrap());
         let mut rng = rand::rngs::OsRng;
-        let x_sk = XSecret::random_from_rng(&mut rng);
+        let x_sk = XSecret::random_from_rng(rng);
         let x_ss = x_sk.diffie_hellman(&peer_x);
         let mut pfs_key = mlkem_ss.as_slice().to_vec();
         pfs_key.extend_from_slice(x_ss.as_bytes());

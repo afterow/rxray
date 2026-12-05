@@ -199,7 +199,7 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
             }
             let mut r = dir_list(&target, &decoded);
             r.headers.push(("last-modified".into(), dlm));
-            return r;
+            r
         }
         Ok(md) if md.is_file() => {
             if decoded.ends_with('/') {
@@ -539,7 +539,7 @@ fn parse_http_date(s: &str) -> Option<u64> {
             }
             let year = parts[4].parse::<u64>().ok()?;
             let (h, m, sec) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
-            return unix_from_parts(year, mon_index(&parts[1])?, day, h, m, sec);
+            return unix_from_parts(year, mon_index(parts[1])?, day, h, m, sec);
         }
         return None;
     }
@@ -596,11 +596,11 @@ fn unix_from_parts(year: u64, mon: u64, day: u64, h: u64, m: u64, sec: u64) -> O
     let mut days: u64 = 0;
     let mut y = 1970u64;
     while y < year {
-        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
         days += if leap { 366 } else { 365 };
         y += 1;
     }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     let md = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     for mth in 0..mon {
         days += md[mth as usize];
@@ -2764,12 +2764,10 @@ mod tests {
         let mut enc = crate::h3_qpack::Encoder::new(QPACK_MAX_TABLE_CAPACITY, QPACK_MAX_BLOCKED_STREAMS);
         let mut block = Vec::new();
         let mut ebuf = Vec::new();
-        let fields = vec![
-            HeaderField::new(":method".to_string(), "POST".to_string()),
+        let fields = [HeaderField::new(":method".to_string(), "POST".to_string()),
             HeaderField::new(":path".to_string(), "/auth".to_string()),
             HeaderField::new("hysteria-auth".to_string(), "sekret".to_string()),
-            HeaderField::new("x-dyn-probe".to_string(), "dyn-value-1".to_string()),
-        ];
+            HeaderField::new("x-dyn-probe".to_string(), "dyn-value-1".to_string())];
         let required = enc.encode(1, &mut block, &mut ebuf, fields.iter()).unwrap();
         assert!(required > 0, "有状态编码器应当引用动态表");
         assert!(enc.total_inserted() > 0);

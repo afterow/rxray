@@ -531,7 +531,7 @@ pub(crate) fn check_masque_servers(cfg: &Config) -> Result<(), String> {
 pub(crate) fn check_uuid_official(raw: &str) -> Result<(), String> {
     let text = raw.as_bytes();
     let l = text.len();
-    if l < 32 || l > 36 {
+    if !(32..=36).contains(&l) {
         if l == 0 || l > 30 {
             return Err(format!("common/uuid: invalid UUID: {raw}"));
         }
@@ -840,7 +840,7 @@ pub(crate) fn go_port_from_string(s: &str) -> Result<u16, String> {
 
 /// Go `encoding/hex.DecodeString` 的错误文案。
 pub(crate) fn go_hex_check(data: &str) -> Result<(), String> {
-    if data.len() % 2 != 0 {
+    if !data.len().is_multiple_of(2) {
         return Err("encoding/hex: odd length hex string".to_string());
     }
     for ch in data.chars() {
@@ -906,7 +906,7 @@ pub(crate) fn noise_cfgs_from(st: &config::OutSettings) -> Vec<freedom_noise::No
 }
 
 pub(crate) fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(());
     }
     let b = s.as_bytes();
@@ -1959,7 +1959,7 @@ infra/conf: Failed to build Hysteria config. > infra/conf: UdpIdleTimeout must b
         // `tun` 的 MTU 是「结构上就能判定」的错，放在 `-test` 里报，和起核时一致。
         if i.protocol == "tun" {
             if let Some(mtu) = i.settings.as_ref().and_then(|s| s.mtu) {
-                if mtu != 0 && (mtu < 68 || mtu > 65535) {
+                if mtu != 0 && !(68..=65535).contains(&mtu) {
                     return Err(format!("tun inbound: invalid MTU {mtu}"));
                 }
             }

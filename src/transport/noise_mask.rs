@@ -325,7 +325,7 @@ fn size_pair(key: &str, arg: &str) -> Result<(u64, u64), String> {
 
 /// Go `encoding/hex.DecodeString` 的报错文案（`-test` 差异要逐字对齐）。
 fn decode_hex_go_like(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("encoding/hex: odd length hex string".to_string());
     }
     let mut out = Vec::with_capacity(s.len() / 2);

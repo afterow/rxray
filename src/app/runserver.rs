@@ -43,7 +43,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
     let udp_ctx: Option<trojan_server::UdpRouteCtx> = {
         let inbound_tag = inbound.tag.clone().unwrap_or_default();
         let proxies = build_proxies(cfg)?;
-        route::Router::from_config(&cfg).map(|r| {
+        route::Router::from_config(cfg).map(|r| {
             (
                 std::sync::Arc::new(trojan_server::UdpRouter {
                     router: r,
@@ -192,7 +192,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
         } else {
             None
         },
-        http_obfs: http_obfs_enabled(&ss),
+        http_obfs: http_obfs_enabled(ss),
         xhttp: net_is(ss, "xhttp"),
         trusted_xff: ss
             .sockopt
@@ -259,7 +259,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
             LogLevel::Info,
             &format!("transport/internet/splithttp: listening QUIC for XHTTP/3 on {listen}"),
         );
-        let h3_obfs = http_obfs_enabled(&ss);
+        let h3_obfs = http_obfs_enabled(ss);
         let users = Arc::new(users);
         if let Some(hub) = xhttp_hub.clone() {
             let users = Arc::new(users);
@@ -367,7 +367,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             }
         };
         log_udp_listening(&listen);
-        let hy_obfs = http_obfs_enabled(&ss);
+        let hy_obfs = http_obfs_enabled(ss);
         let users = Arc::new(users);
         let on_tcp = {
             let users = users.clone();
@@ -401,7 +401,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
         log_udp_listening(&listen);
         log_line(LogLevel::Info, &format!("transport/internet/kcp: listening on {listen}"));
-        let http_obfs = http_obfs_enabled(&ss);
+        let http_obfs = http_obfs_enabled(ss);
         let users = Arc::new(users);
         return kcp::serve(addr, kcp_cfg_from(ss.kcp_settings.as_ref()), move |stream, peer| {
             let udp_ctx = udp_ctx.clone();

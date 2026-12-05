@@ -168,9 +168,9 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (resp_key, resp_iv) = {
         use sha2::{Digest, Sha256};
         let mut k = [0u8; 16];
-        k.copy_from_slice(&Sha256::digest(&header.body_key)[..16]);
+        k.copy_from_slice(&Sha256::digest(header.body_key)[..16]);
         let mut iv = [0u8; 16];
-        iv.copy_from_slice(&Sha256::digest(&header.body_iv)[..16]);
+        iv.copy_from_slice(&Sha256::digest(header.body_iv)[..16]);
         (k, iv)
     };
     // Response body is encrypted with the response keys, but its chunk lengths

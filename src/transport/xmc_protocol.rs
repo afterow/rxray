@@ -261,7 +261,7 @@ impl<'a> FieldReader<'a> {
 
     pub fn bytes(&mut self) -> Result<Vec<u8>, String> {
         let len = self.varint()?;
-        if len < 0 || len >= 1024 {
+        if !(0..1024).contains(&len) {
             return Err(format!("read bytes: invalid size: {len}"));
         }
         let data = self.take(len as usize).map_err(|_| "read bytes: unexpected EOF".to_string())?;
