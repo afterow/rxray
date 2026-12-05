@@ -2856,10 +2856,12 @@ mod proxy_tests {
     #[tokio::test]
     async fn proxy_forward_content_length_body() {
         let addr = upstream("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello-rxray").await;
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("http://{addr}"));
-        m.rewrite_host = Some(true);
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("http://{addr}")),
+            rewrite_host: Some(true),
+            ..Default::default()
+        };
         let r = masq_response_async(&m, &proxy_req("/x")).await;
         assert_eq!(r.status, 200);
         assert_eq!(r.body, b"hello-rxray".to_vec());
@@ -2869,9 +2871,11 @@ mod proxy_tests {
     #[tokio::test]
     async fn proxy_forward_chunked_body() {
         let addr = upstream("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-rxray\r\n0\r\n\r\n").await;
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("http://{addr}"));
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("http://{addr}")),
+            ..Default::default()
+        };
         let r = masq_response_async(&m, &proxy_req("/y")).await;
         assert_eq!(r.status, 200);
         assert_eq!(r.body, b"hello-rxray".to_vec());
@@ -2923,9 +2927,11 @@ mod proxy_tests {
                 .await
                 .unwrap();
         });
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("unix://{}", path.display()));
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("unix://{}", path.display())),
+            ..Default::default()
+        };
         let r = masq_response_async(&m, &proxy_req("/hello")).await;
         assert_eq!(r.status, 200);
         assert_eq!(r.body, b"unix-body".to_vec());
@@ -2971,9 +2977,11 @@ mod proxy_tests {
             s.shutdown().await.ok();
         });
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("http://{addr}"));
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("http://{addr}")),
+            ..Default::default()
+        };
         let mut req = proxy_req("/form");
         req.method = "POST".into();
         req.headers = vec![("content-type".into(), "application/x-www-form-urlencoded".into())];
@@ -3077,11 +3085,13 @@ mod proxy_tests {
             .unwrap();
         });
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("http://{up_addr}"));
-        m.rewrite_host = Some(true);
-        m.x_forwarded = Some(true);
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("http://{up_addr}")),
+            rewrite_host: Some(true),
+            x_forwarded: Some(true),
+            ..Default::default()
+        };
         let mut r = proxy_req("/p?q=1");
         r.host = "client.example".to_string();
         r.headers.push(("Connection".to_string(), "close, X-Drop".to_string()));
@@ -3153,11 +3163,13 @@ mod proxy_tests {
             let _ = tokio::io::copy_bidirectional(&mut tcp, &mut up).await;
         });
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("https://{up_addr}"));
-        m.insecure = Some(true);
-        m.rewrite_host = Some(true);
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("https://{up_addr}")),
+            insecure: Some(true),
+            rewrite_host: Some(true),
+            ..Default::default()
+        };
         let cfg = ProxyCfg { scheme: "http".into(), host: pr_addr.ip().to_string(), port: pr_addr.port(), auth: None };
         let resp = proxy_forward_impl(&m, &proxy_req("/t"), false, Some(cfg)).await;
         assert_eq!(resp.status, 200, "隧道内 h2 应回 200");
@@ -3218,10 +3230,12 @@ mod proxy_tests {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         });
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("http://{up_addr}"));
-        m.rewrite_host = Some(true);
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("http://{up_addr}")),
+            rewrite_host: Some(true),
+            ..Default::default()
+        };
         let cfg = ProxyCfg {
             scheme: "socks5".into(),
             host: socks_addr.ip().to_string(),
@@ -3314,9 +3328,11 @@ mod proxy_tests {
             });
         }
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("http://{addr}"));
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("http://{addr}")),
+            ..Default::default()
+        };
         let r = proxy_forward_impl(&m, &proxy_req("/r"), false, None).await;
         assert_eq!(r.status, 200, "复用失败后应重试一次");
         assert_eq!(r.body, b"retry-ok".to_vec());
@@ -3370,9 +3386,11 @@ mod proxy_tests {
             g.clear();
         }
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("http://{addr}"));
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("http://{addr}")),
+            ..Default::default()
+        };
         let r1 = proxy_forward_impl(&m, &proxy_req("/a"), false, None).await;
         assert_eq!(r1.status, 200);
         assert_eq!(r1.body, b"ok".to_vec());
@@ -3430,11 +3448,13 @@ mod proxy_tests {
             }
         });
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("https://{addr}"));
-        m.insecure = Some(true);
-        m.rewrite_host = Some(true);
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("https://{addr}")),
+            insecure: Some(true),
+            rewrite_host: Some(true),
+            ..Default::default()
+        };
         let r = masq_response_async(&m, &proxy_req("/x")).await;
         assert_eq!(r.status, 200, "h2 upstream should answer 200");
         assert_eq!(r.body, b"h2-body".to_vec());
@@ -3500,11 +3520,13 @@ mod proxy_tests {
             g.entry(key).or_default().push(PooledConn { conn: Box::new(stale), idle: std::time::Instant::now() });
         }
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("https://{addr}"));
-        m.insecure = Some(true);
-        m.rewrite_host = Some(true);
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("https://{addr}")),
+            insecure: Some(true),
+            rewrite_host: Some(true),
+            ..Default::default()
+        };
         let r = proxy_forward_impl(&m, &proxy_req("/r2"), false, None).await;
         assert_eq!(r.status, 200, "重试落到 h2 也要正常应答");
         assert_eq!(r.body, b"h2-retry".to_vec());
@@ -3548,11 +3570,13 @@ mod proxy_tests {
             tls.flush().ok();
         });
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some(format!("https://{addr}"));
-        m.insecure = Some(true);
-        m.rewrite_host = Some(true);
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some(format!("https://{addr}")),
+            insecure: Some(true),
+            rewrite_host: Some(true),
+            ..Default::default()
+        };
         let r = masq_response_async(&m, &proxy_req("/x")).await;
         assert_eq!(r.status, 200);
         assert_eq!(r.body, b"secure-body".to_vec());
@@ -3560,9 +3584,11 @@ mod proxy_tests {
 
     #[tokio::test]
     async fn proxy_unreachable_is_502() {
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("proxy".into());
-        m.url = Some("http://127.0.0.1:1".into());
+        let m = crate::config::Masquerade {
+            kind: Some("proxy".into()),
+            url: Some("http://127.0.0.1:1".into()),
+            ..Default::default()
+        };
         let r = masq_response_async(&m, &proxy_req("/")).await;
         assert_eq!(r.status, 502);
     }
@@ -3698,9 +3724,11 @@ mod e2e_tests {
     /// `masquerade.type: string`：200 + 固定内容（auth 失败也走 masq 的官方语义）。
     #[tokio::test(flavor = "multi_thread")]
     async fn masq_string_over_http3() {
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("string".into());
-        m.content = Some("hello-masq".into());
+        let m = crate::config::Masquerade {
+            kind: Some("string".into()),
+            content: Some("hello-masq".into()),
+            ..Default::default()
+        };
         let (status, body) = boot_and_http3_get(m, "/").await;
         assert_eq!(status, "200");
         assert_eq!(body, b"hello-masq".to_vec());
@@ -3714,9 +3742,11 @@ mod e2e_tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), b"abcdefghij").unwrap();
         std::fs::write(dir.join("empty.bin"), b"").unwrap();
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("file".into());
-        m.dir = Some(dir.to_string_lossy().to_string());
+        let m = crate::config::Masquerade {
+            kind: Some("file".into()),
+            dir: Some(dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
 
         // HEAD：带 content-length，body 为空。
         let (status, headers, body) = boot_and_http3_req_m(m.clone(), "HEAD", "/a.txt", Vec::new()).await;
@@ -3771,9 +3801,11 @@ mod e2e_tests {
         let dir = std::env::temp_dir().join(format!("rxray-masqfile2-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), b"abcdefghij").unwrap();
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("file".into());
-        m.dir = Some(dir.to_string_lossy().to_string());
+        let m = crate::config::Masquerade {
+            kind: Some("file".into()),
+            dir: Some(dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
 
         // 多段 Range → 206 + multipart/byteranges。
         let (status, headers, body) = boot_and_http3_req(
@@ -3812,9 +3844,11 @@ mod e2e_tests {
         std::fs::write(dir.join("index.html"), b"<h1>rxray-masq</h1>").unwrap();
         std::fs::write(dir.join("a.txt"), b"plain").unwrap();
 
-        let mut m = crate::config::Masquerade::default();
-        m.kind = Some("file".into());
-        m.dir = Some(dir.to_string_lossy().to_string());
+        let m = crate::config::Masquerade {
+            kind: Some("file".into()),
+            dir: Some(dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
         let (status, body) = boot_and_http3_get(m.clone(), "/").await;
         assert_eq!(status, "200");
         assert_eq!(body, b"<h1>rxray-masq</h1>".to_vec());
@@ -3823,9 +3857,11 @@ mod e2e_tests {
         assert_eq!(status2, "200");
         assert_eq!(body2, b"plain".to_vec());
 
-        let mut miss = crate::config::Masquerade::default();
-        miss.kind = Some("file".into());
-        miss.dir = Some(dir.to_string_lossy().to_string());
+        let miss = crate::config::Masquerade {
+            kind: Some("file".into()),
+            dir: Some(dir.to_string_lossy().to_string()),
+            ..Default::default()
+        };
         let (status3, headers3, body3) = boot_and_http3_req(miss, "/nope.txt", Vec::new()).await;
         // 官方 `http.NotFound` 的 404 头：text/plain + nosniff（over H3 也要带）。
         assert!(headers3.iter().any(|(k, v)| k == "x-content-type-options" && v == "nosniff"), "{headers3:?}");
