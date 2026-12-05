@@ -24,7 +24,10 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::masque::MasqueClientSettings;
 use crate::masque_h2::MasqueH2;
 
-const MTU: usize = 1500;
+/// 隧道内 MTU：官方 connect-ip 客户端（gVisor netstack）固定 1280，服务端的
+/// `masqueSettings.mtu` 下限也是 1280。这里比着官方取 1280，否则本端会发出
+/// 超过对端 MTU 的包，只能靠对端回 ICMP PTB 才发现——而 smoltcp 不做 PMTUD。
+const MTU: usize = 1280;
 const BUFSZ: usize = 64 * 1024;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 

@@ -27,9 +27,10 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OFFICIAL = os.path.join(HERE, "bin", "xray")
+OFFICIAL = os.path.join(os.path.dirname(HERE), "bin", "xray")  # testenv/bin/xray
 RXRAY = os.environ.get("XRAY_BIN_RXRAY") or "/home/user/rxray/target/debug/rxray"
 LOGDIR = os.path.join(os.path.dirname(HERE), "artifacts", "logs")
+os.makedirs(LOGDIR, exist_ok=True)
 
 ok = 0
 fail = 0
