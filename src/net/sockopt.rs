@@ -56,7 +56,7 @@ async fn resolve(host: &str, port: u16, strategy: Option<&str>) -> io::Result<Ve
     }
     let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("resolve {host}: {e}")))?
+        .map_err(|e| io::Error::other(format!("resolve {host}: {e}")))?
         .collect();
     match strategy {
         "UseIPv4" => addrs.retain(|a| a.is_ipv4()),
@@ -221,7 +221,7 @@ fn race_dial_blocking(
         Some(c) => Ok(c),
         None => {
             eprintln!("rxray: happy eyeballs no connection established for {host}");
-            Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "happy eyeballs: no connection")))
+            Err(last_err.unwrap_or_else(|| io::Error::other("happy eyeballs: no connection")))
         }
     }
 }
@@ -680,7 +680,7 @@ pub async fn dial_tcp_opts(
                         race_dial_blocking(&host_s, addrs, &opts_c, via, &he)
                     })
                     .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("happy eyeballs: {e}")))??;
+                    .map_err(|e| io::Error::other(format!("happy eyeballs: {e}")))??;
                     return TcpStream::from_std(stream);
                 }
                 if let Some(a) = addrs.first() {

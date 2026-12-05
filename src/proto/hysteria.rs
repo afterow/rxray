@@ -294,7 +294,7 @@ pub(crate) fn client_tls(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria tls: {e}")))?
+        .map_err(|e| io::Error::other(format!("hysteria tls: {e}")))?
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     if !policy.is_empty() {
@@ -497,7 +497,7 @@ impl HysteriaOutbound {
         let raw: Arc<dyn quinn::AsyncUdpSocket> = match self.cfg.udp_hop.clone() {
             Some(hop) => {
                 let ctl = crate::quinn_migrate::prepare(&hop, addr, self.cfg.via)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("udphop: {e}")))?;
+                    .map_err(|e| io::Error::other(format!("udphop: {e}")))?;
                 let sock = ctl.sock.clone();
                 ctl.spawn();
                 sock
@@ -512,7 +512,7 @@ impl HysteriaOutbound {
         };
         let raw: Arc<dyn quinn::AsyncUdpSocket> =
             crate::finalmask_udp::wrap_layers(raw, &self.cfg.udp_layers, true, dest).await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| io::Error::other(e.to_string()))?;
         let raw = match self.cfg.filter.clone() {
             Some(f) => crate::udp_filter::FilteredSocket::new(raw, f) as Arc<dyn quinn::AsyncUdpSocket>,
             None => raw,
@@ -554,7 +554,7 @@ impl HysteriaOutbound {
 
         let connecting = endpoint
             .connect(addr, &self.cfg.server_name)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria connect: {e}")))?;
+            .map_err(|e| io::Error::other(format!("hysteria connect: {e}")))?;
         let conn = tokio::time::timeout(Duration::from_secs(10), connecting)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hysteria QUIC 握手超时"))?
@@ -567,19 +567,15 @@ impl HysteriaOutbound {
                 if let Some(pos) = text.find("tls: failed to verify certificate:") {
                     // 官方：`failed to find an available destination > INTERNAL_ERROR (local): <TLS 文案>`。
                     let inner = &text[pos..];
-                    return io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("failed to find an available destination > INTERNAL_ERROR (local): {inner}"),
+                    return io::Error::other(format!("failed to find an available destination > INTERNAL_ERROR (local): {inner}"),
                     );
                 }
                 if text.contains("peer cert is unrecognized (against pinnedPeerCertSha256)") {
-                    io::Error::new(
-                        io::ErrorKind::Other,
-                        "failed to find an available destination > INTERNAL_ERROR (local): \
+                    io::Error::other("failed to find an available destination > INTERNAL_ERROR (local): \
 transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)",
                     )
                 } else {
-                    io::Error::new(io::ErrorKind::Other, format!("hysteria QUIC: {e}"))
+                    io::Error::other(format!("hysteria QUIC: {e}"))
                 }
             })?;
         // 官方 `transport/internet/hysteria/dialer.go:201`：`errors.LogDebug(ctx, "ECHAccepted ", conn.ConnectionState().TLS.ECHAccepted)`。
@@ -624,7 +620,7 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
             let h3conn_obj = h3_quinn::Connection::new(conn.clone());
             let (mut driver, mut send_request) = h3::client::new(h3conn_obj)
                 .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria h3: {e}")))?;
+                .map_err(|e| io::Error::other(format!("hysteria h3: {e}")))?;
             tokio::spawn(async move {
                 let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
             });
@@ -639,11 +635,11 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
             let mut stream = send_request
                 .send_request(req)
                 .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria auth send: {e}")))?;
+                .map_err(|e| io::Error::other(format!("hysteria auth send: {e}")))?;
             let resp = stream
                 .recv_response()
                 .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria auth recv: {e}")))?;
+                .map_err(|e| io::Error::other(format!("hysteria auth recv: {e}")))?;
             let status = resp.status().as_u16();
             let udp = resp
                 .headers()
@@ -737,7 +733,7 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
         let (mut send, mut recv) = conn
             .open_bi()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria open stream: {e}")))?;
+            .map_err(|e| io::Error::other(format!("hysteria open stream: {e}")))?;
         let addr = format!("{host}:{port}");
         let padding = rand_padding(64, 512);
         let mut head = Vec::new();
@@ -750,9 +746,7 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
 
         let (ok, msg) = read_tcp_response(&mut recv).await?;
         if !ok {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("hysteria 服务端拒绝 {addr}: {msg}"),
+            return Err(io::Error::other(format!("hysteria 服务端拒绝 {addr}: {msg}"),
             ));
         }
         Ok(HystStream { send, recv, pending_first: false, _keep: None })
@@ -771,7 +765,7 @@ transport/internet/tls: peer cert is unrecognized (against pinnedPeerCertSha256)
         let (send, recv) = conn
             .open_bi()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria open stream: {e}")))?;
+            .map_err(|e| io::Error::other(format!("hysteria open stream: {e}")))?;
         Ok(HystStream { send, recv, pending_first: true, _keep: Some(Arc::clone(self)) })
     }
 
@@ -903,7 +897,7 @@ impl HystUdp {
     fn send_raw(&self, msg: Vec<u8>) -> io::Result<()> {
         self.conn
             .send_datagram(Bytes::from(msg))
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria datagram: {e}")))
+            .map_err(|e| io::Error::other(format!("hysteria datagram: {e}")))
     }
 
     /// 官方 `UDPWriter.WriteMultiBuffer`：先按不分片发；遇到 datagram 超限再用

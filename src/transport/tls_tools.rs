@@ -761,7 +761,7 @@ pub fn cmd_tls_ech(opts: &EchOpts) -> Result<(), String> {
     } else {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(&opts.input)
-            .map_err(|_| format!("Failed to decode ECHServerKeys: base64 decode error"))?;
+            .map_err(|_| "Failed to decode ECHServerKeys: base64 decode error".to_string())?;
         let sets = parse_ech_key_sets(&raw)
             .map_err(|e| format!("Failed to decode ECHServerKeys: {e}"))?;
         let mut cb = Vec::new();

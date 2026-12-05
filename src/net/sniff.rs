@@ -337,9 +337,7 @@ fn quic_varint(b: &[u8], pos: &mut usize) -> Option<u32> {
     if *pos + len > b.len() {
         return None;
     }
-    let head_mask = 0x3f >> (len - 1) * 0;
     let mut v: u32 = (first as u32) & (0xff >> len);
-    let _ = head_mask;
     for i in 1..len {
         v = (v << 8) | b[*pos + i] as u32;
     }

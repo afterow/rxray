@@ -634,7 +634,7 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         .into_iter()
         .find(|s| hello.cipher_suites.contains(&s.id()))
         .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "reality: no shared TLS 1.3 cipher suite")
+            io::Error::other("reality: no shared TLS 1.3 cipher suite")
         })?;
     let client_pub = client_x25519
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reality: no x25519 key share"))?;
@@ -668,7 +668,7 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         let ek = Ek::from_bytes(&enc);
         let (ct, ss) = ek
             .encapsulate(&mut OsRng)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "reality: mlkem encapsulate"))?;
+            .map_err(|_| io::Error::other("reality: mlkem encapsulate"))?;
         let mut share_out = Vec::with_capacity(ct.len() + 32);
         share_out.extend_from_slice(&ct[..]);
         share_out.extend_from_slice(eph_pub.as_bytes());

@@ -72,7 +72,7 @@ pub fn is_bad_credentials(e: &std::io::Error) -> bool {
 }
 
 fn err(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, msg.into())
+    io::Error::other(msg.into())
 }
 
 /// 官方 `ReadUntilNull`：逐字节读到 NUL；失败文本沿用 Go 的 `EOF` / `unexpected EOF`。

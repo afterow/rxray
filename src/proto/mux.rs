@@ -933,6 +933,9 @@ impl AsyncWrite for MuxSession {
 }
 
 impl AsyncRead for MuxSession {
+    // poll_read 的循环体当前每个分支都直接 return，clippy 判定「不会循环」；
+    // 保留 loop 形态与官方 Read 实现一致，后续补分支时才是真正的循环。
+    #[allow(clippy::never_loop)]
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let me = self.get_mut();
         loop {

@@ -29,7 +29,7 @@ impl H2Conn {
     {
         let (send, conn) = h2::client::handshake(stream)
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
+            .map_err(|e| io::Error::other(format!("xhttp/h2: handshake: {e}")))?;
         let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let flag = std::sync::Arc::clone(&alive);
         tokio::spawn(async move {
@@ -71,14 +71,14 @@ pub async fn request(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h2: request: {e}")))?;
     let (resp, mut body) = send_request
         .send_request(req, req_body.is_empty())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2: send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h2: send: {e}")))?;
     if !req_body.is_empty() {
         body.send_data(Bytes::copy_from_slice(req_body), true)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2: body: {e}")))?;
+            .map_err(|e| io::Error::other(format!("h2: body: {e}")))?;
     }
     let resp = resp
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h2: response: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h2: response: {e}")))?;
     let status = resp.status().as_u16();
     let hdrs: Vec<(String, String)> = resp
         .headers()
@@ -94,7 +94,7 @@ pub async fn request(
                 let _ = down.flow_control().release_capacity(len);
                 out.extend_from_slice(&data);
             }
-            Err(e) => return Err(io::Error::new(io::ErrorKind::Other, format!("h2: body: {e}"))),
+            Err(e) => return Err(io::Error::other(format!("h2: body: {e}"))),
         }
     }
     Ok((status, hdrs, out))
@@ -119,7 +119,7 @@ pub fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream> {
 
     let (resp, mut body) = send_request
         .send_request(req, false)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xhttp/h2: send: {e}")))?;
 
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
@@ -287,7 +287,7 @@ where
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     let mut conn = h2::server::handshake(stream)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xhttp/h2: handshake: {e}")))?;
     while let Some(accepted) = conn.accept().await {
         let (req, respond) = match accepted {
             Ok(v) => v,
@@ -325,7 +325,7 @@ where
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     let mut conn = h2::server::handshake(stream)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xhttp/h2: handshake: {e}")))?;
 
     while let Some(accepted) = conn.accept().await {
         let (req, respond) = match accepted {
@@ -497,7 +497,7 @@ pub fn open_packet_up(&self, cfg: &XhttpConfig, session: &str) -> io::Result<Xht
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp/h2: get: {e}")))?;
     let (get_resp, _) = send_request
         .send_request(get, true)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: get send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xhttp/h2: get send: {e}")))?;
 
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
@@ -594,7 +594,7 @@ where
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     let (mut send_request, conn) = h2::client::handshake(stream)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: handshake: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xhttp/h2: handshake: {e}")))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -610,7 +610,7 @@ where
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp/h2: get: {e}")))?;
     let (get_resp, _) = send_request
         .send_request(get, true)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: get send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xhttp/h2: get send: {e}")))?;
 
     let (post_uri, post_headers) = cfg.http_request(Some(session), None, &[]);
     let mut pb = Request::builder().method("POST").uri(&post_uri);
@@ -622,7 +622,7 @@ where
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp/h2: post: {e}")))?;
     let (post_resp, mut post_send) = send_request
         .send_request(post, false)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp/h2: post send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xhttp/h2: post send: {e}")))?;
 
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {

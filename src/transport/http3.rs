@@ -79,7 +79,7 @@ fn client_tls(ca_path: Option<&str>, pin: Option<&str>) -> io::Result<rustls::Cl
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "h3: pin must be 32 bytes"))?;
         let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: tls: {e}")))?
+            .map_err(|e| io::Error::other(format!("h3: tls: {e}")))?
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         cfg.dangerous().set_certificate_verifier(Arc::new(PinnedCertVerifier {
@@ -108,7 +108,7 @@ fn client_tls(ca_path: Option<&str>, pin: Option<&str>) -> io::Result<rustls::Cl
     }
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: tls: {e}")))?
+        .map_err(|e| io::Error::other(format!("h3: tls: {e}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"h3".to_vec()];
@@ -339,7 +339,7 @@ pub async fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream
     let stream = send_request
         .send_request(req)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h3: send: {e}")))?;
 
     let (mut send, mut recv) = stream.split();
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
@@ -413,7 +413,7 @@ where
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: tls: {e}")))?
+        .map_err(|e| io::Error::other(format!("h3: tls: {e}")))?
         .with_no_client_auth()
         .with_single_cert(load_cert(cert_path)?, load_key(key_path)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: cert/key: {e}")))?;
@@ -524,13 +524,13 @@ async fn client_open(
     endpoint.set_default_client_config(quic_client_config(ca.as_deref(), pin).await?);
     let conn = endpoint
         .connect(addr, server_name)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: quic connect: {e}")))?
+        .map_err(|e| io::Error::other(format!("h3: quic connect: {e}")))?
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: quic connect: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h3: quic connect: {e}")))?;
     std::mem::forget(endpoint);
     let (h3, send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: client: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h3: client: {e}")))?;
     std::mem::forget(h3);
     Ok((Arc::new(tokio::sync::Mutex::new(send_request)), conn))
 }
@@ -625,7 +625,7 @@ pub async fn open_packet_up(&self, cfg: &XhttpConfig, session: &str) -> io::Resu
         .await
         .send_request(get)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: get: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h3: get: {e}")))?;
 
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
@@ -723,7 +723,7 @@ pub async fn open_stream_up(&self, cfg: &XhttpConfig, session: &str) -> io::Resu
         .await
         .send_request(get)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: get: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h3: get: {e}")))?;
     let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
     tokio::spawn(async move {
         let (mut send, mut recv) = get_stream.split();
@@ -758,7 +758,7 @@ pub async fn open_stream_up(&self, cfg: &XhttpConfig, session: &str) -> io::Resu
         .await
         .send_request(post)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: post: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h3: post: {e}")))?;
     let (mut send, recv) = post_stream.split();
 
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
@@ -799,7 +799,7 @@ pub(crate) fn server_config(cert_path: &str, key_path: &str, alpn: &[&str]) -> i
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3: tls: {e}")))?
+        .map_err(|e| io::Error::other(format!("h3: tls: {e}")))?
         .with_no_client_auth()
         .with_single_cert(load_cert(cert_path)?, load_key(key_path)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: cert/key: {e}")))?;

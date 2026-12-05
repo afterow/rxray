@@ -120,10 +120,10 @@ pub(crate) async fn socks_out_negotiate(tcp: &mut TcpStream, user: Option<&str>,
         let mut ar = [0u8; 2];
         tcp.read_exact(&mut ar).await?;
         if ar[1] != 0 {
-            return Err(io::Error::new(io::ErrorKind::Other, "socks out: auth rejected"));
+            return Err(io::Error::other("socks out: auth rejected"));
         }
     } else if resp[1] != 0x00 {
-        return Err(io::Error::new(io::ErrorKind::Other, "socks out: no acceptable method"));
+        return Err(io::Error::other("socks out: no acceptable method"));
     }
     Ok(())
 }
@@ -137,9 +137,7 @@ pub(crate) async fn socks_out_read_reply_addr(
     let mut hdr = [0u8; 2];
     tcp.read_exact(&mut hdr).await?;
     if hdr[1] != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("socks out: {what} failed ({} )", hdr[1]),
+        return Err(io::Error::other(format!("socks out: {what} failed ({} )", hdr[1]),
         ));
     }
     // Reply layout is VER REP RSV ATYP ADDR PORT: consume RSV before ATYP.
@@ -249,9 +247,7 @@ pub(crate) fn socks_udp_resolve_bnd(
         }
     }
     if bnd.port() == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            "failed to create UDP connection: associate gave port 0",
+        return Err(io::Error::other("failed to create UDP connection: associate gave port 0",
         ));
     }
     Ok(bnd)
@@ -310,13 +306,11 @@ pub(crate) async fn socks_udp_associate_endpoint(
         tcp.read_exact(&mut ar).await?;
         if ar[1] != 0 {
             // 官方 protocol.go:484：`server rejects account: <code>`。
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("server rejects account: {}", ar[1]),
+            return Err(io::Error::other(format!("server rejects account: {}", ar[1]),
             ));
         }
     } else if resp[1] != 0x00 {
-        return Err(io::Error::new(io::ErrorKind::Other, "socks out: no acceptable method"));
+        return Err(io::Error::other("socks out: no acceptable method"));
     }
     // UDP ASSOCIATE：控制请求地址固定 0.0.0.0:0（protocol.go:494-496）。
     tcp.write_all(&[5u8, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -324,9 +318,7 @@ pub(crate) async fn socks_udp_associate_endpoint(
     let (rep, bnd) = socks_udp_read_assoc_reply(&mut tcp).await?;
     if rep != 0 {
         // 官方 protocol.go:514：`server rejects request: <resp>`（resp 为原始 REP 数值）。
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("server rejects request: {rep}"),
+        return Err(io::Error::other(format!("server rejects request: {rep}"),
         ));
     }
     let peer = tcp.peer_addr().ok();

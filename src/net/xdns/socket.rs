@@ -209,7 +209,7 @@ impl Resolver {
                 let v = guard
                     .recv()
                     .await
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "resolver closed"))?;
+                    .ok_or_else(|| io::Error::other("resolver closed"))?;
                 let n = v.len().min(buf.len());
                 buf[..n].copy_from_slice(&v[..n]);
                 Ok(n)
