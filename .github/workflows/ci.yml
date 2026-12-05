@@ -75,6 +75,51 @@ jobs:
           path: target/release/rxray
           retention-days: 7
 
+  # ── 完整 e2e（手动触发：Actions → CI → Run workflow）─────────────────
+  # 串行 203 条约 55 分钟。日常 push 不跑：私网环境下个别用例会假失败，
+  # 把真问题的信号淹掉；需要全量回归时手动起一次。
+  e2e:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo build (debug)
+        run: cargo build
+
+      - name: 下载官方 Xray v26.11.9 + geo 数据
+        run: |
+          mkdir -p testenv/bin
+          cd testenv/bin
+          curl -fsSL -o xray.zip \
+            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+          unzip -o xray.zip xray geoip.dat geosite.dat
+          chmod +x xray
+          ./xray version
+
+      - name: 安装 e2e 的 python 依赖
+        run: |
+          # DoH(h2c) 用例需要 h2，DoQ 用例需要 aioquic
+          python3 -m pip install --quiet h2 aioquic
+
+      - name: 跑完整 e2e（串行）
+        run: |
+          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+              -u ALL_PROXY -u all_proxy \
+              python3 testenv/run_e2e.py -j 1
+
+      - name: 上传 e2e 日志作为 artifact
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: e2e-logs
+          path: testenv/artifacts/e2e-logs/
+          retention-days: 7
+
   # ── 发版（仅 tag v*：四平台矩阵构建 → GitHub Release）──────────────────
   release-build:
     if: startsWith(github.ref, 'refs/tags/v')
