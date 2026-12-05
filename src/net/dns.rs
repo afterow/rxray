@@ -362,6 +362,28 @@ impl DnsServer {
     }
 }
 
+/// 经 dispatcher 拨到 DNS 上游时用的流：freedom 直连的 `TcpStream` 与代理出站的
+/// duplex 半端都归一到这个接口。
+pub(crate) trait DnsIo: tokio::io::AsyncRead + tokio::io::AsyncWrite {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + ?Sized> DnsIo for T {}
+
+pub(crate) type DispatchStream = Box<dyn DnsIo + Unpin + Send>;
+
+/// 拨号回调 `(host, port) -> 流`。对应官方 `internet.Dial(ctx, dest)`：先按路由规则
+/// 选出站，再由该出站把连接打到目标。由 `app/run.rs` 在 `Ctx` 建好后注入。
+///
+/// 用回调而不是直接传 `Ctx`，是为了让 `net` 层不依赖 `app` 层（DNS 也服务于
+/// 启动早期的解析，此时 dispatcher 可能还没就绪，没有回调就退回直连）。
+pub(crate) type DispatchDial = std::sync::Arc<
+    dyn Fn(
+            String,
+            u16,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<DispatchStream>> + Send>,
+        > + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct Resolver {
     servers: Vec<DnsServer>,
@@ -393,6 +415,9 @@ pub struct Resolver {
             >,
         >,
     >,
+    /// 非 `+local` 的 DNS 上游经 dispatcher 拨号（官方 `internet.Dial`）。
+    /// `OnceLock` 因为 `Arc<Resolver>` 建好、`Ctx` 就绪之后才能挂上。
+    dial: std::sync::Arc<std::sync::OnceLock<DispatchDial>>,
     /// DoQ 连接：一条 QUIC 连接上开多条双向流，按 server 下标懒建并复用。
     doq: std::sync::Arc<
         std::sync::Mutex<
@@ -411,6 +436,7 @@ pub struct Resolver {
 /// 都直接调 UDP 的 `query_addr`，对 DoH/TCP/DoQ/fakedns/localhost 上游是错的。
 #[derive(Clone)]
 pub(crate) struct QueryState {
+    dial: Option<DispatchDial>,
     doh: std::sync::Arc<
         std::sync::Mutex<
             HashMap<
@@ -440,10 +466,17 @@ impl Resolver {
     /// 把查询需要的共享状态按需克隆一份（Arc 计数 +1，很便宜）。
     fn qstate(&self) -> QueryState {
         QueryState {
+            dial: self.dial.get().cloned(),
             doh: self.doh.clone(),
             doq: self.doq.clone(),
             fake_pools: self.fake_pools.clone(),
         }
+    }
+
+    /// 挂上「经 dispatcher 拨号」的回调（`app/run.rs` 在 `Ctx` 建好后调用）。
+    /// 没挂之前，`tcp://` / `https://` 退回直连（与 `+local` 同路径）。
+    pub fn bind_dial(&self, f: DispatchDial) {
+        let _ = self.dial.set(f);
     }
 
     pub fn new(servers: Vec<DnsServer>) -> Self {
@@ -491,6 +524,7 @@ impl Resolver {
             serve_expired_ttl: 0,
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
             script: std::sync::Arc::new(std::sync::OnceLock::new()),
+            dial: std::sync::Arc::new(std::sync::OnceLock::new()),
             doh: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             doq: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             fake_pools: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -521,6 +555,26 @@ impl Resolver {
                         &format!("app/dns: DNS: created {mode} client for {shown}, with h2c {h2c}"),
                     );
                 }
+                ServerKind::Udp => crate::log_line(
+                    crate::LogLevel::Info,
+                    &format!(
+                        "app/dns: DNS: created UDP client initialized for {}",
+                        s.addr_text()
+                    ),
+                ),
+                ServerKind::Tcp => crate::log_line(
+                    crate::LogLevel::Info,
+                    &format!(
+                        "app/dns: DNS: created {}TCP client initialized for {}://{}",
+                        if s.via_local { "Local " } else { "" },
+                        if s.via_local { "tcp+local" } else { "tcp" },
+                        s.addr_text()
+                    ),
+                ),
+                ServerKind::Local => crate::log_line(
+                    crate::LogLevel::Info,
+                    "app/dns: DNS: created localhost client",
+                ),
                 ServerKind::Doq => crate::log_line(
                     crate::LogLevel::Info,
                     &format!(
@@ -862,10 +916,15 @@ impl Resolver {
         for idx in order {
             let server = &self.servers[idx];
             let fqdn = format!("{}.", name.trim_end_matches('.'));
-            // 官方 `sendQuery` 的第一行：`<server> querying: <fqdn>`。
+            // 官方 `sendQuery` 的第一行：UDP/TCP 是 `<server> querying DNS for: <fqdn>`，
+            // DoH/DoQ 是 `<server> querying: <fqdn>`（三份 nameserver 各写各的）。
+            let verb = match server.kind {
+                ServerKind::Udp | ServerKind::Tcp => "querying DNS for:",
+                _ => "querying:",
+            };
             crate::log_line(
                 crate::LogLevel::Info,
-                &format!("app/dns: {} querying: {fqdn}", server.name()),
+                &format!("app/dns: {} {verb} {fqdn}", server.name()),
             );
             let Some((ips, ttl, rcode)) = self.query(idx, server, &name, qtype).await else {
                 // 官方 `serialQuery`：拿不到结果（含空应答）都记这一行。
@@ -1083,6 +1142,7 @@ async fn query_with(
             server.addr,
             server.host.as_deref(),
             server.via_local,
+            st.dial.as_ref(),
             server.timeout,
             host,
             qtype,
@@ -1543,6 +1603,7 @@ async fn query_tcp(
     addr: SocketAddr,
     host_name: Option<&str>,
     via_local: bool,
+    dial: Option<&DispatchDial>,
     timeout: Duration,
     host: &str,
     qtype: u16,
@@ -1561,16 +1622,36 @@ async fn query_tcp(
     };
     let id = rand_u16();
     let msg = build_query_bytes(id, host, qtype, client_ip);
-    let fut = async {
-        let mut sock = None;
-        for a in &addrs {
-            if let Ok(s) = tokio::net::TcpStream::connect(a).await {
-                sock = Some(s);
-                break;
-            }
+    // 不带 `+local` 的 `tcp://`：官方走 `internet.Dial`，也就是按路由规则选出站、
+    // 可能经代理发出。回调存在就照这个语义拨，否则退回直连（等价于 `tcp+local://`）。
+    let dialed: Option<DispatchStream> = match (via_local, dial) {
+        (false, Some(f)) => {
+            let target = match host_name {
+                Some(h) if !h.is_empty() => h.to_string(),
+                _ => addr.ip().to_string(),
+            };
+            f(target, addr.port()).await.ok()
         }
-        let mut sock = sock?;
-        sock.set_nodelay(true).ok();
+        _ => None,
+    };
+    let fut = async {
+        let mut sock: Option<DispatchStream> = match dialed {
+            Some(s) => Some(s),
+            None => {
+                let mut plain = None;
+                for a in &addrs {
+                    if let Ok(s) = tokio::net::TcpStream::connect(a).await {
+                        plain = Some(s);
+                        break;
+                    }
+                }
+                plain.map(|s| {
+                    s.set_nodelay(true).ok();
+                    Box::new(s) as DispatchStream
+                })
+            }
+        };
+        let mut sock = sock.take()?;
         // 官方 `tcp+local://` 走 `internet.DialSystem`，不记 access；只有经 dispatcher 的
         // `tcp://` 才有那条 `AccessMessage`（由 dispatcher 记成 `<system> >> <默认出站>`）。
         if !via_local {

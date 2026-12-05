@@ -583,6 +583,26 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             std::sync::Arc::downgrade(&(ctx.clone() as std::sync::Arc<dyn route::BalancerPicker>));
         r.bind_picker(weak);
     }
+    // 官方 `tcp://` / `https://`（不带 `+local`）把「拨到 DNS 服务器」交给 dispatcher：
+    // 先按路由规则选出站，再由出站把连接打到 DNS 服务器。`Ctx` 就绪后回填这个回调，
+    // 之前的早期查询（启动期解析）仍是直连，与官方 DNS 先于 dispatcher 可用的时序一致。
+    {
+        let ctx_dial = ctx.clone();
+        ctx.resolver
+            .bind_dial(std::sync::Arc::new(move |host: String, port: u16| {
+                let c = ctx_dial.clone();
+                Box::pin(async move {
+                    crate::app::dispatch::dial_through_dispatcher(c, &host, port).await
+                })
+                    as std::pin::Pin<
+                        Box<
+                            dyn std::future::Future<
+                                    Output = std::io::Result<crate::net::dns::DispatchStream>,
+                                > + Send,
+                        >,
+                    >
+            }));
+    }
 
     // observatory / burstObservatory：周期观测成员时延，供 `leastPing` 择小（批次 296）。
     {
