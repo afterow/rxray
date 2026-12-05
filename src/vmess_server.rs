@@ -409,6 +409,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             local.map(|a| a.port()).unwrap_or(0),
             if email.is_empty() { None } else { Some(email.clone()) },
             access,
+            // 批次 473：透传客户端 socket 两端地址给 mux fetch 行。
+            local.zip(peer),
         )
         .await;
         return Ok(());
