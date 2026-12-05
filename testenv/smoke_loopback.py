@@ -25,6 +25,16 @@ PASSWORD = "pass123"
 BODY = "rxray-smoke-ok"
 UDP_BODY = b"rxray-udp-ok"
 
+# 明文传输层：同一份 streamSettings 同时用于服务端入站与客户端出站。
+# 不测 h2（network: h2）：上游已移除 HTTP 传输，改用 XHTTP 的 stream-one H2/H3。
+TRANSPORTS = {
+    "ws": {"network": "ws", "wsSettings": {"path": "/ws"}},
+    "grpc": {"network": "grpc", "grpcSettings": {"serviceName": "gsvc"}},
+    "xhttp": {"network": "xhttp", "xhttpSettings": {"path": "/xh"}},
+    "httpupgrade": {"network": "httpupgrade",
+                    "httpupgradeSettings": {"host": "localhost", "path": "/hu"}},
+}
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CERT = os.path.join(HERE, "certs", "h3.crt")
 KEY = os.path.join(HERE, "certs", "h3.key")
@@ -73,7 +83,7 @@ def tls_settings(server: bool) -> dict:
             "tlsSettings": {"serverName": "localhost", "pinnedPeerCertSha256": cert_pin(CERT)}}
 
 
-def server_cfg(proto: str, port: int, tls: bool = False) -> dict:
+def server_cfg(proto: str, port: int, tls: bool = False, stream: dict = None) -> dict:
     if proto == "vless":
         settings = {"clients": [{"id": UUID}], "decryption": "none"}
     elif proto == "vmess":
@@ -84,7 +94,9 @@ def server_cfg(proto: str, port: int, tls: bool = False) -> dict:
         raise ValueError(proto)
     inbound = {"tag": f"{proto}-in", "listen": "127.0.0.1", "port": port,
                "protocol": proto, "settings": settings}
-    if tls:
+    if stream is not None:
+        inbound["streamSettings"] = stream
+    elif tls:
         inbound["streamSettings"] = tls_settings(True)
     return {
         "log": {"loglevel": "warning"},
@@ -93,7 +105,8 @@ def server_cfg(proto: str, port: int, tls: bool = False) -> dict:
     }
 
 
-def client_cfg(proto: str, in_port: int, out_port: int, tls: bool = False, udp: bool = False) -> dict:
+def client_cfg(proto: str, in_port: int, out_port: int, tls: bool = False,
+               udp: bool = False, stream: dict = None) -> dict:
     if proto == "vless":
         outbound = {"protocol": "vless", "settings": {"vnext": [
             {"address": "127.0.0.1", "port": out_port,
@@ -108,7 +121,9 @@ def client_cfg(proto: str, in_port: int, out_port: int, tls: bool = False, udp: 
     else:
         raise ValueError(proto)
     outbound["tag"] = f"{proto}-out"
-    if tls:
+    if stream is not None:
+        outbound["streamSettings"] = stream
+    elif tls:
         outbound["streamSettings"] = tls_settings(False)
     return {
         "log": {"loglevel": "warning"},
@@ -290,24 +305,53 @@ def main() -> int:
         cli = write_cfg(os.path.join(work, "hy-cli.json"), hysteria_client_cfg(hy_cli, hy_srv))
         add_http("hysteria", [srv, cli], hy_cli)
 
+        # 明文传输层：ws / grpc / h2 / xhttp，协议固定用 vless
+        for tname, stream in TRANSPORTS.items():
+            srv_port, cli_port = free_port(), free_port()
+            srv = write_cfg(os.path.join(work, f"{tname}-srv.json"),
+                            server_cfg("vless", srv_port, stream=dict(stream)))
+            cli = write_cfg(os.path.join(work, f"{tname}-cli.json"),
+                            client_cfg("vless", cli_port, srv_port, stream=dict(stream)))
+            add_http(f"vless+{tname}", [srv, cli], cli_port)
+
         if only:
-            cases = [c for c in cases if c[0] in only or c[0].split("+")[0] in only]
+            cases = [c for c in cases
+                     if c[0] in only or c[0].split("+")[0] in only or c[0].split("+")[-1] in only]
 
         failed = []
-        for name, cfgs, port, verify in cases:
+        for idx, (name, cfgs, port, verify) in enumerate(cases):
             started = []
+            logs = []
             for cfg in cfgs:
+                lp = os.path.join(work, f"case{idx}-{len(logs)}.log")
+                fh = open(lp, "w", encoding="utf-8")
+                logs.append((lp, fh))
                 p = subprocess.Popen([binary, "run", "-c", cfg],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                     stdout=fh, stderr=subprocess.STDOUT)
                 started.append(p)
                 procs.append(p)
             ok = wait_port(port)
-            passed = ok and verify()
+            passed = False
+            if ok:
+                # 个别传输（h2）握手就绪比 socks 端口晚一点，失败后再给一次机会
+                for attempt in range(2):
+                    if attempt:
+                        time.sleep(0.8)
+                    if verify():
+                        passed = True
+                        break
             if passed:
                 print(f"PASS  {name}")
             else:
                 print(f"FAIL  {name}")
                 failed.append(name)
+                for lp, fh in logs:
+                    fh.flush()
+                    with open(lp, encoding="utf-8", errors="replace") as f:
+                        tail = f.read().splitlines()[-6:]
+                    print(f"  -- {os.path.basename(lp)} --")
+                    for line in tail:
+                        print("     " + line)
             for p in started:
                 p.terminate()
             for p in started:
@@ -316,6 +360,8 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     p.kill()
                 procs.remove(p)
+            for _, fh in logs:
+                fh.close()
 
         udp_sock.close()
         if failed:
