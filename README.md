@@ -127,16 +127,22 @@ JSON / protobuf 互转：
 
 ## 质量门禁
 
-每批改动四项全绿才允许合入，数值均为实测：
+本地改完先跑前四项，互操作冒烟按需，数值均为实测：
 
 | 门禁 | 入口 | 规模 |
 |---|---|---|
-| 单元测试 | `cargo test` | 819 passed / 0 failed / 13 ignored |
+| 编译告警 | `cargo clippy --all-targets -- -D warnings` | 0 warning |
+| 代码格式 | `cargo fmt --all --check` | 干净 |
+| 单元测试 | `cargo test --all-targets` | 825 passed / 0 failed / 13 ignored |
+| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 6 / 6（socks→freedom、vless、vmess、trojan、socks-udp、vless+tls） |
+| 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
 | 差分对拍 | 官方二进制与 rxray 同配置行为差分管线 | 927 / 927 |
 | 配置构建校验 | settings 字段级错误链用例 | 189 / 189 |
 | 端到端 | 全量 e2e（端口租约 + 并发 + 失败串行复跑） | 182 / 182 |
 
-对照基线是官方 release 二进制（放在 `testenv/bin/`，不入库）。差分不是"看起来一样"，而是逐行比对日志与线上字节。
+前四项由 `.github/workflows/ci.yml` 在每次 push / PR 自动执行（合规门禁：clippy 告警即失败、格式必须干净）。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
+
+对照基线是官方 release 二进制（放在 `testenv/bin/`，不入库）。差分不是"看起来一样"，而是逐行比对日志与线上字节。后三项的大型测试台依赖 `testenv/run.sh up` 拉起的数百个实例，需要多 GB 内存，不适合在 CI 里跑。
 
 ## 仓库结构
 
@@ -157,6 +163,8 @@ testenv/        对照测试台（官方二进制 + 探针 + 互通台）
   certs/        自签证书与密钥
   bin/          官方对照二进制挂载点（不入库）
   run.sh        互通台启动脚本（up / down）
+  smoke_loopback.py  本机自环冒烟：六条链路各取一次真实响应，不依赖官方二进制
+  smoke_interop.py   与官方 Xray 的双向 REALITY 互通冒烟
 docs/           自研内核文档（阶段 0 审计、兼容矩阵）+ 官方文档快照
   self-hosted-xray-rust/  能力审计、兼容矩阵、错误矩阵等自研文档
   xray-docs-next/         官方文档快照，用于字段语义对照
