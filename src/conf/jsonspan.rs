@@ -4127,6 +4127,7 @@ fn outbound_settings_shape_error(
         let kind = kind_name(&f.value.kind);
         let bad = match *form {
             "arr" => !matches!(f.value.kind, Kind::Array(_)),
+            "b64orarr" => !matches!(f.value.kind, Kind::Array(_) | Kind::Leaf("string")),
             "obj" => !matches!(f.value.kind, Kind::Object(_)),
             "str" | "addr" => !matches!(f.value.kind, Kind::Leaf("string")),
             "bool" => !matches!(f.value.kind, Kind::Leaf("bool")),
@@ -6181,6 +6182,16 @@ Config.routing.balancers.0.strategy.type of type string"
             ),
             "{e}"
         );
+        // Go 的 []uint8 同时接受字节数组和 base64 字符串。
+        let reserved_b64 =
+            r#"{"outbounds":[{"protocol":"wireguard","settings":{"reserved":"I0q+"}}]}"#;
+        assert!(outbound_settings_error(reserved_b64).is_none());
+        let reserved_array =
+            r#"{"outbounds":[{"protocol":"wireguard","settings":{"reserved":[35,74,190]}}]}"#;
+        assert!(outbound_settings_error(reserved_array).is_none());
+        let reserved_bool =
+            r#"{"outbounds":[{"protocol":"wireguard","settings":{"reserved":true}}]}"#;
+        assert!(outbound_settings_error(reserved_bool).is_some());
 
         // hysteria / masque：`address` 走官方 `SimpAddress` 的 `invalid address:` 前缀。
         let h = r#"{"outbounds":[{"protocol":"hysteria","settings":{"version":2,"address":1}}]}"#;

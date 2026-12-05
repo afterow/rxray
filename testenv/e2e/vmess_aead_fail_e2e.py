@@ -117,7 +117,7 @@ class Relay(threading.Thread):
     def handle(self, c):
         u = None
         try:
-            c.settimeout(1.0)
+            c.settimeout(5.0)
             buf = b""
             need = 16 + 18 + 8 + 1 if self.case != "eof" else 20
             while len(buf) < need:
@@ -136,7 +136,7 @@ class Relay(threading.Thread):
                 buf = buf[:20]
             u = socket.create_connection(("127.0.0.1", self.sport), timeout=5)
             u.sendall(buf)
-            # 首包之后不再转发：让官方/自研的 drain 以 EOF 收场（文本确定）。
+            # 首包之后不再转发；随机 drain 长度可能读满或以 EOF 收场。
             time.sleep(0.3)
             u.close()
             c.close()
@@ -153,8 +153,16 @@ class Relay(threading.Thread):
 
 
 def one_client(sport, dst):
+    deadline = time.time() + 8
+    while True:
+        try:
+            s = socket.create_connection(("127.0.0.1", sport), timeout=1)
+            break
+        except OSError:
+            if time.time() >= deadline:
+                return b""
+            time.sleep(0.1)
     try:
-        s = socket.create_connection(("127.0.0.1", sport), timeout=5)
         s.settimeout(4)
         s.sendall(b"\x05\x01\x00")
         s.recv(2)
@@ -171,9 +179,25 @@ def one_client(sport, dst):
 
 def run(which, case, echo):
     bp = OFFICIAL if which == "official" else RXRAY
-    srv = free_port(22851)
-    relay = free_port(22861)
-    sport = free_port(22871)
+    # 三个范围原本会重叠；先同时占用三个不同端口，再交给各进程绑定。
+    ports = []
+    probes = []
+    for port in range(22851, 22891):
+        probe = socket.socket()
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            probe.close()
+            continue
+        probes.append(probe)
+        ports.append(port)
+        if len(ports) == 3:
+            break
+    for probe in probes:
+        probe.close()
+    if len(ports) != 3:
+        raise RuntimeError("no free port")
+    srv, relay, sport = ports
     d = tempfile.mkdtemp()
     json.dump(srv_cfg(srv), open(os.path.join(d, "s.json"), "w"))
     json.dump(cli_cfg(sport, relay), open(os.path.join(d, "c.json"), "w"))
@@ -185,7 +209,8 @@ def run(which, case, echo):
     def pump():
         for ln in p1.stdout:
             lines.append(ln.rstrip("\n"))
-    threading.Thread(target=pump, daemon=True).start()
+    pumping = threading.Thread(target=pump, daemon=True)
+    pumping.start()
     time.sleep(1.6)
     rl = Relay(relay, srv, case)
     rl.start()
@@ -196,12 +221,21 @@ def run(which, case, echo):
     got = one_client(sport, echo)
     time.sleep(1.2)
     rl.stop.set()
+    rl.join(timeout=2)
     p2.terminate()
+    try:
+        p2.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        p2.kill()
+        p2.wait(timeout=5)
     p1.terminate()
     try:
         p1.wait(timeout=5)
     except subprocess.TimeoutExpired:
         p1.kill()
+        p1.wait(timeout=5)
+    # 等服务端 stdout 到 EOF 并读完尾部日志，再执行本轮断言。
+    pumping.join(timeout=2)
     return got, lines
 
 
@@ -236,12 +270,12 @@ def main():
             rej = rows(lines, " rejected ")
             ends = rows(lines, "connection ends > proxy/vmess/inbound: invalid request from")
             check(f"{which} {case} 客户端无回包", got == b"", repr(got))
-            check(f"{which} {case} 有 rejected 行", len(rej) == 1, str(rej))
+            check(f"{which} {case} 有 rejected 行", len(rej) == 1, str(lines))
             if rej:
                 check(f"{which} {case} rejected 文本",
                       drain_ok(rej[0].split("rejected  ", 1)[-1], tail),
                       rej[0])
-            check(f"{which} {case} 有收尾行", len(ends) == 1, str(ends))
+            check(f"{which} {case} 有收尾行", len(ends) == 1, str(lines))
             if ends:
                 check(f"{which} {case} 收尾文本",
                       drain_ok(ends[0].split("invalid request from ", 1)[-1].split(" > ", 1)[-1], tail),

@@ -142,7 +142,8 @@ def run(which, case, echo):
     def pump():
         for ln in p1.stdout:
             lines.append(ln.rstrip("\n"))
-    threading.Thread(target=pump, daemon=True).start()
+    pumping = threading.Thread(target=pump, daemon=True)
+    pumping.start()
     time.sleep(1.6)
     p2 = subprocess.Popen([OFFICIAL, "run", "-c", os.path.join(d, "c.json")], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, env=env)
@@ -150,11 +151,18 @@ def run(which, case, echo):
     got = one_client(sport, echo)
     time.sleep(1.2)
     p2.terminate()
+    try:
+        p2.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        p2.kill()
+        p2.wait(timeout=5)
     p1.terminate()
     try:
         p1.wait(timeout=5)
     except subprocess.TimeoutExpired:
         p1.kill()
+        p1.wait(timeout=5)
+    pumping.join(timeout=2)
     return got, lines
 
 
