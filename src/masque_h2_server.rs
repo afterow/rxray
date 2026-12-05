@@ -260,10 +260,12 @@ impl Drop for TunnelAddrs {
 }
 
 /// 入站路径：接受 h2 连接上的每个 CONNECT-IP 流。
+/// `peer` 是 TCP 对端地址，用于认证失败时写 access rejected 行（官方 `conn.RemoteAddr()`）。
 pub async fn serve(
     stream: crate::tls13::Tls13Stream,
     settings: Arc<MasqueServerSettings>,
     pool: Arc<MasquePool>,
+    peer: std::net::SocketAddr,
 ) -> io::Result<()>
 {
     // RFC 8441：协商扩展 CONNECT 必须在 SETTINGS 里声明 ENABLE_CONNECT_PROTOCOL，
@@ -349,7 +351,7 @@ pub async fn serve(
         let settings = settings.clone();
         let pool = pool.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_stream(req, respond, settings, pool).await {
+            if let Err(e) = handle_stream(req, respond, settings, pool, peer).await {
                 eprintln!("rxray: masque/h2 stream: {e}");
             }
         });
@@ -397,7 +399,11 @@ async fn handle_stream(
     mut respond: h2::server::SendResponse<Bytes>,
     settings: Arc<MasqueServerSettings>,
     pool: Arc<MasquePool>,
+    peer: std::net::SocketAddr,
 ) -> io::Result<()> {
+    // 批次 472：每条 CONNECT-IP 流对应官方一次 `proxy/masque.Server.Process`，
+    // 分配一个连接 sid 供 inbound `connection ends` 行使用（access rejected 行不带 sid）。
+    let sid = crate::session::new_id();
     // 官方 `Listener.ServeHTTP` 第一步就比 `pathMatcher`，不匹配直接 404（空 body），
     // 早于 `connectip.ParseProxyRequest` 的 400。
     if !settings.path_matches(req.uri().path(), req.uri().query()) {
@@ -420,6 +426,12 @@ async fn handle_stream(
     }
     // 官方 `validateBasicAuth`：Authorization: Basic base64(user:pass)。
     if !check_basic_auth(req.headers(), &settings.users) {
+        // 批次 472 取证（官方 proxy/masque/server.go:273-282，26.11.9 实测）：认证失败先回
+        // 401（带 WWW-Authenticate），随后写一条 access rejected——
+        // `from <peer> rejected  proxy/masque: invalid credentials`（To 为空 → 两空格、不带 sid），
+        // 再由 inbound 收尾打 `[<sid>] app/proxyman/inbound: connection ends > proxy/masque:
+        // MASQUE: authentication failed for <name>`（name 为 Basic 里的用户名，缺失为空串）。
+        let provided_user = parse_basic_auth_user(req.headers()).unwrap_or_default();
         let _ = respond.send_response(
             http::Response::builder()
                 .status(401)
@@ -427,6 +439,20 @@ async fn handle_stream(
                 .body(())
                 .unwrap_or_else(|_| http::Response::new(())),
             true,
+        );
+        crate::logsink::write_access_status(
+            &crate::log_timestamp(),
+            &peer.to_string(),
+            "rejected",
+            "",
+            None,
+            Some("proxy/masque: invalid credentials"),
+            None,
+        );
+        crate::log_inbound_connection_end_with_id(
+            sid,
+            Some("proxy/masque"),
+            &format!("MASQUE: authentication failed for {provided_user}"),
         );
         return Ok(());
     }
@@ -438,9 +464,17 @@ async fn handle_stream(
         eprintln!("rxray: masque tunnel addrs {:?}", tunnel_addrs.as_slice());
     }
     if tunnel_addrs.is_empty() {
+        // 批次 472 取证（官方 proxy/masque/server.go:285-290 + 26.11.9 双客户端实测）：
+        // 地址池耗尽回 503，**不写 access rejected**（源码无 `log.Record`），仅由 inbound
+        // 收尾打 `[<sid>] app/proxyman/inbound: connection ends > proxy/masque: MASQUE: no address left to assign`。
         let _ = respond.send_response(
             http::Response::builder().status(503).body(()).unwrap_or_else(|_| http::Response::new(())),
             true,
+        );
+        crate::log_inbound_connection_end_with_id(
+            sid,
+            Some("proxy/masque"),
+            "MASQUE: no address left to assign",
         );
         return Ok(());
     }
@@ -959,6 +993,22 @@ fn mask_prefix(ip: &[u8], bits: u8) -> Vec<u8> {
         }
     }
     out
+}
+
+/// 批次 472：解析 Basic 认证头里的用户名（不校验口令）。
+/// 官方认证失败时 `connection ends` 文案要回显 `authentication failed for <name>`，
+/// 即使口令错误也要拿到 Basic 里携带的用户名；头缺失/格式非法时返回 `None`（调用方按空串处理）。
+pub(crate) fn parse_basic_auth_user(headers: &http::HeaderMap) -> Option<String> {
+    use base64::Engine;
+    let value = headers.get("authorization").and_then(|v| v.to_str().ok())?;
+    let bytes = value.as_bytes();
+    if bytes.len() < 6 || !value[..6].eq_ignore_ascii_case("Basic ") {
+        return None;
+    }
+    let raw = base64::engine::general_purpose::STANDARD.decode(&value[6..]).ok()?;
+    let text = String::from_utf8(raw).ok()?;
+    let (user, _pass) = text.split_once(':')?;
+    Some(user.to_string())
 }
 
 pub(crate) fn check_basic_auth(headers: &http::HeaderMap, users: &[MasqueServerUser]) -> bool {
