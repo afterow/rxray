@@ -418,7 +418,17 @@ mod tests {
     #[test]
     fn dgram_loopback_kernel_echo() {
         let (_, inbox) = Inbox::pair();
-        let io = OsIcmp::bind(true, false, inbox.clone()).unwrap();
+        let io = match OsIcmp::bind(true, false, inbox.clone()) {
+            Ok(io) => io,
+            // 内核 `net.ipv4.ping_group_range` 未覆盖当前 gid 时（容器默认 `1 0`，
+            // GitHub runner 也是）非特权 ping socket 会返回 EACCES。CI 在 workflow
+            // 里已用 sysctl 打开该范围；本机容器没有权限时跳过而不是判失败。
+            Err(e) if e.to_string().contains("Permission denied") => {
+                eprintln!("skip dgram_loopback_kernel_echo: 无 ping socket 权限: {e}");
+                return;
+            }
+            Err(e) => panic!("OsIcmp::bind: {e}"),
+        };
         io.send(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             super::super::icmp::V4_ECHO,
