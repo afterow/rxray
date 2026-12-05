@@ -588,11 +588,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
     // 之前的早期查询（启动期解析）仍是直连，与官方 DNS 先于 dispatcher 可用的时序一致。
     {
         let ctx_dial = ctx.clone();
-        ctx.resolver
-            .bind_dial(std::sync::Arc::new(move |host: String, port: u16| {
+        ctx.resolver.bind_dial(std::sync::Arc::new(
+            move |host: String, port: u16, routed: bool| {
                 let c = ctx_dial.clone();
                 Box::pin(async move {
-                    crate::app::dispatch::dial_through_dispatcher(c, &host, port).await
+                    crate::app::dispatch::dial_through_dispatcher(c, &host, port, routed).await
                 })
                     as std::pin::Pin<
                         Box<
@@ -601,7 +601,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 > + Send,
                         >,
                     >
-            }));
+            },
+        ));
     }
 
     // observatory / burstObservatory：周期观测成员时延，供 `leastPing` 择小（批次 296）。

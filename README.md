@@ -54,7 +54,7 @@ rxray 是一个自研的 Xray 兼容内核，同时提供客户端与服务端�
 **内核能力**
 
 - 路由：`routing.rules`（domain / ip / port / network / inboundTag / attrs / ruleTag）、balancer、多 vnext 轮询
-- DNS：`dns.servers`（UDP / `localhost` / `fakedns` / `tcp://` / `tcp+local://` / `https://` / `https+local://` / `h2c://` / `h2c+local://` / `quic+local://`）、`domainStrategy`（IPIfNonMatch / UseIP）、`dns.hosts`、`dns.script`；`tcp://` 与 `https://`（不带 `+local`）按官方 `internet.Dial` 语义经默认出站拨号
+- DNS：`dns.servers`（UDP / `localhost` / `fakedns` / `tcp://` / `tcp+local://` / `https://` / `https+local://` / `h2c://` / `h2c+local://` / `quic+local://`）、`domainStrategy`（IPIfNonMatch / UseIP）、`dns.hosts`、`dns.script`；`tcp://` 按官方 `internet.Dial` 语义经默认出站拨号，`https://` / `h2c://` 按 `dispatcher.Dispatch` 走完整路由（带 `+local` 的一律直连）
 - Mux（`common/mux` MuxCool，`command=3`）+ UDP（`command=2`）
 - 可观测性：`api` 子命令、stats / metrics、observatory 探活
 - 配置工具链：`-test` / `-dump` 解码期校验、`convert json|pb`、build 期 settings 校验

@@ -776,6 +776,7 @@ pub(crate) async fn dial_through_dispatcher(
     ctx: std::sync::Arc<Ctx>,
     host: &str,
     port: u16,
+    routed: bool,
 ) -> io::Result<crate::net::dns::DispatchStream> {
     let mut req = socks::Request {
         host: host.to_string(),
@@ -783,15 +784,19 @@ pub(crate) async fn dial_through_dispatcher(
         cmd: 1,
         socks4: false,
     };
-    // 官方 `internet.Dial(ctx, dest)` 走的是 dispatcher 的 **默认出站**，不套路由规则
-    // （路由只在 `DispatchLink` 里做）。实测：默认出站是 socks 时，DNS 拨号直接用它，
-    // 日志是 `app/dispatcher: default route for tcp:<dest>`，没有 `taking detour`。
-    let tag = ctx
-        .first_outbound
-        .clone()
-        .unwrap_or_else(|| ctx.default_tag.clone());
-    let target = ctx
-        .target_for_tag(
+    // 两种官方语义：
+    // - `internet.Dial`（DNS over TCP 的 `tcp://`）：直接走 dispatcher 的**默认出站**，
+    //   不套路由规则（路由只在 `DispatchLink` 里做）。日志是 `default route for ...`。
+    // - `dispatcher.Dispatch`（DoH 的 `https://` / `h2c://`）：走完整路由，可能被规则
+    //   指到别的出站或 block。
+    let target = if routed {
+        ctx.resolve(&mut req, "", "tcp").await
+    } else {
+        let tag = ctx
+            .first_outbound
+            .clone()
+            .unwrap_or_else(|| ctx.default_tag.clone());
+        ctx.target_for_tag(
             tag,
             &mut req,
             "tcp",
@@ -799,7 +804,8 @@ pub(crate) async fn dial_through_dispatcher(
             &crate::route::RouteMeta::default(),
             0,
         )
-        .await;
+        .await
+    };
     // 官方这条路径也过 dispatcher，日志与入站转发同款（DNS 拨号没有 session id）：
     // `app/dispatcher: default route for tcp:<dest>` 或
     // `app/dispatcher: taking detour [<tag>] for [tcp:<dest>]`，随后是拨号行。

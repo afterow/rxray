@@ -59,6 +59,19 @@ impl DohResolver {
         Self::connect_inner(url, tls, quic, worker, IDLE_TIMEOUT).await
     }
 
+    /// 带拨号回调的版本：`dial` 非空时（DNS 的 `https://`，不带 `+local`）每次建连都
+    /// 先经 dispatcher 取一条流，再在流上做 TLS——官方 `http.Transport` 的
+    /// `DialTLSContext` 里就是 `internet.Dial`。
+    pub async fn connect_with_dial(
+        url: &str,
+        tls: Option<&serde_json::Value>,
+        quic: Option<&serde_json::Value>,
+        worker: i32,
+        dial: Option<crate::net::dns::DispatchDial>,
+    ) -> io::Result<Self> {
+        Self::connect_inner_dial(url, tls, quic, worker, IDLE_TIMEOUT, dial).await
+    }
+
     /// `idle` 可注入版本（单测用短值，见 b60 的 h3 空闲回收）。
     pub(crate) async fn connect_inner(
         url: &str,
@@ -66,6 +79,17 @@ impl DohResolver {
         quic: Option<&serde_json::Value>,
         worker: i32,
         idle: Duration,
+    ) -> io::Result<Self> {
+        Self::connect_inner_dial(url, tls, quic, worker, idle, None).await
+    }
+
+    pub(crate) async fn connect_inner_dial(
+        url: &str,
+        tls: Option<&serde_json::Value>,
+        quic: Option<&serde_json::Value>,
+        worker: i32,
+        idle: Duration,
+        dial: Option<crate::net::dns::DispatchDial>,
     ) -> io::Result<Self> {
         if worker < 1 {
             return Err(io::Error::new(
@@ -148,6 +172,7 @@ impl DohResolver {
             let retry_at = retry_at.clone();
             let quic_params = quic_params.clone();
             let addrs = addrs.clone();
+            let dialer = dial.clone();
             tokio::spawn(async move {
                 if h3 {
                     worker_loop_h3(
@@ -163,7 +188,10 @@ impl DohResolver {
                     )
                     .await;
                 } else {
-                    worker_loop(uri, host, addrs, policy, plain, idle, retry_at, resp_tx, rx).await;
+                    worker_loop(
+                        uri, host, addrs, policy, plain, idle, retry_at, resp_tx, rx, dialer,
+                    )
+                    .await;
                 }
             });
         }
@@ -210,6 +238,7 @@ async fn worker_loop(
     retry_at: Arc<Mutex<Instant>>,
     resp: mpsc::UnboundedSender<Vec<u8>>,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    dialer: Option<crate::net::dns::DispatchDial>,
 ) {
     // 官方 `http.Client` 会复用连接（keep-alive）。这里 h2 在 worker 内保持一条会话，
     // 出错就丢弃重连；协商不到 h2 时回落到 HTTP/1.1（一次查询一条连接，
@@ -241,7 +270,7 @@ async fn worker_loop(
         }
         let body = if h1_mode {
             if h1.is_none() {
-                match dial_h1(&addrs, &host, &policy, plain).await {
+                match dial_h1(&addrs, &host, &policy, plain, dialer.as_ref()).await {
                     Ok(conn) => h1 = Some(conn),
                     Err(_) => {
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -263,7 +292,7 @@ async fn worker_loop(
                 }
             }
         } else if session.is_none() {
-            match dial(&addrs, &host, &policy).await {
+            match dial(&addrs, &host, &policy, dialer.as_ref()).await {
                 Ok(Dial::H2(s)) => {
                     session = Some(s);
                     let send = session.as_ref().expect("session").clone();
@@ -328,10 +357,15 @@ enum Dial {
 
 /// 官方 `http.Transport{ForceAttemptHTTP2: true}`：先按 h2 协商，协商不到就回落 HTTP/1.1。
 /// rxray 把 `h2` 与 `http/1.1` 一起放进 ALPN，再按服务端回的那一个决定走哪条路径。
-async fn dial(addrs: &[SocketAddr], host: &str, policy: &TlsClientPolicy) -> io::Result<Dial> {
+async fn dial(
+    addrs: &[SocketAddr],
+    host: &str,
+    policy: &TlsClientPolicy,
+    dialer: Option<&crate::net::dns::DispatchDial>,
+) -> io::Result<Dial> {
     let mut last: Option<io::Error> = None;
     for addr in addrs {
-        match dial_one(addr, host, policy).await {
+        match dial_one(addr, host, policy, dialer).await {
             Ok(d) => return Ok(d),
             Err(e) => last = Some(e),
         }
@@ -340,17 +374,37 @@ async fn dial(addrs: &[SocketAddr], host: &str, policy: &TlsClientPolicy) -> io:
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "xdns: no DoH address")))
 }
 
-async fn dial_one(addr: &SocketAddr, host: &str, policy: &TlsClientPolicy) -> io::Result<Dial> {
-    let tcp = tokio::net::TcpStream::connect(addr).await?;
-    let _ = tcp.set_nodelay(true);
-    let tls = crate::tls13::connect_policy(
-        tcp,
-        host,
-        None,
-        policy,
-        vec!["h2".to_string(), "http/1.1".to_string()],
-    )
-    .await?;
+async fn dial_one(
+    addr: &SocketAddr,
+    host: &str,
+    policy: &TlsClientPolicy,
+    dialer: Option<&crate::net::dns::DispatchDial>,
+) -> io::Result<Dial> {
+    let tls = match dialer {
+        Some(f) => {
+            let stream = f(host.to_string(), addr.port(), true).await?;
+            crate::tls13::connect_policy(
+                stream,
+                host,
+                None,
+                policy,
+                vec!["h2".to_string(), "http/1.1".to_string()],
+            )
+            .await?
+        }
+        None => {
+            let tcp = tokio::net::TcpStream::connect(addr).await?;
+            let _ = tcp.set_nodelay(true);
+            crate::tls13::connect_policy(
+                tcp,
+                host,
+                None,
+                policy,
+                vec!["h2".to_string(), "http/1.1".to_string()],
+            )
+            .await?
+        }
+    };
     if tls.alpn() != Some("h2") {
         return Ok(Dial::H1(BufReader::new(Box::new(tls))));
     }
@@ -369,10 +423,11 @@ async fn dial_h1(
     host: &str,
     policy: &TlsClientPolicy,
     plain: bool,
+    dialer: Option<&crate::net::dns::DispatchDial>,
 ) -> io::Result<H1Conn> {
     let mut last: Option<io::Error> = None;
     for addr in addrs {
-        match dial_h1_one(addr, host, policy, plain).await {
+        match dial_h1_one(addr, host, policy, plain, dialer).await {
             Ok(c) => return Ok(c),
             Err(e) => last = Some(e),
         }
@@ -386,7 +441,18 @@ async fn dial_h1_one(
     host: &str,
     policy: &TlsClientPolicy,
     plain: bool,
+    dialer: Option<&crate::net::dns::DispatchDial>,
 ) -> io::Result<H1Conn> {
+    if let Some(f) = dialer {
+        let stream = f(host.to_string(), addr.port(), true).await?;
+        if plain {
+            return Ok(BufReader::new(Box::new(stream) as Box<dyn H1Io>));
+        }
+        let tls =
+            crate::tls13::connect_policy(stream, host, None, policy, vec!["http/1.1".to_string()])
+                .await?;
+        return Ok(BufReader::new(Box::new(tls)));
+    }
     let tcp = tokio::net::TcpStream::connect(addr).await?;
     let _ = tcp.set_nodelay(true);
     if plain {
@@ -407,7 +473,7 @@ async fn post_h1(
     p: &[u8],
     retry_at: &Arc<Mutex<Instant>>,
 ) -> io::Result<Vec<u8>> {
-    let mut conn = dial_h1(std::slice::from_ref(addr), host, policy, false).await?;
+    let mut conn = dial_h1(std::slice::from_ref(addr), host, policy, false, None).await?;
     let (body, _keep) = h1_exchange(&mut conn, host, uri, p, retry_at).await?;
     Ok(body)
 }
@@ -1236,6 +1302,7 @@ mod tests {
             rt,
             resp_tx,
             rx,
+            None,
         ));
         tx.send(b"x".to_vec()).unwrap();
         assert_eq!(

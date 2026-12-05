@@ -9,7 +9,9 @@
 本用例让默认出站是一个 socks 出站（指向本地 socks5 桩），再看 socks 桩有没有被用到：
   1. `tcp://127.0.0.1:<DNS 桩>`：socks 桩必须收到 `CONNECT 127.0.0.1:<DNS 桩>`，
      且 rxray 仍能拿到 DNS 桩给的地址；
-  2. `tcp+local://127.0.0.1:<DNS 桩>`：socks 桩一条都不能收到，查询照样成功。
+  2. `tcp+local://127.0.0.1:<DNS 桩>`：socks 桩一条都不能收到，查询照样成功；
+  3. `h2c://127.0.0.1:<h2c 桩>`：官方走 `dispatcher.Dispatch`（仍经出站），socks 桩要收到；
+  4. `h2c+local://…`：直连，socks 桩收不到。
 
 端口：DNS 入口 UDP 19861 / 19862，DNS over TCP 桩与 socks 桩各随机。
 """
@@ -21,6 +23,13 @@ import subprocess
 import tempfile
 import threading
 import time
+
+try:
+    from h2.config import H2Configuration
+    from h2.connection import H2Connection
+    from h2.events import DataReceived, RequestReceived, StreamEnded
+except ImportError:  # pragma: no cover
+    H2Connection = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 仓库根
 TESTENV = os.path.join(ROOT, "testenv")
@@ -178,6 +187,87 @@ def socks5_server(conns):
     return port
 
 
+def dns_reply(query_bytes, ip="127.0.0.1", ttl=60):
+    end = question_end(query_bytes, 12)
+    qtype = struct.unpack("!H", query_bytes[end:end + 2])[0]
+    q = query_bytes[12:end + 4]
+    answers = 1 if qtype == 1 else 0
+    body = b""
+    if answers:
+        body = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, ttl, 4) + socket.inet_aton(ip)
+    return query_bytes[:2] + b"\x81\x80" + struct.pack("!HHHH", 1, answers, 0, 0) + q + body
+
+
+def h2c_doh_server(hits):
+    """明文 HTTP/2 的 DoH 桩（prior knowledge）。缺 `h2` 包时返回 None。"""
+    if H2Connection is None:
+        return None
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.listen(8)
+    s.settimeout(30)
+
+    def serve(sock):
+        try:
+            _serve(sock)
+        except Exception:  # noqa: BLE001  明文桩收到 TLS 握手数据是预期情况，直接断开
+            return
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _serve(sock):
+        conn = H2Connection(config=H2Configuration(client_side=False))
+        conn.initiate_connection()
+        sock.sendall(conn.data_to_send())
+        bodies = {}
+        while True:
+            try:
+                data = sock.recv(65535)
+            except OSError:
+                return
+            if not data:
+                return
+            for ev in conn.receive_data(data):
+                if isinstance(ev, RequestReceived):
+                    bodies[ev.stream_id] = b""
+                elif isinstance(ev, DataReceived):
+                    bodies[ev.stream_id] += ev.data
+                    conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                elif isinstance(ev, StreamEnded):
+                    body = bodies.pop(ev.stream_id, b"")
+                    hits.append(len(body))
+                    reply = dns_reply(body)
+                    conn.send_headers(
+                        ev.stream_id,
+                        [
+                            (":status", "200"),
+                            ("content-type", "application/dns-message"),
+                            ("content-length", str(len(reply))),
+                        ],
+                    )
+                    conn.send_data(ev.stream_id, reply, end_stream=True)
+            try:
+                sock.sendall(conn.data_to_send())
+            except OSError:
+                return
+
+    def loop():
+        while True:
+            try:
+                c, _ = s.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return port
+
+
 def query(port, name, timeout=6):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
@@ -303,6 +393,54 @@ def main():
         got = socks_conns[before:]
         check(f"{label} tcp+local:// 不经出站", not got, f"conns={got}")
         port += 1
+
+    # 3) / 4) DoH 的 h2c：官方走 dispatcher.Dispatch（经出站），+local 直连。
+    h2_hits = []
+    doh_port = h2c_doh_server(h2_hits)
+    if doh_port is None:
+        print("  SKIP h2c 用例（缺少 python h2 包）")
+    else:
+        print(f"h2c DoH 桩 {doh_port}")
+        for scheme, want_socks in [("h2c://", True), ("h2c+local://", False)]:
+            for binary, label in [(OFFICIAL, "官方"), (RXRAY, "rxray")]:
+                before_socks = len(socks_conns)
+                before_hits = len(h2_hits)
+                ips, rcode = run_once(
+                    binary, config(port, f"{scheme}127.0.0.1:{doh_port}/dns-query", socks_port), port
+                )
+                check(
+                    f"{label} {scheme} 拿到期望地址",
+                    "127.0.0.1" in ips,
+                    f"ips={ips} rcode={rcode}",
+                )
+                check(
+                    f"{label} {scheme} 桩收到 POST",
+                    len(h2_hits) > before_hits,
+                    f"hits={h2_hits[before_hits:]}",
+                )
+                got = socks_conns[before_socks:]
+                if want_socks:
+                    check(
+                        f"{label} {scheme} 经 dispatcher 走了 socks 出站",
+                        any(h == "127.0.0.1" and pt == doh_port for h, pt in got),
+                        f"conns={got}",
+                    )
+                else:
+                    check(f"{label} {scheme} 不经出站", not got, f"conns={got}")
+                port += 1
+
+        # 5) `https://`（TLS 版 DoH）同样经 dispatcher：桩是明文 h2，TLS 必然握手失败，
+        #    但只要 socks 桩收到 `CONNECT`，就说明拨号确实走了出站。
+        for binary, label in [(OFFICIAL, "官方"), (RXRAY, "rxray")]:
+            before_socks = len(socks_conns)
+            run_once(binary, config(port, f"https://127.0.0.1:{doh_port}/dns-query", socks_port), port)
+            got = socks_conns[before_socks:]
+            check(
+                f"{label} https:// 经 dispatcher 走了 socks 出站",
+                any(h == "127.0.0.1" and pt == doh_port for h, pt in got),
+                f"conns={got}",
+            )
+            port += 1
 
     print(f"\n{ok} passed, {fail} failed")
     return 0 if fail == 0 else 1
