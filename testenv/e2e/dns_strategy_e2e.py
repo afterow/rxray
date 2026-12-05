@@ -132,13 +132,15 @@ def main():
     MARKER = f"# rxray-e2e-b340: {SYS_HOST}\n"
     old_hosts = open(HOSTS_PATH).read() if os.path.exists(HOSTS_PATH) else ""
     inject = False
+    can_inject = True
     if f" {SYS_HOST}\n" not in old_hosts and f" {SYS_HOST} " not in old_hosts and f"\t{SYS_HOST}" not in old_hosts:
         try:
             with open(HOSTS_PATH, "a") as f:
                 f.write(f"127.0.0.2\t{SYS_HOST}\t{MARKER}")
             inject = True
         except PermissionError:
-            print(f"  [skip] 无法写 /etc/hosts（需要 root），system-hosts 用例预期 FAIL")
+            can_inject = False
+            print("  [skip] 无法写 /etc/hosts（需要 root），system-hosts 用例整条跳过")
 
     up = subprocess.Popen([sys.executable, os.path.join(ROOT, "testenv", "e2e", "dns_server.py"),
                            str(DNS_A), "127.0.0.1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -150,9 +152,10 @@ def main():
         run_case(workdir, "useip6-hosts",
                  config({"queryStrategy": "useip6", "hosts": {"v6.test": "::1"}}, [a]),
                  case_useip6_hosts)
-        run_case(workdir, "system-hosts",
-                 config({"useSystemHosts": True, "hosts": {SYS_HOST: "9.9.9.9"}}, [a]),
-                 case_system_hosts)
+        if can_inject:
+            run_case(workdir, "system-hosts",
+                     config({"useSystemHosts": True, "hosts": {SYS_HOST: "9.9.9.9"}}, [a]),
+                     case_system_hosts)
         run_case(workdir, "system-hosts-v6",
                  config({"useSystemHosts": True}, [a]), case_system_hosts_v6)
         run_case(workdir, "no-system-hosts",

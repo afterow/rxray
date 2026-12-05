@@ -418,42 +418,24 @@ pub(crate) fn install_shutdown_logger() {
     });
 }
 
-/// 官方 `app/dns` 建 client 的三行（Info），顺序按 `dns.servers[]` 原序。
+/// 官方 `app/dns` 建各 client 的启动行（Info），顺序按 `dns.servers[]` 原序。
+///
+/// 位置要求：在 `app/log: Logger started` 之后、入站 `listening` 之前（官方在
+/// `app/dns.Start` 里建 client，早于 proxyman 起监听）。因此这里在 boot 阶段就把
+/// 配置解析成 `DnsServer`，借 `Resolver::log_created` 打出同一套文案；之后
+/// `run` 阶段不再重复打印。
 pub(crate) fn emit_dns_clients(cfg: &Config) {
     let Some(dns) = cfg.dns.as_ref() else { return };
+    let mut servers = Vec::new();
     for v in &dns.servers {
-        let (addr, port) = match v {
-            serde_json::Value::String(a) => (a.as_str(), None),
-            serde_json::Value::Object(o) => match o.get("address").and_then(|a| a.as_str()) {
-                Some(a) => (
-                    a,
-                    o.get("port")
-                        .and_then(|p| p.as_u64())
-                        .and_then(|p| u16::try_from(p).ok()),
-                ),
-                None => continue,
-            },
-            _ => continue,
-        };
-        if addr.starts_with("localhost") {
-            log_line(LogLevel::Info, "app/dns: DNS: created localhost client");
-            continue;
-        }
-        // DoH/DoT 等 scheme 官方另有文案，rxray 目前不实现这些 client，保持静默。
-        if addr.contains("://") || addr.starts_with("fakedns") {
-            continue;
-        }
-        if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
-            let port = port.unwrap_or(53);
-            log_line(
-                LogLevel::Info,
-                &format!(
-                    "app/dns: DNS: created UDP client initialized for {}",
-                    std::net::SocketAddr::new(ip, port)
-                ),
-            );
+        if let Ok(Some(s)) = crate::app::dnsconf::dns_server_entry(v) {
+            servers.push(s);
         }
     }
+    if servers.is_empty() {
+        return;
+    }
+    crate::net::dns::Resolver::new(servers).log_created();
 }
 
 /// 官方在 debug 级别、构建入站时打一行 `creating stream worker on <addr>`；
