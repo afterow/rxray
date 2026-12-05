@@ -221,7 +221,8 @@ impl Keypair {
         if msg.len() < TRANSPORT_HEADER + 16 {
             return None;
         }
-        if u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) != TYPE_TRANSPORT {
+        // 只查首字节类型：reserved 三字节（WARP 等可能非零）不参与判断。
+        if msg[0] as u32 != TYPE_TRANSPORT {
             return None;
         }
         let receiver = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]) as usize;
@@ -357,7 +358,7 @@ impl Initiator {
 
     pub fn consume_response(&mut self, msg: &[u8]) -> Option<Keypair> {
         if msg.len() != RESPONSE_SIZE
-            || u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) != TYPE_RESPONSE
+            || msg[0] as u32 != TYPE_RESPONSE
         {
             return None;
         }
@@ -429,7 +430,7 @@ impl Responder {
     /// 校验 mac1 与密文，返回发起方索引。`allowed_peers` 限定可接入的静态公钥。
     pub fn consume_initiation(&mut self, msg: &[u8], allowed_peers: &[[u8; 32]]) -> Option<u32> {
         if msg.len() != INITIATION_SIZE
-            || u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) != TYPE_INITIATION
+            || msg[0] as u32 != TYPE_INITIATION
         {
             return None;
         }
@@ -550,6 +551,53 @@ mod tests {
         let mut plain = Initiator::new(a_sk, b_pub, None, 0x1234_5678);
         let msg = plain.create_initiation();
         assert_eq!(&msg[..4], &[1u8, 0, 0, 0]);
+    }
+
+    /// 接收侧必须忽略 reserved 三字节、只按首字节类型分流，否则 WARP（reserved 非零）
+    /// 的应答 / 传输包会被静默丢弃，握手永不完成。response / transport 不校验 mac1 且
+    /// AEAD 不覆盖 reserved，直接篡改 [1..4] 即可模拟对端填了 reserved。
+    #[test]
+    fn receive_side_ignores_reserved_bytes() {
+        // initiation：通过 API 设 reserved，保证 mac1 仍正确；应答方必须接受。
+        let a_sk = generate_private();
+        let b_sk = generate_private();
+        let a_pub = public_of(&a_sk);
+        let b_pub = public_of(&b_sk);
+        let mut ini = Initiator::new(a_sk, b_pub, None, 0x1111_1111);
+        ini.set_reserved([0x23, 0x4a, 0xbe]);
+        let msg1 = ini.create_initiation();
+        let mut resp = Responder::new(b_sk, None, 0x2222_2222);
+        assert_eq!(
+            resp.consume_initiation(&msg1, &[a_pub]),
+            Some(0x1111_1111),
+            "receive 侧不应因 reserved 非零丢弃 initiation"
+        );
+
+        // response：正常握手生成后把 reserved 改成非零，发起方仍应接受。
+        let a_sk2 = generate_private();
+        let b_sk2 = generate_private();
+        let a_pub2 = public_of(&a_sk2);
+        let b_pub2 = public_of(&b_sk2);
+        let mut ini2 = Initiator::new(a_sk2, b_pub2, None, 1);
+        let m1 = ini2.create_initiation();
+        let mut resp2 = Responder::new(b_sk2, None, 2);
+        resp2.consume_initiation(&m1, &[a_pub2])
+            .expect("normal initiation");
+        let mut m2 = resp2.create_response();
+        m2[1..4].copy_from_slice(&[0x55, 0x66, 0x77]);
+        assert!(
+            ini2.consume_response(&m2).is_some(),
+            "receive 侧不应因 reserved 非零丢弃 response"
+        );
+
+        // transport：封包后篡改 reserved，对端 open 仍应解密成功。
+        let (mut kp_a, mut kp_b) = handshake();
+        let mut pkt = kp_a.seal(b"warp-reserved");
+        pkt[1..4].copy_from_slice(&[0x99, 0xaa, 0xbb]);
+        let (_ctr, pt) = kp_b
+            .open(&pkt)
+            .expect("open 不应因 reserved 非零失败");
+        assert_eq!(pt, b"warp-reserved");
     }
 
     #[test]

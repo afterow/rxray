@@ -105,6 +105,11 @@ pub(crate) struct Ctx {
     pub(crate) proxy_inbound_tags: Vec<String>,
 }
 
+/// `resolve_inner` 算出的最终路由判定：实际动作、是否命中规则、规则 tag。
+/// access 摘要直接复用它，避免 `routing.script` 被执行两次（脚本里
+/// `PickOutbound` 会推进 roundRobin，二次执行会让日志 outTag 与实际拨号成员不一致）。
+pub(crate) type RouteDecision = (crate::route::Action, bool, Option<String>);
+
 /// 把 misc 出站映射为分发目标。Loopback 会以另一个入站 tag
 /// 重新进入路由，而不是去拨号；深度上限用于打断
 /// `outbound -> loopback -> 同一 outbound` 的环。
@@ -122,6 +127,7 @@ pub(crate) async fn target_of_misc(
         MiscOutbound::Loopback { inbound } if depth < 8 => {
             ctx.resolve_inner(req, inbound, network, meta, depth + 1)
                 .await
+                .0
         }
         MiscOutbound::Loopback { .. } => Target::Block,
         // tag 要一路带到拨号点：官方 `sendThrough` 是**每个出站**一份
@@ -243,7 +249,9 @@ impl Ctx {
         network: &str,
         meta: &crate::route::RouteMeta,
     ) -> Target {
-        self.resolve_inner(req, inbound_tag, network, meta, 0).await
+        self.resolve_inner(req, inbound_tag, network, meta, 0)
+            .await
+            .0
     }
 
     /// 一次解析同时给出实际 [`Target`] 与日志摘要 `(hit, ruleTag, outTag)`。
@@ -259,26 +267,24 @@ impl Ctx {
         network: &str,
         meta: &crate::route::RouteMeta,
     ) -> (Target, (bool, Option<String>, Option<String>)) {
-        let target = self.resolve_meta(req, inbound_tag, network, meta).await;
-        let summary =
-            self.summary_for_target(&req.host, req.port, network, inbound_tag, meta, &target);
+        // `resolve_inner` 已经完成唯一一次路由判定（含 routing.script 的一次执行），
+        // 摘要直接复用其判定结果，不再二次 `route_with_rule`。脚本里 `PickOutbound`
+        // 会推进 roundRobin，二次执行会让日志 outTag 与数据面实际拨号成员不一致。
+        let (target, decision) = self.resolve_inner(req, inbound_tag, network, meta, 0).await;
+        let summary = self.summary_from_decision(&target, decision);
         (target, summary)
     }
 
-    /// 从已解析的 [`Target`] 派生 `route_summary` 的 `outTag`，不再二次选择 balancer。
-    pub(crate) fn summary_for_target(
+    /// 从「实际 Target」与「`resolve_inner` 已算出的路由判定」派生 access 摘要
+    /// `(hit, ruleTag, outTag)`。复用同一次判定，**不再二次执行路由**（脚本）——
+    /// `routing.script` 里 `PickOutbound` 会推进 roundRobin，二次执行会让日志
+    /// outTag 与数据面实际拨号成员不一致。
+    pub(crate) fn summary_from_decision(
         &self,
-        host: &str,
-        port: u16,
-        network: &str,
-        inbound_tag: &str,
-        meta: &crate::route::RouteMeta,
         target: &Target,
+        decision: (route::Action, bool, Option<String>),
     ) -> (bool, Option<String>, Option<String>) {
-        let Some(r) = self.router.as_ref() else {
-            return (false, None, None);
-        };
-        let (action, hit, rule_tag) = r.route_with_rule(host, port, network, inbound_tag, meta);
+        let (action, hit, rule_tag) = decision;
         if !hit {
             return (false, None, None);
         }
@@ -408,37 +414,51 @@ impl Ctx {
         network: &'a str,
         meta: &'a crate::route::RouteMeta,
         depth: u8,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Target> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = (Target, RouteDecision)> + Send + 'a>>
+    {
         Box::pin(async move {
+            // 没有命中任何路由规则时的判定：access 摘要走 `>>`（不命中）。
+            let no_route = || (route::Action::Proxy(self.default_tag.clone()), false, None);
             let Some(r) = self.router.as_ref() else {
                 // 没有 `routing` 段：xray 把全部流量发给第一条出站。
                 if let Some(tag) = self.first_outbound.as_deref() {
                     if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == tag) {
-                        return target_of_misc(self, t, m, req, network, meta, depth).await;
+                        return (
+                            target_of_misc(self, t, m, req, network, meta, depth).await,
+                            no_route(),
+                        );
                     }
                     if let Some(p) = self.proxies.iter().find(|p| p.tag == tag) {
-                        return Target::Proxy(p.clone());
+                        return (Target::Proxy(p.clone()), no_route());
                     }
                     if self.freedom_tags.iter().any(|t| t == tag) {
                         let (h, p) = (req.host.clone(), req.port);
                         let t = tag;
-                        return self
-                            .direct_target(&h, p, network, inbound_tag, Some(t))
-                            .await;
+                        return (
+                            self.direct_target(&h, p, network, inbound_tag, Some(t)).await,
+                            no_route(),
+                        );
                     }
                 }
                 if let Some((t, m)) = self.misc.first() {
-                    return target_of_misc(self, t, m, req, network, meta, depth).await;
+                    return (
+                        target_of_misc(self, t, m, req, network, meta, depth).await,
+                        no_route(),
+                    );
                 }
-                return match self.proxies.first() {
+                let target = match self.proxies.first() {
                     Some(p) => Target::Proxy(p.clone()),
                     None => {
                         let (h, p) = (req.host.clone(), req.port);
                         self.direct_target(&h, p, network, inbound_tag, None).await
                     }
                 };
+                return (target, no_route());
             };
-            let mut action = r.route_with(&req.host, req.port, network, inbound_tag, meta);
+            // 唯一一次路由判定（脚本也只在这里执行一次），access 摘要复用其结果，
+            // 避免脚本里 `PickOutbound` 因二次执行推进 roundRobin 而与数据面不一致。
+            let (mut action, mut hit, mut rule_tag) =
+                r.route_with_rule(&req.host, req.port, network, inbound_tag, meta);
             let unmatched = matches!(&action, route::Action::Proxy(t) if t == &self.default_tag);
             if unmatched
                 && self.domain_strategy != "AsIs"
@@ -446,51 +466,63 @@ impl Ctx {
             {
                 if let Some(ips) = self.resolver.lookup(&req.host).await {
                     if let Some(ip) = ips.first() {
-                        let by_ip =
-                            r.route_with(&ip.to_string(), req.port, network, inbound_tag, meta);
+                        let (by_ip, hit_ip, rule_ip) =
+                            r.route_with_rule(&ip.to_string(), req.port, network, inbound_tag, meta);
                         if !matches!(&by_ip, route::Action::Proxy(t) if t == &self.default_tag) {
                             if matches!(by_ip, route::Action::Direct) {
                                 req.host = ip.to_string();
                             }
                             action = by_ip;
+                            hit = hit_ip;
+                            rule_tag = rule_ip;
                         } else if self.domain_strategy.starts_with("UseIP") {
                             req.host = ip.to_string();
                             action = route::Action::Proxy(self.default_tag.clone());
+                            hit = hit_ip;
+                            rule_tag = rule_ip;
                         }
                     }
                 }
             }
+            let decision = (action.clone(), hit, rule_tag);
             match action {
-                route::Action::Block => Target::Block,
+                route::Action::Block => (Target::Block, decision),
                 route::Action::Direct => {
                     let (h, p) = (req.host.clone(), req.port);
-                    self.direct_target(&h, p, network, inbound_tag, None).await
+                    let target = self.direct_target(&h, p, network, inbound_tag, None).await;
+                    (target, decision)
                 }
                 route::Action::Balancer(name) => {
                     // `xray api router bo` 的 override 优先于 selector/strategy（官方
                     // `balancer.override` 在 `SelectOutbound` 里最先被检查）。
                     if let Some(forced) = route::balancer_override(&name) {
                         if let Some(p) = self.proxies.iter().find(|p| p.tag == forced).cloned() {
-                            return Target::Proxy(p);
+                            return (Target::Proxy(p), decision.clone());
                         }
                     }
                     let (selector, strategy) = r.balancer_candidates(&name);
                     let seq = r.balancer_round_robin_seq(&name).unwrap_or(0);
                     match self.balancer_tag(&selector, &strategy, seq) {
                         Some(tag) => {
-                            return self
+                            let target = self
                                 .target_for_tag(tag, req, network, inbound_tag, meta, depth)
-                                .await
+                                .await;
+                            (target, decision)
                         }
                         None => {
                             let (h, p) = (req.host.clone(), req.port);
-                            return self.direct_target(&h, p, network, inbound_tag, None).await;
+                            let target = self
+                                .direct_target(&h, p, network, inbound_tag, None)
+                                .await;
+                            (target, decision)
                         }
                     }
                 }
                 route::Action::Proxy(tag) => {
-                    self.target_for_tag(tag, req, network, inbound_tag, meta, depth)
-                        .await
+                    let target = self
+                        .target_for_tag(tag, req, network, inbound_tag, meta, depth)
+                        .await;
+                    (target, decision)
                 }
             }
         })

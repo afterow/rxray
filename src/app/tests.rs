@@ -2726,6 +2726,181 @@ end
             r.route_with_rule("x.test", 80, "tcp", "socks-in", &Default::default());
         assert!(matches!(action, route::Action::Block), "{action:?}");
     }
+
+    /// C1 回归：`RouteMeta.source_port` 必须透传给路由脚本的 `sport` 参数。
+    ///
+    /// `dispatch_stream`（TCP 主路径）与 `udpdirect` 曾用 `..Default::default()` 构造
+    /// RouteMeta，导致 `source_port` 恒为 0，脚本路由的 `sport` / `FindProcess` 始终拿到 0，
+    /// 做出错误路由决策。这里锁定「meta.source_port → 脚本 sport」的契约：设置后脚本应收到
+    /// 该端口；缺省时为 0（即修复前所有连接观测到的值）。
+    #[test]
+    fn source_port_reaches_script_sport_param() {
+        let path = write_script(
+            "sport.lua",
+            r#"
+function HandleRoute(ctx, inbound, sport, tport, lport, domain, network, protocol, user, vroute, skip)
+  return "direct", tostring(sport)
+end
+"#,
+        );
+        let r = router_for(&path);
+        r.start_script().expect("脚本应初始化成功");
+        let meta = route::RouteMeta {
+            source_port: 54321,
+            ..Default::default()
+        };
+        let (_, _, rule) = r.route_with_rule("a.test", 443, "tcp", "socks-in", &meta);
+        assert_eq!(
+            rule.as_deref(),
+            Some("54321"),
+            "source_port 应透传给脚本 sport，实际 {rule:?}"
+        );
+        let (_, _, rule0) =
+            r.route_with_rule("a.test", 443, "tcp", "socks-in", &Default::default());
+        assert_eq!(rule0.as_deref(), Some("0"));
+    }
+}
+
+#[cfg(test)]
+mod route_summary_once_tests {
+    use crate::*;
+
+    /// 构造一个最小 `Ctx`：`direct` / `member1` / `member2` 三个 freedom 出站，
+    /// 路由由 `r` 决定。domainStrategy 保持 `AsIs`，避免触发 DNS 解析。
+    fn ctx_with_router(r: std::sync::Arc<route::Router>) -> std::sync::Arc<crate::app::router::Ctx> {
+        std::sync::Arc::new(crate::app::router::Ctx {
+            proxies: vec![],
+            misc: vec![],
+            redirect: None,
+            freedom_tags: vec![
+                "direct".to_string(),
+                "member1".to_string(),
+                "member2".to_string(),
+            ],
+            first_outbound: Some("direct".to_string()),
+            default_tag: "direct".to_string(),
+            router: Some(r),
+            resolver: std::sync::Arc::new(net::dns::Resolver::new(vec![])),
+            domain_strategy: "AsIs".to_string(),
+            final_rules: net::finalrule::RuleSet::from_config(&[]),
+            fragments: Default::default(),
+            noises: vec![],
+            udp_tags: vec![],
+            udp_filters: Default::default(),
+            send_throughs: Default::default(),
+            freedom_sockopts: Default::default(),
+            freedom_obfs: Default::default(),
+            freedom_dialers: Default::default(),
+            freedom_dialer_tags: vec![],
+            sniffings: Default::default(),
+            proxy_inbound_tags: vec![],
+        })
+    }
+
+    fn direct_tag(t: &crate::app::router::Target) -> String {
+        match t {
+            crate::app::router::Target::DirectTag(tag) => tag.clone(),
+            _ => panic!("期望 Target::DirectTag（freedom 出站）"),
+        }
+    }
+
+    /// B2 回归：`routing.script` 在一次连接解析里只能执行一次。
+    ///
+    /// 脚本维护调用计数器 `n` 并以 ruleTag 形式返回；`PickOutbound` 走 roundRobin balancer
+    /// （member1 / member2）。若 `resolve_meta_summary` 的摘要路径二次执行脚本：
+    /// - 计数器会变成 2（而不是 1）；
+    /// - roundRobin 被推进两次，日志 outTag 指向成员 B，而数据面实际拨号成员是 A。
+    /// 修复后每次连接脚本只跑一次：ruleTag 递增 1，且 outTag 与实际 Target 成员一致。
+    #[tokio::test]
+    async fn script_runs_once_per_resolve_and_log_matches_target() {
+        let path = {
+            let dir =
+                std::env::temp_dir().join(format!("rxray-b2-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("b2.lua");
+            std::fs::write(
+                &p,
+                r#"
+local n = 0
+function HandleRoute(ctx, inbound, sport, tport, lport, domain, network, protocol, user, vroute, skip)
+  n = n + 1
+  local router = require("xray.router")
+  local tag, err = router.PickOutbound("b1")
+  return tag, tostring(n)
+end
+"#,
+            )
+            .unwrap();
+            p.display().to_string()
+        };
+        let cfg: Config = serde_json::from_str(&format!(
+            r#"{{
+                "routing": {{
+                    "script": "{path}",
+                    "balancers": [{{"tag": "b1", "selector": ["member1", "member2"], "strategy": {{"type": "roundRobin"}}}}]
+                }},
+                "inbounds": [{{"protocol": "socks", "port": 10808, "tag": "socks-in"}}],
+                "outbounds": [
+                    {{"protocol": "freedom", "tag": "direct"}},
+                    {{"protocol": "freedom", "tag": "member1"}},
+                    {{"protocol": "freedom", "tag": "member2"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+        let r = std::sync::Arc::new(route::Router::from_config(&cfg).expect("router 应能构建"));
+        r.bind_script();
+        r.start_script().expect("脚本应启动成功");
+        let ctx = ctx_with_router(r);
+
+        // 第一次连接：脚本应执行一次 → 计数器 "1"；选中 member1，日志 outTag 也是 member1。
+        let mut req = socks::Request {
+            host: "a.test".to_string(),
+            port: 443,
+            cmd: 1,
+            socks4: false,
+        };
+        let (target, (hit, rule_tag, out_tag)) = ctx
+            .resolve_meta_summary(&mut req, "socks-in", "tcp", &Default::default())
+            .await;
+        assert!(hit, "脚本返回了出站，应算命中规则");
+        assert_eq!(
+            rule_tag.as_deref(),
+            Some("1"),
+            "脚本应只执行一次，计数器应为 1，实际 {rule_tag:?}"
+        );
+        let actual = direct_tag(&target);
+        assert_eq!(
+            out_tag.as_deref(),
+            Some(actual.as_str()),
+            "日志 outTag={out_tag:?} 必须与实际拨号目标 {actual:?} 一致"
+        );
+
+        // 第二次连接：roundRobin 推进到下一个成员；脚本再执行一次 → 计数器 "2"（不是 "4"）。
+        let mut req2 = socks::Request {
+            host: "b.test".to_string(),
+            port: 443,
+            cmd: 1,
+            socks4: false,
+        };
+        let (target2, (hit2, rule_tag2, out_tag2)) = ctx
+            .resolve_meta_summary(&mut req2, "socks-in", "tcp", &Default::default())
+            .await;
+        assert!(hit2);
+        assert_eq!(
+            rule_tag2.as_deref(),
+            Some("2"),
+            "第二次连接脚本应再执行一次（累计 2 次），实际 {rule_tag2:?}"
+        );
+        let actual2 = direct_tag(&target2);
+        assert_eq!(
+            out_tag2.as_deref(),
+            Some(actual2.as_str()),
+            "第二次连接日志 outTag={out_tag2:?} 必须与实际目标 {actual2:?} 一致"
+        );
+        // roundRobin 轮转：两次连接应命中不同成员。
+        assert_ne!(actual, actual2, "roundRobin 应在两次连接间轮转成员");
+    }
 }
 
 #[cfg(test)]
