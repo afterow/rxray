@@ -6,10 +6,10 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OFFICIAL=${OFFICIAL:-/home/user/ra-xray/xray}
 RXRAY=${RXRAY_BIN:-$ROOT/target/debug/rxray}
 D=$(dirname "$0")
-PROBE="python3 $ROOT/testenv/udp_probe.py socks"
+PROBE="python3 $ROOT/testenv/e2e/udp_probe.py socks"
 
-python3 "$ROOT/testenv/udp_echo.py" 127.0.0.1 39191 & ECHO=$!
-python3 "$ROOT/testenv/udp_echo_delay.py" 127.0.0.1 39193 0.12 & ECHO2=$!
+python3 "$ROOT/testenv/e2e/udp_echo.py" 127.0.0.1 39191 & ECHO=$!
+python3 "$ROOT/testenv/e2e/udp_echo_delay.py" 127.0.0.1 39193 0.12 & ECHO2=$!
 "$OFFICIAL" run -c "$D/srv.json" > /tmp/trojan_srv.log 2>&1 & OS=$!
 "$RXRAY" run -c "$D/rx_srv.json" > /tmp/rx_trojan_srv.log 2>&1 & RS=$!
 trap 'kill $OS $RS $ECHO $ECHO2 2>/dev/null || true' EXIT
@@ -40,13 +40,13 @@ sleep 1.4
 "$RXRAY" run -c "$D/rx_cli_routed.json" > /tmp/rx_trojan_cli_routed.log 2>&1 & C=$!
 sleep 1.2
 echo -n "rxray cli -> rxray srv(routing): 39191 "; $PROBE 24826 127.0.0.1 39191
-echo -n "rxray cli -> rxray srv(routing): 39193 "; python3 "$ROOT/testenv/udp_probe.py" socks-block 24826 127.0.0.1 39193
+echo -n "rxray cli -> rxray srv(routing): 39193 "; python3 "$ROOT/testenv/e2e/udp_probe.py" socks-block 24826 127.0.0.1 39193
 kill $C 2>/dev/null || true
 
 "$OFFICIAL" run -c "$D/off_cli_routed.json" > /tmp/off_trojan_cli_routed.log 2>&1 & C=$!
 sleep 1.4
 echo -n "官方 cli -> 官方 srv(routing): 39191 "; $PROBE 24827 127.0.0.1 39191
-echo -n "官方 cli -> 官方 srv(routing): 39193 "; python3 "$ROOT/testenv/udp_probe.py" socks-block 24827 127.0.0.1 39193
+echo -n "官方 cli -> 官方 srv(routing): 39193 "; python3 "$ROOT/testenv/e2e/udp_probe.py" socks-block 24827 127.0.0.1 39193
 kill $C 2>/dev/null || true
 
 # --- 入站 UDP 判给 proxy 出站：trojan 服务端 routing 指向 vless 出站，UDP 真转发 ---
@@ -59,5 +59,5 @@ sleep 1.4
 sleep 1.2
 echo -n "rxray cli -> rxray srv(fwd→vless): 39191(direct) "; $PROBE 24828 127.0.0.1 39191
 echo -n "rxray cli -> rxray srv(fwd→vless): 39193(vless)  "; $PROBE 24828 127.0.0.1 39193
-echo -n "rxray srv(fwd→vless) 4-packet burst (per-session async): "; python3 "$ROOT/testenv/trojan_udp/udp_burst.py" 24828 127.0.0.1 39193 4 400
+echo -n "rxray srv(fwd→vless) 4-packet burst (per-session async): "; python3 "$ROOT/testenv/e2e/trojan_udp/udp_burst.py" 24828 127.0.0.1 39193 4 400
 kill $C 2>/dev/null || true

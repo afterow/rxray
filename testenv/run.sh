@@ -21,8 +21,8 @@ up() {
   stopall
   (nohup python3 -m http.server 39181 --bind 127.0.0.1 -d www >logs/www-39181.log 2>&1 &)
   (nohup python3 -m http.server 39182 --bind 127.0.0.1 -d www >logs/www-39182.log 2>&1 &)
-  (nohup python3 dns_server.py 15353 "127.0.0.1" >logs/dns-15353.log 2>&1 &)
-  (nohup python3 tls_www.py 39189 certs/h3.crt certs/h3.key >logs/tls-39189.log 2>&1 &)
+  (nohup python3 e2e/dns_server.py 15353 "127.0.0.1" >logs/dns-15353.log 2>&1 &)
+  (nohup python3 e2e/tls_www.py 39189 certs/h3.crt certs/h3.key >logs/tls-39189.log 2>&1 &)
   launch go-server-nof    $BIN run -c configs/go-server-nof.json
   launch go-client-nof    $BIN run -c configs/go-client-nof.json
   launch go-server-vision $BIN run -c configs/go-server-vision.json
@@ -120,7 +120,7 @@ up() {
   launch rx-client-mux-to-go $RX run -c configs/rx-client-mux-to-go.json
   launch rx-server-mux $RX run -c configs/rx-server-mux.json
   launch go-client-mux-to-rx $BIN run -c configs/go-client-mux-to-rx.json
-  launch udp-echo python3 udp_echo.py
+  launch udp-echo python3 e2e/udp_echo.py
   (cd /home/user/rxray/testenv && nohup ./bin/xray run -c configs/go-server-trojan.json >logs/go-server-trojan.log 2>&1 &)
   launch rx-client-trojan-to-go $RX run -c configs/rx-client-trojan-to-go.json
   # TLS server with configured certificate (src/tls_cert.rs) + both sides
@@ -336,10 +336,10 @@ EOF
   test8)
     for pair in "RXc->RXs(ss/udp):25570" "RXc->GOs(ss/udp):25571" "GOc->RXs(ss/udp):25572" "GOc->GOs(ss/udp):25573"; do
       label=${pair%%:*}; port=${pair##*:}
-      r=$(python3 udp_probe.py socks "$port" 127.0.0.1 39191 2>&1 | tail -1)
+      r=$(python3 e2e/udp_probe.py socks "$port" 127.0.0.1 39191 2>&1 | tail -1)
       echo "$label PING->$r"
     done
-    r=$(python3 udp_probe.py socks 25574 127.0.0.1 39191 2>&1 | tail -1)
+    r=$(python3 e2e/udp_probe.py socks 25574 127.0.0.1 39191 2>&1 | tail -1)
     echo "RX(route/udp-block) PING->$r"
     ;;
   test)
@@ -372,9 +372,9 @@ EOF
     for pair in "GOp->RX(mux/udp):raw:24632" "RX->GOp(udp):socks:24633"; do
       label=${pair%%:*}; rest=${pair#*:}; mode=${rest%%:*}; port=${rest##*:}
       if [ "$mode" = raw ]; then
-        r=$(python3 udp_probe.py raw "$port" 2>&1)
+        r=$(python3 e2e/udp_probe.py raw "$port" 2>&1)
       else
-        r=$(python3 udp_probe.py socks "$port" "127.0.0.1" 39191 2>&1)
+        r=$(python3 e2e/udp_probe.py socks "$port" "127.0.0.1" 39191 2>&1)
       fi
       echo "$label PING->$r"
     done
@@ -400,7 +400,7 @@ EOF
     done
     FB=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25459" -o /tmp/fbo -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
     echo "RX->RXs(fallback/vless) $FB md5=$(md5sum /tmp/fbo 2>/dev/null|cut -c1-8)"
-    echo "RX->RXs(fallback/tls) $(python3 fbprobe.py 24667)"
+    echo "RX->RXs(fallback/tls) $(python3 e2e/fbprobe.py 24667)"
     # VMess AEAD: official<->ours in both directions, three body securities, and ours<->ours
     for pair in "25470:RX->GOs(vmess/aes)" "25471:GO->RXs(vmess/aes)" "25472:GO->RXs(vmess/none)" "25473:RX->GOs(vmess/none)" "25474:RX->GOs(vmess/chacha)" "25475:GO->RXs(vmess/chacha)" "25476:RX->RXs(vmess/aes)" "25478:RX->RXs(vmess/chacha)"; do
       port=${pair%%:*}; label=${pair#*:}
@@ -414,7 +414,7 @@ EOF
     done
     for pair in "socks:25492:RXG->GOs(vmess/udp)" "socks:25493:GO->RXs(vmess/udp/xudp)" "socks:25494:RX->RXs(vmess/udp)" "socks:25497:RXG->GOs(vmess/ws/udp)" "socks:25500:GO->RXs(vmess/ws/udp/xudp)"; do
       mode=${pair%%:*}; rest=${pair#*:}; port=${rest%%:*}; label=${rest#*:}
-      r=$(python3 udp_probe.py "$mode" "$port" "127.0.0.1" 39191 2>&1 | tail -1)
+      r=$(python3 e2e/udp_probe.py "$mode" "$port" "127.0.0.1" 39191 2>&1 | tail -1)
       echo "$label PING->$r"
     done
     V=$(env -u http_proxy -u https_proxy -u all_proxy curl -s --max-time 12 -x "socks5h://127.0.0.1:25498" -o /tmp/vmx -w "%{http_code} %{size_download}" "http://127.0.0.1:39182/")
@@ -431,7 +431,7 @@ EOF
     done
     for pair in "socks:25520:RX->GOs(ss2022/udp/a256)" "socks:25521:GO->RXs(ss2022/udp/a256)" "socks:25522:RX->GOs(ss2022/udp/cha)" "socks:25523:GO->RXs(ss2022/udp/cha)" "socks:25524:RX->GOs(ss2022/udp/a128)" "socks:25525:GO->RXs(ss2022/udp/a128)"; do
       mode=${pair%%:*}; rest=${pair#*:}; port=${rest%%:*}; label=${rest#*:}
-      r=$(python3 udp_probe.py "$mode" "$port" "127.0.0.1" 39191 2>&1 | tail -1)
+      r=$(python3 e2e/udp_probe.py "$mode" "$port" "127.0.0.1" 39191 2>&1 | tail -1)
       echo "$label PING->$r"
     done
     # socks5 username/password + freedom redirect
@@ -475,9 +475,9 @@ EOF
   test9)
     PX="env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY"
     echo "-- fallback matrix: official server side"
-    python3 fbtest.py go
+    python3 e2e/fbtest.py go
     echo "-- fallback matrix: rxray server side"
-    python3 fbtest.py rx
+    python3 e2e/fbtest.py rx
     U9="http://127.0.0.1:39182/"
     for pair in "25580:RX(vless-over-fb-path)" "25581:RX(vless-over-fb-alpn)"; do
       port=${pair%%:*}; label=${pair#*:}
@@ -561,14 +561,14 @@ EOF
     fuser -k 25595/tcp 24760/tcp 2>/dev/null
     sleep 1
     rm -f /tmp/vmess_first.bin
-    launch "vmess-tee" python3 vmess_tee.py 24760 127.0.0.1:24670 /tmp/vmess_first.bin
+    launch "vmess-tee" python3 e2e/vmess_tee.py 24760 127.0.0.1:24670 /tmp/vmess_first.bin
     launch "rx-client-vmess-replay" $RX run -c configs/rx-client-vmess-replay.json
     sleep 1
     dup0=$(grep -c 'duplicated session id' logs/rx-server-vmess.log 2>/dev/null || true); dup0=${dup0:-0}
     r=$($PX curl -s --max-time 12 -x "socks5h://127.0.0.1:25595" -o /tmp/m11 -w "%{http_code} %{size_download}" "$U10")
     echo "first request via tee: $r md5=$(md5sum /tmp/m11 2>/dev/null|cut -c1-8)"
     sleep 1
-    python3 vmess_replay.py 127.0.0.1:24670 /tmp/vmess_first.bin
+    python3 e2e/vmess_replay.py 127.0.0.1:24670 /tmp/vmess_first.bin
     echo "replay_exit=$?"
     sleep 1
     dup1=$(grep -c 'duplicated session id' logs/rx-server-vmess.log 2>/dev/null || true); dup1=${dup1:-0}
