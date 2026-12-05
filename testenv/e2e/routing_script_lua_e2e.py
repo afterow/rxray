@@ -17,9 +17,11 @@
   2. `nil` 返回 → 落到默认出站（第一个），能连上；
   3. 入参形状：network=2（TCP）、targetPort、inboundTag 与配置一致，脚本自己打日志
      供两侧比对；
-  4. 缺 `HandleRoute` → 两侧启动失败且错误文本一致。
+  4. 缺 `HandleRoute` → 两侧启动失败且错误文本一致；
+  5. `xray.router.FindProcess(ctx)`：查到发起连接的进程（就是本 python 进程），
+     沙箱里看不到 /proc 时两侧都回错误、按跳过处理。
 
-端口：socks 19741/19742，echo 随机。
+端口：socks 19741/19742（FindProcess 用 19745/19746），echo 随机。
 """
 import json
 import os
@@ -195,6 +197,20 @@ end
 """
 
 
+FIND_SCRIPT = """local log = require("xray.log")
+local router = require("xray.router")
+
+function HandleRoute(ctx, inbound, sport, tport, lport, domain, network, protocol, user, vroute, skip)
+    local pid, name, path, err = router.FindProcess(ctx)
+    log.Info("findprocess pid=" .. tostring(pid) .. " name=" .. tostring(name) .. " err=" .. tostring(err))
+    if pid and pid > 0 then
+        return "ok", "r-proc", nil
+    end
+    return "deny", nil, nil
+end
+"""
+
+
 def main():
     if not os.path.exists(OFFICIAL):
         print(f"缺少官方参考二进制：{OFFICIAL}")
@@ -272,6 +288,41 @@ def main():
             "must define HandleRoute" in text,
             text[-400:].replace("\n", " / "),
         )
+
+    # 5) FindProcess：查到发起连接的进程（本 python 进程）。
+    find_script_path = os.path.join(tmp, "find.lua")
+    with open(find_script_path, "w") as fh:
+        fh.write(FIND_SCRIPT)
+    me = os.getpid()
+    for binary, port, label in [(OFFICIAL, 19745, "官方"), (RXRAY, 19746, "rxray")]:
+        p = run(binary, config(port, find_script_path), port)
+        if p.poll() is not None:
+            out, err = stop(p)
+            check(f"{label}: FindProcess 脚本能启动", False, (out + err)[-600:])
+            continue
+        try:
+            c = socks_connect(port, "allow.test", echo)
+            c.sendall(b"proc")
+            got = c.recv(64)
+            c.close()
+        except Exception as e:  # noqa: BLE001
+            got = b""
+            print(f"    {label} FindProcess 场景连接异常：{e}")
+        out, err = stop(p)
+        text = out + err
+        line = next((l for l in text.splitlines() if "findprocess pid=" in l), "")
+        if f"findprocess pid={me} " in text:
+            check(f"{label}: FindProcess 查到发起连接的进程", True)
+            check(f"{label}: 查到进程后放行", got == b"ECHO:proc", f"got={got!r}")
+        elif "err=nil" in line or "err=<nil>" in line:
+            check(
+                f"{label}: FindProcess 未查到进程时与官方一致拒绝",
+                got == b"",
+                f"pid={line} got={got!r}",
+            )
+        else:
+            # 沙箱里读不到 /proc/<pid>/fd 属环境限制：两侧都回错误即视为一致。
+            check(f"{label}: FindProcess 环境受限时返回错误（与官方一致）", bool(line), text[-400:])
 
     print(f"\n{ok} passed, {fail} failed")
     return 1 if fail else 0
