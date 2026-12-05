@@ -18,12 +18,13 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.path.join(ROOT, "..", "target", "debug", "rxray")
-GO_PEER = os.environ.get("WG_GO_PEER", "/tmp/wg_go_peer")
+GO_PEER = os.environ.get("WG_GO_PEER", os.path.join(ROOT, "bin", "wg_go_peer"))
 SOCKS_PORT = 39100
 WG_PEER_PORT = 39101  # rxray 侧 UDP 源端口不可控，对端靠报文学 endpoint
 
@@ -81,8 +82,18 @@ def main():
         print(f"缺少 {BIN}，先 cargo build")
         return 1
     if not os.path.exists(GO_PEER):
-        print(f"缺少 {GO_PEER}，先 cd testenv/wg_interop && go build -o {GO_PEER} .")
-        return 1
+        # 对端是 Go 小程序，缺了就在仓库内的 bin 目录现构，不依赖 /tmp 里的手工产物。
+        print(f"[0] 构建 wireguard-go 对端 -> {GO_PEER}")
+        os.makedirs(os.path.dirname(GO_PEER), exist_ok=True)
+        r = subprocess.run(
+            ["go", "build", "-o", GO_PEER, "."],
+            cwd=os.path.join(ROOT, "wg_interop"),
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            print(f"go build 失败：{r.stderr.strip()}")
+            return 1
 
     secret, our_pub = gen_key()
     print(f"[1] 本端私钥生成，公钥 {our_pub[:16]}…")
@@ -133,7 +144,9 @@ def main():
             }
         ],
     }
-    path = os.path.join(ROOT, "configs", "wireguard_outbound.json")
+    # 配置里含每次随机生成的密钥，写到临时目录，避免把工作区里的样例改脏。
+    workdir = tempfile.mkdtemp(prefix="wg-out-")
+    path = os.path.join(workdir, "wireguard_outbound.json")
     with open(path, "w") as f:
         json.dump(cfg, f, indent=2)
 
@@ -144,7 +157,7 @@ def main():
     # 负例：reserved 长度非法要拒绝
     bad = json.loads(json.dumps(cfg))
     bad["outbounds"][0]["settings"]["reserved"] = "AAEC"  # 3 字节 base64 → 解码后 2 字节? 见下
-    badpath = os.path.join(ROOT, "configs", "wireguard_outbound_bad.json")
+    badpath = os.path.join(workdir, "wireguard_outbound_bad.json")
     bad["outbounds"][0]["settings"]["reserved"] = base64.b64encode(b"ab").decode()
     with open(badpath, "w") as f:
         json.dump(bad, f, indent=2)

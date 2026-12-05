@@ -484,11 +484,14 @@ pub(crate) fn udp_access_detour(in_tag: &str, out_tag: &str, hit: bool) -> Strin
 }
 
 /// balancer 选成员的下标（官方 `leastLoad` 取在途最少、`leastPing` 取时延最小、
-/// 其余含 `roundRobin` 未实现时按随机）。`inflight` / `rtt_ms` 是每个候选的瞬时值；
+/// `roundRobin` 按调用顺序轮转、其余按随机）。`inflight` / `rtt_ms` 是每个候选的瞬时值；
 /// 抽取成纯函数方便单测，并保证 dispatcher 文案与实际选路用同一套规则（批次 442）。
-pub(crate) fn balancer_pick_index(strategy: &str, cands: &[(u64, u32)]) -> usize {
+pub(crate) fn balancer_pick_index(strategy: &str, cands: &[(u64, u32)], seq: usize) -> usize {
     if cands.is_empty() {
         return 0;
+    }
+    if strategy.eq_ignore_ascii_case("roundRobin") {
+        return seq % cands.len();
     }
     if strategy == "leastLoad" {
         return cands

@@ -2399,14 +2399,27 @@ http2: frame too large, note that the frame header looked like an HTTP/1.1 heade
     #[test]
     fn batch442_balancer_pick_index_is_deterministic_for_load_and_ping() {
         assert_eq!(
-            balancer_pick_index("leastLoad", &[(3, 9), (1, 8), (2, 7)]),
+            balancer_pick_index("leastLoad", &[(3, 9), (1, 8), (2, 7)], 0),
             1
         );
         assert_eq!(
-            balancer_pick_index("leastPing", &[(3, 9), (1, u32::MAX), (2, 7)]),
+            balancer_pick_index("leastPing", &[(3, 9), (1, u32::MAX), (2, 7)], 0),
             2
         );
-        assert_eq!(balancer_pick_index("leastLoad", &[]), 0);
+        assert_eq!(balancer_pick_index("leastLoad", &[], 0), 0);
+    }
+
+    /// `roundRobin` 按调用序号循环选中 selector 里出场的出站。
+    #[test]
+    fn balancer_round_robin_cycles_in_order() {
+        let cands = [(0, 0), (0, 0), (0, 0)];
+        let picked: Vec<usize> = (0..7)
+            .map(|seq| balancer_pick_index("roundRobin", &cands, seq))
+            .collect();
+        assert_eq!(picked, vec![0, 1, 2, 0, 1, 2, 0]);
+        // 官方策略名按大小写不敏感比较，`roundrobin` 也要走轮转。
+        assert_eq!(balancer_pick_index("roundrobin", &cands, 4), 1);
+        assert_eq!(balancer_pick_index("roundRobin", &[], 3), 0);
     }
 
     #[test]
