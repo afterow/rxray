@@ -1,5 +1,9 @@
 //! 传输与伪装：TLS/QUIC/H2/H3/WS/gRPC/KCP、XHTTP、finalmask 与 MASQUE。
 
+// 本组按官方实现保留完整表面（常量、构造器、setter、未接线分支），
+// 运行期不一定全部从启动路径可达，故在此组级放行 `dead_code`。
+#![allow(dead_code)]
+
 pub(crate) mod cert;
 pub(crate) mod finalmask_udp;
 pub(crate) mod fragment_stream;
