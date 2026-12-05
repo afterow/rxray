@@ -12793,10 +12793,27 @@ impl Ctx {
                 Target::Misc(MiscOutbound::Hysteria(ob), tag) if udp => {
                     handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
                 }
+                // 批次 b474：socks 出站自身承载 UDP 目标——官方 proxy/socks/client.go:93-95
+                // 对 UDP 目标自动切 UDP ASSOCIATE，数据面走独立 UDP socket（:146-163）。
+                // 走专用原生会话泵（入站 relay + 出站 ASSOCIATE + 双向泵 + 控制连接生命周期）。
+                Target::Misc(MiscOutbound::Socks { addr, user, pass }, tag) if udp => {
+                    handle_socks_udp_outbound(
+                        &ctx,
+                        &mut client,
+                        &inbound_tag,
+                        conn_sid,
+                        &tag,
+                        &addr,
+                        user.as_deref(),
+                        pass.as_deref(),
+                    )
+                    .await
+                }
                 Target::Misc(m, tag) => {
                     if udp {
-                        // 官方 socks/http 出站不支持 UDP，会在出站层报错；
-                        // 客户端侧已经回过成功响应，这里只能把连接关掉。
+                        // 仅 http 出站不支持 UDP（官方 proxy/http 无 UDP 数据面）；
+                        // socks UDP 已由上方专用臂处理。客户端侧已经回过成功响应，
+                        // 这里只能把连接关掉。
                         eprintln!("rxray: udp via {tag}: UDP is not supported");
                         return;
                     }
@@ -13298,30 +13315,160 @@ async fn socks_out_read_reply_addr(
     Ok(std::net::SocketAddr::new(ip, u16::from_be_bytes(port)))
 }
 
-/// SOCKS5 出站 UDP ASSOCIATE：拿到代理侧的 UDP 中继地址（`0.0.0.0:0` 请求）。
+/// SOCKS5 出站 UDP ASSOCIATE（b224 freedom `dialerProxy` hop 路径）：
+/// 端点入参版本见 [`socks_udp_associate_endpoint`]，这里仅做 `DialerHop` 适配，
+/// 保持 `relay_udp_via_socks_hop` 已测路径不变。
 async fn socks_udp_associate(
     hop: &crate::sockopt::DialerHop,
 ) -> io::Result<(TcpStream, std::net::SocketAddr)> {
-    let mut tcp = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        TcpStream::connect(&hop.addr),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("dialerProxy: {} timed out", hop.addr)))??;
-    tcp.set_nodelay(true).ok();
-    socks_out_negotiate(&mut tcp, hop.user.as_deref(), hop.pass.as_deref()).await?;
-    tcp.write_all(&[5u8, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-    tcp.flush().await?;
-    let mut bnd = socks_out_read_reply_addr(&mut tcp, "udp associate").await?;
+    socks_udp_associate_endpoint(&hop.addr, hop.user.as_deref(), hop.pass.as_deref()).await
+}
+
+/// 读 UDP ASSOCIATE 应答：`VER REP RSV ATYP ADDR PORT`，返回 `(REP, BND)`。
+/// REP 非 0 时仍把 BND 读出（调用方按 REP 报错）；域名 BND（ATYP=3）退化为
+/// `0.0.0.0:port`，由 [`socks_udp_resolve_bnd`] 用控制 TCP peer 兜底。
+async fn socks_udp_read_assoc_reply(
+    tcp: &mut TcpStream,
+) -> io::Result<(u8, std::net::SocketAddr)> {
+    use std::net::IpAddr;
+    let mut hdr = [0u8; 4]; // VER REP RSV ATYP
+    tcp.read_exact(&mut hdr).await?;
+    let rep = hdr[1];
+    let atyp = hdr[3];
+    let ip: IpAddr = match atyp {
+        1 => {
+            let mut a = [0u8; 4];
+            tcp.read_exact(&mut a).await?;
+            IpAddr::from(a)
+        }
+        4 => {
+            let mut a = [0u8; 16];
+            tcp.read_exact(&mut a).await?;
+            IpAddr::from(a)
+        }
+        3 => {
+            let mut l = [0u8; 1];
+            tcp.read_exact(&mut l).await?;
+            let mut d = vec![0u8; l[0] as usize];
+            tcp.read_exact(&mut d).await?;
+            let mut port = [0u8; 2];
+            tcp.read_exact(&mut port).await?;
+            // 域名形式 BND：官方客户端按控制 TCP 服务端地址兜底（client.go:110-114），
+            // 这里先返回 unspecified，交给 resolve 兜底。
+            return Ok((
+                rep,
+                std::net::SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    u16::from_be_bytes(port),
+                ),
+            ));
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "socks out: udp associate bad atyp",
+            ));
+        }
+    };
+    let mut port = [0u8; 2];
+    tcp.read_exact(&mut port).await?;
+    Ok((rep, std::net::SocketAddr::new(ip, u16::from_be_bytes(port))))
+}
+
+/// BND 兜底（官方 `proxy/socks/client.go:110-114`）：BND IP 为 `0.0.0.0`/`::` 时
+/// 替换为控制 TCP 对端（socks 服务端）地址；BND.PORT=0 视为 UDP 中继不可用。
+fn socks_udp_resolve_bnd(
+    mut bnd: std::net::SocketAddr,
+    peer: Option<std::net::SocketAddr>,
+) -> Result<std::net::SocketAddr, io::Error> {
     if bnd.ip().is_unspecified() {
-        // 代理回 `0.0.0.0:0` 时按官方 `pickServerAddr` 的口径用代理地址兜底。
-        if let Ok(peer) = tcp.peer_addr() {
-            bnd.set_ip(peer.ip());
+        if let Some(p) = peer {
+            bnd.set_ip(p.ip());
         }
     }
     if bnd.port() == 0 {
-        return Err(io::Error::new(io::ErrorKind::Other, "socks out: udp associate gave port 0"));
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "failed to create UDP connection: associate gave port 0",
+        ));
     }
+    Ok(bnd)
+}
+
+/// 官方出站错误链渲染（`app/proxyman/outbound/handler.go:249` 最外层 +
+/// `proxy/socks/client.go:108` 握手包装 + `protocol.go:514/484` 内层）。
+fn socks_udp_outbound_chain(middle: &str, inner: &str) -> String {
+    format!(
+        "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/socks: {middle} > proxy/socks: {inner}"
+    )
+}
+
+/// SOCKS5 出站 UDP ASSOCIATE 端点握手（b474 原生 socks 出站数据面 + b224 hop 共用）。
+///
+/// 报文逐字节对齐官方 `proxy/socks/protocol.go`：
+/// - 方法提议：无认证 `05 01 00`；账密 `05 01 02`（`client.go:442-445`）；
+/// - ASSOCIATE 请求固定 `05 03 00 01 00 00 00 00 00 00`（`protocol.go:494-496`，
+///   控制请求地址恒为 `0.0.0.0:0`，与真实 UDP 目标无关）；
+/// - REP≠0 → `server rejects request: <code>`（`protocol.go:512-515`）；
+/// - 账密子协商失败 → `server rejects account: <code>`（`protocol.go:483-485`）。
+async fn socks_udp_associate_endpoint(
+    server: &str,
+    user: Option<&str>,
+    pass: Option<&str>,
+) -> io::Result<(TcpStream, std::net::SocketAddr)> {
+    let mut tcp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        TcpStream::connect(server),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(io::ErrorKind::TimedOut, format!("dialerProxy: {server} timed out"))
+    })??;
+    tcp.set_nodelay(true).ok();
+    // 方法提议：账密时只提议 0x02，无认证只提议 0x00（官方 client.go:442-445 单方法）。
+    let methods: &[u8] = if user.is_some() { &[0x02] } else { &[0x00] };
+    let mut greet = vec![5u8, methods.len() as u8];
+    greet.extend_from_slice(methods);
+    tcp.write_all(&greet).await?;
+    let mut resp = [0u8; 2];
+    tcp.read_exact(&mut resp).await?;
+    if resp[0] != 5 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "socks out: bad version"));
+    }
+    if resp[1] == 0x02 {
+        let u = user.unwrap_or("");
+        let p = pass.unwrap_or("");
+        let mut auth = vec![1u8, u.len() as u8];
+        auth.extend_from_slice(u.as_bytes());
+        auth.push(p.len() as u8);
+        auth.extend_from_slice(p.as_bytes());
+        tcp.write_all(&auth).await?;
+        tcp.flush().await?;
+        let mut ar = [0u8; 2];
+        tcp.read_exact(&mut ar).await?;
+        if ar[1] != 0 {
+            // 官方 protocol.go:484：`server rejects account: <code>`。
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("server rejects account: {}", ar[1]),
+            ));
+        }
+    } else if resp[1] != 0x00 {
+        return Err(io::Error::new(io::ErrorKind::Other, "socks out: no acceptable method"));
+    }
+    // UDP ASSOCIATE：控制请求地址固定 0.0.0.0:0（protocol.go:494-496）。
+    tcp.write_all(&[5u8, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    tcp.flush().await?;
+    let (rep, bnd) = socks_udp_read_assoc_reply(&mut tcp).await?;
+    if rep != 0 {
+        // 官方 protocol.go:514：`server rejects request: <resp>`（resp 为原始 REP 数值）。
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("server rejects request: {rep}"),
+        ));
+    }
+    let peer = tcp.peer_addr().ok();
+    let bnd = socks_udp_resolve_bnd(bnd, peer)?;
     Ok((tcp, bnd))
 }
 
@@ -13369,6 +13516,206 @@ async fn relay_udp_via_socks_hop(
                     framed.extend_from_slice(&payload);
                     let _ = out.send_to(&framed, peer_addr).await;
                 }
+            }
+        }
+    }
+}
+
+/// 批次 b474：socks **出站**自身承载 UDP 目标的原生 UDP ASSOCIATE 数据面。
+///
+/// 拓扑：客户端 → 本进程 socks 入站（`udp:true`）→ 路由 `network=udp` → 本函数
+/// （`Target::Misc(MiscOutbound::Socks)`）→ 上游 socks5 服务端 UDP ASSOCIATE → 目标。
+/// 官方依据：`proxy/socks/client.go:93-95`（UDP 目标自动切 `cmd=3`）、`:110-114`
+/// （BND AnyIP 兜底控制 TCP peer）、`:146-163`（独立 UDP socket 双向泵）、
+/// `protocol.go:512-515`（REP≠0 → `server rejects request`）、`:483-485`（账密拒绝）。
+/// 一个 `(host,port)` 目标对应一条 ASSOCIATE（官方一个 outbound `Process` 对应一个
+/// `ob.Target`，不跨目标复用）。入站控制 TCP 是会话生命线：其关闭即结束整个关联
+/// （官方 `proxy/socks/server.go:185-190`），另加 300s 空闲回收（对齐官方 level0
+/// `ConnectionIdle=300s`，`features/policy/policy.go:131`）。
+async fn handle_socks_udp_outbound(
+    ctx: &Ctx,
+    client: &mut TcpStream,
+    inbound_tag: &str,
+    sid: u32,
+    outbound_tag: &str,
+    server: &str,
+    user: Option<&str>,
+    pass: Option<&str>,
+) -> io::Result<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    // 入站 UDP relay：探针把 SOCKS5 UDP 数据报发到这里，本函数回 BND 后开始收包。
+    let relay = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let local = relay.local_addr()?;
+    socks::reply_udp_bind(client, local).await?;
+    let client_peer = Arc::new(Mutex::new(None::<std::net::SocketAddr>));
+    // 目标 -> 该目标的出站 ASSOCIATE 上行队列（每目标一条关联）。
+    let mut sessions: HashMap<(String, u16), tokio::sync::mpsc::Sender<Vec<u8>>> =
+        HashMap::new();
+    let mut buf = vec![0u8; 65536];
+    let mut tcpbuf = [0u8; 256];
+    // 官方 level0 ConnectionIdle 默认 300s；每收到一个入站包就把空闲截止时间后移。
+    // 用每轮 select 重建的 sleep_until，避免持久 Sleep 的 pin/reset 复杂度。
+    let mut idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                crate::session::log_info(sid, "app/proxyman/inbound: connection ends > socks udp associate idle timeout");
+                return Ok(());
+            }
+            // 入站 ASSOCIATE 控制 TCP 关闭：整个关联结束（官方 server.go:188-190）。
+            r = client.read(&mut tcpbuf) => {
+                let _ = r;
+                return Ok(());
+            }
+            r = relay.recv_from(&mut buf) => {
+                let (n, peer) = r?;
+                if ctx.udp_filters.get(inbound_tag).is_some_and(|f| f.rejects(peer.ip())) {
+                    continue;
+                }
+                let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
+                let key = (host.clone(), port);
+                // 入站侧日志，与 handle_udp / handle_udp_direct 同口径，共用 conn_sid。
+                if client_peer.lock().unwrap().is_none() {
+                    *client_peer.lock().unwrap() = Some(peer);
+                    crate::session::log_info(
+                        sid,
+                        &format!("proxy/socks: client UDP connection from udp:{peer}"),
+                    );
+                }
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!("[{sid}] proxy/socks: send packet to udp:{host}:{port} with {} bytes", payload.len()),
+                );
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{host}:{port}"),
+                );
+                if !sessions.contains_key(&key) {
+                    crate::session::log_info(
+                        sid,
+                        &format!("transport/internet/udp: establishing new connection for udp:{host}:{port}"),
+                    );
+                    let rule_tag = ctx.route_hit_rule(
+                        &host,
+                        port,
+                        "udp",
+                        inbound_tag,
+                        &crate::route::RouteMeta::default(),
+                    );
+                    let hit = rule_tag.is_some();
+                    crate::logsink::write_access_detour(
+                        &log_timestamp(),
+                        &format!("udp:{peer}"),
+                        &format!("udp:{host}:{port}"),
+                        Some(&udp_access_detour(inbound_tag, outbound_tag, hit)),
+                        None,
+                    );
+                    crate::session::log_info(
+                        sid,
+                        &udp_dispatcher_line(
+                            &format!("udp:{host}:{port}"),
+                            outbound_tag,
+                            rule_tag.as_deref(),
+                        ),
+                    );
+                    // 首包懒触发出站 socks UDP ASSOCIATE（官方 client.go:93-95）。
+                    match socks_udp_associate_endpoint(server, user, pass).await {
+                        Ok((assoc_tcp, bnd)) => {
+                            let Ok(up_udp) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+                                crate::session::log_info(
+                                    sid,
+                                    &socks_udp_outbound_chain(
+                                        "failed to create UDP connection",
+                                        "failed to create UDP connection: bind failed",
+                                    ),
+                                );
+                                return Ok(());
+                            };
+                            if up_udp.connect(bnd).await.is_err() {
+                                crate::session::log_info(
+                                    sid,
+                                    &socks_udp_outbound_chain(
+                                        "failed to create UDP connection",
+                                        &format!("failed to create UDP connection: connect {bnd}"),
+                                    ),
+                                );
+                                return Ok(());
+                            }
+                            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+                            let relay2 = Arc::clone(&relay);
+                            let peer_slot = Arc::clone(&client_peer);
+                            let h = host.clone();
+                            tokio::spawn(async move {
+                                socks_udp_assoc_pump(assoc_tcp, up_udp, rx, relay2, peer_slot, h, port, sid).await;
+                            });
+                            sessions.insert(key.clone(), tx);
+                        }
+                        Err(e) => {
+                            // 官方错误链：failed to process outbound traffic >
+                            // failed to establish connection to server > server rejects ...。
+                            let detail = e.to_string();
+                            crate::session::log_info(
+                                sid,
+                                &socks_udp_outbound_chain("failed to establish connection to server", &detail),
+                            );
+                            // 出站 ASSOCIATE 失败：UDP 数据面中断，关闭本入站会话（失败不挂起）。
+                            return Ok(());
+                        }
+                    }
+                }
+                if let Some(tx) = sessions.get(&key) {
+                    if tx.send(payload.clone()).await.is_err() {
+                        sessions.remove(&key);
+                    }
+                }
+                // 收到入站包即刷新空闲截止时间。
+                idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+            }
+        }
+    }
+}
+
+/// 单条 socks UDP ASSOCIATE 的双向泵：上行把载荷按 SOCKS5 UDP 头封好发往 BND，
+/// 下行剥头后把载荷封回入站 relay 发给探针；控制 TCP 关闭即结束（官方 client.go:146-163）。
+#[allow(clippy::too_many_arguments)]
+async fn socks_udp_assoc_pump(
+    mut assoc_tcp: TcpStream,
+    up_udp: tokio::net::UdpSocket,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    relay: std::sync::Arc<tokio::net::UdpSocket>,
+    client_peer: std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>,
+    host: String,
+    port: u16,
+    sid: u32,
+) {
+    let mut buf = vec![0u8; 65536];
+    loop {
+        tokio::select! {
+            // 上游关闭 ASSOCIATE 控制 TCP：会话结束。
+            _ = async {
+                let mut b = [0u8; 1];
+                let _ = assoc_tcp.read(&mut b).await;
+            } => return,
+            maybe = rx.recv() => {
+                let Some(payload) = maybe else { return };
+                let mut pkt = socks::udp_header(&host, port);
+                pkt.extend_from_slice(&payload);
+                if up_udp.send(&pkt).await.is_err() {
+                    return;
+                }
+            }
+            r = up_udp.recv(&mut buf) => {
+                let Ok(n) = r else { return };
+                let Some((rh, rp, payload)) = socks::parse_udp(&buf[..n]) else { continue };
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", payload.len()),
+                );
+                let Some(peer) = *client_peer.lock().unwrap() else { continue };
+                let mut out = socks::udp_header(&rh, rp);
+                out.extend_from_slice(&payload);
+                let _ = relay.send_to(&out, peer).await;
             }
         }
     }
@@ -15004,6 +15351,177 @@ mod dialer_proxy_tests {
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
         let e = socks_out_read_reply_addr(&mut c, "udp associate").await.unwrap_err();
         assert!(e.to_string().contains("udp associate failed"), "{e}");
+    }
+
+    /// b474：BND 兜底（官方 client.go:110-114）：unspecified IP 用控制 TCP peer 替换；
+    /// BND.PORT=0 视为 UDP 中继不可用（client.go:149）。
+    #[test]
+    fn socks_udp_resolve_bnd_fallback_and_port_zero() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        // 0.0.0.0:1234 + 控制 TCP peer 1.2.3.4:5678 → 兜底成 1.2.3.4:1234。
+        let bnd = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1234);
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 5678);
+        let got = socks_udp_resolve_bnd(bnd, Some(peer)).unwrap();
+        assert_eq!(got, "1.2.3.4:1234".parse::<SocketAddr>().unwrap());
+        // [::]:1234 + [::1]:5678 → ::1:1234。
+        let bnd6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 1234);
+        let peer6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5678);
+        let got6 = socks_udp_resolve_bnd(bnd6, Some(peer6)).unwrap();
+        assert_eq!(got6, "[::1]:1234".parse::<SocketAddr>().unwrap());
+        // 非 unspecified BND IP 不被 peer 覆盖。
+        let fixed = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 1234);
+        let got_fixed = socks_udp_resolve_bnd(fixed, Some(peer)).unwrap();
+        assert_eq!(got_fixed, "9.9.9.9:1234".parse::<SocketAddr>().unwrap());
+        // BND.PORT=0 直接报错（即使 IP 可兜底）。
+        let zero = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let e = socks_udp_resolve_bnd(zero, Some(peer)).unwrap_err();
+        assert!(e.to_string().contains("associate gave port 0"), "{e}");
+        // 无 peer 且 BND 为 unspecified：保留 unspecified IP，但端口非 0 仍 Ok（由上层拨号失败暴露）。
+        let no_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1234);
+        let got_np = socks_udp_resolve_bnd(no_peer, None).unwrap();
+        assert!(got_np.ip().is_unspecified());
+        assert_eq!(got_np.port(), 1234);
+    }
+
+    /// b474：出站错误链必须逐字渲染官方双层前缀 + 中间握手包装 + 内层拒绝原因。
+    #[test]
+    fn socks_udp_outbound_chain_renders_official_fragments() {
+        let chain = socks_udp_outbound_chain(
+            "failed to establish connection to server",
+            "server rejects request: 7",
+        );
+        assert_eq!(
+            chain,
+            "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > \
+             proxy/socks: failed to establish connection to server > proxy/socks: server rejects request: 7"
+        );
+        let auth = socks_udp_outbound_chain(
+            "failed to establish connection to server",
+            "server rejects account: 1",
+        );
+        assert!(auth.ends_with("proxy/socks: server rejects account: 1"), "{auth}");
+    }
+
+    /// b474：ASSOCIATE 回复读取覆盖 ATYP=1/4/3，且 REP 非 0 不在读取层报错（交给 endpoint 映射）。
+    #[tokio::test]
+    async fn socks_udp_read_assoc_reply_parses_all_atypes_and_rep() {
+        use tokio::io::AsyncWriteExt as _;
+
+        async fn serve(reply: Vec<u8>) -> (u8, std::net::SocketAddr) {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                s.write_all(&reply).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            });
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socks_udp_read_assoc_reply(&mut c).await.unwrap()
+        }
+
+        // ATYP=1 IPv4 1.2.3.4:8080。
+        let (rep, a) = serve(vec![5, 0, 0, 1, 1, 2, 3, 4, 0x1F, 0x90]).await;
+        assert_eq!(rep, 0);
+        assert_eq!(a, "1.2.3.4:8080".parse::<std::net::SocketAddr>().unwrap());
+        // ATYP=4 IPv6 ::1:53。
+        let mut v6 = vec![5u8, 0, 0, 4];
+        v6.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        v6.extend_from_slice(&[0, 53]);
+        let (rep6, a6) = serve(v6).await;
+        assert_eq!(rep6, 0);
+        assert!(a6.ip().is_loopback());
+        assert_eq!(a6.port(), 53);
+        // ATYP=3 域名 → unspecified IP + 端口，交 resolve 兜底。
+        let mut dm = vec![5u8, 0, 0, 3, 11];
+        dm.extend_from_slice(b"proxy.local");
+        dm.extend_from_slice(&[0x23, 0x28]);
+        let (repd, ad) = serve(dm).await;
+        assert_eq!(repd, 0);
+        assert!(ad.ip().is_unspecified());
+        assert_eq!(ad.port(), 9000);
+        // REP=7 原样返回，不在这里报错。
+        let (rep7, _) = serve(vec![5, 7, 0, 1, 1, 2, 3, 4, 0x1F, 0x90]).await;
+        assert_eq!(rep7, 7);
+    }
+
+    /// b474：无认证 ASSOCIATE 握手逐字节（方法提议 05 01 00、请求 05 03 00 01 全零），
+    /// 成功返回 BND。
+    #[tokio::test]
+    async fn socks_udp_associate_endpoint_noauth_byte_exact() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [5, 1, 0]);
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+            // BND=127.0.0.1:8080。
+            s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x1F, 0x90]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let server = format!("127.0.0.1:{}", addr.port());
+        let (_tcp, bnd) = socks_udp_associate_endpoint(&server, None, None).await.unwrap();
+        assert_eq!(bnd, "127.0.0.1:8080".parse::<std::net::SocketAddr>().unwrap());
+    }
+
+    /// b474：账密子协商被拒 → `server rejects account: 1`（protocol.go:483-485）。
+    #[tokio::test]
+    async fn socks_udp_associate_endpoint_auth_reject() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [5, 1, 2]);
+            s.write_all(&[5, 2]).await.unwrap();
+            // RFC1929 子协商：VER ULEN USER PLEN PASS。
+            let mut hdr = [0u8; 2];
+            s.read_exact(&mut hdr).await.unwrap(); // VER, ULEN
+            let mut user = vec![0u8; hdr[1] as usize];
+            s.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            s.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; plen[0] as usize];
+            s.read_exact(&mut pass).await.unwrap();
+            assert_eq!(user, b"u1");
+            assert_eq!(pass, b"p1");
+            s.write_all(&[1, 1]).await.unwrap(); // 状态 1 = 拒绝
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let server = format!("127.0.0.1:{}", addr.port());
+        let e = socks_udp_associate_endpoint(&server, Some("u1"), Some("p1"))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("server rejects account: 1"), "{e}");
+    }
+
+    /// b474：ASSOCIATE REP=7 → `server rejects request: 7`（protocol.go:512-515）。
+    #[tokio::test]
+    async fn socks_udp_associate_endpoint_rep_reject() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).await.unwrap();
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+            s.write_all(&[5, 7, 0, 1, 1, 2, 3, 4, 0x1F, 0x90]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let server = format!("127.0.0.1:{}", addr.port());
+        let e = socks_udp_associate_endpoint(&server, None, None).await.unwrap_err();
+        assert!(e.to_string().contains("server rejects request: 7"), "{e}");
     }
 }
 
