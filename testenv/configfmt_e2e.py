@@ -232,6 +232,123 @@ def main():
         check("[cf-strict-multi]",
               rc == 23 and "failed to parse remote JSON config >" in out, f"rc={rc} {out}")
 
+        # ===== 批次 471：YAML/TOML 语法错末句与位置（矩阵 A1–A10，纯配置期）=====
+        def write_b471(name, text):
+            p = os.path.join(tmp, name)
+            with open(p, "w") as f:
+                f.write(text)
+            return p
+
+        # 样本与 artifacts/logs/b471-oracle-cases 逐字一致（y3 的 tab 必须是真实制表符）。
+        y1 = write_b471("b471-y1.yaml",
+                        "log:\n  loglevel: warning\noutbounds:\n"
+                        "  - protocol: freedom\n    tag: direct\n"
+                        "  - protocol: blackhole\n   tag: badindent\n")
+        y2 = write_b471("b471-y2.yaml",
+                        'log:\n  loglevel: "warning\n'
+                        "outbounds:\n  - protocol: freedom\n    tag: direct\n")
+        y3 = write_b471("b471-y3.yaml",
+                        "log:\n  loglevel: warning\noutbounds:\n"
+                        "\t- protocol: freedom\n    tag: direct\n")
+        y4 = write_b471("b471-y4.yaml",
+                        "outbounds:\n  - protocol: freedom\n    tag: direct\n"
+                        "    settings: {a: 1, b: 2\n")
+        t1 = write_b471("b471-t1.toml", '[log]\nloglevel "warning"\n')
+        t2 = write_b471("b471-t2.toml",
+                        '[log]\nloglevel = "warning"\nloglevel = "info"\n')
+        t3 = write_b471("b471-t3.toml", "[log]\nloglevel = 123\n")
+        t4 = write_b471("b471-t4.toml",
+                        '[outbounds]\nprotocol = "freedom"\nport = 12abc\n')
+        y_cases = [("y1", y1, "yaml: line 6: did not find expected '-' indicator"),
+                   ("y2", y2, "yaml: line 6: found unexpected end of stream"),
+                   ("y3", y3, "yaml: line 4: found character that cannot start any token"),
+                   ("y4", y4, "yaml: line 4: did not find expected ',' or '}'")]
+        t_cases = [("t1", t1, "(2, 10): was expecting token =, but got keys cannot contain new lines instead"),
+                   ("t2", t2, "(3, 1): The following key was defined twice: log.loglevel"),
+                   ("t4", t4, "(3, 10): parsing error: no value can start with a")]
+
+        def norm_out(p, out):
+            return out.replace(p, "<CFG>")
+
+        # A1–A4：YAML 四例末句逐字（行号随固定样本，可逐字）。
+        for cid, p, tail in y_cases:
+            rc, out, _ = rxray(["run", "-c", p, "-test"], cwd=tmp)
+            n = norm_out(p, out)
+            check(f"[cf-b471-{cid}-yaml-tail]",
+                  rc == 23 and f"failed to convert yaml to json > {tail}" in n,
+                  f"rc={rc} tail={tail!r} out={n[-400:]}")
+
+        # A5：YAML 错误链外层前缀固定（路径/Name 动态段归一化后锁结构）。
+        chain_ok = True
+        chain_detail = []
+        for cid, p, _ in y_cases:
+            rc, out, _ = rxray(["run", "-c", p, "-test"], cwd=tmp)
+            n = norm_out(p, out)
+            cond = (rc == 23
+                    and "failed to load config files: [<CFG>]" in n
+                    and "failed to decode config: &{Name:<CFG> Format:yaml}" in n
+                    and "failed to convert yaml to json >" in n)
+            chain_ok = chain_ok and cond
+            chain_detail.append(f"{cid}:{cond}")
+        check("[cf-b471-a5-yaml-chain-prefix]", chain_ok, " ".join(chain_detail))
+
+        # A6/A7/A8：TOML 解析期三类语法错末句逐字（pelletier 形态 (line, col)）。
+        for cid, p, tail in t_cases:
+            rc, out, _ = rxray(["run", "-c", p, "-test"], cwd=tmp)
+            n = norm_out(p, out)
+            check(f"[cf-b471-{cid}-toml-tail]",
+                  rc == 23 and f"failed to convert toml to map > {tail}" in n,
+                  f"rc={rc} tail={tail!r} out={n[-400:]}")
+
+        # A9：t3 类型错发生在转换后 JSON 阶段，锁前缀坐标与末段结构体路径（位置随转换格式可变）。
+        rc, out, _ = rxray(["run", "-c", t3, "-test"], cwd=tmp)
+        n = norm_out(t3, out)
+        check("[cf-b471-a9-t3-type-mismatch]",
+              rc == 23
+              and "failed to read config file at line 1 char 22 >" in n
+              and "json: cannot unmarshal number into Go struct field Config.log.loglevel of type string" in n,
+              f"rc={rc} out={n[-500:]}")
+
+        # A10：-dump 横切——y/t 八例 dump 均 rc23，无 Reading、无最外层 Failed to start，
+        # 错误链以 infra/conf/serial: failed to decode config: 起始。
+        dump_ok = True
+        dump_detail = []
+        for cid, p, _ in y_cases + t_cases:
+            rc, out, _ = rxray(["run", "-c", p, "-dump"], cwd=tmp)
+            n = norm_out(p, out).lstrip()
+            cond = (rc == 23
+                    and "Reading config:" not in out
+                    and "Failed to start: main: failed to load config files" not in out
+                    and n.startswith("infra/conf/serial: failed to decode config:"))
+            dump_ok = dump_ok and cond
+            dump_detail.append(f"{cid}:{cond}")
+        check("[cf-b471-a10-dump-no-outer]", dump_ok, " ".join(dump_detail))
+
+        # A11：-test 八例均有 Reading config 且 Format 与扩展名一致。
+        read_ok = True
+        read_detail = []
+        for cid, p, _ in y_cases:
+            rc, out, _ = rxray(["run", "-c", p, "-test"], cwd=tmp)
+            cond = rc == 23 and "Reading config: &{Name:" in out and "Format:yaml}" in out
+            read_ok = read_ok and cond
+            read_detail.append(f"{cid}:{cond}")
+        for cid, p, _ in t_cases + [("t3", t3, "")]:
+            rc, out, _ = rxray(["run", "-c", p, "-test"], cwd=tmp)
+            cond = rc == 23 and "Reading config: &{Name:" in out and "Format:toml}" in out
+            read_ok = read_ok and cond
+            read_detail.append(f"{cid}:{cond}")
+        check("[cf-b471-a11-test-reading-format]", read_ok, " ".join(read_detail))
+
+        # A12：YAML 官方诊断只有 `line N`、没有 `char M`（硬边界：不扩散到列号；
+        # 注意 "character" 单词含 char 子串，必须用 `char <数字>` 位置形态判断）。
+        no_char = True
+        for cid, p, _ in y_cases:
+            rc, out, _ = rxray(["run", "-c", p, "-test"], cwd=tmp)
+            tail = out.split("failed to convert yaml to json >", 1)[-1]
+            if "yaml: line " not in tail or re.search(r"char\s+\d+", tail):
+                no_char = False
+        check("[cf-b471-a12-yaml-line-only-no-char]", no_char, "YAML 末句应只含 line、不含 char 位置")
+
         print(f"\n{ok}/{ok + fail} configfmt cases passed")
         return 0 if fail == 0 else 1
     finally:

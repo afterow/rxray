@@ -498,7 +498,26 @@ where
     Ok(match v {
         Some(serde_json::Value::Array(items)) => items
             .into_iter()
-            .filter_map(|x| serde_json::from_value::<CustomSockopt>(x).ok())
+            .filter_map(|x| {
+                // 批次 471：官方 `CustomSockoptConfig` 字段匹配大小写不敏感（k1 全大写、k2 混合大小写）。
+                // 规范化层 `jsonspan::normalize_struct_keys` 已递归把元素键小写化；这里在解码期再兜底：
+                // 先把元素对象的键统一成 ASCII 小写再进 serde，避免绕过规范化时精确匹配 + `.ok()`
+                // 把大写键元素静默丢成空串（`type` 经 `rename` 匹配小写 `type`）。
+                let normalized = match x {
+                    serde_json::Value::Object(mut m) => {
+                        let keys: Vec<String> = m.keys().cloned().collect();
+                        for k in keys {
+                            if let Some(val) = m.remove(&k) {
+                                let lk = k.to_ascii_lowercase();
+                                m.entry(lk).or_insert(val);
+                            }
+                        }
+                        serde_json::Value::Object(m)
+                    }
+                    other => other,
+                };
+                serde_json::from_value::<CustomSockopt>(normalized).ok()
+            })
             .collect(),
         _ => Vec::new(),
     })

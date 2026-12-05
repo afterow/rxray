@@ -109,6 +109,8 @@ pub fn strip_json_comments(raw: &[u8]) -> Vec<u8> {
 struct YLine {
     indent: usize,
     text: String,
+    /// 1-based 源文件行号（批次 471：官方 go-yaml 诊断只回 `line N`，需要透传定位）。
+    line: usize,
 }
 
 /// 剥离行尾注释（引号内的 `#` 保留；`#` 必须位于行首或空白之后）。
@@ -162,7 +164,9 @@ fn strip_yaml_comment(line: &str) -> String {
 
 fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
     let mut out = Vec::new();
-    for raw in text.lines() {
+    // 批次 471：保留 1-based 源行号，供 `yaml: line N:` 诊断回显（官方 go-yaml 只有行号、无列号）。
+    for (src_line, raw) in text.lines().enumerate() {
+        let line_no = src_line + 1;
         let stripped = strip_yaml_comment(raw);
         let t = stripped.trim_end();
         if t.trim().is_empty() {
@@ -173,15 +177,30 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
             continue;
         }
         if t.starts_with('\t') {
-            return Err("yaml: found character that cannot start any token".to_string());
+            return Err(format!(
+                "yaml: line {line_no}: found character that cannot start any token"
+            ));
         }
         let indent = t.chars().count() - trimmed.chars().count();
         if trimmed.starts_with('\t') {
-            return Err("yaml: found character that cannot start any token".to_string());
+            return Err(format!(
+                "yaml: line {line_no}: found character that cannot start any token"
+            ));
         }
-        out.push(YLine { indent, text: trimmed.to_string() });
+        out.push(YLine { indent, text: trimmed.to_string(), line: line_no });
     }
     Ok(out)
+}
+
+/// 批次 471：给不带行号的 `yaml: <body>` 诊断补上当前源行号；已带 `line N` 的不重复添加。
+fn with_yaml_line(src_line: usize, err: String) -> String {
+    if err.contains("yaml: line ") {
+        return err;
+    }
+    match err.strip_prefix("yaml: ") {
+        Some(body) => format!("yaml: line {src_line}: {body}"),
+        None => err,
+    }
 }
 
 fn is_dash_item(text: &str) -> bool {
@@ -529,9 +548,23 @@ fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Val
                 }
                 continue;
             }
-            let mut sub: Vec<YLine> = vec![YLine { indent: item_indent, text: after.to_string() }];
+            let mut sub: Vec<YLine> = vec![YLine {
+                indent: item_indent,
+                text: after.to_string(),
+                line: line.line,
+            }];
             let mut j = *pos + 1;
             while j < lines.len() && lines[j].indent > ind {
+                // 批次 471（官方 y1-indent）：`- key: val` 之后，续行键必须对齐到
+                // `- ` 之后的列（item_indent）或更深；落在 `(ind, item_indent)` 区间
+                // （如 `- protocol: x` 下一行只缩进 3 列、而首键在第 4 列）是非法缩进，
+                // go-yaml 在 dash 行报 `did not find expected '-' indicator`。
+                if lines[j].indent < item_indent {
+                    return Err(format!(
+                        "yaml: line {}: did not find expected '-' indicator",
+                        line.line
+                    ));
+                }
                 sub.push(lines[j].clone());
                 j += 1;
             }
@@ -562,7 +595,7 @@ fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Val
         let Some((k, rest)) = split_key_colon(&line.text) else {
             return Err(format!("yaml: line {}: could not find expected ':'", *pos + 1));
         };
-        let key = yaml_key(k)?;
+        let key = yaml_key(k).map_err(|e| with_yaml_line(line.line, e))?;
         let rest = rest.to_string();
         *pos += 1;
         let value = if rest == "|" || rest == "|-" || rest == "|+" || rest == ">" || rest == ">-"
@@ -620,7 +653,7 @@ fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Val
                 Value::Null
             }
         } else {
-            parse_scalar_token(&rest)?
+            parse_scalar_token(&rest).map_err(|e| with_yaml_line(line.line, e))?
         };
         map.insert(key, value);
     }
@@ -634,7 +667,16 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     }
     let mut pos = 0usize;
     let indent = lines[0].indent;
-    let v = parse_node(&lines, &mut pos, indent)?;
+    let v = parse_node(&lines, &mut pos, indent).map_err(|e| {
+        // 批次 471（官方 y2-unclosed-quote）：未闭合引号在 go-yaml 里报到 EOF 行
+        // （末内容行 +1），而不是引号所在行；这里统一覆盖成 EOF 行号。
+        if e.contains("found unexpected end of stream") {
+            let eof_line = text.lines().count() + 1;
+            format!("yaml: line {eof_line}: found unexpected end of stream")
+        } else {
+            e
+        }
+    })?;
     if pos < lines.len() {
         return Err(format!("yaml: line {}: did not find expected node content", pos + 1));
     }
@@ -702,20 +744,78 @@ fn toml_value_to_json(v: &toml_edit::Value) -> Value {
 /// 把 `toml_edit` 的多行诊断压成官方 `go-toml` 的单行形态 `(line, col): <消息>`（批次 314）。
 ///
 /// 措辞仍不同（不同解析库），只把形态对齐，便于错误链单行阅读（见 KNOWN-DIFF）。
+/// 批次 471：对官方 oracle 已取证的三类语法错（缺 `=`、重复键、非法裸值）做**定点文案/坐标
+/// 映射**，对齐 pelletier/go-toml/v2 的末句；其余解析错仍走通用兜底（开放大类，见 KNOWN-DIFF）。
 fn toml_error_text(e: &toml_edit::TomlError, text: &str) -> String {
     let msg = e.message().to_string();
-    match e.span() {
-        Some(sp) => {
-            let upto = &text[..sp.start.min(text.len())];
-            let line = upto.matches('\n').count() + 1;
-            let col = match upto.rfind('\n') {
-                Some(i) => upto.len() - i - 1,
-                None => upto.len(),
-            };
-            format!("({line}, {col}): {msg}")
-        }
-        None => format!("toml: {msg}"),
+    let Some(sp) = e.span() else {
+        return format!("toml: {msg}");
+    };
+    let upto = &text[..sp.start.min(text.len())];
+    let line = upto.matches('\n').count() + 1;
+    let col0 = match upto.rfind('\n') {
+        Some(i) => upto.len() - i - 1,
+        None => upto.len(),
+    };
+    let line_text = text.lines().nth(line - 1).unwrap_or("");
+
+    // t1 缺等号：toml_edit「key with no value, expected `=`」→ 官方
+    // `(2, 10): was expecting token =, but got keys cannot contain new lines instead`。
+    // 官方列号是 1-based，且指向键后第一个 token（toml_edit span 起点即该 token，col0+1）。
+    if msg.contains("key with no value") {
+        return format!(
+            "({}, {}): was expecting token =, but got keys cannot contain new lines instead",
+            line,
+            col0 + 1
+        );
     }
+
+    // t2 重复键：toml_edit「duplicate key」→ 官方
+    // `(3, 1): The following key was defined twice: log.loglevel`（回显全限定键，列固定 1）。
+    if msg.contains("duplicate key") {
+        let key = line_text
+            .split_once('=')
+            .map(|(k, _)| k.trim().trim_matches('"').trim())
+            .unwrap_or("");
+        let mut table = String::new();
+        for prev in text.lines().take(line - 1) {
+            let t = prev.trim();
+            if let Some(inner) = t.strip_prefix('[').map(|s| s.trim_start_matches('[')) {
+                let inner = inner.trim_end_matches(']').trim();
+                if !inner.is_empty() {
+                    table = inner.to_string();
+                }
+            }
+        }
+        let qualified = if table.is_empty() {
+            key.to_string()
+        } else {
+            format!("{table}.{key}")
+        };
+        return format!("({line}, 1): The following key was defined twice: {qualified}");
+    }
+
+    // t4 非法裸值：toml_edit「string values must be quoted, expected literal string」→ 官方
+    // `(3, 10): parsing error: no value can start with a`（指向值里首个非法字母，列 1-based）。
+    if msg.contains("string values must be quoted") || msg.contains("expected literal string") {
+        if let Some(eq) = line_text.find('=') {
+            let value_part = &line_text[eq + 1..];
+            let vstart = value_part.len() - value_part.trim_start().len();
+            let token: String = value_part[vstart..]
+                .trim_start()
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '#')
+                .collect();
+            if let Some(rel) = token.find(|c: char| c.is_ascii_alphabetic()) {
+                let ch = token.chars().nth(rel).unwrap_or('a');
+                let col1 = eq + 1 + vstart + rel + 1;
+                return format!("({line}, {col1}): parsing error: no value can start with {ch}");
+            }
+        }
+    }
+
+    // 通用兜底：保留 toml_edit 原始消息与 0-based 列（形态已压成单行）。
+    format!("({line}, {col0}): {msg}")
 }
 
 pub fn toml_to_json(text: &str) -> Result<Value, String> {

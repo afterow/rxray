@@ -54,6 +54,9 @@ pub enum Kind {
     ObjValList(&'static [Field]),
     /// `map[string]string`：nil/缺失跳过，键按字母序、值原样（空串也输出）
     StrMap,
+    /// `[]*CustomSockoptConfig`（批次 471）：元素是结构体，六字段（system/network/level/
+    /// opt/value/type）键名大小写不敏感，dump 时规范成小写；值原样保留（含空串）。
+    CustomSockoptList,
 }
 
 fn find<'a>(obj: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
@@ -228,6 +231,29 @@ fn apply_list(v: &Value, schema: &'static [Field], keep_null: bool) -> Value {
     }
 }
 
+/// 批次 471：规范化单个 `customSockopt` 元素对象的键名。
+///
+/// 官方 `infra/conf/transport_sockopt.go` 的 `CustomSockoptConfig` 六字段（system/network/
+/// level/opt/value/type）是结构体字段，Go 匹配大小写不敏感，`-dump` 重序列化时统一成小写。
+/// 这里只做键名 ASCII 小写化，值原样保留（含空串）；非对象元素原样返回。
+fn norm_custom_sockopt(v: &Value) -> Value {
+    let Some(o) = v.as_object() else {
+        return v.clone();
+    };
+    const KNOWN: &[&str] = &["system", "network", "level", "opt", "value", "type"];
+    let mut m = Map::new();
+    for (k, val) in o {
+        let lk = k.to_ascii_lowercase();
+        if KNOWN.contains(&lk.as_str()) {
+            m.insert(lk, val.clone());
+        } else {
+            // 未知键不主动丢弃（本批只收字段名层大小写，不扩散到字段过滤）。
+            m.insert(k.clone(), val.clone());
+        }
+    }
+    Value::Object(m)
+}
+
 /// 按字段表输出：未知键丢弃、缺失的零值字段补上、类型规范化。
 pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
     let empty = Map::new();
@@ -341,6 +367,13 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
                         }
                     }
                     out.insert(f.name.to_string(), Value::Object(m));
+                }
+            }
+            (Kind::CustomSockoptList, Some(x)) => {
+                // 批次 471：customSockopt 元素字段名层规范化（官方 dump 重序列化为小写六字段）。
+                if let Value::Array(items) = x {
+                    let elems: Vec<Value> = items.iter().map(norm_custom_sockopt).collect();
+                    out.insert(f.name.to_string(), Value::Array(elems));
                 }
             }
             _ => {}
@@ -463,7 +496,7 @@ pub static SOCKOPT: &[Field] = &[
     Field { name: "v6only", kind: Kind::Bool },
     Field { name: "interface", kind: Kind::Str },
     Field { name: "tcpMptcp", kind: Kind::Bool },
-    Field { name: "customSockopt", kind: Kind::Raw },
+    Field { name: "customSockopt", kind: Kind::CustomSockoptList },
     Field { name: "addressPortStrategy", kind: Kind::Str },
     Field { name: "happyEyeballs", kind: Kind::Raw },
     Field { name: "trustedXForwardedFor", kind: Kind::StrList },
