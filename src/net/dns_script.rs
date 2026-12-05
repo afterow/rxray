@@ -268,7 +268,7 @@ impl DnsScript {
     }
 }
 
-fn lua_value_string(v: &Value) -> String {
+pub(crate) fn lua_value_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.to_string_lossy().to_string(),
         other => format!("{other:?}"),
@@ -277,7 +277,7 @@ fn lua_value_string(v: &Value) -> String {
 
 /// 建一个与官方 `newSandboxedState` 对齐的状态：只开 base/table/string/math/os，
 /// 去掉能读写文件、跳出沙箱的全局函数。
-fn build_state(name: &str) -> Result<Lua, String> {
+pub(crate) fn build_state(name: &str) -> Result<Lua, String> {
     let libs = mlua::StdLib::TABLE
         | mlua::StdLib::STRING
         | mlua::StdLib::MATH
@@ -301,56 +301,13 @@ fn build_state(name: &str) -> Result<Lua, String> {
     Ok(lua)
 }
 
-/// 注册 `xray.dns` 与 `xray.log`（官方 `geodata.RegisterLua` / `log.RegisterLua` /
-/// `DNS.registerLua`，本轮先做 dns 与 log）。
-fn register_modules(lua: &Lua, servers: Arc<dyn ServerQuery>) -> Result<(), mlua::Error> {
+/// `xray.log` 与 `xray.geodata`：dns / routing 两种脚本都用同一份实现
+/// （官方 `log.RegisterLua`、`geodata.RegisterLua` 各自独立注册）。
+pub(crate) fn register_common(lua: &Lua) -> Result<(), mlua::Error> {
     let preload: Table = lua
         .globals()
         .get::<Table>("package")?
         .get::<Table>("preload")?;
-
-    let ids = servers.servers();
-    preload.set(
-        "xray.dns",
-        lua.create_function(move |lua, ()| {
-            let list = lua.create_table()?;
-            for (idx, id) in ids.iter().enumerate() {
-                let srv = lua.create_table()?;
-                srv.set("ID", id.clone())?;
-                let servers = servers.clone();
-                srv.set(
-                    "Query",
-                    lua.create_function(
-                        move |lua,
-                              (_, domain, ipv4, ipv6, fake): (
-                            Value,
-                            String,
-                            Option<bool>,
-                            Option<bool>,
-                            Option<bool>,
-                        )| {
-                            let (ips, ttl, err) = servers.query(
-                                idx,
-                                &domain,
-                                ipv4.unwrap_or(true),
-                                ipv6.unwrap_or(true),
-                                fake.unwrap_or(false),
-                            );
-                            let err: Value = match err {
-                                Some(e) => Value::String(lua.create_string(e)?),
-                                None => Value::Nil,
-                            };
-                            Ok((LuaIps(ips), ttl, err))
-                        },
-                    )?,
-                )?;
-                list.set(idx + 1, srv)?;
-            }
-            let module = lua.create_table()?;
-            module.set("Servers", list)?;
-            Ok(module)
-        })?,
-    )?;
 
     preload.set(
         "xray.geodata",
@@ -405,19 +362,66 @@ fn register_modules(lua: &Lua, servers: Arc<dyn ServerQuery>) -> Result<(), mlua
     Ok(())
 }
 
-/// 官方 `luar` 的指令计数 + 6s 超时钩子：脚本跑飞时中止，避免拖住整个解析。
-fn install_timeout(lua: &Lua, started: Instant) {
-    let _ = lua.set_hook(
-        mlua::HookTriggers::new().every_nth_instruction(10_000),
-        move |_, _| {
-            if started.elapsed() > SCRIPT_TIMEOUT {
-                return Err(mlua::Error::runtime("DNS script execution timed out"));
+/// 注册 `xray.dns` 与 `xray.log`（官方 `geodata.RegisterLua` / `log.RegisterLua` /
+/// `DNS.registerLua`，本轮先做 dns 与 log）。
+fn register_modules(lua: &Lua, servers: Arc<dyn ServerQuery>) -> Result<(), mlua::Error> {
+    register_common(lua)?;
+    let preload: Table = lua
+        .globals()
+        .get::<Table>("package")?
+        .get::<Table>("preload")?;
+
+    let ids = servers.servers();
+    preload.set(
+        "xray.dns",
+        lua.create_function(move |lua, ()| {
+            let list = lua.create_table()?;
+            for (idx, id) in ids.iter().enumerate() {
+                let srv = lua.create_table()?;
+                srv.set("ID", id.clone())?;
+                let servers = servers.clone();
+                srv.set(
+                    "Query",
+                    lua.create_function(
+                        move |lua,
+                              (_, domain, ipv4, ipv6, fake): (
+                            Value,
+                            String,
+                            Option<bool>,
+                            Option<bool>,
+                            Option<bool>,
+                        )| {
+                            let (ips, ttl, err) = servers.query(
+                                idx,
+                                &domain,
+                                ipv4.unwrap_or(true),
+                                ipv6.unwrap_or(true),
+                                fake.unwrap_or(false),
+                            );
+                            let err: Value = match err {
+                                Some(e) => Value::String(lua.create_string(e)?),
+                                None => Value::Nil,
+                            };
+                            Ok((LuaIps(ips), ttl, err))
+                        },
+                    )?,
+                )?;
+                list.set(idx + 1, srv)?;
             }
-            Ok(mlua::VmState::Continue)
-        },
-    );
+            let module = lua.create_table()?;
+            module.set("Servers", list)?;
+            Ok(module)
+        })?,
+    )?;
+
+    Ok(())
 }
 
-fn clear_timeout(lua: &Lua) {
+/// 官方 `luar` 的指令计数 + 6s 超时钩子：脚本跑飞时中止，避免拖住整个解析。
+fn install_timeout(lua: &Lua, started: Instant) {
+    crate::route_script::install_timeout(lua, started, "DNS script execution timed out");
+}
+
+pub(crate) fn clear_timeout(lua: &Lua) {
     lua.remove_hook();
 }

@@ -93,6 +93,17 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     crate::logsink::set_default_out_tag(default_tag.clone());
     let first_outbound = Some(default_tag.clone());
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
+    // `routing.script`：官方 `Router.Start` 里建状态池、执行脚本顶层并校验
+    // `HandleRoute`，失败即启动失败（退出码 255，与前一批 dns.script 的处理一致）。
+    if let Some(r) = &router {
+        r.bind_script();
+        if let Err(e) = r.start_script() {
+            println!(
+                "Failed to start: app/router: failed to initialize routing script > app/router: {e}"
+            );
+            std::process::exit(255);
+        }
+    }
     let _inbound_tag = inbound
         .tag
         .clone()

@@ -222,12 +222,43 @@ pub struct Router {
     balancers: Vec<(String, Vec<String>, String)>,
     /// `roundRobin` 策略的轮转计数，按 balancer tag 分开记。
     rr_seq: std::collections::HashMap<String, std::sync::atomic::AtomicUsize>,
+    /// 全部出站 tag（`xray.router.PickOutbound` 过滤 balancer 候选用）。
+    outbound_tags: Vec<String>,
+    /// `routing.script`：配了就完全由脚本选路，`rules` 不再参与
+    /// （官方 `Router.PickRoute` 的 `if r.script != nil` 分支）。
+    script: Option<std::sync::Arc<crate::route_script::RouteScript>>,
 }
 
 impl Router {
     pub fn from_config(cfg: &Config) -> Option<Router> {
         let routing = cfg.routing.as_ref()?;
-        if routing.rules.is_empty() {
+        // 只配了 `routing.script` 也是合法路由：官方这时完全不看 rules。
+        let script = match routing.script.as_deref() {
+            Some(path) if !path.is_empty() => {
+                let (src, name) = match crate::app::dnsconf::lua_script_load(path) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::log_line(
+                            crate::LogLevel::Error,
+                            &format!("app/router: failed to prepare routing script > {e}"),
+                        );
+                        return None;
+                    }
+                };
+                match crate::route_script::RouteScript::new(src, name) {
+                    Ok(s) => Some(std::sync::Arc::new(s)),
+                    Err(e) => {
+                        crate::log_line(
+                            crate::LogLevel::Error,
+                            &format!("app/router: failed to prepare routing script > {e}"),
+                        );
+                        return None;
+                    }
+                }
+            }
+            _ => None,
+        };
+        if routing.rules.is_empty() && script.is_none() {
             return None;
         }
         let balancers = routing
@@ -306,7 +337,7 @@ impl Router {
                 })
             })
             .collect();
-        if rules.is_empty() {
+        if rules.is_empty() && script.is_none() {
             None
         } else {
             // Xray 未命中任何规则时落到 `outbound.Manager.GetDefaultHandler()`，
@@ -331,13 +362,40 @@ impl Router {
                 })
                 .map(|b| (b.tag.clone(), std::sync::atomic::AtomicUsize::new(0)))
                 .collect();
+            let outbound_tags = cfg
+                .outbounds
+                .iter()
+                .map(|o| o.tag.clone().unwrap_or_else(|| o.protocol.clone()))
+                .collect();
             Some(Router {
                 rules,
                 default,
                 balancers,
                 rr_seq,
+                outbound_tags,
+                script,
             })
         }
+    }
+
+    /// 把 Router 自己回填给脚本（`xray.router.PickOutbound` 需要）。
+    pub fn bind_script(self: &std::sync::Arc<Self>) {
+        if let Some(script) = &self.script {
+            script.bind_router(self);
+        }
+    }
+
+    /// 配了 `routing.script` 时执行脚本顶层并校验 `HandleRoute`（官方 `Router.Start`）。
+    pub fn start_script(&self) -> Result<(), String> {
+        match &self.script {
+            Some(script) => script.init(),
+            None => Ok(()),
+        }
+    }
+
+    /// 是否有路由脚本（`run` 用来决定启动失败的分支）。
+    pub fn has_script(&self) -> bool {
+        self.script.is_some()
     }
 
     /// 第一条命中的规则胜出，与 xray 的规则列表一致。
@@ -359,6 +417,77 @@ impl Router {
             .0
     }
 
+    /// `routing.script` 的选路：脚本返回 `(outboundTag, ruleTag)`，空 tag 视作
+    /// 「没有可用路由」，与官方 `ErrNoClue` 一样落到默认出站。
+    fn route_by_script(
+        &self,
+        script: &std::sync::Arc<crate::route_script::RouteScript>,
+        host: &str,
+        port: u16,
+        network: &str,
+        inbound_tag: &str,
+        meta: &RouteMeta,
+    ) -> (Action, bool, Option<String>) {
+        let host = host.trim_end_matches('.');
+        let target_ip = host.parse::<std::net::IpAddr>().ok();
+        let ctx = crate::route_script::RouteCtx {
+            inbound_tag: inbound_tag.to_string(),
+            source_port: 0,
+            target_port: port,
+            local_port: meta.local_port,
+            target_domain: if target_ip.is_some() {
+                String::new()
+            } else {
+                host.to_ascii_lowercase()
+            },
+            network: crate::route_script::RouteCtx::network_from_str(network),
+            protocol: meta.protocol.clone().unwrap_or_default(),
+            user: meta.user.clone().unwrap_or_default(),
+            vless_route: 0,
+            skip_dns_resolve: false,
+            source_ips: meta.source.into_iter().collect(),
+            target_ips: target_ip.into_iter().collect(),
+            local_ips: meta.local_ip.into_iter().collect(),
+            attributes: meta.attrs.clone().unwrap_or_default(),
+        };
+        match script.route(&ctx) {
+            Ok((Some(tag), rule_tag)) => (Action::Proxy(tag), true, rule_tag),
+            Ok((None, _)) => (Action::Proxy(self.default.clone()), false, None),
+            Err(e) => {
+                crate::log_line(
+                    crate::LogLevel::Warning,
+                    &format!("app/router: failed to pick route > {e}"),
+                );
+                (Action::Block, false, None)
+            }
+        }
+    }
+
+    /// `xray.router.PickOutbound(tag)`：按 balancer 名选一个出站。
+    ///
+    /// 脚本这条路径拿不到 `Ctx` 的在途数/时延，所以候选只按 selector 顺序过滤
+    /// 真实存在的出站；`roundRobin` 轮转，其余策略按轮转序号取模（近似 random）。
+    pub fn pick_balancer(&self, tag: &str) -> Result<String, String> {
+        let (selector, strategy) = self.balancer_candidates(tag);
+        if selector.is_empty() {
+            return Err(format!("balancer {tag} not found"));
+        }
+        let candidates: Vec<&String> = selector
+            .iter()
+            .filter(|t| self.outbound_tags.iter().any(|o| o == *t))
+            .collect();
+        if candidates.is_empty() {
+            return Err(format!("balancer {tag} has no available outbound"));
+        }
+        let seq = self
+            .balancer_round_robin_seq(tag)
+            .unwrap_or_else(|| (self.rules.len() + tag.len()) % candidates.len());
+        // 没有 observatory 数据可参考，random / leastLoad 也只能按轮转取，
+        // 保证同一次配置下不会把脚本的 `PickOutbound` 固定在同一个出站。
+        let _ = strategy;
+        Ok(candidates[seq % candidates.len()].clone())
+    }
+
     /// 同 [`Router::route_with`]，但额外告诉调用方「是否真的命中了一条规则」——
     /// 官方 `PickRoute` 命中规则才置 `isPickRoute`（access 用 `->`），没命中走默认出站（`>>`）。
     pub fn route_with_rule(
@@ -369,6 +498,9 @@ impl Router {
         inbound_tag: &str,
         meta: &RouteMeta,
     ) -> (Action, bool, Option<String>) {
+        if let Some(script) = &self.script {
+            return self.route_by_script(script, host, port, network, inbound_tag, meta);
+        }
         // Xray 对输入做一次小写化（`ApplyDomain(strings.ToLower(domain))`）；
         // 正则模式本身不动。
         let host_lower = host.to_ascii_lowercase();
@@ -999,6 +1131,8 @@ mod tests {
             default: "direct".into(),
             balancers: vec![],
             rr_seq: Default::default(),
+            outbound_tags: vec!["direct".into()],
+            script: None,
         };
         let started = std::time::Instant::now();
         for i in 0..N {
