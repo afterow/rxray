@@ -2781,6 +2781,19 @@ mod dns_server_kind_tests {
         assert_eq!(real.host.as_deref(), Some("localhost"));
         assert_eq!(real.addr.port(), 5353);
 
+        // DoQ：url 里的端口优先，缺省 853；域名主机给占位地址 + 主机名
+        let s = app::dnsconf::dns_server_from_address("quic+local://dns.adguard.com", None)
+            .expect("DoQ 应能解析")
+            .expect("DoQ 不是跳过项");
+        assert_eq!(s.kind, crate::net::dns::ServerKind::Doq);
+        assert_eq!(s.addr.port(), 853);
+        assert_eq!(s.host.as_deref(), Some("dns.adguard.com"));
+        let s = app::dnsconf::dns_server_from_address("quic+local://1.1.1.1:8853", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.addr.port(), 8853);
+        assert!(s.host.is_none());
+
         // DoH：https/https+local 保留 https scheme，h2c 系退化为明文 http（本仓走 h2 prior knowledge）
         for (addr, want) in [
             (

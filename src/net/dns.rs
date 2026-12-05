@@ -205,6 +205,8 @@ pub enum ServerKind {
     Tcp,
     /// `https://` / `https+local://` / `h2c://` / `h2c+local://`：DoH。
     Doh,
+    /// `quic+local://`：DNS over QUIC（RFC 9250，ALPN `doq`，默认端口 853）。
+    Doq,
 }
 
 #[derive(Clone, Debug)]
@@ -352,6 +354,15 @@ pub struct Resolver {
             >,
         >,
     >,
+    /// DoQ 连接：一条 QUIC 连接上开多条双向流，按 server 下标懒建并复用。
+    doq: std::sync::Arc<
+        std::sync::Mutex<
+            HashMap<
+                usize,
+                std::sync::Arc<tokio::sync::Mutex<Option<(quinn::Endpoint, quinn::Connection)>>>,
+            >,
+        >,
+    >,
     /// 顶层 `fakeDns` 的池（官方 `FakeDNSEngine`），`servers: ["fakedns"]` 用它作答。
     fake_pools: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::fakedns::FakeDnsPools>>>,
 }
@@ -403,6 +414,7 @@ impl Resolver {
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
             script: std::sync::Arc::new(std::sync::OnceLock::new()),
             doh: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            doq: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             fake_pools: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -914,6 +926,11 @@ impl Resolver {
                 .query_doh(idx, &url, server, host, qtype, server.client_ip)
                 .await;
         }
+        if server.kind == ServerKind::Doq {
+            return self
+                .query_doq(idx, server, host, qtype, server.client_ip)
+                .await;
+        }
         if server.kind == ServerKind::Tcp {
             return query_tcp(
                 server.addr,
@@ -1165,6 +1182,96 @@ impl Resolver {
     }
 }
 
+impl Resolver {
+    /// DoQ（RFC 9250）：一条 QUIC 连接上每条查询开一条双向流，报文同样是 2 字节长度前缀。
+    async fn query_doq(
+        &self,
+        idx: usize,
+        server: &DnsServer,
+        host: &str,
+        qtype: u16,
+        client_ip: Option<IpAddr>,
+    ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+        // 目标是域名时 `addr` 是占位，先按族解析（与 `tcp://` 同一套做法）。
+        let addrs: Vec<SocketAddr> = match server.host.as_deref() {
+            Some(name) => lookup_local(name, if qtype == 1 { 1 } else { 28 })
+                .await
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, server.addr.port()))
+                .collect(),
+            None => vec![server.addr],
+        };
+        let target = addrs.first().copied()?;
+        let server_name = server
+            .host
+            .clone()
+            .unwrap_or_else(|| target.ip().to_string());
+
+        let cell = {
+            let mut g = self.doq.lock().unwrap_or_else(|e| e.into_inner());
+            g.entry(idx)
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(None)))
+                .clone()
+        };
+        let mut guard = cell.lock().await;
+        // 官方 `getConnection`：连接已关就重开一次，失败再重试一次。
+        let alive = matches!(guard.as_ref(), Some((_, c)) if c.close_reason().is_none());
+        if !alive {
+            *guard = None;
+            let mut last: Option<std::io::Error> = None;
+            for _ in 0..2 {
+                match doq_connect(target, &server_name).await {
+                    Ok(v) => {
+                        *guard = Some(v);
+                        last = None;
+                        break;
+                    }
+                    Err(e) => last = Some(e),
+                }
+            }
+            if let Some(e) = last {
+                eprintln!("rxray: DNS DoQ connect {target}: {e}");
+                return None;
+            }
+        }
+        let conn = guard.as_ref().map(|(_, c)| c.clone())?;
+
+        let id = rand_u16();
+        let msg = build_query_bytes(id, host, qtype, client_ip);
+        let fut = async {
+            let (mut send, mut recv) = conn.open_bi().await.ok()?;
+            let mut framed = Vec::with_capacity(msg.len() + 2);
+            framed.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&msg);
+            send.write_all(&framed).await.ok()?;
+            send.finish().ok()?;
+            let out = recv.read_to_end(4096).await.ok()?;
+            if out.len() < 2 {
+                return None;
+            }
+            let len = u16::from_be_bytes([out[0], out[1]]) as usize;
+            let body = out.get(2..2 + len)?;
+            parse_reply(body, id)
+        };
+        let res = tokio::time::timeout(server.timeout, fut)
+            .await
+            .ok()
+            .flatten();
+        if let Some((ips, _ttl, rcode)) = res.as_ref() {
+            if *rcode == 0 && !ips.is_empty() {
+                crate::logsink::write_dns(
+                    &format!("QUIC:{target}"),
+                    "got answer:",
+                    &format!("{}.", host.trim_end_matches('.')),
+                    &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                    None,
+                );
+            }
+        }
+        res
+    }
+}
+
 /// 明文 HTTP/2 的 DoH（`h2c://`）：prior knowledge 直连，POST 一条查询。
 async fn query_h2c(
     authority: &str,
@@ -1284,6 +1391,64 @@ async fn query_tcp(
         }
     }
     res
+}
+
+/// DoQ 客户端的 TLS 配置：官方 `nameserver_quic.go` 用空 `tls.Config{}`（系统 CA、不跳过校验），
+/// ALPN 列表是 `http/1.1`、`h2`、`doq`，服务端挑 `doq`。
+///
+/// 根证书复刻 Go `crypto/x509` 的 Linux 规则：设了 `SSL_CERT_FILE` 就用该 PEM，
+/// 否则用 Mozilla 根证书集（等价于系统 CA 的公共部分）。
+fn doq_client_config() -> std::io::Result<quinn::ClientConfig> {
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    match std::env::var_os("SSL_CERT_FILE") {
+        Some(path) => {
+            let pem = std::fs::read(&path).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("doq ca {}: {e}", path.to_string_lossy()),
+                )
+            })?;
+            let mut reader = std::io::Cursor::new(pem);
+            for cert in rustls_pemfile::certs(&mut reader) {
+                let cert = cert.map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, format!("doq ca: {e}"))
+                })?;
+                roots.add(cert).ok();
+            }
+        }
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+    }
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| std::io::Error::other(format!("doq tls: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec(), b"doq".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(|e| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("doq tls: {e}"))
+    })?;
+    Ok(quinn::ClientConfig::new(std::sync::Arc::new(crypto)))
+}
+
+/// 建一条 DoQ 连接（官方 `openConnection`：`HandshakeIdleTimeout` 8s，ServerName 取 url 主机名）。
+async fn doq_connect(
+    addr: SocketAddr,
+    server_name: &str,
+) -> std::io::Result<(quinn::Endpoint, quinn::Connection)> {
+    let bind: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().expect("v6 bind")
+    } else {
+        "0.0.0.0:0".parse().expect("v4 bind")
+    };
+    let mut endpoint = quinn::Endpoint::client(bind)?;
+    endpoint.set_default_client_config(doq_client_config()?);
+    let conn = endpoint
+        .connect(addr, server_name)
+        .map_err(|e| std::io::Error::other(format!("doq connect: {e}")))?
+        .await
+        .map_err(|e| std::io::Error::other(format!("doq handshake: {e}")))?;
+    Ok((endpoint, conn))
 }
 
 fn skip_name(msg: &[u8], mut off: usize) -> Option<usize> {

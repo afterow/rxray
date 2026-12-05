@@ -438,7 +438,7 @@ pub(crate) fn dns_server_from_address(
         return Ok(Some(s));
     }
     // DoH：`https://`（官方经 dispatcher）与 `https+local://`（直连）在 rxray 里都直连；
-    // `h2c://` / `h2c+local://` 官方是明文 HTTP/2，这里退化成明文 HTTP/1.1（记在提交说明）。
+    // `h2c://` / `h2c+local://` 官方是明文 HTTP/2（prior knowledge），这里也是真 h2。
     if let Some((prefix, rest)) = ["https://", "https+local://", "h2c://", "h2c+local://"]
         .iter()
         .find_map(|p| base.strip_prefix(p).map(|rest| (*p, rest)))
@@ -454,6 +454,22 @@ pub(crate) fn dns_server_from_address(
         let mut s = dns::DnsServer::new(std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
         s.kind = dns::ServerKind::Doh;
         s.url = Some(format!("{scheme}://{rest}"));
+        s.endpoint = dns_endpoint_text(base, port);
+        return Ok(Some(s));
+    }
+    // `quic+local://`：DNS over QUIC（RFC 9250）。官方默认端口 853，且以 url 里的端口为准
+    // （`servers[].port` 不参与），`tls.Config{}` 走系统 CA、不跳过校验。
+    if let Some(rest) = base.strip_prefix("quic+local://") {
+        let Some((mut addr, host_name)) = parse_tcp_dns_target(rest, None) else {
+            return Ok(None);
+        };
+        // `parse_tcp_dns_target` 的缺省是 53，DoQ 的缺省是 853。
+        if addr.port() == 53 {
+            addr.set_port(853);
+        }
+        let mut s = dns::DnsServer::new(addr);
+        s.kind = dns::ServerKind::Doq;
+        s.host = host_name;
         s.endpoint = dns_endpoint_text(base, port);
         return Ok(Some(s));
     }
@@ -479,7 +495,6 @@ pub(crate) fn dns_server_from_address(
         || base.starts_with("https+local://")
         || base.starts_with("h2c://")
         || base.starts_with("h2c+local://")
-        || base.starts_with("quic+local://")
         || base.starts_with("tcp://")
         || base.starts_with("tcp+local://")
     {
