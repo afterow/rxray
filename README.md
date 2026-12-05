@@ -34,7 +34,7 @@ rxray 是一个自研的 Xray 兼容内核，同时提供客户端与服务端�
 | VMess | 入站 / 出站 | 标准 AEAD 头、流式分流 |
 | Trojan | 入站 / 出站 | `security: none / tls / reality` |
 | Shadowsocks | 入站 / 出站 | legacy AEAD 三族 + SS2022 |
-| SOCKS5 | 入站 | CONNECT + UDP ASSOCIATE |
+| SOCKS5 | 入站 / 出站 | 双向 CONNECT + UDP ASSOCIATE |
 | HTTP | 入站 | 明文 / TLS，含响应头改写 |
 | Hysteria | 入站 / 出站 | QUIC 承载，UDP 转发语义对齐官方 v2.14.0 |
 | MASQUE | 入站 / 出站 | HTTP/2、HTTP/3，含 Basic Auth |
@@ -244,7 +244,7 @@ cargo build                # debug 构建（e2e 依赖 target/debug）
 ## 路线图
 
 - [x] 传输矩阵、TLS 1.3 / REALITY、Vision、Mux、UDP、Hysteria、MASQUE
-- [ ] socks 出站原生 UDP ASSOCIATE
+- [x] socks 出站原生 UDP ASSOCIATE
 - [ ] 统计 API 与多用户策略剩余项
 - [ ] 官方 master 增量跟进（待基线与迁移决策）
 
