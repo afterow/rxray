@@ -21,3 +21,6 @@ artifacts/logs/e2e-parallel/
 
 # 批次 466a：e2e 单套件日志由 artifacts/e2e-all.sh 每次 cp 产出，不入版本库
 artifacts/logs/e2e-*.log
+
+# 批次工作记录不入库
+artifacts/

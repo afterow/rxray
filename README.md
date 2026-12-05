@@ -2,6 +2,27 @@
 
 独立仓库，不影响 `v2rayN` 主项目。目标：用自写 Rust 实现官方 Go 版 Xray 的可观察行为（配置兼容、协议互通），而不是包装官方二进制。
 
+## 仓库内容说明
+
+仓库只放源码、配置样例、脚本与文档，以下内容**不入库**（`.gitignore` 已排除，本地保留）：
+
+- `artifacts/`：批次日志、取证记录、探针脚本、源码包等中间产物，属于本地工作记录，不随仓库分发；
+- `testenv/bin/`：官方 Xray 对照二进制，需自行放置（目录结构见 `testenv/run.sh` 与 `testenv/configs/`）；
+- `target/`、`dist/`：构建产物。
+
+## 当前批次与门禁
+
+当前批次：**b473**（对齐基线：官方 Xray 26.11.9，HEAD 提交见 `git log -1`）。
+
+每批四项门禁，全部为实测结果：
+
+| 门禁 | 口径 | 当前值 |
+|---|---|---|
+| 单元测试 | `cargo test` | 819 passed / 0 failed / 13 ignored |
+| 差分对拍 | 官方与 rxray 配置-行为差分库 | 927 / 927 |
+| 配置构建 | settingsbuild 用例 | 189 / 189 |
+| 端到端 | 全量 e2e 用例（本地并行跑批） | 182 / 182 |
+
 ## 当前进度
 
 | 能力 | 状态 | 证据 |
@@ -30,15 +51,22 @@
 | Mux（`common/mux` MuxCool，VLESS `command=3`，帧编解码 + per-session relay） | ✅ 双向 | `src/mux.rs`，官方两端互测 200 |
 | UDP（`command=2` 数据报 + mux/UDP 会话 + SOCKS5 UDP ASSOCIATE） | ✅ 双向 | `src/udp.rs`、`src/mux.rs`，PING 回显 OK |
 | gRPC（`network: "grpc"`/`"gun"`，h2c 与 TLS/REALITY 之上，`/<service>/Tun` + Hunk 帧 + trailers） | ✅ 双向 | `src/grpc.rs`，官方两端互测 200 |
+| Hysteria（入站 `src/hysteria_server.rs`、出站 `src/hysteria_proxy.rs`、UDP 转发优化同官方 v2.14.0） | ✅ 已实现 | 定点 e2e 双端日志与数据面对照 |
+| MASQUE（HTTP/2、HTTP/3，`src/masque*.rs`，含 Basic Auth 与 rejected 日志） | ✅ 已实现 | 定点 e2e 对照 |
+| trojan 出站 / 入站（`src/trojan.rs`、`src/trojan_server.rs`） | ✅ 已实现 | 与官方 trojan 服务端/客户端互通 |
+| Shadowsocks AEAD 与 SS2022（`src/shadowsocks.rs`、`src/ss2022*.rs`） | ✅ 已实现 | 三种密文族互通 200 |
+| WireGuard 出站（`src/wireguard_out.rs`） | ✅ 已实现 | 定点 e2e |
+| mKCP（`src/kcp.rs`，含独立重传/ack/RTO 状态机） | ✅ 双向 | 官方两端互测 200 |
+| 可观测性（`src/metrics.rs`、`src/stats.rs`、`src/api*.rs`） | ✅ 已实现 | 差分对拍覆盖 |
 
 | XHTTP `xmux`（跨隧道连接复用） | ✅ h2 + h3 已实现 | — |
 | 路由 `routing.rules` + 多 vnext 轮询 | ✅ 已实现 | — |
 | DNS（`dns.servers` + `domainStrategy`） | ✅ IPIfNonMatch / UseIP 已实现 | — |
 | 统计 API / 路由 / DNS / 多用户策略 | ⬜ 未实现 | 后续 |
 
-## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-11-22）
+## 互通矩阵（实测，官方 Xray 26.11.9 / 2026-12-05，批次 b473）
 
-57 条 HTTP 链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`；另有 2 面 UDP `PING` 回显 OK（`testenv/run.sh test` 输出）。
+下表是最早一批手工矩阵（57 条 HTTP 链路全部 `200 / 27 B`，响应体 md5 与直连一致：`55d45a1997c7a23060fbe0961691bae7`；另有 2 面 UDP `PING` 回显 OK）。此后回归已改为自动化门禁：端到端 182 条、差分 927 条、单测 819 条，见上文「当前批次与门禁」。
 
 | 传输 | 链路面 | 结果 |
 |---|---|---|
@@ -67,8 +95,8 @@
 额外验证：
 
 * **回落**：`dest` 指向本地 HTTP 服务，未认证/非 TLS 流量被原样转发，端口表现得像普通网站。
-* **单元测试**：`cargo test` → 27 passed（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造）。
-* **复现实验台**：`testenv/`（`./run.sh up|down|test`），51 条链路一次性回归；`run.sh test` 输出的 md5 与直连对齐即通过。
+* **单元测试**：`cargo test` → 819 passed / 13 ignored（证书 DER + HMAC-SHA512 用 x509-parser 解析校验；session_id 密封/解封用真实 ECDH+HKDF+AES-GCM 往返；addons 按 protobuf 构造；各批次回归用例）。
+* **复现实验台**：`testenv/`（`./run.sh up|down|test`）做单链路手工复现；全量回归用本地并行跑批脚本（端口租约 + 并发 + 失败串行复跑，不随仓库分发），当前 182 条。
 
 ## xpadding 与 session/seq placement（`xPadding*` / `sessionPlacement`）
 
