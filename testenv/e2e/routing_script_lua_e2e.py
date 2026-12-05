@@ -19,9 +19,12 @@
      供两侧比对；
   4. 缺 `HandleRoute` → 两侧启动失败且错误文本一致；
   5. `xray.router.FindProcess(ctx)`：查到发起连接的进程（就是本 python 进程），
-     沙箱里看不到 /proc 时两侧都回错误、按跳过处理。
+     沙箱里看不到 /proc 时两侧都回错误、按跳过处理；
+  6. `xray.router.PickOutbound(tag)`：能拿到 balancer 选出的出站，不存在的
+     balancer 回 `not found`。
 
-端口：socks 19741/19742（FindProcess 用 19745/19746），echo 随机。
+端口：socks 19741/19742（FindProcess 用 19745/19746，PickOutbound 用 19751/19752），
+echo 随机。
 """
 import json
 import os
@@ -211,6 +214,33 @@ end
 """
 
 
+PICK_SCRIPT = """local log = require("xray.log")
+local router = require("xray.router")
+
+-- 不存在的 balancer：官方回 nil + "balancer <tag> not found"。
+local none, none_err = router.PickOutbound("nope")
+assert(none == nil, "不存在的 balancer 应回 nil")
+assert(tostring(none_err):find("not found"), "错误里应有 not found，实际：" .. tostring(none_err))
+
+function HandleRoute(ctx, inbound, sport, tport, lport, domain, network, protocol, user, vroute, skip)
+    local tag, err = router.PickOutbound("b1")
+    log.Info("pick tag=" .. tostring(tag) .. " err=" .. tostring(err))
+    if tag then
+        return tag, "r-pick", nil
+    end
+    return nil, nil, nil
+end
+"""
+
+
+def config_pick(socks_port, script):
+    cfg = config(socks_port, script)
+    cfg["routing"]["balancers"] = [
+        {"tag": "b1", "selector": ["ok", "deny"], "strategy": {"type": "roundRobin"}}
+    ]
+    return cfg
+
+
 def main():
     if not os.path.exists(OFFICIAL):
         print(f"缺少官方参考二进制：{OFFICIAL}")
@@ -323,6 +353,39 @@ def main():
         else:
             # 沙箱里读不到 /proc/<pid>/fd 属环境限制：两侧都回错误即视为一致。
             check(f"{label}: FindProcess 环境受限时返回错误（与官方一致）", bool(line), text[-400:])
+
+    # 6) PickOutbound：脚本能借 balancer 选出出站。
+    pick_script_path = os.path.join(tmp, "pick.lua")
+    with open(pick_script_path, "w") as fh:
+        fh.write(PICK_SCRIPT)
+    for binary, port, label in [(OFFICIAL, 19751, "官方"), (RXRAY, 19752, "rxray")]:
+        p = run(binary, config_pick(port, pick_script_path), port)
+        if p.poll() is not None:
+            out, err = stop(p)
+            check(f"{label}: PickOutbound 脚本能启动", False, (out + err)[-800:])
+            continue
+        outs = []
+        for _ in range(3):
+            try:
+                c = socks_connect(port, "allow.test", echo, timeout=6)
+                c.sendall(b"pick")
+                c.settimeout(4)
+                outs.append(c.recv(64))
+                c.close()
+            except Exception:  # noqa: BLE001
+                outs.append(b"")
+        out, err = stop(p)
+        text = out + err
+        check(
+            f"{label}: PickOutbound 选中出站（日志有 tag）",
+            "pick tag=ok err=nil" in text or "pick tag=deny err=nil" in text,
+            "",
+        )
+        check(
+            f"{label}: 轮转覆盖两个出站（连接有成功也有失败）",
+            any(o.startswith(b"ECHO:") for o in outs) and any(not o for o in outs),
+            f"outs={outs}",
+        )
 
     print(f"\n{ok} passed, {fail} failed")
     return 1 if fail else 0

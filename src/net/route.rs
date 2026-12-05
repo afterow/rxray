@@ -219,6 +219,21 @@ pub fn balancer_override(tag: &str) -> Option<String> {
     map.get(tag).cloned()
 }
 
+/// `Weak::<dyn Trait>::new()` 造不出空指针，这里用一个永不成功的占位实现。
+struct CtxPickerStub;
+
+impl BalancerPicker for CtxPickerStub {
+    fn pick(&self, tag: &str) -> Result<String, String> {
+        Err(format!("balancer {tag} not found"))
+    }
+}
+
+/// `xray.router.PickOutbound` 的选路能力：由 `app::Ctx` 实现（它才有在途计数与
+/// observatory 时延），`Router` 只保存一个弱引用。
+pub trait BalancerPicker: Send + Sync {
+    fn pick(&self, tag: &str) -> Result<String, String>;
+}
+
 pub struct Router {
     rules: Vec<Rule>,
     default: String,
@@ -227,6 +242,8 @@ pub struct Router {
     rr_seq: std::collections::HashMap<String, std::sync::atomic::AtomicUsize>,
     /// 全部出站 tag（`xray.router.PickOutbound` 过滤 balancer 候选用）。
     outbound_tags: Vec<String>,
+    /// 脚本 `PickOutbound` 优先走它（带真实在途数/时延）。
+    picker: std::sync::Mutex<std::sync::Weak<dyn BalancerPicker>>,
     /// `routing.script`：配了就完全由脚本选路，`rules` 不再参与
     /// （官方 `Router.PickRoute` 的 `if r.script != nil` 分支）。
     script: Option<std::sync::Arc<crate::route_script::RouteScript>>,
@@ -376,6 +393,7 @@ impl Router {
                 balancers,
                 rr_seq,
                 outbound_tags,
+                picker: std::sync::Mutex::new(std::sync::Weak::<CtxPickerStub>::new()),
                 script,
             })
         }
@@ -470,7 +488,16 @@ impl Router {
     ///
     /// 脚本这条路径拿不到 `Ctx` 的在途数/时延，所以候选只按 selector 顺序过滤
     /// 真实存在的出站；`roundRobin` 轮转，其余策略按轮转序号取模（近似 random）。
+    pub fn bind_picker(&self, picker: std::sync::Weak<dyn BalancerPicker>) {
+        if let Ok(mut g) = self.picker.lock() {
+            *g = picker;
+        }
+    }
+
     pub fn pick_balancer(&self, tag: &str) -> Result<String, String> {
+        if let Some(p) = self.picker.lock().ok().and_then(|g| g.upgrade()) {
+            return p.pick(tag);
+        }
         let (selector, strategy) = self.balancer_candidates(tag);
         if selector.is_empty() {
             return Err(format!("balancer {tag} not found"));
@@ -611,6 +638,12 @@ impl Router {
             .get(tag)
             .map(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         v
+    }
+
+    /// 配置里是否真有这个 balancer（`PickOutbound` 报错要区分「没这个 balancer」
+    /// 与「balancer 没有可用出站」）。
+    pub fn has_balancer(&self, tag: &str) -> bool {
+        self.balancers.iter().any(|(t, _, _)| t == tag)
     }
 
     /// 某个 balancer 的候选出站 tag，按 selector 顺序。
@@ -1135,6 +1168,7 @@ mod tests {
             balancers: vec![],
             rr_seq: Default::default(),
             outbound_tags: vec!["direct".into()],
+            picker: std::sync::Mutex::new(std::sync::Weak::<CtxPickerStub>::new()),
             script: None,
         };
         let started = std::time::Instant::now();
