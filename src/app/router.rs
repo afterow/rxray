@@ -524,6 +524,20 @@ impl Ctx {
         Some(tags[idx].0.to_string())
     }
 
+    /// `xray.router.PickOutbound`：与规则里的 balancer 走同一套候选与统计。
+    fn pick_for_script(&self, tag: &str) -> Result<String, String> {
+        let Some(router) = &self.router else {
+            return Err("router is not initialized".to_string());
+        };
+        if !router.has_balancer(tag) {
+            return Err(format!("balancer {tag} not found"));
+        }
+        let (selector, strategy) = router.balancer_candidates(tag);
+        let seq = router.balancer_round_robin_seq(tag).unwrap_or(0);
+        self.balancer_tag(&selector, &strategy, seq)
+            .ok_or_else(|| format!("balancer {tag} has no available outbound"))
+    }
+
     /// 按出站 tag 得到实际目标：dokodemo / freedom 这类非代理出站要落到各自的
     /// 处理分支，代理出站才交回 `Target::Proxy`。
     async fn target_for_tag(
@@ -1507,5 +1521,11 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             let _ = tokio::io::copy_bidirectional(client, &mut tcp).await;
             Ok(())
         }
+    }
+}
+
+impl crate::route::BalancerPicker for Ctx {
+    fn pick(&self, tag: &str) -> Result<String, String> {
+        self.pick_for_script(tag)
     }
 }

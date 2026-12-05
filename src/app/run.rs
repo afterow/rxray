@@ -565,6 +565,13 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         sniffings,
         proxy_inbound_tags,
     });
+    // `xray.router.PickOutbound` 需要 `Ctx` 才有在途计数与 observatory 时延：
+    // Router 只持弱引用，Ctx 建好后回填。
+    if let Some(r) = &ctx.router {
+        let weak =
+            std::sync::Arc::downgrade(&(ctx.clone() as std::sync::Arc<dyn route::BalancerPicker>));
+        r.bind_picker(weak);
+    }
 
     // observatory / burstObservatory：周期观测成员时延，供 `leastPing` 择小（批次 296）。
     {
