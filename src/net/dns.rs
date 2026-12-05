@@ -210,6 +210,8 @@ pub struct DnsServer {
     pub addr: SocketAddr,
     /// 取址方式（`fake` 曾经是独立布尔，`localhost` / TCP 也需要同一处分支）。
     pub kind: ServerKind,
+    /// `tcp://dns.example.com` 这类主机名：`addr` 是占位，查询前用系统解析补齐。
+    pub host: Option<String>,
     /// `servers[].domains`：非空时这个 server 只服务命中的域名（官方按 `Domain_Substr` 解析）。
     pub domains: Vec<crate::route::DomainPattern>,
     /// `servers[].skipFallback`：不参与兜底查询（只在域名规则命中时才用）。
@@ -250,6 +252,7 @@ impl DnsServer {
         DnsServer {
             addr,
             kind: ServerKind::Udp,
+            host: None,
             domains: Vec::new(),
             skip_fallback: false,
             expected: None,
@@ -890,7 +893,15 @@ impl Resolver {
             return Some((ips, Some(300), 0));
         }
         if server.kind == ServerKind::Tcp {
-            return query_tcp(server.addr, server.timeout, host, qtype, server.client_ip).await;
+            return query_tcp(
+                server.addr,
+                server.host.as_deref(),
+                server.timeout,
+                host,
+                qtype,
+                server.client_ip,
+            )
+            .await;
         }
         // 官方 `toDnsContext`：DNS 客户端查上游前挂 `AccessMessage{From: "DNS", To: addr}`，
         // dispatcher 再补 Detour `<xray.system.uuid> >> <默认出站>`（批次 371）。
@@ -1075,16 +1086,34 @@ async fn lookup_local(host: &str, qtype: u16) -> Vec<IpAddr> {
 /// DNS over TCP（RFC 7766）：2 字节长度前缀 + 同一条标准查询报文。
 async fn query_tcp(
     addr: SocketAddr,
+    host_name: Option<&str>,
     timeout: Duration,
     host: &str,
     qtype: u16,
     client_ip: Option<IpAddr>,
 ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // 官方 `net.ParseAddress(url.Hostname())` 后由 dispatcher 解析域名；这里用系统解析器，
+    // 按顺序试每个地址（`localhost` 常同时解出 127.0.0.1 与 ::1，桩可能只监听一个族）。
+    let addrs: Vec<SocketAddr> = match host_name {
+        Some(name) => lookup_local(name, 1)
+            .await
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, addr.port()))
+            .collect(),
+        None => vec![addr],
+    };
     let id = rand_u16();
     let msg = build_query_bytes(id, host, qtype, client_ip);
     let fut = async {
-        let mut sock = tokio::net::TcpStream::connect(addr).await.ok()?;
+        let mut sock = None;
+        for a in &addrs {
+            if let Ok(s) = tokio::net::TcpStream::connect(a).await {
+                sock = Some(s);
+                break;
+            }
+        }
+        let mut sock = sock?;
         sock.set_nodelay(true).ok();
         let mut framed = Vec::with_capacity(msg.len() + 2);
         framed.extend_from_slice(&(msg.len() as u16).to_be_bytes());

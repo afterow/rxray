@@ -2764,7 +2764,16 @@ mod dns_server_kind_tests {
             .expect("v6 应能解析")
             .expect("v6 不是跳过项");
         assert_eq!(v6.addr.to_string(), "[::1]:5353");
-        // 域名主机名暂不支持（官方交给 dispatcher 解析）
-        assert!(app::dnsconf::parse_tcp_dns_addr("dns.example.com", None).is_none());
+        // 主机名：占位地址 + 运行期用系统解析补齐（官方交给 dispatcher 解析）
+        let (placeholder, host) =
+            app::dnsconf::parse_tcp_dns_target("dns.example.com:5353", None).expect("主机名");
+        assert_eq!(placeholder.to_string(), "0.0.0.0:5353");
+        assert_eq!(host.as_deref(), Some("dns.example.com"));
+        let real = app::dnsconf::dns_server_from_address("tcp://localhost:5353", None)
+            .expect("应能解析")
+            .expect("不是跳过项");
+        assert_eq!(real.kind, net::dns::ServerKind::Tcp);
+        assert_eq!(real.host.as_deref(), Some("localhost"));
+        assert_eq!(real.addr.port(), 5353);
     }
 }

@@ -443,11 +443,12 @@ pub(crate) fn dns_server_from_address(
         .strip_prefix("tcp+local://")
         .or_else(|| base.strip_prefix("tcp://"))
     {
-        let Some(addr) = parse_tcp_dns_addr(rest, port) else {
+        let Some((addr, host_name)) = parse_tcp_dns_target(rest, port) else {
             return Ok(None);
         };
         let mut s = dns::DnsServer::new(addr);
         s.kind = dns::ServerKind::Tcp;
+        s.host = host_name;
         s.endpoint = dns_endpoint_text(base, port);
         return Ok(Some(s));
     }
@@ -559,8 +560,12 @@ pub(crate) fn dns_address_url_error(addr: &str) -> Option<&'static str> {
     None
 }
 
-/// `tcp://` 后面的 `host[:port]`（支持 `[::1]:53`），缺端口按 53。
-pub(crate) fn parse_tcp_dns_addr(rest: &str, port: Option<u16>) -> Option<std::net::SocketAddr> {
+/// `tcp://` 后面的 `host[:port]`（支持 `[::1]:53`），缺端口按 53。主机名返回
+/// `(占位地址, Some(主机名))`，运行期用系统解析补齐。
+pub(crate) fn parse_tcp_dns_target(
+    rest: &str,
+    port: Option<u16>,
+) -> Option<(std::net::SocketAddr, Option<String>)> {
     let rest = rest.trim_end_matches('/');
     let (host, host_port) = if let Some(stripped) = rest.strip_prefix('[') {
         let (inside, tail) = stripped.split_once(']')?;
@@ -574,11 +579,15 @@ pub(crate) fn parse_tcp_dns_addr(rest: &str, port: Option<u16>) -> Option<std::n
     } else {
         (rest, None)
     };
-    let ip: std::net::IpAddr = host.parse().ok()?;
-    Some(std::net::SocketAddr::new(
-        ip,
-        port.or(host_port).unwrap_or(53),
-    ))
+    let p = port.or(host_port).unwrap_or(53);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => Some((std::net::SocketAddr::new(ip, p), None)),
+        Err(_) if !host.is_empty() => Some((
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), p),
+            Some(host.to_string()),
+        )),
+        Err(_) => None,
+    }
 }
 
 pub(crate) fn parse_dns_server(addr: &str) -> Option<dns::DnsServer> {
