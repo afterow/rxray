@@ -1464,7 +1464,10 @@ mod tests {
             "pinnedPeerCertSha256": H3_PIN,
             "nextProtocol": ["h3"],
         });
-        let url = format!("https://localhost:{}/dns-query", addr.port());
+        // 直接连服务端绑定的地址：`localhost` 在双栈主机上可能先解析到 `::1`，
+        // 而测试服务端只绑 127.0.0.1，首个地址不可达会把首包拖过 2s 超时。
+        // TLS 的 serverName / pin 仍由 tlsConfig 指定。
+        let url = format!("https://{}:{}/dns-query", addr.ip(), addr.port());
         let r = DohResolver::connect_inner(&url, Some(&tls), None, 1, Duration::from_millis(200))
             .await
             .unwrap();
