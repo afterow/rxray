@@ -368,7 +368,7 @@ pub(crate) fn reality_settings_json(rs: &config::RealitySettings) -> serde_json:
     serde_json::Value::Object(m)
 }
 
-pub(crate) fn check_stream(who: &str, mask_prefix: &str, ss: &config::StreamSettings) -> Result<(), String> {
+pub(crate) fn check_stream(_who: &str, mask_prefix: &str, ss: &config::StreamSettings) -> Result<(), String> {
     if let Some(fm) = ss.finalmask.as_ref() {
         validate_finalmask(mask_prefix, fm)?;
     }

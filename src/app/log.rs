@@ -121,6 +121,8 @@ to {target}. Please update your config(s) according to release note and document
     ));
 }
 
+// 旧名包装，留给尚未迁移的调用方。
+#[allow(dead_code)]
 pub(crate) fn deprecated_feature(source: &str, target: &str) {
     warn_pending(format!(
         "common/errors: This feature {source} is deprecated, will be removed soon and being migrated \
@@ -380,8 +382,8 @@ pub(crate) fn install_shutdown_logger() {
         STOP.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     unsafe {
-        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
-        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
     }
     tokio::spawn(async move {
         loop {

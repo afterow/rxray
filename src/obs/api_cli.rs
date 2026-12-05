@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use serde_json::{json, Value};
 
-use crate::pbjson::{dump_typed_message, encode_message, to_json_string};
+use crate::pbjson::{encode_message, to_json_string};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {

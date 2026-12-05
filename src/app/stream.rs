@@ -11,6 +11,8 @@ pub(crate) enum Transport {
     Ws(Box<ws::WsStream<Transport>>),
     H2(Box<xhttp::XhttpStream>),
     Kcp(Box<kcp::KcpStream>),
+    // mux 传输分支未接线（mux 走 mux_pool 单独路径），保留枚举位。
+    #[allow(dead_code)]
     Mux(Box<mux::MuxClient<Transport>>),
     Vmess(Box<vmess_stream::VmessStream>),
     /// hysteria2 传输（QUIC 裸流，首写自带 `0x401` 前缀，对齐官方 `interConn`）。

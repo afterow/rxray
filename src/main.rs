@@ -1,4 +1,9 @@
 //! rxray 入口：模块声明、全局预导入与进程启动。
+//!
+//! 各协议/传输模块保留官方完整表面（常量、构造器、setter、未接线的分支），
+//! 不全部从启动路径可达，故在 crate 级放行 `dead_code`；运行期 `app/` 仍
+//! 单独开回该 lint，避免真正的死代码被一并掩盖。
+#![allow(dead_code)]
 
 // ---- 内核模块：按功能分组 ----
 mod proto;
@@ -9,6 +14,7 @@ mod obs;
 mod util;
 
 // ---- 运行期模块 ----
+#[warn(dead_code)]
 mod app;
 
 // 分组内的模块统一回挂到 crate 根，`crate::<模块名>` 的写法在各处保持不变。
@@ -54,13 +60,6 @@ pub(crate) use tokio::net::{TcpListener, TcpStream};
 pub(crate) use x25519_dalek::StaticSecret;
 pub(crate) use std::sync::Arc;
 
-pub(crate) use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-pub(crate) use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-pub(crate) use std::path::PathBuf;
-pub(crate) use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-pub(crate) use std::sync::{Mutex, OnceLock};
-pub(crate) use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-pub(crate) use tokio::net::UdpSocket;
 
 fn main() {
     // `handle` 的各出站分支把 `open_transport`（future 体积很大）包进了重试循环，

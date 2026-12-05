@@ -12,4 +12,3 @@ pub mod resp;
 pub mod send;
 pub mod socket;
 
-pub use domain::Domain;

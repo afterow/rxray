@@ -161,7 +161,7 @@ pub(crate) async fn socks_out_read_reply_addr(
             tcp.read_exact(&mut l).await?;
             let mut d = vec![0u8; l[0] as usize];
             tcp.read_exact(&mut d).await?;
-            let host = String::from_utf8_lossy(&d).into_owned();
+            let _host = String::from_utf8_lossy(&d).into_owned();
             let mut port = [0u8; 2];
             tcp.read_exact(&mut port).await?;
             // 域名形式的 BND 只有代理自己会填；落到下一个地址解析即可，这里按 0.0.0.0 交给调用方兜底。

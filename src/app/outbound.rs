@@ -267,7 +267,7 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
     // 选项（mark/interface/tcp*/domainStrategy/happyEyeballs/customSockopt），所以这条
     // 直连必须走 `sockopt::dial_tcp_opts`，不能再绕开它自己拨。
     // 官方 freedom 的拨号是 `retry.ExponentialBackoff(5, 100)`（批次 389），三条路径都套上。
-    let mut up = if let Some(tag) = dialer_tag {
+    let up = if let Some(tag) = dialer_tag {
         // 官方 `dialer.go`：`redirect()` 会把 `redirecting request <dest> to <tag>` 打出来。
         match hop {
             Some(h) => {

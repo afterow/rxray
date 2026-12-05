@@ -50,6 +50,8 @@ pub(crate) fn warp_b64_illegal(s: &str) -> Option<usize> {
     None
 }
 
+// 错误定位辅助，只在报错分支使用。
+#[allow(dead_code)]
 pub(crate) fn warp_b64_pos(s: &str) -> usize {
     let b = s.as_bytes();
     for (i, c) in b.iter().enumerate() {

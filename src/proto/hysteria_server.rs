@@ -83,7 +83,7 @@ fn masq_response(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
 }
 
 fn masq_response_req(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
-    let path = req.path.as_str();
+    let _path = req.path.as_str();
     match m.kind.as_deref().unwrap_or("") {
         "" | "404" => not_found_response(),
         "string" => MasqResponse {
@@ -610,7 +610,7 @@ fn unix_from_parts(year: u64, mon: u64, day: u64, h: u64, m: u64, sec: u64) -> O
 
 /// `Last-Modified` 用 HTTP 时间格式（Go `http.TimeFormat`）。
 fn http_date(p: &std::path::Path) -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::UNIX_EPOCH;
     let secs = std::fs::metadata(p)
         .and_then(|m| m.modified())
         .ok()
@@ -1307,7 +1307,7 @@ async fn proxy_forward_impl(
     }
     let buf = head.into_bytes();
     let mut raw = Vec::new();
-    let mut keep_alive = false;
+    let keep_alive: bool;
     loop {
         raw.clear();
         let body = &req.body;
@@ -1474,7 +1474,7 @@ async fn socks5_tunnel(
     port: u16,
     auth: Option<&str>,
 ) -> std::io::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     let has_auth = auth.is_some();
     // 问候：版本 5 + 方法（0x00 无认证 / 0x02 用户名密码）。
     let greeting: &[u8] = if has_auth { &[0x05, 0x02, 0x00, 0x02] } else { &[0x05, 0x01, 0x00] };
@@ -3274,7 +3274,7 @@ mod proxy_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn proxy_forward_retries_once_on_stale_pooled_conn() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move {

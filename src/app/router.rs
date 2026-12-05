@@ -176,6 +176,8 @@ impl Ctx {
     }
 
     /// 出站 `sendThrough` 的源地址：按 tag 取，缺省回落到 `default_tag`。
+    // 按 tag 取 sendThrough 的非连接版，保留给后续调用方。
+    #[allow(dead_code)]
     pub(crate) fn via_for(&self, tag: &str) -> Option<std::net::IpAddr> {
         self.send_throughs
             .get(tag)
@@ -284,6 +286,8 @@ impl Ctx {
 
     /// 目标是否来自「命中的路由规则」（官方 `isPickRoute`）。dokodemo 的 access 行
     /// 靠它区分 `in -> out` 与 `in >> out`。
+    // 路由判定辅助，当前走 route::decide 统一入口。
+    #[allow(dead_code)]
     pub(crate) fn route_pick(&self, host: &str, port: u16, network: &str, inbound_tag: &str) -> bool {
         match self.router.as_ref() {
             Some(r) => {
@@ -314,6 +318,8 @@ impl Ctx {
     /// `route.GetOutboundTag()` 的语义：命中规则时取规则目标（balancer 取选中的成员、
     /// freedom 取它自己的 tag），不存在于任何 handler 时返回 `None`（官方只报
     /// `non existing outTag` 而不打 `taking detour`，批次 442）。
+    // 带 rule tag 的路由摘要，当前只用 route::decide 的布尔结果。
+    #[allow(dead_code)]
     pub(crate) fn route_summary(
         &self,
         host: &str,
@@ -392,7 +398,7 @@ impl Ctx {
                 }
                 if self.freedom_tags.iter().any(|t| t == tag) {
                     let (h, p) = (req.host.clone(), req.port);
-                    let t = tag.clone();
+                    let t = tag;
                     return self.direct_target(&h, p, network, inbound_tag, Some(&t)).await;
                 }
             }
@@ -626,7 +632,7 @@ impl Ctx {
                     if !matches!(reply, Reply::Silent) {
                         let _ = write_conn_reply(&mut client, reply).await;
                     }
-                    let reply = Reply::Silent;
+                    let _reply = Reply::Silent;
                     // D7：socks 路径在嗅探/分发前打 TCP Connect（官方 proxy/socks/server.go:145，
                     // 与非嗅探内联路径 12401 行同文案）；http 路径 socks_connect=false 不打。
                     if socks_connect && req.cmd == 1 {

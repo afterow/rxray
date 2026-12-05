@@ -554,7 +554,7 @@ fn go_dial_err(dest: &str, e: &std::io::Error) -> String {
 }
 
 pub async fn fallback_forward<S>(
-    mut stream: S,
+    stream: S,
     fb: &crate::config::Fallback,
     captured: &[u8],
     peer: Option<SocketAddr>,
@@ -644,7 +644,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Tee<'_, S> {
 }
 
 async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    mut stream: S,
+    stream: S,
     req: Request,
     peer: Option<SocketAddr>,
     local: Option<SocketAddr>,
@@ -826,7 +826,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream.write_all(&[0u8, 0u8]).await?;
     stream.flush().await?;
 
-    let mut upstream = TcpStream::connect(addr).await?;
+    let upstream = TcpStream::connect(addr).await?;
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG dialed");
     }

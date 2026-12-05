@@ -5,7 +5,6 @@ use sha2::Sha256;
 use hmac::{Hmac, Mac};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use ml_kem::kem::Decapsulate;
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
@@ -946,7 +945,6 @@ where
                     io::Error::new(io::ErrorKind::InvalidData, "reality: empty certificate list")
                 })?;
                 if let Some(pol) = policy.filter(|p| !p.is_empty()) {
-                    use rustls::client::danger::ServerCertVerifier as _;
                     let leaf_der = rustls::pki_types::CertificateDer::from(leaf.clone());
                     let chain_der: Vec<rustls::pki_types::CertificateDer<'_>> =
                         chain.iter().cloned().map(rustls::pki_types::CertificateDer::from).collect();

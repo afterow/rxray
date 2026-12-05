@@ -163,7 +163,7 @@ pub struct Ctr {
 }
 
 pub fn new_ctr_stream(key: &[u8], iv: &[u8]) -> Ctr {
-    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes::cipher::KeyInit;
     let k = blake3_kdf::derive_key_raw(b"VLESS", key);
     let cipher = aes::Aes256::new_from_slice(&k).expect("aes256 key");
     let mut counter = [0u8; 16];
@@ -659,7 +659,7 @@ impl ServerInstance {
             if k.len() == 32 {
                 let mut a = [0u8; 32];
                 a.copy_from_slice(k);
-                use x25519_dalek::PublicKey as _;
+                
                 let sk = x25519_dalek::StaticSecret::from(a);
                 let pk = x25519_dalek::PublicKey::from(&sk);
                 keys_bytes.push(pk.as_bytes().to_vec());
@@ -1400,7 +1400,6 @@ where
 #[cfg(test)]
 mod handshake_tests {
     use super::*;
-    use tokio::io::AsyncWriteExt as _;
 
     fn server_material() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         use x25519_dalek::{PublicKey as XPub, StaticSecret as XSecret};

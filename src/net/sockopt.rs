@@ -713,24 +713,21 @@ pub async fn dial_tcp_opts(
         if code != libc::EINPROGRESS && code != libc::EWOULDBLOCK && code != libc::EALREADY {
             return Err(e);
         }
-        let std_stream: std::net::TcpStream = sock.into();
-        let afd = tokio::io::unix::AsyncFd::new(std_stream)?;
+        let stream = TcpStream::from_std(std::net::TcpStream::from(sock))?;
+        // 等连接完成：可写即表示 SYN 有结果，再用 SO_ERROR 判定成败。
         loop {
-            let mut guard = afd.writable().await?;
-            let r = guard.try_io(|inner| {
-                if let Some(e) = socket2::SockRef::from(inner.get_ref()).take_error()? {
+            stream.writable().await?;
+            match stream.try_io(tokio::io::Interest::WRITABLE, || {
+                if let Some(e) = socket2::SockRef::from(&stream).take_error()? {
                     return Err(e);
                 }
                 Ok(())
-            });
-            match r {
-                Ok(Ok(())) => break,
-                Ok(Err(e)) => return Err(e),
-                Err(_) => continue,
+            }) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
             }
         }
-        let std_stream = afd.into_inner();
-        let stream = TcpStream::from_std(std_stream)?;
         stream.set_nodelay(true).ok();
         return Ok(stream);
     }

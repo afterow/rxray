@@ -1,0 +1,40 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "in",
+      "listen": "127.0.0.1",
+      "port": 39100,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "wg",
+      "protocol": "wireguard",
+      "settings": {
+        "secretKey": "d8ff14cae5ac87af122bb61027531d18215d577dd66a2dba197f9b6c005e5773",
+        "address": [
+          "10.0.0.2/32"
+        ],
+        "peers": [
+          {
+            "publicKey": "b340fd4f1cdc1a0d6a7a6a56d05f63e06cea0fc560d608307e3ed1f74e2bc548",
+            "endpoint": "127.0.0.1:51982",
+            "allowedIPs": [
+              "0.0.0.0/0"
+            ]
+          }
+        ],
+        "mtu": 1420,
+        "reserved": "YWI="
+      }
+    }
+  ]
+}

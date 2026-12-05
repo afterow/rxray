@@ -148,7 +148,7 @@ pub(crate) async fn run_trojan_server(cfg: &Config, inbound: &config::Inbound, c
         .and_then(|s| s.accept_proxy_protocol)
         .unwrap_or(false);
     loop {
-        let (mut socket, mut peer) = match maskfilter::accept_checked(&listener, mask.as_ref()).await {
+        let (mut socket, peer) = match maskfilter::accept_checked(&listener, mask.as_ref()).await {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("rxray: trojan accept error: {e}");

@@ -226,7 +226,7 @@ fn split_key_colon(text: &str) -> Option<(&str, &str)> {
                     let next_ok = chars.get(i + 1).map(|n| *n == ' ' || *n == '\t').unwrap_or(true);
                     if next_ok {
                         let before: String = chars[..i].iter().collect();
-                        let after: String = chars[i + 1..].iter().collect();
+                        let _after: String = chars[i + 1..].iter().collect();
                         let after_off = text.char_indices().nth(i + 1).map(|(b, _)| b).unwrap_or(text.len());
                         let _ = byte_idx;
                         return Some((&text[..before.len()], text[after_off..].trim_start()));

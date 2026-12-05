@@ -40,7 +40,7 @@ fn initial() -> &'static ([u8; 32], [u8; 32]) {
 }
 
 pub fn blake2s(data: &[u8]) -> [u8; 32] {
-    use blake2::Digest as _;
+    
     let mut h = <Blake2s256 as blake2::Digest>::new();
     blake2::Digest::update(&mut h, data);
     blake2::Digest::finalize(h).into()

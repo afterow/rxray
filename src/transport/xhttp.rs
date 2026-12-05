@@ -841,7 +841,7 @@ impl AsyncRead for XhttpStream {
 
 impl AsyncWrite for XhttpStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let mut my = self;
+        let my = self;
         // `scMaxBufferedPosts`: back-pressure before the chunk enters the queue.
         if let Some(flow) = my.flow.clone() {
             if !flow.try_acquire() {

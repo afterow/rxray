@@ -279,7 +279,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragStream<S> {
             me.count += 1;
             match me.plan(buf) {
                 None => return Pin::new(&mut me.inner).poll_write(cx, buf),
-                Some((segs, delays)) if segs.is_empty() => {
+                Some((segs, _delays)) if segs.is_empty() => {
                     return Pin::new(&mut me.inner).poll_write(cx, buf)
                 }
                 Some((segs, delays)) => {

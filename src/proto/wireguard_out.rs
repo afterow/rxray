@@ -224,7 +224,7 @@ impl Device for TunDev {
     type RxToken<'a> = RxTok;
     type TxToken<'a> = TxTok<'a>;
 
-    fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok)> {
+    fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok<'_>)> {
         let pkt = self.rx.pop_front()?;
         let mtu = self.mtu;
         Some((RxTok(pkt), TxTok {
@@ -233,7 +233,7 @@ impl Device for TunDev {
         }))
     }
 
-    fn transmit(&mut self, _t: Instant) -> Option<TxTok> {
+    fn transmit(&mut self, _t: Instant) -> Option<TxTok<'_>> {
         let mtu = self.mtu;
         Some(TxTok {
             queue: &mut self.tx,

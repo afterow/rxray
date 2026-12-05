@@ -610,7 +610,7 @@ mod batch409_tests {
     /// 批次 410：`read_header` 的错误文本按官方 `failed to read address > <err>` 包装。
     #[tokio::test]
     async fn batch410_read_header_address_error_texts() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncWriteExt as _;
 
         let (mut a, mut b) = tokio::io::duplex(64);
         a.write_all(&[1u8, 0x7f]).await.unwrap();

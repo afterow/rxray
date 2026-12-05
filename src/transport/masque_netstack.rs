@@ -57,13 +57,13 @@ impl Device for Dev {
     type RxToken<'a> = RxTok;
     type TxToken<'a> = TxTok<'a>;
 
-    fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok)> {
+    fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok<'_>)> {
         let pkt = self.rx.pop_front()?;
         let mtu = self.mtu;
         Some((RxTok(pkt), TxTok { queue: &mut self.tx, mtu }))
     }
 
-    fn transmit(&mut self, _t: Instant) -> Option<TxTok> {
+    fn transmit(&mut self, _t: Instant) -> Option<TxTok<'_>> {
         let mtu = self.mtu;
         Some(TxTok { queue: &mut self.tx, mtu })
     }
@@ -78,14 +78,8 @@ impl Device for Dev {
         caps.checksum.ipv4 = smoltcp::phy::Checksum::Tx;
         caps.checksum.tcp = smoltcp::phy::Checksum::Tx;
         caps.checksum.udp = smoltcp::phy::Checksum::Tx;
-        #[cfg(feature = "proto-ipv4")]
-        {
-            caps.checksum.icmpv4 = smoltcp::phy::Checksum::Tx;
-        }
-        #[cfg(feature = "proto-ipv6")]
-        {
-            caps.checksum.icmpv6 = smoltcp::phy::Checksum::Tx;
-        }
+        caps.checksum.icmpv4 = smoltcp::phy::Checksum::Tx;
+        caps.checksum.icmpv6 = smoltcp::phy::Checksum::Tx;
         caps
     }
 }

@@ -382,7 +382,7 @@ pub(crate) async fn observatory_misc_probe(m: MiscOutbound, url: &str, tag: &str
 }
 
 pub(crate) fn proxy_dead_inner_pkg(
-    url: &str,
+    _url: &str,
     failure: &std::sync::Arc<std::sync::Mutex<Option<String>>>,
     pkg: &str,
 ) -> String {
@@ -507,10 +507,11 @@ common/retry: all retry attempts failed",
             Ok(n) => n,
             Err(_) => return Err("http: no Host in request URL".to_string()),
         };
-        stream = match connector.connect(server_name, stream).await {
-            Ok(s) => return observatory_https_after_tls(s, &path, &host).await,
+        let tls_stream = match connector.connect(server_name, stream).await {
+            Ok(s) => s,
             Err(e) => return Err(observatory_tls_err_text(&e)),
         };
+        return observatory_https_after_tls(tls_stream, &path, &host).await;
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let req = format!(

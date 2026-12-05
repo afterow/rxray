@@ -374,7 +374,7 @@ fn hkdf_expand_label(secret: &[u8], label: &str, len: usize) -> Vec<u8> {
 /// 解一条 QUIC Initial（官方 `SniffQUIC` 的单包核心）：
 /// 头保护解掩码 → AEAD 开包 → 收集 `CRYPTO` 帧里的 ClientHello → SNI。
 fn quic_initial_sni(buf: &[u8]) -> Option<Vec<u8>> {
-    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes::cipher::BlockEncrypt;
     use aes_gcm::aead::{Aead as _, Payload};
     use aes_gcm::{Aes128Gcm, KeyInit as _};
 
