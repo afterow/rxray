@@ -1126,7 +1126,7 @@ infra/conf: failed to build Mux config > infra/conf: unknown \"xudpProxyUDP443\"
                 return Err(wrap("Trojan password is not specified.".into()));
             }
             // 官方 `TrojanClientConfig.Build`：password 之后才判 `flow`，且是已移除特性。
-            if srv.flow.as_deref().unwrap_or("").is_empty() == false {
+            if !srv.flow.as_deref().unwrap_or("").is_empty() {
                 return Err(wrap(
                     "common/errors: The feature Flow for Trojan has been removed. Please update your config(s) according to release note and documentation."
                         .to_string(),

@@ -165,7 +165,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
         .map(|s| s.fallbacks.clone())
         .unwrap_or_default();
     // 官方在配置加载期（`infra/conf/vless.go`）就拒绝这些非法 fallback 项。
-    validate_fallbacks(&fallbacks).map_err(|e| e)?;
+    validate_fallbacks(&fallbacks)?;
     let cert = Arc::new(crate::cert::RealityCert::generate()?);
     let params = Arc::new(tls13_server::RealityServerParams {
         private_key,

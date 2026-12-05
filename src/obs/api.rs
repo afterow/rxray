@@ -143,7 +143,7 @@ fn decode_response(body: &[u8]) -> Vec<(String, u64)> {
         // QueryStats wraps each entry as field 1 (embedded Stat).
         let mut inner = msg;
         if field_one_len(msg).is_some() {
-            inner = &msg[..];
+            inner = msg;
         }
         let mut o = 0usize;
         while o < inner.len() {

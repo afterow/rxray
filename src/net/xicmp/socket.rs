@@ -291,7 +291,7 @@ impl AsyncUdpSocket for XicmpServerSocket {
             .rec
             .lock()
             .ok()
-            .and_then(|mut g| g.0.get_mut(&key).map(|r| r.clone()))
+            .and_then(|mut g| g.0.get_mut(&key).map(|r| *r))
         else {
             crate::log_line(
                 crate::LogLevel::Error,

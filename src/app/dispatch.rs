@@ -544,10 +544,7 @@ pub(crate) fn net_is(ss: &StreamSettings, name: &str) -> bool {
 /// `tcp` / `raw`（或未填）时才生效；`ws` / `httpupgrade` / `grpc` / `xhttp` /
 /// `splithttp` 等走各自的 HTTP 传输层，**不会**再叠一层伪装头（批次 265 实测）。
 pub(crate) fn http_obfs_enabled(ss: &StreamSettings) -> bool {
-    let raw = match ss.network.as_deref() {
-        None | Some("") | Some("tcp") | Some("raw") => true,
-        _ => false,
-    };
+    let raw = matches!(ss.network.as_deref(), None | Some("") | Some("tcp") | Some("raw"));
     if !raw {
         return false;
     }

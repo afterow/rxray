@@ -243,10 +243,7 @@ fn build_transform_arg(v: &Value) -> Result<ExprArg, String> {
 
 /// 单条项的运行期构造（TCP/UDP 共用）：`randRange` 缺省 `0-255` 并在 build 期判越界。
 fn build_item(item: RawItem) -> Result<Item, String> {
-    let (rand_min, rand_max) = match item.rand_range {
-        None => (0i64, 255i64),
-        Some(r) => r,
-    };
+    let (rand_min, rand_max) = item.rand_range.unwrap_or((0i64, 255i64));
     if rand_min < 0 || rand_max > 255 {
         return Err("invalid randRange".to_string());
     }

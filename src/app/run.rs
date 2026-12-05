@@ -1150,7 +1150,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             // 三行共用同一个 id。
                                             // 官方 ss-2022 的包名与动词都与 v1 不同：
                                             // `proxy/shadowsocks_2022: tunneling request to …`（单 l）。
-                                            let (pkg, verb) = if matches!(io_kind_2022, true) {
+                                            let (pkg, verb) = if io_kind_2022 {
                                                 ("proxy/shadowsocks_2022", "tunneling request to")
                                             } else {
                                                 ("proxy/shadowsocks", "tunnelling request to")

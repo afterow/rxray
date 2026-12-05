@@ -56,7 +56,7 @@ impl SendManager {
         let mut map = self.m.lock().unwrap_or_else(|e| e.into_inner());
         Self::gc_locked(&mut map, now);
         if let Some(info) = map.get_mut(&id) {
-            if info.stash.len() < 1 {
+            if info.stash.is_empty() {
                 info.stash.push(p);
             }
             info.deadline = now + SEND_TTL;
