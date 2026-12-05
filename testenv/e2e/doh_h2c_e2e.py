@@ -216,6 +216,12 @@ def main():
             ips, ttls, rcode = query(dns_port, "a.test")
         except Exception as e:  # noqa: BLE001
             ips, ttls, rcode = [], [], f"异常 {e}"
+        # 第二次查询应命中缓存：桩不再收到请求，TTL 变成剩余秒数（官方 CacheController）。
+        time.sleep(1.2)
+        try:
+            ips2, ttls2, rcode2 = query(dns_port, "a.test")
+        except Exception as e:  # noqa: BLE001
+            ips2, ttls2, rcode2 = [], [], f"异常 {e}"
         p.terminate()
         try:
             out, err = p.communicate(timeout=8)
@@ -229,6 +235,12 @@ def main():
         check(f"{label}: DoH(h2c) 拿到期望地址", "127.0.0.1" in ips, f"ips={ips} rcode={rcode}")
         check(f"{label}: TTL=60", ttls == [60] * len(ips) and bool(ips), f"ttls={ttls}")
         seen = hits[before:]
+        check(f"{label}: 第二次命中缓存", ips2 == ips and bool(ips2), f"ips2={ips2} rcode2={rcode2}")
+        check(
+            f"{label}: 缓存回剩余 TTL",
+            bool(ttls2) and bool(ttls) and ttls2[0] < ttls[0] and ttls2[0] > 0,
+            f"first={ttls} second={ttls2}",
+        )
         check(f"{label}: 桩收到 POST /dns-query", seen == [(b"/dns-query", seen[0][1])] if seen else False, f"seen={seen}")
         # 官方 DoH 经 dispatcher 拨号，access 里是 `DNS ... h2c://... [<system> >> <出站>]`。
         try:

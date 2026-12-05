@@ -226,6 +226,11 @@ def main():
             ips, ttls, rcode = query(dns_port, "a.test")
         except Exception as e:  # noqa: BLE001
             ips, ttls, rcode = [], [], f"异常 {e}"
+        time.sleep(1.2)
+        try:
+            ips2, ttls2, rcode2 = query(dns_port, "a.test")
+        except Exception as e:  # noqa: BLE001
+            ips2, ttls2, rcode2 = [], [], f"异常 {e}"
         p.terminate()
         try:
             out, err = p.communicate(timeout=8)
@@ -238,7 +243,13 @@ def main():
             pass
         check(f"{label}: DoQ 拿到期望地址", "127.0.0.1" in ips, f"ips={ips} rcode={rcode}")
         check(f"{label}: TTL=45", ttls == [45] * len(ips) and bool(ips), f"ttls={ttls}")
-        check(f"{label}: 桩收到一次查询", len(HITS) - before == 1, f"hits={HITS[before:]}")
+        check(f"{label}: 第二次命中缓存", ips2 == ips and bool(ips2), f"ips2={ips2} rcode2={rcode2}")
+        check(
+            f"{label}: 缓存回剩余 TTL",
+            bool(ttls2) and bool(ttls) and ttls2[0] < ttls[0] and ttls2[0] > 0,
+            f"first={ttls} second={ttls2}",
+        )
+        check(f"{label}: 桩只收到一次查询", len(HITS) - before == 1, f"hits={HITS[before:]}")
         # 官方 `openConnection` 无条件记 `DNS -> udp:<addr> [local]`。
         try:
             with open(access, encoding="utf-8") as fh:
