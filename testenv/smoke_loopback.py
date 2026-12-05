@@ -334,6 +334,35 @@ def main() -> int:
                             client_cfg("vless", cli_port, srv_port, stream=dict(stream)))
             add_http(f"vless+{tname}", [srv, cli], cli_port)
 
+        # 出站链：客户端 socks 入站 → socks 出站 → 上一跳 socks 入站 → freedom
+        hop1, hop2 = free_port(), free_port()
+        up = write_cfg(os.path.join(work, "hop1.json"), direct_cfg(hop1))
+        mid = write_cfg(os.path.join(work, "hop2.json"), {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": hop2,
+                          "protocol": "socks", "settings": {"auth": "noauth", "udp": False}}],
+            "outbounds": [{"tag": "socks-out", "protocol": "socks",
+                           "settings": {"servers": [{"address": "127.0.0.1", "port": hop1}]}}],
+        })
+        add_http("socks-out", [up, mid], hop2)
+
+        # 出站链：客户端 socks 入站 → http 出站 → 上一跳 http 入站 → freedom
+        php1, php2 = free_port(), free_port()
+        http_up = write_cfg(os.path.join(work, "http-up.json"), {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "http-in", "listen": "127.0.0.1", "port": php1,
+                          "protocol": "http", "settings": {"auth": "noauth"}}],
+            "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
+        })
+        http_cli = write_cfg(os.path.join(work, "http-cli.json"), {
+            "log": {"loglevel": "warning"},
+            "inbounds": [{"tag": "socks-in", "listen": "127.0.0.1", "port": php2,
+                          "protocol": "socks", "settings": {"auth": "noauth", "udp": False}}],
+            "outbounds": [{"tag": "http-out", "protocol": "http",
+                           "settings": {"servers": [{"address": "127.0.0.1", "port": php1}]}}],
+        })
+        add_http("http-out", [http_up, http_cli], php2)
+
         if only:
             cases = [c for c in cases
                      if c[0] in only or c[0].split("+")[0] in only or c[0].split("+")[-1] in only]

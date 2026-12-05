@@ -134,7 +134,7 @@ JSON / protobuf 互转：
 | 编译告警 | `cargo clippy --all-targets -- -D warnings` | 0 warning |
 | 代码格式 | `cargo fmt --all --check` | 干净 |
 | 单元测试 | `cargo test --all-targets` | 825 passed / 0 failed / 13 ignored |
-| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 15 / 15（协议：socks→freedom、vless、vmess、trojan、socks-udp、hysteria；传输/特性：vless+tls、vision、ws、ws-early、grpc、xhttp（默认/packet-up/stream-up）、httpupgrade） |
+| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 17 / 17（协议：socks→freedom、vless、vmess、trojan、socks-udp、hysteria；传输/特性：vless+tls、vision、ws、ws-early、grpc、xhttp（默认/packet-up/stream-up）、httpupgrade；出站链：socks-out、http-out） |
 | masque 入站自测 | `bash testenv/scripts/masque_inbound_selfcheck.sh` | 9 / 9（分配、路由、UDP、TCP、ICMP4/6、分片、PTB、TTL） |
 | 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
 | 差分对拍 | 官方二进制与 rxray 同配置行为差分管线 | 927 / 927 |
