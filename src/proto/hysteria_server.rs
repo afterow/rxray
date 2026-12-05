@@ -1367,7 +1367,7 @@ async fn proxy_forward_impl(
         };
         let entry = g.entry(pool_key.clone()).or_default();
         entry.push(PooledConn { conn, idle: std::time::Instant::now() });
-        entry.extend(leftovers.drain(..));
+        entry.append(&mut leftovers);
         if entry.len() > H1_POOL_MAX_PER_KEY {
             entry.truncate(H1_POOL_MAX_PER_KEY);
         }

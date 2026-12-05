@@ -388,7 +388,7 @@ mod tests {
         packet[0] = 0x45;
         packet[2..4].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
         packet[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
-        packet[6..8].copy_from_slice(&((((offset / 8) as u16) | if more { 0x2000 } else { 0 })).to_be_bytes());
+        packet[6..8].copy_from_slice(&(((offset / 8) as u16) | if more { 0x2000 } else { 0 }).to_be_bytes());
         packet[8] = 64;
         packet[9] = 17;
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);

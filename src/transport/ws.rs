@@ -588,7 +588,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for WsStream<S> {
                 }
                 let f = self.frame.take().unwrap();
                 match f.opcode {
-                    0x0 | 0x1 | 0x2 => {
+                    0x0..=0x2 => {
                         self.partial.extend_from_slice(&f.payload);
                         // Single-frame payloads are the common case; without FIN bookkeeping
                         // we flush what we have, which matches how Xray writes VLESS data.

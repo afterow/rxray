@@ -12,8 +12,10 @@
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum ApplyTo {
     /// 官方 `applyTo: "ip"`（也接受 `""` 与 `all`）。
+    #[default]
     All,
     V4,
     V6,
@@ -47,11 +49,6 @@ pub struct NoiseCfg {
     pub delay_max: u64,
 }
 
-impl Default for ApplyTo {
-    fn default() -> Self {
-        ApplyTo::All
-    }
-}
 
 impl NoiseCfg {
     /// 该噪声对目标地址生效时返回要发送的字节；`applyTo` 不匹配返回 `None`。

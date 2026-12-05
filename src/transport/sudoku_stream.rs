@@ -450,7 +450,7 @@ mod tests {
         }
         assert_eq!(out, input);
         // 无 padding 时长度可精确推算：每 6bit 一个字符，尾部不足 6bit 再补一组并加一个 padMarker。
-        let groups = (input.len() * 8 + 5) / 6;
+        let groups = (input.len() * 8).div_ceil(6);
         assert_eq!(wire.len(), groups + 1);
     }
 
