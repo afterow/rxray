@@ -453,6 +453,7 @@ pub(crate) fn dns_server_from_address(
         };
         let mut s = dns::DnsServer::new(std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
         s.kind = dns::ServerKind::Doh;
+        s.via_local = prefix.ends_with("+local://");
         s.url = Some(format!("{scheme}://{rest}"));
         s.endpoint = dns_endpoint_text(base, port);
         return Ok(Some(s));
@@ -469,6 +470,7 @@ pub(crate) fn dns_server_from_address(
         }
         let mut s = dns::DnsServer::new(addr);
         s.kind = dns::ServerKind::Doq;
+        s.via_local = true; // 官方只有 quic+local 一种写法
         s.host = host_name;
         s.endpoint = dns_endpoint_text(base, port);
         return Ok(Some(s));
@@ -484,6 +486,7 @@ pub(crate) fn dns_server_from_address(
         };
         let mut s = dns::DnsServer::new(addr);
         s.kind = dns::ServerKind::Tcp;
+        s.via_local = base.starts_with("tcp+local://");
         s.host = host_name;
         s.endpoint = dns_endpoint_text(base, port);
         return Ok(Some(s));
