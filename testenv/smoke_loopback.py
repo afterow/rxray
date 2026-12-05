@@ -33,6 +33,12 @@ TRANSPORTS = {
     "xhttp": {"network": "xhttp", "xhttpSettings": {"path": "/xh"}},
     "httpupgrade": {"network": "httpupgrade",
                     "httpupgradeSettings": {"host": "localhost", "path": "/hu"}},
+    # 特性级变体：xhttp 的包模式与流模式、ws 的 early data
+    "xhttp-packetup": {"network": "xhttp",
+                       "xhttpSettings": {"path": "/xhp", "mode": "packet-up"}},
+    "xhttp-streamup": {"network": "xhttp",
+                       "xhttpSettings": {"path": "/xhs", "mode": "stream-up"}},
+    "ws-early": {"network": "ws", "wsSettings": {"path": "/wse", "maxEarlyData": 2048}},
 }
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -83,9 +89,13 @@ def tls_settings(server: bool) -> dict:
             "tlsSettings": {"serverName": "localhost", "pinnedPeerCertSha256": cert_pin(CERT)}}
 
 
-def server_cfg(proto: str, port: int, tls: bool = False, stream: dict = None) -> dict:
+def server_cfg(proto: str, port: int, tls: bool = False, stream: dict = None,
+               flow: str = "") -> dict:
     if proto == "vless":
-        settings = {"clients": [{"id": UUID}], "decryption": "none"}
+        client = {"id": UUID}
+        if flow:
+            client["flow"] = flow
+        settings = {"clients": [client], "decryption": "none"}
     elif proto == "vmess":
         settings = {"clients": [{"id": UUID, "alterId": 0}]}
     elif proto == "trojan":
@@ -106,11 +116,13 @@ def server_cfg(proto: str, port: int, tls: bool = False, stream: dict = None) ->
 
 
 def client_cfg(proto: str, in_port: int, out_port: int, tls: bool = False,
-               udp: bool = False, stream: dict = None) -> dict:
+               udp: bool = False, stream: dict = None, flow: str = "") -> dict:
     if proto == "vless":
+        user = {"id": UUID, "encryption": "none"}
+        if flow:
+            user["flow"] = flow
         outbound = {"protocol": "vless", "settings": {"vnext": [
-            {"address": "127.0.0.1", "port": out_port,
-             "users": [{"id": UUID, "encryption": "none"}]}]}}
+            {"address": "127.0.0.1", "port": out_port, "users": [user]}]}}
     elif proto == "vmess":
         outbound = {"protocol": "vmess", "settings": {"vnext": [
             {"address": "127.0.0.1", "port": out_port,
@@ -298,6 +310,14 @@ def main() -> int:
         srv = write_cfg(os.path.join(work, "tls-srv.json"), server_cfg("vless", tls_srv, tls=True))
         cli = write_cfg(os.path.join(work, "tls-cli.json"), client_cfg("vless", tls_cli, tls_srv, tls=True))
         add_http("vless+tls", [srv, cli], tls_cli)
+
+        # XTLS Vision（flow=xtls-rprx-vision，必须配 TLS）
+        vi_srv, vi_cli = free_port(), free_port()
+        srv = write_cfg(os.path.join(work, "vision-srv.json"),
+                        server_cfg("vless", vi_srv, tls=True, flow="xtls-rprx-vision"))
+        cli = write_cfg(os.path.join(work, "vision-cli.json"),
+                        client_cfg("vless", vi_cli, vi_srv, tls=True, flow="xtls-rprx-vision"))
+        add_http("vless+vision", [srv, cli], vi_cli)
 
         # hysteria：QUIC over UDP，服务端另占一个 UDP 端口
         hy_srv, hy_cli = free_udp_port(), free_port()
