@@ -66,6 +66,9 @@ def _local_ip(iface="eth0"):
 
 # vless 入站按官方 `getDefaultFinalRule` 兜底阻断私有地址，回声服务绑非私网地址。
 TARGET_IP = os.environ.get("XHTTP_TEST_TARGET_IP") or _local_ip()
+# CI / 容器的 eth0 往往也是私网，官方 freedom 默认阻断私网，显式放行（同 h11 用例）。
+ECHO_ALLOW = {"finalRules": [{"action": "allow", "ip": [
+    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]}]}
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 
@@ -167,7 +170,7 @@ def server_cfg():
                 },
             }
         ],
-        "outbounds": [{"protocol": "freedom"}],
+        "outbounds": [{"protocol": "freedom", "settings": ECHO_ALLOW}],
     }
 
 

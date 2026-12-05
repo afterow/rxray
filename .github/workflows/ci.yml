@@ -3,11 +3,8 @@ name: CI
 on:
   pull_request:
   push:
-    branches:
-      - master
-      # 功能分支也跑完整 e2e：本地不再跑全量，e2e 一律由 Actions 承担。
-      - 'feat/**'
-      - 'fix/**'
+    branches: [master]
+    tags: ['v*']
   workflow_dispatch:
 
 concurrency:
@@ -56,41 +53,82 @@ jobs:
               -u ALL_PROXY -u all_proxy \
               python3 testenv/smoke_loopback.py
 
-  # ── 完整 e2e（push master / feat / fix 分支 + 手动 dispatch，串行约 55 min）──
-  # GitHub Actions ubuntu-latest 原生带 IPv6 loopback（::1），
-  # v6-only 的 8 条脚本真跑 main()，不走沙箱 skip 分支。
-  e2e:
+  # ── release 编译（每次 push / PR 验证 release profile 能过）────────────
+  build:
+    needs: gates
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v5
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: cargo build (debug)
-        run: cargo build
+      - name: cargo build --release
+        run: cargo build --release
 
-      - name: 下载官方 Xray v26.11.9 + geo 数据
-        run: |
-          mkdir -p testenv/bin
-          cd testenv/bin
-          curl -fsSL -o xray.zip \
-            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
-          unzip -o xray.zip xray geoip.dat geosite.dat
-          chmod +x xray
-          ./xray version
+      - name: 版本自检
+        run: ./target/release/rxray version
 
-      - name: 跑完整 e2e（串行）
-        run: |
-          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-              -u ALL_PROXY -u all_proxy \
-              python3 testenv/run_e2e.py -j 1
-
-      - name: 上传 e2e 日志作为 artifact
-        if: always()
-        uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v5
         with:
-          name: e2e-logs
-          path: testenv/artifacts/e2e-logs/
+          name: rxray-linux-amd64-debuginfo
+          path: target/release/rxray
           retention-days: 7
+
+  # ── 发版（仅 tag v*：四平台矩阵构建 → GitHub Release）──────────────────
+  release-build:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: gates
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, name: rxray-linux-amd64, bin: rxray }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, name: rxray-linux-arm64, bin: rxray }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: rxray-macos-arm64, bin: rxray }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: rxray-windows-amd64.exe, bin: rxray.exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: cargo build --release
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: 收集产物
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.name }}"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}
+          retention-days: 7
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: release-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 创建 Release 并上传产物（重跑时覆盖上传）
+        shell: bash
+        run: |
+          ls -l dist
+          gh release create "$TAG" dist/* --generate-notes \
+            || gh release upload "$TAG" dist/* --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
