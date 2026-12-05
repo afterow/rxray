@@ -246,12 +246,22 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
     let xhttp_cfg = xhttp_cfg_from(ss.xhttp_settings.as_ref());
     // packet-up / stream-up 经 path 共享同一个会话 id，因此需要
     // 按入站区分的 hub；stream-one 保持单流路径。
-    let xhttp_hub =
-        if net_is(ss, "xhttp") && matches!(xhttp_cfg.mode.as_str(), "packet-up" | "stream-up") {
-            Some(Arc::new(xhttp::XhttpHub::new(xhttp_cfg.clone())))
-        } else {
-            None
-        };
+    //
+    // `mode` 缺省（官方语义 `auto`）时，客户端按安全层选模式：REALITY 走
+    // `stream-one`（带 `downloadSettings` 时走 `stream-up`），其余走 `packet-up`。
+    // 所以 auto 在非 REALITY、或 REALITY 带下载配置时也必须建 hub，否则
+    // packet-up / stream-up 请求会被误当成 stream-one，读完请求头即 EOF。
+    let xhttp_auto_needs_hub = match xhttp_cfg.mode.as_str() {
+        "stream-one" | "packet-up" | "stream-up" => false,
+        _ => ss.security.as_deref() != Some("reality") || xhttp_cfg.download.is_some(),
+    };
+    let xhttp_hub = if net_is(ss, "xhttp")
+        && (matches!(xhttp_cfg.mode.as_str(), "packet-up" | "stream-up") || xhttp_auto_needs_hub)
+    {
+        Some(Arc::new(xhttp::XhttpHub::new(xhttp_cfg.clone())))
+    } else {
+        None
+    };
     // HTTP/3 上的 XHTTP：TLS 在 QUIC 内部，因此入站监听 UDP。
     let h3 = net_is(ss, "xhttp")
         && ss
