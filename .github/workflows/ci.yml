@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── 快速门禁（PR + push 都跑，约 3-5 min）──────────────────────────────
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --all-targets
+
+      - name: cargo build (debug)
+        run: cargo build
+
+      - name: smoke_loopback 20/20
+        run: |
+          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+              -u ALL_PROXY -u all_proxy \
+              python3 testenv/smoke_loopback.py
+
+  # ── 完整 e2e（只 push master + 手动 dispatch，串行约 55 min）───────────
+  # GitHub Actions ubuntu-latest 原生带 IPv6 loopback（::1），
+  # v6-only 的 8 条脚本真跑 main()，不走沙箱 skip 分支。
+  e2e:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cargo build (debug)
+        run: cargo build
+
+      - name: 下载官方 Xray v26.11.9 + geo 数据
+        run: |
+          cd testenv/bin
+          curl -fsSL -o xray.zip \
+            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+          unzip -o xray.zip xray geoip.dat geosite.dat
+          chmod +x xray
+          ./xray version
+
+      - name: 跑完整 e2e（串行）
+        run: |
+          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+              -u ALL_PROXY -u all_proxy \
+              python3 testenv/run_e2e.py -j 1
+
+      - name: 上传 e2e 日志作为 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: testenv/artifacts/e2e-logs/
+          retention-days: 7
