@@ -101,7 +101,9 @@ def h2c_doh_server(hits):
                     conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
                 elif isinstance(ev, StreamEnded):
                     body = bodies.pop(ev.stream_id, b"")
-                    hits.append((paths.get(ev.stream_id, b""), len(body)))
+                    # 记下查询报文的 ID（前 2 字节）：官方 DoH 的 newReqID() 恒为 0。
+                    qid = struct.unpack("!H", body[:2])[0] if len(body) >= 2 else -1
+                    hits.append((paths.get(ev.stream_id, b""), len(body), qid))
                     reply = dns_reply(body)
                     conn.send_headers(
                         ev.stream_id,
@@ -241,7 +243,16 @@ def main():
             bool(ttls2) and bool(ttls) and ttls2[0] < ttls[0] and ttls2[0] > 0,
             f"first={ttls} second={ttls2}",
         )
-        check(f"{label}: 桩收到 POST /dns-query", seen == [(b"/dns-query", seen[0][1])] if seen else False, f"seen={seen}")
+        check(
+            f"{label}: 桩收到 POST /dns-query",
+            bool(seen) and seen[0][0] == b"/dns-query",
+            f"seen={seen}",
+        )
+        check(
+            f"{label}: 查询报文 ID 为 0（官方 newReqID）",
+            bool(seen) and seen[0][2] == 0,
+            f"seen={seen}",
+        )
         # 官方 DoH 经 dispatcher 拨号，access 里是 `DNS ... h2c://... [<system> >> <出站>]`。
         try:
             with open(access, encoding="utf-8") as fh:

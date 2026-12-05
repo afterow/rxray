@@ -1252,7 +1252,8 @@ async fn query_addr(
 ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
     {
         let server = addr;
-        let id = rand_u16();
+        // 官方 ClassicNameServer：ID 递增。
+        let id = next_req_id();
         let msg = build_query_bytes(id, host, qtype, client_ip);
 
         let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
@@ -1413,7 +1414,8 @@ impl QueryState {
             }
         }
         let client = guard.as_ref()?;
-        let id = rand_u16();
+        // 官方 DoHNameServer.newReqID() 恒为 0。
+        let id = 0u16;
         let msg = build_query_bytes(id, host, qtype, client_ip);
         client.send(&msg);
         let mut buf = vec![0u8; 4096];
@@ -1498,7 +1500,8 @@ impl QueryState {
         }
         let conn = guard.as_ref().map(|(_, c)| c.clone())?;
 
-        let id = rand_u16();
+        // 官方 QUICNameServer.newReqID() 恒为 0。
+        let id = 0u16;
         let msg = build_query_bytes(id, host, qtype, client_ip);
         let fut = async {
             let (mut send, mut recv) = conn.open_bi().await.ok()?;
@@ -1590,7 +1593,8 @@ async fn query_h2c(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        let id = rand_u16();
+        // 官方 DoH 的 newReqID() 恒为 0（h2c 也是同一个 name server）。
+        let id = 0u16;
         let msg = build_query_bytes(id, host, qtype, client_ip);
         let req = http::Request::builder()
             .method("POST")
@@ -1655,7 +1659,8 @@ async fn query_tcp(
             .collect(),
         None => vec![addr],
     };
-    let id = rand_u16();
+    // 官方 TCPNameServer：ID 递增。
+    let id = next_req_id();
     let msg = build_query_bytes(id, host, qtype, client_ip);
     // 不带 `+local` 的 `tcp://`：官方走 `internet.Dial`，也就是按路由规则选出站、
     // 可能经代理发出。回调存在就照这个语义拨，否则退回直连（等价于 `tcp+local://`）。
@@ -1819,9 +1824,14 @@ fn skip_name(msg: &[u8], mut off: usize) -> Option<usize> {
     }
 }
 
-fn rand_u16() -> u16 {
-    use rand::Rng;
-    rand::thread_rng().gen()
+/// 官方 UDP/TCP 的 `newReqID()`：`atomic.AddUint32(&s.reqID, 1)`，从 1 开始递增。
+/// ID 只用于把回包对上，进程内共用一个计数器即可（比官方的 per-server 更严格唯一）。
+static REQ_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn next_req_id() -> u16 {
+    REQ_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1) as u16
 }
 
 /// 脚本里 `xray.dns.Servers[i]:Query(...)` 的桥：按 server 下标做同步查询。
