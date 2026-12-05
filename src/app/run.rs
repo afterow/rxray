@@ -190,6 +190,16 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         cfg.dns.as_ref().is_some_and(|d| d.serve_stale),
         cfg.dns.as_ref().map(|d| d.serve_expired_ttl).unwrap_or(0),
     );
+    // 顶层 `fakeDns`：官方 `FakeDNSEngine`，池建不起来就是启动失败。
+    if let Some(v) = cfg.fake_dns.as_ref() {
+        match crate::fakedns::FakeDnsPools::from_config(v) {
+            Ok(pools) => dns_resolver.set_fake_pools(std::sync::Arc::new(pools)),
+            Err(e) => {
+                println!("Failed to start: app/dns/fakedns: {e}");
+                std::process::exit(255);
+            }
+        }
+    }
     let resolver = std::sync::Arc::new(dns_resolver);
     // 官方 `DNS.Start`：建状态池时执行脚本顶层并校验 `HandleDNSQuery`，失败即启动失败。
     if let Some(engine) = dns_script {

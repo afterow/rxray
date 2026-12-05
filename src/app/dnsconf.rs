@@ -423,7 +423,14 @@ pub(crate) fn dns_server_from_address(
             "main: failed to create server > app/dns: failed to create client > app/dns: failed to create nameserver > parse \"{}\": {e}", go_quote(base)
         ));
     }
-    // DoH/DoT/localhost/fakedns 这几类官方有专门实现，rxray 还不支持，按原来的做法跳过。
+    // 官方 `strings.EqualFold(u.String(), "fakedns")`：只认整串，据此接上 `fakeDns` 池。
+    if base.eq_ignore_ascii_case("fakedns") && port.is_none() {
+        let mut s = dns::DnsServer::new(std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+        s.fake = true;
+        s.endpoint = "fakedns".to_string();
+        return Ok(Some(s));
+    }
+    // DoH/DoT/localhost 这几类官方有专门实现，rxray 还不支持，按原来的做法跳过。
     if base.starts_with("localhost")
         || base.starts_with("fakedns")
         || base.starts_with("https://")

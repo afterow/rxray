@@ -195,6 +195,9 @@ fn cidr_match(net: IpAddr, bits: u8, ip: IpAddr) -> bool {
 #[derive(Clone, Debug)]
 pub struct DnsServer {
     pub addr: SocketAddr,
+    /// `servers: ["fakedns"]`：不查上游，直接把这个域名换成池里的假地址（官方
+    /// `FakeDNSServer`，`addr` 只是占位）。
+    pub fake: bool,
     /// `servers[].domains`：非空时这个 server 只服务命中的域名（官方按 `Domain_Substr` 解析）。
     pub domains: Vec<crate::route::DomainPattern>,
     /// `servers[].skipFallback`：不参与兜底查询（只在域名规则命中时才用）。
@@ -234,6 +237,7 @@ impl DnsServer {
     pub fn new(addr: SocketAddr) -> Self {
         DnsServer {
             addr,
+            fake: false,
             domains: Vec::new(),
             skip_fallback: false,
             expected: None,
@@ -319,6 +323,8 @@ pub struct Resolver {
     /// `dns.script` 的 Lua 引擎；配了它就不再走上游串行/并行解析。
     /// 用 `OnceLock` 是为了能在 `Arc<Resolver>` 建好之后（启动校验阶段）再挂上去。
     script: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::dns_script::DnsScript>>>,
+    /// 顶层 `fakeDns` 的池（官方 `FakeDNSEngine`），`servers: ["fakedns"]` 用它作答。
+    fake_pools: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::fakedns::FakeDnsPools>>>,
 }
 
 impl Resolver {
@@ -367,7 +373,18 @@ impl Resolver {
             serve_expired_ttl: 0,
             cache: std::sync::Arc::new(Mutex::new(HashMap::new())),
             script: std::sync::Arc::new(std::sync::OnceLock::new()),
+            fake_pools: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// 挂上 `fakeDns` 的池（官方 `FakeDNSEngine` 特性）。
+    pub fn set_fake_pools(&self, pools: std::sync::Arc<crate::fakedns::FakeDnsPools>) {
+        let _ = self.fake_pools.set(pools);
+    }
+
+    /// 供 `destOverride: ["fakedns"]` 反查域名。
+    pub fn fake_pools(&self) -> Option<std::sync::Arc<crate::fakedns::FakeDnsPools>> {
+        self.fake_pools.get().cloned()
     }
 
     /// 挂上 `dns.script` 的引擎（官方 `DNS.script`）。
@@ -818,6 +835,33 @@ impl Resolver {
         host: &str,
         qtype: u16,
     ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+        if server.fake {
+            // 官方 `FakeDNSServer.QueryIP`：ttl 固定 1，池没挂上就是错误。
+            let Some(pools) = self.fake_pools() else {
+                crate::logsink::write_dns(
+                    "FakeDNS",
+                    "Unable to locate a fake DNS Engine",
+                    &format!("{}.", host.trim_end_matches('.')),
+                    &[],
+                    None,
+                );
+                return None;
+            };
+            let v4 = qtype == 1;
+            let v6 = qtype == 28;
+            let ips = pools.get_fake_ip_for_domain3(host, v4, v6);
+            if ips.is_empty() {
+                return Some((Vec::new(), None, 0));
+            }
+            crate::logsink::write_dns(
+                "FakeDNS",
+                "got answer:",
+                &format!("{}.", host.trim_end_matches('.')),
+                &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                None,
+            );
+            return Some((ips, Some(1), 0));
+        }
         // 官方 `toDnsContext`：DNS 客户端查上游前挂 `AccessMessage{From: "DNS", To: addr}`，
         // dispatcher 再补 Detour `<xray.system.uuid> >> <默认出站>`（批次 371）。
         crate::logsink::write_access_detour(

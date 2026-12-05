@@ -46,6 +46,10 @@ pub struct Config {
     /// 核心版本（批次 354）。
     #[serde(default)]
     pub version: Option<serde_json::Value>,
+    /// `"fakeDns": {...}` / `[{...}]` — 官方 `FakeDnsPoolMulti`：假地址池，
+    /// 由 `dns.servers: ["fakedns"]` 与 `destOverride: ["fakedns"]` 使用。
+    #[serde(default, rename = "fakeDns")]
+    pub fake_dns: Option<serde_json::Value>,
 }
 
 /// 官方 `[]conf.InboundDetourConfig` 等切片字段：`null` 解成 nil slice（空列表），

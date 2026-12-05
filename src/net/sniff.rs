@@ -5,6 +5,7 @@
 //! `domainsExcluded`/`ipsExcluded` 决定哪些目标跳过改写，`routeOnly` 决定改写只作用于路由
 //! 还是连拨号目标一起改（`routeOnly: true` 时仍然拨客户端原始目标）。
 
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -51,14 +52,26 @@ impl SniffCfg {
         }
     }
 
-    /// `destOverride` 里是否包含会改写目标的协议名（`fakedns` 这类本仓未实现的忽略）。
+    /// `destOverride` 里是否包含会改写目标的协议名。`fakedns` / `fakedns+others`
+    /// 不靠字节嗅探，单独在 `detect_target` 里处理，这里一律不算。
     fn allows(&self, protocol: Protocol) -> bool {
         self.dest_override.iter().any(|p| match protocol {
             Protocol::Http => p == "http",
             // 官方把 https/ssl 当成 tls 的别名（`SniffingConfig.Build` 归一化）。
             Protocol::Tls => p == "tls" || p == "https" || p == "ssl",
             Protocol::Quic => p == "quic",
+            Protocol::FakeDns | Protocol::FakeDnsPlus => false,
         })
+    }
+
+    /// `destOverride` 里是否写了 `fakedns`（只认整串）。
+    fn wants_fake_dns(&self) -> bool {
+        self.dest_override.iter().any(|p| p == "fakedns")
+    }
+
+    /// `destOverride` 里是否写了 `fakedns+others`（先反查假地址，再回落到字节嗅探）。
+    fn wants_fake_dns_others(&self) -> bool {
+        self.dest_override.iter().any(|p| p == "fakedns+others")
     }
 }
 
@@ -68,6 +81,11 @@ pub enum Protocol {
     Tls,
     /// 官方 `common/protocol/quic/sniff.go`：UDP 上解 QUIC Initial 的 CRYPTO 帧。
     Quic,
+    /// 官方 `app/dispatcher/fakednssniffer.go`：目标地址在 `fakeDns` 池里，
+    /// 域名直接从池里查回来，一个字节都不用解。
+    FakeDns,
+    /// `fakedns+others`：池命中后再跑字节嗅探，域名取嗅探结果。
+    FakeDnsPlus,
 }
 
 impl Protocol {
@@ -77,6 +95,8 @@ impl Protocol {
             Protocol::Http => "http",
             Protocol::Tls => "tls",
             Protocol::Quic => "quic",
+            Protocol::FakeDns => "fakedns",
+            Protocol::FakeDnsPlus => "fakedns+others",
         }
     }
 }
@@ -100,12 +120,77 @@ pub fn detect(buf: &[u8], cfg: &SniffCfg) -> Option<Sniffed> {
         let domain = match protocol {
             Protocol::Http => parse_http_host(buf)?,
             Protocol::Tls => parse_tls_sni(buf)?,
-            // TCP 数据集里没有 QUIC（QUIC 只走 `detect_udp`）。
-            Protocol::Quic => return None,
+            // TCP 数据集里没有 QUIC（QUIC 只走 `detect_udp`），假地址也不靠字节嗅探。
+            Protocol::Quic | Protocol::FakeDns | Protocol::FakeDnsPlus => return None,
         };
         return Some(Sniffed { protocol, domain });
     }
     None
+}
+
+/// 带目标地址的 TCP 嗅探：先看 `destOverride` 里的 `fakedns` / `fakedns+others`，
+/// 没有这两项时与 `detect` 等价。
+pub fn detect_target(
+    buf: &[u8],
+    cfg: &SniffCfg,
+    host: &str,
+    pools: Option<&crate::fakedns::FakeDnsPools>,
+) -> Option<Sniffed> {
+    if !cfg.enabled || cfg.metadata_only {
+        return None;
+    }
+    if !cfg.wants_fake_dns() && !cfg.wants_fake_dns_others() {
+        return detect(buf, cfg);
+    }
+    let domain = host
+        .parse::<IpAddr>()
+        .ok()
+        .and_then(|ip| pools.map(|p| p.get_domain(ip)))
+        .filter(|d| !d.is_empty());
+    if cfg.wants_fake_dns() {
+        // 官方只配 fakedns 时，池里查不到就不可能有结论。
+        return domain.map(|d| Sniffed {
+            protocol: Protocol::FakeDns,
+            domain: d,
+        });
+    }
+    // `fakedns+others`：官方要求地址先落在池内，才允许继续跑字节嗅探。
+    domain?;
+    detect(buf, cfg).map(|d| Sniffed {
+        protocol: Protocol::FakeDnsPlus,
+        domain: d.domain,
+    })
+}
+
+/// UDP 侧的 `detect_target`：多一层 QUIC 嗅探。
+pub fn detect_udp_target(
+    buf: &[u8],
+    cfg: &SniffCfg,
+    host: &str,
+    pools: Option<&crate::fakedns::FakeDnsPools>,
+) -> Option<Sniffed> {
+    if !cfg.enabled || cfg.metadata_only {
+        return None;
+    }
+    if !cfg.wants_fake_dns() && !cfg.wants_fake_dns_others() {
+        return detect_udp(buf, cfg);
+    }
+    let domain = host
+        .parse::<IpAddr>()
+        .ok()
+        .and_then(|ip| pools.map(|p| p.get_domain(ip)))
+        .filter(|d| !d.is_empty());
+    if cfg.wants_fake_dns() {
+        return domain.map(|d| Sniffed {
+            protocol: Protocol::FakeDns,
+            domain: d,
+        });
+    }
+    domain?;
+    detect_udp(buf, cfg).map(|d| Sniffed {
+        protocol: Protocol::FakeDnsPlus,
+        domain: d.domain,
+    })
 }
 
 /// UDP 侧嗅探：官方 UDP 数据集只有 QUIC（BitTorrent/uTP 本仓未实现）。
@@ -830,5 +915,65 @@ mod tests {
         let mut out = Vec::new();
         p.read_to_end(&mut out).await.unwrap();
         assert_eq!(out, b"hello ");
+    }
+    fn pools_for(ip_pool: &str) -> crate::fakedns::FakeDnsPools {
+        crate::fakedns::FakeDnsPools::from_config(&serde_json::json!({
+            "ipPool": ip_pool,
+            "poolSize": 100
+        }))
+        .expect("池应能建起来")
+    }
+
+    fn cfg_with(dest: &str) -> SniffCfg {
+        SniffCfg {
+            enabled: true,
+            dest_override: vec![dest.to_string()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fakedns_sniff_maps_fake_ip_back_to_domain() {
+        let pools = pools_for("10.111.0.0/16");
+        let ip = pools.get_fake_ip_for_domain3("allow.test", true, false)[0];
+        let cfg = cfg_with("fakedns");
+        let got = detect_target(b"", &cfg, &ip.to_string(), Some(&pools));
+        assert_eq!(got.as_ref().map(|d| d.domain.as_str()), Some("allow.test"));
+        assert_eq!(got.map(|d| d.protocol), Some(Protocol::FakeDns));
+        // 池外地址：只配 fakedns 时没有任何结论，也不会回落到字节嗅探。
+        let http = b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        assert!(detect_target(http, &cfg, "127.0.0.1", Some(&pools)).is_none());
+        // 没挂池时同样没结论。
+        assert!(detect_target(b"", &cfg, &ip.to_string(), None).is_none());
+    }
+
+    #[test]
+    fn fakedns_plus_others_needs_pool_hit_then_sniffs() {
+        let pools = pools_for("10.111.0.0/16");
+        let ip = pools.get_fake_ip_for_domain3("allow.test", true, false)[0];
+        let http = b"GET / HTTP/1.1\r\nHost: allow.test\r\n\r\n";
+        // 官方 `fakedns+others` 只是「假地址命中后才允许继续嗅探」的开关，
+        // 真正嗅什么仍由 destOverride 里的 http/tls 决定。
+        let cfg = SniffCfg {
+            dest_override: vec!["fakedns+others".into(), "http".into()],
+            ..cfg_with("fakedns")
+        };
+        let got = detect_target(http, &cfg, &ip.to_string(), Some(&pools));
+        assert_eq!(
+            got.as_ref().map(|d| d.protocol),
+            Some(Protocol::FakeDnsPlus)
+        );
+        assert_eq!(got.as_ref().map(|d| d.domain.as_str()), Some("allow.test"));
+        // 池外地址：官方直接不嗅探，即使载荷里有明文 Host。
+        assert!(detect_target(http, &cfg, "127.0.0.1", Some(&pools)).is_none());
+    }
+
+    #[test]
+    fn fakedns_udp_path_shares_the_pool() {
+        let pools = pools_for("10.111.0.0/16");
+        let ip = pools.get_fake_ip_for_domain3("quic.test", true, false)[0];
+        let cfg = cfg_with("fakedns");
+        let got = detect_udp_target(b"", &cfg, &ip.to_string(), Some(&pools));
+        assert_eq!(got.as_ref().map(|d| d.domain.as_str()), Some("quic.test"));
     }
 }

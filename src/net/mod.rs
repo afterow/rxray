@@ -6,6 +6,7 @@
 
 pub(crate) mod dns;
 pub(crate) mod dns_script;
+pub(crate) mod fakedns;
 pub(crate) mod finalrule;
 pub(crate) mod find_process;
 pub(crate) mod geoip;
