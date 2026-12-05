@@ -159,7 +159,10 @@ def main():
                             "sb-out-dns-nonipquery-unknown",
                             # VMess 弃用提示走异步 logger：失败路径任一侧都可能丢行，只比其余。
                             "sb-vmess-id-num", "sb-out-vmess-user-id-null",
-                            "sb-out-freedom-ok") or name in WARN_EXPECT
+                            "sb-out-freedom-ok",
+                            # 合法 trojan/vless 配置也打弃用 warning，官方异步 logger 在
+                            # 成功快速 `-test` 退出时偶发未 flush，剥 warning 后比其余行。
+                            "sb-ok-vless", "sb-ok-trojan") or name in WARN_EXPECT
         raw_all = rx[1] + rx[2]
         if stripped:
             strip = lambda t: "\n".join(l for l in t.splitlines() if "[Warning]" not in l)

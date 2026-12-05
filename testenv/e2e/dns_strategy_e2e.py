@@ -126,6 +126,20 @@ def case_no_system_hosts():
 
 def main():
     workdir = tempfile.mkdtemp(prefix="b340-dns-")
+    # 批次 340 `useSystemHosts` 依赖 /etc/hosts 有 `accounts.feishu.cn → 127.0.0.2`。
+    # 本机可能是干净的 K8s 镜像，启动前注入一行、退出时恢复。
+    HOSTS_PATH = "/etc/hosts"
+    MARKER = f"# rxray-e2e-b340: {SYS_HOST}\n"
+    old_hosts = open(HOSTS_PATH).read() if os.path.exists(HOSTS_PATH) else ""
+    inject = False
+    if f" {SYS_HOST}\n" not in old_hosts and f" {SYS_HOST} " not in old_hosts and f"\t{SYS_HOST}" not in old_hosts:
+        try:
+            with open(HOSTS_PATH, "a") as f:
+                f.write(f"127.0.0.2\t{SYS_HOST}\t{MARKER}")
+            inject = True
+        except PermissionError:
+            print(f"  [skip] 无法写 /etc/hosts（需要 root），system-hosts 用例预期 FAIL")
+
     up = subprocess.Popen([sys.executable, os.path.join(ROOT, "testenv", "e2e", "dns_server.py"),
                            str(DNS_A), "127.0.0.1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     a = {"address": "127.0.0.1", "port": DNS_A}
@@ -149,6 +163,12 @@ def main():
             up.wait(timeout=3)
         except subprocess.TimeoutExpired:
             up.kill()
+        if inject:
+            # 恢复 /etc/hosts
+            try:
+                open(HOSTS_PATH, "w").write(old_hosts)
+            except Exception:
+                pass
     fails = [r for r in results if not r[1]]
     print(f"\nSUMMARY: {len(results) - len(fails)} passed, {len(fails)} failed")
     for name, _, detail in fails:
