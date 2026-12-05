@@ -31,9 +31,24 @@ KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
 WEB = 39650
-HOST = [a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
-        if not a.startswith("127.")]
-HOST = HOST[0] if HOST else "127.0.0.1"
+def pick_eth0_addr():
+    """取 `eth0` 自己的 IPv4：用例 C 绑的就是 eth0，目标得是本机 eth0 地址才叫
+    「经 eth0 回到自己」。CI 上 `hostname -I` 的第一项不一定是 eth0（多网卡时
+    可能是 docker0 之类），按网卡名取更稳。"""
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "eth0"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for tok in out.split():
+            if tok.count(".") == 3 and not tok.startswith("127."):
+                return tok.split("/")[0]
+    except Exception:  # noqa: BLE001  没有 ip 命令就退回 hostname -I
+        pass
+    addrs = [a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+             if not a.startswith("127.")]
+    return addrs[0] if addrs else "127.0.0.1"
+
+
+HOST = pick_eth0_addr()
 
 ok = 0
 fail = 0
@@ -173,8 +188,9 @@ def run_case(label, alpn, mport, uport, interface, expect_ok, listen="127.0.0.1"
         # 隧道里的目标用宿主非 loopback 地址：官方 masque 的 netstack 会丢 loopback 目标。
         # 预期失败的场景（如 B：eth0 到 loopback 无路由）只需确认拿不到正文，
         # 不必等满默认 2×20s 的重试窗口——那是本套件 47s 里的主要空等。
+        # h3 场景在 CI 四片并行时 QUIC 握手会被 CPU 抢，给足重试与超时。
         data = fetch(uport, b"masque-sockopt-probe", host=HOST,
-                     tries=2 if expect_ok else 1, timeout=20 if expect_ok else 3)
+                     tries=3 if expect_ok else 1, timeout=30 if expect_ok else 3)
         got = b"masque-sockopt-probe" in data
         what = f"mark={mark}" if mark is not None else f"interface={interface}"
         if expect_ok:
