@@ -6,9 +6,9 @@
 
 ![Rust](https://img.shields.io/badge/Rust-2021-ed6b3a?logo=rust&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-4a90d9)
-![Tests](https://img.shields.io/badge/cargo%20test-819%20passed-2ea44f)
-![E2E](https://img.shields.io/badge/e2e-182%2F182-2ea44f)
-![Batch](https://img.shields.io/badge/batch-b473-6f42c1)
+![Tests](https://img.shields.io/badge/cargo%20test-827%20passed-2ea44f)
+![E2E](https://img.shields.io/badge/e2e-194%2F194-2ea44f)
+![Batch](https://img.shields.io/badge/batch-b485-6f42c1)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
 </div>
@@ -133,7 +133,7 @@ JSON / protobuf 互转：
 |---|---|---|
 | 编译告警 | `cargo clippy --all-targets -- -D warnings` | 0 warning |
 | 代码格式 | `cargo fmt --all --check` | 干净 |
-| 单元测试 | `cargo test --all-targets` | 825 passed / 0 failed / 13 ignored |
+| 单元测试 | `cargo test --all-targets` | 827 passed / 0 failed / 13 ignored |
 | 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 20 / 20（协议：socks→freedom、vless、vmess、trojan、socks-udp、hysteria；传输/特性：vless+tls、vision、ws、ws-early、grpc、xhttp（stream-one/packet-up/stream-up/auto）、httpupgrade；出站链：socks-out、http-out；路由规则：freedom-allow、freedom-block） |
 | masque 入站自测 | `bash testenv/scripts/masque_inbound_selfcheck.sh` | 9 / 9（分配、路由、UDP、TCP、ICMP4/6、分片、PTB、TTL） |
 | 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
@@ -141,7 +141,7 @@ JSON / protobuf 互转：
 | 配置构建校验 | settings 字段级错误链用例 | 189 / 189 |
 | 端到端 | `python3 testenv/run_e2e.py -j 6`（194 条，本机约 9 分钟；串行约 55 分钟） | 194 / 194 |
 
-前五项在提交前本机手工执行（合规门禁：clippy 告警即失败、格式必须干净）；仓库不再附带 CI 配置。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
+前五项在提交前本机手工执行，GitHub Actions 的 `gates` job（每次 PR 与 push master）会再跑一遍：先打开 `net.ipv4.ping_group_range`、下载 geoip/geosite，再依次执行 fmt / clippy / test / build / smoke。`e2e` job 只在 push master 或手动 dispatch 时串行跑完整 194 条（约 55 分钟），失败日志作为 artifact 上传。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
 
 对照基线是官方 release 二进制（放在 `testenv/bin/`，不入库）。差分不是"看起来一样"，而是逐行比对日志与线上字节。后三项的大型测试台依赖 `testenv/run.sh up` 拉起的数百个实例，需要多 GB 内存，不适合在 CI 里跑。
 
@@ -181,7 +181,7 @@ src/            内核实现，按功能分组的模块树（101 个模块 + mai
   app/          运行期分层，从原单文件 main.rs 拆出（21，见下）
   main.rs       模块声明、全局预导入与 fn main()
 testenv/        对照测试台（官方二进制 + 探针 + 互通台）
-  e2e/          端到端用例与探针脚本（182 条用例的执行体）
+  e2e/          端到端用例与探针脚本（194 条用例的执行体）
   scripts/      独立验收脚本（masque 系列 *.sh）
   configs/      配置样例，按传输 / 协议 / 异常场景分类
   certs/        自签证书与密钥
