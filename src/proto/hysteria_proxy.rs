@@ -188,7 +188,7 @@ pub fn send_udp_message(conn: &quinn::Connection, msg: &UdpMessage) -> io::Resul
     for frag in frag_udp_message(msg, MAX_DATAGRAM_FRAME_SIZE) {
         frag.serialize(&mut buf);
         conn.send_datagram(bytes::Bytes::copy_from_slice(&buf))
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria datagram: {e}")))?;
+            .map_err(|e| io::Error::other(format!("hysteria datagram: {e}")))?;
     }
     Ok(())
 }

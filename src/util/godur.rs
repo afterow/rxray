@@ -50,14 +50,11 @@ fn leading_int(s: &str) -> Result<(u64, &str), ()> {
         if !c.is_ascii_digit() {
             break;
         }
-        if x > u64::MAX / 10 {
-            return Err(());
-        }
         let d = c - b'0';
-        x = x * 10 + d as u64;
-        if x > u64::MAX {
-            return Err(());
-        }
+        x = match x.checked_mul(10).and_then(|v| v.checked_add(d as u64)) {
+            Some(v) => v,
+            None => return Err(()),
+        };
         i += 1;
     }
     Ok((x, &s[i..]))
@@ -198,7 +195,7 @@ pub fn format_value(v: &Value) -> String {
         Value::Number(n) => {
             // Go 把 JSON 数字解成 float64；%v 打印最短表示，整数不带小数点。
             if let Some(i) = n.as_i64() {
-                if i as f64 == i as f64 && n.to_string().parse::<f64>().map(|f| f == i as f64).unwrap_or(false) {
+                if n.to_string().parse::<f64>().map(|f| f == i as f64).unwrap_or(false) {
                     return i.to_string();
                 }
             }

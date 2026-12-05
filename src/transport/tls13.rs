@@ -537,7 +537,7 @@ fn seal_reality_session_id(
     let hk = Hkdf::<Sha256>::new(Some(&random[..20]), shared.as_bytes());
     let mut auth_key = [0u8; 32];
     hk.expand(b"REALITY", &mut auth_key)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "reality: hkdf"))?;
+        .map_err(|_| io::Error::other("reality: hkdf"))?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -555,7 +555,7 @@ fn seal_reality_session_id(
     let nonce = GenericArray::from_slice(&random[20..32]);
     let sealed = cipher
         .encrypt(nonce, Payload { msg: &session_id[..16], aad: hello_zeroed })
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "reality: seal"))?;
+        .map_err(|_| io::Error::other("reality: seal"))?;
     session_id.copy_from_slice(&sealed[..32]);
     Ok(auth_key)
 }
@@ -789,9 +789,7 @@ where
     }
     let (cipher_suite, share_group, share_data) = parse_server_hello(&body)?;
     let suite = Suite::from_id(cipher_suite).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            format!("tls: cipher {cipher_suite:#06x} not implemented"),
+        io::Error::other(format!("tls: cipher {cipher_suite:#06x} not implemented"),
         )
     })?;
     // REALITY note: the REALITY server forwards a ClientHello whose session_id it
@@ -836,9 +834,7 @@ where
             .as_bytes()
             .to_vec()
     } else {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("tls: unsupported server key share group {share_group:#06x}"),
+        return Err(io::Error::other(format!("tls: unsupported server key share group {share_group:#06x}"),
         ));
     };
     let hl = suite.hash_len();

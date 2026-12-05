@@ -305,7 +305,7 @@ pub(crate) async fn open_xmux(
                     let e = pool
                         .get(&key)
                         .and_then(|list| list.iter().min_by_key(|e| e.active.load(Ordering::SeqCst)).cloned())
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "xmux: empty pool"))?;
+                        .ok_or_else(|| io::Error::other("xmux: empty pool"))?;
                     drop(pool);
                     match finish_xmux_tunnel(&e, xcfg, mode, session).await {
                         Ok(t) => return Ok(t),
@@ -560,13 +560,13 @@ pub(crate) async fn open_transport(server: &str, ss: &StreamSettings, via: Optio
             if std::env::var_os("RXRAY_DBG_ERR").is_some() {
                 eprintln!("rxray: grpc raw error: {e}");
             }
-            io::Error::new(io::ErrorKind::Other, grpc_dial_text(&e, server))
+            io::Error::other(grpc_dial_text(&e, server))
         });
     }
     if is_xhttp {
         // 官方 splithttp 出站拨号/握手失败一律静默（实测 404/半关/拒绝三例均无
         // `failed to process outbound traffic` 行）；这里用专用前缀让日志层跳过。
-        return r.map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xhttp: silent dial failure: {e}")));
+        return r.map_err(|e| io::Error::other(format!("xhttp: silent dial failure: {e}")));
     }
     r
 }
@@ -623,7 +623,7 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
         let stream = ob
             .connect_plain()
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("hysteria dial {server}: {e}")))?;
+            .map_err(|e| io::Error::other(format!("hysteria dial {server}: {e}")))?;
         return Ok(Transport::Hyst(Box::new(stream)));
     }
     if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp") {

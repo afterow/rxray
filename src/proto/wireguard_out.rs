@@ -332,7 +332,7 @@ impl WireguardOutbound {
         std::thread::Builder::new()
             .name("wireguard-out".to_string())
             .spawn(move || run_driver(dev, rx))
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("spawn wireguard thread: {e}")))?;
+            .map_err(|e| io::Error::other(format!("spawn wireguard thread: {e}")))?;
         let d = Arc::new(Driver { tx });
         *slot = Some(Arc::clone(&d));
         Ok(d)
@@ -629,7 +629,7 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
                         }
                         Err(e) => {
                             let _ = ready
-                                .send(Err(io::Error::new(io::ErrorKind::Other, format!("tcp connect: {e}"))));
+                                .send(Err(io::Error::other(format!("tcp connect: {e}"))));
                         }
                     }
                 }
@@ -655,7 +655,7 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
                             // UDP 绑定即「就绪」
                         }
                         Err(e) => {
-                            let _ = ready.send(Err(io::Error::new(io::ErrorKind::Other, format!("udp bind: {e}"))));
+                            let _ = ready.send(Err(io::Error::other(format!("udp bind: {e}"))));
                         }
                     }
                 }

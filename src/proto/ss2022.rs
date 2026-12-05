@@ -665,9 +665,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Ss2022Io<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if !self.r_header_done && !self.is_client {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::Other,
-                "ss2022: header not read yet",
+            return Poll::Ready(Err(io::Error::other("ss2022: header not read yet",
             )));
         }
         // The server sends its header together with the first payload, so the

@@ -1705,9 +1705,7 @@ impl AsyncWrite for QuicStream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         match std::pin::Pin::new(&mut self.send).poll_write(cx, buf) {
             std::task::Poll::Ready(Ok(n)) => std::task::Poll::Ready(Ok(n)),
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e.to_string(),
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::other(e.to_string(),
             ))),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
@@ -1718,9 +1716,7 @@ impl AsyncWrite for QuicStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match std::pin::Pin::new(&mut self.send).poll_flush(cx) {
             std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(())),
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e.to_string(),
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::other(e.to_string(),
             ))),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
@@ -1731,9 +1727,7 @@ impl AsyncWrite for QuicStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match std::pin::Pin::new(&mut self.send).poll_shutdown(cx) {
             std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(())),
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e.to_string(),
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::other(e.to_string(),
             ))),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
@@ -2080,7 +2074,7 @@ pub async fn serve_with_socket(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("hysteria tls: {e}")))?
+        .map_err(|e| std::io::Error::other(format!("hysteria tls: {e}")))?
         .with_no_client_auth()
         .with_single_cert(
             crate::http3::load_cert(&cfg.cert_file)?,
@@ -2131,7 +2125,7 @@ pub async fn serve_with_socket(
             crate::finalmask_udp::WrapDest::default(),
         )
         .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
+        .map_err(|e| std::io::Error::other(e.to_string()))?
     };
     let sock = match cfg.filter.clone() {
         Some(f) => crate::udp_filter::FilteredSocket::new(base_sock, f) as std::sync::Arc<dyn quinn::AsyncUdpSocket>,

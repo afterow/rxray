@@ -166,7 +166,7 @@ impl DohResolver {
         let v = guard
             .recv()
             .await
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "resolver closed"))?;
+            .ok_or_else(|| io::Error::other("resolver closed"))?;
         let n = v.len().min(buf.len());
         buf[..n].copy_from_slice(&v[..n]);
         Ok(n)
@@ -321,7 +321,7 @@ async fn dial(
     }
     let (send, conn) = h2::client::handshake(tls)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h2 handshake: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xdns: DoH h2 handshake: {e}")))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -565,7 +565,7 @@ async fn dial_h3(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 tls: {e}")))?
+        .map_err(|e| io::Error::other(format!("xdns: DoH h3 tls: {e}")))?
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     tls.dangerous()
@@ -595,12 +595,12 @@ async fn dial_h3(
     endpoint.set_default_client_config(cfg);
     let conn = endpoint
         .connect(*addr, host)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 connect: {e}")))?
+        .map_err(|e| io::Error::other(format!("xdns: DoH h3 connect: {e}")))?
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 handshake: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xdns: DoH h3 handshake: {e}")))?;
     let (h3_conn, send) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 client: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xdns: DoH h3 client: {e}")))?;
     // h3 连接对象必须一直活着（它自带驱动，drop 会拆掉控制流）；endpoint 由调用方持有，
     // 连接重建时会一起丢弃（否则 UDP socket 泄漏）。
     std::mem::forget(h3_conn);
@@ -627,19 +627,19 @@ async fn post_h3(
         guard
             .send_request(req)
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 send: {e}")))?
+            .map_err(|e| io::Error::other(format!("xdns: DoH h3 send: {e}")))?
     };
     let (mut tx, mut recv) = stream.split();
     tx.send_data(Bytes::from(p.to_vec()))
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 body: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xdns: DoH h3 body: {e}")))?;
     tx.finish()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 finish: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xdns: DoH h3 finish: {e}")))?;
     let resp = recv
         .recv_response()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 response: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xdns: DoH h3 response: {e}")))?;
     match resp.status() {
         http::StatusCode::OK => {}
         other => {
@@ -655,9 +655,7 @@ async fn post_h3(
                     }
                 }
             }
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("xdns: DoH code {other}"),
+            return Err(io::Error::other(format!("xdns: DoH code {other}"),
             ));
         }
     }
@@ -675,7 +673,7 @@ async fn post_h3(
             }
             Ok(None) => break,
             Err(e) => {
-                return Err(io::Error::new(io::ErrorKind::Other, format!("xdns: DoH h3 read: {e}")))
+                return Err(io::Error::other(format!("xdns: DoH h3 read: {e}")))
             }
         }
     }
@@ -810,7 +808,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 fn io_status(msg: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, msg.to_string())
+    io::Error::other(msg.to_string())
 }
 
 /// 一次 DoH 查询：`POST <url>`，`content-type/accept: application/dns-message`。
@@ -830,12 +828,12 @@ async fn post(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xdns: DoH request: {e}")))?;
     let (resp_fut, mut up) = send
         .send_request(req, false)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xdns: DoH send: {e}")))?;
     up.send_data(Bytes::from(p.to_vec()), true)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH body: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xdns: DoH body: {e}")))?;
     let resp = resp_fut
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("xdns: DoH response: {e}")))?;
+        .map_err(|e| io::Error::other(format!("xdns: DoH response: {e}")))?;
     match resp.status() {
         http::StatusCode::OK => {}
         http::StatusCode::TOO_MANY_REQUESTS => {
@@ -849,15 +847,11 @@ async fn post(
                     *g = at;
                 }
             }
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("xdns: DoH code {}", resp.status()),
+            return Err(io::Error::other(format!("xdns: DoH code {}", resp.status()),
             ));
         }
         other => {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("xdns: DoH code {other}"),
+            return Err(io::Error::other(format!("xdns: DoH code {other}"),
             ))
         }
     }
@@ -875,7 +869,7 @@ async fn post(
                 }
             }
             Some(Err(e)) => {
-                return Err(io::Error::new(io::ErrorKind::Other, format!("xdns: DoH read: {e}")))
+                return Err(io::Error::other(format!("xdns: DoH read: {e}")))
             }
             None => break,
         }

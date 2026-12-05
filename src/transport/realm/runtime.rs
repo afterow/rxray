@@ -338,7 +338,7 @@ impl AsyncUdpSocket for RealmSocket {
 }
 
 fn io_err(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, msg.into())
+    io::Error::other(msg.into())
 }
 
 fn json_addresses(v: &serde_json::Value) -> Vec<String> {

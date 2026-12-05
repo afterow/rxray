@@ -809,6 +809,9 @@ impl Drop for XhttpStream {
 }
 
 impl AsyncRead for XhttpStream {
+    // poll_read 的循环体当前每个分支都直接 return，clippy 判定「不会循环」；
+    // 保留 loop 形态与官方 Read 实现一致，后续补分支时才是真正的循环。
+    #[allow(clippy::never_loop)]
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1246,7 +1249,7 @@ where
     if preflight {
         wr.write_all(head_block("200 OK", &resp_extra, "").as_bytes()).await?;
         wr.flush().await?;
-        return Err(io::Error::new(io::ErrorKind::Other, "xhttp: cors preflight handled"));
+        return Err(io::Error::other("xhttp: cors preflight handled"));
     }
     // 官方 `hub.go` 在 path 校验之后、meta 提取之前校验 `x_padding`，失败是
     // `invalid padding (<placement>) length:<n>` + 400。
@@ -1524,7 +1527,7 @@ where
     tcp.flush().await?;
     let status = read_line(&mut tcp).await?;
     if !status.contains(" 200 ") {
-        return Err(io::Error::new(io::ErrorKind::Other, format!("xhttp: packet status {status}")));
+        return Err(io::Error::other(format!("xhttp: packet status {status}")));
     }
     loop {
         match read_line(&mut tcp).await {

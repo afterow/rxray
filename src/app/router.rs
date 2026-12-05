@@ -1273,9 +1273,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             }
             let status = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string();
             if !status.contains(" 200") {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("http out: proxy answered {status}"),
+                return Err(io::Error::other(format!("http out: proxy answered {status}"),
                 ));
             }
             match reply {

@@ -143,7 +143,7 @@ impl SignalClient {
             if tls.alpn() == Some("h2") {
                 let (send, h2_conn) = h2::client::handshake(tls)
                     .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("realm/h2: handshake: {e}")))?;
+                    .map_err(|e| io::Error::other(format!("realm/h2: handshake: {e}")))?;
                 tokio::spawn(async move {
                     let _ = h2_conn.await;
                 });
@@ -249,7 +249,7 @@ impl SignalClient {
                 let resp = tokio::time::timeout(TIMEOUT, resp)
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "realm/h2: events timeout"))?
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("realm/h2: events: {e}")))?;
+                    .map_err(|e| io::Error::other(format!("realm/h2: events: {e}")))?;
                 let status = resp.status().as_u16();
                 if status != 200 {
                     let body = read_h2_body(resp.into_body(), MAX_ERROR_BODY).await;
@@ -380,7 +380,7 @@ impl SignalClient {
         let resp = tokio::time::timeout(TIMEOUT, resp)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "realm/h2: response timeout"))?
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("realm/h2: {method} {path}: {e}")))?;
+            .map_err(|e| io::Error::other(format!("realm/h2: {method} {path}: {e}")))?;
         let status = resp.status().as_u16();
         if status != expect {
             let body = read_h2_body(resp.into_body(), MAX_ERROR_BODY).await;
@@ -399,7 +399,7 @@ impl SignalClient {
 }
 
 fn h2_send_err(e: h2::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, format!("realm/h2: {e}"))
+    io::Error::other(format!("realm/h2: {e}"))
 }
 
 /// h2 请求的 `:authority`（`scheme://host:port/path` 里的 host:port）。
@@ -437,7 +437,7 @@ fn status_error(status: u16, body: &[u8]) -> io::Error {
         error: v.get("error").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         message: v.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
     };
-    io::Error::new(io::ErrorKind::Other, err.to_string())
+    io::Error::other(err.to_string())
 }
 
 /// 读状态行与头部，返回 (status, headers, body reader)。
@@ -553,7 +553,7 @@ impl SseSource {
                 match body.data().await {
                     Some(Ok(d)) => buf.extend_from_slice(&d),
                     Some(Err(e)) => {
-                        return Err(io::Error::new(io::ErrorKind::Other, format!("realm/h2 sse: {e}")))
+                        return Err(io::Error::other(format!("realm/h2 sse: {e}")))
                     }
                     None => {
                         if buf.is_empty() {

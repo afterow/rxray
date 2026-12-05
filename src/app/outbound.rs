@@ -56,7 +56,7 @@ pub(crate) fn enc_client_for(spec: &VlessEncSpec) -> io::Result<std::sync::Arc<t
     let m = VLESS_ENC_CLIENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut g = m
         .lock()
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "vless enc: client cache poisoned"))?;
+        .map_err(|_| io::Error::other("vless enc: client cache poisoned"))?;
     if let Some(v) = g.get(&key) {
         return Ok(v.clone());
     }
@@ -296,9 +296,7 @@ pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrit
                 })?
             }
             None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "there is no outbound handler for dialerProxy",
+                return Err(io::Error::other("there is no outbound handler for dialerProxy",
                 ))
             }
         }

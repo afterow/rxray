@@ -285,7 +285,7 @@ pub async fn serve(
     let mut conn = builder
         .handshake(stream)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("masque/h2: handshake: {e}")))?;
+        .map_err(|e| io::Error::other(format!("masque/h2: handshake: {e}")))?;
     // 官方 `keepAlive`：每 10s 检查一次 `lastFrame`——空闲超过 30s 直接断开，空闲超过 10s 发 PING。
     // 这里用 `ActivityStream` 记录「最后一次读到客户端数据」近似 `lastFrame`（h2 crate 不暴露帧级活跃度）。
     let (idle_tx, mut idle_rx) = tokio::sync::oneshot::channel::<()>();

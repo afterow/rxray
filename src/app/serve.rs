@@ -113,7 +113,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                         ),
                     );
                 }
-                return Err(io::Error::new(io::ErrorKind::Other, "mux: silent dial failure"));
+                return Err(io::Error::other("mux: silent dial failure"));
             }
         };
         let mut session = worker.open_session(mux::Target::new(&req.host, req.port))?;

@@ -78,7 +78,7 @@ impl ServerCert {
             Key::Ecdsa(kp) => {
                 let sig = kp
                     .sign(&rng, message)
-                    .map_err(|_| io::Error::new(io::ErrorKind::Other, "ecdsa sign failed"))?;
+                    .map_err(|_| io::Error::other("ecdsa sign failed"))?;
                 Ok((0x0403, sig.as_ref().to_vec()))
             }
             Key::Rsa(kp) => {
@@ -89,7 +89,7 @@ impl ServerCert {
                     message,
                     &mut sig,
                 )
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "rsa sign failed"))?;
+                .map_err(|_| io::Error::other("rsa sign failed"))?;
                 Ok((0x0804, sig))
             }
         }

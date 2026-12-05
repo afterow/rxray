@@ -359,7 +359,7 @@ pub async fn serve(listen: &str, state: Arc<ApiState>) -> io::Result<()> {
 async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::Result<()> {
     let mut conn = h2::server::handshake(client)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(|e| io::Error::other(e))?;
     while let Some(req) = conn.accept().await {
         let (req, mut respond) = match req {
             Ok(v) => v,

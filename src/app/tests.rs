@@ -1757,7 +1757,7 @@ mod batch392_outbound_log_tests {
 
     #[test]
     fn batch392_outbound_failure_line_matches_official() {
-        let e = std::io::Error::new(std::io::ErrorKind::Other, "failed to find an available destination");
+        let e = std::io::Error::other("failed to find an available destination");
         assert_eq!(
             outbound_failure_line("proxy/vless/outbound", &e),
             "app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/vless/outbound: failed to find an available destination"
@@ -2151,14 +2151,12 @@ Cannot dial gRPC > rpc error: code = Unavailable desc = connection error: desc =
                 "{prefix}transport: Error while dialing: dial tcp 127.0.0.1:19993: connect: connection refused\""
             )
         );
-        let eof = std::io::Error::new(std::io::ErrorKind::Other, "grpc: ready: broken pipe");
+        let eof = std::io::Error::other("grpc: ready: broken pipe");
         assert_eq!(
             grpc_dial_text(&eof, "127.0.0.1:1"),
             format!("{prefix}error reading server preface: EOF\"")
         );
-        let frame = std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "grpc: ready: . frame size error",
+        let frame = std::io::Error::other("grpc: ready: . frame size error",
         );
         assert!(grpc_dial_text(&frame, "127.0.0.1:1").contains(
             "error reading server preface: http2: failed reading the frame payload: \
@@ -2169,9 +2167,7 @@ http2: frame too large, note that the frame header looked like an HTTP/1.1 heade
     #[test]
     fn batch401_xhttp_dial_failure_is_silent() {
         // 官方 splithttp 出站拨号失败不落日志（实测 404/半关/拒绝三例全静默）。
-        let e = std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "xhttp: silent dial failure: Connection refused (os error 111)",
+        let e = std::io::Error::other("xhttp: silent dial failure: Connection refused (os error 111)",
         );
         assert!(e.to_string().contains("xhttp: silent dial failure: "));
     }

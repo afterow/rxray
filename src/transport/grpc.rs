@@ -98,7 +98,7 @@ where
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     let (mut send_request, conn) = h2::client::handshake(stream)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: handshake: {e}")))?;
+        .map_err(|e| io::Error::other(format!("grpc: handshake: {e}")))?;
 
     let uri = format!("https://{}/{}/Tun", authority, service);
     let req = Request::builder()
@@ -114,14 +114,14 @@ where
     // 正好是同一个同步点：对端回 HTTP/1.1 或直接关闭时在这里报错。
     std::future::poll_fn(|cx| send_request.poll_ready(cx))
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: ready: {e}")))?;
+        .map_err(|e| io::Error::other(format!("grpc: ready: {e}")))?;
     if dbg {
         eprintln!("GRPCDBG request /{service}/Tun");
     }
 
     let (resp, mut body) = send_request
         .send_request(req, false)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: send: {e}")))?;
+        .map_err(|e| io::Error::other(format!("grpc: send: {e}")))?;
 
     // 官方 gRPC dial 用 `WithBlock` 等连接就绪：对端回 HTTP/1.1 或立刻关闭都在
     // 这一步失败，文案算「拨号」而不是后续读写。h2 没暴露「已收到 SETTINGS」，
@@ -130,10 +130,10 @@ where
     match tokio::time::timeout(std::time::Duration::from_millis(50), &mut conn).await {
         Err(_) => {}
         Ok(Ok(())) => {
-            return Err(io::Error::new(io::ErrorKind::Other, "grpc: ready: connection closed"));
+            return Err(io::Error::other("grpc: ready: connection closed"));
         }
         Ok(Err(e)) => {
-            return Err(io::Error::new(io::ErrorKind::Other, format!("grpc: ready: {e}")));
+            return Err(io::Error::other(format!("grpc: ready: {e}")));
         }
     }
 
@@ -308,7 +308,7 @@ where
 {
     let mut conn = h2::server::handshake(stream)
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("grpc: handshake: {e}")))?;
+        .map_err(|e| io::Error::other(format!("grpc: handshake: {e}")))?;
     while let Some(accepted) = conn.accept().await {
         let (req, respond) = match accepted {
             Ok(v) => v,

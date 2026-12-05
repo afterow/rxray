@@ -227,10 +227,10 @@ impl DnsOutbound {
         let target = format!("{h}:{p}");
         let mut addrs = tokio::net::lookup_host(&target)
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("dns outbound: {target}: {e}")))?;
+            .map_err(|e| io::Error::other(format!("dns outbound: {target}: {e}")))?;
         let addr = addrs
             .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, format!("dns outbound: {target} has no address")))?;
+            .ok_or_else(|| io::Error::other(format!("dns outbound: {target} has no address")))?;
         Ok(Route { addr: addr.to_string(), tcp })
     }
 
@@ -439,7 +439,7 @@ pub async fn serve_udp(
                                         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out")),
                                     }
                                 }
-                                None => Err(io::Error::new(io::ErrorKind::Other, "dns upstream unavailable")),
+                                None => Err(io::Error::other("dns upstream unavailable")),
                             }
                         };
                         match resp {

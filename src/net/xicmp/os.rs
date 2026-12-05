@@ -65,7 +65,7 @@ impl OsIcmp {
         // 官方要求两个族都开；任一失败就把错误并起来报（`errors.Combine`）。
         let (v4, v6) = match (v4, v6) {
             (Ok(a), Ok(b)) => (a, b),
-            (Err(e), Err(f)) => return Err(io::Error::new(io::ErrorKind::Other, format!("{e}; {f}"))),
+            (Err(e), Err(f)) => return Err(io::Error::other(format!("{e}; {f}"))),
             (Err(e), _) => return Err(e),
             (_, Err(f)) => return Err(f),
         };
@@ -203,7 +203,7 @@ fn send_one(socks: &Socks, dgram: bool, req: &SendReq) -> io::Result<()> {
     let v6 = req.dst.is_ipv6();
     let sock = if v6 { socks.v6.as_ref() } else { socks.v4.as_ref() };
     let Some(sock) = sock else {
-        return Err(io::Error::new(io::ErrorKind::Other, "xicmp: no socket"));
+        return Err(io::Error::other("xicmp: no socket"));
     };
     // 客户端正文 = `[clientID(8)][payload]`，服务端回包正文 = 裸 payload；
     // 这里统一按官方 `marshal(..., dataLen)` 的口径，正文由上层组好。

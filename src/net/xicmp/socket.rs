@@ -46,7 +46,7 @@ impl XicmpClientSocket {
     pub fn new(cfg: &XicmpCfg, dest_ip: Option<IpAddr>, dest_is_domain: bool) -> io::Result<Arc<Self>> {
         let ips = cfg.ip_addrs();
         if dest_is_domain && ips.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::Other, ERR_EMPTY_IPS));
+            return Err(io::Error::other(ERR_EMPTY_IPS));
         }
         let default_ip = match dest_ip {
             Some(ip) => ip,

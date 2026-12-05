@@ -584,9 +584,7 @@ where
         }
     }
     let Some(mut upstream) = upstream else {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
+        return Err(io::Error::other(format!(
                 "failed to dial to {} > common/retry: [{}] > common/retry: all retry attempts failed",
                 fb.dest,
                 errs.join(", ")

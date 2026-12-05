@@ -201,14 +201,10 @@ where
     // `errors.Cause` 不再是底层 io.EOF，所以 `handler.go` 那条「EOF 静默」不会再命中。
     // 这里也统一用 Other，避免把底层 kind 传上去让上层误判成静默。
     let _ = last.as_ref().map(|e| e.kind());
-    let kind = std::io::ErrorKind::Other;
-    Err(std::io::Error::new(
-        kind,
-        format!(
-            "common/retry: [{}] > common/retry: all retry attempts failed",
-            errs.join(", ")
-        ),
-    ))
+    Err(std::io::Error::other(format!(
+        "common/retry: [{}] > common/retry: all retry attempts failed",
+        errs.join(", ")
+    )))
 }
 
 async fn resolve_first(to: &str) -> std::io::Result<SocketAddr> {

@@ -48,12 +48,12 @@ async fn write_frame(w: &mut SendStream, kind: u64, payload: &[u8]) -> io::Resul
 
 async fn read_varint(r: &mut RecvStream) -> io::Result<u64> {
     let mut b = [0u8; 1];
-    r.read_exact(&mut b).await.map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3 read: {e}")))?;
+    r.read_exact(&mut b).await.map_err(|e| io::Error::other(format!("h3 read: {e}")))?;
     let len = (b[0] >> 6) as usize + 1;
     let mut v = (b[0] & 0x3f) as u64;
     for _ in 1..len {
         let mut c = [0u8; 1];
-        r.read_exact(&mut c).await.map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3 read: {e}")))?;
+        r.read_exact(&mut c).await.map_err(|e| io::Error::other(format!("h3 read: {e}")))?;
         v = (v << 8) | c[0] as u64;
     }
     Ok(v)
@@ -67,7 +67,7 @@ async fn read_frame(r: &mut RecvStream) -> io::Result<(u64, Vec<u8>)> {
     }
     let mut buf = vec![0u8; len as usize];
     if len > 0 {
-        r.read_exact(&mut buf).await.map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3 read: {e}")))?;
+        r.read_exact(&mut buf).await.map_err(|e| io::Error::other(format!("h3 read: {e}")))?;
     }
     Ok((kind, buf))
 }
@@ -143,7 +143,7 @@ pub async fn request(conn: &Connection, fields: &[(String, String)]) -> io::Resu
     let (mut send, mut recv) = conn
         .open_bi()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3 open stream: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h3 open stream: {e}")))?;
     let block = qpack_encode(fields);
     write_frame(&mut send, FRAME_HEADERS, &block).await?;
     // 请求无 body：HEADERS 之后立刻结束发送方向，服务端才能判定请求读完。
@@ -193,7 +193,7 @@ pub async fn request_dynamic(conn: &Connection, fields: &[(String, String)]) -> 
     let (mut send, mut recv) = conn
         .open_bi()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("h3 open stream: {e}")))?;
+        .map_err(|e| io::Error::other(format!("h3 open stream: {e}")))?;
     let sid = send.id().index() as u64;
 
     let hf: Vec<crate::h3_qpack::HeaderField> = fields

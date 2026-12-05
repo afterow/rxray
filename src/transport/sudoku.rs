@@ -644,7 +644,7 @@ impl<'a> Codec<'a> {
     }
 
     fn should_pad(&self) -> bool {
-        if self.padding_chance <= 0 {
+        if self.padding_chance == 0 {
             return false;
         }
         if self.padding_chance >= 100 {
