@@ -20,6 +20,11 @@ pub fn set_resolver(r: std::sync::Arc<crate::dns::Resolver>) {
     }
 }
 
+/// 取进程级的解析器（`dns.script` 里的 `Server:Query` 要回到同一份 servers）。
+pub fn resolver() -> Option<std::sync::Arc<crate::dns::Resolver>> {
+    GLOBAL_RESOLVER.lock().ok().and_then(|g| g.clone())
+}
+
 /// 用配置里的 DNS 解析；`strategy` 决定要哪些地址族（与官方 `LookupForIP` 一致：
 /// `UseIPv4` 只要 A，`UseIPv6` 只要 AAAA，其余两者都要）。没有配置 `dns.servers`
 /// 时返回 `None`，调用方退回系统解析器。

@@ -2438,3 +2438,117 @@ http2: frame too large, note that the frame header looked like an HTTP/1.1 heade
         );
     }
 }
+
+#[cfg(test)]
+mod dns_script_tests {
+    use crate::*;
+    use std::sync::Arc;
+
+    /// 假的服务器查询器：固定回 10.0.0.1 / TTL 30，并记录被问到的域名。
+    struct FakeServers;
+
+    impl crate::dns_script::ServerQuery for FakeServers {
+        fn servers(&self) -> Vec<String> {
+            vec!["FakeDNS".to_string(), "1.1.1.1".to_string()]
+        }
+
+        fn query(
+            &self,
+            idx: usize,
+            domain: &str,
+            _ipv4: bool,
+            _ipv6: bool,
+            fake: bool,
+        ) -> (Vec<std::net::IpAddr>, u32, Option<String>) {
+            assert_eq!(domain, "upstream.example");
+            if idx == 0 && fake {
+                return (Vec::new(), 0, Some("empty response".to_string()));
+            }
+            (vec!["10.0.0.1".parse().unwrap()], 30, None)
+        }
+    }
+
+    fn engine(src: &str) -> crate::dns_script::DnsScript {
+        crate::dns_script::DnsScript::new(src.to_string(), "[inline]".to_string()).unwrap()
+    }
+
+    #[test]
+    fn table_ips_are_rejected_like_official() {
+        // 官方只接受 `Servers:Query` 的 userdata，手写字符串表要报同一条错误。
+        let e = engine(
+            r#"
+            function HandleDNSQuery(domain, ipv4, ipv6, fake)
+                return {"127.0.0.1"}, 42, nil
+            end
+            "#,
+        );
+        let got = e.query("Script.Example", true, false, false, Arc::new(FakeServers));
+        match got {
+            crate::dns_script::ScriptResult::Error(msg) => assert!(
+                msg.contains("DNS script IPs must be native IP slice userdata"),
+                "{msg}"
+            ),
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_handler_fails_at_first_query() {
+        let e = engine("local x = 1");
+        let got = e.query("a.example", true, false, false, Arc::new(FakeServers));
+        match got {
+            crate::dns_script::ScriptResult::Error(msg) => {
+                assert!(msg.contains("must define HandleDNSQuery"), "{msg}")
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn forward_through_servers() {
+        // 官方脚本典型写法：拿到 servers 自己转发，再把 (ips, ttl, err) 原样传出。
+        let e = engine(
+            r#"
+            local dns = require("xray.dns")
+            function HandleDNSQuery(domain, ipv4, ipv6, fake)
+                local ips, ttl, err = dns.Servers[2]:Query(domain, ipv4, ipv6, fake)
+                return ips, ttl, err
+            end
+            "#,
+        );
+        let got = e.query(
+            "upstream.example",
+            true,
+            false,
+            false,
+            Arc::new(FakeServers),
+        );
+        assert_eq!(
+            got,
+            crate::dns_script::ScriptResult::Ips(vec!["10.0.0.1".parse().unwrap()], 30)
+        );
+    }
+
+    #[test]
+    fn empty_ips_are_empty_response() {
+        let e = engine(
+            r#"
+            function HandleDNSQuery(domain, ipv4, ipv6, fake)
+                return nil, 0, nil
+            end
+            "#,
+        );
+        let got = e.query("a.example", true, false, false, Arc::new(FakeServers));
+        assert_eq!(got, crate::dns_script::ScriptResult::Empty);
+    }
+
+    #[test]
+    fn syntax_error_is_rejected_at_load() {
+        let err = crate::dns_script::DnsScript::new(
+            "function HandleDNSQuery(".to_string(),
+            "[inline]".to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("syntax") || err.contains("expected"), "{err}");
+    }
+}
