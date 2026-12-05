@@ -161,14 +161,14 @@ fn fields(buf: &[u8]) -> Option<Vec<(u32, Raw)>> {
     Some(out)
 }
 
-fn get_bytes<'a>(fs: &'a [(u32, Raw)], num: u32) -> Option<&'a [u8]> {
+fn get_bytes(fs: &[(u32, Raw)], num: u32) -> Option<&[u8]> {
     fs.iter().rev().find_map(|(n, v)| match (n, v) {
         (n, Raw::Bytes(b)) if *n == num => Some(b.as_slice()),
         _ => None,
     })
 }
 
-fn all_bytes<'a>(fs: &'a [(u32, Raw)], num: u32) -> Vec<&'a [u8]> {
+fn all_bytes(fs: &[(u32, Raw)], num: u32) -> Vec<&[u8]> {
     fs.iter()
         .filter_map(|(n, v)| match (n, v) {
             (n, Raw::Bytes(b)) if *n == num => Some(b.as_slice()),

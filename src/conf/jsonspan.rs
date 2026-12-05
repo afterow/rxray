@@ -615,7 +615,7 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
     // 出站 `settings.rules[]`（官方 `DNSOutboundRuleConfig`）。
     const DNS_OUT_RULE: &[&str] = &["action", "qType", "domain", "rCode"];
 
-    fn objects<'a>(v: &'a mut serde_json::Value) -> Vec<&'a mut serde_json::Value> {
+    fn objects(v: &mut serde_json::Value) -> Vec<&mut serde_json::Value> {
         match v {
             serde_json::Value::Array(items) => items.iter_mut().collect(),
             _ => vec![v],
@@ -1755,9 +1755,7 @@ pub fn inbound_listen_error(raw: &str) -> Option<(usize, u32, String)> {
 /// `inbounds[].port` 的 serial 解码期错误；`char` 是片段内的 1-based 位置。
 pub fn inbound_port_error(raw: &str) -> Option<(usize, Option<u32>, String)> {
     let root = parse(raw)?;
-    let Some(inbounds) = field(&root, "inbounds") else {
-        return None;
-    };
+    let inbounds = field(&root, "inbounds")?;
     let Kind::Array(items) = &inbounds.kind else {
         return None;
     };
@@ -1841,9 +1839,7 @@ fn port_number_like(n: &Node, raw: &str) -> bool {
 pub fn dns_server_error(raw: &str) -> Option<(usize, String)> {
     let root = parse(raw)?;
     let dns = field(&root, "dns")?;
-    let Some(servers) = field(dns, "servers") else {
-        return None;
-    };
+    let servers = field(dns, "servers")?;
     let Kind::Array(items) = &servers.kind else {
         return None;
     };
@@ -3606,9 +3602,7 @@ fn inbound_settings_fields_error(
     tag: &str,
     proto: &str,
 ) -> Option<String> {
-    let Some(st) = fields.iter().find(|f| f.key.eq_ignore_ascii_case("settings")) else {
-        return None;
-    };
+    let st = fields.iter().find(|f| f.key.eq_ignore_ascii_case("settings"))?;
     let Kind::Object(sf) = &st.value.kind else {
         return None;
     };
@@ -3747,9 +3741,7 @@ fn emit_stream_warning(raw: &str, fields: &[Field]) {
 
 pub fn inbound_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
-    let Some(inbounds) = field(&root, "inbounds") else {
-        return None;
-    };
+    let inbounds = field(&root, "inbounds")?;
     let Kind::Array(items) = &inbounds.kind else {
         return None;
     };
@@ -4202,9 +4194,7 @@ fn outbound_settings_shape_error(
 
 pub fn outbound_settings_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
-    let Some(outbounds) = field(&root, "outbounds") else {
-        return None;
-    };
+    let outbounds = field(&root, "outbounds")?;
     let Kind::Array(items) = &outbounds.kind else {
         return None;
     };
@@ -4586,9 +4576,7 @@ infra/conf: failed to load outbound detour config for protocol blackhole > {inne
     let Kind::Object(sf) = &settings.kind else {
         return None;
     };
-    let Some(f) = sf.iter().find(|f| f.key.eq_ignore_ascii_case("response")) else {
-        return None;
-    };
+    let f = sf.iter().find(|f| f.key.eq_ignore_ascii_case("response"))?;
     if is_null(&f.value) {
         return None;
     }
@@ -4883,9 +4871,7 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
             }
         }
     }
-    let Some(node) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(key)).map(|f| &f.value) else {
-        return None;
-    };
+    let node = sf.iter().find(|f| f.key.eq_ignore_ascii_case(key)).map(|f| &f.value)?;
     if is_null(node) {
         return None;
     }
@@ -5182,9 +5168,7 @@ fn ip_rule_error(rule: &str) -> Option<String> {
         Err(_) => return Some("unsupported address family".to_string()),
     };
     let max = if ip.is_ipv4() { 32u32 } else { 128u32 };
-    let Some(p) = prefix else {
-        return None;
-    };
+    let p = prefix?;
     if p.is_empty() {
         return None;
     }
@@ -5360,15 +5344,11 @@ infra/conf: failed to build nameserver > infra/conf: not an IP address:{ip}"
 /// 这些错误**没有** `at line L char C`。
 pub fn rules_build_error(raw: &str) -> Option<String> {
     let root = parse(raw)?;
-    let Some(routing) = field(&root, "routing") else {
-        return None;
-    };
+    let routing = field(&root, "routing")?;
     if !matches!(routing.kind, Kind::Object(_)) {
         return None;
     }
-    let Some(rules) = field(routing, "rules") else {
-        return None;
-    };
+    let rules = field(routing, "rules")?;
     let Kind::Array(items) = &rules.kind else {
         return None;
     };
@@ -5656,9 +5636,7 @@ Config.routing.balancers.{idx}.strategy of type conf.StrategyConfig",
 /// - 键不是 uint32 → `cannot unmarshal number KEY into … of type uint32`，位置取键 token 的结尾。
 pub fn policy_decode_error(raw: &str) -> Option<(usize, String)> {
     let root = parse(raw)?;
-    let Some(policy) = field(&root, "policy") else {
-        return None;
-    };
+    let policy = field(&root, "policy")?;
     match &policy.kind {
         Kind::Leaf("null") => return None,
         Kind::Object(_) => {}
@@ -5709,9 +5687,7 @@ pub fn policy_decode_error(raw: &str) -> Option<(usize, String)> {
             }
         }
     }
-    let Some(levels) = field(policy, "levels") else {
-        return None;
-    };
+    let levels = field(policy, "levels")?;
     let Kind::Object(entries) = &levels.kind else {
         if matches!(levels.kind, Kind::Leaf("null")) {
             return None;
@@ -7254,16 +7230,12 @@ mod header_tests {
             .ends_with("infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal string into Go value of type conf.SplitHTTPConfig"));
         // RangeConfig 文案无 at
         assert_eq!(
-            stream_settings_error(&format!(
-                r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"splithttpSettings":{{"scMaxEachPostBytes":"x"}}}}}}]}}"#
-            ))
+            stream_settings_error(r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"splithttpSettings":{"scMaxEachPostBytes":"x"}}}]}"#)
             .unwrap()
             .1,
             "infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
         );
-        assert!(stream_settings_error(&format!(
-            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"splithttpSettings":{{"scMaxEachPostBytes":"1-100"}}}}}}]}}"#
-        ))
+        assert!(stream_settings_error(r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"splithttpSettings":{"scMaxEachPostBytes":"1-100"}}}]}"#)
         .is_none());
     }
 
@@ -7284,9 +7256,7 @@ mod header_tests {
             .ends_with("streamSettings.realitySettings.maxTimeDiff of type uint64"));
         assert!(d(r#"{"realitySettings":{"spiderX":5}}"#)
             .ends_with("streamSettings.realitySettings.spiderX of type string"));
-        assert!(stream_settings_error(&format!(
-            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"realitySettings":{{"dest":5,"maxTimeDiff":5}}}}}}]}}"#
-        ))
+        assert!(stream_settings_error(r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"realitySettings":{"dest":5,"maxTimeDiff":5}}}]}"#)
         .is_none());
     }
 }
@@ -7325,9 +7295,7 @@ mod xhttp_finalmask_tests {
             "infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
         );
         // 官方放行：sessionPlacement / sessionKey / httpVersion 任意形态
-        assert!(stream_settings_error(&format!(
-            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"xhttpSettings":{{"sessionPlacement":5,"sessionKey":5,"httpVersion":5}}}}}}]}}"#
-        ))
+        assert!(stream_settings_error(r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"xhttpSettings":{"sessionPlacement":5,"sessionKey":5,"httpVersion":5}}}]}"#)
         .is_none());
     }
 
@@ -7347,9 +7315,7 @@ mod xhttp_finalmask_tests {
             .ends_with("streamSettings.finalmask.udp of type []conf.Mask"));
         assert!(d(r#"{"finalmask":{"quicParams":5}}"#)
             .ends_with("streamSettings.finalmask.quicParams of type conf.QuicParamsConfig"));
-        assert!(stream_settings_error(&format!(
-            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"finalmask":{{"quicParams":{{}},"zzz":5}}}}}}]}}"#
-        ))
+        assert!(stream_settings_error(r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"finalmask":{"quicParams":{},"zzz":5}}}]}"#)
         .is_none());
     }
 }
@@ -7407,9 +7373,7 @@ mod mask_tests {
             .ends_with("streamSettings.finalmask.quicParams.maxIdleTimeout of type int64"));
         assert!(d(r#"{"finalmask":{"quicParams":{"debug":"x"}}}"#)
             .ends_with("streamSettings.finalmask.quicParams.debug of type bool"));
-        assert!(stream_settings_error(&format!(
-            r#"{{"outbounds":[{{"protocol":"freedom","streamSettings":{{"finalmask":{{"quicParams":{{"handshakeTimeout":"x","zzz":5}}}}}}}}]}}"#
-        ))
+        assert!(stream_settings_error(r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"finalmask":{"quicParams":{"handshakeTimeout":"x","zzz":5}}}}]}"#)
         .is_none());
     }
 }
@@ -7758,10 +7722,10 @@ mod batch322_tests {
         assert!(inbound_build_error(&ib("vless", r#"{"decryption":null}"#))
             .unwrap()
             .ends_with("failed to build inbound handler for protocol vless > infra/conf: VLESS settings: please add/set \"decryption\":\"none\" to every settings"));
-        assert!(inbound_build_error(&format!(r#"{{"inbounds":[{{"tag":"in","protocol":"vless","port":1,"settings":{{"decryption":"none","clients":[{{"id":1}}]}}}}]}}"#))
+        assert!(inbound_build_error(r#"{"inbounds":[{"tag":"in","protocol":"vless","port":1,"settings":{"decryption":"none","clients":[{"id":1}]}}]}"#)
             .unwrap()
             .ends_with("failed to build inbound handler for protocol vless > infra/conf: VLESS users: invalid user > json: cannot unmarshal number into Go struct field Account.id of type string"));
-        assert!(inbound_build_error(&format!(r#"{{"inbounds":[{{"tag":"in","protocol":"vless","port":1,"settings":{{"clients":[{{"id":null}}]}}}}]}}"#))
+        assert!(inbound_build_error(r#"{"inbounds":[{"tag":"in","protocol":"vless","port":1,"settings":{"clients":[{"id":null}]}}]}"#)
             .unwrap()
             .ends_with("failed to build inbound handler for protocol vless > common/uuid: invalid UUID: "));
     }
@@ -7822,9 +7786,7 @@ mod batch322_tests {
         .unwrap()
         .ends_with("User.level of type uint32"));
         // `users` 非数组 / 元素 null / `id: null`
-        assert!(outbound_settings_error(&format!(
-            r#"{{"outbounds":[{{"protocol":"vmess","settings":{{"vnext":[{{"address":"1.2.3.4","port":443,"users":5}}]}}}}]}}"#
-        ))
+        assert!(outbound_settings_error(r#"{"outbounds":[{"protocol":"vmess","settings":{"vnext":[{"address":"1.2.3.4","port":443,"users":5}]}}]}"#)
         .unwrap()
         .ends_with("VMessOutboundConfig.vnext.0.users of type []jsontext.Value"));
         assert!(outbound_settings_error(

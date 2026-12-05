@@ -747,11 +747,10 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         if std::env::var_os("RXRAY_DBG").is_some() {
             eprintln!("SDBG recv ct={} len={}", ct, plain.len());
         }
-        if ct == 21 {
-            if std::env::var_os("RXRAY_DBG").is_some() {
+        if ct == 21
+            && std::env::var_os("RXRAY_DBG").is_some() {
                 eprintln!("SDBG alert level={} desc={}", plain.first().copied().unwrap_or(0), plain.get(1).copied().unwrap_or(0));
             }
-        }
         if ct != 22 {
             continue;
         }

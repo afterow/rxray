@@ -547,10 +547,7 @@ fn split_host_port_url(hostport: &str) -> Result<(String, String), String> {
         };
         let host = &rest[..close];
         let after = &rest[close + 1..];
-        let port = match after.strip_prefix(':') {
-            Some(p) => p,
-            None => "",
-        };
+        let port = after.strip_prefix(':').unwrap_or_default();
         if !port.is_empty() && !port.chars().all(|c| c.is_ascii_digit()) {
             return Err(format!("invalid port \":{port}\" after host"));
         }

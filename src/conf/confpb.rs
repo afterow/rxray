@@ -2383,11 +2383,11 @@ fn port_list_ranges(v: &Value) -> Result<Vec<(u32, u32)>, String> {
                 if trimmed.contains('-') || trimmed.contains("env:") {
                     let (from, to) = parse_string_port(trimmed)
                         .map_err(|e| format!("invalid port range: {trimmed} > {e}"))?;
-                    out.push((from as u32, to as u32));
+                    out.push((from, to));
                 } else {
                     let port = port_from_string(trimmed)
                         .map_err(|e| format!("invalid port: {trimmed} > {e}"))?;
-                    out.push((port as u32, port as u32));
+                    out.push((port, port));
                 }
             }
             Ok(out)
@@ -3501,7 +3501,7 @@ fn go_query_unescape(text: &str) -> String {
                 out.push(b' ');
                 i += 1;
             }
-            b'%' if i + 2 < bytes.len() + 1 && i + 2 <= bytes.len() - 0 + 0 => {
+            b'%' if i + 2 < bytes.len() + 1 && i + 2 <= (bytes.len() - 0) => {
                 let hex = |b: u8| -> Option<u8> {
                     match b {
                         b'0'..=b'9' => Some(b - b'0'),
@@ -6920,10 +6920,7 @@ fn build_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         let (h, tail) = stripped
             .split_once(']')
             .ok_or("invalid host")?;
-        let p = match tail.strip_prefix(':') {
-            Some(p) => p,
-            None => "",
-        };
+        let p = tail.strip_prefix(':').unwrap_or_default();
         (h.to_string(), p.to_string())
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         (h.to_string(), p.to_string())
@@ -9023,11 +9020,10 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
             None => (text, None),
         };
         let is_ip = addr_text.parse::<std::net::IpAddr>().is_ok();
-        if cidr.is_none() && !is_ip {
-            if addr_text != "origin" && addr_text != "srcip" {
+        if cidr.is_none() && !is_ip
+            && addr_text != "origin" && addr_text != "srcip" {
                 return Err(format!("unable to send through: {addr_text}"));
             }
-        }
         sender.insert("via".into(), ip_or_domain(addr_text));
         if let Some(c) = cidr {
             sender.insert("viaCidr".into(), json!(c));

@@ -150,7 +150,7 @@ fn parse_addon_flow(addon: &[u8]) -> Option<String> {
                 if len & 0x80 != 0 {
                     // multi-byte varint length (long flow names are not expected)
                     let mut shift = 7;
-                    let mut val = (len & 0x7f) as usize;
+                    let mut val = (len & 0x7f);
                     while off < addon.len() && addon[off] & 0x80 != 0 {
                         val |= ((addon[off] & 0x7f) as usize) << shift;
                         shift += 7;
@@ -185,7 +185,7 @@ fn parse_addon_flow(addon: &[u8]) -> Option<String> {
                     off += 1;
                     if len & 0x80 != 0 {
                         let mut shift = 7;
-                        let mut val = (len & 0x7f) as usize;
+                        let mut val = (len & 0x7f);
                         while off < addon.len() && addon[off] & 0x80 != 0 {
                             val |= ((addon[off] & 0x7f) as usize) << shift;
                             shift += 7;

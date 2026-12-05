@@ -64,7 +64,7 @@ fn read_port_addr(meta: &[u8]) -> Option<(Target, usize)> {
     if meta.len() < 3 {
         return None;
     }
-    let port = u16::from_be_bytes([meta[0], meta[1]]) as u16;
+    let port = u16::from_be_bytes([meta[0], meta[1]]);
     let mut off = 2usize;
     let kind = meta[off];
     off += 1;

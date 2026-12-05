@@ -194,7 +194,7 @@ pub async fn request_dynamic(conn: &Connection, fields: &[(String, String)]) -> 
         .open_bi()
         .await
         .map_err(|e| io::Error::other(format!("h3 open stream: {e}")))?;
-    let sid = send.id().index() as u64;
+    let sid = send.id().index();
 
     let hf: Vec<crate::h3_qpack::HeaderField> = fields
         .iter()

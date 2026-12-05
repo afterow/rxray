@@ -1275,12 +1275,12 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
     }
 
     let has_pb = positional.iter().any(|p| format_of(p) == "protobuf");
-    let bytes: Vec<u8>;
-    if has_pb {
+    
+    let bytes: Vec<u8> = if has_pb {
         if positional.len() != 1 {
             return Err("Only one protobuf config file is allowed".to_string());
         }
-        bytes = read_input(&positional[0])?;
+        read_input(&positional[0])?
     } else {
         let mut merged: Option<Value> = None;
         for (idx, path) in positional.iter().enumerate() {
@@ -1301,8 +1301,8 @@ fn run_convert_pb(args: &[String]) -> Result<(), String> {
             }
         }
         let cfg = merged.unwrap_or(Value::Object(Map::new()));
-        bytes = super::confpb::build_config(&cfg)?;
-    }
+        super::confpb::build_config(&cfg)?
+    };
 
     if debug {
         // 官方对 *core.Config 直接走反射 dump，不会给顶层注入 _TypedMessage_。
