@@ -1,0 +1,505 @@
+//! 出站代理抽象：ProxyOut、直连处理与 UDP 分派。
+
+#![allow(unused_imports)]
+
+use crate::*;
+
+pub(crate) struct VnextClient {
+    pub(crate) server: String,
+    pub(crate) uuid: [u8; 16],
+    pub(crate) flow: String,
+    /// vless 出站 user 的 `mlkem768x25519plus` 参数（None = 不加密）。
+    pub(crate) enc: Option<VlessEncSpec>,
+}
+
+/// VLESS Encryption 出站参数（官方 `encryption.ClientInstance.Init` 的输入）。
+#[derive(Clone)]
+pub(crate) struct VlessEncSpec {
+    pub(crate) keys: Vec<Vec<u8>>,
+    pub(crate) xor_mode: u32,
+    pub(crate) seconds: u32,
+    pub(crate) padding: String,
+}
+
+/// 把 `mlkem768x25519plus` 尾串（base64url 段用 `.` 连接）解成原始密钥字节。
+pub(crate) fn parse_vless_enc_keys(tail: &str, allowed: &[usize]) -> Option<Vec<Vec<u8>>> {
+    use base64::Engine as _;
+    let mut keys = Vec::new();
+    for seg in tail.split('.') {
+        if seg.len() < 20 {
+            continue;
+        }
+        let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(seg).ok()?;
+        if !allowed.contains(&b.len()) {
+            return None;
+        }
+        keys.push(b);
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    Some(keys)
+}
+
+/// VLESS Encryption 出站实例：按参数串共享，以便同一条出站复用 0-RTT 票据。
+pub(crate) static VLESS_ENC_CLIENTS: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<vless_enc::ClientInstance>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn enc_client_for(spec: &VlessEncSpec) -> io::Result<std::sync::Arc<tokio::sync::Mutex<vless_enc::ClientInstance>>> {
+    let key = format!(
+        "{:?}|{}|{}|{}",
+        spec.keys, spec.xor_mode, spec.seconds, spec.padding
+    );
+    let m = VLESS_ENC_CLIENTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut g = m
+        .lock()
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "vless enc: client cache poisoned"))?;
+    if let Some(v) = g.get(&key) {
+        return Ok(v.clone());
+    }
+    let inst = vless_enc::ClientInstance::init(
+        spec.keys.clone(),
+        spec.xor_mode,
+        spec.seconds,
+        &spec.padding,
+    )
+    .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?;
+    let arc = std::sync::Arc::new(tokio::sync::Mutex::new(inst));
+    g.insert(key, arc.clone());
+    Ok(arc)
+}
+
+/// 从 vless user 的 `encryption` 串（可带 `mlkem768x25519plus.<mode>.<seconds>.` 前缀）
+/// 与显式 `xorMode`/`seconds`/`padding` 字段里取出客户端参数。
+pub(crate) fn parse_vless_enc(
+    encryption: &str,
+    xor_mode: Option<u32>,
+    seconds: Option<u32>,
+    padding: Option<&str>,
+) -> Option<VlessEncSpec> {
+    use base64::Engine as _;
+    let parts = crate::confpb::parse_mlkem(encryption, false);
+    let (tail, xor, secs, pad) = match parts {
+        Some(p) => (
+            p.tail.clone(),
+            p.xor_mode,
+            p.seconds,
+            p.padding.clone(),
+        ),
+        None => (encryption.to_string(), 0, 0, String::new()),
+    };
+    let keys = parse_vless_enc_keys(&tail, &[32, 1184])?;
+    Some(VlessEncSpec {
+        keys,
+        xor_mode: xor_mode.unwrap_or(xor),
+        seconds: seconds.unwrap_or(secs),
+        padding: padding.map(|s| s.to_string()).unwrap_or(pad),
+    })
+}
+
+/// One vless outbound: a tag, its (possibly several) vnext entries, and the
+/// stream/mux settings shared by all of them.
+pub(crate) struct ProxyOut {
+    pub(crate) tag: String,
+    pub(crate) vnexts: Vec<VnextClient>,
+    pub(crate) ss: Option<StreamSettings>,
+    pub(crate) mux_enabled: bool,
+    pub(crate) mux_concurrency: usize,
+    pub(crate) next: std::sync::atomic::AtomicUsize,
+    /// In-flight tunnels, used by `balancerTag` with `leastLoad`.
+    pub(crate) inflight: std::sync::atomic::AtomicUsize,
+    /// Set for trojan outbounds: the server password (framed per connection).
+    pub(crate) trojan_password: Option<String>,
+    /// Set for shadowsocks outbounds: `(server, cipher, password)`.
+    pub(crate) ss_server: Option<(String, SsMethod, String)>,
+    /// Set for vmess outbounds: the body security byte (0 none / 1 aes-128-gcm / 3 chacha20-poly1305).
+    pub(crate) vmess_security: Option<u8>,
+    /// vmess `experiments` (official `TestsEnabled`), e.g. `AuthenticatedLength`.
+    pub(crate) vmess_experiments: Option<String>,
+    /// 最近一次观测时延（毫秒；`u32::MAX` = 从未探测）。`observatory` 用
+    /// TCP connect 近似官方 ping，`leastPing` 据它择小（批次 296）。
+    pub(crate) rtt_ms: std::sync::atomic::AtomicU32,
+}
+
+/// Keeps the balancer's `leastLoad` accounting honest for a tunnel's lifetime.
+pub(crate) struct InflightGuard(pub(crate) std::sync::Arc<ProxyOut>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+
+impl ProxyOut {
+    /// 当前在途会话数（`balancerTag` + `leastLoad` 用；UDP 服务端路径也会挂 guard）。
+    pub(crate) fn inflight_count(&self) -> usize {
+        self.inflight.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 把一次会话记成 in-flight，`Drop` 时自动减回去。
+    pub(crate) fn inflight_guard(self: &std::sync::Arc<Self>) -> InflightGuard {
+        self.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        InflightGuard(self.clone())
+    }
+
+    /// Round-robin over vnext entries (xray's balancer does the same by default).
+    pub(crate) fn pick(&self) -> VnextClient {
+        if self.vnexts.is_empty() {
+            // shadowsocks/trojan outbounds carry no vnext entry.
+            return VnextClient { server: String::new(), uuid: [0u8; 16], flow: String::new(), enc: None };
+        }
+        let idx = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let v = &self.vnexts[idx % self.vnexts.len()];
+        VnextClient { server: v.server.clone(), uuid: v.uuid, flow: v.flow.clone(), enc: v.enc.clone() }
+    }
+}
+
+/// 一次拨号的结果（含 10s 超时）折成官方错误文本：
+/// `transport/internet/tcp: failed to dial to dest > dial tcp <dest>: connect: ...`。
+pub(crate) fn dial_retry_once(
+    r: Result<io::Result<TcpStream>, tokio::time::error::Elapsed>,
+    dest: &str,
+) -> io::Result<TcpStream> {
+    match r {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(io::Error::new(
+            e.kind(),
+            send_through::go_dial_err_wrapped(dest, &e),
+        )),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "transport/internet/tcp: failed to dial to dest > dial tcp {dest}: i/o timeout"
+            ),
+        )),
+    }
+}
+
+/// `direct` / freedom action: relay the socks stream straight to the target.
+pub(crate) async fn handle_direct<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    client: &mut C,
+    req: &socks::Request,
+    inbound_tag: &str,
+    outbound_tag: &str,
+    reply: Reply,
+    prelude: &[u8],
+    frag: Option<freedom_fragment::FragmentCfg>,
+    via: Option<std::net::IpAddr>,
+    opts: Option<&config::Sockopt>,
+    hop: Option<&crate::sockopt::DialerHop>,
+    dialer_tag: Option<&str>,
+    obfs: Option<&Option<serde_json::Value>>,
+    // HTTP 入站 forward 模式：官方 `proxy/http` 会把响应头改写成 keep-alive 三件套。
+    rewrite_http_resp: bool,
+    // 本连接的 ctx id（与入站其余日志行共用；None 时现取）。
+    sid: Option<u32>,
+    // D8：freedom 直连域名拨号前先查静态 dns.hosts（None 时跳过 hosts 改写）。
+    resolver: Option<&std::sync::Arc<crate::dns::Resolver>>,
+) -> io::Result<()> {
+    let addr = format!("{}:{}", req.host, req.port);
+    // 同一连接的 ctx id：`connection opened`、`failed to read response from` 等行共用。
+    let sid = sid.unwrap_or_else(crate::session::new_id);
+    // 官方在握手阶段就写成功响应（`protocol.go` 的 `handshake5`：先 `writeSocks5Response`
+    // 再由 dispatcher 拨号），所以直连失败时客户端同样先拿到 0x00 / HTTP 200。
+    match reply {
+        Reply::Socks { .. } => socks::reply_ok(client).await?,
+        Reply::Http200 => {
+            use tokio::io::AsyncWriteExt as _;
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await?
+        }
+        Reply::Silent => {}
+    }
+    // D8：freedom 直连域名先查静态 dns.hosts（对齐官方 freedom `domainStrategy=UseIP`
+    // 的 hosts 优先解析）。命中时：先打**无 sid 括号**的 `app/dns: returning N IP(s)`，
+    // 再打带 sid 的 `transport/internet: replace destination with tcp:<IP>:<port>`，
+    // 实际拨号目标改写为 IP；`addr`（原域名）保留给 freedom opened / 错误文案，access 行
+    // 也仍展示原域名。未命中则保留原域名，交给 send_through/sockopt 走系统解析（resolv）。
+    let mut dial_host = req.host.clone();
+    let mut dial_addr = addr.clone();
+    if req.host.parse::<std::net::IpAddr>().is_err() {
+        if let Some(resolver) = resolver {
+            if let Some(ips) = resolver.lookup_hosts(&req.host) {
+                if let Some(ip) = ips.first().copied() {
+                    let list = ips
+                        .iter()
+                        .map(|i| i.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    crate::log_line(
+                        crate::LogLevel::Info,
+                        &format!(
+                            "app/dns: returning {} IP(s) for domain {} -> [{}]",
+                            ips.len(),
+                            req.host,
+                            list
+                        ),
+                    );
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "transport/internet: replace destination with tcp:{}:{}",
+                            ip, req.port
+                        ),
+                    );
+                    dial_host = ip.to_string();
+                    dial_addr = format!("{}:{}", ip, req.port);
+                }
+            }
+        }
+    }
+    // 域名目标的 `transport/internet: dialing to`（Debug）由 direct_dial_lines 延后到
+    // DNS hosts 改写之后在此输出，保证官方顺序：dialing TCP(域名) → app/dns returning
+    // → replace destination → dialing to(IP)；IP 字面量目标无 DNS 改写，仍由 direct_dial_lines 输出。
+    if req.host.parse::<std::net::IpAddr>().is_err() {
+        crate::log_line(
+            crate::LogLevel::Debug,
+            &format!("[{sid}] transport/internet: dialing to tcp:{dial_addr}"),
+        );
+    }
+    // 出站 `sendThrough`：拨号前把源地址绑到 `Via`（官方 `SenderConfig.Via`）。
+    // freedom 出站带 `streamSettings.sockopt` 时，官方是在 `DialSystem` 里应用这些
+    // 选项（mark/interface/tcp*/domainStrategy/happyEyeballs/customSockopt），所以这条
+    // 直连必须走 `sockopt::dial_tcp_opts`，不能再绕开它自己拨。
+    // 官方 freedom 的拨号是 `retry.ExponentialBackoff(5, 100)`（批次 389），三条路径都套上。
+    let mut up = if let Some(tag) = dialer_tag {
+        // 官方 `dialer.go`：`redirect()` 会把 `redirecting request <dest> to <tag>` 打出来。
+        match hop {
+            Some(h) => {
+                eprintln!("rxray: redirecting request {addr} to {tag}");
+                let dest = dial_addr.clone();
+                send_through::retry(|| {
+                    let dest = dest.clone();
+                    let dial_host = dial_host.clone();
+                    async move {
+                        dial_retry_once(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                dial_via_dialer_hop(h, &dial_host, req.port),
+                            )
+                            .await,
+                            &dest,
+                        )
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to open connection to tcp:{addr} > {e}"),
+                    )
+                })?
+            }
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "there is no outbound handler for dialerProxy",
+                ))
+            }
+        }
+    } else {
+        match opts {
+            Some(o) => {
+                let dest = dial_addr.clone();
+                send_through::retry(|| {
+                    let dest = dest.clone();
+                    let dial_host = dial_host.clone();
+                    async move {
+                        dial_retry_once(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                sockopt::dial_tcp_opts(&dial_host, req.port, o, via),
+                            )
+                            .await,
+                            &dest,
+                        )
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to open connection to tcp:{addr} > {e}"),
+                    )
+                })?
+            }
+            None => {
+                let dest = dial_addr.clone();
+                send_through::retry(|| {
+                    let dest = dest.clone();
+                    async move {
+                        dial_retry_once(
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                send_through::tcp_connect(&dest, via),
+                            )
+                            .await,
+                            &dest,
+                        )
+                    }
+                })
+                .await
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to open connection to tcp:{addr} > {e}"),
+                    )
+                })?
+            }
+        }
+    };
+
+    // 官方 `proxy/freedom/freedom.go:400`：每次成功拨号都打一行 Info
+    // `connection opened to <dest>, local endpoint <l>, remote endpoint <r>`。
+    {
+        let (local, remote) = (up.local_addr(), up.peer_addr());
+        if let (Ok(local), Ok(remote)) = (local, remote) {
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!(
+                    "[{}] proxy/freedom: connection opened to tcp:{addr}, local endpoint {local}, remote endpoint {remote}",
+                    sid
+                ),
+            );
+        }
+    }
+    // 官方 `proxy/copy.go`：freedom 拿到裸 TCP 后走 `CopyRawConn`，拨号成功即打一行 Debug。
+    // HTTP forward（rewrite_http_resp）走响应头重写拷贝，官方该路径不打 CopyRawConn splice
+    // （b469c B6 官方日志止于 freedom opened；B3/B5 裸隧道才有 splice）。
+    if !rewrite_http_resp {
+        crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy: CopyRawConn splice"));
+    }
+    let mut up: Transport = Transport::Tcp(up);
+    if let Some(req) = obfs {
+        // 官方顺序：obfs 在最内（先写伪装头），finalmask/fragment 在它外层。
+        up = Transport::Obfs(Box::new(raw_http_obfs::HttpObfsStream::with_request(
+            up,
+            true,
+            req.as_ref(),
+        )));
+    }
+    // freedom `fragment`：只作用于上行写；下行读直通。
+    if let Some(cfg) = frag {
+        let mut frag_up = freedom_fragment::FragmentWriter::new(up, cfg);
+        if !prelude.is_empty() {
+            use tokio::io::AsyncWriteExt as _;
+            frag_up.write_all(prelude).await?;
+        }
+        let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut frag_up).await?;
+        stats::add_inbound(inbound_tag, up_bytes, down_bytes);
+        stats::add_outbound(outbound_tag, up_bytes, down_bytes);
+        return Ok(());
+    }
+    if !prelude.is_empty() {
+        use tokio::io::AsyncWriteExt as _;
+        up.write_all(prelude).await?;
+    }
+    if rewrite_http_resp {
+        let mut down = http_resp_rewrite::RespRewriter::new_with_sid(
+            up,
+            if req.host.contains(':') {
+                format!("[{}]:{}", req.host, req.port)
+            } else {
+                format!("{}:{}", req.host, req.port)
+            },
+            sid,
+        );
+        let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut down).await?;
+        stats::add_inbound(inbound_tag, up_bytes, down_bytes);
+        stats::add_outbound(outbound_tag, up_bytes, down_bytes);
+        return Ok(());
+    }
+    let (up_bytes, down_bytes) = tokio::io::copy_bidirectional(client, &mut up).await?;
+    stats::add_inbound(inbound_tag, up_bytes, down_bytes);
+    stats::add_outbound(outbound_tag, up_bytes, down_bytes);
+    Ok(())
+}
+
+/// Direct-mode UDP: real UDP sockets straight to each target, no proxy hop.
+/// SOCKS5 UDP ASSOCIATE 的出站通道：隧道型出站把每个目标包塞进自己的传输里。
+#[derive(Clone)]
+pub(crate) enum UdpVia {
+    Wireguard(std::sync::Arc<wireguard_out::WireguardOutbound>),
+    Hysteria(std::sync::Arc<hysteria::HysteriaOutbound>),
+    Masque(std::sync::Arc<masque_out::MasqueOutbound>),
+}
+
+/// 官方 dispatcher 对直连 TCP 目标打的三行（`app/dispatcher: default route` /
+/// `transport/internet/tcp: dialing TCP to` / `transport/internet: dialing to`），
+/// 命中路由规则时没有第一行。
+pub(crate) fn direct_dial_lines(sid: u32, dest: &str, hit: bool) -> Vec<(LogLevel, String)> {
+    let mut out = Vec::new();
+    if !hit {
+        out.push((
+            LogLevel::Info,
+            format!("[{sid}] app/dispatcher: default route for {dest}"),
+        ));
+    }
+    out.push((
+        LogLevel::Info,
+        format!("[{sid}] transport/internet/tcp: dialing TCP to {dest}"),
+    ));
+    // D8：域名目标的 Debug `dialing to` 延后到 handle_direct 完成 dns.hosts 改写后输出，
+    // 以对齐官方顺序：dialing TCP(域名) → app/dns returning → replace destination
+    // → dialing to(IP)。IP 字面量目标没有 DNS 改写，仍在此处直接输出。
+    let target = dest.strip_prefix("tcp:").unwrap_or(dest);
+    let host_part = target
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim_start_matches('[').trim_end_matches(']'))
+        .unwrap_or(target);
+    if host_part.parse::<std::net::IpAddr>().is_ok() {
+        out.push((
+            LogLevel::Debug,
+            format!("[{sid}] transport/internet: dialing to {dest}"),
+        ));
+    }
+    out
+}
+
+/// access 的 detour 文案：官方 `isPickRoute` 命中规则写 `->`，默认出站写 `>>`。
+pub(crate) fn udp_access_detour(in_tag: &str, out_tag: &str, hit: bool) -> String {
+    format!("{in_tag} {} {out_tag}", if hit { "->" } else { ">>" })
+}
+
+/// balancer 选成员的下标（官方 `leastLoad` 取在途最少、`leastPing` 取时延最小、
+/// 其余含 `roundRobin` 未实现时按随机）。`inflight` / `rtt_ms` 是每个候选的瞬时值；
+/// 抽取成纯函数方便单测，并保证 dispatcher 文案与实际选路用同一套规则（批次 442）。
+pub(crate) fn balancer_pick_index(strategy: &str, cands: &[(u64, u32)]) -> usize {
+    if cands.is_empty() {
+        return 0;
+    }
+    if strategy == "leastLoad" {
+        return cands.iter().enumerate().min_by_key(|(_, (l, _))| *l).map(|(i, _)| i).unwrap_or(0);
+    }
+    if strategy == "leastPing" {
+        let best = cands
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, r))| *r)
+            .map(|(i, (_, r))| (i, *r));
+        if let Some((i, r)) = best {
+            if r != u32::MAX {
+                return i;
+            }
+        }
+    }
+    rand::random::<usize>() % cands.len()
+}
+
+/// 官方 UDP 派发的三态文案（`app/dispatcher/default.go:455-475`）：
+/// 未命中规则 `default route`；命中无 `ruleTag` `taking detour`；命中有 `ruleTag`
+/// `Hit route rule: [<tag>] so taking detour`（批次 441，目标统一为 `udp:<host>:<port>`）。
+pub(crate) fn udp_dispatcher_line(dest: &str, out_tag: &str, rule_tag: Option<&str>) -> String {
+    match rule_tag {
+        None => format!("app/dispatcher: default route for {dest}"),
+        Some("") => format!("app/dispatcher: taking detour [{out_tag}] for [{dest}]"),
+        Some(tag) => format!(
+            "app/dispatcher: Hit route rule: [{tag}] so taking detour [{out_tag}] for [{dest}]"
+        ),
+    }
+}

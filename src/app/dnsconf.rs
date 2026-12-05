@@ -1,0 +1,558 @@
+//! DNS 配置：服务器地址解析、hosts、按出站规则的解析器。
+
+#![allow(unused_imports)]
+
+use crate::*;
+
+/// `dns.clientIp` / `servers[].clientIp` 的取值：官方只认字面 IP（配置里的
+/// `::ffff:1.2.3.4` 会被 `Address.IP()` 归一成 4 字节，这里同理走 `to_canonical`）。
+pub(crate) fn parse_client_ip(raw: &str) -> Option<std::net::IpAddr> {
+    raw.trim().parse::<std::net::IpAddr>().ok().map(|ip| match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    })
+}
+
+/// 启动前校验 `dns.servers[]`（官方在 `app/dns` 建 client 时才发现地址写错）。
+pub(crate) fn dns_servers_startup_error(cfg: &Config) -> Option<String> {
+    let d = cfg.dns.as_ref()?;
+    let mut servers = Vec::new();
+    for v in &d.servers {
+        match dns_server_entry(v) {
+            Ok(Some(server)) => servers.push(server),
+            Ok(None) => {}
+            Err(e) => return Some(e),
+        }
+    }
+    let (mut gv4, mut gv6, system) = resolve_query_strategy(d.query_strategy.as_deref());
+    if system {
+        let (r4, r6) = probe_routes();
+        gv4 &= r4;
+        gv6 &= r6;
+    }
+    apply_server_strategy((gv4, gv6), &mut servers).err()
+}
+
+/// 批次 351：`dns.script` 的启动期准备（官方 `app/dns.New` → `xlua.Compile`）。
+///
+/// 官方顺序（`common/lua/program.go` `Compile` → `filesystem.ResolveLuaFile`）：
+/// 1. `base64:` / `base64+gzip:` 前缀的内联脚本「暂时不可用」；
+/// 2. 扩展名（大小写不敏感）必须是 `.lua`；
+/// 3. 绝对路径直接用，读不到就是 `open <path>: no such file or directory`；
+/// 4. 相对路径依次在 `XRAY_LOCATION_CONFDIR`、`XRAY_LOCATION_CONFIG`、当前目录、可执行文件目录里找，
+///    都找不到就是 `file does not exist`。
+/// 官方随后还会 parse/compile（语法错、缺 `HandleDNSQuery` 都在这一步报）；rxray 没有 Lua 前端，
+/// 只做到「能解析出路径并读到内容」，脚本体不执行（见 KNOWN-DIFF）。
+pub(crate) fn dns_script_prepare_error(cfg: &Config) -> Option<String> {
+    let script = cfg.dns.as_ref()?.script.as_deref()?;
+    if script.is_empty() {
+        return None;
+    }
+    match lua_script_prepare(script) {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "main: failed to create server > app/dns: failed to prepare DNS script > {e}"
+        )),
+    }
+}
+
+pub(crate) fn lua_script_prepare(script: &str) -> Result<(), String> {
+    if script.starts_with("base64:") || script.starts_with("base64+gzip:") {
+        return Err("common/lua: currently unavailable".to_string());
+    }
+    let path = std::path::Path::new(script);
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("lua"))
+        .unwrap_or(false);
+    if !ext_ok {
+        return Err("Lua file extension must be .lua".to_string());
+    }
+    let read = |p: &std::path::Path| {
+        std::fs::read(p).map(|_| ()).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                format!("open {}: no such file or directory", p.display())
+            } else {
+                format!("open {}: {e}", p.display())
+            }
+        })
+    };
+    if path.is_absolute() {
+        return read(path);
+    }
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    for key in ["XRAY_LOCATION_CONFDIR", "XRAY_LOCATION_CONFIG"] {
+        if let Some(v) = std::env::var_os(key) {
+            if !v.is_empty() {
+                dirs.push(std::path::PathBuf::from(v));
+            }
+        }
+    }
+    dirs.push(std::path::PathBuf::from("."));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        let cand = dir.join(script);
+        if cand.exists() {
+            return read(&cand);
+        }
+    }
+    Err("file does not exist".to_string())
+}
+
+/// 启动前校验 hysteria 入站的 `masquerade`（官方在 `Listen` 里做，config 期不管）。
+/// 返回 `(port, addr, inner)`，`inner` 已带官方包前缀。
+pub(crate) fn masq_startup_failure(cfg: &Config) -> Option<(u16, String, String)> {
+    for inb in &cfg.inbounds {
+        let Some(ss) = inb.stream_settings.as_ref() else { continue };
+        let is_hysteria = inb.protocol == "hysteria"
+            || (inb.protocol == "vless" && ss.network.as_deref() == Some("hysteria"));
+        if !is_hysteria {
+            continue;
+        }
+        let masq = ss
+            .hysteria_settings
+            .as_ref()
+            .and_then(|h| h.masquerade.clone())
+            .unwrap_or_default();
+        if let Err(inner) = crate::hysteria_server::check_masquerade(&masq) {
+            let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
+            return Some((
+                inb.port.unwrap_or(0),
+                crate::sockopt::join_host_port(&host, inb.port.unwrap_or(0)),
+                format!("transport/internet/hysteria: {inner}"),
+            ));
+        }
+    }
+    None
+}
+
+/// `servers[].domains`：官方 `geodata.ParseDomainRules(..., Domain_Substr)`（默认子串）。
+/// `resolveQueryStrategy`：大小写与 `_`/`-` 变体都认，未知值退回 `UseIP`。
+pub(crate) fn resolve_query_strategy(s: Option<&str>) -> (bool, bool, bool) {
+    // 官方别名表把 `_`/`-` 当分隔符，这里直接去掉所有非字母数字再比对。
+    let norm: String = s
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    match norm.as_str() {
+        "useip4" | "useipv4" => (true, false, false),
+        "useip6" | "useipv6" => (false, true, false),
+        "usesys" | "usesystem" => (true, true, true),
+        _ => (true, true, false),
+    }
+}
+
+/// 官方 `utils.CheckRoutes`：UDP 连一下就够（不需要真发包）。
+pub(crate) fn probe_routes() -> (bool, bool) {
+    let v4 = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("192.33.4.12:53"))
+        .is_ok();
+    let v6 = std::net::UdpSocket::bind("[::]:0")
+        .and_then(|s| s.connect("[2001:500:2::c]:53"))
+        .is_ok();
+    (v4, v6)
+}
+
+/// 官方 `New()` 里的 `ResolveIpOptionOverride` + 「no QueryStrategy available」。
+pub(crate) fn apply_server_strategy(
+    global: (bool, bool),
+    servers: &mut [dns::DnsServer],
+) -> Result<(), String> {
+    for server in servers.iter_mut() {
+        let Some(qs) = server.strategy.as_deref() else { continue };
+        let (sv4, sv6, _) = resolve_query_strategy(Some(qs));
+        let (gv4, gv6) = global;
+        let v4 = gv4 && sv4;
+        let v6 = gv6 && sv6;
+        if !v4 && !v6 {
+            return Err(format!(
+                "main: failed to create server > app/dns: no QueryStrategy available for {}",
+                server.endpoint
+            ));
+        }
+        server.v4 = v4;
+        server.v6 = v6;
+    }
+    Ok(())
+}
+
+/// `servers[].expectedIPs` / `unexpectedIPs` / `expectIPs`：`StringList`，字符串或数组。
+pub(crate) fn dns_server_ip_list(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    match v? {
+        serde_json::Value::String(s) => Some(vec![s.clone()]),
+        serde_json::Value::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// 摘掉 `*`（官方 `actPrior`/`actUnprior`）。
+pub(crate) fn split_prior(list: Vec<String>) -> (Vec<String>, bool) {
+    let mut prior = false;
+    let rest = list
+        .into_iter()
+        .filter(|s| {
+            if s == "*" {
+                prior = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (rest, prior)
+}
+
+pub(crate) fn dns_server_domains(v: Option<&serde_json::Value>) -> Vec<crate::route::DomainPattern> {
+    let Some(v) = v else { return Vec::new() };
+    let items: Vec<&str> = match v {
+        serde_json::Value::String(s) => vec![s.as_str()],
+        serde_json::Value::Array(list) => list.iter().filter_map(|x| x.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    items.iter().map(|s| crate::route::DomainPattern::parse_dns(s)).collect()
+}
+
+/// `dns.hosts`：官方 `HostsWrapper` 逐条变成 `Config_HostMapping`（key 默认精确匹配）。
+pub(crate) fn parse_dns_hosts(v: Option<&serde_json::Value>, use_system: bool) -> dns::Hosts {
+    let empty = serde_json::Map::new();
+    let map = match v {
+        Some(serde_json::Value::Object(map)) => map,
+        Some(_) => &empty,
+        None if use_system => &empty,
+        None => return dns::Hosts::default(),
+    };
+    let mut rules = Vec::new();
+    for (key, val) in map {
+        let values: Vec<String> = match val {
+            serde_json::Value::String(s) => vec![s.clone()],
+            serde_json::Value::Array(list) => list
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect(),
+            _ => continue,
+        };
+        // 官方 `newHostMapping`：单值/多值，遇到域名就整体当「域名替换」。
+        if let Some(domain) = values.iter().find(|s| s.parse::<std::net::IpAddr>().is_err()
+            && !s.starts_with('#'))
+        {
+            rules.push((key.clone(), dns::HostEntry::Domain(domain.clone())));
+            continue;
+        }
+        if let Some(rc) = values.first().and_then(|s| s.strip_prefix('#')) {
+            if let Ok(n) = rc.parse::<u16>() {
+                rules.push((key.clone(), dns::HostEntry::Rcode(n)));
+            }
+            continue;
+        }
+        let ips: Vec<std::net::IpAddr> = values
+            .iter()
+            .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+            .collect();
+        rules.push((key.clone(), dns::HostEntry::Ips(ips)));
+    }
+    // 批次 340：`useSystemHosts` 把 `/etc/hosts` 追加在配置 hosts 之后（官方同一个
+    // `StaticHosts`，先命中者生效）。
+    if use_system {
+        rules.extend(system_hosts_rules());
+    }
+    dns::Hosts::new(rules)
+}
+
+/// `useSystemHosts`：官方 `readSystemHosts` 的解析——按行、`#` 截断、跳过非 IP 首列，
+/// 域名小写去尾点。
+pub(crate) fn system_hosts_rules() -> Vec<(String, dns::HostEntry)> {
+    let Ok(text) = std::fs::read_to_string("/etc/hosts") else { return Vec::new() };
+    let mut acc: Vec<(String, Vec<std::net::IpAddr>)> = Vec::new();
+    for line in text.lines() {
+        let line = match line.find('#') {
+            Some(i) => &line[..i],
+            None => line,
+        };
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let Ok(addr) = fields[0].parse::<std::net::IpAddr>() else { continue };
+        for name in &fields[1..] {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            if let Some(slot) = acc.iter_mut().find(|(n, _)| *n == name) {
+                slot.1.push(addr);
+            } else {
+                acc.push((name, vec![addr]));
+            }
+        }
+    }
+    acc.into_iter().map(|(n, ips)| (n, dns::HostEntry::Ips(ips))).collect()
+}
+
+/// `dns.servers[]` 的单条解析：返回 `Err` 时是官方 `app/dns` 启动失败的原样文案。
+pub(crate) fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsServer>, String> {
+    match v {
+        serde_json::Value::String(s) => dns_server_from_address(s, None),
+        serde_json::Value::Object(o) => {
+            // 官方 `Build()` 在 `Address == nil` 时不报错，随后 `app/dns` 里 nil 解引用
+            // 直接 panic（rc=2）；rxray 保持「忽略这一条」。
+            let Some(base) = o.get("address").and_then(|a| a.as_str()) else {
+                return Ok(None);
+            };
+            let port = o.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok());
+            let domains = dns_server_domains(o.get("domains"));
+            let skip_fallback = o.get("skipFallback").and_then(|v| v.as_bool()).unwrap_or(false);
+            let strategy = o.get("queryStrategy").and_then(|v| v.as_str()).map(|s| s.to_string());
+            // `timeoutMs` 是 uint64，0 或缺省都按官方默认 4000ms。
+            let timeout_ms = o.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(0);
+            let final_query = o.get("finalQuery").and_then(|v| v.as_bool()).unwrap_or(false);
+            // `servers[].clientIp`：`*Address`，非法 IP 在 Build 期就被 jsonspan 拦下。
+            let client_ip = o.get("clientIp").and_then(|v| v.as_str()).and_then(parse_client_ip);
+            // `servers[].disableCache`：`*bool`，缺省跟随顶层。
+            let disable_cache = o.get("disableCache").and_then(|v| v.as_bool());
+            let serve_stale = o.get("serveStale").and_then(|v| v.as_bool());
+            let serve_expired_ttl = o
+                .get("serveExpiredTTL")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok());
+            // `servers[].tag`：`IsOwnLink` 用；缺省继承顶层 `dns.tag`。
+            let tag = o.get("tag").and_then(|v| v.as_str()).map(|s| s.to_string());
+            // `expectedIPs` 为空时官方退回 `expectIPs` 别名；`*` 单独摘出来当 actPrior。
+            let expected_raw = dns_server_ip_list(o.get("expectedIPs"))
+                .filter(|l| !l.is_empty())
+                .or_else(|| dns_server_ip_list(o.get("expectIPs")))
+                .unwrap_or_default();
+            let (expected, act_prior) = split_prior(expected_raw);
+            let unexpected_raw = dns_server_ip_list(o.get("unexpectedIPs")).unwrap_or_default();
+            let (unexpected, act_unprior) = split_prior(unexpected_raw);
+            dns_server_from_address(base, port.filter(|p| *p > 0)).map(|s| {
+                s.map(|mut s| {
+                    s.domains = domains;
+                    s.skip_fallback = skip_fallback;
+                    s.final_query = final_query;
+                    s.expected = dns::IpMatcher::parse(&expected);
+                    s.act_prior = act_prior;
+                    s.unexpected = dns::IpMatcher::parse(&unexpected);
+                    s.act_unprior = act_unprior;
+                    s.strategy = strategy;
+                    s.client_ip = client_ip;
+                    s.disable_cache = disable_cache;
+                    s.serve_stale = serve_stale;
+                    s.serve_expired_ttl = serve_expired_ttl;
+                    s.tag = tag.unwrap_or_default();
+                    if timeout_ms > 0 {
+                        s.timeout = std::time::Duration::from_millis(timeout_ms);
+                    }
+                    s
+                })
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+/// 官方 `NewServer`：地址是 IP 就用；是域名先 `url.Parse`，解析失败整条 config 起不来。
+pub(crate) fn dns_server_from_address(base: &str, port: Option<u16>) -> Result<Option<dns::DnsServer>, String> {
+    if let Some(e) = dns_address_url_error(base) {
+        return Err(format!(
+            "main: failed to create server > app/dns: failed to create client > app/dns: failed to create nameserver > parse \"{}\": {e}", go_quote(base)
+        ));
+    }
+    // DoH/DoT/localhost/fakedns 这几类官方有专门实现，rxray 还不支持，按原来的做法跳过。
+    if base.starts_with("localhost")
+        || base.starts_with("fakedns")
+        || base.starts_with("https://")
+        || base.starts_with("https+local://")
+        || base.starts_with("h2c://")
+        || base.starts_with("h2c+local://")
+        || base.starts_with("quic+local://")
+        || base.starts_with("tcp://")
+        || base.starts_with("tcp+local://")
+    {
+        return Ok(None);
+    }
+    let full = match port {
+        Some(p) => format!("{base}:{p}"),
+        None => base.to_string(),
+    };
+    Ok(parse_dns_server(&full).map(|mut s| {
+        s.endpoint = dns_endpoint_text(base, port);
+        s
+    }))
+}
+
+/// 官方 `net.Endpoint` 在 proto text 里的样子：
+/// `network:UDP  address:{ip:"\x01\x01\x01\x01"}  port:5353`。
+pub(crate) fn dns_endpoint_text(base: &str, port: Option<u16>) -> String {
+    let mut out = String::from("network:UDP  ");
+    let ip = base
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .ok();
+    match ip {
+        Some(std::net::IpAddr::V4(a)) => {
+            let bytes: Vec<u8> = a.octets().to_vec();
+            out.push_str(&format!("address:{{ip:\"{}\"}}", proto_quote(&bytes)));
+        }
+        Some(std::net::IpAddr::V6(a)) => {
+            let bytes: Vec<u8> = a.octets().to_vec();
+            out.push_str(&format!("address:{{ip:\"{}\"}}", proto_quote(&bytes)));
+        }
+        None => out.push_str(&format!("address:{{domain:\"{}\"}}", base)),
+    }
+    if let Some(p) = port.filter(|p| *p > 0) {
+        out.push_str(&format!("  port:{p}"));
+    }
+    out
+}
+
+/// proto text 里的字节串转义（同 Go `%q`：可打印 ASCII 原样，其余 `\xNN`）。
+pub(crate) fn proto_quote(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for b in bytes {
+        match *b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(*b as char),
+            b => out.push_str(&format!("\\x{:02x}", b)),
+        }
+    }
+    out
+}
+
+/// Go 的 `%q` 风格转义（`url.Error` 里的 URL 就是这样打出来的）。
+pub(crate) fn go_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 复刻 `url.Parse` 对「不是 IP 的地址字符串」可能给出的两种错。
+pub(crate) fn dns_address_url_error(addr: &str) -> Option<&'static str> {
+    if addr.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    if addr.starts_with('[') && addr.ends_with(']') {
+        // 裸 `[::1]` 是 IP 字面量；带端口的 `[::1]:53` 官方当域名走 `url.Parse`。
+        return None;
+    }
+    if addr.chars().any(|c| c.is_control()) {
+        return Some("net/url: invalid control character in URL");
+    }
+    // 有合法 scheme（`xxx://`）时冒号不算「第一段路径里有冒号」。
+    let has_scheme = match addr.find("://") {
+        Some(i) if i > 0 => {
+            let s = &addr[..i];
+            let mut cs = s.chars();
+            cs.next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+                && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }
+        _ => false,
+    };
+    if !has_scheme && addr.contains(':') {
+        return Some("first path segment in URL cannot contain colon");
+    }
+    None
+}
+
+pub(crate) fn parse_dns_server(addr: &str) -> Option<dns::DnsServer> {
+    if addr.starts_with("localhost") || addr.starts_with("fakedns") || addr.starts_with("https://") || addr.starts_with("tcp://") {
+        return None;
+    }
+    let has_port = addr.rfind(':').map(|i| addr[i + 1..].parse::<u16>().is_ok()).unwrap_or(false);
+    let full = if has_port { addr.to_string() } else { format!("{addr}:53") };
+    full.parse().ok().map(dns::DnsServer::new)
+}
+
+/// 配置期官方接受 `decryption` 为 `mlkem768x25519plus.` 串，但 rxray 没有这套数据面。
+/// 加载期保持与官方一致（`-test` 仍报 OK），真正 `run` 时明确拒绝，避免静默握手失败。
+/// 官方 `DNSOutboundConfig` 的 `rules`（新式）或 legacy `nonIPQuery`/`blockTypes`
+/// 展开成的等价规则（批次 336）。
+pub(crate) fn dns_rules_from_settings(st: &config::OutSettings) -> Result<Vec<dns_out::DnsRule>, String> {
+    use dns_out::{DnsRule, RuleAction};
+    let mut rules: Vec<DnsRule> = Vec::new();
+    let rule = |action, qtypes: Vec<u16>, domains, rcode| DnsRule {
+        action,
+        qtypes,
+        domains,
+        rcode,
+    };
+    if let Some(serde_json::Value::Array(items)) = &st.rules {
+        for it in items {
+            let serde_json::Value::Object(obj) = it else { continue };
+            let action = match obj
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "direct" => RuleAction::Direct,
+                "drop" => RuleAction::Drop,
+                "return" => RuleAction::Return,
+                "hijack" => RuleAction::Hijack,
+                other => return Err(format!("dns outbound: unknown action: {other}")),
+            };
+            let qtypes = match obj.get("qType") {
+                Some(v) => expand_dns_qtypes(v)?,
+                None => Vec::new(),
+            };
+            let domains = match obj.get("domain") {
+                Some(serde_json::Value::String(s)) => {
+                    vec![crate::route::DomainPattern::parse_dns(s)]
+                }
+                Some(serde_json::Value::Array(list)) => list
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(crate::route::DomainPattern::parse_dns)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let rcode = obj.get("rCode").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            rules.push(rule(action, qtypes, domains, rcode));
+        }
+        return Ok(rules);
+    }
+    // legacy：官方 `buildLegacyDNSPolicy`
+    if st.non_ip_query.is_none() && st.block_types.is_none() {
+        return Ok(rules);
+    }
+    let mode = st.non_ip_query.as_deref().unwrap_or("reject");
+    if let Some(types) = st.block_types.as_ref().filter(|t| !t.is_empty()) {
+        let qtypes: Vec<u16> = types.iter().filter_map(|t| u16::try_from(*t).ok()).collect();
+        let (action, rcode) = if mode == "reject" {
+            (RuleAction::Return, 5)
+        } else {
+            (RuleAction::Drop, 0)
+        };
+        rules.push(rule(action, qtypes, Vec::new(), rcode));
+    }
+    rules.push(rule(RuleAction::Hijack, vec![1, 28], Vec::new(), 0));
+    let (action, rcode) = match mode {
+        "drop" => (RuleAction::Drop, 0),
+        "skip" => (RuleAction::Direct, 0),
+        _ => (RuleAction::Return, 5),
+    };
+    rules.push(rule(action, Vec::new(), Vec::new(), rcode));
+    Ok(rules)
+}

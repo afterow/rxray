@@ -1,0 +1,155 @@
+//! 配置加载：版本比较、单文件加载与批量路径加载。
+
+#![allow(unused_imports)]
+
+use crate::*;
+
+/// 本仓宣称兼容的核心版本（官方 `core.Version_x/y/z`）。
+pub const CORE_VERSION: &str = "26.11.9";
+
+/// 官方 `app/version.compareVersions`：按 `.` 切段、短的一侧补 0、逐段比整数。
+pub(crate) fn compare_versions(v1: &str, v2: &str) -> Result<i32, String> {
+    let mut a: Vec<&str> = v1.split('.').collect();
+    let mut b: Vec<&str> = v2.split('.').collect();
+    while a.len() < b.len() {
+        a.push("0");
+    }
+    while b.len() < a.len() {
+        b.push("0");
+    }
+    for i in 0..a.len() {
+        let n1: i64 = a[i]
+            .parse()
+            .map_err(|_| format!("invalid version component {} in {}", a[i], v1))?;
+        let n2: i64 = b[i]
+            .parse()
+            .map_err(|_| format!("invalid version component {} in {}", b[i], v2))?;
+        if n1 < n2 {
+            return Ok(-1);
+        }
+        if n1 > n2 {
+            return Ok(1);
+        }
+    }
+    Ok(0)
+}
+
+/// 单文件加载：json/jsonc 走原文（保留字节级错误位置），yaml/toml 先转 JSON 文本再走同一套检查。
+pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
+    let fmt = crate::configfmt::config_format(p);
+    if fmt == "json" {
+        let raw = crate::pbjson::read_input(p).map_err(|e| {
+            let inner = e.strip_prefix("failed to load config: ").unwrap_or(&e).to_string();
+            format!("infra/conf/serial: failed to read config: &{{Name:{p} Format:json}} > {inner}")
+        })?;
+        // 空文件/空 stdin → `failed to read config file > EOF`；纯注释 → `{}`（批次 314）；
+        // `xray.json.strict=true` 时不剥注释、空输入报 `failed to parse remote JSON config`（批次 316）
+        let text = crate::configfmt::decode_json_text(&String::from_utf8_lossy(&raw))
+            .map_err(|e| format!("infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {e}"))?;
+        return Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p));
+    }
+    match crate::configfmt::read_config_json(p) {
+        Ok((text, _)) => Config::load_text(text, p),
+        Err(crate::configfmt::ConfigReadError::Open(e)) => Err(format!(
+            "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > {e}"
+        )),
+        Err(crate::configfmt::ConfigReadError::Decode(e)) => Err(format!(
+            "infra/conf/serial: failed to decode config: &{{Name:{p} Format:{fmt}}} > {e}"
+        )),
+    }
+}
+
+/// `Config::load_text` 的 JSON 解析错误统一成官方错误链（批次 316）：
+/// `failed to decode config: &{Name:… Format:json} > failed to read config file|failed to parse remote JSON config > <serde>`
+/// （宽松/严格模式前缀不同；serde 措辞与 Go `encoding/json` 的差异见 KNOWN-DIFF）。
+pub(crate) fn wrap_json_parse_err(e: String, p: &str) -> String {
+    match e.strip_prefix(&format!("parse {p}: ")) {
+        Some(rest) => format!(
+            "infra/conf/serial: failed to decode config: &{{Name:{p} Format:json}} > {} > {rest}",
+            crate::configfmt::json_error_prefix()
+        ),
+        None => e,
+    }
+}
+
+pub(crate) fn load_checked(path: &str) -> Result<Config, String> {
+    load_checked_paths(std::slice::from_ref(&path.to_string()))
+}
+
+/// 官方 Build 期错误链包装：`main: failed to load config files: [<files>] > infra/conf: …`。
+pub(crate) fn wrap_validate_err(e: String, label: &str) -> String {
+    // 官方把「创建 handler 期」的错误另起一条链，不带 load config 前缀。
+    if let Some(rest) = e.strip_prefix("CREATE_RAW:") {
+        rest.to_string()
+    } else if let Some(rest) = e.strip_prefix("CREATE_ANY:") {
+        // 只带 `main: failed to create server >` 前缀，不走 proxy/masque 那条。
+        format!("main: failed to create server > {rest}")
+    } else if let Some(rest) = e.strip_prefix("CREATE:") {
+        format!("main: failed to create server > proxy/masque: {rest}")
+    } else {
+        format!("main: failed to load config files: [{label}] > {e}")
+    }
+}
+
+/// 是否走 protobuf 通路：`-format protobuf`，或任一配置文件后缀解析成 protobuf（批次 361）。
+pub(crate) fn pb_requested(paths: &[String]) -> bool {
+    paths.iter().any(|p| effective_config_format(p) == "protobuf")
+}
+
+/// 官方 `getConfigFormat`：`-format` 非 auto 时优先，否则看扩展名（批次 361）。
+pub(crate) fn effective_config_format(p: &str) -> String {
+    let f = FORMAT_FLAG_ARG.lock().unwrap().clone();
+    if !f.is_empty() && !f.eq_ignore_ascii_case("auto") {
+        return f;
+    }
+    crate::configfmt::config_format(p).to_string()
+}
+
+/// `.pb` 的 `-test` 校验：官方不经 `infra/conf.Build`，错误只有「读文件」「wire 解码」
+/// 「创建期类型 id 查不到」三类，链路各不相同。
+pub(crate) fn pb_test(paths: &[String]) -> Result<(), String> {
+    let label = paths.join(" ");
+    let load_err = |inner: String| format!("main: failed to load config files: [{label}] > {inner}");
+    if paths.len() > 1 {
+        return Err(load_err(crate::pbconfig::only_one_error()));
+    }
+    let p = &paths[0];
+    // `stdin:` 是官方的特殊路径：`-c` 缺省、或 confdir 收不到文件时都会落到这里，
+    // 直接读标准输入（`pbjson::read_input` 已处理该前缀）。
+    let bytes = crate::pbjson::read_input(p)
+        .map_err(|e| load_err(e.strip_prefix("failed to load config: ").unwrap_or(&e).to_string()))?;
+    match crate::pbconfig::check(&bytes) {
+        Ok(()) => Ok(()),
+        Err(crate::pbconfig::PbError::Decode) => Err(load_err(crate::pbconfig::WIRE_ERROR.to_string())),
+        Err(crate::pbconfig::PbError::Create(inner)) => {
+            Err(format!("main: failed to create server > {inner}"))
+        }
+    }
+}
+
+/// 单文件 / 多文件统一的加载入口（批次 312 起支持 `-c a.json -c b.json` 合并）。
+pub(crate) fn load_checked_paths(paths: &[String]) -> Result<Config, String> {
+    let label = paths.join(" ");
+    // 官方 `core.LoadConfig`：扩展名解析不出格式的文件直接报 `core: Failed to get format of <file>`
+    for p in paths {
+        if crate::configfmt::config_format(p).is_empty() {
+            return Err(format!(
+                "main: failed to load config files: [{label}] > core: Failed to get format of {p}"
+            ));
+        }
+    }
+    let cfg = (if paths.len() <= 1 {
+        load_single_config(&paths[0])
+    } else {
+        // 逐文件的 `Reading config` 已由调用方预打印
+        let (merged, logs) = crate::mergeconf::load_merged_logged(paths, false)?;
+        for line in &logs {
+            print_conf_info(line);
+        }
+        let text = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
+        Config::load_text(text, &label)
+    })
+    .map_err(|e| format!("main: failed to load config files: [{label}] > {e}"))?;
+    validate_config(&cfg).map_err(|e| wrap_validate_err(e, &label))?;
+    Ok(cfg)
+}

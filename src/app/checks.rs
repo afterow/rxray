@@ -1,0 +1,669 @@
+//! 传输层构建期校验：warp/kcp/xhttp/tls 等。
+
+#![allow(unused_imports)]
+
+use crate::*;
+
+/// warp 的 PEM/base64 解码（Go `base64.StdEncoding` 口径）。
+pub(crate) fn warp_b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for c in s.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b' ' | b'\r' | b'\n' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Go `base64.StdEncoding` 口径：非法字符报其下标，长度不是 4 的倍数报 0。
+pub(crate) fn warp_b64_illegal(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return Some(0);
+    }
+    for (i, c) in b.iter().enumerate() {
+        let ok = c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/' || *c == b'=';
+        if !ok {
+            return Some(i);
+        }
+    }
+    if b.len() % 4 != 0 {
+        return Some(0);
+    }
+    None
+}
+
+pub(crate) fn warp_b64_pos(s: &str) -> usize {
+    let b = s.as_bytes();
+    for (i, c) in b.iter().enumerate() {
+        let ok = c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/' || *c == b'=';
+        if !ok {
+            return i;
+        }
+    }
+    b.len().saturating_sub(1)
+}
+
+pub(crate) fn warp_pem_body(s: &str) -> String {
+    let mut b64 = String::new();
+    let mut body = false;
+    for line in s.lines() {
+        let l = line.trim();
+        if l.starts_with("-----BEGIN") {
+            body = true;
+            continue;
+        }
+        if l.starts_with("-----END") {
+            break;
+        }
+        if body && !l.is_empty() && !l.contains(':') {
+            b64.push_str(l);
+        }
+    }
+    b64
+}
+
+/// 官方 `MasqueConfig.Build` 的 `warp` 校验（批次 272 抓 `-test` 文本）：
+/// `privateKey` 必须是 ECDSA P-256 私钥（PKCS#8 或 SEC1 PEM），`publicKey` 必须是
+/// PKIX 公钥，`address` 必须给出（IPv4/IPv6 各至多一个）。
+pub(crate) fn check_masque_warp(ss: &config::StreamSettings) -> Result<(), String> {
+    if ss.network.as_deref() != Some("masque") {
+        return Ok(());
+    }
+    let Some(ms) = ss.masque_settings.as_ref() else {
+        return Ok(());
+    };
+    let Some(w) = ms.warp.as_ref() else {
+        return Ok(());
+    };
+    let fail = |d: String| -> Result<(), String> {
+        Err(format!("infra/conf: Failed to build MASQUE config. > infra/conf: {d}"))
+    };
+    let nonempty = |v: &Option<String>| v.as_deref().map(|x| !x.is_empty()).unwrap_or(false);
+    if nonempty(&ms.user) || nonempty(&ms.pass) {
+        return fail("\"user\" and \"pass\" can't be used with \"warp\"".to_string());
+    }
+    // privateKey
+    let pk = w.private_key.clone().unwrap_or_default();
+    let pk = pk.trim().to_string();
+    if pk.is_empty() {
+        return fail("invalid \"privateKey\" in \"warp\" > infra/conf: empty key".to_string());
+    }
+    let body = if pk.contains("-----BEGIN") { warp_pem_body(&pk) } else { pk.clone() };
+    if let Some(pos) = warp_b64_illegal(&body) {
+        return fail(format!(
+            "invalid \"privateKey\" in \"warp\" > infra/conf: neither PEM nor base64 > illegal base64 data at input byte {pos}"
+        ));
+    }
+    let der = warp_b64_decode(&body).unwrap_or_default();
+    if der.first() != Some(&0x30) {
+        return fail(
+            "invalid \"privateKey\" in \"warp\" > infra/conf: neither a PKCS #8 nor a SEC 1 private key"
+                .to_string(),
+        );
+    }
+    let has_ec = der.windows(9).any(|w| w == [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]);
+    let has_p256 = der.windows(10).any(|w| w == [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
+    if !has_ec || !has_p256 {
+        return fail("invalid \"privateKey\" in \"warp\" > infra/conf: not an ECDSA P-256 key".to_string());
+    }
+    // publicKey
+    let pubk = w.public_key.clone().unwrap_or_default();
+    let pubk = pubk.trim().to_string();
+    if pubk.is_empty() {
+        return fail("invalid \"publicKey\" in \"warp\" > infra/conf: empty key".to_string());
+    }
+    let pbody = if pubk.contains("-----BEGIN") { warp_pem_body(&pubk) } else { pubk.clone() };
+    if let Some(pos) = warp_b64_illegal(&pbody) {
+        return fail(format!(
+            "invalid \"publicKey\" in \"warp\" > infra/conf: neither PEM nor base64 > illegal base64 data at input byte {pos}"
+        ));
+    }
+    let pder = warp_b64_decode(&pbody).unwrap_or_default();
+    if !pder.windows(4).any(|w| w == [0x03, 0x42, 0x00, 0x04]) {
+        return fail("invalid \"publicKey\" in \"warp\" > infra/conf: not a PKIX public key".to_string());
+    }
+    // address
+    let addrs = w.address.clone().unwrap_or_default();
+    if addrs.is_empty() {
+        return fail("\"address\" in \"warp\" is not set".to_string());
+    }
+    let mut v4 = false;
+    let mut v6 = false;
+    for a in &addrs {
+        let (ip_text, prefix) = match a.split_once('/') {
+            Some((x, p)) => (x, Some(p)),
+            None => (a.as_str(), None),
+        };
+        let ip: std::net::IpAddr = match ip_text.parse() {
+            Ok(v) => v,
+            Err(_) => return fail(format!("invalid \"address\" in \"warp\": {a}")),
+        };
+        let full: u32 = if ip.is_ipv4() { 32 } else { 128 };
+        if let Some(p) = prefix {
+            match p.parse::<u32>() {
+                Ok(v) if v <= full => {}
+                _ => return fail(format!("invalid \"address\" in \"warp\": {a}")),
+            }
+        }
+        if ip.is_ipv4() {
+            if v4 {
+                return fail("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address".to_string());
+            }
+            v4 = true;
+        } else {
+            if v6 {
+                return fail("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address".to_string());
+            }
+            v6 = true;
+        }
+    }
+    Ok(())
+}
+
+/// 官方 `xdrive.Config.Build`：按 `service` 分派校验（批次 282 实测顺序与文案）。
+/// 官方 xdrive transport 的出站前置条件（`transport/internet/xdrive` + `infra/conf`）。
+pub(crate) fn check_xdrive_transport_out(
+    o: &config::Outbound,
+    st: &config::OutSettings,
+) -> Result<(), String> {
+    if o.protocol != "vless" {
+        return Err("the xdrive transport can only be used by VLESS".into());
+    }
+    let vnexts = out_vnexts(st);
+    let enc = vnexts
+        .first()
+        .and_then(|v| v.users.first())
+        .map(|u| {
+            u.encryption
+                .clone()
+                .filter(|e| !e.is_empty())
+                .or_else(|| st.encryption.clone())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    if enc.is_empty() || enc == "none" {
+        return Err(
+            "the xdrive transport needs VLESS \"encryption\", run \"xray vlessenc\" to get one".into(),
+        );
+    }
+    let mux_ok = o
+        .mux
+        .as_ref()
+        .map(|m| m.enabled && m.concurrency.map(|c| c > 0).unwrap_or(true))
+        .unwrap_or(false);
+    if !mux_ok {
+        return Err(
+            "the xdrive transport needs \"mux\" enabled, with no negative \"concurrency\" or \"xudpConcurrency\" and no \"xudpProxyUDP443\":\"skip\"".into(),
+        );
+    }
+    Err("the xdrive transport data plane (VLESS Encryption) is not implemented in rxray yet".into())
+}
+
+pub(crate) fn check_xdrive_build(ss: &config::StreamSettings) -> Result<(), String> {
+    let Some(x) = ss.xdrive_settings.as_ref() else {
+        return Ok(());
+    };
+    let head = "infra/conf: Failed to build XDRIVE config. > ";
+    match x.service.as_deref().unwrap_or("") {
+        "google-drive" => {
+            if x.secrets.len() != 3 {
+                return Err(format!(
+                    "{head}infra/conf: Google Drive needs 3 secrets in order of ClientID, ClientSecret, RefreshToken"
+                ));
+            }
+        }
+        "template" => {
+            if x.template.is_none() {
+                return Err(format!("{head}infra/conf: service \"template\" needs a \"template\" object"));
+            }
+        }
+        "s3" => {
+            let Some(s3) = x.s3.as_ref() else {
+                return Err(format!("{head}infra/conf: service \"s3\" needs an \"s3\" object"));
+            };
+            let field = |k: &str| s3.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            let endpoint = field("endpoint");
+            let bad_url = !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+                || endpoint.contains('@')
+                || endpoint.contains('?')
+                || endpoint.contains('#');
+            if bad_url {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: S3 endpoint must be an http(s) URL without credentials, query or fragment"
+                ));
+            }
+            let bucket = field("bucket");
+            if bucket.is_empty() || bucket.contains('/') {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: S3 needs a bucket name without path separators"
+                ));
+            }
+            let folder = x.remote_folder.as_deref().unwrap_or("");
+            let bad = folder.is_empty()
+                || folder.starts_with('/')
+                || folder.split('/').any(|c| c.is_empty() || c == "." || c == "..");
+            if bad {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: S3 remoteFolder must be a nonempty relative prefix without empty, '.' or '..' components"
+                ));
+            }
+            if x.secrets.len() < 2 {
+                return Err(format!(
+                    "{head}transport/internet/xdrive: S3 needs AccessKeyID, SecretAccessKey and optionally SessionToken in secret(s)"
+                ));
+            }
+        }
+        "local" => {}
+        other => {
+            return Err(format!(
+                "{head}infra/conf: unknown \"service\": \"{other}\", use \"google-drive\", \"template\", \"s3\" or \"local\""
+            ))
+        }
+    }
+    Ok(())
+}
+
+/// 官方 `kcp.Config.Build` 的四条校验（顺序：mtu → tti → cwnd → window）。
+pub(crate) fn check_kcp_build(ss: &config::StreamSettings) -> Result<(), String> {
+    let Some(k) = ss.kcp_settings.as_ref() else {
+        return Ok(());
+    };
+    let mtu = k.mtu.unwrap_or(1350);
+    if mtu < 21 {
+        return Err(
+            "infra/conf: Failed to build mKCP config. > infra/conf: MTU must be at least 21"
+                .to_string(),
+        );
+    }
+    let tti = k.tti.unwrap_or(50);
+    if !(10..=1000).contains(&tti) {
+        return Err(
+            "infra/conf: Failed to build mKCP config. > infra/conf: TTI must be between 10 and 1000"
+                .to_string(),
+        );
+    }
+    let cwnd = k.cwnd_multiplier.unwrap_or(1);
+    if cwnd < 1 {
+        return Err(
+            "infra/conf: Failed to build mKCP config. > infra/conf: CwndMultiplier must be at least 1"
+                .to_string(),
+        );
+    }
+    let window = k.max_sending_window.unwrap_or(2 * 1024 * 1024);
+    if window / mtu == 0 {
+        return Err(format!(
+            "infra/conf: Failed to build mKCP config. > infra/conf: MaxSendingWindow must be at least {mtu}"
+        ));
+    }
+    Ok(())
+}
+
+/// 官方 `SplitHTTPConfig.Build` 的校验（含 `downloadSettings` 递归构建）。
+/// `pfx` 是外层前缀：顶层为空，`downloadSettings` 内部为
+/// `infra/conf: Failed to build "downloadSettings". > `（批次 360）。
+pub(crate) fn check_xhttp_download_settings(ss: &config::StreamSettings) -> Result<(), String> {
+    let Some(xs) = ss.xhttp_settings.as_ref() else {
+        return Ok(());
+    };
+    xhttp_build_check(xs, "")
+}
+
+/// `xhttpSettings.extra`（官方按 `SplitHTTPConfig` 自身二次反序列化）的字段级校验。
+/// 顶层由 `jsonspan` 处理；`downloadSettings` 内层的 `extra` 走这里（批次 360）。
+pub(crate) fn xhttp_extra_fields_check(extra: &serde_json::Value, ex_head: &str) -> Result<(), String> {
+    let Some(map) = extra.as_object() else {
+        return Ok(());
+    };
+    let kind_of = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    };
+    let int_ok = |v: &serde_json::Value| match v {
+        serde_json::Value::Number(n) => n.as_i64().is_some() || n.as_u64().is_some(),
+        _ => false,
+    };
+    let range_ok = |v: &serde_json::Value| match v {
+        serde_json::Value::Number(n) => n.as_i64().is_some() || n.as_u64().is_some(),
+        serde_json::Value::String(s) => {
+            let parts: Vec<&str> = s.split('-').collect();
+            parts.len() == 2
+                && parts
+                    .iter()
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        }
+        _ => false,
+    };
+    let typed: &[(&str, &str, &str)] = &[
+        ("noGRPCHeader", "bool", "bool"),
+        ("noSSEHeader", "bool", "bool"),
+        ("xPaddingObfsMode", "bool", "bool"),
+        ("xPaddingPlacement", "string", "string"),
+        ("xPaddingMethod", "string", "string"),
+        ("xPaddingKey", "string", "string"),
+        ("xPaddingHeader", "string", "string"),
+        ("seqPlacement", "string", "string"),
+        ("uplinkDataPlacement", "string", "string"),
+        ("serverMaxHeaderBytes", "int32", "int32"),
+        ("scMaxBufferedPosts", "int64", "int64"),
+        ("xmux", "object", "conf.XmuxConfig"),
+        ("downloadSettings", "object", "conf.StreamConfig"),
+    ];
+    let ranges: &[&str] = &[
+        "xPaddingBytes",
+        "scMaxEachPostBytes",
+        "scMinPostsIntervalMs",
+        "scStreamUpServerSecs",
+        "uplinkChunkSize",
+    ];
+    for (key, value) in map {
+        if value.is_null() {
+            continue;
+        }
+        if let Some(name) = ranges.iter().find(|n| n.eq_ignore_ascii_case(key)) {
+            if !range_ok(value) {
+                return Err(format!(
+                    "{ex_head}infra/conf: Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                ));
+            }
+            let _ = name;
+            continue;
+        }
+        let Some((_, want, ty)) = typed.iter().find(|(n, _, _)| n.eq_ignore_ascii_case(key)) else {
+            continue;
+        };
+        let ok = match *want {
+            "bool" => value.is_boolean(),
+            "string" => value.is_string(),
+            "int32" | "int64" => int_ok(value),
+            "object" => value.is_object(),
+            _ => true,
+        };
+        if !ok {
+            return Err(format!(
+                "{ex_head}json: cannot unmarshal {} into Go struct field SplitHTTPConfig.{key} of type {ty}",
+                kind_of(value)
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn xhttp_build_check(xs: &config::XhttpSettings, pfx: &str) -> Result<(), String> {
+    // 官方 `SplitHTTPConfig.Build` 第一条：`extra` 按自身结构体反序列化。
+    if let Some(extra) = xs.extra.as_ref() {
+        if !matches!(extra, serde_json::Value::Object(_)) {
+            let kind = match extra {
+                serde_json::Value::Null => "null",
+                serde_json::Value::Bool(_) => "bool",
+                serde_json::Value::Number(_) => "number",
+                serde_json::Value::String(_) => "string",
+                serde_json::Value::Array(_) => "array",
+                serde_json::Value::Object(_) => "object",
+            };
+            return Err(format!(
+                "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: Failed to unmarshal \"extra\". > json: cannot unmarshal {kind} into Go value of type conf.SplitHTTPConfig"
+            ));
+        }
+    }
+    if let Some(extra) = xs.extra.as_ref().filter(|v| v.is_object()) {
+        xhttp_extra_fields_check(extra, &format!("{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: Failed to unmarshal \"extra\". > "))?;
+    }
+    // 官方 `SplitHTTPConfig.Build` 的校验顺序：先 `mode`，再 `stream-one + downloadSettings`。
+    let mode_check = xs.mode.clone().unwrap_or_default();
+    if !(mode_check.is_empty()
+        || matches!(mode_check.as_str(), "auto" | "packet-up" | "stream-up" | "stream-one"))
+    {
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported mode: {mode_check}"
+        ));
+    }
+    // 官方 `SplitHTTPConfig.Build` 的枚举校验顺序：padding placement → padding method
+    // → uplinkDataPlacement → uplinkHTTPMethod → sessionIDPlacement → seqPlacement → downloadSettings。
+    let pad_place = xs.x_padding_placement.as_deref().unwrap_or("");
+    let pad_place = if pad_place.is_empty() { "queryInHeader" } else { pad_place };
+    if !matches!(pad_place, "cookie" | "header" | "query" | "queryInHeader") {
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported padding placement: {pad_place}"
+        ));
+    }
+    let pad_method = xs.x_padding_method.as_deref().unwrap_or("");
+    let pad_method = if pad_method.is_empty() { "repeat-x" } else { pad_method };
+    if !matches!(pad_method, "repeat-x" | "tokenish") {
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported padding method: {pad_method}"
+        ));
+    }
+    let uplink = xs.uplink_data_placement.as_deref().unwrap_or("");
+    let uplink = if uplink.is_empty() { "auto" } else { uplink };
+    match uplink {
+        "auto" | "body" => {}
+        "cookie" | "header" if mode_check == "packet-up" => {}
+        "cookie" | "header" => {
+            return Err(format!(
+                "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: UplinkDataPlacement can be {uplink} only in packet-up mode"
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported uplink data placement: {uplink}"
+            ));
+        }
+    }
+    let method = xs.uplink_http_method.as_deref().unwrap_or("");
+    let method = if method.is_empty() { "POST".to_string() } else { method.to_uppercase() };
+    if method == "GET" && mode_check != "packet-up" {
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: uplinkHTTPMethod can be GET only in packet-up mode"
+        ));
+    }
+    let sess = xs.session_placement.as_deref().unwrap_or("");
+    let sess = if sess.is_empty() { "path" } else { sess };
+    if !matches!(sess, "path" | "cookie" | "header" | "query") {
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported session placement: {sess}"
+        ));
+    }
+    let seq = xs.seq_placement.as_deref().unwrap_or("");
+    let seq = if seq.is_empty() { "path" } else { seq };
+    if !matches!(seq, "path" | "cookie" | "header" | "query") {
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: unsupported seq placement: {seq}"
+        ));
+    }
+    // 官方顺序：serverMaxHeaderBytes 负数 → xmux 冲突 → downloadSettings（批次 332）
+    if xs.server_max_header_bytes < 0 {
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: invalid negative value of maxHeaderBytes"
+        ));
+    }
+    if let Some(xm) = xs.xmux.as_ref() {
+        let to = |r: Option<config::XmuxIntRange>| r.map(|v| v.to).unwrap_or(0);
+        if to(xm.max_connections) > 0 && to(xm.max_concurrency) > 0 {
+            return Err(format!(
+                "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: maxConnections cannot be specified together with maxConcurrency"
+            ));
+        }
+    }
+    let Some(ds) = xs.download_settings.as_deref() else {
+        return Ok(());
+    };
+    // 官方在 `mode` 归一（空 → `auto`）之后才判 `stream-one`，因此只有字面量
+    // `stream-one` 会被拒绝；`auto` + REALITY 也允许带 `downloadSettings`（批次 360 实测）。
+    if mode_check == "stream-one" {
+        return Err(format!(
+            "{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: Can not use \"downloadSettings\" in \"stream-one\" mode."
+        ));
+    }
+    // 官方把 `downloadSettings` 当成一份完整 `StreamConfig` 递归 Build：
+    // 先 network/security/tls 等，再嵌套传输自己的 `xhttpSettings`（含更深的 downloadSettings）。
+    // 官方外层 `StreamConfig.Build` 还会把内层结果包上 `Failed to build XHTTP config.`。
+    let ds_prefix =
+        format!("{pfx}infra/conf: Failed to build XHTTP config. > infra/conf: Failed to build \"downloadSettings\".");
+    let ds_dot = format!("{ds_prefix} > ");
+    // 内层 `TransportProtocol.Build`：未知传输先于 security 报错。
+    if let Some(net) = ds.network.as_deref() {
+        let lv = net.to_ascii_lowercase();
+        if !matches!(
+            lv.as_str(),
+            "" | "raw"
+                | "tcp"
+                | "xhttp"
+                | "splithttp"
+                | "kcp"
+                | "mkcp"
+                | "grpc"
+                | "ws"
+                | "websocket"
+                | "httpupgrade"
+                | "hysteria"
+                | "masque"
+                | "xdrive"
+                | "http"
+                | "h2"
+                | "quic"
+        ) {
+            return Err(format!(
+                "{ds_dot}infra/conf: Config: unknown transport protocol: {lv}"
+            ));
+        }
+    }
+    check_stream("downloadSettings", &ds_prefix, ds)?;
+    if let Some(inner) = ds.xhttp_settings.as_ref() {
+        xhttp_build_check(inner, &ds_dot)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
+    let d = config::XhttpSettings::default();
+    let outer = s.unwrap_or(&d);
+    // 官方 `extra` 语义（批次 268 抓包 D）：`extra` 非空即把它当成整份配置，
+    // 外层只有 `host` / `path` / `mode` 覆盖进去（外层没给就清空），
+    // 其余字段（`headers`、`xPadding*`、`sc*` 等）一律取 `extra` 的值。
+    let merged: config::XhttpSettings;
+    let s = match &outer.extra {
+        Some(serde_json::Value::Object(m)) => {
+            let mut m = m.clone();
+            m.remove("extra");
+            for (key, val) in [
+                ("host", outer.host.clone()),
+                ("path", outer.path.clone()),
+                ("mode", outer.mode.clone()),
+            ] {
+                match val {
+                    Some(v) => {
+                        m.insert(key.to_string(), serde_json::Value::String(v));
+                    }
+                    None => {
+                        m.remove(key);
+                    }
+                }
+            }
+            match serde_json::from_value::<config::XhttpSettings>(serde_json::Value::Object(m)) {
+                Ok(v) => {
+                    merged = v;
+                    &merged
+                }
+                Err(e) => {
+                    eprintln!("Failed to start: Failed to build XHTTP config. > Failed to unmarshal \"extra\". > {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(_) => {
+            eprintln!("Failed to start: Failed to build XHTTP config. > Failed to unmarshal \"extra\". > json: cannot unmarshal non-object into Go value of type conf.SplitHTTPConfig");
+            std::process::exit(1);
+        }
+        None => outer,
+    };
+    let pad = s.x_padding_bytes.unwrap_or(config::RangeConfig { from: 0, to: 0 });
+    xhttp::XhttpConfig {
+        path: s.path.clone().unwrap_or_else(|| "/".to_string()),
+        host: s.host.clone(),
+        mode: s.mode.clone().unwrap_or_default(),
+        http_version: s.http_version.clone().unwrap_or_default(),
+        session_placement: s.session_placement.clone().unwrap_or_default(),
+        session_key: s.session_key.clone().unwrap_or_default(),
+        seq_placement: s.seq_placement.clone().unwrap_or_default(),
+        seq_key: s.seq_key.clone().unwrap_or_default(),
+        x_padding_from: pad.from,
+        x_padding_to: pad.to,
+        x_padding_placement: s.x_padding_placement.clone().unwrap_or_default(),
+        x_padding_key: s.x_padding_key.clone().unwrap_or_default(),
+        x_padding_header: s.x_padding_header.clone().unwrap_or_default(),
+        x_padding_method: s.x_padding_method.clone().unwrap_or_default(),
+        x_padding_obfs: s.x_padding_obfs_mode.unwrap_or(false),
+        uplink_placement: s.uplink_data_placement.clone().unwrap_or_default(),
+        uplink_key: s.uplink_data_key.clone().unwrap_or_default(),
+        uplink_method: s.uplink_http_method.clone().unwrap_or_default(),
+        uplink_chunk_from: s.uplink_chunk_size.as_ref().map(|r| r.from).unwrap_or(0),
+        uplink_chunk_to: s.uplink_chunk_size.as_ref().map(|r| r.to).unwrap_or(0),
+        extra_headers: s
+            .headers
+            .as_ref()
+            .map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default(),
+        no_grpc_header: s.no_grpc_header,
+        no_sse_header: s.no_sse_header,
+        max_post_from: s.sc_max_each_post_bytes.as_ref().map(|r| r.from).unwrap_or(0),
+        max_post_to: s.sc_max_each_post_bytes.as_ref().map(|r| r.to).unwrap_or(0),
+        min_interval_from: s.sc_min_posts_interval_ms.as_ref().map(|r| r.from).unwrap_or(0),
+        min_interval_to: s.sc_min_posts_interval_ms.as_ref().map(|r| r.to).unwrap_or(0),
+        server_max_header_bytes: s.server_max_header_bytes.max(0) as usize,
+        max_buffered_posts: s.sc_max_buffered_posts.max(0) as usize,
+        stream_up_secs_from: s.sc_stream_up_server_secs.as_ref().map(|r| r.from).unwrap_or(0),
+        stream_up_secs_to: s.sc_stream_up_server_secs.as_ref().map(|r| r.to).unwrap_or(0),
+        peer: None,
+        download: match s.download_settings.as_deref() {
+            // 官方 `DownloadSettings` 是一份完整 `StreamSettings`：其 `xhttpSettings`
+            // 供下载方向（GET）使用；`network` 必须是 xhttp（空视为默认 xhttp）。
+            Some(ds) if ds.network.clone().unwrap_or_default() == "xhttp"
+                || ds.network.clone().unwrap_or_default().is_empty() =>
+            {
+                let mut dl = xhttp_cfg_from_plain(ds.xhttp_settings.as_ref());
+                if dl.host.as_deref().map(|h| h.is_empty()).unwrap_or(true) {
+                    dl.host = s.host.clone();
+                }
+                // 官方 `internet.StreamConfig.Address/Port`：下载流可以指向自己的
+                // 地址（`dest2`）；两个都给了才生效，否则沿用主 server。
+                if let (Some(a), Some(p)) = (ds.address.clone(), ds.port) {
+                    if !a.is_empty() {
+                        dl.peer = Some(format!("{a}:{p}"));
+                    }
+                }
+                Some(Box::new(dl))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// `xhttp_cfg_from` 的「不带 downloadSettings」版本：`downloadSettings` 只允许一层，
+/// 内层再出现时按官方行为忽略（避免自引用）。
+pub(crate) fn xhttp_cfg_from_plain(s: Option<&config::XhttpSettings>) -> xhttp::XhttpConfig {
+    let mut cfg = xhttp_cfg_from(s);
+    cfg.download = None;
+    cfg
+}

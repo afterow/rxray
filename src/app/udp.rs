@@ -1,0 +1,836 @@
+//! 出站 UDP：vmess/dokodemo/分片与回包。
+
+#![allow(unused_imports)]
+
+use crate::*;
+
+pub(crate) async fn handle_udp(
+    ctx: &Ctx,
+    client: &mut TcpStream,
+    server: &str,
+    uuid: &[u8; 16],
+    flow: &str,
+    ss: Option<StreamSettings>,
+    vmess_security: Option<u8>,
+    vmess_experiments: Option<String>,
+    ss_server: Option<(String, SsMethod, String)>,
+    trojan_password: Option<String>,
+    inbound_tag: &str,
+    outbound_tag: &str,
+    enc: Option<&VlessEncSpec>,
+) -> io::Result<()> {
+    if !flow.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "vision does not support UDP"));
+    }
+    let ss = ss.unwrap_or(StreamSettings {
+        quic_params: None,
+        network: Some("tcp".into()),
+        security: None,
+        address: None,
+        port: None,
+        reality_settings: None,
+        tls_settings: None,
+        ws_settings: None,
+        httpupgrade_settings: None,
+        xhttp_settings: None,
+        grpc_settings: None,
+        kcp_settings: None,
+        sockopt: None,
+        tcp_settings: None,
+        finalmask: None,
+        hysteria_settings: None,
+        masque_settings: None,
+        xdrive_settings: None,
+    });
+    // UDP 关联同样按出站 `sendThrough` 选源地址：`origin`/`srcip` 取这条入站 TCP
+    // 连接的本地/对端地址（UDP 数据面本身没有连接语义，只能借用控制连接）。
+    let via = ctx.via_for_conn(
+        outbound_tag,
+        client.local_addr().ok().map(|a| a.ip()),
+        client.peer_addr().ok().map(|a| a.ip()),
+    );
+    let socket = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let local = socket.local_addr()?;
+    socks::reply_udp_bind(client, local).await?;
+
+    let mut sessions: std::collections::HashMap<(String, u16), udp::Client> =
+        std::collections::HashMap::new();
+    let mut buf = vec![0u8; 65536];
+    let mut tcpbuf = [0u8; 256];
+    // 官方 socks UDP associate 的整个 socket 共用一个 ctx/logger：整条会话同一个 id。
+    let sid = crate::session::new_id();
+    let mut client_peer: Option<std::net::SocketAddr> = None;
+    loop {
+        tokio::select! {
+            // The control TCP connection bounds the association's lifetime.
+            r = client.read(&mut tcpbuf) => {
+                let _ = r;
+                return Ok(());
+            }
+            r = socket.recv_from(&mut buf) => {
+                let (n, peer) = r?;
+                let Some((host, port, payload)) = socks::parse_udp(&buf[..n]) else { continue };
+                let key = (host.clone(), port);
+                // 官方 `proxy/socks/server.go:246/266`：首次包打一次 `client UDP connection from`，
+                // 之后每包一条 `send packet to …`，再一条 `transport/internet/udp: dispatch request to`。
+                if client_peer.is_none() {
+                    client_peer = Some(peer);
+                    crate::session::log_info(
+                        sid,
+                        &format!("proxy/socks: client UDP connection from udp:{peer}"),
+                    );
+                }
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!(
+                        "[{sid}] proxy/socks: send packet to udp:{host}:{port} with {} bytes",
+                        payload.len()
+                    ),
+                );
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!("[{sid}] transport/internet/udp: dispatch request to: udp:{host}:{port}"),
+                );
+                if !sessions.contains_key(&key) {
+                    // UDP routing: apply `network: udp` rules per target before
+                    // opening a relay session (xray decides per datagram path).
+                    let mut probe = socks::Request { host: host.clone(), port, cmd: 3, socks4: false };
+                    match ctx.resolve(&mut probe, inbound_tag, "udp").await {
+                        // 批次 467：`MissingTag` 按 block 兜底（该路径不置位 defer）。
+                        Target::Block | Target::BlockDelay(_) | Target::MissingTag(_) => {
+                            eprintln!("rxray: route block udp {host}:{port}");
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let reply_hdr = socks::udp_header(&host, port);
+                    // 官方 `transport/internet/udp: establishing new connection for udp:<dest>`（Info），
+                    // 之后 dispatcher 派发成功写 access（`->`）与 `taking detour`。
+                    crate::session::log_info(
+                        sid,
+                        &format!("transport/internet/udp: establishing new connection for udp:{host}:{port}"),
+                    );
+                    let rule_tag = ctx.route_hit_rule(
+                        &host,
+                        port,
+                        "udp",
+                        inbound_tag,
+                        &crate::route::RouteMeta::default(),
+                    );
+                    let hit = rule_tag.is_some();
+                    crate::logsink::write_access_detour(
+                        &log_timestamp(),
+                        &format!("udp:{peer}"),
+                        &format!("udp:{host}:{port}"),
+                        Some(&udp_access_detour(inbound_tag, outbound_tag, hit)),
+                        None,
+                    );
+                    crate::session::log_info(
+                        sid,
+                        &udp_dispatcher_line(
+                            &format!("udp:{host}:{port}"),
+                            outbound_tag,
+                            rule_tag.as_deref(),
+                        ),
+                    );
+                    let c = if let Some((saddr, SsMethod::V2022(m), pw)) = ss_server.as_ref() {
+                        crate::log_line(
+                            crate::LogLevel::Debug,
+                            &format!("[{sid}] transport/internet: dialing to udp:{saddr}"),
+                        );
+                        let (mut relay, mut replies, _down) =
+                            ss2022_udp::spawn_client(saddr.clone(), *m, pw.clone(), via).await?;
+                        crate::session::log_info(
+                            sid,
+                            &format!("proxy/shadowsocks: tunneling request to udp:{host}:{port} via UDP:{saddr}"),
+                        );
+                        let s2 = socket.clone();
+                        let peer2 = peer;
+                        let hdr2 = reply_hdr.clone();
+                        let itag = inbound_tag.to_string();
+                        let otag = outbound_tag.to_string();
+                        tokio::spawn(async move {
+                            while let Some((_h, _port, payload)) = replies.recv().await {
+                                crate::stats::add_inbound(&itag, 0, payload.len() as u64);
+                                crate::stats::add_outbound(&otag, 0, payload.len() as u64);
+                                crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", payload.len()));
+                                let mut out = Vec::with_capacity(hdr2.len() + payload.len());
+                                out.extend_from_slice(&hdr2);
+                                out.extend_from_slice(&payload);
+                                let _ = s2.send_to(&out, peer2).await;
+                            }
+                        });
+                        let host2 = host.clone();
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        tokio::spawn(async move {
+                            while let Some(data) = rx.recv().await {
+                                relay.send(&host2, port, &data);
+                            }
+                        });
+                        udp::Client::from_tx(tx, local)
+                    } else if let Some((saddr, SsMethod::Legacy(m), pw)) = ss_server.as_ref() {
+                        // One connected UDP socket to the server for this
+                        // association (official `dialer.Dial(net_udp)`), replies
+                        // demultiplexed by their address header.
+                        crate::log_line(
+                            crate::LogLevel::Debug,
+                            &format!("[{sid}] transport/internet: dialing to udp:{saddr}"),
+                        );
+                        let cli = ss_udp::SsUdpClient::connect(saddr, *m, pw, via).await?;
+                        crate::session::log_info(
+                            sid,
+                            &format!("proxy/shadowsocks: tunneling request to udp:{host}:{port} via UDP:{saddr}"),
+                        );
+                        let mut replies = cli.subscribe(&host, port).await;
+                        let s2 = socket.clone();
+                        let hdr2 = reply_hdr.clone();
+                        let peer2 = peer;
+                        let itag = inbound_tag.to_string();
+                        let otag = outbound_tag.to_string();
+                        tokio::spawn(async move {
+                            while let Some(resp) = replies.recv().await {
+                                crate::stats::add_inbound(&itag, 0, resp.len() as u64);
+                                crate::stats::add_outbound(&otag, 0, resp.len() as u64);
+                                crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", resp.len()));
+                                let mut out = hdr2.clone();
+                                out.extend_from_slice(&resp);
+                                let _ = s2.send_to(&out, peer2).await;
+                            }
+                        });
+                        let host2 = host.clone();
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        tokio::spawn(async move {
+                            while let Some(data) = rx.recv().await {
+                                if !cli.send(&host2, port, &data).await {
+                                    break;
+                                }
+                            }
+                        });
+                        udp::Client::from_tx(tx, local)
+                    } else if let Some(pw) = trojan_password.as_ref() {
+                        // trojan 的 UDP 走 `UDP ASSOCIATE`：一条 TCP 连接承载所有目标，
+                        // 每包自带地址（`src/trojan.rs` 的 write_packet/read_packet）。
+                        log_outbound_tcp_dial(sid, server, &ss);
+                        let mut st = open_transport(server, &ss, via).await?;
+                        trojan::write_request_udp(&mut st, pw, &host, port).await?;
+                        log_tunneling_request(sid, "proxy/trojan", &format!("udp:{host}:{port}"), server);
+                        let (mut rd, mut wr) = tokio::io::split(st);
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        let s2 = socket.clone();
+                        let hdr2 = reply_hdr.clone();
+                        let peer2 = peer;
+                        let itag = inbound_tag.to_string();
+                        let otag = outbound_tag.to_string();
+                        tokio::spawn(async move {
+                            loop {
+                                match trojan::read_packet(&mut rd).await {
+                                    Ok((_h, _p, payload)) => {
+                                        crate::stats::add_inbound(&itag, 0, payload.len() as u64);
+                                        crate::stats::add_outbound(&otag, 0, payload.len() as u64);
+                                        crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", payload.len()));
+                                        let mut out = hdr2.clone();
+                                        out.extend_from_slice(&payload);
+                                        let _ = s2.send_to(&out, peer2).await;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        });
+                        let host2 = host.clone();
+                        tokio::spawn(async move {
+                            while let Some(data) = rx.recv().await {
+                                if trojan::write_packet(&mut wr, &host2, port, &data).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        udp::Client::from_tx(tx, local)
+                    } else {
+                        match vmess_security {
+                        Some(sec) => {
+                            log_outbound_tcp_dial(sid, server, &ss);
+                            let c = spawn_vmess_udp_client(
+                                server,
+                                &ss,
+                                uuid,
+                sec,
+                vmess_experiments.clone(),
+                                &host,
+                                port,
+                                socket.clone(),
+                                peer,
+                                reply_hdr,
+                                local,
+                                inbound_tag.to_string(),
+                                outbound_tag.to_string(),
+                                sid,
+                            )
+                            .await?;
+                            log_tunneling_request(sid, "proxy/vmess/outbound", &format!("udp:{host}:{port}"), server);
+                            c
+                        }
+                        None => {
+                            log_outbound_tcp_dial(sid, server, &ss);
+                            let mut st = open_transport(server, &ss, None).await?;
+                            if let Some(spec) = enc {
+                                let inst = enc_client_for(spec)?;
+                                let conn = {
+                                    let mut g = inst.lock().await;
+                                    g.handshake(st, true)
+                                        .await
+                                        .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?
+                                };
+                                let (plain, enc_side) = tokio::io::duplex(1 << 16);
+                                tokio::spawn(async move {
+                                    let _ = vless_enc::pump(conn, enc_side).await;
+                                });
+                                st = Transport::Enc(plain);
+                            }
+                            vless::write_udp_request(&mut st, uuid, None, &host, port).await?;
+                            log_tunneling_request(sid, "proxy/vless/outbound", &format!("udp:{host}:{port}"), server);
+                            udp::spawn_client(
+                                st,
+                                socket.clone(),
+                                peer,
+                                reply_hdr,
+                                local,
+                                inbound_tag.to_string(),
+                                outbound_tag.to_string(),
+                                sid,
+                            )
+                            .await?
+                        }
+                        }
+                    };
+                    sessions.insert(key.clone(), c);
+                }
+                if let Some(c) = sessions.get(&key) {
+                    c.send(payload);
+                }
+            }
+        }
+    }
+}
+
+
+
+/// VMess UDP (command 0x02): one datagram per body chunk in each direction.
+/// 返回裸 payload 双向通道（回包不拼 SOCKS5 UDP 头）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_vmess_udp(
+    server: &str,
+    ss: &StreamSettings,
+    uuid: &[u8; 16],
+    security: u8,
+    experiments: Option<String>,
+    host: &str,
+    port: u16,
+    inbound_tag: String,
+    outbound_tag: String,
+) -> io::Result<(
+    tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+)> {
+    let mut st = open_transport(server, ss, None).await?;
+    let key = crate::vmess::cmd_key(uuid);
+    let option = crate::vmess::body_option(security, experiments.as_deref());
+    let keys = crate::vmess::client_handshake(
+        &mut st,
+        &key,
+        host,
+        port,
+        security,
+        option,
+        crate::vmess::CMD_UDP,
+    )
+    .await?;
+
+    let (mut rd, mut wr) = tokio::io::split(st);
+    let mut writer = crate::vmess::BodyWriter::new(security, &keys.body_key, &keys.body_iv, option)?;
+    let keys = keys.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        let up = async {
+            while let Some(data) = rx.recv().await {
+                use crate::stats;
+                stats::add_inbound(&inbound_tag, data.len() as u64, 0);
+                stats::add_outbound(&outbound_tag, data.len() as u64, 0);
+                if writer.write_chunk(&mut wr, &data).await.is_err() {
+                    return;
+                }
+                let _ = wr.flush().await;
+            }
+        };
+        let down = async {
+            // xray buffers the response header until the first downlink payload,
+            // so the uplink must be allowed to fire before this read completes.
+            if crate::vmess::read_response_header(&mut rd, &keys).await.is_err() {
+                return;
+            }
+            let mut reader = match crate::vmess::BodyReader::new_with_len(
+                security,
+                &keys.response_body_key,
+                &keys.response_body_iv,
+                &keys.body_key,
+                &keys.body_iv,
+                option,
+            ) {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            loop {
+                let mut buf = Vec::new();
+                match reader.read_chunk(&mut rd, &mut buf).await {
+                    Ok(true) => {}
+                    _ => return,
+                }
+                crate::stats::add_inbound(&inbound_tag, 0, buf.len() as u64);
+                if tx_out.send(buf).is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::join!(up, down);
+    });
+
+    Ok((tx, rx_out))
+}
+
+/// SOCKS5 UDP 形态的 vmess 客户端：回包拼 `reply_hdr` 写回 `peer`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_vmess_udp_client(
+    server: &str,
+    ss: &StreamSettings,
+    uuid: &[u8; 16],
+    security: u8,
+    experiments: Option<String>,
+    host: &str,
+    port: u16,
+    socket: std::sync::Arc<tokio::net::UdpSocket>,
+    peer: std::net::SocketAddr,
+    reply_hdr: Vec<u8>,
+    local: std::net::SocketAddr,
+    inbound_tag: String,
+    outbound_tag: String,
+    sid: u32,
+) -> io::Result<udp::Client> {
+    let (tx, mut rx) = open_vmess_udp(
+        server,
+        ss,
+        uuid,
+        security,
+        experiments,
+        host,
+        port,
+        inbound_tag,
+        outbound_tag,
+    )
+    .await?;
+    tokio::spawn(async move {
+        while let Some(buf) = rx.recv().await {
+            crate::log_line(
+                crate::LogLevel::Debug,
+                &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", buf.len()),
+            );
+            let mut out = Vec::with_capacity(reply_hdr.len() + buf.len());
+            out.extend_from_slice(&reply_hdr);
+            out.extend_from_slice(&buf);
+            let _ = socket.send_to(&out, peer).await;
+        }
+    });
+    Ok(udp::Client::from_tx(tx, local))
+}
+
+/// hysteria UDP 会话被 routing 判给 proxy 出站时的裸 payload 双向通道。
+pub(crate) struct OutUdp {
+    pub(crate) tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    pub(crate) rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl OutUdp {
+    /// 拆成「发送侧 + 接收侧」，供 dokodemo 这类自己泵回包的入站复用。
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        (),
+    ) {
+        (self.tx, self.rx, ())
+    }
+
+    pub(crate) fn send(&self, data: Vec<u8>) {
+        let _ = self.tx.send(data);
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.rx.recv().await
+    }
+
+    /// 发送侧的克隆句柄，供需要长期持有通道的会话（ss2022 入站 UDP 转发）使用。
+    pub(crate) fn sender(&self) -> tokio::sync::mpsc::UnboundedSender<Vec<u8>> {
+        self.tx.clone()
+    }
+}
+
+/// 按出站配置打开一条到 `host:port` 的 UDP 通道（裸 payload，不含 SOCKS5 头）。
+///
+/// 官方 hysteria 服务端把每个 datagram 交给 `dispatcher` 后的 outbound UDP 处理，
+/// 因此这里同样按出站种类选择协议，而不是直连目标。
+pub(crate) async fn open_udp_outbound(
+    p: &ProxyOut,
+    host: &str,
+    port: u16,
+    inbound_tag: &str,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<OutUdp> {
+    if let Some((saddr, m, pw)) = p.ss_server.clone() {
+        match m {
+            SsMethod::V2022(method) => {
+                let (mut relay, mut replies, _down) =
+                    ss2022_udp::spawn_client(saddr, method, pw, via).await?;
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                let host2 = host.to_string();
+                tokio::spawn(async move {
+                    while let Some(data) = rx.recv().await {
+                        relay.send(&host2, port, &data);
+                    }
+                });
+                tokio::spawn(async move {
+                    while let Some((_h, _p, payload)) = replies.recv().await {
+                        if tx_out.send(payload).is_err() {
+                            break;
+                        }
+                    }
+                });
+                return Ok(OutUdp { tx, rx: rx_out });
+            }
+            SsMethod::Legacy(method) => {
+                let cli = ss_udp::SsUdpClient::connect(&saddr, method, &pw, via).await?;
+                let mut replies = cli.subscribe(host, port).await;
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                tokio::spawn(async move {
+                    while let Some(resp) = replies.recv().await {
+                        if tx_out.send(resp).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let host2 = host.to_string();
+                tokio::spawn(async move {
+                    while let Some(data) = rx.recv().await {
+                        if !cli.send(&host2, port, &data).await {
+                            break;
+                        }
+                    }
+                });
+                return Ok(OutUdp { tx, rx: rx_out });
+            }
+        }
+    }
+    // trojan 出站的 UDP：官方 `trojan.Client` 用 `UDP ASSOCIATE`（命令 0x03）在**同一条**
+    // TCP 连接上收发，每包自带目标地址（`addr|port|len|CRLF|payload`），见 `src/trojan.rs`。
+    if let Some(password) = p.trojan_password.clone() {
+        let chosen = p.pick();
+        let ss = p.ss.clone().unwrap_or_default();
+        let mut stream = open_transport(&chosen.server, &ss, via).await?;
+        trojan::write_request_udp(&mut stream, &password, host, port).await?;
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            loop {
+                match trojan::read_packet(&mut rd).await {
+                    Ok((_h, _p, payload)) => {
+                        if tx_out.send(payload).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let host_tx = host.to_string();
+        tokio::spawn(async move {
+            while let Some(data) = rx.recv().await {
+                if trojan::write_packet(&mut wr, &host_tx, port, &data).await.is_err() {
+                    break;
+                }
+            }
+        });
+        return Ok(OutUdp { tx, rx: rx_out });
+    }
+    let chosen = p.pick();
+    if let Some(security) = p.vmess_security {
+        let ss = p.ss.clone().unwrap_or_default();
+        let (tx, rx) = open_vmess_udp(
+            &chosen.server,
+            &ss,
+            &chosen.uuid,
+            security,
+            p.vmess_experiments.clone(),
+            host,
+            port,
+            inbound_tag.to_string(),
+            p.tag.clone(),
+        )
+        .await?;
+        return Ok(OutUdp { tx, rx });
+    }
+    let ss = p.ss.clone().unwrap_or_default();
+    let mut st = open_transport(&chosen.server, &ss, None).await?;
+    vless::write_udp_request(&mut st, &chosen.uuid, None, host, port).await?;
+    let raw = udp::spawn_raw(st, inbound_tag.to_string(), p.tag.clone()).await?;
+    Ok(OutUdp { tx: raw.tx, rx: raw.rx })
+}
+
+/// dokodemo-door UDP: every client peer gets a VLESS UDP tunnel to the fixed
+/// target, and replies come straight back to that peer (no SOCKS header).
+/// dokodemo-door UDP 的每来源会话：proxy 走 vless 隧道，direct 直接发 UDP 报文。
+pub(crate) enum DokoSession {
+    Proxy(udp::Client),
+    Direct(tokio::sync::mpsc::UnboundedSender<Vec<u8>>),
+}
+
+impl DokoSession {
+    pub(crate) fn send(&self, d: Vec<u8>) {
+        match self {
+            Self::Proxy(c) => c.send(d),
+            Self::Direct(tx) => {
+                let _ = tx.send(d);
+            }
+        }
+    }
+}
+
+pub(crate) fn spawn_dokodemo_udp(
+    ctx: std::sync::Arc<Ctx>,
+    listen: String,
+    dest: (String, u16),
+    inbound_tag: String,
+    filter: Option<std::sync::Arc<maskfilter::MaskFilter>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let socket = match tokio::net::UdpSocket::bind(&listen).await {
+            Ok(s) => std::sync::Arc::new(s),
+            Err(e) => {
+                eprintln!("rxray: dokodemo udp bind {listen}: {e}");
+                return;
+            }
+        };
+        let local = socket.local_addr().ok();
+        let mut sessions: std::collections::HashMap<std::net::SocketAddr, DokoSession> =
+            std::collections::HashMap::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let (n, peer) = match socket.recv_from(&mut buf).await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("rxray: dokodemo udp recv: {e}");
+                    continue;
+                }
+            };
+            // 官方 `filter` 包的 `PacketConn.ReadFrom` 会按来源直接丢包；
+            // dokodemo UDP 在数据面同样先过一遍，丢弃的报文连会话都不建。
+            if let Some(f) = filter.as_ref() {
+                if f.rejects(peer.ip()) {
+                    continue;
+                }
+            }
+            if !sessions.contains_key(&peer) {
+                // 官方 UDP 与 TCP 共用 `DokodemoDoor.Process`：每个来源（PacketConn）一次
+                // `processing connection from: <peer>` + `received request for <peer>`，同 ctx id。
+                let sid = crate::session::new_id();
+                let peer_text = format!("{}:{}", peer.ip(), peer.port());
+                crate::log_line(
+                    crate::LogLevel::Debug,
+                    &format!("[{sid}] proxy/dokodemo: processing connection from: {peer_text}"),
+                );
+                crate::session::log_info(
+                    sid,
+                    &format!("proxy/dokodemo: received request for {peer_text}"),
+                );
+                // 官方 dokodemo-door 的 UDP 也走 routing：命中 direct/freedom 就自己发包，
+                // 命中代理出站才交给 vless 的 XUDP 隧道。
+                let mut req = socks::Request { host: dest.0.clone(), port: dest.1, cmd: 3, socks4: false };
+                // 官方 dokodemo 的 UDP 与 TCP 共用同一个 `session.Context`：路由 Warning 的
+                // `[<id>]` 与 processing/received 两行同 id（批次 445）。
+                let doko_meta = crate::route::RouteMeta {
+                    sid: Some(sid),
+                    ..Default::default()
+                };
+                // 批次 465：resolve 与日志摘要复用同一次 balancer 选择，random 下日志成员
+                // 与实际拨号成员必然一致（原先 resolve_meta 与 route_summary 各 PickOutbound 一次）。
+                let (target, (_, rule_tag, rule_out)) =
+                    ctx.resolve_meta_summary(&mut req, &inbound_tag, "udp", &doko_meta).await;
+                if matches!(
+                    target,
+                    Target::Block | Target::BlockDelay(_) | Target::MissingTag(_)
+                ) {
+                    continue;
+                }
+                // 官方 access 行：`from <peer> accepted udp:<dest> [<inTag> -> <outTag>]`（命中规则 `->`，
+                // 默认出站 `>>`），与上面两行同 id（access 本身不带 `[id]` 前缀）。
+                // `isPickRoute` 只在规则真的命中时置位（命中默认 tag 的规则也算命中），
+                // 没命中规则的默认出站才打 `default route` 并用 `>>`。
+                // 官方三态文案（批次 441）：命中规则才 `taking detour` / `Hit route rule`。
+                let hit = rule_tag.is_some();
+                let doko_out_tag = rule_out
+                    .clone()
+                    .unwrap_or_else(|| access_out_tag(&target).unwrap_or_default());
+                if !doko_out_tag.is_empty() {
+                    crate::session::log_info(
+                        sid,
+                        &udp_dispatcher_line(
+                            &format!("udp:{}:{}", dest.0, dest.1),
+                            &doko_out_tag,
+                            rule_tag.as_deref(),
+                        ),
+                    );
+                }
+                if let Some(out_tag) = rule_out.clone().or_else(|| access_out_tag(&target)) {
+                    crate::logsink::write_access_detour(
+                        &log_timestamp(),
+                        // 官方 dokodemo UDP 的 access 源地址是裸 `<peer>`（socks UDP 才带 `udp:` 前缀）。
+                        &peer_text,
+                        &format!("udp:{}:{}", dest.0, dest.1),
+                        Some(&udp_access_detour(&inbound_tag, &out_tag, hit)),
+                        None,
+                    );
+                }
+                if matches!(target, Target::Direct | Target::DirectTag(_)) {
+                    let ip = match ctx.screen_ips(&req.host).await.and_then(|v| v.into_iter().next()) {
+                        Some(ip) => ip,
+                        None => match ctx.resolver.lookup(&req.host).await.and_then(|v| v.into_iter().next()) {
+                            Some(ip) => ip,
+                            None => {
+                                eprintln!("rxray: dokodemo udp resolve {} failed", req.host);
+                                continue;
+                            }
+                        },
+                    };
+                    let dest_addr = std::net::SocketAddr::new(ip, req.port);
+                    // 批次 472 取证（官方 dokodemo UDP direct，Debug 级）：`default route` 之后、
+                    // `freedom: connection opened` 之前有一行
+                    // `[<sid>] transport/internet: dialing to udp:<dest>`；UDP 包转发没有 TCP 的
+                    // `transport/internet/tcp: dialing TCP to` 与 `proxy: CopyRawConn splice`。
+                    crate::log_line(
+                        crate::LogLevel::Debug,
+                        &format!("[{sid}] transport/internet: dialing to udp:{}:{}", dest.0, dest.1),
+                    );
+                    // 官方 freedom 的 UDP 走 `net.ListenUDP("udp", nil)`，local endpoint 是 `[::]:<port>`
+                    // （双栈）；这里跟着用 `[::]:0`，日志与官方一致，IPv4 目标靠 dual-stack 映射。
+                    let local_bind: std::net::SocketAddr = "[::]:0".parse().unwrap();
+                    let sock = match tokio::net::UdpSocket::bind(local_bind).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("rxray: dokodemo udp direct bind {local_bind}: {e}");
+                            continue;
+                        }
+                    };
+                    if let Err(e) = sock.connect(dest_addr).await {
+                        eprintln!("rxray: dokodemo udp direct connect {dest_addr}: {e}");
+                        continue;
+                    }
+                    // 官方 freedom UDP 拨号成功：`proxy/freedom: connection opened to udp:<dest>,
+                    // local endpoint <[::]:port>, remote endpoint <dest>`（与入站同 id）。
+                    // 官方是在未 connect 的 `[::]` socket 上 `WriteTo`，LocalAddr 就是 `[::]:<port>`；
+                    // rxray 先 connect（local 会被映射成 `[::ffff:x.x.x.x]`），这里按官方口径取端口。
+                    let local_ep = sock
+                        .local_addr()
+                        .map(|a| format!("[::]:{}", a.port()))
+                        .unwrap_or_else(|_| "[::]:0".to_string());
+                    crate::session::log_info(
+                        sid,
+                        &format!(
+                            "proxy/freedom: connection opened to udp:{}:{}, local endpoint {local_ep}, remote endpoint {dest_addr}",
+                            dest.0, dest.1
+                        ),
+                    );
+                    let sock = std::sync::Arc::new(sock);
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                    let up_sock = sock.clone();
+                    let down_sock = sock.clone();
+                    let tag = inbound_tag.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65536];
+                        loop {
+                            tokio::select! {
+                                up = rx.recv() => {
+                                    let Some(d) = up else { break };
+                                    let _ = up_sock.send(&d).await;
+                                    crate::stats::add_inbound(&tag, d.len() as u64, 0);
+                                }
+                                down = down_sock.recv(&mut buf) => {
+                                    let n = match down {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => n,
+                                    };
+                                    let _ = down_sock.send_to(&buf[..n], peer).await;
+                                    crate::stats::add_inbound(&tag, 0, n as u64);
+                                }
+                            }
+                        }
+                    });
+                    sessions.insert(peer, DokoSession::Direct(tx));
+                    if let Some(c) = sessions.get(&peer) {
+                        c.send(buf[..n].to_vec());
+                    }
+                    continue;
+                }
+                // 代理出站：官方把固定目标交给 dispatcher，出站按种类自己拨（vless/vmess/trojan 走
+                // TCP 隧道，ss 走 UDP 中继）；`taking detour` + 拨号行 + `tunneling request` 与入站同 id。
+                let Target::Proxy(p) = target else { continue };
+                let chosen = p.pick();
+                let ss_via = p.ss_server.as_ref().map(|(s, _, _)| s.clone());
+                if let Some(saddr) = ss_via.as_ref() {
+                    crate::log_line(
+                        crate::LogLevel::Debug,
+                        &format!("[{sid}] transport/internet: dialing to udp:{saddr}"),
+                    );
+                } else {
+                    let ss = p.ss.clone().unwrap_or_default();
+                    log_outbound_tcp_dial(sid, &chosen.server, &ss);
+                }
+                let out = match open_udp_outbound(&p, &dest.0, dest.1, &inbound_tag, None).await {
+                    Ok(o) => o,
+                    Err(e) => {
+                        eprintln!("rxray: dokodemo udp outbound: {e}");
+                        continue;
+                    }
+                };
+                let pkg = if ss_via.is_some() {
+                    "proxy/shadowsocks"
+                } else if p.trojan_password.is_some() {
+                    "proxy/trojan"
+                } else if p.vmess_security.is_some() {
+                    "proxy/vmess/outbound"
+                } else {
+                    "proxy/vless/outbound"
+                };
+                let via_text = match ss_via {
+                    Some(s) => format!("UDP:{s}"),
+                    None => chosen.server.clone(),
+                };
+                log_tunneling_request(sid, pkg, &format!("udp:{}:{}", dest.0, dest.1), &via_text);
+                let Some(local) = local else { continue };
+                let (tx, mut rx, _) = out.into_parts();
+                let sock = socket.clone();
+                tokio::spawn(async move {
+                    while let Some(d) = rx.recv().await {
+                        let _ = sock.send_to(&d, peer).await;
+                    }
+                });
+                sessions.insert(peer, DokoSession::Proxy(udp::Client::from_tx(tx, local)));
+            }
+            if let Some(c) = sessions.get(&peer) {
+                c.send(buf[..n].to_vec());
+            }
+        }
+    })
+}

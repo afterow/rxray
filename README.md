@@ -141,7 +141,8 @@ JSON / protobuf 互转：
 ## 仓库结构
 
 ```
-src/            内核实现，140 个模块，按协议 / 传输 / 配置工具分层
+src/            内核实现，按协议 / 传输 / 配置工具分层（98 个协议与传输模块）
+  app/          运行期分层，从原单文件 main.rs 拆出（22 个模块，见下）
 testenv/        对照测试台（官方二进制 + 探针 + 互通台）
   e2e/          端到端用例与探针脚本（182 条用例的执行体）
   scripts/      独立验收脚本（masque 系列 *.sh）
@@ -160,6 +161,20 @@ KNOWN-DIFF.md   与官方的已知差异台账
 ```
 
 `artifacts/`（日志、探针、打包产物）、`target/`、`dist/`、`testenv/bin/` 是本地工作文件，已在 `.gitignore` 排除，不随仓库分发。
+
+`src/app/` 的分层（`main.rs` 只保留模块声明、全局预导入与 `fn main()`）：
+
+| 模块 | 职责 |
+| --- | --- |
+| `stream` | 传输流统一读写包装 |
+| `log` | 日志级别、时间戳、监听行与告警队列 |
+| `cli` / `loader` / `validate` | 命令行、配置加载与构建期校验 |
+| `boot` / `run` / `runserver` | 启动、运行期总装配与服务端主循环 |
+| `inbounds` / `dispatch` / `serve` | 入站服务端、连接分派与单连接入口 |
+| `outbound` / `proxies` / `transport` / `udp` / `udpdirect` | 出站实例、传输拨号与 UDP 转发 |
+| `router` / `socksout` / `observatory` / `dnsconf` | 路由上下文、socks 中继、健康观测与 DNS 配置 |
+| `tests` | 单元测试（84 条） |
+
 
 ## 兼容性与上游跟踪
 
