@@ -9770,7 +9770,7 @@ mod tests {
     #[test]
     fn routing_config_matches_official_bytes() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/routing.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/routing.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CmcKCHNvY2tzLWluEjYKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEhIKCAoGCLgIELgIEgYKBH8AAAEaIwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSAiABEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZxJICgVibG9jaxIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaHQobeHJheS5wcm94eS5ibGFja2hvbGUuQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyL4BAoWeHJheS5hcHAucm91dGVyLkNvbmZpZxLdBAgCEmsSERIPCAISC2V4YW1wbGUuY29tEhISEAgDEgxmdWxsLmV4YW1wbGUSDBIKCAESBl5hLipiJBIGEgQSAmt3EhUSEwgBEg9eW14uXSphYmNbXi5dKiQSDRILEglwbGFpbi5jb20KBmRpcmVjdBKGAVIMEgoKCAoECgAAABAIUhkSFwoVChAAAAAAAAAAAAAAAAAAAAABEIABUgwSCgoICgTAqAEFECBSDhIMCggKBKwQAAAQDBABUhoSGAoUChAgAQ24AAAAAAAAAAAAAAAAECAQAWoCAgNyFgoECFAQUAoGCLsDELsDCgYI6AcQ0A8KBWJsb2NrEoUBOgNhQGJCCHNvY2tzLWluSgRodHRwWgwSCgoICgQBAgMEECB6BgoBaxIBdoIBCAoGCLsDELsDigEMEgoKCAoEfwAAARAgkgEICgYIiCcQ8C6aAQJyMaoBBGN1cmyyARYKCmh0dHA6Ly94L3kQAxoGCgFoEgExugEFbGludXgKBmRpcmVjdBIScgwKBAgBEAEKBAgCEAJiAmxiEhOiAQgKBgjoBxDQDwoGZGlyZWN0EhhaDBIKCggKBAgICAgQIGoBAwoFYmxvY2saIwoCbGISBmRpcmVjdBIFYmxvY2saBnJhbmRvbSoGZGlyZWN0GnMKA2xiMhIGZGlyZWN0EgVibG9jaxoJbGVhc3Rsb2FkIlIKJ3hyYXkuYXBwLnJvdXRlci5TdHJhdGVneUxlYXN0TG9hZENvbmZpZxInEgwIARIDYS4qHQAAwD8aCoDIr6AlgMq17gEgAiiAlOvcAzUAAAA/IiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
@@ -9781,7 +9781,7 @@ mod tests {
     #[test]
     fn misc_sections_match_official_bytes() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/misc.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/misc.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CoEBCgRkb2tvEksKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEicKCAoGCLkIELkIEgYKBH8AAAEaEyoDdGNwMgwQgAJAAbIBBBABIAQaLAoaeHJheS5wcm94eS5kb2tvZGVtby5Db25maWcSDgoGCgR/AAABEKhGOgECCmcKCHNvY2tzLWluEjYKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEhIKCAoGCLgIELgIEgYKBH8AAAEaIwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSAiABElAKAmxiEiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxooChp4cmF5LnByb3h5Lmxvb3BiYWNrLkNvbmZpZxIKCghzb2Nrcy1pbhJXCgZkaXJlY3QSMAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnEg4iDAgBEAgiBnJlamVjdBobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyJTChl4cmF5LmFwcC5jb21tYW5kZXIuQ29uZmlnEjYKA2FwaRIfCh14cmF5LmFwcC5zdGF0cy5jb21tYW5kLkNvbmZpZxoOMTI3LjAuMC4xOjgwODAiMgoTeHJheS5hcHAuZG5zLkNvbmZpZxIbKhkKFAgDEhASDjEyNy4wLjAuMTo1MzUziAEBIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
@@ -9793,11 +9793,11 @@ mod tests {
     #[test]
     fn multi_file_override_matches_official_bytes() {
         let base: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/multi-base.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/multi-base.json")).unwrap();
         let mid: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/multi-mid.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/multi-mid.json")).unwrap();
         let tail: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/multi-tail-extra.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/multi-tail-extra.json")).unwrap();
         let mut merged = base;
         crate::configfmt::override_config(&mut merged, &mid, "multi-mid.json");
         crate::configfmt::override_config(&mut merged, &tail, "multi-tail-extra.json");
@@ -9812,7 +9812,7 @@ mod tests {
     #[test]
     fn sections_config_matches_official_bytes() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/sections.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/sections.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("EkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciNAoXeHJheS5hcHAubWV0cmljcy5Db25maWcSGQoHTWV0cmljcxIOMTI3LjAuMC4xOjExMTEiFwoVeHJheS5hcHAuc3RhdHMuQ29uZmlnIlgKFnhyYXkuYXBwLnBvbGljeS5Db25maWcSPgodCAASGQoRCgIIBBIDCKwCGgIIAiICCAUSAggBGgAKFQgBEhEKABIAGgsI////////////ARIGCgQIASABIkkKIHhyYXkuY29yZS5hcHAub2JzZXJ2YXRvcnkuQ29uZmlnEiUSBmRpcmVjdBoTaHR0cHM6Ly9leGFtcGxlLmNvbSCAyK+gJSgBImMKJnhyYXkuY29yZS5hcHAub2JzZXJ2YXRvcnkuYnVyc3QuQ29uZmlnEjkSBmRpcmVjdBovChNodHRwczovL2V4YW1wbGUuY29tEgRodHRwGIDIr6AlIAMogOSX0BIyBEhFQUQiMwoXeHJheS5hcHAudmVyc2lvbi5Db25maWcSGAoHMjYuMTEuORIFMS4wLjAaBjk5LjAuMCKNAQoXeHJheS5hcHAuZ2VvZGF0YS5Db25maWcScgoJMCAzICogKiAqEgZkaXJlY3QaXQpOaHR0cHM6Ly9naXRodWIuY29tL3h0bHMveHJheS1ydWxlcy1kYXQvcmVsZWFzZXMvZG93bmxvYWQvbGF0ZXN0L2dlb3NpdGUuZGF0Lmd6EgtnZW9zaXRlLmRhdCIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
@@ -9823,7 +9823,7 @@ mod tests {
     #[test]
     fn fakedns_autoinject_matches_official_bytes() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/fakedns.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/fakedns.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CmEKAXMSOwogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSFwoICgYIuAgQuAgyCwgBEgdmYWtlZG5zGh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyJRCiV4cmF5LmFwcC5kbnMuZmFrZWRucy5GYWtlRG5zUG9vbE11bHRpEigKEwoNMTk4LjE4LjAuMC8xNRCAgAIKEQoLMjAwMToyOjovNDgQgIACIhsKE3hyYXkuYXBwLmxvZy5Db25maWcSBAgBEAIiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciPAoTeHJheS5hcHAuZG5zLkNvbmZpZxIlKhIKDQgDEgkSB2Zha2VkbnOIAQEqDwoKCAMSBgoEAQEBAYgBASIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
@@ -9879,7 +9879,7 @@ mod tests {
     #[test]
     fn dns_section_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/dns.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/dns.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("Cl8KCHNvY2tzLWluEi4KIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEgoKCAoGCLgIELgIGiMKHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEgIgARJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIrsBChN4cmF5LmFwcC5kbnMuQ29uZmlnEqMBGgQKAQIDIhsSExIRCAMSDXouZXhhbXBsZS5jb20aBH8AAAEqDwoKCAMSBgoECAgICIgBASpOCg0IAxIGCgQBAQEBGOkpEhESDwgCEgtleGFtcGxlLmNvbRoMEgoKCAoECgAAABAIKgQKAAABMAE4AUoBeFDoB1gBYAFwAXgBgAEeiAECKhIKDQgDEgYKBAEBAQEY6SmIAQEyA2Ruc0gCUAFoPCIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
@@ -9890,7 +9890,7 @@ mod tests {
     #[test]
     fn hysteria_transport_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/hysteria.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/hysteria.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CqoCCgJpbhKyAQogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSjQEKCAoGCLgIELgIGoABEnQSaAoneHJheS50cmFuc3BvcnQuaW50ZXJuZXQuaHlzdGVyaWEuQ29uZmlnEj0SBnNlY3JldBgeIgRmaWxlKggvdmFyL3d3dzgBQAFIAVIOPGh0bWw+eDwvaHRtbD5aCAoDWC1BEgFiYJQDGghoeXN0ZXJpYSoIaHlzdGVyaWEabwofeHJheS5wcm94eS52bGVzcy5pbmJvdW5kLkNvbmZpZxJMCkQaQgoYeHJheS5wcm94eS52bGVzcy5BY2NvdW50EiYKJGI4MzEzODFkLTYzMjQtNGQ1My1hZDRmLThjZGE0OGIzMDgxMRoEbm9uZRJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
@@ -9901,7 +9901,7 @@ mod tests {
     #[test]
     fn xdrive_transport_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/xdrive.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/xdrive.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CrECCgJpbhKOAQogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSagoICgYIuAgQuAgaXhJUEkoKJXhyYXkudHJhbnNwb3J0LmludGVybmV0Lnhkcml2ZS5Db25maWcSIQoCcngSBWxvY2FsahQKABIECAEQARoAIgAqBgiIDhC4FxoGeGRyaXZlKgZ4ZHJpdmUamQEKH3hyYXkucHJveHkudmxlc3MuaW5ib3VuZC5Db25maWcSdgpEGkIKGHhyYXkucHJveHkudmxlc3MuQWNjb3VudBImCiRiODMxMzgxZC02MzI0LTRkNTMtYWQ0Zi04Y2RhNDhiMzA4MTEaK0NDWldYUE4wNXZwcjd4ajVIRS1JTzZuOGozclh4MWt4NVloemFBOWYyRkEo2AQS1wIKAnhkEpwBCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcSehJqEmASVgoleHJheS50cmFuc3BvcnQuaW50ZXJuZXQueGRyaXZlLkNvbmZpZxItEgxnb29nbGUtZHJpdmUaAWEaAWIaAWNqFAoAEgQIBBAEGgAiACoGCIgOELgXGgZ4ZHJpdmUqBnhkcml2ZSIMCAEQCCIGcmVqZWN0GrEBCiB4cmF5LnByb3h5LnZsZXNzLm91dGJvdW5kLkNvbmZpZxKMAQqJAQoPEg14LmV4YW1wbGUuY29tELsDGnMacQoYeHJheS5wcm94eS52bGVzcy5BY2NvdW50ElUKJGI4MzEzODFkLTYzMjQtNGQ1My1hZDRmLThjZGE0OGIzMDgxMRora05ieE5Sa3VucW9tWDhiYWlZZzJoSE8wUklub2dpcXJOdWlQX3luYlFUUSgBIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
@@ -9936,7 +9936,7 @@ mod tests {
     #[test]
     fn finalmask_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CrcCCgFpEowCCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxLnAQoICgYIuAgQuAga2gEqA3RjcFJFCjh4cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5maW5hbG1hc2suc2FsYW1hbmRlci5HZWNrb0NvbmZpZxIJCgJwdxAKGIAQUkcKNHhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay5ta2NwLmhlYWRlci5Db25maWcSDxINd3d3LmJhaWR1LmNvbVpDCi94cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5maW5hbG1hc2suc3Vkb2t1LkNvbmZpZxIQCgFzEgF4IAMoCToBYToBYhojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
@@ -9947,7 +9947,7 @@ mod tests {
     #[test]
     fn finalmask_custom_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-custom.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-custom.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CqoBCgFpEoMBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxJfCggKBgi4CBC4CBpTKgN0Y3BaTAo5eHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLmhlYWRlci5jdXN0b20uVENQQ29uZmlnEg8KAAoLCgko/wEyAQE6AXgaHwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
@@ -9958,7 +9958,7 @@ mod tests {
     #[test]
     fn finalmask_noise_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-noise.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-noise.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CtMBCgFpEqgBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKDAQoICgYIuAgQuAgadyoDdGNwUnAKLnhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay5ub2lzZS5Db25maWcSPggBEAIaLDgCQgQSAgECQgYIARgKIBRCAggEQgIIBUICCAZCBggCGAUgBUIGCAMYASADGgoIBRAGIAMwATgCGiMKHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEgIgARJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
@@ -9969,7 +9969,7 @@ mod tests {
     #[test]
     fn finalmask_xdns_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-xdns.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-xdns.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CtUBCgFpEq4BCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKJAQoICgYIuAgQuAgafSoDdGNwUnYKLXhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay54ZG5zLkNvbmZpZxJFChoKFHN1Yi5sb25nLmV4YW1wbGUuY29tEDwYFBIlCgN1ZHASCjkuOS45Ljk6NTMYASoQCgRyZW5vEghzdGFuZGFyZBgCGh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
@@ -9980,7 +9980,7 @@ mod tests {
     #[test]
     fn finalmask_quic_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-quic.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-quic.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("Cp4BCgFpEnQKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnElAKCAoGCLgIELgIGkQqA3RjcGI9CgNiYnISCmFnZ3Jlc3NpdmUYgICgBiCAgJADKAEwgIAEOICAQECAgAhIgICAAVAeWApgAWgBcAF4ZIABARojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
@@ -9991,7 +9991,7 @@ mod tests {
     #[test]
     fn finalmask_xmc_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-xmc.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-xmc.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CtAHCgFpEqkHCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKEBwoICgYIuAgQuAga9wYqA3RjcFrvBgoseHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnhtYy5Db25maWcSvgYKAnBhQt8EMIICWwIBAAKBgQCtynyKzpWGfxBx/ytcW1U0w4QBED5WhKT5bdu3Jrzn+vXbidpFXDlW0lx3Jjm8lWyHa9Wt8I3N0d5mCEkWSYqh2ASgATRlb1m09F5c9/5tMsw2jw/w5PQGaW+eSxOKSQEwPAUFrwfo3uFV9TBNAqEblSEb36ob84VfvpmP3drzmQIDAQABAoGAa1r9/DEJJQAxBHqAKpkw1VtBm/aQy5k83+gBJe6EGzlnzqolb1s9AGkKPYAbgmc7l5wBb2V983qFS7oqi936CGJp2IuGpnHui+c+RGDEi3YxFebcUBksmWdF0sbcpz2cUOlNpuy+6e4AZEfy4BCwtXCaPM3E6sx30+Wh5BHaZkECQQDmpNWXI3B2xtFQagnEyHAIbCbGRMLgi1Kek1L4o839x21jDVZlDnvIG46YvGO5dD0H8y1O8NxdldW0TP23IF41AkEAwOWaK4txadvtMLOTLK3hegW8hFwLdM+U70NuElHmki2NsdjMo9t8iasURyKkSWXkynGCJ8sgqvA4R+3cD9J8VQJAX/iav8cJVwMnubRF2FIm+/o0sC+Qf2q5uC5JShiu8Dh5dcvo9SfvrbZ5wWgyfsq1UoeHhN+IcpCUWe/narnXOQJAeK9uPK46n/ucM6s2em6zsm9iWgFonYW+bc/nTwj01CIyE8JLjn0lNtDVmAgBd3aLpWlNAG6jGq++1qnn0/JiHQJAD5QlQTU5yzPDgJSXL2L+W1N1Qqj822hgHc1ubj6BhNnREypQvwE4Cm6yieR7d/sCnZ4eWD/gsbLPxGrQh1IbeEqiATCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArcp8is6Vhn8Qcf8rXFtVNMOEARA+VoSk+W3btya85/r124naRVw5VtJcdyY5vJVsh2vVrfCNzdHeZghJFkmKodgEoAE0ZW9ZtPReXPf+bTLMNo8P8OT0BmlvnksTikkBMDwFBa8H6N7hVfUwTQKhG5UhG9+qG/OFX76Zj93a85kCAwEAAVIObWMuZXhhbXBsZS5jb21aIQoFU3RldmUSEFUOhADim0HUpxZEZlVEAAAaAnR2IgJ0cxofCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
@@ -10002,7 +10002,7 @@ mod tests {
     #[test]
     fn finalmask_realm_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/finalmask-realm.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-realm.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CskBCgFpEqIBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxJ+CggKBgi4CBC4CBpyKgN0Y3BSawoueHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnJlYWxtLkNvbmZpZxI5CgRodHRwEg1oLmV4YW1wbGUuY29tGgI4MCIFdG9rLzEqA2EgYjIMMS4yLjMuNDozNDc4QgRpcHY0Gh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
@@ -10013,7 +10013,7 @@ mod tests {
     #[test]
     fn masque_server_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/masque-server.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/masque-server.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CtIBCgRtLWluEi4KIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEgoKCAoGCLsDELsDGpkBCh54cmF5LnByb3h5Lm1hc3F1ZS5TZXJ2ZXJDb25maWcSdwosCAESBWFAYi5jGiEKGXhyYXkucHJveHkubWFzcXVlLkFjY291bnQSBAoCcDEKKhIFZEBlLmYaIQoZeHJheS5wcm94eS5tYXNxdWUuQWNjb3VudBIECgJwMhILMTAuOC4wLjEvMzISC2ZkMDA6OjEvMTI4GPgKEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
@@ -10024,7 +10024,7 @@ mod tests {
     #[test]
     fn hysteria_server_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/hysteria-server.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/hysteria-server.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CpYBCgRoLWluEi4KIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEgoKCAoGCLsDELsDGl4KIHhyYXkucHJveHkuaHlzdGVyaWEuU2VydmVyQ29uZmlnEjoKOAgCEgJ1MRowCiN4cmF5LnByb3h5Lmh5c3RlcmlhLmFjY291bnQuQWNjb3VudBIJCgdzZWNyZXQxEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
@@ -10035,7 +10035,7 @@ mod tests {
     #[test]
     fn wireguard_server_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/wireguard-server.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/wireguard-server.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("Cs4CCgV3Zy1pbhIwCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxIMCgoKCAjslAMQ7JQDGpICCiF4cmF5LnByb3h5LndpcmVndWFyZC5EZXZpY2VDb25maWcS7AEKQDU4N2Y0NTM4MDA5NjNlYjQxNDE4MTc0YmM0NjRiZDFlYThjNWRhNDA0YzBlYTZlZGZhNTJhNjNiNDUxMDE1ZjUSCzEwLjkuMC4xLzI0IIwLKpcBCAESAnAxGo4BCh94cmF5LnByb3h5LndpcmVndWFyZC5QZWVyQ29uZmlnEmsKQDgxYzc2NzE4MWU1MGM5YzM0Y2U5OGNhYzM2YjA2N2E0ZmU4MDBjOTlmNGE4YWFkZTM4MDI5ZjQ2MjI2OTQ2ZGEaFnBlZXIuZXhhbXBsZS5jb206NTE4MjAiAjI1KgsxMC45LjAuMi8zMhJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
@@ -10046,7 +10046,7 @@ mod tests {
     #[test]
     fn tun_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/tun.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/tun.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CrYBCgZ0dW4taW4SIgogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcahwEKFXhyYXkucHJveHkudHVuLkNvbmZpZxJuCgd4cmF5dHVuEPgKGgwxMC4xMC4wLjEvMjQiCTEwLjEwLjAuMSgBMgkwLjAuMC4wLzA6BGV0aDBCBU15VHVuSAFSAjUzUgM4NTNSDHdpbmRuc2NsaWVudFIHdWRwLzQ0M1ILWzo6LzBdOmljbXASRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
@@ -10057,7 +10057,7 @@ mod tests {
     #[test]
     fn masque_warp_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/masque-warp.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/masque-warp.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("Cv8DCgJtdxKbAwogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcS9gIKCAoGCLsDELsDGukCEt4CEtMCCiV4cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5tYXNxdWUuQ29uZmlnEqkCChRjbG91ZGZsYXJlYWNjZXNzLmNvbRIBLyL3AQqKATCBhwIBADATBgcqhkjOPQIBBggqhkjOPQMBBwRtMGsCAQEEIMny+wtd3ai0DN7ziJe//sd3z4kLEQnoGPau4HPzccBuoUQDQgAE4dzNs0+4Edg2iTPzCPME5XkvbErKukqg/YaaJN23jpTOTdSbdLWOJojzy0OSDVLc/HsULejgiF5oHWCfuz+UZBJbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4dzNs0+4Edg2iTPzCPME5XkvbErKukqg/YaaJN23jpTOTdSbdLWOJojzy0OSDVLc/HsULejgiF5oHWCfuz+UZBoLMTAuMC4wLjIvMzIqFAoAEgQIARABGgAiACoGCIgOELgXGgZtYXNxdWUqBm1hc3F1ZRpbCh54cmF5LnByb3h5Lm1hc3F1ZS5TZXJ2ZXJDb25maWcSOQoqEgVhQGIuYxohChl4cmF5LnByb3h5Lm1hc3F1ZS5BY2NvdW50EgQKAnAxEgsxMC44LjAuMS8zMhJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
@@ -10074,7 +10074,7 @@ mod tests {
         }
         std::env::set_var("XRAY_LOCATION_ASSET", "testenv/bin");
         let cfg: Value =
-            serde_json::from_str(include_str!("../testenv/convert_pb/geodata.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/geodata.json")).unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("EkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWci3gEKFnhyYXkuYXBwLnJvdXRlci5Db25maWcSwwESwAESEwoRCgtnZW9zaXRlLmRhdBICQ04SHAoaCgtnZW9zaXRlLmRhdBIGR09PR0xFGgNhZHMSIAoeCgtnZW9zaXRlLmRhdBIPR0VPTE9DQVRJT04tIUNOEiEKHwoLZ2Vvc2l0ZS5kYXQSEENBVEVHT1JZLUFEUy1BTExSEQoPCglnZW9pcC5kYXQSAkNOUhMKEQoJZ2VvaXAuZGF0EgJSVRgBUhYKFAoJZ2VvaXAuZGF0EgdQUklWQVRFCgZkaXJlY3QiIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")

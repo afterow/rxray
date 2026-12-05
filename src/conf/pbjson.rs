@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
-const SCHEMA_JSON: &str = include_str!("../assets/pb_schema.json");
+const SCHEMA_JSON: &str = include_str!("../../assets/pb_schema.json");
 
 #[derive(Clone)]
 struct FieldDef {
