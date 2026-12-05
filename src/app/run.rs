@@ -1174,7 +1174,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 sid,
                                             };
                                             let before = outbound_failure_count();
-                                            let end = dispatch_stream(
+                                            let _end = dispatch_stream(
                                                 ctx,
                                                 crate::stats::meter(io, email.clone(), level),
                                                 socks::Request { host, port, cmd: 1, socks4: false },
@@ -1186,7 +1186,6 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 ss_local.map(|l| (l, ss_peer)),
                                             )
                                             .await;
-                                            end;
                                             // 官方两种收尾（同 id）：出站失败后是 `io: read/write on closed pipe`，
                                             // 正常 relay 被客户端关闭是 `context canceled`（26.11.9 实测）。
                                             let tail = if outbound_failure_count() > before {
