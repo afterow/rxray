@@ -98,7 +98,11 @@ fn merge_tagged(
         return;
     };
     let tail = file.to_ascii_lowercase().contains("tail");
-    let what = if key == "inbounds" { "inbound" } else { "outbound" };
+    let what = if key == "inbounds" {
+        "inbound"
+    } else {
+        "outbound"
+    };
     let mut prepends: Vec<Value> = Vec::new();
     for item in items {
         let t = tag_of(item);
@@ -193,10 +197,13 @@ pub fn load_merged_logged(paths: &[String], verbose: bool) -> Result<(Value, Vec
                     "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > {e}"
                 ))
             }
-            Err(crate::configfmt::ConfigReadError::Decode(e)) => return Err(decode_error(p, fmt, &e)),
+            Err(crate::configfmt::ConfigReadError::Decode(e)) => {
+                return Err(decode_error(p, fmt, &e))
+            }
         };
         // JSONC 注释剥离与单文件 `Config::load` 走同一套 `infra/conf/json.Reader`
-        let cleaned = crate::configfmt::decode_json_text(&json_text).map_err(|e| decode_error(p, fmt, &e))?;
+        let cleaned =
+            crate::configfmt::decode_json_text(&json_text).map_err(|e| decode_error(p, fmt, &e))?;
         // 官方 `-dump` 与 `-test`/`run` 共用 `serial.DecodeJSONConfig`：Go 类型错误
         // （`cannot unmarshal … into Go struct field Config.…`）在解码期就报（批次 318）。
         // YAML/TOML 的报错形态不同（位置基于各自语法），暂不在此覆盖。
@@ -206,10 +213,18 @@ pub fn load_merged_logged(paths: &[String], verbose: bool) -> Result<(Value, Vec
             return Err(msg);
         }
         let v: Value = serde_json::from_str(&cleaned).map_err(|e| {
-            decode_error(p, fmt, &format!("{} > {e}", crate::configfmt::json_error_prefix()))
+            decode_error(
+                p,
+                fmt,
+                &format!("{} > {e}", crate::configfmt::json_error_prefix()),
+            )
         })?;
         if let Some(err) = crate::config::observatory_decode_error(&v) {
-            return Err(decode_error(p, fmt, &format!("infra/conf/serial: failed to read config file > {err}")));
+            return Err(decode_error(
+                p,
+                fmt,
+                &format!("infra/conf/serial: failed to read config file > {err}"),
+            ));
         }
         if verbose {
             // 官方 `mergeConfigs` 在每个文件解码成功后才打 `Reading config`（批次 314）
@@ -231,7 +246,10 @@ fn sort_for_dump(v: &Value, raw: bool) -> Value {
             keys.sort();
             let mut out = Map::new();
             for k in keys {
-                let child_raw = matches!(k.as_str(), "settings" | "proxySettings" | "rules" | "transport");
+                let child_raw = matches!(
+                    k.as_str(),
+                    "settings" | "proxySettings" | "rules" | "transport"
+                );
                 out.insert(k.clone(), sort_for_dump(&m[k], child_raw));
             }
             Value::Object(out)
@@ -318,7 +336,10 @@ mod tests {
     use serde_json::json;
 
     fn merged(files: &[(&str, Value)]) -> Value {
-        let owned: Vec<(String, Value)> = files.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+        let owned: Vec<(String, Value)> = files
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.clone()))
+            .collect();
         merge_configs(&owned)
     }
 
@@ -332,7 +353,10 @@ mod tests {
     #[test]
     fn single_sections_take_the_last_non_null() {
         let out = merged(&[
-            ("a.json", json!({"log": {"loglevel": "warning"}, "dns": {"servers": ["1.1.1.1"]}})),
+            (
+                "a.json",
+                json!({"log": {"loglevel": "warning"}, "dns": {"servers": ["1.1.1.1"]}}),
+            ),
             ("b.json", json!({"log": {"loglevel": "debug"}})),
         ]);
         assert_eq!(out["log"]["loglevel"], "debug");
@@ -363,14 +387,20 @@ mod tests {
     #[test]
     fn inbound_same_tag_replaced_others_appended() {
         let out = merged(&[
-            ("a.json", json!({"inbounds": [
-                {"tag": "i1", "port": 1, "protocol": "socks"},
-                {"tag": "i2", "port": 2, "protocol": "http"},
-            ]})),
-            ("b.json", json!({"inbounds": [
-                {"tag": "i2", "port": 99, "protocol": "http"},
-                {"tag": "i3", "port": 3, "protocol": "socks"},
-            ]})),
+            (
+                "a.json",
+                json!({"inbounds": [
+                    {"tag": "i1", "port": 1, "protocol": "socks"},
+                    {"tag": "i2", "port": 2, "protocol": "http"},
+                ]}),
+            ),
+            (
+                "b.json",
+                json!({"inbounds": [
+                    {"tag": "i2", "port": 99, "protocol": "http"},
+                    {"tag": "i3", "port": 3, "protocol": "socks"},
+                ]}),
+            ),
         ]);
         assert_eq!(tags(&out, "inbounds"), ["i1", "i2", "i3"]);
         assert_eq!(out["inbounds"][1]["port"], 99);
@@ -380,8 +410,14 @@ mod tests {
     fn outbound_new_tags_are_prepended() {
         // 官方 `Override`：outbounds 里没命中的新 tag 前插（实测 b 的 blackhole 排在 a 的 freedom 前）。
         let out = merged(&[
-            ("a.json", json!({"outbounds": [{"tag": "freedom", "protocol": "freedom"}]})),
-            ("b.json", json!({"outbounds": [{"tag": "block", "protocol": "blackhole"}]})),
+            (
+                "a.json",
+                json!({"outbounds": [{"tag": "freedom", "protocol": "freedom"}]}),
+            ),
+            (
+                "b.json",
+                json!({"outbounds": [{"tag": "block", "protocol": "blackhole"}]}),
+            ),
         ]);
         assert_eq!(tags(&out, "outbounds"), ["block", "freedom"]);
     }
@@ -389,11 +425,17 @@ mod tests {
     #[test]
     fn outbound_same_tag_replaced_in_place() {
         let out = merged(&[
-            ("a.json", json!({"outbounds": [
-                {"tag": "proxy", "protocol": "freedom"},
-                {"tag": "direct", "protocol": "freedom"},
-            ]})),
-            ("b.json", json!({"outbounds": [{"tag": "proxy", "protocol": "blackhole"}]})),
+            (
+                "a.json",
+                json!({"outbounds": [
+                    {"tag": "proxy", "protocol": "freedom"},
+                    {"tag": "direct", "protocol": "freedom"},
+                ]}),
+            ),
+            (
+                "b.json",
+                json!({"outbounds": [{"tag": "proxy", "protocol": "blackhole"}]}),
+            ),
         ]);
         assert_eq!(tags(&out, "outbounds"), ["proxy", "direct"]);
         assert_eq!(out["outbounds"][0]["protocol"], "blackhole");
@@ -402,14 +444,26 @@ mod tests {
     #[test]
     fn tail_file_appends_instead_of_prepending() {
         let out = merged(&[
-            ("a.json", json!({"inbounds": [{"tag": "a", "port": 1, "protocol": "socks"}]})),
-            ("b-tail.json", json!({"outbounds": [{"tag": "x", "protocol": "freedom"}], "inbounds": [{"tag": "b", "port": 2, "protocol": "socks"}]})),
+            (
+                "a.json",
+                json!({"inbounds": [{"tag": "a", "port": 1, "protocol": "socks"}]}),
+            ),
+            (
+                "b-tail.json",
+                json!({"outbounds": [{"tag": "x", "protocol": "freedom"}], "inbounds": [{"tag": "b", "port": 2, "protocol": "socks"}]}),
+            ),
         ]);
         // inbounds 永远 append；outbounds 的 tail 语义只影响 outbounds
         assert_eq!(tags(&out, "inbounds"), ["a", "b"]);
         let out2 = merged(&[
-            ("a.json", json!({"outbounds": [{"tag": "o1", "protocol": "freedom"}]})),
-            ("b-tail.json", json!({"outbounds": [{"tag": "o2", "protocol": "blackhole"}]})),
+            (
+                "a.json",
+                json!({"outbounds": [{"tag": "o1", "protocol": "freedom"}]}),
+            ),
+            (
+                "b-tail.json",
+                json!({"outbounds": [{"tag": "o2", "protocol": "blackhole"}]}),
+            ),
         ]);
         assert_eq!(tags(&out2, "outbounds"), ["o1", "o2"]);
     }
@@ -417,8 +471,14 @@ mod tests {
     #[test]
     fn empty_array_keeps_base_and_unknown_sections_dropped() {
         let out = merged(&[
-            ("a.json", json!({"inbounds": [{"tag": "i1", "port": 1, "protocol": "socks"}], "foo": 1})),
-            ("b.json", json!({"inbounds": [], "outbounds": [], "bar": {"x": 1}})),
+            (
+                "a.json",
+                json!({"inbounds": [{"tag": "i1", "port": 1, "protocol": "socks"}], "foo": 1}),
+            ),
+            (
+                "b.json",
+                json!({"inbounds": [], "outbounds": [], "bar": {"x": 1}}),
+            ),
         ]);
         assert_eq!(tags(&out, "inbounds"), ["i1"]);
         assert!(out.get("foo").is_none());
@@ -439,8 +499,14 @@ mod tests {
         let raw = json!({"inbounds": [{"protocol": "socks", "tag": "t", "port": 1234, "settings": {"z": 1, "a": 2}}]});
         let text = dump_text(&raw);
         // 元素键排序（port < protocol < settings < tag），settings 内部原样保序
-        assert!(text.contains("\"port\": 1234,\n            \"protocol\": \"socks\""), "{text}");
-        assert!(text.contains("\"z\": 1,\n                \"a\": 2"), "{text}");
+        assert!(
+            text.contains("\"port\": 1234,\n            \"protocol\": \"socks\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"z\": 1,\n                \"a\": 2"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -458,8 +524,14 @@ mod tests {
     #[test]
     fn merge_logs_match_the_official_info_lines() {
         let owned = vec![
-            ("a.json".to_string(), json!({"inbounds": [{"tag": "i1", "port": 1, "protocol": "socks"}], "outbounds": [{"tag": "o1", "protocol": "freedom"}]})),
-            ("b.json".to_string(), json!({"inbounds": [{"tag": "i2", "port": 2, "protocol": "http"}], "outbounds": [{"tag": "o2", "protocol": "blackhole"}]})),
+            (
+                "a.json".to_string(),
+                json!({"inbounds": [{"tag": "i1", "port": 1, "protocol": "socks"}], "outbounds": [{"tag": "o1", "protocol": "freedom"}]}),
+            ),
+            (
+                "b.json".to_string(),
+                json!({"inbounds": [{"tag": "i2", "port": 2, "protocol": "http"}], "outbounds": [{"tag": "o2", "protocol": "blackhole"}]}),
+            ),
         ];
         let (_, logs) = merge_configs_logged(&owned);
         assert_eq!(

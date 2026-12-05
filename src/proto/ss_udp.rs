@@ -100,16 +100,15 @@ impl SsUdpClient {
         // `127.0.0.1:<port>` 回包，被 connected socket 当成外来 peer 丢弃。官方
         // 由内核选源地址；`sendThrough` 给出固定地址时才绑它（族不匹配 bind 失败，
         // 与 Go `UDPConn.LocalAddr` 一致）。
-        let sa: SocketAddr = server
-            .parse()
-            .or_else(|_| {
-                std::net::ToSocketAddrs::to_socket_addrs(server)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
-                    .and_then(|mut it| {
-                        it.next()
-                            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ss udp: no address"))
+        let sa: SocketAddr = server.parse().or_else(|_| {
+            std::net::ToSocketAddrs::to_socket_addrs(server)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
+                .and_then(|mut it| {
+                    it.next().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "ss udp: no address")
                     })
-            })?;
+                })
+        })?;
         let bind = match via {
             Some(ip) => SocketAddr::new(ip, 0),
             None => crate::send_through::wildcard_for(sa),
@@ -164,7 +163,10 @@ impl SsUdpClient {
         port: u16,
     ) -> tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.routes.lock().await.insert((host.to_string(), port), tx);
+        self.routes
+            .lock()
+            .await
+            .insert((host.to_string(), port), tx);
         rx
     }
 
@@ -260,7 +262,9 @@ impl Sessions {
                     tokio::spawn(async move {
                         let mut rbuf = vec![0u8; 65536];
                         loop {
-                            match tokio::time::timeout(Duration::from_secs(30), up2.recv(&mut rbuf)).await {
+                            match tokio::time::timeout(Duration::from_secs(30), up2.recv(&mut rbuf))
+                                .await
+                            {
                                 Ok(Ok(n)) if n > 0 => {
                                     let mut plain = encode_addr(&host2, port);
                                     plain.extend_from_slice(&rbuf[..n]);
@@ -346,8 +350,10 @@ pub async fn serve(
                 match crate::trojan_server::udp_route(Some(router.as_ref()), &host, port, tag) {
                     crate::trojan_server::UdpVerdict::Drop(_) => return,
                     crate::trojan_server::UdpVerdict::Forward(p) => {
-                        forward_via_outbound(&sock, peer, &host, port, payload, method, &password, &p)
-                            .await;
+                        forward_via_outbound(
+                            &sock, peer, &host, port, payload, method, &password, &p,
+                        )
+                        .await;
                         return;
                     }
                     crate::trojan_server::UdpVerdict::Direct => {}
@@ -418,7 +424,10 @@ async fn resolve_target(host: &str, port: u16) -> Option<(std::net::IpAddr, u16)
         return Some((ip, port));
     }
     let addrs = tokio::net::lookup_host((host, port)).await.ok()?;
-    addrs.into_iter().next().map(|a: SocketAddr| (a.ip(), a.port()))
+    addrs
+        .into_iter()
+        .next()
+        .map(|a: SocketAddr| (a.ip(), a.port()))
 }
 
 #[cfg(test)]
@@ -428,9 +437,7 @@ mod tests {
 
     /// Minimal legacy-ss relay that echoes `addr | payload` straight back, so
     /// tests can assert the client strips the reply header.
-    async fn spawn_echo_ss(
-        password: &'static str,
-    ) -> (String, Arc<Mutex<HashSet<SocketAddr>>>) {
+    async fn spawn_echo_ss(password: &'static str) -> (String, Arc<Mutex<HashSet<SocketAddr>>>) {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         let peers = Arc::new(Mutex::new(HashSet::new()));
@@ -459,23 +466,32 @@ mod tests {
 
     /// One connection must carry a burst of datagrams (one server-side peer),
     /// and every reply must come back with its address header stripped.
-        #[tokio::test]
+    #[tokio::test]
     async fn connect_binds_send_through_src() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap().to_string();
-        let cli = SsUdpClient::connect(&addr, Method::Aes128Gcm, "pw", Some("127.0.0.2".parse().unwrap()))
-            .await
-            .unwrap();
+        let cli = SsUdpClient::connect(
+            &addr,
+            Method::Aes128Gcm,
+            "pw",
+            Some("127.0.0.2".parse().unwrap()),
+        )
+        .await
+        .unwrap();
         assert_eq!(cli.local_addr().unwrap().ip().to_string(), "127.0.0.2");
         // 不绑源时交给内核选源：connect 之后即显现为到服务端的那条路由源地址。
-        let cli = SsUdpClient::connect(&addr, Method::Aes128Gcm, "pw", None).await.unwrap();
+        let cli = SsUdpClient::connect(&addr, Method::Aes128Gcm, "pw", None)
+            .await
+            .unwrap();
         assert_eq!(cli.local_addr().unwrap().ip().to_string(), "127.0.0.1");
     }
 
-#[tokio::test]
+    #[tokio::test]
     async fn client_burst_shares_one_socket() {
         let (server, peers) = spawn_echo_ss("pw").await;
-        let cli = SsUdpClient::connect(&server, Method::Aes128Gcm, "pw", None).await.unwrap();
+        let cli = SsUdpClient::connect(&server, Method::Aes128Gcm, "pw", None)
+            .await
+            .unwrap();
         let mut rx = cli.subscribe("echo.test", 7000).await;
         for i in 0..20u8 {
             assert!(cli.send("echo.test", 7000, &[i, i]).await, "send {i}");
@@ -487,14 +503,20 @@ mod tests {
         got.sort();
         let want: Vec<Vec<u8>> = (0..20u8).map(|i| vec![i, i]).collect();
         assert_eq!(got, want);
-        assert_eq!(peers.lock().await.len(), 1, "one socket must serve the whole burst");
+        assert_eq!(
+            peers.lock().await.len(),
+            1,
+            "one socket must serve the whole burst"
+        );
     }
 
     /// Replies for different targets are routed by the address header.
     #[tokio::test]
     async fn client_demuxes_by_target() {
         let (server, _) = spawn_echo_ss("pw").await;
-        let cli = SsUdpClient::connect(&server, Method::Aes128Gcm, "pw", None).await.unwrap();
+        let cli = SsUdpClient::connect(&server, Method::Aes128Gcm, "pw", None)
+            .await
+            .unwrap();
         let mut a = cli.subscribe("a.test", 1).await;
         let mut b = cli.subscribe("b.test", 2).await;
         assert!(cli.send("a.test", 1, b"A").await);
@@ -527,14 +549,26 @@ mod tests {
             let server = Arc::clone(&server);
             handles.push(tokio::spawn(async move {
                 sessions
-                    .forward(&server, peer, "127.0.0.1", echo_addr.port(), &[i], Method::Aes128Gcm, "pw")
+                    .forward(
+                        &server,
+                        peer,
+                        "127.0.0.1",
+                        echo_addr.port(),
+                        &[i],
+                        Method::Aes128Gcm,
+                        "pw",
+                    )
                     .await
             }));
         }
         for h in handles {
             assert!(h.await.unwrap(), "send should succeed");
         }
-        assert_eq!(sessions.created(), 1, "20 packets must share one upstream socket");
+        assert_eq!(
+            sessions.created(),
+            1,
+            "20 packets must share one upstream socket"
+        );
         assert_eq!(sessions.map.lock().await.len(), 1);
     }
 
@@ -546,9 +580,18 @@ mod tests {
         let peer = server.local_addr().unwrap();
         let mut s = Sessions::new();
         s.ttl = Duration::from_millis(1);
-        assert!(s
-            .forward(&server, peer, "127.0.0.1", echo_addr.port(), b"x", Method::Aes128Gcm, "pw")
-            .await);
+        assert!(
+            s.forward(
+                &server,
+                peer,
+                "127.0.0.1",
+                echo_addr.port(),
+                b"x",
+                Method::Aes128Gcm,
+                "pw"
+            )
+            .await
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
         s.sweep().await;
         assert_eq!(s.map.lock().await.len(), 0, "idle session must be evicted");

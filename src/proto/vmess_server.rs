@@ -35,7 +35,9 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 "rejected",
                 "",
                 None,
-                Some(&format!("proxy/vmess/encoding: failed to read request header > {e}")),
+                Some(&format!(
+                    "proxy/vmess/encoding: failed to read request header > {e}"
+                )),
                 None,
             );
         }
@@ -156,15 +158,24 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         && header.security != vmess::SEC_AES128_GCM
         && header.security != vmess::SEC_CHACHA20
     {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "vmess: security"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "vmess: security",
+        ));
     }
 
     // Response header must be the first thing the client can read.
-    let response = vmess::seal_response_header(&header.body_key, &header.body_iv, header.response_header, 0);
+    let response =
+        vmess::seal_response_header(&header.body_key, &header.body_iv, header.response_header, 0);
     stream.write_all(&response).await?;
     stream.flush().await?;
 
-    let mut reader = BodyReader::new(header.security, &header.body_key, &header.body_iv, header.option)?;
+    let mut reader = BodyReader::new(
+        header.security,
+        &header.body_key,
+        &header.body_iv,
+        header.option,
+    )?;
     let (resp_key, resp_iv) = {
         use sha2::{Digest, Sha256};
         let mut k = [0u8; 16];
@@ -191,7 +202,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // 官方 `proxy/vmess/inbound/inbound.go:265`：请求头解完立即打
     // `received request for <network>:<host>:<port>`。
     {
-        let net = if header.command == vmess::CMD_UDP { "udp" } else { "tcp" };
+        let net = if header.command == vmess::CMD_UDP {
+            "udp"
+        } else {
+            "tcp"
+        };
         let dest = if header.host.contains(':') {
             format!("[{}]:{}", header.host, header.port)
         } else {
@@ -252,7 +267,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     .map(|(_, t)| t.clone())
                     .or_else(|| tcp_ctx.as_ref().map(|(_, t)| t.clone()))
                     .unwrap_or_default(),
-                email: if email_for_access.is_empty() { None } else { Some(email_for_access.clone()) },
+                email: if email_for_access.is_empty() {
+                    None
+                } else {
+                    Some(email_for_access.clone())
+                },
                 out_tag: crate::logsink::default_out_tag().unwrap_or_else(|| "direct".to_string()),
                 sid,
             });
@@ -300,7 +319,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             &format!("rxray: vmess udp {host}:{port} via outbound {}", p.tag),
                         );
                         let _inflight = p.inflight_guard();
-                        return serve_udp_forward(&mut reader, &mut sr, &mut writer, &mut sw, conn).await;
+                        return serve_udp_forward(&mut reader, &mut sr, &mut writer, &mut sw, conn)
+                            .await;
                     }
                     crate::trojan_server::UdpVerdict::Direct => {}
                 }
@@ -397,17 +417,30 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 format!("tcp:{}:{}", header.host, header.port)
             },
             detour: true,
-            email: if email.is_empty() { None } else { Some(email.clone()) },
+            email: if email.is_empty() {
+                None
+            } else {
+                Some(email.clone())
+            },
             sid,
         });
         crate::dispatch_stream(
             ctx,
             a,
-            crate::socks::Request { host: header.host.clone(), port: header.port, cmd: 1, socks4: false },
+            crate::socks::Request {
+                host: header.host.clone(),
+                port: header.port,
+                cmd: 1,
+                socks4: false,
+            },
             tag,
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),
             local.map(|a| a.port()).unwrap_or(0),
-            if email.is_empty() { None } else { Some(email.clone()) },
+            if email.is_empty() {
+                None
+            } else {
+                Some(email.clone())
+            },
             access,
             // 批次 473：透传客户端 socket 两端地址给 mux fetch 行。
             local.zip(peer),

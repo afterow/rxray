@@ -173,11 +173,19 @@ impl IpMatcher {
 fn cidr_match(net: IpAddr, bits: u8, ip: IpAddr) -> bool {
     match (net, ip) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
-            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits as u32) };
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits as u32)
+            };
             u32::from(a) & mask == u32::from(b) & mask
         }
         (IpAddr::V6(a), IpAddr::V6(b)) => {
-            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits as u32) };
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - bits as u32)
+            };
             u128::from(a) & mask == u128::from(b) & mask
         }
         _ => false,
@@ -325,7 +333,14 @@ impl Resolver {
         disable_fallback: bool,
         disable_fallback_if_match: bool,
     ) -> Self {
-        Self::with_strategy(servers, hosts, disable_fallback, disable_fallback_if_match, true, true)
+        Self::with_strategy(
+            servers,
+            hosts,
+            disable_fallback,
+            disable_fallback_if_match,
+            true,
+            true,
+        )
     }
 
     pub fn with_strategy(
@@ -444,7 +459,11 @@ impl Resolver {
         match self.hosts.lookup(&name, 1) {
             Some(Ok(ips)) => {
                 let v4: Vec<IpAddr> = ips.into_iter().filter(|ip| ip.is_ipv4()).collect();
-                if v4.is_empty() { None } else { Some(v4) }
+                if v4.is_empty() {
+                    None
+                } else {
+                    Some(v4)
+                }
             }
             _ => None,
         }
@@ -498,7 +517,12 @@ impl Resolver {
                 continue;
             }
             let key = (idx, name.clone(), qtype);
-            let hit = self.cache.lock().unwrap().get(&key).map(|(ips, _ttl, until)| (ips.clone(), *until));
+            let hit = self
+                .cache
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|(ips, _ttl, until)| (ips.clone(), *until));
             if let Some((ips, until)) = hit {
                 if until > now {
                     let ttl = ttl_ceil(until, now);
@@ -520,7 +544,12 @@ impl Resolver {
                 continue;
             }
             let key = (idx, name.clone(), qtype);
-            let hit = self.cache.lock().unwrap().get(&key).map(|(ips, _ttl, until)| (ips.clone(), *until));
+            let hit = self
+                .cache
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|(ips, _ttl, until)| (ips.clone(), *until));
             let Some((ips, until)) = hit else { continue };
             if until > now {
                 continue;
@@ -568,7 +597,11 @@ impl Resolver {
                 if !self.cache_disabled_for(idx) {
                     self.cache.lock().unwrap().insert(
                         (idx, name.clone(), qtype),
-                        (ips.clone(), ttl, Instant::now() + Duration::from_secs(ttl as u64)),
+                        (
+                            ips.clone(),
+                            ttl,
+                            Instant::now() + Duration::from_secs(ttl as u64),
+                        ),
                     );
                 }
                 return Lookup::Ips(ips, ttl);
@@ -596,14 +629,17 @@ impl Resolver {
             let server = self.servers[idx].clone();
             let host = name.to_string();
             set.spawn(async move {
-                let r = query_addr(server.addr, server.timeout, &host, qtype, server.client_ip).await;
+                let r =
+                    query_addr(server.addr, server.timeout, &host, qtype, server.client_ip).await;
                 (idx, server, r)
             });
         }
         let mut saw_empty = false;
         let mut rcode: Option<u16> = None;
         while let Some(joined) = set.join_next().await {
-            let Ok((idx, server, Some((ips, ttl, rc)))) = joined else { continue };
+            let Ok((idx, server, Some((ips, ttl, rc)))) = joined else {
+                continue;
+            };
             if rc != 0 {
                 rcode.get_or_insert(rc);
                 continue;
@@ -625,7 +661,11 @@ impl Resolver {
             if !self.cache_disabled_for(idx) {
                 self.cache.lock().unwrap().insert(
                     (idx, name.to_string(), qtype),
-                    (ips.clone(), ttl, Instant::now() + Duration::from_secs(ttl as u64)),
+                    (
+                        ips.clone(),
+                        ttl,
+                        Instant::now() + Duration::from_secs(ttl as u64),
+                    ),
                 );
             }
             return Lookup::Ips(ips, ttl);
@@ -639,7 +679,9 @@ impl Resolver {
 
     /// 官方 `pull`：stale 命中后异步重查同一个 client，成功后写回它自己的缓存。
     fn spawn_refresh(&self, idx: usize, name: String, qtype: u16) {
-        let Some(server) = self.servers.get(idx).cloned() else { return };
+        let Some(server) = self.servers.get(idx).cloned() else {
+            return;
+        };
         let cache = self.cache.clone();
         tokio::spawn(async move {
             let Some((ips, ttl, rcode)) =
@@ -664,7 +706,12 @@ impl Resolver {
         });
     }
 
-    async fn query(&self, server: &DnsServer, host: &str, qtype: u16) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+    async fn query(
+        &self,
+        server: &DnsServer,
+        host: &str,
+        qtype: u16,
+    ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
         // 官方 `toDnsContext`：DNS 客户端查上游前挂 `AccessMessage{From: "DNS", To: addr}`，
         // dispatcher 再补 Detour `<xray.system.uuid> >> <默认出站>`（批次 371）。
         crate::logsink::write_access_detour(
@@ -770,7 +817,10 @@ async fn query_addr(
         sock.connect(server).await.ok()?;
         sock.send(&msg).await.ok()?;
         let mut buf = vec![0u8; 2048];
-        let n = tokio::time::timeout(timeout, sock.recv(&mut buf)).await.ok()?.ok()?;
+        let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
+            .await
+            .ok()?
+            .ok()?;
         let reply = &buf[..n];
         if reply.len() < 12 || reply[0..2] != id.to_be_bytes() {
             return None;
@@ -791,7 +841,12 @@ async fn query_addr(
                 return None;
             }
             let rtype = u16::from_be_bytes([reply[off], reply[off + 1]]);
-            let ttl = u32::from_be_bytes([reply[off + 4], reply[off + 5], reply[off + 6], reply[off + 7]]) as u64;
+            let ttl = u32::from_be_bytes([
+                reply[off + 4],
+                reply[off + 5],
+                reply[off + 6],
+                reply[off + 7],
+            ]) as u64;
             let rdlen = u16::from_be_bytes([reply[off + 8], reply[off + 9]]) as usize;
             off += 10;
             if rtype == 1 && rdlen == 4 && off + 4 <= reply.len() {
@@ -834,10 +889,11 @@ fn rand_u16() -> u16 {
 
 impl std::fmt::Debug for Resolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Resolver").field("servers", &self.servers).finish_non_exhaustive()
+        f.debug_struct("Resolver")
+            .field("servers", &self.servers)
+            .finish_non_exhaustive()
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -849,11 +905,20 @@ mod tests {
 
     #[test]
     fn hosts_default_is_exact_match() {
-        let h = Hosts::new(vec![("example.com".into(), HostEntry::Ips(vec![ip("1.2.3.4")]))]);
+        let h = Hosts::new(vec![(
+            "example.com".into(),
+            HostEntry::Ips(vec![ip("1.2.3.4")]),
+        )]);
         assert_eq!(h.lookup("example.com", 1), Some(Ok(vec![ip("1.2.3.4")])));
         assert_eq!(h.lookup("www.example.com", 1), None);
-        let h = Hosts::new(vec![("domain:example.com".into(), HostEntry::Ips(vec![ip("1.2.3.4")]))]);
-        assert_eq!(h.lookup("www.example.com", 1), Some(Ok(vec![ip("1.2.3.4")])));
+        let h = Hosts::new(vec![(
+            "domain:example.com".into(),
+            HostEntry::Ips(vec![ip("1.2.3.4")]),
+        )]);
+        assert_eq!(
+            h.lookup("www.example.com", 1),
+            Some(Ok(vec![ip("1.2.3.4")]))
+        );
     }
 
     #[test]
@@ -921,8 +986,14 @@ mod tests {
     fn own_link_matches_client_tag() {
         // 官方 `DNS.IsOwnLink`：入站 tag 与任一 client tag 相等即自环。
         let r = Resolver::new(vec![
-            DnsServer { tag: "dns-a".into(), ..DnsServer::new("127.0.0.1:53".parse().unwrap()) },
-            DnsServer { tag: "dns-b".into(), ..DnsServer::new("127.0.0.1:54".parse().unwrap()) },
+            DnsServer {
+                tag: "dns-a".into(),
+                ..DnsServer::new("127.0.0.1:53".parse().unwrap())
+            },
+            DnsServer {
+                tag: "dns-b".into(),
+                ..DnsServer::new("127.0.0.1:54".parse().unwrap())
+            },
         ]);
         assert!(r.is_own_link("dns-b"));
         assert!(!r.is_own_link("socks-in"));
@@ -962,20 +1033,29 @@ mod tests {
             ..DnsServer::new("127.0.0.1:53".parse().unwrap())
         };
         assert!(server.apply_ip_filters(vec![ip("1.1.1.1")]).is_empty());
-        assert_eq!(server.apply_ip_filters(vec![ip("8.8.4.4")]), vec![ip("8.8.4.4")]);
+        assert_eq!(
+            server.apply_ip_filters(vec![ip("8.8.4.4")]),
+            vec![ip("8.8.4.4")]
+        );
         // `*`（actPrior）：不命中也保留原答案。
         let prior = DnsServer {
             expected: IpMatcher::parse(&["8.8.4.0/24".to_string()]),
             act_prior: true,
             ..DnsServer::new("127.0.0.1:53".parse().unwrap())
         };
-        assert_eq!(prior.apply_ip_filters(vec![ip("1.1.1.1")]), vec![ip("1.1.1.1")]);
+        assert_eq!(
+            prior.apply_ip_filters(vec![ip("1.1.1.1")]),
+            vec![ip("1.1.1.1")]
+        );
         let unprior = DnsServer {
             unexpected: IpMatcher::parse(&["1.1.1.0/24".to_string()]),
             act_unprior: true,
             ..DnsServer::new("127.0.0.1:53".parse().unwrap())
         };
-        assert_eq!(unprior.apply_ip_filters(vec![ip("1.1.1.1")]), vec![ip("1.1.1.1")]);
+        assert_eq!(
+            unprior.apply_ip_filters(vec![ip("1.1.1.1")]),
+            vec![ip("1.1.1.1")]
+        );
     }
 
     #[test]
@@ -986,7 +1066,11 @@ mod tests {
             ..DnsServer::new("127.0.0.1:54".parse().unwrap())
         };
         let r = Resolver::with_hosts(vec![skip.clone(), plain.clone()], Hosts::default());
-        let order: Vec<SocketAddr> = r.order("a.test").iter().map(|i| r.servers[*i].addr).collect();
+        let order: Vec<SocketAddr> = r
+            .order("a.test")
+            .iter()
+            .map(|i| r.servers[*i].addr)
+            .collect();
         assert_eq!(order, vec![plain.addr]);
         // 命中域名规则时 skipFallback 的 server 仍被选中。
         let scoped = DnsServer {
@@ -1008,7 +1092,12 @@ mod tests {
             domains: vec![crate::route::DomainPattern::parse_dns("a.test")],
             ..DnsServer::new("127.0.0.1:57".parse().unwrap())
         };
-        let r = Resolver::with_options(vec![scoped2.clone(), plain.clone()], Hosts::default(), false, true);
+        let r = Resolver::with_options(
+            vec![scoped2.clone(), plain.clone()],
+            Hosts::default(),
+            false,
+            true,
+        );
         assert_eq!(r.order("a.test").len(), 1);
         assert_eq!(r.order("b.test").len(), 2);
     }
@@ -1020,7 +1109,10 @@ mod tests {
             ("a.test".into(), HostEntry::Ips(vec![ip("9.9.9.9")])),
             ("a.test".into(), HostEntry::Ips(vec![ip("127.0.0.2")])),
         ]);
-        assert_eq!(h.lookup("a.test", 1), Some(Ok(vec![ip("9.9.9.9"), ip("127.0.0.2")])));
+        assert_eq!(
+            h.lookup("a.test", 1),
+            Some(Ok(vec![ip("9.9.9.9"), ip("127.0.0.2")]))
+        );
         // 只有一个「域名替换」条目时才展开。
         let h = Hosts::new(vec![
             ("b.test".into(), HostEntry::Domain("c.test".into())),
@@ -1035,12 +1127,21 @@ mod tests {
         // D8：freedom 拨号前的静态 hosts 查询：命中返回 A 记录；大小写/尾点归一；
         // 仅 AAAA 时按 A（qtype=1）过滤为空；未命中与空配置都返回 None，且不触发上游。
         let hosts = Hosts::new(vec![
-            ("sniff-example.test".into(), HostEntry::Ips(vec![ip("127.0.0.1")])),
+            (
+                "sniff-example.test".into(),
+                HostEntry::Ips(vec![ip("127.0.0.1")]),
+            ),
             ("v6.test".into(), HostEntry::Ips(vec![ip("::1")])),
         ]);
         let r = Resolver::with_hosts(Vec::new(), hosts);
-        assert_eq!(r.lookup_hosts("sniff-example.test"), Some(vec![ip("127.0.0.1")]));
-        assert_eq!(r.lookup_hosts("SNIFF-EXAMPLE.TEST."), Some(vec![ip("127.0.0.1")]));
+        assert_eq!(
+            r.lookup_hosts("sniff-example.test"),
+            Some(vec![ip("127.0.0.1")])
+        );
+        assert_eq!(
+            r.lookup_hosts("SNIFF-EXAMPLE.TEST."),
+            Some(vec![ip("127.0.0.1")])
+        );
         // 仅 AAAA 记录：A 查询过滤后为空 → None（调用方回退系统解析）。
         assert_eq!(r.lookup_hosts("v6.test"), None);
         // 未命中返回 None（同步方法不回退上游）。
@@ -1095,7 +1196,10 @@ mod tests {
         let mut msg = Vec::new();
         append_ecs(&mut msg, "1.2.3.4".parse().unwrap());
         assert_eq!(
-            msg.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
+            msg.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" "),
             "00 00 29 05 46 e0 00 80 00 00 0b 00 08 00 07 00 01 18 00 01 02 03"
         );
         let mut msg = Vec::new();

@@ -21,7 +21,10 @@ pub(crate) enum Command {
     /// 官方生成器命令：`uuid -i <text>`
     Uuid(String),
     /// `x25519 [-i <key>] [--std-encoding]`
-    X25519 { std_encoding: bool, input: String },
+    X25519 {
+        std_encoding: bool,
+        input: String,
+    },
     /// `wg [-i <key>]`
     Wg(String),
     /// `mlkem768 [-i <seed>]`
@@ -90,7 +93,9 @@ pub(crate) fn parse_run_flags(argv: &[String], mut test: bool) -> Result<Command
                 return Ok(v);
             }
             *i += 1;
-            argv.get(*i).cloned().ok_or_else(|| format!("flag needs an argument: {what}"))
+            argv.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("flag needs an argument: {what}"))
         };
         match flag {
             "-c" | "-config" | "--config" => paths.push(take(&mut i, flag)?),
@@ -132,7 +137,10 @@ pub(crate) fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
         "uuid" => Ok(Command::Uuid(parse_gen_flags(&argv[1..], false)?.0)),
         "x25519" => {
             let (input, std_encoding) = parse_gen_flags(&argv[1..], true)?;
-            Ok(Command::X25519 { std_encoding, input })
+            Ok(Command::X25519 {
+                std_encoding,
+                input,
+            })
         }
         "wg" => Ok(Command::Wg(parse_gen_flags(&argv[1..], false)?.0)),
         "mlkem768" => Ok(Command::MlKem768(parse_gen_flags(&argv[1..], false)?.0)),
@@ -144,7 +152,6 @@ pub(crate) fn parse_args_from(argv: Vec<String>) -> Result<Command, String> {
         other => Err(format!("unknown command: {other}")),
     }
 }
-
 
 /// 官方 `getRegepxByFormat`：`-format` 决定 `-confdir` 收哪些后缀。
 pub(crate) fn confdir_exts(format: &str) -> &'static [&'static str] {
@@ -173,7 +180,13 @@ pub(crate) fn confdir_exts(format: &str) -> &'static [&'static str] {
 /// `run`/`-test`（verbose=true）打印，`-dump` 不打印。目录不存在一律静默跳过。
 pub(crate) fn discover_config(verbose: bool) -> Result<String, String> {
     if let Ok(cwd) = std::env::current_dir() {
-        for name in ["config.json", "config.jsonc", "config.toml", "config.yaml", "config.yml"] {
+        for name in [
+            "config.json",
+            "config.jsonc",
+            "config.toml",
+            "config.yaml",
+            "config.yml",
+        ] {
             let p = cwd.join(name);
             if p.is_file() {
                 let shown = p.display().to_string();
@@ -184,8 +197,8 @@ pub(crate) fn discover_config(verbose: bool) -> Result<String, String> {
             }
         }
     }
-    let config_dir = env_flag(&["xray.location.config", "XRAY_LOCATION_CONFIG"])
-        .unwrap_or_else(exe_dir);
+    let config_dir =
+        env_flag(&["xray.location.config", "XRAY_LOCATION_CONFIG"]).unwrap_or_else(exe_dir);
     let p = std::path::Path::new(&config_dir).join("config.json");
     if p.is_file() {
         let shown = p.display().to_string();
@@ -276,7 +289,11 @@ pub(crate) fn tun_device_probe() -> Result<(), String> {
     if !path.exists() {
         return Err("/dev/net/tun not present".to_string());
     }
-    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("/dev/net/tun: {e}")),
     }

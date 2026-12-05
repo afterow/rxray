@@ -84,5 +84,3 @@ impl From<coding::UnexpectedEnd> for Error {
         Error::UnexpectedEnd
     }
 }
-
-

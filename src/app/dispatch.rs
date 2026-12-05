@@ -9,7 +9,6 @@ pub(crate) enum SocketOrTls {
     Tls(Box<tls13::Tls13Stream>),
 }
 
-
 /// 入站自己产生的 access 消息（官方 `log.ContextWithAccessMessage`）。
 /// `from`/`to` 已经是 `AccessMessage.String()` 里的形态（`from` 裸 `ip:port` 或 `tcp:ip:port`）。
 pub(crate) struct AccessCtx {
@@ -94,7 +93,8 @@ pub(crate) async fn dispatch_stream<C>(
     // `sniff::Prefixed` 补回去，后续读写与原连接等价。
     if req.cmd == 1 {
         if let Some(sn) = ctx.sniffing_for(&inbound_tag).cloned() {
-            let peeked = sniff::peek(&mut client, 4096, std::time::Duration::from_millis(300)).await;
+            let peeked =
+                sniff::peek(&mut client, 4096, std::time::Duration::from_millis(300)).await;
             if meta.attrs.is_none() && sn.sniffs_http() {
                 if let Some(a) = sniff::http_attrs(&peeked) {
                     if !a.is_empty() {
@@ -102,8 +102,7 @@ pub(crate) async fn dispatch_stream<C>(
                     }
                 }
             }
-            let hit = sniff::detect(&peeked, &sn)
-                .filter(|d| !sniff::excluded(d, &req.host, &sn));
+            let hit = sniff::detect(&peeked, &sn).filter(|d| !sniff::excluded(d, &req.host, &sn));
             meta.protocol = hit.as_ref().map(|d| d.protocol.as_str().to_string());
             let original = req.host.clone();
             match hit {
@@ -116,8 +115,17 @@ pub(crate) async fn dispatch_stream<C>(
                         .await;
                     let client = sniff::Prefixed::new(client, peeked);
                     return dispatch_stream_resolved(
-                        ctx, client, req, target, summary, inbound_tag, conn_ips, access,
-                        &[], false, client_addrs,
+                        ctx,
+                        client,
+                        req,
+                        target,
+                        summary,
+                        inbound_tag,
+                        conn_ips,
+                        access,
+                        &[],
+                        false,
+                        client_addrs,
                     )
                     .await;
                 }
@@ -133,14 +141,38 @@ pub(crate) async fn dispatch_stream<C>(
                 .await;
             let client = sniff::Prefixed::new(client, peeked);
             return dispatch_stream_resolved(
-                ctx, client, req, target, summary, inbound_tag, conn_ips, access,
-                &[], false, client_addrs,
+                ctx,
+                client,
+                req,
+                target,
+                summary,
+                inbound_tag,
+                conn_ips,
+                access,
+                &[],
+                false,
+                client_addrs,
             )
             .await;
         }
     }
-    let (target, summary) = ctx.resolve_meta_summary(&mut req, &inbound_tag, "tcp", &meta).await;
-    dispatch_stream_resolved(ctx, client, req, target, summary, inbound_tag, conn_ips, access, &[], false, client_addrs).await
+    let (target, summary) = ctx
+        .resolve_meta_summary(&mut req, &inbound_tag, "tcp", &meta)
+        .await;
+    dispatch_stream_resolved(
+        ctx,
+        client,
+        req,
+        target,
+        summary,
+        inbound_tag,
+        conn_ips,
+        access,
+        &[],
+        false,
+        client_addrs,
+    )
+    .await
 }
 
 /// 路由结果对应的出站 tag（官方 `dispatcher` 里 `handler.Tag()`；被拦截时没有 handler）。
@@ -198,7 +230,8 @@ pub(crate) fn outbound_failure_line(pkg: &str, e: &std::io::Error) -> String {
 
 /// 出站失败计数：shadowsocks 收尾要按「本连接有没有出站失败」选官方两套文本
 /// （失败 → `connection ends > io: read/write on closed pipe`，正常 → `> context canceled`）。
-pub(crate) static OUTBOUND_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static OUTBOUND_FAILURES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn outbound_failure_count() -> u64 {
     OUTBOUND_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
@@ -211,7 +244,11 @@ pub(crate) fn log_outbound_failure(pkg: Option<&'static str>, e: &std::io::Error
 }
 
 /// 与同连接入站行共用 id（官方一个 ctx 一个 id：`tunnelling request` / 出站失败 / `connection ends` 全相同）。
-pub(crate) fn log_outbound_failure_with_sid(sid: Option<u32>, pkg: Option<&'static str>, e: &std::io::Error) {
+pub(crate) fn log_outbound_failure_with_sid(
+    sid: Option<u32>,
+    pkg: Option<&'static str>,
+    e: &std::io::Error,
+) {
     use std::io::ErrorKind as K;
     OUTBOUND_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // splithttp/xhttp 出站失败官方不落任何行（批次 401 实测 404/半关/拒绝三例均静默）。
@@ -356,7 +393,8 @@ pub(crate) fn proxy_serve_error_line(
             if msg == "proxy/vmess/encoding: failed to read request header > EOF" {
                 // 官方 vmess 对「连 auth 都没读到」只包 encoding 段，没有 inbound 段（26.11.9 实测）。
                 Some((None, msg.to_string()))
-            } else if msg.starts_with("proxy/vmess/encoding: ") || msg.starts_with("common/drain: ") {
+            } else if msg.starts_with("proxy/vmess/encoding: ") || msg.starts_with("common/drain: ")
+            {
                 match peer {
                     Some(p) => Some((Some(pkg), format!("invalid request from {p} > {msg}"))),
                     None => Some((None, msg.to_string())),
@@ -368,7 +406,11 @@ pub(crate) fn proxy_serve_error_line(
     }
 }
 
-pub(crate) fn log_proxy_serve_error(kind: ProxyKind, peer: Option<std::net::SocketAddr>, e: &std::io::Error) {
+pub(crate) fn log_proxy_serve_error(
+    kind: ProxyKind,
+    peer: Option<std::net::SocketAddr>,
+    e: &std::io::Error,
+) {
     if let Some((pkg, line)) = proxy_serve_error_line(kind, peer, &e.to_string()) {
         log_inbound_connection_end(pkg, &line);
     }
@@ -410,10 +452,9 @@ pub(crate) async fn dispatch_stream_resolved<C>(
         // 批次 465：摘要由调用方在同一次路由判定里一并给出，这里不再二次选择 balancer。
         let (_, rule_tag, rule_out) = summary;
         match (rule_tag.as_deref(), rule_out.as_deref()) {
-            (None, _) => crate::session::log_info(
-                sid,
-                &format!("app/dispatcher: default route for {dest}"),
-            ),
+            (None, _) => {
+                crate::session::log_info(sid, &format!("app/dispatcher: default route for {dest}"))
+            }
             (Some(""), Some(out_tag)) => {
                 dispatcher_out = Some(out_tag.to_string());
                 crate::session::log_info(
@@ -484,21 +525,67 @@ pub(crate) async fn dispatch_stream_resolved<C>(
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, "direct", Reply::Silent, prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", conn_ips.0, conn_ips.1), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), rewrite_http_resp, access_sid, Some(&ctx.resolver)).await
+            handle_direct(
+                &mut client,
+                &req,
+                &inbound_tag,
+                "direct",
+                Reply::Silent,
+                prelude,
+                ctx.fragment_for("direct"),
+                ctx.via_for_conn("direct", conn_ips.0, conn_ips.1),
+                ctx.freedom_sockopt("direct"),
+                ctx.freedom_hop("direct"),
+                ctx.freedom_dialer_tag("direct"),
+                ctx.freedom_obfs("direct"),
+                rewrite_http_resp,
+                access_sid,
+                Some(&ctx.resolver),
+            )
+            .await
         }
         Target::DirectTag(tag) => {
             if let Some((host, port)) = ctx.redirect.clone() {
                 req.host = host;
                 req.port = port;
             }
-            handle_direct(&mut client, &req, &inbound_tag, &tag, Reply::Silent, prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), rewrite_http_resp, access_sid, Some(&ctx.resolver)).await
+            handle_direct(
+                &mut client,
+                &req,
+                &inbound_tag,
+                &tag,
+                Reply::Silent,
+                prelude,
+                ctx.fragment_for(&tag),
+                ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1),
+                ctx.freedom_sockopt(&tag),
+                ctx.freedom_hop(&tag),
+                ctx.freedom_dialer_tag(&tag),
+                ctx.freedom_obfs(&tag),
+                rewrite_http_resp,
+                access_sid,
+                Some(&ctx.resolver),
+            )
+            .await
         }
         Target::Misc(m, tag) => {
             let via = ctx.via_for_conn(&tag, conn_ips.0, conn_ips.1);
-            handle_misc(&mut client, m, req, Reply::Silent, &[], &ctx.resolver, via, &inbound_tag, access_sid).await
+            handle_misc(
+                &mut client,
+                m,
+                req,
+                Reply::Silent,
+                &[],
+                &ctx.resolver,
+                via,
+                &inbound_tag,
+                access_sid,
+            )
+            .await
         }
         Target::Proxy(p) => {
-            p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            p.inflight
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let _guard = InflightGuard(p.clone());
             let chosen = p.pick();
             handle(
@@ -544,7 +631,10 @@ pub(crate) fn net_is(ss: &StreamSettings, name: &str) -> bool {
 /// `tcp` / `raw`（或未填）时才生效；`ws` / `httpupgrade` / `grpc` / `xhttp` /
 /// `splithttp` 等走各自的 HTTP 传输层，**不会**再叠一层伪装头（批次 265 实测）。
 pub(crate) fn http_obfs_enabled(ss: &StreamSettings) -> bool {
-    let raw = matches!(ss.network.as_deref(), None | Some("") | Some("tcp") | Some("raw"));
+    let raw = matches!(
+        ss.network.as_deref(),
+        None | Some("") | Some("tcp") | Some("raw")
+    );
     if !raw {
         return false;
     }
@@ -566,17 +656,22 @@ pub(crate) enum ProxyKind {
 /// VLESS Encryption 服务端实例：按 inbound tag 共享 `sessions`（0-RTT 票据）。
 pub(crate) static VLESS_ENC_SERVERS: std::sync::OnceLock<
     std::sync::Mutex<
-        std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<vless_enc::ServerInstance>>>,
+        std::collections::HashMap<
+            String,
+            std::sync::Arc<tokio::sync::Mutex<vless_enc::ServerInstance>>,
+        >,
     >,
 > = std::sync::OnceLock::new();
 
-pub(crate) fn enc_server_for(tag: &str) -> Option<std::sync::Arc<tokio::sync::Mutex<vless_enc::ServerInstance>>> {
+pub(crate) fn enc_server_for(
+    tag: &str,
+) -> Option<std::sync::Arc<tokio::sync::Mutex<vless_enc::ServerInstance>>> {
     VLESS_ENC_SERVERS.get()?.lock().ok()?.get(tag).cloned()
 }
 
 pub(crate) fn enc_server_install(tag: &str, inst: vless_enc::ServerInstance) {
-    let m = VLESS_ENC_SERVERS
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let m =
+        VLESS_ENC_SERVERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     if let Ok(mut g) = m.lock() {
         g.insert(
             tag.to_string(),
@@ -637,7 +732,8 @@ where
                 Some(0) => {}
                 Some(b) => {
                     let _ = b;
-                    ob.write_bytes(&raw_http_obfs::bad_request_response()).await?;
+                    ob.write_bytes(&raw_http_obfs::bad_request_response())
+                        .await?;
                     return Ok(());
                 }
                 None => return Ok(()),
@@ -649,7 +745,9 @@ where
                 let s = wrap_vless_enc(ob, tag).await?;
                 vless_server::serve_with_peer(s, users, peer, local, udp_ctx, tcp_ctx.clone()).await
             }
-            ProxyKind::Vmess => vmess_server::serve(ob, users, peer, local, udp_ctx, tcp_ctx.clone()).await,
+            ProxyKind::Vmess => {
+                vmess_server::serve(ob, users, peer, local, udp_ctx, tcp_ctx.clone()).await
+            }
         };
     }
     let tag = tcp_ctx.as_ref().map(|(_, t)| t.as_str()).unwrap_or("");
@@ -658,6 +756,8 @@ where
             let s = wrap_vless_enc(stream, tag).await?;
             vless_server::serve_with_peer(s, users, peer, local, udp_ctx, tcp_ctx.clone()).await
         }
-        ProxyKind::Vmess => vmess_server::serve(stream, users, peer, local, udp_ctx, tcp_ctx.clone()).await,
+        ProxyKind::Vmess => {
+            vmess_server::serve(stream, users, peer, local, udp_ctx, tcp_ctx.clone()).await
+        }
     }
 }

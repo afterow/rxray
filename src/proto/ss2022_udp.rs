@@ -63,20 +63,28 @@ fn subkey_of(psk: &[u8], session_id: &[u8], method: Method) -> LessSafeKey {
 fn aes_block_encrypt(psk: &[u8], block: &mut [u8; 16]) {
     if psk.len() == 16 {
         let c = Aes128::new_from_slice(psk).expect("aes128 key");
-        c.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(block));
+        c.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+            block,
+        ));
     } else {
         let c = Aes256::new_from_slice(psk).expect("aes256 key");
-        c.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(block));
+        c.encrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+            block,
+        ));
     }
 }
 
 fn aes_block_decrypt(psk: &[u8], block: &mut [u8; 16]) {
     if psk.len() == 16 {
         let c = Aes128::new_from_slice(psk).expect("aes128 key");
-        c.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(block));
+        c.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+            block,
+        ));
     } else {
         let c = Aes256::new_from_slice(psk).expect("aes256 key");
-        c.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(block));
+        c.decrypt_block(aes::cipher::generic_array::GenericArray::from_mut_slice(
+            block,
+        ));
     }
 }
 
@@ -117,11 +125,15 @@ pub fn seal_packet(
             aes_block_encrypt(psk, &mut enc);
             let key = subkey_of(psk, &session_id, method);
             let mut buf = body.to_vec();
-            key.seal_in_place_append_tag(Nonce::assume_unique_for_key({
-                let mut n = [0u8; 12];
-                n.copy_from_slice(&plain_header[4..16]);
-                n
-            }), Aad::empty(), &mut buf)
+            key.seal_in_place_append_tag(
+                Nonce::assume_unique_for_key({
+                    let mut n = [0u8; 12];
+                    n.copy_from_slice(&plain_header[4..16]);
+                    n
+                }),
+                Aad::empty(),
+                &mut buf,
+            )
             .expect("aead seal");
             let mut out = Vec::with_capacity(16 + buf.len());
             out.extend_from_slice(&enc);
@@ -140,13 +152,19 @@ pub fn open_packet(
     match method {
         Method::ChaCha20Poly1305 => {
             if packet.len() < 24 + 16 + 16 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short packet"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ss2022 udp: short packet",
+                ));
             }
             let plain = xchacha(psk)
                 .decrypt(XNonce::from_slice(&packet[..24]), &packet[24..])
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: bad tag"))?;
             if plain.len() < 16 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short body"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ss2022 udp: short body",
+                ));
             }
             let mut sid = [0u8; 8];
             sid.copy_from_slice(&plain[..8]);
@@ -155,7 +173,10 @@ pub fn open_packet(
         }
         _ => {
             if packet.len() < 16 + 16 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short packet"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ss2022 udp: short packet",
+                ));
             }
             let mut header = [0u8; 16];
             header.copy_from_slice(&packet[..16]);
@@ -219,11 +240,7 @@ fn read_addr(buf: &[u8]) -> Option<(String, u16, usize)> {
                 return None;
             }
             let host = String::from_utf8(buf[2..2 + l].to_vec()).ok()?;
-            Some((
-                host,
-                u16::from_be_bytes([buf[2 + l], buf[3 + l]]),
-                4 + l,
-            ))
+            Some((host, u16::from_be_bytes([buf[2 + l], buf[3 + l]]), 4 + l))
         }
         _ => None,
     }
@@ -254,14 +271,23 @@ fn server_body(client_sid: [u8; 8], host: &str, port: u16, payload: &[u8]) -> Ve
 
 fn parse_client_body(body: &[u8]) -> io::Result<(String, u16, Vec<u8>)> {
     if body.len() < 11 + 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short body"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ss2022 udp: short body",
+        ));
     }
     if body[0] != TYPE_CLIENT {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: not client packet"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ss2022 udp: not client packet",
+        ));
     }
     let ts = u64::from_be_bytes(body[1..9].try_into().unwrap());
     if (ts as i64 - now_secs() as i64).abs() > 30 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: replay"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ss2022 udp: replay",
+        ));
     }
     let pad = u16::from_be_bytes([body[9], body[10]]) as usize;
     let (host, port, off) = read_addr(&body[11 + pad..])
@@ -271,14 +297,23 @@ fn parse_client_body(body: &[u8]) -> io::Result<(String, u16, Vec<u8>)> {
 
 fn parse_server_body(body: &[u8]) -> io::Result<([u8; 8], String, u16, Vec<u8>)> {
     if body.len() < 19 + 2 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short body"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ss2022 udp: short body",
+        ));
     }
     if body[0] != TYPE_SERVER {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: not server packet"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ss2022 udp: not server packet",
+        ));
     }
     let ts = u64::from_be_bytes(body[1..9].try_into().unwrap());
     if (ts as i64 - now_secs() as i64).abs() > 30 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: replay"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ss2022 udp: replay",
+        ));
     }
     let mut sid = [0u8; 8];
     sid.copy_from_slice(&body[9..17]);
@@ -343,7 +378,10 @@ pub struct MultiKeys {
 /// 只解 16 字节加密头（AES 方法），返回 `(session_id, packet_id, raw_header)`。
 fn peek_aes_header(key: &[u8], packet: &[u8]) -> io::Result<([u8; 8], u64, [u8; 16])> {
     if packet.len() < 32 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short packet"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ss2022 udp: short packet",
+        ));
     }
     let mut raw = [0u8; 16];
     raw.copy_from_slice(&packet[..16]);
@@ -370,7 +408,10 @@ pub fn open_packet_multi(
     }
     let (sid, pid, raw) = peek_aes_header(&keys.master, packet)?;
     if packet.len() < 32 + 16 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022 udp: short packet"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ss2022 udp: short packet",
+        ));
     }
     let uid = match known_user {
         Some(i) if i < keys.users.len() => i,
@@ -385,7 +426,10 @@ pub fn open_packet_multi(
                 .iter()
                 .position(|(u, _)| crate::ss2022::psk_hash(u) == h)
                 .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::PermissionDenied, "ss2022 udp: unknown EIH identity")
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "ss2022 udp: unknown EIH identity",
+                    )
                 })?
         }
     };
@@ -434,7 +478,10 @@ pub fn serve_multi(
         listen,
         method,
         master_psk,
-        Some(MultiKeys { master: psk_of(master)?, users }),
+        Some(MultiKeys {
+            master: psk_of(master)?,
+            users,
+        }),
         udp,
     )
 }
@@ -541,7 +588,8 @@ fn serve_inner(
                                 from.port(),
                                 &rbuf[..n],
                             );
-                            let pkt = seal_packet(method, psk.as_slice(), server_sid, counter, &body);
+                            let pkt =
+                                seal_packet(method, psk.as_slice(), server_sid, counter, &body);
                             let dest = *client_addr2.lock().unwrap();
                             let _ = reply_sock.send_to(&pkt, dest).await;
                         }
@@ -614,8 +662,7 @@ fn serve_inner(
                                 let mut counter = 0u64;
                                 while let Some(data) = conn.recv().await {
                                     counter += 1;
-                                    let body =
-                                        server_body(client_sid, &host2, port, &data);
+                                    let body = server_body(client_sid, &host2, port, &data);
                                     let pkt = seal_packet(
                                         method,
                                         psk.as_slice(),
@@ -658,7 +705,10 @@ async fn resolve_target(host: &str, port: u16) -> Option<(std::net::IpAddr, u16)
         return Some((ip, port));
     }
     let addrs = tokio::net::lookup_host((host, port)).await.ok()?;
-    addrs.into_iter().next().map(|a: SocketAddr| (a.ip(), a.port()))
+    addrs
+        .into_iter()
+        .next()
+        .map(|a: SocketAddr| (a.ip(), a.port()))
 }
 
 /// Client side: send one datagram, replies arrive through the channel sink
@@ -766,7 +816,10 @@ mod tests {
         assert_eq!(sid, [9u8; 8]);
         assert_eq!(pid, 7);
         let (h, p, payload) = parse_client_body(&plain).unwrap();
-        assert_eq!((h.as_str(), p, payload.as_slice()), ("1.2.3.4", 80, &b"hello"[..]));
+        assert_eq!(
+            (h.as_str(), p, payload.as_slice()),
+            ("1.2.3.4", 80, &b"hello"[..])
+        );
     }
 
     #[test]
@@ -809,8 +862,12 @@ mod tests {
         let key = subkey_of(user, &sid, method);
         let mut nonce = [0u8; 12];
         nonce.copy_from_slice(&raw[4..16]);
-        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut plain)
-            .unwrap();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::empty(),
+            &mut plain,
+        )
+        .unwrap();
         out.extend_from_slice(&plain);
         out
     }
@@ -824,11 +881,23 @@ mod tests {
             master: master.clone(),
             users: vec![(u1, "u1".to_string()), (u2.clone(), "u2".to_string())],
         };
-        let pkt = encode_multi(&master, &u2, [3u8; 8], 11, "10.0.0.9", 5353, b"ping", Method::Aes128Gcm);
+        let pkt = encode_multi(
+            &master,
+            &u2,
+            [3u8; 8],
+            11,
+            "10.0.0.9",
+            5353,
+            b"ping",
+            Method::Aes128Gcm,
+        );
         let (sid, pid, plain, uid) = open_packet_multi(Method::Aes128Gcm, &mk, None, &pkt).unwrap();
         assert_eq!((sid, pid, uid), ([3u8; 8], 11, 1));
         let (h, p, body) = parse_client_body(&plain).unwrap();
-        assert_eq!((h.as_str(), p, body.as_slice()), ("10.0.0.9", 5353, &b"ping"[..]));
+        assert_eq!(
+            (h.as_str(), p, body.as_slice()),
+            ("10.0.0.9", 5353, &b"ping"[..])
+        );
         // 会话定身份后只解一层（不解 EIH），结果一致。
         let (_, _, _, uid2) = open_packet_multi(Method::Aes128Gcm, &mk, Some(1), &pkt).unwrap();
         assert_eq!(uid2, 1);
@@ -839,8 +908,20 @@ mod tests {
         let master = vec![7u8; 16];
         let u1 = vec![0xA1u8; 16];
         let stranger = vec![0xEEu8; 16];
-        let mk = MultiKeys { master: master.clone(), users: vec![(u1, "u1".to_string())] };
-        let pkt = encode_multi(&master, &stranger, [4u8; 8], 1, "1.1.1.1", 53, b"x", Method::Aes128Gcm);
+        let mk = MultiKeys {
+            master: master.clone(),
+            users: vec![(u1, "u1".to_string())],
+        };
+        let pkt = encode_multi(
+            &master,
+            &stranger,
+            [4u8; 8],
+            1,
+            "1.1.1.1",
+            53,
+            b"x",
+            Method::Aes128Gcm,
+        );
         let err = open_packet_multi(Method::Aes128Gcm, &mk, None, &pkt).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         // 官方在配置期就拒绝 chacha 方法的多用户 UDP。
@@ -848,5 +929,3 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }
-
-

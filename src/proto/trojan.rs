@@ -55,7 +55,10 @@ pub async fn write_packet<W: AsyncWrite + Unpin>(
     payload: &[u8],
 ) -> io::Result<()> {
     if payload.len() > MAX_PACKET {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "trojan: oversize payload"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "trojan: oversize payload",
+        ));
     }
     let mut buf = Vec::with_capacity(payload.len() + 32);
     push_addr(&mut buf, host, port);
@@ -88,7 +91,12 @@ pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(String,
             r.read_exact(&mut d).await?;
             String::from_utf8_lossy(&d).to_string()
         }
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: bad atyp")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trojan: bad atyp",
+            ))
+        }
     };
     let mut port = [0u8; 2];
     r.read_exact(&mut port).await?;
@@ -96,12 +104,18 @@ pub async fn read_packet<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(String,
     r.read_exact(&mut len).await?;
     let n = u16::from_be_bytes(len) as usize;
     if n > MAX_PACKET {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: oversize payload"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trojan: oversize payload",
+        ));
     }
     let mut crlf = [0u8; 2];
     r.read_exact(&mut crlf).await?;
     if &crlf != b"\r\n" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: missing CRLF before payload"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trojan: missing CRLF before payload",
+        ));
     }
     let mut payload = vec![0u8; n];
     r.read_exact(&mut payload).await?;
@@ -155,7 +169,9 @@ mod tests {
         const N: usize = 56 + 2 + 1 + 1 + 1 + DOMAIN.len() + 2 + 2;
         let (mut w, mut r) = tokio::io::duplex(256);
         let h = tokio::spawn(async move {
-            write_request_udp(&mut w, "password", DOMAIN, 53).await.unwrap();
+            write_request_udp(&mut w, "password", DOMAIN, 53)
+                .await
+                .unwrap();
         });
         let mut got = vec![0u8; N];
         r.read_exact(&mut got).await.unwrap();

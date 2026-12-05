@@ -19,7 +19,9 @@ pub struct Activity {
 
 impl Activity {
     pub fn new() -> Self {
-        Self { last: Mutex::new(std::time::Instant::now()) }
+        Self {
+            last: Mutex::new(std::time::Instant::now()),
+        }
     }
 
     fn touch(&self) {
@@ -108,8 +110,8 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::masque::{
-    build_ipv4_udp, build_ipv6_udp, fmt_ip6, ipv4_hdr_checksum, parse_ipv4_udp, parse_ipv6_udp,
-    self, AssignedAddress, IpPrefix, IpRoute, MasqueServerAddress, MasqueServerSettings,
+    self, build_ipv4_udp, build_ipv6_udp, fmt_ip6, ipv4_hdr_checksum, parse_ipv4_udp,
+    parse_ipv6_udp, AssignedAddress, IpPrefix, IpRoute, MasqueServerAddress, MasqueServerSettings,
     MasqueServerUser,
 };
 
@@ -266,8 +268,7 @@ pub async fn serve(
     settings: Arc<MasqueServerSettings>,
     pool: Arc<MasquePool>,
     peer: std::net::SocketAddr,
-) -> io::Result<()>
-{
+) -> io::Result<()> {
     // RFC 8441：协商扩展 CONNECT 必须在 SETTINGS 里声明 ENABLE_CONNECT_PROTOCOL，
     // 否则客户端带 `:protocol` 的 HEADERS 会被 h2 层直接判为协议错误。
     // 官方自研 h2 栈的参数：SETTINGS 里 initial window 6 MiB、连接窗口 15 MiB、
@@ -339,7 +340,7 @@ pub async fn serve(
             if std::env::var_os("RXRAY_DBG_MASQUE").is_some() {
                 eprintln!("MDBG accept returned None");
             }
-            break
+            break;
         };
         let (req, respond) = match accepted {
             Ok(v) => v,
@@ -378,7 +379,10 @@ fn request_reject_status(req: &http::Request<h2::RecvStream>) -> Option<u16> {
     if protocol != "connect-ip" {
         return Some(501);
     }
-    let capsule = req.headers().get("capsule-protocol").and_then(|v| v.to_str().ok());
+    let capsule = req
+        .headers()
+        .get("capsule-protocol")
+        .and_then(|v| v.to_str().ok());
     match capsule {
         // 官方 `isCapsuleProtocolEnabled`：`strings.Trim(join(values, ","), " ")`
         // 等于 `?1` 或以 `?1;` 开头。
@@ -408,7 +412,10 @@ async fn handle_stream(
     // 早于 `connectip.ParseProxyRequest` 的 400。
     if !settings.path_matches(req.uri().path(), req.uri().query()) {
         let _ = respond.send_response(
-            http::Response::builder().status(404).body(()).unwrap_or_else(|_| http::Response::new(())),
+            http::Response::builder()
+                .status(404)
+                .body(())
+                .unwrap_or_else(|_| http::Response::new(())),
             true,
         );
         return Ok(());
@@ -419,7 +426,10 @@ async fn handle_stream(
     //   缺 `Capsule-Protocol` → 400；值不合法 → 400。
     if let Some(status) = request_reject_status(&req) {
         let _ = respond.send_response(
-            http::Response::builder().status(status).body(()).unwrap_or_else(|_| http::Response::new(())),
+            http::Response::builder()
+                .status(status)
+                .body(())
+                .unwrap_or_else(|_| http::Response::new(())),
             true,
         );
         return Ok(());
@@ -435,7 +445,10 @@ async fn handle_stream(
         let _ = respond.send_response(
             http::Response::builder()
                 .status(401)
-                .header("www-authenticate", "Basic realm=\"masque\", charset=\"UTF-8\"")
+                .header(
+                    "www-authenticate",
+                    "Basic realm=\"masque\", charset=\"UTF-8\"",
+                )
                 .body(())
                 .unwrap_or_else(|_| http::Response::new(())),
             true,
@@ -459,7 +472,10 @@ async fn handle_stream(
 
     // 官方 `server.go:297-302`：地址池分配不出任何地址时回 **503 ServiceUnavailable**
     // （"MASQUE: no address left to assign"），这种情况在认证之后、200 之前判断。
-    let tunnel_addrs = TunnelAddrs { pool: pool.clone(), addrs: pool.tunnel_addrs() };
+    let tunnel_addrs = TunnelAddrs {
+        pool: pool.clone(),
+        addrs: pool.tunnel_addrs(),
+    };
     if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
         eprintln!("rxray: masque tunnel addrs {:?}", tunnel_addrs.as_slice());
     }
@@ -468,7 +484,10 @@ async fn handle_stream(
         // 地址池耗尽回 503，**不写 access rejected**（源码无 `log.Record`），仅由 inbound
         // 收尾打 `[<sid>] app/proxyman/inbound: connection ends > proxy/masque: MASQUE: no address left to assign`。
         let _ = respond.send_response(
-            http::Response::builder().status(503).body(()).unwrap_or_else(|_| http::Response::new(())),
+            http::Response::builder()
+                .status(503)
+                .body(())
+                .unwrap_or_else(|_| http::Response::new(())),
             true,
         );
         crate::log_inbound_connection_end_with_id(
@@ -480,7 +499,10 @@ async fn handle_stream(
     }
 
     let send = match respond.send_response(
-        http::Response::builder().status(200).body(()).unwrap_or_else(|_| http::Response::new(())),
+        http::Response::builder()
+            .status(200)
+            .body(())
+            .unwrap_or_else(|_| http::Response::new(())),
         false,
     ) {
         Ok(s) => s,
@@ -544,7 +566,8 @@ async fn handle_stream(
                 buf.drain(..used);
                 if type_id == masque::CAPSULE_DATAGRAM {
                     // DATAGRAM 载荷 = contextID(varint，通常 1 字节 0x00) + IP 包。
-                    let pkt = if payload.len() > 1 && (payload[1] >> 4 == 4 || payload[1] >> 4 == 6) {
+                    let pkt = if payload.len() > 1 && (payload[1] >> 4 == 4 || payload[1] >> 4 == 6)
+                    {
                         payload[1..].to_vec()
                     } else {
                         payload
@@ -564,7 +587,12 @@ async fn handle_stream(
         Arc::clone(&settings),
         Arc::clone(&pool),
         tunnel_addrs,
-        TunnelChannels { caps_out: caps_out_tx, caps_in: caps_in_rx, ips_out: ips_out_tx, ips_in: ips_in_rx },
+        TunnelChannels {
+            caps_out: caps_out_tx,
+            caps_in: caps_in_rx,
+            ips_out: ips_out_tx,
+            ips_in: ips_in_rx,
+        },
     )
     .await;
     Ok(())
@@ -599,13 +627,26 @@ pub async fn run_tunnel(
             .iter()
             .filter_map(|ip| {
                 let bits = if ip.len() == 4 { 32 } else { 128 };
-                IpPrefix::new(ip.clone(), bits).ok().map(|prefix| AssignedAddress { request_id: 0, prefix })
+                IpPrefix::new(ip.clone(), bits)
+                    .ok()
+                    .map(|prefix| AssignedAddress {
+                        request_id: 0,
+                        prefix,
+                    })
             })
             .collect();
-        if ch.caps_out.send(masque::encode_address_assign(&assigned)).is_err() {
+        if ch
+            .caps_out
+            .send(masque::encode_address_assign(&assigned))
+            .is_err()
+        {
             return;
         }
-        if ch.caps_out.send(masque::encode_route_advertisement(&full_routes(addrs))).is_err() {
+        if ch
+            .caps_out
+            .send(masque::encode_route_advertisement(&full_routes(addrs)))
+            .is_err()
+        {
             return;
         }
     }
@@ -615,7 +656,9 @@ pub async fn run_tunnel(
     // 双栈：v4 / v6 任一侧有地址就能起栈（官方 gVisor 也允许只配 `fd00::1/64` 这种 v6-only 池）。
     let stack = {
         let v4 = pool.server_ipv4();
-        let ip6 = pool.server_ipv6().map(|v| smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v)));
+        let ip6 = pool
+            .server_ipv6()
+            .map(|v| smoltcp::wire::Ipv6Address::from(std::net::Ipv6Addr::from(v)));
         if v4.is_none() && ip6.is_none() {
             None
         } else {
@@ -688,7 +731,11 @@ pub async fn run_tunnel(
 /// 下行包先过隧道 MTU；过大时按官方 connect-ip 的格式回 PTB（返回的仍是 IP 包）。
 /// 与传输无关：h2 再包一层 DATAGRAM capsule，h3 直接用 QUIC DATAGRAM。
 pub fn mtu_adjust(packet: &[u8], configured_mtu: u32) -> Result<Vec<u8>, String> {
-    let mtu = if configured_mtu == 0 { 1280 } else { configured_mtu as usize };
+    let mtu = if configured_mtu == 0 {
+        1280
+    } else {
+        configured_mtu as usize
+    };
     if packet.len() > mtu {
         if let Some(ptb) = crate::masque_fragment::packet_too_big(packet, mtu) {
             return Ok(ptb);
@@ -740,7 +787,11 @@ async fn forward_ip_packet(
             return;
         }
         let head = &packet[..packet.len().min(12)];
-        eprintln!("rxray: masque datagram: 暂只支持 IPv4/IPv6 UDP/TCP（{}B, head={:02x?}）", packet.len(), head);
+        eprintln!(
+            "rxray: masque datagram: 暂只支持 IPv4/IPv6 UDP/TCP（{}B, head={:02x?}）",
+            packet.len(),
+            head
+        );
         return;
     };
     let key: UdpKey = (4, pkt.src.clone(), pkt.dst.clone(), pkt.sport, pkt.dport);
@@ -863,9 +914,11 @@ async fn udp_session_send(
 }
 
 fn fmt_ip(ip: &[u8]) -> String {
-    ip.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(".")
+    ip.iter()
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join(".")
 }
-
 
 async fn forward_ipv6_udp(
     packet: &[u8],
@@ -874,7 +927,10 @@ async fn forward_ipv6_udp(
     sessions: UdpSessions,
 ) {
     let Some(pkt) = parse_ipv6_udp(packet) else {
-        eprintln!("rxray: masque datagram: 暂只支持 IPv4/IPv6 UDP（v6 {}B）", packet.len());
+        eprintln!(
+            "rxray: masque datagram: 暂只支持 IPv4/IPv6 UDP（v6 {}B）",
+            packet.len()
+        );
         return;
     };
     let key: UdpKey = (6, pkt.src.clone(), pkt.dst.clone(), pkt.sport, pkt.dport);
@@ -917,7 +973,10 @@ fn assign_addresses(payload: &[u8], tunnel_addrs: &[Vec<u8>]) -> Vec<AssignedAdd
         }
         let bits = if ip.len() == 4 { 32 } else { 128 };
         if let Ok(prefix) = IpPrefix::new(ip.clone(), bits) {
-            out.push(AssignedAddress { request_id: 0, prefix });
+            out.push(AssignedAddress {
+                request_id: 0,
+                prefix,
+            });
         }
     }
     out
@@ -1005,7 +1064,9 @@ pub(crate) fn parse_basic_auth_user(headers: &http::HeaderMap) -> Option<String>
     if bytes.len() < 6 || !value[..6].eq_ignore_ascii_case("Basic ") {
         return None;
     }
-    let raw = base64::engine::general_purpose::STANDARD.decode(&value[6..]).ok()?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(&value[6..])
+        .ok()?;
     let text = String::from_utf8(raw).ok()?;
     let (user, _pass) = text.split_once(':')?;
     Some(user.to_string())
@@ -1042,17 +1103,32 @@ mod tests {
     /// 已经给过同类地址就返回已分配的，多余的地址作为 additional 一并下发。
     #[test]
     fn address_request_assigns_tunnel_addrs_and_returns_leftovers() {
-        let addrs = vec![vec![10, 0, 0, 2], { let mut v = vec![0u8; 16]; v[0] = 0xfd; v[15] = 2; v }];
-        let cap = masque::encode_address_request(&[
-            (7, IpPrefix::new(vec![0, 0, 0, 0], 0).unwrap()),
-        ]);
+        let addrs = vec![vec![10, 0, 0, 2], {
+            let mut v = vec![0u8; 16];
+            v[0] = 0xfd;
+            v[15] = 2;
+            v
+        }];
+        let cap =
+            masque::encode_address_request(&[(7, IpPrefix::new(vec![0, 0, 0, 0], 0).unwrap())]);
         // run_tunnel 拿到的是已剥掉 capsule 头部的 payload，这里同样先剥离。
         let parsed = masque::parse_capsules(&cap).unwrap();
         let out = assign_addresses(&parsed[0].payload, &addrs);
-        let asked = out.iter().find(|a| a.request_id == 7).expect("应当回 request_id=7 的地址");
-        assert_eq!(asked.prefix.ip, vec![10, 0, 0, 2], "v4 请求应拿到隧道的 v4 地址");
+        let asked = out
+            .iter()
+            .find(|a| a.request_id == 7)
+            .expect("应当回 request_id=7 的地址");
+        assert_eq!(
+            asked.prefix.ip,
+            vec![10, 0, 0, 2],
+            "v4 请求应拿到隧道的 v4 地址"
+        );
         assert_eq!(asked.prefix.bits, 32);
-        assert!(out.iter().any(|a| a.request_id == 0 && a.prefix.ip.len() == 16), "剩余的 v6 应作为 additional 下发");
+        assert!(
+            out.iter()
+                .any(|a| a.request_id == 0 && a.prefix.ip.len() == 16),
+            "剩余的 v6 应作为 additional 下发"
+        );
     }
 
     #[test]
@@ -1067,7 +1143,10 @@ mod tests {
         let a7 = out.iter().find(|a| a.request_id == 7).unwrap();
         let a8 = out.iter().find(|a| a.request_id == 8).unwrap();
         assert_eq!(a7.prefix.ip, vec![10, 0, 0, 2]);
-        assert!(masque::is_rejected(&a8.prefix), "地址池不够时第二条必须按 rejected 返回");
+        assert!(
+            masque::is_rejected(&a8.prefix),
+            "地址池不够时第二条必须按 rejected 返回"
+        );
         assert_eq!(out.len(), 2, "都被请求占满后不应再有 additional");
     }
 
@@ -1119,7 +1198,11 @@ mod tests {
     fn pool_skips_server_address_and_advances() {
         let p = pool_v4();
         let first = p.alloc(true).unwrap();
-        assert_eq!(first, vec![10, 0, 0, 2], "首个可分配地址应跳过 .1（服务端自身）");
+        assert_eq!(
+            first,
+            vec![10, 0, 0, 2],
+            "首个可分配地址应跳过 .1（服务端自身）"
+        );
         let second = p.alloc(true).unwrap();
         assert_eq!(second, vec![10, 0, 0, 3]);
     }
@@ -1131,7 +1214,10 @@ mod tests {
             server: vec![10, 0, 0, 1],
         }]);
         assert_eq!(p.alloc(true).unwrap(), vec![10, 0, 0, 2]);
-        assert!(p.alloc(true).is_none(), "/30 只剩 .2 一个主机地址（.3 是广播）");
+        assert!(
+            p.alloc(true).is_none(),
+            "/30 只剩 .2 一个主机地址（.3 是广播）"
+        );
     }
 
     fn request_payload(reqs: &[(u64, Vec<u8>, u8)]) -> Vec<u8> {
@@ -1205,7 +1291,11 @@ mod tests {
         assert_eq!(a, vec![10, 0, 0, 2]);
         assert!(pool.alloc(true).is_none(), "/30 只有一个主机地址");
         pool.release(&a);
-        assert_eq!(pool.alloc(true).expect("reuse"), a, "释放回来的地址应能复用");
+        assert_eq!(
+            pool.alloc(true).expect("reuse"),
+            a,
+            "释放回来的地址应能复用"
+        );
     }
 
     #[test]
@@ -1409,10 +1499,7 @@ async fn forward_icmp_echo_v4(
     if req.len() < 8 || req[0] != 8 || req[1] != 0 {
         return false;
     }
-    let dst = std::net::SocketAddr::from((
-        [packet[16], packet[17], packet[18], packet[19]],
-        0,
-    ));
+    let dst = std::net::SocketAddr::from(([packet[16], packet[17], packet[18], packet[19]], 0));
     let Ok(sock) = icmp_dgram_socket_v4() else {
         eprintln!("rxray: masque icmp4 socket 不可用");
         return false;
@@ -1547,12 +1634,16 @@ mod icmp_tests {
         orig[16..20].copy_from_slice(&[10, 0, 0, 99]);
         orig.extend_from_slice(&[8, 0, 0, 0, 0, 1, 0, 1]);
         let pkt = build_icmp_unreachable_v4(&orig).expect("build");
-        assert_eq!((pkt[12..16].to_vec(), pkt[16..20].to_vec()), (vec![10, 0, 0, 99], vec![10, 0, 0, 2]));
+        assert_eq!(
+            (pkt[12..16].to_vec(), pkt[16..20].to_vec()),
+            (vec![10, 0, 0, 99], vec![10, 0, 0, 2])
+        );
         assert_eq!((pkt[20], pkt[21]), (3, 3));
     }
 
     #[test]
-    fn v6_unreachable_mirrors_addresses() {        let mut orig = vec![0u8; 40];
+    fn v6_unreachable_mirrors_addresses() {
+        let mut orig = vec![0u8; 40];
         orig[0] = 0x60;
         orig[6] = 1;
         orig[8..24].copy_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
@@ -1589,11 +1680,17 @@ mod icmp_tests {
     #[test]
     fn v4_echo_reply_keeps_id_seq_payload() {
         let pkt = build_icmp_echo_reply_v4(&v4_echo_request()).expect("build");
-        assert_eq!((pkt[12..16].to_vec(), pkt[16..20].to_vec()), (vec![10, 0, 0, 1], vec![10, 0, 0, 2]));
+        assert_eq!(
+            (pkt[12..16].to_vec(), pkt[16..20].to_vec()),
+            (vec![10, 0, 0, 1], vec![10, 0, 0, 2])
+        );
         assert_eq!(pkt[9], 1);
         let icmp = &pkt[20..];
         assert_eq!((icmp[0], icmp[1]), (0, 0));
-        assert_eq!((icmp[4], icmp[5], icmp[6], icmp[7]), (0x12, 0x34, 0x00, 0x01));
+        assert_eq!(
+            (icmp[4], icmp[5], icmp[6], icmp[7]),
+            (0x12, 0x34, 0x00, 0x01)
+        );
         assert_eq!(&icmp[8..], b"abcdefgh");
         assert_eq!(ipv4_hdr_checksum(icmp), 0, "icmp checksum 应自校验通过");
         assert_eq!(ipv4_hdr_checksum(&pkt[..20]), 0, "ip 头校验和应自校验通过");
@@ -1602,12 +1699,21 @@ mod icmp_tests {
     #[test]
     fn v6_echo_reply_keeps_id_seq_payload() {
         let pkt = build_icmp_echo_reply_v6(&v6_echo_request()).expect("build");
-        assert_eq!(pkt[8..24], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        assert_eq!(pkt[24..40], [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        assert_eq!(
+            pkt[8..24],
+            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        );
+        assert_eq!(
+            pkt[24..40],
+            [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+        );
         assert_eq!(pkt[6], 58);
         let icmp = &pkt[40..];
         assert_eq!((icmp[0], icmp[1]), (129, 0));
-        assert_eq!((icmp[4], icmp[5], icmp[6], icmp[7]), (0x12, 0x34, 0x00, 0x01));
+        assert_eq!(
+            (icmp[4], icmp[5], icmp[6], icmp[7]),
+            (0x12, 0x34, 0x00, 0x01)
+        );
         assert_eq!(&icmp[8..], b"abcdefgh");
         let mut pseudo = Vec::new();
         pseudo.extend_from_slice(&pkt[8..24]);
@@ -1627,5 +1733,4 @@ mod icmp_tests {
         o6[40] = 1;
         assert!(build_icmp_echo_reply_v6(&o6).is_none());
     }
-
 }

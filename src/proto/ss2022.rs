@@ -11,7 +11,9 @@ use std::task::{Context, Poll};
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use base64::Engine as _;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305};
+use ring::aead::{
+    Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 /// 2022 edition Alice/Bob methods. Unlike the legacy AEAD methods the PSK is
@@ -87,7 +89,8 @@ fn ecb_block(method: Method, key: &[u8], block: &mut [u8; 16], encrypt: bool) ->
     let invalid = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_string());
     match method {
         Method::Aes128Gcm => {
-            let c = aes::Aes128::new_from_slice(key).map_err(|_| invalid("ss2022: bad identity key"))?;
+            let c = aes::Aes128::new_from_slice(key)
+                .map_err(|_| invalid("ss2022: bad identity key"))?;
             let b = aes::cipher::generic_array::GenericArray::from_mut_slice(block);
             if encrypt {
                 c.encrypt_block(b);
@@ -96,7 +99,8 @@ fn ecb_block(method: Method, key: &[u8], block: &mut [u8; 16], encrypt: bool) ->
             }
         }
         Method::Aes256Gcm => {
-            let c = aes::Aes256::new_from_slice(key).map_err(|_| invalid("ss2022: bad identity key"))?;
+            let c = aes::Aes256::new_from_slice(key)
+                .map_err(|_| invalid("ss2022: bad identity key"))?;
             let b = aes::cipher::generic_array::GenericArray::from_mut_slice(block);
             if encrypt {
                 c.encrypt_block(b);
@@ -105,7 +109,9 @@ fn ecb_block(method: Method, key: &[u8], block: &mut [u8; 16], encrypt: bool) ->
             }
         }
         Method::ChaCha20Poly1305 => {
-            return Err(invalid("shadowsocks-2022 multi-user: only blake3-aes-*-gcm is supported"))
+            return Err(invalid(
+                "shadowsocks-2022 multi-user: only blake3-aes-*-gcm is supported",
+            ))
         }
     }
     Ok(())
@@ -444,17 +450,27 @@ impl<S> Ss2022Io<S> {
         let mut salt = vec![0u8; klen];
         // 官方 `processTCP` 一次 `Read(headerLen)`，读不满统一报这句（SIP022 §3.1.4）。
         self.inner.read_exact(&mut salt).await.map_err(|_| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "failed to read complete handshake header")
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to read complete handshake header",
+            )
         })?;
         let session_psk = if let Some(master) = self.master.clone() {
             // One-hop EIH: 16-byte AES block keyed by identitySubKey(master, salt).
             let mut block = [0u8; 16];
             self.inner.read_exact(&mut block).await.map_err(|_| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "failed to read complete handshake header")
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "failed to read complete handshake header",
+                )
             })?;
             let key = identity_key(&master, &salt, self.method);
             ecb_block(self.method, &key, &mut block, false)?;
-            let hit = self.users.iter().enumerate().find(|(_, u)| psk_hash(u) == block);
+            let hit = self
+                .users
+                .iter()
+                .enumerate()
+                .find(|(_, u)| psk_hash(u) == block);
             self.chosen_user = hit.as_ref().map(|(i, _)| *i);
             // 官方 `inbound_multi.go` 查不到 pskHash 时返回 `ErrInvalidRequest`
             // （`shadowsocks_2022.go`: `errors.New("invalid request")`），由
@@ -531,13 +547,19 @@ impl<S> Ss2022Io<S> {
         self.read_salt_and_key().await?;
         let mut fixed_ct = vec![0u8; 11 + 16];
         self.inner.read_exact(&mut fixed_ct).await.map_err(|_| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "failed to read complete handshake header")
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to read complete handshake header",
+            )
         })?;
         let fixed = open(self.r(), &fixed_ct, self.rnonce)
             .map_err(|_| decrypt_err("failed to decrypt client request header"))?;
         self.rnonce += 1;
         if fixed[0] != 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad header type"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad header type",
+            ));
         }
         // 官方 `math.Abs(now - epoch) > 30` → `bad timestamp`。
         let ts = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
@@ -546,13 +568,17 @@ impl<S> Ss2022Io<S> {
         }
         let var_len = u16::from_be_bytes([fixed[9], fixed[10]]) as usize;
         if var_len == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid request"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid request",
+            ));
         }
 
         let mut var_ct = vec![0u8; var_len + 16];
-        self.inner.read_exact(&mut var_ct).await.map_err(|e| {
-            io::Error::new(e.kind(), "unexpected EOF")
-        })?;
+        self.inner
+            .read_exact(&mut var_ct)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), "unexpected EOF"))?;
         let var = open(self.r(), &var_ct, self.rnonce)
             .map_err(|_| decrypt_err("failed to decrypt variable request header"))?;
         self.rnonce += 1;
@@ -560,12 +586,18 @@ impl<S> Ss2022Io<S> {
         let (host, port, off) = read_addr(&var)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unknown address type"))?;
         if var.len() < off + 2 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "packet too short"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "packet too short",
+            ));
         }
         let pad_len = u16::from_be_bytes([var[off], var[off + 1]]) as usize;
         let payload_off = off + 2 + pad_len;
         if var.len() < payload_off {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request: missing payload or padding"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad request: missing payload or padding",
+            ));
         }
         let payload = &var[payload_off..];
         if payload.is_empty() && pad_len == 0 {
@@ -577,7 +609,10 @@ impl<S> Ss2022Io<S> {
         // 官方在解出请求头之后才查 salt 表（`InitServerStream` 的顺序）。
         if let Some(f) = self.replay.as_ref() {
             if !f.check(&self.peer_request_salt.clone()) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "salt not unique"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "salt not unique",
+                ));
             }
         }
         if !payload.is_empty() {
@@ -594,7 +629,10 @@ impl<S> Ss2022Io<S> {
         let salt_len = klen;
         let fixed_len = 11 + klen + 16;
         if self.in_buf.len() < salt_len + fixed_len {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ss2022: short response"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "ss2022: short response",
+            ));
         }
         if self.rkey.is_none() {
             let salt = self.in_buf[..salt_len].to_vec();
@@ -611,7 +649,10 @@ impl<S> Ss2022Io<S> {
         let fixed = open(self.r(), &fixed_ct, self.rnonce)?;
         self.rnonce += 1;
         if fixed[0] != 1 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022: not a response"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ss2022: not a response",
+            ));
         }
         let ts = u64::from_be_bytes(fixed[1..9].try_into().unwrap());
         if (ts as i64 - now_secs() as i64).abs() > 60 {
@@ -626,7 +667,10 @@ impl<S> Ss2022Io<S> {
         self.want = u16::from_be_bytes([fixed[9 + klen], fixed[10 + klen]]) as usize;
         self.r_header_done = true;
         if self.want == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ss2022: empty response"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ss2022: empty response",
+            ));
         }
         Ok(())
     }
@@ -665,8 +709,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Ss2022Io<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if !self.r_header_done && !self.is_client {
-            return Poll::Ready(Err(io::Error::other("ss2022: header not read yet",
-            )));
+            return Poll::Ready(Err(io::Error::other("ss2022: header not read yet")));
         }
         // The server sends its header together with the first payload, so the
         // client must not block waiting for it before reading data.
@@ -838,7 +881,6 @@ mod tests {
         let other = [8u8; 32];
         assert!(f.check(&other), "不同 salt 应放行");
     }
-
 
     #[test]
     fn identity_chain_is_recoverable() {

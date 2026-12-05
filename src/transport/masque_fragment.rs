@@ -115,7 +115,12 @@ fn traverse_v6(packet: &[u8]) -> Option<(u8, usize, usize, Option<(u16, u32)>)> 
                 }
                 let upper = packet[pos];
                 let field = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
-                let id = u32::from_be_bytes([packet[pos + 4], packet[pos + 5], packet[pos + 6], packet[pos + 7]]);
+                let id = u32::from_be_bytes([
+                    packet[pos + 4],
+                    packet[pos + 5],
+                    packet[pos + 6],
+                    packet[pos + 7],
+                ]);
                 return Some((upper, pos, chain_next, Some((field, id))));
             }
             0 | 43 | 60 | 51 => {
@@ -142,12 +147,15 @@ pub struct FragmentReassembler {
 
 impl FragmentReassembler {
     pub fn new() -> Self {
-        Self { groups: HashMap::new() }
+        Self {
+            groups: HashMap::new(),
+        }
     }
 
     /// 输入一个 IP 包；未分片或重组完成返回完整包，等待后续分片返回 `None`。
     pub fn push(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
-        self.groups.retain(|_, group| group.touched.elapsed() < REASSEMBLY_TIMEOUT);
+        self.groups
+            .retain(|_, group| group.touched.elapsed() < REASSEMBLY_TIMEOUT);
         match packet.first().map(|b| b >> 4) {
             Some(4) => self.push_v4(packet),
             Some(6) => self.push_v6(packet),
@@ -179,7 +187,13 @@ impl FragmentReassembler {
         };
         let payload = packet[ihl..total_len].to_vec();
         let header = packet[..ihl].to_vec();
-        let entry = self.insert(key.clone(), packet[9], &packet[12..16], &packet[16..20], None);
+        let entry = self.insert(
+            key.clone(),
+            packet[9],
+            &packet[12..16],
+            &packet[16..20],
+            None,
+        );
         if offset == 0 && entry.header.is_none() {
             entry.header = Some(header);
         }
@@ -215,7 +229,13 @@ impl FragmentReassembler {
             source: packet[8..24].to_vec(),
             destination: packet[24..40].to_vec(),
         };
-        let entry = self.insert(key.clone(), upper, &packet[8..24], &packet[24..40], Some(chain_next));
+        let entry = self.insert(
+            key.clone(),
+            upper,
+            &packet[8..24],
+            &packet[24..40],
+            Some(chain_next),
+        );
         if offset == 0 && entry.header.is_none() {
             entry.header = Some(packet[..frag_pos].to_vec());
         }
@@ -388,7 +408,9 @@ mod tests {
         packet[0] = 0x45;
         packet[2..4].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
         packet[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
-        packet[6..8].copy_from_slice(&(((offset / 8) as u16) | if more { 0x2000 } else { 0 }).to_be_bytes());
+        packet[6..8].copy_from_slice(
+            &(((offset / 8) as u16) | if more { 0x2000 } else { 0 }).to_be_bytes(),
+        );
         packet[8] = 64;
         packet[9] = 17;
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
@@ -401,9 +423,15 @@ mod tests {
     fn reassembles_out_of_order_ipv4_fragments() {
         let mut reassembler = FragmentReassembler::new();
         let payload: Vec<u8> = (0..24).collect();
-        assert!(reassembler.push(&v4_packet(&payload[16..], 16, false)).is_none());
-        assert!(reassembler.push(&v4_packet(&payload[..8], 0, true)).is_none());
-        let complete = reassembler.push(&v4_packet(&payload[8..16], 8, true)).unwrap();
+        assert!(reassembler
+            .push(&v4_packet(&payload[16..], 16, false))
+            .is_none());
+        assert!(reassembler
+            .push(&v4_packet(&payload[..8], 0, true))
+            .is_none());
+        let complete = reassembler
+            .push(&v4_packet(&payload[8..16], 8, true))
+            .unwrap();
         assert_eq!(&complete[20..], &payload[..]);
         assert_eq!(u16::from_be_bytes([complete[2], complete[3]]), 44);
         assert_eq!(complete[6] & 0x3f, 0);
@@ -415,8 +443,12 @@ mod tests {
     fn incomplete_ipv4_group_stays_buffered_without_first_fragment() {
         let mut reassembler = FragmentReassembler::new();
         let payload: Vec<u8> = (0..24).collect();
-        assert!(reassembler.push(&v4_packet(&payload[16..], 16, false)).is_none());
-        assert!(reassembler.push(&v4_packet(&payload[8..16], 8, true)).is_none());
+        assert!(reassembler
+            .push(&v4_packet(&payload[16..], 16, false))
+            .is_none());
+        assert!(reassembler
+            .push(&v4_packet(&payload[8..16], 8, true))
+            .is_none());
     }
 
     #[test]
@@ -457,8 +489,12 @@ mod tests {
     fn reassembles_ipv6_and_restores_next_header() {
         let mut reassembler = FragmentReassembler::new();
         let payload: Vec<u8> = (0..16).collect();
-        assert!(reassembler.push(&v6_fragment(&payload[8..], 8, false)).is_none());
-        let complete = reassembler.push(&v6_fragment(&payload[..8], 0, true)).unwrap();
+        assert!(reassembler
+            .push(&v6_fragment(&payload[8..], 8, false))
+            .is_none());
+        let complete = reassembler
+            .push(&v6_fragment(&payload[..8], 0, true))
+            .unwrap();
         assert_eq!(complete.len(), 56);
         assert_eq!(complete[6], 17);
         assert_eq!(u16::from_be_bytes([complete[4], complete[5]]), 16);
@@ -523,7 +559,10 @@ mod tests {
         let ptb = packet_too_big(&original, 1280).unwrap();
         assert_eq!(ptb[6], 58);
         assert_eq!(&ptb[40..42], &[2, 0]);
-        assert_eq!(u32::from_be_bytes([ptb[44], ptb[45], ptb[46], ptb[47]]), 1280);
+        assert_eq!(
+            u32::from_be_bytes([ptb[44], ptb[45], ptb[46], ptb[47]]),
+            1280
+        );
         assert_eq!(&ptb[8..24], &original[24..40]);
         assert_eq!(&ptb[24..40], &original[8..24]);
         assert_eq!(icmpv6_checksum(&ptb[8..24], &ptb[24..40], &ptb[40..]), 0);

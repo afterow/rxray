@@ -160,11 +160,7 @@ fn code_name(code: u32) -> &'static str {
 }
 
 fn rpc_error(code: u32, message: &str) -> String {
-    format!(
-        "rpc error: code = {} desc = {}",
-        code_name(code),
-        message
-    )
+    format!("rpc error: code = {} desc = {}", code_name(code), message)
 }
 
 /// 一次 unary gRPC 调用：返回 (grpc-status, grpc-message, 响应体)。
@@ -205,9 +201,7 @@ async fn invoke(
     frame.extend_from_slice(payload);
     send.send_data(Bytes::from(frame), true)
         .map_err(|_| format!("failed to dial {server}"))?;
-    let resp = resp
-        .await
-        .map_err(|_| format!("failed to dial {server}"))?;
+    let resp = resp.await.map_err(|_| format!("failed to dial {server}"))?;
     let headers = resp.headers().clone();
     let mut recv = resp.into_body();
 
@@ -342,7 +336,10 @@ pub async fn run(args: &[String]) -> Result<(), ApiFail> {
     let Some(method) = args.first() else {
         // 官方 `base.Command`：没有子命令时打印帮助并以 2 退出。
         print!("{}", crate::cmdhelp_api::api_help(&[]).unwrap_or_default());
-        return Err(ApiFail { text: String::new(), code: 2 });
+        return Err(ApiFail {
+            text: String::new(),
+            code: 2,
+        });
     };
     let rest = &args[1..];
     let result: Result<(), String> = match method.as_str() {
@@ -373,7 +370,10 @@ pub async fn run(args: &[String]) -> Result<(), ApiFail> {
             // 官方 base.Command：未知子命令 → 两行提示 + exit 2。
             eprintln!("xray api {other}: unknown command");
             eprintln!("Run 'xray help api' for usage.");
-            return Err(ApiFail { text: String::new(), code: 2 });
+            return Err(ApiFail {
+                text: String::new(),
+                code: 2,
+            });
         }
     };
     result.map_err(|text| {
@@ -418,7 +418,10 @@ async fn get_stats(args: &[String]) -> Result<(), String> {
     let (server, timeout) = (server_of(&f), timeout_of(&f));
     let req = msg(
         "xray.app.stats.command.GetStatsRequest",
-        &[("name", json!(f.str("name"))), ("reset", json!(f.boolean("reset")))],
+        &[
+            ("name", json!(f.str("name"))),
+            ("reset", json!(f.boolean("reset"))),
+        ],
     )?;
     let out = call_and_show(
         &server,
@@ -616,7 +619,10 @@ async fn inbound_user(args: &[String]) -> Result<(), String> {
     let (server, timeout) = (server_of(&f), timeout_of(&f));
     let req = msg(
         "xray.app.proxyman.command.GetInboundUserRequest",
-        &[("tag", json!(f.str("tag"))), ("email", json!(f.str("email")))],
+        &[
+            ("tag", json!(f.str("tag"))),
+            ("email", json!(f.str("email"))),
+        ],
     )?;
     let out = call_and_show(
         &server,
@@ -730,7 +736,10 @@ fn write_row(sb: &mut String, indent: usize, index: usize, values: &[&str], form
         sb.push_str(&format!("{}{:<4}", " ".repeat(indent), index));
     }
     for (i, v) in values.iter().enumerate() {
-        let format = formats.get(i).cloned().unwrap_or_else(|| "%-14s".to_string());
+        let format = formats
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| "%-14s".to_string());
         let width: usize = format
             .trim_start_matches("%-")
             .trim_end_matches('s')
@@ -792,16 +801,19 @@ fn load_arg(arg: &str) -> Result<Vec<u8>, String> {
     if arg.starts_with("http://") || arg.starts_with("https://") {
         return Err(format!("failed to load {arg}: remote url is not supported"));
     }
-    crate::pbjson::read_input(arg)
-        .map_err(|e| {
-            let e = e.strip_prefix("failed to load config: ").unwrap_or(&e).to_string();
-            format!("failed to load {arg}: {e}")
-        })
+    crate::pbjson::read_input(arg).map_err(|e| {
+        let e = e
+            .strip_prefix("failed to load config: ")
+            .unwrap_or(&e)
+            .to_string();
+        format!("failed to load {arg}: {e}")
+    })
 }
 
 /// 只取配置里的 inbound/outbound 段（官方 `serial.DecodeJSONConfig` 的等价）。
 fn decode_section(bytes: &[u8], key: &str, arg: &str) -> Result<Vec<Value>, String> {
-    let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("failed to decode {arg}: {e}"))?;
+    let v: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("failed to decode {arg}: {e}"))?;
     Ok(v.get(key)
         .and_then(|x| x.as_array())
         .cloned()
@@ -825,7 +837,11 @@ async fn add_inbounds(args: &[String]) -> Result<(), String> {
     }
     let (server, timeout) = (server_of(&f), timeout_of(&f));
     for inbound in ins {
-        let tag = inbound.get("tag").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        let tag = inbound
+            .get("tag")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
         println!("adding: {tag}");
         let built = crate::confpb::build_inbound_for_api(&inbound)
             .map_err(|e| format!("failed to build conf: {e}"))?;
@@ -864,7 +880,11 @@ async fn add_outbounds(args: &[String]) -> Result<(), String> {
     }
     let (server, timeout) = (server_of(&f), timeout_of(&f));
     for outbound in outs {
-        let tag = outbound.get("tag").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        let tag = outbound
+            .get("tag")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
         println!("adding: {tag}");
         let built = crate::confpb::build_outbound_for_api(&outbound)
             .map_err(|e| format!("failed to build conf: {e}"))?;
@@ -907,7 +927,12 @@ async fn remove_side(args: &[String], inbound: bool) -> Result<(), String> {
             Ok(bytes) => {
                 let key = if inbound { "inbounds" } else { "outbounds" };
                 for item in decode_section(&bytes, key, arg)? {
-                    tags.push(item.get("tag").and_then(|t| t.as_str()).unwrap_or("").to_string());
+                    tags.push(
+                        item.get("tag")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    );
                 }
             }
             Err(_) => tags.push(arg.clone()),
@@ -1015,13 +1040,8 @@ fn alter_inbound_request(tag: &str, operation: Value) -> Result<Vec<u8>, String>
 }
 
 async fn call_alter(server: &str, timeout: u64, req: Vec<u8>) -> Result<(), String> {
-    let (code, message, _) = invoke(
-        server,
-        timeout,
-        &format!("{SVC_PROXY}/AlterInbound"),
-        &req,
-    )
-    .await?;
+    let (code, message, _) =
+        invoke(server, timeout, &format!("{SVC_PROXY}/AlterInbound"), &req).await?;
     if code != 0 {
         return Err(rpc_error(code, &message));
     }
@@ -1204,7 +1224,11 @@ async fn source_ip_block(args: &[String]) -> Result<(), String> {
     rule.insert("ruleTag".into(), json!(ruletag));
     rule.insert(
         "inboundTag".into(),
-        if inbound.is_empty() { json!([]) } else { json!([inbound]) },
+        if inbound.is_empty() {
+            json!([])
+        } else {
+            json!([inbound])
+        },
     );
     rule.insert("outboundTag".into(), json!(outbound));
     rule.insert("source".into(), json!(ips));

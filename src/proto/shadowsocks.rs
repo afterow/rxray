@@ -8,7 +8,9 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305};
+use ring::aead::{
+    Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
+};
 use ring::hmac;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -192,7 +194,6 @@ impl<S> SsIo<S> {
     }
 }
 
-
 /// Legacy AEAD UDP packet: random salt + `AEAD(subkey, nonce=0, plaintext)`.
 /// Each datagram is independent, hence the all-zero nonce (SIP002).
 pub fn seal_udp(method: Method, password: &str, plain: &[u8]) -> Vec<u8> {
@@ -200,8 +201,12 @@ pub fn seal_udp(method: Method, password: &str, plain: &[u8]) -> Vec<u8> {
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut salt);
     let key = method.sinkey(password, &salt);
     let mut buf = plain.to_vec();
-    key.seal_in_place_append_tag(Nonce::assume_unique_for_key([0u8; 12]), Aad::empty(), &mut buf)
-        .expect("aead seal");
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key([0u8; 12]),
+        Aad::empty(),
+        &mut buf,
+    )
+    .expect("aead seal");
     let mut out = salt;
     out.extend_from_slice(&buf);
     out
@@ -216,9 +221,13 @@ pub fn open_udp(method: Method, password: &str, packet: &[u8]) -> Option<Vec<u8>
     let (salt, body) = packet.split_at(klen);
     let key = method.sinkey(password, salt);
     let mut buf = body.to_vec();
-    key.open_in_place(Nonce::assume_unique_for_key([0u8; 12]), Aad::empty(), &mut buf)
-        .ok()
-        .map(|p| p.to_vec())
+    key.open_in_place(
+        Nonce::assume_unique_for_key([0u8; 12]),
+        Aad::empty(),
+        &mut buf,
+    )
+    .ok()
+    .map(|p| p.to_vec())
 }
 
 /// Server-side constructor (identical wire behaviour, kept for readability).
@@ -235,8 +244,12 @@ pub fn user_matches(method: Method, password: &str, head: &[u8]) -> bool {
     }
     let key = method.sinkey(password, &head[..klen]);
     let mut buf = head[klen..klen + 2 + 16].to_vec();
-    key.open_in_place(Nonce::assume_unique_for_key([0u8; 12]), Aad::empty(), &mut buf)
-        .is_ok()
+    key.open_in_place(
+        Nonce::assume_unique_for_key([0u8; 12]),
+        Aad::empty(),
+        &mut buf,
+    )
+    .is_ok()
 }
 
 pub async fn server<S: AsyncRead + AsyncWrite + Unpin>(
@@ -308,8 +321,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for SsIo<S> {
                         Ok(v) => v,
                         Err(e) => {
                             if std::env::var_os("SSDBG").is_some() {
-                                eprintln!("SSDBG bad len frame: {}",
-                                    self.in_buf.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>());
+                                eprintln!(
+                                    "SSDBG bad len frame: {}",
+                                    self.in_buf
+                                        .iter()
+                                        .take(64)
+                                        .map(|b| format!("{b:02x}"))
+                                        .collect::<String>()
+                                );
                             }
                             return Poll::Ready(Err(e));
                         }
@@ -431,9 +450,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SsIo<S> {
     }
 }
 
-
 /// SOCKS5-style target header used by shadowsocks: `ATYP + addr + port`.
-pub async fn write_header<W: AsyncWrite + Unpin>(w: &mut W, host: &str, port: u16) -> io::Result<()> {
+pub async fn write_header<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    host: &str,
+    port: u16,
+) -> io::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     let mut buf = Vec::with_capacity(host.len() + 8);
     match host.parse::<std::net::Ipv4Addr>() {
@@ -472,7 +494,10 @@ pub async fn read_header<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(String,
                 io::ErrorKind::UnexpectedEof => "unexpected EOF".to_string(),
                 _ => e.to_string(),
             };
-            io::Error::new(io::ErrorKind::UnexpectedEof, format!("failed to read address > {why}"))
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("failed to read address > {why}"),
+            )
         })
     }
 
@@ -525,9 +550,9 @@ mod tests {
         assert_eq!(
             k,
             vec![
-                0x38, 0x58, 0xf6, 0x22, 0x30, 0xac, 0x3c, 0x91, 0x5f, 0x30, 0x0c, 0x66, 0x43, 0x12, 0xc6,
-                0x3f, 0x56, 0x83, 0x78, 0x52, 0x96, 0x14, 0xd2, 0x2d, 0xdb, 0x49, 0x23, 0x7d, 0x2f, 0x60,
-                0xbf, 0xdf
+                0x38, 0x58, 0xf6, 0x22, 0x30, 0xac, 0x3c, 0x91, 0x5f, 0x30, 0x0c, 0x66, 0x43, 0x12,
+                0xc6, 0x3f, 0x56, 0x83, 0x78, 0x52, 0x96, 0x14, 0xd2, 0x2d, 0xdb, 0x49, 0x23, 0x7d,
+                0x2f, 0x60, 0xbf, 0xdf
             ]
         );
         // same password, different length prefix must differ only by truncation
@@ -607,30 +632,30 @@ mod batch409_tests {
     }
 }
 
-    /// 批次 410：`read_header` 的错误文本按官方 `failed to read address > <err>` 包装。
-    #[tokio::test]
-    async fn batch410_read_header_address_error_texts() {
-        use tokio::io::AsyncWriteExt as _;
+/// 批次 410：`read_header` 的错误文本按官方 `failed to read address > <err>` 包装。
+#[tokio::test]
+async fn batch410_read_header_address_error_texts() {
+    use tokio::io::AsyncWriteExt as _;
 
-        let (mut a, mut b) = tokio::io::duplex(64);
-        a.write_all(&[1u8, 0x7f]).await.unwrap();
-        drop(a);
-        let e = read_header(&mut b).await.unwrap_err();
-        assert_eq!(e.to_string(), "failed to read address > unexpected EOF");
+    let (mut a, mut b) = tokio::io::duplex(64);
+    a.write_all(&[1u8, 0x7f]).await.unwrap();
+    drop(a);
+    let e = read_header(&mut b).await.unwrap_err();
+    assert_eq!(e.to_string(), "failed to read address > unexpected EOF");
 
-        let (mut a, mut b) = tokio::io::duplex(64);
-        a.write_all(&[9u8, 0x7f, 0, 0, 1, 0, 0x50]).await.unwrap();
-        drop(a);
-        let e = read_header(&mut b).await.unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            "failed to read address > common/protocol: unknown address type: 9"
-        );
+    let (mut a, mut b) = tokio::io::duplex(64);
+    a.write_all(&[9u8, 0x7f, 0, 0, 1, 0, 0x50]).await.unwrap();
+    drop(a);
+    let e = read_header(&mut b).await.unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "failed to read address > common/protocol: unknown address type: 9"
+    );
 
-        // 正常：IPv4 + 端口
-        let (mut a, mut b) = tokio::io::duplex(64);
-        a.write_all(&[1u8, 127, 0, 0, 1, 0x1f, 0x90]).await.unwrap();
-        let got = read_header(&mut b).await.unwrap();
-        assert_eq!(got, ("127.0.0.1".to_string(), 8080));
-        drop(a);
-    }
+    // 正常：IPv4 + 端口
+    let (mut a, mut b) = tokio::io::duplex(64);
+    a.write_all(&[1u8, 127, 0, 0, 1, 0x1f, 0x90]).await.unwrap();
+    let got = read_header(&mut b).await.unwrap();
+    assert_eq!(got, ("127.0.0.1".to_string(), 8080));
+    drop(a);
+}

@@ -20,7 +20,10 @@ pub(crate) async fn handle_udp(
     enc: Option<&VlessEncSpec>,
 ) -> io::Result<()> {
     if !flow.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "vision does not support UDP"));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "vision does not support UDP",
+        ));
     }
     let ss = ss.unwrap_or(StreamSettings {
         quic_params: None,
@@ -307,8 +310,6 @@ pub(crate) async fn handle_udp(
     }
 }
 
-
-
 /// VMess UDP (command 0x02): one datagram per body chunk in each direction.
 /// 返回裸 payload 双向通道（回包不拼 SOCKS5 UDP 头）。
 #[allow(clippy::too_many_arguments)]
@@ -341,7 +342,8 @@ pub(crate) async fn open_vmess_udp(
     .await?;
 
     let (mut rd, mut wr) = tokio::io::split(st);
-    let mut writer = crate::vmess::BodyWriter::new(security, &keys.body_key, &keys.body_iv, option)?;
+    let mut writer =
+        crate::vmess::BodyWriter::new(security, &keys.body_key, &keys.body_iv, option)?;
     let keys = keys.clone();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -362,7 +364,10 @@ pub(crate) async fn open_vmess_udp(
         let down = async {
             // xray buffers the response header until the first downlink payload,
             // so the uplink must be allowed to fire before this read completes.
-            if crate::vmess::read_response_header(&mut rd, &keys).await.is_err() {
+            if crate::vmess::read_response_header(&mut rd, &keys)
+                .await
+                .is_err()
+            {
                 return;
             }
             let mut reader = match crate::vmess::BodyReader::new_with_len(
@@ -428,7 +433,10 @@ pub(crate) async fn spawn_vmess_udp_client(
         while let Some(buf) = rx.recv().await {
             crate::log_line(
                 crate::LogLevel::Debug,
-                &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", buf.len()),
+                &format!(
+                    "[{sid}] proxy/socks: writing back UDP response with {} bytes",
+                    buf.len()
+                ),
             );
             let mut out = Vec::with_capacity(reply_hdr.len() + buf.len());
             out.extend_from_slice(&reply_hdr);
@@ -548,7 +556,10 @@ pub(crate) async fn open_udp_outbound(
         let host_tx = host.to_string();
         tokio::spawn(async move {
             while let Some(data) = rx.recv().await {
-                if trojan::write_packet(&mut wr, &host_tx, port, &data).await.is_err() {
+                if trojan::write_packet(&mut wr, &host_tx, port, &data)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -576,7 +587,10 @@ pub(crate) async fn open_udp_outbound(
     let mut st = open_transport(&chosen.server, &ss, None).await?;
     vless::write_udp_request(&mut st, &chosen.uuid, None, host, port).await?;
     let raw = udp::spawn_raw(st, inbound_tag.to_string(), p.tag.clone()).await?;
-    Ok(OutUdp { tx: raw.tx, rx: raw.rx })
+    Ok(OutUdp {
+        tx: raw.tx,
+        rx: raw.rx,
+    })
 }
 
 /// dokodemo-door UDP: every client peer gets a VLESS UDP tunnel to the fixed
@@ -647,7 +661,12 @@ pub(crate) fn spawn_dokodemo_udp(
                 );
                 // 官方 dokodemo-door 的 UDP 也走 routing：命中 direct/freedom 就自己发包，
                 // 命中代理出站才交给 vless 的 XUDP 隧道。
-                let mut req = socks::Request { host: dest.0.clone(), port: dest.1, cmd: 3, socks4: false };
+                let mut req = socks::Request {
+                    host: dest.0.clone(),
+                    port: dest.1,
+                    cmd: 3,
+                    socks4: false,
+                };
                 // 官方 dokodemo 的 UDP 与 TCP 共用同一个 `session.Context`：路由 Warning 的
                 // `[<id>]` 与 processing/received 两行同 id（批次 445）。
                 let doko_meta = crate::route::RouteMeta {
@@ -656,8 +675,9 @@ pub(crate) fn spawn_dokodemo_udp(
                 };
                 // 批次 465：resolve 与日志摘要复用同一次 balancer 选择，random 下日志成员
                 // 与实际拨号成员必然一致（原先 resolve_meta 与 route_summary 各 PickOutbound 一次）。
-                let (target, (_, rule_tag, rule_out)) =
-                    ctx.resolve_meta_summary(&mut req, &inbound_tag, "udp", &doko_meta).await;
+                let (target, (_, rule_tag, rule_out)) = ctx
+                    .resolve_meta_summary(&mut req, &inbound_tag, "udp", &doko_meta)
+                    .await;
                 if matches!(
                     target,
                     Target::Block | Target::BlockDelay(_) | Target::MissingTag(_)
@@ -694,9 +714,18 @@ pub(crate) fn spawn_dokodemo_udp(
                     );
                 }
                 if matches!(target, Target::Direct | Target::DirectTag(_)) {
-                    let ip = match ctx.screen_ips(&req.host).await.and_then(|v| v.into_iter().next()) {
+                    let ip = match ctx
+                        .screen_ips(&req.host)
+                        .await
+                        .and_then(|v| v.into_iter().next())
+                    {
                         Some(ip) => ip,
-                        None => match ctx.resolver.lookup(&req.host).await.and_then(|v| v.into_iter().next()) {
+                        None => match ctx
+                            .resolver
+                            .lookup(&req.host)
+                            .await
+                            .and_then(|v| v.into_iter().next())
+                        {
                             Some(ip) => ip,
                             None => {
                                 eprintln!("rxray: dokodemo udp resolve {} failed", req.host);
@@ -711,7 +740,10 @@ pub(crate) fn spawn_dokodemo_udp(
                     // `transport/internet/tcp: dialing TCP to` 与 `proxy: CopyRawConn splice`。
                     crate::log_line(
                         crate::LogLevel::Debug,
-                        &format!("[{sid}] transport/internet: dialing to udp:{}:{}", dest.0, dest.1),
+                        &format!(
+                            "[{sid}] transport/internet: dialing to udp:{}:{}",
+                            dest.0, dest.1
+                        ),
                     );
                     // 官方 freedom 的 UDP 走 `net.ListenUDP("udp", nil)`，local endpoint 是 `[::]:<port>`
                     // （双栈）；这里跟着用 `[::]:0`，日志与官方一致，IPv4 目标靠 dual-stack 映射。

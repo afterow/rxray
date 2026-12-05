@@ -327,5 +327,3 @@ impl HpackStringDecode for Vec<u8> {
         }
     }
 }
-
-

@@ -18,19 +18,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::Aes256Gcm;
 use hkdf::Hkdf;
+use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::cert::RealityCert;
 use crate::suite::Suite;
-use crate::tls13::{
-    finished_mac, read_record, write_record, Tls13Stream, TrafficKeys,
-};
+use crate::tls13::{finished_mac, read_record, write_record, Tls13Stream, TrafficKeys};
 
 /// 入站侧的一条 TCP mask（与出站 `wrap_tcp_mask_chain` 同一套层次规则）。
 #[derive(Clone)]
@@ -133,25 +131,37 @@ struct ClientHello {
 
 fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
     if raw.len() < 43 || raw[0] != 1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: bad client hello"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reality: bad client hello",
+        ));
     }
     let mut random = [0u8; 32];
     random.copy_from_slice(&raw[6..38]);
     let sid_len = raw[38] as usize;
     if sid_len != 32 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: session_id must be 32 bytes"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reality: session_id must be 32 bytes",
+        ));
     }
     let mut session_id = [0u8; 32];
     session_id.copy_from_slice(&raw[39..71]);
 
     let mut off = 71;
     if off + 2 > raw.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: truncated hello"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reality: truncated hello",
+        ));
     }
     let cs_len = u16::from_be_bytes([raw[off], raw[off + 1]]) as usize;
     off += 2;
     if off + cs_len + 1 > raw.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: truncated ciphers"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reality: truncated ciphers",
+        ));
     }
     let mut cipher_suites = Vec::with_capacity(cs_len / 2);
     for c in raw[off..off + cs_len].as_chunks::<2>().0 {
@@ -161,7 +171,10 @@ fn parse_client_hello(raw: &[u8]) -> io::Result<ClientHello> {
     let comp_len = raw[off] as usize;
     off += 1 + comp_len;
     if off + 2 > raw.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: no extensions"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "reality: no extensions",
+        ));
     }
     let ext_total = u16::from_be_bytes([raw[off], raw[off + 1]]) as usize;
     off += 2;
@@ -253,8 +266,14 @@ struct RealityAuth {
     auth_key: [u8; 32],
 }
 
-fn try_reality_auth(hello: &ClientHello, params: &RealityServerParams, client_pub: [u8; 32]) -> Option<RealityAuth> {
-    let shared = params.private_key.diffie_hellman(&PublicKey::from(client_pub));
+fn try_reality_auth(
+    hello: &ClientHello,
+    params: &RealityServerParams,
+    client_pub: [u8; 32],
+) -> Option<RealityAuth> {
+    let shared = params
+        .private_key
+        .diffie_hellman(&PublicKey::from(client_pub));
 
     let hk = Hkdf::<Sha256>::new(Some(&hello.random[..20]), shared.as_bytes());
     let mut auth_key = [0u8; 32];
@@ -289,7 +308,8 @@ fn try_reality_auth(hello: &ClientHello, params: &RealityServerParams, client_pu
     let sid = &plain[8..16];
     if !params.short_ids.is_empty() {
         let matched = params.short_ids.iter().any(|cfg| {
-            cfg.len() <= 8 && cfg.len() == sid.iter().take_while(|b| **b != 0).count()
+            cfg.len() <= 8
+                && cfg.len() == sid.iter().take_while(|b| **b != 0).count()
                 && sid[..cfg.len()] == cfg[..]
         });
         if !matched {
@@ -445,7 +465,8 @@ async fn assemble_hello_across_records<R: AsyncRead + Unpin>(
     let mut records = 1usize;
     loop {
         if hello_body.len() >= 4 {
-            let need = 4 + u32::from_be_bytes([0, hello_body[1], hello_body[2], hello_body[3]]) as usize;
+            let need =
+                4 + u32::from_be_bytes([0, hello_body[1], hello_body[2], hello_body[3]]) as usize;
             if hello_body.len() >= need {
                 hello_body.truncate(need);
                 return Some(hello_body);
@@ -510,11 +531,16 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
                 stream,
                 Some(cfg.clone()),
             )),
-            InMaskStep::Sudoku(cfg) => Box::new(crate::sudoku_stream::SudokuStream::new(stream, cfg)),
+            InMaskStep::Sudoku(cfg) => {
+                Box::new(crate::sudoku_stream::SudokuStream::new(stream, cfg))
+            }
             InMaskStep::Xmc(cfg) => {
-                let conn = crate::xmc_stream::accept(stream, cfg)
-                    .await
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("minecraft finalmask: {e}")))?;
+                let conn = crate::xmc_stream::accept(stream, cfg).await.map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("minecraft finalmask: {e}"),
+                    )
+                })?;
                 Box::new(conn)
             }
             InMaskStep::Obfs => {
@@ -531,9 +557,14 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
                     ctx.vars.extend(vars);
                 }
                 crate::hdr_custom::load_metadata(&mut ctx, addrs.local, addrs.remote);
-                crate::hdr_custom::server_handshake(&mut stream, cfg.as_ref(), &mut ctx).await.map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidInput, format!("header-custom finalmask: {e}"))
-                })?;
+                crate::hdr_custom::server_handshake(&mut stream, cfg.as_ref(), &mut ctx)
+                    .await
+                    .map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("header-custom finalmask: {e}"),
+                        )
+                    })?;
                 crate::hdr_custom::state_set(&key, ctx.vars.clone());
                 stream
             }
@@ -596,7 +627,9 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     // Plain TLS (`security: "tls"`) has no REALITY session handshake: any client
     // that sends a well-formed ClientHello is served the configured certificate.
     let auth = if params.tls_cert.is_some() {
-        RealityAuth { auth_key: [0u8; 32] }
+        RealityAuth {
+            auth_key: [0u8; 32],
+        }
     } else {
         match client_x25519.and_then(|k| try_reality_auth(&hello, params, k)) {
             Some(a) => a,
@@ -624,7 +657,9 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     // (same behaviour as Go's crypto/tls). `RXRAY_SUITE=1302` pins one suite —
     // test-only knob, so interop can be exercised per suite.
     let forced = std::env::var("RXRAY_SUITE").ok().and_then(|v| {
-        u16::from_str_radix(v.trim_start_matches("0x"), 16).ok().and_then(Suite::from_id)
+        u16::from_str_radix(v.trim_start_matches("0x"), 16)
+            .ok()
+            .and_then(Suite::from_id)
     });
     let order: Vec<Suite> = match forced {
         Some(s) => vec![s],
@@ -633,11 +668,10 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let suite = order
         .into_iter()
         .find(|s| hello.cipher_suites.contains(&s.id()))
-        .ok_or_else(|| {
-            io::Error::other("reality: no shared TLS 1.3 cipher suite")
-        })?;
-    let client_pub = client_x25519
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reality: no x25519 key share"))?;
+        .ok_or_else(|| io::Error::other("reality: no shared TLS 1.3 cipher suite"))?;
+    let client_pub = client_x25519.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "reality: no x25519 key share")
+    })?;
 
     let eph = StaticSecret::random_from_rng(OsRng);
     let eph_pub = PublicKey::from(&eph);
@@ -657,7 +691,9 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let x25519_shared = eph.diffie_hellman(&PublicKey::from(client_pub));
 
     // Prefer the hybrid group when the client offered X25519MLKEM768.
-    let (share_group, share_out, shared): (u16, Vec<u8>, Vec<u8>) = if let Some(ref ml) = hello.mlkem_share {
+    let (share_group, share_out, shared): (u16, Vec<u8>, Vec<u8>) = if let Some(ref ml) =
+        hello.mlkem_share
+    {
         use ml_kem::kem::Encapsulate;
         let ek_len = ml.len().checked_sub(32).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "reality: short mlkem share")
@@ -680,12 +716,24 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         shared.extend_from_slice(ecdhe.as_bytes());
         (0x11ec, share_out, shared)
     } else {
-        (0x001d, eph_pub.as_bytes().to_vec(), x25519_shared.as_bytes().to_vec())
+        (
+            0x001d,
+            eph_pub.as_bytes().to_vec(),
+            x25519_shared.as_bytes().to_vec(),
+        )
     };
 
     eprintln!("rxray: negotiated TLS 1.3 suite {:#06x}", suite.id());
     let server_hello = build_server_hello(&hello, suite, share_group, &share_out);
-    stream.write_all(&[22, 3, 3, (server_hello.len() >> 8) as u8, (server_hello.len() & 0xff) as u8]).await?;
+    stream
+        .write_all(&[
+            22,
+            3,
+            3,
+            (server_hello.len() >> 8) as u8,
+            (server_hello.len() & 0xff) as u8,
+        ])
+        .await?;
     stream.write_all(&server_hello).await?;
     stream.flush().await?;
 
@@ -703,9 +751,21 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     let client_hs = suite.expand_label(&hs_secret, "c hs traffic", &th, hl);
     let server_hs = suite.expand_label(&hs_secret, "s hs traffic", &th, hl);
     if std::env::var_os("RXRAY_DBG").is_some() {
-        let hx=|b:&[u8]| b.iter().map(|x| format!("{:02x}",x)).collect::<String>();
-        eprintln!("SDBG th={} c_hs={} s_hs={} suite={:?} shared={}", hx(&th), hx(&client_hs), hx(&server_hs), suite, hx(&shared));
-        eprintln!("SDBG cr={} group={:#06x} mllen={:?}", hx(&hello.random), share_group, hello.mlkem_share.as_ref().map(|m| m.len()));
+        let hx = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+        eprintln!(
+            "SDBG th={} c_hs={} s_hs={} suite={:?} shared={}",
+            hx(&th),
+            hx(&client_hs),
+            hx(&server_hs),
+            suite,
+            hx(&shared)
+        );
+        eprintln!(
+            "SDBG cr={} group={:#06x} mllen={:?}",
+            hx(&hello.random),
+            share_group,
+            hello.mlkem_share.as_ref().map(|m| m.len())
+        );
     }
     let server_finished_key = suite.expand_label(&server_hs, "finished", &[], hl);
     let client_finished_key = suite.expand_label(&client_hs, "finished", &[], hl);
@@ -715,15 +775,22 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
 
     let (chain, reality_cert) = match params.tls_cert.as_ref() {
         Some(c) => (c.chain.clone(), None),
-        None => (vec![params.cert.certificate(&auth.auth_key)], Some(params.cert.clone())),
+        None => (
+            vec![params.cert.certificate(&auth.auth_key)],
+            Some(params.cert.clone()),
+        ),
     };
     let negotiated_alpn = negotiate_alpn(&params.alpn, hello.alpn.as_ref());
     let ee = build_encrypted_extensions(negotiated_alpn.as_deref());
     let cert_msg = build_certificate(&chain);
     transcript.extend_from_slice(&ee);
     transcript.extend_from_slice(&cert_msg);
-    let cert_verify =
-        build_certificate_verify(reality_cert.as_deref(), params.tls_cert.as_deref(), suite, &transcript);
+    let cert_verify = build_certificate_verify(
+        reality_cert.as_deref(),
+        params.tls_cert.as_deref(),
+        suite,
+        &transcript,
+    );
     transcript.extend_from_slice(&cert_verify);
     let server_fin = finished(20, suite, &server_finished_key, &transcript);
     transcript.extend_from_slice(&server_fin);
@@ -735,7 +802,7 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     flight.extend_from_slice(&server_fin);
     write_record(&mut stream, &mut wkeys, 22, &flight).await?;
     if std::env::var_os("RXRAY_DBG").is_some() {
-        let hx=|b:&[u8]| b.iter().map(|x| format!("{:02x}",x)).collect::<String>();
+        let hx = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
         eprintln!("SDBG flighthex={}", hx(&flight));
     }
 
@@ -747,10 +814,13 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
         if std::env::var_os("RXRAY_DBG").is_some() {
             eprintln!("SDBG recv ct={} len={}", ct, plain.len());
         }
-        if ct == 21
-            && std::env::var_os("RXRAY_DBG").is_some() {
-                eprintln!("SDBG alert level={} desc={}", plain.first().copied().unwrap_or(0), plain.get(1).copied().unwrap_or(0));
-            }
+        if ct == 21 && std::env::var_os("RXRAY_DBG").is_some() {
+            eprintln!(
+                "SDBG alert level={} desc={}",
+                plain.first().copied().unwrap_or(0),
+                plain.get(1).copied().unwrap_or(0)
+            );
+        }
         if ct != 22 {
             continue;
         }
@@ -767,7 +837,10 @@ pub async fn accept_with_addrs<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
             if mt == 20 {
                 let expect = finished_mac(suite, &client_finished_key, &need);
                 if ml != hl || plain[off + 4..end] != expect[..] {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: client finished mismatch"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reality: client finished mismatch",
+                    ));
                 }
                 done = true;
             }
@@ -858,8 +931,12 @@ mod tests {
         let (mut client, mut peer) = tokio::io::duplex(4096);
         for piece in &pieces[1..] {
             let hdr = [22u8, 3, 1, (piece.len() >> 8) as u8, piece.len() as u8];
-            tokio::io::AsyncWriteExt::write_all(&mut peer, &hdr).await.unwrap();
-            tokio::io::AsyncWriteExt::write_all(&mut peer, piece).await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut peer, &hdr)
+                .await
+                .unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut peer, piece)
+                .await
+                .unwrap();
         }
 
         let out = assemble_hello_across_records(&mut client, first_body, &mut replayed)
@@ -879,7 +956,8 @@ mod tests {
             .await
             .unwrap();
         let mut replayed = Vec::new();
-        let out = assemble_hello_across_records(&mut client, hello[..4].to_vec(), &mut replayed).await;
+        let out =
+            assemble_hello_across_records(&mut client, hello[..4].to_vec(), &mut replayed).await;
         assert!(out.is_none());
     }
 
@@ -895,7 +973,10 @@ mod tests {
         // Server list order wins over the client's order, like Go's negotiateALPN.
         let server = vec!["h2".to_string(), "http/1.1".to_string()];
         let client = Some(vec![b"http/1.1".to_vec(), b"h2".to_vec()]);
-        assert_eq!(negotiate_alpn(&server, client.as_ref()).as_deref(), Some("h2"));
+        assert_eq!(
+            negotiate_alpn(&server, client.as_ref()).as_deref(),
+            Some("h2")
+        );
 
         // Only intersection members are accepted.
         let client = Some(vec![b"http/1.1".to_vec()]);
@@ -935,7 +1016,10 @@ mod tests {
         let mut auth = [0u8; 32];
         hk.expand(b"REALITY", &mut auth).unwrap();
 
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
         let mut plain = [0u8; 16];
         plain[0] = 1;
         plain[4..8].copy_from_slice(&ts.to_be_bytes());
@@ -946,14 +1030,17 @@ mod tests {
         let sealed = cipher
             .encrypt(
                 aes_gcm::Nonce::from_slice(&random[20..32]),
-                Payload { msg: &plain, aad: &zeroed },
+                Payload {
+                    msg: &plain,
+                    aad: &zeroed,
+                },
             )
             .unwrap();
         hello[39..71].copy_from_slice(&sealed[..32]);
 
         let h = parse_client_hello(&hello).unwrap();
         let params = RealityServerParams {
-        http_obfs: false,
+            http_obfs: false,
             private_key: server_priv,
             short_ids: vec![vec![0xaa, 0xbb, 0xcc, 0xdd]],
             server_names: vec![],
@@ -977,7 +1064,7 @@ mod tests {
 
         // a server with a different shortId must reject the same hello
         let strict = RealityServerParams {
-        http_obfs: false,
+            http_obfs: false,
             private_key: StaticSecret::random_from_rng(OsRng),
             short_ids: params.short_ids.clone(),
             server_names: vec![],
@@ -995,11 +1082,14 @@ mod tests {
             trusted_xff: Vec::new(),
             tcp_masks: Vec::new(),
         };
-        assert!(try_reality_auth(&h, &strict, h.x25519_share.expect("share")).is_none(), "wrong static key must fail");
+        assert!(
+            try_reality_auth(&h, &strict, h.x25519_share.expect("share")).is_none(),
+            "wrong static key must fail"
+        );
 
         // same static key but unknown shortId
         let wrong_sid = RealityServerParams {
-        http_obfs: false,
+            http_obfs: false,
             private_key: StaticSecret::random_from_rng(OsRng),
             short_ids: vec![vec![0x11, 0x22, 0x33, 0x44]],
             server_names: vec![],

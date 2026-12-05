@@ -7,10 +7,16 @@ use crate::*;
 /// `dns.clientIp` / `servers[].clientIp` 的取值：官方只认字面 IP（配置里的
 /// `::ffff:1.2.3.4` 会被 `Address.IP()` 归一成 4 字节，这里同理走 `to_canonical`）。
 pub(crate) fn parse_client_ip(raw: &str) -> Option<std::net::IpAddr> {
-    raw.trim().parse::<std::net::IpAddr>().ok().map(|ip| match ip {
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(std::net::IpAddr::V6(v6)),
-        v4 => v4,
-    })
+    raw.trim()
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            v4 => v4,
+        })
 }
 
 /// 启动前校验 `dns.servers[]`（官方在 `app/dns` 建 client 时才发现地址写错）。
@@ -108,7 +114,9 @@ pub(crate) fn lua_script_prepare(script: &str) -> Result<(), String> {
 /// 返回 `(port, addr, inner)`，`inner` 已带官方包前缀。
 pub(crate) fn masq_startup_failure(cfg: &Config) -> Option<(u16, String, String)> {
     for inb in &cfg.inbounds {
-        let Some(ss) = inb.stream_settings.as_ref() else { continue };
+        let Some(ss) = inb.stream_settings.as_ref() else {
+            continue;
+        };
         let is_hysteria = inb.protocol == "hysteria"
             || (inb.protocol == "vless" && ss.network.as_deref() == Some("hysteria"));
         if !is_hysteria {
@@ -167,7 +175,9 @@ pub(crate) fn apply_server_strategy(
     servers: &mut [dns::DnsServer],
 ) -> Result<(), String> {
     for server in servers.iter_mut() {
-        let Some(qs) = server.strategy.as_deref() else { continue };
+        let Some(qs) = server.strategy.as_deref() else {
+            continue;
+        };
         let (sv4, sv6, _) = resolve_query_strategy(Some(qs));
         let (gv4, gv6) = global;
         let v4 = gv4 && sv4;
@@ -215,14 +225,19 @@ pub(crate) fn split_prior(list: Vec<String>) -> (Vec<String>, bool) {
     (rest, prior)
 }
 
-pub(crate) fn dns_server_domains(v: Option<&serde_json::Value>) -> Vec<crate::route::DomainPattern> {
+pub(crate) fn dns_server_domains(
+    v: Option<&serde_json::Value>,
+) -> Vec<crate::route::DomainPattern> {
     let Some(v) = v else { return Vec::new() };
     let items: Vec<&str> = match v {
         serde_json::Value::String(s) => vec![s.as_str()],
         serde_json::Value::Array(list) => list.iter().filter_map(|x| x.as_str()).collect(),
         _ => Vec::new(),
     };
-    items.iter().map(|s| crate::route::DomainPattern::parse_dns(s)).collect()
+    items
+        .iter()
+        .map(|s| crate::route::DomainPattern::parse_dns(s))
+        .collect()
 }
 
 /// `dns.hosts`：官方 `HostsWrapper` 逐条变成 `Config_HostMapping`（key 默认精确匹配）。
@@ -245,8 +260,9 @@ pub(crate) fn parse_dns_hosts(v: Option<&serde_json::Value>, use_system: bool) -
             _ => continue,
         };
         // 官方 `newHostMapping`：单值/多值，遇到域名就整体当「域名替换」。
-        if let Some(domain) = values.iter().find(|s| s.parse::<std::net::IpAddr>().is_err()
-            && !s.starts_with('#'))
+        if let Some(domain) = values
+            .iter()
+            .find(|s| s.parse::<std::net::IpAddr>().is_err() && !s.starts_with('#'))
         {
             rules.push((key.clone(), dns::HostEntry::Domain(domain.clone())));
             continue;
@@ -274,7 +290,9 @@ pub(crate) fn parse_dns_hosts(v: Option<&serde_json::Value>, use_system: bool) -
 /// `useSystemHosts`：官方 `readSystemHosts` 的解析——按行、`#` 截断、跳过非 IP 首列，
 /// 域名小写去尾点。
 pub(crate) fn system_hosts_rules() -> Vec<(String, dns::HostEntry)> {
-    let Ok(text) = std::fs::read_to_string("/etc/hosts") else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string("/etc/hosts") else {
+        return Vec::new();
+    };
     let mut acc: Vec<(String, Vec<std::net::IpAddr>)> = Vec::new();
     for line in text.lines() {
         let line = match line.find('#') {
@@ -285,7 +303,9 @@ pub(crate) fn system_hosts_rules() -> Vec<(String, dns::HostEntry)> {
         if fields.len() < 2 {
             continue;
         }
-        let Ok(addr) = fields[0].parse::<std::net::IpAddr>() else { continue };
+        let Ok(addr) = fields[0].parse::<std::net::IpAddr>() else {
+            continue;
+        };
         for name in &fields[1..] {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
             if let Some(slot) = acc.iter_mut().find(|(n, _)| *n == name) {
@@ -295,7 +315,9 @@ pub(crate) fn system_hosts_rules() -> Vec<(String, dns::HostEntry)> {
             }
         }
     }
-    acc.into_iter().map(|(n, ips)| (n, dns::HostEntry::Ips(ips))).collect()
+    acc.into_iter()
+        .map(|(n, ips)| (n, dns::HostEntry::Ips(ips)))
+        .collect()
 }
 
 /// `dns.servers[]` 的单条解析：返回 `Err` 时是官方 `app/dns` 启动失败的原样文案。
@@ -308,15 +330,30 @@ pub(crate) fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsS
             let Some(base) = o.get("address").and_then(|a| a.as_str()) else {
                 return Ok(None);
             };
-            let port = o.get("port").and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok());
+            let port = o
+                .get("port")
+                .and_then(|p| p.as_u64())
+                .and_then(|p| u16::try_from(p).ok());
             let domains = dns_server_domains(o.get("domains"));
-            let skip_fallback = o.get("skipFallback").and_then(|v| v.as_bool()).unwrap_or(false);
-            let strategy = o.get("queryStrategy").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let skip_fallback = o
+                .get("skipFallback")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let strategy = o
+                .get("queryStrategy")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             // `timeoutMs` 是 uint64，0 或缺省都按官方默认 4000ms。
             let timeout_ms = o.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(0);
-            let final_query = o.get("finalQuery").and_then(|v| v.as_bool()).unwrap_or(false);
+            let final_query = o
+                .get("finalQuery")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             // `servers[].clientIp`：`*Address`，非法 IP 在 Build 期就被 jsonspan 拦下。
-            let client_ip = o.get("clientIp").and_then(|v| v.as_str()).and_then(parse_client_ip);
+            let client_ip = o
+                .get("clientIp")
+                .and_then(|v| v.as_str())
+                .and_then(parse_client_ip);
             // `servers[].disableCache`：`*bool`，缺省跟随顶层。
             let disable_cache = o.get("disableCache").and_then(|v| v.as_bool());
             let serve_stale = o.get("serveStale").and_then(|v| v.as_bool());
@@ -361,7 +398,10 @@ pub(crate) fn dns_server_entry(v: &serde_json::Value) -> Result<Option<dns::DnsS
 }
 
 /// 官方 `NewServer`：地址是 IP 就用；是域名先 `url.Parse`，解析失败整条 config 起不来。
-pub(crate) fn dns_server_from_address(base: &str, port: Option<u16>) -> Result<Option<dns::DnsServer>, String> {
+pub(crate) fn dns_server_from_address(
+    base: &str,
+    port: Option<u16>,
+) -> Result<Option<dns::DnsServer>, String> {
     if let Some(e) = dns_address_url_error(base) {
         return Err(format!(
             "main: failed to create server > app/dns: failed to create client > app/dns: failed to create nameserver > parse \"{}\": {e}", go_quote(base)
@@ -476,11 +516,22 @@ pub(crate) fn dns_address_url_error(addr: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn parse_dns_server(addr: &str) -> Option<dns::DnsServer> {
-    if addr.starts_with("localhost") || addr.starts_with("fakedns") || addr.starts_with("https://") || addr.starts_with("tcp://") {
+    if addr.starts_with("localhost")
+        || addr.starts_with("fakedns")
+        || addr.starts_with("https://")
+        || addr.starts_with("tcp://")
+    {
         return None;
     }
-    let has_port = addr.rfind(':').map(|i| addr[i + 1..].parse::<u16>().is_ok()).unwrap_or(false);
-    let full = if has_port { addr.to_string() } else { format!("{addr}:53") };
+    let has_port = addr
+        .rfind(':')
+        .map(|i| addr[i + 1..].parse::<u16>().is_ok())
+        .unwrap_or(false);
+    let full = if has_port {
+        addr.to_string()
+    } else {
+        format!("{addr}:53")
+    };
     full.parse().ok().map(dns::DnsServer::new)
 }
 
@@ -488,7 +539,9 @@ pub(crate) fn parse_dns_server(addr: &str) -> Option<dns::DnsServer> {
 /// 加载期保持与官方一致（`-test` 仍报 OK），真正 `run` 时明确拒绝，避免静默握手失败。
 /// 官方 `DNSOutboundConfig` 的 `rules`（新式）或 legacy `nonIPQuery`/`blockTypes`
 /// 展开成的等价规则（批次 336）。
-pub(crate) fn dns_rules_from_settings(st: &config::OutSettings) -> Result<Vec<dns_out::DnsRule>, String> {
+pub(crate) fn dns_rules_from_settings(
+    st: &config::OutSettings,
+) -> Result<Vec<dns_out::DnsRule>, String> {
     use dns_out::{DnsRule, RuleAction};
     let mut rules: Vec<DnsRule> = Vec::new();
     let rule = |action, qtypes: Vec<u16>, domains, rcode| DnsRule {
@@ -499,7 +552,9 @@ pub(crate) fn dns_rules_from_settings(st: &config::OutSettings) -> Result<Vec<dn
     };
     if let Some(serde_json::Value::Array(items)) = &st.rules {
         for it in items {
-            let serde_json::Value::Object(obj) = it else { continue };
+            let serde_json::Value::Object(obj) = it else {
+                continue;
+            };
             let action = match obj
                 .get("action")
                 .and_then(|v| v.as_str())
@@ -539,7 +594,10 @@ pub(crate) fn dns_rules_from_settings(st: &config::OutSettings) -> Result<Vec<dn
     }
     let mode = st.non_ip_query.as_deref().unwrap_or("reject");
     if let Some(types) = st.block_types.as_ref().filter(|t| !t.is_empty()) {
-        let qtypes: Vec<u16> = types.iter().filter_map(|t| u16::try_from(*t).ok()).collect();
+        let qtypes: Vec<u16> = types
+            .iter()
+            .filter_map(|t| u16::try_from(*t).ok())
+            .collect();
         let (action, rcode) = if mode == "reject" {
             (RuleAction::Return, 5)
         } else {

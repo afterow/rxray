@@ -267,8 +267,6 @@ pub fn decode_stateless<T: Buf>(buf: &mut T, max_size: u64) -> Result<Decoded, D
     })
 }
 
-
-
 #[derive(PartialEq)]
 enum Instruction {
     Insert(HeaderField),
@@ -340,5 +338,3 @@ impl From<TryFromIntError> for DecoderError {
         DecoderError::BufSize(error)
     }
 }
-
-

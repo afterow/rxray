@@ -19,7 +19,12 @@ impl Resp {
     /// 官方 `NewResp`：请求报文按问题类型算出应答容量 `cap`；响应报文 `cap = 0`。
     pub fn new(msg: &Message, domain: Arc<Domain>, edns0: u16) -> Self {
         if msg.header.response {
-            return Self { msg: msg.clone(), domain, edns0, cap: 0 };
+            return Self {
+                msg: msg.clone(),
+                domain,
+                edns0,
+                cap: 0,
+            };
         }
         // 官方用 Go 的 `int` 做这套减法，负数会保留下来（调用方按 `cap <= 0` 判空应答）；
         // 这里统一用 i64 计算，最后夹到 0，避免 `usize` 下溢 panic。
@@ -68,7 +73,12 @@ impl Resp {
             _ => 0,
         };
         let cap = cap64.max(0) as usize;
-        Self { msg: msg.clone(), domain, edns0, cap }
+        Self {
+            msg: msg.clone(),
+            domain,
+            edns0,
+            cap,
+        }
     }
 
     /// 官方 `Resp.Encode`：把待发数据切成若干 Answer（最后一片带 `0xC0` 标记），

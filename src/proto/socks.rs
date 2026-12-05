@@ -91,7 +91,10 @@ async fn read_until_nul<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Result<St
     }
 }
 
-pub async fn handshake(s: TcpStream, auth: &[(String, String)]) -> io::Result<(TcpStream, Request)> {
+pub async fn handshake(
+    s: TcpStream,
+    auth: &[(String, String)],
+) -> io::Result<(TcpStream, Request)> {
     handshake_ex(s, auth, true).await
 }
 
@@ -139,7 +142,15 @@ pub async fn handshake_ex(
             return Err(err(format!("unsupported command: {}", hdr[1])));
         }
         let _ = s.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).await;
-        return Ok((s, Request { host, port, cmd: 1, socks4: true }));
+        return Ok((
+            s,
+            Request {
+                host,
+                port,
+                cmd: 1,
+                socks4: true,
+            },
+        ));
     }
     if version != 5 {
         return Err(err(format!("unknown Socks version: {version}")));
@@ -259,7 +270,15 @@ pub async fn handshake_ex(
         return Err(err(format!("failed to read address > {e}")));
     }
     let port = u16::from_be_bytes(p);
-    Ok((s, Request { host, port, cmd, socks4: false }))
+    Ok((
+        s,
+        Request {
+            host,
+            port,
+            cmd,
+            socks4: false,
+        },
+    ))
 }
 
 pub async fn reply_ok<W: tokio::io::AsyncWrite + Unpin>(s: &mut W) -> io::Result<()> {
@@ -364,10 +383,14 @@ mod tests {
     #[tokio::test]
     async fn reply_addr_writes_bnd() {
         let mut out = Vec::new();
-        reply_addr(&mut out, "127.0.0.1:24801".parse().unwrap()).await.unwrap();
+        reply_addr(&mut out, "127.0.0.1:24801".parse().unwrap())
+            .await
+            .unwrap();
         assert_eq!(out, [5, 0, 0, 1, 127, 0, 0, 1, 0x60, 0xe1]);
         let mut out = Vec::new();
-        reply_addr(&mut out, "[::1]:24801".parse().unwrap()).await.unwrap();
+        reply_addr(&mut out, "[::1]:24801".parse().unwrap())
+            .await
+            .unwrap();
         assert_eq!(&out[..4], &[5, 0, 0, 4]);
         assert_eq!(out.len(), 4 + 16 + 2);
         // 无 Gateway 时（`listen` 是域名等解析不出来的情况）保持官方早期行为：全零。
@@ -393,20 +416,37 @@ mod tests {
             h.await.unwrap().unwrap_or_default()
         }
         // 半包头
-        assert_eq!(one_shot(vec![0x05], true).await, "insufficient header > unexpected EOF");
+        assert_eq!(
+            one_shot(vec![0x05], true).await,
+            "insufficient header > unexpected EOF"
+        );
         // 未知版本
-        assert_eq!(one_shot(vec![0x06, 0x01, 0x00], true).await, "unknown Socks version: 6");
+        assert_eq!(
+            one_shot(vec![0x06, 0x01, 0x00], true).await,
+            "unknown Socks version: 6"
+        );
         // BIND
-        let mut b = vec![0x05, 0x01, 0x00, 0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0, 80];
-        assert_eq!(one_shot(std::mem::take(&mut b), true).await, "TCP bind is not supported.");
+        let mut b = vec![
+            0x05, 0x01, 0x00, 0x05, 0x02, 0x00, 0x01, 127, 0, 0, 1, 0, 80,
+        ];
+        assert_eq!(
+            one_shot(std::mem::take(&mut b), true).await,
+            "TCP bind is not supported."
+        );
         // 未知命令
-        let b = vec![0x05, 0x01, 0x00, 0x05, 0x09, 0x00, 0x01, 127, 0, 0, 1, 0, 80];
+        let b = vec![
+            0x05, 0x01, 0x00, 0x05, 0x09, 0x00, 0x01, 127, 0, 0, 1, 0, 80,
+        ];
         assert_eq!(one_shot(b, true).await, "unknown command 9");
         // UDP 未启用
-        let b = vec![0x05, 0x01, 0x00, 0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1, 0, 80];
+        let b = vec![
+            0x05, 0x01, 0x00, 0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1, 0, 80,
+        ];
         assert_eq!(one_shot(b, false).await, "UDP is not enabled.");
         // 非法 ATYP
-        let b = vec![0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x09, 127, 0, 0, 1, 0, 80];
+        let b = vec![
+            0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x09, 127, 0, 0, 1, 0, 80,
+        ];
         assert_eq!(
             one_shot(b, true).await,
             "failed to read address > common/protocol: unknown address type: 9"

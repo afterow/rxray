@@ -155,7 +155,15 @@ impl Domain {
         if !total.is_multiple_of(label_limit as usize) {
             len_max += 1;
         }
-        Ok(Self { name, len_limit, label_limit, types, edns0, cap, len_max })
+        Ok(Self {
+            name,
+            len_limit,
+            label_limit,
+            types,
+            edns0,
+            cap,
+            len_max,
+        })
     }
 
     /// 官方 `Show()`：`fmt.Sprint(name, cap)`，`Sprint` 对 Stringer 会插一个空格。
@@ -248,7 +256,10 @@ mod tests {
         let d = Domain::new("b.test.org", 200, 50, vec![1, 5, 16, 28], 0).unwrap();
         assert_eq!(d.cap, 115);
         assert_eq!(d.name.len(), 11);
-        assert_eq!(d.len_max, 11 + 1 + encoded_len(115) + encoded_len(115) / 50 + 1);
+        assert_eq!(
+            d.len_max,
+            11 + 1 + encoded_len(115) + encoded_len(115) / 50 + 1
+        );
     }
 
     #[test]
@@ -256,13 +267,31 @@ mod tests {
         for (name, len, label, types, edns, err) in [
             ("a..b", 255, 63, vec![1], 0, "invalid domain"),
             ("a.b", 300, 63, vec![1], 0, "lenLimit < 0 || lenLimit > 255"),
-            ("a.b", 255, 80, vec![1], 0, "labelLimit < 0 || labelLimit > 63"),
+            (
+                "a.b",
+                255,
+                80,
+                vec![1],
+                0,
+                "labelLimit < 0 || labelLimit > 63",
+            ),
             ("a.b", 255, 63, vec![], 0, "empty types"),
             ("a.b", 255, 63, vec![2], 0, "unknown types"),
-            ("a.b", 255, 63, vec![1], 100, "edns0 != 0 && (edns0 < 512 || edns0 > 4096)"),
+            (
+                "a.b",
+                255,
+                63,
+                vec![1],
+                100,
+                "edns0 != 0 && (edns0 < 512 || edns0 > 4096)",
+            ),
             ("a.b", 4, 63, vec![1], 0, "lenLimit < int(name.Length)+1"),
         ] {
-            assert_eq!(Domain::new(name, len, label, types, edns).unwrap_err(), err, "{name}");
+            assert_eq!(
+                Domain::new(name, len, label, types, edns).unwrap_err(),
+                err,
+                "{name}"
+            );
         }
     }
 

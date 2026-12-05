@@ -9,8 +9,8 @@
 use std::io;
 
 use bytes::Bytes;
-use http::{Request, Response};
 use http::header::{HeaderMap, HeaderValue};
+use http::{Request, Response};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -227,8 +227,12 @@ async fn handle_stream<F, Fut>(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let bad = if req.method() != http::Method::POST || !content_type.starts_with("application/grpc") {
-        Some(format!("grpc: unexpected request {} {content_type}", req.method()))
+    let bad = if req.method() != http::Method::POST || !content_type.starts_with("application/grpc")
+    {
+        Some(format!(
+            "grpc: unexpected request {} {content_type}",
+            req.method()
+        ))
     } else if !path.starts_with(&format!("/{service}/")) {
         Some(format!("grpc: unexpected path {path}"))
     } else {

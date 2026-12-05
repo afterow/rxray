@@ -404,5 +404,3 @@ impl Literal {
         Ok(())
     }
 }
-
-

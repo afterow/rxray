@@ -145,10 +145,16 @@ pub fn parse_mask_address(c: &str) -> Result<(i32, i32), String> {
         other => {
             let parts: Vec<&str> = other.split('+').collect();
             if let Some(p) = parts.first().filter(|p| !p.is_empty()) {
-                m4 = p.trim_start_matches('/').parse::<i32>().map_err(|e| e.to_string())?;
+                m4 = p
+                    .trim_start_matches('/')
+                    .parse::<i32>()
+                    .map_err(|e| e.to_string())?;
             }
             if let Some(p) = parts.get(1).filter(|p| !p.is_empty()) {
-                m6 = p.trim_start_matches('/').parse::<i32>().map_err(|e| e.to_string())?;
+                m6 = p
+                    .trim_start_matches('/')
+                    .parse::<i32>()
+                    .map_err(|e| e.to_string())?;
             }
         }
     }
@@ -255,10 +261,7 @@ pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String>
     }
     // 有 `log` 段：access/error 缺省都走 Console；没有 `log` 段：官方 `DefaultLogConfig`
     // 是 error=Console / access=None。
-    let (ek, ep) = classify(
-        log.and_then(|l| l.error.as_deref()),
-        (DEST_STDOUT, None),
-    );
+    let (ek, ep) = classify(log.and_then(|l| l.error.as_deref()), (DEST_STDOUT, None));
     let mut ak_ap = classify(
         log.and_then(|l| l.access.as_deref()),
         if log.is_some() {
@@ -283,7 +286,11 @@ pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String>
 
     let mut err_file = None;
     if let Some(p) = ep.as_deref() {
-        match std::fs::OpenOptions::new().append(true).create(true).open(p) {
+        match std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(p)
+        {
             Ok(f) => err_file = Some(f),
             Err(e) => {
                 return Err(format!(
@@ -295,7 +302,11 @@ pub fn configure(log: Option<&crate::config::LogSettings>) -> Result<(), String>
     }
     let mut acc_file = None;
     if let Some(p) = ap.as_deref() {
-        match std::fs::OpenOptions::new().append(true).create(true).open(p) {
+        match std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(p)
+        {
             Ok(f) => acc_file = Some(f),
             Err(e) => {
                 return Err(format!(
@@ -329,7 +340,10 @@ pub fn set_dns_default_out(tag: &str) {
 }
 
 pub fn dns_default_out() -> &'static str {
-    DNS_DEFAULT_OUT.get().map(|s| s.as_str()).unwrap_or("direct")
+    DNS_DEFAULT_OUT
+        .get()
+        .map(|s| s.as_str())
+        .unwrap_or("direct")
 }
 
 /// `log.dnsLog`：官方把 DNSLog 写到 **access** 目标（`app/log/log.go`）。
@@ -401,7 +415,8 @@ pub fn restart() -> Result<(), String> {
     if ACCESS_KIND.load(Ordering::Relaxed) == DEST_FILE {
         let path = ACCESS_PATH.lock().unwrap().clone();
         if let Some(p) = path {
-            let f = open_append(&p).ok_or_else(|| format!("failed to open access log file: {p}"))?;
+            let f =
+                open_append(&p).ok_or_else(|| format!("failed to open access log file: {p}"))?;
             *ACCESS_FILE.lock().unwrap() = Some(f);
         }
     }
@@ -538,7 +553,8 @@ pub fn write_access_status(
         return;
     }
     let detour = detour.and_then(map_detour);
-    let line = format_access_line_status(timestamp, src, status, to, detour.as_deref(), reason, email);
+    let line =
+        format_access_line_status(timestamp, src, status, to, detour.as_deref(), reason, email);
     emit(ACCESS_KIND.load(Ordering::Relaxed), &ACCESS_FILE, &line);
 }
 
@@ -697,11 +713,11 @@ mod tests {
     #[test]
     fn batch374_ipv6_from_uses_brackets() {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-        assert_eq!(fmt_addr(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 5), "1.2.3.4:5");
         assert_eq!(
-            fmt_addr(IpAddr::V6(Ipv6Addr::LOCALHOST), 5),
-            "[::1]:5"
+            fmt_addr(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 5),
+            "1.2.3.4:5"
         );
+        assert_eq!(fmt_addr(IpAddr::V6(Ipv6Addr::LOCALHOST), 5), "[::1]:5");
     }
 
     #[test]
@@ -719,7 +735,10 @@ mod tests {
                 Some(&format!("{} >> {}", dns_system_tag(), dns_default_out())),
                 None,
             ),
-            format!("t from DNS accepted udp:127.0.0.1:15354 [{} >> direct]", dns_system_tag())
+            format!(
+                "t from DNS accepted udp:127.0.0.1:15354 [{} >> direct]",
+                dns_system_tag()
+            )
         );
     }
 
@@ -737,8 +756,14 @@ mod tests {
             "2026/12/02 09:32:37.924409 from udp:127.0.0.1:53277 accepted udp:8.8.8.8:53 [socks -> dns-out]"
         );
         // 默认出站用 `>>`。
-        assert!(format_access_line_detour("t", "udp:1.1.1.1:1", "udp:2.2.2.2:2", Some("socks >> direct"), None)
-            .ends_with("[socks >> direct]"));
+        assert!(format_access_line_detour(
+            "t",
+            "udp:1.1.1.1:1",
+            "udp:2.2.2.2:2",
+            Some("socks >> direct"),
+            None
+        )
+        .ends_with("[socks >> direct]"));
     }
 
     #[test]
@@ -866,7 +891,10 @@ mod tests {
             ..Default::default()
         }))
         .unwrap();
-        assert_eq!(mask_line("from tcp:[2001:db8::1]:443"), "from tcp:[2001:db8::/32]:443");
+        assert_eq!(
+            mask_line("from tcp:[2001:db8::1]:443"),
+            "from tcp:[2001:db8::/32]:443"
+        );
         // 非法值：configure 直接失败（官方启动失败）
         let err = configure(Some(&crate::config::LogSettings {
             mask_address: Some("3".to_string()),
@@ -898,7 +926,13 @@ mod tests {
         );
         // 只有出站 tag：`[<out>]`
         assert_eq!(
-            format_access_line_full("t", "1.2.3.4:5", "tcp:6.7.8.9:443", Some(("", "freedom-out")), None),
+            format_access_line_full(
+                "t",
+                "1.2.3.4:5",
+                "tcp:6.7.8.9:443",
+                Some(("", "freedom-out")),
+                None
+            ),
             "t from 1.2.3.4:5 accepted tcp:6.7.8.9:443 [freedom-out]"
         );
         // 占位被映射成空：内部 `in`/`direct` 不再出现在行里
@@ -908,14 +942,20 @@ mod tests {
         assert_eq!(map_tag(&IN_DISPLAY, "doko-in"), "doko-in");
         // 整串 Detour：出站空 → 整段 None；否则按分隔符重组
         assert_eq!(map_detour("in >> direct"), None);
-        assert_eq!(map_detour("in >> freedom-out"), Some("freedom-out".to_string()));
+        assert_eq!(
+            map_detour("in >> freedom-out"),
+            Some("freedom-out".to_string())
+        );
         assert_eq!(map_detour("doko-in >> direct"), None);
         assert_eq!(
             map_detour("doko-in ==> freedom-out"),
             Some("doko-in ==> freedom-out".to_string())
         );
         // `->` 路由规则命中
-        assert_eq!(map_detour("doko-in -> freedom-out"), Some("doko-in -> freedom-out".to_string()));
+        assert_eq!(
+            map_detour("doko-in -> freedom-out"),
+            Some("doko-in -> freedom-out".to_string())
+        );
 
         // Go errno 文本
         let e = std::fs::File::open("/proc/nonexistent/x.log").unwrap_err();

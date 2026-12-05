@@ -5,12 +5,12 @@ pub use self::{
 };
 
 mod block;
+mod coding;
 mod dynamic;
 mod field;
 mod parse_error;
 mod static_;
 mod stream;
-mod coding;
 mod varint;
 mod vas;
 
@@ -19,7 +19,6 @@ mod encoder;
 
 mod prefix_int;
 mod prefix_string;
-
 
 #[derive(Debug)]
 pub enum Error {

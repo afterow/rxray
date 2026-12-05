@@ -441,7 +441,9 @@ pub struct MkcpLegacySocket {
 
 impl fmt::Debug for MkcpLegacySocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MkcpLegacySocket").field("mask", &self.mask).finish()
+        f.debug_struct("MkcpLegacySocket")
+            .field("mask", &self.mask)
+            .finish()
     }
 }
 
@@ -449,7 +451,8 @@ impl MkcpLegacySocket {
     pub fn new(inner: Arc<dyn AsyncUdpSocket>, mask: MkcpLegacy) -> io::Result<Arc<Self>> {
         // 官方 `NewConnClient` 在 Wrap 阶段拼 dns 报文头，非法域名此时才会失败。
         if let MkcpLegacy::Header(h) = &mask {
-            h.prepare().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            h.prepare()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         }
         Ok(Arc::new(Self { inner, mask }))
     }
@@ -491,7 +494,9 @@ impl AsyncUdpSocket for MkcpLegacySocket {
             let mut kept: Vec<(Vec<u8>, RecvMeta)> = Vec::new();
             for i in 0..n {
                 let len = meta[i].len;
-                if let Some(plain) = self.mask.open(&bufs[i][..len]) { kept.push((plain, meta[i])) }
+                if let Some(plain) = self.mask.open(&bufs[i][..len]) {
+                    kept.push((plain, meta[i]))
+                }
             }
             if kept.is_empty() {
                 continue;
@@ -571,7 +576,10 @@ mod tests {
             MkcpLegacy::Original
         ));
         let v: serde_json::Value = serde_json::json!({"value":"pw"});
-        assert!(matches!(MkcpLegacy::from_settings(Some(&v)).unwrap(), MkcpLegacy::Aes128Gcm(_)));
+        assert!(matches!(
+            MkcpLegacy::from_settings(Some(&v)).unwrap(),
+            MkcpLegacy::Aes128Gcm(_)
+        ));
         assert_eq!(
             MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"bogus"}))).unwrap_err(),
             "invalid header bogus"
@@ -595,13 +603,22 @@ mod tests {
     #[test]
     fn header_sizes_and_templates() {
         // 官方 `Size()` 与六个模板的固定字节。
-        for (name, size) in [("dtls", 13usize), ("srtp", 4), ("utp", 4), ("wechat", 13), ("wireguard", 4)] {
+        for (name, size) in [
+            ("dtls", 13usize),
+            ("srtp", 4),
+            ("utp", 4),
+            ("wechat", 13),
+            ("wireguard", 4),
+        ] {
             let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header": name}))).unwrap();
-            let MkcpLegacy::Header(h) = &m else { panic!("{name}") };
+            let MkcpLegacy::Header(h) = &m else {
+                panic!("{name}")
+            };
             assert_eq!(h.size(), size, "{name}");
         }
         // wireguard / utp 恒定，srtp 的 number 从 1 起，wechat 的 sn 从 1 起。
-        let wg = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"wireguard"}))).unwrap();
+        let wg =
+            MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"wireguard"}))).unwrap();
         assert_eq!(wg.seal(b"x"), [0x04, 0, 0, 0, b'x']);
         let utp = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"utp"}))).unwrap();
         assert_eq!(utp.seal(b"x"), [0, 0, 0, 0, b'x']);
@@ -631,7 +648,9 @@ mod tests {
     fn header_dns_matches_official_layout() {
         // `www.baidu.com` → 15 字节问题段 + 12 字节报文头 + 4 字节类型/类 = 31
         let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns"}))).unwrap();
-        let MkcpLegacy::Header(h) = &m else { panic!("dns") };
+        let MkcpLegacy::Header(h) = &m else {
+            panic!("dns")
+        };
         h.prepare().expect("dns prepare");
         assert_eq!(h.size(), 31);
         let wire = m.seal(b"x");
@@ -652,8 +671,12 @@ mod tests {
             .collect();
         assert!(ids.windows(2).any(|w| w[0] != w[1]), "事务 ID 应随机变化");
         // 自定义域名与反斜杠转义、空域名默认 www.baidu.com
-        let custom = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns","value":"a.b"}))).unwrap();
-        let MkcpLegacy::Header(h2) = &custom else { panic!() };
+        let custom =
+            MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns","value":"a.b"})))
+                .unwrap();
+        let MkcpLegacy::Header(h2) = &custom else {
+            panic!()
+        };
         h2.prepare().expect("dns prepare");
         // "a.b." → [1,a][1,b][0] = 5 字节问题段，加 12 字节报文头 + 4 字节类型/类
         assert_eq!(h2.size(), 12 + 5 + 4);
@@ -667,12 +690,14 @@ mod tests {
         // 非法域名：`-test` 放行（`from_settings` 成功），运行期 `prepare` 才报官方文案。
         // 单标签超过 63 字节 → 官方 `bad rdata`
         let long = "x".repeat(300);
-        let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns","value":long}))).unwrap();
+        let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns","value":long})))
+            .unwrap();
         let MkcpLegacy::Header(h) = &m else { panic!() };
         assert_eq!(h.prepare().unwrap_err(), "bad rdata");
         // 总长超过 0x100 的缓冲区 → 官方 `buffer size too small`
         let many = "a.".repeat(130) + "b";
-        let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns","value":many}))).unwrap();
+        let m = MkcpLegacy::from_settings(Some(&serde_json::json!({"header":"dns","value":many})))
+            .unwrap();
         let MkcpLegacy::Header(h) = &m else { panic!() };
         assert_eq!(h.prepare().unwrap_err(), "buffer size too small");
     }

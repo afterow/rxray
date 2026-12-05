@@ -100,7 +100,13 @@ impl Suite {
 
     /// RFC 8446 7.1 HKDF-Expand-Label. `secret` is already a PRK, so it goes
     /// straight into HKDF-Expand (`from_prk`), never through another Extract.
-    pub(crate) fn expand_label(self, secret: &[u8], label: &str, context: &[u8], len: usize) -> Vec<u8> {
+    pub(crate) fn expand_label(
+        self,
+        secret: &[u8],
+        label: &str,
+        context: &[u8],
+        len: usize,
+    ) -> Vec<u8> {
         let full = format!("tls13 {label}");
         let mut info = Vec::with_capacity(full.len() + context.len() + 5);
         info.extend_from_slice(&(len as u16).to_be_bytes()); // RFC 8446 HkdfLabel: uint16 length
@@ -137,8 +143,12 @@ pub(crate) enum RecordAead {
 impl RecordAead {
     pub(crate) fn new(suite: Suite, key: &[u8]) -> Self {
         match suite {
-            Suite::Aes128GcmSha256 => RecordAead::Aes128(Aes128Gcm::new(GenericArray::from_slice(key))),
-            Suite::Aes256GcmSha384 => RecordAead::Aes256(Aes256Gcm::new(GenericArray::from_slice(key))),
+            Suite::Aes128GcmSha256 => {
+                RecordAead::Aes128(Aes128Gcm::new(GenericArray::from_slice(key)))
+            }
+            Suite::Aes256GcmSha384 => {
+                RecordAead::Aes256(Aes256Gcm::new(GenericArray::from_slice(key)))
+            }
             Suite::Chacha20Poly1305Sha256 => {
                 RecordAead::ChaCha(ChaCha20Poly1305::new(GenericArray::from_slice(key)))
             }
@@ -161,9 +171,15 @@ impl RecordAead {
 
     pub(crate) fn decrypt(&self, nonce: &[u8; 12], data: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
         match self {
-            RecordAead::Aes128(c) => c.decrypt(GenericArray::from_slice(nonce), Payload { msg: data, aad }).ok(),
-            RecordAead::Aes256(c) => c.decrypt(GenericArray::from_slice(nonce), Payload { msg: data, aad }).ok(),
-            RecordAead::ChaCha(c) => c.decrypt(GenericArray::from_slice(nonce), Payload { msg: data, aad }).ok(),
+            RecordAead::Aes128(c) => c
+                .decrypt(GenericArray::from_slice(nonce), Payload { msg: data, aad })
+                .ok(),
+            RecordAead::Aes256(c) => c
+                .decrypt(GenericArray::from_slice(nonce), Payload { msg: data, aad })
+                .ok(),
+            RecordAead::ChaCha(c) => c
+                .decrypt(GenericArray::from_slice(nonce), Payload { msg: data, aad })
+                .ok(),
         }
     }
 }

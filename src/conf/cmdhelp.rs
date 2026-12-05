@@ -262,7 +262,6 @@ const H_VLESSENC: &str = r#"usage: xray vlessenc
 Generate decryption/encryption json pair (VLESS Encryption).
 "#;
 
-
 /// 返回某条命令（可含子命令，如 `tls cert`）的帮助文本；未知返回 `None`。
 pub fn help_for(path: &[String]) -> Option<&'static str> {
     if let Some(first) = path.first() {

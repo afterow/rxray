@@ -93,7 +93,10 @@ pub async fn read_request<S: AsyncRead + Unpin>(
         });
     }
     if cmd[0] != 1 && cmd[0] != 2 {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "vless: bad command"));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "vless: bad command",
+        ));
     }
     let udp = cmd[0] == 2;
     let mut port_bytes = [0u8; 2];
@@ -130,7 +133,15 @@ pub async fn read_request<S: AsyncRead + Unpin>(
 
     let mut user = [0u8; 16];
     user.copy_from_slice(&head[1..17]);
-    Ok(Request { uuid: user, target, port, flow, udp, email, level })
+    Ok(Request {
+        uuid: user,
+        target,
+        port,
+        flow,
+        udp,
+        email,
+        level,
+    })
 }
 
 fn parse_addon_flow(addon: &[u8]) -> Option<String> {
@@ -281,7 +292,11 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
                     );
                 }
             }
-            let pkg = if has_pkg { Some("proxy/vless/inbound") } else { None };
+            let pkg = if has_pkg {
+                Some("proxy/vless/inbound")
+            } else {
+                None
+            };
             crate::log_inbound_connection_end(pkg, &wrapped);
             return Err(io::Error::new(e.kind(), wrapped));
         }
@@ -310,13 +325,19 @@ where
     if fallbacks.is_empty() {
         return serve_with_peer(stream, users, peer, local, udp, tcp).await;
     }
-    let mut tee = Tee { inner: &mut stream, log: Vec::new() };
+    let mut tee = Tee {
+        inner: &mut stream,
+        log: Vec::new(),
+    };
     match read_request(&mut tee, users).await {
         Ok(req) => {
             let captured = std::mem::take(&mut tee.log);
             drop(tee);
             if std::env::var_os("RXRAY_DBG").is_some() {
-                eprintln!("SDBG vless ok after {} fallback probe bytes", captured.len());
+                eprintln!(
+                    "SDBG vless ok after {} fallback probe bytes",
+                    captured.len()
+                );
             }
             handle_request(stream, req, peer, local, udp, tcp, crate::session::new_id()).await
         }
@@ -328,7 +349,9 @@ where
                 Some(fb) => fb,
                 None => {
                     if std::env::var_os("RXRAY_DBG").is_some() {
-                        eprintln!("SDBG fallback none matched (name={sni:?} alpn={alpn:?} path={path:?})");
+                        eprintln!(
+                            "SDBG fallback none matched (name={sni:?} alpn={alpn:?} path={path:?})"
+                        );
                     }
                     // Official behaviour: no matching fallback closes the connection.
                     return Ok(());
@@ -360,7 +383,9 @@ pub fn select_fallback<'a>(
     alpn: Option<&str>,
     path: Option<&str>,
 ) -> Option<&'a crate::config::Fallback> {
-    select_fallback_ex(fallbacks, sni, alpn, path).ok().map(|p| p.fb)
+    select_fallback_ex(fallbacks, sni, alpn, path)
+        .ok()
+        .map(|p| p.fb)
 }
 
 pub fn select_fallback_ex<'a>(
@@ -373,14 +398,11 @@ pub fn select_fallback_ex<'a>(
     // name 层：先精确找，找不到时在「有多项或没有默认项」的前提下做**子串**匹配并取最长；
     // alpn 层：精确，找不到回退默认 `""`；path 层：只在「有多项或没有默认项」时才用提取的
     // path，且必须是精确 key（不是前缀）。
-    let name_of = |f: &crate::config::Fallback| {
-        f.name.as_deref().unwrap_or("").to_ascii_lowercase()
-    };
-    let alpn_of = |f: &crate::config::Fallback| {
-        f.alpn.as_deref().unwrap_or("").to_ascii_lowercase()
-    };
-    let path_of =
-        |f: &crate::config::Fallback| f.path.clone().unwrap_or_default();
+    let name_of =
+        |f: &crate::config::Fallback| f.name.as_deref().unwrap_or("").to_ascii_lowercase();
+    let alpn_of =
+        |f: &crate::config::Fallback| f.alpn.as_deref().unwrap_or("").to_ascii_lowercase();
+    let path_of = |f: &crate::config::Fallback| f.path.clone().unwrap_or_default();
 
     let names = dedup(fallbacks.iter().map(name_of));
     let mut name = sni.unwrap_or("").to_ascii_lowercase();
@@ -413,13 +435,20 @@ pub fn select_fallback_ex<'a>(
     if !alpns.contains(&alpn) {
         return Err("failed to find the default \"alpn\" config");
     }
-    let group2: Vec<&crate::config::Fallback> =
-        group1.iter().copied().filter(|f| alpn_of(f) == alpn).collect();
+    let group2: Vec<&crate::config::Fallback> = group1
+        .iter()
+        .copied()
+        .filter(|f| alpn_of(f) == alpn)
+        .collect();
 
     let paths = dedup(group2.iter().map(|f| path_of(f)));
     let multi = paths.len() > 1 || !paths.iter().any(|p| p.is_empty());
     // 官方只在 path 层有多项时提取请求行里的 path，并立刻打 `realPath = <path>`。
-    let real_path = if multi { path.map(str::to_string) } else { None };
+    let real_path = if multi {
+        path.map(str::to_string)
+    } else {
+        None
+    };
     let mut want_path = real_path.clone().unwrap_or_default();
     if !paths.contains(&want_path) {
         want_path = String::new();
@@ -508,7 +537,9 @@ fn proxy_v1_header(peer: Option<SocketAddr>, local: Option<SocketAddr>) -> Vec<u
     match (peer, local) {
         (Some(p), Some(l)) => {
             let (fam, src, dst) = match (&p, &l) {
-                (SocketAddr::V4(_), SocketAddr::V4(_)) => ("TCP4", p.ip().to_string(), l.ip().to_string()),
+                (SocketAddr::V4(_), SocketAddr::V4(_)) => {
+                    ("TCP4", p.ip().to_string(), l.ip().to_string())
+                }
                 _ => ("TCP6", ip6_str(p.ip()), ip6_str(l.ip())),
             };
             format!("PROXY {fam} {src} {dst} {} {}\r\n", p.port(), l.port()).into_bytes()
@@ -585,11 +616,10 @@ where
     }
     let Some(mut upstream) = upstream else {
         return Err(io::Error::other(format!(
-                "failed to dial to {} > common/retry: [{}] > common/retry: all retry attempts failed",
-                fb.dest,
-                errs.join(", ")
-            ),
-        ));
+            "failed to dial to {} > common/retry: [{}] > common/retry: all retry attempts failed",
+            fb.dest,
+            errs.join(", ")
+        )));
     };
     let prologue = fallback_prologue(fb.xver, peer, local)?;
     if !prologue.is_empty() {
@@ -690,7 +720,11 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         if let Some((router, tag)) = udp.as_ref() {
             let udp_meta = crate::route::RouteMeta {
                 source: peer.map(|p| p.ip()),
-                user: if req.email.is_empty() { None } else { Some(req.email.clone()) },
+                user: if req.email.is_empty() {
+                    None
+                } else {
+                    Some(req.email.clone())
+                },
                 protocol: None,
                 local_ip: local.map(|a| a.ip()),
                 local_port: local.map(|a| a.port()).unwrap_or(0),
@@ -699,7 +733,13 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 // 批次 467：服务端 UDP 路径保持原有 Warning 时点（`resolve_inner` 内立即打）。
                 defer_out_tag_warning: false,
             };
-            match crate::trojan_server::udp_route_with(Some(router.as_ref()), &host, port, tag, &udp_meta) {
+            match crate::trojan_server::udp_route_with(
+                Some(router.as_ref()),
+                &host,
+                port,
+                tag,
+                &udp_meta,
+            ) {
                 crate::trojan_server::UdpVerdict::Drop(out) if out == "block" => {
                     stream.flush().await?;
                     return Ok(());
@@ -766,7 +806,11 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 .map(|(_, t)| t.clone())
                 .or_else(|| tcp.as_ref().map(|(_, t)| t.clone()))
                 .unwrap_or_default(),
-            email: if req.email.is_empty() { None } else { Some(req.email.clone()) },
+            email: if req.email.is_empty() {
+                None
+            } else {
+                Some(req.email.clone())
+            },
             out_tag: crate::logsink::default_out_tag().unwrap_or_else(|| "direct".to_string()),
             sid,
         });
@@ -788,17 +832,30 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 format!("tcp:{}:{}", req.target, req.port)
             },
             detour: true,
-            email: if req.email.is_empty() { None } else { Some(req.email.clone()) },
+            email: if req.email.is_empty() {
+                None
+            } else {
+                Some(req.email.clone())
+            },
             sid,
         });
         crate::dispatch_stream(
             ctx,
             crate::stats::meter(stream, req.email.clone(), req.level),
-            crate::socks::Request { host: req.target.clone(), port: req.port, cmd: 1, socks4: false },
+            crate::socks::Request {
+                host: req.target.clone(),
+                port: req.port,
+                cmd: 1,
+                socks4: false,
+            },
             tag,
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),
             local.map(|a| a.port()).unwrap_or(0),
-            if req.email.is_empty() { None } else { Some(req.email.clone()) },
+            if req.email.is_empty() {
+                None
+            } else {
+                Some(req.email.clone())
+            },
             access,
             // 批次 473：透传客户端 socket 两端地址给 mux fetch 行。
             local.zip(peer),
@@ -809,7 +866,12 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
     let addr: SocketAddr = format!("{}:{}", req.target, req.port)
         .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("vless: bad target: {e}")))?;
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("vless: bad target: {e}"),
+            )
+        })?;
     if let Some(delay) = crate::finalrule::server_gate("tcp", addr.port(), addr.ip()) {
         stream.write_all(&[0u8, 0u8]).await?;
         stream.flush().await?;
@@ -830,7 +892,10 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 
     if std::env::var_os("RXRAY_DBG").is_some() {
-        eprintln!("SDBG vless request parsed target={} port={}", req.target, req.port);
+        eprintln!(
+            "SDBG vless request parsed target={} port={}",
+            req.target, req.port
+        );
     }
 
     // 两向独立复制：任一方向 EOF 不影响另一方向继续（官方 `buf.Copy` 双向同语义）。
@@ -861,7 +926,11 @@ mod tests {
     async fn batch406_mux_command_reports_port_zero() {
         // 官方解析 mux 请求后 Port 为 0（wire 上没有 port/address），日志是 `tcp:v1.mux.cool:0`。
         let user = [7u8; 16];
-        let users = vec![VlessUser { uuid: user, email: "u@x".into(), level: 0 }];
+        let users = vec![VlessUser {
+            uuid: user,
+            email: "u@x".into(),
+            level: 0,
+        }];
         let mut req = vec![0u8]; // version
         req.extend_from_slice(&user);
         req.push(0); // addon length
@@ -877,8 +946,14 @@ mod tests {
     #[test]
     fn flow_addon_is_parsed() {
         // protobuf: 0x0a (field1, string) + len 16 + "xtls-rprx-vision"
-        let addon = [0x0au8, 16, b'x', b't', b'l', b's', b'-', b'r', b'p', b'r', b'x', b'-', b'v', b'i', b's', b'i', b'o', b'n'];
-        assert_eq!(parse_addon_flow(&addon).as_deref(), Some("xtls-rprx-vision"));
+        let addon = [
+            0x0au8, 16, b'x', b't', b'l', b's', b'-', b'r', b'p', b'r', b'x', b'-', b'v', b'i',
+            b's', b'i', b'o', b'n',
+        ];
+        assert_eq!(
+            parse_addon_flow(&addon).as_deref(),
+            Some("xtls-rprx-vision")
+        );
     }
 
     #[test]
@@ -886,7 +961,12 @@ mod tests {
         assert_eq!(parse_addon_flow(&[]), None);
     }
 
-    fn fb(dest: &str, name: Option<&str>, alpn: Option<&str>, path: Option<&str>) -> crate::config::Fallback {
+    fn fb(
+        dest: &str,
+        name: Option<&str>,
+        alpn: Option<&str>,
+        path: Option<&str>,
+    ) -> crate::config::Fallback {
         crate::config::Fallback {
             dest: dest.to_string(),
             xver: 0,
@@ -945,7 +1025,9 @@ mod tests {
     #[test]
     fn xver_zero_sends_nothing() {
         let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-        assert!(fallback_prologue(0, Some(peer), Some(peer)).unwrap().is_empty());
+        assert!(fallback_prologue(0, Some(peer), Some(peer))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -984,10 +1066,13 @@ mod tests {
                 .unwrap();
         });
         let mut buf = [0u8; 5];
-        tokio::time::timeout(std::time::Duration::from_secs(5), client.read_exact(&mut buf))
-            .await
-            .expect("fallback response timeout")
-            .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.read_exact(&mut buf),
+        )
+        .await
+        .expect("fallback response timeout")
+        .unwrap();
         assert_eq!(&buf, b"FB-OK");
         h.await.unwrap();
     }
@@ -1024,7 +1109,10 @@ mod tests {
         assert_eq!(pick.real_path.as_deref(), Some("/api"));
         assert_eq!(pick.fb.dest, "10.0.0.1:1");
         let only = vec![fb("10.0.0.2:2", None, None, None)];
-        assert!(select_fallback_ex(&only, None, None, Some("/x")).unwrap().real_path.is_none());
+        assert!(select_fallback_ex(&only, None, None, Some("/x"))
+            .unwrap()
+            .real_path
+            .is_none());
 
         // Go `dial tcp <addr>: connect: connection refused` 文本。
         let e = std::io::Error::from_raw_os_error(111);
@@ -1061,7 +1149,12 @@ mod tests {
                 .dest,
             "10.0.0.2:2"
         );
-        assert_eq!(select_fallback(&list, Some("other.org"), None, None).unwrap().dest, "10.0.0.9:9");
+        assert_eq!(
+            select_fallback(&list, Some("other.org"), None, None)
+                .unwrap()
+                .dest,
+            "10.0.0.9:9"
+        );
 
         // 没有默认 name 项且不匹配时，官方直接报错（返回 None）。
         let noname = vec![fb("10.0.0.1:1", Some("example.com"), None, None)];
@@ -1073,12 +1166,27 @@ mod tests {
             fb("10.0.0.3:3", None, None, Some("/api")),
             fb("10.0.0.9:9", None, None, None),
         ];
-        assert_eq!(select_fallback(&paths, None, None, Some("/api")).unwrap().dest, "10.0.0.3:3");
-        assert_eq!(select_fallback(&paths, None, None, Some("/api/v1")).unwrap().dest, "10.0.0.9:9");
+        assert_eq!(
+            select_fallback(&paths, None, None, Some("/api"))
+                .unwrap()
+                .dest,
+            "10.0.0.3:3"
+        );
+        assert_eq!(
+            select_fallback(&paths, None, None, Some("/api/v1"))
+                .unwrap()
+                .dest,
+            "10.0.0.9:9"
+        );
 
         // 只有默认 path 项时忽略提取出来的 path（官方 len(pfb) > 1 条件）。
         let only = vec![fb("10.0.0.9:9", None, None, None)];
-        assert_eq!(select_fallback(&only, None, None, Some("/whatever")).unwrap().dest, "10.0.0.9:9");
+        assert_eq!(
+            select_fallback(&only, None, None, Some("/whatever"))
+                .unwrap()
+                .dest,
+            "10.0.0.9:9"
+        );
     }
 
     #[test]
@@ -1091,7 +1199,9 @@ mod tests {
         ];
         // first rule matches h2 + /a, second matches /a for any ALPN.
         assert_eq!(
-            select_fallback(&list, None, Some("H2"), Some("/a")).unwrap().dest,
+            select_fallback(&list, None, Some("H2"), Some("/a"))
+                .unwrap()
+                .dest,
             "10.0.0.2:2"
         );
         assert_eq!(
@@ -1107,7 +1217,10 @@ mod tests {
             "10.0.0.3:3"
         );
         // catch-all last entry
-        assert_eq!(select_fallback(&list, None, None, None).unwrap().dest, "10.0.0.4:4");
+        assert_eq!(
+            select_fallback(&list, None, None, None).unwrap().dest,
+            "10.0.0.4:4"
+        );
         let none = vec![fb("10.0.0.9:9", None, Some("h2"), None)];
         assert!(select_fallback(&none, None, Some("http/1.1"), None).is_none());
     }

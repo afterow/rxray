@@ -16,7 +16,10 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
         if ob.protocol != "vless" && !is_trojan && !is_ss && !is_vmess {
             continue;
         }
-        let tag = ob.tag.clone().unwrap_or_else(|| format!("proxy{}", proxies.len()));
+        let tag = ob
+            .tag
+            .clone()
+            .unwrap_or_else(|| format!("proxy{}", proxies.len()));
         let mut vnexts = Vec::new();
         let mut trojan_password = None;
         let mut ss_server = None;
@@ -32,7 +35,11 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
                 .and_then(SsMethod::parse)
                 .ok_or_else(|| format!("outbound {tag}: unsupported shadowsocks method"))?;
             ss_server = Some((
-                format!("{}:{}", srv.address.clone().unwrap_or_default(), srv.port.unwrap_or(0)),
+                format!(
+                    "{}:{}",
+                    srv.address.clone().unwrap_or_default(),
+                    srv.port.unwrap_or(0)
+                ),
                 method,
                 srv.password.clone().unwrap_or_default(),
             ));
@@ -67,7 +74,11 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
         if is_trojan {
             for srv in out_servers(&ob.settings.clone().unwrap_or_default()) {
                 vnexts.push(VnextClient {
-                    server: format!("{}:{}", srv.address.clone().unwrap_or_default(), srv.port.unwrap_or(0)),
+                    server: format!(
+                        "{}:{}",
+                        srv.address.clone().unwrap_or_default(),
+                        srv.port.unwrap_or(0)
+                    ),
                     uuid: [0u8; 16],
                     flow: String::new(),
                     enc: None,
@@ -78,18 +89,26 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
         let vnext_list = ob.settings.as_ref().and_then(|s| s.vnext.as_ref());
         if let Some(list) = vnext_list {
             for vnext in list {
-                let Some(user) = vnext.users.first() else { continue };
+                let Some(user) = vnext.users.first() else {
+                    continue;
+                };
                 let uuid = parse_uuid(&user.id)?;
                 let enc = if is_vless {
                     user.encryption
                         .as_deref()
                         .filter(|e| !e.is_empty() && *e != "none")
-                        .and_then(|e| parse_vless_enc(e, user.xor_mode, user.seconds, user.padding.as_deref()))
+                        .and_then(|e| {
+                            parse_vless_enc(e, user.xor_mode, user.seconds, user.padding.as_deref())
+                        })
                 } else {
                     None
                 };
                 vnexts.push(VnextClient {
-                    server: format!("{}:{}", vnext.address.clone().unwrap_or_default(), vnext.port),
+                    server: format!(
+                        "{}:{}",
+                        vnext.address.clone().unwrap_or_default(),
+                        vnext.port
+                    ),
                     uuid,
                     flow: user.flow.clone(),
                     enc,
@@ -100,11 +119,17 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
         // `settings.address/port/id` 等价于单条 vnext + 单用户。
         if vnexts.is_empty() && (is_vless || is_vmess) {
             if let (Some(addr), Some(p), Some(id)) = (
-                ob.settings.as_ref().and_then(|s| s.address.as_ref().and_then(|a| a.text())),
+                ob.settings
+                    .as_ref()
+                    .and_then(|s| s.address.as_ref().and_then(|a| a.text())),
                 ob.settings.as_ref().and_then(|s| s.port),
                 ob.settings.as_ref().and_then(|s| s.id.clone()),
             ) {
-                let flow = ob.settings.as_ref().and_then(|s| s.flow.clone()).unwrap_or_default();
+                let flow = ob
+                    .settings
+                    .as_ref()
+                    .and_then(|s| s.flow.clone())
+                    .unwrap_or_default();
                 let enc = if is_vless {
                     ob.settings
                         .as_ref()
@@ -137,13 +162,21 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
             if x.max_connections.map(|r| r.to).unwrap_or(0) > 0
                 && x.max_concurrency.map(|r| r.to).unwrap_or(0) > 0
             {
-                return Err("xhttp: maxConnections cannot be specified together with maxConcurrency".to_string());
+                return Err(
+                    "xhttp: maxConnections cannot be specified together with maxConcurrency"
+                        .to_string(),
+                );
             }
         }
         // 官方 `MuxConfig.Build`：Concurrency < 0 完全关闭 mux；0 视作默认 8。
         let mux_concurrency_raw = ob.mux.as_ref().and_then(|m| m.concurrency).unwrap_or(8);
-        let mux_enabled = ob.mux.as_ref().map(|m| m.enabled).unwrap_or(false) && mux_concurrency_raw > 0;
-        let mux_concurrency = if mux_concurrency_raw > 0 { mux_concurrency_raw as usize } else { 8 };
+        let mux_enabled =
+            ob.mux.as_ref().map(|m| m.enabled).unwrap_or(false) && mux_concurrency_raw > 0;
+        let mux_concurrency = if mux_concurrency_raw > 0 {
+            mux_concurrency_raw as usize
+        } else {
+            8
+        };
         proxies.push(std::sync::Arc::new(ProxyOut {
             tag,
             vnexts,

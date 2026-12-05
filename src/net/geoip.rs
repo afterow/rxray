@@ -39,7 +39,9 @@ fn read_varint(b: &[u8], i: &mut usize) -> Option<u64> {
 fn walk<F: FnMut(u64, u8, Option<(usize, usize)>)>(b: &[u8], mut f: F) {
     let mut i = 0;
     while i < b.len() {
-        let Some(key) = read_varint(b, &mut i) else { return };
+        let Some(key) = read_varint(b, &mut i) else {
+            return;
+        };
         let field = key >> 3;
         let wire = (key & 7) as u8;
         match wire {
@@ -50,7 +52,9 @@ fn walk<F: FnMut(u64, u8, Option<(usize, usize)>)>(b: &[u8], mut f: F) {
                 f(field, wire, None);
             }
             2 => {
-                let Some(len) = read_varint(b, &mut i) else { return };
+                let Some(len) = read_varint(b, &mut i) else {
+                    return;
+                };
                 let start = i;
                 let end = i + len as usize;
                 if end > b.len() {
@@ -89,7 +93,9 @@ fn parse_cidr(b: &[u8]) -> Option<(IpAddr, u8)> {
                 if field == 1 {
                     let bytes = &b[i..end];
                     ip = match bytes.len() {
-                        4 => Some(IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))),
+                        4 => Some(IpAddr::V4(Ipv4Addr::new(
+                            bytes[0], bytes[1], bytes[2], bytes[3],
+                        ))),
                         16 => {
                             let mut oct = [0u8; 16];
                             oct.copy_from_slice(bytes);
@@ -143,7 +149,11 @@ fn asset_location(file: &str) -> PathBuf {
     let dir = std::env::var("XRAY_LOCATION_ASSET")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("xray.location.asset").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            std::env::var("xray.location.asset")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             std::env::current_exe()
@@ -199,15 +209,25 @@ fn cached(file: &str) -> Result<Vec<(String, Entry)>, String> {
 /// 按官方 asset 规则定位并读出整个 dat（`geosite` 也复用它）。
 pub(crate) fn read_dat(file: &str) -> Result<Vec<u8>, String> {
     if !is_local(file) {
-        return Err(format!("failed to open {file} > asset path must stay in asset directory"));
+        return Err(format!(
+            "failed to open {file} > asset path must stay in asset directory"
+        ));
     }
     let path = asset_location(file);
     // 官方先 `os.Stat`（失败文案是 `stat <path>: …`），再由 `NewFileReader` 真打开。
     if let Err(e) = std::fs::metadata(&path) {
-        return Err(format!("failed to open {file} > stat {}: {}", path.display(), io_msg(&e)));
+        return Err(format!(
+            "failed to open {file} > stat {}: {}",
+            path.display(),
+            io_msg(&e)
+        ));
     }
     std::fs::read(&path).map_err(|e| {
-        format!("failed to open {file} > open {}: {}", path.display(), io_msg(&e))
+        format!(
+            "failed to open {file} > open {}: {}",
+            path.display(),
+            io_msg(&e)
+        )
     })
 }
 
@@ -284,7 +304,11 @@ mod tests {
     #[test]
     fn parse_dat_reads_code_cidr_and_reverse() {
         let data = dat(&[
-            geoip_msg("CN", &[cidr_msg([1, 2, 4, 0], 24), cidr_msg([223, 5, 5, 5], 32)], false),
+            geoip_msg(
+                "CN",
+                &[cidr_msg([1, 2, 4, 0], 24), cidr_msg([223, 5, 5, 5], 32)],
+                false,
+            ),
             geoip_msg("PRIVATE", &[cidr_msg([127, 0, 0, 0], 8)], true),
         ]);
         let list = parse_dat(&data);
@@ -300,7 +324,10 @@ mod tests {
 
     #[test]
     fn parse_dat_keeps_ipv6_and_defaults_prefix() {
-        let mut v6 = field_bytes(1, &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let mut v6 = field_bytes(
+            1,
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        );
         v6.extend(encode_varint(2 << 3));
         v6.extend(encode_varint(128));
         let no_prefix = {

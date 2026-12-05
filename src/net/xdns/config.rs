@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::domain::Domain;
 use super::dns::{TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_TXT};
+use super::domain::Domain;
 
 /// 官方 `errors.LogInfo` 走**异步 buffered logger**：`-test` 失败时 `os.Exit(23)` 会把还没
 /// flush 的尾部日志整段丢掉，所以只有整段配置校验成功时那批
@@ -69,7 +69,11 @@ impl XdnsSettings {
     pub fn build_domains(&self, default_types: &[u16]) -> Result<Vec<Arc<Domain>>, String> {
         let mut out = Vec::with_capacity(self.domain_cfgs.len());
         for c in &self.domain_cfgs {
-            let types = if c.types.is_empty() { default_types.to_vec() } else { c.types.clone() };
+            let types = if c.types.is_empty() {
+                default_types.to_vec()
+            } else {
+                c.types.clone()
+            };
             let d = Domain::new(&c.name, c.len_limit, c.label_limit, types, c.edns0)?;
             out.push(Arc::new(d));
         }
@@ -80,7 +84,11 @@ impl XdnsSettings {
 /// 官方 `Build` 的 resolver 地址走 `url.Parse`（无 `://` 时先补 `udp://`），
 /// 再按 scheme 分派；这里连同 `net/url` 的报错文案一起复刻。
 fn parse_resolver_addr(raw: &str) -> Result<(ResolverKind, String), String> {
-    let full = if raw.contains("://") { raw.to_string() } else { format!("udp://{raw}") };
+    let full = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("udp://{raw}")
+    };
     let u = go_parse_url(&full)?;
     let kind = match u.scheme.as_str() {
         "tcp" => ResolverKind::Tcp,
@@ -93,9 +101,17 @@ fn parse_resolver_addr(raw: &str) -> Result<(ResolverKind, String), String> {
         let rest = &full[u.scheme.len()..];
         return Ok((kind, format!("{}{}", u.scheme, rest)));
     }
-    let port = if u.port.is_empty() { "53".to_string() } else { u.port.clone() };
+    let port = if u.port.is_empty() {
+        "53".to_string()
+    } else {
+        u.port.clone()
+    };
     // `net.JoinHostPort`：IPv6 字面量补方括号；空 host 时是 `:53`（官方放行）。
-    let addr = if u.host.contains(':') { format!("[{}]:{port}", u.host) } else { format!("{}:{port}", u.host) };
+    let addr = if u.host.contains(':') {
+        format!("[{}]:{port}", u.host)
+    } else {
+        format!("{}:{port}", u.host)
+    };
     Ok((kind, addr))
 }
 
@@ -110,7 +126,9 @@ fn go_quote(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -157,19 +175,28 @@ fn go_parse_url(full: &str) -> Result<GoUrl, String> {
     let scheme = scheme_raw.to_ascii_lowercase();
     // authority 段：到第一个 `/`、`?` 或 `#` 为止；`@` 前是 userinfo，丢弃。
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
     let (host, port) = if let Some(h) = hostport.strip_prefix('[') {
         let Some((host, tail)) = h.split_once(']') else {
             return fail("missing ']' in host".to_string());
         };
-        (host.to_string(), tail.strip_prefix(':').unwrap_or("").to_string())
+        (
+            host.to_string(),
+            tail.strip_prefix(':').unwrap_or("").to_string(),
+        )
     } else {
         match hostport.rsplit_once(':') {
             Some((h, p)) => (h.to_string(), p.to_string()),
             None => (hostport.to_string(), String::new()),
         }
     };
-    if let Some(c) = host.chars().find(|c| *c == ' ' || *c == '<' || *c == '>' || *c == '"') {
+    if let Some(c) = host
+        .chars()
+        .find(|c| *c == ' ' || *c == '<' || *c == '>' || *c == '"')
+    {
         return fail(format!("invalid character \"{c}\" in host name"));
     }
     Ok(GoUrl { scheme, host, port })
@@ -181,7 +208,10 @@ fn normalize_host_port(raw: &str) -> Result<String, String> {
     let authority = raw.split(['/', '?', '#']).next().unwrap_or("");
     let (host, port) = if let Some(h) = authority.strip_prefix('[') {
         match h.split_once(']') {
-            Some((host, tail)) => (host.to_string(), tail.strip_prefix(':').unwrap_or("").to_string()),
+            Some((host, tail)) => (
+                host.to_string(),
+                tail.strip_prefix(':').unwrap_or("").to_string(),
+            ),
             None => (authority.to_string(), String::new()),
         }
     } else {
@@ -190,11 +220,19 @@ fn normalize_host_port(raw: &str) -> Result<String, String> {
             _ => (authority.to_string(), String::new()),
         }
     };
-    let port = if port.is_empty() { "53".to_string() } else { port };
+    let port = if port.is_empty() {
+        "53".to_string()
+    } else {
+        port
+    };
     if host.is_empty() {
         return Err("infra/conf: invalid protocol".to_string());
     }
-    let addr = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+    let addr = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
     Ok(addr)
 }
 
@@ -202,9 +240,7 @@ fn normalize_host_port(raw: &str) -> Result<String, String> {
 /// 逐 resolver 解析地址，最后校验 `extraPoll`。
 pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSettings, String> {
     let empty = serde_json::Map::new();
-    let obj = settings
-        .and_then(|v| v.as_object())
-        .unwrap_or(&empty);
+    let obj = settings.and_then(|v| v.as_object()).unwrap_or(&empty);
     let mut domains = Vec::new();
     let mut domain_cfgs: Vec<DomainCfg> = Vec::new();
     let mut shows: Vec<String> = Vec::new();
@@ -219,12 +255,22 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
             let raw_types: Vec<u16> = d
                 .get("types")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_i64()).map(|x| x as u16).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_i64())
+                        .map(|x| x as u16)
+                        .collect()
+                })
                 .unwrap_or_default();
-            let names = d.get("names").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let names = d
+                .get("names")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
             for n in names {
                 let name = n.as_str().unwrap_or("");
-                let domain = Domain::new(name, len_limit, label_limit, DEFAULT_TYPES.to_vec(), edns0)?;
+                let domain =
+                    Domain::new(name, len_limit, label_limit, DEFAULT_TYPES.to_vec(), edns0)?;
                 shows.push(domain.show());
                 domains.push(Arc::new(domain));
                 domain_cfgs.push(DomainCfg {
@@ -259,10 +305,20 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
                 };
                 let tls = r.get("tlsConfig").cloned();
                 let quic = r.get("quicConfig").cloned();
-                resolvers.push(ResolverCfg { kind, addr, worker, tls, quic });
+                resolvers.push(ResolverCfg {
+                    kind,
+                    addr,
+                    worker,
+                    tls,
+                    quic,
+                });
                 continue;
             }
-            let addrs = r.get("addrs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let addrs = r
+                .get("addrs")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
             for a in addrs {
                 let raw = a.as_str().unwrap_or("");
                 // `url.Parse` 错误是裸 `*url.Error`（官方链路里没有 `infra/conf:` 前缀），
@@ -274,7 +330,13 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
                         e
                     }
                 })?;
-                resolvers.push(ResolverCfg { kind, addr, worker, tls: None, quic: None });
+                resolvers.push(ResolverCfg {
+                    kind,
+                    addr,
+                    worker,
+                    tls: None,
+                    quic: None,
+                });
             }
         }
     }
@@ -286,7 +348,12 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
     if !(0..=3).contains(&extra_poll) {
         return Err("infra/conf: c.ExtraPoll < 0 || c.ExtraPoll > 3".to_string());
     }
-    Ok(XdnsSettings { domains, domain_cfgs, resolvers, extra_poll })
+    Ok(XdnsSettings {
+        domains,
+        domain_cfgs,
+        resolvers,
+        extra_poll,
+    })
 }
 
 #[cfg(test)]
@@ -348,7 +415,10 @@ mod tests {
         });
         let s = from_settings(Some(&v)).unwrap();
         assert_eq!(s.resolvers[0].kind, ResolverKind::Https);
-        assert_eq!(s.resolvers[0].addr, "https://Example.COM:8443/dns-query?x=1#f");
+        assert_eq!(
+            s.resolvers[0].addr,
+            "https://Example.COM:8443/dns-query?x=1#f"
+        );
         assert_eq!(s.resolvers[1].kind, ResolverKind::Tcp);
         assert_eq!(s.resolvers[1].addr, "8.8.8.8:53");
 
@@ -371,12 +441,18 @@ mod tests {
             .unwrap_err()
         };
         // 都是 `url.Parse` 的裸 `*url.Error`，链路里没有 `infra/conf:` 前缀。
-        assert_eq!(bad("udp://%zz"), "parse \"udp://%zz\": invalid URL escape \"%zz\"");
+        assert_eq!(
+            bad("udp://%zz"),
+            "parse \"udp://%zz\": invalid URL escape \"%zz\""
+        );
         assert_eq!(
             bad("1.1.1.1 53"),
             "parse \"udp://1.1.1.1 53\": invalid character \" \" in host name"
         );
-        assert_eq!(bad("://1.1.1.1"), "parse \"://1.1.1.1\": missing protocol scheme");
+        assert_eq!(
+            bad("://1.1.1.1"),
+            "parse \"://1.1.1.1\": missing protocol scheme"
+        );
         assert_eq!(bad("[::1"), "parse \"udp://[::1\": missing ']' in host");
         assert_eq!(
             bad("1.1.1.1\t53"),
@@ -390,23 +466,37 @@ mod tests {
     fn rejects_like_official() {
         let bad = |v: serde_json::Value| from_settings(Some(&v)).unwrap_err();
         assert_eq!(
-            bad(serde_json::json!({"domains":[{"names":["a..b"]}],"resolvers":[{"addrs":["1.1.1.1"]}]})),
+            bad(
+                serde_json::json!({"domains":[{"names":["a..b"]}],"resolvers":[{"addrs":["1.1.1.1"]}]})
+            ),
             "invalid domain"
         );
         assert_eq!(
-            bad(serde_json::json!({"domains":[{"names":["a.b"],"lenLimit":300}],"resolvers":[{"addrs":["1.1.1.1"]}]})),
+            bad(
+                serde_json::json!({"domains":[{"names":["a.b"],"lenLimit":300}],"resolvers":[{"addrs":["1.1.1.1"]}]})
+            ),
             "lenLimit < 0 || lenLimit > 255"
         );
         assert_eq!(
-            bad(serde_json::json!({"domains":[{"names":["a.b"]}],"resolvers":[{"addrs":["ftp://1.2.3.4"]}]})),
+            bad(
+                serde_json::json!({"domains":[{"names":["a.b"]}],"resolvers":[{"addrs":["ftp://1.2.3.4"]}]})
+            ),
             "infra/conf: invalid protocol"
         );
         assert_eq!(
-            bad(serde_json::json!({"domains":[{"names":["a.b"]}],"resolvers":[{"addrs":["1.1.1.1"]}],"extraPoll":5})),
+            bad(
+                serde_json::json!({"domains":[{"names":["a.b"]}],"resolvers":[{"addrs":["1.1.1.1"]}],"extraPoll":5})
+            ),
             "infra/conf: c.ExtraPoll < 0 || c.ExtraPoll > 3"
         );
         // 空 domains / 空 resolvers 在官方 Build 阶段放行（运行期才报）
-        assert!(from_settings(Some(&serde_json::json!({"domains":[],"resolvers":[{"addrs":["1.1.1.1"]}]}))).is_ok());
-        assert!(from_settings(Some(&serde_json::json!({"domains":[{"names":["a.b"]}],"resolvers":[]}))).is_ok());
+        assert!(from_settings(Some(
+            &serde_json::json!({"domains":[],"resolvers":[{"addrs":["1.1.1.1"]}]})
+        ))
+        .is_ok());
+        assert!(from_settings(Some(
+            &serde_json::json!({"domains":[{"names":["a.b"]}],"resolvers":[]})
+        ))
+        .is_ok());
     }
 }

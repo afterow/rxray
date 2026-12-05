@@ -88,7 +88,10 @@ fn build_log(cfg: Option<&Value>) -> Result<Value, String> {
                     out.insert("errorLogLevel".into(), json!("Warning"));
                 }
             }
-            if get_ci(obj, "dnsLog").and_then(|x| x.as_bool()).unwrap_or(false) {
+            if get_ci(obj, "dnsLog")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+            {
                 out.insert("enableDnsLog".into(), json!(true));
             }
             if let Some(mask) = get_ci(obj, "maskAddress").and_then(|x| x.as_str()) {
@@ -161,20 +164,33 @@ fn build_client_endpoint(
 ) -> Result<Value, String> {
     // 官方：顶层 `address` 非 nil 时直接用它覆盖 servers；否则必须给且只给一个 servers 项。
     let simplified = obj.get("address").filter(|v| !v.is_null()).is_some();
-    let label = if ctx.starts_with("socks") { "SOCKS" } else { "HTTP" };
+    let label = if ctx.starts_with("socks") {
+        "SOCKS"
+    } else {
+        "HTTP"
+    };
     let (address, port, users): (String, u64, Vec<Value>) = if simplified {
         let address = obj.get("address").and_then(|v| v.as_str()).unwrap_or("");
         if address.is_empty() {
             return Err(format!("{ctx}.address 为空"));
         }
         let port = obj.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
-        let has_user = obj.get("user").and_then(|v| v.as_str()).map(|u| !u.is_empty()).unwrap_or(false);
-        let users = if has_user { vec![Value::Object(Map::new())] } else { Vec::new() };
+        let has_user = obj
+            .get("user")
+            .and_then(|v| v.as_str())
+            .map(|u| !u.is_empty())
+            .unwrap_or(false);
+        let users = if has_user {
+            vec![Value::Object(Map::new())]
+        } else {
+            Vec::new()
+        };
         (address.to_string(), port, users)
     } else {
         let servers = obj
             .get("servers")
-            .and_then(|v| v.as_array()).cloned()
+            .and_then(|v| v.as_array())
+            .cloned()
             .unwrap_or_default();
         if servers.len() != 1 {
             return Err(format!(
@@ -190,7 +206,8 @@ fn build_client_endpoint(
         let port = rec.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
         let users = rec
             .get("users")
-            .and_then(|v| v.as_array()).cloned()
+            .and_then(|v| v.as_array())
+            .cloned()
             .unwrap_or_default();
         if users.len() > 1 {
             return Err(format!(
@@ -209,17 +226,35 @@ fn build_client_endpoint(
         let uobj = first.as_object().cloned().unwrap_or_default();
         let (username, pass, level, email) = if simplified {
             (
-                obj.get("user").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                obj.get("pass").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                obj.get("user")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                obj.get("pass")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 obj.get("level").and_then(|v| v.as_u64()).unwrap_or(0),
-                obj.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                obj.get("email")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             )
         } else {
             (
-                uobj.get("user").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                uobj.get("pass").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                uobj.get("user")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                uobj.get("pass")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 uobj.get("level").and_then(|v| v.as_u64()).unwrap_or(0),
-                uobj.get("email").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                uobj.get("email")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
             )
         };
         let mut user = Map::new();
@@ -246,7 +281,9 @@ fn socks_client_settings(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
     strict_keys(
         &obj,
-        &["address", "port", "level", "email", "user", "pass", "servers"],
+        &[
+            "address", "port", "level", "email", "user", "pass", "servers",
+        ],
         "socks settings",
     )?;
     let inner = build_client_endpoint(&obj, "xray.proxy.socks.Account", "socks settings")?;
@@ -260,11 +297,7 @@ fn socks_client_settings(settings: &Value) -> Result<Value, String> {
 }
 
 /// 严格校验 settings 的键：未实现的键必须报错，不允许静默丢弃字段。
-fn strict_keys(
-    obj: &Map<String, Value>,
-    allowed: &[&str],
-    ctx: &str,
-) -> Result<(), String> {
+fn strict_keys(obj: &Map<String, Value>, allowed: &[&str], ctx: &str) -> Result<(), String> {
     for (k, v) in obj {
         if allowed.iter().any(|a| a.eq_ignore_ascii_case(k)) {
             continue;
@@ -297,8 +330,12 @@ fn int32_range(v: &Value) -> Result<(i64, i64), String> {
         }
         Value::String(text) => match text.split_once('-') {
             Some((a, b)) => Ok((
-                a.trim().parse().map_err(|_| format!("invalid range: {text}"))?,
-                b.trim().parse().map_err(|_| format!("invalid range: {text}"))?,
+                a.trim()
+                    .parse()
+                    .map_err(|_| format!("invalid range: {text}"))?,
+                b.trim()
+                    .parse()
+                    .map_err(|_| format!("invalid range: {text}"))?,
             )),
             None => {
                 let x: i64 = text
@@ -316,7 +353,15 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("finalRules 元素必须是对象")?;
     strict_keys(
         obj,
-        &["action", "network", "port", "ip", "delay", "logLevel", "blockDelay"],
+        &[
+            "action",
+            "network",
+            "port",
+            "ip",
+            "delay",
+            "logLevel",
+            "blockDelay",
+        ],
         "finalRules",
     )?;
     let mut out = Map::new();
@@ -353,7 +398,12 @@ fn build_freedom_final_rule(raw: &Value) -> Result<Value, String> {
         }
     });
     if !block {
-        if delay.is_some() || obj.get("logLevel").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty()) {
+        if delay.is_some()
+            || obj
+                .get("logLevel")
+                .and_then(|x| x.as_str())
+                .is_some_and(|s| !s.is_empty())
+        {
             return Err("delay and logLevel are only supported for block finalRules".into());
         }
         return Ok(Value::Object(out));
@@ -451,10 +501,7 @@ fn build_freedom(settings: &Value) -> Result<Value, String> {
                 server.insert("address".into(), json!(host));
             }
             server.insert("port".into(), json!(port));
-            out.insert(
-                "destinationOverride".into(),
-                json!({ "server": server }),
-            );
+            out.insert("destinationOverride".into(), json!({ "server": server }));
         }
     }
     if let Some(rules) = obj.get("finalRules").and_then(|x| x.as_array()) {
@@ -484,7 +531,11 @@ fn build_blackhole(settings: &Value) -> Result<Value, String> {
     strict_keys(&obj, &["response"], "blackhole settings")?;
     let mut out = Map::new();
     if let Some(response) = obj.get("response").and_then(|x| x.as_object()) {
-        strict_keys(response, &["type", "customResponseData"], "blackhole response")?;
+        strict_keys(
+            response,
+            &["type", "customResponseData"],
+            "blackhole response",
+        )?;
         let kind = response
             .get("type")
             .and_then(|x| x.as_str())
@@ -561,7 +612,9 @@ fn build_http_client(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
     strict_keys(
         &obj,
-        &["address", "port", "user", "pass", "level", "email", "servers", "headers"],
+        &[
+            "address", "port", "user", "pass", "level", "email", "servers", "headers",
+        ],
         "http settings",
     )?;
     let headers = string_map(obj.get("headers"), "http settings.headers")?;
@@ -587,7 +640,6 @@ fn build_http_client(settings: &Value) -> Result<Value, String> {
     }
     Ok(typed("xray.proxy.http.ClientConfig", cfg))
 }
-
 
 /// Go `uuid.ParseString` 的规范化：接受标准/无连字符/urn:uuid:/大括号形式，输出小写 8-4-4-4-12。
 fn normalize_uuid(text: &str) -> Result<String, String> {
@@ -639,9 +691,10 @@ fn uint_list(v: Option<&Value>) -> Vec<u64> {
         .unwrap_or_default()
 }
 
-
 fn b64_url_raw_decode(text: &str) -> Option<Vec<u8>> {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text)
+        .ok()
 }
 
 /// 复刻 `mlkem768x25519plus` 串解析（入站 decryption / 出站 encryption 两套长度规则）。
@@ -752,13 +805,17 @@ fn build_vless_account(
             );
         }
         if encryption.is_empty() {
-            return Err("VLESS users: please add/set \"encryption\":\"none\" for every user".into());
+            return Err(
+                "VLESS users: please add/set \"encryption\":\"none\" for every user".into(),
+            );
         }
         if let Some(parts) = parse_mlkem(&encryption, false) {
             encryption = parts.tail.clone();
             mlkem_state = Some(parts);
         } else if encryption != "none" {
-            return Err(format!("VLESS users: unsupported \"encryption\": {encryption}"));
+            return Err(format!(
+                "VLESS users: unsupported \"encryption\": {encryption}"
+            ));
         }
         // 官方把 "none" 原样留在 Account.Encryption 里，不清空。
         match flow.as_str() {
@@ -813,7 +870,11 @@ fn build_vless_account(
         account.insert("encryption".into(), json!(encryption));
     }
     let user_seed = uint_list(obj.get("testseed"));
-    let seed = if user_seed.len() < 4 { testseed } else { &user_seed[..] };
+    let seed = if user_seed.len() < 4 {
+        testseed
+    } else {
+        &user_seed[..]
+    };
     if !seed.is_empty() {
         account.insert("testseed".into(), json!(seed));
     }
@@ -852,7 +913,9 @@ fn build_fallback(raw: &Value, ctx: &str) -> Result<Value, String> {
     let path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
     if !path.is_empty() {
         if !path.starts_with('/') {
-            return Err(format!("{ctx} fallbacks: \"path\" must be empty or start with \"/\""));
+            return Err(format!(
+                "{ctx} fallbacks: \"path\" must be empty or start with \"/\""
+            ));
         }
         out.insert("path".into(), json!(path));
     }
@@ -915,7 +978,14 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
     strict_keys(
         &obj,
-        &["users", "clients", "decryption", "fallbacks", "flow", "testseed"],
+        &[
+            "users",
+            "clients",
+            "decryption",
+            "fallbacks",
+            "flow",
+            "testseed",
+        ],
         "vless settings",
     )?;
     let mut out = Map::new();
@@ -970,7 +1040,9 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
             "VLESS settings: please add/set \"decryption\":\"none\" to every settings".to_string(),
         );
     } else {
-        return Err(format!("VLESS settings: unsupported \"decryption\": {decryption}"));
+        return Err(format!(
+            "VLESS settings: unsupported \"decryption\": {decryption}"
+        ));
     }
     if let Some(fbs) = obj.get("fallbacks").and_then(|v| v.as_array()) {
         let final_dec = out
@@ -978,7 +1050,10 @@ fn build_vless_inbound(settings: &Value) -> Result<Value, String> {
             .and_then(|v| v.as_str())
             .unwrap_or("none");
         if final_dec != "none" && !fbs.is_empty() {
-            return Err("VLESS settings: \"fallbacks\" can not be used together with \"decryption\"".to_string());
+            return Err(
+                "VLESS settings: \"fallbacks\" can not be used together with \"decryption\""
+                    .to_string(),
+            );
         }
         let mut list = Vec::new();
         for fb in fbs {
@@ -996,8 +1071,18 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
     strict_keys(
         &obj,
         &[
-            "address", "port", "level", "email", "id", "flow", "seed", "encryption", "reverse",
-            "testpre", "testseed", "vnext",
+            "address",
+            "port",
+            "level",
+            "email",
+            "id",
+            "flow",
+            "seed",
+            "encryption",
+            "reverse",
+            "testpre",
+            "testseed",
+            "vnext",
         ],
         "vless settings",
     )?;
@@ -1036,7 +1121,15 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
         }
         None => {
             // 简化写法：id/flow/encryption 等直接写在 settings 上
-            for key in ["id", "flow", "encryption", "testseed", "testpre", "level", "email"] {
+            for key in [
+                "id",
+                "flow",
+                "encryption",
+                "testseed",
+                "testpre",
+                "level",
+                "email",
+            ] {
                 if let Some(v) = obj.get(key) {
                     user_obj.insert(key.to_string(), v.clone());
                 }
@@ -1073,14 +1166,11 @@ fn build_vless_outbound(settings: &Value) -> Result<Value, String> {
         }
     };
     server.insert("user".into(), build_user_message(&user_obj, account));
-    Ok(typed(
-        "xray.proxy.vless.outbound.Config",
-        {
-            let mut m = Map::new();
-            m.insert("vnext".into(), Value::Object(server));
-            m
-        },
-    ))
+    Ok(typed("xray.proxy.vless.outbound.Config", {
+        let mut m = Map::new();
+        m.insert("vnext".into(), Value::Object(server));
+        m
+    }))
 }
 
 fn vmess_security(text: &str) -> &'static str {
@@ -1124,11 +1214,7 @@ fn build_vmess_account(obj: &Map<String, Value>, outbound: bool) -> Result<Value
 
 fn build_vmess_inbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
-    strict_keys(
-        &obj,
-        &["users", "clients", "default"],
-        "vmess settings",
-    )?;
+    strict_keys(&obj, &["users", "clients", "default"], "vmess settings")?;
     let mut out = Map::new();
     if let Some(def) = obj.get("default").and_then(|v| v.as_object()) {
         let level = def.get("level").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1159,7 +1245,14 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
     strict_keys(
         &obj,
         &[
-            "address", "port", "level", "email", "id", "security", "experiments", "vnext",
+            "address",
+            "port",
+            "level",
+            "email",
+            "id",
+            "security",
+            "experiments",
+            "vnext",
         ],
         "vmess settings",
     )?;
@@ -1210,14 +1303,11 @@ fn build_vmess_outbound(settings: &Value) -> Result<Value, String> {
     }
     let account = build_vmess_account(&user_obj, true)?;
     server.insert("user".into(), build_user_message(&user_obj, account));
-    Ok(typed(
-        "xray.proxy.vmess.outbound.Config",
-        {
-            let mut m = Map::new();
-            m.insert("Receiver".into(), Value::Object(server));
-            m
-        },
-    ))
+    Ok(typed("xray.proxy.vmess.outbound.Config", {
+        let mut m = Map::new();
+        m.insert("Receiver".into(), Value::Object(server));
+        m
+    }))
 }
 
 fn cipher_from_string(text: &str) -> &'static str {
@@ -1253,7 +1343,9 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
     strict_keys(
         &obj,
-        &["method", "password", "level", "email", "users", "clients", "network"],
+        &[
+            "method", "password", "level", "email", "users", "clients", "network",
+        ],
         "shadowsocks settings",
     )?;
     let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -1305,9 +1397,7 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
                 let uobj = u.as_object().cloned().unwrap_or_default();
                 let m = uobj.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 if !m.is_empty() {
-                    return Err(
-                        "shadowsocks 2022 (relay): users must have empty method".into(),
-                    );
+                    return Err("shadowsocks 2022 (relay): users must have empty method".into());
                 }
                 let address = uobj
                     .get("address")
@@ -1354,14 +1444,11 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
                 }
             }
             let key = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
-            let account = typed(
-                "xray.proxy.shadowsocks_2022.Account",
-                {
-                    let mut m = Map::new();
-                    m.insert("key".into(), json!(key));
-                    m
-                },
-            );
+            let account = typed("xray.proxy.shadowsocks_2022.Account", {
+                let mut m = Map::new();
+                m.insert("key".into(), json!(key));
+                m
+            });
             users_out.push(build_user_message(&uobj, account));
         }
         if !users_out.is_empty() {
@@ -1370,7 +1457,10 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
         if !networks.is_empty() {
             out.insert("network".into(), Value::Array(networks));
         }
-        return Ok(typed("xray.proxy.shadowsocks_2022.MultiUserServerConfig", out));
+        return Ok(typed(
+            "xray.proxy.shadowsocks_2022.MultiUserServerConfig",
+            out,
+        ));
     }
     let mut out = Map::new();
     match users {
@@ -1387,15 +1477,12 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
                 if cipher_name == "UNKNOWN" {
                     return Err(format!("unsupported cipher method: {cipher}"));
                 }
-                let account = typed(
-                    "xray.proxy.shadowsocks.Account",
-                    {
-                        let mut m = Map::new();
-                        m.insert("password".into(), json!(password));
-                        m.insert("cipherType".into(), json!(cipher_name));
-                        m
-                    },
-                );
+                let account = typed("xray.proxy.shadowsocks.Account", {
+                    let mut m = Map::new();
+                    m.insert("password".into(), json!(password));
+                    m.insert("cipherType".into(), json!(cipher_name));
+                    m
+                });
                 users_out.push(build_user_message(&uobj, account));
             }
             out.insert("users".into(), Value::Array(users_out));
@@ -1422,15 +1509,12 @@ fn build_ss_inbound(settings: &Value) -> Result<Value, String> {
             }
             user.insert(
                 "account".into(),
-                typed(
-                    "xray.proxy.shadowsocks.Account",
-                    {
-                        let mut m = Map::new();
-                        m.insert("password".into(), json!(password));
-                        m.insert("cipherType".into(), json!(cipher_name));
-                        m
-                    },
-                ),
+                typed("xray.proxy.shadowsocks.Account", {
+                    let mut m = Map::new();
+                    m.insert("password".into(), json!(password));
+                    m.insert("cipherType".into(), json!(cipher_name));
+                    m
+                }),
             );
             out.insert("users".into(), Value::Array(vec![Value::Object(user)]));
         }
@@ -1527,15 +1611,12 @@ fn build_ss_outbound(settings: &Value) -> Result<Value, String> {
     }
     user.insert(
         "account".into(),
-        typed(
-            "xray.proxy.shadowsocks.Account",
-            {
-                let mut m = Map::new();
-                m.insert("password".into(), json!(password));
-                m.insert("cipherType".into(), json!(cipher_name));
-                m
-            },
-        ),
+        typed("xray.proxy.shadowsocks.Account", {
+            let mut m = Map::new();
+            m.insert("password".into(), json!(password));
+            m.insert("cipherType".into(), json!(cipher_name));
+            m
+        }),
     );
     server.insert("user".into(), Value::Object(user));
     let mut out = Map::new();
@@ -1545,11 +1626,7 @@ fn build_ss_outbound(settings: &Value) -> Result<Value, String> {
 
 fn build_trojan_inbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().cloned().unwrap_or_default();
-    strict_keys(
-        &obj,
-        &["users", "clients", "fallbacks"],
-        "trojan settings",
-    )?;
+    strict_keys(&obj, &["users", "clients", "fallbacks"], "trojan settings")?;
     let mut out = Map::new();
     let users = match obj.get("clients").and_then(|v| v.as_array()) {
         Some(a) => Some(a),
@@ -1559,20 +1636,21 @@ fn build_trojan_inbound(settings: &Value) -> Result<Value, String> {
         let mut users_out = Vec::new();
         for u in list {
             let uobj = u.as_object().ok_or("trojan user 必须是对象")?;
-            if uobj.get("flow").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+            if uobj
+                .get("flow")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+            {
                 return Err("Flow for Trojan 已移除".into());
             }
             let password = uobj.get("password").and_then(|v| v.as_str()).unwrap_or("");
-            let account = typed(
-                "xray.proxy.trojan.Account",
-                {
-                    let mut m = Map::new();
-                    if !password.is_empty() {
-                        m.insert("password".into(), json!(password));
-                    }
-                    m
-                },
-            );
+            let account = typed("xray.proxy.trojan.Account", {
+                let mut m = Map::new();
+                if !password.is_empty() {
+                    m.insert("password".into(), json!(password));
+                }
+                m
+            });
             users_out.push(build_user_message(uobj, account));
         }
         if !users_out.is_empty() {
@@ -1665,14 +1743,11 @@ fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
     }
     user.insert(
         "account".into(),
-        typed(
-            "xray.proxy.trojan.Account",
-            {
-                let mut m = Map::new();
-                m.insert("password".into(), json!(password));
-                m
-            },
-        ),
+        typed("xray.proxy.trojan.Account", {
+            let mut m = Map::new();
+            m.insert("password".into(), json!(password));
+            m
+        }),
     );
     server.insert("user".into(), Value::Object(user));
     let mut out = Map::new();
@@ -1680,12 +1755,15 @@ fn build_trojan_outbound(settings: &Value) -> Result<Value, String> {
     Ok(typed("xray.proxy.trojan.ClientConfig", out))
 }
 
-
 // ===== tunnel 类协议：masque / hysteria / wireguard / tun =====
 
 fn build_masque_inbound(settings: &Value) -> Result<Value, String> {
     let obj = settings.as_object().ok_or("MASQUE settings 必须是对象")?;
-    strict_keys(obj, &["users", "clients", "address", "mtu"], "masque settings")?;
+    strict_keys(
+        obj,
+        &["users", "clients", "address", "mtu"],
+        "masque settings",
+    )?;
     let users = match obj.get("clients").and_then(|v| v.as_array()) {
         Some(a) => Some(a),
         None => obj.get("users").and_then(|v| v.as_array()),
@@ -1721,7 +1799,10 @@ fn build_masque_inbound(settings: &Value) -> Result<Value, String> {
                     user.insert("level".into(), json!(level));
                 }
             }
-            user.insert("account".into(), typed("xray.proxy.masque.Account", account));
+            user.insert(
+                "account".into(),
+                typed("xray.proxy.masque.Account", account),
+            );
             users_out.push(Value::Object(user));
         }
         if !users_out.is_empty() {
@@ -1900,19 +1981,27 @@ fn parse_wireguard_key(text: &str) -> Result<String, String> {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed)
     };
     match decoded {
-        Ok(bytes) => Ok(bytes
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()),
+        Ok(bytes) => Ok(bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()),
         Err(_) => Err("failed to deserialize key".to_string()),
     }
 }
 
 fn build_wireguard(settings: &Value) -> Result<Value, String> {
-    let obj = settings.as_object().ok_or("wireguard settings 必须是对象")?;
+    let obj = settings
+        .as_object()
+        .ok_or("wireguard settings 必须是对象")?;
     strict_keys(
         obj,
-        &["secretKey", "address", "peers", "mtu", "reserved", "noKernelTun", "remoteDNS", "IsClient"],
+        &[
+            "secretKey",
+            "address",
+            "peers",
+            "mtu",
+            "reserved",
+            "noKernelTun",
+            "remoteDNS",
+            "IsClient",
+        ],
         "wireguard settings",
     )?;
     let secret_raw = obj.get("secretKey").and_then(|v| v.as_str()).unwrap_or("");
@@ -1942,25 +2031,39 @@ fn build_wireguard(settings: &Value) -> Result<Value, String> {
             out.insert("endpoint".into(), v.clone());
         }
     }
-    let peers = obj.get("peers").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let peers = obj
+        .get("peers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     let mut peer_msgs: Vec<Value> = Vec::new();
     for p in &peers {
         let pobj = p.as_object().ok_or("wireguard peers: invalid peer")?;
         strict_keys(
             pobj,
-            &["publicKey", "preSharedKey", "endpoint", "keepAlive", "allowedIPs", "level", "email"],
+            &[
+                "publicKey",
+                "preSharedKey",
+                "endpoint",
+                "keepAlive",
+                "allowedIPs",
+                "level",
+                "email",
+            ],
             "wireguard peer",
         )?;
         let mut peer = Map::new();
         if let Some(pk) = pobj.get("publicKey").and_then(|v| v.as_str()) {
             if !pk.is_empty() {
-                let v = parse_wireguard_key(pk).map_err(|e| format!("invalid WireGuard key: {e}"))?;
+                let v =
+                    parse_wireguard_key(pk).map_err(|e| format!("invalid WireGuard key: {e}"))?;
                 peer.insert("publicKey".into(), json!(v));
             }
         }
         if let Some(psk) = pobj.get("preSharedKey").and_then(|v| v.as_str()) {
             if !psk.is_empty() {
-                let v = parse_wireguard_key(psk).map_err(|e| format!("invalid WireGuard key: {e}"))?;
+                let v =
+                    parse_wireguard_key(psk).map_err(|e| format!("invalid WireGuard key: {e}"))?;
                 peer.insert("preSharedKey".into(), json!(v));
             }
         }
@@ -1996,7 +2099,10 @@ fn build_wireguard(settings: &Value) -> Result<Value, String> {
                     user.insert("level".into(), json!(level));
                 }
             }
-            user.insert("account".into(), typed("xray.proxy.wireguard.PeerConfig", peer));
+            user.insert(
+                "account".into(),
+                typed("xray.proxy.wireguard.PeerConfig", peer),
+            );
             peer_msgs.push(Value::Object(user));
         }
     }
@@ -2028,7 +2134,11 @@ fn build_wireguard(settings: &Value) -> Result<Value, String> {
     if is_client {
         out.insert("isClient".into(), Value::Bool(true));
     }
-    if obj.get("noKernelTun").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if obj
+        .get("noKernelTun")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("noKernelTun".into(), Value::Bool(true));
     }
     let dns = obj
@@ -2210,11 +2320,17 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
     let mut out = Map::new();
     let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
     if name.is_empty() {
-        return Err("tun.name 未设置时官方会随机生成 utun10-1024，无法逐字节复刻；请显式配置 name".to_string());
+        return Err(
+            "tun.name 未设置时官方会随机生成 utun10-1024，无法逐字节复刻；请显式配置 name"
+                .to_string(),
+        );
     }
     out.insert("name".into(), json!(name));
     let desc = obj.get("desc").and_then(|v| v.as_str()).unwrap_or("");
-    out.insert("desc".into(), json!(if desc.is_empty() { "Wintun" } else { desc }));
+    out.insert(
+        "desc".into(),
+        json!(if desc.is_empty() { "Wintun" } else { desc }),
+    );
     let mtu = obj.get("mtu").and_then(|v| v.as_u64()).unwrap_or(0);
     out.insert("MTU".into(), json!(if mtu == 0 { 1500 } else { mtu }));
     for (json_key, proto_key) in [
@@ -2224,7 +2340,10 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
     ] {
         let list = string_list(obj.get(json_key));
         if !list.is_empty() {
-            out.insert(proto_key.into(), Value::Array(list.iter().map(|s| json!(s)).collect()));
+            out.insert(
+                proto_key.into(),
+                Value::Array(list.iter().map(|s| json!(s)).collect()),
+            );
         }
     }
     if let Some(level) = obj.get("userLevel").and_then(|v| v.as_u64()) {
@@ -2237,7 +2356,9 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
     let routes_set = !string_list(obj.get("autoSystemRoutingTable")).is_empty();
     if std::env::consts::OS == "windows" {
         if !leaks.is_empty() && !routes_set {
-            return Err("autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".to_string());
+            return Err(
+                "autoSystemWfpBlockLeak needs autoSystemRoutingTable to be set".to_string(),
+            );
         }
         let blocks_dns = leaks.iter().any(|v| {
             let l = parse_tun_leak(v);
@@ -2258,7 +2379,10 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
                     .to_string(),
             );
         }
-    } else if obj.get("autoSystemDnsToGateway").and_then(|v| v.as_bool()).unwrap_or(false)
+    } else if obj
+        .get("autoSystemDnsToGateway")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
         && string_list(obj.get("gateway")).is_empty()
     {
         return Err("autoSystemDnsToGateway needs gateway to be set".to_string());
@@ -2276,7 +2400,11 @@ fn build_tun(settings: &Value) -> Result<Value, String> {
     } else if routes_set {
         out.insert("autoOutboundsInterface".into(), json!("auto"));
     }
-    if obj.get("autoSystemDnsToGateway").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if obj
+        .get("autoSystemDnsToGateway")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("autoSystemDnsToGateway".into(), Value::Bool(true));
     }
     Ok(typed("xray.proxy.tun.Config", out))
@@ -2322,7 +2450,11 @@ fn build_dns_outbound(settings: &Value) -> Result<Value, String> {
     let rewrite_port = get_ci(obj, "rewritePort")
         .and_then(|v| v.as_u64())
         .filter(|n| *n != 0)
-        .or_else(|| get_ci(obj, "port").and_then(|v| v.as_u64()).filter(|n| *n != 0));
+        .or_else(|| {
+            get_ci(obj, "port")
+                .and_then(|v| v.as_u64())
+                .filter(|n| *n != 0)
+        });
 
     let mut ep = Map::new();
     if rewrite_network_value != "Unknown" {
@@ -2410,7 +2542,10 @@ fn dns_rule_of(action: &str, q_types: Vec<i64>, rcode: u32) -> Value {
         m.insert("action".into(), json!(action));
     }
     if !q_types.is_empty() {
-        m.insert("qType".into(), Value::Array(q_types.into_iter().map(|n| json!(n)).collect()));
+        m.insert(
+            "qType".into(),
+            Value::Array(q_types.into_iter().map(|n| json!(n)).collect()),
+        );
     }
     if rcode != 0 {
         m.insert("rCode".into(), json!(rcode));
@@ -2473,9 +2608,7 @@ fn build_legacy_dns_rules(obj: &Map<String, Value>) -> Result<Vec<Value>, String
         if !types.is_empty() {
             let mut q = Vec::new();
             for t in types {
-                let n = t
-                    .as_i64()
-                    .ok_or("legacy blockTypes 只能是整数")?;
+                let n = t.as_i64().ok_or("legacy blockTypes 只能是整数")?;
                 if !(0..=65535).contains(&n) {
                     return Err(format!("legacy blockTypes qType out of range: {n}"));
                 }
@@ -2532,7 +2665,6 @@ fn build_protocol_settings(
     }
 }
 
-
 /// `StringList`：接受数组或逗号分隔字符串（`infra/conf.StringList.UnmarshalJSON`）。
 fn string_list(v: Option<&Value>) -> Vec<String> {
     match v {
@@ -2563,7 +2695,11 @@ fn asset_path(file: &str) -> std::path::PathBuf {
     if def.exists() {
         return def;
     }
-    for base in ["/usr/local/share/xray/", "/usr/share/xray/", "/opt/share/xray/"] {
+    for base in [
+        "/usr/local/share/xray/",
+        "/usr/share/xray/",
+        "/opt/share/xray/",
+    ] {
         let p = std::path::Path::new(base).join(file);
         if p.exists() {
             return p;
@@ -2608,11 +2744,15 @@ fn geo_file_has_code(file: &str, code: &str) -> Result<bool, String> {
         let (x, ni) = read_varint_at(&bytes, i)?;
         i = ni;
         if x == 0 {
-            return Err(format!("failed to check code {code} from {file}: invalid body length: {x}"));
+            return Err(format!(
+                "failed to check code {code} from {file}: invalid body length: {x}"
+            ));
         }
         let body_len = x as usize;
         if i + body_len > bytes.len() {
-            return Err(format!("failed to check code {code} from {file}: unexpected EOF"));
+            return Err(format!(
+                "failed to check code {code} from {file}: unexpected EOF"
+            ));
         }
         if tag == 0x0a
             && body_len >= need
@@ -2713,7 +2853,9 @@ fn parse_cidr(text: &str) -> Result<Value, String> {
             .parse()
             .map_err(|_| format!("illegal ip rule: {text} (invalid CIDR prefix length)"))?;
         if parsed > max_prefix {
-            return Err(format!("illegal ip rule: {text} (CIDR prefix length exceeds max)"));
+            return Err(format!(
+                "illegal ip rule: {text} (CIDR prefix length exceeds max)"
+            ));
         }
         parsed
     };
@@ -2843,15 +2985,24 @@ fn port_value(v: &Value) -> Result<Value, String> {
     match v {
         Value::String(_) => Ok(v.clone()),
         Value::Number(_) => Ok(v.clone()),
-        _ => Err(format!("invalid port: {}", serde_json::to_string(v).unwrap_or_default())),
+        _ => Err(format!(
+            "invalid port: {}",
+            serde_json::to_string(v).unwrap_or_default()
+        )),
     }
 }
 
 fn build_routing_rule(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("routing rule 必须是对象")?;
     let mut out = Map::new();
-    let outbound_tag = obj.get("outboundTag").and_then(|x| x.as_str()).unwrap_or("");
-    let balancer_tag = obj.get("balancerTag").and_then(|x| x.as_str()).unwrap_or("");
+    let outbound_tag = obj
+        .get("outboundTag")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let balancer_tag = obj
+        .get("balancerTag")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
     if !outbound_tag.is_empty() {
         out.insert("TargetTag".into(), json!({ "Tag": outbound_tag }));
     } else if !balancer_tag.is_empty() {
@@ -3079,10 +3230,13 @@ fn build_balancer(raw: &Value) -> Result<Value, String> {
         let body = build_least_load_settings(settings)?;
         out.insert(
             "strategySettings".into(),
-            typed("xray.app.router.StrategyLeastLoadConfig", match body {
-                Value::Object(m) => m,
-                _ => Map::new(),
-            }),
+            typed(
+                "xray.app.router.StrategyLeastLoadConfig",
+                match body {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                },
+            ),
         );
     }
     if let Some(f) = obj.get("fallbackTag").and_then(|x| x.as_str()) {
@@ -3143,7 +3297,6 @@ fn build_router(raw: &Value) -> Result<Value, String> {
     }
     Ok(typed("xray.app.router.Config", out))
 }
-
 
 // ---------------------------------------------------------------- streamSettings（9-8e）
 
@@ -3318,7 +3471,11 @@ fn build_tls_cert(raw: &Value) -> Result<Value, String> {
             out.insert("ocspStapling".into(), json!(n));
         }
     }
-    if obj.get("buildChain").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if obj
+        .get("buildChain")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("buildChain".into(), json!(true));
     }
     Ok(Value::Object(out))
@@ -3360,7 +3517,9 @@ fn build_tls_config(raw: &Value) -> Result<Value, String> {
     }
     let mut out = Map::new();
     if let Some(certs) = obj.get("certificates") {
-        let arr = certs.as_array().ok_or("tlsSettings.certificates 必须是数组")?;
+        let arr = certs
+            .as_array()
+            .ok_or("tlsSettings.certificates 必须是数组")?;
         let mut built = Vec::new();
         for item in arr {
             built.push(build_tls_cert(item)?);
@@ -3425,8 +3584,8 @@ fn build_tls_config(raw: &Value) -> Result<Value, String> {
                 continue;
             }
             let clean = item.replace(':', "");
-            let bytes = hex::decode(&clean)
-                .map_err(|e| format!("pinnedPeerCertSha256 解析失败: {e}"))?;
+            let bytes =
+                hex::decode(&clean).map_err(|e| format!("pinnedPeerCertSha256 解析失败: {e}"))?;
             if bytes.len() != 32 {
                 return Err(format!("incorrect pinnedPeerCertSha256 length: {item}"));
             }
@@ -3536,7 +3695,11 @@ fn parse_spider_x(text: &str) -> (String, Vec<i64>) {
         None => (text, None),
     };
     let (path, query, force_query) = match before_frag.find('?') {
-        Some(i) => (&before_frag[..i], Some(&before_frag[i + 1..]), before_frag[i + 1..].is_empty()),
+        Some(i) => (
+            &before_frag[..i],
+            Some(&before_frag[i + 1..]),
+            before_frag[i + 1..].is_empty(),
+        ),
         None => (before_frag, None, false),
     };
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -3691,7 +3854,11 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
                 Value::String(s) => s.clone(),
                 _ => String::new(),
             };
-            let mut ty = obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mut ty = obj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let mut dest_text = text.clone();
             if ty.is_empty() && !text.is_empty() {
                 let first = text.chars().next().unwrap();
@@ -3714,9 +3881,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
             }
             let xver = obj.get("xver").and_then(|v| v.as_u64()).unwrap_or(0);
             if xver > 2 {
-                return Err(
-                    "invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2".into(),
-                );
+                return Err("invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2".into());
             }
             let server_names = string_list(obj.get("serverNames"));
             if server_names.is_empty() {
@@ -3806,9 +3971,7 @@ pub(crate) fn build_reality_config(raw: &Value) -> Result<Value, String> {
             }
             out.insert("Fingerprint".into(), json!(fingerprint));
             if !string_list(obj.get("serverNames")).is_empty() {
-                return Err(
-                    "non-empty \"serverNames\", please use \"serverName\" instead".into(),
-                );
+                return Err("non-empty \"serverNames\", please use \"serverName\" instead".into());
             }
             let mut public_key = obj
                 .get("publicKey")
@@ -3976,7 +4139,10 @@ fn build_http_header_list(
         None => Ok(defaults
             .into_iter()
             .map(|(name, values)| {
-                http_header_message(name, &values.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                http_header_message(
+                    name,
+                    &values.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                )
             })
             .collect()),
         Some(v) => {
@@ -4054,13 +4220,19 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
         http_header_message("Pragma", &["no-cache".into()]),
     ];
     if let Some(r) = req_raw {
-        let robj = r.as_object().ok_or("tcpSettings.header.request 必须是对象")?;
+        let robj = r
+            .as_object()
+            .ok_or("tcpSettings.header.request 必须是对象")?;
         strict_keys(
             robj,
             &["version", "method", "path", "headers"],
             "tcpSettings.header.request",
         )?;
-        if let Some(v) = robj.get("version").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(v) = robj
+            .get("version")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
             let mut m = Map::new();
             m.insert("value".into(), json!(v));
             req.insert(
@@ -4068,7 +4240,11 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
                 typed("xray.transport.internet.headers.http.Version", m),
             );
         }
-        if let Some(mth) = robj.get("method").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(mth) = robj
+            .get("method")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
             let mut m = Map::new();
             m.insert("value".into(), json!(mth));
             req.insert(
@@ -4124,13 +4300,19 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
     ];
     let mut status = None;
     if let Some(r) = resp_raw {
-        let robj = r.as_object().ok_or("tcpSettings.header.response 必须是对象")?;
+        let robj = r
+            .as_object()
+            .ok_or("tcpSettings.header.response 必须是对象")?;
         strict_keys(
             robj,
             &["version", "status", "reason", "headers"],
             "tcpSettings.header.response",
         )?;
-        if let Some(v) = robj.get("version").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(v) = robj
+            .get("version")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
             let mut m = Map::new();
             m.insert("value".into(), json!(v));
             resp.insert(
@@ -4268,7 +4450,11 @@ fn extract_ed_from_path(text: &str) -> Option<(u64, String)> {
         None => (text, None),
     };
     let (path, query, force_query) = match before_frag.find('?') {
-        Some(i) => (&before_frag[..i], Some(&before_frag[i + 1..]), before_frag[i + 1..].is_empty()),
+        Some(i) => (
+            &before_frag[..i],
+            Some(&before_frag[i + 1..]),
+            before_frag[i + 1..].is_empty(),
+        ),
         None => (before_frag, None, false),
     };
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -4321,10 +4507,20 @@ fn build_ws_settings(raw: &Value, ctx: &str) -> Result<Value, String> {
     let obj = raw.as_object().ok_or_else(|| format!("{ctx} 必须是对象"))?;
     strict_keys(
         obj,
-        &["host", "path", "headers", "acceptProxyProtocol", "heartbeatPeriod"],
+        &[
+            "host",
+            "path",
+            "headers",
+            "acceptProxyProtocol",
+            "heartbeatPeriod",
+        ],
         ctx,
     )?;
-    let mut path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut path = obj
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let mut ed = 0u64;
     if let Some((value, rebuilt)) = extract_ed_from_path(&path) {
         ed = value;
@@ -4337,7 +4533,11 @@ fn build_ws_settings(raw: &Value, ctx: &str) -> Result<Value, String> {
         .to_string();
     let mut headers = string_map(obj.get("headers"), &format!("{ctx}.headers"))?;
     // headers 里的 host：warning 后挪到独立 host 字段并删除。
-    if let Some(key) = headers.keys().find(|k| k.eq_ignore_ascii_case("host")).cloned() {
+    if let Some(key) = headers
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("host"))
+        .cloned()
+    {
         if let Some(v) = headers.remove(&key) {
             if host.is_empty() {
                 host = v.as_str().unwrap_or("").to_string();
@@ -4383,7 +4583,11 @@ fn build_httpupgrade_settings(raw: &Value) -> Result<Value, String> {
     if headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
         return Err("\"headers\" can't contain \"host\"".into());
     }
-    let mut path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut path = obj
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let mut ed = 0u64;
     if let Some((value, rebuilt)) = extract_ed_from_path(&path) {
         ed = value;
@@ -4442,7 +4646,11 @@ fn build_grpc_settings(raw: &Value) -> Result<Value, String> {
             }
         }
     }
-    if obj.get("multiMode").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if obj
+        .get("multiMode")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("multiMode".into(), json!(true));
     }
     if obj
@@ -4533,7 +4741,6 @@ fn build_kcp_settings(raw: &Value) -> Result<Value, String> {
     Ok(typed("xray.transport.internet.kcp.Config", out))
 }
 
-
 /// 复刻 `Int32Range`：接受 "1-2" / "114" / 负数写法，From 取小、To 取大。
 fn parse_range_opt(v: Option<&Value>, ctx: &str) -> Result<(i64, i64), String> {
     match v {
@@ -4611,7 +4818,8 @@ fn build_xmux_settings(raw: Option<&Value>) -> Result<Value, String> {
         ("hMaxRequestTimes", "hMaxRequestTimes"),
         ("hMaxReusableSecs", "hMaxReusableSecs"),
     ] {
-        let (from, to) = parse_range_opt(obj.get(json_key), &format!("xhttpSettings.xmux.{json_key}"))?;
+        let (from, to) =
+            parse_range_opt(obj.get(json_key), &format!("xhttpSettings.xmux.{json_key}"))?;
         if from != 0 || to != 0 {
             all_zero = false;
         }
@@ -4713,11 +4921,18 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     if headers.keys().any(|k| k.eq_ignore_ascii_case("host")) {
         return Err("\"headers\" can't contain \"host\"".into());
     }
-    let mut mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut mode = obj
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     if mode.is_empty() {
         mode = "auto".to_string();
     }
-    if !matches!(mode.as_str(), "auto" | "packet-up" | "stream-up" | "stream-one") {
+    if !matches!(
+        mode.as_str(),
+        "auto" | "packet-up" | "stream-up" | "stream-one"
+    ) {
         return Err(format!("unsupported mode: {mode}"));
     }
     let padding_bytes = parse_range_opt(obj.get("xPaddingBytes"), "xhttpSettings.xPaddingBytes")?;
@@ -4752,7 +4967,9 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         padding_placement.as_str(),
         "cookie" | "header" | "query" | "queryInHeader"
     ) {
-        return Err(format!("unsupported padding placement: {padding_placement}"));
+        return Err(format!(
+            "unsupported padding placement: {padding_placement}"
+        ));
     }
     let mut padding_method = obj
         .get("xPaddingMethod")
@@ -4808,8 +5025,13 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     if session_placement.is_empty() {
         session_placement = "path".to_string();
     }
-    if !matches!(session_placement.as_str(), "path" | "cookie" | "header" | "query") {
-        return Err(format!("unsupported session placement: {session_placement}"));
+    if !matches!(
+        session_placement.as_str(),
+        "path" | "cookie" | "header" | "query"
+    ) {
+        return Err(format!(
+            "unsupported session placement: {session_placement}"
+        ));
     }
     let mut seq_placement = obj
         .get("seqPlacement")
@@ -4819,7 +5041,10 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     if seq_placement.is_empty() {
         seq_placement = "path".to_string();
     }
-    if !matches!(seq_placement.as_str(), "path" | "cookie" | "header" | "query") {
+    if !matches!(
+        seq_placement.as_str(),
+        "path" | "cookie" | "header" | "query"
+    ) {
         return Err(format!("unsupported seq placement: {seq_placement}"));
     }
     let mut session_table = obj
@@ -4827,10 +5052,7 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let session_len = parse_range_opt(
-        obj.get("sessionIDLength"),
-        "xhttpSettings.sessionIDLength",
-    )?;
+    let session_len = parse_range_opt(obj.get("sessionIDLength"), "xhttpSettings.sessionIDLength")?;
     if !session_table.is_empty() {
         session_table = match session_table.as_str() {
             "ALPHABET" => "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -4935,7 +5157,10 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     if !headers.is_empty() {
         out.insert("headers".into(), Value::Object(headers));
     }
-    out.insert("xPaddingBytes".into(), range_value(padding_bytes.0, padding_bytes.1));
+    out.insert(
+        "xPaddingBytes".into(),
+        range_value(padding_bytes.0, padding_bytes.1),
+    );
     if obj
         .get("xPaddingObfsMode")
         .and_then(|v| v.as_bool())
@@ -4980,7 +5205,10 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
         obj.get("scMaxEachPostBytes"),
         "xhttpSettings.scMaxEachPostBytes",
     )?;
-    out.insert("scMaxEachPostBytes".into(), range_value(sc_each.0, sc_each.1));
+    out.insert(
+        "scMaxEachPostBytes".into(),
+        range_value(sc_each.0, sc_each.1),
+    );
     let sc_min = parse_range_opt(
         obj.get("scMinPostsIntervalMs"),
         "xhttpSettings.scMinPostsIntervalMs",
@@ -5023,7 +5251,6 @@ fn build_xhttp_settings(raw: &Value) -> Result<Value, String> {
     }
     Ok(typed("xray.transport.internet.splithttp.Config", out))
 }
-
 
 // ===== hysteria / masque / xdrive transportSettings =====
 
@@ -5082,14 +5309,18 @@ fn warp_addresses(list: &[String]) -> Result<Vec<Value>, String> {
         }
         if ip.is_ipv4() {
             if v4 {
-                return Err("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address"
-                    .to_string());
+                return Err(
+                    "\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address"
+                        .to_string(),
+                );
             }
             v4 = true;
         } else {
             if v6 {
-                return Err("\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address"
-                    .to_string());
+                return Err(
+                    "\"address\" in \"warp\" takes at most one IPv4 and one IPv6 address"
+                        .to_string(),
+                );
             }
             v6 = true;
         }
@@ -5127,9 +5358,8 @@ fn valid_masque_host(h: &str) -> bool {
 
 fn valid_header_name(s: &str) -> bool {
     !s.is_empty()
-        && s.chars().all(|c| {
-            c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
-        })
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
 }
 
 fn valid_header_value(s: &str) -> bool {
@@ -5139,12 +5369,18 @@ fn valid_header_value(s: &str) -> bool {
 
 fn build_hysteria_settings(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("hysteriaSettings 必须是对象")?;
-    strict_keys(obj, &["version", "auth", "udpIdleTimeout", "masquerade"], "hysteriaSettings")?;
+    strict_keys(
+        obj,
+        &["version", "auth", "udpIdleTimeout", "masquerade"],
+        "hysteriaSettings",
+    )?;
     let version = get_ci(obj, "version").and_then(|v| v.as_i64()).unwrap_or(0);
     if version != 2 {
         return Err("version != 2".to_string());
     }
-    let idle = get_ci(obj, "udpIdleTimeout").and_then(|v| v.as_i64()).unwrap_or(0);
+    let idle = get_ci(obj, "udpIdleTimeout")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     if idle != 0 && !(2..=600).contains(&idle) {
         return Err("UdpIdleTimeout must be between 2 and 600".to_string());
     }
@@ -5157,16 +5393,30 @@ fn build_hysteria_settings(raw: &Value) -> Result<Value, String> {
     let idle = if idle == 0 { 60 } else { idle };
     out.insert("udpIdleTimeout".into(), json!(idle));
     if let Some(masq) = get_ci(obj, "masquerade").filter(|v| !v.is_null()) {
-        let mobj = masq.as_object().ok_or("hysteriaSettings.masquerade 必须是对象")?;
+        let mobj = masq
+            .as_object()
+            .ok_or("hysteriaSettings.masquerade 必须是对象")?;
         strict_keys(
             mobj,
-            &["type", "dir", "url", "rewriteHost", "xForwarded", "insecure", "content", "headers", "statusCode"],
+            &[
+                "type",
+                "dir",
+                "url",
+                "rewriteHost",
+                "xForwarded",
+                "insecure",
+                "content",
+                "headers",
+                "statusCode",
+            ],
             "hysteriaSettings.masquerade",
         )?;
         let ty = get_ci(mobj, "type").and_then(|v| v.as_str()).unwrap_or("");
         let dir = get_ci(mobj, "dir").and_then(|v| v.as_str()).unwrap_or("");
         let url = get_ci(mobj, "url").and_then(|v| v.as_str()).unwrap_or("");
-        let content = get_ci(mobj, "content").and_then(|v| v.as_str()).unwrap_or("");
+        let content = get_ci(mobj, "content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         for (key, val) in [
             ("masqType", ty),
             ("masqFile", dir),
@@ -5182,7 +5432,10 @@ fn build_hysteria_settings(raw: &Value) -> Result<Value, String> {
             ("xForwarded", "masqUrlXForwarded"),
             ("insecure", "masqUrlInsecure"),
         ] {
-            if get_ci(mobj, json_key).and_then(|v| v.as_bool()).unwrap_or(false) {
+            if get_ci(mobj, json_key)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 out.insert(proto_key.into(), Value::Bool(true));
             }
         }
@@ -5204,7 +5457,9 @@ fn build_hysteria_settings(raw: &Value) -> Result<Value, String> {
 fn xmux_ranges_direct(raw: Option<&Value>, ctx: &str) -> Result<(Value, bool, i64, i64), String> {
     let empty = Value::Object(Map::new());
     let value = raw.unwrap_or(&empty);
-    let obj = value.as_object().ok_or_else(|| format!("{ctx} 必须是对象"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("{ctx} 必须是对象"))?;
     strict_keys(
         obj,
         &[
@@ -5250,8 +5505,14 @@ fn build_masque_settings(raw: &Value) -> Result<Value, String> {
         &["host", "path", "user", "pass", "headers", "warp", "xmux"],
         "masqueSettings",
     )?;
-    let mut host = get_ci(obj, "host").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let mut path = get_ci(obj, "path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut host = get_ci(obj, "host")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut path = get_ci(obj, "path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let user = get_ci(obj, "user").and_then(|v| v.as_str()).unwrap_or("");
     let pass = get_ci(obj, "pass").and_then(|v| v.as_str()).unwrap_or("");
     let mut warp: Option<Value> = None;
@@ -5260,13 +5521,21 @@ fn build_masque_settings(raw: &Value) -> Result<Value, String> {
             return Err("\"user\" and \"pass\" can't be used with \"warp\"".to_string());
         }
         let wobj = w.as_object().ok_or("masqueSettings.warp 必须是对象")?;
-        strict_keys(wobj, &["privateKey", "publicKey", "address"], "masqueSettings.warp")?;
+        strict_keys(
+            wobj,
+            &["privateKey", "publicKey", "address"],
+            "masqueSettings.warp",
+        )?;
         let private_key = warp_key_der(
-            get_ci(wobj, "privateKey").and_then(|v| v.as_str()).unwrap_or(""),
+            get_ci(wobj, "privateKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
         )
         .map_err(|e| format!("invalid \"privateKey\" in \"warp\": {e}"))?;
         let public_key = warp_key_der(
-            get_ci(wobj, "publicKey").and_then(|v| v.as_str()).unwrap_or(""),
+            get_ci(wobj, "publicKey")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
         )
         .map_err(|e| format!("invalid \"publicKey\" in \"warp\": {e}"))?;
         let addrs = string_list(get_ci(wobj, "address"));
@@ -5314,12 +5583,11 @@ fn build_masque_settings(raw: &Value) -> Result<Value, String> {
             "host" | "capsule-protocol" => {
                 return Err(format!("\"headers\" can't contain \"{k}\""))
             }
-            "authorization"
-                if (!user.is_empty() || !pass.is_empty()) => {
-                    return Err(format!(
-                        "\"headers\" can't contain \"{k}\" when \"user\" or \"pass\" is set"
-                    ));
-                }
+            "authorization" if (!user.is_empty() || !pass.is_empty()) => {
+                return Err(format!(
+                    "\"headers\" can't contain \"{k}\" when \"user\" or \"pass\" is set"
+                ));
+            }
             _ => {}
         }
     }
@@ -5327,7 +5595,8 @@ fn build_masque_settings(raw: &Value) -> Result<Value, String> {
         if user.contains(':') {
             return Err(format!("invalid \"user\": {user}"));
         }
-        let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}").as_bytes());
+        let token =
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}").as_bytes());
         headers.insert("Authorization".into(), json!(format!("Basic {token}")));
     }
     let (xmux, all_zero, max_conn_to, max_conc_to) =
@@ -5357,16 +5626,19 @@ fn build_masque_settings(raw: &Value) -> Result<Value, String> {
 
 fn s3_valid_endpoint(endpoint: &str) -> Result<(String, bool), String> {
     let Some((scheme, rest)) = endpoint.split_once("://") else {
-        return Err("S3 endpoint must be an http(s) URL without credentials, query or fragment"
-            .to_string());
+        return Err(
+            "S3 endpoint must be an http(s) URL without credentials, query or fragment".to_string(),
+        );
     };
     if scheme != "https" && scheme != "http" {
-        return Err("S3 endpoint must be an http(s) URL without credentials, query or fragment"
-            .to_string());
+        return Err(
+            "S3 endpoint must be an http(s) URL without credentials, query or fragment".to_string(),
+        );
     }
     if rest.contains('?') || rest.contains('#') || rest.contains('@') {
-        return Err("S3 endpoint must be an http(s) URL without credentials, query or fragment"
-            .to_string());
+        return Err(
+            "S3 endpoint must be an http(s) URL without credentials, query or fragment".to_string(),
+        );
     }
     let authority = rest.split('/').next().unwrap_or("");
     let hostname = if let Some(stripped) = authority.strip_prefix('[') {
@@ -5378,8 +5650,9 @@ fn s3_valid_endpoint(endpoint: &str) -> Result<(String, bool), String> {
         authority.split(':').next().unwrap_or("").to_string()
     };
     if hostname.is_empty() {
-        return Err("S3 endpoint must be an http(s) URL without credentials, query or fragment"
-            .to_string());
+        return Err(
+            "S3 endpoint must be an http(s) URL without credentials, query or fragment".to_string(),
+        );
     }
     let is_ip = hostname
         .parse::<std::net::IpAddr>()
@@ -5410,7 +5683,10 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
         ],
         "xdriveSettings",
     )?;
-    let mut service = get_ci(obj, "service").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut service = get_ci(obj, "service")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     if service == "Google Drive" {
         service = "google-drive".to_string();
     }
@@ -5448,15 +5724,16 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
     }
     let mut xmux_obj = xmux.as_object().unwrap().clone();
     if all_zero {
-        let conn = if service == "google-drive" && !h3 { 4 } else { 1 };
+        let conn = if service == "google-drive" && !h3 {
+            4
+        } else {
+            1
+        };
         xmux_obj.insert("maxConnections".into(), range_value(conn, conn));
         xmux_obj.insert("hMaxReusableSecs".into(), range_value(1800, 3000));
     }
     let mut out = Map::new();
-    for (json_key, proto_key) in [
-        ("remoteFolder", "remoteFolder"),
-        ("service", "service"),
-    ] {
+    for (json_key, proto_key) in [("remoteFolder", "remoteFolder"), ("service", "service")] {
         let v = get_ci(obj, json_key).and_then(|x| x.as_str()).unwrap_or("");
         if !v.is_empty() {
             out.insert(proto_key.into(), json!(v));
@@ -5485,23 +5762,41 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
         }
     }
     if let Some(t) = get_ci(obj, "template").filter(|v| !v.is_null()) {
-        out.insert("template".into(), json!(serde_json::to_string(t).unwrap_or_default()));
+        out.insert(
+            "template".into(),
+            json!(serde_json::to_string(t).unwrap_or_default()),
+        );
     }
     if service == "s3" {
-        let s3 = get_ci(obj, "s3").and_then(|v| v.as_object()).ok_or("service \"s3\" needs an \"s3\" object")?;
-        strict_keys(s3, &["endpoint", "region", "bucket", "pathStyle"], "xdriveSettings.s3")?;
-        let endpoint = get_ci(s3, "endpoint").and_then(|v| v.as_str()).unwrap_or("");
+        let s3 = get_ci(obj, "s3")
+            .and_then(|v| v.as_object())
+            .ok_or("service \"s3\" needs an \"s3\" object")?;
+        strict_keys(
+            s3,
+            &["endpoint", "region", "bucket", "pathStyle"],
+            "xdriveSettings.s3",
+        )?;
+        let endpoint = get_ci(s3, "endpoint")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let region = get_ci(s3, "region").and_then(|v| v.as_str()).unwrap_or("");
         let bucket = get_ci(s3, "bucket").and_then(|v| v.as_str()).unwrap_or("");
         let (hostname, is_ip) = s3_valid_endpoint(endpoint)?;
-        if !valid_header_value(region) || region.contains('/') || region.contains(',') || region.contains(' ') || region.contains('\t') {
+        if !valid_header_value(region)
+            || region.contains('/')
+            || region.contains(',')
+            || region.contains(' ')
+            || region.contains('\t')
+        {
             return Err("invalid S3 signing region".to_string());
         }
         let bad_bucket = bucket.is_empty()
             || bucket
                 .chars()
                 .any(|c| c.is_control() || c == '\u{7f}' || c == '\\')
-            || bucket.split('/').any(|p| p.is_empty() || p == "." || p == "..");
+            || bucket
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..");
         if bad_bucket || bucket.contains('/') {
             return Err("S3 needs a bucket name without path separators".to_string());
         }
@@ -5513,14 +5808,17 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
             || remote
                 .chars()
                 .any(|c| c.is_control() || c == '\u{7f}' || c == '\\')
-            || remote.split('/').any(|p| p.is_empty() || p == "." || p == "..");
+            || remote
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..");
         if remote_bad {
             return Err(
                 "S3 remoteFolder must be a nonempty relative prefix without empty, '.' or '..' components"
                     .to_string(),
             );
         }
-        if secrets.len() < 2 || secrets.len() > 3 || secrets[0].is_empty() || secrets[1].is_empty() {
+        if secrets.len() < 2 || secrets.len() > 3 || secrets[0].is_empty() || secrets[1].is_empty()
+        {
             return Err(
                 "S3 needs AccessKeyID, SecretAccessKey and optionally SessionToken in secrets"
                     .to_string(),
@@ -5539,20 +5837,16 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
             .unwrap_or(true);
         if !path_style {
             if is_ip {
-                return Err(
-                    "S3 virtual-hosted addressing requires a DNS endpoint".to_string(),
-                );
+                return Err("S3 virtual-hosted addressing requires a DNS endpoint".to_string());
             }
             let allowed = bucket
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
-            if !allowed
-                || bucket.contains("..")
-                || bucket.starts_with('.')
-                || bucket.ends_with('.')
+            if !allowed || bucket.contains("..") || bucket.starts_with('.') || bucket.ends_with('.')
             {
                 return Err(
-                    "S3 virtual-hosted addressing requires a DNS-compatible bucket name".to_string(),
+                    "S3 virtual-hosted addressing requires a DNS-compatible bucket name"
+                        .to_string(),
                 );
             }
         }
@@ -5568,12 +5862,14 @@ fn build_xdrive_settings(raw: &Value, h3: bool) -> Result<Value, String> {
             sout.insert("bucket".into(), json!(bucket));
         }
         sout.insert("pathStyle".into(), Value::Bool(path_style));
-        out.insert("s3".into(), typed("xray.transport.internet.xdrive.S3Config", sout));
+        out.insert(
+            "s3".into(),
+            typed("xray.transport.internet.xdrive.S3Config", sout),
+        );
     }
     out.insert("xmux".into(), Value::Object(xmux_obj));
     Ok(typed("xray.transport.internet.xdrive.Config", out))
 }
-
 
 fn addr_address_text(v: &Value) -> Result<String, String> {
     match v {
@@ -5588,7 +5884,6 @@ fn addr_address_text(v: &Value) -> Result<String, String> {
         _ => Err("streamSettings.address 必须是字符串或对象".to_string()),
     }
 }
-
 
 // ================================================================ finalmask（9-9g）
 //
@@ -5631,7 +5926,9 @@ fn int32_range_i32(v: Option<&Value>) -> Result<(i32, i32), String> {
     let (left, right) = match v {
         None | Some(Value::Null) => (0, 0),
         Some(Value::Number(n)) => {
-            let i = n.as_i64().ok_or("Invalid integer range, expected either string of form \"1-2\" or plain integer.")?;
+            let i = n.as_i64().ok_or(
+                "Invalid integer range, expected either string of form \"1-2\" or plain integer.",
+            )?;
             if i < i32::MIN as i64 || i > i32::MAX as i64 {
                 return Err("Invalid integer range, expected either string of form \"1-2\" or plain integer.".into());
             }
@@ -5639,24 +5936,32 @@ fn int32_range_i32(v: Option<&Value>) -> Result<(i32, i32), String> {
         }
         Some(Value::String(s)) => match parse_range_string(s) {
             Some((l, r)) => {
-                if l < i32::MIN as i64 || l > i32::MAX as i64 || r < i32::MIN as i64 || r > i32::MAX as i64 {
+                if l < i32::MIN as i64
+                    || l > i32::MAX as i64
+                    || r < i32::MIN as i64
+                    || r > i32::MAX as i64
+                {
                     return Err("Invalid integer range, expected either string of form \"1-2\" or plain integer.".into());
                 }
                 (l as i32, r as i32)
             }
-            None => {
-                return Err(
-                    "Invalid integer range, expected either string of form \"1-2\" or plain integer.".into(),
-                )
-            }
+            None => return Err(
+                "Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                    .into(),
+            ),
         },
         Some(_) => {
             return Err(
-                "Invalid integer range, expected either string of form \"1-2\" or plain integer.".into(),
+                "Invalid integer range, expected either string of form \"1-2\" or plain integer."
+                    .into(),
             )
         }
     };
-    Ok(if left > right { (right, left) } else { (left, right) })
+    Ok(if left > right {
+        (right, left)
+    } else {
+        (left, right)
+    })
 }
 
 /// `PraseByteSlice`：`""`/`array` 走 `[]byte` 解码（数组或 base64 字符串），`str` 原样，
@@ -5668,20 +5973,19 @@ fn prase_byte_slice(v: Option<&Value>, typ: &str) -> Result<Vec<u8>, String> {
     };
     match typ.to_lowercase().as_str() {
         "" | "array" => go_byte_slice(v),
-        "str" => v
-            .as_str()
-            .map(|s| s.as_bytes().to_vec())
-            .ok_or_else(|| "json: cannot unmarshal non-string into Go value of type string".to_string()),
+        "str" => v.as_str().map(|s| s.as_bytes().to_vec()).ok_or_else(|| {
+            "json: cannot unmarshal non-string into Go value of type string".to_string()
+        }),
         "hex" => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| "json: cannot unmarshal non-string into Go value of type string".to_string())?;
+            let s = v.as_str().ok_or_else(|| {
+                "json: cannot unmarshal non-string into Go value of type string".to_string()
+            })?;
             hex::decode(s).map_err(|e| e.to_string())
         }
         "base64" => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| "json: cannot unmarshal non-string into Go value of type string".to_string())?;
+            let s = v.as_str().ok_or_else(|| {
+                "json: cannot unmarshal non-string into Go value of type string".to_string()
+            })?;
             base64::engine::general_purpose::STANDARD
                 .decode(s)
                 .map_err(|e| e.to_string())
@@ -5703,7 +6007,9 @@ fn go_byte_slice(v: &Value) -> Result<Vec<u8>, String> {
                     .as_i64()
                     .ok_or("json: cannot unmarshal non-integer into Go value of type uint8")?;
                 if !(0..=255).contains(&n) {
-                    return Err("json: cannot unmarshal number into Go value of type uint8".to_string());
+                    return Err(
+                        "json: cannot unmarshal number into Go value of type uint8".to_string()
+                    );
                 }
                 out.push(n as u8);
             }
@@ -5751,9 +6057,7 @@ fn port_ranges(v: Option<&Value>) -> Result<Vec<(u32, u32)>, String> {
 
 /// `parseIntPort`：把子串当成 JSON 数字解析（字符串形式如 `"80"` 也走这里）。
 fn parse_int_port_text(text: &str) -> Result<(u32, u32), String> {
-    let v: u32 = text
-        .parse()
-        .map_err(|_| format!("invalid port: {text}"))?;
+    let v: u32 = text.parse().map_err(|_| format!("invalid port: {text}"))?;
     if v > 65535 {
         return Err(format!("invalid port range: {v}"));
     }
@@ -5813,7 +6117,11 @@ fn bandwidth_bps(v: Option<&Value>) -> Result<u64, String> {
     let raw = match v {
         None | Some(Value::Null) => return Ok(0),
         Some(Value::String(s)) => s.trim().to_lowercase(),
-        Some(_) => return Err("json: cannot unmarshal value into Go value of type conf.Bandwidth".to_string()),
+        Some(_) => {
+            return Err(
+                "json: cannot unmarshal value into Go value of type conf.Bandwidth".to_string(),
+            )
+        }
     };
     if raw.is_empty() {
         return Ok(0);
@@ -5825,7 +6133,9 @@ fn bandwidth_bps(v: Option<&Value>) -> Result<u64, String> {
         .unwrap_or(raw.len());
     let num_str = &raw[..idx];
     let unit = raw[idx..].trim().to_string();
-    let val: f64 = num_str.parse().map_err(|e: std::num::ParseFloatError| e.to_string())?;
+    let val: f64 = num_str
+        .parse()
+        .map_err(|e: std::num::ParseFloatError| e.to_string())?;
     let mul: u64 = match unit.as_str() {
         "" | "b" | "bps" => 1,
         "k" | "kb" | "kbps" => 1024,
@@ -5856,7 +6166,10 @@ fn strict_string_array(v: Option<&Value>) -> Result<Vec<String>, String> {
     }
 }
 
-fn mask_obj<'a>(settings: Option<&'a Value>, mask_type: &str) -> Result<&'a Map<String, Value>, String> {
+fn mask_obj<'a>(
+    settings: Option<&'a Value>,
+    mask_type: &str,
+) -> Result<&'a Map<String, Value>, String> {
     match settings {
         None | Some(Value::Null) => {
             let _ = mask_type;
@@ -5876,11 +6189,15 @@ fn empty_mask_obj() -> &'static Map<String, Value> {
 
 fn build_filter_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let blocked = match obj.get("blockedSourceIPs") {
-        Some(v) => build_ip_rules(Some(v)).map_err(|e| format!("invalid \"blockedSourceIPs\": {e}"))?,
+        Some(v) => {
+            build_ip_rules(Some(v)).map_err(|e| format!("invalid \"blockedSourceIPs\": {e}"))?
+        }
         None => Vec::new(),
     };
     let allowed = match obj.get("allowedSourceIPs") {
-        Some(v) => build_ip_rules(Some(v)).map_err(|e| format!("invalid \"allowedSourceIPs\": {e}"))?,
+        Some(v) => {
+            build_ip_rules(Some(v)).map_err(|e| format!("invalid \"allowedSourceIPs\": {e}"))?
+        }
         None => Vec::new(),
     };
     let mut out = Map::new();
@@ -5890,7 +6207,10 @@ fn build_filter_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     if !allowed.is_empty() {
         out.insert("allowedSourceIps".into(), Value::Array(allowed));
     }
-    Ok(typed("xray.transport.internet.finalmask.filter.Config", out))
+    Ok(typed(
+        "xray.transport.internet.finalmask.filter.Config",
+        out,
+    ))
 }
 
 fn build_fragment_mask(obj: &Map<String, Value>) -> Result<Value, String> {
@@ -5898,16 +6218,14 @@ fn build_fragment_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let packets = match obj.get("packets") {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
-        Some(_) => {
-            return Err("json: cannot unmarshal value into Go value of type string".into())
-        }
+        Some(_) => return Err("json: cannot unmarshal value into Go value of type string".into()),
     };
     let (pf, pt) = match packets.to_lowercase().as_str() {
         "tlshello" => (0i64, 1i64),
         "" => (0i64, 0i64),
         _ => {
-            let (f, t) = parse_range_string(&packets)
-                .ok_or("Invalid PacketsFrom: invalid range string")?;
+            let (f, t) =
+                parse_range_string(&packets).ok_or("Invalid PacketsFrom: invalid range string")?;
             if f == 0 {
                 return Err("PacketsFrom can't be 0".into());
             }
@@ -5968,11 +6286,19 @@ fn build_fragment_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     if st != 0 {
         out.insert("maxSplitMax".into(), json!(st));
     }
-    Ok(typed("xray.transport.internet.finalmask.fragment.Config", out))
+    Ok(typed(
+        "xray.transport.internet.finalmask.fragment.Config",
+        out,
+    ))
 }
 
 fn build_sudoku_mask(obj: &Map<String, Value>) -> Result<Value, String> {
-    let text = |key: &str| obj.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let text = |key: &str| {
+        obj.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
     let mut custom_table = text("customTable");
     if custom_table.is_empty() {
         custom_table = text("custom_table");
@@ -6013,11 +6339,18 @@ fn build_sudoku_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     if padding_max != 0 {
         out.insert("paddingMax".into(), json!(padding_max));
     }
-    Ok(typed("xray.transport.internet.finalmask.sudoku.Config", out))
+    Ok(typed(
+        "xray.transport.internet.finalmask.sudoku.Config",
+        out,
+    ))
 }
 
 fn build_salamander_mask(obj: &Map<String, Value>) -> Result<Value, String> {
-    let password = obj.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let password = obj
+        .get("password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let (from, to) = int32_range_i32(obj.get("packetSize"))?;
     if to > 0 {
         if from <= 0 || to > 2048 {
@@ -6029,28 +6362,55 @@ fn build_salamander_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         }
         out.insert("MinPacketSize".into(), json!(from));
         out.insert("MaxPacketSize".into(), json!(to));
-        return Ok(typed("xray.transport.internet.finalmask.salamander.GeckoConfig", out));
+        return Ok(typed(
+            "xray.transport.internet.finalmask.salamander.GeckoConfig",
+            out,
+        ));
     }
     let mut out = Map::new();
     if !password.is_empty() {
         out.insert("password".into(), json!(password));
     }
-    Ok(typed("xray.transport.internet.finalmask.salamander.Config", out))
+    Ok(typed(
+        "xray.transport.internet.finalmask.salamander.Config",
+        out,
+    ))
 }
 
 fn build_mkcp_legacy_mask(obj: &Map<String, Value>) -> Result<Value, String> {
-    let header = obj.get("header").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let value = obj.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let header = obj
+        .get("header")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let value = obj
+        .get("value")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     if header.is_empty() {
         if value.is_empty() {
-            return Ok(typed("xray.transport.internet.finalmask.mkcp.original.Config", Map::new()));
+            return Ok(typed(
+                "xray.transport.internet.finalmask.mkcp.original.Config",
+                Map::new(),
+            ));
         }
         let mut out = Map::new();
         out.insert("password".into(), json!(value));
-        return Ok(typed("xray.transport.internet.finalmask.mkcp.aes128gcm.Config", out));
+        return Ok(typed(
+            "xray.transport.internet.finalmask.mkcp.aes128gcm.Config",
+            out,
+        ));
     }
     let (id, domain) = match header.to_lowercase().as_str() {
-        "dns" => (0i32, if value.is_empty() { "www.baidu.com".to_string() } else { value }),
+        "dns" => (
+            0i32,
+            if value.is_empty() {
+                "www.baidu.com".to_string()
+            } else {
+                value
+            },
+        ),
         "dtls" => (1, String::new()),
         "srtp" => (2, String::new()),
         "utp" => (3, String::new()),
@@ -6065,7 +6425,10 @@ fn build_mkcp_legacy_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     if !domain.is_empty() {
         out.insert("domain".into(), json!(domain));
     }
-    Ok(typed("xray.transport.internet.finalmask.mkcp.header.Config", out))
+    Ok(typed(
+        "xray.transport.internet.finalmask.mkcp.header.Config",
+        out,
+    ))
 }
 
 fn build_xicmp_mask(obj: &Map<String, Value>) -> Result<Value, String> {
@@ -6079,7 +6442,10 @@ fn build_xicmp_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         out.insert("DGRAM".into(), json!(true));
     }
     if !ips.is_empty() {
-        out.insert("IPs".into(), Value::Array(ips.iter().map(|s| json!(s)).collect()));
+        out.insert(
+            "IPs".into(),
+            Value::Array(ips.iter().map(|s| json!(s)).collect()),
+        );
     }
     Ok(typed("xray.transport.internet.finalmask.xicmp.Config", out))
 }
@@ -6141,14 +6507,22 @@ fn build_udphop_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     out.insert("intervalMin".into(), json!(from as i64));
     out.insert("intervalMax".into(), json!(to as i64));
     if !normalized_ips.is_empty() {
-        out.insert("remoteIPs".into(), Value::Array(normalized_ips.iter().map(|s| json!(s)).collect()));
+        out.insert(
+            "remoteIPs".into(),
+            Value::Array(normalized_ips.iter().map(|s| json!(s)).collect()),
+        );
     }
     if !ports.is_empty() {
-        out.insert("remotePorts".into(), Value::Array(ports.iter().map(|p| json!(p)).collect()));
+        out.insert(
+            "remotePorts".into(),
+            Value::Array(ports.iter().map(|p| json!(p)).collect()),
+        );
     }
-    Ok(typed("xray.transport.internet.finalmask.udphop.Config", out))
+    Ok(typed(
+        "xray.transport.internet.finalmask.udphop.Config",
+        out,
+    ))
 }
-
 
 fn validate_custom_var(name: &str) -> Result<(), String> {
     if name.is_empty() {
@@ -6192,7 +6566,9 @@ fn parse_custom_item(item: &Value, is_tcp: bool) -> Result<CustomItemRaw<'_>, St
     let rand = match obj.get("rand") {
         None | Some(Value::Null) => 0,
         Some(Value::Number(n)) => {
-            let v = n.as_i64().ok_or("json: cannot unmarshal number into Go value of type int32")?;
+            let v = n
+                .as_i64()
+                .ok_or("json: cannot unmarshal number into Go value of type int32")?;
             if v < i32::MIN as i64 || v > i32::MAX as i64 {
                 return Err("json: cannot unmarshal number into Go value of type int32".into());
             }
@@ -6204,9 +6580,21 @@ fn parse_custom_item(item: &Value, is_tcp: bool) -> Result<CustomItemRaw<'_>, St
         None | Some(Value::Null) => None,
         Some(v) => Some(int32_range_i32(Some(v))?),
     };
-    let capture = obj.get("capture").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let reuse = obj.get("reuse").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let capture = obj
+        .get("capture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let typ = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let reuse = obj
+        .get("reuse")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     Ok(CustomItemRaw {
         delay,
         rand,
@@ -6255,7 +6643,12 @@ fn build_custom_transform(t: &Value) -> Result<Value, String> {
     let args = match obj.get("args") {
         Some(Value::Array(a)) => a.clone(),
         None | Some(Value::Null) => Vec::new(),
-        Some(_) => return Err("json: cannot unmarshal value into Go value of type []conf.CustomTransformArg".into()),
+        Some(_) => {
+            return Err(
+                "json: cannot unmarshal value into Go value of type []conf.CustomTransformArg"
+                    .into(),
+            )
+        }
     };
     if args.is_empty() {
         return Err("transform args are required".into());
@@ -6267,7 +6660,10 @@ fn build_custom_transform(t: &Value) -> Result<Value, String> {
     let mut out = Map::new();
     out.insert("op".into(), json!(op));
     out.insert("args".into(), Value::Array(out_args));
-    Ok(typed("xray.transport.internet.finalmask.header.custom.Expr", out))
+    Ok(typed(
+        "xray.transport.internet.finalmask.header.custom.Expr",
+        out,
+    ))
 }
 
 fn build_custom_transform_arg(arg: &Value) -> Result<Value, String> {
@@ -6402,12 +6798,12 @@ fn build_custom_header_tcp(obj: &Map<String, Value>) -> Result<Value, String> {
                 sequence,
             ));
         }
-        out.insert(
-            (*key).to_string(),
-            Value::Array(sequences),
-        );
+        out.insert((*key).to_string(), Value::Array(sequences));
     }
-    Ok(typed("xray.transport.internet.finalmask.header.custom.TCPConfig", out))
+    Ok(typed(
+        "xray.transport.internet.finalmask.header.custom.TCPConfig",
+        out,
+    ))
 }
 
 fn build_custom_header_udp(obj: &Map<String, Value>) -> Result<Value, String> {
@@ -6515,8 +6911,8 @@ fn build_noise_segment(key: &str, arg: &str) -> Result<Value, String> {
             if trimmed.is_empty() {
                 return Err("empty bytes in noise exp".into());
             }
-            let raw = hex::decode(&trimmed)
-                .map_err(|_| format!("invalid hex in noise exp: {arg}"))?;
+            let raw =
+                hex::decode(&trimmed).map_err(|_| format!("invalid hex in noise exp: {arg}"))?;
             let mut seg = Map::new();
             // BYTES 是枚举 0，proto3 零值省略。
             if !raw.is_empty() {
@@ -6619,7 +7015,11 @@ fn compile_noise_script(script: &str) -> Result<(), String> {
 
 fn build_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let (reset_min, reset_max) = int32_range_i32(obj.get("reset"))?;
-    let script = obj.get("script").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let script = obj
+        .get("script")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let mut out = Map::new();
     if reset_min != 0 {
         out.insert("resetMin".into(), json!(reset_min as i64));
@@ -6628,7 +7028,11 @@ fn build_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         out.insert("resetMax".into(), json!(reset_max as i64));
     }
     if !script.is_empty() {
-        let items = obj.get("noise").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let items = obj
+            .get("noise")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
         if !items.is_empty() {
             return Err("\"script\" and \"noise\" can't be used together".into());
         }
@@ -6655,9 +7059,7 @@ fn build_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
                 let exp = match packet {
                     Some(Value::String(s)) => s.clone(),
                     _ => {
-                        return Err(
-                            "\"packet\" of noise \"type\": \"exp\" must be a string".into(),
-                        )
+                        return Err("\"packet\" of noise \"type\": \"exp\" must be a string".into())
                     }
                 };
                 let segments = parse_noise_exp(&exp)?;
@@ -6709,7 +7111,6 @@ fn build_noise_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     Ok(typed("xray.transport.internet.finalmask.noise.Config", out))
 }
 
-
 fn xdns_domain_len(name: &str) -> Result<usize, String> {
     // dnsmessage.NewName：每个 label 长度 1..63，整体（含结尾 0）不超过 255。
     let with_dot = format!("{name}.");
@@ -6727,7 +7128,12 @@ fn xdns_domain_len(name: &str) -> Result<usize, String> {
     Ok(total)
 }
 
-fn check_xdns_domain(domain: &str, len_limit: i32, label_limit: i32, edns0: i32) -> Result<(), String> {
+fn check_xdns_domain(
+    domain: &str,
+    len_limit: i32,
+    label_limit: i32,
+    edns0: i32,
+) -> Result<(), String> {
     if domain.contains("..") {
         return Err("invalid domain".into());
     }
@@ -6762,16 +7168,16 @@ fn build_xdns_mask(obj: &Map<String, Value>) -> Result<Value, String> {
             if len_limit == 0 {
                 len_limit = 255;
             }
-            let mut label_limit = dobj.get("labelLimit").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mut label_limit =
+                dobj.get("labelLimit").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             if label_limit == 0 {
                 label_limit = 63;
             }
             let edns0 = dobj.get("edns0").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let types: Vec<i32> = match dobj.get("types") {
-                Some(Value::Array(arr)) => arr
-                    .iter()
-                    .map(|x| x.as_i64().unwrap_or(0) as i32)
-                    .collect(),
+                Some(Value::Array(arr)) => {
+                    arr.iter().map(|x| x.as_i64().unwrap_or(0) as i32).collect()
+                }
                 _ => Vec::new(),
             };
             let names = strict_string_array(dobj.get("names"))?;
@@ -6782,7 +7188,10 @@ fn build_xdns_mask(obj: &Map<String, Value>) -> Result<Value, String> {
                 proto.insert("lenLimit".into(), json!(len_limit));
                 proto.insert("labelLimit".into(), json!(label_limit));
                 if !types.is_empty() {
-                    proto.insert("types".into(), Value::Array(types.iter().map(|x| json!(x)).collect()));
+                    proto.insert(
+                        "types".into(),
+                        Value::Array(types.iter().map(|x| json!(x)).collect()),
+                    );
                 }
                 if edns0 != 0 {
                     proto.insert("edns0".into(), json!(edns0));
@@ -6822,11 +7231,16 @@ fn build_xdns_mask(obj: &Map<String, Value>) -> Result<Value, String> {
                 let resolved = match scheme.as_str() {
                     "tcp" | "udp" => {
                         // url.Hostname()/Port()：没有端口时 port 为空，补 53。
-                        let (host, port) = split_host_port(&rest).unwrap_or_else(|| (rest.clone(), String::new()));
+                        let (host, port) =
+                            split_host_port(&rest).unwrap_or_else(|| (rest.clone(), String::new()));
                         if host.is_empty() {
                             return Err("invalid address".into());
                         }
-                        let port = if port.is_empty() { "53".to_string() } else { port };
+                        let port = if port.is_empty() {
+                            "53".to_string()
+                        } else {
+                            port
+                        };
                         if host.contains(':') {
                             format!("[{host}]:{port}")
                         } else {
@@ -6914,9 +7328,7 @@ fn build_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         None => (None, before_path),
     };
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
-        let (h, tail) = stripped
-            .split_once(']')
-            .ok_or("invalid host")?;
+        let (h, tail) = stripped.split_once(']').ok_or("invalid host")?;
         let p = tail.strip_prefix(':').unwrap_or_default();
         (h.to_string(), p.to_string())
     } else if let Some((h, p)) = authority.rsplit_once(':') {
@@ -6928,7 +7340,11 @@ fn build_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
         return Err("invalid host ".to_string());
     }
     let port = if port.is_empty() {
-        if scheme == "http" { "80".to_string() } else { "443".to_string() }
+        if scheme == "http" {
+            "80".to_string()
+        } else {
+            "443".to_string()
+        }
     } else {
         port
     };
@@ -6970,7 +7386,11 @@ fn build_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     if let Some(t) = tls_config {
         out.insert("tlsConfig".into(), t);
     }
-    let ip_mode = obj.get("ipMode").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+    let ip_mode = obj
+        .get("ipMode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
     if !ip_mode.is_empty() {
         out.insert("IPMode".into(), json!(ip_mode));
     }
@@ -6979,7 +7399,11 @@ fn build_realm_mask(obj: &Map<String, Value>) -> Result<Value, String> {
             .as_object()
             .ok_or("json: cannot unmarshal value into Go value of type realm.PortMapping")?;
         let mut m = Map::new();
-        if pmobj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if pmobj
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
             m.insert("enabled".into(), json!(true));
         }
         if let Some(t) = pmobj.get("timeout").and_then(|v| v.as_i64()) {
@@ -7081,11 +7505,27 @@ fn build_quic_params(raw: &Value) -> Result<Value, String> {
         out.insert("brutalDown".into(), json!(down));
     }
     for (key, proto, on) in [
-        ("brutalDisableLossCompensation", "brutalDisableLossCompensation", flag("brutalDisableLossCompensation")),
-        ("disablePathMTUDiscovery", "disablePathMtuDiscovery", flag("disablePathMTUDiscovery")),
-        ("disableChromeParrot", "disableChromeParrot", flag("disableChromeParrot")),
+        (
+            "brutalDisableLossCompensation",
+            "brutalDisableLossCompensation",
+            flag("brutalDisableLossCompensation"),
+        ),
+        (
+            "disablePathMTUDiscovery",
+            "disablePathMtuDiscovery",
+            flag("disablePathMTUDiscovery"),
+        ),
+        (
+            "disableChromeParrot",
+            "disableChromeParrot",
+            flag("disableChromeParrot"),
+        ),
         ("disableGSO", "disableGSO", flag("disableGSO")),
-        ("disableStatelessReset", "disableStatelessReset", flag("disableStatelessReset")),
+        (
+            "disableStatelessReset",
+            "disableStatelessReset",
+            flag("disableStatelessReset"),
+        ),
     ] {
         let _ = key;
         if on {
@@ -7115,7 +7555,6 @@ fn build_quic_params(raw: &Value) -> Result<Value, String> {
     }
     Ok(typed("xray.transport.internet.QuicParams", out))
 }
-
 
 // —— xmc：密码派生 1024 位 RSA（sha256 流 + 素数搜索），再编码 PKCS#1 / PKIX DER。
 
@@ -7371,7 +7810,11 @@ fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
     let profiles = match obj.get("profiles") {
         Some(Value::Array(a)) => a.clone(),
         None | Some(Value::Null) => Vec::new(),
-        Some(_) => return Err("json: cannot unmarshal value into Go value of type []conf.XMCProfile".into()),
+        Some(_) => {
+            return Err(
+                "json: cannot unmarshal value into Go value of type []conf.XMCProfile".into(),
+            )
+        }
     };
     if profiles.is_empty() {
         return Err("minecraft profiles are required".into());
@@ -7395,13 +7838,23 @@ fn build_xmc_mask(obj: &Map<String, Value>) -> Result<Value, String> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !ok_username {
-            return Err(format!("build minecraft profile {idx}: invalid minecraft profile username: {:?}", username));
+            return Err(format!(
+                "build minecraft profile {idx}: invalid minecraft profile username: {:?}",
+                username
+            ));
         }
         let uuid_text = pobj.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
-        let uuid = parse_uuid(uuid_text)
-            .map_err(|e| format!("build minecraft profile {idx}: invalid minecraft profile UUID: {e}"))?;
-        let textures_value = pobj.get("texturesValue").and_then(|v| v.as_str()).unwrap_or("");
-        let textures_signature = pobj.get("texturesSignature").and_then(|v| v.as_str()).unwrap_or("");
+        let uuid = parse_uuid(uuid_text).map_err(|e| {
+            format!("build minecraft profile {idx}: invalid minecraft profile UUID: {e}")
+        })?;
+        let textures_value = pobj
+            .get("texturesValue")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let textures_signature = pobj
+            .get("texturesSignature")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if textures_value.is_empty() || textures_signature.is_empty() {
             return Err(format!(
                 "build minecraft profile {idx}: incomplete minecraft profile textures"
@@ -7463,16 +7916,18 @@ fn build_final_mask(raw: &Value) -> Result<(Vec<Value>, Vec<Value>, Option<Value
     let mut tcps = Vec::new();
     if let Some(arr) = obj.get("tcp").and_then(|v| v.as_array()) {
         for mask in arr {
-            let m = build_mask(mask, true)
-                .map_err(|e| format!("failed to build mask with type {}: {e}", mask_type_of(mask)))?;
+            let m = build_mask(mask, true).map_err(|e| {
+                format!("failed to build mask with type {}: {e}", mask_type_of(mask))
+            })?;
             tcps.push(m);
         }
     }
     let mut udps = Vec::new();
     if let Some(arr) = obj.get("udp").and_then(|v| v.as_array()) {
         for mask in arr {
-            let m = build_mask(mask, false)
-                .map_err(|e| format!("failed to build mask with type {}: {e}", mask_type_of(mask)))?;
+            let m = build_mask(mask, false).map_err(|e| {
+                format!("failed to build mask with type {}: {e}", mask_type_of(mask))
+            })?;
             udps.push(m);
         }
     }
@@ -7520,7 +7975,10 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
         "streamSettings",
     )?;
 
-    let mut network = obj.get("network").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let mut network = obj
+        .get("network")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     if let Some(m) = obj.get("method").and_then(|v| v.as_str()) {
         network = Some(m.to_string());
     }
@@ -7572,7 +8030,9 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
             security.push(build_reality_config(settings)?);
             security_type = Some("xray.transport.internet.reality.Config");
         }
-        "xtls" => return Err("Legacy XTLS 已移除（改用 xtls-rprx-vision with TLS or REALITY）".into()),
+        "xtls" => {
+            return Err("Legacy XTLS 已移除（改用 xtls-rprx-vision with TLS or REALITY）".into())
+        }
         other => return Err(format!("Unknown security \"{other}\".")),
     }
     let mut transports = Vec::new();
@@ -7597,7 +8057,10 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
         transports.push(transport_config("grpc", build_grpc_settings(t)?));
     }
     if let Some(t) = obj.get("wsSettings").filter(|v| !v.is_null()) {
-        transports.push(transport_config("websocket", build_ws_settings(t, "wsSettings")?));
+        transports.push(transport_config(
+            "websocket",
+            build_ws_settings(t, "wsSettings")?,
+        ));
     }
     if let Some(t) = obj.get("httpupgradeSettings").filter(|v| !v.is_null()) {
         transports.push(transport_config(
@@ -7688,7 +8151,6 @@ fn build_stream_settings(raw: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
-
 // ---------------------------------------------------------------- api / dns / mux / sockopt / loopback / dokodemo（9-9a）
 
 /// IPOrDomain 在 pbjson 里有专门编码路径，直接给地址字符串即可。
@@ -7729,7 +8191,6 @@ fn build_api(cfg: &Value) -> Result<Value, String> {
     }
     Ok(typed("xray.app.commander.Config", out))
 }
-
 
 fn resolve_dns_query_strategy(text: &str) -> &'static str {
     match text.to_lowercase().as_str() {
@@ -7871,11 +8332,15 @@ fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
                     ns.insert("id".into(), json!(id));
                 }
             }
-            let client_ip = get_ci(obj, "clientIp").and_then(|v| v.as_str()).map(resolve_env_address);
+            let client_ip = get_ci(obj, "clientIp")
+                .and_then(|v| v.as_str())
+                .map(resolve_env_address);
             if let Some(ci) = &client_ip {
                 ns.insert("clientIp".into(), Value::Array(ip_bytes(ci)?));
             }
-            let skip = get_ci(obj, "skipFallback").and_then(|v| v.as_bool()).unwrap_or(false);
+            let skip = get_ci(obj, "skipFallback")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if skip {
                 ns.insert("skipFallback".into(), Value::Bool(true));
             }
@@ -7930,7 +8395,9 @@ fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
             if act_unprior {
                 ns.insert("actUnprior".into(), Value::Bool(true));
             }
-            let qs = get_ci(obj, "queryStrategy").and_then(|v| v.as_str()).unwrap_or("");
+            let qs = get_ci(obj, "queryStrategy")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let qs_name = resolve_dns_query_strategy(qs);
             if qs_name != "USE_IP" {
                 ns.insert("queryStrategy".into(), json!(qs_name));
@@ -7945,10 +8412,16 @@ fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
                     ns.insert("timeoutMs".into(), json!(t));
                 }
             }
-            if get_ci(obj, "disableCache").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if get_ci(obj, "disableCache")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 ns.insert("disableCache".into(), Value::Bool(true));
             }
-            if get_ci(obj, "serveStale").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if get_ci(obj, "serveStale")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 ns.insert("serveStale".into(), Value::Bool(true));
             }
             if let Some(ttl) = get_ci(obj, "serveExpiredTTL").and_then(|v| v.as_u64()) {
@@ -7956,7 +8429,10 @@ fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
                     ns.insert("serveExpiredTTL".into(), json!(ttl));
                 }
             }
-            if get_ci(obj, "finalQuery").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if get_ci(obj, "finalQuery")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 ns.insert("finalQuery".into(), Value::Bool(true));
             }
             key = dns_policy_key(
@@ -8031,7 +8507,8 @@ fn system_host_mappings() -> Result<Vec<Value>, String> {
         Ok(t) => t,
         Err(e) => return Err(format!("failed to read system hosts: {e}")),
     };
-    let mut hosts: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    let mut hosts: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
     for raw in text.lines() {
         let mut line = raw.trim().to_string();
         if let Some(idx) = line.find('#') {
@@ -8046,10 +8523,7 @@ fn system_host_mappings() -> Result<Vec<Value>, String> {
         }
         for f in fields.iter().skip(1) {
             let domain = f.trim_end_matches('.').to_lowercase();
-            hosts
-                .entry(domain)
-                .or_default()
-                .push(fields[0].to_string());
+            hosts.entry(domain).or_default().push(fields[0].to_string());
         }
     }
     let mut out = Vec::new();
@@ -8091,9 +8565,15 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
     )?;
     let script = obj.get("script").and_then(|v| v.as_str()).unwrap_or("");
     if !script.is_empty() {
-        let conflict = get_ci(obj, "disableFallback").and_then(|v| v.as_bool()).unwrap_or(false)
-            || get_ci(obj, "disableFallbackIfMatch").and_then(|v| v.as_bool()).unwrap_or(false)
-            || get_ci(obj, "enableParallelQuery").and_then(|v| v.as_bool()).unwrap_or(false);
+        let conflict = get_ci(obj, "disableFallback")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || get_ci(obj, "disableFallbackIfMatch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || get_ci(obj, "enableParallelQuery")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         if conflict {
             return Err(
                 "DNS script cannot be used with disableFallback, disableFallbackIfMatch or enableParallelQuery"
@@ -8117,8 +8597,12 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
             if !script.is_empty() {
                 if let Value::Object(so) = item {
                     let has_domains = !nameserver_field_list(so, "domains").is_empty();
-                    let skip = get_ci(so, "skipFallback").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let final_q = get_ci(so, "finalQuery").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let skip = get_ci(so, "skipFallback")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let final_q = get_ci(so, "finalQuery")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if has_domains || skip || final_q {
                         return Err(format!(
                             "DNS script cannot be used with domains, skipFallback or finalQuery in server {i}"
@@ -8151,7 +8635,10 @@ fn build_dns(cfg: &Value) -> Result<Value, String> {
             out.insert("staticHosts".into(), Value::Array(list));
         }
     }
-    if get_ci(obj, "useSystemHosts").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if get_ci(obj, "useSystemHosts")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         let mut list: Vec<Value> = obj
             .get("hosts")
             .filter(|v| !v.is_null())
@@ -8201,7 +8688,12 @@ fn build_mux(cfg: &Value) -> Result<Value, String> {
     let obj = cfg.as_object().ok_or("mux 必须是对象")?;
     strict_keys(
         obj,
-        &["enabled", "concurrency", "xudpConcurrency", "xudpProxyUDP443"],
+        &[
+            "enabled",
+            "concurrency",
+            "xudpConcurrency",
+            "xudpProxyUDP443",
+        ],
         "mux",
     )?;
     let mut relay = obj
@@ -8216,7 +8708,11 @@ fn build_mux(cfg: &Value) -> Result<Value, String> {
         return Err(format!("unknown \"xudpProxyUDP443\": {relay}"));
     }
     let mut out = Map::new();
-    if obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if obj
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("enabled".into(), json!(true));
     }
     if let Some(n) = obj.get("concurrency").and_then(|v| v.as_i64()) {
@@ -8341,7 +8837,10 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
         ("v6only", "v6only"),
         ("tcpMptcp", "tcpMptcp"),
     ] {
-        if get_ci(obj, json_key).and_then(|v| v.as_bool()).unwrap_or(false) {
+        if get_ci(obj, json_key)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
             out.insert(proto_key.into(), json!(true));
         }
     }
@@ -8362,7 +8861,12 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
             let o = item
                 .as_object()
                 .ok_or("sockopt.customSockopt 元素必须是对象")?;
-            let text = |key: &str| o.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let text = |key: &str| {
+                o.get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
             let mut m = Map::new();
             for (json_key, proto_key) in [
                 ("system", "system"),
@@ -8397,7 +8901,12 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
         let hobj = h.as_object().ok_or("sockopt.happyEyeballs 必须是对象")?;
         strict_keys(
             hobj,
-            &["prioritizeIPv6", "tryDelayMs", "interleave", "maxConcurrentTry"],
+            &[
+                "prioritizeIPv6",
+                "tryDelayMs",
+                "interleave",
+                "maxConcurrentTry",
+            ],
             "sockopt.happyEyeballs",
         )?;
         v6 = hobj
@@ -8431,9 +8940,7 @@ fn build_sockopt(raw: &Value) -> Result<Value, String> {
 }
 
 fn build_loopback(settings: &Value) -> Result<Value, String> {
-    let obj = settings
-        .as_object()
-        .ok_or("loopback settings 必须是对象")?;
+    let obj = settings.as_object().ok_or("loopback settings 必须是对象")?;
     strict_keys(obj, &["inboundTag", "sniffing"], "loopback settings")?;
     let mut out = Map::new();
     if let Some(tag) = obj.get("inboundTag").and_then(|v| v.as_str()) {
@@ -8520,16 +9027,25 @@ fn build_dokodemo(settings: &Value) -> Result<Value, String> {
     Ok(typed("xray.proxy.dokodemo.Config", out))
 }
 
-
 fn build_sniffing(v: &Value) -> Result<Value, String> {
     let obj = v.as_object().ok_or("sniffing 必须是对象")?;
     strict_keys(
         obj,
-        &["enabled", "destOverride", "domainsExcluded", "ipsExcluded", "metadataOnly", "routeOnly"],
+        &[
+            "enabled",
+            "destOverride",
+            "domainsExcluded",
+            "ipsExcluded",
+            "metadataOnly",
+            "routeOnly",
+        ],
         "sniffing",
     )?;
     let mut out = Map::new();
-    if get_ci(obj, "enabled").and_then(|x| x.as_bool()).unwrap_or(false) {
+    if get_ci(obj, "enabled")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("enabled".into(), Value::Bool(true));
     }
     if let Some(list) = get_ci(obj, "destOverride").filter(|x| !x.is_null()) {
@@ -8562,15 +9078,20 @@ fn build_sniffing(v: &Value) -> Result<Value, String> {
             out.insert("ipsExcluded".into(), Value::Array(rules));
         }
     }
-    if get_ci(obj, "metadataOnly").and_then(|x| x.as_bool()).unwrap_or(false) {
+    if get_ci(obj, "metadataOnly")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("metadataOnly".into(), Value::Bool(true));
     }
-    if get_ci(obj, "routeOnly").and_then(|x| x.as_bool()).unwrap_or(false) {
+    if get_ci(obj, "routeOnly")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("routeOnly".into(), Value::Bool(true));
     }
     Ok(typed("xray.app.proxyman.SniffingConfig", out))
 }
-
 
 // ===== 协议 × 传输的顶层校验（官方 xray.go）=====
 
@@ -8627,7 +9148,10 @@ fn requires_transport_security(address_text: &str) -> bool {
 fn address_text_of(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
-        Value::Object(o) => o.get("address").and_then(|x| x.as_str()).map(|s| s.to_string()),
+        Value::Object(o) => o
+            .get("address")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string()),
         _ => None,
     }
 }
@@ -8641,7 +9165,11 @@ fn vless_facts(settings: &Value) -> Option<(String, String, String, bool, u32)> 
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let flow = obj.get("flow").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let flow = obj
+            .get("flow")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let reverse = obj.get("reverse").map(|v| !v.is_null()).unwrap_or(false);
         let testpre = obj.get("testpre").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         return Some((address, encryption, flow, reverse, testpre));
@@ -8680,7 +9208,10 @@ fn trojan_address(settings: &Value) -> Option<String> {
         return address_text_of(addr);
     }
     let servers = obj.get("servers").and_then(|v| v.as_array())?;
-    servers.first().and_then(|s| s.get("address")).and_then(address_text_of)
+    servers
+        .first()
+        .and_then(|s| s.get("address"))
+        .and_then(address_text_of)
 }
 
 fn count_ports(v: Option<&Value>) -> usize {
@@ -8720,7 +9251,11 @@ fn count_ports(v: Option<&Value>) -> usize {
     }
 }
 
-fn validate_xdrive_inbound(protocol: &str, settings: &Value, port_list: Option<&Value>) -> Result<(), String> {
+fn validate_xdrive_inbound(
+    protocol: &str,
+    settings: &Value,
+    port_list: Option<&Value>,
+) -> Result<(), String> {
     if protocol != "vless" {
         return Err("the xdrive transport can only be used by VLESS".to_string());
     }
@@ -8779,7 +9314,10 @@ fn validate_xdrive_outbound(
         Some(m) => {
             let enabled = m.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
             let concurrency = m.get("concurrency").and_then(|v| v.as_i64()).unwrap_or(0);
-            let xudp = m.get("xudpConcurrency").and_then(|v| v.as_i64()).unwrap_or(0);
+            let xudp = m
+                .get("xudpConcurrency")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
             let udp443 = m
                 .get("xudpProxyUDP443")
                 .and_then(|v| v.as_str())
@@ -8888,7 +9426,15 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("inbound 必须是对象")?;
     strict_keys(
         obj,
-        &["tag", "listen", "port", "protocol", "settings", "streamSettings", "sniffing"],
+        &[
+            "tag",
+            "listen",
+            "port",
+            "protocol",
+            "settings",
+            "streamSettings",
+            "sniffing",
+        ],
         "inbound",
     )?;
     let protocol = lower(obj.get("protocol"));
@@ -8899,12 +9445,16 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
     let listen = obj.get("listen").and_then(|v| v.as_str()).unwrap_or("");
     if protocol != "tun" {
         if listen.is_empty() {
-            let port = obj.get("port").ok_or("Listen on AnyIP but no Port(s) set in InboundDetour.")?;
+            let port = obj
+                .get("port")
+                .ok_or("Listen on AnyIP but no Port(s) set in InboundDetour.")?;
             receiver.insert("portList".into(), port.clone());
         } else {
             receiver.insert("listen".into(), json!(listen));
             if is_ip_or_localhost(listen) {
-                let port = obj.get("port").ok_or("Listen on specific ip without port in InboundDetour.")?;
+                let port = obj
+                    .get("port")
+                    .ok_or("Listen on specific ip without port in InboundDetour.")?;
                 receiver.insert("portList".into(), port.clone());
             }
         }
@@ -8943,7 +9493,6 @@ fn build_inbound(raw: &Value) -> Result<Value, String> {
     out.insert("proxySettings".into(), proxy);
     Ok(Value::Object(out))
 }
-
 
 fn strategy_by_name(name: &str) -> i64 {
     match name {
@@ -8999,7 +9548,15 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
     let obj = raw.as_object().ok_or("outbound 必须是对象")?;
     strict_keys(
         obj,
-        &["tag", "protocol", "settings", "streamSettings", "mux", "targetStrategy", "sendThrough"],
+        &[
+            "tag",
+            "protocol",
+            "settings",
+            "streamSettings",
+            "mux",
+            "targetStrategy",
+            "sendThrough",
+        ],
         "outbound",
     )?;
     let protocol = lower(obj.get("protocol"));
@@ -9009,18 +9566,15 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
     let target_num = strategy_number(&lower(obj.get("targetStrategy")))?;
     let mut sender = Map::new();
     if let Some(v) = obj.get("sendThrough").filter(|v| !v.is_null()) {
-        let text = v
-            .as_str()
-            .ok_or("outbound sendThrough 必须是字符串")?;
+        let text = v.as_str().ok_or("outbound sendThrough 必须是字符串")?;
         let (addr_text, cidr) = match text.split_once('/') {
             Some((a, b)) => (a, Some(b.to_string())),
             None => (text, None),
         };
         let is_ip = addr_text.parse::<std::net::IpAddr>().is_ok();
-        if cidr.is_none() && !is_ip
-            && addr_text != "origin" && addr_text != "srcip" {
-                return Err(format!("unable to send through: {addr_text}"));
-            }
+        if cidr.is_none() && !is_ip && addr_text != "origin" && addr_text != "srcip" {
+            return Err(format!("unable to send through: {addr_text}"));
+        }
         sender.insert("via".into(), ip_or_domain(addr_text));
         if let Some(c) = cidr {
             sender.insert("viaCidr".into(), json!(c));
@@ -9062,7 +9616,9 @@ fn build_outbound(raw: &Value) -> Result<Value, String> {
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         if aps != 0 {
-            return Err("freedom outbound does not support \"sockopt.addressPortStrategy\"".to_string());
+            return Err(
+                "freedom outbound does not support \"sockopt.addressPortStrategy\"".to_string(),
+            );
         }
         if target_num != 0 {
             strategy = target_num;
@@ -9114,10 +9670,9 @@ fn opt_u32(obj: &Map<String, Value>, key: &str) -> Option<u32> {
 }
 
 fn opt_i64(obj: &Map<String, Value>, key: &str) -> Option<i64> {
-    get_ci(obj, key).filter(|v| !v.is_null()).and_then(|v| {
-        v.as_i64()
-            .or_else(|| v.as_f64().map(|f| f as i64))
-    })
+    get_ci(obj, key)
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
 }
 
 /// Go `time.ParseDuration`：支持 `1h30m`、`1.5s`、`250ms`、`0` 等写法。
@@ -9263,7 +9818,10 @@ fn build_policy_level(v: &Value) -> Result<Value, String> {
         ("statsUserDownlink", "userDownlink"),
         ("statsUserOnline", "userOnline"),
     ] {
-        if get_ci(obj, json_key).and_then(|x| x.as_bool()).unwrap_or(false) {
+        if get_ci(obj, json_key)
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+        {
             stats.insert(proto_key.into(), Value::Bool(true));
         }
     }
@@ -9278,7 +9836,10 @@ fn build_policy_level(v: &Value) -> Result<Value, String> {
         if connection != 0 {
             buffer.insert("connection".into(), json!(connection));
         }
-        out.insert("buffer".into(), typed("xray.app.policy.Policy.Buffer", buffer));
+        out.insert(
+            "buffer".into(),
+            typed("xray.app.policy.Policy.Buffer", buffer),
+        );
     }
     Ok(typed("xray.app.policy.Policy", out))
 }
@@ -9322,7 +9883,10 @@ fn build_policy(v: &Value) -> Result<Value, String> {
             ("statsOutboundUplink", "outboundUplink"),
             ("statsOutboundDownlink", "outboundDownlink"),
         ] {
-            if get_ci(s, json_key).and_then(|x| x.as_bool()).unwrap_or(false) {
+            if get_ci(s, json_key)
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+            {
                 stats.insert(proto_key.into(), Value::Bool(true));
             }
         }
@@ -9395,7 +9959,12 @@ fn build_observatory(v: &Value) -> Result<Value, String> {
     let obj = v.as_object().ok_or("observatory 必须是对象")?;
     strict_keys(
         obj,
-        &["subjectSelector", "probeURL", "probeInterval", "enableConcurrency"],
+        &[
+            "subjectSelector",
+            "probeURL",
+            "probeInterval",
+            "enableConcurrency",
+        ],
         "observatory",
     )?;
     let mut out = Map::new();
@@ -9414,7 +9983,10 @@ fn build_observatory(v: &Value) -> Result<Value, String> {
             out.insert("probeInterval".into(), json!(ns));
         }
     }
-    if get_ci(obj, "enableConcurrency").and_then(|x| x.as_bool()).unwrap_or(false) {
+    if get_ci(obj, "enableConcurrency")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
         out.insert("enableConcurrency".into(), Value::Bool(true));
     }
     Ok(typed("xray.core.app.observatory.Config", out))
@@ -9429,11 +10001,21 @@ fn build_burst_observatory(v: &Value) -> Result<Value, String> {
     let p = ping.as_object().ok_or("pingConfig 必须是对象")?;
     strict_keys(
         p,
-        &["destination", "connectivity", "interval", "sampling", "timeout", "httpMethod"],
+        &[
+            "destination",
+            "connectivity",
+            "interval",
+            "sampling",
+            "timeout",
+            "httpMethod",
+        ],
         "pingConfig",
     )?;
     let mut ping_out = Map::new();
-    for (json_key, proto_key) in [("destination", "destination"), ("connectivity", "connectivity")] {
+    for (json_key, proto_key) in [
+        ("destination", "destination"),
+        ("connectivity", "connectivity"),
+    ] {
         if let Some(text) = get_ci(p, json_key).and_then(|x| x.as_str()) {
             if !text.is_empty() {
                 ping_out.insert(proto_key.into(), json!(text));
@@ -9457,7 +10039,11 @@ fn build_burst_observatory(v: &Value) -> Result<Value, String> {
         .and_then(|x| x.as_str())
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let method = if method.is_empty() { "HEAD".to_string() } else { method };
+    let method = if method.is_empty() {
+        "HEAD".to_string()
+    } else {
+        method
+    };
     ping_out.insert("httpMethod".into(), json!(method));
     let mut out = Map::new();
     let subjects = string_list_field(obj, "subjectSelector");
@@ -9555,8 +10141,7 @@ fn build_geodata(v: &Value) -> Result<Value, String> {
             let a = item.as_object().ok_or("geodata asset 必须是对象")?;
             strict_keys(a, &["url", "file"], "geodata asset")?;
             let url = get_ci(a, "url").and_then(|x| x.as_str()).unwrap_or("");
-            validate_https(url)
-                .map_err(|e| format!("invalid geodata asset url: {url}: {e}"))?;
+            validate_https(url).map_err(|e| format!("invalid geodata asset url: {url}: {e}"))?;
             let mut asset = Map::new();
             asset.insert("url".into(), json!(migrate_geodata_url(url)));
             if let Some(file) = get_ci(a, "file").and_then(|x| x.as_str()) {
@@ -9595,7 +10180,10 @@ fn apply_fakedns_postprocess(obj: &mut Map<String, Value>) {
     if !in_use {
         return;
     }
-    let norm: String = query_strategy.chars().filter(|c| *c != '_' && *c != '-').collect();
+    let norm: String = query_strategy
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .collect();
     let (v4, v6) = match norm.as_str() {
         "useip4" | "useipv4" => (true, false),
         "useip6" | "useipv6" => (false, true),
@@ -9630,17 +10218,18 @@ fn removed_feature(feature: &str, migrate_to: &str) -> String {
 }
 
 pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
-    let mut obj = cfg
-        .as_object()
-        .ok_or("配置根必须是对象")?
-        .clone();
+    let mut obj = cfg.as_object().ok_or("配置根必须是对象")?.clone();
 
     // env：Build 最开始就把键值写进进程环境（官方 os.Setenv）。
     if let Some(v) = obj.get("env").filter(|v| !v.is_null()) {
-        let env = v.as_object().ok_or("failed to apply environment configuration: env must be an object")?;
+        let env = v
+            .as_object()
+            .ok_or("failed to apply environment configuration: env must be an object")?;
         for (k, val) in env {
             let text = val.as_str().ok_or_else(|| {
-                format!("failed to apply environment configuration: env value for {k} must be string")
+                format!(
+                    "failed to apply environment configuration: env value for {k} must be string"
+                )
             })?;
             std::env::set_var(k, text);
         }
@@ -9659,7 +10248,10 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
         }
     }
     if obj.get("reverse").map(|v| !v.is_null()).unwrap_or(false) {
-        return Err(removed_feature("\"legacy reverse\"", "\"VLESS Reverse Proxy\""));
+        return Err(removed_feature(
+            "\"legacy reverse\"",
+            "\"VLESS Reverse Proxy\"",
+        ));
     }
 
     let mut app = vec![
@@ -9780,15 +10372,16 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 
-
     #[test]
     fn multi_file_override_matches_official_bytes() {
         let base: Value =
             serde_json::from_str(include_str!("../../testenv/convert_pb/multi-base.json")).unwrap();
         let mid: Value =
             serde_json::from_str(include_str!("../../testenv/convert_pb/multi-mid.json")).unwrap();
-        let tail: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/multi-tail-extra.json")).unwrap();
+        let tail: Value = serde_json::from_str(include_str!(
+            "../../testenv/convert_pb/multi-tail-extra.json"
+        ))
+        .unwrap();
         let mut merged = base;
         crate::configfmt::override_config(&mut merged, &mid, "multi-mid.json");
         crate::configfmt::override_config(&mut merged, &tail, "multi-tail-extra.json");
@@ -9798,7 +10391,6 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, expected);
     }
-
 
     #[test]
     fn sections_config_matches_official_bytes() {
@@ -9859,7 +10451,11 @@ mod tests {
                     .expect("parse KAT json");
             let bytes = build_config(&cfg).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let expected = base64::engine::general_purpose::STANDARD
-                .decode(std::fs::read_to_string(&expect_path).expect("read KAT b64").trim())
+                .decode(
+                    std::fs::read_to_string(&expect_path)
+                        .expect("read KAT b64")
+                        .trim(),
+                )
                 .expect("decode KAT b64");
             assert_eq!(bytes, expected, "{}", path.display());
             checked += 1;
@@ -9937,8 +10533,10 @@ mod tests {
 
     #[test]
     fn finalmask_custom_kat() {
-        let cfg: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-custom.json")).unwrap();
+        let cfg: Value = serde_json::from_str(include_str!(
+            "../../testenv/convert_pb/finalmask-custom.json"
+        ))
+        .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CqoBCgFpEoMBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxJfCggKBgi4CBC4CBpTKgN0Y3BaTAo5eHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLmhlYWRlci5jdXN0b20uVENQQ29uZmlnEg8KAAoLCgko/wEyAQE6AXgaHwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
@@ -9948,8 +10546,10 @@ mod tests {
 
     #[test]
     fn finalmask_noise_kat() {
-        let cfg: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-noise.json")).unwrap();
+        let cfg: Value = serde_json::from_str(include_str!(
+            "../../testenv/convert_pb/finalmask-noise.json"
+        ))
+        .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CtMBCgFpEqgBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKDAQoICgYIuAgQuAgadyoDdGNwUnAKLnhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay5ub2lzZS5Db25maWcSPggBEAIaLDgCQgQSAgECQgYIARgKIBRCAggEQgIIBUICCAZCBggCGAUgBUIGCAMYASADGgoIBRAGIAMwATgCGiMKHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEgIgARJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
@@ -9960,7 +10560,8 @@ mod tests {
     #[test]
     fn finalmask_xdns_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-xdns.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-xdns.json"))
+                .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CtUBCgFpEq4BCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKJAQoICgYIuAgQuAgafSoDdGNwUnYKLXhyYXkudHJhbnNwb3J0LmludGVybmV0LmZpbmFsbWFzay54ZG5zLkNvbmZpZxJFChoKFHN1Yi5sb25nLmV4YW1wbGUuY29tEDwYFBIlCgN1ZHASCjkuOS45Ljk6NTMYASoQCgRyZW5vEghzdGFuZGFyZBgCGh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
@@ -9971,7 +10572,8 @@ mod tests {
     #[test]
     fn finalmask_quic_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-quic.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-quic.json"))
+                .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("Cp4BCgFpEnQKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnElAKCAoGCLgIELgIGkQqA3RjcGI9CgNiYnISCmFnZ3Jlc3NpdmUYgICgBiCAgJADKAEwgIAEOICAQECAgAhIgICAAVAeWApgAWgBcAF4ZIABARojCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxICIAESRwoGZGlyZWN0EiAKHnhyYXkuYXBwLnByb3h5bWFuLlNlbmRlckNvbmZpZxobChl4cmF5LnByb3h5LmZyZWVkb20uQ29uZmlnIh0KE3hyYXkuYXBwLmxvZy5Db25maWcSBggBEAIgASIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
@@ -9982,7 +10584,8 @@ mod tests {
     #[test]
     fn finalmask_xmc_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-xmc.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-xmc.json"))
+                .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CtAHCgFpEqkHCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxKEBwoICgYIuAgQuAga9wYqA3RjcFrvBgoseHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnhtYy5Db25maWcSvgYKAnBhQt8EMIICWwIBAAKBgQCtynyKzpWGfxBx/ytcW1U0w4QBED5WhKT5bdu3Jrzn+vXbidpFXDlW0lx3Jjm8lWyHa9Wt8I3N0d5mCEkWSYqh2ASgATRlb1m09F5c9/5tMsw2jw/w5PQGaW+eSxOKSQEwPAUFrwfo3uFV9TBNAqEblSEb36ob84VfvpmP3drzmQIDAQABAoGAa1r9/DEJJQAxBHqAKpkw1VtBm/aQy5k83+gBJe6EGzlnzqolb1s9AGkKPYAbgmc7l5wBb2V983qFS7oqi936CGJp2IuGpnHui+c+RGDEi3YxFebcUBksmWdF0sbcpz2cUOlNpuy+6e4AZEfy4BCwtXCaPM3E6sx30+Wh5BHaZkECQQDmpNWXI3B2xtFQagnEyHAIbCbGRMLgi1Kek1L4o839x21jDVZlDnvIG46YvGO5dD0H8y1O8NxdldW0TP23IF41AkEAwOWaK4txadvtMLOTLK3hegW8hFwLdM+U70NuElHmki2NsdjMo9t8iasURyKkSWXkynGCJ8sgqvA4R+3cD9J8VQJAX/iav8cJVwMnubRF2FIm+/o0sC+Qf2q5uC5JShiu8Dh5dcvo9SfvrbZ5wWgyfsq1UoeHhN+IcpCUWe/narnXOQJAeK9uPK46n/ucM6s2em6zsm9iWgFonYW+bc/nTwj01CIyE8JLjn0lNtDVmAgBd3aLpWlNAG6jGq++1qnn0/JiHQJAD5QlQTU5yzPDgJSXL2L+W1N1Qqj822hgHc1ubj6BhNnREypQvwE4Cm6yieR7d/sCnZ4eWD/gsbLPxGrQh1IbeEqiATCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEArcp8is6Vhn8Qcf8rXFtVNMOEARA+VoSk+W3btya85/r124naRVw5VtJcdyY5vJVsh2vVrfCNzdHeZghJFkmKodgEoAE0ZW9ZtPReXPf+bTLMNo8P8OT0BmlvnksTikkBMDwFBa8H6N7hVfUwTQKhG5UhG9+qG/OFX76Zj93a85kCAwEAAVIObWMuZXhhbXBsZS5jb21aIQoFU3RldmUSEFUOhADim0HUpxZEZlVEAAAaAnR2IgJ0cxofCh14cmF5LnByb3h5LnNvY2tzLlNlcnZlckNvbmZpZxJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
@@ -9992,8 +10595,10 @@ mod tests {
 
     #[test]
     fn finalmask_realm_kat() {
-        let cfg: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/finalmask-realm.json")).unwrap();
+        let cfg: Value = serde_json::from_str(include_str!(
+            "../../testenv/convert_pb/finalmask-realm.json"
+        ))
+        .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CskBCgFpEqIBCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxJ+CggKBgi4CBC4CBpyKgN0Y3BSawoueHJheS50cmFuc3BvcnQuaW50ZXJuZXQuZmluYWxtYXNrLnJlYWxtLkNvbmZpZxI5CgRodHRwEg1oLmV4YW1wbGUuY29tGgI4MCIFdG9rLzEqA2EgYjIMMS4yLjMuNDozNDc4QgRpcHY0Gh8KHXhyYXkucHJveHkuc29ja3MuU2VydmVyQ29uZmlnEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
@@ -10004,7 +10609,8 @@ mod tests {
     #[test]
     fn masque_server_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/masque-server.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/masque-server.json"))
+                .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CtIBCgRtLWluEi4KIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEgoKCAoGCLsDELsDGpkBCh54cmF5LnByb3h5Lm1hc3F1ZS5TZXJ2ZXJDb25maWcSdwosCAESBWFAYi5jGiEKGXhyYXkucHJveHkubWFzcXVlLkFjY291bnQSBAoCcDEKKhIFZEBlLmYaIQoZeHJheS5wcm94eS5tYXNxdWUuQWNjb3VudBIECgJwMhILMTAuOC4wLjEvMzISC2ZkMDA6OjEvMTI4GPgKEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
@@ -10014,8 +10620,10 @@ mod tests {
 
     #[test]
     fn hysteria_server_kat() {
-        let cfg: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/hysteria-server.json")).unwrap();
+        let cfg: Value = serde_json::from_str(include_str!(
+            "../../testenv/convert_pb/hysteria-server.json"
+        ))
+        .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("CpYBCgRoLWluEi4KIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEgoKCAoGCLsDELsDGl4KIHhyYXkucHJveHkuaHlzdGVyaWEuU2VydmVyQ29uZmlnEjoKOAgCEgJ1MRowCiN4cmF5LnByb3h5Lmh5c3RlcmlhLmFjY291bnQuQWNjb3VudBIJCgdzZWNyZXQxEkcKBmRpcmVjdBIgCh54cmF5LmFwcC5wcm94eW1hbi5TZW5kZXJDb25maWcaGwoZeHJheS5wcm94eS5mcmVlZG9tLkNvbmZpZyIdChN4cmF5LmFwcC5sb2cuQ29uZmlnEgYIARACIAEiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
@@ -10025,8 +10633,10 @@ mod tests {
 
     #[test]
     fn wireguard_server_kat() {
-        let cfg: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/wireguard-server.json")).unwrap();
+        let cfg: Value = serde_json::from_str(include_str!(
+            "../../testenv/convert_pb/wireguard-server.json"
+        ))
+        .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("Cs4CCgV3Zy1pbhIwCiB4cmF5LmFwcC5wcm94eW1hbi5SZWNlaXZlckNvbmZpZxIMCgoKCAjslAMQ7JQDGpICCiF4cmF5LnByb3h5LndpcmVndWFyZC5EZXZpY2VDb25maWcS7AEKQDU4N2Y0NTM4MDA5NjNlYjQxNDE4MTc0YmM0NjRiZDFlYThjNWRhNDA0YzBlYTZlZGZhNTJhNjNiNDUxMDE1ZjUSCzEwLjkuMC4xLzI0IIwLKpcBCAESAnAxGo4BCh94cmF5LnByb3h5LndpcmVndWFyZC5QZWVyQ29uZmlnEmsKQDgxYzc2NzE4MWU1MGM5YzM0Y2U5OGNhYzM2YjA2N2E0ZmU4MDBjOTlmNGE4YWFkZTM4MDI5ZjQ2MjI2OTQ2ZGEaFnBlZXIuZXhhbXBsZS5jb206NTE4MjAiAjI1KgsxMC45LjAuMi8zMhJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
@@ -10048,7 +10658,8 @@ mod tests {
     #[test]
     fn masque_warp_kat() {
         let cfg: Value =
-            serde_json::from_str(include_str!("../../testenv/convert_pb/masque-warp.json")).unwrap();
+            serde_json::from_str(include_str!("../../testenv/convert_pb/masque-warp.json"))
+                .unwrap();
         let bytes = build_config(&cfg).unwrap();
         let expected = base64::engine::general_purpose::STANDARD
             .decode("Cv8DCgJtdxKbAwogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcS9gIKCAoGCLsDELsDGukCEt4CEtMCCiV4cmF5LnRyYW5zcG9ydC5pbnRlcm5ldC5tYXNxdWUuQ29uZmlnEqkCChRjbG91ZGZsYXJlYWNjZXNzLmNvbRIBLyL3AQqKATCBhwIBADATBgcqhkjOPQIBBggqhkjOPQMBBwRtMGsCAQEEIMny+wtd3ai0DN7ziJe//sd3z4kLEQnoGPau4HPzccBuoUQDQgAE4dzNs0+4Edg2iTPzCPME5XkvbErKukqg/YaaJN23jpTOTdSbdLWOJojzy0OSDVLc/HsULejgiF5oHWCfuz+UZBJbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4dzNs0+4Edg2iTPzCPME5XkvbErKukqg/YaaJN23jpTOTdSbdLWOJojzy0OSDVLc/HsULejgiF5oHWCfuz+UZBoLMTAuMC4wLjIvMzIqFAoAEgQIARABGgAiACoGCIgOELgXGgZtYXNxdWUqBm1hc3F1ZRpbCh54cmF5LnByb3h5Lm1hc3F1ZS5TZXJ2ZXJDb25maWcSOQoqEgVhQGIuYxohChl4cmF5LnByb3h5Lm1hc3F1ZS5BY2NvdW50EgQKAnAxEgsxMC44LjAuMS8zMhJHCgZkaXJlY3QSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGhsKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWciHQoTeHJheS5hcHAubG9nLkNvbmZpZxIGCAEQAiABIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")

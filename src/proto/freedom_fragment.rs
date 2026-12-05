@@ -13,9 +13,9 @@
 //! 才返回 `Ready(Ok(len))`，期间返回 `Pending`（此时 `accepted` 记住已拷贝的字节数，
 //! 避免调用方重传同一 buf 时重复切分）。
 
+use std::future::Future as _;
 use std::io;
 use std::pin::Pin;
-use std::future::Future as _;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncWrite, ReadBuf};
 
@@ -70,7 +70,6 @@ impl<W> FragmentWriter<W> {
             accepted: 0,
         }
     }
-
 }
 
 impl<W: AsyncWrite + Unpin> FragmentWriter<W> {
@@ -97,7 +96,8 @@ impl<W: AsyncWrite + Unpin> FragmentWriter<W> {
         let mut from = 0usize;
         let mut split_num: i64 = 0;
         loop {
-            let mut to = from + rand_between(self.cfg.length_min as i64, self.cfg.length_max as i64) as usize;
+            let mut to = from
+                + rand_between(self.cfg.length_min as i64, self.cfg.length_max as i64) as usize;
             split_num += 1;
             if to > buf.len() || (max_split > 0 && split_num >= max_split) {
                 to = buf.len();
@@ -119,7 +119,8 @@ impl<W: AsyncWrite + Unpin> FragmentWriter<W> {
         let mut from = 0usize;
         let mut split_num: i64 = 0;
         loop {
-            let mut to = from + rand_between(self.cfg.length_min as i64, self.cfg.length_max as i64) as usize;
+            let mut to = from
+                + rand_between(self.cfg.length_min as i64, self.cfg.length_max as i64) as usize;
             split_num += 1;
             if to > data.len() || (max_split > 0 && split_num >= max_split) {
                 to = data.len();
@@ -146,8 +147,11 @@ impl<W: AsyncWrite + Unpin> FragmentWriter<W> {
         if self.cfg.interval_min == 0 && self.cfg.interval_max == 0 {
             return;
         }
-        let ms = rand_between(self.cfg.interval_min as i64, self.cfg.interval_max as i64).max(0) as u64;
-        self.sleep = Some(Box::pin(tokio::time::sleep(std::time::Duration::from_millis(ms))));
+        let ms =
+            rand_between(self.cfg.interval_min as i64, self.cfg.interval_max as i64).max(0) as u64;
+        self.sleep = Some(Box::pin(tokio::time::sleep(
+            std::time::Duration::from_millis(ms),
+        )));
     }
 
     /// 把队列推到底；返回 `Ready(Ok(accepted))` 时整块已写完。

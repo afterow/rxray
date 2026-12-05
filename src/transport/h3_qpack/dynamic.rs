@@ -530,5 +530,3 @@ impl From<vas::Error> for Error {
         }
     }
 }
-
-

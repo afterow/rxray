@@ -11,7 +11,9 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use quinn::congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics, NewRenoConfig};
+use quinn::congestion::{
+    BbrConfig, Controller, ControllerFactory, ControllerMetrics, NewRenoConfig,
+};
 use quinn_proto::RttEstimator;
 
 use crate::config::QuicParams;
@@ -50,7 +52,10 @@ pub enum BbrProfile {
 pub enum CcPlan {
     Reno,
     Bbr(BbrProfile),
-    Brutal { rate: u64, disable_loss_compensation: bool },
+    Brutal {
+        rate: u64,
+        disable_loss_compensation: bool,
+    },
 }
 
 const MIN_BRUTAL_BPS: u64 = 65536;
@@ -80,13 +85,21 @@ pub fn plan(q: Option<&QuicParams>) -> Result<CcPlan, String> {
         return Err("BrutalDown must be at least 65536 bytes per second".to_string());
     }
     let disable = q.brutal_disable_loss_compensation.unwrap_or(false);
-    let congestion = q.congestion.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let congestion = q
+        .congestion
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     match congestion.as_str() {
         "" | "brutal" => {
             if up == 0 || down == 0 {
                 Ok(CcPlan::Bbr(profile))
             } else {
-                Ok(CcPlan::Brutal { rate: up.min(down), disable_loss_compensation: disable })
+                Ok(CcPlan::Brutal {
+                    rate: up.min(down),
+                    disable_loss_compensation: disable,
+                })
             }
         }
         "reno" => Ok(CcPlan::Reno),
@@ -95,7 +108,10 @@ pub fn plan(q: Option<&QuicParams>) -> Result<CcPlan, String> {
             if up == 0 {
                 return Err("force-brutal requires up".to_string());
             }
-            Ok(CcPlan::Brutal { rate: up, disable_loss_compensation: disable })
+            Ok(CcPlan::Brutal {
+                rate: up,
+                disable_loss_compensation: disable,
+            })
         }
         other => Err(format!(
             "unknown congestion control: {other}, valid values: reno, bbr, brutal, force-brutal"
@@ -110,10 +126,22 @@ pub fn validate(q: Option<&QuicParams>) -> Result<(), String> {
     plan(q)?;
     let Some(q) = q else { return Ok(()) };
     for (v, name) in [
-        (q.init_stream_receive_window.unwrap_or(0), "InitStreamReceiveWindow"),
-        (q.max_stream_receive_window.unwrap_or(0), "MaxStreamReceiveWindow"),
-        (q.init_conn_receive_window.unwrap_or(0), "InitConnectionReceiveWindow"),
-        (q.max_conn_receive_window.unwrap_or(0), "MaxConnectionReceiveWindow"),
+        (
+            q.init_stream_receive_window.unwrap_or(0),
+            "InitStreamReceiveWindow",
+        ),
+        (
+            q.max_stream_receive_window.unwrap_or(0),
+            "MaxStreamReceiveWindow",
+        ),
+        (
+            q.init_conn_receive_window.unwrap_or(0),
+            "InitConnectionReceiveWindow",
+        ),
+        (
+            q.max_conn_receive_window.unwrap_or(0),
+            "MaxConnectionReceiveWindow",
+        ),
     ] {
         if v > 0 && v < 16384 {
             return Err(format!("{name} must be at least 16384"));
@@ -144,7 +172,12 @@ pub fn plan_with_peer(q: Option<&QuicParams>, peer_down: u64) -> Result<CcPlan, 
     let profile = bbr_profile(q.bbr_profile.as_deref().unwrap_or(""))?;
     let up = parse_bandwidth(q.brutal_up.as_deref().unwrap_or(""))?;
     let disable = q.brutal_disable_loss_compensation.unwrap_or(false);
-    let congestion = q.congestion.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    let congestion = q
+        .congestion
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     match congestion.as_str() {
         "" | "brutal" => {
             if up == 0 || peer_down == 0 {
@@ -160,7 +193,10 @@ pub fn plan_with_peer(q: Option<&QuicParams>, peer_down: u64) -> Result<CcPlan, 
             if up == 0 {
                 return Err("force-brutal requires up".to_string());
             }
-            Ok(CcPlan::Brutal { rate: up, disable_loss_compensation: disable })
+            Ok(CcPlan::Brutal {
+                rate: up,
+                disable_loss_compensation: disable,
+            })
         }
         // reno/bbr 与配置期一致，直接复用。
         _ => plan(Some(q)),
@@ -191,9 +227,10 @@ impl CcPlan {
                 });
                 Arc::new(cfg)
             }
-            CcPlan::Brutal { rate, disable_loss_compensation } => {
-                Arc::new(BrutalConfig::new(*rate, *disable_loss_compensation))
-            }
+            CcPlan::Brutal {
+                rate,
+                disable_loss_compensation,
+            } => Arc::new(BrutalConfig::new(*rate, *disable_loss_compensation)),
         }
     }
 
@@ -209,9 +246,16 @@ impl CcPlan {
                     BbrProfile::Aggressive => "aggressive",
                 }
             ),
-            CcPlan::Brutal { rate, disable_loss_compensation } => format!(
+            CcPlan::Brutal {
+                rate,
+                disable_loss_compensation,
+            } => format!(
                 "brutal({rate} B/s{})",
-                if *disable_loss_compensation { ", loss-compensation off" } else { "" }
+                if *disable_loss_compensation {
+                    ", loss-compensation off"
+                } else {
+                    ""
+                }
             ),
         }
     }
@@ -254,7 +298,10 @@ pub struct BrutalConfig {
 
 impl BrutalConfig {
     pub fn new(rate: u64, disable_loss_compensation: bool) -> Self {
-        Self { rate: rate.max(MIN_BRUTAL_BPS), disable_loss_compensation }
+        Self {
+            rate: rate.max(MIN_BRUTAL_BPS),
+            disable_loss_compensation,
+        }
     }
 }
 
@@ -397,7 +444,9 @@ mod tests {
         assert_eq!(parse_bandwidth("100 mbps").unwrap(), 13_107_200);
         assert_eq!(parse_bandwidth("1gbps").unwrap(), 134_217_728);
         assert_eq!(parse_bandwidth("0.5 mbps").unwrap(), 65_536);
-        assert!(parse_bandwidth("100 xyz").unwrap_err().contains("unsupported unit"));
+        assert!(parse_bandwidth("100 xyz")
+            .unwrap_err()
+            .contains("unsupported unit"));
     }
 
     #[test]
@@ -408,20 +457,41 @@ mod tests {
     #[test]
     fn plan_matches_official_validation() {
         // 没配 brutalUp/Down → 退 BBR（官方 `"" | "brutal"` 分支）。
-        assert_eq!(plan(Some(&q(r#"{"congestion":"brutal"}"#))).unwrap(), CcPlan::Bbr(BbrProfile::Standard));
+        assert_eq!(
+            plan(Some(&q(r#"{"congestion":"brutal"}"#))).unwrap(),
+            CcPlan::Bbr(BbrProfile::Standard)
+        );
         // 两档都配齐 → brutal(min(up, down))。
         assert_eq!(
-            plan(Some(&q(r#"{"congestion":"brutal","brutalUp":"1 mbps","brutalDown":"2 mbps"}"#))).unwrap(),
-            CcPlan::Brutal { rate: 131_072, disable_loss_compensation: false }
+            plan(Some(&q(
+                r#"{"congestion":"brutal","brutalUp":"1 mbps","brutalDown":"2 mbps"}"#
+            )))
+            .unwrap(),
+            CcPlan::Brutal {
+                rate: 131_072,
+                disable_loss_compensation: false
+            }
         );
-        assert_eq!(plan(Some(&q(r#"{"congestion":"reno"}"#))).unwrap(), CcPlan::Reno);
         assert_eq!(
-            plan(Some(&q(r#"{"congestion":"bbr","bbrProfile":"aggressive"}"#))).unwrap(),
+            plan(Some(&q(r#"{"congestion":"reno"}"#))).unwrap(),
+            CcPlan::Reno
+        );
+        assert_eq!(
+            plan(Some(&q(
+                r#"{"congestion":"bbr","bbrProfile":"aggressive"}"#
+            )))
+            .unwrap(),
             CcPlan::Bbr(BbrProfile::Aggressive)
         );
         assert_eq!(
-            plan(Some(&q(r#"{"congestion":"force-brutal","brutalUp":"2 mbps"}"#))).unwrap(),
-            CcPlan::Brutal { rate: 262_144, disable_loss_compensation: false }
+            plan(Some(&q(
+                r#"{"congestion":"force-brutal","brutalUp":"2 mbps"}"#
+            )))
+            .unwrap(),
+            CcPlan::Brutal {
+                rate: 262_144,
+                disable_loss_compensation: false
+            }
         );
         assert_eq!(
             plan(Some(&q(r#"{"congestion":"force-brutal"}"#))).unwrap_err(),
@@ -462,12 +532,7 @@ mod tests {
         let cfg = Arc::new(BrutalConfig::new(1_048_576, true));
         let mut c = cfg.build(Instant::now(), 1200);
         let w0 = c.window();
-        c.on_congestion_event(
-            Instant::now(),
-            Instant::now(),
-            false,
-            1200,
-        );
+        c.on_congestion_event(Instant::now(), Instant::now(), false, 1200);
         assert_eq!(c.window(), w0, "brutal must not back off on loss");
         assert!(c.initial_window() >= 2 * 1200);
     }
@@ -478,14 +543,23 @@ mod tests {
         // 对端只通告 5 mbps → 取 min(10, 5)
         assert_eq!(
             plan_with_peer(Some(&q), 5 * 1024 * 1024 / 8).unwrap(),
-            CcPlan::Brutal { rate: 5 * 1024 * 1024 / 8, disable_loss_compensation: false }
+            CcPlan::Brutal {
+                rate: 5 * 1024 * 1024 / 8,
+                disable_loss_compensation: false
+            }
         );
         // 对端没开 brutal（down=0）→ 落 BBR
-        assert_eq!(plan_with_peer(Some(&q), 0).unwrap(), CcPlan::Bbr(BbrProfile::Standard));
+        assert_eq!(
+            plan_with_peer(Some(&q), 0).unwrap(),
+            CcPlan::Bbr(BbrProfile::Standard)
+        );
         // 对端更高 → 仍受本地 BrutalUp 限制
         assert_eq!(
             plan_with_peer(Some(&q), 100 * 1024 * 1024).unwrap(),
-            CcPlan::Brutal { rate: 10 * 1024 * 1024 / 8, disable_loss_compensation: false }
+            CcPlan::Brutal {
+                rate: 10 * 1024 * 1024 / 8,
+                disable_loss_compensation: false
+            }
         );
     }
 
@@ -494,7 +568,10 @@ mod tests {
         let q = q(r#"{"congestion":"force-brutal","brutalUp":"3 mbps"}"#);
         assert_eq!(
             plan_with_peer(Some(&q), 0).unwrap(),
-            CcPlan::Brutal { rate: 3 * 1024 * 1024 / 8, disable_loss_compensation: false }
+            CcPlan::Brutal {
+                rate: 3 * 1024 * 1024 / 8,
+                disable_loss_compensation: false
+            }
         );
     }
 
@@ -502,24 +579,55 @@ mod tests {
     fn validate_reports_official_bounds_in_order() {
         // 窗口下限 16384（每项各一例，文案逐字对齐）
         for (json, msg) in [
-            (r#"{"initStreamReceiveWindow":8192}"#, "InitStreamReceiveWindow must be at least 16384"),
-            (r#"{"maxStreamReceiveWindow":10000}"#, "MaxStreamReceiveWindow must be at least 16384"),
-            (r#"{"initConnectionReceiveWindow":8000}"#, "InitConnectionReceiveWindow must be at least 16384"),
-            (r#"{"maxConnectionReceiveWindow":16000}"#, "MaxConnectionReceiveWindow must be at least 16384"),
-            (r#"{"maxIdleTimeout":3}"#, "MaxIdleTimeout must be between 4 and 120"),
-            (r#"{"maxIdleTimeout":121}"#, "MaxIdleTimeout must be between 4 and 120"),
-            (r#"{"keepAlivePeriod":1}"#, "KeepAlivePeriod must be between 2 and 60"),
-            (r#"{"keepAlivePeriod":61}"#, "KeepAlivePeriod must be between 2 and 60"),
-            (r#"{"maxIncomingStreams":7}"#, "MaxIncomingStreams must be at least 8"),
+            (
+                r#"{"initStreamReceiveWindow":8192}"#,
+                "InitStreamReceiveWindow must be at least 16384",
+            ),
+            (
+                r#"{"maxStreamReceiveWindow":10000}"#,
+                "MaxStreamReceiveWindow must be at least 16384",
+            ),
+            (
+                r#"{"initConnectionReceiveWindow":8000}"#,
+                "InitConnectionReceiveWindow must be at least 16384",
+            ),
+            (
+                r#"{"maxConnectionReceiveWindow":16000}"#,
+                "MaxConnectionReceiveWindow must be at least 16384",
+            ),
+            (
+                r#"{"maxIdleTimeout":3}"#,
+                "MaxIdleTimeout must be between 4 and 120",
+            ),
+            (
+                r#"{"maxIdleTimeout":121}"#,
+                "MaxIdleTimeout must be between 4 and 120",
+            ),
+            (
+                r#"{"keepAlivePeriod":1}"#,
+                "KeepAlivePeriod must be between 2 and 60",
+            ),
+            (
+                r#"{"keepAlivePeriod":61}"#,
+                "KeepAlivePeriod must be between 2 and 60",
+            ),
+            (
+                r#"{"maxIncomingStreams":7}"#,
+                "MaxIncomingStreams must be at least 8",
+            ),
         ] {
             let qq = q(json);
             assert_eq!(validate(Some(&qq)).unwrap_err(), msg, "{json}");
         }
         // 边界值本身合法。
-        let ok = q(r#"{"initStreamReceiveWindow":16384,"maxStreamReceiveWindow":16384,"initConnectionReceiveWindow":16384,"maxConnectionReceiveWindow":16384,"maxIdleTimeout":4,"keepAlivePeriod":60,"maxIncomingStreams":8}"#);
+        let ok = q(
+            r#"{"initStreamReceiveWindow":16384,"maxStreamReceiveWindow":16384,"initConnectionReceiveWindow":16384,"maxConnectionReceiveWindow":16384,"maxIdleTimeout":4,"keepAlivePeriod":60,"maxIncomingStreams":8}"#,
+        );
         assert!(validate(Some(&ok)).is_ok());
         // 0 表示「用官方缺省」，不校验。
-        let zeros = q(r#"{"initStreamReceiveWindow":0,"maxIdleTimeout":0,"keepAlivePeriod":0,"maxIncomingStreams":0}"#);
+        let zeros = q(
+            r#"{"initStreamReceiveWindow":0,"maxIdleTimeout":0,"keepAlivePeriod":0,"maxIncomingStreams":0}"#,
+        );
         assert!(validate(Some(&zeros)).is_ok());
         assert!(validate(None).is_ok());
         // 拥塞档的错误先报（与官方 Build 的顺序一致）。

@@ -94,5 +94,3 @@ impl From<TryFromIntError> for Error {
         Error::BufSize(error)
     }
 }
-
-

@@ -304,7 +304,11 @@ impl<S> SudokuStream<S> {
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for SudokuStream<S> {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let me = self.get_mut();
         loop {
             if !me.read_pending.is_empty() {
@@ -343,7 +347,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for SudokuStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for SudokuStream<S> {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
         if me.write_state.is_none() {
             if buf.is_empty() {

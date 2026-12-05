@@ -32,7 +32,9 @@ pub(crate) async fn async_main() {
             }
         }
         Command::Unimplemented(name) => {
-            eprintln!("rxray: command \"{name}\" is not implemented yet (official 26.11.9 ships it)");
+            eprintln!(
+                "rxray: command \"{name}\" is not implemented yet (official 26.11.9 ships it)"
+            );
             std::process::exit(1);
         }
         Command::Api(args) => {
@@ -44,7 +46,10 @@ pub(crate) async fn async_main() {
             }
         }
         Command::Uuid(input) => println!("{}", gencmd::cmd_uuid(&input)),
-        Command::X25519 { std_encoding, input } => {
+        Command::X25519 {
+            std_encoding,
+            input,
+        } => {
             println!("{}", gencmd::cmd_x25519(std_encoding, &input))
         }
         Command::Wg(input) => println!("{}", gencmd::cmd_wg(&input)),
@@ -196,7 +201,11 @@ pub(crate) async fn async_main() {
                 std::process::exit(23);
             }
             // DNS 客户端 dispatch 的默认出站 tag（access 行 Detour 用）。
-            if let Some(tag) = cfg.outbounds.first().map(|o| o.tag.clone().unwrap_or_else(|| "direct".into())) {
+            if let Some(tag) = cfg
+                .outbounds
+                .first()
+                .map(|o| o.tag.clone().unwrap_or_else(|| "direct".into()))
+            {
                 crate::logsink::set_dns_default_out(&tag);
             }
             // 官方在入站 handler 构建阶段（`Xray started` 之前）就校验 masquerade，
@@ -221,7 +230,10 @@ transport/internet: failed to listen on address: {addr} > {inner}"
             log_line(LogLevel::Debug, "app/log: Logger started");
             emit_dns_clients(&cfg);
             emit_inbound_debug(&cfg);
-            log_line(LogLevel::Warning, &format!("core: Xray {XRAY_COMPAT_VERSION} started"));
+            log_line(
+                LogLevel::Warning,
+                &format!("core: Xray {XRAY_COMPAT_VERSION} started"),
+            );
             let raw_cfg = if paths.len() <= 1 {
                 crate::configfmt::load_config_value(&paths[0]).ok()
             } else {

@@ -7,14 +7,21 @@ use crate::*;
 /// 官方在握手阶段就写成功响应（`proxy/socks/protocol.go` 的 `handshake5`：先
 /// `writeSocks5Response`，再由 dispatcher 拨号），所以 TCP 分支统一在这里回复，
 /// 各 handler 之后一律用 `Reply::Silent`。
-pub(crate) async fn write_conn_reply<C: AsyncWrite + Unpin>(client: &mut C, reply: Reply) -> io::Result<()> {
+pub(crate) async fn write_conn_reply<C: AsyncWrite + Unpin>(
+    client: &mut C,
+    reply: Reply,
+) -> io::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     match reply {
         Reply::Socks { bnd } => match bnd {
             Some(addr) => socks::reply_addr(client, addr).await,
             None => socks::reply_ok(client).await,
         },
-        Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await,
+        Reply::Http200 => {
+            client
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+        }
         Reply::Silent => Ok(()),
     }
 }
@@ -76,7 +83,8 @@ pub(crate) struct Ctx {
     /// socks/mixed 入站里显式打开 `settings.udp` 的 tag（官方默认 false，关掉 UDP associate）。
     pub(crate) udp_tags: Vec<String>,
     /// socks/mixed 入站 UDP associate 的 `finalmask.filter`（udp 链），按 tag 索引。
-    pub(crate) udp_filters: std::collections::HashMap<String, std::sync::Arc<maskfilter::MaskFilter>>,
+    pub(crate) udp_filters:
+        std::collections::HashMap<String, std::sync::Arc<maskfilter::MaskFilter>>,
     /// 出站 `sendThrough`（tag → 源地址规则），见 `send_through` 模块。
     pub(crate) send_throughs: std::collections::HashMap<String, send_through::SendThrough>,
     /// freedom 出站的 `streamSettings.sockopt`（tag → 选项）。官方 freedom 拿
@@ -87,7 +95,8 @@ pub(crate) struct Ctx {
     /// 键存在即表示该出站要加 HTTP 伪装头，值 `None` 表示用内置模板。
     pub(crate) freedom_obfs: std::collections::HashMap<String, Option<serde_json::Value>>,
     /// freedom 出站里写了 `sockopt.dialerProxy` 的 tag → 解析好的跳板（`None` = tag 找不到）。
-    pub(crate) freedom_dialers: std::collections::HashMap<String, Option<crate::sockopt::DialerHop>>,
+    pub(crate) freedom_dialers:
+        std::collections::HashMap<String, Option<crate::sockopt::DialerHop>>,
     pub(crate) freedom_dialer_tags: Vec<String>,
     /// 入站 tag → sniffing 运行期配置（`enabled` 为 false 的不放进来）。
     pub(crate) sniffings: std::collections::HashMap<String, sniff::SniffCfg>,
@@ -111,7 +120,8 @@ pub(crate) async fn target_of_misc(
     match m {
         // loopback 重新进路由时官方保留同一个 `routing.Context`（source/user/protocol 不变）。
         MiscOutbound::Loopback { inbound } if depth < 8 => {
-            ctx.resolve_inner(req, inbound, network, meta, depth + 1).await
+            ctx.resolve_inner(req, inbound, network, meta, depth + 1)
+                .await
         }
         MiscOutbound::Loopback { .. } => Target::Block,
         // tag 要一路带到拨号点：官方 `sendThrough` 是**每个出站**一份
@@ -147,9 +157,17 @@ pub(crate) enum MiscOutbound {
     /// `loopback`: re-enter routing under another inbound tag (never dials).
     Loopback { inbound: String },
     /// `socks`: plain SOCKS5 outbound (TCP CONNECT only for now).
-    Socks { addr: String, user: Option<String>, pass: Option<String> },
+    Socks {
+        addr: String,
+        user: Option<String>,
+        pass: Option<String>,
+    },
     /// `http`: HTTP CONNECT outbound with optional Basic credentials.
-    Http { addr: String, user: Option<String>, pass: Option<String> },
+    Http {
+        addr: String,
+        user: Option<String>,
+        pass: Option<String>,
+    },
     /// `dns`: DNS 出站（A/AAAA 本地作答、其它按 `nonIPQuery` 处理）。
     Dns(std::sync::Arc<dns_out::DnsOutbound>),
     /// `hysteria`（Hysteria2 / QUIC + HTTP/3 鉴权），官方 `Network()` 只有 TCP。
@@ -203,9 +221,19 @@ impl Ctx {
     }
 
     /// Routing + domainStrategy, exactly as the SOCKS loop used to do inline.
-    pub(crate) async fn resolve(&self, req: &mut socks::Request, inbound_tag: &str, network: &str) -> Target {
-        self.resolve_meta(req, inbound_tag, network, &crate::route::RouteMeta::default())
-            .await
+    pub(crate) async fn resolve(
+        &self,
+        req: &mut socks::Request,
+        inbound_tag: &str,
+        network: &str,
+    ) -> Target {
+        self.resolve_meta(
+            req,
+            inbound_tag,
+            network,
+            &crate::route::RouteMeta::default(),
+        )
+        .await
     }
 
     pub(crate) async fn resolve_meta(
@@ -232,7 +260,8 @@ impl Ctx {
         meta: &crate::route::RouteMeta,
     ) -> (Target, (bool, Option<String>, Option<String>)) {
         let target = self.resolve_meta(req, inbound_tag, network, meta).await;
-        let summary = self.summary_for_target(&req.host, req.port, network, inbound_tag, meta, &target);
+        let summary =
+            self.summary_for_target(&req.host, req.port, network, inbound_tag, meta, &target);
         (target, summary)
     }
 
@@ -288,11 +317,23 @@ impl Ctx {
     /// 靠它区分 `in -> out` 与 `in >> out`。
     // 路由判定辅助，当前走 route::decide 统一入口。
     #[allow(dead_code)]
-    pub(crate) fn route_pick(&self, host: &str, port: u16, network: &str, inbound_tag: &str) -> bool {
+    pub(crate) fn route_pick(
+        &self,
+        host: &str,
+        port: u16,
+        network: &str,
+        inbound_tag: &str,
+    ) -> bool {
         match self.router.as_ref() {
             Some(r) => {
-                r.route_with_rule(host, port, network, inbound_tag, &crate::route::RouteMeta::default())
-                    .1
+                r.route_with_rule(
+                    host,
+                    port,
+                    network,
+                    inbound_tag,
+                    &crate::route::RouteMeta::default(),
+                )
+                .1
             }
             None => false,
         }
@@ -387,124 +428,131 @@ impl Ctx {
         depth: u8,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Target> + Send + 'a>> {
         Box::pin(async move {
-        let Some(r) = self.router.as_ref() else {
-            // No `routing` section: xray sends everything to the first outbound.
-            if let Some(tag) = self.first_outbound.as_deref() {
-                if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == tag) {
+            let Some(r) = self.router.as_ref() else {
+                // No `routing` section: xray sends everything to the first outbound.
+                if let Some(tag) = self.first_outbound.as_deref() {
+                    if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == tag) {
+                        return target_of_misc(self, t, m, req, network, meta, depth).await;
+                    }
+                    if let Some(p) = self.proxies.iter().find(|p| p.tag == tag) {
+                        return Target::Proxy(p.clone());
+                    }
+                    if self.freedom_tags.iter().any(|t| t == tag) {
+                        let (h, p) = (req.host.clone(), req.port);
+                        let t = tag;
+                        return self
+                            .direct_target(&h, p, network, inbound_tag, Some(t))
+                            .await;
+                    }
+                }
+                if let Some((t, m)) = self.misc.first() {
                     return target_of_misc(self, t, m, req, network, meta, depth).await;
                 }
-                if let Some(p) = self.proxies.iter().find(|p| p.tag == tag) {
-                    return Target::Proxy(p.clone());
-                }
-                if self.freedom_tags.iter().any(|t| t == tag) {
-                    let (h, p) = (req.host.clone(), req.port);
-                    let t = tag;
-                    return self.direct_target(&h, p, network, inbound_tag, Some(t)).await;
+                return match self.proxies.first() {
+                    Some(p) => Target::Proxy(p.clone()),
+                    None => {
+                        let (h, p) = (req.host.clone(), req.port);
+                        self.direct_target(&h, p, network, inbound_tag, None).await
+                    }
+                };
+            };
+            let mut action = r.route_with(&req.host, req.port, network, inbound_tag, meta);
+            let unmatched = matches!(&action, route::Action::Proxy(t) if t == &self.default_tag);
+            if unmatched
+                && self.domain_strategy != "AsIs"
+                && req.host.parse::<std::net::IpAddr>().is_err()
+            {
+                if let Some(ips) = self.resolver.lookup(&req.host).await {
+                    if let Some(ip) = ips.first() {
+                        let by_ip =
+                            r.route_with(&ip.to_string(), req.port, network, inbound_tag, meta);
+                        if !matches!(&by_ip, route::Action::Proxy(t) if t == &self.default_tag) {
+                            if matches!(by_ip, route::Action::Direct) {
+                                req.host = ip.to_string();
+                            }
+                            action = by_ip;
+                        } else if self.domain_strategy.starts_with("UseIP") {
+                            req.host = ip.to_string();
+                            action = route::Action::Proxy(self.default_tag.clone());
+                        }
+                    }
                 }
             }
-            if let Some((t, m)) = self.misc.first() {
-                return target_of_misc(self, t, m, req, network, meta, depth).await;
-            }
-            return match self.proxies.first() {
-                Some(p) => Target::Proxy(p.clone()),
-                None => {
+            match action {
+                route::Action::Block => Target::Block,
+                route::Action::Direct => {
                     let (h, p) = (req.host.clone(), req.port);
                     self.direct_target(&h, p, network, inbound_tag, None).await
                 }
-            };
-        };
-        let mut action = r.route_with(&req.host, req.port, network, inbound_tag, meta);
-        let unmatched = matches!(&action, route::Action::Proxy(t) if t == &self.default_tag);
-        if unmatched && self.domain_strategy != "AsIs" && req.host.parse::<std::net::IpAddr>().is_err() {
-            if let Some(ips) = self.resolver.lookup(&req.host).await {
-                if let Some(ip) = ips.first() {
-                    let by_ip = r.route_with(&ip.to_string(), req.port, network, inbound_tag, meta);
-                    if !matches!(&by_ip, route::Action::Proxy(t) if t == &self.default_tag) {
-                        if matches!(by_ip, route::Action::Direct) {
-                            req.host = ip.to_string();
+                route::Action::Balancer(name) => {
+                    // `xray api router bo` 的 override 优先于 selector/strategy（官方
+                    // `balancer.override` 在 `SelectOutbound` 里最先被检查）。
+                    if let Some(forced) = route::balancer_override(&name) {
+                        if let Some(p) = self.proxies.iter().find(|p| p.tag == forced).cloned() {
+                            return Target::Proxy(p);
                         }
-                        action = by_ip;
-                    } else if self.domain_strategy.starts_with("UseIP") {
-                        req.host = ip.to_string();
-                        action = route::Action::Proxy(self.default_tag.clone());
                     }
-                }
-            }
-        }
-        match action {
-            route::Action::Block => Target::Block,
-            route::Action::Direct => {
-                let (h, p) = (req.host.clone(), req.port);
-                self.direct_target(&h, p, network, inbound_tag, None).await
-            }
-            route::Action::Balancer(name) => {
-                // `xray api router bo` 的 override 优先于 selector/strategy（官方
-                // `balancer.override` 在 `SelectOutbound` 里最先被检查）。
-                if let Some(forced) = route::balancer_override(&name) {
-                    if let Some(p) = self.proxies.iter().find(|p| p.tag == forced).cloned() {
-                        return Target::Proxy(p);
+                    let (selector, strategy) = r.balancer_candidates(&name);
+                    let mut cands: Vec<std::sync::Arc<ProxyOut>> = self
+                        .proxies
+                        .iter()
+                        .filter(|p| selector.iter().any(|s| s == &p.tag))
+                        .cloned()
+                        .collect();
+                    if cands.is_empty() {
+                        cands = self.proxies.clone();
                     }
+                    if cands.is_empty() {
+                        let (h, p) = (req.host.clone(), req.port);
+                        return self.direct_target(&h, p, network, inbound_tag, None).await;
+                    }
+                    // 官方 `strategyLeastPing`：按 observatory 的时延挑最小，没有数据
+                    // （全部 u32::MAX）时退回随机，避免把「从未探测」当成 0ms。
+                    let picks: Vec<(u64, u32)> = cands
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.inflight.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                                p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed),
+                            )
+                        })
+                        .collect();
+                    let idx = balancer_pick_index(&strategy, &picks);
+                    Target::Proxy(cands[idx].clone())
                 }
-                let (selector, strategy) = r.balancer_candidates(&name);
-                let mut cands: Vec<std::sync::Arc<ProxyOut>> = self
-                    .proxies
-                    .iter()
-                    .filter(|p| selector.iter().any(|s| s == &p.tag))
-                    .cloned()
-                    .collect();
-                if cands.is_empty() {
-                    cands = self.proxies.clone();
-                }
-                if cands.is_empty() {
-                    let (h, p) = (req.host.clone(), req.port);
-                    return self.direct_target(&h, p, network, inbound_tag, None).await;
-                }
-                // 官方 `strategyLeastPing`：按 observatory 的时延挑最小，没有数据
-                // （全部 u32::MAX）时退回随机，避免把「从未探测」当成 0ms。
-                let picks: Vec<(u64, u32)> = cands
-                    .iter()
-                    .map(|p| {
-                        (
-                            p.inflight.load(std::sync::atomic::Ordering::Relaxed) as u64,
-                            p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed),
-                        )
-                    })
-                    .collect();
-                let idx = balancer_pick_index(&strategy, &picks);
-                Target::Proxy(cands[idx].clone())
-            }
-            route::Action::Proxy(tag) => {
-                if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == &tag) {
-                    return target_of_misc(self, t, m, req, network, meta, depth).await;
-                }
-                if self.freedom_tags.iter().any(|t| t == &tag) {
-                    let (h, p) = (req.host.clone(), req.port);
-                    let t = tag.clone();
-                    self.direct_target(&h, p, network, inbound_tag, Some(&t)).await
-                } else {
-                    match self.proxies.iter().find(|p| p.tag == tag).cloned() {
-                        Some(p) => Target::Proxy(p),
-                        None => {
-                            // 官方 `app/dispatcher: non existing outTag: <tag>`（Warning），
-                            // 带连接 ctx id；然后关闭 link，不会退回第一个出站（批次 444）。
-                            // 批次 467：socks UDP ASSOCIATE 要求这条 Warning 落在「首包四行」之后，
-                            // 此时只把 tag 带回 dispatcher，不打日志（`defer_out_tag_warning`）。
-                            if meta.defer_out_tag_warning {
-                                Target::MissingTag(tag)
-                            } else {
-                                let msg = format!("app/dispatcher: non existing outTag: {tag}");
-                                match meta.sid {
-                                    Some(id) => crate::session::log_warning(id, &msg),
-                                    None => crate::log_line(crate::LogLevel::Warning, &msg),
+                route::Action::Proxy(tag) => {
+                    if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == &tag) {
+                        return target_of_misc(self, t, m, req, network, meta, depth).await;
+                    }
+                    if self.freedom_tags.iter().any(|t| t == &tag) {
+                        let (h, p) = (req.host.clone(), req.port);
+                        let t = tag.clone();
+                        self.direct_target(&h, p, network, inbound_tag, Some(&t))
+                            .await
+                    } else {
+                        match self.proxies.iter().find(|p| p.tag == tag).cloned() {
+                            Some(p) => Target::Proxy(p),
+                            None => {
+                                // 官方 `app/dispatcher: non existing outTag: <tag>`（Warning），
+                                // 带连接 ctx id；然后关闭 link，不会退回第一个出站（批次 444）。
+                                // 批次 467：socks UDP ASSOCIATE 要求这条 Warning 落在「首包四行」之后，
+                                // 此时只把 tag 带回 dispatcher，不打日志（`defer_out_tag_warning`）。
+                                if meta.defer_out_tag_warning {
+                                    Target::MissingTag(tag)
+                                } else {
+                                    let msg = format!("app/dispatcher: non existing outTag: {tag}");
+                                    match meta.sid {
+                                        Some(id) => crate::session::log_warning(id, &msg),
+                                        None => crate::log_line(crate::LogLevel::Warning, &msg),
+                                    }
+                                    Target::Block
                                 }
-                                Target::Block
                             }
                         }
                     }
                 }
             }
-        }
-    })
+        })
     }
 
     /// Resolve a direct target for `finalRules`; `None` means "not resolved",
@@ -553,7 +601,10 @@ impl Ctx {
         if self.proxy_inbound_tags.iter().any(|t| t == inbound_tag)
             && ips.iter().any(|ip| finalrule::default_blocked(*ip))
         {
-            let ip = *ips.iter().find(|ip| finalrule::default_blocked(**ip)).unwrap_or(&ips[0]);
+            let ip = *ips
+                .iter()
+                .find(|ip| finalrule::default_blocked(**ip))
+                .unwrap_or(&ips[0]);
             return Target::BlockDelay(finalrule::block_delay_and_log(network, ip, port, 30, 90));
         }
         direct(outbound_tag)
@@ -636,7 +687,10 @@ impl Ctx {
                     // D7：socks 路径在嗅探/分发前打 TCP Connect（官方 proxy/socks/server.go:145，
                     // 与非嗅探内联路径 12401 行同文案）；http 路径 socks_connect=false 不打。
                     if socks_connect && req.cmd == 1 {
-                        crate::session::log_info(conn_sid, &socks_connect_line(&req.host, req.port));
+                        crate::session::log_info(
+                            conn_sid,
+                            &socks_connect_line(&req.host, req.port),
+                        );
                     }
                     let peeked =
                         sniff::peek(&mut client, 4096, std::time::Duration::from_millis(300)).await;
@@ -649,8 +703,8 @@ impl Ctx {
                             }
                         }
                     }
-                    let hit = sniff::detect(&peeked, &sn)
-                        .filter(|d| !sniff::excluded(d, &req.host, &sn));
+                    let hit =
+                        sniff::detect(&peeked, &sn).filter(|d| !sniff::excluded(d, &req.host, &sn));
                     meta.protocol = hit.as_ref().map(|d| d.protocol.as_str().to_string());
                     // D7：仅隧道内 HTTP 嗅探命中（B3/B5，值为 127.0.0.1）才打 sniffed domain；
                     // B6 明文绝对 URI 已被 httpin 消费请求行、peek 为空 → hit=None，故不产生该行
@@ -920,11 +974,33 @@ impl Ctx {
                     return;
                 }
                 Target::Direct if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), Some(inbound_tag.as_str())).await
+                    handle_udp_direct(
+                        &ctx,
+                        &mut client,
+                        &inbound_tag,
+                        None,
+                        ctx.via_for_conn("direct", local_ip, source_ip),
+                        ctx.freedom_sockopt("direct"),
+                        ctx.freedom_hop("direct"),
+                        ctx.freedom_dialer_tag("direct"),
+                        Some(inbound_tag.as_str()),
+                    )
+                    .await
                 }
                 Target::DirectTag(tag) if udp => {
                     let via = ctx.via_for_conn(&tag, local_ip, source_ip);
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, None, via, ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
+                    handle_udp_direct(
+                        &ctx,
+                        &mut client,
+                        &inbound_tag,
+                        None,
+                        via,
+                        ctx.freedom_sockopt(&tag),
+                        ctx.freedom_hop(&tag),
+                        ctx.freedom_dialer_tag(&tag),
+                        Some(inbound_tag.as_str()),
+                    )
+                    .await
                 }
                 Target::Direct => {
                     let mut req = req;
@@ -932,17 +1008,86 @@ impl Ctx {
                         req.host = host;
                         req.port = port;
                     }
-                    handle_direct(&mut client, &req, &inbound_tag, "direct", reply, &prelude, ctx.fragment_for("direct"), ctx.via_for_conn("direct", local_ip, source_ip), ctx.freedom_sockopt("direct"), ctx.freedom_hop("direct"), ctx.freedom_dialer_tag("direct"), ctx.freedom_obfs("direct"), http_fwd, Some(conn_sid), Some(&ctx.resolver)).await
+                    handle_direct(
+                        &mut client,
+                        &req,
+                        &inbound_tag,
+                        "direct",
+                        reply,
+                        &prelude,
+                        ctx.fragment_for("direct"),
+                        ctx.via_for_conn("direct", local_ip, source_ip),
+                        ctx.freedom_sockopt("direct"),
+                        ctx.freedom_hop("direct"),
+                        ctx.freedom_dialer_tag("direct"),
+                        ctx.freedom_obfs("direct"),
+                        http_fwd,
+                        Some(conn_sid),
+                        Some(&ctx.resolver),
+                    )
+                    .await
                 }
-                Target::DirectTag(tag) => handle_direct(&mut client, &req, &inbound_tag, &tag, reply, &prelude, ctx.fragment_for(&tag), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), ctx.freedom_obfs(&tag), http_fwd, Some(conn_sid), Some(&ctx.resolver)).await,
+                Target::DirectTag(tag) => {
+                    handle_direct(
+                        &mut client,
+                        &req,
+                        &inbound_tag,
+                        &tag,
+                        reply,
+                        &prelude,
+                        ctx.fragment_for(&tag),
+                        ctx.via_for_conn(&tag, local_ip, source_ip),
+                        ctx.freedom_sockopt(&tag),
+                        ctx.freedom_hop(&tag),
+                        ctx.freedom_dialer_tag(&tag),
+                        ctx.freedom_obfs(&tag),
+                        http_fwd,
+                        Some(conn_sid),
+                        Some(&ctx.resolver),
+                    )
+                    .await
+                }
                 Target::Misc(MiscOutbound::Wireguard(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Wireguard(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
+                    handle_udp_direct(
+                        &ctx,
+                        &mut client,
+                        &inbound_tag,
+                        Some(UdpVia::Wireguard(ob)),
+                        ctx.via_for_conn(&tag, local_ip, source_ip),
+                        ctx.freedom_sockopt(&tag),
+                        ctx.freedom_hop(&tag),
+                        ctx.freedom_dialer_tag(&tag),
+                        Some(inbound_tag.as_str()),
+                    )
+                    .await
                 }
                 Target::Misc(MiscOutbound::Masque(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Masque(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
+                    handle_udp_direct(
+                        &ctx,
+                        &mut client,
+                        &inbound_tag,
+                        Some(UdpVia::Masque(ob)),
+                        ctx.via_for_conn(&tag, local_ip, source_ip),
+                        ctx.freedom_sockopt(&tag),
+                        ctx.freedom_hop(&tag),
+                        ctx.freedom_dialer_tag(&tag),
+                        Some(inbound_tag.as_str()),
+                    )
+                    .await
                 }
                 Target::Misc(MiscOutbound::Hysteria(ob), tag) if udp => {
-                    handle_udp_direct(&ctx, &mut client, &inbound_tag, Some(UdpVia::Hysteria(ob)), ctx.via_for_conn(&tag, local_ip, source_ip), ctx.freedom_sockopt(&tag), ctx.freedom_hop(&tag), ctx.freedom_dialer_tag(&tag), Some(inbound_tag.as_str())).await
+                    handle_udp_direct(
+                        &ctx,
+                        &mut client,
+                        &inbound_tag,
+                        Some(UdpVia::Hysteria(ob)),
+                        ctx.via_for_conn(&tag, local_ip, source_ip),
+                        ctx.freedom_sockopt(&tag),
+                        ctx.freedom_hop(&tag),
+                        ctx.freedom_dialer_tag(&tag),
+                        Some(inbound_tag.as_str()),
+                    )
+                    .await
                 }
                 // 批次 b474：socks 出站自身承载 UDP 目标——官方 proxy/socks/client.go:93-95
                 // 对 UDP 目标自动切 UDP ASSOCIATE，数据面走独立 UDP socket（:146-163）。
@@ -969,10 +1114,22 @@ impl Ctx {
                         return;
                     }
                     let via = ctx.via_for_conn(&tag, local_ip, source_ip);
-                    handle_misc(&mut client, m, req, reply, &prelude, &ctx.resolver, via, &inbound_tag, Some(conn_sid)).await
+                    handle_misc(
+                        &mut client,
+                        m,
+                        req,
+                        reply,
+                        &prelude,
+                        &ctx.resolver,
+                        via,
+                        &inbound_tag,
+                        Some(conn_sid),
+                    )
+                    .await
                 }
                 Target::Proxy(p) => {
-                    p.inflight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    p.inflight
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let _guard = InflightGuard(p.clone());
                     let chosen = p.pick();
                     if udp {
@@ -1075,7 +1232,11 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             // configured response body (if any) and closes.
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
-                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Http200 => {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await?
+                }
                 Reply::Silent => {}
             }
             if response.as_deref() == Some("http") {
@@ -1095,21 +1256,27 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 Ok(ip) => std::net::SocketAddr::new(ip, req.port),
                 Err(_) => {
                     // 官方按 domainStrategy 解析域名后再进隧道（隧道里没有 DNS）。
-                    let ips = resolver
-                        .lookup(&req.host)
-                        .await
-                        .unwrap_or_default();
+                    let ips = resolver.lookup(&req.host).await.unwrap_or_default();
                     let pick = ips
                         .into_iter()
                         .find(|ip| ip.is_ipv4() || ob.allows_ipv6())
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("wireguard 无法解析 {}", req.host)))?;
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("wireguard 无法解析 {}", req.host),
+                            )
+                        })?;
                     std::net::SocketAddr::new(pick, req.port)
                 }
             };
             let mut t = ob.connect_tcp(dst).await?;
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
-                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Http200 => {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await?
+                }
                 Reply::Silent => {}
             }
             if !prelude.is_empty() {
@@ -1124,17 +1291,23 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 Ok(ip) => std::net::SocketAddr::new(ip, req.port),
                 Err(_) => {
                     let ips = resolver.lookup(&req.host).await.unwrap_or_default();
-                    let pick = ips
-                        .into_iter()
-                        .find(|ip| ip.is_ipv4())
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("masque 无法解析 {}", req.host)))?;
+                    let pick = ips.into_iter().find(|ip| ip.is_ipv4()).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("masque 无法解析 {}", req.host),
+                        )
+                    })?;
                     std::net::SocketAddr::new(pick, req.port)
                 }
             };
             let mut t = ob.connect(dst, via).await?;
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
-                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Http200 => {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await?
+                }
                 Reply::Silent => {}
             }
             if !prelude.is_empty() {
@@ -1172,7 +1345,11 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             }
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
-                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Http200 => {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await?
+                }
                 Reply::Silent => {}
             }
             if !prelude.is_empty() {
@@ -1187,10 +1364,20 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             let route = d.route(&req.host, req.port).await?;
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
-                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Http200 => {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await?
+                }
                 Reply::Silent => {}
             }
-            dns_out::serve_tcp((*d).clone(), client, route, resolver.is_own_link(inbound_tag)).await
+            dns_out::serve_tcp(
+                (*d).clone(),
+                client,
+                route,
+                resolver.is_own_link(inbound_tag),
+            )
+            .await
         }
         MiscOutbound::Socks { addr, user, pass } => {
             // 官方 `proxy/socks/client.go:66`：5 次指数退避，外层 `failed to find an available destination`。
@@ -1210,13 +1397,20 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             })
             .await
             .map_err(|e| {
-                io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to find an available destination > {e}"),
+                )
             })?;
             tcp.set_nodelay(true).ok();
             socks_out_handshake(&mut tcp, &req, user.as_deref(), pass.as_deref()).await?;
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
-                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Http200 => {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await?
+                }
                 Reply::Silent => {}
             }
             if !prelude.is_empty() {
@@ -1244,7 +1438,10 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             })
             .await
             .map_err(|e| {
-                io::Error::new(e.kind(), format!("failed to find an available destination > {e}"))
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to find an available destination > {e}"),
+                )
             })?;
             tcp.set_nodelay(true).ok();
             let mut head = format!(
@@ -1271,14 +1468,23 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                 }
                 buf.push(b[0]);
             }
-            let status = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string();
+            let status = String::from_utf8_lossy(&buf)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
             if !status.contains(" 200") {
-                return Err(io::Error::other(format!("http out: proxy answered {status}"),
-                ));
+                return Err(io::Error::other(format!(
+                    "http out: proxy answered {status}"
+                )));
             }
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
-                Reply::Http200 => client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?,
+                Reply::Http200 => {
+                    client
+                        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        .await?
+                }
                 Reply::Silent => {}
             }
             if !prelude.is_empty() {

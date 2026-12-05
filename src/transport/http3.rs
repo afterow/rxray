@@ -11,9 +11,7 @@ use http::{Request, Response};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{
-    CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme,
-};
+use rustls::{CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -71,8 +69,9 @@ impl ServerCertVerifier for PinnedCertVerifier {
 fn client_tls(ca_path: Option<&str>, pin: Option<&str>) -> io::Result<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     if let Some(pin) = pin {
-        let raw = hex::decode(pin.trim())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: bad pin: {e}")))?;
+        let raw = hex::decode(pin.trim()).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("h3: bad pin: {e}"))
+        })?;
         let pin: [u8; 32] = raw
             .as_slice()
             .try_into()
@@ -82,10 +81,11 @@ fn client_tls(ca_path: Option<&str>, pin: Option<&str>) -> io::Result<rustls::Cl
             .map_err(|e| io::Error::other(format!("h3: tls: {e}")))?
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
-        cfg.dangerous().set_certificate_verifier(Arc::new(PinnedCertVerifier {
-            pin,
-            algs: provider.signature_verification_algorithms,
-        }));
+        cfg.dangerous()
+            .set_certificate_verifier(Arc::new(PinnedCertVerifier {
+                pin,
+                algs: provider.signature_verification_algorithms,
+            }));
         cfg.alpn_protocols = vec![b"h3".to_vec()];
         return Ok(cfg);
     }
@@ -95,10 +95,12 @@ fn client_tls(ca_path: Option<&str>, pin: Option<&str>) -> io::Result<rustls::Cl
             .map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("h3: ca {path}: {e}")))?;
         let mut reader = std::io::Cursor::new(pem);
         for cert in rustls_pemfile::certs(&mut reader) {
-            let cert = cert.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: ca parse: {e}")))?;
-            roots
-                .add(cert)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: ca add: {e}")))?;
+            let cert = cert.map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("h3: ca parse: {e}"))
+            })?;
+            roots.add(cert).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("h3: ca add: {e}"))
+            })?;
         }
     } else {
         return Err(io::Error::new(
@@ -114,7 +116,6 @@ fn client_tls(ca_path: Option<&str>, pin: Option<&str>) -> io::Result<rustls::Cl
     cfg.alpn_protocols = vec![b"h3".to_vec()];
     Ok(cfg)
 }
-
 
 /// 接受任意证书（对应 masque 客户端的 `allowSelfSigned` 扩展语义）。
 #[derive(Debug)]
@@ -177,11 +178,16 @@ pub(crate) fn masque_client_config(
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     let verifier: Arc<dyn ServerCertVerifier> = if let Some(pin) = pin {
-        Arc::new(PinnedCertVerifier { pin, algs: provider.signature_verification_algorithms })
+        Arc::new(PinnedCertVerifier {
+            pin,
+            algs: provider.signature_verification_algorithms,
+        })
     } else if use_policy {
         policy.verifier(provider.clone())
     } else if allow_self_signed {
-        Arc::new(AnyCertVerifier { algs: provider.signature_verification_algorithms })
+        Arc::new(AnyCertVerifier {
+            algs: provider.signature_verification_algorithms,
+        })
     } else {
         let p = crate::peer_verify::TlsClientPolicy::with_system_roots(sni);
         p.verifier(provider.clone())
@@ -189,7 +195,10 @@ pub(crate) fn masque_client_config(
     cfg.dangerous().set_certificate_verifier(verifier);
     cfg.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(cfg).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("masque/h3: quic tls: {e}"))
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("masque/h3: quic tls: {e}"),
+        )
     })?;
     let mut client = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
@@ -272,9 +281,8 @@ pub(crate) fn masque_quic_plan(quic: Option<&crate::config::QuicParams>) -> Masq
         v if v > 0 => Some(std::time::Duration::from_secs(v as u64)),
         _ => None,
     };
-    let pick = |max: Option<u64>, init: Option<u64>| {
-        max.filter(|v| *v > 0).or(init.filter(|v| *v > 0))
-    };
+    let pick =
+        |max: Option<u64>, init: Option<u64>| max.filter(|v| *v > 0).or(init.filter(|v| *v > 0));
     MasqueQuicPlan {
         idle_timeout,
         stream_window: pick(q.max_stream_receive_window, q.init_stream_receive_window),
@@ -288,14 +296,21 @@ pub(crate) fn masque_quic_plan(quic: Option<&crate::config::QuicParams>) -> Masq
         },
         max_incoming: q.max_incoming_streams.filter(|v| *v >= 8).map(|v| v as u64),
         // 只有显式写了 congestion 才切控制器；空值保持 quinn 缺省（等价 quic-go 的 cubic）。
-        cc: match q.congestion.as_deref().map(|v| v.trim().to_ascii_lowercase()) {
+        cc: match q
+            .congestion
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+        {
             Some(v) if !v.is_empty() => crate::quic_cc::plan(Some(q)).ok(),
             _ => None,
         },
     }
 }
 
-pub(crate) async fn quic_client_config(ca: Option<&str>, pin: Option<&str>) -> io::Result<quinn::ClientConfig> {
+pub(crate) async fn quic_client_config(
+    ca: Option<&str>,
+    pin: Option<&str>,
+) -> io::Result<quinn::ClientConfig> {
     let tls = client_tls(ca, pin)?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
@@ -322,81 +337,85 @@ pub async fn connect(
 }
 
 impl H3Conn {
-pub async fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream> {
-    let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let send_request = self.handle.clone();
-    let mut send_request = send_request.lock().await;
+    pub async fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream> {
+        let dbg = std::env::var_os("RXRAY_DBG").is_some();
+        let send_request = self.handle.clone();
+        let mut send_request = send_request.lock().await;
 
-    let ct = if cfg.grpc_content_type() { &[("content-type", "application/grpc")][..] } else { &[][..] };
-    let (uri, headers) = cfg.http_request(None, None, ct);
-    let mut b = Request::builder().method("POST").uri(&uri);
-    for (k, v) in &headers {
-        b = b.header(k, v);
-    }
-    let req = b
-        .body(())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: request: {e}")))?;
-    let stream = send_request
-        .send_request(req)
-        .await
-        .map_err(|e| io::Error::other(format!("h3: send: {e}")))?;
-
-    let (mut send, mut recv) = stream.split();
-    let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
-        while let Some(chunk) = up_rx.recv().await {
-            if send.send_data(Bytes::from(chunk)).await.is_err() {
-                return;
-            }
+        let ct = if cfg.grpc_content_type() {
+            &[("content-type", "application/grpc")][..]
+        } else {
+            &[][..]
+        };
+        let (uri, headers) = cfg.http_request(None, None, ct);
+        let mut b = Request::builder().method("POST").uri(&uri);
+        for (k, v) in &headers {
+            b = b.header(k, v);
         }
-        // stream-one keeps the request body open after the uplink half-closes;
-        // the tunnel ends when the whole QUIC connection goes away.
-        std::mem::forget(send);
-    });
+        let req = b.body(()).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("h3: request: {e}"))
+        })?;
+        let stream = send_request
+            .send_request(req)
+            .await
+            .map_err(|e| io::Error::other(format!("h3: send: {e}")))?;
 
-    let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
-        match recv.recv_response().await {
-            Ok(resp) => {
-                if dbg {
-                    eprintln!("H3DBG status {}", resp.status());
-                }
-                if resp.status() != http::StatusCode::OK {
+        let (mut send, mut recv) = stream.split();
+        let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            while let Some(chunk) = up_rx.recv().await {
+                if send.send_data(Bytes::from(chunk)).await.is_err() {
                     return;
                 }
             }
-            Err(e) => {
-                if dbg {
-                    eprintln!("H3DBG response error {e}");
-                }
-                return;
-            }
-        }
-        loop {
-            match recv.recv_data().await {
-                Ok(Some(buf)) => {
-                    let mut buf = buf;
-                    let data = buf.copy_to_bytes(buf.remaining());
+            // stream-one keeps the request body open after the uplink half-closes;
+            // the tunnel ends when the whole QUIC connection goes away.
+            std::mem::forget(send);
+        });
+
+        let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            match recv.recv_response().await {
+                Ok(resp) => {
                     if dbg {
-                        eprintln!("H3DBG down {}B", data.len());
+                        eprintln!("H3DBG status {}", resp.status());
                     }
-                    if down_tx.send(data.to_vec()).is_err() {
+                    if resp.status() != http::StatusCode::OK {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    if dbg {
+                        eprintln!("H3DBG response error {e}");
+                    }
+                    return;
+                }
+            }
+            loop {
+                match recv.recv_data().await {
+                    Ok(Some(buf)) => {
+                        let mut buf = buf;
+                        let data = buf.copy_to_bytes(buf.remaining());
+                        if dbg {
+                            eprintln!("H3DBG down {}B", data.len());
+                        }
+                        if down_tx.send(data.to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        if dbg {
+                            eprintln!("H3DBG down error {e}");
+                        }
                         break;
                     }
                 }
-                Ok(None) => break,
-                Err(e) => {
-                    if dbg {
-                        eprintln!("H3DBG down error {e}");
-                    }
-                    break;
-                }
             }
-        }
-    });
+        });
 
-    Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
-}
+        Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+    }
 }
 
 pub async fn serve<F, Fut>(
@@ -425,23 +444,33 @@ where
     let endpoint = quinn::Endpoint::server(server_cfg, addr)?;
     let handler = Arc::new(handler);
     loop {
-        let Some(connecting) = endpoint.accept().await else { break };
+        let Some(connecting) = endpoint.accept().await else {
+            break;
+        };
         let handler = handler.clone();
         let trusted = trusted.clone();
         tokio::spawn(async move {
             let Ok(conn) = connecting.await else { return };
             let remote = conn.remote_address();
-            let Ok(mut h3) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await else {
+            let Ok(mut h3) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+            else {
                 return;
             };
-            let Ok(Some(resolver)) = h3.accept().await else { return };
-            let Ok((req, stream)) = resolver.resolve_request().await else { return };
+            let Ok(Some(resolver)) = h3.accept().await else {
+                return;
+            };
+            let Ok((req, stream)) = resolver.resolve_request().await else {
+                return;
+            };
             if req.method() != http::Method::POST {
                 return;
             }
             let stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes> = stream;
             let mut stream = stream;
-            let resp = Response::builder().status(200).body(()).unwrap_or_else(|_| Response::new(()));
+            let resp = Response::builder()
+                .status(200)
+                .body(())
+                .unwrap_or_else(|_| Response::new(()));
             if stream.send_response(resp).await.is_err() {
                 return;
             }
@@ -458,14 +487,16 @@ where
 }
 
 pub(crate) fn load_cert(path: &str) -> io::Result<Vec<CertificateDer<'static>>> {
-    let pem = std::fs::read(path).map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("h3: cert: {e}")))?;
+    let pem = std::fs::read(path)
+        .map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("h3: cert: {e}")))?;
     rustls_pemfile::certs(&mut std::io::Cursor::new(pem))
         .collect::<Result<_, _>>()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: cert parse: {e}")))
 }
 
 pub(crate) fn load_key(path: &str) -> io::Result<PrivateKeyDer<'static>> {
-    let pem = std::fs::read(path).map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("h3: key: {e}")))?;
+    let pem = std::fs::read(path)
+        .map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("h3: key: {e}")))?;
     rustls_pemfile::private_key(&mut std::io::Cursor::new(pem))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("h3: key parse: {e}")))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "h3: no private key"))
@@ -544,15 +575,22 @@ fn build_packet_req(
     let (method, uri, mut headers) = cfg.http_packet_request(session, seq, payload);
     let carries_body = matches!(cfg.uplink_placement(), "body" | "auto");
     if carries_body {
-        headers.push(("content-type".to_string(), "application/octet-stream".to_string()));
+        headers.push((
+            "content-type".to_string(),
+            "application/octet-stream".to_string(),
+        ));
         headers.push(("content-length".to_string(), payload.len().to_string()));
     }
     let mut b = Request::builder().method(method.as_str()).uri(uri);
     for (k, v) in headers {
         b = b.header(k, v);
     }
-    b.body(())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: packet request: {e}")))
+    b.body(()).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("h3: packet request: {e}"),
+        )
+    })
 }
 
 fn build_req(
@@ -570,7 +608,6 @@ fn build_req(
     b.body(())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: request: {e}")))
 }
-
 
 /// `packet-up` over h3: one GET for the downlink, one short POST stream per
 /// packet sharing the same QUIC connection.
@@ -616,167 +653,180 @@ impl H3Conn {
 }
 
 impl H3Conn {
-pub async fn open_packet_up(&self, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream> {
-    let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let handle = self.handle.clone();
-    let get = build_req(cfg, "GET", Some(session), None, &[])?;
-    let get_stream = handle
-        .lock()
-        .await
-        .send_request(get)
-        .await
-        .map_err(|e| io::Error::other(format!("h3: get: {e}")))?;
+    pub async fn open_packet_up(
+        &self,
+        cfg: &XhttpConfig,
+        session: &str,
+    ) -> io::Result<XhttpStream> {
+        let dbg = std::env::var_os("RXRAY_DBG").is_some();
+        let handle = self.handle.clone();
+        let get = build_req(cfg, "GET", Some(session), None, &[])?;
+        let get_stream = handle
+            .lock()
+            .await
+            .send_request(get)
+            .await
+            .map_err(|e| io::Error::other(format!("h3: get: {e}")))?;
 
-    let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
-        let (mut send, mut recv) = get_stream.split();
-        let _ = send.finish().await;
-        match recv.recv_response().await {
-            Ok(resp) if resp.status() == http::StatusCode::OK => {}
-            Ok(resp) => {
-                if dbg {
-                    eprintln!("H3DBG get status {}", resp.status());
-                }
-                return;
-            }
-            Err(e) => {
-                if dbg {
-                    eprintln!("H3DBG get error {e}");
-                }
-                return;
-            }
-        }
-        loop {
-            match recv.recv_data().await {
-                Ok(Some(mut buf)) => {
-                    let data = buf.copy_to_bytes(buf.remaining());
-                    if down_tx.send(data.to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
+        let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut send, mut recv) = get_stream.split();
+            let _ = send.finish().await;
+            match recv.recv_response().await {
+                Ok(resp) if resp.status() == http::StatusCode::OK => {}
+                Ok(resp) => {
                     if dbg {
-                        eprintln!("H3DBG get down error {e}");
-                    }
-                    break;
-                }
-            }
-        }
-    });
-
-    let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
-    let cfg_for_task = cfg.clone();
-    let session_for_task = session.to_string();
-    let handle_for_task = handle.clone();
-    tokio::spawn(async move {
-        let mut seq: u64 = 0;
-        let max = cfg_for_task.max_post_bytes();
-        let interval = cfg_for_task.min_interval_ms();
-        while let Some(chunk) = up_rx.recv().await {
-            for piece in chunk.chunks(max) {
-            let chunk = piece.to_vec();
-            let seq_s = seq.to_string();
-            seq += 1;
-            let req = match build_packet_req(&cfg_for_task, Some(session_for_task.as_str()), Some(&seq_s), &chunk) {
-                Ok(r) => r,
-                Err(_) => return,
-            };
-            let st = match handle_for_task.lock().await.send_request(req).await {
-                Ok(s) => s,
-                Err(e) => {
-                    if dbg {
-                        eprintln!("H3DBG post error {e}");
+                        eprintln!("H3DBG get status {}", resp.status());
                     }
                     return;
                 }
-            };
-            let (mut send, mut recv) = st.split();
-            let data = if matches!(cfg_for_task.uplink_placement(), "body" | "auto") {
-                Bytes::from(chunk)
-            } else {
-                Bytes::new()
-            };
-            if send.send_data(data).await.is_err() {
-                return;
-            }
-            let _ = send.finish().await;
-            let _ = recv.recv_response().await;
-            if interval > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
-            }
-            }
-        }
-        // Keep the shared connection open for the downlink.
-        std::mem::forget(handle.clone());
-    });
-
-    Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
-}
-
-pub async fn open_stream_up(&self, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream> {
-    let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let handle = self.handle.clone();
-    let get = build_req(cfg, "GET", Some(session), None, &[])?;
-    let get_stream = handle
-        .lock()
-        .await
-        .send_request(get)
-        .await
-        .map_err(|e| io::Error::other(format!("h3: get: {e}")))?;
-    let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
-        let (mut send, mut recv) = get_stream.split();
-        let _ = send.finish().await;
-        match recv.recv_response().await {
-            Ok(resp) if resp.status() == http::StatusCode::OK => {}
-            Ok(resp) => {
-                if dbg {
-                    eprintln!("H3DBG get status {}", resp.status());
+                Err(e) => {
+                    if dbg {
+                        eprintln!("H3DBG get error {e}");
+                    }
+                    return;
                 }
-                return;
             }
-            Err(_) => return,
-        }
-        loop {
-            match recv.recv_data().await {
-                Ok(Some(mut buf)) => {
-                    let data = buf.copy_to_bytes(buf.remaining());
-                    if down_tx.send(data.to_vec()).is_err() {
+            loop {
+                match recv.recv_data().await {
+                    Ok(Some(mut buf)) => {
+                        let data = buf.copy_to_bytes(buf.remaining());
+                        if down_tx.send(data.to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        if dbg {
+                            eprintln!("H3DBG get down error {e}");
+                        }
                         break;
                     }
                 }
-                Ok(None) => break,
-                Err(_) => break,
             }
-        }
-    });
+        });
 
-    let post = build_req(cfg, "POST", Some(session), None, &[])?;
-    let post_stream = handle
-        .lock()
-        .await
-        .send_request(post)
-        .await
-        .map_err(|e| io::Error::other(format!("h3: post: {e}")))?;
-    let (mut send, recv) = post_stream.split();
-
-    let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
-        while let Some(chunk) = up_rx.recv().await {
-            if send.send_data(Bytes::from(chunk)).await.is_err() {
-                return;
+        let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+        let cfg_for_task = cfg.clone();
+        let session_for_task = session.to_string();
+        let handle_for_task = handle.clone();
+        tokio::spawn(async move {
+            let mut seq: u64 = 0;
+            let max = cfg_for_task.max_post_bytes();
+            let interval = cfg_for_task.min_interval_ms();
+            while let Some(chunk) = up_rx.recv().await {
+                for piece in chunk.chunks(max) {
+                    let chunk = piece.to_vec();
+                    let seq_s = seq.to_string();
+                    seq += 1;
+                    let req = match build_packet_req(
+                        &cfg_for_task,
+                        Some(session_for_task.as_str()),
+                        Some(&seq_s),
+                        &chunk,
+                    ) {
+                        Ok(r) => r,
+                        Err(_) => return,
+                    };
+                    let st = match handle_for_task.lock().await.send_request(req).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if dbg {
+                                eprintln!("H3DBG post error {e}");
+                            }
+                            return;
+                        }
+                    };
+                    let (mut send, mut recv) = st.split();
+                    let data = if matches!(cfg_for_task.uplink_placement(), "body" | "auto") {
+                        Bytes::from(chunk)
+                    } else {
+                        Bytes::new()
+                    };
+                    if send.send_data(data).await.is_err() {
+                        return;
+                    }
+                    let _ = send.finish().await;
+                    let _ = recv.recv_response().await;
+                    if interval > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
+                    }
+                }
             }
-        }
-        let _ = send.send_data(Bytes::new()).await;
-        // The downlink still has to drain, so don't end the request yet.
-        std::mem::forget(send);
-        std::mem::forget(recv);
-        std::mem::forget(handle.clone());
-    });
+            // Keep the shared connection open for the downlink.
+            std::mem::forget(handle.clone());
+        });
 
-    Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
-}
+        Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+    }
+
+    pub async fn open_stream_up(
+        &self,
+        cfg: &XhttpConfig,
+        session: &str,
+    ) -> io::Result<XhttpStream> {
+        let dbg = std::env::var_os("RXRAY_DBG").is_some();
+        let handle = self.handle.clone();
+        let get = build_req(cfg, "GET", Some(session), None, &[])?;
+        let get_stream = handle
+            .lock()
+            .await
+            .send_request(get)
+            .await
+            .map_err(|e| io::Error::other(format!("h3: get: {e}")))?;
+        let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let (mut send, mut recv) = get_stream.split();
+            let _ = send.finish().await;
+            match recv.recv_response().await {
+                Ok(resp) if resp.status() == http::StatusCode::OK => {}
+                Ok(resp) => {
+                    if dbg {
+                        eprintln!("H3DBG get status {}", resp.status());
+                    }
+                    return;
+                }
+                Err(_) => return,
+            }
+            loop {
+                match recv.recv_data().await {
+                    Ok(Some(mut buf)) => {
+                        let data = buf.copy_to_bytes(buf.remaining());
+                        if down_tx.send(data.to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let post = build_req(cfg, "POST", Some(session), None, &[])?;
+        let post_stream = handle
+            .lock()
+            .await
+            .send_request(post)
+            .await
+            .map_err(|e| io::Error::other(format!("h3: post: {e}")))?;
+        let (mut send, recv) = post_stream.split();
+
+        let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            while let Some(chunk) = up_rx.recv().await {
+                if send.send_data(Bytes::from(chunk)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = send.send_data(Bytes::new()).await;
+            // The downlink still has to drain, so don't end the request yet.
+            std::mem::forget(send);
+            std::mem::forget(recv);
+            std::mem::forget(handle.clone());
+        });
+
+        Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+    }
 }
 
 /// `stream-up` over h3: long GET downlink plus one long POST uplink.
@@ -795,7 +845,11 @@ pub async fn connect_stream_up(
 }
 
 /// QUIC 服务端配置（TLS1.3 + 指定 ALPN）。masque 的 h3 分支也复用这一份。
-pub(crate) fn server_config(cert_path: &str, key_path: &str, alpn: &[&str]) -> io::Result<quinn::ServerConfig> {
+pub(crate) fn server_config(
+    cert_path: &str,
+    key_path: &str,
+    alpn: &[&str],
+) -> io::Result<quinn::ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -836,14 +890,17 @@ where
 {
     let endpoint = build_server_endpoint(addr, cert_path, key_path)?;
     loop {
-        let Some(connecting) = endpoint.accept().await else { break };
+        let Some(connecting) = endpoint.accept().await else {
+            break;
+        };
         let hub = hub.clone();
         let trusted = trusted.clone();
         let handler = handler.clone();
         tokio::spawn(async move {
             let Ok(conn) = connecting.await else { return };
             let remote = conn.remote_address();
-            let Ok(mut h3) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await else {
+            let Ok(mut h3) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+            else {
                 return;
             };
             loop {
@@ -878,7 +935,6 @@ async fn dispatch<F, Fut>(
     F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
     let method = req.method().clone();
     let target = req
@@ -928,7 +984,10 @@ async fn dispatch<F, Fut>(
                 }
             }
         }
-        let payload = match hub.cfg().extract_payload(&headers, if carried { Some(data) } else { None }) {
+        let payload = match hub
+            .cfg()
+            .extract_payload(&headers, if carried { Some(data) } else { None })
+        {
             Some(p) => p,
             None => {
                 let _ = send.send_response(status(400)).await;
@@ -1034,9 +1093,16 @@ mod masque_quic_tests {
 
         let mut b = q();
         b.max_idle_timeout = Some(0);
-        assert_eq!(masque_quic_plan(Some(&b)).idle_timeout, Some(std::time::Duration::from_secs(30)));
+        assert_eq!(
+            masque_quic_plan(Some(&b)).idle_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
         b.max_idle_timeout = Some(-1);
-        assert_eq!(masque_quic_plan(Some(&b)).idle_timeout, None, "负数关掉空闲超时");
+        assert_eq!(
+            masque_quic_plan(Some(&b)).idle_timeout,
+            None,
+            "负数关掉空闲超时"
+        );
         b.max_idle_timeout = Some(-1);
         b.keep_alive_period = Some(-1);
         assert!(masque_quic_plan(Some(&b)).stream_window.is_none());
@@ -1058,7 +1124,11 @@ mod masque_quic_tests {
             Some(Some(std::time::Duration::from_secs(7)))
         );
         a.keep_alive_period = Some(-1);
-        assert_eq!(masque_quic_plan(Some(&a)).keep_alive, Some(None), "负数显式关闭");
+        assert_eq!(
+            masque_quic_plan(Some(&a)).keep_alive,
+            Some(None),
+            "负数显式关闭"
+        );
 
         // `maxIncomingStreams` 与 hysteria 同口径：< 8 视为没配（官方 quic-go 缺省 100）。
         let mut b = q();

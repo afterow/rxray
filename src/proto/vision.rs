@@ -111,7 +111,10 @@ impl Unpad {
                 self.buf.drain(..take);
                 self.remaining_padding -= take as i64;
             }
-            if self.remaining_command <= 0 && self.remaining_content <= 0 && self.remaining_padding <= 0 {
+            if self.remaining_command <= 0
+                && self.remaining_content <= 0
+                && self.remaining_padding <= 0
+            {
                 if self.current_command == CMD_CONTINUE {
                     self.remaining_command = 5;
                 } else {
@@ -151,7 +154,6 @@ pub fn pad_block(
     out.resize(out.len() + padding_len, 0);
     out
 }
-
 
 pub const TLS_CLIENT_HANDSHAKE_START: [u8; 2] = [0x16, 0x03];
 pub const TLS_SERVER_HANDSHAKE_START: [u8; 3] = [0x16, 0x03, 0x03];
@@ -201,8 +203,7 @@ impl VisionState {
         if chunk.len() >= 6 {
             let head = &chunk[..6];
             if head[..3] == TLS_SERVER_HANDSHAKE_START && head[5] == TLS_HANDSHAKE_SERVER_HELLO {
-                self.remaining_server_hello =
-                    ((head[3] as i32) << 8 | head[4] as i32) + 5;
+                self.remaining_server_hello = ((head[3] as i32) << 8 | head[4] as i32) + 5;
                 self.is_tls12_or_above = true;
                 self.is_tls = true;
                 if chunk.len() >= 79 && self.remaining_server_hello >= 79 {
@@ -249,7 +250,6 @@ impl VisionState {
         }
     }
 }
-
 
 /// True when the decrypted Vision payload contains a `CMD_DIRECT` block. The
 /// TLS reader task uses this to stop decrypting before the peer starts sending
@@ -451,7 +451,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UnpadReader<S> {
 mod tests {
     use super::*;
 
-
     fn server_hello(cipher: [u8; 2], with_tls13: bool) -> Vec<u8> {
         // Real ServerHellos are > 79 bytes; the official parser needs that
         // much room to read the cipher suite at 43+sessionIdLen+1.
@@ -502,7 +501,10 @@ mod tests {
     fn ccm8_cipher_is_not_xtls_capable() {
         let mut st = VisionState::new();
         let hello = server_hello([0x13, 0x05], true);
-        assert!(!st.filter_tls(&hello), "TLS_AES_128_CCM_8 must stay filtered");
+        assert!(
+            !st.filter_tls(&hello),
+            "TLS_AES_128_CCM_8 must stay filtered"
+        );
         assert!(!st.enable_xtls);
         assert_eq!(st.cipher_name(), "TLS_AES_128_CCM_8_SHA256");
     }
@@ -520,7 +522,7 @@ mod tests {
             st.filter_tls(&[0u8; 6]);
         }
         assert_eq!(st.number_of_packet_to_filter, 0);
-        assert!(!st.filter_tls(&server_hello([0x13, 0x01], true) ));
+        assert!(!st.filter_tls(&server_hello([0x13, 0x01], true)));
     }
 
     fn uuid() -> [u8; 16] {

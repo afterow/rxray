@@ -159,11 +159,15 @@ mod tests {
         }
         // 太短 / 太长
         assert_eq!(
-            decode_packet(&[0u8; PUNCH_MIN_WIRE_LEN - 1], &m).err().unwrap(),
+            decode_packet(&[0u8; PUNCH_MIN_WIRE_LEN - 1], &m)
+                .err()
+                .unwrap(),
             "invalid punch packet: packet too short"
         );
         assert_eq!(
-            decode_packet(&vec![0u8; PUNCH_MAX_WIRE_LEN + 1], &m).err().unwrap(),
+            decode_packet(&vec![0u8; PUNCH_MAX_WIRE_LEN + 1], &m)
+                .err()
+                .unwrap(),
             "invalid punch packet: packet too long"
         );
     }

@@ -151,11 +151,23 @@ where
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct LevelPolicySettings {
     // 官方 `bool`：`null` 解成 false（批次 329）
-    #[serde(default, rename = "statsUserUplink", deserialize_with = "de_lenient_bool_false")]
+    #[serde(
+        default,
+        rename = "statsUserUplink",
+        deserialize_with = "de_lenient_bool_false"
+    )]
     pub stats_user_uplink: bool,
-    #[serde(default, rename = "statsUserDownlink", deserialize_with = "de_lenient_bool_false")]
+    #[serde(
+        default,
+        rename = "statsUserDownlink",
+        deserialize_with = "de_lenient_bool_false"
+    )]
     pub stats_user_downlink: bool,
-    #[serde(default, rename = "statsUserOnline", deserialize_with = "de_lenient_bool_false")]
+    #[serde(
+        default,
+        rename = "statsUserOnline",
+        deserialize_with = "de_lenient_bool_false"
+    )]
     pub stats_user_online: bool,
 }
 
@@ -273,7 +285,11 @@ pub struct RoutingRule {
     /// 官方 `*StringList`：字符串或字符串数组，多个网络按「任一命中」匹配。
     #[serde(default, deserialize_with = "de_string_list")]
     pub network: Vec<String>,
-    #[serde(default, rename = "inboundTag", deserialize_with = "de_opt_string_list")]
+    #[serde(
+        default,
+        rename = "inboundTag",
+        deserialize_with = "de_opt_string_list"
+    )]
     pub inbound_tag: Option<Vec<String>>,
     /// 官方 `RawFieldRule.Source`：string list（批次 285 补齐，此前未建模导致 `no effective fields` 误报）。
     #[serde(default, deserialize_with = "de_string_list")]
@@ -296,9 +312,17 @@ pub struct RoutingRule {
     pub protocol: Vec<String>,
     /// 非字符串的 tag 由 `rules_build_error` 在解码前按官方 `invalid router rule` 报；
     /// 走到 serde 时一律当缺省（避免 Rust 侧文案泄漏）。
-    #[serde(default, rename = "outboundTag", deserialize_with = "de_lenient_string")]
+    #[serde(
+        default,
+        rename = "outboundTag",
+        deserialize_with = "de_lenient_string"
+    )]
     pub outbound_tag: Option<String>,
-    #[serde(default, rename = "balancerTag", deserialize_with = "de_lenient_string")]
+    #[serde(
+        default,
+        rename = "balancerTag",
+        deserialize_with = "de_lenient_string"
+    )]
     pub balancer_tag: Option<String>,
     /// 官方 `RawFieldRule.RuleTag`：命中该规则时 dispatcher 打
     /// `Hit route rule: [<ruleTag>] so taking detour [...]`（批次 440）。
@@ -314,8 +338,10 @@ fn de_attrs<'de, D>(d: D) -> Result<std::collections::BTreeMap<String, Option<St
 where
     D: serde::Deserializer<'de>,
 {
-    Ok(Option::<std::collections::BTreeMap<String, Option<String>>>::deserialize(d)?
-        .unwrap_or_default())
+    Ok(
+        Option::<std::collections::BTreeMap<String, Option<String>>>::deserialize(d)?
+            .unwrap_or_default(),
+    )
 }
 
 /// 官方的「string list」字段：单个字符串或字符串数组都合法（`domain`/`ip`/`network`）。
@@ -625,7 +651,13 @@ where
         serde_json::Value::Number(n) => Some(n.as_u64().map(|v| v.min(65535) as u16).unwrap_or(0)),
         serde_json::Value::String(s) => {
             let seg = s.split(',').next().unwrap_or("");
-            Some(seg.split('-').next().unwrap_or("").parse::<u16>().unwrap_or(0))
+            Some(
+                seg.split('-')
+                    .next()
+                    .unwrap_or("")
+                    .parse::<u16>()
+                    .unwrap_or(0),
+            )
         }
         _ => None,
     })
@@ -647,15 +679,35 @@ where
 pub struct SniffingCfg {
     #[serde(default, deserialize_with = "de_lenient_bool_plain")]
     pub enabled: bool,
-    #[serde(default, rename = "destOverride", deserialize_with = "de_lenient_string_list")]
+    #[serde(
+        default,
+        rename = "destOverride",
+        deserialize_with = "de_lenient_string_list"
+    )]
     pub dest_override: Vec<String>,
-    #[serde(default, rename = "domainsExcluded", deserialize_with = "de_lenient_string_list")]
+    #[serde(
+        default,
+        rename = "domainsExcluded",
+        deserialize_with = "de_lenient_string_list"
+    )]
     pub domains_excluded: Vec<String>,
-    #[serde(default, rename = "ipsExcluded", deserialize_with = "de_lenient_string_list")]
+    #[serde(
+        default,
+        rename = "ipsExcluded",
+        deserialize_with = "de_lenient_string_list"
+    )]
     pub ips_excluded: Vec<String>,
-    #[serde(default, rename = "metadataOnly", deserialize_with = "de_lenient_bool_plain")]
+    #[serde(
+        default,
+        rename = "metadataOnly",
+        deserialize_with = "de_lenient_bool_plain"
+    )]
     pub metadata_only: bool,
-    #[serde(default, rename = "routeOnly", deserialize_with = "de_lenient_bool_plain")]
+    #[serde(
+        default,
+        rename = "routeOnly",
+        deserialize_with = "de_lenient_bool_plain"
+    )]
     pub route_only: bool,
 }
 
@@ -817,7 +869,11 @@ pub struct MuxSettings {
     #[serde(default, rename = "xudpConcurrency")]
     pub xudp_concurrency: Option<i32>,
     /// 官方 `xudpProxyUDP443`：`reject`/`skip`/`allow` 三选一（大小写敏感，批次 283）。
-    #[serde(default, rename = "xudpProxyUDP443", deserialize_with = "de_lenient_string")]
+    #[serde(
+        default,
+        rename = "xudpProxyUDP443",
+        deserialize_with = "de_lenient_string"
+    )]
     pub xudp_proxy_udp_443: Option<String>,
 }
 
@@ -1042,7 +1098,11 @@ pub enum NetworkSpec {
 impl NetworkSpec {
     pub fn all(&self) -> Vec<&str> {
         match self {
-            NetworkSpec::One(s) => s.split(',').map(str::trim).filter(|s| !s.is_empty()).collect(),
+            NetworkSpec::One(s) => s
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect(),
             NetworkSpec::Many(v) => v.iter().map(|s| s.as_str()).collect(),
         }
     }
@@ -1254,7 +1314,11 @@ pub struct XdriveSettings {
     /// `google-drive` 需要恰好三个：ClientID、ClientSecret、RefreshToken。
     #[serde(default, deserialize_with = "de_lenient_string_list")]
     pub secrets: Vec<String>,
-    #[serde(default, rename = "remoteFolder", deserialize_with = "de_lenient_string")]
+    #[serde(
+        default,
+        rename = "remoteFolder",
+        deserialize_with = "de_lenient_string"
+    )]
     pub remote_folder: Option<String>,
     #[serde(default, deserialize_with = "de_lenient_any")]
     pub s3: Option<serde_json::Value>,
@@ -1345,7 +1409,11 @@ pub struct HysteriaStreamSettings {
     pub version: Option<i32>,
     #[serde(default, deserialize_with = "de_lenient_string")]
     pub auth: Option<String>,
-    #[serde(default, rename = "udpIdleTimeout", deserialize_with = "de_lenient_i64")]
+    #[serde(
+        default,
+        rename = "udpIdleTimeout",
+        deserialize_with = "de_lenient_i64"
+    )]
     pub udp_idle_timeout: Option<i64>,
     /// 服务端伪装（官方 `Masquerade`，`HysteriaConfig.Build` 原样透传，不做校验）。
     #[serde(default)]
@@ -1501,19 +1569,42 @@ pub struct Sockopt {
     /// 传任何类型都被静默忽略；这里保留字段但宽松解析，避免比官方更严（批次 327）。
     #[serde(default, rename = "tcpKeepAlive", deserialize_with = "de_lenient_bool")]
     pub tcp_keep_alive: Option<bool>,
-    #[serde(default, rename = "tcpKeepAliveInterval", deserialize_with = "de_lenient_u32")]
+    #[serde(
+        default,
+        rename = "tcpKeepAliveInterval",
+        deserialize_with = "de_lenient_u32"
+    )]
     pub tcp_keep_alive_interval: Option<u32>,
-    #[serde(default, rename = "tcpKeepAliveIdle", deserialize_with = "de_lenient_u32")]
+    #[serde(
+        default,
+        rename = "tcpKeepAliveIdle",
+        deserialize_with = "de_lenient_u32"
+    )]
     pub tcp_keep_alive_idle: Option<u32>,
-    #[serde(default, rename = "tcpUserTimeout", deserialize_with = "de_lenient_u32")]
+    #[serde(
+        default,
+        rename = "tcpUserTimeout",
+        deserialize_with = "de_lenient_u32"
+    )]
     pub tcp_user_timeout: Option<u32>,
     #[serde(default, rename = "tcpMaxSeg", deserialize_with = "de_lenient_u32")]
     pub tcp_max_seg: Option<u32>,
     /// 官方 JSON 名是 `tcpCongestion`；Go 的 encoding/json 大小写不敏感，所以小写
     /// `tcpcongestion` 官方也认，这里用 alias 同时收下。
-    #[serde(default, rename = "tcpCongestion", alias = "tcpcongestion", alias = "tcp_congestion", deserialize_with = "de_lenient_string")]
+    #[serde(
+        default,
+        rename = "tcpCongestion",
+        alias = "tcpcongestion",
+        alias = "tcp_congestion",
+        deserialize_with = "de_lenient_string"
+    )]
     pub tcp_congestion: Option<String>,
-    #[serde(default, rename = "tcpWindowClamp", alias = "tcp_window_clamp", deserialize_with = "de_lenient_u32")]
+    #[serde(
+        default,
+        rename = "tcpWindowClamp",
+        alias = "tcp_window_clamp",
+        deserialize_with = "de_lenient_u32"
+    )]
     pub tcp_window_clamp: Option<u32>,
     #[serde(default)]
     pub mark: Option<u32>,
@@ -1525,22 +1616,39 @@ pub struct Sockopt {
     pub dialer_proxy: Option<String>,
     #[serde(default, rename = "domainStrategy")]
     pub domain_strategy: Option<String>,
-    #[serde(default, rename = "customSockopt", deserialize_with = "de_lenient_custom_vec")]
+    #[serde(
+        default,
+        rename = "customSockopt",
+        deserialize_with = "de_lenient_custom_vec"
+    )]
     pub custom_sockopt: Vec<CustomSockopt>,
     /// 官方 `v6only`，只在**入站**生效（`applyInboundSocketOptions` 设 `IPV6_V6ONLY`）。
     #[serde(default, deserialize_with = "de_lenient_bool")]
     pub v6only: Option<bool>,
     /// 官方 `happyEyeballs`：目标是域名且解析出 ≥2 个 IP 时并发竞速拨号（RFC 8305）。
-    #[serde(default, rename = "happyEyeballs", deserialize_with = "de_lenient_happy")]
+    #[serde(
+        default,
+        rename = "happyEyeballs",
+        deserialize_with = "de_lenient_happy"
+    )]
     pub happy_eyeballs: Option<HappyEyeballs>,
     /// 官方 `addressPortStrategy`：按 SRV/TXT 记录改写目标地址/端口。rxray 只做配置期校验，
     /// 运行期不实现（官方用的是**系统解析器**，本环境改不了 resolv.conf）。
-    #[serde(default, rename = "addressPortStrategy", alias = "address_port_strategy")]
+    #[serde(
+        default,
+        rename = "addressPortStrategy",
+        alias = "address_port_strategy"
+    )]
     pub address_port_strategy: Option<String>,
     /// 官方 `trustedXForwardedFor`：只有在这些头**确实出现**时才采信 `X-Forwarded-For`，
     /// 用于 ws / httpupgrade / splithttp 入站把真实来源改写成 CDN 上报的地址。
     /// 注意官方内部字段名是 socket 设置里的 `TrustedXForwardedFor`，JSON 是驼峰写法。
-    #[serde(default, rename = "trustedXForwardedFor", alias = "trusted_x_forwarded_for", deserialize_with = "de_lenient_string_list")]
+    #[serde(
+        default,
+        rename = "trustedXForwardedFor",
+        alias = "trusted_x_forwarded_for",
+        deserialize_with = "de_lenient_string_list"
+    )]
     pub trusted_x_forwarded_for: Vec<String>,
 }
 
@@ -1554,12 +1662,20 @@ pub struct HappyEyeballs {
     pub interleave: u32,
     #[serde(default, rename = "tryDelayMs", alias = "try_delay_ms")]
     pub try_delay_ms: u64,
-    #[serde(default = "he_max_try", rename = "maxConcurrentTry", alias = "max_concurrent_try")]
+    #[serde(
+        default = "he_max_try",
+        rename = "maxConcurrentTry",
+        alias = "max_concurrent_try"
+    )]
     pub max_concurrent_try: u32,
 }
 
-fn he_interleave() -> u32 { 1 }
-fn he_max_try() -> u32 { 4 }
+fn he_interleave() -> u32 {
+    1
+}
+fn he_max_try() -> u32 {
+    4
+}
 
 impl HappyEyeballs {
     /// 官方只在 `tryDelayMs != 0 && maxConcurrentTry != 0` 时走 `TcpRaceDial`。
@@ -1587,15 +1703,35 @@ pub struct KcpSettings {
     pub mtu: Option<u32>,
     #[serde(default, deserialize_with = "de_lenient_u32")]
     pub tti: Option<u32>,
-    #[serde(rename = "uplinkCapacity", default, deserialize_with = "de_lenient_u32")]
+    #[serde(
+        rename = "uplinkCapacity",
+        default,
+        deserialize_with = "de_lenient_u32"
+    )]
     pub uplink_capacity: Option<u32>,
-    #[serde(rename = "downlinkCapacity", default, deserialize_with = "de_lenient_u32")]
+    #[serde(
+        rename = "downlinkCapacity",
+        default,
+        deserialize_with = "de_lenient_u32"
+    )]
     pub downlink_capacity: Option<u32>,
-    #[serde(rename = "writeBuffer", default, deserialize_with = "de_lenient_buffer")]
+    #[serde(
+        rename = "writeBuffer",
+        default,
+        deserialize_with = "de_lenient_buffer"
+    )]
     pub write_buffer: Option<KcpBufferSize>,
-    #[serde(rename = "cwndMultiplier", default, deserialize_with = "de_lenient_u32")]
+    #[serde(
+        rename = "cwndMultiplier",
+        default,
+        deserialize_with = "de_lenient_u32"
+    )]
     pub cwnd_multiplier: Option<u32>,
-    #[serde(rename = "maxSendingWindow", default, deserialize_with = "de_lenient_u32")]
+    #[serde(
+        rename = "maxSendingWindow",
+        default,
+        deserialize_with = "de_lenient_u32"
+    )]
     pub max_sending_window: Option<u32>,
     #[serde(default, deserialize_with = "de_lenient_bool")]
     pub congestion: Option<bool>,
@@ -1659,7 +1795,10 @@ impl<'de> serde::Deserialize<'de> for RangeConfig {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = serde_json::Value::deserialize(d)?;
         match range_from_json(&v) {
-            Some((a, b)) => Ok(RangeConfig { from: a as i32, to: b as i32 }),
+            Some((a, b)) => Ok(RangeConfig {
+                from: a as i32,
+                to: b as i32,
+            }),
             None => Err(serde::de::Error::custom(INVALID_INT_RANGE)),
         }
     }
@@ -1683,12 +1822,20 @@ pub struct XhttpSettings {
     #[serde(default, rename = "scStreamUpServerSecs")]
     pub sc_stream_up_server_secs: Option<RangeConfig>,
     /// 官方 `int32`；`null` 解成 0（批次 332）
-    #[serde(default, rename = "serverMaxHeaderBytes", deserialize_with = "de_lenient_i32_zero")]
+    #[serde(
+        default,
+        rename = "serverMaxHeaderBytes",
+        deserialize_with = "de_lenient_i32_zero"
+    )]
     pub server_max_header_bytes: i32,
     pub path: Option<String>,
     pub host: Option<String>,
     pub mode: Option<String>,
-    #[serde(default, rename = "httpVersion", deserialize_with = "de_lenient_string")]
+    #[serde(
+        default,
+        rename = "httpVersion",
+        deserialize_with = "de_lenient_string"
+    )]
     pub http_version: Option<String>,
     /// 官方 26.11.9 只有 `sessionIDPlacement`；旧名 `sessionPlacement` 是未定义键（静默忽略）。
     #[serde(default, rename = "sessionIDPlacement")]
@@ -1813,10 +1960,18 @@ pub struct TlsSettings {
     pub allow_insecure: Option<bool>,
     #[serde(default, deserialize_with = "de_string_list")]
     pub alpn: Vec<String>,
-    #[serde(rename = "pinnedPeerCertSha256", default, deserialize_with = "de_lenient_string")]
+    #[serde(
+        rename = "pinnedPeerCertSha256",
+        default,
+        deserialize_with = "de_lenient_string"
+    )]
     pub pinned_peer_cert_sha256: Option<String>,
     /// 官方 `verifyPeerCertByName`（vcn）：逗号分隔的证书名列表。
-    #[serde(rename = "verifyPeerCertByName", default, deserialize_with = "de_lenient_string")]
+    #[serde(
+        rename = "verifyPeerCertByName",
+        default,
+        deserialize_with = "de_lenient_string"
+    )]
     pub verify_peer_cert_by_name: Option<String>,
     #[serde(default)]
     pub certificates: Vec<TlsCertificate>,
@@ -1829,7 +1984,11 @@ pub struct TlsSettings {
 pub struct GrpcSettings {
     #[serde(rename = "serviceName", default)]
     pub service_name: Option<String>,
-    #[serde(default, rename = "permit_without_stream", deserialize_with = "de_lenient_bool")]
+    #[serde(
+        default,
+        rename = "permit_without_stream",
+        deserialize_with = "de_lenient_bool"
+    )]
     pub permit_without_stream: Option<bool>,
     #[serde(default, rename = "user_agent", deserialize_with = "de_lenient_string")]
     pub user_agent: Option<String>,
@@ -1860,7 +2019,10 @@ fn duration_field(obj: &serde_json::Map<String, serde_json::Value>) -> Option<St
                 }
             }
             None => {
-                return Some(format!("invalid duration: {}", crate::godur::format_value(v)))
+                return Some(format!(
+                    "invalid duration: {}",
+                    crate::godur::format_value(v)
+                ))
             }
         }
     }
@@ -1916,9 +2078,7 @@ pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
             span_err = Some((pos, None, false, msg));
         }
     }
-    for (pos, char_override, use_doc, msg) in
-        crate::jsonspan::dns_routing_decode_error(text)
-    {
+    for (pos, char_override, use_doc, msg) in crate::jsonspan::dns_routing_decode_error(text) {
         if span_err.as_ref().is_none_or(|s| pos < s.0) {
             span_err = Some((pos, char_override, use_doc, msg));
         }
@@ -1952,7 +2112,11 @@ pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
     if let Some((pos, char_override, use_doc, msg)) = span_err {
         let format = {
             let f = crate::pbjson::format_of(path);
-            if f.is_empty() { "json" } else { f }
+            if f.is_empty() {
+                "json"
+            } else {
+                f
+            }
         };
         let at = if use_doc {
             crate::jsonspan::line_char(text, pos)
@@ -2027,7 +2191,11 @@ impl Config {
         if let Some(err) = observatory_decode_error(&value) {
             let format = {
                 let f = crate::pbjson::format_of(path);
-                if f.is_empty() { "json" } else { f }
+                if f.is_empty() {
+                    "json"
+                } else {
+                    f
+                }
             };
             return Err(format!(
                 "infra/conf/serial: failed to decode config: &{{Name:{path} Format:{format}}} > \
@@ -2114,14 +2282,16 @@ mod batch354_tests {
 
         let bad = r#"{"routing":{"RULES":1},"inbounds":[{"port":1080,"protocol":"socks","settings":{}}],"outbounds":[{"protocol":"freedom"}]}"#;
         let err = Config::load_text(bad.to_string(), "x.json").unwrap_err();
-        assert!(err.contains("Config.routing.RULES of type []jsontext.Value"), "{err}");
+        assert!(
+            err.contains("Config.routing.RULES of type []jsontext.Value"),
+            "{err}"
+        );
     }
 }
 
 #[cfg(test)]
 mod fallback_tests {
     use super::*;
-
 
     /// 官方 `VLessInboundFallback.Dest` 是 `json.RawMessage`：数字按端口处理。
     #[test]
@@ -2162,12 +2332,33 @@ mod xmux_tests {
         assert!(parse(r#"{"hMaxRequestTimes": "abc"}"#).is_err());
         // 单端点字符串（"5"）官方 `ParseRangeString` 接受，两边都取 5
         let c = parse(r#"{"hMaxRequestTimes": "5"}"#).unwrap();
-        assert_eq!(c.h_max_request_times.as_ref().unwrap().bounds(0, 0).unwrap(), (5, 5));
+        assert_eq!(
+            c.h_max_request_times
+                .as_ref()
+                .unwrap()
+                .bounds(0, 0)
+                .unwrap(),
+            (5, 5)
+        );
         // 空串按 0 处理；负数与负区间（"-10--5"）也合法（批次 332）
         let d = parse(r#"{"hMaxRequestTimes": ""}"#).unwrap();
-        assert_eq!(d.h_max_request_times.as_ref().unwrap().bounds(0, 0).unwrap(), (0, 0));
+        assert_eq!(
+            d.h_max_request_times
+                .as_ref()
+                .unwrap()
+                .bounds(0, 0)
+                .unwrap(),
+            (0, 0)
+        );
         let e = parse(r#"{"hMaxReusableSecs": "-10--5"}"#).unwrap();
-        assert_eq!(e.h_max_reusable_secs.as_ref().unwrap().bounds(0, 0).unwrap(), (-10, -5));
+        assert_eq!(
+            e.h_max_reusable_secs
+                .as_ref()
+                .unwrap()
+                .bounds(0, 0)
+                .unwrap(),
+            (-10, -5)
+        );
         assert!(parse(r#"{"hMaxRequestTimes": "1-2-3"}"#).is_err());
     }
 

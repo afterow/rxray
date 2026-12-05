@@ -55,7 +55,9 @@ pub fn write_varint(out: &mut Vec<u8>, value: i32) {
 pub fn read_varint_bytes(buf: &[u8]) -> Result<(i32, usize), String> {
     let mut value: i32 = 0;
     for index in 0..5usize {
-        let current = *buf.get(index).ok_or_else(|| "read varint: unexpected EOF".to_string())?;
+        let current = *buf
+            .get(index)
+            .ok_or_else(|| "read varint: unexpected EOF".to_string())?;
         if index == 4 && current & 0xf0 != 0 {
             return Err("read varint: too large".into());
         }
@@ -95,7 +97,9 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     r: &mut R,
     max_length: usize,
 ) -> Result<(Vec<u8>, usize), String> {
-    let (frame_length, prefix_length) = read_varint(r).await.map_err(|e| format!("read packet length: {e}"))?;
+    let (frame_length, prefix_length) = read_varint(r)
+        .await
+        .map_err(|e| format!("read packet length: {e}"))?;
     if frame_length < 1 || frame_length as usize > max_length {
         return Err(format!("read packet: bad length: {frame_length}"));
     }
@@ -109,10 +113,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
 
 pub fn decode_packet_body(packet_data: &[u8]) -> Result<McPacket, String> {
     if packet_data.is_empty() || packet_data.len() > MAX_PACKET_BODY_LENGTH {
-        return Err(format!(
-            "read packet: bad length: {}",
-            packet_data.len()
-        ));
+        return Err(format!("read packet: bad length: {}", packet_data.len()));
     }
     let (id, used) = read_varint_bytes(packet_data).map_err(|e| format!("read packet ID: {e}"))?;
     let data = &packet_data[used..];
@@ -255,7 +256,9 @@ impl<'a> FieldReader<'a> {
         if !(0..=4096).contains(&len) {
             return Err(format!("read string: bad length: {len}"));
         }
-        let bytes = self.take(len as usize).map_err(|_| "read string: unexpected EOF".to_string())?;
+        let bytes = self
+            .take(len as usize)
+            .map_err(|_| "read string: unexpected EOF".to_string())?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
@@ -264,12 +267,16 @@ impl<'a> FieldReader<'a> {
         if !(0..1024).contains(&len) {
             return Err(format!("read bytes: invalid size: {len}"));
         }
-        let data = self.take(len as usize).map_err(|_| "read bytes: unexpected EOF".to_string())?;
+        let data = self
+            .take(len as usize)
+            .map_err(|_| "read bytes: unexpected EOF".to_string())?;
         Ok(data.to_vec())
     }
 
     pub fn long(&mut self) -> Result<i64, String> {
-        let b = self.take(8).map_err(|_| "read long: unexpected EOF".to_string())?;
+        let b = self
+            .take(8)
+            .map_err(|_| "read long: unexpected EOF".to_string())?;
         let mut v: i64 = 0;
         for byte in b {
             v = (v << 8) | *byte as i64;
@@ -278,12 +285,16 @@ impl<'a> FieldReader<'a> {
     }
 
     pub fn ushort(&mut self) -> Result<u16, String> {
-        let b = self.take(2).map_err(|_| "read unsigned short: unexpected EOF".to_string())?;
+        let b = self
+            .take(2)
+            .map_err(|_| "read unsigned short: unexpected EOF".to_string())?;
         Ok(((b[0] as u16) << 8) | b[1] as u16)
     }
 
     pub fn boolean(&mut self) -> Result<bool, String> {
-        let b = self.take(1).map_err(|_| "read boolean: unexpected EOF".to_string())?[0];
+        let b = self
+            .take(1)
+            .map_err(|_| "read boolean: unexpected EOF".to_string())?[0];
         if b > 1 {
             return Err(format!("read boolean: invalid value: {b}"));
         }
@@ -291,7 +302,9 @@ impl<'a> FieldReader<'a> {
     }
 
     pub fn uuid(&mut self) -> Result<[u8; 16], String> {
-        let b = self.take(16).map_err(|_| "read UUID: unexpected EOF".to_string())?;
+        let b = self
+            .take(16)
+            .map_err(|_| "read UUID: unexpected EOF".to_string())?;
         let mut out = [0u8; 16];
         out.copy_from_slice(b);
         Ok(out)

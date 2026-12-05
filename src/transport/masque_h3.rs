@@ -52,7 +52,12 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     } else if v < 1 << 14 {
         out.extend_from_slice(&[0x40 | (v >> 8) as u8, v as u8]);
     } else if v < 1 << 30 {
-        out.extend_from_slice(&[0x80 | (v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8]);
+        out.extend_from_slice(&[
+            0x80 | (v >> 24) as u8,
+            (v >> 16) as u8,
+            (v >> 8) as u8,
+            v as u8,
+        ]);
     } else {
         out.push(0xc0 | (v >> 56) as u8);
         for shift in (0..7).rev() {
@@ -129,7 +134,8 @@ pub(crate) async fn endpoint_with_masks(
         crate::finalmask_udp::PlainUdpSocket::bind_with_opts_inbound(addr, opts)?;
     if let Some(f) = filter {
         // 与官方 `filter.packetConn.ReadFrom` 同语义：被拒来源的包直接丢，QUIC 层无感。
-        raw = crate::udp_filter::FilteredSocket::new(raw, f) as std::sync::Arc<dyn quinn::AsyncUdpSocket>;
+        raw = crate::udp_filter::FilteredSocket::new(raw, f)
+            as std::sync::Arc<dyn quinn::AsyncUdpSocket>;
     }
     let sock = crate::finalmask_udp::wrap_layers(
         raw,
@@ -300,9 +306,13 @@ async fn handle_connection(
                     Err(_) => return,
                 };
                 let bytes = dg.to_vec();
-                let Some((cid, used)) = read_varint(&bytes) else { continue };
+                let Some((cid, used)) = read_varint(&bytes) else {
+                    continue;
+                };
                 // h3 datagram = [Quarter Stream ID varint][connect-ip context id (0x00)][IP 包]。
-                let Some((ctx, ctx_used)) = read_varint(&bytes[used..]) else { continue };
+                let Some((ctx, ctx_used)) = read_varint(&bytes[used..]) else {
+                    continue;
+                };
                 if ctx != 0 {
                     continue;
                 }
@@ -366,11 +376,16 @@ fn parse_headers(fields: &[crate::h3_qpack::HeaderField]) -> RequestHead {
             ":method" => h.method = value,
             ":protocol" => h.protocol = value,
             ":path" => {
-                let (p, q) = value.split_once('?').map(|(p, q)| (p.to_string(), Some(q.to_string()))).unwrap_or((value, None));
+                let (p, q) = value
+                    .split_once('?')
+                    .map(|(p, q)| (p.to_string(), Some(q.to_string())))
+                    .unwrap_or((value, None));
                 h.path = p;
                 h.query = q;
             }
-            "capsule-protocol" => h.capsule_protocol = value.trim() == "?1" || value.trim().starts_with("?1;"),
+            "capsule-protocol" => {
+                h.capsule_protocol = value.trim() == "?1" || value.trim().starts_with("?1;")
+            }
             "authorization" => h.authorization = Some(value),
             _ => {}
         }
@@ -422,8 +437,9 @@ async fn handle_request(
             _ => return Ok(()),
         }
     }
-    let decoded = crate::h3_qpack::decode_stateless(&mut std::io::Cursor::new(&block[..]), u64::MAX)
-        .map_err(|e| io::Error::other(format!("qpack: {e:?}")))?;
+    let decoded =
+        crate::h3_qpack::decode_stateless(&mut std::io::Cursor::new(&block[..]), u64::MAX)
+            .map_err(|e| io::Error::other(format!("qpack: {e:?}")))?;
     let head = parse_headers(&decoded.fields);
 
     // 与 h2 分支同顺序的状态码：path → 405 → 501 → 400（capsule-protocol）→ 401。
@@ -457,14 +473,20 @@ async fn handle_request(
         return Ok(());
     }
 
-    let tunnel_addrs = masque_h2_server::TunnelAddrs { pool: Arc::clone(&pool), addrs: pool.tunnel_addrs() };
+    let tunnel_addrs = masque_h2_server::TunnelAddrs {
+        pool: Arc::clone(&pool),
+        addrs: pool.tunnel_addrs(),
+    };
     if tunnel_addrs.is_empty() {
         let _ = respond_status(&mut send, 503).await;
         return Ok(());
     }
     respond_status(&mut send, 200).await?;
     if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
-        eprintln!("rxray: masque tunnel addrs {:?}", tunnel_addrs.addrs.as_slice());
+        eprintln!(
+            "rxray: masque tunnel addrs {:?}",
+            tunnel_addrs.addrs.as_slice()
+        );
     }
 
     let cid_u = recv.id().index();
@@ -498,8 +520,12 @@ async fn handle_request(
                 if buf.len() < 2 {
                     break;
                 }
-                let Some((ty, n1)) = read_varint(&buf) else { break };
-                let Some((len, n2)) = read_varint(&buf[n1..]) else { break };
+                let Some((ty, n1)) = read_varint(&buf) else {
+                    break;
+                };
+                let Some((len, n2)) = read_varint(&buf[n1..]) else {
+                    break;
+                };
                 let end = n1 + n2 + len as usize;
                 if buf.len() < end {
                     break;
@@ -548,7 +574,12 @@ async fn handle_request(
         settings,
         pool,
         tunnel_addrs,
-        TunnelChannels { caps_out: caps_out_tx, caps_in: caps_in_rx, ips_out: ips_out_tx, ips_in: ips_in_rx },
+        TunnelChannels {
+            caps_out: caps_out_tx,
+            caps_in: caps_in_rx,
+            ips_out: ips_out_tx,
+            ips_in: ips_in_rx,
+        },
     )
     .await;
     if let Ok(mut m) = dg_routes.lock() {
@@ -566,7 +597,9 @@ async fn respond_status(send: &mut SendStream, status: u16) -> io::Result<()> {
     put_varint(&mut frame, FRAME_HEADERS);
     put_varint(&mut frame, block.len() as u64);
     frame.extend_from_slice(&block);
-    send.write_all(&frame).await.map_err(|e| io::Error::other(format!("h3 write: {e}")))
+    send.write_all(&frame)
+        .await
+        .map_err(|e| io::Error::other(format!("h3 write: {e}")))
 }
 
 #[cfg(test)]
@@ -581,7 +614,11 @@ mod tests {
 
     fn settings() -> Arc<MasqueServerSettings> {
         Arc::new(MasqueServerSettings {
-            users: vec![MasqueServerUser { email: "u1".into(), pass: "p1".into(), level: 0 }],
+            users: vec![MasqueServerUser {
+                email: "u1".into(),
+                pass: "p1".into(),
+                level: 0,
+            }],
             path: "/.well-known/masque/ip/*/*/".into(),
             path_query: Vec::new(),
             udp_layers: Vec::new(),
@@ -650,7 +687,8 @@ mod tests {
     }
 
     fn status_of(block: &[u8]) -> Option<String> {
-        let decoded = crate::h3_qpack::decode_stateless(&mut std::io::Cursor::new(block), u64::MAX).ok()?;
+        let decoded =
+            crate::h3_qpack::decode_stateless(&mut std::io::Cursor::new(block), u64::MAX).ok()?;
         decoded
             .fields
             .iter()
@@ -659,9 +697,12 @@ mod tests {
     }
 
     async fn status_for(addr: SocketAddr, path: &str, capsule: Option<&str>) -> Option<String> {
-        let cfg = crate::http3::quic_client_config(None, Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"))
-            .await
-            .unwrap();
+        let cfg = crate::http3::quic_client_config(
+            None,
+            Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"),
+        )
+        .await
+        .unwrap();
         let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         ep.set_default_client_config(cfg);
         let conn = ep.connect(addr, "localhost").unwrap().await.unwrap();
@@ -673,7 +714,10 @@ mod tests {
             HeaderField::new(b"authorization".to_vec(), b"Basic dTE6cDE=".to_vec()),
         ];
         if let Some(c) = capsule {
-            fields.push(HeaderField::new(b"capsule-protocol".to_vec(), c.as_bytes().to_vec()));
+            fields.push(HeaderField::new(
+                b"capsule-protocol".to_vec(),
+                c.as_bytes().to_vec(),
+            ));
         }
         let mut block = Vec::new();
         crate::h3_qpack::encode_stateless(&mut block, &fields).unwrap();
@@ -697,8 +741,16 @@ mod tests {
         tokio::spawn(async move {
             let _ = serve_endpoint(endpoint, settings(), pool).await;
         });
-        assert_eq!(status_for(addr, "/nope/", Some("?1")).await.as_deref(), Some("404"));
-        assert_eq!(status_for(addr, "/.well-known/masque/ip/*/*/", None).await.as_deref(), Some("400"));
+        assert_eq!(
+            status_for(addr, "/nope/", Some("?1")).await.as_deref(),
+            Some("404")
+        );
+        assert_eq!(
+            status_for(addr, "/.well-known/masque/ip/*/*/", None)
+                .await
+                .as_deref(),
+            Some("400")
+        );
     }
 
     /// 一条 QUIC 连接上两条 CONNECT-IP 请求流：各自建隧道、各自的 DATAGRAM 按 context id
@@ -710,7 +762,9 @@ mod tests {
         tokio::spawn(async move {
             let mut b = vec![0u8; 2048];
             loop {
-                let Ok((n, peer)) = echo.recv_from(&mut b).await else { return };
+                let Ok((n, peer)) = echo.recv_from(&mut b).await else {
+                    return;
+                };
                 let mut out = b"echo:".to_vec();
                 out.extend_from_slice(&b[..n]);
                 let _ = echo.send_to(&out, peer).await;
@@ -720,15 +774,27 @@ mod tests {
         let endpoint = endpoint("127.0.0.1:0".parse().unwrap(), CERT, KEY).unwrap();
         let addr = endpoint.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = serve_endpoint(endpoint, settings(), Arc::new(MasquePool::new(&settings().address))).await;
+            let _ = serve_endpoint(
+                endpoint,
+                settings(),
+                Arc::new(MasquePool::new(&settings().address)),
+            )
+            .await;
         });
 
-        let cfg = crate::http3::quic_client_config(None, Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"))
-            .await
-            .unwrap();
+        let cfg = crate::http3::quic_client_config(
+            None,
+            Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"),
+        )
+        .await
+        .unwrap();
         let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         client.set_default_client_config(cfg);
-        let conn = client.connect(addr, "localhost").unwrap().await.expect("QUIC 握手");
+        let conn = client
+            .connect(addr, "localhost")
+            .unwrap()
+            .await
+            .expect("QUIC 握手");
 
         // 控制流：SETTINGS（enable-connect + h3-datagram）
         let mut ctrl = conn.open_uni().await.unwrap();
@@ -766,7 +832,11 @@ mod tests {
             let mut buf = Vec::new();
             let (ty, payload) = read_frame(&mut recv, &mut buf).await.expect("响应头");
             assert_eq!(ty, FRAME_HEADERS);
-            assert_eq!(status_of(&payload).as_deref(), Some("200"), "两条请求流都应当 200");
+            assert_eq!(
+                status_of(&payload).as_deref(),
+                Some("200"),
+                "两条请求流都应当 200"
+            );
             let mut caps = Vec::new();
             while caps.len() < 2 {
                 let (ty, payload) = read_frame(&mut recv, &mut buf).await.expect("capsule 帧");
@@ -775,15 +845,28 @@ mod tests {
                 }
             }
             let parsed = masque::parse_capsules(&caps.concat()).expect("capsule 解析");
-            assert!(parsed.iter().any(|c| c.type_id == masque::CAPSULE_ADDRESS_ASSIGN), "每条流都要有自己的 ADDRESS_ASSIGN");
+            assert!(
+                parsed
+                    .iter()
+                    .any(|c| c.type_id == masque::CAPSULE_ADDRESS_ASSIGN),
+                "每条流都要有自己的 ADDRESS_ASSIGN"
+            );
             streams.push((send, recv));
         }
 
         // 两条流各自发一个 UDP 往返，payload 不同，用来判断回包有没有串流。
         for (i, (send, _)) in streams.iter().enumerate() {
             let ctx = send.id().index();
-            let tag = if i == 0 { b"first".to_vec() } else { b"second".to_vec() };
-            let pkt = udp_packet(echo_addr.ip().to_string().parse().unwrap(), echo_addr.port(), &tag);
+            let tag = if i == 0 {
+                b"first".to_vec()
+            } else {
+                b"second".to_vec()
+            };
+            let pkt = udp_packet(
+                echo_addr.ip().to_string().parse().unwrap(),
+                echo_addr.port(),
+                &tag,
+            );
             let mut dg = Vec::new();
             put_varint(&mut dg, ctx);
             put_varint(&mut dg, 0);
@@ -795,13 +878,20 @@ mod tests {
         let mut seen: Vec<Vec<u8>> = Vec::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
         while seen.len() < 2 && tokio::time::Instant::now() < deadline {
-            let Ok(d) = tokio::time::timeout(std::time::Duration::from_millis(500), conn.read_datagram()).await else {
+            let Ok(d) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), conn.read_datagram())
+                    .await
+            else {
                 continue;
             };
             let Ok(bytes) = d else { continue };
             let bytes = bytes.to_vec();
-            let Some((cid, n1)) = read_varint(&bytes) else { continue };
-            let Some((c, n2)) = read_varint(&bytes[n1..]) else { continue };
+            let Some((cid, n1)) = read_varint(&bytes) else {
+                continue;
+            };
+            let Some((c, n2)) = read_varint(&bytes[n1..]) else {
+                continue;
+            };
             if c != 0 {
                 continue;
             }
@@ -833,7 +923,9 @@ mod tests {
         tokio::spawn(async move {
             let mut b = vec![0u8; 2048];
             loop {
-                let Ok((n, peer)) = echo.recv_from(&mut b).await else { return };
+                let Ok((n, peer)) = echo.recv_from(&mut b).await else {
+                    return;
+                };
                 let mut out = b"echo:".to_vec();
                 out.extend_from_slice(&b[..n]);
                 let _ = echo.send_to(&out, peer).await;
@@ -850,12 +942,19 @@ mod tests {
         });
 
         // 客户端
-        let cfg = crate::http3::quic_client_config(None, Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"))
-            .await
-            .unwrap();
+        let cfg = crate::http3::quic_client_config(
+            None,
+            Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"),
+        )
+        .await
+        .unwrap();
         let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         client.set_default_client_config(cfg);
-        let conn = client.connect(addr, "localhost").unwrap().await.expect("QUIC 握手");
+        let conn = client
+            .connect(addr, "localhost")
+            .unwrap()
+            .await
+            .expect("QUIC 握手");
 
         // 客户端控制流（SETTINGS：enable-connect + h3-datagram）
         let mut ctrl = conn.open_uni().await.unwrap();
@@ -893,7 +992,11 @@ mod tests {
         let mut buf = Vec::new();
         let (ty, payload) = read_frame(&mut recv, &mut buf).await.expect("响应头");
         assert_eq!(ty, FRAME_HEADERS);
-        assert_eq!(status_of(&payload).as_deref(), Some("200"), "extended CONNECT 应当 200");
+        assert_eq!(
+            status_of(&payload).as_deref(),
+            Some("200"),
+            "extended CONNECT 应当 200"
+        );
 
         // ADDRESS_ASSIGN / ROUTE_ADVERTISEMENT（可能分在多个 DATA 帧里）
         let mut caps = Vec::new();
@@ -904,8 +1007,10 @@ mod tests {
             }
         }
         let parsed = masque::parse_capsules(&caps.concat()).expect("capsule 解析");
-        let assigned: Vec<&masque::Capsule> =
-            parsed.iter().filter(|c| c.type_id == masque::CAPSULE_ADDRESS_ASSIGN).collect();
+        let assigned: Vec<&masque::Capsule> = parsed
+            .iter()
+            .filter(|c| c.type_id == masque::CAPSULE_ADDRESS_ASSIGN)
+            .collect();
         assert_eq!(assigned.len(), 1, "应当先发一条 ADDRESS_ASSIGN");
         let addrs = masque::parse_address_assign(&assigned[0].payload).expect("ADDRESS_ASSIGN");
         assert_eq!(addrs.len(), 1);
@@ -914,9 +1019,8 @@ mod tests {
 
         // ADDRESS_REQUEST：h3 入站与 h2 共用 run_tunnel 的地址申请循环，但 capsule 要走
         // 请求流的 DATA 帧、回程走 caps_out 通道，这里的往返必须单独验证。
-        let ask = masque::encode_address_request(&[
-            (9, IpPrefix::new(vec![0, 0, 0, 0], 0).unwrap()),
-        ]);
+        let ask =
+            masque::encode_address_request(&[(9, IpPrefix::new(vec![0, 0, 0, 0], 0).unwrap())]);
         let mut ask_frame = Vec::new();
         put_varint(&mut ask_frame, FRAME_DATA);
         put_varint(&mut ask_frame, ask.len() as u64);
@@ -925,11 +1029,15 @@ mod tests {
         let mut got_assign = None;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline && got_assign.is_none() {
-            let Some((ty, payload)) = read_frame(&mut recv, &mut buf).await else { continue };
+            let Some((ty, payload)) = read_frame(&mut recv, &mut buf).await else {
+                continue;
+            };
             if ty != FRAME_DATA {
                 continue;
             }
-            let Ok(parsed) = masque::parse_capsules(&payload) else { continue };
+            let Ok(parsed) = masque::parse_capsules(&payload) else {
+                continue;
+            };
             for c in parsed {
                 if c.type_id != masque::CAPSULE_ADDRESS_ASSIGN {
                     continue;
@@ -942,12 +1050,20 @@ mod tests {
             }
         }
         let got = got_assign.expect("ADDRESS_REQUEST 之后应当收到 request_id=9 的 ADDRESS_ASSIGN");
-        assert_eq!(got.ip, vec![10, 0, 0, 2], "同一隧道内重复申请应返回已分配的 v4 地址");
+        assert_eq!(
+            got.ip,
+            vec![10, 0, 0, 2],
+            "同一隧道内重复申请应返回已分配的 v4 地址"
+        );
         assert_eq!(got.bits, 32);
 
         // QUIC DATAGRAM：context id（quarter stream id）+ connect-ip 的 0x00 头 + IP 包
         let ctx = send.id().index();
-        let pkt = udp_packet(echo_addr.ip().to_string().parse().unwrap(), echo_addr.port(), b"hi-h3");
+        let pkt = udp_packet(
+            echo_addr.ip().to_string().parse().unwrap(),
+            echo_addr.port(),
+            b"hi-h3",
+        );
         let mut dg = Vec::new();
         put_varint(&mut dg, ctx);
         put_varint(&mut dg, 0);
@@ -957,18 +1073,25 @@ mod tests {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
         let mut got = None;
         while tokio::time::Instant::now() < deadline {
-            let Ok(d) = tokio::time::timeout(std::time::Duration::from_millis(500), conn.read_datagram()).await else {
+            let Ok(d) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), conn.read_datagram())
+                    .await
+            else {
                 continue;
             };
             let bytes = match d {
                 Ok(b) => b.to_vec(),
                 Err(_) => continue,
             };
-            let Some((cid, n1)) = read_varint(&bytes) else { continue };
+            let Some((cid, n1)) = read_varint(&bytes) else {
+                continue;
+            };
             if cid != ctx {
                 continue;
             }
-            let Some((c, n2)) = read_varint(&bytes[n1..]) else { continue };
+            let Some((c, n2)) = read_varint(&bytes[n1..]) else {
+                continue;
+            };
             assert_eq!(c, 0, "connect-ip context id 必须是 0");
             got = Some(bytes[n1 + n2..].to_vec());
             break;

@@ -325,5 +325,3 @@ impl StreamCancel {
         prefix_int::encode(6, 0b01, self.0, buf);
     }
 }
-
-

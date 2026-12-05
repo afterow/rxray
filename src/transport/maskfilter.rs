@@ -18,9 +18,7 @@ impl IpRule {
     fn parse(text: &str) -> Result<Self, String> {
         let (addr, prefix) = match text.split_once('/') {
             Some((a, p)) => {
-                let prefix: u8 = p
-                    .parse()
-                    .map_err(|_| format!("illegal ip rule: {text}"))?;
+                let prefix: u8 = p.parse().map_err(|_| format!("illegal ip rule: {text}"))?;
                 (a, Some(prefix))
             }
             None => (text, None),
@@ -99,11 +97,10 @@ impl MaskFilter {
     }
 }
 
-fn parse_list(
-    value: Option<&serde_json::Value>,
-    field: &str,
-) -> Result<Vec<IpRule>, String> {
-    let Some(v) = value else { return Ok(Vec::new()) };
+fn parse_list(value: Option<&serde_json::Value>, field: &str) -> Result<Vec<IpRule>, String> {
+    let Some(v) = value else {
+        return Ok(Vec::new());
+    };
     if v.is_null() {
         return Ok(Vec::new());
     }
@@ -142,7 +139,10 @@ fn parse_list(
 ///
 /// 官方支持任意多条 mask 串联，本批只支持 `filter`，因此同一方向出现多条 `filter`
 /// 由配置校验直接拒绝（见 `main.rs::validate_finalmask`）。
-pub fn from_inbound(inbound: &crate::config::Inbound, tcp: bool) -> Result<Option<MaskFilter>, String> {
+pub fn from_inbound(
+    inbound: &crate::config::Inbound,
+    tcp: bool,
+) -> Result<Option<MaskFilter>, String> {
     from_stream_settings(inbound.stream_settings.as_ref(), tcp)
 }
 
@@ -154,7 +154,11 @@ pub fn from_stream_settings(
     let Some(fm) = ss.and_then(|s| s.finalmask.as_ref()) else {
         return Ok(None);
     };
-    let entries: Vec<&crate::config::MaskEntry> = if tcp { fm.tcp.iter().collect() } else { fm.udp.iter().collect() };
+    let entries: Vec<&crate::config::MaskEntry> = if tcp {
+        fm.tcp.iter().collect()
+    } else {
+        fm.udp.iter().collect()
+    };
     for e in entries {
         if e.kind == "filter" {
             return MaskFilter::from_settings(e.settings.as_ref());
@@ -206,7 +210,9 @@ mod tests {
         let v = serde_json::json!({"blockedSourceIPs": [], "allowedSourceIPs": []});
         assert!(MaskFilter::from_settings(Some(&v)).unwrap().is_none());
         assert!(MaskFilter::from_settings(None).unwrap().is_none());
-        assert!(MaskFilter::from_settings(Some(&serde_json::json!({}))).unwrap().is_none());
+        assert!(MaskFilter::from_settings(Some(&serde_json::json!({})))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

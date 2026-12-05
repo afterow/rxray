@@ -38,7 +38,9 @@ impl Element {
     }
 
     pub fn text_of(&self, name: &str) -> Option<&str> {
-        self.find(name).map(|e| e.text.trim()).filter(|t| !t.is_empty())
+        self.find(name)
+            .map(|e| e.text.trim())
+            .filter(|t| !t.is_empty())
     }
 }
 
@@ -69,7 +71,9 @@ fn unescape(s: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                u32::from_str_radix(&ent[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
             }
             _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
             _ => None,
@@ -96,7 +100,10 @@ fn unescape(s: &str) -> String {
 /// 官方 etree 解析失败会直接放弃这台设备，rxray 侧由调用方按「找不到服务」处理。
 pub fn parse(src: &str) -> Option<Element> {
     // 栈底是虚拟根，用来收集顶层元素。
-    let mut stack: Vec<Element> = vec![Element { name: String::new(), ..Default::default() }];
+    let mut stack: Vec<Element> = vec![Element {
+        name: String::new(),
+        ..Default::default()
+    }];
     let mut rest = src;
     while let Some(lt) = rest.find('<') {
         let text = &rest[..lt];
@@ -135,7 +142,11 @@ pub fn parse(src: &str) -> Option<Element> {
         }
         if let Some(body) = after.strip_prefix("</") {
             let Some(e) = body.find('>') else { break };
-            let mut el = if stack.len() > 1 { stack.pop().unwrap() } else { break };
+            let mut el = if stack.len() > 1 {
+                stack.pop().unwrap()
+            } else {
+                break;
+            };
             el.text = el.text.trim().to_string();
             if let Some(parent) = stack.last_mut() {
                 parent.children.push(el);
@@ -146,14 +157,24 @@ pub fn parse(src: &str) -> Option<Element> {
         let Some(e) = after.find('>') else { break };
         let head = &after[1..e];
         let self_closing = head.ends_with('/');
-        let head_body = if self_closing { &head[..head.len() - 1] } else { head };
-        let name_end = head_body.find(|c: char| c.is_whitespace()).unwrap_or(head_body.len());
+        let head_body = if self_closing {
+            &head[..head.len() - 1]
+        } else {
+            head
+        };
+        let name_end = head_body
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(head_body.len());
         let raw_name = &head_body[..name_end];
         rest = &after[e + 1..];
         if raw_name.is_empty() {
             continue;
         }
-        let el = Element { name: local(raw_name), text: String::new(), children: Vec::new() };
+        let el = Element {
+            name: local(raw_name),
+            text: String::new(),
+            children: Vec::new(),
+        };
         if self_closing {
             if let Some(parent) = stack.last_mut() {
                 parent.children.push(el);

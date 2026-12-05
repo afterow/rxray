@@ -10,7 +10,11 @@ use crate::*;
 /// - `fingerprint` 必须属于已知集合（`unsafe`/`hellogolang` 也放行），否则 `unknown "fingerprint": <小写值>`。
 pub(crate) fn check_out_tls_build(ts: &config::TlsSettings) -> Result<(), String> {
     for c in &ts.certificates {
-        let has_bytes = c.certificate.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
+        let has_bytes = c
+            .certificate
+            .as_ref()
+            .map(|b| !b.is_empty())
+            .unwrap_or(false);
         if !has_bytes {
             let file = c.certificate_file.clone().unwrap_or_default();
             if file.is_empty() {
@@ -26,7 +30,9 @@ pub(crate) fn check_out_tls_build(ts: &config::TlsSettings) -> Result<(), String
                     std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
                     _ => e.to_string(),
                 };
-                return Err(format!("infra/conf: failed to parse certificate > open {file}: {reason}"));
+                return Err(format!(
+                    "infra/conf: failed to parse certificate > open {file}: {reason}"
+                ));
             }
         }
     }
@@ -84,7 +90,6 @@ pub(crate) fn ws_cfg_from(w: Option<&config::WsSettings>) -> ws::WsConfig {
     cfg
 }
 
-
 // ---------------------------------------------------------------------------
 // XHTTP `xmux`: share one HTTP/2 session across tunnels (maxConcurrency,
 // maxConnections, hMaxRequestTimes, hMaxReusableSecs).
@@ -103,7 +108,12 @@ impl XmuxConn {
         }
     }
 
-    pub(crate) async fn open(&self, xcfg: &xhttp::XhttpConfig, mode: &str, session: &str) -> io::Result<xhttp::XhttpStream> {
+    pub(crate) async fn open(
+        &self,
+        xcfg: &xhttp::XhttpConfig,
+        mode: &str,
+        session: &str,
+    ) -> io::Result<xhttp::XhttpStream> {
         match (self, mode) {
             (XmuxConn::H2(c), "packet-up") => c.open_packet_up(xcfg, session),
             (XmuxConn::H2(c), _) => c.open_stream_one(xcfg),
@@ -124,7 +134,9 @@ pub(crate) static XMUX_POOL: std::sync::OnceLock<
     tokio::sync::Mutex<std::collections::HashMap<String, Vec<std::sync::Arc<XmuxEntry>>>>,
 > = std::sync::OnceLock::new();
 
-pub(crate) fn xmux_pool() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, Vec<std::sync::Arc<XmuxEntry>>>> {
+pub(crate) fn xmux_pool(
+) -> &'static tokio::sync::Mutex<std::collections::HashMap<String, Vec<std::sync::Arc<XmuxEntry>>>>
+{
     XMUX_POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -158,12 +170,29 @@ pub(crate) fn tls_server_name(server: &str, ss: &StreamSettings) -> String {
 pub(crate) fn split_host_port(addr: &str) -> io::Result<(&str, u16)> {
     if let Some(rest) = addr.strip_prefix('[') {
         if let Some((host, port)) = rest.split_once("]:") {
-            return Ok((host, port.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("bad port in {addr}")))?));
+            return Ok((
+                host,
+                port.parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("bad port in {addr}"))
+                })?,
+            ));
         }
     }
     addr.rsplit_once(':')
-        .map(|(h, p)| Ok((h, p.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("bad port in {addr}")))?)))
-        .unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bad addr {addr}"))))
+        .map(|(h, p)| {
+            Ok((
+                h,
+                p.parse().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("bad port in {addr}"))
+                })?,
+            ))
+        })
+        .unwrap_or_else(|| {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad addr {addr}"),
+            ))
+        })
 }
 
 /// Dial TCP + TLS/REALITY, then complete the h2 handshake.
@@ -179,15 +208,12 @@ pub(crate) async fn dial_h2_conn(
     let server_name = tls_server_name(server, ss);
     let stream: Transport = match security.as_str() {
         "reality" => {
-            let rs = ss
-                .reality_settings
-                .as_ref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing realitySettings"))?;
-            let pubkey = parse_reality_pubkey(
-                rs.public_key
-                    .as_deref()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing reality publicKey"))?,
-            )
+            let rs = ss.reality_settings.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "missing realitySettings")
+            })?;
+            let pubkey = parse_reality_pubkey(rs.public_key.as_deref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "missing reality publicKey")
+            })?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             let short_id = hex::decode(rs.short_id.clone().unwrap_or_default()).unwrap_or_default();
             Transport::Tls(
@@ -204,11 +230,15 @@ pub(crate) async fn dial_h2_conn(
         }
         "tls" => {
             let policy = match ss.tls_settings.as_ref() {
-                Some(t) => crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                Some(t) => {
+                    crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                }
                 None => Default::default(),
             };
-            Transport::Tls(tls13::connect_policy(tcp, &server_name, None, &policy, Vec::new()).await?)
+            Transport::Tls(
+                tls13::connect_policy(tcp, &server_name, None, &policy, Vec::new()).await?,
+            )
         }
         "" => Transport::Tcp(tcp),
         other => {
@@ -218,7 +248,9 @@ pub(crate) async fn dial_h2_conn(
             ))
         }
     };
-    http2::H2Conn::handshake(stream).await.map(std::sync::Arc::new)
+    http2::H2Conn::handshake(stream)
+        .await
+        .map(std::sync::Arc::new)
 }
 
 pub(crate) enum DialSpec<'a> {
@@ -264,9 +296,15 @@ pub(crate) async fn open_xmux(
     use std::sync::atomic::Ordering;
     let max_concurrency = xm.max_concurrency.map(|r| r.from as usize).unwrap_or(16);
     let max_connections = xm.max_connections.map(|r| r.from as usize).unwrap_or(0);
-    let max_requests = xm.h_max_request_times.map(|r| r.from as usize).unwrap_or(600);
-    let max_age =
-        std::time::Duration::from_secs(xm.h_max_reusable_secs.map(|r| r.from as u64).unwrap_or(1800));
+    let max_requests = xm
+        .h_max_request_times
+        .map(|r| r.from as usize)
+        .unwrap_or(600);
+    let max_age = std::time::Duration::from_secs(
+        xm.h_max_reusable_secs
+            .map(|r| r.from as u64)
+            .unwrap_or(1800),
+    );
 
     let usable = |e: &std::sync::Arc<XmuxEntry>| {
         e.conn.alive()
@@ -280,9 +318,7 @@ pub(crate) async fn open_xmux(
         attempt += 1;
         let picked = picked_from(&key, &usable).await;
         let entry = match picked {
-            Some(e) => {
-                e
-            }
+            Some(e) => e,
             None => {
                 let create_guard = xmux_create_lock(&key).await;
                 let _held = create_guard.lock().await;
@@ -304,7 +340,11 @@ pub(crate) async fn open_xmux(
                 if full {
                     let e = pool
                         .get(&key)
-                        .and_then(|list| list.iter().min_by_key(|e| e.active.load(Ordering::SeqCst)).cloned())
+                        .and_then(|list| {
+                            list.iter()
+                                .min_by_key(|e| e.active.load(Ordering::SeqCst))
+                                .cloned()
+                        })
                         .ok_or_else(|| io::Error::other("xmux: empty pool"))?;
                     drop(pool);
                     match finish_xmux_tunnel(&e, xcfg, mode, session).await {
@@ -347,7 +387,8 @@ pub(crate) async fn picked_from(
     usable: &(impl Fn(&std::sync::Arc<XmuxEntry>) -> bool + Sync),
 ) -> Option<std::sync::Arc<XmuxEntry>> {
     let pool = xmux_pool().lock().await;
-    pool.get(key).and_then(|list| list.iter().find(|e| usable(e)).cloned())
+    pool.get(key)
+        .and_then(|list| list.iter().find(|e| usable(e)).cloned())
 }
 
 pub(crate) async fn evict(key: &str, entry: &std::sync::Arc<XmuxEntry>) {
@@ -409,7 +450,15 @@ pub(crate) async fn open_xhttp_h2_xmux(
         .unwrap_or_default();
     // 连接池按 `server + 传输配置 + 源地址` 分桶，避免不同 `sendThrough` 复用同一条连接。
     let key = format!("h2|{server}|{mode}|{:?}|via={via:?}", ss);
-    open_xmux(key, DialSpec::H2 { server, ss, via }, &xm, xcfg, mode, session).await
+    open_xmux(
+        key,
+        DialSpec::H2 { server, ss, via },
+        &xm,
+        xcfg,
+        mode,
+        session,
+    )
+    .await
 }
 
 pub(crate) async fn open_xhttp_h3_xmux(
@@ -482,7 +531,10 @@ pub(crate) async fn open_xhttp_conn(
     };
     let base = wrap_tcp_mask_chain(
         base,
-        ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+        ss.finalmask
+            .as_ref()
+            .map(|f| f.tcp.as_slice())
+            .unwrap_or(&[]),
         host,
         port,
         addrs,
@@ -491,29 +543,31 @@ pub(crate) async fn open_xhttp_conn(
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     match security.as_str() {
         "reality" => {
-            let rs = ss
-                .reality_settings
-                .as_ref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing realitySettings"))?;
-            let pubkey = parse_reality_pubkey(
-                rs.public_key
-                    .as_deref()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing reality publicKey"))?,
-            )
+            let rs = ss.reality_settings.as_ref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "missing realitySettings")
+            })?;
+            let pubkey = parse_reality_pubkey(rs.public_key.as_deref().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "missing reality publicKey")
+            })?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             let short_id = hex::decode(rs.short_id.clone().unwrap_or_default()).unwrap_or_default();
             let tls = tls13::connect(
                 base,
                 &server_name,
-                Some(tls13::RealityClient { server_pub: pubkey, short_id }),
+                Some(tls13::RealityClient {
+                    server_pub: pubkey,
+                    short_id,
+                }),
             )
             .await?;
             Ok(Transport::Tls(tls))
         }
         "tls" => {
             let policy = match ss.tls_settings.as_ref() {
-                Some(t) => crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                Some(t) => {
+                    crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                }
                 None => Default::default(),
             };
             let tls = tls13::connect_policy(base, &server_name, None, &policy, Vec::new()).await?;
@@ -542,7 +596,10 @@ pub(crate) fn grpc_dial_text(e: &std::io::Error, server: &str) -> String {
         }
     } else if e.raw_os_error().is_some() {
         // 裸 OS 错误（拨号阶段）：官方内层是 gRPC 自己的 dial 文案。
-        format!("transport: Error while dialing: {}", crate::send_through::go_dial_err(server, e))
+        format!(
+            "transport: Error while dialing: {}",
+            crate::send_through::go_dial_err(server, e)
+        )
     } else {
         format!("error reading server preface: {msg}")
     };
@@ -551,7 +608,11 @@ pub(crate) fn grpc_dial_text(e: &std::io::Error, server: &str) -> String {
     )
 }
 
-pub(crate) async fn open_transport(server: &str, ss: &StreamSettings, via: Option<std::net::IpAddr>) -> io::Result<Transport> {
+pub(crate) async fn open_transport(
+    server: &str,
+    ss: &StreamSettings,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<Transport> {
     let is_grpc = matches!(ss.network.as_deref(), Some("grpc") | Some("gun"));
     let is_xhttp = matches!(ss.network.as_deref(), Some("xhttp") | Some("splithttp"));
     let r = open_transport_inner(server, ss, via).await;
@@ -571,10 +632,18 @@ pub(crate) async fn open_transport(server: &str, ss: &StreamSettings, via: Optio
     r
 }
 
-pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via: Option<std::net::IpAddr>) -> io::Result<Transport> {
+pub(crate) async fn open_transport_inner(
+    server: &str,
+    ss: &StreamSettings,
+    via: Option<std::net::IpAddr>,
+) -> io::Result<Transport> {
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     // 官方把 `splithttp` 当 `xhttp` 的别名（批次 268 实测），归一再往下分派。
-    let network = if network == "splithttp" { "xhttp".to_string() } else { network };
+    let network = if network == "splithttp" {
+        "xhttp".to_string()
+    } else {
+        network
+    };
     if network == "xhttp" {
         check_xhttp_download_settings(ss)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -602,7 +671,12 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
             alpn: tls.map(|t| t.alpn.clone()).unwrap_or_default(),
             policy,
             cc: crate::quic_cc::plan(ss.finalmask.as_ref().and_then(|f| f.quic_params.as_ref()))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("finalmask.quicParams: {e}")))?,
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("finalmask.quicParams: {e}"),
+                    )
+                })?,
             quic: ss.finalmask.as_ref().and_then(|f| f.quic_params.clone()),
             udp_hop: ss
                 .finalmask
@@ -618,15 +692,22 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
                 .map(std::sync::Arc::new),
         };
-        let ob = hysteria::HysteriaOutbound::new(cfg)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("hysteria outbound: {e}")))?;
+        let ob = hysteria::HysteriaOutbound::new(cfg).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("hysteria outbound: {e}"),
+            )
+        })?;
         let stream = ob
             .connect_plain()
             .await
             .map_err(|e| io::Error::other(format!("hysteria dial {server}: {e}")))?;
         return Ok(Transport::Hyst(Box::new(stream)));
     }
-    if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp") {
+    if !matches!(
+        network.as_str(),
+        "tcp" | "raw" | "ws" | "httpupgrade" | "xhttp" | "grpc" | "gun" | "kcp"
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("transport {network} not implemented"),
@@ -645,7 +726,11 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
     // 官方 `host` 缺省时请求头的 `Host` 用拨号目标地址（批次 268 实测：外层 host 缺省
     // 时官方发 `Host: 127.0.0.1`，而不是字面 `localhost`）。
     if xcfg.host.as_deref().map(|h| h.is_empty()).unwrap_or(true) {
-        xcfg.host = Some(split_host_port(server).map(|(h, _)| h.to_string()).unwrap_or_else(|_| server.to_string()));
+        xcfg.host = Some(
+            split_host_port(server)
+                .map(|(h, _)| h.to_string())
+                .unwrap_or_else(|_| server.to_string()),
+        );
     }
     // xray's `auto` mode: REALITY keeps `stream-one`（配了 `downloadSettings` 则改
     // `stream-up`，因为下载要单独一条 GET 流），其余默认 `packet-up`。
@@ -674,32 +759,53 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
     };
     let stream: Transport = if network == "kcp" {
         let addr: std::net::SocketAddr = server.parse().map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("bad server addr {server}: {e}"))
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad server addr {server}: {e}"),
+            )
         })?;
         Transport::Kcp(Box::new(
             kcp::connect(addr, kcp_cfg_from(ss.kcp_settings.as_ref()), via).await?,
         ))
     } else if use_h3 {
         let addr: std::net::SocketAddr = server.parse().map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("bad server addr {server}: {e}"))
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad server addr {server}: {e}"),
+            )
         })?;
         let pin = ss
             .tls_settings
             .as_ref()
             .and_then(|t| t.pinned_peer_cert_sha256.clone());
         let session = xhttp::random_session();
-        let h3_xmux = ss.xhttp_settings.as_ref().and_then(|x| x.xmux.as_ref()).is_some()
+        let h3_xmux = ss
+            .xhttp_settings
+            .as_ref()
+            .and_then(|x| x.xmux.as_ref())
+            .is_some()
             && matches!(mode.as_str(), "stream-one" | "packet-up");
         if h3_xmux {
-            return open_xhttp_h3_xmux(addr, &server_name, pin.as_deref(), ss, &xcfg, &mode, &session, via)
-                .await;
+            return open_xhttp_h3_xmux(
+                addr,
+                &server_name,
+                pin.as_deref(),
+                ss,
+                &xcfg,
+                &mode,
+                &session,
+                via,
+            )
+            .await;
         }
         let s3 = match mode.as_str() {
             "packet-up" => {
-                http3::connect_packet_up(addr, &server_name, &xcfg, &session, pin.as_deref(), via).await?
+                http3::connect_packet_up(addr, &server_name, &xcfg, &session, pin.as_deref(), via)
+                    .await?
             }
             "stream-up" => {
-                http3::connect_stream_up(addr, &server_name, &xcfg, &session, pin.as_deref(), via).await?
+                http3::connect_stream_up(addr, &server_name, &xcfg, &session, pin.as_deref(), via)
+                    .await?
             }
             _ => http3::connect(addr, &server_name, &xcfg, pin.as_deref(), via).await?,
         };
@@ -730,7 +836,10 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
         let (host_part, port_part) = split_host_port(server)?;
         let base = wrap_tcp_mask_chain(
             base,
-            ss.finalmask.as_ref().map(|f| f.tcp.as_slice()).unwrap_or(&[]),
+            ss.finalmask
+                .as_ref()
+                .map(|f| f.tcp.as_slice())
+                .unwrap_or(&[]),
             host_part,
             port_part,
             addrs,
@@ -739,17 +848,15 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let stream: Transport = match security.as_str() {
             "reality" => {
-                let rs = ss
-                    .reality_settings
-                    .as_ref()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing realitySettings"))?;
-                let pubkey = parse_reality_pubkey(
-                    rs.public_key
-                        .as_deref()
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing reality publicKey"))?,
-                )
+                let rs = ss.reality_settings.as_ref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "missing realitySettings")
+                })?;
+                let pubkey = parse_reality_pubkey(rs.public_key.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "missing reality publicKey")
+                })?)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-                let short_id = hex::decode(rs.short_id.clone().unwrap_or_default()).unwrap_or_default();
+                let short_id =
+                    hex::decode(rs.short_id.clone().unwrap_or_default()).unwrap_or_default();
                 let tls = tls13::connect(
                     base,
                     &server_name,
@@ -765,11 +872,14 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
                 // Plain TLS 1.3 (no REALITY), same as official `security: "tls"`.
                 // 证书校验统一走 pcs/vcn（官方 26.11.9 已删除 allowInsecure）。
                 let policy = match ss.tls_settings.as_ref() {
-                    Some(t) => crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+                    Some(t) => {
+                        crate::peer_verify::TlsClientPolicy::from_settings(t, Some(&server_name))
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                    }
                     None => Default::default(),
                 };
-                let tls = tls13::connect_policy(base, &server_name, None, &policy, Vec::new()).await?;
+                let tls =
+                    tls13::connect_policy(base, &server_name, None, &policy, Vec::new()).await?;
                 Transport::Tls(tls)
             }
             // 官方把 `""` 与 `"none"` 都当明文：只有私网/回环/私有域名才允许，
@@ -803,7 +913,11 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
             // HTTP/2 kicks in whenever the transport rides on TLS/REALITY.
             let use_h2 = decide_xhttp_version(ss) == "2";
             let use_xmux = use_h2
-                && ss.xhttp_settings.as_ref().and_then(|x| x.xmux.as_ref()).is_some()
+                && ss
+                    .xhttp_settings
+                    .as_ref()
+                    .and_then(|x| x.xmux.as_ref())
+                    .is_some()
                 && matches!(mode.as_str(), "stream-one" | "packet-up");
             if use_xmux {
                 stream = open_xhttp_h2_xmux(server, ss, &xcfg, &mode, &session, via).await?;
@@ -812,43 +926,47 @@ pub(crate) async fn open_transport_inner(server: &str, ss: &StreamSettings, via:
                 // already built above
                 return Ok(stream);
             } else {
-            match (mode.as_str(), use_h2) {
-
-                ("packet-up", true) => http2::connect_packet_up(stream, &xcfg, &session).await?,
-                ("stream-up", true) => http2::connect_stream_up(stream, &xcfg, &session).await?,
-                ("packet-up", false) => {
-                    // 上行每片是独立 POST：TLS/REALITY 下必须重新握手同一份安全层，
-                    // 否则明文 POST 打在 TLS 端口上直接失败（官方 `httpClient` 同理）。
-                    if matches!(security.as_str(), "tls" | "reality") {
-                        let dial = {
-                            let ss = ss.clone();
-                            let server = server.to_string();
-                            move || -> std::pin::Pin<
+                match (mode.as_str(), use_h2) {
+                    ("packet-up", true) => {
+                        http2::connect_packet_up(stream, &xcfg, &session).await?
+                    }
+                    ("stream-up", true) => {
+                        http2::connect_stream_up(stream, &xcfg, &session).await?
+                    }
+                    ("packet-up", false) => {
+                        // 上行每片是独立 POST：TLS/REALITY 下必须重新握手同一份安全层，
+                        // 否则明文 POST 打在 TLS 端口上直接失败（官方 `httpClient` 同理）。
+                        if matches!(security.as_str(), "tls" | "reality") {
+                            let dial = {
+                                let ss = ss.clone();
+                                let server = server.to_string();
+                                move || -> std::pin::Pin<
                                 Box<dyn std::future::Future<Output = io::Result<Transport>> + Send>,
                             > {
                                 let ss = ss.clone();
                                 let server = server.clone();
                                 Box::pin(async move { open_xhttp_conn(&server, &ss, via).await })
                             }
-                        };
-                        xhttp::connect_packet_up_with(stream, &xcfg, &session, dial).await?
-                    } else {
-                        xhttp::connect_packet_up(stream, &xcfg, &session, server).await?
+                            };
+                            xhttp::connect_packet_up_with(stream, &xcfg, &session, dial).await?
+                        } else {
+                            xhttp::connect_packet_up(stream, &xcfg, &session, server).await?
+                        }
                     }
+                    ("stream-up", false) => {
+                        // TLS/REALITY 下 stream-up 的下行是一条独立连接，必须重新握手
+                        // 同一份安全层（官方的 `httpClient2` 也是新建传输）。
+                        let down: Option<Transport> =
+                            if matches!(security.as_str(), "tls" | "reality") {
+                                Some(open_xhttp_conn(server, ss, via).await?)
+                            } else {
+                                None
+                            };
+                        xhttp::connect_stream_up(stream, &xcfg, &session, server, down).await?
+                    }
+                    _ if use_h2 => http2::connect(stream, &xcfg).await?,
+                    _ => xhttp::connect(stream, &xcfg, &session).await?,
                 }
-                ("stream-up", false) => {
-                    // TLS/REALITY 下 stream-up 的下行是一条独立连接，必须重新握手
-                    // 同一份安全层（官方的 `httpClient2` 也是新建传输）。
-                    let down: Option<Transport> = if matches!(security.as_str(), "tls" | "reality") {
-                        Some(open_xhttp_conn(server, ss, via).await?)
-                    } else {
-                        None
-                    };
-                    xhttp::connect_stream_up(stream, &xcfg, &session, server, down).await?
-                }
-                _ if use_h2 => http2::connect(stream, &xcfg).await?,
-                _ => xhttp::connect(stream, &xcfg, &session).await?,
-            }
             };
             stream = Transport::H2(Box::new(h2stream));
         }
@@ -868,7 +986,9 @@ pub(crate) type MuxPool = std::sync::OnceLock<
 
 pub(crate) static MUX_POOL: MuxPool = std::sync::OnceLock::new();
 
-pub(crate) fn mux_pool() -> &'static tokio::sync::Mutex<std::collections::HashMap<String, Vec<std::sync::Arc<MuxPoolEntry>>>> {
+pub(crate) fn mux_pool(
+) -> &'static tokio::sync::Mutex<std::collections::HashMap<String, Vec<std::sync::Arc<MuxPoolEntry>>>>
+{
     MUX_POOL.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
 }
 

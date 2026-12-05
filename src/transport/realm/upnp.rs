@@ -14,7 +14,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
-pub const SSDP_ADDR: SocketAddrV4 = SocketAddrV4::new(std::net::Ipv4Addr::new(239, 255, 255, 250), 1900);
+pub const SSDP_ADDR: SocketAddrV4 =
+    SocketAddrV4::new(std::net::Ipv4Addr::new(239, 255, 255, 250), 1900);
 pub const DESCRIPTION: &str = "hysteria-realm";
 
 /// 从 SSDP 应答文本里取 `LOCATION:`（官方 go-nat 同样只看这个头）。
@@ -65,8 +66,13 @@ pub fn parse_control_url(xml: &str, location: &str) -> Option<UpnpService> {
             if !st.trim().eq_ignore_ascii_case(&want) {
                 continue;
             }
-            let Some(ctl) = block.text_of("controlURL") else { continue };
-            return Some(UpnpService { service: svc, control_url: resolve_url(&url_base, ctl) });
+            let Some(ctl) = block.text_of("controlURL") else {
+                continue;
+            };
+            return Some(UpnpService {
+                service: svc,
+                control_url: resolve_url(&url_base, ctl),
+            });
         }
     }
     None
@@ -95,7 +101,10 @@ pub fn resolve_url(base: &str, path: &str) -> String {
             if base_path.ends_with('/') {
                 format!("{origin}{base_path}{path}")
             } else {
-                let dir = base_path.rfind('/').map(|j| &base_path[..=j]).unwrap_or("/");
+                let dir = base_path
+                    .rfind('/')
+                    .map(|j| &base_path[..=j])
+                    .unwrap_or("/");
                 format!("{origin}{dir}{path}")
             }
         }
@@ -104,7 +113,9 @@ pub fn resolve_url(base: &str, path: &str) -> String {
 
 /// `http://host[:port]/path` → (host, port, path)。
 fn split_http_url(url: &str) -> Result<(String, u16, String), String> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| format!("unsupported url: {url}"))?;
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unsupported url: {url}"))?;
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], rest[i..].to_string()),
         None => (rest, "/".to_string()),
@@ -126,14 +137,19 @@ pub async fn http_request(
 ) -> Result<(u16, String), String> {
     let (host, port, path) = split_http_url(url)?;
     let fut = async {
-        let mut s = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
-        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
+        let mut s = TcpStream::connect((host.as_str(), port))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut req =
+            format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n");
         for (k, v) in headers {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
         req.push_str(body);
-        s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+        s.write_all(req.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&buf).to_string();
@@ -161,7 +177,10 @@ fn soap_envelope(service: &str, action: &str, inner: &str) -> String {
 }
 
 fn xml_escape(v: &str) -> String {
-    v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    v.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// UPnP 网关：controlURL + 本机内网地址（`NewInternalClient` 要用）。
@@ -175,13 +194,25 @@ pub struct UpnpGateway {
 impl UpnpGateway {
     /// 测试/手工构造：service 由 controlURL 推断（等价旧行为）。
     pub fn new(control_url: String, internal_ip: IpAddr) -> Self {
-        let service = if control_url.contains("WANPPPConnection") { "WANPPPConnection" } else { "WANIPConnection" };
-        Self { control_url, service, internal_ip }
+        let service = if control_url.contains("WANPPPConnection") {
+            "WANPPPConnection"
+        } else {
+            "WANIPConnection"
+        };
+        Self {
+            control_url,
+            service,
+            internal_ip,
+        }
     }
 
     /// 按设备描述解析出来的服务构造（service 与 controlURL 严格来自同一 `<service>` 块）。
     pub fn from_service(svc: UpnpService, internal_ip: IpAddr) -> Self {
-        Self { control_url: svc.control_url, service: svc.service, internal_ip }
+        Self {
+            control_url: svc.control_url,
+            service: svc.service,
+            internal_ip,
+        }
     }
 
     pub fn gateway_type(&self) -> &'static str {
@@ -225,13 +256,22 @@ impl UpnpGateway {
         Err(last)
     }
 
-    async fn soap(&self, service: &str, action: &str, inner: &str, timeout: Duration) -> Result<String, String> {
+    async fn soap(
+        &self,
+        service: &str,
+        action: &str,
+        inner: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
         let body = soap_envelope(service, action, inner);
         let soap_action = format!("\"urn:schemas-upnp-org:service:{service}:1#{action}\"");
         let (code, text) = http_request(
             &self.control_url,
             "POST",
-            &[("Content-Type", "text/xml; charset=\"utf-8\""), ("SOAPAction", &soap_action)],
+            &[
+                ("Content-Type", "text/xml; charset=\"utf-8\""),
+                ("SOAPAction", &soap_action),
+            ],
             &body,
             timeout,
         )
@@ -256,13 +296,17 @@ impl UpnpGateway {
             self.internal_ip,
             xml_escape(DESCRIPTION)
         );
-        self.soap(service, "AddPortMapping", &inner, timeout).await.map(|_| ())
+        self.soap(service, "AddPortMapping", &inner, timeout)
+            .await
+            .map(|_| ())
     }
 
     /// 外网 IPv4（`GetExternalIPAddress` 的 `NewExternalIPAddress`）。
     pub async fn external_ip(&self, timeout: Duration) -> Result<IpAddr, String> {
         let service = self.service;
-        let text = self.soap(service, "GetExternalIPAddress", "", timeout).await?;
+        let text = self
+            .soap(service, "GetExternalIPAddress", "", timeout)
+            .await?;
         let root = super::xmldom::parse(&text)
             .ok_or_else(|| "UPnP GetExternalIPAddress: bad xml".to_string())?;
         let v = root
@@ -273,18 +317,26 @@ impl UpnpGateway {
     }
 
     /// `DeletePortMapping`（best-effort）。
-    pub async fn delete_mapping(&self, internal_port: u16, timeout: Duration) -> Result<(), String> {
+    pub async fn delete_mapping(
+        &self,
+        internal_port: u16,
+        timeout: Duration,
+    ) -> Result<(), String> {
         let service = self.service;
         let inner = format!(
             "<NewRemoteHost></NewRemoteHost><NewExternalPort>{internal_port}</NewExternalPort><NewProtocol>UDP</NewProtocol>"
         );
-        self.soap(service, "DeletePortMapping", &inner, timeout).await.map(|_| ())
+        self.soap(service, "DeletePortMapping", &inner, timeout)
+            .await
+            .map(|_| ())
     }
 }
 
 /// SSDP M-SEARCH（ST=IGD），收集首个超时窗口内的全部应答 LOCATION。
 async fn ssdp_locations(timeout: Duration) -> Result<Vec<String>, String> {
-    let sock = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await.map_err(|e| e.to_string())?;
+    let sock = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        .await
+        .map_err(|e| e.to_string())?;
     let msg = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
     // 官方 go-nat 发一次 M-SEARCH 后在超时窗内收；这里每 1/3 超时重发一次提高命中率。
     let deadline = tokio::time::Instant::now() + timeout;
@@ -298,11 +350,15 @@ async fn ssdp_locations(timeout: Duration) -> Result<Vec<String>, String> {
             break;
         }
         if now >= next_send {
-            sock.send_to(msg.as_bytes(), SocketAddr::V4(SSDP_ADDR)).await.map_err(|e| e.to_string())?;
+            sock.send_to(msg.as_bytes(), SocketAddr::V4(SSDP_ADDR))
+                .await
+                .map_err(|e| e.to_string())?;
             next_send = now + interval;
             interval = (interval * 2).min(Duration::from_secs(2));
         }
-        let wait = (next_send - now).max(Duration::from_millis(50)).min(deadline - now);
+        let wait = (next_send - now)
+            .max(Duration::from_millis(50))
+            .min(deadline - now);
         if let Ok(Ok((n, _))) = tokio::time::timeout(wait, sock.recv_from(&mut buf)).await {
             let text = String::from_utf8_lossy(&buf[..n]).to_string();
             for l in parse_ssdp_locations(&text) {
@@ -332,47 +388,61 @@ pub(crate) mod test_support {
 <service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service>
 </serviceList></device></deviceList></device></root>"#;
 
-/// mock IGD：GET 描述文档 + POST SOAP（按 SOAPAction 分别回空应答/外网地址）。
-pub(crate) async fn mock_igd() -> (String, tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    mock_igd_desc(DESC).await
-}
+    /// mock IGD：GET 描述文档 + POST SOAP（按 SOAPAction 分别回空应答/外网地址）。
+    pub(crate) async fn mock_igd() -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        mock_igd_desc(DESC).await
+    }
 
-/// 同上，但描述文档可换（用来构造「没有 IGD 服务的设备」等）。
-pub(crate) async fn mock_igd_desc(desc: &'static str) -> (String, tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let addr = l.local_addr().unwrap();
-    let base = format!("http://{addr}");
-    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let log2 = log.clone();
-    let h = tokio::spawn(async move {
-        loop {
-            let Ok((mut s, _)) = l.accept().await else { return };
-            let mut buf = vec![0u8; 4096];
-            let n = s.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            log2.lock().unwrap().push(req.clone());
-            let (path, action) = (req.split_whitespace().nth(1).unwrap_or("/").to_string(), req
-                .lines()
-                .find(|l| l.starts_with("SOAPAction:"))
-                .unwrap_or("")
-                .to_string());
-            let body = if path == "/desc.xml" {
-                desc.to_string()
-            } else if action.contains("GetExternalIPAddress") {
-                let inner = "<NewExternalIPAddress>203.0.113.9</NewExternalIPAddress>";
-                soap_envelope("WANIPConnection", "GetExternalIPAddressResponse", inner)
-            } else {
-                soap_envelope("WANIPConnection", "AddPortMappingResponse", "")
-            };
-            let resp = format!(
+    /// 同上，但描述文档可换（用来构造「没有 IGD 服务的设备」等）。
+    pub(crate) async fn mock_igd_desc(
+        desc: &'static str,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log2 = log.clone();
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                log2.lock().unwrap().push(req.clone());
+                let (path, action) = (
+                    req.split_whitespace().nth(1).unwrap_or("/").to_string(),
+                    req.lines()
+                        .find(|l| l.starts_with("SOAPAction:"))
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                let body = if path == "/desc.xml" {
+                    desc.to_string()
+                } else if action.contains("GetExternalIPAddress") {
+                    let inner = "<NewExternalIPAddress>203.0.113.9</NewExternalIPAddress>";
+                    soap_envelope("WANIPConnection", "GetExternalIPAddressResponse", inner)
+                } else {
+                    soap_envelope("WANIPConnection", "AddPortMappingResponse", "")
+                };
+                let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            let _ = s.write_all(resp.as_bytes()).await;
-        }
-    });
-    (base, h, log)
-}
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        (base, h, log)
+    }
 }
 
 #[cfg(test)]
@@ -383,7 +453,10 @@ mod tests {
     #[test]
     fn ssdp_location_and_control_url_are_parsed() {
         let resp = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nLOCATION: http://192.168.1.1:5000/rootDesc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
-        assert_eq!(parse_ssdp_locations(resp), vec!["http://192.168.1.1:5000/rootDesc.xml"]);
+        assert_eq!(
+            parse_ssdp_locations(resp),
+            vec!["http://192.168.1.1:5000/rootDesc.xml"]
+        );
         assert_eq!(
             parse_control_url(DESC, "http://192.168.1.1:5000/rootDesc.xml").unwrap(),
             UpnpService {
@@ -476,9 +549,15 @@ mod tests {
         assert_eq!(gw.gateway_type(), "UPnP");
         // 命中的是第二个设备（第一个被跳过）。
         assert!(gw.control_url.starts_with(&good), "{}", gw.control_url);
-        gw.add_mapping(4321, Duration::from_secs(60), Duration::from_secs(2)).await.unwrap();
+        gw.add_mapping(4321, Duration::from_secs(60), Duration::from_secs(2))
+            .await
+            .unwrap();
         let reqs = log.lock().unwrap().clone();
-        assert!(reqs.iter().any(|r| r.contains("WANIPConnection:1#AddPortMapping")), "{reqs:?}");
+        assert!(
+            reqs.iter()
+                .any(|r| r.contains("WANIPConnection:1#AddPortMapping")),
+            "{reqs:?}"
+        );
 
         let svc = parse_control_url(&desc, "http://192.168.1.1:5000/rootDesc.xml").unwrap();
         assert_eq!(svc.control_url, format!("{good}/ctl/IPConn"));
@@ -491,11 +570,19 @@ mod tests {
         let (base, h, log) = mock_igd().await;
         let gw = UpnpGateway::new(format!("{base}/ctl/IPConn"), "10.0.0.2".parse().unwrap());
         let t = Duration::from_secs(2);
-        gw.add_mapping(12345, Duration::from_secs(600), t).await.unwrap();
-        assert_eq!(gw.external_ip(t).await.unwrap(), "203.0.113.9".parse::<IpAddr>().unwrap());
+        gw.add_mapping(12345, Duration::from_secs(600), t)
+            .await
+            .unwrap();
+        assert_eq!(
+            gw.external_ip(t).await.unwrap(),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
         gw.delete_mapping(12345, t).await.unwrap();
         let reqs = log.lock().unwrap().clone();
-        let add = reqs.iter().find(|r| r.contains("AddPortMapping")).expect("no AddPortMapping");
+        let add = reqs
+            .iter()
+            .find(|r| r.contains("AddPortMapping"))
+            .expect("no AddPortMapping");
         for needle in [
             "<NewExternalPort>12345</NewExternalPort>",
             "<NewProtocol>UDP</NewProtocol>",

@@ -10,11 +10,11 @@
 //!
 //! `ech`（HPKE/ECH 配置）已实现；`ping`（uTLS 指纹拨号）尚未实现。
 
+use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
-use base64::Engine as _;
-use sha2::Digest as _;
 use sha1::Digest as _;
+use sha2::Digest as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------- DER 编码
@@ -86,7 +86,17 @@ fn dir_string(s: &str) -> Vec<u8> {
             b.is_ascii_alphanumeric()
                 || matches!(
                     b,
-                    b' ' | b'\'' | b'(' | b')' | b'+' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?'
+                    b' ' | b'\''
+                        | b'('
+                        | b')'
+                        | b'+'
+                        | b','
+                        | b'-'
+                        | b'.'
+                        | b'/'
+                        | b':'
+                        | b'='
+                        | b'?'
                 )
         });
     if printable {
@@ -125,7 +135,10 @@ fn utc_time(t: SystemTime) -> Vec<u8> {
 }
 
 fn utc_parts(t: SystemTime) -> (i64, u8, u8, u8, u8, u8) {
-    let secs = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let secs = t
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         #[cfg(unix)]
@@ -149,7 +162,9 @@ fn utc_parts(t: SystemTime) -> (i64, u8, u8, u8, u8, u8) {
 
 fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
     let mut out = vec![0u8; n];
-    SystemRandom::new().fill(&mut out).map_err(|_| "failed to read random bytes".to_string())?;
+    SystemRandom::new()
+        .fill(&mut out)
+        .map_err(|_| "failed to read random bytes".to_string())?;
     Ok(out)
 }
 
@@ -210,10 +225,7 @@ fn key_usage_bits(is_ca: bool) -> (Vec<u8>, u8) {
 }
 
 fn san_value(domains: &[String]) -> Vec<u8> {
-    let items: Vec<Vec<u8>> = domains
-        .iter()
-        .map(|d| tlv(0x82, d.as_bytes()))
-        .collect();
+    let items: Vec<Vec<u8>> = domains.iter().map(|d| tlv(0x82, d.as_bytes())).collect();
     seq(&items)
 }
 
@@ -297,7 +309,10 @@ fn generate_cert(opts: &CertOpts) -> Result<(String, String), String> {
     ]);
 
     // 官方 ToPEM 把私钥标签硬编码成 RSA PRIVATE KEY。
-    Ok((pem_wrap("CERTIFICATE", &der), pem_wrap("RSA PRIVATE KEY", pkcs8.as_ref())))
+    Ok((
+        pem_wrap("CERTIFICATE", &der),
+        pem_wrap("RSA PRIVATE KEY", pkcs8.as_ref()),
+    ))
 }
 
 fn go_json_array(lines: &[&str]) -> String {
@@ -483,12 +498,19 @@ fn parse_duration(text: &str) -> Result<u64, String> {
     Ok((total_ns / 1e9) as u64)
 }
 
-fn flag_value(argv: &[String], i: &mut usize, inline: Option<String>, flag: &str) -> Result<String, String> {
+fn flag_value(
+    argv: &[String],
+    i: &mut usize,
+    inline: Option<String>,
+    flag: &str,
+) -> Result<String, String> {
     if let Some(v) = inline {
         return Ok(v);
     }
     *i += 1;
-    argv.get(*i).cloned().ok_or_else(|| format!("flag needs an argument: {flag}"))
+    argv.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("flag needs an argument: {flag}"))
 }
 
 fn parse_bool(text: &str) -> Result<bool, String> {
@@ -502,7 +524,10 @@ fn parse_bool(text: &str) -> Result<bool, String> {
 /// 执行 `xray tls <subcommand>`。
 pub async fn run_cli(argv: &[String]) -> Result<(), String> {
     let Some(sub) = argv.first() else {
-        print!("{}", crate::cmdhelp::help_for(&["tls".to_string()]).unwrap_or_default());
+        print!(
+            "{}",
+            crate::cmdhelp::help_for(&["tls".to_string()]).unwrap_or_default()
+        );
         return Ok(());
     };
     match sub.as_str() {
@@ -595,7 +620,10 @@ pub async fn run_cli(argv: &[String]) -> Result<(), String> {
             cmd_tls_ech(&opts)
         }
         "ping" => {
-            let mut opts = PingOpts { target: String::new(), ip: String::new() };
+            let mut opts = PingOpts {
+                target: String::new(),
+                ip: String::new(),
+            };
             let mut i = 1usize;
             while i < argv.len() {
                 let a = argv[i].as_str();
@@ -620,7 +648,7 @@ pub async fn run_cli(argv: &[String]) -> Result<(), String> {
                 return Err("domain not specified".to_string());
             }
             cmd_tls_ping(&opts).await
-        },
+        }
         other => Err(format!(
             "unknown tls subcommand: {other}\n{}",
             crate::cmdhelp::help_for(&["tls".to_string()]).unwrap_or_default()
@@ -729,8 +757,14 @@ fn ech_output(config_buffer: &[u8], key_buffer: &[u8], pem: bool) {
         print!("{}", pem_wrap("ECH CONFIGS", config_buffer));
         print!("{}", pem_wrap("ECH KEYS", key_buffer));
     } else {
-        println!("ECH config list: \n{}", base64::engine::general_purpose::STANDARD.encode(config_buffer));
-        println!("ECH server keys: \n{}", base64::engine::general_purpose::STANDARD.encode(key_buffer));
+        println!(
+            "ECH config list: \n{}",
+            base64::engine::general_purpose::STANDARD.encode(config_buffer)
+        );
+        println!(
+            "ECH server keys: \n{}",
+            base64::engine::general_purpose::STANDARD.encode(key_buffer)
+        );
     }
 }
 
@@ -758,8 +792,8 @@ pub fn cmd_tls_ech(opts: &EchOpts) -> Result<(), String> {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(&opts.input)
             .map_err(|_| "Failed to decode ECHServerKeys: base64 decode error".to_string())?;
-        let sets = parse_ech_key_sets(&raw)
-            .map_err(|e| format!("Failed to decode ECHServerKeys: {e}"))?;
+        let sets =
+            parse_ech_key_sets(&raw).map_err(|e| format!("Failed to decode ECHServerKeys: {e}"))?;
         let mut cb = Vec::new();
         for (_, config) in &sets {
             cb.extend(be16(config.len() as u16));
@@ -861,7 +895,10 @@ fn tls_version_string(text: &str) -> Option<String> {
             return Some(name.replace("TLSv1.", "TLS 1."));
         }
     }
-    if let Some(line) = text.lines().find(|l| l.trim_start().starts_with("New, TLSv1.")) {
+    if let Some(line) = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("New, TLSv1."))
+    {
         if let Some(rest) = line.split("New, ").nth(1) {
             if let Some(v) = rest.split(',').next() {
                 return Some(v.trim().replace("TLSv1.", "TLS 1."));
@@ -887,7 +924,9 @@ fn dns_matches(pattern: &str, host: &str) -> bool {
                 return false;
             }
             let head = &host[..host.len() - rest.len() - 1];
-            host.as_bytes()[host.len() - rest.len() - 1] == b'.' && !head.is_empty() && !head.contains('.')
+            host.as_bytes()[host.len() - rest.len() - 1] == b'.'
+                && !head.is_empty()
+                && !head.contains('.')
         }
         None => false,
     }
@@ -1020,7 +1059,8 @@ fn chain_certs(text: &str) -> Vec<ChainCert> {
             })
             .unwrap_or_default();
         let sig_alg = signature_algorithm_name(&oid_string(&cert.signature_algorithm.algorithm));
-        let pub_alg = public_key_algorithm_name(&oid_string(&cert.public_key().algorithm.algorithm));
+        let pub_alg =
+            public_key_algorithm_name(&oid_string(&cert.public_key().algorithm.algorithm));
         let ip_addresses: Vec<std::net::IpAddr> = cert
             .subject_alternative_name()
             .ok()
@@ -1089,7 +1129,10 @@ pub async fn cmd_tls_ping(opts: &PingOpts) -> Result<(), String> {
     };
     println!("Using IP:  {ip_text}:{port}");
 
-    for (label, sni) in [("Pinging without SNI", None), ("Pinging with SNI", Some(domain.clone()))] {
+    for (label, sni) in [
+        ("Pinging without SNI", None),
+        ("Pinging with SNI", Some(domain.clone())),
+    ] {
         println!("-------------------");
         println!("{label}");
         let text = match openssl_handshake(&ip_text, port, sni.as_deref()).await {
@@ -1124,7 +1167,14 @@ pub async fn cmd_tls_ping(opts: &PingOpts) -> Result<(), String> {
         let pq = curve_name.contains("MLKEM") || curve_name.contains("Kyber");
         rows.push((
             "TLS Post-Quantum key exchange:".to_string(),
-            format!("{pq} ({})", if curve_name.is_empty() { "RSA Exchange".to_string() } else { curve_name }),
+            format!(
+                "{pq} ({})",
+                if curve_name.is_empty() {
+                    "RSA Exchange".to_string()
+                } else {
+                    curve_name
+                }
+            ),
         ));
         let total: usize = certs.iter().map(|c| c.der.len()).sum();
         rows.push((
@@ -1132,8 +1182,14 @@ pub async fn cmd_tls_ping(opts: &PingOpts) -> Result<(), String> {
             format!("{total} (certs count: {})", certs.len()),
         ));
         if let Some(leaf) = certs.iter().find(|c| !c.dns_names.is_empty()) {
-            rows.push(("Cert's signature algorithm:".to_string(), leaf.sig_alg.clone()));
-            rows.push(("Cert's publicKey algorithm:".to_string(), leaf.pub_alg.clone()));
+            rows.push((
+                "Cert's signature algorithm:".to_string(),
+                leaf.sig_alg.clone(),
+            ));
+            rows.push((
+                "Cert's publicKey algorithm:".to_string(),
+                leaf.pub_alg.clone(),
+            ));
             rows.push((
                 "Cert's leaf SHA256:".to_string(),
                 hex::encode(sha2::Sha256::digest(&leaf.der)),
@@ -1241,11 +1297,20 @@ mod tests {
             + "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
             + "    Protocol  : TLSv1.3\n    Server Temp Key: X25519, 253 bits\nVerify return code: 0 (ok)\n";
         assert_eq!(tls_version_string(&sample).as_deref(), Some("TLS 1.3"));
-        assert_eq!(openssl_field(&sample, "Server Temp Key:"), Some("X25519, 253 bits"));
+        assert_eq!(
+            openssl_field(&sample, "Server Temp Key:"),
+            Some("X25519, 253 bits")
+        );
         assert_eq!(verify_code(&sample), Some(0));
         assert_eq!(pem_blocks(&sample).len(), 1);
-        assert_eq!(split_host_port("example.com:443"), ("example.com".to_string(), 443));
-        assert_eq!(split_host_port("example.com"), ("example.com".to_string(), 443));
+        assert_eq!(
+            split_host_port("example.com:443"),
+            ("example.com".to_string(), 443)
+        );
+        assert_eq!(
+            split_host_port("example.com"),
+            ("example.com".to_string(), 443)
+        );
         assert_eq!(split_host_port("[::1]:8443"), ("[::1]".to_string(), 8443));
     }
 
@@ -1280,7 +1345,9 @@ mod tests {
     fn ech_matches_official_keyset_roundtrip() {
         // 官方 `xray tls ech` 生成的一组 ECHServerKeys（base64 为官方 26.11.9 实际输出）。
         let keys = "ACCzu5c49TnYtPeZGNdHImvzA2FPhlZpkiIw1n3gEaeJmwBl/g0AYQAAIAAg1K0Kr9Thzk9vYY6Wz+A+jm0fxRaE46IYiqQGwiDBjzoAJAABAAEAAQACAAEAAwACAAEAAgACAAIAAwADAAEAAwACAAMAAwASY2xvdWRmbGFyZS1lY2guY29tAAA=";
-        let raw = base64::engine::general_purpose::STANDARD.decode(keys).unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(keys)
+            .unwrap();
         let sets = parse_ech_key_sets(&raw).unwrap();
         assert_eq!(sets.len(), 1);
         let (priv_key, config) = &sets[0];
@@ -1291,7 +1358,10 @@ mod tests {
         let public = x25519_public_key(&arr);
         assert_eq!(&config[9..9 + 32], &public[..]);
         // 用官方 serverName 重建 config，应与官方字节完全相同。
-        assert_eq!(&ech_config_bytes(&public, "cloudflare-ech.com")[..], &config[..]);
+        assert_eq!(
+            &ech_config_bytes(&public, "cloudflare-ech.com")[..],
+            &config[..]
+        );
     }
 
     #[test]

@@ -115,7 +115,10 @@ async fn reader_loop(inner: Arc<dyn AsyncUdpSocket>, ctrl: Arc<Ctrl>) {
 }
 
 /// 用 `poll_fn` 从底层 socket 收一个包（reader task 是唯一读方）。
-async fn poll_once(inner: &Arc<dyn AsyncUdpSocket>, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+async fn poll_once(
+    inner: &Arc<dyn AsyncUdpSocket>,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr)> {
     std::future::poll_fn(|cx| {
         let mut io_bufs = [std::io::IoSliceMut::new(&mut buf[..])];
         let mut metas = [RecvMeta::default()];
@@ -155,7 +158,8 @@ async fn send_to(inner: &Arc<dyn AsyncUdpSocket>, addr: SocketAddr, data: &[u8])
 
 /// 服务端共享的 STUN 应答通道：heartbeat 与 events 两侧都可能触发重新 discover，
 /// 官方两边各自 `getlocals`，这里用同一把锁串行化（见 KNOWN-DIFF #41）。
-type StunRx = Arc<tokio::sync::Mutex<mpsc::Receiver<([u8; stun::TRANSACTION_ID_SIZE], SocketAddr)>>>;
+type StunRx =
+    Arc<tokio::sync::Mutex<mpsc::Receiver<([u8; stun::TRANSACTION_ID_SIZE], SocketAddr)>>>;
 
 /// 官方 `discover`：向所有 STUN 服务器发 Binding Request，按 txid 收集映射地址。
 async fn discover(
@@ -175,7 +179,10 @@ async fn discover(
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut txid);
         pending.push(txid);
     }
-    ctrl.stun_pending.lock().await.extend(pending.iter().copied());
+    ctrl.stun_pending
+        .lock()
+        .await
+        .extend(pending.iter().copied());
     for (i, server) in resolved.iter().enumerate() {
         // 发送失败等价于该 server 无应答，交由超时统一收敛（官方同样不单独报错）。
         let req = stun::binding_request(&pending[i]);
@@ -217,7 +224,10 @@ async fn punch(
     loop {
         let now = Instant::now();
         if now >= deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "realm punch timeout"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "realm punch timeout",
+            ));
         }
         if now >= next_send {
             if let Ok(hello) = super::punch::encode_packet(PunchPacketType::Hello, meta) {
@@ -277,7 +287,12 @@ impl RealmSocket {
         rx: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
         local: SocketAddr,
     ) -> Arc<Self> {
-        Arc::new(Self { inner, peer, rx: Mutex::new(rx), local })
+        Arc::new(Self {
+            inner,
+            peer,
+            rx: Mutex::new(rx),
+            local,
+        })
     }
 }
 
@@ -344,7 +359,11 @@ fn io_err(msg: impl Into<String>) -> io::Error {
 fn json_addresses(v: &serde_json::Value) -> Vec<String> {
     v.get("addresses")
         .and_then(|a| a.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -358,36 +377,44 @@ fn check_scheme(cfg: &RealmCfg) -> io::Result<()> {
     }
 }
 
-
 /// 官方 `NewPortMapper` + `portMapLoop`：`portMapping.enabled` 时建映射、把外网地址
 /// 插进 locals，并按 `Lifetime/2` 续期；任何一步失败都只记日志、不阻断 realm 建连。
-async fn start_port_mapping(
-    cfg: &RealmCfg,
-    local: SocketAddr,
-) -> Option<Arc<Mutex<PortMapper>>> {
+async fn start_port_mapping(cfg: &RealmCfg, local: SocketAddr) -> Option<Arc<Mutex<PortMapper>>> {
     let pm = cfg.port_mapping.as_ref().filter(|p| p.enabled)?;
     let port = local.port();
     let start = Instant::now();
     let pm_cfg = match PortMapCfg::from_secs(pm.timeout, pm.lifetime) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("rxray: [realm] [port mapping] [{port}] init failed after {:?}: {e}", start.elapsed());
+            eprintln!(
+                "rxray: [realm] [port mapping] [{port}] init failed after {:?}: {e}",
+                start.elapsed()
+            );
             return None;
         }
     };
     let mapper = match PortMapper::new(pm_cfg, port, local.ip()).await {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("rxray: [realm] [port mapping] [{port}] init failed after {:?}: {e}", start.elapsed());
+            eprintln!(
+                "rxray: [realm] [port mapping] [{port}] init failed after {:?}: {e}",
+                start.elapsed()
+            );
             return None;
         }
     };
     eprintln!(
         "rxray: [realm] [port mapping] [{port}] gateway {}, external {}",
         mapper.gateway_type(),
-        mapper.external_addr().map(|a| a.to_string()).unwrap_or_default()
+        mapper
+            .external_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default()
     );
-    eprintln!("rxray: [realm] [port mapping] [{port}] init success with {:?}", start.elapsed());
+    eprintln!(
+        "rxray: [realm] [port mapping] [{port}] init success with {:?}",
+        start.elapsed()
+    );
     let mapper = Arc::new(Mutex::new(mapper));
     let renew = mapper.clone();
     tokio::spawn(async move {
@@ -399,7 +426,10 @@ async fn start_port_mapping(
             match m.renew().await {
                 Ok((changed, addr)) => {
                     if failing {
-                        eprintln!("rxray: [realm] [port mapping] [{}] recovered", m.internal_port());
+                        eprintln!(
+                            "rxray: [realm] [port mapping] [{}] recovered",
+                            m.internal_port()
+                        );
                         failing = false;
                     }
                     eprintln!(
@@ -411,7 +441,10 @@ async fn start_port_mapping(
                 }
                 Err(e) => {
                     // 官方 `renewal failed` 只记错误链，下一轮继续尝试。
-                    eprintln!("rxray: [realm] [port mapping] [{}] renewal failed: {e}", m.internal_port());
+                    eprintln!(
+                        "rxray: [realm] [port mapping] [{}] renewal failed: {e}",
+                        m.internal_port()
+                    );
                     failing = true;
                 }
             }
@@ -429,7 +462,10 @@ async fn insert_mapped_addr(locals: &mut Vec<SocketAddr>, mapper: Option<&Arc<Mu
 }
 
 /// 官方 `NewConnClient`：STUN 发现 → 信令 `connect` → 打洞。
-pub async fn new_client(cfg: &RealmCfg, inner: Arc<dyn AsyncUdpSocket>) -> io::Result<Arc<RealmSocket>> {
+pub async fn new_client(
+    cfg: &RealmCfg,
+    inner: Arc<dyn AsyncUdpSocket>,
+) -> io::Result<Arc<RealmSocket>> {
     check_scheme(cfg)?;
     let local = inner.local_addr()?;
     let family = Family::from_ip_mode(&cfg.ip_mode);
@@ -439,7 +475,15 @@ pub async fn new_client(cfg: &RealmCfg, inner: Arc<dyn AsyncUdpSocket>) -> io::R
     tokio::spawn(async move { reader_loop(reader, ctrl_reader).await });
 
     let mapper = start_port_mapping(cfg, local).await;
-    let mut locals = discover(&inner, &ctrl, &mut stun_rx, local.ip(), &cfg.stun_servers, family).await;
+    let mut locals = discover(
+        &inner,
+        &ctrl,
+        &mut stun_rx,
+        local.ip(),
+        &cfg.stun_servers,
+        family,
+    )
+    .await;
     insert_mapped_addr(&mut locals, mapper.as_ref()).await;
     if locals.is_empty() {
         return Err(io_err("empty locals"));
@@ -469,7 +513,10 @@ pub async fn new_client(cfg: &RealmCfg, inner: Arc<dyn AsyncUdpSocket>) -> io::R
 
 /// 官方 `NewConnServer`：后台 `run()` 负责 register / heartbeat / SSE 事件 / 事件触发的打洞，
 /// 打洞成功后所有非控制包原样交给上层。
-pub async fn new_server(cfg: &RealmCfg, inner: Arc<dyn AsyncUdpSocket>) -> io::Result<Arc<RealmSocket>> {
+pub async fn new_server(
+    cfg: &RealmCfg,
+    inner: Arc<dyn AsyncUdpSocket>,
+) -> io::Result<Arc<RealmSocket>> {
     check_scheme(cfg)?;
     let local = inner.local_addr()?;
     let (ctrl, stun_rx, data_rx) = Ctrl::new();
@@ -525,7 +572,10 @@ async fn server_run(
 ) -> io::Result<()> {
     let stun_rx: StunRx = Arc::new(tokio::sync::Mutex::new(stun_rx));
     let sig = SignalClient::new(cfg);
-    let cache = Mutex::new(LocalsCache { value: Vec::new(), last: None });
+    let cache = Mutex::new(LocalsCache {
+        value: Vec::new(),
+        last: None,
+    });
     let mapper = start_port_mapping(cfg, local).await;
     let family = Family::from_ip_mode(&cfg.ip_mode);
     let mut backoff = Duration::from_secs(1);
@@ -533,12 +583,17 @@ async fn server_run(
     loop {
         let mut locals = get_locals(inner, ctrl, &stun_rx, &cache, cfg, local.ip(), false).await;
         insert_mapped_addr(&mut locals, mapper.as_ref()).await;
-        let reg = sig.register(&cfg.id, &stun::addr_port_strings(&locals)).await;
+        let reg = sig
+            .register(&cfg.id, &stun::addr_port_strings(&locals))
+            .await;
         let (sid, ttl) = match reg {
             Ok(v) => {
                 backoff = Duration::from_secs(1);
                 (
-                    v.get("session_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    v.get("session_id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                     v.get("ttl").and_then(|x| x.as_i64()).unwrap_or(0),
                 )
             }
@@ -594,7 +649,10 @@ async fn heartbeat_loop(
     local: SocketAddr,
 ) -> &'static str {
     let sig = SignalClient::new(&cfg);
-    let cache = Mutex::new(LocalsCache { value: Vec::new(), last: None });
+    let cache = Mutex::new(LocalsCache {
+        value: Vec::new(),
+        last: None,
+    });
     let mut interval = if ttl > 0 {
         Duration::from_secs((ttl / 2).max(1) as u64)
     } else {
@@ -691,7 +749,9 @@ async fn handle_punch_event(
 ) {
     let nonce = ev.get("nonce").and_then(|x| x.as_str()).unwrap_or("");
     let obfs = ev.get("obfs").and_then(|x| x.as_str()).unwrap_or("");
-    let Ok(meta) = PunchMetadata::from_hex(nonce, obfs) else { return };
+    let Ok(meta) = PunchMetadata::from_hex(nonce, obfs) else {
+        return;
+    };
 
     let peers = stun::parse_addr_ports(&json_addresses(ev)).unwrap_or_default();
     let (filtered, seen) = stun::candidate_punch_addrs(locals, &peers, family);
@@ -722,7 +782,10 @@ mod tests {
     #[test]
     fn ctrl_meta_registry() {
         let (ctrl, _stun_rx, _data_rx) = Ctrl::new();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let meta = PunchMetadata::new_random();
             let _rx = ctrl.add_meta(meta.clone()).await;
@@ -802,7 +865,10 @@ mod tests {
     #[test]
     fn get_locals_reuses_cache_within_ttl() {
         use crate::finalmask_udp::PlainUdpSocket;
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let (stun_addr, count) = spawn_stun_mock().await;
             let inner: Arc<dyn AsyncUdpSocket> =
@@ -814,26 +880,42 @@ mod tests {
                 "url": "realm://tok@127.0.0.1:9000/myid",
                 "stunServers": [format!("127.0.0.1:{}", stun_addr.port())]
             }));
-            let cache = Mutex::new(LocalsCache { value: Vec::new(), last: None });
+            let cache = Mutex::new(LocalsCache {
+                value: Vec::new(),
+                last: None,
+            });
             let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
             let locals = get_locals(&inner, &ctrl, &rx, &cache, &cfg, local.ip(), false).await;
-            assert_eq!(locals, vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]);
+            assert_eq!(
+                locals,
+                vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]
+            );
             assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
             // TTL 内直接复用缓存，不再发 STUN。
             let locals = get_locals(&inner, &ctrl, &rx, &cache, &cfg, local.ip(), false).await;
-            assert_eq!(locals, vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]);
+            assert_eq!(
+                locals,
+                vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]
+            );
             assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
             // 把 last 拨到 TTL 之外，触发重新 discover（官方 getlocals 同样逻辑）。
-            cache.lock().await.last = Some(Instant::now() - STUN_CACHE_TTL - Duration::from_secs(1));
+            cache.lock().await.last =
+                Some(Instant::now() - STUN_CACHE_TTL - Duration::from_secs(1));
             let locals = get_locals(&inner, &ctrl, &rx, &cache, &cfg, local.ip(), false).await;
-            assert_eq!(locals, vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]);
+            assert_eq!(
+                locals,
+                vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]
+            );
             assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
 
             // force=true 无视 TTL。
             let locals = get_locals(&inner, &ctrl, &rx, &cache, &cfg, local.ip(), true).await;
-            assert_eq!(locals, vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]);
+            assert_eq!(
+                locals,
+                vec!["127.0.0.1:45678".parse::<SocketAddr>().unwrap()]
+            );
             assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
         });
     }
@@ -851,7 +933,10 @@ mod tests {
         assert_eq!(cur, vec![a]);
         // 变化后上报新集合，并更新基线。
         let changed = heartbeat_addresses(&[a, b], &mut cur).unwrap();
-        assert_eq!(changed, vec!["127.0.0.1:5000".to_string(), "127.0.0.1:5001".to_string()]);
+        assert_eq!(
+            changed,
+            vec!["127.0.0.1:5000".to_string(), "127.0.0.1:5001".to_string()]
+        );
         assert_eq!(cur, vec![a, b]);
         // 回落为空集合也算变化（官方 slices.Equal 语义）。
         assert_eq!(heartbeat_addresses(&[], &mut cur), Some(Vec::new()));

@@ -42,7 +42,11 @@ fn retain_allowed(
         }
         if kept != i {
             let len = meta[i].len;
-            if kept < bufs.len() && i < bufs.len() && len <= bufs[kept].len() && len <= bufs[i].len() {
+            if kept < bufs.len()
+                && i < bufs.len()
+                && len <= bufs[kept].len()
+                && len <= bufs[i].len()
+            {
                 // 先拷到临时缓冲，避免同时可变/不可变借用两个 IoSliceMut。
                 let tmp: Vec<u8> = bufs[i][..len].to_vec();
                 bufs[kept][..len].copy_from_slice(&tmp);

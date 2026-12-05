@@ -139,5 +139,3 @@ impl VirtualAddressSpace {
         self.inserted
     }
 }
-
-

@@ -60,12 +60,21 @@ impl Device for Dev {
     fn receive(&mut self, _t: Instant) -> Option<(RxTok, TxTok<'_>)> {
         let pkt = self.rx.pop_front()?;
         let mtu = self.mtu;
-        Some((RxTok(pkt), TxTok { queue: &mut self.tx, mtu }))
+        Some((
+            RxTok(pkt),
+            TxTok {
+                queue: &mut self.tx,
+                mtu,
+            },
+        ))
     }
 
     fn transmit(&mut self, _t: Instant) -> Option<TxTok<'_>> {
         let mtu = self.mtu;
-        Some(TxTok { queue: &mut self.tx, mtu })
+        Some(TxTok {
+            queue: &mut self.tx,
+            mtu,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -203,7 +212,11 @@ impl Core {
     ) -> Self {
         let mut cfg = Config::new(HardwareAddress::Ip);
         cfg.random_seed = 0x5eed_1234;
-        let mut dev = Dev { rx: VecDeque::new(), tx: VecDeque::new(), mtu: MTU };
+        let mut dev = Dev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+            mtu: MTU,
+        };
         let mut iface = Interface::new(cfg, &mut dev, Instant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
             if let Some(v4) = local_ip {
@@ -242,7 +255,9 @@ impl Core {
     }
 
     fn poll(&mut self) {
-        let _ = self.iface.poll(Instant::now(), &mut self.dev, &mut self.sockets);
+        let _ = self
+            .iface
+            .poll(Instant::now(), &mut self.dev, &mut self.sockets);
     }
 
     /// 回收状态到 Closed 的连接 socket 及其 NAT 映射。
@@ -277,7 +292,10 @@ impl Core {
     /// 每条客户端 TCP 连接映射到一个合成端口，并确保该端口上有 listen socket。
     /// 返回 false 表示这包不归我们处理（非 IPv4/TCP、或没有对应映射）。
     fn prepare(&mut self, pkt: &mut [u8]) -> bool {
-        let Some((sport, dport, is_syn, dst)) = tcp_parts(pkt).map(|(s, d, y, a, _)| (s, d, y, a)) else { return true };
+        let Some((sport, dport, is_syn, dst)) = tcp_parts(pkt).map(|(s, d, y, a, _)| (s, d, y, a))
+        else {
+            return true;
+        };
         let key = (sport, dport, dst.ip());
         let synth = {
             let mut n = self.nat.lock().unwrap();
@@ -456,7 +474,9 @@ async fn splice_flow(
             sent_fin = true;
         }
         // 真实目标 → 客户端
-        match tokio::time::timeout(std::time::Duration::from_millis(20), r.read(&mut back_buf)).await {
+        match tokio::time::timeout(std::time::Duration::from_millis(20), r.read(&mut back_buf))
+            .await
+        {
             Ok(Ok(0)) => {
                 // 真实目标关了：把 FIN 传给隧道侧（先送达前面已经写进栈的数据，FIN 排在后面），
                 // 客户端靠这个 EOF 判断响应结束。之前的做法是保留 socket 等「下一个请求」，
@@ -567,13 +587,21 @@ fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, std::net::SocketAddr, usize)
     let dport = u16::from_be_bytes([pkt[l4 + 2], pkt[l4 + 3]]);
     let flags = pkt[l4 + 13];
     let syn = flags & 0x02 != 0 && flags & 0x10 == 0;
-    Some((sport, dport, syn, std::net::SocketAddr::new(dst_ip, dport), l4))
+    Some((
+        sport,
+        dport,
+        syn,
+        std::net::SocketAddr::new(dst_ip, dport),
+        l4,
+    ))
 }
 
 /// 重算 IP(v4 头) 与 TCP 校验和。客户端送来的校验和可能是坏的（官方 gVisor 开 TX 卸载），
 /// 我们改成「只算不收」，所以改过端口/地址之后必须自己算对。
 fn fix_tcp_checksum(pkt: &mut [u8]) {
-    let Some((_, _, _, _, l4)) = tcp_parts(pkt) else { return };
+    let Some((_, _, _, _, l4)) = tcp_parts(pkt) else {
+        return;
+    };
     match pkt[0] >> 4 {
         4 => {
             pkt[10] = 0;
@@ -610,17 +638,23 @@ fn fix_tcp_checksum(pkt: &mut [u8]) {
 
 /// 客户端包进栈前把目的端口改写成该连接的合成端口。
 fn rewrite_dport(pkt: &mut [u8], synth: u16) {
-    let Some((_, _, _, _, l4)) = tcp_parts(pkt) else { return };
+    let Some((_, _, _, _, l4)) = tcp_parts(pkt) else {
+        return;
+    };
     pkt[l4 + 2..l4 + 4].copy_from_slice(&synth.to_be_bytes());
     fix_tcp_checksum(pkt);
 }
 
 /// 见 `NetStack::rewrite_source`。
 fn rewrite_source(pkt: &mut [u8], nat: &Arc<Mutex<NatTable>>) {
-    let Some((sport, _, _, _, l4)) = tcp_parts(pkt) else { return };
+    let Some((sport, _, _, _, l4)) = tcp_parts(pkt) else {
+        return;
+    };
     let (client_dport, dst) = {
         let n = nat.lock().unwrap();
-        let Some((_, cd, _)) = n.origin.get(&sport).copied() else { return };
+        let Some((_, cd, _)) = n.origin.get(&sport).copied() else {
+            return;
+        };
         (cd, n.dst.get(&sport).copied())
     };
     let Some(dst) = dst else { return };
@@ -706,7 +740,11 @@ mod tests {
         assert!(!out.is_empty(), "SYN 之后应当有 SYN-ACK，实际没有回包");
         let st = &mut out[0];
         rewrite_source(st, &nat);
-        assert_eq!(&st[12..16], &[127, 0, 0, 1], "回包源地址应改写成客户端想连的目标");
+        assert_eq!(
+            &st[12..16],
+            &[127, 0, 0, 1],
+            "回包源地址应改写成客户端想连的目标"
+        );
         assert_eq!(st[9], 6);
         assert_eq!(u16::from_be_bytes([st[20], st[21]]), 39687);
         // IPv4 头校验和、TCP 校验和都必须有效
@@ -734,7 +772,11 @@ mod tests {
         let target: [u8; 16] = [0x26, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
         let mut syn = v6_syn_to(target);
         assert!(c.prepare(&mut syn), "v6 SYN 应被接受");
-        assert_eq!(&syn[24..40], &local6.0, "进栈前目的地址应改写成接口 v6 地址");
+        assert_eq!(
+            &syn[24..40],
+            &local6.0,
+            "进栈前目的地址应改写成接口 v6 地址"
+        );
         c.dev.rx.push_back(syn);
         c.poll();
         let mut out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
@@ -766,9 +808,16 @@ mod tests {
         assert_eq!(st[0] >> 4, 6);
         assert_eq!(st[6], 6, "Next Header 应为 TCP");
         rewrite_source(st, &nat);
-        assert_eq!(&st[8..24], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-                   "回包源地址应改写成客户端想连的 ::1");
-        assert_eq!(u16::from_be_bytes([st[40], st[41]]), 39752, "源端口应改回目标端口");
+        assert_eq!(
+            &st[8..24],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            "回包源地址应改写成客户端想连的 ::1"
+        );
+        assert_eq!(
+            u16::from_be_bytes([st[40], st[41]]),
+            39752,
+            "源端口应改回目标端口"
+        );
         let payload = u16::from_be_bytes([st[4], st[5]]) as usize;
         assert_eq!(payload + 40, st.len());
         let mut buf = Vec::new();
@@ -793,11 +842,20 @@ mod tests {
         let mut b = official_syn();
         b[16..20].copy_from_slice(&[127, 0, 0, 2]);
         assert!(c.prepare(&mut a), "第一条 SYN 应被接受");
-        assert!(c.prepare(&mut b), "第二条 SYN（同源端口、不同目标 IP）应被接受");
+        assert!(
+            c.prepare(&mut b),
+            "第二条 SYN（同源端口、不同目标 IP）应被接受"
+        );
         let ip1 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
         let ip2 = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
-        let s1 = { let n = nat.lock().unwrap(); n.forward[&(48138, 39687, ip1)] };
-        let s2 = { let n = nat.lock().unwrap(); n.forward[&(48138, 39687, ip2)] };
+        let s1 = {
+            let n = nat.lock().unwrap();
+            n.forward[&(48138, 39687, ip1)]
+        };
+        let s2 = {
+            let n = nat.lock().unwrap();
+            n.forward[&(48138, 39687, ip2)]
+        };
         assert_ne!(s1, s2, "不同目标 IP 必须分到不同合成端口");
 
         // 两条都进栈，各自回 SYN-ACK，出栈后源地址分别是各自的目标。
@@ -812,7 +870,11 @@ mod tests {
             srcs.push([st[12], st[13], st[14], st[15]]);
         }
         srcs.sort();
-        assert_eq!(srcs, vec![[127, 0, 0, 1], [127, 0, 0, 2]], "回包源地址必须各自对应自己的目标");
+        assert_eq!(
+            srcs,
+            vec![[127, 0, 0, 1], [127, 0, 0, 2]],
+            "回包源地址必须各自对应自己的目标"
+        );
     }
 
     /// 同一个目标端口上的两条连接（客户端源端口不同）必须分到两个合成端口，
@@ -850,7 +912,6 @@ mod tests {
         }
     }
 
-
     /// 客户端把「数据 + FIN」几乎同时发完：握手完成后状态已经是 `CloseWait`，
     /// `take_ready_flows` 必须把它当成待搬运连接（否则这条连接被永久跳过，见 KNOWN-DIFF #56）。
     #[test]
@@ -867,8 +928,10 @@ mod tests {
         c.poll();
         let synack: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
         assert_eq!(synack.len(), 1, "应有 SYN-ACK");
-        let srv_seq = u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
-        let cli_seq = u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
+        let srv_seq =
+            u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
+        let cli_seq =
+            u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
         let synth = u16::from_be_bytes([synack[0][20], synack[0][21]]);
 
         // ACK + PSH + FIN，带 2 字节负载。
@@ -881,18 +944,27 @@ mod tests {
             let h = *c.ports.get(&synth).expect("合成端口应已建 socket");
             c.sockets.get::<tcp::Socket>(h).state()
         };
-        assert_eq!(st, tcp::State::CloseWait, "数据+FIN 之后应处于 CloseWait，实际 {st:?}");
+        assert_eq!(
+            st,
+            tcp::State::CloseWait,
+            "数据+FIN 之后应处于 CloseWait，实际 {st:?}"
+        );
         let flows = c.take_ready_flows();
-        assert!(flows.iter().any(|(port, _, dst)| *port == synth && dst.port() == 39687),
-                "CloseWait 连接应进搬运队列，实际 flows={flows:?}");
+        assert!(
+            flows
+                .iter()
+                .any(|(port, _, dst)| *port == synth && dst.port() == 39687),
+            "CloseWait 连接应进搬运队列，实际 flows={flows:?}"
+        );
         // 半关判定：栈里数据已经搬空之后才算「可以给目标发 FIN」。
         let h = *c.ports.get(&synth).unwrap();
         assert!(c.peer_half_closed(h));
         let _ = c.recv_from_client(h, 16);
-        assert!(c.peer_half_closed_and_drained(h), "数据搬空后应允许向目标 shutdown");
+        assert!(
+            c.peer_half_closed_and_drained(h),
+            "数据搬空后应允许向目标 shutdown"
+        );
     }
-
-
 
     /// TimeWait 也要被 `gc_closed` 回收：目标先关、我们发完 FIN，客户端 ACK+FIN 之后
     /// 连接进 TimeWait，合成端口不能继续被占着（否则高并发短连接会耗尽 20000 个端口）。
@@ -909,8 +981,10 @@ mod tests {
         c.dev.rx.push_back(syn);
         c.poll();
         let synack: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
-        let srv_seq = u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
-        let cli_seq = u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
+        let srv_seq =
+            u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
+        let cli_seq =
+            u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
         let synth = u16::from_be_bytes([synack[0][20], synack[0][21]]);
 
         // 握手完成（客户端只发数据、不发 FIN）。
@@ -930,21 +1004,33 @@ mod tests {
             .map(|p| u32::from_be_bytes([p[24], p[25], p[26], p[27]]))
             .next()
             .expect("close 之后应发出 FIN");
-        assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::FinWait1);
+        assert_eq!(
+            c.sockets.get::<tcp::Socket>(h).state(),
+            tcp::State::FinWait1
+        );
 
         // 客户端 ACK 我们的 FIN 并自己 FIN → TimeWait。
-        let mut fin = official_tcp(cli_seq.wrapping_add(2), fin_seq.wrapping_add(1), 0x11, 39687, b"");
+        let mut fin = official_tcp(
+            cli_seq.wrapping_add(2),
+            fin_seq.wrapping_add(1),
+            0x11,
+            39687,
+            b"",
+        );
         assert!(c.prepare(&mut fin));
         c.dev.rx.push_back(fin);
         c.poll();
         let h = *c.ports.get(&synth).unwrap();
-        assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::TimeWait, "应为 TimeWait");
+        assert_eq!(
+            c.sockets.get::<tcp::Socket>(h).state(),
+            tcp::State::TimeWait,
+            "应为 TimeWait"
+        );
         c.gc_closed();
         assert!(!c.ports.contains_key(&synth), "TimeWait 的合成端口应被回收");
         let n = nat.lock().unwrap();
         assert!(!n.dst.contains_key(&synth));
     }
-
 
     /// 并发连接上限：到顶之后不再从栈里取新连接，socket 留在栈里等空位（不拨目标、不占 fd）。
     #[test]
@@ -954,7 +1040,8 @@ mod tests {
             origin: HashMap::new(),
             forward: HashMap::new(),
         }));
-        let mut c = Core::new(Some(Ipv4Address::new(10, 0, 0, 1)), None, nat.clone()).with_max_flows(1);
+        let mut c =
+            Core::new(Some(Ipv4Address::new(10, 0, 0, 1)), None, nat.clone()).with_max_flows(1);
         let mut synths = Vec::new();
         for sport in [40010u16, 40011] {
             let mut syn = official_syn();
@@ -964,8 +1051,10 @@ mod tests {
             c.poll();
             let synack: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
             assert_eq!(synack.len(), 1, "应有 SYN-ACK");
-            let srv_seq = u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
-            let cli_seq = u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
+            let srv_seq =
+                u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
+            let cli_seq =
+                u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
             let synth = u16::from_be_bytes([synack[0][20], synack[0][21]]);
             let mut ack = official_tcp(cli_seq, srv_seq.wrapping_add(1), 0x18, 39687, b"x");
             ack[20..22].copy_from_slice(&sport.to_be_bytes());
@@ -982,13 +1071,19 @@ mod tests {
         // `ports` 是 HashMap，`take_ready_flows` 取到哪一条不确定（早先这里写死了
         // `synths[1]`，于是 1/5 的概率翻车）。按「实际取走哪条」推剩下的那条。
         let taken = first[0].0;
-        let left = if taken == synths[0] { synths[1] } else { synths[0] };
+        let left = if taken == synths[0] {
+            synths[1]
+        } else {
+            synths[0]
+        };
         // 剩下的那条 socket 仍在栈里（Established），只是没被取走。
         let h = *c.ports.get(&left).expect("未取走的 socket 应保留");
-        assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::Established);
+        assert_eq!(
+            c.sockets.get::<tcp::Socket>(h).state(),
+            tcp::State::Established
+        );
         assert!(!c.flowing.contains_key(&left));
     }
-
 
     /// 同一个四元组在旧连接刚关（Closed / TimeWait）时重开：端口表里还留着旧 socket，
     /// `ensure_port` 认为「端口已存在」不再建 listen，新 SYN 就被丢掉了。
@@ -1005,25 +1100,46 @@ mod tests {
         c.dev.rx.push_back(syn);
         c.poll();
         let synack: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
-        let srv_seq = u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
-        let cli_seq = u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
+        let srv_seq =
+            u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
+        let cli_seq =
+            u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
         let synth = u16::from_be_bytes([synack[0][20], synack[0][21]]);
         let mut ack = official_tcp(cli_seq, srv_seq.wrapping_add(1), 0x10, 39687, b"");
-        assert!(c.prepare(&mut ack)); c.dev.rx.push_back(ack); c.poll();
+        assert!(c.prepare(&mut ack));
+        c.dev.rx.push_back(ack);
+        c.poll();
         // 客户端半关：FIN，之后我们这边关掉 → LastAck，客户端再 ACK → Closed。
         let mut fin = official_tcp(cli_seq, srv_seq.wrapping_add(1), 0x11, 39687, b"");
-        assert!(c.prepare(&mut fin)); c.dev.rx.push_back(fin); c.poll();
+        assert!(c.prepare(&mut fin));
+        c.dev.rx.push_back(fin);
+        c.poll();
         {
             let h = *c.ports.get(&synth).unwrap();
-            assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::CloseWait);
+            assert_eq!(
+                c.sockets.get::<tcp::Socket>(h).state(),
+                tcp::State::CloseWait
+            );
             c.close_socket(h);
         }
         c.poll();
-        let mut finack = official_tcp(cli_seq.wrapping_add(1), srv_seq.wrapping_add(2), 0x10, 39687, b"");
-        assert!(c.prepare(&mut finack)); c.dev.rx.push_back(finack); c.poll();
+        let mut finack = official_tcp(
+            cli_seq.wrapping_add(1),
+            srv_seq.wrapping_add(2),
+            0x10,
+            39687,
+            b"",
+        );
+        assert!(c.prepare(&mut finack));
+        c.dev.rx.push_back(finack);
+        c.poll();
         {
             let h = *c.ports.get(&synth).unwrap();
-            assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::Closed, "旧连接应已关闭");
+            assert_eq!(
+                c.sockets.get::<tcp::Socket>(h).state(),
+                tcp::State::Closed,
+                "旧连接应已关闭"
+            );
         }
 
         // 同一个四元组立刻重开（浏览器/连接池会这么干）。
@@ -1032,7 +1148,10 @@ mod tests {
         c.dev.rx.push_back(syn2);
         c.poll();
         let out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
-        assert!(!out.is_empty(), "重开的 SYN 必须拿到新的 SYN-ACK，实际没回包");
+        assert!(
+            !out.is_empty(),
+            "重开的 SYN 必须拿到新的 SYN-ACK，实际没回包"
+        );
     }
 
     /// 客户端 RST 之后 socket 走到 `Closed`，`gc_closed` 必须把 NAT 三张表和端口表一起清掉，
@@ -1051,8 +1170,10 @@ mod tests {
         c.poll();
         let synack: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
         assert_eq!(synack.len(), 1);
-        let srv_seq = u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
-        let cli_seq = u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
+        let srv_seq =
+            u32::from_be_bytes([synack[0][24], synack[0][25], synack[0][26], synack[0][27]]);
+        let cli_seq =
+            u32::from_be_bytes([synack[0][28], synack[0][29], synack[0][30], synack[0][31]]);
         let synth = u16::from_be_bytes([synack[0][20], synack[0][21]]);
 
         // 先完成三次握手，socket 才会走到 Established（否则 RST 只会落回 Listen）。
@@ -1062,7 +1183,10 @@ mod tests {
         c.poll();
         {
             let h = *c.ports.get(&synth).unwrap();
-            assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::Established);
+            assert_eq!(
+                c.sockets.get::<tcp::Socket>(h).state(),
+                tcp::State::Established
+            );
         }
         // RST：客户端直接重置，socket 立刻 Closed。
         let mut rst = official_tcp(cli_seq, srv_seq.wrapping_add(1), 0x04, 39687, b"");
@@ -1071,14 +1195,21 @@ mod tests {
         c.poll();
         {
             let h = *c.ports.get(&synth).expect("合始端口仍应在表里，等 GC 处理");
-            assert_eq!(c.sockets.get::<tcp::Socket>(h).state(), tcp::State::Closed, "RST 之后应为 Closed");
+            assert_eq!(
+                c.sockets.get::<tcp::Socket>(h).state(),
+                tcp::State::Closed,
+                "RST 之后应为 Closed"
+            );
         }
         c.gc_closed();
         assert!(!c.ports.contains_key(&synth), "端口表应清掉");
         assert!(!c.flowing.contains_key(&synth), "搬运标记应清掉");
         let n = nat.lock().unwrap();
         let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
-        assert!(!n.forward.contains_key(&(48138, 39687, ip)), "forward 表应清掉");
+        assert!(
+            !n.forward.contains_key(&(48138, 39687, ip)),
+            "forward 表应清掉"
+        );
         assert!(!n.origin.contains_key(&synth), "origin 表应清掉");
         assert!(!n.dst.contains_key(&synth), "dst 表应清掉");
     }

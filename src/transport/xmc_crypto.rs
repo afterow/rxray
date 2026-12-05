@@ -2,8 +2,8 @@
 //! 「由 password 派生的 1024-bit RSA + PKCS#1 v1.5」，全部照抄官方
 //! `transport/internet/finalmask/xmc/{cfb8.go,derivation.go,stream.go}`。
 
-use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::Aes128;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;
 use rand::{Rng, RngCore};
@@ -181,7 +181,8 @@ impl RsaKey {
         let one = BigUint::from(1u32);
         let totient = (&p - &one) * (&q - &one);
         let e = BigUint::from(65537u32);
-        let d = mod_inverse(&e, &totient).ok_or_else(|| "failed to compute mod inverse".to_string())?;
+        let d =
+            mod_inverse(&e, &totient).ok_or_else(|| "failed to compute mod inverse".to_string())?;
 
         Ok(Self { n, e, d, p, q })
     }
@@ -365,7 +366,10 @@ fn der_len(len: usize) -> Vec<u8> {
         return vec![len as u8];
     }
     let bytes = len.to_be_bytes();
-    let first = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len() - 1);
+    let first = bytes
+        .iter()
+        .position(|b| *b != 0)
+        .unwrap_or(bytes.len() - 1);
     let content = &bytes[first..];
     let mut out = vec![0x80 | content.len() as u8];
     out.extend_from_slice(content);

@@ -3,8 +3,8 @@
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context as TaskCtx, Poll};
 use std::sync::Arc;
+use std::task::{Context as TaskCtx, Poll};
 
 use sha2::{Digest, Sha224};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -69,10 +69,17 @@ async fn fallback_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     };
     // 官方只在 `iConn` 是 `*tls.Conn` / `*reality.Conn` 时才打这两行。
     if tls_meta.is_some() {
-        crate::session::log_info(sid, &format!("proxy/trojan: realName = {}", sni.unwrap_or("")));
-        crate::session::log_info(sid, &format!("proxy/trojan: realAlpn = {}", alpn.unwrap_or("")));
+        crate::session::log_info(
+            sid,
+            &format!("proxy/trojan: realName = {}", sni.unwrap_or("")),
+        );
+        crate::session::log_info(
+            sid,
+            &format!("proxy/trojan: realAlpn = {}", alpn.unwrap_or("")),
+        );
     }
-    let pick = match crate::vless_server::select_fallback_ex(fallbacks, sni, alpn, path.as_deref()) {
+    let pick = match crate::vless_server::select_fallback_ex(fallbacks, sni, alpn, path.as_deref())
+    {
         Ok(p) => p,
         Err(e) => return Err(io::Error::new(io::ErrorKind::InvalidData, e)),
     };
@@ -121,7 +128,12 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let r = if n == 0 {
             stream.read(&mut first).await
         } else {
-            match tokio::time::timeout(std::time::Duration::from_millis(100), stream.read(&mut first[n..])).await {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                stream.read(&mut first[n..]),
+            )
+            .await
+            {
                 Ok(r) => r,
                 Err(_) => break,
             }
@@ -142,12 +154,21 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         rejected("proxy/trojan: not trojan protocol");
         if !fallbacks.is_empty() {
             return run_fallback(
-                stream, fallbacks, tls_meta, &first[..n], peer, local, sid,
+                stream,
+                fallbacks,
+                tls_meta,
+                &first[..n],
+                peer,
+                local,
+                sid,
                 "not trojan protocol",
             )
             .await;
         }
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: not trojan protocol"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trojan: not trojan protocol",
+        ));
     }
     let mut crlf = [0u8; 2];
     crlf.copy_from_slice(&first[56..58]);
@@ -155,12 +176,21 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         rejected("proxy/trojan: not trojan protocol");
         if !fallbacks.is_empty() {
             return run_fallback(
-                stream, fallbacks, tls_meta, &first[..n], peer, local, sid,
+                stream,
+                fallbacks,
+                tls_meta,
+                &first[..n],
+                peer,
+                local,
+                sid,
                 "not trojan protocol",
             )
             .await;
         }
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "trojan: missing CRLF after password"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trojan: missing CRLF after password",
+        ));
     }
     let hex_pass = String::from_utf8_lossy(&first[..56]).to_ascii_lowercase();
     let account = users.iter().find(|p| {
@@ -173,12 +203,21 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         rejected("proxy/trojan: not a valid user");
         if !fallbacks.is_empty() {
             return run_fallback(
-                stream, fallbacks, tls_meta, &first[..n], peer, local, sid,
+                stream,
+                fallbacks,
+                tls_meta,
+                &first[..n],
+                peer,
+                local,
+                sid,
                 "not a valid user",
             )
             .await;
         }
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "trojan: bad password"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "trojan: bad password",
+        ));
     };
     // `statsUserOnline`：与 vless/vmess 同口径。
     let _online = if crate::stats::tracks_online(level) && !email.is_empty() {
@@ -188,7 +227,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     };
 
     // 密码+CRLF 的 58 字节已消费，只回放其后读到的多余字节。
-    let mut stream = Prefixed { prefix: first[58..n].to_vec(), pos: 0, inner: stream };
+    let mut stream = Prefixed {
+        prefix: first[58..n].to_vec(),
+        pos: 0,
+        inner: stream,
+    };
     // 官方 `proxy/trojan/protocol.go:161 ParseHeader`：cmd、地址端口、尾部 CRLF 各自有固定
     // Reason 前缀；失败时写 rejected 行（`server.go:210`）。cmd 官方不校验取值（非 3 视为 TCP）。
     let mut cmd = [0u8; 1];
@@ -249,7 +292,10 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         addr.clone()
     };
     if cmd[0] != 3 {
-        crate::session::log_info(sid, &format!("proxy/trojan: received request for tcp:{dest_str}"));
+        crate::session::log_info(
+            sid,
+            &format!("proxy/trojan: received request for tcp:{dest_str}"),
+        );
     }
     if cmd[0] == 3 {
         // 官方 `Server.handleUDPPayload`：整条 TCP 连接按包收发，每包自带目标地址；
@@ -269,7 +315,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 format!("tcp:{addr}")
             },
             detour: true,
-            email: if email.is_empty() { None } else { Some(email.clone()) },
+            email: if email.is_empty() {
+                None
+            } else {
+                Some(email.clone())
+            },
             sid,
         });
         // 官方 `proxy/trojan/server.go::handleConnection`：`task.Run` 返回 `context canceled`
@@ -279,11 +329,20 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         crate::dispatch_stream(
             ctx,
             crate::stats::meter(stream, email.clone(), level),
-            crate::socks::Request { host: target.clone(), port: u16::from_be_bytes(port), cmd: 1, socks4: false },
+            crate::socks::Request {
+                host: target.clone(),
+                port: u16::from_be_bytes(port),
+                cmd: 1,
+                socks4: false,
+            },
             tag,
             (local.map(|a| a.ip()), peer.map(|p| p.ip())),
             local.map(|a| a.port()).unwrap_or(0),
-            if email.is_empty() { None } else { Some(email.clone()) },
+            if email.is_empty() {
+                None
+            } else {
+                Some(email.clone())
+            },
             access,
             // 批次 473：透传客户端 socket 两端地址给 mux fetch 行。
             local.zip(peer),
@@ -327,7 +386,8 @@ where
     let wr = Arc::new(tokio::sync::Mutex::new(wr));
     let mut sessions: HashMap<(String, u16), tokio::sync::mpsc::UnboundedSender<Vec<u8>>> =
         HashMap::new();
-    let mut proxy_warned: std::collections::HashSet<(String, u16)> = std::collections::HashSet::new();
+    let mut proxy_warned: std::collections::HashSet<(String, u16)> =
+        std::collections::HashSet::new();
     // 走 proxy 出站的会话：目标 -> 该会话的入包队列。每个会话独立一个任务，
     // 内部 `select!` 同时收发，等价官方 dispatcher 的全异步 `Link`（不再是「一包一往返」）。
     let mut forwarded: HashMap<(String, u16), tokio::sync::mpsc::UnboundedSender<Vec<u8>>> =
@@ -341,7 +401,11 @@ where
         // 的 block / direct 判定生效（proxy 转发在服务端路径未接线，见 KNOWN-DIFF #15）。
         let meta = crate::route::RouteMeta {
             source: peer.map(|p| p.ip()),
-            user: if email.is_empty() { None } else { Some(email.clone()) },
+            user: if email.is_empty() {
+                None
+            } else {
+                Some(email.clone())
+            },
             protocol: None,
             local_ip: local.map(|a| a.ip()),
             local_port: local.map(|a| a.port()).unwrap_or(0),
@@ -366,7 +430,11 @@ where
                     &format!("tcp:{}", crate::logsink::fmt_addr(p.ip(), p.port())),
                     &format!("udp:{}:{}", host, port),
                     Some((inbound_tag, out_tag.as_str())),
-                    if email.is_empty() { None } else { Some(email.as_str()) },
+                    if email.is_empty() {
+                        None
+                    } else {
+                        Some(email.as_str())
+                    },
                 );
             }
             crate::session::log_info(
@@ -581,7 +649,13 @@ pub(crate) fn udp_route(
     port: u16,
     inbound_tag: &str,
 ) -> UdpVerdict {
-    udp_route_with(router, host, port, inbound_tag, &crate::route::RouteMeta::default())
+    udp_route_with(
+        router,
+        host,
+        port,
+        inbound_tag,
+        &crate::route::RouteMeta::default(),
+    )
 }
 
 /// 带连接元信息的版本：官方 UDP 分发同样能拿到 `routing.Context` 的
@@ -599,15 +673,21 @@ pub(crate) fn udp_route_with(
     }
 }
 
-
 /// 按 Go `io.ReadFull` 的语义读满：0 字节可用时报 `EOF`，读到一部分报 `unexpected EOF`
 /// （官方 Reason 里这两种文本不同）。
-pub(crate) async fn read_full_go<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, buf: &mut [u8]) -> Result<(), String> {
+pub(crate) async fn read_full_go<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut [u8],
+) -> Result<(), String> {
     let mut n = 0usize;
     while n < buf.len() {
         match stream.read(&mut buf[n..]).await {
             Ok(0) => {
-                return Err(if n == 0 { "EOF".to_string() } else { "unexpected EOF".to_string() })
+                return Err(if n == 0 {
+                    "EOF".to_string()
+                } else {
+                    "unexpected EOF".to_string()
+                })
             }
             Ok(k) => n += k,
             Err(e) => return Err(e.to_string()),
@@ -667,7 +747,10 @@ mod route_tests {
 
     #[test]
     fn no_router_is_direct() {
-        assert!(matches!(udp_route(None, "1.1.1.1", 53, "trojan-in"), UdpVerdict::Direct));
+        assert!(matches!(
+            udp_route(None, "1.1.1.1", 53, "trojan-in"),
+            UdpVerdict::Direct
+        ));
     }
 
     #[test]
@@ -678,10 +761,20 @@ mod route_tests {
             "routing":{"rules":[{"type":"field","inboundTag":["trojan-in"],"domain":["domain:blocked.example"],"outboundTag":"block"}]}
         }"#);
         let r = crate::route::Router::from_config(&c).unwrap();
-        let u = UdpRouter { router: r, direct_tags: vec!["direct".into()], proxies: Vec::new() };
-        assert!(matches!(udp_route(Some(&u), "blocked.example", 53, "trojan-in"), UdpVerdict::Drop(_)));
+        let u = UdpRouter {
+            router: r,
+            direct_tags: vec!["direct".into()],
+            proxies: Vec::new(),
+        };
+        assert!(matches!(
+            udp_route(Some(&u), "blocked.example", 53, "trojan-in"),
+            UdpVerdict::Drop(_)
+        ));
         // freedom 出站（缺省 tag=direct）仍可直连
-        assert!(matches!(udp_route(Some(&u), "ok.example", 53, "trojan-in"), UdpVerdict::Direct));
+        assert!(matches!(
+            udp_route(Some(&u), "ok.example", 53, "trojan-in"),
+            UdpVerdict::Direct
+        ));
     }
     #[test]
     fn udp_route_meta_user_and_source() {
@@ -691,7 +784,11 @@ mod route_tests {
             "routing":{"rules":[{"type":"field","user":["a@b"],"outboundTag":"blocked"}]}
         }"#);
         let r = crate::route::Router::from_config(&c).unwrap();
-        let u = UdpRouter { router: r, direct_tags: vec!["direct".into()], proxies: Vec::new() };
+        let u = UdpRouter {
+            router: r,
+            direct_tags: vec!["direct".into()],
+            proxies: Vec::new(),
+        };
         let meta = crate::route::RouteMeta {
             source: Some("127.0.0.1".parse().unwrap()),
             user: Some("a@b".to_string()),
@@ -702,7 +799,10 @@ mod route_tests {
             udp_route_with(Some(&u), "1.1.1.1", 53, "trojan-in", &meta),
             UdpVerdict::Drop(t) if t == "blocked"
         ));
-        let other = crate::route::RouteMeta { user: Some("x@y".into()), ..Default::default() };
+        let other = crate::route::RouteMeta {
+            user: Some("x@y".into()),
+            ..Default::default()
+        };
         assert!(matches!(
             udp_route_with(Some(&u), "1.1.1.1", 53, "trojan-in", &other),
             UdpVerdict::Direct
@@ -778,11 +878,24 @@ mod route_tests {
                                 {"type":"field","inboundTag":["in"],"port":"39195","balancerTag":"lb"}]}
         }"#);
         let r = crate::route::Router::from_config(&c).unwrap();
-        let u = UdpRouter { router: r, direct_tags: vec!["direct".into()], proxies: vec![proxy("vl")] };
-        assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39193, "in"), UdpVerdict::Forward(_)));
-        assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39194, "in"), UdpVerdict::Drop(_)));
+        let u = UdpRouter {
+            router: r,
+            direct_tags: vec!["direct".into()],
+            proxies: vec![proxy("vl")],
+        };
+        assert!(matches!(
+            udp_route(Some(&u), "127.0.0.1", 39193, "in"),
+            UdpVerdict::Forward(_)
+        ));
+        assert!(matches!(
+            udp_route(Some(&u), "127.0.0.1", 39194, "in"),
+            UdpVerdict::Drop(_)
+        ));
         // selector 里第一个可用成员是 freedom → 直连
-        assert!(matches!(udp_route(Some(&u), "127.0.0.1", 39195, "in"), UdpVerdict::Direct));
+        assert!(matches!(
+            udp_route(Some(&u), "127.0.0.1", 39195, "in"),
+            UdpVerdict::Direct
+        ));
     }
 
     #[test]
@@ -802,7 +915,10 @@ mod route_tests {
         b.shutdown().await.unwrap();
         drop(b);
         let mut buf = [0u8; 4];
-        assert_eq!(read_full_go(&mut a, &mut buf).await.unwrap_err(), "unexpected EOF");
+        assert_eq!(
+            read_full_go(&mut a, &mut buf).await.unwrap_err(),
+            "unexpected EOF"
+        );
         let (mut a2, b2) = tokio::io::duplex(64);
         drop(b2);
         let mut buf2 = [0u8; 2];
@@ -813,10 +929,22 @@ mod route_tests {
     #[test]
     fn batch376_rejected_reason_texts() {
         // vless 未知 uuid 的错误消息带上官方 uuid 文本，便于 serve 层映射 reason。
-        let e = format!("vless: unknown user {}", crate::gencmd::fmt_uuid(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
-        assert_eq!(e, "vless: unknown user 00010203-0405-0607-0809-0a0b0c0d0e0f");
+        let e = format!(
+            "vless: unknown user {}",
+            crate::gencmd::fmt_uuid(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+        );
+        assert_eq!(
+            e,
+            "vless: unknown user 00010203-0405-0607-0809-0a0b0c0d0e0f"
+        );
         // 官方 proxy/trojan/server.go:174/189
-        assert_eq!("proxy/trojan: not trojan protocol", "proxy/trojan: not trojan protocol");
-        assert_eq!("proxy/trojan: not a valid user", "proxy/trojan: not a valid user");
+        assert_eq!(
+            "proxy/trojan: not trojan protocol",
+            "proxy/trojan: not trojan protocol"
+        );
+        assert_eq!(
+            "proxy/trojan: not a valid user",
+            "proxy/trojan: not a valid user"
+        );
     }
 }

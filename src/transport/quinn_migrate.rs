@@ -12,8 +12,7 @@
 //! `remote_once` 只在首次拨号时随机一次。
 
 use std::{
-    fmt,
-    io,
+    fmt, io,
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -84,10 +83,7 @@ impl MigratableUdpSocket {
     }
 
     fn slot(&self) -> Arc<Slot> {
-        self.cur
-            .read()
-            .expect("migratable socket poisoned")
-            .clone()
+        self.cur.read().expect("migratable socket poisoned").clone()
     }
 
     /// 重绑本地端口，返回新的本地地址。
@@ -157,8 +153,9 @@ impl AsyncUdpSocket for MigratableUdpSocket {
             segment_size: transmit.segment_size,
             src_ip: None,
         };
-        slot.io
-            .try_io(Interest::WRITABLE, || slot.state.send((&slot.io).into(), &out))
+        slot.io.try_io(Interest::WRITABLE, || {
+            slot.state.send((&slot.io).into(), &out)
+        })
     }
 
     fn poll_recv(
@@ -182,10 +179,9 @@ impl AsyncUdpSocket for MigratableUdpSocket {
                     return Poll::Pending;
                 }
             }
-            match slot
-                .io
-                .try_io(Interest::READABLE, || slot.state.recv((&slot.io).into(), bufs, meta))
-            {
+            match slot.io.try_io(Interest::READABLE, || {
+                slot.state.recv((&slot.io).into(), bufs, meta)
+            }) {
                 Ok(n) => return Poll::Ready(Ok(n)),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) => return Poll::Ready(Err(e)),
@@ -234,7 +230,10 @@ pub struct UdpHopSettings {
 
 /// 官方 `Int32Range`：接受 `"10-20"`、`10`、`""`（→0）。
 fn parse_range(v: Option<&serde_json::Value>) -> Result<(i64, i64), String> {
-    let bad = || "Invalid integer range, expected either string of form \"1-2\" or plain integer.".to_string();
+    let bad = || {
+        "Invalid integer range, expected either string of form \"1-2\" or plain integer."
+            .to_string()
+    };
     match v {
         None | Some(serde_json::Value::Null) => Ok((0, 0)),
         Some(serde_json::Value::Number(n)) => {
@@ -250,9 +249,11 @@ fn parse_range(v: Option<&serde_json::Value>) -> Result<(i64, i64), String> {
             }
             // "-114-514" / "-1919--810" 需从第二个 '-' 切
             let split = if let Some(rest) = s.strip_prefix('-') {
-                rest.split_once('-').map(|(a, b)| (format!("-{a}"), b.to_string()))
+                rest.split_once('-')
+                    .map(|(a, b)| (format!("-{a}"), b.to_string()))
             } else {
-                s.split_once('-').map(|(a, b)| (a.to_string(), b.to_string()))
+                s.split_once('-')
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
             };
             if let Some((a, b)) = split {
                 if let (Ok(l), Ok(r)) = (a.parse::<i64>(), b.parse::<i64>()) {
@@ -344,13 +345,13 @@ impl UdpHopSettings {
         }
         let mut remote_ips = Vec::new();
         if let Some(ips) = map.get("remoteIPs") {
-            let items = ips
-                .as_array()
-                .ok_or_else(|| "json: cannot unmarshal value into Go value of type []string".to_string())?;
+            let items = ips.as_array().ok_or_else(|| {
+                "json: cannot unmarshal value into Go value of type []string".to_string()
+            })?;
             for ip in items {
-                let s = ip
-                    .as_str()
-                    .ok_or_else(|| "json: cannot unmarshal value into Go value of type string".to_string())?;
+                let s = ip.as_str().ok_or_else(|| {
+                    "json: cannot unmarshal value into Go value of type string".to_string()
+                })?;
                 let (addr, bits) = parse_prefix(s)?;
                 let max_bits = if addr.is_ipv4() { 32 } else { 128 };
                 let _ = max_bits;
@@ -371,7 +372,9 @@ impl UdpHopSettings {
 }
 
 /// 从 finalmask 的 udp 链里取 udphop（链上最多一条，按官方 `Build` 语义）。
-pub fn from_mask_chain(chain: &[crate::config::MaskEntry]) -> Result<Option<UdpHopSettings>, String> {
+pub fn from_mask_chain(
+    chain: &[crate::config::MaskEntry],
+) -> Result<Option<UdpHopSettings>, String> {
     let mut found: Option<UdpHopSettings> = None;
     for entry in chain {
         if entry.kind != "udphop" {
@@ -501,8 +504,8 @@ pub fn prepare(
         Some(ip) => SocketAddr::new(ip, 0),
         None => crate::send_through::wildcard_for(first_target),
     };
-    let sock = MigratableUdpSocket::bind(bind, first_target)
-    .map_err(|e| format!("udphop dial: {e}"))?;
+    let sock =
+        MigratableUdpSocket::bind(bind, first_target).map_err(|e| format!("udphop dial: {e}"))?;
     Ok(HopController {
         sock,
         settings: settings.clone(),
@@ -532,11 +535,14 @@ impl HopController {
         let mut next = old;
         if self.settings.remote {
             if !self.remote_ips.is_empty() {
-                let (addr, bits) = self.remote_ips[rand_in(0, self.remote_ips.len() as u64 - 1) as usize];
+                let (addr, bits) =
+                    self.remote_ips[rand_in(0, self.remote_ips.len() as u64 - 1) as usize];
                 next.set_ip(rand_prefix(addr, bits));
             }
             if !self.remote_ports.is_empty() {
-                next.set_port(self.remote_ports[rand_in(0, self.remote_ports.len() as u64 - 1) as usize]);
+                next.set_port(
+                    self.remote_ports[rand_in(0, self.remote_ports.len() as u64 - 1) as usize],
+                );
             }
             self.sock.set_target(next);
         }
@@ -624,7 +630,9 @@ mod tests {
 
         // 服务端：单条 bidi 流回显
         let server_cfg = ServerConfig::with_single_cert(
-            vec![quinn::rustls::pki_types::CertificateDer::from(cert_der.clone())],
+            vec![quinn::rustls::pki_types::CertificateDer::from(
+                cert_der.clone(),
+            )],
             quinn::rustls::pki_types::PrivateKeyDer::try_from(key_der.clone())?,
         )?;
         let server = Endpoint::server(server_cfg, "127.0.0.1:0".parse()?)?;
@@ -714,10 +722,20 @@ mod tests {
         ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         }
-        fn verify_tls12_signature(&self, _m: &[u8], _c: &quinn::rustls::pki_types::CertificateDer<'_>, _d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        fn verify_tls12_signature(
+            &self,
+            _m: &[u8],
+            _c: &quinn::rustls::pki_types::CertificateDer<'_>,
+            _d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
             Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
         }
-        fn verify_tls13_signature(&self, _m: &[u8], _c: &quinn::rustls::pki_types::CertificateDer<'_>, _d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        fn verify_tls13_signature(
+            &self,
+            _m: &[u8],
+            _c: &quinn::rustls::pki_types::CertificateDer<'_>,
+            _d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
             Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {

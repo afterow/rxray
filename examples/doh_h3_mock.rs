@@ -14,7 +14,10 @@ use tokio::net::UdpSocket;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let port: u16 = std::env::var("DOH_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8446);
+    let port: u16 = std::env::var("DOH_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8446);
     let dns_udp = std::env::var("DNS_UDP").unwrap_or_else(|_| "127.0.0.1:39645".to_string());
     let crt = std::env::var("TLS_CRT")
         .unwrap_or_else(|_| "/home/user/rxray/testenv/certs/h3.crt".to_string());
@@ -43,14 +46,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let dns_udp = dns_udp.clone();
         tokio::spawn(async move {
             let Ok(conn) = connecting.await else { return };
-            let Ok(mut h3c) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await else {
+            let Ok(mut h3c) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await
+            else {
                 return;
             };
             loop {
-                let Ok(Some(resolver)) = h3c.accept().await else { return };
+                let Ok(Some(resolver)) = h3c.accept().await else {
+                    return;
+                };
                 let dns_udp = dns_udp.clone();
                 tokio::spawn(async move {
-                    let Ok((req, stream)) = resolver.resolve_request().await else { return };
+                    let Ok((req, stream)) = resolver.resolve_request().await else {
+                        return;
+                    };
                     if req.method() != Method::POST {
                         return;
                     }
@@ -95,7 +103,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn forward(target: &str, q: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+async fn forward(
+    target: &str,
+    q: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let s = UdpSocket::bind("127.0.0.1:0").await?;
     s.send_to(q, target).await?;
     let mut buf = vec![0u8; 4096];
@@ -104,12 +115,16 @@ async fn forward(target: &str, q: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::
     Ok(buf)
 }
 
-fn load_cert(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, Box<dyn std::error::Error>> {
+fn load_cert(
+    path: &str,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, Box<dyn std::error::Error>> {
     let pem = std::fs::read(path)?;
     Ok(rustls_pemfile::certs(&mut std::io::Cursor::new(pem)).collect::<Result<_, _>>()?)
 }
 
-fn load_key(path: &str) -> Result<rustls::pki_types::PrivateKeyDer<'static>, Box<dyn std::error::Error>> {
+fn load_key(
+    path: &str,
+) -> Result<rustls::pki_types::PrivateKeyDer<'static>, Box<dyn std::error::Error>> {
     let pem = std::fs::read(path)?;
     Ok(rustls_pemfile::private_key(&mut std::io::Cursor::new(pem))?.ok_or("no private key")?)
 }

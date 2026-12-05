@@ -5,8 +5,7 @@
 
 use std::{
     collections::VecDeque,
-    fmt,
-    io,
+    fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
     pin::Pin,
     sync::{
@@ -75,7 +74,10 @@ impl UdpResolver {
         let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
         sock.connect(addr).await?;
         let addr = sock.peer_addr()?;
-        Ok(Self { sock: Arc::new(sock), addr })
+        Ok(Self {
+            sock: Arc::new(sock),
+            addr,
+        })
     }
 }
 
@@ -99,7 +101,11 @@ impl TcpResolver {
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let (resp_tx, resp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(tcp_pump(addr, rx, resp_tx));
-        Ok(Self { addr, tx, rx: tokio::sync::Mutex::new(resp_rx) })
+        Ok(Self {
+            addr,
+            tx,
+            rx: tokio::sync::Mutex::new(resp_rx),
+        })
     }
 }
 
@@ -268,7 +274,7 @@ impl ClientInner {
         let tm = type_map(qtype)?;
 
         let mut data = vec![0u8; 255];
-        
+
         let payload: Vec<u8> = if p.is_empty() {
             data[..8].copy_from_slice(&self.client_id);
             data[0] |= tm;
@@ -371,7 +377,9 @@ impl ClientInner {
     /// 把业务包（或心跳）编码成一组查询并逐条发出。
     fn dispatch(&self, p: &[u8]) {
         if p.is_empty() || p.len() <= self.chunk_threshold() {
-            let Some(query) = self.encode_query(p) else { return };
+            let Some(query) = self.encode_query(p) else {
+                return;
+            };
             self.send_wire(query);
         } else {
             self.dispatch_chunks(p);
@@ -429,7 +437,10 @@ impl XdnsClientSocket {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty domains"));
         }
         if settings.resolvers.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty resolvers"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty resolvers",
+            ));
         }
         if !(0..=3).contains(&extra_poll) {
             return Err(io::Error::new(
@@ -446,15 +457,15 @@ impl XdnsClientSocket {
             let resolver = match r.kind {
                 ResolverKind::Udp => Resolver::Udp(UdpResolver::connect(&r.addr).await?),
                 ResolverKind::Tcp => Resolver::Tcp(TcpResolver::connect(&r.addr).await?),
-                ResolverKind::Https => {
-                    Resolver::Doh(crate::xdns::doh::DohResolver::connect(
+                ResolverKind::Https => Resolver::Doh(
+                    crate::xdns::doh::DohResolver::connect(
                         &r.addr,
                         r.tls.as_ref(),
                         r.quic.as_ref(),
                         r.worker,
                     )
-                    .await?)
-                }
+                    .await?,
+                ),
             };
             resolvers.push(Arc::new(resolver));
         }
@@ -474,7 +485,10 @@ impl XdnsClientSocket {
             wake: Arc::new(tokio::sync::Notify::new()),
             peer: std::sync::Mutex::new(None),
         });
-        let socket = Arc::new(Self { inner: inner.clone(), rx: Mutex::new(read_rx) });
+        let socket = Arc::new(Self {
+            inner: inner.clone(),
+            rx: Mutex::new(read_rx),
+        });
 
         // 发送任务：从队列取业务包 → 编码成 DNS 查询 → 逐条发出。
         {
@@ -505,7 +519,9 @@ impl XdnsClientSocket {
                 let resolver = inner.resolvers[i].clone();
                 let mut buf = vec![0u8; 4096];
                 loop {
-                    let Ok(n) = resolver.recv(&mut buf).await else { return };
+                    let Ok(n) = resolver.recv(&mut buf).await else {
+                        return;
+                    };
                     inner.handle_response(&buf[..n]);
                 }
             });
@@ -534,18 +550,21 @@ impl XdnsClientSocket {
         }
         Ok(socket)
     }
-
 }
 
 impl ClientInner {
     fn chunk_threshold(&self) -> usize {
-        self.domains.iter().map(|d| d.cap.saturating_sub(12)).max().unwrap_or(0)
+        self.domains
+            .iter()
+            .map(|d| d.cap.saturating_sub(12))
+            .max()
+            .unwrap_or(0)
     }
 
     /// 官方 `read`：校验应答、找域名、解码、按 `[last|len][payload]` 拆出多个业务包。
     fn handle_response(&self, wire: &[u8]) {
         let Ok(msg) = Message::unpack(wire) else {
-                return
+            return;
         };
         if !msg.header.response
             || msg.header.truncated
@@ -556,7 +575,7 @@ impl ClientInner {
         }
         let qname = &msg.questions[0].name;
         let Some(domain) = self.domains.iter().find(|d| d.is_domain(qname)).cloned() else {
-                return;
+            return;
         };
         if !domain.has_type(msg.questions[0].qtype) {
             return;
@@ -588,7 +607,12 @@ impl ClientInner {
             }
             b = &b[length..];
         }
-        let peer = self.peer.lock().map(|g| *g).unwrap_or(None).unwrap_or(self.local);
+        let peer = self
+            .peer
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(None)
+            .unwrap_or(self.local);
         for p in packets {
             let _ = self.read_tx.send((p, peer));
         }
@@ -632,7 +656,10 @@ impl AsyncUdpSocket for XdnsClientSocket {
                 meta[0].ecn = None;
                 Poll::Ready(Ok(1))
             }
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "xdns client closed"))),
+            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "xdns client closed",
+            ))),
             Poll::Pending => Poll::Pending,
         }
     }
@@ -719,7 +746,9 @@ impl ServerInner {
 
     /// 处理一个 DNS 报文；解出业务包时压入 `pending`。
     fn handle_request(&self, wire: &[u8], addr: SocketAddr) {
-        let Ok(msg) = Message::unpack(wire) else { return };
+        let Ok(msg) = Message::unpack(wire) else {
+            return;
+        };
         if msg.header.response {
             return;
         }
@@ -806,8 +835,13 @@ impl ServerInner {
                 self.flush_reply(&msg, addr, &domain, client_id);
                 return;
             }
-            let key = FragKey { client_id, frag_id: decoded[12] };
-            let out = self.frag.feed(key, decoded[13], decoded[14], &decoded[15..]);
+            let key = FragKey {
+                client_id,
+                frag_id: decoded[12],
+            };
+            let out = self
+                .frag
+                .feed(key, decoded[13], decoded[14], &decoded[15..]);
             self.flush_reply(&msg, addr, &domain, client_id);
             if let Some(out) = out {
                 self.pending
@@ -828,7 +862,13 @@ impl ServerInner {
     /// 官方 `send`：把该客户端待发的包按 `cap` 装进同一次应答，装不下的留到下次。
     /// `client_id` 必须来自请求载荷本身：`try_send` 收下的是伪 IPv6 地址反解出的 id，
     /// 两边用同一个 key 才能取到同一队列。
-    fn flush_reply(&self, msg: &Message, addr: SocketAddr, domain: &Arc<Domain>, client_id: [u8; 8]) {
+    fn flush_reply(
+        &self,
+        msg: &Message,
+        addr: SocketAddr,
+        domain: &Arc<Domain>,
+        client_id: [u8; 8],
+    ) {
         let slot = self.send.pop(client_id);
         let edns0 = msg
             .additionals
@@ -913,9 +953,14 @@ impl AsyncUdpSocket for XdnsServerSocket {
             return Ok(());
         }
         if let Some(id) = client_id_from_addr(&transmit.destination) {
-            let _hex: String = transmit.contents.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+            let _hex: String = transmit
+                .contents
+                .iter()
+                .take(6)
+                .map(|b| format!("{:02x}", b))
+                .collect();
             self.inner.send.push(id, transmit.contents.to_vec());
-        } 
+        }
         Ok(())
     }
 
@@ -933,7 +978,11 @@ impl AsyncUdpSocket for XdnsServerSocket {
             {
                 let mut p = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((payload, addr)) = p.pop_front() {
-                let _hex: String = payload.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+                    let _hex: String = payload
+                        .iter()
+                        .take(6)
+                        .map(|b| format!("{:02x}", b))
+                        .collect();
                     let cap = bufs[0].len();
                     let len = payload.len().min(cap);
                     bufs[0][..len].copy_from_slice(&payload[..len]);
@@ -996,7 +1045,10 @@ mod tests {
     /// DNS over TCP 的 2 字节长度前缀收发：一次请求 → 一次应答，且应答帧能被解出。
     #[test]
     fn tcp_resolver_frames_round_trip() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let ls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = ls.local_addr().unwrap();
@@ -1009,7 +1061,9 @@ mod tests {
                 conn.read_exact(&mut q).await.unwrap();
                 // 应答：长度前缀 + 载荷（模拟 DNS 应答帧）
                 let resp = b"dns-response";
-                conn.write_all(&(resp.len() as u16).to_be_bytes()).await.unwrap();
+                conn.write_all(&(resp.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
                 conn.write_all(resp).await.unwrap();
                 conn.flush().await.unwrap();
             });
@@ -1028,7 +1082,10 @@ mod tests {
     /// 连接断开后自动重拨：第二个连接仍能完成一次请求/应答。
     #[test]
     fn tcp_resolver_reconnects() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let ls = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = ls.local_addr().unwrap();
@@ -1041,7 +1098,9 @@ mod tests {
                     let mut q = vec![0u8; n];
                     conn.read_exact(&mut q).await.unwrap();
                     let resp = format!("r{round}");
-                    conn.write_all(&(resp.len() as u16).to_be_bytes()).await.unwrap();
+                    conn.write_all(&(resp.len() as u16).to_be_bytes())
+                        .await
+                        .unwrap();
                     conn.write_all(resp.as_bytes()).await.unwrap();
                     conn.flush().await.unwrap();
                     if round == 0 {
@@ -1088,14 +1147,15 @@ mod tests {
         assert!(!parsed_valid_payload(&d, 16));
     }
 
-
     #[test]
     fn runtime_types_follow_official_defaults() {
         // 客户端 `types` 为空 → 官方只用 TXT；服务端为空 → 四种全开。
         let s = settings(&["a.example.com"], &["1.1.1.1:53"]);
         let cli = s.build_domains(&[crate::xdns::dns::TYPE_TXT]).unwrap();
         assert_eq!(cli[0].types, vec![crate::xdns::dns::TYPE_TXT]);
-        let srv = s.build_domains(&super::super::config::DEFAULT_TYPES).unwrap();
+        let srv = s
+            .build_domains(&super::super::config::DEFAULT_TYPES)
+            .unwrap();
         assert_eq!(srv[0].types.len(), 4);
         // 显式配置的类型必须原样生效（批次 43 的 e2e 就靠这一条：服务端只开 TXT 时
         // 客户端若仍随机发 A/CNAME/AAAA，握手包会被服务端空应答丢掉）。
@@ -1120,12 +1180,21 @@ mod tests {
     fn resp_cap_never_underflows() {
         // 短域名 + 小 edns0 时官方 `NewResp` 会算出负数容量，Go 里允许为负；
         // Rust 侧必须夹到 0，否则 `usize` 下溢 panic（批次 43 的首个 panic 即此）。
-        use crate::xdns::dns::{Message, Question, CLASS_INET, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_TXT};
-        let d = Arc::new(crate::xdns::domain::Domain::new("a.example.com", 255, 63, vec![1, 5, 16, 28], 0).unwrap());
+        use crate::xdns::dns::{
+            Message, Question, CLASS_INET, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_TXT,
+        };
+        let d = Arc::new(
+            crate::xdns::domain::Domain::new("a.example.com", 255, 63, vec![1, 5, 16, 28], 0)
+                .unwrap(),
+        );
         for qtype in [TYPE_A, TYPE_CNAME, TYPE_TXT, TYPE_AAAA] {
             let mut msg = Message::default();
             msg.header.recursion_desired = true;
-            msg.questions.push(Question { name: d.encode(b"x"), qtype, qclass: CLASS_INET });
+            msg.questions.push(Question {
+                name: d.encode(b"x"),
+                qtype,
+                qclass: CLASS_INET,
+            });
             let r = crate::xdns::resp::Resp::new(&msg, d.clone(), 0);
             assert!(r.cap <= 4096);
         }
@@ -1147,9 +1216,15 @@ mod tests {
         // 官方客户端 recv buf 是 4096；一个 1200 字节的 QUIC 包用 TXT 装进应答时，
         // 不压缩名字每段 Answer 都要重复 254 字符的 qname，会超过 4096 被截断。
         use crate::xdns::dns::{Message, Question, CLASS_INET, TYPE_TXT};
-        let d = Arc::new(crate::xdns::domain::Domain::new("a.example.com", 255, 63, vec![16], 4096).unwrap());
+        let d = Arc::new(
+            crate::xdns::domain::Domain::new("a.example.com", 255, 63, vec![16], 4096).unwrap(),
+        );
         let mut msg = Message::default();
-        msg.questions.push(Question { name: d.encode(&[7u8; 147]), qtype: TYPE_TXT, qclass: CLASS_INET });
+        msg.questions.push(Question {
+            name: d.encode(&[7u8; 147]),
+            qtype: TYPE_TXT,
+            qclass: CLASS_INET,
+        });
         msg.additionals.push(crate::xdns::dns::Resource {
             name: crate::xdns::dns::Name::root(),
             rtype: crate::xdns::dns::TYPE_OPT,
@@ -1166,8 +1241,17 @@ mod tests {
         let mut plain = Message::unpack(&packed).unwrap();
         plain.header.id = msg.header.id;
         let raw = plain.pack();
-        assert!(raw.len() > packed.len(), "压缩应显著更小 raw={} packed={}", raw.len(), packed.len());
-        assert!(packed.len() <= 4096, "压缩后 {} 字节超过客户端 4096 缓冲", packed.len());
+        assert!(
+            raw.len() > packed.len(),
+            "压缩应显著更小 raw={} packed={}",
+            raw.len(),
+            packed.len()
+        );
+        assert!(
+            packed.len() <= 4096,
+            "压缩后 {} 字节超过客户端 4096 缓冲",
+            packed.len()
+        );
         let parsed = Message::unpack(&packed).unwrap();
         assert_eq!(r.decode(&parsed), body);
     }

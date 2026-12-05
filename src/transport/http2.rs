@@ -14,7 +14,6 @@ use crate::xhttp::{XhttpConfig, XhttpStream};
 
 const CHUNK_MAX: usize = 64 * 1024;
 
-
 /// A reused HTTP/2 connection: official xray's `xmux` shares one h2 session
 /// across many tunnels, each tunnel using its own stream(s).
 pub struct H2Conn {
@@ -52,153 +51,160 @@ where
 }
 
 impl H2Conn {
-/// 通用 HTTP/2 单次请求（`masquerade.type: proxy` 的 https 上游走 h2 时用）。
-/// 只支持无请求体的 GET/HEAD 等幂等请求——masquerade 这一侧本来也只转头部。
-pub async fn request(
-    &self,
-    method: &str,
-    uri: &str,
-    headers: &[(String, String)],
-    req_body: &[u8],
-) -> io::Result<(u16, Vec<(String, String)>, Vec<u8>)> {
-    let mut send_request = self.send.clone();
-    let mut b = Request::builder().method(method).uri(uri);
-    for (k, v) in headers {
-        b = b.header(k.as_str(), v.as_str());
-    }
-    let req = b
-        .body(())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h2: request: {e}")))?;
-    let (resp, mut body) = send_request
-        .send_request(req, req_body.is_empty())
-        .map_err(|e| io::Error::other(format!("h2: send: {e}")))?;
-    if !req_body.is_empty() {
-        body.send_data(Bytes::copy_from_slice(req_body), true)
-            .map_err(|e| io::Error::other(format!("h2: body: {e}")))?;
-    }
-    let resp = resp
-        .await
-        .map_err(|e| io::Error::other(format!("h2: response: {e}")))?;
-    let status = resp.status().as_u16();
-    let hdrs: Vec<(String, String)> = resp
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
-    let mut out = Vec::new();
-    let mut down = resp.into_body();
-    while let Some(chunk) = down.data().await {
-        match chunk {
-            Ok(data) => {
-                let len = data.len();
-                let _ = down.flow_control().release_capacity(len);
-                out.extend_from_slice(&data);
-            }
-            Err(e) => return Err(io::Error::other(format!("h2: body: {e}"))),
+    /// 通用 HTTP/2 单次请求（`masquerade.type: proxy` 的 https 上游走 h2 时用）。
+    /// 只支持无请求体的 GET/HEAD 等幂等请求——masquerade 这一侧本来也只转头部。
+    pub async fn request(
+        &self,
+        method: &str,
+        uri: &str,
+        headers: &[(String, String)],
+        req_body: &[u8],
+    ) -> io::Result<(u16, Vec<(String, String)>, Vec<u8>)> {
+        let mut send_request = self.send.clone();
+        let mut b = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            b = b.header(k.as_str(), v.as_str());
         }
-    }
-    Ok((status, hdrs, out))
-}
-
-pub fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream> {
-    let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let mut send_request = self.send.clone();
-
-    let ct = if cfg.grpc_content_type() { &[("content-type", "application/grpc")][..] } else { &[][..] };
-    let (uri, headers) = cfg.http_request(None, None, ct);
-    let mut b = Request::builder().method("POST").uri(&uri);
-    for (k, v) in &headers {
-        b = b.header(k, v);
-    }
-    let req = b
-        .body(())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp/h2: request: {e}")))?;
-    if dbg {
-        eprintln!("H2DBG request {uri}");
-    }
-
-    let (resp, mut body) = send_request
-        .send_request(req, false)
-        .map_err(|e| io::Error::other(format!("xhttp/h2: send: {e}")))?;
-
-    let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
-        while let Some(chunk) = up_rx.recv().await {
-            for part in chunk.chunks(CHUNK_MAX) {
-                if body.send_data(Bytes::copy_from_slice(part), false).is_err() {
-                    return;
-                }
-            }
+        let req = b.body(()).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("h2: request: {e}"))
+        })?;
+        let (resp, mut body) = send_request
+            .send_request(req, req_body.is_empty())
+            .map_err(|e| io::Error::other(format!("h2: send: {e}")))?;
+        if !req_body.is_empty() {
+            body.send_data(Bytes::copy_from_slice(req_body), true)
+                .map_err(|e| io::Error::other(format!("h2: body: {e}")))?;
         }
-        let _ = body.send_data(Bytes::new(), true);
-    });
-
-    let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
-        let resp = match resp.await {
-            Ok(r) => r,
-            Err(e) => {
-                if dbg {
-                    eprintln!("H2DBG response error {e}");
-                }
-                return;
-            }
-        };
-        if dbg {
-            eprintln!("H2DBG status {}", resp.status());
-        }
-        if resp.status() != http::StatusCode::OK {
-            return;
-        }
+        let resp = resp
+            .await
+            .map_err(|e| io::Error::other(format!("h2: response: {e}")))?;
+        let status = resp.status().as_u16();
+        let hdrs: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect();
+        let mut out = Vec::new();
         let mut down = resp.into_body();
-        loop {
-            match down.data().await {
-                Some(Ok(data)) => {
-                    if dbg {
-                        eprintln!("H2DBG down {}B", data.len());
-                    }
-                    let len = data.len();
-                    let _ = down.flow_control().release_capacity(len);
-                    if down_tx.send(data.to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Some(Err(e)) => {
-                    if dbg {
-                        eprintln!("H2DBG down error {e}");
-                    }
-                    break;
-                }
-                None => {
-                    if dbg {
-                        eprintln!("H2DBG down eof");
-                    }
-                    break;
-                }
-            }
-        }
-        #[allow(unreachable_code)]
         while let Some(chunk) = down.data().await {
             match chunk {
                 Ok(data) => {
                     let len = data.len();
                     let _ = down.flow_control().release_capacity(len);
-                    if down_tx.send(data.to_vec()).is_err() {
+                    out.extend_from_slice(&data);
+                }
+                Err(e) => return Err(io::Error::other(format!("h2: body: {e}"))),
+            }
+        }
+        Ok((status, hdrs, out))
+    }
+
+    pub fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream> {
+        let dbg = std::env::var_os("RXRAY_DBG").is_some();
+        let mut send_request = self.send.clone();
+
+        let ct = if cfg.grpc_content_type() {
+            &[("content-type", "application/grpc")][..]
+        } else {
+            &[][..]
+        };
+        let (uri, headers) = cfg.http_request(None, None, ct);
+        let mut b = Request::builder().method("POST").uri(&uri);
+        for (k, v) in &headers {
+            b = b.header(k, v);
+        }
+        let req = b.body(()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("xhttp/h2: request: {e}"),
+            )
+        })?;
+        if dbg {
+            eprintln!("H2DBG request {uri}");
+        }
+
+        let (resp, mut body) = send_request
+            .send_request(req, false)
+            .map_err(|e| io::Error::other(format!("xhttp/h2: send: {e}")))?;
+
+        let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            while let Some(chunk) = up_rx.recv().await {
+                for part in chunk.chunks(CHUNK_MAX) {
+                    if body.send_data(Bytes::copy_from_slice(part), false).is_err() {
+                        return;
+                    }
+                }
+            }
+            let _ = body.send_data(Bytes::new(), true);
+        });
+
+        let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let resp = match resp.await {
+                Ok(r) => r,
+                Err(e) => {
+                    if dbg {
+                        eprintln!("H2DBG response error {e}");
+                    }
+                    return;
+                }
+            };
+            if dbg {
+                eprintln!("H2DBG status {}", resp.status());
+            }
+            if resp.status() != http::StatusCode::OK {
+                return;
+            }
+            let mut down = resp.into_body();
+            loop {
+                match down.data().await {
+                    Some(Ok(data)) => {
+                        if dbg {
+                            eprintln!("H2DBG down {}B", data.len());
+                        }
+                        let len = data.len();
+                        let _ = down.flow_control().release_capacity(len);
+                        if down_tx.send(data.to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        if dbg {
+                            eprintln!("H2DBG down error {e}");
+                        }
+                        break;
+                    }
+                    None => {
+                        if dbg {
+                            eprintln!("H2DBG down eof");
+                        }
                         break;
                     }
                 }
-                Err(e) => {
-                    if dbg {
-                        eprintln!("H2DBG down error {e}");
+            }
+            #[allow(unreachable_code)]
+            while let Some(chunk) = down.data().await {
+                match chunk {
+                    Ok(data) => {
+                        let len = data.len();
+                        let _ = down.flow_control().release_capacity(len);
+                        if down_tx.send(data.to_vec()).is_err() {
+                            break;
+                        }
                     }
-                    break;
+                    Err(e) => {
+                        if dbg {
+                            eprintln!("H2DBG down error {e}");
+                        }
+                        break;
+                    }
                 }
             }
-        }
-    });
+        });
 
-    Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
-}
+        Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+    }
 }
 
 /// One h2 stream carrying a `stream-one` tunnel: request body = uplink,
@@ -305,8 +311,6 @@ where
     Ok(())
 }
 
-
-
 /// Multi-stream h2 server for XHTTP `packet-up` / `stream-up`: every request
 /// gets its own task, sessions are keyed by the path, and the downlink GET
 /// turns into the VLESS duplex stream.
@@ -401,7 +405,10 @@ async fn dispatch<F, Fut>(
                 }
             }
         }
-        let payload = match hub.cfg().extract_payload(&headers, if carried { Some(data) } else { None }) {
+        let payload = match hub
+            .cfg()
+            .extract_payload(&headers, if carried { Some(data) } else { None })
+        {
             Some(p) => p,
             None => {
                 let _ = respond.send_response(reply(400), true);
@@ -474,120 +481,137 @@ async fn dispatch<F, Fut>(
 
 /// `packet-up` over h2: one long GET for the downlink plus one POST stream per
 /// packet on the same h2 connection.
-pub async fn connect_packet_up<S>(stream: S, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream>
+pub async fn connect_packet_up<S>(
+    stream: S,
+    cfg: &XhttpConfig,
+    session: &str,
+) -> io::Result<XhttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    H2Conn::handshake(stream).await?.open_packet_up(cfg, session)
+    H2Conn::handshake(stream)
+        .await?
+        .open_packet_up(cfg, session)
 }
 
 impl H2Conn {
-pub fn open_packet_up(&self, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream> {
-    let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let mut send_request = self.send.clone();
+    pub fn open_packet_up(&self, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream> {
+        let dbg = std::env::var_os("RXRAY_DBG").is_some();
+        let mut send_request = self.send.clone();
 
-    let dl = cfg.download.as_deref().unwrap_or(cfg);
-    let (get_uri, get_headers) = dl.http_request(Some(session), None, &[]);
-    let mut gb = Request::builder().method("GET").uri(&get_uri);
-    for (k, v) in &get_headers {
-        gb = gb.header(k, v);
-    }
-    let get = gb
-        .body(())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp/h2: get: {e}")))?;
-    let (get_resp, _) = send_request
-        .send_request(get, true)
-        .map_err(|e| io::Error::other(format!("xhttp/h2: get send: {e}")))?;
+        let dl = cfg.download.as_deref().unwrap_or(cfg);
+        let (get_uri, get_headers) = dl.http_request(Some(session), None, &[]);
+        let mut gb = Request::builder().method("GET").uri(&get_uri);
+        for (k, v) in &get_headers {
+            gb = gb.header(k, v);
+        }
+        let get = gb.body(()).map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("xhttp/h2: get: {e}"))
+        })?;
+        let (get_resp, _) = send_request
+            .send_request(get, true)
+            .map_err(|e| io::Error::other(format!("xhttp/h2: get send: {e}")))?;
 
-    let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
-    tokio::spawn(async move {
-        let resp = match get_resp.await {
-            Ok(r) => r,
-            Err(e) => {
-                if dbg {
-                    eprintln!("H2DBG get error {e}");
+        let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let resp = match get_resp.await {
+                Ok(r) => r,
+                Err(e) => {
+                    if dbg {
+                        eprintln!("H2DBG get error {e}");
+                    }
+                    return;
                 }
+            };
+            if resp.status() != http::StatusCode::OK {
                 return;
             }
-        };
-        if resp.status() != http::StatusCode::OK {
-            return;
-        }
-        let mut body = resp.into_body();
-        while let Some(chunk) = body.data().await {
-            match chunk {
-                Ok(buf) => {
-                    let len = buf.len();
-                    let _ = body.flow_control().release_capacity(len);
-                    if down_tx.send(buf.to_vec()).is_err() {
-                        return;
+            let mut body = resp.into_body();
+            while let Some(chunk) = body.data().await {
+                match chunk {
+                    Ok(buf) => {
+                        let len = buf.len();
+                        let _ = body.flow_control().release_capacity(len);
+                        if down_tx.send(buf.to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
+        let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+        let cfg_for_task = cfg.clone();
+        let session_for_task = session.to_string();
+        tokio::spawn(async move {
+            let mut seq = 0u64;
+            let max = cfg_for_task.max_post_bytes();
+            let interval = cfg_for_task.min_interval_ms();
+            while let Some(chunk) = up_rx.recv().await {
+                for piece in chunk.chunks(max) {
+                    let chunk = piece.to_vec();
+                    let (method, uri, mut headers) = cfg_for_task.http_packet_request(
+                        Some(&session_for_task),
+                        Some(&seq.to_string()),
+                        &chunk,
+                    );
+                    if matches!(cfg_for_task.uplink_placement(), "body" | "auto") {
+                        headers.push((
+                            "content-type".to_string(),
+                            "application/octet-stream".to_string(),
+                        ));
+                        headers.push(("content-length".to_string(), chunk.len().to_string()));
+                    }
+                    let mut b = Request::builder().method(method.as_str()).uri(&uri);
+                    for (k, v) in &headers {
+                        b = b.header(k, v);
+                    }
+                    let req = match b.body(()) {
+                        Ok(r) => r,
+                        Err(_) => break,
+                    };
+                    let (resp, mut send) = match send_request.send_request(req, false) {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    };
+                    let carries_body = matches!(cfg_for_task.uplink_placement(), "body" | "auto");
+                    let data = if carries_body {
+                        Bytes::from(chunk)
+                    } else {
+                        Bytes::new()
+                    };
+                    if send.send_data(data, true).is_err() {
+                        break;
+                    }
+                    if dbg {
+                        if let Ok(r) = resp.await {
+                            eprintln!("H2DBG packet status {}", r.status());
+                        }
+                    } else {
+                        let _ = resp.await;
+                    }
+                    seq += 1;
+                    if interval > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
                     }
                 }
-                Err(_) => return,
             }
-        }
-    });
+            // Keep the h2 session (and the GET) alive until the tunnel tears down.
+            std::mem::forget(send_request);
+        });
 
-    let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
-    let cfg_for_task = cfg.clone();
-    let session_for_task = session.to_string();
-    tokio::spawn(async move {
-        let mut seq = 0u64;
-        let max = cfg_for_task.max_post_bytes();
-        let interval = cfg_for_task.min_interval_ms();
-        while let Some(chunk) = up_rx.recv().await {
-            for piece in chunk.chunks(max) {
-            let chunk = piece.to_vec();
-            let (method, uri, mut headers) = cfg_for_task.http_packet_request(
-                Some(&session_for_task),
-                Some(&seq.to_string()),
-                &chunk,
-            );
-            if matches!(cfg_for_task.uplink_placement(), "body" | "auto") {
-                headers.push(("content-type".to_string(), "application/octet-stream".to_string()));
-                headers.push(("content-length".to_string(), chunk.len().to_string()));
-            }
-            let mut b = Request::builder().method(method.as_str()).uri(&uri);
-            for (k, v) in &headers {
-                b = b.header(k, v);
-            }
-            let req = match b.body(()) {
-                Ok(r) => r,
-                Err(_) => break,
-            };
-            let (resp, mut send) = match send_request.send_request(req, false) {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            let carries_body = matches!(cfg_for_task.uplink_placement(), "body" | "auto");
-            let data = if carries_body { Bytes::from(chunk) } else { Bytes::new() };
-            if send.send_data(data, true).is_err() {
-                break;
-            }
-            if dbg {
-                if let Ok(r) = resp.await {
-                    eprintln!("H2DBG packet status {}", r.status());
-                }
-            } else {
-                let _ = resp.await;
-            }
-            seq += 1;
-            if interval > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(interval)).await;
-            }
-            }
-        }
-        // Keep the h2 session (and the GET) alive until the tunnel tears down.
-        std::mem::forget(send_request);
-    });
-
-    Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
-}
+        Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+    }
 }
 
 /// `stream-up` over h2: POST body carries the uplink, a second stream on the
 /// same connection carries the downlink.
-pub async fn connect_stream_up<S>(stream: S, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream>
+pub async fn connect_stream_up<S>(
+    stream: S,
+    cfg: &XhttpConfig,
+    session: &str,
+) -> io::Result<XhttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -684,17 +708,26 @@ mod tests {
         tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
             let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
-            let _ = serve_streams(sock, std::sync::Arc::new(Vec::new()), peer, |mut s: XhttpStream, _p| async move {
-                let mut buf = [0u8; 32];
-                let n = s.read(&mut buf).await.unwrap_or(0);
-                let back = format!("echo:{}", String::from_utf8_lossy(&buf[..n]));
-                let _ = s.write_all(back.as_bytes()).await;
-                let _ = s.flush().await;
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            })
+            let _ = serve_streams(
+                sock,
+                std::sync::Arc::new(Vec::new()),
+                peer,
+                |mut s: XhttpStream, _p| async move {
+                    let mut buf = [0u8; 32];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let back = format!("echo:{}", String::from_utf8_lossy(&buf[..n]));
+                    let _ = s.write_all(back.as_bytes()).await;
+                    let _ = s.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                },
+            )
             .await;
         });
-        let cfg = XhttpConfig { path: "/x".into(), host: Some("localhost".into()), ..Default::default() };
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            host: Some("localhost".into()),
+            ..Default::default()
+        };
         let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut c = connect(sock, &cfg).await.unwrap();
         c.write_all(b"hello").await.unwrap();

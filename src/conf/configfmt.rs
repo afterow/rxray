@@ -187,7 +187,11 @@ fn yaml_lines(text: &str) -> Result<Vec<YLine>, String> {
                 "yaml: line {line_no}: found character that cannot start any token"
             ));
         }
-        out.push(YLine { indent, text: trimmed.to_string(), line: line_no });
+        out.push(YLine {
+            indent,
+            text: trimmed.to_string(),
+            line: line_no,
+        });
     }
     Ok(out)
 }
@@ -223,11 +227,18 @@ fn split_key_colon(text: &str) -> Option<(&str, &str)> {
                 } else if c == '[' || c == '{' {
                     st = 3;
                 } else if c == ':' {
-                    let next_ok = chars.get(i + 1).map(|n| *n == ' ' || *n == '\t').unwrap_or(true);
+                    let next_ok = chars
+                        .get(i + 1)
+                        .map(|n| *n == ' ' || *n == '\t')
+                        .unwrap_or(true);
                     if next_ok {
                         let before: String = chars[..i].iter().collect();
                         let _after: String = chars[i + 1..].iter().collect();
-                        let after_off = text.char_indices().nth(i + 1).map(|(b, _)| b).unwrap_or(text.len());
+                        let after_off = text
+                            .char_indices()
+                            .nth(i + 1)
+                            .map(|(b, _)| b)
+                            .unwrap_or(text.len());
                         let _ = byte_idx;
                         return Some((&text[..before.len()], text[after_off..].trim_start()));
                     }
@@ -587,18 +598,28 @@ fn parse_node(lines: &[YLine], pos: &mut usize, min_indent: usize) -> Result<Val
             break;
         }
         if line.indent > ind {
-            return Err(format!("yaml: line {}: did not find expected key", *pos + 1));
+            return Err(format!(
+                "yaml: line {}: did not find expected key",
+                *pos + 1
+            ));
         }
         if is_dash_item(&line.text) {
             break;
         }
         let Some((k, rest)) = split_key_colon(&line.text) else {
-            return Err(format!("yaml: line {}: could not find expected ':'", *pos + 1));
+            return Err(format!(
+                "yaml: line {}: could not find expected ':'",
+                *pos + 1
+            ));
         };
         let key = yaml_key(k).map_err(|e| with_yaml_line(line.line, e))?;
         let rest = rest.to_string();
         *pos += 1;
-        let value = if rest == "|" || rest == "|-" || rest == "|+" || rest == ">" || rest == ">-"
+        let value = if rest == "|"
+            || rest == "|-"
+            || rest == "|+"
+            || rest == ">"
+            || rest == ">-"
             || rest == ">+"
         {
             let fold = rest.starts_with('>');
@@ -678,7 +699,10 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
         }
     })?;
     if pos < lines.len() {
-        return Err(format!("yaml: line {}: did not find expected node content", pos + 1));
+        return Err(format!(
+            "yaml: line {}: did not find expected node content",
+            pos + 1
+        ));
     }
     Ok(v)
 }
@@ -689,7 +713,9 @@ fn toml_number(f: f64) -> Value {
     if f.is_finite() && f.fract() == 0.0 && f.abs() <= 9.007_199_254_740_992e15 {
         return Value::from(f as i64);
     }
-    serde_json::Number::from_f64(f).map(Value::Number).unwrap_or(Value::Null)
+    serde_json::Number::from_f64(f)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
 }
 
 fn toml_table_to_json(t: &toml_edit::Table) -> Value {
@@ -859,7 +885,8 @@ pub enum ConfigReadError {
 pub fn decode_json_text(text: &str) -> Result<String, String> {
     if text.trim().is_empty() {
         return Err(if strict_json_enabled() {
-            "infra/conf/serial: failed to parse remote JSON config > unexpected end of JSON input".to_string()
+            "infra/conf/serial: failed to parse remote JSON config > unexpected end of JSON input"
+                .to_string()
         } else {
             "infra/conf/serial: failed to read config file > EOF".to_string()
         });
@@ -903,24 +930,36 @@ pub fn read_config_json(path: &str) -> Result<(String, &'static str), ConfigRead
     let fmt = config_format(path);
     let raw = crate::pbjson::read_input(path).map_err(|e| {
         // `read_input` 自带 `failed to load config: ` 前缀，这里保留 `open <path>: <reason>`
-        ConfigReadError::Open(e.strip_prefix("failed to load config: ").map(|x| x.to_string()).unwrap_or(e))
+        ConfigReadError::Open(
+            e.strip_prefix("failed to load config: ")
+                .map(|x| x.to_string())
+                .unwrap_or(e),
+        )
     })?;
     let text = String::from_utf8_lossy(&raw).to_string();
     let json_text = match fmt {
         "yaml" => {
             let v = yaml_to_json(&text).map_err(|e| {
-                ConfigReadError::Decode(format!("infra/conf/serial: failed to convert yaml to json > {e}"))
+                ConfigReadError::Decode(format!(
+                    "infra/conf/serial: failed to convert yaml to json > {e}"
+                ))
             })?;
             serde_json::to_string(&v).map_err(|e| {
-                ConfigReadError::Decode(format!("infra/conf/serial: failed to convert yaml to json > {e}"))
+                ConfigReadError::Decode(format!(
+                    "infra/conf/serial: failed to convert yaml to json > {e}"
+                ))
             })?
         }
         "toml" => {
             let v = toml_to_json(&text).map_err(|e| {
-                ConfigReadError::Decode(format!("infra/conf/serial: failed to convert toml to map > {e}"))
+                ConfigReadError::Decode(format!(
+                    "infra/conf/serial: failed to convert toml to map > {e}"
+                ))
             })?;
             serde_json::to_string(&v).map_err(|e| {
-                ConfigReadError::Decode(format!("infra/conf/serial: failed to convert map to json > {e}"))
+                ConfigReadError::Decode(format!(
+                    "infra/conf/serial: failed to convert map to json > {e}"
+                ))
             })?
         }
         _ => text,
@@ -932,7 +971,11 @@ pub fn read_config_json(path: &str) -> Result<(String, &'static str), ConfigRead
 pub fn load_config_value(path: &str) -> Result<Value, String> {
     let raw = read_input(path)?;
     let text = String::from_utf8_lossy(&raw).to_string();
-    let format = if path == "stdin:" { "json" } else { format_of(path) };
+    let format = if path == "stdin:" {
+        "json"
+    } else {
+        format_of(path)
+    };
     match format {
         "json" | "" => {}
         "yaml" | "toml" | "protobuf" => {}
@@ -940,14 +983,18 @@ pub fn load_config_value(path: &str) -> Result<Value, String> {
     }
     let json_text: String = match format {
         "protobuf" => {
-            return Err(format!("failed to decode config: unsupported protobuf here: {path}"))
+            return Err(format!(
+                "failed to decode config: unsupported protobuf here: {path}"
+            ))
         }
         "yaml" => {
-            let v = yaml_to_json(&text).map_err(|e| format!("failed to convert yaml to json: {e}"))?;
+            let v =
+                yaml_to_json(&text).map_err(|e| format!("failed to convert yaml to json: {e}"))?;
             serde_json::to_string(&v).map_err(|e| format!("failed to convert yaml to json: {e}"))?
         }
         "toml" => {
-            let v = toml_to_json(&text).map_err(|e| format!("failed to convert toml to map: {e}"))?;
+            let v =
+                toml_to_json(&text).map_err(|e| format!("failed to convert toml to map: {e}"))?;
             serde_json::to_string(&v).map_err(|e| format!("failed to convert map to json: {e}"))?
         }
         _ => text,
@@ -956,9 +1003,8 @@ pub fn load_config_value(path: &str) -> Result<Value, String> {
         Ok(c) => c,
         Err(e) => return Err(format!("failed to decode config: {e}")),
     };
-    let parsed: Value = serde_json::from_str(&cleaned).map_err(|e| {
-        format!("failed to decode config: failed to read config file: {}", e)
-    })?;
+    let parsed: Value = serde_json::from_str(&cleaned)
+        .map_err(|e| format!("failed to decode config: failed to read config file: {}", e))?;
     Ok(parsed)
 }
 
@@ -969,12 +1015,17 @@ fn get_ci<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
         return Some(v);
     }
     let lower = key.to_ascii_lowercase();
-    obj.iter().find(|(k, _)| k.to_ascii_lowercase() == lower).map(|(_, v)| v)
+    obj.iter()
+        .find(|(k, _)| k.to_ascii_lowercase() == lower)
+        .map(|(_, v)| v)
 }
 
 fn remove_ci(obj: &mut Map<String, Value>, key: &str) -> Option<Value> {
     let lower = key.to_ascii_lowercase();
-    let found = obj.keys().find(|k| k.to_ascii_lowercase() == lower).cloned();
+    let found = obj
+        .keys()
+        .find(|k| k.to_ascii_lowercase() == lower)
+        .cloned();
     found.and_then(|k| obj.remove(&k))
 }
 
@@ -1010,7 +1061,10 @@ pub fn override_config(base: &mut Value, next: &Value, fn_name: &str) {
     // env 是逐键合并
     if let Some(Value::Object(env_next)) = get_ci(n, "env") {
         let key = if b.keys().any(|k| k.eq_ignore_ascii_case("env")) {
-            b.keys().find(|k| k.eq_ignore_ascii_case("env")).cloned().unwrap()
+            b.keys()
+                .find(|k| k.eq_ignore_ascii_case("env"))
+                .cloned()
+                .unwrap()
         } else {
             "env".to_string()
         };
@@ -1105,7 +1159,10 @@ mod tests {
         let out = strip_json_comments(raw);
         let text = String::from_utf8(out).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["dns"]["servers"][0], Value::String("https://dns.example/q#frag".into()));
+        assert_eq!(
+            v["dns"]["servers"][0],
+            Value::String("https://dns.example/q#frag".into())
+        );
         assert_eq!(v["log"]["loglevel"], Value::String("warning".into()));
     }
 
@@ -1136,7 +1193,10 @@ quoted: 'it''s'
         let v = yaml_to_json(text).unwrap();
         assert_eq!(v["inbounds"][0]["port"], Value::from(1080));
         assert_eq!(v["inbounds"][0]["settings"]["udp"], Value::Bool(true));
-        assert_eq!(v["outbounds"][0]["settings"]["finalRules"][0]["action"], Value::String("allow".into()));
+        assert_eq!(
+            v["outbounds"][0]["settings"]["finalRules"][0]["action"],
+            Value::String("allow".into())
+        );
         assert_eq!(v["flow"]["b"][1], Value::String("y z".into()));
         assert_eq!(v["quoted"], Value::String("it's".into()));
     }
@@ -1169,7 +1229,10 @@ tags = [\"a\", \"b\"]
         let v = toml_to_json(text).unwrap();
         assert_eq!(v["log"]["loglevel"], Value::String("warning".into()));
         assert_eq!(v["inbounds"][0]["port"], Value::from(1080));
-        assert_eq!(v["inbounds"][0]["settings"]["auth"], Value::String("noauth".into()));
+        assert_eq!(
+            v["inbounds"][0]["settings"]["auth"],
+            Value::String("noauth".into())
+        );
         assert_eq!(v["outbounds"]["tags"][1], Value::String("b".into()));
     }
 
@@ -1252,8 +1315,12 @@ tags = [\"a\", \"b\"]
     #[test]
     fn json_error_prefix_defaults_to_lax() {
         // 只有显式 `xray.json.strict` / `XRAY_JSON_STRICT` == "true" 才切严格前缀
-        if std::env::var("XRAY_JSON_STRICT").is_err() && std::env::var("xray.json.strict").is_err() {
-            assert_eq!(json_error_prefix(), "infra/conf/serial: failed to read config file");
+        if std::env::var("XRAY_JSON_STRICT").is_err() && std::env::var("xray.json.strict").is_err()
+        {
+            assert_eq!(
+                json_error_prefix(),
+                "infra/conf/serial: failed to read config file"
+            );
             assert!(!strict_json_enabled());
         }
     }

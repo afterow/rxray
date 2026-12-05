@@ -1,13 +1,13 @@
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use ml_kem::kem::Decapsulate;
+use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
-use hmac::{Hmac, Mac};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc;
-use ml_kem::kem::Decapsulate;
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use std::io;
@@ -90,7 +90,9 @@ pub(crate) fn official_tls_error_text(raw: &str) -> String {
     format!("transport/internet/tls: {s}")
 }
 
-pub(crate) async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(u8, [u8; 5], Vec<u8>)> {
+pub(crate) async fn read_raw_record<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> io::Result<(u8, [u8; 5], Vec<u8>)> {
     let mut hdr = [0u8; 5];
     // 连 5 字节 record 头都读不满：官方这里就是裸 `io.EOF`（`Error()` 为 `EOF`），
     // 由 `read_exact` 带出来的是 `failed to fill whole buffer`，统一成 `EOF`。
@@ -112,7 +114,10 @@ pub(crate) async fn read_raw_record<R: AsyncRead + Unpin>(r: &mut R) -> io::Resu
     }
     let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
     if len > MAX_PLAIN + 512 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: record too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tls: record too large",
+        ));
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await?;
@@ -141,7 +146,10 @@ pub(crate) async fn read_handshake_assembled<R: AsyncRead + Unpin>(
                 return Ok((typ, hdr, acc));
             }
             if need > MAX_PLAIN + 512 || records > 4096 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: handshake too large"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "tls: handshake too large",
+                ));
             }
         }
         let (t2, _h2, b2) = read_raw_record(r).await?;
@@ -156,15 +164,28 @@ pub(crate) async fn read_handshake_assembled<R: AsyncRead + Unpin>(
     }
 }
 
-pub(crate) async fn read_record<R: AsyncRead + Unpin>(r: &mut R, keys: &mut TrafficKeys) -> io::Result<(u8, Vec<u8>)> {
+pub(crate) async fn read_record<R: AsyncRead + Unpin>(
+    r: &mut R,
+    keys: &mut TrafficKeys,
+) -> io::Result<(u8, Vec<u8>)> {
     loop {
         let (typ, hdr, body) = read_raw_record(r).await?;
         match typ {
             20 => continue, // compatibility ChangeCipherSpec
-            21 => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "tls: alert from peer")),
+            21 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "tls: alert from peer",
+                ))
+            }
             23 => {
                 if std::env::var_os("RXRAY_DBG").is_some() {
-                    let hx=|b:&[u8]| b.iter().take(12).map(|x| format!("{:02x}",x)).collect::<String>();
+                    let hx = |b: &[u8]| {
+                        b.iter()
+                            .take(12)
+                            .map(|x| format!("{:02x}", x))
+                            .collect::<String>()
+                    };
                     eprintln!("CDBG raw23 len={} head={}", body.len(), hx(&body));
                 }
                 let plain = keys.decrypt(&body, &hdr)?;
@@ -263,7 +284,11 @@ impl Tls13Stream {
     }
 
     /// 任意可拆分的字节流（TcpStream 或 finalmask 的 fragment 包装层）。
-    pub(crate) fn from_stream<S>(stream: S, mut read_keys: TrafficKeys, mut write_keys: TrafficKeys) -> Self
+    pub(crate) fn from_stream<S>(
+        stream: S,
+        mut read_keys: TrafficKeys,
+        mut write_keys: TrafficKeys,
+    ) -> Self
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -377,7 +402,11 @@ impl Drop for Tls13Stream {
 }
 
 impl AsyncRead for Tls13Stream {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         if self.pending.is_empty() {
             match self.rx.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -393,9 +422,16 @@ impl AsyncRead for Tls13Stream {
 }
 
 impl AsyncWrite for Tls13Stream {
-    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         if self.tx.send(buf.to_vec()).is_err() {
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "tls: writer gone")));
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tls: writer gone",
+            )));
         }
         Poll::Ready(Ok(buf.len()))
     }
@@ -500,9 +536,9 @@ fn build_client_hello(
     msg.extend_from_slice(random);
     msg.push(32);
     msg.extend_from_slice(&[0u8; 32]); // session id placeholder
-    // RFC 8446 4.1.2: cipher_suites is a vector<uint16>, so its length field
-    // counts bytes, not suites. Advertise the same three suites, in the same
-    // order, that Go's crypto/tls (hence the official Xray) sends.
+                                       // RFC 8446 4.1.2: cipher_suites is a vector<uint16>, so its length field
+                                       // counts bytes, not suites. Advertise the same three suites, in the same
+                                       // order, that Go's crypto/tls (hence the official Xray) sends.
     let offered: Vec<Suite> = match std::env::var("RXRAY_CLIENT_SUITE") {
         Ok(v) => v
             .split(',')
@@ -554,7 +590,13 @@ fn seal_reality_session_id(
     let cipher = Aes256Gcm::new(GenericArray::from_slice(&auth_key));
     let nonce = GenericArray::from_slice(&random[20..32]);
     let sealed = cipher
-        .encrypt(nonce, Payload { msg: &session_id[..16], aad: hello_zeroed })
+        .encrypt(
+            nonce,
+            Payload {
+                msg: &session_id[..16],
+                aad: hello_zeroed,
+            },
+        )
         .map_err(|_| io::Error::other("reality: seal"))?;
     session_id.copy_from_slice(&sealed[..32]);
     Ok(auth_key)
@@ -592,7 +634,9 @@ fn verify_reality_cert(auth_key: &[u8; 32], der: &[u8]) -> io::Result<[u8; 32]> 
     mac.update(&pubkey);
     let expect = mac.finalize().into_bytes();
     if expect[..] != der[der.len() - 64..] {
-        return Err(bad("reality: server certificate is not ours (auth HMAC mismatch)"));
+        return Err(bad(
+            "reality: server certificate is not ours (auth HMAC mismatch)",
+        ));
     }
     Ok(pubkey)
 }
@@ -636,12 +680,18 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
     let sid_len = body[off] as usize;
     off += 1 + sid_len;
     if off + 2 > body.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: short server hello"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tls: short server hello",
+        ));
     }
     let cipher = u16::from_be_bytes([body[off], body[off + 1]]);
     off += 3;
     if off + 2 > body.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: sh extensions missing"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tls: sh extensions missing",
+        ));
     }
     let ext_total = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
     off += 2;
@@ -663,8 +713,12 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
         }
         off += el;
     }
-    let (group, data) = share
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tls: no key share in server hello"))?;
+    let (group, data) = share.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tls: no key share in server hello",
+        )
+    })?;
     Ok((cipher, group, data))
 }
 
@@ -754,20 +808,29 @@ where
         sni,
         &random,
         eph_pub.as_bytes(),
-        if hybrid { Some(mlkem_ek_bytes.as_slice()) } else { None },
+        if hybrid {
+            Some(mlkem_ek_bytes.as_slice())
+        } else {
+            None
+        },
         alpn,
     );
     let mut session_id = [0u8; 32];
     if let Some(ref r) = reality {
-        reality_auth_key = seal_reality_session_id(r, &random, &eph_secret, &hello, &mut session_id)?;
+        reality_auth_key =
+            seal_reality_session_id(r, &random, &eph_secret, &hello, &mut session_id)?;
     } else {
         let mut sid = [0u8; 32];
         rng.fill_bytes(&mut sid);
         hello[39..71].copy_from_slice(&sid);
     }
     if std::env::var_os("RXRAY_DBG").is_some() {
-        let hx=|b:&[u8]| b.iter().map(|x| format!("{:02x}",x)).collect::<String>();
-        eprintln!("CDBG ephpub={} sid={}", hx(eph_pub.as_bytes()), hx(&session_id));
+        let hx = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+        eprintln!(
+            "CDBG ephpub={} sid={}",
+            hx(eph_pub.as_bytes()),
+            hx(&session_id)
+        );
     }
     let mut zeroed = hello.clone();
     if reality.is_some() {
@@ -776,7 +839,13 @@ where
     }
 
     let mut rec = Vec::with_capacity(hello.len() + 5);
-    rec.extend_from_slice(&[22u8, 3, 1, (hello.len() >> 8) as u8, (hello.len() & 0xff) as u8]);
+    rec.extend_from_slice(&[
+        22u8,
+        3,
+        1,
+        (hello.len() >> 8) as u8,
+        (hello.len() & 0xff) as u8,
+    ]);
     rec.extend_from_slice(&hello);
     stream.write_all(&rec).await?;
     stream.flush().await?;
@@ -785,12 +854,14 @@ where
 
     let (typ, _hdr, body) = read_handshake_assembled(&mut stream).await?;
     if typ != 22 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: expected server hello"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tls: expected server hello",
+        ));
     }
     let (cipher_suite, share_group, share_data) = parse_server_hello(&body)?;
     let suite = Suite::from_id(cipher_suite).ok_or_else(|| {
-        io::Error::other(format!("tls: cipher {cipher_suite:#06x} not implemented"),
-        )
+        io::Error::other(format!("tls: cipher {cipher_suite:#06x} not implemented"))
     })?;
     // REALITY note: the REALITY server forwards a ClientHello whose session_id it
     // may have rewritten; the upstream target echoes that rewritten id back. The
@@ -802,7 +873,7 @@ where
             let echoed = &body[39..71];
             if echoed != &hello[39..71] {
                 if std::env::var_os("RXRAY_DBG").is_some() {
-                    let hx=|b:&[u8]| b.iter().map(|x| format!("{:02x}",x)).collect::<String>();
+                    let hx = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
                     eprintln!("CDBG sid sent={} echoed={}", hx(&hello[39..71]), hx(echoed));
                 }
                 hello[39..71].copy_from_slice(echoed);
@@ -834,8 +905,9 @@ where
             .as_bytes()
             .to_vec()
     } else {
-        return Err(io::Error::other(format!("tls: unsupported server key share group {share_group:#06x}"),
-        ));
+        return Err(io::Error::other(format!(
+            "tls: unsupported server key share group {share_group:#06x}"
+        )));
     };
     let hl = suite.hash_len();
     let zeros = vec![0u8; hl];
@@ -851,15 +923,37 @@ where
     let mut wkeys = TrafficKeys::from_secret(suite, &client_hs);
 
     if std::env::var_os("RXRAY_DBG").is_some() {
-        let hx=|b:&[u8]| b.iter().map(|x| format!("{:02x}",x)).collect::<String>();
-        eprintln!("CDBG th={} c_hs={} s_hs={} suite={:?} shared_len={} shared={}", hx(&th), hx(&client_hs), hx(&server_hs), suite, shared.len(), hx(&shared));
+        let hx = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
+        eprintln!(
+            "CDBG th={} c_hs={} s_hs={} suite={:?} shared_len={} shared={}",
+            hx(&th),
+            hx(&client_hs),
+            hx(&server_hs),
+            suite,
+            shared.len(),
+            hx(&shared)
+        );
     }
     if let Some(path) = std::env::var_os("RXRAY_KEYLOG") {
         let hx = |b: &[u8]| b.iter().map(|x| format!("{:02x}", x)).collect::<String>();
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             use std::io::Write;
-            let _ = writeln!(f, "CLIENT_HANDSHAKE_TRAFFIC_SECRET {} {}", hx(&random), hx(&client_hs));
-            let _ = writeln!(f, "SERVER_HANDSHAKE_TRAFFIC_SECRET {} {}", hx(&random), hx(&server_hs));
+            let _ = writeln!(
+                f,
+                "CLIENT_HANDSHAKE_TRAFFIC_SECRET {} {}",
+                hx(&random),
+                hx(&client_hs)
+            );
+            let _ = writeln!(
+                f,
+                "SERVER_HANDSHAKE_TRAFFIC_SECRET {} {}",
+                hx(&random),
+                hx(&server_hs)
+            );
             let _ = writeln!(f, "EPHPRIV {}", hx(eph_secret.as_bytes()));
             let _ = writeln!(f, "SHARED {}", hx(&shared));
             let _ = writeln!(f, "TRANSCRIPT {}", hx(&transcript));
@@ -891,7 +985,11 @@ where
         loop {
             if hsbuf.len() < 4 {
                 if std::env::var_os("RXRAY_DBG").is_some() {
-                    eprintln!("CDBG hsbuf wait more, have={} left={}", hsbuf.len(), hsbuf.len());
+                    eprintln!(
+                        "CDBG hsbuf wait more, have={} left={}",
+                        hsbuf.len(),
+                        hsbuf.len()
+                    );
                 }
                 break;
             }
@@ -908,7 +1006,10 @@ where
                 let th_before = suite.transcript_hash(&transcript);
                 let expect = finished_mac(suite, &server_finished_key, &th_before);
                 if ml != hl || msg[4..] != expect[..] {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "tls: server finished mismatch"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "tls: server finished mismatch",
+                    ));
                 }
                 transcript.extend_from_slice(&msg);
                 server_finished = true;
@@ -917,15 +1018,21 @@ where
                 // uint24 der len, der, uint16 extensions len.
                 let body = &msg[4..];
                 if body.len() < 4 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "reality: short certificate"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reality: short certificate",
+                    ));
                 }
-                let list_len = ((body[1] as usize) << 16) | ((body[2] as usize) << 8) | body[3] as usize;
+                let list_len =
+                    ((body[1] as usize) << 16) | ((body[2] as usize) << 8) | body[3] as usize;
                 let end = (4 + list_len).min(body.len());
                 let mut off = 4;
                 let mut leaf = None;
                 let mut chain: Vec<Vec<u8>> = Vec::new();
                 while off + 3 <= end {
-                    let l = ((body[off] as usize) << 16) | ((body[off + 1] as usize) << 8) | body[off + 2] as usize;
+                    let l = ((body[off] as usize) << 16)
+                        | ((body[off + 1] as usize) << 8)
+                        | body[off + 2] as usize;
                     off += 3;
                     if off + l > end {
                         break;
@@ -938,15 +1045,23 @@ where
                     off += l + 2; // entry extensions
                 }
                 let leaf = leaf.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "reality: empty certificate list")
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reality: empty certificate list",
+                    )
                 })?;
                 if let Some(pol) = policy.filter(|p| !p.is_empty()) {
                     let leaf_der = rustls::pki_types::CertificateDer::from(leaf.clone());
-                    let chain_der: Vec<rustls::pki_types::CertificateDer<'_>> =
-                        chain.iter().cloned().map(rustls::pki_types::CertificateDer::from).collect();
+                    let chain_der: Vec<rustls::pki_types::CertificateDer<'_>> = chain
+                        .iter()
+                        .cloned()
+                        .map(rustls::pki_types::CertificateDer::from)
+                        .collect();
                     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-                    let name = rustls::pki_types::ServerName::try_from(sni.to_string())
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("tls: {e}")))?;
+                    let name =
+                        rustls::pki_types::ServerName::try_from(sni.to_string()).map_err(|e| {
+                            io::Error::new(io::ErrorKind::InvalidInput, format!("tls: {e}"))
+                        })?;
                     pol.verifier(provider)
                         .verify_server_cert(
                             &leaf_der,
@@ -1010,7 +1125,10 @@ where
                 transcript.extend_from_slice(&msg);
             } else if mt == 15 {
                 let key = reality_cert_key.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "reality: certificate verify before certificate")
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "reality: certificate verify before certificate",
+                    )
                 })?;
                 let th_before = suite.transcript_hash(&transcript);
                 if !insecure {
@@ -1081,19 +1199,22 @@ pub(crate) fn parse_alpn_extension(body: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&body[3..3 + n]).to_string())
 }
 
-    #[test]
-    fn encrypted_extensions_alpn_is_parsed() {
-        // Node/Rust 服务端常见形态：列表长度 3 + 名字 "h2"。
-        assert_eq!(parse_alpn_extension(&[0, 3, 2, b'h', b'2']), Some("h2".to_string()));
-        assert_eq!(
-            parse_alpn_extension(&[0, 8, 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']),
-            Some("http/1.1".to_string())
-        );
-        // 空列表 / 截断 / 没有该扩展。
-        assert_eq!(parse_alpn_extension(&[]), None);
-        assert_eq!(parse_alpn_extension(&[0, 3, 2, b'h']), None);
-        assert_eq!(parse_alpn_extension(&[0, 0]), None);
-    }
+#[test]
+fn encrypted_extensions_alpn_is_parsed() {
+    // Node/Rust 服务端常见形态：列表长度 3 + 名字 "h2"。
+    assert_eq!(
+        parse_alpn_extension(&[0, 3, 2, b'h', b'2']),
+        Some("h2".to_string())
+    );
+    assert_eq!(
+        parse_alpn_extension(&[0, 8, 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']),
+        Some("http/1.1".to_string())
+    );
+    // 空列表 / 截断 / 没有该扩展。
+    assert_eq!(parse_alpn_extension(&[]), None);
+    assert_eq!(parse_alpn_extension(&[0, 3, 2, b'h']), None);
+    assert_eq!(parse_alpn_extension(&[0, 0]), None);
+}
 
 #[cfg(test)]
 mod alpn_tests {
@@ -1120,7 +1241,13 @@ mod alpn_tests {
     fn hello_with(alpn: &[&str]) -> Vec<u8> {
         let random = [7u8; 32];
         let eph = [9u8; 32];
-        build_client_hello("example.com", &random, &eph, None, &alpn.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        build_client_hello(
+            "example.com",
+            &random,
+            &eph,
+            None,
+            &alpn.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )
     }
 
     #[test]
@@ -1133,7 +1260,12 @@ mod alpn_tests {
     fn alpn_extension_lists_every_protocol() {
         let hello = hello_with(&["h2", "http/1.1"]);
         let ext = extensions(&hello);
-        let body = ext.iter().find(|(k, _)| *k == 16).expect("ALPN extension").1.clone();
+        let body = ext
+            .iter()
+            .find(|(k, _)| *k == 16)
+            .expect("ALPN extension")
+            .1
+            .clone();
         let list_len = u16::from_be_bytes([body[0], body[1]]) as usize;
         assert_eq!(list_len, body.len() - 2);
         assert_eq!(body[2], 2);

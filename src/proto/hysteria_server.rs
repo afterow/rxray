@@ -78,7 +78,11 @@ struct ReqInfo {
 }
 
 fn masq_response(m: &crate::config::Masquerade, path: &str) -> MasqResponse {
-    let req = ReqInfo { method: "GET".to_string(), path: path.to_string(), ..Default::default() };
+    let req = ReqInfo {
+        method: "GET".to_string(),
+        path: path.to_string(),
+        ..Default::default()
+    };
     masq_response_req(m, &req)
 }
 
@@ -97,7 +101,11 @@ fn masq_response_req(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqRespon
         },
         "file" => masq_file(m, req),
         // `proxy` 需要 I/O，交给 `masq_response_async`；同步路径只在单测里出现。
-        "proxy" => MasqResponse { status: 502, headers: vec![], body: Vec::new() },
+        "proxy" => MasqResponse {
+            status: 502,
+            headers: vec![],
+            body: Vec::new(),
+        },
         other => {
             crate::log_line(
                 crate::LogLevel::Warning,
@@ -137,7 +145,10 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
         let loc = with_q("./".to_string());
         return MasqResponse {
             status: 301,
-            headers: vec![("location".into(), loc.clone()), ("content-type".into(), "text/html; charset=utf-8".into())],
+            headers: vec![
+                ("location".into(), loc.clone()),
+                ("content-type".into(), "text/html; charset=utf-8".into()),
+            ],
             body: format!("<a href=\"{loc}\">Moved Permanently</a>.\n\n").into_bytes(),
         };
     }
@@ -157,7 +168,10 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
                 let loc = with_q(format!("{base_name}/"));
                 return MasqResponse {
                     status: 301,
-                    headers: vec![("location".into(), loc.clone()), ("content-type".into(), "text/html; charset=utf-8".into())],
+                    headers: vec![
+                        ("location".into(), loc.clone()),
+                        ("content-type".into(), "text/html; charset=utf-8".into()),
+                    ],
                     body: format!("<a href=\"{loc}\">Moved Permanently</a>.\n\n").into_bytes(),
                 };
             }
@@ -203,159 +217,183 @@ fn masq_file(m: &crate::config::Masquerade, req: &ReqInfo) -> MasqResponse {
         }
         Ok(md) if md.is_file() => {
             if decoded.ends_with('/') {
-                let base_name = decoded.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                let base_name = decoded
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("");
                 let loc = with_q(format!("../{base_name}"));
                 return MasqResponse {
                     status: 301,
-                    headers: vec![("location".into(), loc.clone()), ("content-type".into(), "text/html; charset=utf-8".into())],
+                    headers: vec![
+                        ("location".into(), loc.clone()),
+                        ("content-type".into(), "text/html; charset=utf-8".into()),
+                    ],
                     body: format!("<a href=\"{loc}\">Moved Permanently</a>.\n\n").into_bytes(),
                 };
             }
             match std::fs::read(&target) {
-            Ok(body) => {
-                let modtime = std::fs::metadata(&target)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let lm = http_date(&target);
-                let get_hdr = |n: &str| {
-                    req.headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(n))
-                        .map(|(_, v)| v.clone())
-                };
-                let is_get = req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD");
-                // 官方 `ServeContent` 先在 `checkPreconditions` 里处理 If-Modified-Since
-                // （只对 GET/HEAD 生效），命中回 304 且不带 body。
-                if is_get {
-                    if let Some(ims) = get_hdr("if-modified-since") {
-                        if let Some(since) = parse_http_date(&ims) {
-                            if modtime <= since {
-                                return MasqResponse {
-                                    status: 304,
-                                    headers: vec![("last-modified".into(), lm)],
-                                    body: vec![],
-                                };
+                Ok(body) => {
+                    let modtime = std::fs::metadata(&target)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let lm = http_date(&target);
+                    let get_hdr = |n: &str| {
+                        req.headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(n))
+                            .map(|(_, v)| v.clone())
+                    };
+                    let is_get = req.method.eq_ignore_ascii_case("GET")
+                        || req.method.eq_ignore_ascii_case("HEAD");
+                    // 官方 `ServeContent` 先在 `checkPreconditions` 里处理 If-Modified-Since
+                    // （只对 GET/HEAD 生效），命中回 304 且不带 body。
+                    if is_get {
+                        if let Some(ims) = get_hdr("if-modified-since") {
+                            if let Some(since) = parse_http_date(&ims) {
+                                if modtime <= since {
+                                    return MasqResponse {
+                                        status: 304,
+                                        headers: vec![("last-modified".into(), lm)],
+                                        body: vec![],
+                                    };
+                                }
                             }
                         }
                     }
-                }
-                // 官方 `ServeContent` 的 `checkPreconditions`（RFC 7232 §6）：If-Match →
-                // If-Unmodified-Since → If-None-Match → If-Modified-Since。masq 从不设 ETag，
-                // 所以任何非 `*` 的 If-Match/If-None-Match 都匹配失败。
-                if let Some(im) = get_hdr("if-match") {
-                    let ok = im.split(',').any(|t| t.trim() == "*");
-                    if !ok {
-                        return MasqResponse {
-                            status: 412,
-                            headers: vec![("last-modified".into(), lm.clone())],
-                            body: vec![],
-                        };
-                    }
-                } else if let Some(ius) = get_hdr("if-unmodified-since") {
-                    if let Some(t) = parse_http_date(&ius) {
-                        if modtime > t {
-                            // Go：`setLastModified` 在 `checkPreconditions` 之前，412 仍带 Last-Modified。
+                    // 官方 `ServeContent` 的 `checkPreconditions`（RFC 7232 §6）：If-Match →
+                    // If-Unmodified-Since → If-None-Match → If-Modified-Since。masq 从不设 ETag，
+                    // 所以任何非 `*` 的 If-Match/If-None-Match 都匹配失败。
+                    if let Some(im) = get_hdr("if-match") {
+                        let ok = im.split(',').any(|t| t.trim() == "*");
+                        if !ok {
                             return MasqResponse {
                                 status: 412,
                                 headers: vec![("last-modified".into(), lm.clone())],
                                 body: vec![],
                             };
                         }
-                    }
-                }
-                if let Some(inm) = get_hdr("if-none-match") {
-                    if inm.split(',').any(|t| t.trim() == "*") {
-                        return MasqResponse {
-                            status: if is_get { 304 } else { 412 },
-                            headers: vec![("last-modified".into(), lm)],
-                            body: vec![],
-                        };
-                    }
-                }
-                // Range：官方 `parseRange` + `If-Range`，含多段 multipart/byteranges。
-                let mut status = 200u16;
-                let mut out_headers = vec![
-                    ("content-type".into(), content_type(&target).into()),
-                    ("last-modified".into(), lm),
-                    ("accept-ranges".into(), "bytes".into()),
-                ];
-                let mut out = body;
-                // Go：空文件带 Range 时 `errNoOverlap` 且 size==0 → 忽略 Range，直接 200。
-                if let Some(range) = get_hdr("range").filter(|_| !out.is_empty()) {
-                    let if_range_ok = match get_hdr("if-range") {
-                        None => true,
-                        Some(ir) => match parse_http_date(&ir) {
-                            Some(t) => t == modtime,
-                            None => false,
-                        },
-                    };
-                    if if_range_ok {
-                        match parse_byte_ranges(&range, out.len()) {
-                            RangeSpec::Satisfiable { start, end } => {
-                                let total = out.len();
-                                let slice = out[start..=end].to_vec();
-                                status = 206;
-                                out_headers.push((
-                                    "content-range".into(),
-                                    format!("bytes {start}-{end}/{total}"),
-                                ));
-                                out = slice;
+                    } else if let Some(ius) = get_hdr("if-unmodified-since") {
+                        if let Some(t) = parse_http_date(&ius) {
+                            if modtime > t {
+                                // Go：`setLastModified` 在 `checkPreconditions` 之前，412 仍带 Last-Modified。
+                                return MasqResponse {
+                                    status: 412,
+                                    headers: vec![("last-modified".into(), lm.clone())],
+                                    body: vec![],
+                                };
                             }
-                            RangeSpec::Multipart(parts) => {
-                                let total = out.len();
-                                let ctype = content_type(&target).to_string();
-                                // Go `multipart.NewWriter` 的 boundary：随机十六进制串。
-                                let boundary = multipart_boundary();
-                                out_headers.retain(|(k, _): &(String, String)| !k.eq_ignore_ascii_case("content-type"));
-                                out_headers.push((
-                                    "content-type".into(),
-                                    format!("multipart/byteranges; boundary={boundary}"),
-                                ));
-                                let mut body = Vec::new();
-                                for (start, end) in parts {
-                                    body.extend_from_slice(
+                        }
+                    }
+                    if let Some(inm) = get_hdr("if-none-match") {
+                        if inm.split(',').any(|t| t.trim() == "*") {
+                            return MasqResponse {
+                                status: if is_get { 304 } else { 412 },
+                                headers: vec![("last-modified".into(), lm)],
+                                body: vec![],
+                            };
+                        }
+                    }
+                    // Range：官方 `parseRange` + `If-Range`，含多段 multipart/byteranges。
+                    let mut status = 200u16;
+                    let mut out_headers = vec![
+                        ("content-type".into(), content_type(&target).into()),
+                        ("last-modified".into(), lm),
+                        ("accept-ranges".into(), "bytes".into()),
+                    ];
+                    let mut out = body;
+                    // Go：空文件带 Range 时 `errNoOverlap` 且 size==0 → 忽略 Range，直接 200。
+                    if let Some(range) = get_hdr("range").filter(|_| !out.is_empty()) {
+                        let if_range_ok = match get_hdr("if-range") {
+                            None => true,
+                            Some(ir) => match parse_http_date(&ir) {
+                                Some(t) => t == modtime,
+                                None => false,
+                            },
+                        };
+                        if if_range_ok {
+                            match parse_byte_ranges(&range, out.len()) {
+                                RangeSpec::Satisfiable { start, end } => {
+                                    let total = out.len();
+                                    let slice = out[start..=end].to_vec();
+                                    status = 206;
+                                    out_headers.push((
+                                        "content-range".into(),
+                                        format!("bytes {start}-{end}/{total}"),
+                                    ));
+                                    out = slice;
+                                }
+                                RangeSpec::Multipart(parts) => {
+                                    let total = out.len();
+                                    let ctype = content_type(&target).to_string();
+                                    // Go `multipart.NewWriter` 的 boundary：随机十六进制串。
+                                    let boundary = multipart_boundary();
+                                    out_headers.retain(|(k, _): &(String, String)| {
+                                        !k.eq_ignore_ascii_case("content-type")
+                                    });
+                                    out_headers.push((
+                                        "content-type".into(),
+                                        format!("multipart/byteranges; boundary={boundary}"),
+                                    ));
+                                    let mut body = Vec::new();
+                                    for (start, end) in parts {
+                                        body.extend_from_slice(
                                         format!(
                                             "--{boundary}\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Type: {ctype}\r\n\r\n"
                                         )
                                         .as_bytes(),
                                     );
-                                    body.extend_from_slice(&out[start..=end]);
-                                    body.extend_from_slice(b"\r\n");
+                                        body.extend_from_slice(&out[start..=end]);
+                                        body.extend_from_slice(b"\r\n");
+                                    }
+                                    body.extend_from_slice(
+                                        format!("--{boundary}--\r\n").as_bytes(),
+                                    );
+                                    status = 206;
+                                    out = body;
                                 }
-                                body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-                                status = 206;
-                                out = body;
+                                RangeSpec::NotSatisfiable => {
+                                    return MasqResponse {
+                                        status: 416,
+                                        // `http.Error`：text/plain + nosniff + 自动 Content-Length。
+                                        headers: vec![
+                                            (
+                                                "content-range".into(),
+                                                format!("bytes */{}", out.len()),
+                                            ),
+                                            (
+                                                "content-type".into(),
+                                                "text/plain; charset=utf-8".into(),
+                                            ),
+                                            ("x-content-type-options".into(), "nosniff".into()),
+                                            (
+                                                "content-length".into(),
+                                                b"invalid range: failed to overlap\n"
+                                                    .len()
+                                                    .to_string(),
+                                            ),
+                                        ],
+                                        body: b"invalid range: failed to overlap\n".to_vec(),
+                                    };
+                                }
+                                RangeSpec::Ignore => {}
                             }
-                            RangeSpec::NotSatisfiable => {
-                                return MasqResponse {
-                                    status: 416,
-                                    // `http.Error`：text/plain + nosniff + 自动 Content-Length。
-                                    headers: vec![
-                                        ("content-range".into(), format!("bytes */{}", out.len())),
-                                        ("content-type".into(), "text/plain; charset=utf-8".into()),
-                                        ("x-content-type-options".into(), "nosniff".into()),
-                                        (
-                                            "content-length".into(),
-                                            b"invalid range: failed to overlap\n".len().to_string(),
-                                        ),
-                                    ],
-                                    body: b"invalid range: failed to overlap\n".to_vec(),
-                                };
-                            }
-                            RangeSpec::Ignore => {}
                         }
                     }
+                    // Go `serveContent`：总是 `Content-Length: sendSize`（HEAD 也要带）。
+                    out_headers.push(("content-length".into(), out.len().to_string()));
+                    if req.method.eq_ignore_ascii_case("HEAD") {
+                        out.clear();
+                    }
+                    MasqResponse {
+                        status,
+                        headers: out_headers,
+                        body: out,
+                    }
                 }
-                // Go `serveContent`：总是 `Content-Length: sendSize`（HEAD 也要带）。
-                out_headers.push(("content-length".into(), out.len().to_string()));
-                if req.method.eq_ignore_ascii_case("HEAD") {
-                    out.clear();
-                }
-                MasqResponse { status, headers: out_headers, body: out }
-            }
                 Err(_) => not_found(),
             }
         }
@@ -426,7 +464,11 @@ fn url_escape_path(s: &str) -> String {
 }
 
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&#34;").replace('\'', "&#39;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&#34;")
+        .replace('\'', "&#39;")
 }
 
 enum RangeSpec {
@@ -463,7 +505,9 @@ fn multipart_boundary() -> String {
 
 /// Go `parseRange` 的多段版本：返回可满足段的列表。
 fn parse_byte_ranges(v: &str, size: usize) -> RangeSpec {
-    let Some(rest) = v.trim().strip_prefix("bytes=") else { return RangeSpec::Ignore };
+    let Some(rest) = v.trim().strip_prefix("bytes=") else {
+        return RangeSpec::Ignore;
+    };
     if !rest.contains(',') {
         return parse_byte_range(v, size);
     }
@@ -488,26 +532,40 @@ fn parse_byte_ranges(v: &str, size: usize) -> RangeSpec {
         return RangeSpec::Ignore;
     }
     if parts.len() == 1 {
-        return RangeSpec::Satisfiable { start: parts[0].0, end: parts[0].1 };
+        return RangeSpec::Satisfiable {
+            start: parts[0].0,
+            end: parts[0].1,
+        };
     }
     RangeSpec::Multipart(parts)
 }
 
 fn parse_byte_range(v: &str, size: usize) -> RangeSpec {
-    let Some(rest) = v.trim().strip_prefix("bytes=") else { return RangeSpec::Ignore };
-    let Some((a, b)) = rest.split_once('-') else { return RangeSpec::Ignore };
+    let Some(rest) = v.trim().strip_prefix("bytes=") else {
+        return RangeSpec::Ignore;
+    };
+    let Some((a, b)) = rest.split_once('-') else {
+        return RangeSpec::Ignore;
+    };
     let a = a.trim();
     let b = b.trim();
     if a.is_empty() {
         // `bytes=-N`：最后 N 字节。
-        let Ok(n) = b.parse::<usize>() else { return RangeSpec::Ignore };
+        let Ok(n) = b.parse::<usize>() else {
+            return RangeSpec::Ignore;
+        };
         if n == 0 || size == 0 {
             return RangeSpec::NotSatisfiable;
         }
         let start = size.saturating_sub(n);
-        return RangeSpec::Satisfiable { start, end: size - 1 };
+        return RangeSpec::Satisfiable {
+            start,
+            end: size - 1,
+        };
     }
-    let Ok(start) = a.parse::<usize>() else { return RangeSpec::Ignore };
+    let Ok(start) = a.parse::<usize>() else {
+        return RangeSpec::Ignore;
+    };
     if start >= size {
         return RangeSpec::NotSatisfiable;
     }
@@ -538,7 +596,11 @@ fn parse_http_date(s: &str) -> Option<u64> {
                 return None;
             }
             let year = parts[4].parse::<u64>().ok()?;
-            let (h, m, sec) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
+            let (h, m, sec) = (
+                hms[0].parse().ok()?,
+                hms[1].parse().ok()?,
+                hms[2].parse().ok()?,
+            );
             return unix_from_parts(year, mon_index(parts[1])?, day, h, m, sec);
         }
         return None;
@@ -561,7 +623,11 @@ fn parse_http_date(s: &str) -> Option<u64> {
         if hms.len() != 3 {
             return None;
         }
-        let (h, m, sec) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
+        let (h, m, sec) = (
+            hms[0].parse().ok()?,
+            hms[1].parse().ok()?,
+            hms[2].parse().ok()?,
+        );
         return unix_from_parts(year, mon_index(huh[1])?, day, h, m, sec);
     }
     let parts: Vec<&str> = s.split_whitespace().collect();
@@ -570,8 +636,18 @@ fn parse_http_date(s: &str) -> Option<u64> {
     }
     let day: u64 = parts[1].parse().ok()?;
     let mon = match parts[2] {
-        "Jan" => 0, "Feb" => 1, "Mar" => 2, "Apr" => 3, "May" => 4, "Jun" => 5,
-        "Jul" => 6, "Aug" => 7, "Sep" => 8, "Oct" => 9, "Nov" => 10, "Dec" => 11,
+        "Jan" => 0,
+        "Feb" => 1,
+        "Mar" => 2,
+        "Apr" => 3,
+        "May" => 4,
+        "Jun" => 5,
+        "Jul" => 6,
+        "Aug" => 7,
+        "Sep" => 8,
+        "Oct" => 9,
+        "Nov" => 10,
+        "Dec" => 11,
         _ => return None,
     };
     let year: u64 = parts[3].parse().ok()?;
@@ -579,14 +655,28 @@ fn parse_http_date(s: &str) -> Option<u64> {
     if hms.len() != 3 {
         return None;
     }
-    let (h, m, sec): (u64, u64, u64) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
+    let (h, m, sec): (u64, u64, u64) = (
+        hms[0].parse().ok()?,
+        hms[1].parse().ok()?,
+        hms[2].parse().ok()?,
+    );
     unix_from_parts(year, mon, day, h, m, sec)
 }
 
 fn mon_index(m: &str) -> Option<u64> {
     Some(match m {
-        "Jan" => 0, "Feb" => 1, "Mar" => 2, "Apr" => 3, "May" => 4, "Jun" => 5,
-        "Jul" => 6, "Aug" => 7, "Sep" => 8, "Oct" => 9, "Nov" => 10, "Dec" => 11,
+        "Jan" => 0,
+        "Feb" => 1,
+        "Mar" => 2,
+        "Apr" => 3,
+        "May" => 4,
+        "Jun" => 5,
+        "Jul" => 6,
+        "Aug" => 7,
+        "Sep" => 8,
+        "Oct" => 9,
+        "Nov" => 10,
+        "Dec" => 11,
         _ => return None,
     })
 }
@@ -601,7 +691,20 @@ fn unix_from_parts(year: u64, mon: u64, day: u64, h: u64, m: u64, sec: u64) -> O
         y += 1;
     }
     let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
-    let md = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let md = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     for mth in 0..mon {
         days += md[mth as usize];
     }
@@ -631,7 +734,20 @@ fn http_date(p: &std::path::Path) -> String {
         y += 1;
     }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let md = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let md = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     let mut mo = 0usize;
     while mo < 12 && d >= md[mo] {
         d -= md[mo];
@@ -640,7 +756,9 @@ fn http_date(p: &std::path::Path) -> String {
     let wday = ((days + 4) % 7) as usize;
     let sec = secs % 86400;
     let w = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][wday];
-    let mn = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][mo];
+    let mn = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][mo];
     format!(
         "{w}, {:02} {mn} {y} {:02}:{:02}:{:02} GMT",
         d + 1,
@@ -660,8 +778,16 @@ fn base64_std(b: &[u8]) -> String {
             | *c.get(2).unwrap_or(&0) as u32;
         out.push(T[((n >> 18) & 63) as usize] as char);
         out.push(T[((n >> 12) & 63) as usize] as char);
-        out.push(if c.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -674,7 +800,10 @@ fn not_found_response() -> MasqResponse {
         headers: vec![
             ("content-type".into(), "text/plain; charset=utf-8".into()),
             ("x-content-type-options".into(), "nosniff".into()),
-            ("content-length".into(), b"404 page not found\n".len().to_string()),
+            (
+                "content-length".into(),
+                b"404 page not found\n".len().to_string(),
+            ),
         ],
         body: b"404 page not found\n".to_vec(),
     }
@@ -729,8 +858,15 @@ pub(crate) fn check_masquerade(m: &crate::config::Masquerade) -> Result<(), Stri
 
 /// `proxy` 上游地址：`http`/`https` 走 TCP，`unix`（含空 scheme）走本地 socket。
 enum ProxyDest {
-    Http { scheme: String, host: String, port: u16, base_path: String },
-    Unix { path: String },
+    Http {
+        scheme: String,
+        host: String,
+        port: u16,
+        base_path: String,
+    },
+    Unix {
+        path: String,
+    },
 }
 
 /// 官方 `url.Parse(config.MasqUrl)` 的等价：`unix://` 与空 scheme 都取 `u.Path`
@@ -741,13 +877,22 @@ fn parse_proxy_url(u: &str) -> Option<ProxyDest> {
             Some(i) => &rest[i..],
             None => "/",
         };
-        return Some(ProxyDest::Unix { path: path.to_string() });
+        return Some(ProxyDest::Unix {
+            path: path.to_string(),
+        });
     }
     if !u.contains("://") {
-        return Some(ProxyDest::Unix { path: u.to_string() });
+        return Some(ProxyDest::Unix {
+            path: u.to_string(),
+        });
     }
     let (scheme, host, port, base_path) = split_url(u)?;
-    Some(ProxyDest::Http { scheme, host, port, base_path })
+    Some(ProxyDest::Http {
+        scheme,
+        host,
+        port,
+        base_path,
+    })
 }
 
 fn split_url(u: &str) -> Option<(String, String, u16, String)> {
@@ -767,7 +912,11 @@ fn split_url(u: &str) -> Option<(String, String, u16, String)> {
         scheme.to_string(),
         host,
         port,
-        if path.is_empty() { "/".to_string() } else { path.to_string() },
+        if path.is_empty() {
+            "/".to_string()
+        } else {
+            path.to_string()
+        },
     ))
 }
 
@@ -844,13 +993,20 @@ fn parse_proxy_cfg(raw: &str) -> Option<ProxyCfg> {
     if host.is_empty() {
         return None;
     }
-    Some(ProxyCfg { scheme, host, port, auth })
+    Some(ProxyCfg {
+        scheme,
+        host,
+        port,
+        auth,
+    })
 }
 
 /// `NO_PROXY` 匹配（Go `httpproxy` 的子集）：`*`、域名后缀（可带前导点）、IP、IPv4 CIDR、
 /// 可带 `:port` 限定。
 fn no_proxy_match(entries: &str, host: &str, port: u16) -> bool {
-    let host_l = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let host_l = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     for raw in entries.split(',') {
         let e = raw.trim();
         if e.is_empty() {
@@ -879,7 +1035,10 @@ fn no_proxy_match(entries: &str, host: &str, port: u16) -> bool {
         }
         let pat_l = pat.to_ascii_lowercase();
         // IP 字面量（v4/v6）精确匹配。
-        if let (Ok(a), Ok(b)) = (pat_l.parse::<std::net::IpAddr>(), host_l.parse::<std::net::IpAddr>()) {
+        if let (Ok(a), Ok(b)) = (
+            pat_l.parse::<std::net::IpAddr>(),
+            host_l.parse::<std::net::IpAddr>(),
+        ) {
             if a == b {
                 return true;
             }
@@ -887,15 +1046,28 @@ fn no_proxy_match(entries: &str, host: &str, port: u16) -> bool {
         }
         // CIDR（Go 支持 IPv4/IPv6）。
         if let Some((net, bits)) = pat_l.split_once('/') {
-            let Ok(bits) = bits.parse::<u8>() else { continue };
-            if let (Ok(net_ip), Ok(host_ip)) = (net.parse::<std::net::IpAddr>(), host_l.parse::<std::net::IpAddr>()) {
+            let Ok(bits) = bits.parse::<u8>() else {
+                continue;
+            };
+            if let (Ok(net_ip), Ok(host_ip)) = (
+                net.parse::<std::net::IpAddr>(),
+                host_l.parse::<std::net::IpAddr>(),
+            ) {
                 let matched = match (net_ip, host_ip) {
                     (std::net::IpAddr::V4(n), std::net::IpAddr::V4(h)) => {
-                        let mask = if bits == 0 { 0u32 } else { u32::MAX << (32 - bits.min(32)) };
+                        let mask = if bits == 0 {
+                            0u32
+                        } else {
+                            u32::MAX << (32 - bits.min(32))
+                        };
                         (u32::from(n) & mask) == (u32::from(h) & mask)
                     }
                     (std::net::IpAddr::V6(n), std::net::IpAddr::V6(h)) => {
-                        let mask = if bits == 0 { 0u128 } else { u128::MAX << (128 - bits.min(128)) };
+                        let mask = if bits == 0 {
+                            0u128
+                        } else {
+                            u128::MAX << (128 - bits.min(128))
+                        };
                         (u128::from(n) & mask) == (u128::from(h) & mask)
                     }
                     _ => false,
@@ -942,23 +1114,39 @@ struct ProxyEnv {
 
 impl ProxyEnv {
     fn from_process() -> ProxyEnv {
-        let get = |a: &str, b: &str| std::env::var(a).ok().or_else(|| std::env::var(b).ok()).unwrap_or_default();
+        let get = |a: &str, b: &str| {
+            std::env::var(a)
+                .ok()
+                .or_else(|| std::env::var(b).ok())
+                .unwrap_or_default()
+        };
         ProxyEnv {
             http: get("HTTP_PROXY", "http_proxy"),
             https: get("HTTPS_PROXY", "https_proxy"),
             no_proxy: get("NO_PROXY", "no_proxy"),
-            cgi: std::env::var("REQUEST_METHOD").map(|v| !v.is_empty()).unwrap_or(false),
+            cgi: std::env::var("REQUEST_METHOD")
+                .map(|v| !v.is_empty())
+                .unwrap_or(false),
         }
     }
 }
 
 /// 按 Go `ProxyFromEnvironment` 的规则选代理：http 目标读 `HTTP_PROXY`，https 目标读
 /// `HTTPS_PROXY`；`NO_PROXY` 命中则直连。
-fn proxy_for(env: &ProxyEnv, scheme: &str, host: &str, port: u16) -> Result<Option<ProxyCfg>, String> {
+fn proxy_for(
+    env: &ProxyEnv,
+    scheme: &str,
+    host: &str,
+    port: u16,
+) -> Result<Option<ProxyCfg>, String> {
     if !env.no_proxy.trim().is_empty() && no_proxy_match(&env.no_proxy, host, port) {
         return Ok(None);
     }
-    let raw = if scheme == "https" { env.https.trim() } else { env.http.trim() };
+    let raw = if scheme == "https" {
+        env.https.trim()
+    } else {
+        env.http.trim()
+    };
     if raw.is_empty() {
         return Ok(None);
     }
@@ -984,8 +1172,15 @@ async fn h2_forward(
     dial_target: &str,
 ) -> MasqResponse {
     let bad = |msg: &str| {
-        crate::log_line(crate::LogLevel::Warning, &format!("hysteria masquerade proxy: {msg}"));
-        MasqResponse { status: 502, headers: vec![], body: Vec::new() }
+        crate::log_line(
+            crate::LogLevel::Warning,
+            &format!("hysteria masquerade proxy: {msg}"),
+        );
+        MasqResponse {
+            status: 502,
+            headers: vec![],
+            body: Vec::new(),
+        }
     };
     let h2 = match crate::http2::H2Conn::handshake(conn).await {
         Ok(c) => c,
@@ -997,7 +1192,11 @@ async fn h2_forward(
     )
     .await
     {
-        Ok(Ok((status, headers, body))) => MasqResponse { status, headers, body },
+        Ok(Ok((status, headers, body))) => MasqResponse {
+            status,
+            headers,
+            body,
+        },
         Ok(Err(e)) => bad(&format!("h2 request {dial_target}: {e}")),
         Err(_) => bad(&format!("h2 request {dial_target}: timeout")),
     }
@@ -1028,8 +1227,15 @@ async fn proxy_forward_impl(
     forced: Option<ProxyCfg>,
 ) -> MasqResponse {
     let bad = |msg: &str| {
-        crate::log_line(crate::LogLevel::Warning, &format!("hysteria masquerade proxy: {msg}"));
-        MasqResponse { status: 502, headers: vec![], body: Vec::new() }
+        crate::log_line(
+            crate::LogLevel::Warning,
+            &format!("hysteria masquerade proxy: {msg}"),
+        );
+        MasqResponse {
+            status: 502,
+            headers: vec![],
+            body: Vec::new(),
+        }
     };
     let Some(url) = m.url.as_deref().filter(|u| !u.is_empty()) else {
         return bad("missing url");
@@ -1040,13 +1246,23 @@ async fn proxy_forward_impl(
     };
     // unix 上游按官方改写为 `http://localhost`：路径拼接与 Host 都按 localhost 处理。
     let (scheme, host, port, base_path) = match &dest {
-        ProxyDest::Http { scheme, host, port, base_path } => {
+        ProxyDest::Http {
+            scheme,
+            host,
+            port,
+            base_path,
+        } => {
             if scheme != "http" && scheme != "https" {
                 return bad(&format!("unsupported scheme {scheme}"));
             }
             (scheme.clone(), host.clone(), *port, base_path.clone())
         }
-        ProxyDest::Unix { .. } => ("http".to_string(), "localhost".to_string(), 0u16, String::new()),
+        ProxyDest::Unix { .. } => (
+            "http".to_string(),
+            "localhost".to_string(),
+            0u16,
+            String::new(),
+        ),
     };
     let target_path = format!("{}{}", base_path.trim_end_matches('/'), req.path);
     // Go `http.Transport` 默认 `Proxy: ProxyFromEnvironment`（`http.DefaultTransport`）。
@@ -1119,15 +1335,24 @@ async fn proxy_forward_impl(
                 if reuse.is_none() {
                     reuse = Some(c.conn);
                 } else {
-                    leftovers.push(PooledConn { conn: c.conn, idle: c.idle });
+                    leftovers.push(PooledConn {
+                        conn: c.conn,
+                        idle: c.idle,
+                    });
                 }
             }
         }
     }
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n", req.method, request_target, host_header);
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n",
+        req.method, request_target, host_header
+    );
     if let Some(p) = &proxy {
         if let Some(auth) = &p.auth {
-            head.push_str(&format!("Proxy-Authorization: Basic {}\r\n", base64_std(auth.as_bytes())));
+            head.push_str(&format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                base64_std(auth.as_bytes())
+            ));
         }
     }
     if m.x_forwarded.unwrap_or(false) {
@@ -1183,20 +1408,33 @@ async fn proxy_forward_impl(
                     )
                     .await?;
                     let is_h2 = tls.alpn() == Some("h2");
-                    return Ok::<_, std::io::Error>((Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>, is_h2));
+                    return Ok::<_, std::io::Error>((
+                        Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>,
+                        is_h2,
+                    ));
                 }
                 return Ok::<_, std::io::Error>((stream, false));
             }
             let mut stream: Box<dyn AsyncReadWrite + Unpin + Send> = if p.scheme == "https" {
-                Box::new(crate::tls13::connect_with_alpn(tcp, &p.host, None, None, false, vec![]).await?)
+                Box::new(
+                    crate::tls13::connect_with_alpn(tcp, &p.host, None, None, false, vec![])
+                        .await?,
+                )
             } else {
                 Box::new(tcp)
             };
             if scheme == "https" {
-                let authority = if port == 0 || port == 443 { host.clone() } else { format!("{host}:{port}") };
+                let authority = if port == 0 || port == 443 {
+                    host.clone()
+                } else {
+                    format!("{host}:{port}")
+                };
                 let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
                 if let Some(auth) = &p.auth {
-                    req.push_str(&format!("Proxy-Authorization: Basic {}\r\n", base64_std(auth.as_bytes())));
+                    req.push_str(&format!(
+                        "Proxy-Authorization: Basic {}\r\n",
+                        base64_std(auth.as_bytes())
+                    ));
                 }
                 req.push_str("\r\n");
                 stream.write_all(req.as_bytes()).await?;
@@ -1205,18 +1443,27 @@ async fn proxy_forward_impl(
                 let mut byte = [0u8; 1];
                 while !buf.ends_with(b"\r\n\r\n") {
                     if buf.len() > 16384 {
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "CONNECT response too large"));
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "CONNECT response too large",
+                        ));
                     }
                     let n = stream.read(&mut byte).await?;
                     if n == 0 {
-                        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "CONNECT eof"));
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "CONNECT eof",
+                        ));
                     }
                     buf.push(byte[0]);
                 }
                 let text = String::from_utf8_lossy(&buf).to_string();
                 let first = text.lines().next().unwrap_or("");
                 if !first.contains(" 200 ") {
-                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("CONNECT rejected: {first}")));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("CONNECT rejected: {first}"),
+                    ));
                 }
                 let tls = crate::tls13::connect_with_alpn(
                     stream,
@@ -1228,14 +1475,20 @@ async fn proxy_forward_impl(
                 )
                 .await?;
                 let is_h2 = tls.alpn() == Some("h2");
-                return Ok::<_, std::io::Error>((Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>, is_h2));
+                return Ok::<_, std::io::Error>((
+                    Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>,
+                    is_h2,
+                ));
             }
             return Ok::<_, std::io::Error>((stream, false));
         }
         match &dest {
             ProxyDest::Unix { path } => {
                 let unix = tokio::net::UnixStream::connect(path).await?;
-                Ok::<_, std::io::Error>((Box::new(unix) as Box<dyn AsyncReadWrite + Unpin + Send>, false))
+                Ok::<_, std::io::Error>((
+                    Box::new(unix) as Box<dyn AsyncReadWrite + Unpin + Send>,
+                    false,
+                ))
             }
             ProxyDest::Http { .. } => {
                 let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
@@ -1251,15 +1504,22 @@ async fn proxy_forward_impl(
                     )
                     .await?;
                     let is_h2 = tls.alpn() == Some("h2");
-                    Ok::<_, std::io::Error>((Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>, is_h2))
+                    Ok::<_, std::io::Error>((
+                        Box::new(tls) as Box<dyn AsyncReadWrite + Unpin + Send>,
+                        is_h2,
+                    ))
                 } else {
-                    Ok::<_, std::io::Error>((Box::new(tcp) as Box<dyn AsyncReadWrite + Unpin + Send>, false))
+                    Ok::<_, std::io::Error>((
+                        Box::new(tcp) as Box<dyn AsyncReadWrite + Unpin + Send>,
+                        false,
+                    ))
                 }
             }
         }
     };
     // Go `Transport` 对幂等请求会在复用连接失败时重试一次。
-    let retryable = matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD") && req.body.is_empty();
+    let retryable =
+        matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD") && req.body.is_empty();
     let was_reused = reuse.is_some();
     let (mut conn, use_h2) = match reuse {
         Some(c) => (c, false),
@@ -1303,7 +1563,15 @@ async fn proxy_forward_impl(
         h2_headers.push((k.clone(), v.clone()));
     }
     if use_h2 {
-        return h2_forward(conn, &h2_uri, &h2_headers, &req.method, &req.body, &dial_target).await;
+        return h2_forward(
+            conn,
+            &h2_uri,
+            &h2_headers,
+            &req.method,
+            &req.body,
+            &dial_target,
+        )
+        .await;
     }
     let buf = head.into_bytes();
     let mut raw = Vec::new();
@@ -1329,7 +1597,15 @@ async fn proxy_forward_impl(
                     match tokio::time::timeout(std::time::Duration::from_secs(5), dial()).await {
                         Ok(Ok((c, true))) => {
                             // 重试拿到的新连接协商成 h2：官方 `Transport` 也会照常用，直接走 h2。
-                            return h2_forward(c, &h2_uri, &h2_headers, &req.method, &req.body, &dial_target).await;
+                            return h2_forward(
+                                c,
+                                &h2_uri,
+                                &h2_headers,
+                                &req.method,
+                                &req.body,
+                                &dial_target,
+                            )
+                            .await;
                         }
                         Ok(Ok((c, false))) => {
                             conn = c;
@@ -1346,7 +1622,15 @@ async fn proxy_forward_impl(
                     match tokio::time::timeout(std::time::Duration::from_secs(5), dial()).await {
                         Ok(Ok((c, true))) => {
                             // 重试拿到的新连接协商成 h2：官方 `Transport` 也会照常用，直接走 h2。
-                            return h2_forward(c, &h2_uri, &h2_headers, &req.method, &req.body, &dial_target).await;
+                            return h2_forward(
+                                c,
+                                &h2_uri,
+                                &h2_headers,
+                                &req.method,
+                                &req.body,
+                                &dial_target,
+                            )
+                            .await;
                         }
                         Ok(Ok((c, false))) => {
                             conn = c;
@@ -1366,7 +1650,10 @@ async fn proxy_forward_impl(
             Err(p) => p.into_inner(),
         };
         let entry = g.entry(pool_key.clone()).or_default();
-        entry.push(PooledConn { conn, idle: std::time::Instant::now() });
+        entry.push(PooledConn {
+            conn,
+            idle: std::time::Instant::now(),
+        });
         entry.append(&mut leftovers);
         if entry.len() > H1_POOL_MAX_PER_KEY {
             entry.truncate(H1_POOL_MAX_PER_KEY);
@@ -1393,7 +1680,9 @@ async fn proxy_forward_impl(
         if let Some(pos) = line.iter().position(|b| *b == b':') {
             let k = String::from_utf8_lossy(&line[..pos]).trim().to_string();
             let v = String::from_utf8_lossy(&line[pos + 1..]).trim().to_string();
-            if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+            if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
                 chunked = true;
                 continue;
             }
@@ -1403,8 +1692,16 @@ async fn proxy_forward_impl(
             headers.push((k, v));
         }
     }
-    let body = if chunked { dechunk(body_raw) } else { body_raw.to_vec() };
-    MasqResponse { status, headers, body }
+    let body = if chunked {
+        dechunk(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+    MasqResponse {
+        status,
+        headers,
+        body,
+    }
 }
 
 fn split_http_response(raw: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -1416,12 +1713,16 @@ fn dechunk(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < raw.len() {
-        let Some(nl) = raw[i..].iter().position(|b| *b == b'\n') else { break };
+        let Some(nl) = raw[i..].iter().position(|b| *b == b'\n') else {
+            break;
+        };
         let line = &raw[i..i + nl];
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let size_str = String::from_utf8_lossy(line);
         let size_str = size_str.split(';').next().unwrap_or("").trim();
-        let Ok(size) = usize::from_str_radix(size_str, 16) else { break };
+        let Ok(size) = usize::from_str_radix(size_str, 16) else {
+            break;
+        };
         i += nl + 1;
         if size == 0 {
             break;
@@ -1447,8 +1748,9 @@ struct PooledConn {
 }
 
 fn h1_pool() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<PooledConn>>> {
-    static POOL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<PooledConn>>>> =
-        std::sync::OnceLock::new();
+    static POOL: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<PooledConn>>>,
+    > = std::sync::OnceLock::new();
     POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -1461,9 +1763,9 @@ async fn h1_conn_alive(conn: &mut (dyn AsyncReadWrite + Unpin + Send)) -> bool {
     use tokio::io::AsyncReadExt;
     let mut buf = [0u8; 1];
     match tokio::time::timeout(std::time::Duration::from_millis(1), conn.read(&mut buf)).await {
-        Err(_) => true,           // 1ms 内没有可读数据 = 连接还活着
+        Err(_) => true, // 1ms 内没有可读数据 = 连接还活着
         Ok(Ok(0)) | Ok(Err(_)) => false,
-        Ok(Ok(_)) => false,       // 有污数据，不能复用
+        Ok(Ok(_)) => false, // 有污数据，不能复用
     }
 }
 
@@ -1477,17 +1779,27 @@ async fn socks5_tunnel(
     use tokio::io::AsyncReadExt;
     let has_auth = auth.is_some();
     // 问候：版本 5 + 方法（0x00 无认证 / 0x02 用户名密码）。
-    let greeting: &[u8] = if has_auth { &[0x05, 0x02, 0x00, 0x02] } else { &[0x05, 0x01, 0x00] };
+    let greeting: &[u8] = if has_auth {
+        &[0x05, 0x02, 0x00, 0x02]
+    } else {
+        &[0x05, 0x01, 0x00]
+    };
     conn.write_all(greeting).await?;
     let mut rep = [0u8; 2];
     conn.read_exact(&mut rep).await?;
     if rep[0] != 0x05 {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "socks5: bad version"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "socks5: bad version",
+        ));
     }
     match rep[1] {
         0x00 => {}
         0x02 if has_auth => {
-            let (u, p) = auth.unwrap_or("").split_once(':').unwrap_or((auth.unwrap_or(""), ""));
+            let (u, p) = auth
+                .unwrap_or("")
+                .split_once(':')
+                .unwrap_or((auth.unwrap_or(""), ""));
             let mut m = vec![0x01, u.len() as u8];
             m.extend_from_slice(u.as_bytes());
             m.push(p.len() as u8);
@@ -1496,7 +1808,10 @@ async fn socks5_tunnel(
             let mut r = [0u8; 2];
             conn.read_exact(&mut r).await?;
             if r[1] != 0x00 {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "socks5: auth failed"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "socks5: auth failed",
+                ));
             }
         }
         m => {
@@ -1565,12 +1880,18 @@ async fn h1_read_line(
     use tokio::io::AsyncReadExt;
     loop {
         if raw.len() > cap {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "header too large"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "header too large",
+            ));
         }
         let mut b = [0u8; 1];
         let n = conn.read(&mut b).await?;
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof",
+            ));
         }
         raw.push(b[0]);
         if b[0] == b'\n' {
@@ -1603,7 +1924,9 @@ async fn h1_read_response(
             continue;
         }
         if let Some(pos) = line.iter().position(|b| *b == b':') {
-            let k = String::from_utf8_lossy(&line[..pos]).trim().to_ascii_lowercase();
+            let k = String::from_utf8_lossy(&line[..pos])
+                .trim()
+                .to_ascii_lowercase();
             let v = String::from_utf8_lossy(&line[pos + 1..]).trim().to_string();
             match k.as_str() {
                 "content-length" => content_length = v.parse::<usize>().ok(),
@@ -1705,8 +2028,9 @@ impl AsyncWrite for QuicStream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         match std::pin::Pin::new(&mut self.send).poll_write(cx, buf) {
             std::task::Poll::Ready(Ok(n)) => std::task::Poll::Ready(Ok(n)),
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::other(e.to_string(),
-            ))),
+            std::task::Poll::Ready(Err(e)) => {
+                std::task::Poll::Ready(Err(std::io::Error::other(e.to_string())))
+            }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
@@ -1716,8 +2040,9 @@ impl AsyncWrite for QuicStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match std::pin::Pin::new(&mut self.send).poll_flush(cx) {
             std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(())),
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::other(e.to_string(),
-            ))),
+            std::task::Poll::Ready(Err(e)) => {
+                std::task::Poll::Ready(Err(std::io::Error::other(e.to_string())))
+            }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
@@ -1727,8 +2052,9 @@ impl AsyncWrite for QuicStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match std::pin::Pin::new(&mut self.send).poll_shutdown(cx) {
             std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(())),
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::other(e.to_string(),
-            ))),
+            std::task::Poll::Ready(Err(e)) => {
+                std::task::Poll::Ready(Err(std::io::Error::other(e.to_string())))
+            }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
@@ -1740,7 +2066,10 @@ async fn read_varint_stream(r: &mut quinn::RecvStream) -> std::io::Result<u64> {
     let v = loop {
         let n = r.read(&mut buf[got..got + 1]).await?;
         let Some(n) = n else {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "varint eof"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "varint eof",
+            ));
         };
         if n == 0 {
             continue;
@@ -1771,10 +2100,9 @@ async fn read_exact_stream(r: &mut quinn::RecvStream, n: usize) -> std::io::Resu
     let mut buf = vec![0u8; n];
     let mut got = 0usize;
     while got < n {
-        let k = r
-            .read(&mut buf[got..])
-            .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("stream read: {e}")))?;
+        let k = r.read(&mut buf[got..]).await.map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("stream read: {e}"))
+        })?;
         let Some(k) = k else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -1791,7 +2119,10 @@ async fn read_frame(r: &mut quinn::RecvStream) -> std::io::Result<(u64, Vec<u8>)
     let kind = read_varint_stream(r).await?;
     let len = read_varint_stream(r).await?;
     if len > 65536 {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame too large"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
     }
     let payload = read_exact_stream(r, len as usize).await?;
     Ok((kind, payload))
@@ -1852,7 +2183,7 @@ impl QpackCtx {
                                 String::from_utf8_lossy(&f.value).to_string(),
                             )
                         })
-                        .collect()
+                        .collect();
                 }
                 Err(crate::h3_qpack::DecoderError::MissingRefs(need)) => {
                     crate::log_line(
@@ -1968,7 +2299,10 @@ async fn write_frame(w: &mut quinn::SendStream, kind: u64, payload: &[u8]) -> st
     Ok(())
 }
 
-async fn write_headers(w: &mut quinn::SendStream, fields: &[(String, String)]) -> std::io::Result<()> {
+async fn write_headers(
+    w: &mut quinn::SendStream,
+    fields: &[(String, String)],
+) -> std::io::Result<()> {
     let block = qpack_encode(fields);
     write_frame(w, 0x1, &block).await
 }
@@ -1982,7 +2316,12 @@ struct ConnState {
 /// UDP 会话处理器：拿到会话后返回一个代表整个会话生命周期的 future。
 pub type UdpFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 pub type UdpHandler = Arc<
-    dyn Fn(quinn::Connection, u32, tokio::sync::mpsc::Receiver<Vec<u8>>, Option<HysteriaUser>) -> UdpFuture
+    dyn Fn(
+            quinn::Connection,
+            u32,
+            tokio::sync::mpsc::Receiver<Vec<u8>>,
+            Option<HysteriaUser>,
+        ) -> UdpFuture
         + Send
         + Sync,
 >;
@@ -2080,10 +2419,19 @@ pub async fn serve_with_socket(
             crate::http3::load_cert(&cfg.cert_file)?,
             crate::http3::load_key(&cfg.key_file)?,
         )
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("hysteria cert/key: {e}")))?;
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("hysteria cert/key: {e}"),
+            )
+        })?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("hysteria quic tls: {e}")))?;
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("hysteria quic tls: {e}"),
+        )
+    })?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
     // 官方 `MaxDatagramFrameSize: 1200` + `EnableDatagrams: true`。
@@ -2101,7 +2449,12 @@ pub async fn serve_with_socket(
     // quinn 的窗口是固定值，取官方 `Max*` 作为上限近似，见 KNOWN-DIFF #44。
     crate::quic_params::apply(cfg.quic.as_ref(), &mut transport);
     // 官方 `quic.Transport{DisableGSO}` 的服务端等价（见 hysteria.rs 注释）。
-    if cfg.quic.as_ref().and_then(|q| q.disable_gso).unwrap_or(false) {
+    if cfg
+        .quic
+        .as_ref()
+        .and_then(|q| q.disable_gso)
+        .unwrap_or(false)
+    {
         transport.enable_segmentation_offload(false);
     }
     // 官方 26.11.9 的 hysteria 传输**不打印**任何 cc / 连接级日志（批次 436 实测：
@@ -2128,7 +2481,8 @@ pub async fn serve_with_socket(
         .map_err(|e| std::io::Error::other(e.to_string()))?
     };
     let sock = match cfg.filter.clone() {
-        Some(f) => crate::udp_filter::FilteredSocket::new(base_sock, f) as std::sync::Arc<dyn quinn::AsyncUdpSocket>,
+        Some(f) => crate::udp_filter::FilteredSocket::new(base_sock, f)
+            as std::sync::Arc<dyn quinn::AsyncUdpSocket>,
         None => base_sock,
     };
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -2139,7 +2493,9 @@ pub async fn serve_with_socket(
     )?;
     let cb = Arc::new(cb);
     loop {
-        let Some(connecting) = endpoint.accept().await else { break };
+        let Some(connecting) = endpoint.accept().await else {
+            break;
+        };
         let cfg = cfg.clone();
         let cb = cb.clone();
         let peer_addr = connecting.remote_address();
@@ -2157,8 +2513,8 @@ pub async fn serve_with_socket(
             };
             let remote = conn.remote_address();
             if source_filtered(cfg.filter.as_deref(), remote) {
-                    // 官方在 `ListenPacket.ReadFrom` 就丢掉这个包（不落任何日志），
-                    // 对端表现为握手后立刻被断。
+                // 官方在 `ListenPacket.ReadFrom` 就丢掉这个包（不落任何日志），
+                // 对端表现为握手后立刻被断。
                 conn.close(0u32.into(), b"filtered");
                 return;
             }
@@ -2185,9 +2541,9 @@ pub async fn serve_with_socket(
                         let mut head = Vec::with_capacity(8);
                         varint_put(&mut head, 0x0); // stream type: control
                         varint_put(&mut head, 0x4); // frame type: SETTINGS
-                        // SETTINGS payload：声明动态表容量与阻塞上限，允许客户端按 RFC 9204
-                        // 使用动态表（与官方 quic-go 服务端一致，不再要求客户端只用静态表）；
-                        // 另加 MAX_FIELD_SECTION_SIZE=65536。
+                                                    // SETTINGS payload：声明动态表容量与阻塞上限，允许客户端按 RFC 9204
+                                                    // 使用动态表（与官方 quic-go 服务端一致，不再要求客户端只用静态表）；
+                                                    // 另加 MAX_FIELD_SECTION_SIZE=65536。
                         let mut payload = Vec::with_capacity(16);
                         varint_put(&mut payload, 0x1);
                         varint_put(&mut payload, QPACK_MAX_TABLE_CAPACITY as u64);
@@ -2208,7 +2564,10 @@ pub async fn serve_with_socket(
                     }
                 });
             }
-            let state = Arc::new(tokio::sync::Mutex::new(ConnState { auth: false, user: None }));
+            let state = Arc::new(tokio::sync::Mutex::new(ConnState {
+                auth: false,
+                user: None,
+            }));
             // 单向流按 stream type 分派：control(0x0) 读掉、QPACK encoder(0x2) 喂给动态表
             // 解码器、其余（含客户端自开的 decoder 流）读掉，避免流控卡住对端。
             let uni = conn.clone();
@@ -2217,7 +2576,9 @@ pub async fn serve_with_socket(
                 while let Ok(mut recv) = uni.accept_uni().await {
                     let qpack = qpack_uni.clone();
                     tokio::spawn(async move {
-                        let Ok(kind) = read_varint_stream(&mut recv).await else { return };
+                        let Ok(kind) = read_varint_stream(&mut recv).await else {
+                            return;
+                        };
                         if kind == 0x2 {
                             serve_qpack_encoder(recv, qpack).await;
                             return;
@@ -2242,7 +2603,9 @@ pub async fn serve_with_socket(
                 let idle = cfg.udp_idle.max(1);
                 tokio::spawn(async move {
                     let routes: Arc<
-                        tokio::sync::Mutex<std::collections::HashMap<u32, tokio::sync::mpsc::Sender<Vec<u8>>>>,
+                        tokio::sync::Mutex<
+                            std::collections::HashMap<u32, tokio::sync::mpsc::Sender<Vec<u8>>>,
+                        >,
                     > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
                     loop {
                         let d = match dg.read_datagram().await {
@@ -2261,10 +2624,16 @@ pub async fn serve_with_socket(
                         // 新会话：官方只在已鉴权时 addConn。
                         let authed_user = {
                             let st = state.lock().await;
-                            if st.auth { Some(st.user.clone()) } else { None }
+                            if st.auth {
+                                Some(st.user.clone())
+                            } else {
+                                None
+                            }
                         };
                         let Some(user) = authed_user else { continue };
-                        let Some(on_udp) = cb.on_udp.clone() else { continue };
+                        let Some(on_udp) = cb.on_udp.clone() else {
+                            continue;
+                        };
                         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
                         routes.lock().await.insert(id, tx.clone());
                         let _ = tx.try_send(d.to_vec());
@@ -2280,9 +2649,7 @@ pub async fn serve_with_socket(
                 });
             } else {
                 let dg = conn.clone();
-                tokio::spawn(async move {
-                    while dg.read_datagram().await.is_ok() {}
-                });
+                tokio::spawn(async move { while dg.read_datagram().await.is_ok() {} });
             }
 
             while let Ok((mut send, mut recv)) = conn.accept_bi().await {
@@ -2304,7 +2671,12 @@ pub async fn serve_with_socket(
                             return;
                         }
                         if let Some(on_tcp) = cb.on_tcp.clone() {
-                            let email = state.lock().await.user.as_ref().and_then(|u| u.email.clone());
+                            let email = state
+                                .lock()
+                                .await
+                                .user
+                                .as_ref()
+                                .and_then(|u| u.email.clone());
                             on_tcp(QuicStream { send, recv }, remote, email);
                         } else {
                             let _ = send.finish();
@@ -2316,11 +2688,15 @@ pub async fn serve_with_socket(
                         let _ = send.finish();
                         return;
                     }
-                    let Ok(len) = read_varint_stream(&mut recv).await else { return };
+                    let Ok(len) = read_varint_stream(&mut recv).await else {
+                        return;
+                    };
                     if len > 65536 {
                         return;
                     }
-                    let Ok(payload) = read_exact_stream(&mut recv, len as usize).await else { return };
+                    let Ok(payload) = read_exact_stream(&mut recv, len as usize).await else {
+                        return;
+                    };
                     let fields = qpack.decode(&payload).await;
                     let get = |n: &str| {
                         fields
@@ -2336,9 +2712,16 @@ pub async fn serve_with_socket(
                         method.eq_ignore_ascii_case("POST") && host == URL_HOST && path == URL_PATH;
                     let got_auth = get(REQUEST_HEADER_AUTH);
                     let matched_user = if !cfg.users.is_empty() {
-                        cfg.users.iter().find(|u| auth_matches(&u.auth, &got_auth)).cloned()
+                        cfg.users
+                            .iter()
+                            .find(|u| auth_matches(&u.auth, &got_auth))
+                            .cloned()
                     } else if auth_matches(&cfg.auth, &got_auth) {
-                        Some(HysteriaUser { auth: cfg.auth.clone(), email: None, level: 0 })
+                        Some(HysteriaUser {
+                            auth: cfg.auth.clone(),
+                            email: None,
+                            level: 0,
+                        })
                     } else {
                         None
                     };
@@ -2357,7 +2740,11 @@ pub async fn serve_with_socket(
                                 (":status".to_string(), STATUS_AUTH_OK.to_string()),
                                 (
                                     "hysteria-udp".to_string(),
-                                    if cfg.protocol_mode { "true".into() } else { "false".into() },
+                                    if cfg.protocol_mode {
+                                        "true".into()
+                                    } else {
+                                        "false".into()
+                                    },
                                 ),
                                 // 官方 hub.go 回的是服务端 `BrutalDown`（字节/秒），没配 brutal 时为 0。
                                 (
@@ -2445,7 +2832,10 @@ mod tests {
     use crate::config::Masquerade;
 
     fn masq(kind: &str) -> Masquerade {
-        Masquerade { kind: Some(kind.to_string()), ..Default::default() }
+        Masquerade {
+            kind: Some(kind.to_string()),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -2461,8 +2851,21 @@ mod tests {
         let r = masq_response(&Masquerade::default(), "/");
         assert_eq!(r.status, 404);
         assert_eq!(r.body, b"404 page not found\n".to_vec());
-        assert!(r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "text/plain; charset=utf-8"), "{:?}", r.headers);
-        assert!(r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-content-type-options") && v == "nosniff"), "{:?}", r.headers);
+        assert!(
+            r.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-type")
+                    && v == "text/plain; charset=utf-8"),
+            "{:?}",
+            r.headers
+        );
+        assert!(
+            r.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-content-type-options") && v == "nosniff"),
+            "{:?}",
+            r.headers
+        );
         let r = masq_response(&masq("404"), "/x");
         assert_eq!(r.status, 404);
     }
@@ -2492,11 +2895,20 @@ mod tests {
         .unwrap()
         .unwrap();
         let f = Some(f);
-        assert!(source_filtered(f.as_ref(), "127.0.0.1:5000".parse().unwrap()));
+        assert!(source_filtered(
+            f.as_ref(),
+            "127.0.0.1:5000".parse().unwrap()
+        ));
         // allowed 非空且不命中 → 同样丢。
-        assert!(source_filtered(f.as_ref(), "192.168.1.2:5000".parse().unwrap()));
+        assert!(source_filtered(
+            f.as_ref(),
+            "192.168.1.2:5000".parse().unwrap()
+        ));
         // 命中 allowed → 放行。
-        assert!(!source_filtered(f.as_ref(), "10.1.2.3:5000".parse().unwrap()));
+        assert!(!source_filtered(
+            f.as_ref(),
+            "10.1.2.3:5000".parse().unwrap()
+        ));
         assert!(!source_filtered(None, "127.0.0.1:5000".parse().unwrap()));
     }
 
@@ -2519,11 +2931,16 @@ mod tests {
                 .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "./"));
         }
         // `localRedirect` 保留 `?RawQuery`（Go：`if q := req.URL.RawQuery; q != "" { newPath += "?" + q }`）。
-        for (path, want) in [("/index.html?a=1", "./?a=1"), ("/sub?x=1&y=2", "sub/?x=1&y=2")] {
+        for (path, want) in [
+            ("/index.html?a=1", "./?a=1"),
+            ("/sub?x=1&y=2", "sub/?x=1&y=2"),
+        ] {
             let r = masq_response(&m, path);
             assert_eq!(r.status, 301, "{path}");
             assert!(
-                r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("location") && v == want),
+                r.headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == want),
                 "{path} 的 Location 应为 {want}：{:?}",
                 r.headers
             );
@@ -2558,14 +2975,17 @@ mod tests {
         );
         // 目录的 If-Modified-Since 命中 → 304（Go 对目录也 checkIfModifiedSince）。
         std::fs::create_dir_all(dir.join("sub2")).unwrap();
-        let r2 = masq_response_req(&m, &ReqInfo {
-            remote: None,
-            method: "GET".into(),
-            path: "/sub2/".into(),
-            host: String::new(),
-            headers: vec![("If-Modified-Since".into(), http_date(&dir.join("sub2")))],
-            body: vec![],
-        });
+        let r2 = masq_response_req(
+            &m,
+            &ReqInfo {
+                remote: None,
+                method: "GET".into(),
+                path: "/sub2/".into(),
+                host: String::new(),
+                headers: vec![("If-Modified-Since".into(), http_date(&dir.join("sub2")))],
+                body: vec![],
+            },
+        );
         assert_eq!(r2.status, 304, "目录条件请求");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2582,7 +3002,10 @@ mod tests {
             method: method.to_string(),
             path: "/r.txt".to_string(),
             host: String::new(),
-            headers: hs.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            headers: hs
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
             body: vec![],
         };
 
@@ -2600,7 +3023,9 @@ mod tests {
         let boundary = ct.rsplit("boundary=").next().unwrap_or("").trim();
         assert_eq!(boundary.len(), 60, "boundary 长度：{boundary}");
         assert!(
-            boundary.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            boundary
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
             "boundary 应为小写十六进制：{boundary}"
         );
         let boundary = ct.split("boundary=").nth(1).unwrap().to_string();
@@ -2618,15 +3043,35 @@ mod tests {
         assert_eq!(r.body, b"abcdefghij".to_vec());
 
         // If-Match：`*` 通过；具体 ETag 因官方不设 ETag 必失败 → 412。
-        assert_eq!(masq_response_req(&m, &req("GET", vec![("If-Match", "*")])).status, 200);
-        assert_eq!(masq_response_req(&m, &req("GET", vec![("If-Match", "\"abc\"" )])).status, 412);
-        // If-Unmodified-Since：未来通过，1994 年 412。
         assert_eq!(
-            masq_response_req(&m, &req("GET", vec![("If-Unmodified-Since", "Wed, 21 Oct 2099 07:28:00 GMT")])).status,
+            masq_response_req(&m, &req("GET", vec![("If-Match", "*")])).status,
             200
         );
         assert_eq!(
-            masq_response_req(&m, &req("GET", vec![("If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT")])).status,
+            masq_response_req(&m, &req("GET", vec![("If-Match", "\"abc\"")])).status,
+            412
+        );
+        // If-Unmodified-Since：未来通过，1994 年 412。
+        assert_eq!(
+            masq_response_req(
+                &m,
+                &req(
+                    "GET",
+                    vec![("If-Unmodified-Since", "Wed, 21 Oct 2099 07:28:00 GMT")]
+                )
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            masq_response_req(
+                &m,
+                &req(
+                    "GET",
+                    vec![("If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT")]
+                )
+            )
+            .status,
             412
         );
         // If-None-Match `*`：GET 回 304。
@@ -2651,11 +3096,12 @@ mod tests {
         // 目录但 URL 没有结尾 `/`：官方 `localRedirect` 回 301。
         let r = masq_response(&m, "/sub");
         assert_eq!(r.status, 301);
-        assert!(r
-            .headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "sub/"),
-            "官方 localRedirect 用 path.Base + \"/\"（相对路径）");
+        assert!(
+            r.headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "sub/"),
+            "官方 localRedirect 用 path.Base + \"/\"（相对路径）"
+        );
         // 子目录没有 index.html：按 Go `dirList` 输出目录列表。
         std::fs::write(dir.join("sub/b.txt"), b"bbb").unwrap();
         let r = masq_response(&m, "/sub/");
@@ -2685,7 +3131,12 @@ mod tests {
 
         let lm = {
             let r = masq_response(&m, "/a.txt");
-            r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("last-modified")).unwrap().1.clone()
+            r.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("last-modified"))
+                .unwrap()
+                .1
+                .clone()
         };
         // If-Modified-Since == Last-Modified → 304，无 body。
         let req = ReqInfo {
@@ -2728,7 +3179,11 @@ mod tests {
             .any(|(k, v)| k.eq_ignore_ascii_case("content-range") && v == "bytes */6"));
 
         // HEAD：同状态码但无 body。
-        let req = ReqInfo { method: "HEAD".into(), path: "/a.txt".into(), ..Default::default() };
+        let req = ReqInfo {
+            method: "HEAD".into(),
+            path: "/a.txt".into(),
+            ..Default::default()
+        };
         let r = masq_response_req(&m, &req);
         assert_eq!(r.status, 200);
         assert!(r.body.is_empty());
@@ -2756,13 +3211,16 @@ mod tests {
     #[tokio::test]
     async fn qpack_dynamic_table_roundtrip() {
         use crate::h3_qpack::HeaderField;
-        let mut enc = crate::h3_qpack::Encoder::new(QPACK_MAX_TABLE_CAPACITY, QPACK_MAX_BLOCKED_STREAMS);
+        let mut enc =
+            crate::h3_qpack::Encoder::new(QPACK_MAX_TABLE_CAPACITY, QPACK_MAX_BLOCKED_STREAMS);
         let mut block = Vec::new();
         let mut ebuf = Vec::new();
-        let fields = [HeaderField::new(":method".to_string(), "POST".to_string()),
+        let fields = [
+            HeaderField::new(":method".to_string(), "POST".to_string()),
             HeaderField::new(":path".to_string(), "/auth".to_string()),
             HeaderField::new("hysteria-auth".to_string(), "sekret".to_string()),
-            HeaderField::new("x-dyn-probe".to_string(), "dyn-value-1".to_string())];
+            HeaderField::new("x-dyn-probe".to_string(), "dyn-value-1".to_string()),
+        ];
         let required = enc.encode(1, &mut block, &mut ebuf, fields.iter()).unwrap();
         assert!(required > 0, "有状态编码器应当引用动态表");
         assert!(enc.total_inserted() > 0);
@@ -2772,12 +3230,18 @@ mod tests {
             crate::h3_qpack::Decoder::new(QPACK_MAX_TABLE_CAPACITY, QPACK_MAX_BLOCKED_STREAMS);
         match dec.decode_header(&mut &block[..]) {
             Err(crate::h3_qpack::DecoderError::MissingRefs(need)) => assert!(need >= required),
-            other => panic!("应当阻塞在 MissingRefs，实际 {:?}", other.map(|d| d.dyn_ref)),
+            other => panic!(
+                "应当阻塞在 MissingRefs，实际 {:?}",
+                other.map(|d| d.dyn_ref)
+            ),
         }
         // 喂完 encoder 指令后应当解开，并回一条 InsertCountIncrement 反馈。
         let mut feedback = Vec::new();
         dec.on_encoder_recv(&mut &ebuf[..], &mut feedback).unwrap();
-        assert!(!feedback.is_empty(), "有新插入时必须回 InsertCountIncrement");
+        assert!(
+            !feedback.is_empty(),
+            "有新插入时必须回 InsertCountIncrement"
+        );
         let decoded = dec.decode_header(&mut &block[..]).unwrap();
         assert!(decoded.dyn_ref);
         let names: Vec<String> = decoded
@@ -2792,18 +3256,23 @@ mod tests {
     /// 连接级 `QpackCtx`：encoder 流未到时 HEADERS 解码要挂住，插入到达后立刻放行。
     #[tokio::test]
     async fn qpack_ctx_blocks_then_unblocks() {
-        let mut enc = crate::h3_qpack::Encoder::new(QPACK_MAX_TABLE_CAPACITY, QPACK_MAX_BLOCKED_STREAMS);
+        let mut enc =
+            crate::h3_qpack::Encoder::new(QPACK_MAX_TABLE_CAPACITY, QPACK_MAX_BLOCKED_STREAMS);
         let mut block = Vec::new();
         let mut ebuf = Vec::new();
         let f = crate::h3_qpack::HeaderField::new("x-probe".to_string(), "v1".to_string());
-        enc.encode(1, &mut block, &mut ebuf, std::iter::once(&f)).unwrap();
+        enc.encode(1, &mut block, &mut ebuf, std::iter::once(&f))
+            .unwrap();
 
         let ctx = Arc::new(QpackCtx::new());
         let c2 = ctx.clone();
         let b2 = block.clone();
         let task = tokio::spawn(async move { c2.decode(&b2).await });
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        assert!(!task.is_finished(), "缺 encoder 流时应当阻塞，不能返回空字段");
+        assert!(
+            !task.is_finished(),
+            "缺 encoder 流时应当阻塞，不能返回空字段"
+        );
 
         {
             let mut d = ctx.decoder.lock().await;
@@ -2850,7 +3319,10 @@ mod proxy_tests {
 
     #[tokio::test]
     async fn proxy_forward_content_length_body() {
-        let addr = upstream("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello-rxray").await;
+        let addr = upstream(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello-rxray",
+        )
+        .await;
         let m = crate::config::Masquerade {
             kind: Some("proxy".into()),
             url: Some(format!("http://{addr}")),
@@ -2860,7 +3332,10 @@ mod proxy_tests {
         let r = masq_response_async(&m, &proxy_req("/x")).await;
         assert_eq!(r.status, 200);
         assert_eq!(r.body, b"hello-rxray".to_vec());
-        assert!(r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "text/plain"));
+        assert!(r
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "text/plain"));
     }
 
     #[tokio::test]
@@ -2893,7 +3368,12 @@ mod proxy_tests {
             _ => panic!("empty scheme should be a unix path"),
         }
         match parse_proxy_url("https://example.com:8443/base").unwrap() {
-            ProxyDest::Http { scheme, host, port, base_path } => {
+            ProxyDest::Http {
+                scheme,
+                host,
+                port,
+                base_path,
+            } => {
                 assert_eq!(scheme, "https");
                 assert_eq!(host, "example.com");
                 assert_eq!(port, 8443);
@@ -2958,7 +3438,11 @@ mod proxy_tests {
                     let head = String::from_utf8_lossy(&buf[..pos]).to_string();
                     let cl = head
                         .lines()
-                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
                         .unwrap_or(0);
                     if buf.len() >= pos + 4 + cl {
                         break;
@@ -2979,7 +3463,10 @@ mod proxy_tests {
         };
         let mut req = proxy_req("/form");
         req.method = "POST".into();
-        req.headers = vec![("content-type".into(), "application/x-www-form-urlencoded".into())];
+        req.headers = vec![(
+            "content-type".into(),
+            "application/x-www-form-urlencoded".into(),
+        )];
         req.body = b"a=1&b=2".to_vec();
         let r = masq_response_async(&m, &req).await;
         assert_eq!(r.status, 200);
@@ -2997,7 +3484,10 @@ mod proxy_tests {
     #[test]
     fn proxy_env_parsing_and_no_proxy() {
         let p = parse_proxy_cfg("http://u:p@127.0.0.1:3128").unwrap();
-        assert_eq!((p.scheme.as_str(), p.host.as_str(), p.port), ("http", "127.0.0.1", 3128));
+        assert_eq!(
+            (p.scheme.as_str(), p.host.as_str(), p.port),
+            ("http", "127.0.0.1", 3128)
+        );
         assert_eq!(p.auth.as_deref(), Some("u:p"));
         let p = parse_proxy_cfg("127.0.0.1").unwrap();
         assert_eq!(p.port, 80);
@@ -3010,9 +3500,15 @@ mod proxy_tests {
         assert!(no_proxy_match("*", "a.com", 80));
         assert!(no_proxy_match("localhost,127.0.0.0/8", "127.0.0.1", 80));
         assert!(no_proxy_match("example.com", "a.example.com", 80));
-        assert!(!no_proxy_match(".example.com", "example.com", 80), "前导点只匹配子域");
+        assert!(
+            !no_proxy_match(".example.com", "example.com", 80),
+            "前导点只匹配子域"
+        );
         assert!(no_proxy_match(".example.com", "a.example.com", 80));
-        assert!(!no_proxy_match("*.example.com", "example.com", 80), "*. 只匹配子域");
+        assert!(
+            !no_proxy_match("*.example.com", "example.com", 80),
+            "*. 只匹配子域"
+        );
         assert!(no_proxy_match("*.example.com", "a.example.com", 80));
         assert!(!no_proxy_match("example.com", "notexample.com", 80));
         assert!(no_proxy_match("example.com:8080", "example.com", 8080));
@@ -3055,23 +3551,55 @@ mod proxy_tests {
             let mut buf = Vec::new();
             let mut b = [0u8; 1];
             while !buf.ends_with(b"\r\n\r\n") {
-                let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut b).await.unwrap();
-                if n == 0 { break; }
+                let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut b)
+                    .await
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
                 buf.push(b[0]);
             }
             let text = String::from_utf8_lossy(&buf).to_string();
             let first = text.lines().next().unwrap_or("").to_string();
-            assert_eq!(first, format!("GET http://{up_addr}/p?q=1 HTTP/1.1"), "绝对 URI");
-            assert!(text.to_ascii_lowercase().contains("proxy-authorization: basic dtpw"), "Proxy-Authorization");
+            assert_eq!(
+                first,
+                format!("GET http://{up_addr}/p?q=1 HTTP/1.1"),
+                "绝对 URI"
+            );
+            assert!(
+                text.to_ascii_lowercase()
+                    .contains("proxy-authorization: basic dtpw"),
+                "Proxy-Authorization"
+            );
             let low = text.to_ascii_lowercase();
             // 官方 `SetXForwarded`：入站已有 X-Forwarded-For 就追加 `, <client ip>`，且覆盖而非重复。
-            assert!(low.contains("x-forwarded-for: 1.2.3.4, 10.0.0.7"), "X-Forwarded-For 追加");
-            assert_eq!(low.matches("x-forwarded-for:").count(), 1, "X-Forwarded-For 不能重复");
-            assert!(low.contains("x-forwarded-host: client.example"), "X-Forwarded-Host");
-            assert_eq!(low.matches("x-forwarded-host:").count(), 1, "入站的 X-Forwarded-Host 应被覆盖");
-            assert!(low.contains("x-forwarded-proto: https"), "X-Forwarded-Proto");
+            assert!(
+                low.contains("x-forwarded-for: 1.2.3.4, 10.0.0.7"),
+                "X-Forwarded-For 追加"
+            );
+            assert_eq!(
+                low.matches("x-forwarded-for:").count(),
+                1,
+                "X-Forwarded-For 不能重复"
+            );
+            assert!(
+                low.contains("x-forwarded-host: client.example"),
+                "X-Forwarded-Host"
+            );
+            assert_eq!(
+                low.matches("x-forwarded-host:").count(),
+                1,
+                "入站的 X-Forwarded-Host 应被覆盖"
+            );
+            assert!(
+                low.contains("x-forwarded-proto: https"),
+                "X-Forwarded-Proto"
+            );
             assert!(!low.contains("x-drop:"), "Connection 点名的头必须删掉");
-            assert!(!low.contains("proxy-connection:"), "Proxy-Connection 必须删掉");
+            assert!(
+                !low.contains("proxy-connection:"),
+                "Proxy-Connection 必须删掉"
+            );
             tokio::io::AsyncWriteExt::write_all(
                 &mut tcp,
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\n\r\nproxied!",
@@ -3089,13 +3617,22 @@ mod proxy_tests {
         };
         let mut r = proxy_req("/p?q=1");
         r.host = "client.example".to_string();
-        r.headers.push(("Connection".to_string(), "close, X-Drop".to_string()));
+        r.headers
+            .push(("Connection".to_string(), "close, X-Drop".to_string()));
         r.headers.push(("X-Drop".to_string(), "1".to_string()));
-        r.headers.push(("Proxy-Connection".to_string(), "keep-alive".to_string()));
+        r.headers
+            .push(("Proxy-Connection".to_string(), "keep-alive".to_string()));
         r.remote = Some("10.0.0.7:1234".parse().unwrap());
-        r.headers.push(("X-Forwarded-For".to_string(), "1.2.3.4".to_string()));
-        r.headers.push(("X-Forwarded-Host".to_string(), "evil.example".to_string()));
-        let cfg = ProxyCfg { scheme: "http".into(), host: pr_addr.ip().to_string(), port: pr_addr.port(), auth: Some("u:p".into()) };
+        r.headers
+            .push(("X-Forwarded-For".to_string(), "1.2.3.4".to_string()));
+        r.headers
+            .push(("X-Forwarded-Host".to_string(), "evil.example".to_string()));
+        let cfg = ProxyCfg {
+            scheme: "http".into(),
+            host: pr_addr.ip().to_string(),
+            port: pr_addr.port(),
+            auth: Some("u:p".into()),
+        };
         let resp = proxy_forward_impl(&m, &r, false, Some(cfg)).await;
         assert_eq!(resp.status, 200, "proxy should answer 200");
         assert_eq!(resp.body, b"proxied!".to_vec());
@@ -3122,7 +3659,10 @@ mod proxy_tests {
         let up_addr = l.local_addr().unwrap();
         tokio::spawn(async move {
             let (tcp, _) = l.accept().await.unwrap();
-            let tls = tokio_rustls::TlsAcceptor::from(srv).accept(tcp).await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(srv)
+                .accept(tcp)
+                .await
+                .unwrap();
             let mut conn = h2::server::handshake(tls).await.unwrap();
             if let Some(Ok((req, mut respond))) = conn.accept().await {
                 assert_eq!(req.uri().path(), "/t", "隧道内 h2 :path");
@@ -3130,7 +3670,8 @@ mod proxy_tests {
                 while body.data().await.is_some() {}
                 let resp = http::Response::builder().status(200).body(()).unwrap();
                 let mut send = respond.send_response(resp, false).unwrap();
-                send.send_data(bytes::Bytes::from_static(b"tunnel-h2"), true).unwrap();
+                send.send_data(bytes::Bytes::from_static(b"tunnel-h2"), true)
+                    .unwrap();
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                     while let Some(Ok(_)) = conn.accept().await {}
                 })
@@ -3146,14 +3687,23 @@ mod proxy_tests {
             let mut buf = Vec::new();
             let mut b = [0u8; 1];
             while !buf.ends_with(b"\r\n\r\n") {
-                let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut b).await.unwrap();
-                if n == 0 { break; }
+                let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut b)
+                    .await
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
                 buf.push(b[0]);
             }
             let text = String::from_utf8_lossy(&buf).to_string();
             let first = text.lines().next().unwrap_or("").to_string();
             assert_eq!(first, format!("CONNECT {up_addr} HTTP/1.1"), "CONNECT 目标");
-            tokio::io::AsyncWriteExt::write_all(&mut tcp, b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(
+                &mut tcp,
+                b"HTTP/1.1 200 Connection established\r\n\r\n",
+            )
+            .await
+            .unwrap();
             let mut up = tokio::net::TcpStream::connect(up_addr).await.unwrap();
             let _ = tokio::io::copy_bidirectional(&mut tcp, &mut up).await;
         });
@@ -3165,7 +3715,12 @@ mod proxy_tests {
             rewrite_host: Some(true),
             ..Default::default()
         };
-        let cfg = ProxyCfg { scheme: "http".into(), host: pr_addr.ip().to_string(), port: pr_addr.port(), auth: None };
+        let cfg = ProxyCfg {
+            scheme: "http".into(),
+            host: pr_addr.ip().to_string(),
+            port: pr_addr.port(),
+            auth: None,
+        };
         let resp = proxy_forward_impl(&m, &proxy_req("/t"), false, Some(cfg)).await;
         assert_eq!(resp.status, 200, "隧道内 h2 应回 200");
         assert_eq!(resp.body, b"tunnel-h2".to_vec());
@@ -3209,7 +3764,9 @@ mod proxy_tests {
                 v => panic!("unexpected atyp {v}"),
             }
             assert_eq!(u16::from_be_bytes(port), up_addr.port());
-            tcp.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            tcp.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
             // 冒充 HTTP 上游：请求行必须是 origin-form（socks5 是隧道，不是 http 代理）。
             let mut head = Vec::new();
             loop {
@@ -3217,11 +3774,15 @@ mod proxy_tests {
                 let n = tcp.read(&mut b).await.unwrap();
                 assert!(n > 0, "eof");
                 head.push(b[0]);
-                if head.ends_with(b"\r\n\r\n") { break; }
+                if head.ends_with(b"\r\n\r\n") {
+                    break;
+                }
             }
             let text = String::from_utf8_lossy(&head).to_string();
             assert_eq!(text.lines().next().unwrap_or(""), "GET /s HTTP/1.1");
-            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsocks!").await.unwrap();
+            tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsocks!")
+                .await
+                .unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         });
 
@@ -3254,17 +3815,29 @@ mod proxy_tests {
         // 命中 NO_PROXY → 直连（None）。
         assert!(proxy_for(&env, "http", "127.0.0.1", 80).unwrap().is_none());
         assert!(proxy_for(&env, "https", "::1", 8080).unwrap().is_none());
-        assert!(proxy_for(&env, "https", "::2", 8080).unwrap().is_some(), "端口不符应走代理");
+        assert!(
+            proxy_for(&env, "https", "::2", 8080).unwrap().is_some(),
+            "端口不符应走代理"
+        );
         // 不命中 → 按 scheme 选代理。
         let p = proxy_for(&env, "http", "example.com", 80).unwrap().unwrap();
         assert_eq!(p.port, 3128);
-        let p = proxy_for(&env, "https", "example.com", 443).unwrap().unwrap();
+        let p = proxy_for(&env, "https", "example.com", 443)
+            .unwrap()
+            .unwrap();
         assert_eq!(p.port, 3129);
         // 环境为空 → 直连。
-        assert!(proxy_for(&ProxyEnv::default(), "http", "example.com", 80).unwrap().is_none());
+        assert!(proxy_for(&ProxyEnv::default(), "http", "example.com", 80)
+            .unwrap()
+            .is_none());
         // 大小写两套变量：ProxyEnv::from_process() 自己兜底，这里只校验 no_proxy 的空白容忍。
         assert!(proxy_for(
-            &ProxyEnv { http: "".into(), https: "".into(), no_proxy: "  ".into(), cgi: false },
+            &ProxyEnv {
+                http: "".into(),
+                https: "".into(),
+                no_proxy: "  ".into(),
+                cgi: false
+            },
             "http",
             "a.com",
             80
@@ -3285,9 +3858,13 @@ mod proxy_tests {
             loop {
                 let mut b = [0u8; 1];
                 let n = stale.read(&mut b).await.unwrap_or(0);
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
                 buf.push(b[0]);
-                if buf.ends_with(b"\r\n\r\n") { break; }
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
             }
             drop(stale);
             // 第 2 条连接：正常应答。
@@ -3296,9 +3873,13 @@ mod proxy_tests {
             loop {
                 let mut b = [0u8; 1];
                 let n = ok.read(&mut b).await.unwrap_or(0);
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
                 buf.push(b[0]);
-                if buf.ends_with(b"\r\n\r\n") { break; }
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
             }
             tokio::io::AsyncWriteExt::write_all(
                 &mut ok,
@@ -3344,7 +3925,9 @@ mod proxy_tests {
         let (a, sv) = (accepts.clone(), served.clone());
         tokio::spawn(async move {
             while sv.load(Ordering::SeqCst) < 2 {
-                let Ok((mut tcp, _)) = l.accept().await else { return };
+                let Ok((mut tcp, _)) = l.accept().await else {
+                    return;
+                };
                 a.fetch_add(1, Ordering::SeqCst);
                 let sv = sv.clone();
                 tokio::spawn(async move {
@@ -3352,7 +3935,9 @@ mod proxy_tests {
                         let mut head = Vec::new();
                         loop {
                             let mut b = [0u8; 1];
-                            let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut b).await.unwrap_or(0);
+                            let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut b)
+                                .await
+                                .unwrap_or(0);
                             if n == 0 {
                                 return;
                             }
@@ -3393,7 +3978,11 @@ mod proxy_tests {
         assert_eq!(r2.status, 200);
         assert_eq!(r2.body, b"ok".to_vec());
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(accepts.load(Ordering::SeqCst), 1, "两次请求应复用同一条 TCP 连接");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "两次请求应复用同一条 TCP 连接"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3421,7 +4010,10 @@ mod proxy_tests {
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move {
             let (tcp, _) = l.accept().await.unwrap();
-            let tls = tokio_rustls::TlsAcceptor::from(srv).accept(tcp).await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(srv)
+                .accept(tcp)
+                .await
+                .unwrap();
             let mut conn = h2::server::handshake(tls).await.unwrap();
             if let Some(Ok((req, mut respond))) = conn.accept().await {
                 assert_eq!(req.uri().path(), "/x", "h2 :path");
@@ -3434,7 +4026,8 @@ mod proxy_tests {
                     .body(())
                     .unwrap();
                 let mut send = respond.send_response(resp, false).unwrap();
-                send.send_data(bytes::Bytes::from_static(b"h2-body"), true).unwrap();
+                send.send_data(bytes::Bytes::from_static(b"h2-body"), true)
+                    .unwrap();
                 // h2 服务端要一直驱动连接，否则任务结束时连接被 drop，客户端看到 broken pipe。
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                     while let Some(Ok(_)) = conn.accept().await {}
@@ -3453,7 +4046,10 @@ mod proxy_tests {
         let r = masq_response_async(&m, &proxy_req("/x")).await;
         assert_eq!(r.status, 200, "h2 upstream should answer 200");
         assert_eq!(r.body, b"h2-body".to_vec());
-        assert!(r.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "text/plain"));
+        assert!(r
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == "text/plain"));
     }
 
     /// 复用连接重试后协商成 h2：第 1 条（池里那条）是明文陈旧连接，服务端 TLS 握手失败即关；
@@ -3483,12 +4079,17 @@ mod proxy_tests {
             // 第 1 条：池里的明文连接，TLS 握手必然失败 → 直接丢。
             if let Ok((tcp, _)) = l.accept().await {
                 acc2.fetch_add(1, Ordering::SeqCst);
-                let _ = tokio_rustls::TlsAcceptor::from(srv.clone()).accept(tcp).await;
+                let _ = tokio_rustls::TlsAcceptor::from(srv.clone())
+                    .accept(tcp)
+                    .await;
             }
             // 第 2 条：重试后的 TLS 连接，协商 h2 并应答。
             let (tcp, _) = l.accept().await.unwrap();
             acc2.fetch_add(1, Ordering::SeqCst);
-            let tls = tokio_rustls::TlsAcceptor::from(srv.clone()).accept(tcp).await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(srv.clone())
+                .accept(tcp)
+                .await
+                .unwrap();
             let mut conn = h2::server::handshake(tls).await.unwrap();
             if let Some(Ok((req, mut respond))) = conn.accept().await {
                 assert_eq!(req.uri().path(), "/r2");
@@ -3496,7 +4097,8 @@ mod proxy_tests {
                 while body.data().await.is_some() {}
                 let resp = http::Response::builder().status(200).body(()).unwrap();
                 let mut send = respond.send_response(resp, false).unwrap();
-                send.send_data(bytes::Bytes::from_static(b"h2-retry"), true).unwrap();
+                send.send_data(bytes::Bytes::from_static(b"h2-retry"), true)
+                    .unwrap();
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                     while let Some(Ok(_)) = conn.accept().await {}
                 })
@@ -3512,7 +4114,10 @@ mod proxy_tests {
         {
             let mut g = h1_pool().lock().unwrap();
             let key = format!("https|{}:{}|direct", addr.ip(), addr.port());
-            g.entry(key).or_default().push(PooledConn { conn: Box::new(stale), idle: std::time::Instant::now() });
+            g.entry(key).or_default().push(PooledConn {
+                conn: Box::new(stale),
+                idle: std::time::Instant::now(),
+            });
         }
 
         let m = crate::config::Masquerade {
@@ -3622,11 +4227,18 @@ mod e2e_tests {
         extra_headers: Vec<(String, String)>,
     ) -> (String, Vec<(String, String)>, Vec<u8>) {
         let cert = rcgen::generate_simple_self_signed(vec!["example.com".to_string()]).unwrap();
-        let dir = std::env::temp_dir().join(format!("rxray-hy-{}-{}", std::process::id(), free_udp_port()));
+        let dir = std::env::temp_dir().join(format!(
+            "rxray-hy-{}-{}",
+            std::process::id(),
+            free_udp_port()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let cert_file = dir.join("c.pem");
         let key_file = dir.join("k.pem");
-        std::fs::File::create(&cert_file).unwrap().write_all(cert.cert.pem().as_bytes()).unwrap();
+        std::fs::File::create(&cert_file)
+            .unwrap()
+            .write_all(cert.cert.pem().as_bytes())
+            .unwrap();
         std::fs::File::create(&key_file)
             .unwrap()
             .write_all(cert.key_pair.serialize_pem().as_bytes())
@@ -3744,11 +4356,14 @@ mod e2e_tests {
         };
 
         // HEAD：带 content-length，body 为空。
-        let (status, headers, body) = boot_and_http3_req_m(m.clone(), "HEAD", "/a.txt", Vec::new()).await;
+        let (status, headers, body) =
+            boot_and_http3_req_m(m.clone(), "HEAD", "/a.txt", Vec::new()).await;
         assert_eq!(status, "200");
         assert!(body.is_empty(), "HEAD 不应带 body: {body:?}");
         assert!(
-            headers.iter().any(|(k, v)| k == "content-length" && v == "10"),
+            headers
+                .iter()
+                .any(|(k, v)| k == "content-length" && v == "10"),
             "HEAD 必须带 content-length: {:?}",
             headers
         );
@@ -3763,17 +4378,31 @@ mod e2e_tests {
         .await;
         assert_eq!(status, "412");
         assert!(body.is_empty());
-        assert!(headers.iter().any(|(k, _)| k == "last-modified"), "{:?}", headers);
-        assert!(!headers.iter().any(|(k, _)| k == "content-type"), "{:?}", headers);
+        assert!(
+            headers.iter().any(|(k, _)| k == "last-modified"),
+            "{:?}",
+            headers
+        );
+        assert!(
+            !headers.iter().any(|(k, _)| k == "content-type"),
+            "{:?}",
+            headers
+        );
 
         // 空文件 + Range：Go 忽略 Range 回 200。
-        let (status, headers, body) =
-            boot_and_http3_req_m(m.clone(), "GET", "/empty.bin", vec![("range".into(), "bytes=0-".into())])
-                .await;
+        let (status, headers, body) = boot_and_http3_req_m(
+            m.clone(),
+            "GET",
+            "/empty.bin",
+            vec![("range".into(), "bytes=0-".into())],
+        )
+        .await;
         assert_eq!(status, "200");
         assert!(body.is_empty());
         assert!(
-            headers.iter().any(|(k, v)| k == "content-length" && v == "0"),
+            headers
+                .iter()
+                .any(|(k, v)| k == "content-length" && v == "0"),
             "{:?}",
             headers
         );
@@ -3782,9 +4411,17 @@ mod e2e_tests {
         let (status, headers, body) =
             boot_and_http3_req(m, "/a.txt", vec![("range".into(), "bytes=20-40".into())]).await;
         assert_eq!(status, "416");
-        assert!(headers.iter().any(|(k, v)| k == "x-content-type-options" && v == "nosniff"), "{:?}", headers);
         assert!(
-            headers.iter().any(|(k, v)| k == "content-length" && v == "33"),
+            headers
+                .iter()
+                .any(|(k, v)| k == "x-content-type-options" && v == "nosniff"),
+            "{:?}",
+            headers
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "content-length" && v == "33"),
             "{:?}",
             headers
         );
@@ -3810,15 +4447,23 @@ mod e2e_tests {
         )
         .await;
         assert_eq!(status, "206");
-        let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone()).unwrap_or_default();
+        let ct = headers
+            .iter()
+            .find(|(k, _)| k == "content-type")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
         assert!(ct.starts_with("multipart/byteranges; boundary="), "{ct}");
         let text = String::from_utf8_lossy(&body).to_string();
         assert!(text.contains("Content-Range: bytes 0-1/10"), "{text}");
         assert!(text.contains("\r\n\r\nab\r\n"), "第一段内容");
 
         // If-Match 非 `*` → 412（官方不设 ETag）。
-        let (status, _h, _b) =
-            boot_and_http3_req(m.clone(), "/a.txt", vec![("If-Match".into(), "\"x\"".into())]).await;
+        let (status, _h, _b) = boot_and_http3_req(
+            m.clone(),
+            "/a.txt",
+            vec![("If-Match".into(), "\"x\"".into())],
+        )
+        .await;
         assert_eq!(status, "412");
 
         // 目录缺尾斜杠 → 301 Location sub/。
@@ -3859,8 +4504,18 @@ mod e2e_tests {
         };
         let (status3, headers3, body3) = boot_and_http3_req(miss, "/nope.txt", Vec::new()).await;
         // 官方 `http.NotFound` 的 404 头：text/plain + nosniff（over H3 也要带）。
-        assert!(headers3.iter().any(|(k, v)| k == "x-content-type-options" && v == "nosniff"), "{headers3:?}");
-        assert!(headers3.iter().any(|(k, v)| k == "content-type" && v == "text/plain; charset=utf-8"), "{headers3:?}");
+        assert!(
+            headers3
+                .iter()
+                .any(|(k, v)| k == "x-content-type-options" && v == "nosniff"),
+            "{headers3:?}"
+        );
+        assert!(
+            headers3
+                .iter()
+                .any(|(k, v)| k == "content-type" && v == "text/plain; charset=utf-8"),
+            "{headers3:?}"
+        );
         assert_eq!(body3, b"404 page not found\n".to_vec());
         assert_eq!(status3, "404");
 

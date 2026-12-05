@@ -40,16 +40,22 @@ fn read_varint(b: &[u8], i: &mut usize) -> Option<u64> {
 fn walk<F: FnMut(u64, u8, Option<(usize, usize)>, u64)>(b: &[u8], mut f: F) {
     let mut i = 0;
     while i < b.len() {
-        let Some(key) = read_varint(b, &mut i) else { return };
+        let Some(key) = read_varint(b, &mut i) else {
+            return;
+        };
         let field = key >> 3;
         let wire = (key & 7) as u8;
         match wire {
             0 => {
-                let Some(v) = read_varint(b, &mut i) else { return };
+                let Some(v) = read_varint(b, &mut i) else {
+                    return;
+                };
                 f(field, wire, None, v);
             }
             2 => {
-                let Some(len) = read_varint(b, &mut i) else { return };
+                let Some(len) = read_varint(b, &mut i) else {
+                    return;
+                };
                 let start = i;
                 let end = i + len as usize;
                 if end > b.len() {
@@ -153,11 +159,7 @@ pub(crate) fn check_code(file: &str, code: &str) -> Result<(), String> {
 }
 
 /// 官方 `loadSite`：该 code 下**同时带全部 `@` 属性**的域名，按 dat 内顺序。
-pub(crate) fn load_domains(
-    file: &str,
-    code: &str,
-    attrs: &str,
-) -> Result<Vec<SiteDomain>, String> {
+pub(crate) fn load_domains(file: &str, code: &str, attrs: &str) -> Result<Vec<SiteDomain>, String> {
     let code = code.to_ascii_uppercase();
     let want: Vec<String> = if attrs.is_empty() {
         Vec::new()

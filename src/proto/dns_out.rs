@@ -172,7 +172,11 @@ fn decode_name(msg: &[u8], mut off: usize) -> Option<(String, usize)> {
             end = off;
         }
     }
-    let name = if labels.is_empty() { "".to_string() } else { format!("{}.", labels.join(".")) };
+    let name = if labels.is_empty() {
+        "".to_string()
+    } else {
+        format!("{}.", labels.join("."))
+    };
     Some((name, end))
 }
 
@@ -231,7 +235,10 @@ impl DnsOutbound {
         let addr = addrs
             .next()
             .ok_or_else(|| io::Error::other(format!("dns outbound: {target} has no address")))?;
-        Ok(Route { addr: addr.to_string(), tcp })
+        Ok(Route {
+            addr: addr.to_string(),
+            tcp,
+        })
     }
 
     /// 单条报文的判定（官方 `request()` 分支的等价实现）。
@@ -254,7 +261,10 @@ impl DnsOutbound {
             });
         match action {
             RuleAction::Drop => {
-                eprintln!("rxray: dns outbound blocked type {} for {}", q.qtype, q.name);
+                eprintln!(
+                    "rxray: dns outbound blocked type {} for {}",
+                    q.qtype, q.name
+                );
                 Verdict::Drop
             }
             RuleAction::Return => Verdict::Reply(build_response(&q, rcode, &[])),
@@ -319,7 +329,10 @@ async fn read_framed<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> io::Result<O
 async fn write_framed<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, msg: &[u8]) -> io::Result<()> {
     use tokio::io::AsyncWriteExt as _;
     if msg.len() > u16::MAX as usize {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "dns message too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dns message too large",
+        ));
     }
     w.write_all(&(msg.len() as u16).to_be_bytes()).await?;
     w.write_all(msg).await
@@ -332,7 +345,10 @@ async fn roundtrip(route: &Route, msg: &[u8]) -> io::Result<Vec<u8>> {
         write_framed(&mut s, msg).await?;
         match read_framed(&mut s).await? {
             Some(r) => Ok(r),
-            None => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "dns upstream closed")),
+            None => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "dns upstream closed",
+            )),
         }
     } else {
         let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
@@ -358,9 +374,15 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     loop {
-        let Some(msg) = read_framed(client).await? else { return Ok(()) };
+        let Some(msg) = read_framed(client).await? else {
+            return Ok(());
+        };
         // 官方 `h.isOwnLink(ctx)`：这条连接就来自某个 dns client 自己，原样转发防自环。
-        let verdict = if own_link { Verdict::Forward } else { out.process(&msg).await };
+        let verdict = if own_link {
+            Verdict::Forward
+        } else {
+            out.process(&msg).await
+        };
         match verdict {
             Verdict::Reply(r) => write_framed(client, &r).await?,
             Verdict::ReplyStop(r) => {
@@ -393,7 +415,9 @@ pub async fn serve_udp(
         let peer = Arc::clone(&client_peer);
         let dst = dst.clone();
         async move {
-            let Some(p) = *peer.lock().unwrap() else { return };
+            let Some(p) = *peer.lock().unwrap() else {
+                return;
+            };
             let (host, port) = match dst.rsplit_once(':') {
                 Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(53)),
                 None => (dst.clone(), 53),
@@ -523,7 +547,10 @@ mod tests {
         DnsRule {
             action,
             qtypes,
-            domains: domains.into_iter().map(crate::route::DomainPattern::parse_dns).collect(),
+            domains: domains
+                .into_iter()
+                .map(crate::route::DomainPattern::parse_dns)
+                .collect(),
             rcode,
         }
     }
@@ -566,7 +593,10 @@ mod tests {
     #[test]
     fn split_host_port_variants() {
         assert_eq!(split_host_port("1.1.1.1"), ("1.1.1.1".to_string(), None));
-        assert_eq!(split_host_port("1.1.1.1:5353"), ("1.1.1.1".to_string(), Some(5353)));
+        assert_eq!(
+            split_host_port("1.1.1.1:5353"),
+            ("1.1.1.1".to_string(), Some(5353))
+        );
         assert_eq!(split_host_port("::1"), ("::1".to_string(), None));
         assert_eq!(split_host_port("[::1]:53"), ("::1".to_string(), Some(53)));
     }

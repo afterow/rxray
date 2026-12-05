@@ -74,14 +74,34 @@ async fn serve_conn(mut client: tokio::net::TcpStream) -> io::Result<()> {
     // Official serves expvar from http.DefaultServeMux, so only /debug/vars
     // exists (plus pprof, which we do not implement).
     if !method.eq_ignore_ascii_case("GET") {
-        return respond(&mut client, 405, "text/plain; charset=utf-8", b"method not allowed\n").await;
+        return respond(
+            &mut client,
+            405,
+            "text/plain; charset=utf-8",
+            b"method not allowed\n",
+        )
+        .await;
     }
     match path {
         "/debug/vars" => {
             let body = stats_json().to_string();
-            respond(&mut client, 200, "application/json; charset=utf-8", body.as_bytes()).await
+            respond(
+                &mut client,
+                200,
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await
         }
-        _ => respond(&mut client, 404, "text/plain; charset=utf-8", b"404 page not found\n").await,
+        _ => {
+            respond(
+                &mut client,
+                404,
+                "text/plain; charset=utf-8",
+                b"404 page not found\n",
+            )
+            .await
+        }
     }
 }
 

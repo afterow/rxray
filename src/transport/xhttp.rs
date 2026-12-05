@@ -190,8 +190,16 @@ impl XhttpConfig {
 
     /// `scStreamUpServerSecs`: idle window for the server-side uplink, default 20-80.
     pub fn stream_up_idle(&self) -> std::time::Duration {
-        let from = if self.stream_up_secs_from <= 0 { 20 } else { self.stream_up_secs_from };
-        let to = if self.stream_up_secs_to <= 0 { 80 } else { self.stream_up_secs_to };
+        let from = if self.stream_up_secs_from <= 0 {
+            20
+        } else {
+            self.stream_up_secs_from
+        };
+        let to = if self.stream_up_secs_to <= 0 {
+            80
+        } else {
+            self.stream_up_secs_to
+        };
         let secs = from.min(to).clamp(1, 3600) as u64;
         std::time::Duration::from_secs(secs)
     }
@@ -297,8 +305,16 @@ impl XhttpConfig {
     }
 
     fn obfs_placement(&self) -> (String, String, String) {
-        let key = if self.x_padding_key.is_empty() { "x_padding".to_string() } else { self.x_padding_key.clone() };
-        let header = if self.x_padding_header.is_empty() { "X-Padding".to_string() } else { self.x_padding_header.clone() };
+        let key = if self.x_padding_key.is_empty() {
+            "x_padding".to_string()
+        } else {
+            self.x_padding_key.clone()
+        };
+        let header = if self.x_padding_header.is_empty() {
+            "X-Padding".to_string()
+        } else {
+            self.x_padding_header.clone()
+        };
         (self.x_padding_placement.clone(), key, header)
     }
 
@@ -326,9 +342,20 @@ impl XhttpConfig {
                 }
             }
             PLACEMENT_QUERY_IN_HEADER => {
-                let k = if key.is_empty() { "x_padding".to_string() } else { key };
-                let h = if header.is_empty() { "X-Padding".to_string() } else { header };
-                let mut referer = format!("https://{}", self.host.clone().unwrap_or_else(|| "localhost".into()));
+                let k = if key.is_empty() {
+                    "x_padding".to_string()
+                } else {
+                    key
+                };
+                let h = if header.is_empty() {
+                    "X-Padding".to_string()
+                } else {
+                    header
+                };
+                let mut referer = format!(
+                    "https://{}",
+                    self.host.clone().unwrap_or_else(|| "localhost".into())
+                );
                 referer.push_str(&t.path);
                 referer.push('?');
                 referer.push_str(&format!("{}={}", urlencode(&k), urlencode(&value)));
@@ -358,8 +385,12 @@ impl XhttpConfig {
             let cut = n.min(rest.len());
             let (chunk, tail) = rest.split_at(cut);
             match self.uplink_placement() {
-                PLACEMENT_COOKIE => t.cookies.push((format!("{}_{}", key, i), chunk.to_string())),
-                _ => t.headers.push((format!("{}-{}", key, i), chunk.to_string())),
+                PLACEMENT_COOKIE => t
+                    .cookies
+                    .push((format!("{}_{}", key, i), chunk.to_string())),
+                _ => t
+                    .headers
+                    .push((format!("{}-{}", key, i), chunk.to_string())),
             }
             rest = tail;
             i += 1;
@@ -368,7 +399,12 @@ impl XhttpConfig {
 
     /// Build a packet-up target: like `build_target` but with the uplink payload
     /// carried in headers/cookies when `uplinkDataPlacement` says so.
-    pub fn build_packet_target(&self, session: Option<&str>, seq: Option<&str>, payload: &[u8]) -> HttpTarget {
+    pub fn build_packet_target(
+        &self,
+        session: Option<&str>,
+        seq: Option<&str>,
+        payload: &[u8],
+    ) -> HttpTarget {
         let mut t = self.build_target(session, seq);
         match self.uplink_placement() {
             PLACEMENT_HEADER | PLACEMENT_COOKIE | PLACEMENT_AUTO => {
@@ -484,10 +520,12 @@ impl XhttpConfig {
         let host = self.host.clone().unwrap_or_else(|| "localhost".to_string());
         let uri = t.uri(&host);
         let mut headers: Vec<(String, String)> = self.extra_headers.clone();
-        headers.extend(extra
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect::<Vec<_>>());
+        headers.extend(
+            extra
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>(),
+        );
         headers.extend(t.headers.clone());
         if let Some(c) = t.cookie_header() {
             headers.push(("cookie".to_string(), c));
@@ -549,15 +587,26 @@ impl XhttpConfig {
             let v = qget(target.split('?').nth(1).unwrap_or(""), "x_padding").unwrap_or_default();
             return (v, "query, key=x_padding".to_string());
         }
-        let key = if self.x_padding_key.is_empty() { "x_padding".to_string() } else { self.x_padding_key.clone() };
-        let header = if self.x_padding_header.is_empty() { "X-Padding".to_string() } else { self.x_padding_header.clone() };
+        let key = if self.x_padding_key.is_empty() {
+            "x_padding".to_string()
+        } else {
+            self.x_padding_key.clone()
+        };
+        let header = if self.x_padding_header.is_empty() {
+            "X-Padding".to_string()
+        } else {
+            self.x_padding_header.clone()
+        };
         // cookie → header → query。
         if let Some(cv) = Self::cookie_get(headers, &key) {
             if !cv.is_empty() {
                 return (cv, format!("cookie, key={key}"));
             }
         }
-        if let Some(hv) = headers.get(&header.to_ascii_lowercase()).filter(|v| !v.is_empty()) {
+        if let Some(hv) = headers
+            .get(&header.to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+        {
             if self.x_padding_placement == PLACEMENT_HEADER {
                 return (hv.clone(), format!("header={header}"));
             }
@@ -593,20 +642,26 @@ impl XhttpConfig {
 
         let padding = if !self.x_padding_obfs {
             if let Some(referer) = headers.get("referer").filter(|r| !r.is_empty()) {
-                referer
-                    .split_once('?')
-                    .and_then(|(_, q)| {
-                        q.split('&')
-                            .filter_map(|kv| kv.split_once('='))
-                            .find(|(kk, _)| *kk == "x_padding")
-                            .map(|(_, v)| v.to_string())
-                    })
+                referer.split_once('?').and_then(|(_, q)| {
+                    q.split('&')
+                        .filter_map(|kv| kv.split_once('='))
+                        .find(|(kk, _)| *kk == "x_padding")
+                        .map(|(_, v)| v.to_string())
+                })
             } else {
                 qget("x_padding")
             }
         } else {
-            let key = if self.x_padding_key.is_empty() { "x_padding".to_string() } else { self.x_padding_key.clone() };
-            let header = if self.x_padding_header.is_empty() { "X-Padding".to_string() } else { self.x_padding_header.clone() };
+            let key = if self.x_padding_key.is_empty() {
+                "x_padding".to_string()
+            } else {
+                self.x_padding_key.clone()
+            };
+            let header = if self.x_padding_header.is_empty() {
+                "X-Padding".to_string()
+            } else {
+                self.x_padding_header.clone()
+            };
             cget(&key)
                 .or_else(|| {
                     let hv = headers.get(&header.to_ascii_lowercase())?;
@@ -636,7 +691,9 @@ impl XhttpConfig {
         let session = match self.session_placement().as_str() {
             PLACEMENT_PATH => segs.next()?.to_string(),
             PLACEMENT_QUERY => qget(&self.session_key())?,
-            PLACEMENT_HEADER => headers.get(&self.session_key().to_ascii_lowercase())?.clone(),
+            PLACEMENT_HEADER => headers
+                .get(&self.session_key().to_ascii_lowercase())?
+                .clone(),
             PLACEMENT_COOKIE => cget(&self.session_key())?,
             _ => return None,
         };
@@ -670,12 +727,12 @@ pub fn random_session() -> String {
     s
 }
 
-
 async fn write_chunk<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> io::Result<()> {
     if data.is_empty() {
         return Ok(());
     }
-    w.write_all(format!("{:x}\r\n", data.len()).as_bytes()).await?;
+    w.write_all(format!("{:x}\r\n", data.len()).as_bytes())
+        .await?;
     w.write_all(data).await?;
     w.write_all(b"\r\n").await?;
     w.flush().await
@@ -698,10 +755,14 @@ async fn read_line<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<String> {
             line.push(b[0]);
         }
         if line.len() > 8192 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "xhttp: header line too long"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "xhttp: header line too long",
+            ));
         }
     }
-    String::from_utf8(line).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xhttp: bad utf8"))
+    String::from_utf8(line)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xhttp: bad utf8"))
 }
 
 /// Reads one chunk of a chunked body. Returns `None` on the terminating zero chunk.
@@ -709,7 +770,10 @@ async fn read_chunk<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<Vec<u8
     let line = read_line(r).await?;
     let size_str = line.split(';').next().unwrap_or("").trim();
     let size = usize::from_str_radix(size_str, 16).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("xhttp: bad chunk size {size_str:?}"))
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("xhttp: bad chunk size {size_str:?}"),
+        )
     })?;
     if size == 0 {
         let _ = read_line(r).await;
@@ -763,7 +827,11 @@ impl BufferedPosts {
             if cur >= self.cap {
                 return false;
             }
-            if self.queued.compare_exchange(cur, cur + 1, AcqRel, Relaxed).is_ok() {
+            if self
+                .queued
+                .compare_exchange(cur, cur + 1, AcqRel, Relaxed)
+                .is_ok()
+            {
                 return true;
             }
         }
@@ -789,7 +857,14 @@ impl XhttpStream {
         rx: UnboundedReceiver<Vec<u8>>,
         guard: Option<tokio::task::JoinHandle<()>>,
     ) -> Self {
-        XhttpStream { tx, rx, pending: None, _guard: guard, pool_slot: None, flow: None }
+        XhttpStream {
+            tx,
+            rx,
+            pending: None,
+            _guard: guard,
+            pool_slot: None,
+            flow: None,
+        }
     }
 
     /// Attribute this tunnel to a shared xmux connection slot.
@@ -843,7 +918,11 @@ impl AsyncRead for XhttpStream {
 }
 
 impl AsyncWrite for XhttpStream {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         let my = self;
         // `scMaxBufferedPosts`: back-pressure before the chunk enters the queue.
         if let Some(flow) = my.flow.clone() {
@@ -858,9 +937,15 @@ impl AsyncWrite for XhttpStream {
         match my.tx.as_ref() {
             Some(tx) => match tx.send(buf.to_vec()) {
                 Ok(()) => Poll::Ready(Ok(buf.len())),
-                Err(_) => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "xhttp: uplink closed"))),
+                Err(_) => Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "xhttp: uplink closed",
+                ))),
             },
-            None => Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "xhttp: closed"))),
+            None => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "xhttp: closed",
+            ))),
         }
     }
 
@@ -873,7 +958,6 @@ impl AsyncWrite for XhttpStream {
         Poll::Ready(Ok(()))
     }
 }
-
 
 fn rand_u32() -> u32 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -909,7 +993,11 @@ fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str
     let referer_path = format!(
         "{}{}",
         t.path,
-        if t.query.is_empty() { String::new() } else { format!("?{}", t.query_string()) }
+        if t.query.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", t.query_string())
+        }
     );
     sorted.insert(
         "Referer".into(),
@@ -943,7 +1031,10 @@ fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str
     }
     head.push_str("Accept-Encoding: gzip\r\nConnection: close\r\n\r\n");
     if std::env::var_os("RXRAY_DBG").is_some() {
-        eprintln!("XDBG head {method}: {}", head.lines().collect::<Vec<_>>().join(" | "));
+        eprintln!(
+            "XDBG head {method}: {}",
+            head.lines().collect::<Vec<_>>().join(" | ")
+        );
     }
     head
 }
@@ -953,7 +1044,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut rd, mut wr) = tokio::io::split(stream);
-    let meta_session = if cfg.stream_one() { None } else { Some(session) };
+    let meta_session = if cfg.stream_one() {
+        None
+    } else {
+        Some(session)
+    };
     let t = cfg.build_target(meta_session, None);
     let mut extra: Vec<(&str, &str)> = Vec::new();
     if cfg.grpc_content_type() {
@@ -1004,7 +1099,11 @@ where
         if dbg {
             eprintln!("XDBG status: {status}");
         }
-        let code: u16 = match status.split_whitespace().nth(1).and_then(|c| c.parse().ok()) {
+        let code: u16 = match status
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+        {
             Some(c) => c,
             None => return,
         };
@@ -1039,7 +1138,14 @@ where
         }
     });
 
-    Ok(XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: None, pool_slot: None, flow: None })
+    Ok(XhttpStream {
+        tx: Some(up_tx),
+        rx: down_rx,
+        pending: None,
+        _guard: None,
+        pool_slot: None,
+        flow: None,
+    })
 }
 
 pub async fn accept<S>(stream: S) -> io::Result<XhttpStream>
@@ -1072,13 +1178,23 @@ pub fn normalize_path(p: &str) -> String {
 /// - OPTIONS 预检补 `Access-Control-Allow-Methods` / `Access-Control-Allow-Headers`；
 /// - padding：header 放置时 `X-Padding: <padding>`，cookie 放置时 `Set-Cookie`。
 impl XhttpConfig {
-    pub fn response_headers(&self, headers: &HashMap<String, String>, method: &str) -> Vec<(String, String)> {
+    pub fn response_headers(
+        &self,
+        headers: &HashMap<String, String>,
+        method: &str,
+    ) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         match headers.get("origin").filter(|v| !v.is_empty()) {
             Some(origin) => out.push(("Access-Control-Allow-Origin".into(), origin.clone())),
             None => out.push(("Access-Control-Allow-Origin".into(), "*".into())),
         }
-        let cookie_placed = [self.session_placement.as_str(), self.seq_placement.as_str(), self.x_padding_placement.as_str(), self.uplink_placement()].contains(&PLACEMENT_COOKIE);
+        let cookie_placed = [
+            self.session_placement.as_str(),
+            self.seq_placement.as_str(),
+            self.x_padding_placement.as_str(),
+            self.uplink_placement(),
+        ]
+        .contains(&PLACEMENT_COOKIE);
         if cookie_placed {
             out.push(("Access-Control-Allow-Credentials".into(), "true".into()));
         }
@@ -1128,9 +1244,14 @@ pub async fn accept_cfg<S>(stream: S, cfg: &XhttpConfig) -> io::Result<XhttpStre
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    accept_cfg_with_xff(stream, cfg, &[], std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
-        .await
-        .map(|(s, _)| s)
+    accept_cfg_with_xff(
+        stream,
+        cfg,
+        &[],
+        std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+    )
+    .await
+    .map(|(s, _)| s)
 }
 
 /// 官方 `common/protocol/http/headers.go::ApplyTrustedXForwardedFor` 的日志口径：
@@ -1143,7 +1264,9 @@ pub(crate) fn apply_xff_lines(
     trusted: &[String],
     remote: std::net::SocketAddr,
 ) -> std::net::SocketAddr {
-    let Some(value) = value.filter(|v| !v.is_empty()) else { return remote };
+    let Some(value) = value.filter(|v| !v.is_empty()) else {
+        return remote;
+    };
     if trusted_hit {
         let first = match value.find(',') {
             Some(idx) => &value[..idx],
@@ -1245,7 +1368,8 @@ where
             .map(|v| !v.is_empty())
             .unwrap_or(false);
     if preflight {
-        wr.write_all(head_block("200 OK", &resp_extra, "").as_bytes()).await?;
+        wr.write_all(head_block("200 OK", &resp_extra, "").as_bytes())
+            .await?;
         wr.flush().await?;
         return Err(io::Error::other("xhttp: cors preflight handled"));
     }
@@ -1255,7 +1379,10 @@ where
         let (value, placement) = cfg.extract_padding(&headers, target);
         if !cfg.padding_valid(&value) {
             let _ = wr
-                .write_all(head_block("400 Bad Request", &resp_extra, "Content-Length: 0\r\n\r\n").as_bytes())
+                .write_all(
+                    head_block("400 Bad Request", &resp_extra, "Content-Length: 0\r\n\r\n")
+                        .as_bytes(),
+                )
                 .await;
             let _ = wr.flush().await;
             return Err(io::Error::new(
@@ -1273,7 +1400,10 @@ where
     // 不会出现 `xhttp: unexpected method`。
     let is_down = method != "POST";
     if !is_down && !chunked {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "xhttp: request body must be chunked"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "xhttp: request body must be chunked",
+        ));
     }
     let content_length: Option<usize> = headers
         .get("content-length")
@@ -1286,7 +1416,11 @@ where
     // `Content-Type: text/event-stream`（`noSSEHeader` 时整条不发），再 200 + Flush。
     if is_down {
         // `noSSEHeader` 在官方是「整条 Content-Type 都不发」，不是换成 octet-stream。
-        let ct = if cfg.no_sse_header { "" } else { "Content-Type: text/event-stream\r\n" };
+        let ct = if cfg.no_sse_header {
+            ""
+        } else {
+            "Content-Type: text/event-stream\r\n"
+        };
         wr.write_all(
             head_block(
                 "200 OK",
@@ -1323,7 +1457,10 @@ where
         if is_down {
             if let Some(len) = content_length.filter(|_| !chunked) {
                 let mut buf = vec![0u8; len];
-                if tokio::time::timeout(idle, rd.read_exact(&mut buf)).await.is_ok() {
+                if tokio::time::timeout(idle, rd.read_exact(&mut buf))
+                    .await
+                    .is_ok()
+                {
                     let _ = down_tx.send(buf);
                 }
                 return;
@@ -1359,11 +1496,23 @@ where
     });
 
     // 官方 `ApplyTrustedXForwardedFor` 的同一套判定与文案。
-    Ok((XhttpStream { tx: Some(up_tx), rx: down_rx, pending: None, _guard: Some(writer), pool_slot: None, flow: None }, peer))
+    Ok((
+        XhttpStream {
+            tx: Some(up_tx),
+            rx: down_rx,
+            pending: None,
+            _guard: Some(writer),
+            pool_slot: None,
+            flow: None,
+        },
+        peer,
+    ))
 }
 
-
-async fn spawn_get_reader<R>(mut rd: R, down_tx: UnboundedSender<Vec<u8>>) -> tokio::task::JoinHandle<()>
+async fn spawn_get_reader<R>(
+    mut rd: R,
+    down_tx: UnboundedSender<Vec<u8>>,
+) -> tokio::task::JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -1470,7 +1619,10 @@ where
                     Ok(c) => c,
                     Err(_) => return,
                 };
-                if post_packet(conn, &cfg_for_task, &session_for_task, seq, piece).await.is_err() {
+                if post_packet(conn, &cfg_for_task, &session_for_task, seq, piece)
+                    .await
+                    .is_err()
+                {
                     return;
                 }
                 seq += 1;
@@ -1556,7 +1708,10 @@ where
         cfg,
         "POST",
         &t,
-        &[("Content-Type", "application/octet-stream"), ("Transfer-Encoding", "chunked")],
+        &[
+            ("Content-Type", "application/octet-stream"),
+            ("Transfer-Encoding", "chunked"),
+        ],
     );
     wr.write_all(head.as_bytes()).await?;
     wr.flush().await?;
@@ -1612,7 +1767,6 @@ where
     })
 }
 
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
@@ -1625,7 +1779,10 @@ struct Session {
 impl Session {
     fn new() -> Self {
         let (up_tx, up_rx) = unbounded_channel::<Vec<u8>>();
-        Session { up_tx, up_rx: AsyncMutex::new(Some(up_rx)) }
+        Session {
+            up_tx,
+            up_rx: AsyncMutex::new(Some(up_rx)),
+        }
     }
 
     async fn take_rx(&self) -> Option<UnboundedReceiver<Vec<u8>>> {
@@ -1645,7 +1802,9 @@ pub(crate) fn xff_from_header_map(
     let Some(value) = headers.get("x-forwarded-for").filter(|v| !v.is_empty()) else {
         return remote;
     };
-    let trusted_hit = trusted.iter().any(|t| headers.contains_key(&t.to_ascii_lowercase()));
+    let trusted_hit = trusted
+        .iter()
+        .any(|t| headers.contains_key(&t.to_ascii_lowercase()));
     apply_xff_lines(Some(value), trusted_hit, trusted, remote)
 }
 
@@ -1656,7 +1815,10 @@ pub struct XhttpHub {
 
 impl XhttpHub {
     pub fn new(cfg: XhttpConfig) -> Self {
-        XhttpHub { cfg, sessions: AsyncMutex::new(HashMap::new()) }
+        XhttpHub {
+            cfg,
+            sessions: AsyncMutex::new(HashMap::new()),
+        }
     }
 
     pub fn cfg(&self) -> &XhttpConfig {
@@ -1665,7 +1827,9 @@ impl XhttpHub {
 
     async fn session(&self, id: &str) -> Arc<Session> {
         let mut map = self.sessions.lock().await;
-        map.entry(id.to_string()).or_insert_with(|| Arc::new(Session::new())).clone()
+        map.entry(id.to_string())
+            .or_insert_with(|| Arc::new(Session::new()))
+            .clone()
     }
 
     /// Push one uplink chunk into a session (packet-up / stream-up / h2 / h3).
@@ -1740,7 +1904,8 @@ impl XhttpHub {
         let (session_id, seq, _padding) = match meta_cfg.extract_meta(&headers, &target) {
             Some(v) => v,
             None => {
-                wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
+                wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
                 wr.flush().await?;
                 return Ok(None);
             }
@@ -1757,7 +1922,10 @@ impl XhttpHub {
             // packet-up: payload rides in the body, or in headers/cookies.
             let body = if matches!(self.cfg.uplink_placement(), "body" | "auto") {
                 let mut body = Vec::new();
-                if let Some(len) = headers.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
+                if let Some(len) = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
                     body.resize(len, 0);
                     if len > 0 {
                         rd.read_exact(&mut body).await?;
@@ -1774,17 +1942,22 @@ impl XhttpHub {
             let payload = match self.cfg.extract_payload(&headers, body) {
                 Some(p) => p,
                 None => {
-                    wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
+                    wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                        .await?;
                     wr.flush().await?;
                     return Ok(None);
                 }
             };
             if sess.up_tx.send(payload).is_err() {
-                wr.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n").await?;
+                wr.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
                 wr.flush().await?;
                 return Ok(None);
             }
-            wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n").await?;
+            wr.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n",
+            )
+            .await?;
             wr.flush().await?;
             return Ok(None);
         }
@@ -1820,12 +1993,17 @@ impl XhttpHub {
             let up_rx = match sess.take_rx().await {
                 Some(rx) => rx,
                 None => {
-                    wr.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n").await?;
+                    wr.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")
+                        .await?;
                     wr.flush().await?;
                     return Ok(None);
                 }
             };
-            let ct = if meta_cfg.no_sse_header { String::new() } else { "Content-Type: text/event-stream\r\n".to_string() };
+            let ct = if meta_cfg.no_sse_header {
+                String::new()
+            } else {
+                "Content-Type: text/event-stream\r\n".to_string()
+            };
             wr.write_all(
                 format!(
                     "HTTP/1.1 200 OK\r\n{ct}Cache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -1853,15 +2031,12 @@ impl XhttpHub {
             }));
         }
 
-        wr.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n").await?;
+        wr.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+            .await?;
         wr.flush().await?;
         Ok(None)
     }
 }
-
-
-
-
 
 #[cfg(test)]
 mod tests {
@@ -1870,30 +2045,55 @@ mod tests {
 
     #[test]
     fn path_normalisation_matches_xray() {
-        let c = XhttpConfig { path: String::new(), ..Default::default() };
+        let c = XhttpConfig {
+            path: String::new(),
+            ..Default::default()
+        };
         assert_eq!(c.normalized_path(), "/");
-        let c = XhttpConfig { path: "x/".into(), ..Default::default() };
+        let c = XhttpConfig {
+            path: "x/".into(),
+            ..Default::default()
+        };
         assert_eq!(c.normalized_path(), "/x/");
-        let c = XhttpConfig { path: "/x?ed=2048".into(), ..Default::default() };
+        let c = XhttpConfig {
+            path: "/x?ed=2048".into(),
+            ..Default::default()
+        };
         assert_eq!(c.normalized_path(), "/x/");
     }
 
     /// 批次 430：响应侧 CORS / X-Padding / 预检头，与官方 `WriteResponseHeader` 同口径。
     #[test]
     fn batch430_response_headers_follow_write_response_header() {
-        let c = XhttpConfig { path: "/x".into(), mode: "stream-one".into(), ..Default::default() };
+        let c = XhttpConfig {
+            path: "/x".into(),
+            mode: "stream-one".into(),
+            ..Default::default()
+        };
         let mut h = HashMap::new();
         let plain = c.response_headers(&h, "GET");
-        assert!(plain.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "*"));
-        assert!(plain.iter().any(|(k, v)| k == "X-Padding" && !v.is_empty() && v.chars().all(|c| c == 'X')));
-        assert!(!plain.iter().any(|(k, _)| k == "Access-Control-Allow-Credentials"));
+        assert!(plain
+            .iter()
+            .any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "*"));
+        assert!(plain
+            .iter()
+            .any(|(k, v)| k == "X-Padding" && !v.is_empty() && v.chars().all(|c| c == 'X')));
+        assert!(!plain
+            .iter()
+            .any(|(k, _)| k == "Access-Control-Allow-Credentials"));
         h.insert("origin".into(), "https://a.example".into());
         let echo = c.response_headers(&h, "GET");
-        assert!(echo.iter().any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "https://a.example"));
+        assert!(echo
+            .iter()
+            .any(|(k, v)| k == "Access-Control-Allow-Origin" && v == "https://a.example"));
         h.insert("access-control-request-method".into(), "POST".into());
         let pre = c.response_headers(&h, "OPTIONS");
-        assert!(pre.iter().any(|(k, v)| k == "Access-Control-Allow-Methods" && v == "POST"));
-        assert!(pre.iter().any(|(k, v)| k == "Access-Control-Allow-Headers" && v == "*"));
+        assert!(pre
+            .iter()
+            .any(|(k, v)| k == "Access-Control-Allow-Methods" && v == "POST"));
+        assert!(pre
+            .iter()
+            .any(|(k, v)| k == "Access-Control-Allow-Headers" && v == "*"));
 
         let cookie_cfg = XhttpConfig {
             path: "/x".into(),
@@ -1901,12 +2101,17 @@ mod tests {
             ..Default::default()
         };
         let cookie = cookie_cfg.response_headers(&HashMap::new(), "GET");
-        assert!(cookie.iter().any(|(k, v)| k == "Access-Control-Allow-Credentials" && v == "true"));
+        assert!(cookie
+            .iter()
+            .any(|(k, v)| k == "Access-Control-Allow-Credentials" && v == "true"));
     }
 
     #[test]
     fn session_adds_a_path_segment() {
-        let c = XhttpConfig { path: "/x".into(), ..Default::default() };
+        let c = XhttpConfig {
+            path: "/x".into(),
+            ..Default::default()
+        };
         assert_eq!(format!("{}{}", c.normalized_path(), "abc"), "/x/abc");
     }
 
@@ -1992,7 +2197,15 @@ mod tests {
             if let Some(c) = t.cookie_header() {
                 headers.insert("cookie".to_string(), c);
             }
-            let target = format!("{}{}", t.path, if t.query.is_empty() { String::new() } else { format!("?{}", t.query_string()) });
+            let target = format!(
+                "{}{}",
+                t.path,
+                if t.query.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{}", t.query_string())
+                }
+            );
             let (sess, seq, _pad) = cfg
                 .extract_meta(&headers, &target)
                 .unwrap_or_else(|| panic!("meta {placement} target={target} headers={headers:?}"));
@@ -2011,7 +2224,12 @@ mod tests {
             ..Default::default()
         };
         let t = cfg.build_target(Some("s"), Some("1"));
-        let pad = t.headers.iter().find(|(k, _)| k == "X-Pad").map(|(_, v)| v.clone()).unwrap();
+        let pad = t
+            .headers
+            .iter()
+            .find(|(k, _)| k == "X-Pad")
+            .map(|(_, v)| v.clone())
+            .unwrap();
         assert!(cfg.padding_valid(&pad));
     }
 
@@ -2029,7 +2247,11 @@ mod tests {
             s.flush().await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         });
-        let cfg = XhttpConfig { path: "/x".into(), host: Some("localhost".into()), ..Default::default() };
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            host: Some("localhost".into()),
+            ..Default::default()
+        };
         let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut c = connect(sock, &cfg, "abc").await.unwrap();
         c.write_all(b"hello").await.unwrap();
@@ -2059,23 +2281,42 @@ mod tests {
         assert_eq!(got.ip().to_string(), "203.0.113.9");
         assert_eq!(got.port(), 0);
         assert_eq!(xff_from_header_map(&h, &[], remote), remote);
-        assert_eq!(xff_from_header_map(&h, &["X-Real-IP".to_string()], remote), remote);
-        assert_eq!(xff_from_header_map(&HashMap::new(), &trusted, remote), remote);
+        assert_eq!(
+            xff_from_header_map(&h, &["X-Real-IP".to_string()], remote),
+            remote
+        );
+        assert_eq!(
+            xff_from_header_map(&HashMap::new(), &trusted, remote),
+            remote
+        );
     }
 
     #[tokio::test]
     async fn server_max_header_bytes_rejects_oversized_head() {
-        let cfg = XhttpConfig { path: "/x".into(), server_max_header_bytes: 64, ..Default::default() };
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            server_max_header_bytes: 64,
+            ..Default::default()
+        };
         let (a, mut cli) = tokio::io::duplex(4096);
         let hub = std::sync::Arc::new(XhttpHub::new(cfg));
         tokio::spawn(async move {
-            let slot = std::sync::Arc::new(std::sync::Mutex::new(
-                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            ));
-            let _ = hub.handle(a, &[], std::net::SocketAddr::from(([127, 0, 0, 1], 0)), &slot).await;
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                0,
+            ))));
+            let _ = hub
+                .handle(
+                    a,
+                    &[],
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                    &slot,
+                )
+                .await;
         });
         let big = format!("X-Big: {}\r\n", "a".repeat(200));
-        let req = format!("POST /x/abc HTTP/1.1\r\nHost: h\r\n{big}Transfer-Encoding: chunked\r\n\r\n");
+        let req =
+            format!("POST /x/abc HTTP/1.1\r\nHost: h\r\n{big}Transfer-Encoding: chunked\r\n\r\n");
         cli.write_all(req.as_bytes()).await.unwrap();
         cli.flush().await.unwrap();
         let mut out = [0u8; 256];
@@ -2089,7 +2330,10 @@ mod tests {
 
     #[tokio::test]
     async fn accept_cfg_rejects_oversized_head() {
-        let cfg = XhttpConfig { server_max_header_bytes: 64, ..Default::default() };
+        let cfg = XhttpConfig {
+            server_max_header_bytes: 64,
+            ..Default::default()
+        };
         let (a, mut cli) = tokio::io::duplex(4096);
         let task = tokio::spawn(async move { accept_cfg(a, &cfg).await });
         let big = format!("X-Big: {}\r\n", "a".repeat(200));
@@ -2103,17 +2347,27 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(res.is_err(), "accept_cfg must fail past serverMaxHeaderBytes");
+        assert!(
+            res.is_err(),
+            "accept_cfg must fail past serverMaxHeaderBytes"
+        );
     }
 
     #[tokio::test]
     async fn stream_up_idle_closes_uplink() {
-        let cfg = XhttpConfig { path: "/x".into(), stream_up_secs_from: 1, stream_up_secs_to: 1, ..Default::default() };
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            stream_up_secs_from: 1,
+            stream_up_secs_to: 1,
+            ..Default::default()
+        };
         let (a, mut cli) = tokio::io::duplex(16384);
         let task = tokio::spawn(async move { accept_cfg(a, &cfg).await.unwrap() });
         // 官方的 stream-up 请求必须带 x_padding（默认范围 100..1000），否则服务端 400。
         let pad = "x".repeat(200);
-        let head = format!("POST /x/?x_padding={pad} HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n");
+        let head = format!(
+            "POST /x/?x_padding={pad} HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
         cli.write_all(head.as_bytes()).await.unwrap();
         cli.flush().await.unwrap();
         let mut s = task.await.unwrap();
@@ -2165,7 +2419,9 @@ mod tests {
                             break;
                         }
                     }
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
                     let _ = s.flush().await;
                     loop {
                         let mut b = [0u8; 256];
@@ -2190,14 +2446,27 @@ mod tests {
         };
 
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let cfg = XhttpConfig { path: "/x".into(), mode: "packet-up".into(), ..Default::default() };
-        let mut xs = connect_packet_up_with(stream, &cfg, "sess305", dial).await.unwrap();
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            mode: "packet-up".into(),
+            ..Default::default()
+        };
+        let mut xs = connect_packet_up_with(stream, &cfg, "sess305", dial)
+            .await
+            .unwrap();
         for i in 0..3u8 {
             xs.write_all(&[i]).await.unwrap();
             xs.flush().await.unwrap();
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(dials.load(Ordering::SeqCst), 3, "每片上行都要重新拨一条连接");
-        assert!(accepts.load(Ordering::SeqCst) >= 3, "mock 服务端应收到 3 条连接");
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            3,
+            "每片上行都要重新拨一条连接"
+        );
+        assert!(
+            accepts.load(Ordering::SeqCst) >= 3,
+            "mock 服务端应收到 3 条连接"
+        );
     }
 }
