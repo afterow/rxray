@@ -14,20 +14,42 @@ pub struct Request {
 }
 
 /// 官方 `proxy/socks` 的握手失败都会打一条 `connection ends`
-/// （`app/proxyman/inbound: connection ends > proxy/socks: failed to read request > proxy/socks: <err>`）。
-/// 这里只列已实测到文本的四种；`unknown Socks version` 走 HTTP 回退、另说。
+/// （`app/proxyman/inbound: connection ends > proxy/socks: failed to read request > proxy/socks: <err>`，
+/// 写点在 `app/proxyman/inbound/worker.go:124`，`Process` 返回 err 后统一 `LogInfoInner`）。
+///
+/// b470：standalone socks 与 mixed 同走官方 `proxy/socks.Server`（`infra/conf/xray.go` 中
+/// `"mixed"` 也映射 `SocksServerConfig`），故两端共用本门控。覆盖口径：
+///   - 无动态后缀的精确文案（认证/方法/UDP/BIND/SOCKS4 鉴权）；
+///   - 带 Go err 文本或数值后缀的错误族，用前缀匹配（读头/读方法/读账密/读请求/读地址/
+///     SOCKS4a 域名/未知命令/SOCKS4 不支持命令）。
+/// `unknown Socks version` 由调用方在写 rejected 前过滤（首字节非 5/4 实际走 HTTP 回退），
+/// 这里再显式排除一次，避免未来调用方误纳入。
 pub fn handshake_writes_ends(msg: &str) -> bool {
-    matches!(
-        msg,
-        "UDP is not enabled."
-            | "TCP bind is not supported."
-            | "invalid username or password"
-            | "no matching auth method"
-            // D4：mixed socks 读头失败（只发半包/对端干净 EOF）也要落 connection ends，
-            // 对齐官方 O-min:78；rejected 行由 main.rs 访问日志单独写，这里不重复。
-            | "insufficient header > unexpected EOF"
-            | "insufficient header > EOF"
-    )
+    if msg.starts_with("unknown Socks version") {
+        return false;
+    }
+    const EXACT: &[&str] = &[
+        "UDP is not enabled.",
+        "TCP bind is not supported.",
+        "invalid username or password",
+        "no matching auth method",
+        "socks 4 is not allowed when auth is required.",
+    ];
+    if EXACT.contains(&msg) {
+        return true;
+    }
+    const PREFIX: &[&str] = &[
+        // D4：mixed/standalone socks 读头失败（只发半包/对端干净 EOF），对齐官方 O-min:78。
+        "insufficient header > ",
+        "failed to read auth methods > ",
+        "failed to read username and password for authentication > ",
+        "failed to read request > ",
+        "failed to read address > ",
+        "failed to read domain for socks 4a > ",
+        "unknown command ",
+        "unsupported command: ",
+    ];
+    PREFIX.iter().any(|p| msg.starts_with(p))
 }
 
 pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Request)> {

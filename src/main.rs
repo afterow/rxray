@@ -6040,12 +6040,29 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 match socks::handshake_ex(c, &accounts, udp_ok).await {
                                     Ok(v) => Ok(v),
                                     Err(e) => {
-                                        // 官方 `server.go:126`：握手失败且 source 有效 → rejected 行
-                                        // （To 为空 → `rejected` 与 Reason 之间两个空格）。
-                                        // 例外：未知 Socks 版本官方实测不写（`Handshake` 的第一层
-                                        // version switch 直接返回，未走到记录点）。
+                                        // 官方 `server.go` processTCP：握手失败且 source 有效 → rejected 行
+                                        // （To 为空 → `rejected` 与 Reason 之间两个空格），随后 worker 写
+                                        // `connection ends > proxy/socks: failed to read request > …`。
+                                        // 例外：未知 Socks 版本官方实测不写（首字节非 5/4 走 HTTP 回退）。
+                                        //
+                                        // b470：standalone socks 与 mixed 同走官方 proxy/socks Server
+                                        // （infra/conf/xray.go 中 "mixed" 也映射 SocksServerConfig），
+                                        // 行序对齐 b469a mixed 臂的 ends→rejected。注意官方 access rejected
+                                        // 与 inbound ends 由两个异步 buffered logger 写出，实测行序竞态
+                                        // （b470 8 轮 × standalone/mixed 双协议双序均现，证据见
+                                        // artifacts/logs/b470-official-standalone-fore-run1.log 与
+                                        // b470-order-repeat 记录），rxray 按 b469a 既定口径确定性地先写
+                                        // ends 再写 rejected；官方侧行序在定点脚本中仅软记录、不判失败。
                                         let msg = e.to_string();
                                         if let Some(p) = peer.filter(|_| !msg.starts_with("unknown Socks version")) {
+                                            // 先写 connection ends（inbound Info 通道）。
+                                            if socks::handshake_writes_ends(&msg) {
+                                                crate::log_inbound_connection_end(
+                                                    Some("proxy/socks"),
+                                                    &format!("failed to read request > proxy/socks: {msg}"),
+                                                );
+                                            }
+                                            // 再写 rejected access 行（access 通道，To 为空 → 两空格）。
                                             crate::logsink::write_access_status(
                                                 &log_timestamp(),
                                                 &format!("tcp:{p}"),
@@ -6059,13 +6076,6 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 }),
                                                 None,
                                             );
-                                            // 官方这些握手失败还会写 `connection ends > proxy/socks: failed to read request > …`。
-                                            if socks::handshake_writes_ends(&msg) {
-                                                crate::log_inbound_connection_end(
-                                                    Some("proxy/socks"),
-                                                    &format!("failed to read request > proxy/socks: {msg}"),
-                                                );
-                                            }
                                         }
                                         Err(e)
                                     }
@@ -6163,8 +6173,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 {
                                                     // D5：mixed socks 握手失败对齐官方 ends→rejected
                                                     // （官方 O-full:11 ends 早于 O-full:12 rejected）。
-                                                    // 仅改 mixed 这一条 Err 臂；standalone socks 入站
-                                                    // （约 5984 行）保持既有 rejected→ends 顺序，不在本批范围。
+                                                    // b470 起 standalone socks 臂（约 6042 行）也已对齐
+                                                    // 同一 ends→rejected 顺序；官方两端行序本身异步竞态，
+                                                    // 定点脚本对官方侧仅软记录，rxray 侧严格断言。
                                                     if socks::handshake_writes_ends(&msg) {
                                                         crate::log_inbound_connection_end(
                                                             Some("proxy/socks"),
