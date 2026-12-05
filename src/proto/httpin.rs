@@ -114,7 +114,7 @@ impl Handler {
                 }
             };
             if !self.users.is_empty() {
-                let ok = first_headers(&head).and_then(|h| basic_user(&h)).map_or(false, |(u, p)| {
+                let ok = first_headers(&head).and_then(|h| basic_user(&h)).is_some_and(|(u, p)| {
                     self.users.iter().any(|(eu, ep)| *eu == u && *ep == p)
                 });
                 if !ok {
