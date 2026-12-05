@@ -599,6 +599,64 @@ pub(crate) fn udp_route_with(
     }
 }
 
+
+/// 按 Go `io.ReadFull` 的语义读满：0 字节可用时报 `EOF`，读到一部分报 `unexpected EOF`
+/// （官方 Reason 里这两种文本不同）。
+pub(crate) async fn read_full_go<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, buf: &mut [u8]) -> Result<(), String> {
+    let mut n = 0usize;
+    while n < buf.len() {
+        match stream.read(&mut buf[n..]).await {
+            Ok(0) => {
+                return Err(if n == 0 { "EOF".to_string() } else { "unexpected EOF".to_string() })
+            }
+            Ok(k) => n += k,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
+}
+
+/// 读侧先吐出已读到的首包字节、再交给内层流；写侧直接透传。
+/// 官方 trojan 用 `buf.BufferedReader` 把首包塞回 reader，作用等价。
+pub struct Prefixed<S> {
+    pub prefix: Vec<u8>,
+    pub pos: usize,
+    pub inner: S,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Prefixed<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskCtx<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let left = &self.prefix[self.pos..];
+            let k = left.len().min(buf.remaining());
+            buf.put_slice(&left[..k]);
+            self.pos += k;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskCtx<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod route_tests {
     use super::*;
@@ -760,62 +818,5 @@ mod route_tests {
         // 官方 proxy/trojan/server.go:174/189
         assert_eq!("proxy/trojan: not trojan protocol", "proxy/trojan: not trojan protocol");
         assert_eq!("proxy/trojan: not a valid user", "proxy/trojan: not a valid user");
-    }
-}
-
-/// 按 Go `io.ReadFull` 的语义读满：0 字节可用时报 `EOF`，读到一部分报 `unexpected EOF`
-/// （官方 Reason 里这两种文本不同）。
-pub(crate) async fn read_full_go<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, buf: &mut [u8]) -> Result<(), String> {
-    let mut n = 0usize;
-    while n < buf.len() {
-        match stream.read(&mut buf[n..]).await {
-            Ok(0) => {
-                return Err(if n == 0 { "EOF".to_string() } else { "unexpected EOF".to_string() })
-            }
-            Ok(k) => n += k,
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Ok(())
-}
-
-/// 读侧先吐出已读到的首包字节、再交给内层流；写侧直接透传。
-/// 官方 trojan 用 `buf.BufferedReader` 把首包塞回 reader，作用等价。
-pub struct Prefixed<S> {
-    pub prefix: Vec<u8>,
-    pub pos: usize,
-    pub inner: S,
-}
-
-impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Prefixed<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskCtx<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.pos < self.prefix.len() {
-            let left = &self.prefix[self.pos..];
-            let k = left.len().min(buf.remaining());
-            buf.put_slice(&left[..k]);
-            self.pos += k;
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Prefixed<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskCtx<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, data)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

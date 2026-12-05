@@ -68,6 +68,9 @@ fn increase_nonce(n: &mut [u8; 12]) {
     }
 }
 
+// 变体尺寸差异只是不同 AEAD/密钥类型的内联缓冲，Box 化会改变热路径上的取用方式，
+// 这里保持直译。
+#[allow(clippy::large_enum_variant)]
 enum Cipher {
     Aes(Aes256Gcm),
     ChaCha(ChaCha20Poly1305),
@@ -553,11 +556,17 @@ fn mlkem_dk_from_seed(seed: &[u8]) -> io::Result<Dk768> {
     Ok(dk)
 }
 
+// 变体尺寸差异只是不同 AEAD/密钥类型的内联缓冲，Box 化会改变热路径上的取用方式，
+// 这里保持直译。
+#[allow(clippy::large_enum_variant)]
 pub enum ClientKey {
     X25519([u8; 32]),
     MlKem(Ek768),
 }
 
+// 变体尺寸差异只是不同 AEAD/密钥类型的内联缓冲，Box 化会改变热路径上的取用方式，
+// 这里保持直译。
+#[allow(clippy::large_enum_variant)]
 pub enum ServerKey {
     X25519([u8; 32]),
     MlKem(Dk768),

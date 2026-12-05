@@ -1,3 +1,7 @@
+// `bits_decode!` 宏体的 `$sym as u8` 会被 clippy 按调用点实参报 char_lit_as_u8，
+// 建议位置落在宏定义上无法安全应用，本模块整体放行该 lint。
+#![allow(clippy::char_lit_as_u8)]
+
 use super::BitWindow;
 
 #[derive(Debug, PartialEq)]

@@ -387,13 +387,7 @@ mod tests {
     use std::time::Instant;
 
     fn ctx() -> std::task::Context<'static> {
-        struct Noop;
-        impl std::task::Wake for Noop {
-            fn wake(self: Arc<Self>) {}
-        }
-        static W: std::sync::OnceLock<std::task::Waker> = std::sync::OnceLock::new();
-        let w = W.get_or_init(|| std::task::Waker::from(Arc::new(Noop))).clone();
-        std::task::Context::from_waker(Box::leak(Box::new(w)))
+        std::task::Context::from_waker(std::task::Waker::noop())
     }
 
     /// 非特权 ICMP-DGRAM 的真实收发：向 127.0.0.1 发 echo request，内核回 echo reply。

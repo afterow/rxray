@@ -228,14 +228,7 @@ mod tests {
 
     /// 用一个最小 waker 构造 `Context`（避免引入 futures 依赖）。
     fn futures_waker() -> &'static Waker {
-        use std::sync::OnceLock;
-        static W: OnceLock<Waker> = OnceLock::new();
-        W.get_or_init(|| {
-            struct Noop;
-            impl std::task::Wake for Noop {
-                fn wake(self: Arc<Self>) {}
-            }
-            Waker::from(Arc::new(Noop))
-        })
+        // `Waker::noop()` 稳定后就不必自己实现空 Wake 了。
+        Waker::noop()
     }
 }

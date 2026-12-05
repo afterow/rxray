@@ -125,6 +125,9 @@ impl Suite {
 }
 
 /// Record-layer AEAD, selected by the suite.
+// 变体尺寸差异只是不同 AEAD/密钥类型的内联缓冲，Box 化会改变热路径上的取用方式，
+// 这里保持直译。
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RecordAead {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),

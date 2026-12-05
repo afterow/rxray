@@ -397,16 +397,7 @@ mod tests {
     }
 
     fn noop_ctx() -> std::task::Context<'static> {
-        struct Noop;
-        impl std::task::Wake for Noop {
-            fn wake(self: Arc<Self>) {}
-        }
-        static W: std::sync::OnceLock<std::task::Waker> = std::sync::OnceLock::new();
-        let w = W
-            .get_or_init(|| std::task::Waker::from(Arc::new(Noop)))
-            .clone();
-        // 泄漏一个 waker 引用以拿到 'static 生命周期（测试用，量很小）。
-        std::task::Context::from_waker(Box::leak(Box::new(w)))
+        std::task::Context::from_waker(std::task::Waker::noop())
     }
 
     fn transmit<'a>(dst: SocketAddr, data: &'a [u8]) -> Transmit<'a> {
