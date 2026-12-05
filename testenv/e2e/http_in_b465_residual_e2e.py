@@ -40,14 +40,8 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
-OFFICIAL = (os.environ.get("OFFICIAL_BIN")
-            or (os.path.join(ROOT, "bin", "xray")
-                if os.path.exists(os.path.join(ROOT, "bin", "xray"))
-                else "/home/user/rxray/testenv/bin/xray"))
-RXRAY = (os.environ.get("RXRAY_BIN")
-         or (os.path.join(ROOT, "..", "target", "debug", "rxray")
-             if os.path.exists(os.path.join(ROOT, "..", "target", "debug", "rxray"))
-             else "/home/user/rxray/target/debug/rxray"))
+OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(ROOT, "bin", "xray")
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 ASSET = (os.environ.get("XRAY_LOCATION_ASSET")
          or (os.path.dirname(OFFICIAL) if os.path.isdir(os.path.dirname(OFFICIAL))
              else os.path.join(ROOT, "bin")))

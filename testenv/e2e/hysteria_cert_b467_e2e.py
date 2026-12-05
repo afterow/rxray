@@ -46,7 +46,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
-RXRAY = os.environ.get("RXRAY_BIN", "/home/user/rxray/target/release/rxray")
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "release", "rxray")
 ASSET = os.path.join(ROOT, "bin")
 
 PORT_LO, PORT_HI = 24650, 24799

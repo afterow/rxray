@@ -30,7 +30,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
-RXRAY = os.environ.get("RXRAY_BIN") or "/home/user/rxray/target/debug/rxray"
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 LOGDIR = os.path.join(ROOT, "..", "artifacts", "logs")
 os.makedirs(LOGDIR, exist_ok=True)
 
