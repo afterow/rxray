@@ -560,15 +560,6 @@ where
                         Some(t) => t,
                         None => continue,
                     };
-                    if let Some(a) = access.as_ref() {
-                        crate::logsink::write_access_full(
-                            &crate::log_timestamp(),
-                            &a.from,
-                            &format!("tcp:{}:{}", target.host, target.port),
-                            Some((a.in_tag.as_str(), a.out_tag.as_str())),
-                            a.email.as_deref(),
-                        );
-                    }
                     let peer = match resolve(&target).await {
                         Some(a) => a,
                         None => continue,
@@ -582,6 +573,18 @@ where
                             target.host, target.port
                         ),
                     );
+                    // 批次 473 C1：官方顺序为 received request 在前、access 在后
+                    // （common/mux/server.go:175 → app/dispatcher/default.go:492-505）。
+                    // 原实现先写 access 再写 received，行序相反；此处仅移动该段，字段与取值不变。
+                    if let Some(a) = access.as_ref() {
+                        crate::logsink::write_access_full(
+                            &crate::log_timestamp(),
+                            &a.from,
+                            &format!("tcp:{}:{}", target.host, target.port),
+                            Some((a.in_tag.as_str(), a.out_tag.as_str())),
+                            a.email.as_deref(),
+                        );
+                    }
                     // Server-side parity with vless/vmess/trojan: blackhole the
                     // sub-stream when freedom finalRules refuse the target, then
                     // report END after blockDelay instead of dialling.

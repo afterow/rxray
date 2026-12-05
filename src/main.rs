@@ -6574,6 +6574,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 ss_local_port,
                                                 if email.is_empty() { None } else { Some(email.clone()) },
                                                 Some(access),
+                                                ss_local.map(|l| (l, ss_peer)),
                                             )
                                             .await;
                                             let _ = end;
@@ -6862,6 +6863,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             // （批次 436 用 access 文件取证；出站无 tag 时只剩 `email: u1`）。
                                             detour: true,
                                         }),
+                                        // hysteria 走 QUIC/UDP，无 TCP 语义的客户端 socket，传 None。
+                                        None,
                                     )
                                     .await;
                                 }
@@ -7338,6 +7341,8 @@ async fn dispatch_stream<C>(
     user: Option<String>,
     // 入站自定义的 access 消息（hysteria/mux 等）；socks/vless 等传 None（官方不记录）。
     access: Option<AccessCtx>,
+    // 批次 473：入站客户端 socket 两端地址，透传给 dispatch_stream_resolved→handle 的 mux fetch 行。
+    client_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -7378,7 +7383,7 @@ async fn dispatch_stream<C>(
                     let client = sniff::Prefixed::new(client, peeked);
                     return dispatch_stream_resolved(
                         ctx, client, req, target, summary, inbound_tag, conn_ips, access,
-                        &[], false,
+                        &[], false, client_addrs,
                     )
                     .await;
                 }
@@ -7395,13 +7400,13 @@ async fn dispatch_stream<C>(
             let client = sniff::Prefixed::new(client, peeked);
             return dispatch_stream_resolved(
                 ctx, client, req, target, summary, inbound_tag, conn_ips, access,
-                &[], false,
+                &[], false, client_addrs,
             )
             .await;
         }
     }
     let (target, summary) = ctx.resolve_meta_summary(&mut req, &inbound_tag, "tcp", &meta).await;
-    dispatch_stream_resolved(ctx, client, req, target, summary, inbound_tag, conn_ips, access, &[], false).await
+    dispatch_stream_resolved(ctx, client, req, target, summary, inbound_tag, conn_ips, access, &[], false, client_addrs).await
 }
 
 /// 路由结果对应的出站 tag（官方 `dispatcher` 里 `handler.Tag()`；被拦截时没有 handler）。
@@ -7650,6 +7655,8 @@ async fn dispatch_stream_resolved<C>(
     prelude: &[u8],
     // D7/D8：HTTP forward 模式是否重写响应头（仅 mixed/http 明文 forward 为真）。
     rewrite_http_resp: bool,
+    // 批次 473：入站客户端 socket 两端地址，透传给 handle 的 mux fetch 行。
+    client_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
 ) where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -7778,6 +7785,7 @@ async fn dispatch_stream_resolved<C>(
                 ctx.via_for_conn(&p.tag, conn_ips.0, conn_ips.1),
                 chosen.enc.clone(),
                 access_sid.unwrap_or_else(crate::session::new_id),
+                client_addrs,
             )
             .await
         }
@@ -8384,6 +8392,7 @@ async fn observatory_proxy_probe(p: &std::sync::Arc<ProxyOut>, url: &str) -> Res
             None,
             enc,
             crate::session::new_id(),
+            None,
         )
         .await;
         if let Err(e) = r {
@@ -12431,6 +12440,12 @@ impl Ctx {
         let source_ip = client.peer_addr().ok().map(|a| a.ip());
         // access 日志要用带端口的完整来源地址（官方 `from tcp:ip:port`）。
         let source_addr = client.peer_addr().ok();
+        // 批次 473：mux fetch 行需要客户端 socket 的真实两端地址（禁止硬编码）；
+        // 任一缺失（理论上 TCP 入站不会）则传 None，handle 内不拼地址行。
+        let client_addrs = match (local, source_addr) {
+            (Some(l), Some(p)) => Some((l, p)),
+            _ => None,
+        };
         let ctx = self.clone();
         tokio::spawn(async move {
             // 官方 socks/mixed 入站默认不支持 UDP associate（`settings.udp` 必须是 true）。
@@ -12524,6 +12539,7 @@ impl Ctx {
                                 access,
                                 &prelude,
                                 http_fwd,
+                                client_addrs,
                             )
                             .await;
                             return;
@@ -12554,6 +12570,7 @@ impl Ctx {
                         access,
                         &prelude,
                         http_fwd,
+                        client_addrs,
                     )
                     .await;
                     return;
@@ -12828,6 +12845,7 @@ impl Ctx {
                             ctx.via_for_conn(&p.tag, local_ip, source_ip),
                             chosen.enc.clone(),
                             conn_sid,
+                            client_addrs,
                         )
                         .await
                     }
@@ -13401,6 +13419,10 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     via: Option<std::net::IpAddr>,
     enc: Option<VlessEncSpec>,
     sid: u32,
+    // 批次 473：入站客户端 socket 的 (local_addr, peer_addr)，供 mux fetch 行按真实
+    // 地址拼 `read tcp {local}->{remote}: use of closed network connection`；observatory
+    // duplex 探针等无 TCP 语义的调用方传 None（此时不拼地址行，禁止硬编码）。
+    client_addrs: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
 ) -> io::Result<()> {
     let ss = ss.unwrap_or(StreamSettings {
         quic_params: None,
@@ -13446,7 +13468,21 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         let worker = match acquired {
             Ok(w) => w,
             Err(_) => {
-                crate::session::log_info(mux_id, "common/mux: failed to write first payload > EOF");
+                // 批次 473 F2/F3（处置 5/6）：官方载波拨号失败路径**不**打
+                // `failed to write first payload`——writeFirstPayload 写的是 mux 帧管道，
+                // 管道接受即无可打错误（官方 common/mux/client.go:250-262）；载波 goroutine
+                // 失败后 `c.Close()` 关闭 worker，挂起的 fetchInput 读报 closed-conn 才补出
+                // fetch 行（client.go:139-166、283-287）。此处复用 mux_id（与 dispatching 同
+                // sid），地址取客户端 socket 真实 local/peer，禁止硬编码。
+                if let Some((local, remote)) = client_addrs {
+                    crate::session::log_info(
+                        mux_id,
+                        &format!(
+                            "common/mux: failed to fetch all input > read tcp {}->{}: use of closed network connection",
+                            local, remote
+                        ),
+                    );
+                }
                 return Err(io::Error::new(io::ErrorKind::Other, "mux: silent dial failure"));
             }
         };
@@ -13464,7 +13500,67 @@ async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             }
             Reply::Silent => {}
         }
-        let _ = tokio::io::copy_bidirectional(client, &mut session).await;
+        // 批次 473 A 项：拆分双向拷贝以识别 client→session（官方 fetchInput）方向的失败。
+        // 官方 common/mux/client.go:283-287：fetchInput 的 buf.Copy 遇到非干净 EOF 错误时打
+        // `common/mux: failed to fetch all input > <内层错误>`（Info、带 ctx 的 [sid]，与同次
+        // dispatching request 同 id）；干净 EOF 由 common/buf/copy.go:104-113 吞掉返回 nil，不打。
+        // session→client 下行失败对应官方 `failed to write to downstream`，不套本文案。
+        let (mut client_r, mut client_w) = tokio::io::split(client);
+        let (mut session_r, mut session_w) = tokio::io::split(&mut session);
+        let mut up = Box::pin(tokio::io::copy(&mut client_r, &mut session_w));
+        let mut down = Box::pin(tokio::io::copy(&mut session_r, &mut client_w));
+        tokio::select! {
+            r = &mut up => {
+                let up_res = r;
+                drop(up);
+                match up_res {
+                    Ok(_) => {
+                        // 上行干净 EOF：半关闭会话写侧并排空下行，不打 fetch 日志。
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut session_w).await;
+                        let _ = down.await;
+                    }
+                    Err(e) => {
+                        crate::session::log_info(
+                            mux_id,
+                            &format!("common/mux: failed to fetch all input > {e}"),
+                        );
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut session_w).await;
+                        let _ = down.await;
+                    }
+                }
+            }
+            r = &mut down => {
+                let down_res = r;
+                drop(down);
+                match down_res {
+                    Ok(_) => {
+                        // 批次 473 N2（处置 4）：下行（session→client）先干净结束（如 echo
+                        // 服务端回完即关、mux 子流 END）时，官方入站处理器关闭客户端读侧，
+                        // 挂起的上行读报 `use of closed network connection` 并打 fetch
+                        // （官方 common/mux/client.go:283-287；2026-12-05 11:15–11:16 N 场景
+                        // 6/6 每次恰好 1 条）。这里不再等待上行 EOF：直接终止上行拷贝，
+                        // 按客户端 socket 真实 local/peer 补同形行（sid 用 mux_id）。
+                        drop(up);
+                        if let Some((local, remote)) = client_addrs {
+                            crate::session::log_info(
+                                mux_id,
+                                &format!(
+                                    "common/mux: failed to fetch all input > read tcp {}->{}: use of closed network connection",
+                                    local, remote
+                                ),
+                            );
+                        }
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut client_w).await;
+                    }
+                    Err(_) => {
+                        // 下行错误不套 fetch 文案（对应官方 failed to write to downstream）；
+                        // 终止上行拷贝避免悬挂，不等待其 EOF。
+                        drop(up);
+                        let _ = tokio::io::AsyncWriteExt::shutdown(&mut client_w).await;
+                    }
+                }
+            }
+        }
         return Ok(());
     }
     if let Some(security) = vmess_security {
