@@ -192,12 +192,24 @@ fn cidr_match(net: IpAddr, bits: u8, ip: IpAddr) -> bool {
     }
 }
 
+/// DNS 服务器的取址方式：官方 `NewServer` 按地址 scheme 分派。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerKind {
+    /// `1.1.1.1` / `1.1.1.1:5353`：经典 UDP。
+    Udp,
+    /// `"fakedns"`：不查上游，直接回假地址池里的地址（`addr` 只是占位）。
+    Fake,
+    /// `"localhost"`：交给系统解析器（`getaddrinfo`）。
+    Local,
+    /// `tcp://` / `tcp+local://`：DNS over TCP（RFC 7766，2 字节长度前缀）。
+    Tcp,
+}
+
 #[derive(Clone, Debug)]
 pub struct DnsServer {
     pub addr: SocketAddr,
-    /// `servers: ["fakedns"]`：不查上游，直接把这个域名换成池里的假地址（官方
-    /// `FakeDNSServer`，`addr` 只是占位）。
-    pub fake: bool,
+    /// 取址方式（`fake` 曾经是独立布尔，`localhost` / TCP 也需要同一处分支）。
+    pub kind: ServerKind,
     /// `servers[].domains`：非空时这个 server 只服务命中的域名（官方按 `Domain_Substr` 解析）。
     pub domains: Vec<crate::route::DomainPattern>,
     /// `servers[].skipFallback`：不参与兜底查询（只在域名规则命中时才用）。
@@ -237,7 +249,7 @@ impl DnsServer {
     pub fn new(addr: SocketAddr) -> Self {
         DnsServer {
             addr,
-            fake: false,
+            kind: ServerKind::Udp,
             domains: Vec::new(),
             skip_fallback: false,
             expected: None,
@@ -835,7 +847,7 @@ impl Resolver {
         host: &str,
         qtype: u16,
     ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
-        if server.fake {
+        if server.kind == ServerKind::Fake {
             // 官方 `FakeDNSServer.QueryIP`：ttl 固定 1，池没挂上就是错误。
             let Some(pools) = self.fake_pools() else {
                 crate::logsink::write_dns(
@@ -861,6 +873,24 @@ impl Resolver {
                 None,
             );
             return Some((ips, Some(1), 0));
+        }
+        if server.kind == ServerKind::Local {
+            // 官方 `LocalNameServer`：直接问系统解析器，TTL 用 `dns.DefaultTTL`（300）。
+            let ips = lookup_local(host, qtype).await;
+            if ips.is_empty() {
+                return Some((Vec::new(), None, 0));
+            }
+            crate::logsink::write_dns(
+                "localhost",
+                "got answer:",
+                &format!("{}.", host.trim_end_matches('.')),
+                &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                Some(Instant::now().saturating_duration_since(Instant::now())),
+            );
+            return Some((ips, Some(300), 0));
+        }
+        if server.kind == ServerKind::Tcp {
+            return query_tcp(server.addr, server.timeout, host, qtype, server.client_ip).await;
         }
         // 官方 `toDnsContext`：DNS 客户端查上游前挂 `AccessMessage{From: "DNS", To: addr}`，
         // dispatcher 再补 Detour `<xray.system.uuid> >> <默认出站>`（批次 371）。
@@ -971,52 +1001,114 @@ async fn query_addr(
             .await
             .ok()?
             .ok()?;
-        let reply = &buf[..n];
-        if reply.len() < 12 || reply[0..2] != id.to_be_bytes() {
+        parse_reply(&buf[..n], id)
+    }
+}
+
+/// 解析一条 DNS 应答：A/AAAA 记录、最小 TTL、rCode。UDP 与 TCP 共用。
+fn parse_reply(reply: &[u8], id: u16) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+    if reply.len() < 12 || reply[0..2] != id.to_be_bytes() {
+        return None;
+    }
+    let rcode = reply[3] & 0x0f;
+    let qd = u16::from_be_bytes([reply[4], reply[5]]) as usize;
+    let an = u16::from_be_bytes([reply[6], reply[7]]) as usize;
+    let mut off = 12usize;
+    for _ in 0..qd {
+        off = skip_name(reply, off)?;
+        off += 4;
+    }
+    let mut out = Vec::new();
+    let mut ttl_min: Option<u64> = None;
+    for _ in 0..an {
+        off = skip_name(reply, off)?;
+        if off + 10 > reply.len() {
             return None;
         }
-        let rcode = reply[3] & 0x0f;
-        let qd = u16::from_be_bytes([reply[4], reply[5]]) as usize;
-        let an = u16::from_be_bytes([reply[6], reply[7]]) as usize;
-        let mut off = 12usize;
-        for _ in 0..qd {
-            off = skip_name(reply, off)?;
-            off += 4;
+        let rtype = u16::from_be_bytes([reply[off], reply[off + 1]]);
+        let ttl = u32::from_be_bytes([
+            reply[off + 4],
+            reply[off + 5],
+            reply[off + 6],
+            reply[off + 7],
+        ]) as u64;
+        let rdlen = u16::from_be_bytes([reply[off + 8], reply[off + 9]]) as usize;
+        off += 10;
+        if rtype == 1 && rdlen == 4 && off + 4 <= reply.len() {
+            out.push(IpAddr::V4(std::net::Ipv4Addr::new(
+                reply[off],
+                reply[off + 1],
+                reply[off + 2],
+                reply[off + 3],
+            )));
+            ttl_min = Some(ttl_min.map_or(ttl, |t| t.min(ttl)));
+        } else if rtype == 28 && rdlen == 16 && off + 16 <= reply.len() {
+            let mut oct = [0u8; 16];
+            oct.copy_from_slice(&reply[off..off + 16]);
+            out.push(IpAddr::V6(std::net::Ipv6Addr::from(oct)));
+            ttl_min = Some(ttl_min.map_or(ttl, |t| t.min(ttl)));
         }
-        let mut out = Vec::new();
-        let mut ttl_min: Option<u64> = None;
-        for _ in 0..an {
-            off = skip_name(reply, off)?;
-            if off + 10 > reply.len() {
-                return None;
-            }
-            let rtype = u16::from_be_bytes([reply[off], reply[off + 1]]);
-            let ttl = u32::from_be_bytes([
-                reply[off + 4],
-                reply[off + 5],
-                reply[off + 6],
-                reply[off + 7],
-            ]) as u64;
-            let rdlen = u16::from_be_bytes([reply[off + 8], reply[off + 9]]) as usize;
-            off += 10;
-            if rtype == 1 && rdlen == 4 && off + 4 <= reply.len() {
-                out.push(IpAddr::V4(std::net::Ipv4Addr::new(
-                    reply[off],
-                    reply[off + 1],
-                    reply[off + 2],
-                    reply[off + 3],
-                )));
-                ttl_min = Some(ttl_min.map_or(ttl, |t| t.min(ttl)));
-            } else if rtype == 28 && rdlen == 16 && off + 16 <= reply.len() {
-                let mut oct = [0u8; 16];
-                oct.copy_from_slice(&reply[off..off + 16]);
-                out.push(IpAddr::V6(std::net::Ipv6Addr::from(oct)));
-                ttl_min = Some(ttl_min.map_or(ttl, |t| t.min(ttl)));
-            }
-            off += rdlen;
-        }
-        Some((out, ttl_min, rcode as u16))
+        off += rdlen;
     }
+    Some((out, ttl_min, rcode as u16))
+}
+
+/// 官方 `LocalNameServer`：`getaddrinfo` 阻塞，丢到阻塞线程池里跑。
+async fn lookup_local(host: &str, qtype: u16) -> Vec<IpAddr> {
+    let name = format!("{}:0", host.trim_end_matches('.'));
+    let want_v4 = qtype == 1;
+    let res = tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        name.to_socket_addrs()
+            .map(|it| it.map(|s| s.ip()).collect::<Vec<IpAddr>>())
+    })
+    .await;
+    match res {
+        Ok(Ok(ips)) => ips
+            .into_iter()
+            .filter(|ip| ip.is_ipv4() == want_v4)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// DNS over TCP（RFC 7766）：2 字节长度前缀 + 同一条标准查询报文。
+async fn query_tcp(
+    addr: SocketAddr,
+    timeout: Duration,
+    host: &str,
+    qtype: u16,
+    client_ip: Option<IpAddr>,
+) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let id = rand_u16();
+    let msg = build_query_bytes(id, host, qtype, client_ip);
+    let fut = async {
+        let mut sock = tokio::net::TcpStream::connect(addr).await.ok()?;
+        sock.set_nodelay(true).ok();
+        let mut framed = Vec::with_capacity(msg.len() + 2);
+        framed.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&msg);
+        sock.write_all(&framed).await.ok()?;
+        let mut len = [0u8; 2];
+        sock.read_exact(&mut len).await.ok()?;
+        let mut body = vec![0u8; u16::from_be_bytes(len) as usize];
+        sock.read_exact(&mut body).await.ok()?;
+        parse_reply(&body, id)
+    };
+    let res = tokio::time::timeout(timeout, fut).await.ok().flatten();
+    if let Some((ips, _ttl, rcode)) = res.as_ref() {
+        if *rcode == 0 && !ips.is_empty() {
+            crate::logsink::write_dns(
+                &format!("TCP:{addr}"),
+                "got answer:",
+                &format!("{}.", host.trim_end_matches('.')),
+                &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                None,
+            );
+        }
+    }
+    res
 }
 
 fn skip_name(msg: &[u8], mut off: usize) -> Option<usize> {
