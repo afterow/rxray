@@ -11,6 +11,7 @@ pub(crate) mod geoip;
 pub(crate) mod geosite;
 pub(crate) mod lua_geodata;
 pub(crate) mod route;
+pub(crate) mod route_script;
 pub(crate) mod sniff;
 pub(crate) mod sockopt;
 pub(crate) mod xdns;

@@ -236,6 +236,10 @@ pub struct DnsSettings {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct RoutingSettings {
+    /// `routing.script`：Lua 脚本路径（必须 `.lua`）。官方要求它与 `rules` /
+    /// `domainStrategy` 互斥，配了就完全由脚本决定出站。
+    #[serde(default, rename = "script")]
+    pub script: Option<String>,
     #[serde(default, rename = "domainStrategy")]
     pub domain_strategy: Option<String>,
     #[serde(default, deserialize_with = "de_null_vec_rules")]

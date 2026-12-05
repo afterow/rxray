@@ -2627,3 +2627,103 @@ mod lua_geodata_tests {
         assert_eq!(got, crate::dns_script::ScriptResult::Empty);
     }
 }
+
+#[cfg(test)]
+mod route_script_tests {
+    use crate::*;
+
+    fn write_script(name: &str, body: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("rxray-route-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path.display().to_string()
+    }
+
+    fn router_for(path: &str) -> std::sync::Arc<route::Router> {
+        let cfg: config::Config = serde_json::from_str(&format!(
+            r#"{{
+                "routing": {{ "script": "{path}" }},
+                "inbounds": [{{"protocol": "socks", "port": 10808, "tag": "socks-in"}}],
+                "outbounds": [
+                    {{"protocol": "freedom", "tag": "direct"}},
+                    {{"protocol": "freedom", "tag": "proxy"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+        let r =
+            std::sync::Arc::new(route::Router::from_config(&cfg).expect("有脚本就该建出 Router"));
+        r.bind_script();
+        r
+    }
+
+    #[test]
+    fn script_decides_outbound_and_rule_tag() {
+        let path = write_script(
+            "pick.lua",
+            r#"
+function HandleRoute(ctx, inbound, sport, tport, lport, domain, network, protocol, user, vroute, skip)
+  assert(network == 2, "tcp 应传 2")
+  assert(tport == 443, "目标端口应透传")
+  if domain == "via-proxy.test" then
+    return "proxy", "r-script", nil
+  end
+  return nil, nil, nil
+end
+"#,
+        );
+        let r = router_for(&path);
+        r.start_script().expect("脚本应初始化成功");
+        let (action, hit, rule) = r.route_with_rule(
+            "Via-Proxy.Test",
+            443,
+            "tcp",
+            "socks-in",
+            &Default::default(),
+        );
+        assert!(
+            matches!(action, route::Action::Proxy(ref t) if t == "proxy"),
+            "{action:?}"
+        );
+        assert!(hit, "脚本给了出站应算命中");
+        assert_eq!(rule.as_deref(), Some("r-script"));
+        // 返回 nil 视作没有可用路由：落到第一个出站，且不算命中规则。
+        let (action, hit, rule) =
+            r.route_with_rule("other.test", 443, "tcp", "socks-in", &Default::default());
+        assert!(
+            matches!(action, route::Action::Proxy(ref t) if t == "direct"),
+            "{action:?}"
+        );
+        assert!(!hit);
+        assert!(rule.is_none());
+    }
+
+    #[test]
+    fn missing_handle_route_fails_start() {
+        let path = write_script("bad.lua", "local x = 1\n");
+        let r = router_for(&path);
+        let err = r.start_script().expect_err("缺 HandleRoute 应启动失败");
+        assert!(
+            err.contains("routing script must define HandleRoute(...)"),
+            "错误文本应与官方一致，实际：{err}"
+        );
+    }
+
+    #[test]
+    fn script_error_blocks_connection() {
+        let path = write_script(
+            "boom.lua",
+            r#"
+function HandleRoute(ctx, inbound, sport, tport, lport, domain, network, protocol, user, vroute, skip)
+  return nil, nil, "boom"
+end
+"#,
+        );
+        let r = router_for(&path);
+        r.start_script().expect("脚本应初始化成功");
+        let (action, _, _) =
+            r.route_with_rule("x.test", 80, "tcp", "socks-in", &Default::default());
+        assert!(matches!(action, route::Action::Block), "{action:?}");
+    }
+}
