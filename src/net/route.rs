@@ -171,6 +171,9 @@ struct Rule {
 #[derive(Default, Clone, Debug)]
 pub struct RouteMeta {
     pub source: Option<std::net::IpAddr>,
+    /// 客户端源端口（官方 `routing.Context.GetSourcePort()`）。入站能拿到
+    /// `peer_addr` 时填，拿不到就是 0（`routing.script` 与 `FindProcess` 用）。
+    pub source_port: u16,
     /// 入站连接在本地这一侧绑定的地址/端口（官方 `routing.Context.GetLocalIPs/GetLocalPort`）。
     pub local_ip: Option<std::net::IpAddr>,
     pub local_port: u16,
@@ -432,7 +435,7 @@ impl Router {
         let target_ip = host.parse::<std::net::IpAddr>().ok();
         let ctx = crate::route_script::RouteCtx {
             inbound_tag: inbound_tag.to_string(),
-            source_port: 0,
+            source_port: meta.source_port,
             target_port: port,
             local_port: meta.local_port,
             target_domain: if target_ip.is_some() {

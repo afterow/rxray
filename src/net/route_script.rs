@@ -269,6 +269,54 @@ impl RouteScript {
     }
 }
 
+/// 官方 `findProcess`：先做本机/网络校验，再落到平台实现。
+fn find_process_for(
+    lua: &Lua,
+    ctx: &RouteCtx,
+) -> Result<(i32, String, String, Value), mlua::Error> {
+    let nil = |lua: &Lua, s: &str| -> mlua::Result<Value> {
+        if s.is_empty() {
+            Ok(Value::Nil)
+        } else {
+            Ok(Value::String(lua.create_string(s)?))
+        }
+    };
+    let Some(src) = ctx.source_ips.first() else {
+        return Ok((
+            0,
+            String::new(),
+            String::new(),
+            nil(lua, "process lookup requires a source IP")?,
+        ));
+    };
+    let network = match ctx.network {
+        2 => "tcp",
+        3 => "udp",
+        _ => {
+            return Ok((
+                0,
+                String::new(),
+                String::new(),
+                nil(lua, "process lookup requires TCP or UDP")?,
+            ))
+        }
+    };
+    let (target_ip, target_port) = match ctx.target_ips.first() {
+        Some(ip) => (ip.to_string(), ctx.target_port),
+        None => (String::new(), 0),
+    };
+    match crate::find_process::find_process(
+        network,
+        &src.to_string(),
+        ctx.source_port,
+        &target_ip,
+        target_port,
+    ) {
+        Ok((pid, name, path)) => Ok((pid, name, path, Value::Nil)),
+        Err(e) => Ok((0, String::new(), String::new(), nil(lua, &e)?)),
+    }
+}
+
 /// `xray.router`：网络常量、`LocalOS`、`PickOutbound`、`FindProcess`。
 fn register_modules(lua: &Lua, router: Arc<Mutex<Weak<Router>>>) -> Result<(), mlua::Error> {
     crate::dns_script::register_common(lua)?;
@@ -310,15 +358,22 @@ fn register_modules(lua: &Lua, router: Arc<Mutex<Weak<Router>>>) -> Result<(), m
                     }
                 })?,
             )?;
-            // 进程归属查询还没实现（官方 Linux 走 /proc/net/tcp + /proc/*/fd）。
+            // 官方是 `xray.router.FindProcess(ctx)`：第一个参数必须是上下文对象。
             module.set(
                 "FindProcess",
-                lua.create_function(move |lua, ()| {
+                lua.create_function(move |lua, ctx: Option<mlua::AnyUserData>| {
+                    let Some(ud) = ctx else {
+                        return Err(mlua::Error::runtime(
+                            "bad argument #1 to 'FindProcess' (routing context expected)",
+                        ));
+                    };
+                    let c = ud.borrow::<LuaRouteCtx>()?;
+                    let (pid, name, path, err) = find_process_for(lua, &c.0)?;
                     Ok((
-                        0_i64,
-                        Value::String(lua.create_string("")?),
-                        Value::String(lua.create_string("")?),
-                        Value::String(lua.create_string("process lookup is not supported")?),
+                        pid,
+                        Value::String(lua.create_string(name)?),
+                        Value::String(lua.create_string(path)?),
+                        err,
                     ))
                 })?,
             )?;

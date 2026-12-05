@@ -650,7 +650,8 @@ impl Ctx {
         let local = client.local_addr().ok();
         let local_ip = local.map(|a| a.ip());
         let local_port = local.map(|a| a.port()).unwrap_or(0);
-        let source_ip = client.peer_addr().ok().map(|a| a.ip());
+        let peer = client.peer_addr().ok();
+        let source_ip = peer.map(|a| a.ip());
         // access 日志要用带端口的完整来源地址（官方 `from tcp:ip:port`）。
         let source_addr = client.peer_addr().ok();
         // 批次 473：mux fetch 行需要客户端 socket 的真实两端地址（禁止硬编码）；
@@ -673,6 +674,7 @@ impl Ctx {
             // 与 `dispatch_stream` 相同：source 恒有、protocol 仅嗅探命中后可用（批次 286）。
             let mut meta = crate::route::RouteMeta {
                 source: source_ip,
+                source_port: peer.map(|a| a.port()).unwrap_or(0),
                 local_ip,
                 local_port,
                 sid: Some(conn_sid),

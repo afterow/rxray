@@ -720,6 +720,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         if let Some((router, tag)) = udp.as_ref() {
             let udp_meta = crate::route::RouteMeta {
                 source: peer.map(|p| p.ip()),
+                source_port: peer.map(|p| p.port()).unwrap_or(0),
                 user: if req.email.is_empty() {
                     None
                 } else {

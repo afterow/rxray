@@ -7,6 +7,7 @@
 pub(crate) mod dns;
 pub(crate) mod dns_script;
 pub(crate) mod finalrule;
+pub(crate) mod find_process;
 pub(crate) mod geoip;
 pub(crate) mod geosite;
 pub(crate) mod lua_geodata;
