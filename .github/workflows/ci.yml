@@ -25,6 +25,15 @@ jobs:
       - name: Enable unprivileged ICMP sockets
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
 
+      # route / confpb 的单元测试要读 geoip.dat / geosite.dat（默认找 testenv/bin），
+      # 该目录不入库，这里从官方 release 取两个数据文件。
+      - name: 准备 geo 数据
+        run: |
+          mkdir -p testenv/bin
+          curl -fsSL -o /tmp/xray.zip \
+            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+          unzip -o /tmp/xray.zip geoip.dat geosite.dat -d testenv/bin
+
       - name: cargo fmt
         run: cargo fmt --all --check
 
@@ -60,6 +69,7 @@ jobs:
 
       - name: 下载官方 Xray v26.11.9 + geo 数据
         run: |
+          mkdir -p testenv/bin
           cd testenv/bin
           curl -fsSL -o xray.zip \
             https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
