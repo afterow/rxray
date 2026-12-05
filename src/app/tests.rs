@@ -2781,6 +2781,25 @@ mod dns_server_kind_tests {
         assert_eq!(real.host.as_deref(), Some("localhost"));
         assert_eq!(real.addr.port(), 5353);
 
+        // 官方各 name server 的 Name()：日志里用它标识上游。
+        for (addr, want) in [
+            ("1.1.1.1", "UDP:1.1.1.1:53"),
+            ("tcp://1.1.1.1", "TCP//1.1.1.1:53"),
+            ("tcp+local://1.1.1.1", "TCPL//1.1.1.1:53"),
+            ("https://dns.google/dns-query", "DOH//dns.google"),
+            ("https+local://dns.google/dns-query", "DOHL//dns.google"),
+            ("locahost-unused://x", ""),
+        ] {
+            if let Some(s) = app::dnsconf::dns_server_from_address(addr, None)
+                .ok()
+                .flatten()
+            {
+                if !want.is_empty() {
+                    assert_eq!(s.name(), want, "{addr}");
+                }
+            }
+        }
+
         // DoQ：url 里的端口优先，缺省 853；域名主机给占位地址 + 主机名
         let s = app::dnsconf::dns_server_from_address("quic+local://dns.adguard.com", None)
             .expect("DoQ 应能解析")
