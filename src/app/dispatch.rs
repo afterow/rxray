@@ -962,6 +962,33 @@ pub(crate) async fn udp_roundtrip_through_dispatcher(
                 _ => Ok(Some(Vec::new())),
             }
         }
+        // socks 出站：官方同样支持 UDP（`proxy/socks/client.go` 目标为 UDP 时自动切
+        // `cmd=3`），这里做一次 ASSOCIATE + 单包往返。
+        Target::Misc(crate::app::router::MiscOutbound::Socks { addr, user, pass }, _) => {
+            let (tcp, bnd) = crate::app::socksout::socks_udp_associate_endpoint(
+                &addr,
+                user.as_deref(),
+                pass.as_deref(),
+            )
+            .await?;
+            let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            udp.connect(bnd).await?;
+            let mut frame = socks::udp_header(host, port);
+            frame.extend_from_slice(&payload);
+            udp.send(&frame).await?;
+            let mut buf = vec![0u8; 65536];
+            let got = tokio::time::timeout(wait, udp.recv(&mut buf)).await;
+            // 控制连接活到本次往返结束（官方 `ASSOCIATE` 的生命线就是它）。
+            drop(tcp);
+            match got {
+                Ok(Ok(n)) => Ok(Some(
+                    socks::parse_udp(&buf[..n])
+                        .map(|(_, _, payload)| payload)
+                        .unwrap_or_default(),
+                )),
+                _ => Ok(Some(Vec::new())),
+            }
+        }
         // 直连、黑洞、以及尚未接 UDP 的非代理出站，都交回本地 socket 处理。
         _ => Ok(None),
     }
