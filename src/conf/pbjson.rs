@@ -791,7 +791,7 @@ fn encode_map(out: &mut Vec<u8>, num: i32, def: &FieldDef, v: &Value) -> Result<
         } else {
             put_len_field(&mut entry, 1, k.as_bytes());
         }
-        let mut fake = FieldDef {
+        let fake = FieldDef {
             json: String::new(),
             kind: def.map_value.clone(),
             repeated: false,
@@ -803,7 +803,7 @@ fn encode_map(out: &mut Vec<u8>, num: i32, def: &FieldDef, v: &Value) -> Result<
             go_name: String::new(),
             wrap_name: String::new(),
         };
-        encode_scalar(&mut entry, 2, &mut fake, val)?;
+        encode_scalar(&mut entry, 2, &fake, val)?;
         put_len_field(out, num, &entry);
     }
     Ok(())

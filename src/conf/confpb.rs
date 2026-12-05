@@ -874,7 +874,7 @@ fn build_fallback(raw: &Value, ctx: &str) -> Result<Value, String> {
             if dest.starts_with("@@") {
                 // 官方在 linux/android 上把 "@@name" 变成 "@name" 并补零到
                 // syscall.RawSockaddrUnix.Path 的长度（108 字节），方便 haproxy 对接。
-                let raw = dest[1..].as_bytes();
+                let raw = &dest.as_bytes()[1..];
                 let mut buf = vec![0u8; 108];
                 let n = raw.len().min(108);
                 buf[..n].copy_from_slice(&raw[..n]);
@@ -3499,7 +3499,7 @@ fn go_query_unescape(text: &str) -> String {
                 out.push(b' ');
                 i += 1;
             }
-            b'%' if i + 2 < bytes.len() + 1 && i + 2 <= (bytes.len() - 0) => {
+            b'%' if i + 2 < bytes.len() + 1 && i + 2 <= bytes.len() => {
                 let hex = |b: u8| -> Option<u8> {
                     match b {
                         b'0'..=b'9' => Some(b - b'0'),
@@ -7179,7 +7179,7 @@ fn mr_probably_prime(n: &BigUint, rounds: u32) -> bool {
         rand::thread_rng().fill(&mut bytes[..]);
         let a = BigUint::from_bytes_be(&bytes) % &n_minus_1 + &one;
         let mut x = a.modpow(&d, n);
-        if &x == &one || x == n_minus_1 {
+        if x == one || x == n_minus_1 {
             continue;
         }
         for _ in 1..s {

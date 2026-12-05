@@ -126,7 +126,7 @@ fn server_of(f: &Flags) -> String {
 
 fn timeout_of(f: &Flags) -> u64 {
     let mut t = f.int("timeout", 3);
-    if f.vals.get("timeout").is_none() {
+    if !f.vals.contains_key("timeout") {
         t = f.int("t", 3);
     }
     if t < 0 {

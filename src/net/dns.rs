@@ -120,8 +120,8 @@ impl IpMatcher {
                 reverse = !reverse;
             }
             // 官方 `parseGeoIPRule`：`geoip:<code>` 就是 `ext:geoip.dat:<code>`，`ext-ip:` 同义。
-            if r.starts_with("geoip:") {
-                if let Ok((list, entry_rev)) = crate::geoip::load_cidrs("geoip.dat", &r["geoip:".len()..]) {
+            if let Some(stripped) = r.strip_prefix("geoip:") {
+                if let Ok((list, entry_rev)) = crate::geoip::load_cidrs("geoip.dat", stripped) {
                     for (ip, bits) in list {
                         out.push((ip, bits, reverse ^ entry_rev));
                     }

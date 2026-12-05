@@ -360,7 +360,7 @@ fn pack_resource(rr: &Resource, out: &mut Vec<u8>, mut table: Option<&mut Vec<(V
     match &rr.rdata {
         RData::A(a) => out.extend_from_slice(a),
         RData::Aaaa(a) => out.extend_from_slice(a),
-        RData::Cname(n) => match table.as_deref_mut() {
+        RData::Cname(n) => match table {
             Some(t) => n.pack_compressed(out, t),
             None => n.pack(out),
         },

@@ -59,9 +59,8 @@ pub(crate) async fn handle_udp_direct(
                     *client_peer.lock().unwrap() = Some(peer);
                     crate::session::log_info(
                         sid,
-                        &format!("proxy/socks: client UDP connection from udp:{}:{},", peer.ip(), peer.port())
-                            .trim_end_matches(',')
-                            .to_string(),
+                        format!("proxy/socks: client UDP connection from udp:{}:{},", peer.ip(), peer.port())
+                            .trim_end_matches(','),
                     );
                 } else {
                     *client_peer.lock().unwrap() = Some(peer);
