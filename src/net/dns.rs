@@ -374,10 +374,15 @@ pub(crate) type DispatchStream = Box<dyn DnsIo + Unpin + Send>;
 ///
 /// 用回调而不是直接传 `Ctx`，是为了让 `net` 层不依赖 `app` 层（DNS 也服务于
 /// 启动早期的解析，此时 dispatcher 可能还没就绪，没有回调就退回直连）。
+/// 第三个参数是「是否走路由」：
+/// - `false`：官方 `internet.Dial` 语义（DNS over TCP 的 `tcp://`），只走默认出站；
+/// - `true`：官方 `dispatcher.Dispatch` 语义（DoH 的 `https://` / `h2c://`），
+///   先按路由规则选出站。
 pub(crate) type DispatchDial = std::sync::Arc<
     dyn Fn(
             String,
             u16,
+            bool,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = std::io::Result<DispatchStream>> + Send>,
         > + Send
@@ -1347,11 +1352,17 @@ impl QueryState {
             // 官方 `NewDoHNameServer` 会把 url.Scheme 强制成 https，`dohURL`（access 里的 To）
             // 因此也是 `https://…`，即便实际走的是明文 h2c。
             let shown = format!("https://{rest}");
+            let dialer = if server.via_local {
+                None
+            } else {
+                self.dial.clone()
+            };
             return query_h2c(
                 &shown,
                 rest,
                 server.timeout,
                 server.via_local,
+                dialer.as_ref(),
                 host,
                 qtype,
                 client_ip,
@@ -1368,7 +1379,22 @@ impl QueryState {
         if guard.is_none() {
             // 官方 DoH 不带 `tlsConfig`，用系统 CA；`{}` 走默认校验，不跳过验证。
             let tls = serde_json::json!({});
-            match crate::net::xdns::doh::DohResolver::connect(url, Some(&tls), None, 1).await {
+            // 不带 `+local`：官方 `http2.Transport.DialTLSContext` 里是 `internet.Dial`，
+            // 也就是 TLS 那条 TCP 先经 dispatcher（默认出站）建立。`+local` 才直连。
+            let dialer = if server.via_local {
+                None
+            } else {
+                self.dial.clone()
+            };
+            match crate::net::xdns::doh::DohResolver::connect_with_dial(
+                url,
+                Some(&tls),
+                None,
+                1,
+                dialer,
+            )
+            .await
+            {
                 Ok(c) => {
                     log_dns_access(url, server.via_local);
                     *guard = Some(c)
@@ -1514,6 +1540,7 @@ async fn query_h2c(
     authority: &str,
     timeout: Duration,
     via_local: bool,
+    dialer: Option<&DispatchDial>,
     host: &str,
     qtype: u16,
     client_ip: Option<IpAddr>,
@@ -1523,21 +1550,29 @@ async fn query_h2c(
     let h = uri.host()?.to_string();
     let port = uri.port_u16().unwrap_or(80);
     let fut = async {
-        let tcp = match tokio::net::TcpStream::connect((h.as_str(), port)).await {
-            Ok(t) => t,
-            Err(e) => {
-                // 官方 transport 的报错口径：`Post "<url>": <err>`。
-                crate::log_line(
-                    crate::LogLevel::Error,
-                    &format!(
-                        "app/dns: failed to retrieve response for {}. > Post \"{shown}\": {e}",
-                        host.trim_end_matches('.')
-                    ),
-                );
-                return None;
-            }
+        // 官方 h2c 也是 `dispatcher.Dispatch`（只是不打 TLS），所以 `h2c://` 经路由，
+        // `h2c+local://` 直连。
+        let stream: crate::net::dns::DispatchStream = match dialer {
+            Some(f) => match f(h.clone(), port, true).await {
+                Ok(s) => s,
+                Err(e) => {
+                    crate::log_line(
+                        crate::LogLevel::Error,
+                        &format!(
+                            "app/dns: failed to retrieve response for {}. > Post \"{shown}\": {e}",
+                            host.trim_end_matches('.')
+                        ),
+                    );
+                    return None;
+                }
+            },
+            None => Box::new(
+                tokio::net::TcpStream::connect((h.as_str(), port))
+                    .await
+                    .ok()?,
+            ),
         };
-        tcp.set_nodelay(true).ok();
+        let tcp = stream;
         log_dns_access(shown, via_local);
         let (mut send, conn) = match h2::client::handshake(tcp).await {
             Ok(v) => v,
@@ -1630,7 +1665,7 @@ async fn query_tcp(
                 Some(h) if !h.is_empty() => h.to_string(),
                 _ => addr.ip().to_string(),
             };
-            f(target, addr.port()).await.ok()
+            f(target, addr.port(), false).await.ok()
         }
         _ => None,
     };
