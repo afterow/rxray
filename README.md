@@ -192,6 +192,9 @@ testenv/        对照测试台（官方二进制 + 探针 + 互通台）
   smoke_interop.py   与官方 Xray 的双向 REALITY 互通冒烟
 docs/           文档目录，只保留官方文档快照
   xray-docs-next/         官方文档快照，用于字段语义对照
+scripts/        运维与调试脚本
+  lab/          协议解码、二分与 one-shot 排查脚本（9 个 python）
+  oracle/       密钥派生等算法的 Go 参考实现，用于对照取值
 examples/       可直接使用的示例配置与 cargo example
 assets/         protobuf schema 等静态资源
 vendor/         vendored crate，支持离线构建
