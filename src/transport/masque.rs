@@ -885,13 +885,12 @@ impl MasqueClientSettings {
                         "host" | "capsule-protocol" => {
                             return Err(format!("\"headers\" can't contain \"{k}\""));
                         }
-                        "authorization" => {
-                            if ms.user.is_some() || ms.pass.is_some() {
+                        "authorization"
+                            if (ms.user.is_some() || ms.pass.is_some()) => {
                                 return Err(format!(
                                     "\"headers\" can't contain \"{k}\" when \"user\" or \"pass\" is set"
                                 ));
                             }
-                        }
                         _ => {}
                     }
                     out.headers.insert(k, v);

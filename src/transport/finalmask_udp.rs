@@ -1320,15 +1320,12 @@ impl AsyncUdpSocket for HeaderCustomSocket {
                 let key = udp_state_key(meta[i].addr);
                 let initial = self.state_get(&key);
                 let raw = bufs[i][..len].to_vec();
-                match crate::hdr_custom::match_items(&self.recv_items, &raw, self.read, initial.as_ref()) {
-                    Some(vars) => {
-                        if let Ok(mut v) = self.vars.lock() {
-                            *v = vars.clone();
-                        }
-                        self.state_set(&key, vars);
-                        kept.push((raw[self.read..].to_vec(), meta[i]));
+                if let Some(vars) = crate::hdr_custom::match_items(&self.recv_items, &raw, self.read, initial.as_ref()) {
+                    if let Ok(mut v) = self.vars.lock() {
+                        *v = vars.clone();
                     }
-                    None => {}
+                    self.state_set(&key, vars);
+                    kept.push((raw[self.read..].to_vec(), meta[i]));
                 }
             }
             if kept.is_empty() {

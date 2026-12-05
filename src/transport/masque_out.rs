@@ -558,14 +558,13 @@ impl Tunnel {
                         }
                         match st {
                             tcp::State::Established => break,
-                            tcp::State::Closed | tcp::State::Listen | tcp::State::SynSent => {
-                                if tokio::time::Instant::now() > deadline || matches!(st, tcp::State::Closed) {
+                            tcp::State::Closed | tcp::State::Listen | tcp::State::SynSent
+                                if (tokio::time::Instant::now() > deadline || matches!(st, tcp::State::Closed)) => {
                                     eprintln!("rxray: masque 出站连接 {dst} 失败（{st:?}）");
                                     let mut c = core.lock().unwrap();
                                     c.close(h);
                                     return;
                                     }
-                            }
                             _ => {}
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;

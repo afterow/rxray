@@ -103,14 +103,11 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
         // 顶层 `dns.clientIp` 是所有 server 的默认 ECS，`servers[].clientIp` 再覆盖。
         let top_client_ip = d.client_ip.as_deref().and_then(parse_client_ip);
         for v in &d.servers {
-            match dns_server_entry(v)? {
-                Some(mut server) => {
-                    if server.client_ip.is_none() {
-                        server.client_ip = top_client_ip;
-                    }
-                    dns_servers.push(server)
+            if let Some(mut server) = dns_server_entry(v)? {
+                if server.client_ip.is_none() {
+                    server.client_ip = top_client_ip;
                 }
-                None => {}
+                dns_servers.push(server)
             }
         }
     }

@@ -1556,15 +1556,14 @@ strategyLeastLoadConfig.expected of type int32"
                     )));
                 }
             }
-            "tolerance" => {
-                if !val.is_number() {
+            "tolerance"
+                if !val.is_number() => {
                     return Err(strategy_parse_err(&format!(
                         "json: cannot unmarshal {} into Go struct field \
 strategyLeastLoadConfig.tolerance of type float64",
                         go_json_kind(val)
                     )));
                 }
-            }
             _ => {}
         }
     }

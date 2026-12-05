@@ -491,10 +491,7 @@ impl AsyncUdpSocket for MkcpLegacySocket {
             let mut kept: Vec<(Vec<u8>, RecvMeta)> = Vec::new();
             for i in 0..n {
                 let len = meta[i].len;
-                match self.mask.open(&bufs[i][..len]) {
-                    Some(plain) => kept.push((plain, meta[i])),
-                    None => {}
-                }
+                if let Some(plain) = self.mask.open(&bufs[i][..len]) { kept.push((plain, meta[i])) }
             }
             if kept.is_empty() {
                 continue;

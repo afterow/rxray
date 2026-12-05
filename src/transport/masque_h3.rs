@@ -308,16 +308,16 @@ async fn handle_connection(
                 }
                 let payload = bytes[used + ctx_used..].to_vec();
                 let tx = routes.lock().ok().and_then(|m| m.get(&cid).cloned());
-                match tx {
-                    Some(tx) => {
-                        if tx.send(payload).is_err() {
-                            if let Ok(mut m) = routes.lock() {
-                                m.remove(&cid);
-                            }
+                // 还没建隧道（或隧道已结束）的 context id：直接丢弃；
+                // 发送失败说明隧道已结束，顺手把注册项摘掉。
+                // 三层嵌套在 2021 edition 下不能用 let-chain，保留展开写法。
+                #[allow(clippy::collapsible_if)]
+                if let Some(tx) = tx {
+                    if tx.send(payload).is_err() {
+                        if let Ok(mut m) = routes.lock() {
+                            m.remove(&cid);
                         }
                     }
-                    // 还没建隧道（或隧道已结束）的 context id：丢弃。
-                    None => {}
                 }
             }
         });
