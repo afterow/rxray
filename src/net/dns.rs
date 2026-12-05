@@ -1382,10 +1382,33 @@ impl QueryState {
             let tls = serde_json::json!({});
             // 不带 `+local`：官方 `http2.Transport.DialTLSContext` 里是 `internet.Dial`，
             // 也就是 TLS 那条 TCP 先经 dispatcher（默认出站）建立。`+local` 才直连。
+            // access 行要在「拨号成功」时写：官方 `Dispatch` 成功后即使 TLS 握手失败，
+            // access 也已经写出去了。所以这里把回调包一层，连接建立就记一条。
             let dialer = if server.via_local {
                 None
             } else {
-                self.dial.clone()
+                self.dial.clone().map(|inner| {
+                    let shown = url.to_string();
+                    std::sync::Arc::new(
+                        move |h: String,
+                              p: u16,
+                              routed: bool|
+                              -> std::pin::Pin<
+                            Box<
+                                dyn std::future::Future<Output = std::io::Result<DispatchStream>>
+                                    + Send,
+                            >,
+                        > {
+                            let inner = inner.clone();
+                            let shown = shown.clone();
+                            Box::pin(async move {
+                                let s = inner(h, p, routed).await?;
+                                log_dns_access(&shown, false);
+                                Ok(s)
+                            })
+                        },
+                    ) as DispatchDial
+                })
             };
             match crate::net::xdns::doh::DohResolver::connect_with_dial(
                 url,
@@ -1397,7 +1420,10 @@ impl QueryState {
             .await
             {
                 Ok(c) => {
-                    log_dns_access(url, server.via_local);
+                    // `+local` 走 `internet.DialSystem`：access 由这里补，Detour 是 `local`。
+                    if server.via_local {
+                        log_dns_access(url, true);
+                    }
                     *guard = Some(c)
                 }
                 Err(e) => {
