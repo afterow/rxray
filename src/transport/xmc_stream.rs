@@ -7,12 +7,11 @@
 
 use std::sync::Arc;
 
-use num_bigint::BigUint;
 use rand::Rng;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::xmc_crypto::{Cfb8, RsaKey};
-use crate::xmc_padding::{self, PaddingTurn};
+use crate::xmc_padding::{self};
 use crate::xmc_protocol::{self, FieldReader, McPacket};
 
 const CUSTOM_PAYLOAD_CLIENTBOUND: i32 = 0x01;

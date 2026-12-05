@@ -14,11 +14,11 @@ use std::sync::Arc;
 
 use std::collections::HashMap;
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-use crate::masque::{self, MasqueServerSettings};
+use crate::masque::MasqueServerSettings;
 use crate::masque_h2_server::{self, MasquePool, TunnelChannels};
 
 const STREAM_TYPE_CONTROL: u64 = 0x0;
@@ -573,6 +573,7 @@ async fn respond_status(send: &mut SendStream, status: u16) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::h3_qpack::HeaderField;
+    use crate::masque;
     use crate::masque::{IpPrefix, MasqueServerAddress, MasqueServerUser};
 
     const CERT: &str = "testenv/certs/h3.crt";

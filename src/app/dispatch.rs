@@ -204,6 +204,8 @@ pub(crate) fn outbound_failure_count() -> u64 {
     OUTBOUND_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// 无 sid 版本，现有调用点都带 sid。
+#[allow(dead_code)]
 pub(crate) fn log_outbound_failure(pkg: Option<&'static str>, e: &std::io::Error) {
     log_outbound_failure_with_sid(None, pkg, e);
 }

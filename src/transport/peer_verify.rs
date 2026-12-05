@@ -529,7 +529,6 @@ mod tests {
     #[test]
     fn vcn_without_pin_uses_system_roots() {
         use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa};
-        use rustls::client::danger::ServerCertVerifier as _;
 
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut ca_p = CertificateParams::new(vec![]).unwrap();

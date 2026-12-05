@@ -324,7 +324,7 @@ pub async fn connect(
 impl H3Conn {
 pub async fn open_stream_one(&self, cfg: &XhttpConfig) -> io::Result<XhttpStream> {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let mut send_request = self.handle.clone();
+    let send_request = self.handle.clone();
     let mut send_request = send_request.lock().await;
 
     let ct = if cfg.grpc_content_type() { &[("content-type", "application/grpc")][..] } else { &[][..] };

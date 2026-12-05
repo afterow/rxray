@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockDecrypt, BlockEncrypt};
 use aes::Aes128;
 use aes::Aes256;
 use chacha20poly1305::aead::{Aead, KeyInit as _};
@@ -579,7 +579,7 @@ fn serve_inner(
                         if let Some((tx, dest, last)) = fwd.get_mut(&key) {
                             *dest.lock().unwrap() = peer;
                             *last = Instant::now();
-                            tx.send(payload.clone());
+                            let _ = tx.send(payload.clone());
                         } else {
                             let opened = tokio::time::timeout(
                                 Duration::from_secs(10),
@@ -627,7 +627,7 @@ fn serve_inner(
                                     let _ = reply_sock.send_to(&pkt, to).await;
                                 }
                             });
-                            tx.send(payload.clone());
+                            let _ = tx.send(payload.clone());
                             fwd.insert(key, (tx, dest, Instant::now()));
                         }
                     }

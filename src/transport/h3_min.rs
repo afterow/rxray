@@ -150,7 +150,7 @@ pub async fn request(conn: &Connection, fields: &[(String, String)]) -> io::Resu
     let _ = send.finish();
 
     let mut status = 0u16;
-    let mut headers = Vec::new();
+    let headers: Vec<(String, String)>;
     // 只关心第一个 HEADERS；DATA 帧直接丢弃。
     loop {
         let (kind, payload) = read_frame(&mut recv).await?;
@@ -224,7 +224,7 @@ pub async fn request_dynamic(conn: &Connection, fields: &[(String, String)]) -> 
     }
 
     let mut status = 0u16;
-    let mut headers = Vec::new();
+    let headers: Vec<(String, String)>;
     loop {
         let (kind, payload) = read_frame(&mut recv).await?;
         match kind {

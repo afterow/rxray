@@ -432,7 +432,7 @@ fn split_host_port(addr: &str) -> Option<(String, u16)> {
 /// `TcpStream::connect` 绕过了 routing，属于行为差异，本批改为回调派发。
 pub async fn serve_tcp_session<S, F, Fut>(
     mut stream: S,
-    peer: Option<std::net::SocketAddr>,
+    _peer: Option<std::net::SocketAddr>,
     // 本次会话的日志 id；官方 `tunnelling request` 与后续 dispatcher 行同 ctx 同 id。
     sid: u32,
     dispatch: F,

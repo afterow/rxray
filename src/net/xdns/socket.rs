@@ -22,7 +22,7 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use super::config::{ResolverCfg, ResolverKind, XdnsSettings};
+use super::config::{ResolverKind, XdnsSettings};
 use super::dns::{
     Message, Name, Question, RData, Resource, CLASS_INET, RCODE_FORMAT_ERROR, RCODE_NAME_ERROR,
     RCODE_NOT_IMPLEMENTED, RCODE_SUCCESS, TYPE_OPT,
@@ -268,7 +268,7 @@ impl ClientInner {
         let tm = type_map(qtype)?;
 
         let mut data = vec![0u8; 255];
-        let mut payload: Vec<u8> = Vec::new();
+        let payload: Vec<u8>;
         if p.is_empty() {
             data[..8].copy_from_slice(&self.client_id);
             data[0] |= tm;
@@ -913,7 +913,7 @@ impl AsyncUdpSocket for XdnsServerSocket {
             return Ok(());
         }
         if let Some(id) = client_id_from_addr(&transmit.destination) {
-            let hex: String = transmit.contents.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+            let _hex: String = transmit.contents.iter().take(6).map(|b| format!("{:02x}", b)).collect();
             self.inner.send.push(id, transmit.contents.to_vec());
         } else {
         }
@@ -934,7 +934,7 @@ impl AsyncUdpSocket for XdnsServerSocket {
             {
                 let mut p = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((payload, addr)) = p.pop_front() {
-                let hex: String = payload.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+                let _hex: String = payload.iter().take(6).map(|b| format!("{:02x}", b)).collect();
                     let cap = bufs[0].len();
                     let len = payload.len().min(cap);
                     bufs[0][..len].copy_from_slice(&payload[..len]);
@@ -1121,7 +1121,7 @@ mod tests {
     fn resp_cap_never_underflows() {
         // 短域名 + 小 edns0 时官方 `NewResp` 会算出负数容量，Go 里允许为负；
         // Rust 侧必须夹到 0，否则 `usize` 下溢 panic（批次 43 的首个 panic 即此）。
-        use crate::xdns::dns::{Message, Name, Question, CLASS_INET, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_TXT};
+        use crate::xdns::dns::{Message, Question, CLASS_INET, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_TXT};
         let d = Arc::new(crate::xdns::domain::Domain::new("a.example.com", 255, 63, vec![1, 5, 16, 28], 0).unwrap());
         for qtype in [TYPE_A, TYPE_CNAME, TYPE_TXT, TYPE_AAAA] {
             let mut msg = Message::default();

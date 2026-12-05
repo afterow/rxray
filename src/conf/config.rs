@@ -2118,8 +2118,10 @@ mod batch354_tests {
     }
 }
 
+#[cfg(test)]
 mod fallback_tests {
     use super::*;
+
 
     /// 官方 `VLessInboundFallback.Dest` 是 `json.RawMessage`：数字按端口处理。
     #[test]
@@ -2136,7 +2138,7 @@ mod fallback_tests {
 
 #[cfg(test)]
 mod xmux_tests {
-    use super::{MasqueXmuxSettings, XmuxIntRange};
+    use super::MasqueXmuxSettings;
 
     fn parse(s: &str) -> Result<MasqueXmuxSettings, serde_json::Error> {
         serde_json::from_str::<MasqueXmuxSettings>(s)

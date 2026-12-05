@@ -1110,7 +1110,7 @@ pub async fn cmd_tls_ping(opts: &PingOpts) -> Result<(), String> {
         let verify = verify_code(&text);
         let verified = sni.is_none() || verify == Some(0);
         if !verified || certs.is_empty() {
-            let allowed: Vec<String> = certs
+            let _allowed: Vec<String> = certs
                 .iter()
                 .find(|c| !c.dns_names.is_empty())
                 .map(|c| c.dns_names.clone())

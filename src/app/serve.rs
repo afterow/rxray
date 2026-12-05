@@ -320,7 +320,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         let dest = addr.clone();
         // ss 出站总是裸 TCP，官方 `transport/internet/tcp` 的两行照样打。
         log_outbound_tcp_dial(sid, &dest, &StreamSettings::default());
-        let mut tcp = send_through::retry(|| {
+        let tcp = send_through::retry(|| {
             let dest = dest.clone();
             let host = ss_host.to_string();
             async move {

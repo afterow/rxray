@@ -493,7 +493,6 @@ where
             let mut chunk = vec![0u8; room.min(1024)];
             let n = AsyncReadExt::read(io, &mut chunk).await?;
             if n == 0 {
-                complete = true;
                 break;
             }
             out.extend_from_slice(&chunk[..n]);

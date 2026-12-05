@@ -858,7 +858,7 @@ mod tests {
 
         let (mut client, mut peer) = tokio::io::duplex(4096);
         for piece in &pieces[1..] {
-            let mut hdr = [22u8, 3, 1, (piece.len() >> 8) as u8, piece.len() as u8];
+            let hdr = [22u8, 3, 1, (piece.len() >> 8) as u8, piece.len() as u8];
             tokio::io::AsyncWriteExt::write_all(&mut peer, &hdr).await.unwrap();
             tokio::io::AsyncWriteExt::write_all(&mut peer, piece).await.unwrap();
         }

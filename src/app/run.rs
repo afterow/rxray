@@ -93,7 +93,7 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     crate::logsink::set_default_out_tag(default_tag.clone());
     let first_outbound = Some(default_tag.clone());
     let router = route::Router::from_config(&cfg).map(std::sync::Arc::new);
-    let inbound_tag = inbound.tag.clone().unwrap_or_else(|| "socks-in".to_string());
+    let _inbound_tag = inbound.tag.clone().unwrap_or_else(|| "socks-in".to_string());
     // dns.servers：官方 `NameServerConfig.Address` 是 `conf.Address`，字符串写法整体
     // 当作一个地址（`net.ParseAddress`），**不做 `host:port` 切分**；对象写法才是
     // `address` + `port`。地址不是 IP 时官方把它当域名交给 `url.Parse`，带冒号又不像

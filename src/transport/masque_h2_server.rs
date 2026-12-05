@@ -108,7 +108,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::masque::{
-    build_ipv4_udp, build_ipv6_udp, fmt_ip6, ipv4_hdr_checksum, parse_ipv4_udp, parse_ipv6_udp, UdpPacket,
+    build_ipv4_udp, build_ipv6_udp, fmt_ip6, ipv4_hdr_checksum, parse_ipv4_udp, parse_ipv6_udp,
     self, AssignedAddress, IpPrefix, IpRoute, MasqueServerAddress, MasqueServerSettings,
     MasqueServerUser,
 };
@@ -479,7 +479,7 @@ async fn handle_stream(
         return Ok(());
     }
 
-    let mut send = match respond.send_response(
+    let send = match respond.send_response(
         http::Response::builder().status(200).body(()).unwrap_or_else(|_| http::Response::new(())),
         false,
     ) {

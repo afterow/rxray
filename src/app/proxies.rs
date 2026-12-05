@@ -6,7 +6,7 @@ use crate::*;
 
 /// 构建 vless/vmess/trojan/shadowsocks 出站；客户端路径与 trojan 服务端 UDP 转发共用。
 pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>>, String> {
-    let mut proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
+    let _proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
     let mut proxies: Vec<std::sync::Arc<ProxyOut>> = Vec::new();
     for ob in &cfg.outbounds {
         let is_trojan = ob.protocol == "trojan";

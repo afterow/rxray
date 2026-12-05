@@ -72,6 +72,8 @@ pub(crate) fn wrap_json_parse_err(e: String, p: &str) -> String {
     }
 }
 
+// 单文件入口；命令行路径走 load_checked_paths。
+#[allow(dead_code)]
 pub(crate) fn load_checked(path: &str) -> Result<Config, String> {
     load_checked_paths(std::slice::from_ref(&path.to_string()))
 }

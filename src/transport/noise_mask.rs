@@ -66,7 +66,7 @@ fn rand_between(min: u64, max: u64) -> u64 {
 
 /// 官方 `crypto.RandBytesBetween(buf, min, max)`：逐字节取 `[min,max]` 的随机值。
 fn fill_range(buf: &mut [u8], min: u8, max: u8) {
-    use rand::RngCore as _;
+    
     let mut rng = rand::thread_rng();
     for b in buf.iter_mut() {
         *b = if max <= min { min } else { rng.gen_range(min..=max) };

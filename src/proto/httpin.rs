@@ -99,7 +99,7 @@ impl Handler {
                     &format!("[{sid}] proxy/socks: Not Socks request, try to parse as HTTP request"),
                 );
             }
-            let first_line = String::from_utf8_lossy(&head)
+            let _first_line = String::from_utf8_lossy(&head)
                 .split("\r\n")
                 .next()
                 .unwrap_or("")

@@ -4847,8 +4847,7 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
         "vless" => "infra/conf: VLESS users: invalid user > ",
         _ => "",
     };
-    let Settings = settings;
-    let Kind::Object(sf) = &Settings.kind else {
+    let Kind::Object(sf) = &settings.kind else {
         return None;
     };
     // 批次 471（官方 k6b）：vless 出站 `settings.reverse` 是 VLESS Reverse Proxy 的简化写法

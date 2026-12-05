@@ -647,7 +647,7 @@ mod tests {
         });
 
         // 客户端：自定义 socket + 跳过证书校验（只测 socket 迁移）
-        let mut client_crypto = rustls::ClientConfig::builder()
+        let client_crypto = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AnyCert2))
             .with_no_client_auth();

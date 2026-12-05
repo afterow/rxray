@@ -289,7 +289,7 @@ pub(crate) async fn open_xmux(
                 if let Some(e) = picked_from(&key, &usable).await {
                     match finish_xmux_tunnel(&e, xcfg, mode, session).await {
                         Ok(t) => return Ok(t),
-                        Err(err) if attempt < 2 => {
+                        Err(_err) if attempt < 2 => {
                             evict(&key, &e).await;
                             continue;
                         }
@@ -309,7 +309,7 @@ pub(crate) async fn open_xmux(
                     drop(pool);
                     match finish_xmux_tunnel(&e, xcfg, mode, session).await {
                         Ok(t) => return Ok(t),
-                        Err(err) if attempt < 2 => {
+                        Err(_err) if attempt < 2 => {
                             evict(&key, &e).await;
                             continue;
                         }
@@ -333,7 +333,7 @@ pub(crate) async fn open_xmux(
         };
         match finish_xmux_tunnel(&entry, xcfg, mode, session).await {
             Ok(t) => return Ok(t),
-            Err(err) if attempt < 2 => {
+            Err(_err) if attempt < 2 => {
                 evict(&key, &entry).await;
                 continue;
             }

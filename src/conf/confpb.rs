@@ -2666,7 +2666,7 @@ fn geo_site_rule(rest: &str) -> Result<Value, String> {
 }
 
 fn geo_ip_rule(rest: &str, reverse: bool) -> Result<Value, String> {
-    let (mut file, mut code) = rest
+    let (file, code) = rest
         .split_once(':')
         .ok_or_else(|| format!("illegal ip rule: {rest}: syntax error"))?;
     if file.is_empty() {
@@ -4036,10 +4036,9 @@ fn build_http_header_settings(raw: &Value) -> Result<Value, String> {
     let req_raw = obj.get("request").filter(|v| !v.is_null());
     let mut req = Map::new();
     let mut uri = vec!["/".to_string()];
-    let mut req_headers: Vec<Value> = Vec::new();
     let ua = chrome_user_agent(version);
     let uach = chrome_ua_ch(version);
-    req_headers = vec![
+    let mut req_headers = vec![
         http_header_message("Host", &["www.baidu.com".into(), "www.bing.com".into()]),
         http_header_message("User-Agent", &[ua]),
         http_header_message("Sec-CH-UA", &[uach]),
@@ -7827,7 +7826,7 @@ fn nameserver_field_list(obj: &Map<String, Value>, key: &str) -> Vec<String> {
 
 fn build_dns_server(item: &Value) -> Result<(Value, String), String> {
     let mut ns = Map::new();
-    let mut key = String::new();
+    let key: String;
     match item {
         Value::String(text) => {
             let addr = resolve_env_address(text);
@@ -9735,7 +9734,6 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
 
     fn official_pb() -> Vec<u8> {
         base64::engine::general_purpose::STANDARD

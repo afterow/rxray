@@ -421,7 +421,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
     let listener = TcpListener::bind(&listen)
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
-    let kind_label = match kind {
+    let _kind_label = match kind {
         ProxyKind::Vless => "vless",
         ProxyKind::Vmess => "vmess",
     };

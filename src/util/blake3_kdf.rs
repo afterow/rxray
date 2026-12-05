@@ -203,7 +203,7 @@ fn subtree_cv(input: &[u8], counter_base: u64, key: &[u32; 8], flags: u32) -> [u
 /// 最大左子树长度（字节）：最接近「至少留下一个 chunk」的 2 的幂块数。
 fn left_subtree_len(input_len: u64) -> u64 {
     debug_assert!(input_len > CHUNK_LEN as u64);
-    let mut chunks = (input_len - 1) / CHUNK_LEN as u64;
+    let chunks = (input_len - 1) / CHUNK_LEN as u64;
     // 取 ≤ chunks 的最大 2 的幂
     let mut l = 1u64;
     while l * 2 <= chunks {
