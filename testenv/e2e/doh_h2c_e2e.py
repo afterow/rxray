@@ -168,9 +168,9 @@ def query(port, name, timeout=6):
     return ips, ttls, rcode
 
 
-def config(dns_port, up_port):
+def config(dns_port, up_port, access="none"):
     return {
-        "log": {"loglevel": "debug", "access": "none", "error": ""},
+        "log": {"loglevel": "debug", "access": access, "error": ""},
         "dns": {"servers": [f"h2c://127.0.0.1:{up_port}/dns-query"]},
         "inbounds": [
             {
@@ -200,8 +200,9 @@ def main():
 
     for binary, dns_port, label in [(OFFICIAL, 19781, "官方"), (RXRAY, 19782, "rxray")]:
         before = len(hits)
+        access = os.path.join(tempfile.gettempdir(), f"doh-access-{dns_port}.log")
         f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
-        json.dump(config(dns_port, up), f)
+        json.dump(config(dns_port, up, access=access), f)
         f.close()
         env = {**os.environ, "XRAY_LOCATION_ASSET": os.path.join(TESTENV, "bin")}
         p = subprocess.Popen(
@@ -229,6 +230,23 @@ def main():
         check(f"{label}: TTL=60", ttls == [60] * len(ips) and bool(ips), f"ttls={ttls}")
         seen = hits[before:]
         check(f"{label}: 桩收到 POST /dns-query", seen == [(b"/dns-query", seen[0][1])] if seen else False, f"seen={seen}")
+        # 官方 DoH 经 dispatcher 拨号，access 里是 `DNS ... h2c://... [<system> >> <出站>]`。
+        try:
+            with open(access, encoding="utf-8") as fh:
+                lines = [ln.strip() for ln in fh if ln.strip()]
+        except OSError:
+            lines = []
+        dns_lines = [ln for ln in lines if " from DNS " in ln and "https://127.0.0.1" in ln]
+        check(f"{label}: 有 DoH 拨号日志", bool(dns_lines), f"lines={lines}")
+        check(
+            f"{label}: DoH detour 含 >>",
+            bool(dns_lines) and ">>" in dns_lines[0],
+            f"line={dns_lines[0] if dns_lines else lines}",
+        )
+        try:
+            os.unlink(access)
+        except OSError:
+            pass
         if not ips:
             print("    stderr:", (out + err).decode("utf-8", "replace")[-400:])
 

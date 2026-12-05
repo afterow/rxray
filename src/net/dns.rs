@@ -218,6 +218,9 @@ pub struct DnsServer {
     pub host: Option<String>,
     /// DoH 的完整 URL（`https://dns.google/dns-query`）。
     pub url: Option<String>,
+    /// 取址方式带 `+local`（或 `quic+local://`）：官方这类走 `internet.DialSystem` 直连，
+    /// access 日志的 detour 记 `local`；不带 local 的走 dispatcher，记 `system >> <默认出站>`。
+    pub via_local: bool,
     /// `servers[].domains`：非空时这个 server 只服务命中的域名（官方按 `Domain_Substr` 解析）。
     pub domains: Vec<crate::route::DomainPattern>,
     /// `servers[].skipFallback`：不参与兜底查询（只在域名规则命中时才用）。
@@ -260,6 +263,7 @@ impl DnsServer {
             kind: ServerKind::Udp,
             host: None,
             url: None,
+            via_local: false,
             domains: Vec::new(),
             skip_fallback: false,
             expected: None,
@@ -935,6 +939,7 @@ impl Resolver {
             return query_tcp(
                 server.addr,
                 server.host.as_deref(),
+                server.via_local,
                 server.timeout,
                 host,
                 qtype,
@@ -1137,7 +1142,19 @@ impl Resolver {
         // `h2c://`：官方 `http2.Transport` 明文 prior-knowledge，不能用 HTTP/1.1，
         // 这里单独走一条「每次新建连接」的 h2 路径。
         if let Some(rest) = url.strip_prefix("http://") {
-            return query_h2c(rest, server.timeout, host, qtype, client_ip).await;
+            // 官方 `NewDoHNameServer` 会把 url.Scheme 强制成 https，`dohURL`（access 里的 To）
+            // 因此也是 `https://…`，即便实际走的是明文 h2c。
+            let shown = format!("https://{rest}");
+            return query_h2c(
+                &shown,
+                rest,
+                server.timeout,
+                server.via_local,
+                host,
+                qtype,
+                client_ip,
+            )
+            .await;
         }
         let cell = {
             let mut g = self.doh.lock().unwrap_or_else(|e| e.into_inner());
@@ -1150,7 +1167,10 @@ impl Resolver {
             // 官方 DoH 不带 `tlsConfig`，用系统 CA；`{}` 走默认校验，不跳过验证。
             let tls = serde_json::json!({});
             match crate::net::xdns::doh::DohResolver::connect(url, Some(&tls), None, 1).await {
-                Ok(c) => *guard = Some(c),
+                Ok(c) => {
+                    log_dns_access(url, server.via_local);
+                    *guard = Some(c)
+                }
                 Err(e) => {
                     eprintln!("rxray: DNS DoH connect {url}: {e}");
                     return None;
@@ -1222,6 +1242,7 @@ impl Resolver {
             for _ in 0..2 {
                 match doq_connect(target, &server_name).await {
                     Ok(v) => {
+                        log_dns_access(&format!("udp:{target}"), server.via_local);
                         *guard = Some(v);
                         last = None;
                         break;
@@ -1274,8 +1295,10 @@ impl Resolver {
 
 /// 明文 HTTP/2 的 DoH（`h2c://`）：prior knowledge 直连，POST 一条查询。
 async fn query_h2c(
+    shown: &str,
     authority: &str,
     timeout: Duration,
+    via_local: bool,
     host: &str,
     qtype: u16,
     client_ip: Option<IpAddr>,
@@ -1289,6 +1312,7 @@ async fn query_h2c(
             .await
             .ok()?;
         tcp.set_nodelay(true).ok();
+        log_dns_access(shown, via_local);
         let (mut send, conn) = h2::client::handshake(tcp).await.ok()?;
         tokio::spawn(async move {
             let _ = conn.await;
@@ -1340,6 +1364,7 @@ async fn query_h2c(
 async fn query_tcp(
     addr: SocketAddr,
     host_name: Option<&str>,
+    via_local: bool,
     timeout: Duration,
     host: &str,
     qtype: u16,
@@ -1368,6 +1393,11 @@ async fn query_tcp(
         }
         let mut sock = sock?;
         sock.set_nodelay(true).ok();
+        // 官方 `tcp+local://` 走 `internet.DialSystem`，不记 access；只有经 dispatcher 的
+        // `tcp://` 才有那条 `AccessMessage`（由 dispatcher 记成 `<system> >> <默认出站>`）。
+        if !via_local {
+            log_dns_access(&format!("tcp:{addr}"), via_local);
+        }
         let mut framed = Vec::with_capacity(msg.len() + 2);
         framed.extend_from_slice(&(msg.len() as u16).to_be_bytes());
         framed.extend_from_slice(&msg);
@@ -1391,6 +1421,23 @@ async fn query_tcp(
         }
     }
     res
+}
+
+/// 官方各 name server 拨号时都会记一条 `AccessMessage{From: "DNS", To: <目标>}`：
+/// 带 `+local` 的走 `internet.DialSystem` 直连，detour 是 `local`；不带的走 dispatcher，
+/// detour 由 dispatcher 填成 `<system> >> <默认出站>`。rxray 的 DNS 查询目前都直连，
+/// 这里只按取址方式选日志内容，让 access 输出与官方一致（真实路径差异见提交说明）。
+fn log_dns_access(to: &str, via_local: bool) {
+    let detour = if via_local {
+        "local".to_string()
+    } else {
+        format!(
+            "{} >> {}",
+            crate::logsink::dns_system_tag(),
+            crate::logsink::dns_default_out()
+        )
+    };
+    crate::logsink::write_access_detour(&crate::log_timestamp(), "DNS", to, Some(&detour), None);
 }
 
 /// DoQ 客户端的 TLS 配置：官方 `nameserver_quic.go` 用空 `tls.Config{}`（系统 CA、不跳过校验），

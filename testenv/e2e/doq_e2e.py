@@ -172,9 +172,9 @@ def query(port, name, timeout=8):
     return ips, ttls, rcode
 
 
-def config(dns_port, doq_port):
+def config(dns_port, doq_port, access="none"):
     return {
-        "log": {"loglevel": "debug", "access": "none", "error": ""},
+        "log": {"loglevel": "debug", "access": access, "error": ""},
         "dns": {"servers": [f"quic+local://127.0.0.1:{doq_port}"]},
         "inbounds": [
             {
@@ -206,8 +206,9 @@ def main():
     # A. 信任自签 CA：rxray 侧数据面跑通
     for binary, dns_port, label in [(RXRAY, 19784, "rxray(信任自签)")]:
         before = len(HITS)
+        access = os.path.join(tempfile.gettempdir(), f"doq-access-{dns_port}.log")
         f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
-        json.dump(config(dns_port, doq_port), f)
+        json.dump(config(dns_port, doq_port, access=access), f)
         f.close()
         env = {
             **os.environ,
@@ -238,6 +239,23 @@ def main():
         check(f"{label}: DoQ 拿到期望地址", "127.0.0.1" in ips, f"ips={ips} rcode={rcode}")
         check(f"{label}: TTL=45", ttls == [45] * len(ips) and bool(ips), f"ttls={ttls}")
         check(f"{label}: 桩收到一次查询", len(HITS) - before == 1, f"hits={HITS[before:]}")
+        # 官方 `openConnection` 无条件记 `DNS -> udp:<addr> [local]`。
+        try:
+            with open(access, encoding="utf-8") as fh:
+                lines = [ln.strip() for ln in fh if ln.strip()]
+        except OSError:
+            lines = []
+        dns_lines = [ln for ln in lines if " from DNS " in ln and "udp:127.0.0.1" in ln]
+        check(f"{label}: 有 DoQ 拨号日志", bool(dns_lines), f"lines={lines}")
+        check(
+            f"{label}: DoQ detour 是 [local]",
+            bool(dns_lines) and "[local]" in dns_lines[0],
+            f"line={dns_lines[0] if dns_lines else lines}",
+        )
+        try:
+            os.unlink(access)
+        except OSError:
+            pass
         if not ips:
             print("    stderr:", (out + err).decode("utf-8", "replace")[-500:])
 
