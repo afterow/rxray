@@ -172,8 +172,8 @@ fn parse_go_duration(s: &str) -> Option<i64> {
     let mut num = String::new();
     let mut unit = String::new();
     let mut any = false;
-    let mut it = s.chars().peekable();
-    while let Some(c) = it.next() {
+    let it = s.chars().peekable();
+    for c in it {
         if c.is_ascii_digit() || c == '.' || (c == '-' && num.is_empty() && unit.is_empty()) {
             if !unit.is_empty() {
                 total += apply_unit(&num, &unit)?;
@@ -309,21 +309,19 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
                 }
             }
             // `[]string`：Go 把 `null` 元素解成零值空串（批次 318）。
-            (Kind::StrList, Some(x)) => {
-                if let Value::Array(items) = x {
-                    out.insert(
-                        f.name.to_string(),
-                        Value::Array(
-                            items
-                                .iter()
-                                .map(|i| match i {
-                                    Value::Null => Value::String(String::new()),
-                                    other => other.clone(),
-                                })
-                                .collect(),
-                        ),
-                    );
-                }
+            (Kind::StrList, Some(Value::Array(items))) => {
+                out.insert(
+                    f.name.to_string(),
+                    Value::Array(
+                        items
+                            .iter()
+                            .map(|i| match i {
+                                Value::Null => Value::String(String::new()),
+                                other => other.clone(),
+                            })
+                            .collect(),
+                    ),
+                );
             }
             (Kind::Raw, Some(x)) => {
                 out.insert(f.name.to_string(), x.clone());
@@ -366,12 +364,10 @@ pub fn apply_schema(v: &Value, schema: &'static [Field]) -> Value {
                     out.insert(f.name.to_string(), Value::Object(m));
                 }
             }
-            (Kind::CustomSockoptList, Some(x)) => {
+            (Kind::CustomSockoptList, Some(Value::Array(items))) => {
                 // 批次 471：customSockopt 元素字段名层规范化（官方 dump 重序列化为小写六字段）。
-                if let Value::Array(items) = x {
-                    let elems: Vec<Value> = items.iter().map(norm_custom_sockopt).collect();
-                    out.insert(f.name.to_string(), Value::Array(elems));
-                }
+                let elems: Vec<Value> = items.iter().map(norm_custom_sockopt).collect();
+                out.insert(f.name.to_string(), Value::Array(elems));
             }
             _ => {}
         }
@@ -888,8 +884,8 @@ fn normalize_dns(v: &Value) -> Value {
     let mut out = apply_schema(v, DNS);
     // `HostsWrapper` 没有 json tag，输出 `{"Hosts": {domain: <Address>}}`；
     // `*HostAddress` 的 MarshalJSON 再落到 `cnet.Address`（全未导出字段 → `{}`）。
-    if let Some(hosts) = v.get("hosts") {
-        if let Value::Object(m) = hosts {
+    if let Some(Value::Object(m)) = v.get("hosts") {
+        {
             let mut inner = Map::new();
             for (k, hv) in m {
                 if hv.is_null() {
@@ -919,8 +915,8 @@ fn normalize_policy(v: &Value) -> Value {
         return Value::Object(Map::new());
     };
     let mut out = Map::new();
-    if let Some(levels) = obj.get("levels") {
-        if let Value::Object(m) = levels {
+    if let Some(Value::Object(m)) = obj.get("levels") {
+        {
             let mut lv = Map::new();
             for (tag, l) in m {
                 // `map[uint32]*Policy` 里 `null` 是 nil 指针，官方 dump 时整条丢掉

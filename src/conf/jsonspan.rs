@@ -1701,20 +1701,17 @@ fn port_kind_issue(v: &Node, raw: &str) -> Option<(String, Option<u32>)> {
             let raw = &raw[v.start..v.end];
             if other.starts_with("number") {
                 // 官方 `PortList` 对数字不做 65535 上限校验（`65536` 也 Configuration OK）
-                if raw.trim_start().starts_with('-') || raw.contains('.') || raw.contains('e') || raw.contains('E')
-                {
-                    Some((
+                let bad = raw.trim_start().starts_with('-')
+                    || raw.contains('.')
+                    || raw.contains('e')
+                    || raw.contains('E')
+                    || raw.parse::<u64>().map(|n| n > u32::MAX as u64).unwrap_or(true);
+                bad.then(|| {
+                    (
                         format!("json: cannot unmarshal number {raw} into Go value of type uint32"),
                         Some(raw.len() as u32),
-                    ))
-                } else if raw.parse::<u64>().map(|n| n > u32::MAX as u64).unwrap_or(true) {
-                    Some((
-                        format!("json: cannot unmarshal number {raw} into Go value of type uint32"),
-                        Some(raw.len() as u32),
-                    ))
-                } else {
-                    None
-                }
+                    )
+                })
             } else {
                 None
             }

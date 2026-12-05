@@ -19,7 +19,6 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub const CMD_CONTINUE: u8 = 0;
 #[allow(dead_code)]
-#[allow(dead_code)]
 pub const CMD_END: u8 = 1;
 #[allow(dead_code)]
 pub const CMD_DIRECT: u8 = 2;

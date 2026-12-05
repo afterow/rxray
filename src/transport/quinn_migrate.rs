@@ -484,8 +484,8 @@ pub fn prepare(
     }
     let mut remote_ports = Vec::new();
     for p in &settings.remote_ports {
-        let p = u16::try_from(*p).map_err(|_| format!("invalid port {p}"))?;
-        remote_ports.push(p);
+        // `remote_ports` 本身就是 Vec<u16>，无需再 try_from。
+        remote_ports.push(*p);
     }
     let mut first_target = target;
     if settings.remote || settings.remote_once {

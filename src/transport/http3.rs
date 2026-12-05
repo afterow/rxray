@@ -858,7 +858,6 @@ where
                 let hub = hub.clone();
                 let trusted = trusted.clone();
                 let handler = handler.clone();
-                let remote = remote;
                 tokio::spawn(async move {
                     dispatch(req, stream, hub, trusted, handler, Some(remote)).await;
                 });

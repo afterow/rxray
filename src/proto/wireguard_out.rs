@@ -816,14 +816,16 @@ mod tests {
 
     #[test]
     fn rejects_reserved_and_bad_strategy() {
-        let mut s = WgSettings::default();
-        s.secret_key = "00".repeat(32);
-        s.peers = Some(vec![WgPeer {
-            public_key: "01".repeat(32),
-            endpoint: Some("127.0.0.1:51820".into()),
+        let mut s = WgSettings {
+            secret_key: "00".repeat(32),
+            peers: Some(vec![WgPeer {
+                public_key: "01".repeat(32),
+                endpoint: Some("127.0.0.1:51820".into()),
+                ..Default::default()
+            }]),
+            mtu: Some(1280),
             ..Default::default()
-        }]);
-        s.mtu = Some(1280);
+        };
         assert!(WireguardOutbound::new(&s).is_ok());
         s.domain_strategy = Some("bogus".into());
         assert!(WireguardOutbound::new(&s).is_err());
@@ -916,6 +918,8 @@ mod tests {
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("wg-tcp-ok"), "隧道 TCP 内容不对: {text:?}");
         let _ = child.kill();
+        // 收掉子进程，避免测试结束后留下僵尸（clippy::zombie_processes）。
+        let _ = child.wait();
         println!("tcp interop OK: {:?}", text);
     }
 

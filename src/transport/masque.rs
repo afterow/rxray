@@ -60,9 +60,12 @@ impl IpPrefix {
         next_addr(&mask_prefix(&self.ip, self.bits))
     }
 
-    pub fn to_string(&self) -> String {
+}
+
+impl std::fmt::Display for IpPrefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let a = format_addr(&self.ip);
-        format!("{a}/{}", self.bits)
+        write!(f, "{a}/{}", self.bits)
     }
 }
 
@@ -1201,9 +1204,11 @@ mod tests {
 
     #[test]
     fn settings_build_basic_auth_and_reject_bad_path() {
-        let mut o = OutSettings::default();
-        o.address = Some(crate::config::AddressValue::One("example.com".to_string()));
-        o.port = Some(443);
+        let o = OutSettings {
+            address: Some(crate::config::AddressValue::One("example.com".to_string())),
+            port: Some(443),
+            ..Default::default()
+        };
         let st = StreamSettings {
             network: Some("masque".to_string()),
             security: Some("tls".to_string()),
