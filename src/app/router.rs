@@ -391,29 +391,10 @@ impl Ctx {
             route::Action::Balancer(name) => {
                 let (selector, strategy) = r.balancer_candidates(&name);
                 let seq = r.balancer_round_robin_seq(&name).unwrap_or(0);
-                let mut cands: Vec<std::sync::Arc<ProxyOut>> = self
-                    .proxies
-                    .iter()
-                    .filter(|p| selector.iter().any(|s| s == &p.tag))
-                    .cloned()
-                    .collect();
-                if cands.is_empty() {
-                    cands = self.proxies.clone();
+                match self.balancer_tag(&selector, &strategy, seq) {
+                    Some(tag) => Some(tag),
+                    None => Some(self.default_tag.clone()),
                 }
-                if cands.is_empty() {
-                    return (true, rule_tag, Some(self.default_tag.clone()));
-                }
-                let picks: Vec<(u64, u32)> = cands
-                    .iter()
-                    .map(|p| {
-                        (
-                            p.inflight.load(std::sync::atomic::Ordering::Relaxed) as u64,
-                            p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed),
-                        )
-                    })
-                    .collect();
-                let idx = balancer_pick_index(&strategy, &picks, seq);
-                Some(cands[idx].tag.clone())
             }
             route::Action::Block => None,
         };
@@ -495,66 +476,94 @@ impl Ctx {
                     }
                     let (selector, strategy) = r.balancer_candidates(&name);
                     let seq = r.balancer_round_robin_seq(&name).unwrap_or(0);
-                    let mut cands: Vec<std::sync::Arc<ProxyOut>> = self
-                        .proxies
-                        .iter()
-                        .filter(|p| selector.iter().any(|s| s == &p.tag))
-                        .cloned()
-                        .collect();
-                    if cands.is_empty() {
-                        cands = self.proxies.clone();
-                    }
-                    if cands.is_empty() {
-                        let (h, p) = (req.host.clone(), req.port);
-                        return self.direct_target(&h, p, network, inbound_tag, None).await;
-                    }
-                    // 官方 `strategyLeastPing`：按 observatory 的时延挑最小，没有数据
-                    // （全部 u32::MAX）时退回随机，避免把「从未探测」当成 0ms。
-                    let picks: Vec<(u64, u32)> = cands
-                        .iter()
-                        .map(|p| {
-                            (
-                                p.inflight.load(std::sync::atomic::Ordering::Relaxed) as u64,
-                                p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed),
-                            )
-                        })
-                        .collect();
-                    let idx = balancer_pick_index(&strategy, &picks, seq);
-                    Target::Proxy(cands[idx].clone())
-                }
-                route::Action::Proxy(tag) => {
-                    if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == &tag) {
-                        return target_of_misc(self, t, m, req, network, meta, depth).await;
-                    }
-                    if self.freedom_tags.iter().any(|t| t == &tag) {
-                        let (h, p) = (req.host.clone(), req.port);
-                        let t = tag.clone();
-                        self.direct_target(&h, p, network, inbound_tag, Some(&t))
-                            .await
-                    } else {
-                        match self.proxies.iter().find(|p| p.tag == tag).cloned() {
-                            Some(p) => Target::Proxy(p),
-                            None => {
-                                // 官方 `app/dispatcher: non existing outTag: <tag>`（Warning），
-                                // 带连接 ctx id；然后关闭 link，不会退回第一个出站（批次 444）。
-                                // 批次 467：socks UDP ASSOCIATE 要求这条 Warning 落在「首包四行」之后，
-                                // 此时只把 tag 带回 dispatcher，不打日志（`defer_out_tag_warning`）。
-                                if meta.defer_out_tag_warning {
-                                    Target::MissingTag(tag)
-                                } else {
-                                    let msg = format!("app/dispatcher: non existing outTag: {tag}");
-                                    match meta.sid {
-                                        Some(id) => crate::session::log_warning(id, &msg),
-                                        None => crate::log_line(crate::LogLevel::Warning, &msg),
-                                    }
-                                    Target::Block
-                                }
-                            }
+                    match self.balancer_tag(&selector, &strategy, seq) {
+                        Some(tag) => {
+                            return self
+                                .target_for_tag(tag, req, network, inbound_tag, meta, depth)
+                                .await
+                        }
+                        None => {
+                            let (h, p) = (req.host.clone(), req.port);
+                            return self.direct_target(&h, p, network, inbound_tag, None).await;
                         }
                     }
                 }
+                route::Action::Proxy(tag) => {
+                    self.target_for_tag(tag, req, network, inbound_tag, meta, depth)
+                        .await
+                }
             }
         })
+    }
+
+    /// balancer 的成员是「所有出站 handler」，不只是代理出站：官方 `Balancer`
+    /// 在 manager 的 handler 列表里按 selector 过滤，freedom / blackhole / dokodemo
+    /// 同样是候选，因此只看 `self.proxies` 会让指向 freedom 的 selector 永远选不到人。
+    /// 候选顺序按 selector 顺序，与实际选路共用 `balancer_pick_index`。
+    fn balancer_tag(&self, selector: &[String], strategy: &str, seq: usize) -> Option<String> {
+        let mut tags: Vec<(&str, u64, u32)> = Vec::new();
+        for sel in selector {
+            if let Some(p) = self.proxies.iter().find(|p| &p.tag == sel) {
+                tags.push((
+                    sel.as_str(),
+                    p.inflight.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                    p.rtt_ms.load(std::sync::atomic::Ordering::Relaxed),
+                ));
+            } else if self.freedom_tags.iter().any(|t| t == sel)
+                || self.misc.iter().any(|(t, _)| t == sel)
+            {
+                // 非代理出站没有在途计数，也没有 observatory 时延。
+                tags.push((sel.as_str(), 0, u32::MAX));
+            }
+        }
+        if tags.is_empty() {
+            return None;
+        }
+        let picks: Vec<(u64, u32)> = tags.iter().map(|(_, l, r)| (*l, *r)).collect();
+        let idx = balancer_pick_index(strategy, &picks, seq);
+        Some(tags[idx].0.to_string())
+    }
+
+    /// 按出站 tag 得到实际目标：dokodemo / freedom 这类非代理出站要落到各自的
+    /// 处理分支，代理出站才交回 `Target::Proxy`。
+    async fn target_for_tag(
+        &self,
+        tag: String,
+        req: &mut socks::Request,
+        network: &str,
+        inbound_tag: &str,
+        meta: &crate::route::RouteMeta,
+        depth: u8,
+    ) -> Target {
+        if let Some((t, m)) = self.misc.iter().find(|(t, _)| t == &tag) {
+            return target_of_misc(self, t, m, req, network, meta, depth).await;
+        }
+        if self.freedom_tags.iter().any(|t| t == &tag) {
+            let (h, p) = (req.host.clone(), req.port);
+            let t = tag.clone();
+            return self
+                .direct_target(&h, p, network, inbound_tag, Some(&t))
+                .await;
+        }
+        match self.proxies.iter().find(|p| p.tag == tag).cloned() {
+            Some(p) => Target::Proxy(p),
+            None => {
+                // 官方 `app/dispatcher: non existing outTag: <tag>`（Warning），
+                // 带连接 ctx id；然后关闭 link，不会退回第一个出站（批次 444）。
+                // 批次 467：socks UDP ASSOCIATE 要求这条 Warning 落在「首包四行」之后，
+                // 此时只把 tag 带回 dispatcher，不打日志（`defer_out_tag_warning`）。
+                if meta.defer_out_tag_warning {
+                    Target::MissingTag(tag)
+                } else {
+                    let msg = format!("app/dispatcher: non existing outTag: {tag}");
+                    match meta.sid {
+                        Some(id) => crate::session::log_warning(id, &msg),
+                        None => crate::log_line(crate::LogLevel::Warning, &msg),
+                    }
+                    Target::Block
+                }
+            }
+        }
     }
 
     /// 为 `finalRules` 解析直连目标；`None` 表示「未解析」，

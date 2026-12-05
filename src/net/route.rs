@@ -471,9 +471,11 @@ impl Router {
 
     /// `roundRobin` 的轮转序号：每次选路取一个，按 selector 顺序循环。
     pub fn balancer_round_robin_seq(&self, tag: &str) -> Option<usize> {
-        self.rr_seq
+        let v = self
+            .rr_seq
             .get(tag)
-            .map(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            .map(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        v
     }
 
     /// 某个 balancer 的候选出站 tag，按 selector 顺序。
