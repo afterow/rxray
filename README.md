@@ -22,7 +22,7 @@ rxray 是一个自研的 Xray 兼容内核，同时提供客户端与服务端�
 对齐对象是官方 **Xray-core v26.11.9**（2026-11-09 发布）。每批改动都要过四项门禁，并用官方二进制做双侧对照。
 
 - 适合：把 Xray 内核嵌进自己的 Rust 应用、在没有 Go 运行时的环境里跑代理、需要可调试可改写的协议实现。
-- 不适合：生产环境替代官方内核。当前仍是 alpha，行为覆盖有缺口，见 [KNOWN-DIFF.md](KNOWN-DIFF.md)。
+- 不适合：生产环境替代官方内核。当前仍是 alpha，部分行为覆盖仍有缺口。
 
 ## 特性
 
@@ -188,14 +188,11 @@ testenv/        对照测试台（官方二进制 + 探针 + 互通台）
   run.sh        互通台启动脚本（up / down）
   smoke_loopback.py  本机自环冒烟：19 条用例（协议 / 传输 / 出站链 / 路由规则），不依赖官方二进制
   smoke_interop.py   与官方 Xray 的双向 REALITY 互通冒烟
-docs/           自研内核文档（阶段 0 审计、兼容矩阵）+ 官方文档快照
-  self-hosted-xray-rust/  能力审计、兼容矩阵、错误矩阵等自研文档
+docs/           文档目录，只保留官方文档快照
   xray-docs-next/         官方文档快照，用于字段语义对照
 examples/       可直接使用的示例配置与 cargo example
 assets/         protobuf schema 等静态资源
 vendor/         vendored crate，支持离线构建
-PLAN.md         批次计划与推进记录
-KNOWN-DIFF.md   与官方的已知差异台账
 ```
 
 `artifacts/`（日志、探针、打包产物）、`target/`、`dist/`、`testenv/bin/` 是本地工作文件，已在 `.gitignore` 排除，不随仓库分发。
@@ -217,7 +214,6 @@ KNOWN-DIFF.md   与官方的已知差异台账
 ## 兼容性与上游跟踪
 
 - 对齐基线：官方 **v26.11.9**。
-- 已知差异按批次登记在 [KNOWN-DIFF.md](KNOWN-DIFF.md)，分「已修」「已取证无差异」「保留差异」三类。
 - 上游动态：官方 master 已领先该 tag 49 个提交（最新 2026-11-30），其中 `#7505` 移除各出站 legacy 嵌套配置格式属破坏性变更。是否迁移基线仍在评估。
 
 ## 文档
@@ -225,10 +221,6 @@ KNOWN-DIFF.md   与官方的已知差异台账
 | 文档 | 内容 |
 |---|---|
 | [docs/](docs/) | 文档总索引，先看这里 |
-| [PLAN.md](PLAN.md) | 批次计划、每批改动与验证结论 |
-| [KNOWN-DIFF.md](KNOWN-DIFF.md) | 与官方的差异台账与判定依据 |
-| [COMPATIBILITY.md](docs/self-hosted-xray-rust/COMPATIBILITY.md) | 兼容矩阵与缺口清单（最新） |
-| [docs/self-hosted-xray-rust/](docs/self-hosted-xray-rust/) | 阶段 0 能力审计：功能穷举、配置矩阵、错误矩阵、保真等级 |
 | [docs/xray-docs-next/](docs/xray-docs-next/) | 官方文档快照，用于字段语义对照 |
 
 ## 开发
