@@ -133,7 +133,7 @@ fn tai64n_now() -> [u8; 12] {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = 0x4000_0000_0000_000au64 + d.as_secs();
-    let nano = (d.subsec_nanos() & !0x00ff_ffff) as u32;
+    let nano = (d.subsec_nanos() & !0x00ff_ffff);
     let mut out = [0u8; 12];
     out[..8].copy_from_slice(&secs.to_be_bytes());
     out[8..].copy_from_slice(&nano.to_be_bytes());

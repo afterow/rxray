@@ -4,6 +4,9 @@
 //! 不全部从启动路径可达，故在 crate 级放行 `dead_code`；运行期 `app/` 仍
 //! 单独开回该 lint，避免真正的死代码被一并掩盖。
 #![allow(dead_code)]
+// clippy：协议/传输模块按官方 Go 实现直译，函数签名天然是「多参数 + 深嵌套泛型」，
+// 拆成参数结构体或类型别名只会离官方代码更远，这两类签名类 lint 在 crate 级放行。
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 // ---- 内核模块：按功能分组 ----
 mod proto;

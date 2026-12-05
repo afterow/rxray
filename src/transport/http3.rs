@@ -895,10 +895,7 @@ async fn dispatch<F, Fut>(
         eprintln!("H3DBG server {method} {target}");
     }
     // 官方 splithttp 在 h3 上同样按每个请求的 header 改写来源。
-    let remote = match remote {
-        Some(r) => Some(crate::xhttp::xff_from_header_map(&headers, &trusted, r)),
-        None => None,
-    };
+    let remote = remote.map(|r| crate::xhttp::xff_from_header_map(&headers, &trusted, r));
 
     let (mut send, mut recv) = stream.split();
     let status = |code: u16| {

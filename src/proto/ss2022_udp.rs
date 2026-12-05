@@ -132,10 +132,10 @@ pub fn seal_packet(
 }
 
 /// Decrypt one UDP packet into `(session_id, packet_id, body)`.
-pub fn open_packet<'a>(
+pub fn open_packet(
     method: Method,
     psk: &[u8],
-    packet: &'a [u8],
+    packet: &[u8],
 ) -> io::Result<([u8; 8], u64, Vec<u8>)> {
     match method {
         Method::ChaCha20Poly1305 => {

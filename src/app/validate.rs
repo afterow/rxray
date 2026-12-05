@@ -136,7 +136,7 @@ pub(crate) async fn wrap_tcp_mask_chain(
                 let mut ctx = hdr_custom::Ctx::new();
                 // 官方 `tcpCustomClientConn.Wrap` 用 `newEvalContextWithAddrs(c.LocalAddr(),
                 // c.RemoteAddr())`：local 是本地临时端口，remote 是对端。
-                let local = addrs.0.or_else(|| None);
+                let local = addrs.0.or(None);
                 let remote = addrs.1.or_else(|| format!("{host}:{port}").parse::<std::net::SocketAddr>().ok());
                 let key = hdr_custom::state_key(local, remote);
                 // 官方 `stateStore`：同一对地址 5 秒内抓到的变量会喂给下一次握手。
@@ -684,10 +684,7 @@ pub(crate) fn parse_wireguard_key_error(key: &str) -> Option<String> {
     }
     let trimmed = key.strip_suffix('=').unwrap_or(key);
     let url = !(trimmed.contains('+') || trimmed.contains('/'));
-    match go_b64_corrupt_index(trimmed.as_bytes(), url, false) {
-        None => None,
-        Some(i) => Some(format!("failed to deserialize key > illegal base64 data at input byte {i}")),
-    }
+    go_b64_corrupt_index(trimmed.as_bytes(), url, false).map(|i| format!("failed to deserialize key > illegal base64 data at input byte {i}"))
 }
 
 /// 复刻 Go `encoding/base64` 的错误文案；官方 wireguard 的密钥与 blackhole 的

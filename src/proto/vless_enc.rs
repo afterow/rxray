@@ -1297,7 +1297,7 @@ impl ServerInstance {
         let mut ticket = [0u8; 16];
         rand::thread_rng().fill(&mut ticket);
         let seconds: i64 = if self.seconds_to == 0 {
-            (self.seconds_from * rand_between(50, 100) / 100) as i64
+            (self.seconds_from * rand_between(50, 100) / 100)
         } else {
             rand_between(self.seconds_from, self.seconds_to)
         };

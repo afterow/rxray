@@ -409,8 +409,8 @@ mod tests {
         let port = 5000u16 ^ ((MAGIC_COOKIE >> 16) as u16);
         let ip = [
             127u8 ^ (MAGIC_COOKIE >> 24) as u8,
-            0u8 ^ (MAGIC_COOKIE >> 16) as u8,
-            0u8 ^ (MAGIC_COOKIE >> 8) as u8,
+            ((MAGIC_COOKIE >> 16) as u8),
+            ((MAGIC_COOKIE >> 8) as u8),
             1u8 ^ MAGIC_COOKIE as u8,
         ];
         let mut attr = vec![0u8, 0x01];

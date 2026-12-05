@@ -832,7 +832,7 @@ impl MasqueClientSettings {
                 }
                 out.policy =
                     crate::peer_verify::TlsClientPolicy::from_settings(ts, out.sni.as_deref())
-                        .map_err(|e| format!("{e}"))?;
+                        .map_err(|e| e.to_string())?;
                 out.alpn = ts.alpn.clone();
             }
             out.quic = st.quic_params.clone();

@@ -362,7 +362,7 @@ impl HysteriaSettings {
         let hy = ss.and_then(|s| s.hysteria_settings.as_ref());
         let auth = hy
             .and_then(|h| h.auth.clone())
-            .or_else(|| ss.and_then(|s| s.tls_settings.as_ref()).and_then(|_| None))
+            .or_else(|| ss.and_then(|s| s.tls_settings.as_ref()).and(None))
             .unwrap_or_default();
         let tls = ss.and_then(|s| s.tls_settings.as_ref());
         let server_name = tls
@@ -847,10 +847,8 @@ impl Defragger {
             self.frags[frag_id as usize] = Some((addr, data));
             self.count = 1;
             self.size = 0;
-            for slot in &self.frags {
-                if let Some((_, d)) = slot {
-                    self.size += d.len();
-                }
+            for (_, d) in self.frags.iter().flatten() {
+                self.size += d.len();
             }
         } else if self.frags[frag_id as usize].is_none() {
             self.frags[frag_id as usize] = Some((addr, data));
@@ -859,11 +857,9 @@ impl Defragger {
             if self.count as usize == self.frags.len() {
                 let mut out = Vec::with_capacity(self.size);
                 let mut addr_out = String::new();
-                for slot in &self.frags {
-                    if let Some((a, d)) = slot {
-                        addr_out = a.clone();
-                        out.extend_from_slice(d);
-                    }
+                for (a, d) in self.frags.iter().flatten() {
+                    addr_out = a.clone();
+                    out.extend_from_slice(d);
                 }
                 self.frags.clear();
                 self.count = 0;

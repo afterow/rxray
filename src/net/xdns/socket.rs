@@ -268,21 +268,21 @@ impl ClientInner {
         let tm = type_map(qtype)?;
 
         let mut data = vec![0u8; 255];
-        let payload: Vec<u8>;
-        if p.is_empty() {
+        
+        let payload: Vec<u8> = if p.is_empty() {
             data[..8].copy_from_slice(&self.client_id);
             data[0] |= tm;
             data[8] = 8;
             let r: [u8; 8] = rand::random();
             data[9..17].copy_from_slice(&r);
-            payload = data[..17].to_vec();
+            data[..17].to_vec()
         } else if p.len() <= domain.cap.saturating_sub(12) {
             data[..8].copy_from_slice(&self.client_id);
             data[0] |= tm;
             data[8] = 3;
             data[9..12].copy_from_slice(&rand::random::<[u8; 3]>());
             data[12..12 + p.len()].copy_from_slice(p);
-            payload = data[..12 + p.len()].to_vec();
+            data[..12 + p.len()].to_vec()
         } else if p.len() <= 255 * domain.cap.saturating_sub(15) {
             data[..8].copy_from_slice(&self.client_id);
             data[0] |= tm;
@@ -313,7 +313,7 @@ impl ClientInner {
             return self.build_messages(out);
         } else {
             return None;
-        }
+        };
         self.build_one(payload, qtype, domain.clone())
     }
 

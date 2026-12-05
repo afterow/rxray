@@ -407,10 +407,9 @@ app/observatory: underlying connection error > {wrapped}"
 pub(crate) fn observatory_url_parts(url: &str) -> Option<(String, String, String)> {
     let (rest, default_port) = if let Some(r) = url.strip_prefix("http://") {
         (r, 80)
-    } else if let Some(r) = url.strip_prefix("https://") {
-        (r, 443)
     } else {
-        return None;
+        let r = url.strip_prefix("https://")?;
+        (r, 443)
     };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),

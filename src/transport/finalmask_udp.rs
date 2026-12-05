@@ -1413,7 +1413,7 @@ mod tests {
         bad[2] = (4 << 4) | 4;
         assert!(decode_frame(&bad).is_none());
         let mut bad2 = out.clone();
-        bad2[2] = (0 << 4) | 9;
+        bad2[2] = 9;
         assert!(decode_frame(&bad2).is_none());
         assert!(decode_frame(&out[..GECKO_HEADER]).is_none());
 

@@ -1078,7 +1078,7 @@ pub async fn cmd_tls_ping(opts: &PingOpts) -> Result<(), String> {
         }
     } else {
         use std::net::ToSocketAddrs as _;
-        let addrs = (domain.as_str(), port as u16)
+        let addrs = (domain.as_str(), { port })
             .to_socket_addrs()
             .map_err(|e| format!("Failed to resolve IP: {e}"))?;
         addrs
