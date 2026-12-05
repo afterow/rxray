@@ -138,9 +138,9 @@ def query(port, name, timeout=5):
     return ips, ttls, rcode
 
 
-def config(dns_port, servers):
+def config(dns_port, servers, access="none"):
     return {
-        "log": {"loglevel": "debug", "access": "none", "error": ""},
+        "log": {"loglevel": "debug", "access": access, "error": ""},
         "dns": {"servers": servers},
         "inbounds": [
             {
@@ -163,7 +163,7 @@ def config(dns_port, servers):
     }
 
 
-def run_once(binary, cfg, dns_port, label, expect_ip, expect_ttl, name="a.test"):
+def run_once(binary, cfg, dns_port, label, expect_ip, expect_ttl, name="a.test", access_path=None):
     f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     json.dump(cfg, f)
     f.close()
@@ -193,6 +193,17 @@ def run_once(binary, cfg, dns_port, label, expect_ip, expect_ttl, name="a.test")
     check(f"{label}: 拿到期望地址", expect_ip in ips, f"ips={ips} rcode={rcode}")
     if expect_ttl:
         check(f"{label}: TTL={expect_ttl}", ttls == [expect_ttl] * len(ips) and bool(ips), f"ttls={ttls}")
+    if access_path:
+        try:
+            with open(access_path, encoding="utf-8") as fh:
+                lines = [ln.strip() for ln in fh if ln.strip()]
+        except OSError:
+            lines = []
+        try:
+            os.unlink(access_path)
+        except OSError:
+            pass
+        return lines
     return (out + err).decode("utf-8", "replace")
 
 
@@ -220,6 +231,35 @@ def main():
         # localhost：系统解析器，TTL 300。
         run_once(binary, config(port, ["localhost"]), port, f"{label} localhost", "127.0.0.1", 300, name="localhost")
         port += 1
+        # 拨号前的 AccessMessage：带 +local 记 `local`，不带 +local 记 dispatcher 的
+        # `<system> >> <默认出站>`。
+        # 官方：`tcp://` 经 dispatcher，记一条 `DNS ... tcp:<addr> [<system> >> <出站>]`；
+        # `tcp+local://` 用 `internet.DialSystem` 直连，不记 access。
+        for scheme, want in [
+            ("tcp+local://", None),
+            ("tcp://", ">>"),
+        ]:
+            access = os.path.join(tempfile.gettempdir(), f"dns-access-{port}.log")
+            lines = run_once(
+                binary,
+                config(port, [f"{scheme}127.0.0.1:{up}"], access=access),
+                port,
+                f"{label} {scheme} access",
+                "127.0.0.1",
+                30,
+                access_path=access,
+            )
+            dns_lines = [ln for ln in lines if " from DNS " in ln and " tcp:" in ln]
+            if want is None:
+                check(f"{label} {scheme} 不记 access", not dns_lines, f"line={dns_lines}")
+            else:
+                check(f"{label} {scheme} 有 DNS 拨号日志", bool(dns_lines), f"lines={lines}")
+                check(
+                    f"{label} {scheme} detour 含 {want}",
+                    bool(dns_lines) and want in dns_lines[0],
+                    f"line={dns_lines[0] if dns_lines else lines}",
+                )
+            port += 1
 
     print(f"\n{ok} passed, {fail} failed")
     return 1 if fail else 0
