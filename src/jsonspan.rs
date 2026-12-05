@@ -452,6 +452,10 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
         "happyEyeballs",
         "trustedXForwardedFor",
     ];
+    // 批次 471：`sockopt.customSockopt[]` 元素的结构体字段（官方 `CustomSockoptConfig`，
+    // infra/conf/transport_sockopt.go:12-19，六字段均为 string）。元素键属于**结构体字段名层**，
+    // 官方 encoding/json 大小写不敏感，必须递归规范化；它不是用户数据 map，内层没有需逐字保留的键。
+    const CUSTOM_SOCKOPT: &[&str] = &["system", "network", "level", "opt", "value", "type"];
     // 官方 `RawFieldRule`（`attrs`/`webhook.headers` 的值是用户数据，不递归）。
     const RULE: &[&str] = &[
         "type",
@@ -518,6 +522,10 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
         "rewritePort",
         "followRedirect",
         "portMap",
+        // 批次 471：http 出站 settings 的结构体字段名 `headers`（官方 HTTPClientConfig.Headers，
+        // Go 字段匹配大小写不敏感，`HEADERS` 也要认）。注意只规范这个**字段名**，其值是
+        // `map[string]string` 用户数据，内层键（如 `X-Foo`/`x-foo`）逐字保留、绝不折叠。
+        "headers",
         "targetStrategy",
         "domainStrategy",
         "redirect",
@@ -692,6 +700,18 @@ pub fn normalize_struct_keys(v: &mut serde_json::Value) {
                 ] {
                     if let Some(o) = ss.get_mut(sub).and_then(as_obj) {
                         canon_keys(o, table);
+                    }
+                }
+                // 批次 471：`sockopt.customSockopt[]` 元素对象不递归时，`SYSTEM`/`NETWORK`
+                // 等大写元素键会在 serde 精确匹配下落空（de_lenient_custom_vec 的 `.ok()` 静默吞掉）。
+                // 这里把元素六字段规范成小写，与官方 `-dump` 重序列化形态一致。
+                if let Some(sockopt) = ss.get_mut("sockopt").and_then(as_obj) {
+                    if let Some(cs) = sockopt.get_mut("customSockopt") {
+                        for item in objects(cs) {
+                            if let Some(o) = as_obj(item) {
+                                canon_keys(o, CUSTOM_SOCKOPT);
+                            }
+                        }
                     }
                 }
             }
@@ -4831,6 +4851,40 @@ infra/conf: failed to build outbound handler for protocol {proto} > {inner}"
     let Kind::Object(sf) = &Settings.kind else {
         return None;
     };
+    // 批次 471（官方 k6b）：vless 出站 `settings.reverse` 是 VLESS Reverse Proxy 的简化写法
+    // （官方 `infra/conf/vless.go:217-220,254`），与顶层已移除的 legacy `reverse`（main.rs 守卫）
+    // 不是同一对象。官方把 settings 二次 unmarshal 进 `VLessOutboundConfig` 时校验 `reverse.TAG`
+    // 为 string，类型错回显**规范结构体路径** `VLessOutboundConfig.reverse.TAG`（不回显输入键大小写）。
+    // `sniffing` 子字段的类型错未在本批 33 例 oracle 取证，按「只收实测差异」原则不扩散。
+    if proto == "vless" {
+        if let Some(rev) = sf
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("reverse"))
+            .map(|f| &f.value)
+        {
+            if !is_null(rev) && !matches!(rev.kind, Kind::Object(_)) {
+                return Some(load(&format!(
+                    "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse of type conf.VLessReverseConfig",
+                    kind_name(&rev.kind)
+                )));
+            }
+            if let Kind::Object(rf) = &rev.kind {
+                for g in rf {
+                    if is_null(&g.value) {
+                        continue;
+                    }
+                    if g.key.eq_ignore_ascii_case("tag")
+                        && !matches!(g.value.kind, Kind::Leaf("string"))
+                    {
+                        return Some(load(&format!(
+                            "json: cannot unmarshal {} into Go struct field VLessOutboundConfig.reverse.TAG of type string",
+                            kind_name(&g.value.kind)
+                        )));
+                    }
+                }
+            }
+        }
+    }
     let Some(node) = sf.iter().find(|f| f.key.eq_ignore_ascii_case(key)).map(|f| &f.value) else {
         return None;
     };
