@@ -142,7 +142,7 @@ JSON / protobuf 互转：
 | 配置构建校验 | settings 字段级错误链用例 | 189 / 189 |
 | 端到端 | `python3 testenv/run_e2e.py -j 6`（207 条，本机约 9 分钟；串行约 56 分钟） | 207 / 207 |
 
-前五项在提交前本机手工执行，GitHub Actions 的 `gates` job（每次 PR 与 push master）会再跑一遍：先打开 `net.ipv4.ping_group_range`、下载 geoip/geosite，再依次执行 fmt / clippy / test / build / smoke；`build` job 接着验证 release 编译。打 `v*` tag 时 `release-build` 矩阵构建 linux-amd64 / linux-arm64 / macos-arm64 / windows-amd64 四个平台，`release` job 把产物上传到 GitHub Release。完整 e2e 不进日常 push 门禁，需要全量回归时在 Actions → CI → Run workflow 手动起 `e2e` job（串行 207 条约 56 分钟，日志作为 artifact 留存）；本地只跑单条用例。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
+前五项在提交前本机手工执行，GitHub Actions 的 `gates` job（每次 PR 与 push master）会再跑一遍：先打开 `net.ipv4.ping_group_range`、下载 geoip/geosite，再依次执行 fmt / clippy / test / build / smoke；`build` job 接着验证 release 编译。打 `v*` tag 时 `release-build` 矩阵构建 linux-amd64 / linux-arm64 / macos-arm64 / windows-amd64 四个平台，`release` job 把产物上传到 GitHub Release。完整 e2e 不进日常 push 门禁，需要全量回归时在 Actions → CI → Run workflow 手动起 `e2e` job（`run_e2e.py -j 4` 四分片并行，207 条约 15 分钟；日志作为 artifact 留存）；本地只跑单条用例。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
 
 对照基线是官方 release 二进制（放在 `testenv/bin/`，不入库）。差分不是"看起来一样"，而是逐行比对日志与线上字节。后三项的大型测试台依赖 `testenv/run.sh up` 拉起的数百个实例，需要多 GB 内存，不适合在 CI 里跑。
 
