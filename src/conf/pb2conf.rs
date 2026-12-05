@@ -1,0 +1,1955 @@
+//! `.pb`（protobuf）配置的运行期反序列化：`xray.core.Config` → 内部 JSON 配置。
+//!
+//! 官方运行期直接把 protobuf 反序列化进 `core.Config`，再按 handler 创建；本项目
+//! 的内部结构来自 JSON 配置（`Config`/`StreamSettings` 等 serde 结构），因此这里
+//! 做一次等价转换：把 pb 里的 typed message 逐层翻译成同一份 JSON 配置，再交给
+//! `Config::load_text`。**只翻译本项目 JSON 配置能表达的字段**，遇到表达不了的
+//! 构造直接报错，绝不静默丢弃（否则等于「配置说加密了、实际裸奔」）。
+//!
+//! 命名与 `confpb`（JSON → pb 的正向转换）对称：那边的 `build_*` 是本文件
+//! `from_*` 的逆向参考。
+
+use serde_json::{json, Map, Value};
+
+/// 把 `xray.core.Config` 的 protobuf 字节翻译成 JSON 配置值。
+pub fn config_from_pb(bytes: &[u8]) -> Result<Value, String> {
+    // 注入模式：嵌套的 `TypedMessage` 会展开成 `{_TypedMessage_, ...字段}`，
+    // 这正是逐层翻译需要的形态（非注入模式只会留下 type/value 两个原始字段）。
+    let core = crate::pbjson::dump_typed_message("xray.core.Config", bytes, true)
+        .ok_or_else(|| crate::pbconfig::WIRE_ERROR.to_string())?;
+    let obj = core.as_object().ok_or("配置根必须是对象")?;
+    let mut out = Map::new();
+
+    if let Some(apps) = obj.get("app").and_then(|v| v.as_array()) {
+        for app in apps {
+            apply_app(app, &mut out)?;
+        }
+    }
+    if let Some(list) = obj.get("inbound").and_then(|v| v.as_array()) {
+        let mut arr = Vec::new();
+        for (i, item) in list.iter().enumerate() {
+            arr.push(from_inbound(item).map_err(|e| format!("inbound[{i}]: {e}"))?);
+        }
+        if !arr.is_empty() {
+            out.insert("inbounds".into(), Value::Array(arr));
+        }
+    }
+    if let Some(list) = obj.get("outbound").and_then(|v| v.as_array()) {
+        let mut arr = Vec::new();
+        for (i, item) in list.iter().enumerate() {
+            arr.push(from_outbound(item).map_err(|e| format!("outbound[{i}]: {e}"))?);
+        }
+        if !arr.is_empty() {
+            out.insert("outbounds".into(), Value::Array(arr));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+// ---------------------------------------------------------------- 通用小工具
+
+fn typed_name(v: &Value) -> Option<&str> {
+    v.get("_TypedMessage_").and_then(|x| x.as_str())
+}
+
+/// 去掉 `_TypedMessage_` 之后的字段表；非对象报错。
+fn body(v: &Value, ctx: &str) -> Result<Map<String, Value>, String> {
+    let mut obj = v
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("{ctx} 必须是对象"))?;
+    obj.remove("_TypedMessage_");
+    Ok(obj)
+}
+
+fn str_of(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn bool_of(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(|x| x.as_bool()).unwrap_or(false)
+}
+
+fn u64_of(v: &Value, key: &str) -> Option<u64> {
+    v.get(key).and_then(|x| x.as_u64())
+}
+
+fn i64_of(v: &Value, key: &str) -> Option<i64> {
+    v.get(key).and_then(|x| x.as_i64())
+}
+
+fn str_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// protobuf `bytes` 在 dump 里是数字数组。
+fn bytes_of(v: Option<&Value>) -> Option<Vec<u8>> {
+    let arr = v?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for x in arr {
+        out.push(x.as_u64()? as u8);
+    }
+    Some(out)
+}
+
+const B64URL_STD: base64::engine::general_purpose::GeneralPurpose =
+    base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+fn b64_url(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    B64URL_STD.encode(bytes)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// `IPOrDomain`：`{ip: bytes}` 或 `{domain: "..."}`。
+fn ip_or_domain(v: Option<&Value>, ctx: &str) -> Result<Option<String>, String> {
+    let Some(v) = v else { return Ok(None) };
+    if v.is_null() {
+        return Ok(None);
+    }
+    // `dump_typed_message` 对 `IPOrDomain` 做了特化：直接给字符串。
+    if let Some(text) = v.as_str() {
+        return Ok(if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        });
+    }
+    if let Some(text) = v.get("domain").and_then(|x| x.as_str()) {
+        if !text.is_empty() {
+            return Ok(Some(text.to_string()));
+        }
+    }
+    if let Some(ip) = bytes_of(v.get("ip")) {
+        let text = match ip.len() {
+            4 => std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]).to_string(),
+            16 => {
+                let mut a = [0u8; 16];
+                a.copy_from_slice(&ip);
+                std::net::Ipv6Addr::from(a).to_string()
+            }
+            _ => return Err(format!("{ctx}: IP 字节长度非法（{}）", ip.len())),
+        };
+        return Ok(Some(text));
+    }
+    Ok(None)
+}
+
+/// `PortList`：单端口给数字，多端口给 `"a-b,c"`（本项目的 `port` 字段只接受单端口，
+/// 多端口由调用方判定是否报错）。
+fn ports_of(v: Option<&Value>) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    // `PortList` 同样被特化成 `"10818"` / `"1000-2000,3000"` 这样的字符串，
+    // 单端口场景还会直接给数字。
+    if let Some(n) = v.and_then(|x| x.as_u64()) {
+        out.push((n, n));
+        return out;
+    }
+    if let Some(text) = v.and_then(|x| x.as_str()) {
+        for part in text.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            match part.split_once('-') {
+                Some((a, b)) => {
+                    if let (Ok(from), Ok(to)) = (a.trim().parse(), b.trim().parse()) {
+                        out.push((from, to));
+                    }
+                }
+                None => {
+                    if let Ok(n) = part.parse::<u64>() {
+                        out.push((n, n));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    if let Some(ranges) = v.and_then(|x| x.get("range")).and_then(|x| x.as_array()) {
+        for r in ranges {
+            let from = u64_of(r, "From").or_else(|| u64_of(r, "from")).unwrap_or(0);
+            let to = u64_of(r, "To").or_else(|| u64_of(r, "to")).unwrap_or(0);
+            out.push((from, to));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- app 段
+
+fn apply_app(app: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
+    let name = typed_name(app).unwrap_or("");
+    let obj = body(app, "app")?;
+    match name {
+        "xray.app.dispatcher.Config"
+        | "xray.app.proxyman.InboundConfig"
+        | "xray.app.proxyman.OutboundConfig" => Ok(()),
+        "xray.app.log.Config" => {
+            out.insert("log".into(), from_log(&obj)?);
+            Ok(())
+        }
+        "xray.app.router.Config" => {
+            out.insert("routing".into(), from_router(&obj)?);
+            Ok(())
+        }
+        "xray.app.stats.Config" => {
+            out.insert("stats".into(), json!({}));
+            Ok(())
+        }
+        other => Err(format!(
+            "{other}: 该 app 的 pb 配置暂不支持运行期转换（当前支持 log / routing / stats）"
+        )),
+    }
+}
+
+fn from_log(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut log = Map::new();
+    // 官方枚举名 → JSON 配置里的日志级别。
+    let level = obj
+        .get("errorLogLevel")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Warning");
+    let level = match level {
+        "Debug" => "debug",
+        "Info" => "info",
+        "Warning" => "warning",
+        "Error" => "error",
+        _ => "warning",
+    };
+    log.insert("loglevel".into(), json!(level));
+    let error_type = obj
+        .get("errorLogType")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Console");
+    match error_type {
+        "None" => {
+            log.insert("error".into(), json!("none"));
+            log.insert("access".into(), json!("none"));
+        }
+        "File" => {
+            let path = str_of_value(obj.get("errorLogPath")).unwrap_or_default();
+            log.insert("error".into(), json!(path));
+        }
+        _ => {}
+    }
+    let access_type = obj
+        .get("accessLogType")
+        .and_then(|x| x.as_str())
+        .unwrap_or("None");
+    match access_type {
+        "None" => {
+            log.insert("access".into(), json!("none"));
+        }
+        "File" => {
+            let path = str_of_value(obj.get("accessLogPath")).unwrap_or_default();
+            log.insert("access".into(), json!(path));
+        }
+        _ => {}
+    }
+    if bool_of_value(obj.get("enableDnsLog")) {
+        log.insert("dnsLog".into(), json!(true));
+    }
+    if let Some(mask) = obj.get("maskAddress").and_then(|x| x.as_str()) {
+        if !mask.is_empty() {
+            log.insert("maskAddress".into(), json!(mask));
+        }
+    }
+    Ok(Value::Object(log))
+}
+
+fn str_of_value(v: Option<&Value>) -> Option<String> {
+    v.and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn bool_of_value(v: Option<&Value>) -> bool {
+    v.and_then(|x| x.as_bool()).unwrap_or(false)
+}
+
+// ---------------------------------------------------------------- 入站 / 出站
+
+fn from_inbound(v: &Value) -> Result<Value, String> {
+    let mut out = Map::new();
+    if let Some(tag) = str_of(v, "tag") {
+        out.insert("tag".into(), json!(tag));
+    }
+    let receiver = v.get("receiverSettings");
+    if let Some(r) = receiver {
+        let robj = body(r, "receiverSettings")?;
+        if let Some(listen) = ip_or_domain(robj.get("listen"), "receiverSettings.listen")? {
+            out.insert("listen".into(), json!(listen));
+        }
+        let ranges = ports_of(robj.get("portList"));
+        if ranges.len() == 1 && ranges[0].0 == ranges[0].1 {
+            out.insert("port".into(), json!(ranges[0].0));
+        } else if !ranges.is_empty() {
+            return Err("多端口（portList 区间）暂不支持运行期转换".into());
+        }
+        if let Some(ss) = robj.get("streamSettings") {
+            out.insert("streamSettings".into(), from_stream(ss)?);
+        }
+        if let Some(sniff) = robj.get("sniffingSettings") {
+            out.insert("sniffing".into(), from_sniffing(sniff)?);
+        }
+    }
+    let proxy = v
+        .get("proxySettings")
+        .ok_or("缺少 proxySettings（无法确定入站协议）")?;
+    let name = typed_name(proxy).unwrap_or("").to_string();
+    let (protocol, settings) = from_proxy_in(&name, proxy)?;
+    out.insert("protocol".into(), json!(protocol));
+    if let Some(s) = settings {
+        out.insert("settings".into(), s);
+    }
+    Ok(Value::Object(out))
+}
+
+fn from_outbound(v: &Value) -> Result<Value, String> {
+    let mut out = Map::new();
+    if let Some(tag) = str_of(v, "tag") {
+        out.insert("tag".into(), json!(tag));
+    }
+    if let Some(sender) = v.get("senderSettings") {
+        let sobj = body(sender, "senderSettings")?;
+        if let Some(ss) = sobj.get("streamSettings") {
+            out.insert("streamSettings".into(), from_stream(ss)?);
+        }
+        if let Some(mux) = sobj.get("multiplexSettings") {
+            out.insert("mux".into(), from_mux(mux)?);
+        }
+    }
+    let proxy = v
+        .get("proxySettings")
+        .ok_or("缺少 proxySettings（无法确定出站协议）")?;
+    let name = typed_name(proxy).unwrap_or("").to_string();
+    let (protocol, settings) = from_proxy_out(&name, proxy)?;
+    out.insert("protocol".into(), json!(protocol));
+    if let Some(s) = settings {
+        out.insert("settings".into(), s);
+    }
+    Ok(Value::Object(out))
+}
+
+fn from_sniffing(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "sniffingSettings")?;
+    let mut out = Map::new();
+    out.insert("enabled".into(), json!(bool_of_value(obj.get("enabled"))));
+    let dest = str_list(obj.get("destinationOverride"));
+    if !dest.is_empty() {
+        out.insert("destOverride".into(), json!(dest));
+    }
+    if bool_of_value(obj.get("metadataOnly")) {
+        out.insert("metadataOnly".into(), json!(true));
+    }
+    if bool_of_value(obj.get("routeOnly")) {
+        out.insert("routeOnly".into(), json!(true));
+    }
+    if obj.get("domainsExcluded").is_some() || obj.get("ipsExcluded").is_some() {
+        return Err("sniffing 的 domainsExcluded / ipsExcluded 暂不支持运行期转换".into());
+    }
+    Ok(Value::Object(out))
+}
+
+fn from_mux(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "multiplexSettings")?;
+    let mut out = Map::new();
+    out.insert("enabled".into(), json!(bool_of_value(obj.get("enabled"))));
+    if let Some(n) = i64_of(&Value::Object(obj.clone()), "concurrency") {
+        if n != 0 {
+            out.insert("concurrency".into(), json!(n));
+        }
+    }
+    if let Some(n) = i64_of(&Value::Object(obj.clone()), "xudpConcurrency") {
+        if n != 0 {
+            out.insert("xudpConcurrency".into(), json!(n));
+        }
+    }
+    if let Some(text) = obj.get("xudpProxyUDP443").and_then(|x| x.as_str()) {
+        if !text.is_empty() {
+            out.insert("xudpProxyUDP443".into(), json!(text));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+// ---------------------------------------------------------------- 协议
+
+fn from_proxy_in(name: &str, v: &Value) -> Result<(&'static str, Option<Value>), String> {
+    let obj = body(v, "proxySettings")?;
+    match name {
+        "xray.proxy.socks.ServerConfig" => Ok(("socks", Some(from_socks_server(&obj)?))),
+        "xray.proxy.http.ServerConfig" => Ok(("http", Some(from_http_server(&obj)?))),
+        "xray.proxy.vless.inbound.Config" => Ok(("vless", Some(from_vless_in(&obj)?))),
+        "xray.proxy.vmess.inbound.Config" => Ok(("vmess", Some(from_vmess_in(&obj)?))),
+        "xray.proxy.trojan.ServerConfig" => Ok(("trojan", Some(from_trojan_in(&obj)?))),
+        "xray.proxy.shadowsocks.ServerConfig" => Ok(("shadowsocks", Some(from_ss_in(&obj)?))),
+        "xray.proxy.shadowsocks_2022.ServerConfig" => {
+            Ok(("shadowsocks", Some(from_ss2022_in(&obj)?)))
+        }
+        other => Err(format!(
+            "{other}: 该入站协议的 pb 配置暂不支持运行期转换（当前支持 socks / http / vless / vmess / trojan / shadowsocks）"
+        )),
+    }
+}
+
+fn from_proxy_out(name: &str, v: &Value) -> Result<(&'static str, Option<Value>), String> {
+    let obj = body(v, "proxySettings")?;
+    match name {
+        "xray.proxy.socks.ClientConfig" => Ok(("socks", Some(from_socks_client(&obj)?))),
+        "xray.proxy.http.ClientConfig" => Ok(("http", Some(from_http_client(&obj)?))),
+        "xray.proxy.vless.outbound.Config" => Ok(("vless", Some(from_vless_out(&obj)?))),
+        "xray.proxy.vmess.outbound.Config" => Ok(("vmess", Some(from_vmess_out(&obj)?))),
+        "xray.proxy.trojan.ClientConfig" => Ok(("trojan", Some(from_trojan_out(&obj)?))),
+        "xray.proxy.shadowsocks.ClientConfig" => {
+            Ok(("shadowsocks", Some(from_ss_out(&obj)?)))
+        }
+        "xray.proxy.freedom.Config" => Ok(("freedom", Some(from_freedom(&obj)?))),
+        "xray.proxy.blackhole.Config" => Ok(("blackhole", Some(from_blackhole(&obj)?))),
+        other => Err(format!(
+            "{other}: 该出站协议的 pb 配置暂不支持运行期转换（当前支持 socks / http / vless / vmess / trojan / shadowsocks / freedom / blackhole）"
+        )),
+    }
+}
+
+fn from_socks_server(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut settings = Map::new();
+    let auth = obj
+        .get("authType")
+        .and_then(|x| x.as_str())
+        .unwrap_or("NO_AUTH");
+    if auth == "PASSWORD" {
+        settings.insert("auth".into(), json!("password"));
+    }
+    // proto 里 accounts 是 map<string,string>，dump 出来就是对象；数组形态只为兼容旧样本。
+    if let Some(map) = obj.get("accounts").and_then(|x| x.as_object()) {
+        let mut list = Vec::new();
+        for (user, pass) in map {
+            list.push(json!({"user": user, "pass": pass.as_str().unwrap_or("")}));
+        }
+        if !list.is_empty() {
+            settings.insert("accounts".into(), Value::Array(list));
+        }
+    } else if let Some(accounts) = obj.get("accounts").and_then(|x| x.as_array()) {
+        let mut list = Vec::new();
+        for item in accounts {
+            let user = str_of(item, "key").unwrap_or_default();
+            let pass = item.get("value").and_then(|x| x.as_str()).unwrap_or("");
+            list.push(json!({"user": user, "pass": pass}));
+        }
+        if !list.is_empty() {
+            settings.insert("accounts".into(), Value::Array(list));
+        }
+    }
+    if let Some(addr) = ip_or_domain(obj.get("address"), "socks.address")? {
+        settings.insert("ip".into(), json!(addr));
+    }
+    if bool_of(&all, "udpEnabled") {
+        settings.insert("udp".into(), json!(true));
+    }
+    if let Some(level) = u64_of(&all, "userLevel") {
+        if level > 0 {
+            settings.insert("userLevel".into(), json!(level));
+        }
+    }
+    Ok(Value::Object(settings))
+}
+
+fn from_http_server(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut settings = Map::new();
+    // proto 里 accounts 是 map<string,string>，dump 出来就是对象；数组形态只为兼容旧样本。
+    if let Some(map) = obj.get("accounts").and_then(|x| x.as_object()) {
+        let mut list = Vec::new();
+        for (user, pass) in map {
+            list.push(json!({"user": user, "pass": pass.as_str().unwrap_or("")}));
+        }
+        if !list.is_empty() {
+            settings.insert("accounts".into(), Value::Array(list));
+        }
+    } else if let Some(accounts) = obj.get("accounts").and_then(|x| x.as_array()) {
+        let mut list = Vec::new();
+        for item in accounts {
+            let user = str_of(item, "key").unwrap_or_default();
+            let pass = item.get("value").and_then(|x| x.as_str()).unwrap_or("");
+            list.push(json!({"user": user, "pass": pass}));
+        }
+        if !list.is_empty() {
+            settings.insert("accounts".into(), Value::Array(list));
+        }
+    }
+    if bool_of(&all, "allowTransparent") {
+        settings.insert("allowTransparent".into(), json!(true));
+    }
+    if let Some(level) = u64_of(&all, "userLevel") {
+        if level > 0 {
+            settings.insert("userLevel".into(), json!(level));
+        }
+    }
+    Ok(Value::Object(settings))
+}
+
+/// `ServerEndpoint`（出站通用）：address + port + user（level/email/account）。
+fn from_endpoint(v: &Value, ctx: &str) -> Result<Value, String> {
+    let mut out = Map::new();
+    if let Some(addr) = ip_or_domain(v.get("address"), ctx)? {
+        out.insert("address".into(), json!(addr));
+    }
+    if let Some(port) = u64_of(v, "port") {
+        out.insert("port".into(), json!(port));
+    }
+    if let Some(user) = v.get("user") {
+        let mut u = Map::new();
+        if let Some(level) = u64_of(user, "level") {
+            if level > 0 {
+                u.insert("level".into(), json!(level));
+            }
+        }
+        if let Some(email) = str_of(user, "email") {
+            if !email.is_empty() {
+                u.insert("email".into(), json!(email));
+            }
+        }
+        if let Some(account) = user.get("account") {
+            if let Some((_, Some(acc))) = account_settings(account)? {
+                u.insert(
+                    "user".into(),
+                    acc.get("username").cloned().unwrap_or(json!("")),
+                );
+                if let Some(pass) = acc.get("password") {
+                    u.insert("pass".into(), pass.clone());
+                }
+            }
+        }
+        if !u.is_empty() {
+            // 官方 JSON 的 servers 项用 `users` 数组承载账号（简化写法才把
+            // user/pass/level/email 提到顶层），这里统一按数组写回。
+            out.insert("users".into(), json!([Value::Object(u)]));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// 账号 typed message → (类型名, `{username,password}`)。
+fn account_settings(v: &Value) -> Result<Option<(&'static str, Option<Value>)>, String> {
+    let name = typed_name(v).unwrap_or("");
+    let obj = body(v, "account")?;
+    let all = Value::Object(obj.clone());
+    match name {
+        "xray.proxy.socks.Account" | "xray.proxy.http.Account" => {
+            let mut m = Map::new();
+            m.insert(
+                "username".into(),
+                json!(str_of(&all, "username").unwrap_or_default()),
+            );
+            if let Some(pass) = str_of(&all, "password") {
+                if !pass.is_empty() {
+                    m.insert("password".into(), json!(pass));
+                }
+            }
+            Ok(Some(("", Some(Value::Object(m)))))
+        }
+        other => Err(format!("{other}: 该账号类型的 pb 配置暂不支持运行期转换")),
+    }
+}
+
+fn from_socks_client(obj: &Map<String, Value>) -> Result<Value, String> {
+    let server = obj.get("server").ok_or("socks 出站缺少 server")?.clone();
+    let endpoint = from_endpoint(&server, "socks.server")?;
+    Ok(json!({ "servers": [endpoint] }))
+}
+
+fn from_http_client(obj: &Map<String, Value>) -> Result<Value, String> {
+    let server = obj.get("server").ok_or("http 出站缺少 server")?.clone();
+    let mut endpoint = from_endpoint(&server, "http.server")?;
+    if let Some(headers) = obj.get("header").and_then(|x| x.as_array()) {
+        let mut map = Map::new();
+        for h in headers {
+            let key = str_of(h, "key").unwrap_or_default();
+            let value = str_of(h, "value").unwrap_or_default();
+            if !key.is_empty() {
+                map.insert(key, json!(value));
+            }
+        }
+        if !map.is_empty() {
+            if let Some(e) = endpoint.as_object_mut() {
+                e.insert("headers".into(), Value::Object(map));
+            }
+        }
+    }
+    Ok(json!({ "servers": [endpoint] }))
+}
+
+fn from_freedom(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut settings = Map::new();
+    if let Some(strategy) = obj.get("domainStrategy").and_then(|x| x.as_str()) {
+        let text = match strategy {
+            "USE_IP" => "UseIP",
+            "USE_IP4" => "UseIPv4",
+            "USE_IP6" => "UseIPv6",
+            "USE_IP46" => "UseIP4v6",
+            "USE_IP64" => "UseIP6v4",
+            "FORCE_IP" => "ForceIP",
+            "FORCE_IP4" => "ForceIPv4",
+            "FORCE_IP6" => "ForceIPv6",
+            "FORCE_IP46" => "ForceIP4v6",
+            "FORCE_IP64" => "ForceIP6v4",
+            other => other,
+        };
+        settings.insert("domainStrategy".into(), json!(text));
+    }
+    if let Some(level) = u64_of(&all, "userLevel") {
+        if level > 0 {
+            settings.insert("userLevel".into(), json!(level));
+        }
+    }
+    if let Some(pp) = u64_of(&all, "proxyProtocol") {
+        if pp > 0 {
+            settings.insert("proxyProtocol".into(), json!(pp));
+        }
+    }
+    if let Some(dest) = obj.get("destinationOverride") {
+        if let Some(server) = dest.get("server") {
+            let host = ip_or_domain(server.get("address"), "freedom.destinationOverride")?
+                .unwrap_or_default();
+            let port = u64_of(server, "port").unwrap_or(0);
+            if host.is_empty() {
+                return Err("freedom destinationOverride 缺少地址".into());
+            }
+            let text = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            settings.insert("redirect".into(), json!(text));
+        }
+    }
+    if obj.get("finalRules").is_some() || obj.get("fragment").is_some() {
+        return Err("freedom 的 finalRules / fragment 暂不支持运行期转换".into());
+    }
+    if obj.get("noises").is_some() {
+        return Err("freedom 的 noises 暂不支持运行期转换".into());
+    }
+    Ok(Value::Object(settings))
+}
+
+fn from_blackhole(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut settings = Map::new();
+    if let Some(response) = obj.get("response") {
+        let mut r = Map::new();
+        let kind = response
+            .get("type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let kind = match kind.as_str() {
+            "none" => "none".to_string(),
+            "http" => "http".to_string(),
+            "" => "none".to_string(),
+            other => other.to_string(),
+        };
+        r.insert("type".into(), json!(kind));
+        if let Some(data) = bytes_of(response.get("customResponseData")) {
+            if !data.is_empty() {
+                use base64::Engine as _;
+                r.insert(
+                    "customResponseData".into(),
+                    json!(base64::engine::general_purpose::STANDARD.encode(&data)),
+                );
+            }
+        }
+        settings.insert("response".into(), Value::Object(r));
+    }
+    Ok(Value::Object(settings))
+}
+
+// ---------------------------------------------------------------- streamSettings
+
+fn from_stream(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "streamSettings")?;
+    let mut out = Map::new();
+    let network = obj
+        .get("protocolName")
+        .and_then(|x| x.as_str())
+        .unwrap_or("tcp");
+    let network = match network {
+        "" | "tcp" => "raw",
+        "websocket" => "ws",
+        "splithttp" => "xhttp",
+        "mkcp" => "kcp",
+        other => other,
+    };
+    out.insert("network".into(), json!(network));
+    if let Some(addr) = ip_or_domain(obj.get("address"), "streamSettings.address")? {
+        out.insert("address".into(), json!(addr));
+    }
+    if let Some(port) = u64_of(&Value::Object(obj.clone()), "port") {
+        if port != 0 {
+            out.insert("port".into(), json!(port));
+        }
+    }
+    if let Some(transports) = obj.get("transportSettings").and_then(|x| x.as_array()) {
+        for t in transports {
+            apply_transport(t, &mut out)?;
+        }
+    }
+    if let Some(sec) = obj.get("securityType").and_then(|x| x.as_str()) {
+        let settings = obj
+            .get("securitySettings")
+            .and_then(|x| x.as_array())
+            .and_then(|a| a.first())
+            .ok_or("securityType 存在但 securitySettings 为空")?;
+        match sec {
+            "xray.transport.internet.tls.Config" => {
+                out.insert("security".into(), json!("tls"));
+                out.insert("tlsSettings".into(), from_tls(settings)?);
+            }
+            "xray.transport.internet.reality.Config" => {
+                out.insert("security".into(), json!("reality"));
+                out.insert("realitySettings".into(), from_reality(settings)?);
+            }
+            other => {
+                return Err(format!(
+                    "{other}: 该传输安全类型的 pb 配置暂不支持运行期转换（当前支持 tls / reality）"
+                ))
+            }
+        }
+    }
+    if let Some(sock) = obj.get("socketSettings") {
+        out.insert("sockopt".into(), from_sockopt(sock)?);
+    }
+    if obj.get("tcpmasks").is_some() || obj.get("udpmasks").is_some() {
+        return Err("finalmask（tcpmasks / udpmasks）暂不支持运行期转换".into());
+    }
+    if obj.get("quicParams").is_some() {
+        return Err("streamSettings.quicParams 暂不支持运行期转换".into());
+    }
+    Ok(Value::Object(out))
+}
+
+fn apply_transport(t: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
+    // `TransportConfig{protocolName, settings(TypedMessage)}`：真正的载荷在 settings 里。
+    let inner = t.get("settings").ok_or("transportSettings 缺少 settings")?;
+    let name = typed_name(inner).unwrap_or("");
+    let obj = body(inner, "transportSettings.settings")?;
+    match name {
+        "xray.transport.internet.tcp.Config" => {
+            let mut m = Map::new();
+            if let Some(header) = obj.get("headerSettings") {
+                let kind = typed_name(header).unwrap_or("");
+                match kind {
+                    "xray.transport.internet.headers.noop.ConnectionConfig" => {
+                        m.insert("header".into(), json!({"type": "none"}));
+                    }
+                    other => {
+                        return Err(format!(
+                            "{other}: TCP 混淆头暂不支持运行期转换（当前支持 none）"
+                        ))
+                    }
+                }
+            }
+            if bool_of_value(obj.get("acceptProxyProtocol")) {
+                m.insert("acceptProxyProtocol".into(), json!(true));
+            }
+            out.insert("tcpSettings".into(), Value::Object(m));
+            Ok(())
+        }
+        "xray.transport.internet.splithttp.Config" => {
+            out.insert("xhttpSettings".into(), from_xhttp(&obj)?);
+            Ok(())
+        }
+        "xray.transport.internet.websocket.Config" => {
+            out.insert("wsSettings".into(), from_ws(&obj, "wsSettings")?);
+            Ok(())
+        }
+        "xray.transport.internet.httpupgrade.Config" => {
+            out.insert(
+                "httpupgradeSettings".into(),
+                from_ws(&obj, "httpupgradeSettings")?,
+            );
+            Ok(())
+        }
+        "xray.transport.internet.grpc.encoding.Config" => {
+            let mut m = Map::new();
+            if let Some(text) = obj.get("serviceName").and_then(|x| x.as_str()) {
+                if !text.is_empty() {
+                    m.insert("serviceName".into(), json!(text));
+                }
+            }
+            if bool_of_value(obj.get("permitWithoutStream")) {
+                m.insert("permit_without_stream".into(), json!(true));
+            }
+            if let Some(text) = obj.get("userAgent").and_then(|x| x.as_str()) {
+                if !text.is_empty() {
+                    m.insert("user_agent".into(), json!(text));
+                }
+            }
+            for key in [
+                "authority",
+                "multiMode",
+                "idleTimeout",
+                "healthCheckTimeout",
+                "initialWindowsSize",
+            ] {
+                if obj.get(key).is_some() {
+                    return Err(format!("grpcSettings.{key} 暂不支持运行期转换"));
+                }
+            }
+            out.insert("grpcSettings".into(), Value::Object(m));
+            Ok(())
+        }
+        other => Err(format!(
+            "[{other}] 该传输方式的 pb 配置暂不支持运行期转换（当前支持 tcp / ws / httpupgrade / grpc / xhttp）"
+        )),
+    }
+}
+
+fn from_ws(obj: &Map<String, Value>, ctx: &str) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut m = Map::new();
+    if let Some(path) = obj.get("path").and_then(|x| x.as_str()) {
+        if !path.is_empty() {
+            m.insert("path".into(), json!(path));
+        }
+    }
+    if let Some(host) = obj.get("host").and_then(|x| x.as_str()) {
+        if !host.is_empty() {
+            m.insert("host".into(), json!(host));
+        }
+    }
+    if let Some(headers) = obj.get("header").and_then(|x| x.as_object()) {
+        if !headers.is_empty() {
+            m.insert("headers".into(), Value::Object(headers.clone()));
+        }
+    }
+    if bool_of(&all, "acceptProxyProtocol") {
+        if ctx == "wsSettings" {
+            return Err("wsSettings.acceptProxyProtocol 暂不支持运行期转换".into());
+        }
+        m.insert("acceptProxyProtocol".into(), json!(true));
+    }
+    if obj.get("ed").is_some() || obj.get("heartbeatPeriod").is_some() {
+        return Err(format!("{ctx} 的 ed / heartbeatPeriod 暂不支持运行期转换"));
+    }
+    Ok(Value::Object(m))
+}
+
+fn from_tls(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "tlsSettings")?;
+    let all = Value::Object(obj.clone());
+    let mut m = Map::new();
+    if let Some(name) = obj.get("serverName").and_then(|x| x.as_str()) {
+        if !name.is_empty() {
+            m.insert("serverName".into(), json!(name));
+        }
+    }
+    let alpn = str_list(obj.get("nextProtocol"));
+    if !alpn.is_empty() {
+        m.insert("alpn".into(), json!(alpn));
+    }
+    if let Some(fp) = obj.get("fingerprint").and_then(|x| x.as_str()) {
+        if !fp.is_empty() {
+            m.insert("fingerprint".into(), json!(fp));
+        }
+    }
+    if let Some(certs) = obj.get("certificate").and_then(|x| x.as_array()) {
+        let mut list = Vec::new();
+        for c in certs {
+            list.push(from_tls_cert(c)?);
+        }
+        if !list.is_empty() {
+            m.insert("certificates".into(), Value::Array(list));
+        }
+    }
+    if let Some(pins) = obj.get("pinnedPeerCertSha256").and_then(|x| x.as_array()) {
+        let mut parts = Vec::new();
+        for pin in pins {
+            if let Some(bytes) = bytes_of(Some(pin)) {
+                parts.push(hex_lower(&bytes));
+            }
+        }
+        if !parts.is_empty() {
+            m.insert("pinnedPeerCertSha256".into(), json!(parts.join(",")));
+        }
+    }
+    let names = str_list(obj.get("verifyPeerCertByName"));
+    if !names.is_empty() {
+        m.insert("verifyPeerCertByName".into(), json!(names.join(",")));
+    }
+    for key in [
+        "enableSessionResumption",
+        "disableSystemRoot",
+        "minVersion",
+        "maxVersion",
+        "cipherSuites",
+        "masterKeyLog",
+        "rejectUnknownSni",
+        "curvePreferences",
+        "echServerKeys",
+        "echConfigList",
+        "echSocketSettings",
+        "useSystemCa",
+    ] {
+        if all.get(key).is_some() {
+            return Err(format!("tlsSettings.{key} 暂不支持运行期转换"));
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn from_tls_cert(v: &Value) -> Result<Value, String> {
+    let mut m = Map::new();
+    if let Some(path) = v.get("certificatePath").and_then(|x| x.as_str()) {
+        if !path.is_empty() {
+            m.insert("certificateFile".into(), json!(path));
+        }
+    } else if let Some(bytes) = bytes_of(v.get("certificate")) {
+        m.insert(
+            "certificate".into(),
+            json!([String::from_utf8_lossy(&bytes).to_string()]),
+        );
+    }
+    if let Some(path) = v.get("keyPath").and_then(|x| x.as_str()) {
+        if !path.is_empty() {
+            m.insert("keyFile".into(), json!(path));
+        }
+    } else if v.get("key").is_some() {
+        return Err("TLS 证书的内联私钥（key bytes）暂不支持运行期转换".into());
+    }
+    if let Some(usage) = v.get("usage").and_then(|x| x.as_str()) {
+        match usage {
+            "" | "ENCIPHERMENT" => {}
+            other => return Err(format!("证书 usage={other} 暂不支持运行期转换")),
+        }
+    }
+    for key in ["OneTimeLoading", "ocspStapling", "buildChain"] {
+        if v.get(key).is_some() {
+            return Err(format!("证书 {key} 暂不支持运行期转换"));
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn from_reality(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "realitySettings")?;
+    let all = Value::Object(obj.clone());
+    let mut m = Map::new();
+    if let Some(name) = obj.get("serverName").and_then(|x| x.as_str()) {
+        if !name.is_empty() {
+            m.insert("serverName".into(), json!(name));
+        }
+    }
+    // reality 的指纹字段在 proto 里叫 `Fingerprint`（首字母大写），与 TLS 的
+    // `fingerprint` 不同名，这里两个都认。
+    if let Some(fp) = obj
+        .get("Fingerprint")
+        .or_else(|| obj.get("fingerprint"))
+        .and_then(|x| x.as_str())
+    {
+        if !fp.is_empty() {
+            m.insert("fingerprint".into(), json!(fp));
+        }
+    }
+    if let Some(pk) = bytes_of(obj.get("publicKey")) {
+        if !pk.is_empty() {
+            m.insert("publicKey".into(), json!(b64_url(&pk)));
+        }
+    }
+    if let Some(sid) = bytes_of(obj.get("shortId")) {
+        if sid.iter().any(|b| *b != 0) {
+            let end = sid
+                .iter()
+                .rposition(|b| *b != 0)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            m.insert("shortId".into(), json!(hex_lower(&sid[..end])));
+        }
+    }
+    if let Some(x) = obj.get("spiderX").and_then(|x| x.as_str()) {
+        if !x.is_empty() {
+            m.insert("spiderX".into(), json!(x));
+        }
+    }
+    if let Some(vk) = bytes_of(obj.get("mldsa65Verify")) {
+        if !vk.is_empty() {
+            m.insert("mldsa65Verify".into(), json!(b64_url(&vk)));
+        }
+    }
+    if let Some(key) = bytes_of(obj.get("privateKey")) {
+        if !key.is_empty() {
+            m.insert("privateKey".into(), json!(b64_url(&key)));
+        }
+    }
+    let names = str_list(obj.get("serverNames"));
+    if !names.is_empty() {
+        m.insert("serverNames".into(), json!(names));
+    }
+    if let Some(ids) = obj.get("shortIds").and_then(|x| x.as_array()) {
+        let mut list = Vec::new();
+        for id in ids {
+            if let Some(bytes) = bytes_of(Some(id)) {
+                let end = bytes
+                    .iter()
+                    .rposition(|b| *b != 0)
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                list.push(hex_lower(&bytes[..end]));
+            }
+        }
+        if !list.is_empty() {
+            m.insert("shortIds".into(), json!(list));
+        }
+    }
+    if let Some(seed) = bytes_of(obj.get("mldsa65Seed")) {
+        if !seed.is_empty() {
+            m.insert("mldsa65Seed".into(), json!(b64_url(&seed)));
+        }
+    }
+    for (key, out_key) in [
+        ("minClientVer", "minClientVer"),
+        ("maxClientVer", "maxClientVer"),
+    ] {
+        if let Some(bytes) = bytes_of(obj.get(key)) {
+            if !bytes.is_empty() {
+                let text = bytes
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                m.insert(out_key.into(), json!(text));
+            }
+        }
+    }
+    if let Some(diff) = u64_of(&all, "maxTimeDiff") {
+        if diff != 0 {
+            m.insert("maxTimeDiff".into(), json!(diff));
+        }
+    }
+    if let Some(dest) = obj.get("dest").and_then(|x| x.as_str()) {
+        if !dest.is_empty() {
+            m.insert("target".into(), json!(dest));
+        }
+    }
+    for key in [
+        "type",
+        "xver",
+        "show",
+        "masterKeyLog",
+        "limitFallbackUpload",
+        "limitFallbackDownload",
+    ] {
+        if all.get(key).is_some() {
+            return Err(format!("realitySettings.{key} 暂不支持运行期转换"));
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn from_sockopt(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "socketSettings")?;
+    let all = Value::Object(obj.clone());
+    let mut m = Map::new();
+    if let Some(n) = i64_of(&all, "mark") {
+        if n != 0 {
+            m.insert("mark".into(), json!(n));
+        }
+    }
+    if let Some(tfo) = i64_of(&all, "tfo") {
+        match tfo {
+            0 => {}
+            256 => {
+                m.insert("tcpFastOpen".into(), json!(true));
+            }
+            -1 => {
+                m.insert("tcpFastOpen".into(), json!(false));
+            }
+            n => {
+                m.insert("tcpFastOpen".into(), json!(n));
+            }
+        }
+    }
+    if let Some(tp) = obj.get("tproxy").and_then(|x| x.as_str()) {
+        let text = match tp {
+            "TProxy" => "tproxy",
+            "Redirect" => "redirect",
+            _ => "",
+        };
+        if !text.is_empty() {
+            m.insert("tproxy".into(), json!(text));
+        }
+    }
+    if let Some(ds) = obj.get("domainStrategy").and_then(|x| x.as_str()) {
+        let text = match ds {
+            "AS_IS" | "" => "",
+            "USE_IP" => "UseIP",
+            "USE_IP4" => "UseIPv4",
+            "USE_IP6" => "UseIPv6",
+            "USE_IP46" => "UseIP4v6",
+            "USE_IP64" => "UseIP6v4",
+            "FORCE_IP" => "ForceIP",
+            "FORCE_IP4" => "ForceIPv4",
+            "FORCE_IP6" => "ForceIPv6",
+            "FORCE_IP46" => "ForceIP4v6",
+            "FORCE_IP64" => "ForceIP6v4",
+            other => other,
+        };
+        if !text.is_empty() {
+            m.insert("domainStrategy".into(), json!(text));
+        }
+    }
+    for (key, out_key) in [
+        ("dialerProxy", "dialerProxy"),
+        ("tcpCongestion", "tcpCongestion"),
+        ("interface", "interface"),
+    ] {
+        if let Some(text) = obj.get(key).and_then(|x| x.as_str()) {
+            if !text.is_empty() {
+                m.insert(out_key.into(), json!(text));
+            }
+        }
+    }
+    for key in [
+        "tcpKeepAliveInterval",
+        "tcpKeepAliveIdle",
+        "tcpWindowClamp",
+        "tcpMaxSeg",
+        "tcpUserTimeout",
+    ] {
+        if let Some(n) = i64_of(&all, key) {
+            if n != 0 {
+                m.insert(key.into(), json!(n));
+            }
+        }
+    }
+    for key in [
+        "acceptProxyProtocol",
+        "penetrate",
+        "v6only",
+        "tcpMptcp",
+        "receiveOriginalDestAddress",
+    ] {
+        if obj.get(key).is_some() {
+            return Err(format!("sockopt.{key} 暂不支持运行期转换"));
+        }
+    }
+    if obj.get("customSockopt").is_some() {
+        return Err("sockopt.customSockopt 暂不支持运行期转换".into());
+    }
+    Ok(Value::Object(m))
+}
+// ---------------------------------------------------------------- vless
+
+/// `common.protocol.User` → `{level, email, account 字段}`。
+fn user_fields(v: &Value) -> (Map<String, Value>, Value) {
+    let mut m = Map::new();
+    if let Some(level) = u64_of(v, "level") {
+        if level > 0 {
+            m.insert("level".into(), json!(level));
+        }
+    }
+    let account = v.get("account").cloned().unwrap_or(Value::Null);
+    (m, account)
+}
+
+fn account_body(account: &Value, ctx: &str) -> Result<Map<String, Value>, String> {
+    if account.is_null() {
+        return Ok(Map::new());
+    }
+    body(account, ctx)
+}
+
+fn from_vless_in(obj: &Map<String, Value>) -> Result<Value, String> {
+    let all = Value::Object(obj.clone());
+    let mut settings = Map::new();
+    let mut users = Vec::new();
+    if let Some(list) = obj.get("users").and_then(|x| x.as_array()) {
+        for u in list {
+            let (mut user, account) = user_fields(u);
+            let acc = account_body(&account, "vless account")?;
+            let id = acc
+                .get("id")
+                .and_then(|x| x.as_str())
+                .ok_or("vless 用户缺少 id")?;
+            user.insert("id".into(), json!(id));
+            if let Some(flow) = acc.get("flow").and_then(|x| x.as_str()) {
+                if !flow.is_empty() {
+                    user.insert("flow".into(), json!(flow));
+                }
+            }
+            users.push(Value::Object(user));
+        }
+    }
+    if !users.is_empty() {
+        settings.insert("users".into(), Value::Array(users));
+    }
+    let decryption = obj
+        .get("decryption")
+        .and_then(|x| x.as_str())
+        .unwrap_or("none");
+    if decryption != "none" {
+        return Err(format!(
+            "VLESS decryption={decryption}（mlkem 封装）暂不支持运行期转换"
+        ));
+    }
+    settings.insert("decryption".into(), json!("none"));
+    if let Some(fbs) = obj.get("fallbacks").and_then(|x| x.as_array()) {
+        let mut list = Vec::new();
+        for fb in fbs {
+            list.push(from_fallback(fb)?);
+        }
+        if !list.is_empty() {
+            settings.insert("fallbacks".into(), Value::Array(list));
+        }
+    }
+    for key in ["xorMode", "secondsFrom", "secondsTo", "padding"] {
+        if all.get(key).is_some() {
+            return Err(format!("VLESS settings.{key} 暂不支持运行期转换"));
+        }
+    }
+    Ok(Value::Object(settings))
+}
+
+fn from_fallback(v: &Value) -> Result<Value, String> {
+    let mut m = Map::new();
+    for key in ["name", "alpn", "path"] {
+        if let Some(text) = v.get(key).and_then(|x| x.as_str()) {
+            if !text.is_empty() {
+                m.insert(key.into(), json!(text));
+            }
+        }
+    }
+    if let Some(dest) = v.get("dest").and_then(|x| x.as_str()) {
+        if !dest.is_empty() {
+            m.insert("dest".into(), json!(dest));
+        }
+    }
+    if let Some(kind) = v.get("type").and_then(|x| x.as_str()) {
+        if kind == "unix" {
+            return Err("fallback 的 unix 目标暂不支持运行期转换".into());
+        }
+    }
+    if let Some(xver) = u64_of(v, "xver") {
+        if xver > 0 {
+            m.insert("xver".into(), json!(xver));
+        }
+    }
+    Ok(Value::Object(m))
+}
+
+fn from_vless_out(obj: &Map<String, Value>) -> Result<Value, String> {
+    let vnext = obj.get("vnext").ok_or("vless 出站缺少 vnext")?;
+    let mut server = Map::new();
+    if let Some(addr) = ip_or_domain(vnext.get("address"), "vless.vnext.address")? {
+        server.insert("address".into(), json!(addr));
+    }
+    if let Some(port) = u64_of(vnext, "port") {
+        server.insert("port".into(), json!(port));
+    }
+    let mut user = Map::new();
+    if let Some(u) = vnext.get("user") {
+        let (mut fields, account) = user_fields(u);
+        let acc = account_body(&account, "vless account")?;
+        let id = acc
+            .get("id")
+            .and_then(|x| x.as_str())
+            .ok_or("vless 用户缺少 id")?;
+        fields.insert("id".into(), json!(id));
+        let encryption = acc
+            .get("encryption")
+            .and_then(|x| x.as_str())
+            .unwrap_or("none");
+        fields.insert("encryption".into(), json!(encryption));
+        if let Some(flow) = acc.get("flow").and_then(|x| x.as_str()) {
+            if !flow.is_empty() {
+                fields.insert("flow".into(), json!(flow));
+            }
+        }
+        for key in [
+            "xorMode", "seconds", "padding", "reverse", "testpre", "testseed",
+        ] {
+            if acc.get(key).is_some() {
+                return Err(format!("VLESS 账号字段 {key} 暂不支持运行期转换"));
+            }
+        }
+        user = fields;
+    }
+    server.insert("users".into(), json!([Value::Object(user)]));
+    Ok(json!({ "vnext": [Value::Object(server)] }))
+}
+
+// ---------------------------------------------------------------- vmess
+
+fn vmess_security_name(name: &str) -> &'static str {
+    match name {
+        "AES128_GCM" => "aes-128-gcm",
+        "CHACHA20_POLY1305" => "chacha20-poly1305",
+        _ => "auto",
+    }
+}
+
+fn from_vmess_user(u: &Value) -> Result<Value, String> {
+    let (mut user, account) = user_fields(u);
+    let acc = account_body(&account, "vmess account")?;
+    let id = acc
+        .get("id")
+        .and_then(|x| x.as_str())
+        .ok_or("vmess 用户缺少 id")?;
+    user.insert("id".into(), json!(id));
+    if let Some(sec) = acc.get("securitySettings") {
+        let kind = sec.get("type").and_then(|x| x.as_str()).unwrap_or("AUTO");
+        user.insert("security".into(), json!(vmess_security_name(kind)));
+    }
+    if let Some(text) = acc.get("testsEnabled").and_then(|x| x.as_str()) {
+        if !text.is_empty() {
+            user.insert("experiments".into(), json!(text));
+        }
+    }
+    Ok(Value::Object(user))
+}
+
+fn from_vmess_in(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut settings = Map::new();
+    if let Some(def) = obj.get("default") {
+        if let Some(level) = u64_of(def, "level") {
+            if level > 0 {
+                settings.insert("default".into(), json!({"level": level}));
+            }
+        }
+    }
+    let mut users = Vec::new();
+    if let Some(list) = obj.get("user").and_then(|x| x.as_array()) {
+        for u in list {
+            users.push(from_vmess_user(u)?);
+        }
+    }
+    if !users.is_empty() {
+        settings.insert("users".into(), Value::Array(users));
+    }
+    Ok(Value::Object(settings))
+}
+
+fn from_vmess_out(obj: &Map<String, Value>) -> Result<Value, String> {
+    let receiver = obj.get("Receiver").ok_or("vmess 出站缺少 Receiver")?;
+    let mut server = Map::new();
+    if let Some(addr) = ip_or_domain(receiver.get("address"), "vmess.address")? {
+        server.insert("address".into(), json!(addr));
+    }
+    if let Some(port) = u64_of(receiver, "port") {
+        server.insert("port".into(), json!(port));
+    }
+    let user = match receiver.get("user") {
+        Some(u) => from_vmess_user(u)?,
+        None => Value::Object(Map::new()),
+    };
+    server.insert("users".into(), json!([user]));
+    Ok(json!({ "vnext": [Value::Object(server)] }))
+}
+
+// ---------------------------------------------------------------- trojan
+
+fn from_trojan_in(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut settings = Map::new();
+    let mut users = Vec::new();
+    if let Some(list) = obj.get("users").and_then(|x| x.as_array()) {
+        for u in list {
+            let (mut user, account) = user_fields(u);
+            let acc = account_body(&account, "trojan account")?;
+            if let Some(pass) = acc.get("password").and_then(|x| x.as_str()) {
+                user.insert("password".into(), json!(pass));
+            }
+            users.push(Value::Object(user));
+        }
+    }
+    if !users.is_empty() {
+        settings.insert("users".into(), Value::Array(users));
+    }
+    if let Some(fbs) = obj.get("fallbacks").and_then(|x| x.as_array()) {
+        let mut list = Vec::new();
+        for fb in fbs {
+            list.push(from_fallback(fb)?);
+        }
+        if !list.is_empty() {
+            settings.insert("fallbacks".into(), Value::Array(list));
+        }
+    }
+    Ok(Value::Object(settings))
+}
+
+fn from_trojan_out(obj: &Map<String, Value>) -> Result<Value, String> {
+    let server = obj.get("server").ok_or("trojan 出站缺少 server")?;
+    let mut rec = Map::new();
+    if let Some(addr) = ip_or_domain(server.get("address"), "trojan.address")? {
+        rec.insert("address".into(), json!(addr));
+    }
+    if let Some(port) = u64_of(server, "port") {
+        rec.insert("port".into(), json!(port));
+    }
+    if let Some(user) = server.get("user") {
+        if let Some(level) = u64_of(user, "level") {
+            if level > 0 {
+                rec.insert("level".into(), json!(level));
+            }
+        }
+        if let Some(email) = user.get("email").and_then(|x| x.as_str()) {
+            if !email.is_empty() {
+                rec.insert("email".into(), json!(email));
+            }
+        }
+        let acc = account_body(
+            &user.get("account").cloned().unwrap_or(Value::Null),
+            "trojan account",
+        )?;
+        if let Some(pass) = acc.get("password").and_then(|x| x.as_str()) {
+            rec.insert("password".into(), json!(pass));
+        }
+    }
+    Ok(json!({ "servers": [Value::Object(rec)] }))
+}
+
+// ---------------------------------------------------------------- shadowsocks
+
+fn ss_cipher_name(name: &str) -> String {
+    match name {
+        "AES_128_GCM" => "aes-128-gcm".into(),
+        "AES_256_GCM" => "aes-256-gcm".into(),
+        "CHACHA20_POLY1305" => "chacha20-poly1305".into(),
+        "XCHACHA20_POLY1305" => "xchacha20-poly1305".into(),
+        other => other.to_lowercase(),
+    }
+}
+
+fn from_ss_in(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut settings = Map::new();
+    let mut users = Vec::new();
+    if let Some(list) = obj.get("users").and_then(|x| x.as_array()) {
+        for u in list {
+            let (mut user, account) = user_fields(u);
+            let acc = account_body(&account, "shadowsocks account")?;
+            if let Some(pass) = acc.get("password").and_then(|x| x.as_str()) {
+                user.insert("password".into(), json!(pass));
+            }
+            if let Some(kind) = acc.get("cipherType").and_then(|x| x.as_str()) {
+                user.insert("method".into(), json!(ss_cipher_name(kind)));
+            }
+            if acc.get("ivCheck").is_some() {
+                return Err("shadowsocks 账号字段 ivCheck 暂不支持运行期转换".into());
+            }
+            users.push(Value::Object(user));
+        }
+    }
+    if !users.is_empty() {
+        settings.insert("users".into(), Value::Array(users));
+    }
+    let networks = str_list(obj.get("network"));
+    if !networks.is_empty() {
+        settings.insert(
+            "network".into(),
+            Value::Array(
+                networks
+                    .iter()
+                    .map(|n| json!(n.to_lowercase()))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+    }
+    Ok(Value::Object(settings))
+}
+
+fn from_ss2022_in(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut settings = Map::new();
+    if let Some(method) = obj.get("method").and_then(|x| x.as_str()) {
+        settings.insert("method".into(), json!(method));
+    }
+    if let Some(key) = obj.get("key").and_then(|x| x.as_str()) {
+        settings.insert("password".into(), json!(key));
+    }
+    if let Some(email) = obj.get("email").and_then(|x| x.as_str()) {
+        if !email.is_empty() {
+            settings.insert("email".into(), json!(email));
+        }
+    }
+    if let Some(level) = u64_of(&Value::Object(obj.clone()), "level") {
+        if level > 0 {
+            settings.insert("level".into(), json!(level));
+        }
+    }
+    let networks = str_list(obj.get("network"));
+    if !networks.is_empty() {
+        settings.insert(
+            "network".into(),
+            Value::Array(
+                networks
+                    .iter()
+                    .map(|n| json!(n.to_lowercase()))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+    }
+    Ok(Value::Object(settings))
+}
+
+fn from_ss_out(obj: &Map<String, Value>) -> Result<Value, String> {
+    let server = obj.get("server").ok_or("shadowsocks 出站缺少 server")?;
+    let mut rec = Map::new();
+    if let Some(addr) = ip_or_domain(server.get("address"), "shadowsocks.address")? {
+        rec.insert("address".into(), json!(addr));
+    }
+    if let Some(port) = u64_of(server, "port") {
+        rec.insert("port".into(), json!(port));
+    }
+    if let Some(user) = server.get("user") {
+        if let Some(level) = u64_of(user, "level") {
+            if level > 0 {
+                rec.insert("level".into(), json!(level));
+            }
+        }
+        if let Some(email) = user.get("email").and_then(|x| x.as_str()) {
+            if !email.is_empty() {
+                rec.insert("email".into(), json!(email));
+            }
+        }
+        let acc = account_body(
+            &user.get("account").cloned().unwrap_or(Value::Null),
+            "shadowsocks account",
+        )?;
+        if let Some(pass) = acc.get("password").and_then(|x| x.as_str()) {
+            rec.insert("password".into(), json!(pass));
+        }
+        if let Some(kind) = acc.get("cipherType").and_then(|x| x.as_str()) {
+            rec.insert("method".into(), json!(ss_cipher_name(kind)));
+        }
+    }
+    Ok(json!({ "servers": [Value::Object(rec)] }))
+}
+
+// ---------------------------------------------------------------- routing
+
+fn from_router(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut routing = Map::new();
+    if let Some(strategy) = obj.get("domainStrategy").and_then(|x| x.as_str()) {
+        let text = match strategy {
+            "IpIfNonMatch" => "IPIfNonMatch",
+            "IpOnDemand" => "IPOnDemand",
+            _ => "AsIs",
+        };
+        routing.insert("domainStrategy".into(), json!(text));
+    }
+    if let Some(script) = obj.get("script").and_then(|x| x.as_str()) {
+        if !script.is_empty() {
+            return Err("routing.script 的运行期（Lua 引擎）尚未实现".into());
+        }
+    }
+    let mut rules = Vec::new();
+    if let Some(list) = obj.get("rule").and_then(|x| x.as_array()) {
+        for r in list {
+            rules.push(from_routing_rule(r)?);
+        }
+    }
+    if !rules.is_empty() {
+        routing.insert("rules".into(), Value::Array(rules));
+    }
+    if let Some(list) = obj.get("balancingRule").and_then(|x| x.as_array()) {
+        if !list.is_empty() {
+            return Err("routing.balancers 暂不支持运行期转换".into());
+        }
+    }
+    Ok(Value::Object(routing))
+}
+
+fn from_routing_rule(v: &Value) -> Result<Value, String> {
+    let mut rule = Map::new();
+    if let Some(target) = v.get("TargetTag") {
+        if let Some(tag) = target.get("Tag").and_then(|x| x.as_str()) {
+            rule.insert("outboundTag".into(), json!(tag));
+        } else if let Some(tag) = target.get("balancingTag").and_then(|x| x.as_str()) {
+            return Err(format!(
+                "routing 规则的 balancer（{tag}）暂不支持运行期转换"
+            ));
+        }
+    }
+    if let Some(tag) = v.get("ruleTag").and_then(|x| x.as_str()) {
+        if !tag.is_empty() {
+            rule.insert("ruleTag".into(), json!(tag));
+        }
+    }
+    if let Some(list) = v.get("domain").and_then(|x| x.as_array()) {
+        let mut out = Vec::new();
+        for d in list {
+            out.push(domain_rule_text(d)?);
+        }
+        if !out.is_empty() {
+            rule.insert("domain".into(), json!(out));
+        }
+    }
+    if let Some(list) = v.get("ip").and_then(|x| x.as_array()) {
+        let mut out = Vec::new();
+        for d in list {
+            out.push(ip_rule_text(d)?);
+        }
+        if !out.is_empty() {
+            rule.insert("ip".into(), json!(out));
+        }
+    }
+    for (key, out_key) in [
+        ("portList", "port"),
+        ("sourcePortList", "sourcePort"),
+        ("localPortList", "localPort"),
+        ("vlessRouteList", "vlessRoute"),
+    ] {
+        if let Some(p) = v.get(key) {
+            rule.insert(out_key.into(), p.clone());
+        }
+    }
+    if let Some(list) = v.get("networks").and_then(|x| x.as_array()) {
+        let nets: Vec<String> = list
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_lowercase()))
+            .collect();
+        if !nets.is_empty() {
+            rule.insert("network".into(), json!(nets));
+        }
+    }
+    for (key, out_key) in [
+        ("userEmail", "user"),
+        ("inboundTag", "inboundTag"),
+        ("protocol", "protocol"),
+        ("process", "process"),
+        ("localOs", "localOS"),
+    ] {
+        if let Some(list) = v.get(key).and_then(|x| x.as_array()) {
+            let items: Vec<String> = list
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect();
+            if !items.is_empty() {
+                rule.insert(out_key.into(), json!(items));
+            }
+        }
+    }
+    if let Some(list) = v.get("sourceIp").and_then(|x| x.as_array()) {
+        let mut out = Vec::new();
+        for d in list {
+            out.push(ip_rule_text(d)?);
+        }
+        if !out.is_empty() {
+            rule.insert("sourceIP".into(), json!(out));
+        }
+    }
+    if let Some(list) = v.get("localIp").and_then(|x| x.as_array()) {
+        let mut out = Vec::new();
+        for d in list {
+            out.push(ip_rule_text(d)?);
+        }
+        if !out.is_empty() {
+            rule.insert("localIP".into(), json!(out));
+        }
+    }
+    if let Some(attrs) = v.get("attributes").and_then(|x| x.as_object()) {
+        if !attrs.is_empty() {
+            rule.insert("attrs".into(), Value::Object(attrs.clone()));
+        }
+    }
+    if v.get("webhook").is_some() {
+        return Err("routing 规则的 webhook 暂不支持运行期转换".into());
+    }
+    Ok(Value::Object(rule))
+}
+
+fn domain_rule_text(v: &Value) -> Result<String, String> {
+    if let Some(geo) = v.get("Value").and_then(|x| x.get("Geosite")) {
+        let file = geo
+            .get("file")
+            .and_then(|x| x.as_str())
+            .unwrap_or("geosite.dat");
+        let code = geo.get("code").and_then(|x| x.as_str()).unwrap_or("");
+        if code.is_empty() {
+            return Err("geosite 规则缺少 code".into());
+        }
+        let attrs = geo.get("attrs").and_then(|x| x.as_str()).unwrap_or("");
+        let code = code.to_lowercase();
+        let code = if attrs.is_empty() {
+            code
+        } else {
+            format!("{code}@{attrs}")
+        };
+        return Ok(if file == "geosite.dat" {
+            format!("geosite:{code}")
+        } else {
+            format!("ext:{file}:{code}")
+        });
+    }
+    if let Some(custom) = v.get("Value").and_then(|x| x.get("Custom")) {
+        let value = custom.get("value").and_then(|x| x.as_str()).unwrap_or("");
+        let kind = custom.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        return Ok(match kind {
+            "" | "Substr" => value.to_string(),
+            "Domain" => format!("domain:{value}"),
+            "Full" => format!("full:{value}"),
+            "Regex" => format!("regexp:{value}"),
+            other => return Err(format!("未知的域名规则类型 {other}")),
+        });
+    }
+    Err("无法识别的域名规则".into())
+}
+
+fn ip_rule_text(v: &Value) -> Result<String, String> {
+    if let Some(geo) = v.get("Value").and_then(|x| x.get("Geoip")) {
+        let file = geo
+            .get("file")
+            .and_then(|x| x.as_str())
+            .unwrap_or("geoip.dat");
+        let code = geo.get("code").and_then(|x| x.as_str()).unwrap_or("");
+        if code.is_empty() {
+            return Err("geoip 规则缺少 code".into());
+        }
+        let reverse = geo
+            .get("reverseMatch")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let code = code.to_lowercase();
+        let body = if file == "geoip.dat" {
+            format!("geoip:{code}")
+        } else {
+            format!("ext:{file}:{code}")
+        };
+        return Ok(if reverse { format!("!{body}") } else { body });
+    }
+    if let Some(custom) = v.get("Value").and_then(|x| x.get("Custom")) {
+        let cidr = custom.get("cidr").ok_or("CIDR 规则缺少 cidr")?;
+        let ip = bytes_of(cidr.get("ip")).ok_or("CIDR 规则缺少 ip")?;
+        let prefix = u64_of(cidr, "prefix").unwrap_or(0);
+        let text = match ip.len() {
+            4 => format!(
+                "{}/{}",
+                std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]),
+                prefix
+            ),
+            16 => {
+                let mut a = [0u8; 16];
+                a.copy_from_slice(&ip);
+                format!("{}/{}", std::net::Ipv6Addr::from(a), prefix)
+            }
+            _ => return Err("CIDR 规则的 ip 长度非法".into()),
+        };
+        let reverse = custom
+            .get("reverseMatch")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        return Ok(if reverse { format!("!{text}") } else { text });
+    }
+    Err("无法识别的 IP 规则".into())
+}
+
+// ---------------------------------------------------------------- xhttp（splithttp）
+
+fn range_json(v: Option<&Value>) -> Option<Value> {
+    let v = v?;
+    if v.is_null() {
+        return None;
+    }
+    if let Some(n) = v.as_u64() {
+        return Some(json!(n));
+    }
+    let from = u64_of(v, "From").or_else(|| u64_of(v, "from"));
+    let to = u64_of(v, "To").or_else(|| u64_of(v, "to"));
+    match (from, to) {
+        (Some(a), Some(b)) => Some(if a == b {
+            json!(a)
+        } else {
+            json!(format!("{a}-{b}"))
+        }),
+        // 空区间（`{}`）在官方等于 0-0，JSON 里写 0 即可。
+        _ if v.as_object().is_some_and(|o| o.is_empty()) => Some(json!(0)),
+        _ => None,
+    }
+}
+
+fn from_xhttp(obj: &Map<String, Value>) -> Result<Value, String> {
+    let mut m = Map::new();
+    for key in ["host", "path", "mode"] {
+        if let Some(text) = obj.get(key).and_then(|x| x.as_str()) {
+            if !text.is_empty() {
+                m.insert(key.into(), json!(text));
+            }
+        }
+    }
+    if let Some(headers) = obj.get("headers").and_then(|x| x.as_object()) {
+        if !headers.is_empty() {
+            m.insert("headers".into(), Value::Object(headers.clone()));
+        }
+    }
+    for key in [
+        "xPaddingBytes",
+        "scMaxEachPostBytes",
+        "scMinPostsIntervalMs",
+        "scStreamUpServerSecs",
+        "uplinkChunkSize",
+        "sessionIDLength",
+    ] {
+        if let Some(v) = range_json(obj.get(key)) {
+            m.insert(key.into(), v);
+        }
+    }
+    for key in ["noGRPCHeader", "noSSEHeader", "xPaddingObfsMode"] {
+        if bool_of(&Value::Object(obj.clone()), key) {
+            m.insert(key.into(), json!(true));
+        }
+    }
+    if let Some(n) = i64_of(&Value::Object(obj.clone()), "scMaxBufferedPosts") {
+        if n != 0 {
+            m.insert("scMaxBufferedPosts".into(), json!(n));
+        }
+    }
+    if let Some(n) = i64_of(&Value::Object(obj.clone()), "serverMaxHeaderBytes") {
+        if n != 0 {
+            m.insert("serverMaxHeaderBytes".into(), json!(n));
+        }
+    }
+    for key in [
+        "xPaddingKey",
+        "xPaddingHeader",
+        "xPaddingPlacement",
+        "xPaddingMethod",
+        "uplinkHTTPMethod",
+        "sessionIDPlacement",
+        "sessionIDKey",
+        "seqPlacement",
+        "seqKey",
+        "uplinkDataPlacement",
+        "uplinkDataKey",
+        "sessionIDTable",
+    ] {
+        if let Some(text) = obj.get(key).and_then(|x| x.as_str()) {
+            if !text.is_empty() {
+                m.insert(key.into(), json!(text));
+            }
+        }
+    }
+    if let Some(xmux) = obj.get("xmux") {
+        if !xmux.is_null() {
+            let xobj = body(xmux, "xmux")?;
+            let mut x = Map::new();
+            for (key, value) in &xobj {
+                if let Some(v) = range_json(Some(value)) {
+                    x.insert(key.clone(), v);
+                } else if !value.is_null() {
+                    x.insert(key.clone(), value.clone());
+                }
+            }
+            if !x.is_empty() {
+                m.insert("xmux".into(), Value::Object(x));
+            }
+        }
+    }
+    if let Some(dl) = obj.get("downloadSettings") {
+        if !dl.is_null() {
+            m.insert("downloadSettings".into(), from_stream(dl)?);
+        }
+    }
+    if obj.get("h2Params").is_some() {
+        return Err("xhttpSettings.h2Params 暂不支持运行期转换".into());
+    }
+    Ok(Value::Object(m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `.pb` 运行期转换的对照测试：`testenv/configs/*.json` 先按正向转换（JSON → pb）
+    /// 生成字节，再走本模块反向翻译，最后把结果正向重编码，与原始字节逐字节比对。
+    ///
+    /// 暂不支持的构造（本模块显式报错）计入 `unsupported`，不算失败；凡是能翻译成功的
+    /// 配置必须重新编码出同一份 pb，否则说明反向映射漏了字段。
+    #[test]
+    fn roundtrip_corpus() {
+        let dir = std::path::Path::new("testenv/configs");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            eprintln!("跳过：找不到 {:?}", dir);
+            return;
+        };
+        let mut total = 0usize;
+        let mut supported = 0usize;
+        let mut mismatched = Vec::new();
+        let mut unsupported: Vec<(String, String)> = Vec::new();
+        let mut paths: Vec<_> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(json) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let Ok(pb) = crate::confpb::build_config(&json) else {
+                // 正向转换就拒绝的配置（本来就是非法样本）不参与统计。
+                continue;
+            };
+            total += 1;
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            match config_from_pb(&pb) {
+                Ok(back) => {
+                    supported += 1;
+                    match crate::confpb::build_config(&back) {
+                        Ok(again) if again == pb => {}
+                        Ok(again) => mismatched.push(format!(
+                            "{name}: 字节不一致（原 {} / 重编 {}）",
+                            pb.len(),
+                            again.len()
+                        )),
+                        Err(e) => mismatched.push(format!("{name}: 重编码失败 {e}")),
+                    }
+                }
+                Err(e) => unsupported.push((name, e)),
+            }
+        }
+        eprintln!(
+            "pb 运行期转换覆盖率：{supported}/{total} 可翻译，{} 字节不一致",
+            mismatched.len()
+        );
+        let mut bucket: std::collections::BTreeMap<String, usize> = Default::default();
+        for (_, e) in &unsupported {
+            let key = e.split(':').next_back().unwrap_or(e).trim().to_string();
+            *bucket.entry(key).or_default() += 1;
+        }
+        let n_free = unsupported
+            .iter()
+            .filter(|(_, e)| e.contains("freedom"))
+            .count();
+        eprintln!("  freedom 相关未支持：{n_free}");
+        for (name, e) in unsupported
+            .iter()
+            .filter(|(_, e)| e.contains("freedom"))
+            .take(3)
+        {
+            eprintln!("  样本 {name}: {e}");
+        }
+        let mut pairs: Vec<_> = bucket.into_iter().collect();
+        pairs.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (key, n) in pairs.iter().take(20) {
+            eprintln!("  未支持 x{n} {key}");
+        }
+        for m in mismatched.iter().take(15) {
+            eprintln!("  不一致 {m}");
+        }
+        assert!(mismatched.is_empty(), "存在翻译后重编码不一致的配置");
+    }
+}
