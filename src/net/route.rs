@@ -362,7 +362,7 @@ impl Router {
             if !rule.local_ips.is_empty() {
                 let hit = meta
                     .local_ip
-                    .map_or(false, |ip| ip_rules_match(&rule.local_ips, ip));
+                    .is_some_and(|ip| ip_rules_match(&rule.local_ips, ip));
                 if !hit {
                     continue;
                 }
@@ -376,7 +376,7 @@ impl Router {
                 continue;
             }
             if !rule.sources.is_empty() {
-                let hit = meta.source.map_or(false, |ip| ip_rules_match(&rule.sources, ip));
+                let hit = meta.source.is_some_and(|ip| ip_rules_match(&rule.sources, ip));
                 if !hit {
                     continue;
                 }

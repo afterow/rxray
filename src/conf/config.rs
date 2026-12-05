@@ -1907,29 +1907,29 @@ pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
     let mut span_err: Option<(usize, Option<u32>, bool, String)> =
         port_err.map(|(p, c, m)| (p, c, false, m));
     if let Some((pos, ch, msg)) = crate::jsonspan::inbound_listen_error(text) {
-        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+        if span_err.as_ref().is_none_or(|s| pos < s.0) {
             span_err = Some((pos, Some(ch), false, msg));
         }
     }
     if let Some((pos, msg)) = crate::jsonspan::dns_server_error(text) {
-        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+        if span_err.as_ref().is_none_or(|s| pos < s.0) {
             span_err = Some((pos, None, false, msg));
         }
     }
     for (pos, char_override, use_doc, msg) in
         crate::jsonspan::dns_routing_decode_error(text)
     {
-        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+        if span_err.as_ref().is_none_or(|s| pos < s.0) {
             span_err = Some((pos, char_override, use_doc, msg));
         }
     }
     for (pos, msg) in crate::jsonspan::misc_decode_error(text) {
-        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+        if span_err.as_ref().is_none_or(|s| pos < s.0) {
             span_err = Some((pos, None, true, msg));
         }
     }
     for (pos, use_doc, msg) in crate::jsonspan::sections_decode_error(text) {
-        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+        if span_err.as_ref().is_none_or(|s| pos < s.0) {
             span_err = Some((pos, None, use_doc, msg));
         }
     }
@@ -1942,7 +1942,7 @@ pub(crate) fn decode_span_error(text: &str, path: &str) -> Option<String> {
     .into_iter()
     .flatten()
     {
-        if span_err.as_ref().map_or(true, |s| pos < s.0) {
+        if span_err.as_ref().is_none_or(|s| pos < s.0) {
             // `alpn` 的 string-list 错误文案不带 `at line/char`（批次 245）。
             let use_doc = !(msg.starts_with("infra/conf: unknown format of a string list")
                 || msg.starts_with("infra/conf: Invalid integer range"));
