@@ -95,8 +95,7 @@ impl NoiseCfg {
         if let Some(script) = obj.get("script").and_then(|v| v.as_str()) {
             if !script.trim().is_empty() {
                 return Err(
-                    "failed to compile the noise script > rxray has no Lua runtime"
-                        .to_string(),
+                    "failed to compile the noise script > rxray has no Lua runtime".to_string(),
                 );
             }
         }
