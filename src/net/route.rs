@@ -220,6 +220,8 @@ pub struct Router {
     rules: Vec<Rule>,
     default: String,
     balancers: Vec<(String, Vec<String>, String)>,
+    /// `roundRobin` 策略的轮转计数，按 balancer tag 分开记。
+    rr_seq: std::collections::HashMap<String, std::sync::atomic::AtomicUsize>,
 }
 
 impl Router {
@@ -316,10 +318,24 @@ impl Router {
                 .first()
                 .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
                 .unwrap_or_else(|| "direct".to_string());
+            // 只有 `roundRobin` 需要跨请求的状态，其余策略每次现算。
+            let rr_seq = routing
+                .balancers
+                .iter()
+                .filter(|b| {
+                    b.strategy
+                        .as_ref()
+                        .and_then(|s| s.kind.as_deref())
+                        .map(|k| k.eq_ignore_ascii_case("roundRobin"))
+                        .unwrap_or(false)
+                })
+                .map(|b| (b.tag.clone(), std::sync::atomic::AtomicUsize::new(0)))
+                .collect();
             Some(Router {
                 rules,
                 default,
                 balancers,
+                rr_seq,
             })
         }
     }
@@ -451,6 +467,13 @@ impl Router {
             }
         }
         (Action::Proxy(self.default.clone()), false, None)
+    }
+
+    /// `roundRobin` 的轮转序号：每次选路取一个，按 selector 顺序循环。
+    pub fn balancer_round_robin_seq(&self, tag: &str) -> Option<usize> {
+        self.rr_seq
+            .get(tag)
+            .map(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
 
     /// 某个 balancer 的候选出站 tag，按 selector 顺序。
@@ -973,6 +996,7 @@ mod tests {
             }],
             default: "direct".into(),
             balancers: vec![],
+            rr_seq: Default::default(),
         };
         let started = std::time::Instant::now();
         for i in 0..N {
