@@ -345,7 +345,6 @@ pub async fn serve_udp_session(
     // 两个方向各自独立推进：入站 datagram → 目标 socket；目标回包 → QUIC datagram。
     let up = {
         let sock = Arc::clone(&sock);
-        let idle = idle;
         async move {
             let mut df = Defragger::default();
             loop {

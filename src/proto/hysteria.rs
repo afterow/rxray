@@ -378,7 +378,6 @@ impl HysteriaSettings {
             .and_then(|s| s.finalmask.as_ref())
             .and_then(|fm| crate::quinn_migrate::from_mask_chain(&fm.udp).ok().flatten());
         // 非法 udphop 在 `validate_config` 的 finalmask 校验里按官方链报错，这里只取合法值。
-        let udp_hop = udp_hop;
         let udp_layers = ss
             .and_then(|s| s.finalmask.as_ref())
             .map(|fm| crate::finalmask_udp::layers_from_chain(&fm.udp))

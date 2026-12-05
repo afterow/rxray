@@ -639,6 +639,8 @@ mod tests {
         assert_eq!(&pt[24..28], &[0x12, 0x34, 0x00, 0x01], "echo id/seq 未原样带回");
 
         let _ = child.kill();
+        // 收掉子进程，避免测试结束后留下僵尸（clippy::zombie_processes）。
+        let _ = child.wait();
         println!("interop OK: 握手 + 双向 transport 均通过官方 wireguard-go");
     }
 

@@ -1293,15 +1293,16 @@ mod dialer_proxy_tests {
 #[cfg(test)]
 mod obfs_net_tests {
     fn ss(net: Option<&str>) -> crate::config::StreamSettings {
-        let mut s = crate::config::StreamSettings::default();
-        s.network = net.map(|v| v.to_string());
-        s.tcp_settings = Some(crate::config::TcpSettings {
-            header: Some(crate::config::TcpHeader {
-                kind: Some("http".into()),
-                request: None,
+        crate::config::StreamSettings {
+            network: net.map(|v| v.to_string()),
+            tcp_settings: Some(crate::config::TcpSettings {
+                header: Some(crate::config::TcpHeader {
+                    kind: Some("http".into()),
+                    request: None,
+                }),
             }),
-        });
-        s
+            ..Default::default()
+        }
     }
 
     #[test]

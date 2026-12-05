@@ -311,7 +311,7 @@ impl MasqueH2 {
                                     if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
                                         eprintln!(
                                             "masque client: proxy withdrew {}, closing tunnel",
-                                            withdrawn.to_string()
+                                            withdrawn
                                         );
                                     }
                                     close_r.notify_one();
@@ -551,7 +551,7 @@ impl MasqueH2 {
                                     if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
                                         eprintln!(
                                             "masque client: proxy withdrew {}, closing tunnel",
-                                            withdrawn.to_string()
+                                            withdrawn
                                         );
                                     }
                                     close_r.close(quinn::VarInt::from_u32(0), b"withdrawn");

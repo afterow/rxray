@@ -181,14 +181,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> XmcIo<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> xmc_padding::PaddingIo for XmcIo<S> {
-    fn pad_read_exact(&mut self, buf: &mut [u8]) -> impl std::future::Future<Output = Result<(), String>> {
-        async move { self.read_exact_raw(buf).await }
+    async fn pad_read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        self.read_exact_raw(buf).await
     }
-    fn pad_write_all(&mut self, buf: &[u8]) -> impl std::future::Future<Output = Result<(), String>> {
-        async move {
-            let mut owned = buf.to_vec();
-            self.write_all_raw(&mut owned).await
-        }
+    async fn pad_write_all(&mut self, buf: &[u8]) -> Result<(), String> {
+        let mut owned = buf.to_vec();
+        self.write_all_raw(&mut owned).await
     }
 }
 

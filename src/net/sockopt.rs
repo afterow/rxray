@@ -673,7 +673,6 @@ pub async fn dial_tcp_opts(
                 let he = opts.happy_eyeballs.clone().filter(|h| h.races());
                 // 官方只在 TCP、无 dialerProxy、≥2 个 IP 时竞速。
                 if let Some(he) = he.filter(|_| addrs.len() >= 2 && opts.dialer_proxy.as_deref().unwrap_or("").is_empty()) {
-                    let via = via;
                     let host_s = host.to_string();
                     let opts_c = opts.clone();
                     let stream = tokio::task::spawn_blocking(move || {
