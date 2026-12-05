@@ -390,6 +390,7 @@ impl Ctx {
             }
             route::Action::Balancer(name) => {
                 let (selector, strategy) = r.balancer_candidates(&name);
+                let seq = r.balancer_round_robin_seq(&name).unwrap_or(0);
                 let mut cands: Vec<std::sync::Arc<ProxyOut>> = self
                     .proxies
                     .iter()
@@ -411,7 +412,7 @@ impl Ctx {
                         )
                     })
                     .collect();
-                let idx = balancer_pick_index(&strategy, &picks);
+                let idx = balancer_pick_index(&strategy, &picks, seq);
                 Some(cands[idx].tag.clone())
             }
             route::Action::Block => None,
@@ -493,6 +494,7 @@ impl Ctx {
                         }
                     }
                     let (selector, strategy) = r.balancer_candidates(&name);
+                    let seq = r.balancer_round_robin_seq(&name).unwrap_or(0);
                     let mut cands: Vec<std::sync::Arc<ProxyOut>> = self
                         .proxies
                         .iter()
@@ -517,7 +519,7 @@ impl Ctx {
                             )
                         })
                         .collect();
-                    let idx = balancer_pick_index(&strategy, &picks);
+                    let idx = balancer_pick_index(&strategy, &picks, seq);
                     Target::Proxy(cands[idx].clone())
                 }
                 route::Action::Proxy(tag) => {
