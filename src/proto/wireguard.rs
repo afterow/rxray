@@ -285,6 +285,8 @@ pub struct Initiator {
     hash: [u8; 32],
     chain: [u8; 32],
     peer_index: u32,
+    /// 握手头 `type(1) + reserved(3)` 里的保留位。WARP 用它做流量扰动，默认全零。
+    reserved: [u8; 3],
 }
 
 impl Initiator {
@@ -307,7 +309,13 @@ impl Initiator {
             hash: [0u8; 32],
             chain: [0u8; 32],
             peer_index: 0,
+            reserved: [0u8; 3],
         }
+    }
+
+    /// 覆盖握手头的保留位（WARP 的 `reserved`；默认 `[0, 0, 0]`）。
+    pub fn set_reserved(&mut self, reserved: [u8; 3]) {
+        self.reserved = reserved;
     }
 
     pub fn create_initiation(&mut self) -> Vec<u8> {
@@ -335,7 +343,9 @@ impl Initiator {
         self.hash = mix_hash(&self.hash, &ts_ct);
 
         let mut msg = Vec::with_capacity(INITIATION_SIZE);
-        msg.extend_from_slice(&TYPE_INITIATION.to_le_bytes());
+        // 消息头是 `type(1) + reserved(3)`；WARP 会把保留位填成固定三元组。
+        msg.push(TYPE_INITIATION as u8);
+        msg.extend_from_slice(&self.reserved);
         msg.extend_from_slice(&self.local_index.to_le_bytes());
         msg.extend_from_slice(&self.eph_pub);
         msg.extend_from_slice(&static_ct);
@@ -521,6 +531,25 @@ mod tests {
         let kp_a = ini.consume_response(&msg2).expect("response accepted");
         let kp_b = resp.take_keypair();
         (kp_a, kp_b)
+    }
+
+    /// WARP 的 `reserved` 只改消息头 `[1..4]`，不参与 Noise 哈希；MAC1 覆盖它。
+    #[test]
+    fn reserved_fills_handshake_header_and_keeps_mac_valid() {
+        let a_sk = generate_private();
+        let b_sk = generate_private();
+        let b_pub = public_of(&b_sk);
+        let mut ini = Initiator::new(a_sk, b_pub, None, 0x1234_5678);
+        ini.set_reserved([0x23, 0x4a, 0xbe]);
+        let msg = ini.create_initiation();
+        assert_eq!(msg.len(), INITIATION_SIZE);
+        assert_eq!(&msg[..4], &[1u8, 0x23, 0x4a, 0xbe]);
+        assert!(check_mac1(&msg, &b_pub));
+
+        // 默认（不调用 set_reserved）仍然是全零，和官方客户端一致。
+        let mut plain = Initiator::new(a_sk, b_pub, None, 0x1234_5678);
+        let msg = plain.create_initiation();
+        assert_eq!(&msg[..4], &[1u8, 0, 0, 0]);
     }
 
     #[test]
