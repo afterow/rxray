@@ -173,6 +173,21 @@ pub struct LevelPolicySettings {
         deserialize_with = "de_lenient_bool_false"
     )]
     pub stats_user_online: bool,
+    /// 官方 `Timeout.Handshake`（秒）：入站连接从建立到读到首个请求的上限，默认 60。
+    #[serde(default)]
+    pub handshake: Option<u32>,
+    /// 官方 `Timeout.ConnectionIdle`（秒）：连接空闲回收，默认 300。
+    #[serde(default, rename = "connIdle")]
+    pub conn_idle: Option<u32>,
+    /// 官方 `Timeout.UplinkOnly`（秒），默认 1。
+    #[serde(default, rename = "uplinkOnly")]
+    pub uplink_only: Option<u32>,
+    /// 官方 `Timeout.DownlinkOnly`（秒），默认 1。
+    #[serde(default, rename = "downlinkOnly")]
+    pub downlink_only: Option<u32>,
+    /// 官方 `Buffer.PerConnection`（KB），默认 512。
+    #[serde(default, rename = "bufferSize")]
+    pub buffer_size: Option<i32>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

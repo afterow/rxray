@@ -225,6 +225,9 @@ transport/internet: failed to listen on address: {addr} > {inner}"
                 std::process::exit(23);
             }
             log_line(LogLevel::Debug, "app/log: Logger started");
+            // `policy.levels.*` 的超时（官方 `features/policy`）：先装好，入站/UDP
+            // 会话回收都从这里取，缺省值与官方 `SessionDefault()` 一致。
+            crate::app::policy::install(&cfg);
             emit_dns_clients(&cfg);
             emit_inbound_debug(&cfg);
             log_line(
