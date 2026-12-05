@@ -6,9 +6,9 @@
 
 ![Rust](https://img.shields.io/badge/Rust-2021-ed6b3a?logo=rust&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-4a90d9)
-![Tests](https://img.shields.io/badge/cargo%20test-827%20passed-2ea44f)
+![Tests](https://img.shields.io/badge/cargo%20test-850%20passed-2ea44f)
 ![E2E](https://img.shields.io/badge/e2e-203%2F203-2ea44f)
-![Batch](https://img.shields.io/badge/batch-b485-6f42c1)
+![Batch](https://img.shields.io/badge/batch-b486-6f42c1)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
 </div>
@@ -133,7 +133,7 @@ JSON / protobuf 互转：
 |---|---|---|
 | 编译告警 | `cargo clippy --all-targets -- -D warnings` | 0 warning |
 | 代码格式 | `cargo fmt --all --check` | 干净 |
-| 单元测试 | `cargo test --all-targets` | 827 passed / 0 failed / 13 ignored |
+| 单元测试 | `cargo test --all-targets` | 850 passed / 0 failed / 13 ignored |
 | 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 20 / 20（协议：socks→freedom、vless、vmess、trojan、socks-udp、hysteria；传输/特性：vless+tls、vision、ws、ws-early、grpc、xhttp（stream-one/packet-up/stream-up/auto）、httpupgrade；出站链：socks-out、http-out；路由规则：freedom-allow、freedom-block） |
 | masque 入站自测 | `bash testenv/scripts/masque_inbound_selfcheck.sh` | 9 / 9（分配、路由、UDP、TCP、ICMP4/6、分片、PTB、TTL） |
 | 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
@@ -141,7 +141,7 @@ JSON / protobuf 互转：
 | 配置构建校验 | settings 字段级错误链用例 | 189 / 189 |
 | 端到端 | `python3 testenv/run_e2e.py -j 6`（203 条，本机约 9 分钟；串行约 55 分钟） | 203 / 203 |
 
-前五项在提交前本机手工执行，GitHub Actions 的 `gates` job（每次 PR 与 push master）会再跑一遍：先打开 `net.ipv4.ping_group_range`、下载 geoip/geosite，再依次执行 fmt / clippy / test / build / smoke。`e2e` job 只在 push master、`feat/**` / `fix/**` 分支或手动 dispatch 时串行跑完整 203 条（约 55 分钟），失败日志作为 artifact 上传。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
+前五项在提交前本机手工执行，GitHub Actions 的 `gates` job（每次 PR 与 push master）会再跑一遍：先打开 `net.ipv4.ping_group_range`、下载 geoip/geosite，再依次执行 fmt / clippy / test / build / smoke；`build` job 接着验证 release 编译。打 `v*` tag 时 `release-build` 矩阵构建 linux-amd64 / linux-arm64 / macos-arm64 / windows-amd64 四个平台，`release` job 把产物上传到 GitHub Release。完整 e2e 只在本地跑，不进 CI。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
 
 对照基线是官方 release 二进制（放在 `testenv/bin/`，不入库）。差分不是"看起来一样"，而是逐行比对日志与线上字节。后三项的大型测试台依赖 `testenv/run.sh up` 拉起的数百个实例，需要多 GB 内存，不适合在 CI 里跑。
 
@@ -158,7 +158,7 @@ JSON / protobuf 互转：
 2. **跑前清掉代理环境变量**（跑器已自动清）。容器里的全局 `http_proxy` 会让脚本内自环的 HTTP 请求走到外部代理，表现成莫名其妙的超时。
 3. **每条用例单独放进一个进程组，跑完整组回收**（跑器已自动做）。这些脚本用固定端口，上一条没退干净，下一条就报「监听失败」——这个假失败很迷惑，实际代码没问题。并行分片靠进程组隔离，不会互相误杀。
 
-另外两条 DoH/DoQ 用例依赖 python 包：`doh_h2c_e2e.py` 要 `h2`，`doq_e2e.py` 要 `aioquic`（CI 的 e2e job 会先 `pip install h2 aioquic`）。缺包时这两条会打印 SKIP 并以 0 退出，不会把 e2e 卡红。
+另外两条 DoH/DoQ 用例依赖 python 包：`doh_h2c_e2e.py` 要 `h2`，`doq_e2e.py` 要 `aioquic`，跑之前先 `pip install h2 aioquic`（e2e 不进 CI，见上）。缺包时这两条会打印 SKIP 并以 0 退出，不会把 e2e 卡红。
 
 只有 48 条用例在文件头声明了 `E2E_PORTS` 端口段，其余走临时端口；并行时偶发撞车（6 分片实测约 3%），跑器会把并行阶段失败的用例自动串行复跑一次，转绿即计入通过。
 
