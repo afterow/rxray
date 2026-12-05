@@ -134,7 +134,7 @@ JSON / protobuf 互转：
 | 编译告警 | `cargo clippy --all-targets -- -D warnings` | 0 warning |
 | 代码格式 | `cargo fmt --all --check` | 干净 |
 | 单元测试 | `cargo test --all-targets` | 825 passed / 0 failed / 13 ignored |
-| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 19 / 19（协议：socks→freedom、vless、vmess、trojan、socks-udp、hysteria；传输/特性：vless+tls、vision、ws、ws-early、grpc、xhttp（stream-one/packet-up/stream-up）、httpupgrade；出站链：socks-out、http-out；路由规则：freedom-allow、freedom-block） |
+| 本机回环冒烟 | `python3 testenv/smoke_loopback.py` | 20 / 20（协议：socks→freedom、vless、vmess、trojan、socks-udp、hysteria；传输/特性：vless+tls、vision、ws、ws-early、grpc、xhttp（stream-one/packet-up/stream-up/auto）、httpupgrade；出站链：socks-out、http-out；路由规则：freedom-allow、freedom-block） |
 | masque 入站自测 | `bash testenv/scripts/masque_inbound_selfcheck.sh` | 9 / 9（分配、路由、UDP、TCP、ICMP4/6、分片、PTB、TTL） |
 | 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
 | 差分对拍 | 官方二进制与 rxray 同配置行为差分管线 | 927 / 927 |
@@ -164,7 +164,6 @@ JSON / protobuf 互转：
 
 ### 已知限制
 
-- xhttp 的 `mode` 必须显式写 `stream-one` / `packet-up` / `stream-up`：缺省（官方语义是 `auto`）时服务端读完请求头直接 EOF，隧道建不起来。冒烟里的三条 xhttp 用例都带了显式 mode。
 - `wireguard` 出站用例需要先 `cd testenv/wg_interop && go build -o /tmp/wg_go_peer .`；缺这个外部对端时该条直接失败，不是实现问题。
 - `testenv/run.sh up` 那套 243 实例的大测试台需要多 GB 内存，本机 3G 可用内存跑不动；日常回归用 `testenv/run_e2e.py` 即可。
 - masque 出站隧道内的 MTU 固定 1280（与官方 connect-ip 客户端一致）。服务端 `masqueSettings.mtu` 下限也是 1280，本端发不出超过它的包，也就不依赖对端回 ICMP PTB —— smoltcp 不做 PMTUD。
@@ -188,7 +187,7 @@ testenv/        对照测试台（官方二进制 + 探针 + 互通台）
   certs/        自签证书与密钥
   bin/          官方对照二进制挂载点（不入库）
   run.sh        互通台启动脚本（up / down）
-  smoke_loopback.py  本机自环冒烟：19 条用例（协议 / 传输 / 出站链 / 路由规则），不依赖官方二进制
+  smoke_loopback.py  本机自环冒烟：20 条用例（协议 / 传输 / 出站链 / 路由规则），不依赖官方二进制
   smoke_interop.py   与官方 Xray 的双向 REALITY 互通冒烟
 docs/           文档目录，只保留官方文档快照
   xray-docs-next/         官方文档快照，用于字段语义对照

@@ -41,10 +41,12 @@ TRANSPORTS = {
     "grpc": {"network": "grpc", "grpcSettings": {"serviceName": "gsvc"}},
     "httpupgrade": {"network": "httpupgrade",
                     "httpupgradeSettings": {"host": "localhost", "path": "/hu"}},
-    # 特性级变体：xhttp 的包模式与流模式、ws 的 early data
-    # xhttp 的 mode 必须显式写：缺省（auto）时实际建不出隧道，见 README「已知限制」。
+    # 特性级变体：xhttp 的包模式与流模式、缺省 auto、ws 的 early data
+    # 缺省 mode 即官方 auto：明文按 packet-up、REALITY 按 stream-one 选择。
     "xhttp": {"network": "xhttp",
               "xhttpSettings": {"path": "/xh", "mode": "stream-one"}},
+    "xhttp-auto": {"network": "xhttp",
+                   "xhttpSettings": {"path": "/xha"}},
     "xhttp-packetup": {"network": "xhttp",
                        "xhttpSettings": {"path": "/xhp", "mode": "packet-up"}},
     "xhttp-streamup": {"network": "xhttp",
