@@ -354,11 +354,7 @@ fn parse_certificates(content: &[u8]) -> Result<Vec<(Vec<u8>, String)>, String> 
     let mut out = Vec::new();
     if content.windows(5).any(|w| w == b"BEGIN") {
         let mut rest: &[u8] = content;
-        loop {
-            let (next, pem) = match x509_parser::pem::parse_x509_pem(rest) {
-                Ok(v) => v,
-                Err(_) => break,
-            };
+        while let Ok((next, pem)) = x509_parser::pem::parse_x509_pem(rest) {
             match pem.parse_x509() {
                 Ok(cert) => out.push((pem.contents.clone(), common_name_of(&cert))),
                 Err(e) => return Err(format!("Unable to decode certificate: {e:?}")),
