@@ -112,15 +112,18 @@ impl SignalClient {
         }
     }
 
-    async fn addr(&self) -> io::Result<SocketAddr> {
+    /// 解析出的全部地址：官方 Go dialer 会依次尝试，只取第一个在
+    /// `localhost -> [::1, 127.0.0.1]` 这类双栈解析上会连到没有监听的地址族。
+    async fn addrs(&self) -> io::Result<Vec<SocketAddr>> {
         let hp = self.hostport();
-        let mut list = tokio::net::lookup_host(hp.clone()).await?;
-        list.next().ok_or_else(|| {
-            io::Error::new(
+        let list: Vec<SocketAddr> = tokio::net::lookup_host(hp.clone()).await?.collect();
+        if list.is_empty() {
+            return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 format!("no address for {hp}"),
-            )
-        })
+            ));
+        }
+        Ok(list)
     }
 
     /// 打开一条信令通道。https 按官方 `ForceAttemptHTTP2` 的语义先协商 ALPN：
@@ -132,12 +135,28 @@ impl SignalClient {
                 format!("realm 信令不支持 scheme {}", self.scheme),
             ));
         }
-        let addr = self.addr().await?;
-        let conn = tokio::time::timeout(TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "realm signal connect timeout")
-            })??;
+        let mut conn = None;
+        let mut last_err = None;
+        for addr in self.addrs().await? {
+            match tokio::time::timeout(TIMEOUT, TcpStream::connect(addr)).await {
+                Ok(Ok(c)) => {
+                    conn = Some(c);
+                    break;
+                }
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => {
+                    last_err = Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "realm signal connect timeout",
+                    ))
+                }
+            }
+        }
+        let conn = conn.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "realm signal: no address")
+            })
+        })?;
         let _ = conn.set_nodelay(true);
         if self.scheme == "https" {
             let policy = self.policy()?;

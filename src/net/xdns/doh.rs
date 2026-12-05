@@ -125,12 +125,15 @@ impl DohResolver {
         let quic_params: crate::config::QuicParams = quic
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        let addr = tokio::net::lookup_host((host.as_str(), port))
+        // 官方 `http.Transport` 的拨号器会依次尝试解析出的全部地址；只取第一个在
+        // `localhost -> [::1, 127.0.0.1]` 这类双栈解析上会连到没有监听的地址族。
+        // 这里把完整列表交给 worker，由重拨路径按顺序回落。
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
             .await?
-            .next()
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::AddrNotAvailable, "xdns: no DoH address")
-            })?;
+            .collect();
+        let addr = *addrs.first().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "xdns: no DoH address")
+        })?;
 
         let (resp_tx, resp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let retry_at = Arc::new(Mutex::new(Instant::now()));
@@ -144,12 +147,13 @@ impl DohResolver {
             let resp_tx = resp_tx.clone();
             let retry_at = retry_at.clone();
             let quic_params = quic_params.clone();
+            let addrs = addrs.clone();
             tokio::spawn(async move {
                 if h3 {
                     worker_loop_h3(
                         uri,
                         host,
-                        addr,
+                        addrs,
                         policy,
                         quic_params,
                         idle,
@@ -159,7 +163,7 @@ impl DohResolver {
                     )
                     .await;
                 } else {
-                    worker_loop(uri, host, addr, policy, plain, idle, retry_at, resp_tx, rx).await;
+                    worker_loop(uri, host, addrs, policy, plain, idle, retry_at, resp_tx, rx).await;
                 }
             });
         }
@@ -199,7 +203,7 @@ impl DohResolver {
 async fn worker_loop(
     uri: http::Uri,
     host: String,
-    addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     policy: TlsClientPolicy,
     plain: bool,
     idle: Duration,
@@ -237,7 +241,7 @@ async fn worker_loop(
         }
         let body = if h1_mode {
             if h1.is_none() {
-                match dial_h1(&addr, &host, &policy, plain).await {
+                match dial_h1(&addrs, &host, &policy, plain).await {
                     Ok(conn) => h1 = Some(conn),
                     Err(_) => {
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -259,7 +263,7 @@ async fn worker_loop(
                 }
             }
         } else if session.is_none() {
-            match dial(&addr, &host, &policy).await {
+            match dial(&addrs, &host, &policy).await {
                 Ok(Dial::H2(s)) => {
                     session = Some(s);
                     let send = session.as_ref().expect("session").clone();
@@ -324,7 +328,19 @@ enum Dial {
 
 /// 官方 `http.Transport{ForceAttemptHTTP2: true}`：先按 h2 协商，协商不到就回落 HTTP/1.1。
 /// rxray 把 `h2` 与 `http/1.1` 一起放进 ALPN，再按服务端回的那一个决定走哪条路径。
-async fn dial(addr: &SocketAddr, host: &str, policy: &TlsClientPolicy) -> io::Result<Dial> {
+async fn dial(addrs: &[SocketAddr], host: &str, policy: &TlsClientPolicy) -> io::Result<Dial> {
+    let mut last: Option<io::Error> = None;
+    for addr in addrs {
+        match dial_one(addr, host, policy).await {
+            Ok(d) => return Ok(d),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "xdns: no DoH address")))
+}
+
+async fn dial_one(addr: &SocketAddr, host: &str, policy: &TlsClientPolicy) -> io::Result<Dial> {
     let tcp = tokio::net::TcpStream::connect(addr).await?;
     let _ = tcp.set_nodelay(true);
     let tls = crate::tls13::connect_policy(
@@ -349,6 +365,23 @@ async fn dial(addr: &SocketAddr, host: &str, policy: &TlsClientPolicy) -> io::Re
 
 /// HTTP/1.1 回落路径的建连（TLS + ALPN `http/1.1`），连接由 worker 保留复用。
 async fn dial_h1(
+    addrs: &[SocketAddr],
+    host: &str,
+    policy: &TlsClientPolicy,
+    plain: bool,
+) -> io::Result<H1Conn> {
+    let mut last: Option<io::Error> = None;
+    for addr in addrs {
+        match dial_h1_one(addr, host, policy, plain).await {
+            Ok(c) => return Ok(c),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "xdns: no DoH address")))
+}
+
+async fn dial_h1_one(
     addr: &SocketAddr,
     host: &str,
     policy: &TlsClientPolicy,
@@ -374,7 +407,7 @@ async fn post_h1(
     p: &[u8],
     retry_at: &Arc<Mutex<Instant>>,
 ) -> io::Result<Vec<u8>> {
-    let mut conn = dial_h1(addr, host, policy, false).await?;
+    let mut conn = dial_h1(std::slice::from_ref(addr), host, policy, false).await?;
     let (body, _keep) = h1_exchange(&mut conn, host, uri, p, retry_at).await?;
     Ok(body)
 }
@@ -531,7 +564,7 @@ type H3Send = Arc<tokio::sync::Mutex<h3::client::SendRequest<h3_quinn::OpenStrea
 async fn worker_loop_h3(
     uri: http::Uri,
     host: String,
-    addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     policy: TlsClientPolicy,
     quic: crate::config::QuicParams,
     idle: Duration,
@@ -556,7 +589,7 @@ async fn worker_loop_h3(
             continue;
         }
         if session.is_none() {
-            match dial_h3(&addr, &host, &policy, &quic).await {
+            match dial_h3(&addrs, &host, &policy, &quic).await {
                 Ok(s) => session = Some(s),
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -578,6 +611,23 @@ async fn worker_loop_h3(
 
 /// QUIC + h3 建连：证书策略仍走 `TlsClientPolicy`（pcs / vcn，官方 `tlsConfig` 同源）。
 async fn dial_h3(
+    addrs: &[SocketAddr],
+    host: &str,
+    policy: &TlsClientPolicy,
+    quic: &crate::config::QuicParams,
+) -> io::Result<(H3Send, quinn::Connection, quinn::Endpoint)> {
+    let mut last: Option<io::Error> = None;
+    for addr in addrs {
+        match dial_h3_one(addr, host, policy, quic).await {
+            Ok(v) => return Ok(v),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "xdns: no DoH address")))
+}
+
+async fn dial_h3_one(
     addr: &SocketAddr,
     host: &str,
     policy: &TlsClientPolicy,
@@ -1179,7 +1229,7 @@ mod tests {
         let h = tokio::spawn(worker_loop(
             uri,
             "localhost".to_string(),
-            addr,
+            vec![addr],
             policy,
             true,
             Duration::from_millis(120),
@@ -1338,7 +1388,10 @@ mod tests {
             "maxIdleTimeout 未落盘: {dbg}"
         );
         assert!(dbg.contains("mtu_discovery_config: None"), "{dbg}");
-        let (send, _conn, _endpoint) = dial_h3(&addr, "localhost", &policy, &quic).await.unwrap();
+        let (send, _conn, _endpoint) =
+            dial_h3(std::slice::from_ref(&addr), "localhost", &policy, &quic)
+                .await
+                .unwrap();
         let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
         let retry_at = Arc::new(Mutex::new(Instant::now()));
         let body = post_h3(send, &uri, b"abc", &retry_at).await.unwrap();
@@ -1390,7 +1443,10 @@ mod tests {
         let settings: crate::config::TlsSettings = serde_json::from_value(tls).unwrap();
         let policy = TlsClientPolicy::from_settings(&settings, Some("localhost")).unwrap();
         let quic = crate::config::QuicParams::default();
-        let (send, _conn, _endpoint) = dial_h3(&addr, "localhost", &policy, &quic).await.unwrap();
+        let (send, _conn, _endpoint) =
+            dial_h3(std::slice::from_ref(&addr), "localhost", &policy, &quic)
+                .await
+                .unwrap();
         let uri: http::Uri = "https://localhost/dns-query".parse().unwrap();
         let retry_at = Arc::new(Mutex::new(Instant::now()));
         let query = vec![0u8, 1, 2, 3, 4, 5, 6, 7];
