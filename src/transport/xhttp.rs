@@ -622,6 +622,79 @@ impl XhttpConfig {
 
     /// 对应 `ExtractMetaFromRequest` 加 `ExtractXPaddingFromRequest` 的服务端侧。
     /// 返回 `(session, seq, padding)`；padding 非法时返回 `None`。
+    /// 从 query / referer / cookie / header 里按 `xPadding*` 配置取 padding 值。
+    fn padding_from(&self, headers: &HashMap<String, String>, target: &str) -> Option<String> {
+        let (_, query) = match target.split_once('?') {
+            Some((_, q)) => ("", q),
+            None => ("", ""),
+        };
+        let qget = |k: &str| -> Option<String> {
+            query
+                .split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .find(|(kk, _)| *kk == k)
+                .map(|(_, v)| v.to_string())
+        };
+        if !self.x_padding_obfs {
+            return match headers.get("referer").filter(|r| !r.is_empty()) {
+                Some(referer) => referer.split_once('?').and_then(|(_, q)| {
+                    q.split('&')
+                        .filter_map(|kv| kv.split_once('='))
+                        .find(|(kk, _)| *kk == "x_padding")
+                        .map(|(_, v)| v.to_string())
+                }),
+                None => qget("x_padding"),
+            };
+        }
+        let (_, key) = self.padding_placement_key();
+        let header = if self.x_padding_header.is_empty() {
+            "X-Padding".to_string()
+        } else {
+            self.x_padding_header.clone()
+        };
+        Self::cookie_get(headers, &key)
+            .or_else(|| {
+                let hv = headers.get(&header.to_ascii_lowercase())?;
+                if self.x_padding_placement == PLACEMENT_HEADER {
+                    Some(hv.clone())
+                } else {
+                    hv.split_once('?').and_then(|(_, q)| {
+                        q.split('&')
+                            .filter_map(|kv| kv.split_once('='))
+                            .find(|(kk, _)| *kk == key)
+                            .map(|(_, v)| v.to_string())
+                    })
+                }
+            })
+            .or_else(|| qget(&key))
+    }
+
+    /// 官方 `invalid padding (<placement>, key=<key>) length=<n>` 里的两个名字。
+    fn padding_placement_key(&self) -> (String, String) {
+        let key = if self.x_padding_key.is_empty() {
+            "x_padding".to_string()
+        } else {
+            self.x_padding_key.clone()
+        };
+        let placement = if self.x_padding_obfs && !self.x_padding_placement.is_empty() {
+            self.x_padding_placement.clone()
+        } else {
+            "query".to_string()
+        };
+        (placement, key)
+    }
+
+    /// path 已通过、`extract_meta` 仍返回 None 时，失败只可能是 x_padding
+    /// （官方 `transport/internet/splithttp: invalid padding (query, key=x_padding) length:0`）。
+    pub fn padding_error_line(&self, headers: &HashMap<String, String>, target: &str) -> String {
+        let (placement, key) = self.padding_placement_key();
+        let len = self
+            .padding_from(headers, target)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        format!("invalid padding ({placement}, key={key}) length:{len}")
+    }
+
     pub fn extract_meta(
         &self,
         headers: &HashMap<String, String>,
@@ -639,45 +712,7 @@ impl XhttpConfig {
                 .map(|(_, v)| v.to_string())
         };
         let cget = |k: &str| Self::cookie_get(headers, k);
-
-        let padding = if !self.x_padding_obfs {
-            if let Some(referer) = headers.get("referer").filter(|r| !r.is_empty()) {
-                referer.split_once('?').and_then(|(_, q)| {
-                    q.split('&')
-                        .filter_map(|kv| kv.split_once('='))
-                        .find(|(kk, _)| *kk == "x_padding")
-                        .map(|(_, v)| v.to_string())
-                })
-            } else {
-                qget("x_padding")
-            }
-        } else {
-            let key = if self.x_padding_key.is_empty() {
-                "x_padding".to_string()
-            } else {
-                self.x_padding_key.clone()
-            };
-            let header = if self.x_padding_header.is_empty() {
-                "X-Padding".to_string()
-            } else {
-                self.x_padding_header.clone()
-            };
-            cget(&key)
-                .or_else(|| {
-                    let hv = headers.get(&header.to_ascii_lowercase())?;
-                    if self.x_padding_placement == PLACEMENT_HEADER {
-                        Some(hv.clone())
-                    } else {
-                        hv.split_once('?').and_then(|(_, q)| {
-                            q.split('&')
-                                .filter_map(|kv| kv.split_once('='))
-                                .find(|(kk, _)| *kk == key)
-                                .map(|(_, v)| v.to_string())
-                        })
-                    }
-                })
-                .or_else(|| qget(&key))
-        }?;
+        let padding = self.padding_from(headers, target)?;
         if !self.padding_valid(&padding) {
             return None;
         }
@@ -1901,13 +1936,25 @@ impl XhttpHub {
         } else {
             &self.cfg
         };
+        // 官方 `splithttp` 先校验 path（`normalizePath` 给配置补尾部 `/`），再校验
+        // `x_padding`；两者失败都只打 transport 层日志，不回 HTTP 状态码。
+        {
+            let got = target.split('?').next().unwrap_or("");
+            let want = normalize_path(&meta_cfg.path);
+            if !got.starts_with(&want) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to validate path, request:{got}, config:{want}"),
+                ));
+            }
+        }
         let (session_id, seq, _padding) = match meta_cfg.extract_meta(&headers, &target) {
             Some(v) => v,
             None => {
-                wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-                    .await?;
-                wr.flush().await?;
-                return Ok(None);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    meta_cfg.padding_error_line(&headers, &target),
+                ));
             }
         };
         let path_only = target.split('?').next().unwrap_or("/");
