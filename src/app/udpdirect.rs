@@ -285,8 +285,10 @@ pub(crate) async fn handle_udp_direct(
                         ..Default::default()
                     };
                     if let Some(sn) = ctx.sniffing_for(inbound_tag) {
-                        if let Some(d) = sniff::detect_udp(&payload, sn)
-                            .filter(|d| !sniff::excluded(d, &host, sn))
+                        let fake_pools = ctx.resolver.fake_pools();
+                        if let Some(d) =
+                            sniff::detect_udp_target(&payload, sn, &host, fake_pools.as_deref())
+                                .filter(|d| !sniff::excluded(d, &host, sn))
                         {
                             route_host = d.domain.clone();
                             udp_meta.protocol = Some(d.protocol.as_str().to_string());

@@ -3,7 +3,11 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [master]
+    branches:
+      - master
+      # 功能分支也跑完整 e2e：本地不再跑全量，e2e 一律由 Actions 承担。
+      - 'feat/**'
+      - 'fix/**'
   workflow_dispatch:
 
 concurrency:
@@ -52,7 +56,7 @@ jobs:
               -u ALL_PROXY -u all_proxy \
               python3 testenv/smoke_loopback.py
 
-  # ── 完整 e2e（只 push master + 手动 dispatch，串行约 55 min）───────────
+  # ── 完整 e2e（push master / feat / fix 分支 + 手动 dispatch，串行约 55 min）──
   # GitHub Actions ubuntu-latest 原生带 IPv6 loopback（::1），
   # v6-only 的 8 条脚本真跑 main()，不走沙箱 skip 分支。
   e2e:

@@ -2438,3 +2438,342 @@ http2: frame too large, note that the frame header looked like an HTTP/1.1 heade
         );
     }
 }
+
+#[cfg(test)]
+mod dns_script_tests {
+    use crate::*;
+    use std::sync::Arc;
+
+    /// 假的服务器查询器：固定回 10.0.0.1 / TTL 30，并记录被问到的域名。
+    struct FakeServers;
+
+    impl crate::dns_script::ServerQuery for FakeServers {
+        fn servers(&self) -> Vec<String> {
+            vec!["FakeDNS".to_string(), "1.1.1.1".to_string()]
+        }
+
+        fn query(
+            &self,
+            idx: usize,
+            domain: &str,
+            _ipv4: bool,
+            _ipv6: bool,
+            fake: bool,
+        ) -> (Vec<std::net::IpAddr>, u32, Option<String>) {
+            assert_eq!(domain, "upstream.example");
+            if idx == 0 && fake {
+                return (Vec::new(), 0, Some("empty response".to_string()));
+            }
+            (vec!["10.0.0.1".parse().unwrap()], 30, None)
+        }
+    }
+
+    fn engine(src: &str) -> crate::dns_script::DnsScript {
+        crate::dns_script::DnsScript::new(src.to_string(), "[inline]".to_string()).unwrap()
+    }
+
+    #[test]
+    fn table_ips_are_rejected_like_official() {
+        // 官方只接受 `Servers:Query` 的 userdata，手写字符串表要报同一条错误。
+        let e = engine(
+            r#"
+            function HandleDNSQuery(domain, ipv4, ipv6, fake)
+                return {"127.0.0.1"}, 42, nil
+            end
+            "#,
+        );
+        let got = e.query("Script.Example", true, false, false, Arc::new(FakeServers));
+        match got {
+            crate::dns_script::ScriptResult::Error(msg) => assert!(
+                msg.contains("DNS script IPs must be native IP slice userdata"),
+                "{msg}"
+            ),
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_handler_fails_at_first_query() {
+        let e = engine("local x = 1");
+        let got = e.query("a.example", true, false, false, Arc::new(FakeServers));
+        match got {
+            crate::dns_script::ScriptResult::Error(msg) => {
+                assert!(msg.contains("must define HandleDNSQuery"), "{msg}")
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn forward_through_servers() {
+        // 官方脚本典型写法：拿到 servers 自己转发，再把 (ips, ttl, err) 原样传出。
+        let e = engine(
+            r#"
+            local dns = require("xray.dns")
+            function HandleDNSQuery(domain, ipv4, ipv6, fake)
+                local ips, ttl, err = dns.Servers[2]:Query(domain, ipv4, ipv6, fake)
+                return ips, ttl, err
+            end
+            "#,
+        );
+        let got = e.query(
+            "upstream.example",
+            true,
+            false,
+            false,
+            Arc::new(FakeServers),
+        );
+        assert_eq!(
+            got,
+            crate::dns_script::ScriptResult::Ips(vec!["10.0.0.1".parse().unwrap()], 30)
+        );
+    }
+
+    #[test]
+    fn empty_ips_are_empty_response() {
+        let e = engine(
+            r#"
+            function HandleDNSQuery(domain, ipv4, ipv6, fake)
+                return nil, 0, nil
+            end
+            "#,
+        );
+        let got = e.query("a.example", true, false, false, Arc::new(FakeServers));
+        assert_eq!(got, crate::dns_script::ScriptResult::Empty);
+    }
+
+    #[test]
+    fn syntax_error_is_rejected_at_load() {
+        let err = crate::dns_script::DnsScript::new(
+            "function HandleDNSQuery(".to_string(),
+            "[inline]".to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("syntax") || err.contains("expected"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod lua_geodata_tests {
+    use crate::*;
+    use std::sync::Arc;
+
+    struct NoServers;
+
+    impl crate::dns_script::ServerQuery for NoServers {
+        fn servers(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn query(
+            &self,
+            _idx: usize,
+            _domain: &str,
+            _ipv4: bool,
+            _ipv6: bool,
+            _fake: bool,
+        ) -> (Vec<std::net::IpAddr>, u32, Option<String>) {
+            (Vec::new(), 0, Some("no servers".to_string()))
+        }
+    }
+
+    fn run(src: &str) -> crate::dns_script::ScriptResult {
+        let e = crate::dns_script::DnsScript::new(src.to_string(), "[inline]".to_string())
+            .expect("脚本语法应通过");
+        e.query("probe.example", true, false, false, Arc::new(NoServers))
+    }
+
+    #[test]
+    fn domain_matcher_with_prefixes() {
+        // 无前缀按 Domain（后缀）匹配，full: 精确，keyword: 子串；Match 回 0 起下标。
+        let got = run(r#"
+            local g = require("xray.geodata")
+            local m = g.BuildDomainMatcher("domain:example.com", "full:exact.test", "keyword:cdn")
+            assert(m:MatchAny("a.example.com"))
+            assert(m:MatchAny("example.com"))
+            assert(not m:MatchAny("sub.exact.test"))
+            assert(m:MatchAny("exact.test"))
+            assert(m:MatchAny("x.cdn-edge.net"))
+            local idx = m:Match("a.example.com")
+            assert(#idx == 1 and idx[1] == 0, "idx mismatch")
+            local both = m:Match("cdn.example.com")
+            assert(#both == 2 and both[1] == 0 and both[2] == 2, "both mismatch")
+            function HandleDNSQuery(d, v4, v6, f) return nil, 0, nil end
+            "#);
+        assert_eq!(got, crate::dns_script::ScriptResult::Empty);
+    }
+
+    #[test]
+    fn ip_matcher_cidr_and_reverse() {
+        let got = run(r#"
+            local g = require("xray.geodata")
+            local m = g.BuildIPMatcher("10.0.0.0/8", "192.168.0.0/16")
+            assert(m:Match("10.2.3.4"))
+            assert(m:Match("192.168.1.1"))
+            assert(not m:Match("172.16.0.1"))
+            assert(m:AnyMatch({"172.16.0.1", "10.9.9.9"}))
+            assert(not m:Matches({"10.2.0.1", "172.16.0.1"}))
+            assert(m:Matches({"10.2.0.1", "192.168.1.1"}))
+            assert(not m:Matches({"10.2.0.1", "not-an-ip"}))
+            local hit, miss = m:FilterIPs({"10.2.0.1", "172.16.0.1", "junk"})
+            assert(hit:Len() == 1 and miss:Len() == 1)
+            assert(hit[1]:String() == "10.2.0.1")
+            -- 反向规则是整组并集取反，而不是逐条取反后相或
+            local neg = g.BuildIPMatcher("!10.1.0.0/16", "!10.2.0.0/16")
+            assert(not neg:Match("10.1.1.1") and not neg:Match("10.2.1.1"))
+            assert(neg:Match("10.3.1.1"))
+            function HandleDNSQuery(d, v4, v6, f) return nil, 0, nil end
+            "#);
+        assert_eq!(got, crate::dns_script::ScriptResult::Empty);
+    }
+}
+
+#[cfg(test)]
+mod route_script_tests {
+    use crate::*;
+
+    fn write_script(name: &str, body: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("rxray-route-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path.display().to_string()
+    }
+
+    fn router_for(path: &str) -> std::sync::Arc<route::Router> {
+        let cfg: config::Config = serde_json::from_str(&format!(
+            r#"{{
+                "routing": {{ "script": "{path}" }},
+                "inbounds": [{{"protocol": "socks", "port": 10808, "tag": "socks-in"}}],
+                "outbounds": [
+                    {{"protocol": "freedom", "tag": "direct"}},
+                    {{"protocol": "freedom", "tag": "proxy"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+        let r =
+            std::sync::Arc::new(route::Router::from_config(&cfg).expect("有脚本就该建出 Router"));
+        r.bind_script();
+        r
+    }
+
+    #[test]
+    fn script_decides_outbound_and_rule_tag() {
+        let path = write_script(
+            "pick.lua",
+            r#"
+function HandleRoute(ctx, inbound, sport, tport, lport, domain, network, protocol, user, vroute, skip)
+  assert(network == 2, "tcp 应传 2")
+  assert(tport == 443, "目标端口应透传")
+  if domain == "via-proxy.test" then
+    return "proxy", "r-script", nil
+  end
+  return nil, nil, nil
+end
+"#,
+        );
+        let r = router_for(&path);
+        r.start_script().expect("脚本应初始化成功");
+        let (action, hit, rule) = r.route_with_rule(
+            "Via-Proxy.Test",
+            443,
+            "tcp",
+            "socks-in",
+            &Default::default(),
+        );
+        assert!(
+            matches!(action, route::Action::Proxy(ref t) if t == "proxy"),
+            "{action:?}"
+        );
+        assert!(hit, "脚本给了出站应算命中");
+        assert_eq!(rule.as_deref(), Some("r-script"));
+        // 返回 nil 视作没有可用路由：落到第一个出站，且不算命中规则。
+        let (action, hit, rule) =
+            r.route_with_rule("other.test", 443, "tcp", "socks-in", &Default::default());
+        assert!(
+            matches!(action, route::Action::Proxy(ref t) if t == "direct"),
+            "{action:?}"
+        );
+        assert!(!hit);
+        assert!(rule.is_none());
+    }
+
+    #[test]
+    fn missing_handle_route_fails_start() {
+        let path = write_script("bad.lua", "local x = 1\n");
+        let r = router_for(&path);
+        let err = r.start_script().expect_err("缺 HandleRoute 应启动失败");
+        assert!(
+            err.contains("routing script must define HandleRoute(...)"),
+            "错误文本应与官方一致，实际：{err}"
+        );
+    }
+
+    #[test]
+    fn script_error_blocks_connection() {
+        let path = write_script(
+            "boom.lua",
+            r#"
+function HandleRoute(ctx, inbound, sport, tport, lport, domain, network, protocol, user, vroute, skip)
+  return nil, nil, "boom"
+end
+"#,
+        );
+        let r = router_for(&path);
+        r.start_script().expect("脚本应初始化成功");
+        let (action, _, _) =
+            r.route_with_rule("x.test", 80, "tcp", "socks-in", &Default::default());
+        assert!(matches!(action, route::Action::Block), "{action:?}");
+    }
+}
+
+#[cfg(test)]
+mod dns_server_kind_tests {
+    use crate::*;
+
+    #[test]
+    fn fakedns_and_localhost_are_kinds() {
+        let f = app::dnsconf::dns_server_from_address("fakedns", None)
+            .expect("fakedns 应能解析")
+            .expect("fakedns 不是跳过项");
+        assert_eq!(f.kind, net::dns::ServerKind::Fake);
+        // 官方 `EqualFold(u.String(), "localhost")`
+        let l = app::dnsconf::dns_server_from_address("LocalHost", None)
+            .expect("localhost 应能解析")
+            .expect("localhost 不是跳过项");
+        assert_eq!(l.kind, net::dns::ServerKind::Local);
+    }
+
+    #[test]
+    fn tcp_schemes_default_to_port_53() {
+        let t = app::dnsconf::dns_server_from_address("tcp://1.1.1.1", None)
+            .expect("tcp 应能解析")
+            .expect("tcp 不是跳过项");
+        assert_eq!(t.kind, net::dns::ServerKind::Tcp);
+        assert_eq!(t.addr.to_string(), "1.1.1.1:53");
+
+        let tl = app::dnsconf::dns_server_from_address("tcp+local://127.0.0.1:5353", None)
+            .expect("tcp+local 应能解析")
+            .expect("tcp+local 不是跳过项");
+        assert_eq!(tl.kind, net::dns::ServerKind::Tcp);
+        assert_eq!(tl.addr.to_string(), "127.0.0.1:5353");
+
+        // IPv6 方括号写法
+        let v6 = app::dnsconf::dns_server_from_address("tcp://[::1]:5353", None)
+            .expect("v6 应能解析")
+            .expect("v6 不是跳过项");
+        assert_eq!(v6.addr.to_string(), "[::1]:5353");
+        // 主机名：占位地址 + 运行期用系统解析补齐（官方交给 dispatcher 解析）
+        let (placeholder, host) =
+            app::dnsconf::parse_tcp_dns_target("dns.example.com:5353", None).expect("主机名");
+        assert_eq!(placeholder.to_string(), "0.0.0.0:5353");
+        assert_eq!(host.as_deref(), Some("dns.example.com"));
+        let real = app::dnsconf::dns_server_from_address("tcp://localhost:5353", None)
+            .expect("应能解析")
+            .expect("不是跳过项");
+        assert_eq!(real.kind, net::dns::ServerKind::Tcp);
+        assert_eq!(real.host.as_deref(), Some("localhost"));
+        assert_eq!(real.addr.port(), 5353);
+    }
+}

@@ -63,6 +63,31 @@ pub(crate) fn dns_script_prepare_error(cfg: &Config) -> Option<String> {
 }
 
 pub(crate) fn lua_script_prepare(script: &str) -> Result<(), String> {
+    let path = lua_script_path(script)?;
+    std::fs::read(&path).map(|_| ()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("open {}: no such file or directory", path.display())
+        } else {
+            format!("open {}: {e}", path.display())
+        }
+    })
+}
+
+/// 读出脚本源码与 chunk 名（官方 `Compile` 里 `os.ReadFile(name)` + `name` 作为 chunk 名）。
+pub(crate) fn lua_script_load(script: &str) -> Result<(String, String), String> {
+    let path = lua_script_path(script)?;
+    let bytes = std::fs::read(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("open {}: no such file or directory", path.display())
+        } else {
+            format!("open {}: {e}", path.display())
+        }
+    })?;
+    let src = String::from_utf8(bytes).map_err(|_| format!("{}: invalid UTF-8", path.display()))?;
+    Ok((src, path.display().to_string()))
+}
+
+fn lua_script_path(script: &str) -> Result<std::path::PathBuf, String> {
     if script.starts_with("base64:") || script.starts_with("base64+gzip:") {
         return Err("common/lua: currently unavailable".to_string());
     }
@@ -75,17 +100,8 @@ pub(crate) fn lua_script_prepare(script: &str) -> Result<(), String> {
     if !ext_ok {
         return Err("Lua file extension must be .lua".to_string());
     }
-    let read = |p: &std::path::Path| {
-        std::fs::read(p).map(|_| ()).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                format!("open {}: no such file or directory", p.display())
-            } else {
-                format!("open {}: {e}", p.display())
-            }
-        })
-    };
     if path.is_absolute() {
-        return read(path);
+        return Ok(path.to_path_buf());
     }
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     for key in ["XRAY_LOCATION_CONFDIR", "XRAY_LOCATION_CONFIG"] {
@@ -104,7 +120,7 @@ pub(crate) fn lua_script_prepare(script: &str) -> Result<(), String> {
     for dir in dirs {
         let cand = dir.join(script);
         if cand.exists() {
-            return read(&cand);
+            return Ok(cand);
         }
     }
     Err("file does not exist".to_string())
@@ -407,7 +423,36 @@ pub(crate) fn dns_server_from_address(
             "main: failed to create server > app/dns: failed to create client > app/dns: failed to create nameserver > parse \"{}\": {e}", go_quote(base)
         ));
     }
-    // DoH/DoT/localhost/fakedns 这几类官方有专门实现，rxray 还不支持，按原来的做法跳过。
+    // 官方 `strings.EqualFold(u.String(), "fakedns")`：只认整串，据此接上 `fakeDns` 池。
+    if base.eq_ignore_ascii_case("fakedns") && port.is_none() {
+        let mut s = dns::DnsServer::new(std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+        s.kind = dns::ServerKind::Fake;
+        s.endpoint = "fakedns".to_string();
+        return Ok(Some(s));
+    }
+    // 官方 `strings.EqualFold(u.String(), "localhost")`：交给系统解析器。
+    if base.eq_ignore_ascii_case("localhost") && port.is_none() {
+        let mut s = dns::DnsServer::new(std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+        s.kind = dns::ServerKind::Local;
+        s.endpoint = "localhost".to_string();
+        return Ok(Some(s));
+    }
+    // `tcp://` 走代理、`tcp+local://` 直连；rxray 的 DNS 查询没有 dispatcher 引用，
+    // 两者都直连（差异记在提交说明里）。
+    if let Some(rest) = base
+        .strip_prefix("tcp+local://")
+        .or_else(|| base.strip_prefix("tcp://"))
+    {
+        let Some((addr, host_name)) = parse_tcp_dns_target(rest, port) else {
+            return Ok(None);
+        };
+        let mut s = dns::DnsServer::new(addr);
+        s.kind = dns::ServerKind::Tcp;
+        s.host = host_name;
+        s.endpoint = dns_endpoint_text(base, port);
+        return Ok(Some(s));
+    }
+    // DoH/DoT/localhost 这几类官方有专门实现，rxray 还不支持，按原来的做法跳过。
     if base.starts_with("localhost")
         || base.starts_with("fakedns")
         || base.starts_with("https://")
@@ -513,6 +558,36 @@ pub(crate) fn dns_address_url_error(addr: &str) -> Option<&'static str> {
         return Some("first path segment in URL cannot contain colon");
     }
     None
+}
+
+/// `tcp://` 后面的 `host[:port]`（支持 `[::1]:53`），缺端口按 53。主机名返回
+/// `(占位地址, Some(主机名))`，运行期用系统解析补齐。
+pub(crate) fn parse_tcp_dns_target(
+    rest: &str,
+    port: Option<u16>,
+) -> Option<(std::net::SocketAddr, Option<String>)> {
+    let rest = rest.trim_end_matches('/');
+    let (host, host_port) = if let Some(stripped) = rest.strip_prefix('[') {
+        let (inside, tail) = stripped.split_once(']')?;
+        let p = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        (inside, p)
+    } else if let Some((h, p)) = rest.rsplit_once(':') {
+        match p.parse::<u16>() {
+            Ok(p) => (h, Some(p)),
+            Err(_) => (rest, None),
+        }
+    } else {
+        (rest, None)
+    };
+    let p = port.or(host_port).unwrap_or(53);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => Some((std::net::SocketAddr::new(ip, p), None)),
+        Err(_) if !host.is_empty() => Some((
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), p),
+            Some(host.to_string()),
+        )),
+        Err(_) => None,
+    }
 }
 
 pub(crate) fn parse_dns_server(addr: &str) -> Option<dns::DnsServer> {
