@@ -437,6 +437,26 @@ pub(crate) fn dns_server_from_address(
         s.endpoint = "localhost".to_string();
         return Ok(Some(s));
     }
+    // DoH：`https://`（官方经 dispatcher）与 `https+local://`（直连）在 rxray 里都直连；
+    // `h2c://` / `h2c+local://` 官方是明文 HTTP/2，这里退化成明文 HTTP/1.1（记在提交说明）。
+    if let Some((prefix, rest)) = ["https://", "https+local://", "h2c://", "h2c+local://"]
+        .iter()
+        .find_map(|p| base.strip_prefix(p).map(|rest| (*p, rest)))
+    {
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let scheme = if prefix.starts_with("h2c") {
+            "http"
+        } else {
+            "https"
+        };
+        let mut s = dns::DnsServer::new(std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
+        s.kind = dns::ServerKind::Doh;
+        s.url = Some(format!("{scheme}://{rest}"));
+        s.endpoint = dns_endpoint_text(base, port);
+        return Ok(Some(s));
+    }
     // `tcp://` 走代理、`tcp+local://` 直连；rxray 的 DNS 查询没有 dispatcher 引用，
     // 两者都直连（差异记在提交说明里）。
     if let Some(rest) = base
