@@ -14,7 +14,7 @@ use crate::{
     error::{internal_error::InternalConnectionError, Code},
     frame::FrameStream,
     proto::{
-        coding::{Decode as _, Encode},
+        coding::Encode,
         frame::{Frame, Settings},
         stream::StreamType,
         varint::VarInt,
@@ -327,6 +327,9 @@ where
                 Err(StreamErrorIncoming::Unknown(err)) => {
                     #[cfg(feature = "tracing")]
                     tracing::error!("Unknown error when reading stream {}", err);
+                    // 未开 tracing 时 `err` 没有读者，显式消费掉以免 unused_variables。
+                    #[cfg(not(feature = "tracing"))]
+                    let _ = err;
 
                     Some(StreamEnd::Other)
                 }
@@ -381,6 +384,8 @@ where
     }
 }
 
+// `Reset` 的错误码目前只用于内部状态判断，外部无人读取。
+#[allow(dead_code)]
 enum StreamEnd {
     EndOfStream,
     Reset(u64),
