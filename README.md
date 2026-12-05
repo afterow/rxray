@@ -139,7 +139,7 @@ JSON / protobuf 互转：
 | 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
 | 差分对拍 | 官方二进制与 rxray 同配置行为差分管线 | 927 / 927 |
 | 配置构建校验 | settings 字段级错误链用例 | 189 / 189 |
-| 端到端 | 全量 e2e（端口租约 + 并发 + 失败串行复跑） | 182 / 182 |
+| 端到端 | `python3 testenv/run_e2e.py`（194 条串行，本机约 55 分钟） | 见下方「端到端脚本怎么跑」；本轮前 88 条 88 / 88 |
 
 前五项由 `.github/workflows/ci.yml` 在每次 push / PR 自动执行（合规门禁：clippy 告警即失败、格式必须干净）。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
 
@@ -150,11 +150,22 @@ JSON / protobuf 互转：
 1. **`curl` 不能加 `--noproxy '*'`**：那是「所有主机都不用代理」，会把 `-x socks5h://…` 一起绕过去，请求直接打在本地 http.server 上，于是全部用例都会假阳性通过。脚本统一用 `--noproxy ''` 强制走代理。
 2. **服务端 freedom 默认阻断私有地址**：与官方 `getDefaultFinalRule` 一致，服务端 relay 到 `127.0.0.1` 会被 blackhole 30–90 秒。自环配置必须显式 `finalRules: [{"action": "allow", "ip": ["127.0.0.0/8", …]}]`（脚本里是 `SELF_LOOP_ALLOW`）。
 
+### 端到端脚本（`testenv/e2e`）怎么跑
+
+`testenv/run_e2e.py` 串行跑 194 个独立用例，逐条打印 PASS / FAIL，日志落在 `testenv/artifacts/e2e-logs/`。三条硬约束：
+
+1. **必须注入 `XRAY_LOCATION_ASSET=testenv/bin`**（跑器已自动设）。`geoip:cn` 这类规则在配置构建期就要读 `geoip.dat`，默认找可执行文件同级目录，`target/debug/` 下没有，直接 `-test` 报 `failed to open geoip.dat`。
+2. **跑前清掉代理环境变量**（跑器已自动清）。容器里的全局 `http_proxy` 会让脚本内自环的 HTTP 请求走到外部代理，表现成莫名其妙的超时。
+3. **每条用例之间要 `pkill rxray/xray`**（跑器已自动做）。这些脚本用固定端口，上一条没退干净，下一条就报「监听失败」——这个假失败很迷惑，实际代码没问题。
+
+另有 14 个文件不参与：`dns_outbound/dns_server/tls_www` 是被 import 的公共模块，`fbprobe/fbtest/udp_echo/udp_echo_delay/udp_probe/vmess_replay/vmess_tee/ss_udp_reuse/xhttp_limits` 是需要外部 rig 或命令行参数的探针，`bisect/cli_contract` 是交互式排查工具。
+
 ### 已知限制
 
 - xhttp 的 `mode` 必须显式写 `stream-one` / `packet-up` / `stream-up`：缺省（官方语义是 `auto`）时服务端读完请求头直接 EOF，隧道建不起来。冒烟里的三条 xhttp 用例都带了显式 mode。
 - `wireguard` 出站需要 `/dev/net/tun`，容器内无法验证。
-- 全量 e2e（243 个实例）需要多 GB 内存，本机 3G 可用内存跑不动。
+- `testenv/run.sh up` 那套 243 实例的大测试台需要多 GB 内存，本机 3G 可用内存跑不动；日常回归用 `testenv/run_e2e.py` 即可。
+- masque 出站隧道内的 MTU 固定 1280（与官方 connect-ip 客户端一致）。服务端 `masqueSettings.mtu` 下限也是 1280，本端发不出超过它的包，也就不依赖对端回 ICMP PTB —— smoltcp 不做 PMTUD。
 
 ## 仓库结构
 

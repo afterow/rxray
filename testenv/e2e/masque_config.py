@@ -192,7 +192,10 @@ def main():
     c = base_cfg()
     c["outbounds"][0]["streamSettings"]["masqueSettings"]["allowSelfSigned"] = False
     rc, out = rxray(c)
-    check("关闭自签名但无 pin 被拒", rc != 0 and "pinnedPeerCertSha256" in out, out.strip()[:200])
+    # 官方（26.11.9 实测）对「关自签名 + 无 pin」是放行，走系统 CA 校验，不要求 pin。
+    ok_off = official(c)
+    check("关闭自签名但无 pin：与官方一致放行（走系统 CA）",
+          (rc == 0) == (ok_off[0] == 0), f"rxray rc={rc} official rc={ok_off[0]}")
 
     c = base_cfg()
     c["outbounds"][0]["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"] = "aa"
