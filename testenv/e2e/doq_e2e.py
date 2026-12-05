@@ -307,6 +307,15 @@ def main():
             text[-200:],
         )
         check(f"{label}: 不信任时不放行查询", len(HITS) == before, f"hits={HITS[before:]}")
+        # 日志口径逐行对照：决定顺序 / 发起查询 / 单 server 失败 / 出站汇总。
+        server = f"quic+local://127.0.0.1:{doq_port}"
+        for want in [
+            f"app/dns: domain b.test will use DNS in order: [{server}]",
+            f"app/dns: {server} querying: b.test.",
+            f"failed to lookup ip for domain b.test at server {server} in serial query mode > app/dns: record not found",
+            "proxy/dns: ip query > app/dns: returning nil for domain b.test > app/dns: record not found",
+        ]:
+            check(f"{label}: 有日志 {want[:40]}…", want.lower() in text, text[-300:])
 
     srv.close()
     loop.call_soon_threadsafe(loop.stop)

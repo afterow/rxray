@@ -257,6 +257,41 @@ pub struct DnsServer {
 }
 
 impl DnsServer {
+    /// 官方各 name server 的 `Name()`（日志与 `will use DNS in order` 里用它标识上游）：
+    /// UDP 走 `strings.ToUpper(dest.String())` → `UDP:1.1.1.1:53`；TCP 是 `TCP//host:port`
+    /// （local 版 `TCPL//`）；DoH 是 `DOH//host[:port]` / `DOHL//`；DoQ 直接用原 url；
+    /// `localhost` 与 fakedns 是固定名。
+    pub fn name(&self) -> String {
+        match self.kind {
+            ServerKind::Udp => format!("UDP:{}", self.addr),
+            ServerKind::Fake => "FakeDNS".to_string(),
+            ServerKind::Local => "localhost".to_string(),
+            ServerKind::Tcp => format!(
+                "{}//{}",
+                if self.via_local { "TCPL" } else { "TCP" },
+                self.addr_text()
+            ),
+            ServerKind::Doh => {
+                let host = self
+                    .url
+                    .as_deref()
+                    .map(|u| u.split("://").nth(1).unwrap_or(u))
+                    .map(|u| u.split('/').next().unwrap_or(u))
+                    .unwrap_or_default();
+                format!("{}//{}", if self.via_local { "DOHL" } else { "DOH" }, host)
+            }
+            ServerKind::Doq => format!("quic+local://{}", self.addr_text()),
+        }
+    }
+
+    /// `host:port`：域名写法保留域名（官方 `dest.NetAddr()` 同口径）。
+    fn addr_text(&self) -> String {
+        match self.host.as_deref() {
+            Some(h) => format!("{h}:{}", self.addr.port()),
+            None => self.addr.to_string(),
+        }
+    }
+
     pub fn new(addr: SocketAddr) -> Self {
         DnsServer {
             addr,
@@ -371,7 +406,46 @@ pub struct Resolver {
     fake_pools: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::fakedns::FakeDnsPools>>>,
 }
 
+/// 一次上游查询用到的共享状态。单独拆出来是为了让并行查询（`enableParallelQuery`）
+/// 和 serveStale 的后台刷新能在 `tokio::spawn`（要求 `'static`）里跑——此前这两条路径
+/// 都直接调 UDP 的 `query_addr`，对 DoH/TCP/DoQ/fakedns/localhost 上游是错的。
+#[derive(Clone)]
+pub(crate) struct QueryState {
+    doh: std::sync::Arc<
+        std::sync::Mutex<
+            HashMap<
+                usize,
+                std::sync::Arc<tokio::sync::Mutex<Option<crate::net::xdns::doh::DohResolver>>>,
+            >,
+        >,
+    >,
+    doq: std::sync::Arc<
+        std::sync::Mutex<
+            HashMap<
+                usize,
+                std::sync::Arc<tokio::sync::Mutex<Option<(quinn::Endpoint, quinn::Connection)>>>,
+            >,
+        >,
+    >,
+    fake_pools: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::fakedns::FakeDnsPools>>>,
+}
+
+impl QueryState {
+    fn fake_pools(&self) -> Option<std::sync::Arc<crate::fakedns::FakeDnsPools>> {
+        self.fake_pools.get().cloned()
+    }
+}
+
 impl Resolver {
+    /// 把查询需要的共享状态按需克隆一份（Arc 计数 +1，很便宜）。
+    fn qstate(&self) -> QueryState {
+        QueryState {
+            doh: self.doh.clone(),
+            doq: self.doq.clone(),
+            fake_pools: self.fake_pools.clone(),
+        }
+    }
+
     pub fn new(servers: Vec<DnsServer>) -> Self {
         Self::with_hosts(servers, Hosts::default())
     }
@@ -429,6 +503,36 @@ impl Resolver {
     }
 
     /// 供 `destOverride: ["fakedns"]` 反查域名。
+    /// 官方建各 name server 时的启动日志：DoH 打 `DNS: created DOH client for <url>, with h2c <bool>`，
+    /// DoQ 打 `DNS: created Local DNS-over-QUIC client for <url>`；UDP/TCP/localhost/fakedns 不打。
+    pub fn log_created(&self) {
+        for s in &self.servers {
+            match s.kind {
+                ServerKind::Doh => {
+                    let mode = if s.via_local { "DOHL" } else { "DOH" };
+                    let h2c = s.url.as_deref().is_some_and(|u| u.starts_with("http://"));
+                    let shown = s
+                        .url
+                        .as_deref()
+                        .map(|u| u.replacen("http://", "https://", 1))
+                        .unwrap_or_default();
+                    crate::log_line(
+                        crate::LogLevel::Info,
+                        &format!("app/dns: DNS: created {mode} client for {shown}, with h2c {h2c}"),
+                    );
+                }
+                ServerKind::Doq => crate::log_line(
+                    crate::LogLevel::Info,
+                    &format!(
+                        "app/dns: DNS: created Local DNS-over-QUIC client for {}",
+                        s.name()
+                    ),
+                ),
+                _ => {}
+            }
+        }
+    }
+
     pub fn fake_pools(&self) -> Option<std::sync::Arc<crate::fakedns::FakeDnsPools>> {
         self.fake_pools.get().cloned()
     }
@@ -696,7 +800,7 @@ impl Resolver {
                 if until > now {
                     let ttl = ttl_ceil(until, now);
                     crate::logsink::write_dns(
-                        &format!("UDP:{}", self.servers[idx].addr),
+                        &self.servers[idx].name(),
                         "cache HIT:",
                         &format!("{name}."),
                         &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
@@ -731,7 +835,7 @@ impl Resolver {
             }
             // 官方 `nameserver_cached.go` 的 `cache OPTIMISTE:` 分支（serveStale 回旧地址）。
             crate::logsink::write_dns(
-                &format!("UDP:{}", self.servers[idx].addr),
+                &self.servers[idx].name(),
                 "cache OPTIMISTE:",
                 &format!("{name}."),
                 &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
@@ -740,13 +844,38 @@ impl Resolver {
             self.spawn_refresh(idx, name.clone(), qtype);
             return Lookup::Ips(ips, 1);
         }
+        // 官方 `logDecision`：缓存都 miss 之后才打这条决定顺序的 Debug。
+        if !order.is_empty() {
+            let names: Vec<String> = order.iter().map(|&i| self.servers[i].name()).collect();
+            crate::log_line(
+                crate::LogLevel::Debug,
+                &format!(
+                    "app/dns: domain {name} will use DNS in order: [{}]",
+                    names.join(" ")
+                ),
+            );
+        }
         if self.parallel && order.len() > 1 {
             return self.parallel_lookup(&name, qtype, order, want_v4).await;
         }
         let mut empty = false;
         for idx in order {
             let server = &self.servers[idx];
+            let fqdn = format!("{}.", name.trim_end_matches('.'));
+            // 官方 `sendQuery` 的第一行：`<server> querying: <fqdn>`。
+            crate::log_line(
+                crate::LogLevel::Info,
+                &format!("app/dns: {} querying: {fqdn}", server.name()),
+            );
             let Some((ips, ttl, rcode)) = self.query(idx, server, &name, qtype).await else {
+                // 官方 `serialQuery`：拿不到结果（含空应答）都记这一行。
+                crate::log_line(
+                    crate::LogLevel::Info,
+                    &format!(
+                        "app/dns: failed to lookup ip for domain {name} at server {} in serial query mode > app/dns: record not found",
+                        server.name()
+                    ),
+                );
                 continue;
             };
             if rcode != 0 {
@@ -794,12 +923,15 @@ impl Resolver {
         want_v4: bool,
     ) -> Lookup {
         let mut set = tokio::task::JoinSet::new();
+        let st = self.qstate();
         for idx in order {
             let server = self.servers[idx].clone();
             let host = name.to_string();
+            let st = st.clone();
             set.spawn(async move {
-                let r =
-                    query_addr(server.addr, server.timeout, &host, qtype, server.client_ip).await;
+                // 每条分支都走完整的分派（UDP / DoH / DoQ / TCP / fakedns / localhost），
+                // 不能再用 UDP 专用的 query_addr。
+                let r = query_with(&st, idx, &server, &host, qtype).await;
                 (idx, server, r)
             });
         }
@@ -852,10 +984,9 @@ impl Resolver {
             return;
         };
         let cache = self.cache.clone();
+        let st = self.qstate();
         tokio::spawn(async move {
-            let Some((ips, ttl, rcode)) =
-                query_addr(server.addr, server.timeout, &name, qtype, server.client_ip).await
-            else {
+            let Some((ips, ttl, rcode)) = query_with(&st, idx, &server, &name, qtype).await else {
                 return;
             };
             if rcode != 0 {
@@ -882,100 +1013,111 @@ impl Resolver {
         host: &str,
         qtype: u16,
     ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
-        if server.kind == ServerKind::Fake {
-            // 官方 `FakeDNSServer.QueryIP`：ttl 固定 1，池没挂上就是错误。
-            let Some(pools) = self.fake_pools() else {
-                crate::logsink::write_dns(
-                    "FakeDNS",
-                    "Unable to locate a fake DNS Engine",
-                    &format!("{}.", host.trim_end_matches('.')),
-                    &[],
-                    None,
-                );
-                return None;
-            };
-            let v4 = qtype == 1;
-            let v6 = qtype == 28;
-            let ips = pools.get_fake_ip_for_domain3(host, v4, v6);
-            if ips.is_empty() {
-                return Some((Vec::new(), None, 0));
-            }
+        query_with(&self.qstate(), idx, server, host, qtype).await
+    }
+}
+
+/// 真正的一次上游查询：按 `kind` 分派到 UDP / fakedns / localhost / DoH / DoQ / TCP。
+async fn query_with(
+    st: &QueryState,
+    idx: usize,
+    server: &DnsServer,
+    host: &str,
+    qtype: u16,
+) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
+    if server.kind == ServerKind::Fake {
+        // 官方 `FakeDNSServer.QueryIP`：ttl 固定 1，池没挂上就是错误。
+        let Some(pools) = st.fake_pools() else {
             crate::logsink::write_dns(
                 "FakeDNS",
-                "got answer:",
+                "Unable to locate a fake DNS Engine",
                 &format!("{}.", host.trim_end_matches('.')),
-                &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                &[],
                 None,
             );
-            return Some((ips, Some(1), 0));
+            return None;
+        };
+        let v4 = qtype == 1;
+        let v6 = qtype == 28;
+        let ips = pools.get_fake_ip_for_domain3(host, v4, v6);
+        if ips.is_empty() {
+            return Some((Vec::new(), None, 0));
         }
-        if server.kind == ServerKind::Local {
-            // 官方 `LocalNameServer`：直接问系统解析器，TTL 用 `dns.DefaultTTL`（300）。
-            let ips = lookup_local(host, qtype).await;
-            if ips.is_empty() {
-                return Some((Vec::new(), None, 0));
-            }
+        crate::logsink::write_dns(
+            "FakeDNS",
+            "got answer:",
+            &format!("{}.", host.trim_end_matches('.')),
+            &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+            None,
+        );
+        return Some((ips, Some(1), 0));
+    }
+    if server.kind == ServerKind::Local {
+        // 官方 `LocalNameServer`：直接问系统解析器，TTL 用 `dns.DefaultTTL`（300）。
+        let ips = lookup_local(host, qtype).await;
+        if ips.is_empty() {
+            return Some((Vec::new(), None, 0));
+        }
+        crate::logsink::write_dns(
+            "localhost",
+            "got answer:",
+            &format!("{}.", host.trim_end_matches('.')),
+            &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+            Some(Instant::now().saturating_duration_since(Instant::now())),
+        );
+        return Some((ips, Some(300), 0));
+    }
+    if server.kind == ServerKind::Doh {
+        let url = server.url.clone()?;
+        return st
+            .query_doh(idx, &url, server, host, qtype, server.client_ip)
+            .await;
+    }
+    if server.kind == ServerKind::Doq {
+        return st
+            .query_doq(idx, server, host, qtype, server.client_ip)
+            .await;
+    }
+    if server.kind == ServerKind::Tcp {
+        return query_tcp(
+            server.addr,
+            server.host.as_deref(),
+            server.via_local,
+            server.timeout,
+            host,
+            qtype,
+            server.client_ip,
+        )
+        .await;
+    }
+    // 官方 `toDnsContext`：DNS 客户端查上游前挂 `AccessMessage{From: "DNS", To: addr}`，
+    // dispatcher 再补 Detour `<xray.system.uuid> >> <默认出站>`（批次 371）。
+    crate::logsink::write_access_detour(
+        &crate::log_timestamp(),
+        "DNS",
+        &format!("udp:{}", server.addr),
+        Some(&format!(
+            "{} >> {}",
+            crate::logsink::dns_system_tag(),
+            crate::logsink::dns_default_out()
+        )),
+        None,
+    );
+    let start = Instant::now();
+    let res = query_addr(server.addr, server.timeout, host, qtype, server.client_ip).await;
+    if let Some((ips, _ttl, rcode)) = res.as_ref() {
+        if *rcode == 0 && !ips.is_empty() {
+            // 官方 `ClassicNameServer.QueryIP` 的 `log.Record(DNSLog{Status: got answer:})`。
             crate::logsink::write_dns(
-                "localhost",
+                &format!("UDP:{}", server.addr),
                 "got answer:",
                 &format!("{}.", host.trim_end_matches('.')),
                 &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
-                Some(Instant::now().saturating_duration_since(Instant::now())),
+                Some(start.elapsed()),
             );
-            return Some((ips, Some(300), 0));
         }
-        if server.kind == ServerKind::Doh {
-            let url = server.url.clone()?;
-            return self
-                .query_doh(idx, &url, server, host, qtype, server.client_ip)
-                .await;
-        }
-        if server.kind == ServerKind::Doq {
-            return self
-                .query_doq(idx, server, host, qtype, server.client_ip)
-                .await;
-        }
-        if server.kind == ServerKind::Tcp {
-            return query_tcp(
-                server.addr,
-                server.host.as_deref(),
-                server.via_local,
-                server.timeout,
-                host,
-                qtype,
-                server.client_ip,
-            )
-            .await;
-        }
-        // 官方 `toDnsContext`：DNS 客户端查上游前挂 `AccessMessage{From: "DNS", To: addr}`，
-        // dispatcher 再补 Detour `<xray.system.uuid> >> <默认出站>`（批次 371）。
-        crate::logsink::write_access_detour(
-            &crate::log_timestamp(),
-            "DNS",
-            &format!("udp:{}", server.addr),
-            Some(&format!(
-                "{} >> {}",
-                crate::logsink::dns_system_tag(),
-                crate::logsink::dns_default_out()
-            )),
-            None,
-        );
-        let start = Instant::now();
-        let res = query_addr(server.addr, server.timeout, host, qtype, server.client_ip).await;
-        if let Some((ips, _ttl, rcode)) = res.as_ref() {
-            if *rcode == 0 && !ips.is_empty() {
-                // 官方 `ClassicNameServer.QueryIP` 的 `log.Record(DNSLog{Status: got answer:})`。
-                crate::logsink::write_dns(
-                    &format!("UDP:{}", server.addr),
-                    "got answer:",
-                    &format!("{}.", host.trim_end_matches('.')),
-                    &ips.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
-                    Some(start.elapsed()),
-                );
-            }
-        }
-        res
     }
+    res
 }
 
 /// 官方 `IPRecord.getIPs` 的 `ttl := int32(math.Ceil(time.Until(Expire).Seconds()))`：
@@ -1127,7 +1269,7 @@ async fn lookup_local(host: &str, qtype: u16) -> Vec<IpAddr> {
     }
 }
 
-impl Resolver {
+impl QueryState {
     /// DoH：`POST <url>`，`content-type/accept: application/dns-message`（官方
     /// `nameserver_doh.go` 用 `http2.Transport`，这里复用 `xdns` 里那套 h2/h1 客户端）。
     async fn query_doh(
@@ -1172,7 +1314,14 @@ impl Resolver {
                     *guard = Some(c)
                 }
                 Err(e) => {
-                    eprintln!("rxray: DNS DoH connect {url}: {e}");
+                    // 官方 `nameserver_doh.go` 的 transport 报错：`Post "<url>": <err>`。
+                    crate::log_line(
+                        crate::LogLevel::Error,
+                        &format!(
+                            "app/dns: failed to retrieve response for {}. > Post \"{url}\": {e}",
+                            host.trim_end_matches('.')
+                        ),
+                    );
                     return None;
                 }
             }
@@ -1202,7 +1351,7 @@ impl Resolver {
     }
 }
 
-impl Resolver {
+impl QueryState {
     /// DoQ（RFC 9250）：一条 QUIC 连接上每条查询开一条双向流，报文同样是 2 字节长度前缀。
     async fn query_doq(
         &self,
@@ -1251,7 +1400,13 @@ impl Resolver {
                 }
             }
             if let Some(e) = last {
-                eprintln!("rxray: DNS DoQ connect {target}: {e}");
+                crate::log_line(
+                    crate::LogLevel::Error,
+                    &format!(
+                        "app/dns: failed to open quic connection > {}",
+                        go_quic_err(&e)
+                    ),
+                );
                 return None;
             }
         }
@@ -1308,12 +1463,35 @@ async fn query_h2c(
     let h = uri.host()?.to_string();
     let port = uri.port_u16().unwrap_or(80);
     let fut = async {
-        let tcp = tokio::net::TcpStream::connect((h.as_str(), port))
-            .await
-            .ok()?;
+        let tcp = match tokio::net::TcpStream::connect((h.as_str(), port)).await {
+            Ok(t) => t,
+            Err(e) => {
+                // 官方 transport 的报错口径：`Post "<url>": <err>`。
+                crate::log_line(
+                    crate::LogLevel::Error,
+                    &format!(
+                        "app/dns: failed to retrieve response for {}. > Post \"{shown}\": {e}",
+                        host.trim_end_matches('.')
+                    ),
+                );
+                return None;
+            }
+        };
         tcp.set_nodelay(true).ok();
         log_dns_access(shown, via_local);
-        let (mut send, conn) = h2::client::handshake(tcp).await.ok()?;
+        let (mut send, conn) = match h2::client::handshake(tcp).await {
+            Ok(v) => v,
+            Err(e) => {
+                crate::log_line(
+                    crate::LogLevel::Error,
+                    &format!(
+                        "app/dns: failed to retrieve response for {}. > Post \"{shown}\": {e}",
+                        host.trim_end_matches('.')
+                    ),
+                );
+                return None;
+            }
+        };
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -1427,6 +1605,20 @@ async fn query_tcp(
 /// 带 `+local` 的走 `internet.DialSystem` 直连，detour 是 `local`；不带的走 dispatcher，
 /// detour 由 dispatcher 填成 `<system> >> <默认出站>`。rxray 的 DNS 查询目前都直连，
 /// 这里只按取址方式选日志内容，让 access 输出与官方一致（真实路径差异见提交说明）。
+/// rustls/quinn 的握手错误折成 Go 侧文案：官方在 DoQ 上看到的就是
+/// `CRYPTO_ERROR 0x12a (local): tls: failed to verify certificate: x509: <原因>`。
+fn go_quic_err(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    if text.contains("UnknownIssuer") {
+        return "CRYPTO_ERROR 0x12a (local): tls: failed to verify certificate: x509: certificate signed by unknown authority".to_string();
+    }
+    if text.contains("NotValidForName") {
+        let name = text.split_whitespace().last().unwrap_or("").to_string();
+        return format!("CRYPTO_ERROR 0x12a (local): tls: failed to verify certificate: x509: certificate is not valid for any names, but wanted to match {name}");
+    }
+    text
+}
+
 fn log_dns_access(to: &str, via_local: bool) {
     let detour = if via_local {
         "local".to_string()
