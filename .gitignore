@@ -24,3 +24,8 @@ artifacts/logs/e2e-*.log
 
 # 批次工作记录不入库
 artifacts/
+
+# 误提交的日志与终端输出
+/a.log
+/stdout
+testenv/probe/*.log
