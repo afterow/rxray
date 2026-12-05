@@ -58,8 +58,12 @@ fn parse_levels(cfg: &crate::Config) -> HashMap<u32, Timeouts> {
             map.insert(
                 level,
                 Timeouts {
-                    handshake: lv.handshake.map_or(d.handshake, |s| Duration::from_secs(s.into())),
-                    conn_idle: lv.conn_idle.map_or(d.conn_idle, |s| Duration::from_secs(s.into())),
+                    handshake: lv
+                        .handshake
+                        .map_or(d.handshake, |s| Duration::from_secs(s.into())),
+                    conn_idle: lv
+                        .conn_idle
+                        .map_or(d.conn_idle, |s| Duration::from_secs(s.into())),
                     uplink_only: lv
                         .uplink_only
                         .map_or(d.uplink_only, |s| Duration::from_secs(s.into())),
