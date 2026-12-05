@@ -10,6 +10,7 @@
 用例（每个 binary 各起一份 xray，dokodemo UDP + `dns` 出站做 DNS 入口）：
   1. `tcp://127.0.0.1:<桩>`：查询走 TCP 桩，拿到 127.0.0.1 与桩给的 TTL 30；
   2. `tcp+local://127.0.0.1:<桩>`：同样命中桩；
+  2b. `tcp://localhost:<桩>`：主机名先解析再连（官方交给 dispatcher，rxray 用系统解析）；
   3. `"localhost"`：查 `localhost` 拿到 127.0.0.1，TTL 300。
 
 端口：DNS 入口 UDP 19771 / 19772 / 19773，TCP DNS 桩随机。
@@ -203,6 +204,7 @@ def main():
     cases = [
         ("tcp://", lambda: f"tcp://127.0.0.1:{up}", 30),
         ("tcp+local://", lambda: f"tcp+local://127.0.0.1:{up}", 30),
+        ("tcp://localhost", lambda: f"tcp://localhost:{up}", 30),
     ]
     port = 19771
     for binary, label in [(OFFICIAL, "官方"), (RXRAY, "rxray")]:
