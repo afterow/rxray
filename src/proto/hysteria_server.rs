@@ -2378,16 +2378,11 @@ pub async fn serve_with_socket(
                     // 后续 DATA 帧，流结束由 QUIC FIN 表示（读不到帧即 FIN）。
                     let mut req_body = Vec::new();
                     let mut body_overflow = false;
-                    loop {
-                        match read_frame(&mut recv).await {
-                            Ok((0x0, payload)) => {
-                                req_body.extend_from_slice(&payload);
-                                if req_body.len() > 1024 * 1024 {
-                                    body_overflow = true;
-                                    break;
-                                }
-                            }
-                            _ => break,
+                    while let Ok((0x0, payload)) = read_frame(&mut recv).await {
+                        req_body.extend_from_slice(&payload);
+                        if req_body.len() > 1024 * 1024 {
+                            body_overflow = true;
+                            break;
                         }
                     }
                     if body_overflow {

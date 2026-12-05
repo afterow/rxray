@@ -222,18 +222,13 @@ pub(crate) async fn handle_udp(
                         let itag = inbound_tag.to_string();
                         let otag = outbound_tag.to_string();
                         tokio::spawn(async move {
-                            loop {
-                                match trojan::read_packet(&mut rd).await {
-                                    Ok((_h, _p, payload)) => {
-                                        crate::stats::add_inbound(&itag, 0, payload.len() as u64);
-                                        crate::stats::add_outbound(&otag, 0, payload.len() as u64);
-                                        crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", payload.len()));
-                                        let mut out = hdr2.clone();
-                                        out.extend_from_slice(&payload);
-                                        let _ = s2.send_to(&out, peer2).await;
-                                    }
-                                    Err(_) => break,
-                                }
+                            while let Ok((_h, _p, payload)) = trojan::read_packet(&mut rd).await {
+                                crate::stats::add_inbound(&itag, 0, payload.len() as u64);
+                                crate::stats::add_outbound(&otag, 0, payload.len() as u64);
+                                crate::log_line(crate::LogLevel::Debug, &format!("[{sid}] proxy/socks: writing back UDP response with {} bytes", payload.len()));
+                                let mut out = hdr2.clone();
+                                out.extend_from_slice(&payload);
+                                let _ = s2.send_to(&out, peer2).await;
                             }
                         });
                         let host2 = host.clone();
@@ -544,14 +539,9 @@ pub(crate) async fn open_udp_outbound(
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
-            loop {
-                match trojan::read_packet(&mut rd).await {
-                    Ok((_h, _p, payload)) => {
-                        if tx_out.send(payload).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok((_h, _p, payload)) = trojan::read_packet(&mut rd).await {
+                if tx_out.send(payload).is_err() {
+                    break;
                 }
             }
         });

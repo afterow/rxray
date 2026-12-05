@@ -173,10 +173,7 @@ fn parse_go_duration(s: &str) -> Option<i64> {
     let mut unit = String::new();
     let mut any = false;
     let mut it = s.chars().peekable();
-    loop {
-        let Some(c) = it.next() else {
-            break;
-        };
+    while let Some(c) = it.next() {
         if c.is_ascii_digit() || c == '.' || (c == '-' && num.is_empty() && unit.is_empty()) {
             if !unit.is_empty() {
                 total += apply_unit(&num, &unit)?;

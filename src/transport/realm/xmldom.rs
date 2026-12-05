@@ -98,8 +98,7 @@ pub fn parse(src: &str) -> Option<Element> {
     // 栈底是虚拟根，用来收集顶层元素。
     let mut stack: Vec<Element> = vec![Element { name: String::new(), ..Default::default() }];
     let mut rest = src;
-    loop {
-        let Some(lt) = rest.find('<') else { break };
+    while let Some(lt) = rest.find('<') {
         let text = &rest[..lt];
         if !text.trim().is_empty() {
             // 文本只挂在当前元素上；混合内容（文本+子元素）里我们只关心纯文本叶子。

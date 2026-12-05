@@ -897,11 +897,8 @@ pub async fn connect(
     let reader_conn = conn.clone();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 4096];
-        loop {
-            match sock.recv(&mut buf).await {
-                Ok(n) => reader_conn.feed(parse_packet(&buf[..n])),
-                Err(_) => break,
-            }
+        while let Ok(n) = sock.recv(&mut buf).await {
+            reader_conn.feed(parse_packet(&buf[..n]));
         }
     });
 
