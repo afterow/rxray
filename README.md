@@ -141,8 +141,15 @@ JSON / protobuf 互转：
 ## 仓库结构
 
 ```
-src/            内核实现，按协议 / 传输 / 配置工具分层（98 个协议与传输模块）
-  app/          运行期分层，从原单文件 main.rs 拆出（22 个模块，见下）
+src/            内核实现，按功能分组的模块树（101 个模块 + main.rs）
+  proto/        代理协议：出入站编解码与数据面（29）
+  transport/    传输与伪装：TLS/QUIC/H2/H3/WS/gRPC/KCP/XHTTP/MASQUE/finalmask（41 + realm、h3_qpack）
+  conf/         配置解析、格式转换、合并与 CLI 帮助（11）
+  net/          路由、DNS、geo 数据、sockopt 与嗅探（7 + xdns、xicmp）
+  obs/          流量统计、expvar、stats gRPC 与日志落地（5）
+  util/         随机数、时长解析、KDF 与 session id（4）
+  app/          运行期分层，从原单文件 main.rs 拆出（21，见下）
+  main.rs       模块声明、全局预导入与 fn main()
 testenv/        对照测试台（官方二进制 + 探针 + 互通台）
   e2e/          端到端用例与探针脚本（182 条用例的执行体）
   scripts/      独立验收脚本（masque 系列 *.sh）
