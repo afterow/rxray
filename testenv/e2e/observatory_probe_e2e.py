@@ -7,7 +7,10 @@
 没有成员时每轮打 `no outbound matches subjectSelector [<tags>]`。本脚本对官方与 rxray
 各跑一遍（freedom 出站 + 本地 204 服务），并逐字比对去掉时间戳后的日志。
 """
-import json
+import os, json
+
+# 仓库根，兼容非本机路径（原来硬编码 /home/user/rxray）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import os
 import re
 import signal
@@ -18,8 +21,8 @@ import tempfile
 import threading
 import time
 
-OFFICIAL = "/home/user/rxray/testenv/bin/xray"
-RXRAY = os.environ.get("RXRAY_BIN", "/home/user/rxray/target/debug/rxray")
+OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(ROOT, "bin", "xray")
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
 ok = 0
 fail = 0

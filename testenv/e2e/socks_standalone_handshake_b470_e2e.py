@@ -52,7 +52,10 @@ rxray 侧（默认二进制 target/debug/rxray）：
 （pgrep 用 `xra[y]`/`rxra[y]` 字符类写法核对，**禁止 pkill -f 裸匹配**）；启动时仅清理
 cmdline 含本脚本临时配置前缀 `b470-` 的历史孤儿，绝不触碰并行线进程。
 """
-import argparse
+import os, argparse
+
+# 仓库根，兼容非本机路径（原来硬编码 /home/user/rxray）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import json
 import os
 import re

@@ -17,7 +17,10 @@
 
 用法：XRAY_BIN_RXRAY=/home/user/rxray/target/debug/rxray python3 testenv/socks_udp_missing_tag_b467_e2e.py
 """
-import json
+import os, json
+
+# 仓库根，兼容非本机路径（原来硬编码 /home/user/rxray）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import os
 import re
 import socket
@@ -28,7 +31,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OFFICIAL = os.path.join(os.path.dirname(HERE), "bin", "xray")  # testenv/bin/xray
-RXRAY = os.environ.get("XRAY_BIN_RXRAY") or "/home/user/rxray/target/debug/rxray"
+RXRAY = os.environ.get("XRAY_BIN_RXRAY") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 LOGDIR = os.path.join(os.path.dirname(HERE), "artifacts", "logs")
 os.makedirs(LOGDIR, exist_ok=True)
 

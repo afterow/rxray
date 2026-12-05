@@ -19,7 +19,10 @@
 不稳定字段说明：alive 行末尾的探活耗时（如 0.003540261）每次运行、每个二进制都不同，
 属于时间戳类不稳定字段，用 `\\d+\\.\\d+` 正则占位；其余前缀与 tag 均整行逐字断言。
 """
-import concurrent.futures
+import os, concurrent.futures
+
+# 仓库根，兼容非本机路径（原来硬编码 /home/user/rxray）
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import json
 import os
 import re
@@ -29,9 +32,9 @@ import tempfile
 import threading
 import time
 
-OFFICIAL = "/home/user/rxray/testenv/bin/xray"
-RXRAY = os.environ.get("RXRAY_BIN", "/home/user/rxray/target/debug/rxray")
-ASSET = "/home/user/rxray/testenv/bin"
+OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(ROOT, "bin", "xray")
+RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
+ASSET = os.environ.get("XRAY_LOCATION_ASSET") or os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
 
 ok = 0
