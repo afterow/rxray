@@ -7,6 +7,12 @@
 //! - `UplinkOnly` / `DownlinkOnly` = 1s
 //!
 //! 配置里 `policy.levels.<level>` 写了哪个字段就覆盖哪个，其余取默认。
+//!
+//! 数据面只接入了 `connIdle`（socks 出站 UDP 关联的空闲回收）。入站/出站 TCP
+//! 隧道**不做**超时：官方虽把这些值交给 `signal.CancelAfterInactivity`，但取消的
+//! context 打断不了阻塞中的 `io.Reader.Read`，实测官方在 `connIdle: 1` 下静置 2.5s
+//! 后照样收发（`testenv/e2e/policy_conn_idle_e2e.py` 有官方对照），所以再做一个
+//! 「静置就断」的超时反而是与官方不一致的行为。
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -45,19 +51,15 @@ fn parse_levels(cfg: &crate::Config) -> HashMap<u32, Timeouts> {
     if let Some(policy) = cfg.policy.as_ref() {
         for (k, lv) in &policy.levels {
             let Ok(level) = k.trim().parse::<u32>() else {
-                // 官方 `strconv.Atoi` 失败时该条被忽略（`infra/conf` 只按数字键取）。
+                // 官方 `strconv.Atoi` 失败时该条被忽略。
                 continue;
             };
             let d = Timeouts::default();
             map.insert(
                 level,
                 Timeouts {
-                    handshake: lv
-                        .handshake
-                        .map_or(d.handshake, |s| Duration::from_secs(s.into())),
-                    conn_idle: lv
-                        .conn_idle
-                        .map_or(d.conn_idle, |s| Duration::from_secs(s.into())),
+                    handshake: lv.handshake.map_or(d.handshake, |s| Duration::from_secs(s.into())),
+                    conn_idle: lv.conn_idle.map_or(d.conn_idle, |s| Duration::from_secs(s.into())),
                     uplink_only: lv
                         .uplink_only
                         .map_or(d.uplink_only, |s| Duration::from_secs(s.into())),
