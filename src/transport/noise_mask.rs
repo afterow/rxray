@@ -347,8 +347,8 @@ fn first_bad_base64(s: &str) -> usize {
         if end > bytes.len() {
             end = bytes.len();
         }
-        for j in i..end {
-            if !OK.contains(&bytes[j]) {
+        for (j, b) in bytes.iter().enumerate().take(end).skip(i) {
+            if !OK.contains(b) {
                 return j;
             }
         }
