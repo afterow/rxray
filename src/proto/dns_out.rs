@@ -420,13 +420,10 @@ pub async fn serve_udp(
                             roundtrip(&route, &msg).await
                         } else {
                             if up_udp.is_none() {
-                                match tokio::net::UdpSocket::bind("127.0.0.1:0").await {
-                                    Ok(s) => {
-                                        if s.connect(&route.addr).await.is_ok() {
-                                            up_udp = Some(Arc::new(s));
-                                        }
+                                if let Ok(s) = tokio::net::UdpSocket::bind("127.0.0.1:0").await {
+                                    if s.connect(&route.addr).await.is_ok() {
+                                        up_udp = Some(Arc::new(s));
                                     }
-                                    Err(_) => {}
                                 }
                             }
                             match up_udp.as_ref() {

@@ -5314,13 +5314,12 @@ fn build_masque_settings(raw: &Value) -> Result<Value, String> {
             "host" | "capsule-protocol" => {
                 return Err(format!("\"headers\" can't contain \"{k}\""))
             }
-            "authorization" => {
-                if !user.is_empty() || !pass.is_empty() {
+            "authorization"
+                if (!user.is_empty() || !pass.is_empty()) => {
                     return Err(format!(
                         "\"headers\" can't contain \"{k}\" when \"user\" or \"pass\" is set"
                     ));
                 }
-            }
             _ => {}
         }
     }
