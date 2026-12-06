@@ -1495,13 +1495,15 @@ mod xdrive_checks {
     }
 
     #[test]
-    fn xdrive_with_vlessenc_and_mux_is_rejected_not_silently_accepted() {
+    fn xdrive_with_vlessenc_and_mux_is_accepted() {
         let enc = "mlkem768x25519plus.native.0rtt.AAAA";
         let json = format!(
             r#"{{"protocol":"vless","streamSettings":{{"network":"xdrive"}},"mux":{{"enabled":true,"concurrency":8}},"settings":{{"vnext":[{{"address":"a","port":1,"users":[{{"id":"b2f3d4c5-1111-2222-3333-444455556666","encryption":"{enc}"}}]}}]}}}}"#
         );
-        let e = validate_out_protocol(&ob(&json)).unwrap_err();
-        assert!(e.contains("data plane"), "{e}");
+        assert!(
+            validate_out_protocol(&ob(&json)).is_ok(),
+            "xdrive 的 VLESS Encryption 数据面已实现（service=local），校验应放行"
+        );
     }
 }
 
