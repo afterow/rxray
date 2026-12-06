@@ -177,7 +177,6 @@ pub(crate) fn validate_mask_chain(
     known: &[&str],
     is_udp: bool,
 ) -> Result<(), String> {
-    let mut seen_filter = false;
     for entry in chain {
         if !known.contains(&entry.kind.as_str()) {
             return Err(format!(
@@ -186,12 +185,8 @@ pub(crate) fn validate_mask_chain(
             ));
         }
         if entry.kind == "filter" {
-            if seen_filter {
-                return Err(format!(
-                    "{mask_prefix} > finalmask: multiple filter entries in one chain are not implemented (rxray supports one)"
-                ));
-            }
-            seen_filter = true;
+            // 官方把每个 `filter` 各自包一层 listener，一条链里出现多条是合法的
+            // （逐层过筛，逻辑与）；这里逐条校验，运行期由 maskfilter 叠加。
             // 官方客户端侧 filter 也走 Build（只是运行期不生效），这里同样校验。
             maskfilter::MaskFilter::from_settings(entry.settings.as_ref()).map_err(|e| {
                 format!("{mask_prefix} > infra/conf: failed to build mask with type filter > infra/conf: {e}")
