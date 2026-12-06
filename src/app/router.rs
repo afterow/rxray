@@ -1382,17 +1382,15 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
             let dst = match req.host.parse::<std::net::IpAddr>() {
                 Ok(ip) => std::net::SocketAddr::new(ip, req.port),
                 Err(_) => {
-                    // 官方按 domainStrategy 解析域名后再进隧道（隧道里没有 DNS）。
+                    // 官方 `MakeResolveLocal`：先解析，再按
+                    // `streamSettings.sockopt.domainStrategy` 收窄 IP 池，最后随机挑一个。
                     let ips = resolver.lookup(&req.host).await.unwrap_or_default();
-                    let pick = ips
-                        .into_iter()
-                        .find(|ip| ip.is_ipv4() || ob.allows_ipv6())
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::NotFound,
-                                format!("wireguard 无法解析 {}", req.host),
-                            )
-                        })?;
+                    let pick = ob.pick_ip(&ips).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("wireguard 无法解析 {}", req.host),
+                        )
+                    })?;
                     std::net::SocketAddr::new(pick, req.port)
                 }
             };
