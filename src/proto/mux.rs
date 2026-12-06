@@ -609,6 +609,39 @@ where
                         Some(t) => t,
                         None => continue,
                     };
+                    // 官方 `app/reverse/bridge.go` 的 `isInternalDomain`：目标是内部域
+                    // `reverse`（端口 0）的子流是 portal 发来的 Control 心跳，
+                    // 只解析不转发，也不进 routing。
+                    if target.host == crate::app::reverse::INTERNAL_DOMAIN {
+                        let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        let tag = bridge
+                            .as_ref()
+                            .map(|b| b.in_tag.clone())
+                            .unwrap_or_default();
+                        tokio::spawn(async move {
+                            let mut buf: Vec<u8> = Vec::new();
+                            while let Some(d) = up_rx.recv().await {
+                                buf.extend_from_slice(&d);
+                                while let Some((state, used)) =
+                                    crate::app::reverse::parse_control(&buf)
+                                {
+                                    buf.drain(..used);
+                                    crate::log_line(
+                                        crate::LogLevel::Info,
+                                        &format!(
+                                            "app/reverse: bridge {tag} control state {}",
+                                            if state == 1 { "DRAIN" } else { "ACTIVE" }
+                                        ),
+                                    );
+                                }
+                            }
+                        });
+                        sessions.insert(frame.session, Session { up: up_tx.clone() });
+                        if let Some(data) = frame.data {
+                            let _ = up_tx.send(data);
+                        }
+                        continue;
+                    }
                     // 反向代理 bridge：这条连接是内网侧主动拨出去的反向通道，
                     // 子流代表「portal 收到的一次请求」，要按本机 routing 分发
                     // （文档里 `inboundTag: ["reverse-in"] → freedom redirect` 就靠这一步）。
