@@ -318,6 +318,51 @@ fn vless_user_table(tag: &str) -> Option<crate::proto::vless_server::UserTable> 
         .cloned()
 }
 
+/// 用户表所属协议：`inbounduser` 输出 account 时 vless 与 vmess 形状不同
+/// （vmess 带 `securitySettings` 与 `testsEnabled`，typed 名也不同）。默认按 vless 处理。
+static USER_TABLE_PROTOS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, bool>>,
+> = std::sync::OnceLock::new();
+
+pub fn register_user_table_proto(tag: &str, is_vmess: bool) {
+    USER_TABLE_PROTOS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(tag.to_string(), is_vmess);
+}
+
+fn user_table_is_vmess(tag: &str) -> bool {
+    USER_TABLE_PROTOS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(tag)
+        .copied()
+        .unwrap_or(false)
+}
+
+/// 官方 `SecurityConfig.GetSecurityType()`：`auto`/未知按硬件归一成具体算法
+/// （有 AES-GCM 硬件加速用 AES128_GCM，否则 CHACHA20_POLY1305）。
+pub(crate) fn vmess_security_type(raw: Option<&str>) -> &'static str {
+    // 既认配置里的写法（`aes-128-gcm`），也认 proto 枚举名（`AES128_GCM`）：`adu` 附带的
+    // 用户是配置文件形态，但 `AlterInbound` 的 account 里已经是枚举名。
+    let normalized = raw.unwrap_or("").to_ascii_lowercase().replace('_', "-");
+    match normalized.as_str() {
+        "aes-128-gcm" | "aes128-gcm" => "AES128_GCM",
+        "chacha20-poly1305" => "CHACHA20_POLY1305",
+        _ => {
+            // 官方 `HasAESGCMHardwareSupport`：x86_64 与 arm64 基本都带，其他架构按软实现走
+            // CHACHA20。这里只区分架构，不再探 CPU flags（差异极小且无法在待测机验证）。
+            if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+                "AES128_GCM"
+            } else {
+                "CHACHA20_POLY1305"
+            }
+        }
+    }
+}
+
 /// `trojan` 入站的运行期用户表：官方 `trojan.Validator` 同样是 `UserManager`，
 /// `api adu/rmu` 改完当场生效（批次 473）。
 static TROJAN_USER_TABLES: std::sync::OnceLock<
@@ -1249,6 +1294,7 @@ fn rule_tag_of(v: &Value) -> String {
 /// 所以 `adu` 之后能看到新用户；`lsi` 读 handler 的静态 `ProxySettings`，看不到。
 pub(crate) fn vless_users_pb(tag: &str) -> Option<Vec<Value>> {
     let table = vless_user_table(tag)?;
+    let is_vmess = user_table_is_vmess(tag);
     let list = table.read().unwrap_or_else(|e| e.into_inner());
     Some(
         list.iter()
@@ -1260,17 +1306,51 @@ pub(crate) fn vless_users_pb(tag: &str) -> Option<Vec<Value>> {
                 if u.level != 0 {
                     m.insert("level".into(), json!(u.level));
                 }
-                m.insert(
-                    "account".into(),
-                    json!({
-                        "_TypedMessage_": "xray.proxy.vless.Account",
-                        "id": crate::gencmd::fmt_uuid(&u.uuid),
-                    }),
-                );
+                if is_vmess {
+                    // 官方 `vmess.MemoryAccount.ToProto()`：id + securitySettings.type
+                    // （`AsAccount` 里已按 `GetSecurityType()` 归一）+ 非空的 testsEnabled。
+                    let mut acc = serde_json::Map::new();
+                    acc.insert("_TypedMessage_".into(), json!("xray.proxy.vmess.Account"));
+                    acc.insert("id".into(), json!(crate::gencmd::fmt_uuid(&u.uuid)));
+                    acc.insert(
+                        "securitySettings".into(),
+                        json!({"type": vmess_security_type(u.security.as_deref())}),
+                    );
+                    if let Some(t) = vmess_tests_enabled(u.experiments.as_deref()) {
+                        acc.insert("testsEnabled".into(), json!(t));
+                    }
+                    m.insert("account".into(), Value::Object(acc));
+                } else {
+                    m.insert(
+                        "account".into(),
+                        json!({
+                            "_TypedMessage_": "xray.proxy.vless.Account",
+                            "id": crate::gencmd::fmt_uuid(&u.uuid),
+                        }),
+                    );
+                }
                 Value::Object(m)
             })
             .collect(),
     )
+}
+
+/// 官方 `vmess.MemoryAccount.ToProto()`：`testsEnabled` 不是原样透传，而是按解析出的两个
+/// 布尔重拼 —— `AuthenticatedLength` 后面固定跟一个 `|`，`NoTerminationSignal` 再追加。
+fn vmess_tests_enabled(raw: Option<&str>) -> Option<String> {
+    let raw = raw.unwrap_or("");
+    let mut out = String::new();
+    if raw.contains("AuthenticatedLength") {
+        out.push_str("AuthenticatedLength|");
+    }
+    if raw.contains("NoTerminationSignal") {
+        out.push_str("NoTerminationSignal");
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// `AddUserOperation` 落到运行期表：官方 `protocol.User.ToMemoryUser()` 先解析 account，
@@ -1291,11 +1371,28 @@ pub(crate) fn apply_vless_add_user(
         .ok_or_else(|| "failed to parse user > vless 用户缺少 id".to_string())?;
     let uuid = crate::config::parse_uuid(id).map_err(|e| format!("failed to parse user > {e}"))?;
     let level = user.get("level").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
+    // vmess 的 account 多两个字段：`securitySettings.type` 与 `testsEnabled`。
+    let security = account
+        .get("securitySettings")
+        .and_then(|s| s.get("type"))
+        .and_then(|t| t.as_str())
+        .map(|t| t.to_string());
+    let experiments = account
+        .get("testsEnabled")
+        .and_then(|t| t.as_str())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string());
     let mut list = table.write().unwrap_or_else(|e| e.into_inner());
     if !email.is_empty() && list.iter().any(|u| u.email.eq_ignore_ascii_case(&email)) {
         return Err(format!("User {email} already exists."));
     }
-    list.push(crate::proto::vless_server::VlessUser { uuid, email, level });
+    list.push(crate::proto::vless_server::VlessUser {
+        uuid,
+        email,
+        level,
+        security,
+        experiments,
+    });
     Ok(())
 }
 
@@ -1404,11 +1501,14 @@ pub(crate) fn apply_trojan_remove_user(
 }
 
 fn is_user_manager(inbound: &Value) -> bool {
-    inbound
-        .get("proxySettings")
-        .and_then(|p| p.get("users"))
-        .map(|u| u.is_array())
-        .unwrap_or(false)
+    // vless/trojan/ss 的 proxySettings 是 `users[]`；vmess 的 `inbound.Config` 只有单个
+    // `user`（官方 `vmess.Handler` 照样实现 `UserManager`），两者都算。
+    let p = inbound.get("proxySettings").unwrap_or(&Value::Null);
+    match p.get("users") {
+        Some(u) => u.is_array(),
+        // vmess 的重复字段名就是 `user`（repeated，dump 成数组）。
+        None => p.get("user").map(|u| u.is_array()).unwrap_or(false),
+    }
 }
 
 /// 从 shape 推断协议名（用于复刻 `proxy/<proto>: ...` 错误前缀）。
@@ -1422,7 +1522,9 @@ fn inbound_proto_name(inbound: &Value) -> &'static str {
     {
         "xray.proxy.trojan.ServerConfig" => return "trojan",
         "xray.proxy.vless.inbound.Config" => return "vless",
-        "xray.proxy.vmess.inbound.Config" => return "vmess",
+        // 官方 vmess 的 `AddUser`/`RemoveUser` 报错挂在 inbound 层，
+        // 前缀是 `proxy/vmess/inbound:` 而不是 `proxy/vmess:`。
+        "xray.proxy.vmess.inbound.Config" => return "vmess/inbound",
         "xray.proxy.shadowsocks.ServerConfig" => return "shadowsocks",
         "xray.proxy.shadowsocks_2022.MultiUserServerConfig" => return "shadowsocks-2022",
         _ => {}

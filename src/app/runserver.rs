@@ -17,6 +17,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
     } else {
         return Err("no vless/vmess/trojan inbound in config".to_string());
     };
+    let is_vmess = matches!(kind, ProxyKind::Vmess);
     // vless / vmess 入站 TCP 也走同一个 dispatcher（需要 `Ctx`），UDP 复用 trojan 的判定器。
     let tcp_tag = inbound.tag.clone().unwrap_or_default();
     if let Some(dec) = inbound
@@ -158,6 +159,14 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                         uuid,
                         email: c.email.clone().unwrap_or_default(),
                         level: c.level.unwrap_or(0),
+                        // 只有 vmess 的 account 带 security/experiments，vless 这两个字段在
+                        // `inbounduser` 里不出现。
+                        security: if is_vmess { c.security.clone() } else { None },
+                        experiments: if is_vmess {
+                            c.experiments.clone()
+                        } else {
+                            None
+                        },
                     })
                 })
                 .collect()
@@ -172,6 +181,8 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
         &inbound.tag.clone().unwrap_or_default(),
         users.clone(),
     );
+    // `inbounduser` 要按协议输出不同的 account（vmess 带 `securitySettings`/`testsEnabled`）。
+    crate::obs::api::register_user_table_proto(&inbound.tag.clone().unwrap_or_default(), is_vmess);
 
     let short_ids: Vec<Vec<u8>> = rs
         .map(|r| r.short_ids.as_slice())
