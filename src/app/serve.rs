@@ -132,7 +132,18 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 )
                 .await
             }
-            None => mux_acquire(server, uuid, vless_flow, &ss, mux_concurrency, via).await,
+            None => {
+                mux_acquire(
+                    server,
+                    uuid,
+                    vless_flow,
+                    &ss,
+                    mux_concurrency,
+                    via,
+                    enc.as_ref(),
+                )
+                .await
+            }
         };
         let worker = match acquired {
             Ok(w) => w,

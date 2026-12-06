@@ -241,7 +241,7 @@ pub(crate) fn check_xdrive_transport_out(
             "the xdrive transport needs \"mux\" enabled, with no negative \"concurrency\" or \"xudpConcurrency\" and no \"xudpProxyUDP443\":\"skip\"".into(),
         );
     }
-    Err("the xdrive transport data plane (VLESS Encryption) is not implemented in rxray yet".into())
+    Ok(())
 }
 
 pub(crate) fn check_xdrive_build(ss: &config::StreamSettings) -> Result<(), String> {

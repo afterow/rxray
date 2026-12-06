@@ -644,6 +644,14 @@ pub(crate) async fn open_transport_inner(
     } else {
         network
     };
+    // `network: "xdrive"`：连接不在 TCP 上，而是走对象存储的目录树；加密由 VLESS
+    // Encryption 负责，外层不再套 TLS。
+    if network == "xdrive" {
+        let conn = crate::xdrive::dial(ss.xdrive_settings.as_ref())
+            .await
+            .map_err(|e| io::Error::other(format!("transport/internet/xdrive: {e}")))?;
+        return Ok(Transport::Xdrive(Box::new(conn)));
+    }
     if network == "xhttp" {
         check_xhttp_download_settings(ss)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -1011,6 +1019,9 @@ pub(crate) async fn mux_acquire(
     ss: &StreamSettings,
     concurrency: usize,
     via: Option<std::net::IpAddr>,
+    // vless 出站开了 VLESS Encryption 时，mux 的载波也要先过 enc 层
+    // （官方 `proxy/vless/outbound` 先 `ClientInstance.Handshake`，再写 mux 请求）。
+    enc: Option<&VlessEncSpec>,
 ) -> io::Result<std::sync::Arc<mux::Worker>> {
     const WORKER_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
     let key = mux_pool_key(server, uuid, flow, ss, via);
@@ -1029,6 +1040,20 @@ pub(crate) async fn mux_acquire(
     }
 
     let mut stream = open_transport(server, ss, via).await?;
+    if let Some(spec) = enc {
+        let inst = enc_client_for(spec)?;
+        let conn = {
+            let mut g = inst.lock().await;
+            g.handshake(stream, true)
+                .await
+                .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?
+        };
+        let (plain, enc_side) = tokio::io::duplex(crate::app::policy::pipe_capacity(0));
+        tokio::spawn(async move {
+            let _ = vless_enc::pump(conn, enc_side).await;
+        });
+        stream = Transport::Enc(plain);
+    }
     vless::write_mux_request(&mut stream, uuid, flow).await?;
     let worker = mux::Worker::new(stream, 2).await?;
     let mut pool = mux_pool().lock().await;
