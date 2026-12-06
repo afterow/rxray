@@ -141,9 +141,11 @@ JSON / protobuf 互转：
 | 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
 | 差分对拍 | 官方二进制与 rxray 同配置行为差分管线 | 927 / 927 |
 | 配置构建校验 | settings 字段级错误链用例 | 189 / 189 |
-| 端到端 | `python3 testenv/run_e2e.py -j 6`（223 条，本机约 10 分钟；串行约 60 分钟） | 223 条（最近一次全量 212 / 212，新增用例待 CI 复核） |
+| 端到端 | `python3 testenv/run_e2e.py -j 6`（223 条，六分片约 8 分钟；串行约 45 分钟） | 223 / 223（12-06 run 47665660339） |
 
-前五项在提交前本机手工执行，GitHub Actions 的 `gates` job（每次 PR 与 push master）会再跑一遍：先打开 `net.ipv4.ping_group_range`、下载 geoip/geosite，再依次执行 fmt / clippy / test / build / smoke；`build` job 接着验证 release 编译。打 `v*` tag 时 `release-build` 矩阵构建 linux-amd64 / linux-arm64 / macos-arm64 / windows-amd64 四个平台，`release` job 把产物上传到 GitHub Release。完整 e2e 不进日常 push 门禁，需要全量回归时在 Actions → CI → Run workflow 手动起 `e2e` job（`run_e2e.py -j 4` 四分片并行，223 条约 16 分钟；日志作为 artifact 留存）；本地只跑单条用例。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
+前五项在提交前本机手工执行。GitHub Actions **只在发版（打 `v*` tag）或手动触发（Actions → CI → Run workflow）时跑**，日常 push 不再触发——私有仓库按分钟计费，一次全量约 12 runner 分钟，每个提交都跑扛不住。
+
+触发后各 job 的分工：`gates` 先打开 `net.ipv4.ping_group_range`、按缓存或官方 release 准备 `xray` 与 geo 数据，再依次执行 fmt / clippy / test / build / smoke（约 3–4 分钟）；`e2e` 直接复用 `gates` 编好的 debug 二进制，六分片并行约 8 分钟，日志作为 artifact 留存；`build`（release 编译 + debuginfo 产物）只在手动触发时跑，发版走下面的 `release-build` 矩阵，不重复编一遍。缓存分三层：`Swatinem/rust-cache` 存依赖与 `target`（debug / release 两套键，只在 master 与 tag 上写）、`actions/cache` 存 `testenv/bin/{xray,geoip.dat,geosite.dat}`（gates 与 e2e 共用）、`setup-python` 按 `testenv/requirements-e2e.txt` 缓存 pip 包。打 `v*` tag 时 `release-build` 构建 linux-amd64 / linux-arm64 / macos-arm64 / windows-amd64 四个平台，`release` job 把产物上传到 GitHub Release。本地只跑单条 e2e 用例，互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
 
 对照基线是官方 release 二进制（放在 `testenv/bin/`，不入库）。差分不是"看起来一样"，而是逐行比对日志与线上字节。后三项的大型测试台依赖 `testenv/run.sh up` 拉起的数百个实例，需要多 GB 内存，不适合在 CI 里跑。
 
@@ -154,13 +156,13 @@ JSON / protobuf 互转：
 
 ### 端到端脚本（`testenv/e2e`）怎么跑
 
-`testenv/run_e2e.py` 跑 223 个独立用例，逐条打印 PASS / FAIL，日志落在 `testenv/artifacts/e2e-logs/`。默认串行（约 60 分钟），`-j 6` 六分片并行约 10 分钟。三条硬约束：
+`testenv/run_e2e.py` 跑 223 个独立用例，逐条打印 PASS / FAIL，日志落在 `testenv/artifacts/e2e-logs/`。默认串行（约 45 分钟），`-j 6` 六分片并行约 8 分钟。三条硬约束：
 
 1. **必须注入 `XRAY_LOCATION_ASSET=testenv/bin`**（跑器已自动设）。`geoip:cn` 这类规则在配置构建期就要读 `geoip.dat`，默认找可执行文件同级目录，`target/debug/` 下没有，直接 `-test` 报 `failed to open geoip.dat`。
 2. **跑前清掉代理环境变量**（跑器已自动清）。容器里的全局 `http_proxy` 会让脚本内自环的 HTTP 请求走到外部代理，表现成莫名其妙的超时。
 3. **每条用例单独放进一个进程组，跑完整组回收**（跑器已自动做）。这些脚本用固定端口，上一条没退干净，下一条就报「监听失败」——这个假失败很迷惑，实际代码没问题。并行分片靠进程组隔离，不会互相误杀。
 
-另外两条 DoH/DoQ 用例依赖 python 包：`doh_h2c_e2e.py` 要 `h2`，`doq_e2e.py` 要 `aioquic`，跑之前先 `pip install h2 aioquic`（CI 的 `e2e` job 已装）。缺包时这两条会打印 SKIP 并以 0 退出，不会把 e2e 卡红。
+另外两条 DoH/DoQ 用例依赖 python 包：`doh_h2c_e2e.py` 要 `h2`，`doq_e2e.py` 要 `aioquic`，跑之前先 `pip install -r testenv/requirements-e2e.txt`（CI 也按这份清单装，并据此缓存 pip 包）。缺包时这两条会打印 SKIP 并以 0 退出，不会把 e2e 卡红。
 
 并行跑（`-j N`）时的端口是这样隔开的，三层各管一类问题：
 
@@ -251,6 +253,7 @@ cargo build                # debug 构建（e2e 依赖 target/debug）
 约定：
 
 - 一批改动 = 一个语义化分支（`<类型>/<范围>-<做什么>`，如 `feat/balancer-roundrobin`、`docs/readme-refresh`），提交即推送，门禁全绿后 `--no-ff` 合回 `master`，合完删掉分支（本地与远端都删）。
+- 日常提交只在本机跑 fmt / clippy / 单测 / 冒烟 + 相关的那几条 e2e；CI 只在发版 tag 或手动 dispatch 时跑，需要全量回归就在 Actions 里手动起一次（六分片约 8 分钟）。
 - `policy.levels.<level>` 的 `handshake` / `connIdle` / `uplinkOnly` / `downlinkOnly` / `bufferSize` 已能解析并按官方 `SessionDefault()`（60s / 300s / 1s / 1s / 512KB）取缺省；数据面只用了 `connIdle`（socks UDP 关联空闲回收）。TCP 隧道**故意**不加超时：官方把这些值交给 `signal.CancelAfterInactivity`，但取消 context 打断不了阻塞读，实测 `connIdle: 1` 下静置 2.5s 后照样收发（`testenv/e2e/policy_conn_idle_e2e.py` 双侧对照），多做一层「静置就断」反而不一致。
 - API 两种写法都支持：rxray 扩展的 `api.listen`，以及官方写法（`dokodemo-door` 入站 + routing 把 `inboundTag` 指到 `outboundTag: "api"`，`api.tag` 可改名）。后者由内置 gRPC handler 直接接管该入站，不再走 dokodemo 拨号。
 - 流量统计口径与官方一致：`inbound` 含协议握手/请求/成功应答字节（socks 一次 5 字节回环两侧都是 uplink 18 = 3+10+5、downlink 17 = 2+10+5），`outbound` 记 transport 层真实字节并实时累加（见下）；`api statsquery` 的零流量条目与 proto3 省略 `value` 也已对齐。`http` 入站也已对齐（一次 CONNECT + 5 字节回环两侧都是 64/44）。`vless` 入站也已对齐：明文 RAW 请求头 26 字节（IPv4 目标）计入 uplink，一次 5 字节回环两侧都是 31；官方下行因 `CopyRawConn` 的 splice 零拷贝路径不计（实测为 0），rxray 记 payload 5。`vmess` 入站也已对齐：uplink 从 16 字节 authID 起算，含长度密文(18) + nonce(8) + 密文请求头；downlink 含响应头。由于 vmess 客户端带随机 padding（header 0..15、`globalPadding` 时 body 每块 0..512），上行字节数天然不可精确预测，e2e 以「含协议头」为判据（`testenv/e2e/vmess_inbound_stats_e2e.py`）。`trojan` 入站也已对齐（请求头明文、长度确定：56 字节 hex 密码 + CRLF + cmd + atyp + addr + port + CRLF，IPv4 目标为 68 字节），一次 5 字节回环两侧都是 73/5。`shadowsocks` 入站也已对齐：它是加密协议，官方 `stat.CounterConnection` 记的是 socket 上的原始字节（salt、每块的长度字段与 AEAD tag、ss-2022 的随机 padding 全算），`2022-blake3-aes-128-gcm` 一次 5 字节回环 downlink 稳定 80、uplink 因客户端随机 padding 在 319～969 之间浮动（下界 salt 16 + 块 2+16+12+16 = 62）；legacy `aes-128-gcm` 上行确定 96，官方下行因 splice 为 0、rxray 记 55。rxray 在 socket 层按方向计数并在连接结束时入库，同时让 dispatcher 跳过这些 tag 的 payload 记账（`testenv/e2e/shadowsocks_inbound_stats_e2e.py`）。至此 socks / http / vless / vmess / trojan / shadowsocks 六类入站的统计口径都已与官方对齐。
