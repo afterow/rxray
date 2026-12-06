@@ -397,7 +397,11 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             SsMethod::Legacy(m) => SsStream::Legacy(shadowsocks::client(tcp, *m, password).await?),
             SsMethod::V2022(m) => SsStream::V2022(ss2022::client_chain(tcp, *m, password)?),
         };
-        stream.write_request_header(&req.host, req.port).await?;
+        // 官方会把首批载荷并进可变头；rxray 此时还没读到客户端数据，按空载荷处理
+        // （规范要求此时填充非零），首批 payload 随后单独成一条 record。
+        stream
+            .write_request_header(&req.host, req.port, &[])
+            .await?;
         // 官方 `proxy/shadowsocks/client.go:76`：`via <network>:<server>`（ss 固定 tcp）。
         // 官方 `proxy/shadowsocks/client.go:76` 的 via 是 `network` 的枚举名（大写 `TCP`）再加服务端地址。
         log_tunneling_request(
