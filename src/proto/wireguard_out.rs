@@ -601,11 +601,11 @@ fn run_driver(dev: WgDevice, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
         loop {
             match sock.recv(&mut buf) {
                 Ok(n) => {
-                    let kind = if n >= 4 {
-                        u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])
-                    } else {
-                        0
-                    };
+                    // 只取首字节的类型字段：reserved 三字节（WARP 等会填非零值）
+                    // 不参与类型判断，否则握手应答 / 传输包会落到 `_ => {}` 被静默丢弃，
+                    // 与 wireguard-go（只查 `msg[0]`）对齐。上方 `packet.len() < 4` 已
+                    // 保证 `buf[0]` 可取。
+                    let kind = buf[0] as u32;
                     dbg_log(format!("udp recv type={kind} len={n}"));
                     match kind {
                         noise::TYPE_RESPONSE => {

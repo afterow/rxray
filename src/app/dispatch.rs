@@ -81,8 +81,14 @@ pub(crate) async fn dispatch_stream<C>(
 {
     // `source`（客户端地址）在官方 `routing.Context` 里始终存在；`protocol` 只有嗅探
     // 命中后才有值（官方 sniffer 在 `DispatchLink` 前写 context）。
+    // `client_addrs` 是入站客户端 socket 的 (local, peer) 两端地址（带端口）；
+    // 从 peer 侧取真实源端口，否则路由脚本的 sport / FindProcess 恒拿到 0。
     let mut meta = crate::route::RouteMeta {
         source: conn_ips.1,
+        source_port: client_addrs
+            .as_ref()
+            .map(|(_, peer)| peer.port())
+            .unwrap_or(0),
         local_ip: conn_ips.0,
         local_port,
         user,

@@ -359,9 +359,10 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    // httpupgrade 在 101 之后才开跑业务流，`leftover` 理论上为空；这里暂不包装
-    // Prefixed（会把返回类型变成 WsStream 之外的类型），有需要时再补。
-    let (head, _leftover) = read_http_head(&mut stream).await?;
+    // 服务端的 101 响应可能与首个数据帧合并在同一 TCP 段送达（TCP 合并 / Nagle /
+    // 服务端握手后立即回帧），leftover 必须回灌到读缓冲，否则首帧永久丢失、隧道
+    // 卡在等一个已丢掉的帧上——与服务端 accept 路径对称。
+    let (head, leftover) = read_http_head(&mut stream).await?;
     let status = head.lines().next().unwrap_or("");
     if !status.contains("101") {
         return Err(io::Error::new(
@@ -384,7 +385,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
             ))
         }
     }
-    Ok(WsStream::new(stream, true))
+    Ok(WsStream::new_with_leftover(stream, true, leftover))
 }
 
 /// 应答到来的 Upgrade 请求。
@@ -846,5 +847,54 @@ mod tests {
         let un = frame_bytes(false, 0x2, b"abc");
         assert_eq!(un[1] & 0x80, 0);
         assert_eq!(un.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn connect_reinjects_handshake_leftover_frame() {
+        // 服务端把 101 响应与首个数据帧合并进同一次写入（模拟 TCP 段合并 / Nagle /
+        // 服务端握手后立即回帧）。connect 必须把首帧回灌到读缓冲，否则首帧永久丢失、
+        // 隧道卡在等一个已丢掉的帧上（这正是 803f8db 要修却漏修客户端侧的症状）。
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut req = vec![0u8; 1024];
+            let n = server.read(&mut req).await.unwrap();
+            let req = String::from_utf8_lossy(&req[..n]);
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("Sec-WebSocket-Key") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .expect("客户端握手应带 Sec-WebSocket-Key");
+            let accept = accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\nConnection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            let frame = frame_bytes(false, 0x2, b"leftover-data");
+            let mut combined = resp.into_bytes();
+            combined.extend_from_slice(&frame);
+            server.write_all(&combined).await.unwrap();
+            server.flush().await.unwrap();
+        });
+
+        let cfg = WsConfig {
+            path: "/ws".into(),
+            ..Default::default()
+        };
+        let mut stream = connect(client, &cfg).await.expect("connect 应成功");
+        server_task.await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .expect("应能读出合并进来的首帧");
+        assert_eq!(&buf[..n], b"leftover-data");
     }
 }
