@@ -240,35 +240,36 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         rejected(&r);
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, r));
     }
-    let parsed: Result<(String, [u8; 2]), String> = async {
+    // 返回 (目标, 端口, 地址字段占用字节数)：地址长度要用于 inbound 统计。
+    let parsed: Result<(String, [u8; 2], usize), String> = async {
         let mut atyp = [0u8; 1];
         read_full_go(&mut stream, &mut atyp).await?;
-        let target = match atyp[0] {
+        let (target, addr_len) = match atyp[0] {
             1 => {
                 let mut a = [0u8; 4];
                 read_full_go(&mut stream, &mut a).await?;
-                std::net::Ipv4Addr::from(a).to_string()
+                (std::net::Ipv4Addr::from(a).to_string(), 4)
             }
             3 => {
                 let mut l = [0u8; 1];
                 read_full_go(&mut stream, &mut l).await?;
                 let mut d = vec![0u8; l[0] as usize];
                 read_full_go(&mut stream, &mut d).await?;
-                String::from_utf8_lossy(&d).to_string()
+                (String::from_utf8_lossy(&d).to_string(), 1 + d.len())
             }
             4 => {
                 let mut a = [0u8; 16];
                 read_full_go(&mut stream, &mut a).await?;
-                std::net::Ipv6Addr::from(a).to_string()
+                (std::net::Ipv6Addr::from(a).to_string(), 16)
             }
             other => return Err(format!("unknown address type: {other}")),
         };
         let mut port = [0u8; 2];
         read_full_go(&mut stream, &mut port).await?;
-        Ok((target, port))
+        Ok((target, port, addr_len))
     }
     .await;
-    let (target, port) = match parsed {
+    let (target, port, addr_len) = match parsed {
         Ok(v) => v,
         Err(e) => {
             let r = format!("proxy/trojan: failed to read address and port > {e}");
@@ -283,6 +284,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, r));
     }
 
+    // 请求头上线字节数：56 字节 hex 密码 + 2 CRLF + 1 cmd + 1 atyp + addr + 2 port + 2 CRLF。
+    let hdr_len = (58 + 1 + 1 + addr_len + 2 + 2) as u64;
     let addr = format!("{target}:{}", u16::from_be_bytes(port));
     // 官方 `proxy/trojan/server.go:243`：TCP 走 `received request for <destination>`；
     // UDP（cmd 0x03）不打这行，改由 `serve_udp` 每个包打 access + `tunnelling request to`。
@@ -305,6 +308,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // 官方 trojan 入站 TCP 走 `dispatcher.DispatchLink`：整条流交给统一分发
     // （`routing.Context` 的 source/user、嗅探与出站转发都在那里，批次 293）。
     if let Some((ctx, tag)) = tcp {
+        // 官方把统计包在 transport 连接上，inbound uplink 含 trojan 请求头（无响应头）。
+        crate::stats::add_inbound(&tag, hdr_len, 0);
         // 官方 access 行：`from <peer> accepted tcp:<host>:<port> [<inTag> >> <outTag>]`，
         // 与 `received request` 同一个 ctx（出站失败行也复用这个 id）。
         let access = peer.map(|p| crate::AccessCtx {
