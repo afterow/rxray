@@ -802,7 +802,9 @@ impl Ctx {
                         if sn.route_only {
                             // 只改路由：拨号目标仍是客户端原始请求。
                             let mut probe = req.clone();
-                            probe.host = d.domain;
+                            if !d.domain.is_empty() {
+                                probe.host = d.domain.clone();
+                            }
                             let (target, summary) = ctx
                                 .resolve_meta_summary(&mut probe, &inbound_tag, "tcp", &meta)
                                 .await;
@@ -832,7 +834,10 @@ impl Ctx {
                             .await;
                             return;
                         }
-                        req.host = d.domain;
+                        // BitTorrent 只有协议没有域名，不能把 host 清空。
+                        if !d.domain.is_empty() {
+                            req.host = d.domain;
+                        }
                     }
                     let (target, summary) = ctx
                         .resolve_meta_summary(&mut req, &inbound_tag, "tcp", &meta)

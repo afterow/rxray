@@ -117,7 +117,10 @@ pub(crate) async fn dispatch_stream<C>(
                 Some(d) if sn.route_only => {
                     // 只改路由：拨号目标仍是客户端原始请求的那个。
                     let mut route_req = req.clone();
-                    route_req.host = d.domain;
+                    // BitTorrent 这类只有协议没有域名，不能把 host 清空。
+                    if !d.domain.is_empty() {
+                        route_req.host = d.domain.clone();
+                    }
                     let (target, summary) = ctx
                         .resolve_meta_summary(&mut route_req, &inbound_tag, "tcp", &meta)
                         .await;
@@ -138,7 +141,9 @@ pub(crate) async fn dispatch_stream<C>(
                     .await;
                 }
                 Some(d) => {
-                    req.host = d.domain;
+                    if !d.domain.is_empty() {
+                        req.host = d.domain;
+                    }
                 }
                 None => {
                     let _ = original;

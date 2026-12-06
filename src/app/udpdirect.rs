@@ -316,10 +316,13 @@ pub(crate) async fn handle_udp_direct(
                             sniff::detect_udp_target(&payload, sn, &host, fake_pools.as_deref())
                                 .filter(|d| !sniff::excluded(d, &host, sn))
                         {
-                            route_host = d.domain.clone();
                             udp_meta.protocol = Some(d.protocol.as_str().to_string());
-                            if !sn.route_only {
-                                dial_host = d.domain;
+                            // uTP 只有协议、没有域名：保持原目标不动。
+                            if !d.domain.is_empty() {
+                                route_host = d.domain.clone();
+                                if !sn.route_only {
+                                    dial_host = d.domain.clone();
+                                }
                             }
                         }
                     }

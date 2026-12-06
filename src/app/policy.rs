@@ -151,6 +151,7 @@ static BUFFERS: OnceLock<HashMap<u32, i32>> = OnceLock::new();
 
 /// 某个 level 生效的 `bufferSize`（字节）：`policy.levels.*.bufferSize`（KB）换算后优先，
 /// 否则取 `XRAY_RAY_BUFFER_SIZE` / 架构默认。
+#[allow(dead_code)] // 数据面 pipe 容量还没接（见 docs/未对齐清单.md 第 6 项）
 pub(crate) fn buffer_size(level: u32) -> i32 {
     BUFFERS
         .get()
