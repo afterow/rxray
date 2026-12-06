@@ -1458,6 +1458,49 @@ mod obfs_net_tests {
 }
 
 #[cfg(test)]
+mod webhook_rule_tests {
+    use crate::*;
+
+    fn cfg_with(hook: &str) -> Config {
+        let json = format!(
+            r#"{{"inbounds":[{{"protocol":"socks","port":1}}],"outbounds":[{{"protocol":"freedom","tag":"d"}}],"routing":{{"rules":[{{"type":"field","domain":["full:wh.test"],"outboundTag":"d","webhook":{hook}}}]}}}}"#
+        );
+        let f = std::env::temp_dir().join(format!(
+            "rxray-wh-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&f, json).unwrap();
+        let cfg = Config::load(f.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&f).ok();
+        cfg
+    }
+
+    #[test]
+    fn parses_url_dedup_and_headers() {
+        let cfg = cfg_with(
+            r#"{"url":"http://127.0.0.1:9/alert","deduplication":300,"headers":{"X-API-Key":"k"}}"#,
+        );
+        let r = &cfg.routing.as_ref().unwrap().rules[0];
+        let w = r.webhook.as_ref().expect("webhook 应被解析");
+        assert_eq!(w.url, "http://127.0.0.1:9/alert");
+        assert_eq!(w.deduplication, Some(300));
+        assert_eq!(w.headers.get("X-API-Key").map(String::as_str), Some("k"));
+    }
+
+    #[test]
+    fn empty_url_is_ignored_not_an_error() {
+        // 官方 `parseFieldRule`：`URL == ""` 时不挂 webhook，也不报错。
+        let cfg = cfg_with(r#"{"url":"","deduplication":5}"#);
+        let r = &cfg.routing.as_ref().unwrap().rules[0];
+        assert!(r.webhook.is_some());
+        assert!(crate::webhook::WebhookNotifier::from_rule(r.webhook.as_ref().unwrap()).is_none());
+    }
+}
+
 mod xdrive_checks {
     use crate::*;
 
