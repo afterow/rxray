@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dns_outbound as base  # noqa: E402
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else base.BIN
-SOCKS_PORT = 39111
+SOCKS_PORT = 12437
 DNS_A = 15381
 DNS_B = 15382
 

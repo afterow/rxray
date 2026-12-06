@@ -11,7 +11,7 @@ B. 官方 xray 服务端 + rxray 客户端
 C. rxray 服务端 + 官方 xray 客户端
 D. 官方 + 官方（密钥对基准）
 
-端口：vless 39990、socks 39991、TCP echo 39992。
+端口：vless 12699、socks 12700、TCP echo 12701。
 """
 import json
 import os
@@ -27,7 +27,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-VLESS_PORT, SOCKS_PORT, ECHO_PORT = 39990, 39991, 39992
+VLESS_PORT, SOCKS_PORT, ECHO_PORT = 12699, 12700, 12701
 
 ok = 0
 fail = 0

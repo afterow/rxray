@@ -11,7 +11,7 @@ C. destOverride 为空 → 不改写，正常回声；
 D. routeOnly:false + 不拦 → 拨号目标改成 sniff.example.com（解析失败）→ 无回声；
 E. routeOnly:true 同配置 → 拨号仍是 127.0.0.1 → 有回声。
 
-端口：SOCKS 39994、UDP echo 39995。
+端口：SOCKS 12703、UDP echo 12704。
 """
 import json
 import os
@@ -31,8 +31,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SOCKS = 39994
-ECHO = 39995
+SOCKS = 12703
+ECHO = 12704
 SALT = bytes([0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
               0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a])
 

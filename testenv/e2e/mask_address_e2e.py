@@ -99,7 +99,7 @@ def run_bad(mask):
     tmp = tempfile.mkdtemp()
     cfg = {
         "log": {"loglevel": "warning", "maskAddress": mask},
-        "inbounds": [{"port": 39151, "protocol": "socks", "settings": {"auth": "noauth"}}],
+        "inbounds": [{"port": 12441, "protocol": "socks", "settings": {"auth": "noauth"}}],
         "outbounds": [{"protocol": "freedom"}],
     }
     path = os.path.join(tmp, "cfg.json")
@@ -111,12 +111,12 @@ def run_bad(mask):
 
 def main():
     # 1) half
-    text, out = run_case("half", 39152, 39153)
+    text, out = run_case("half", 12442, 12443)
     line = [l for l in text.splitlines() if "accepted" in l]
     check("half-access-line", bool(line) and "127.0.*.*" in line[0]
           and "127.0.0.1" not in line[0], f"{line} | {out}")
     # 2) /8+/32
-    text, out = run_case("/8+/32", 39154, 39155)
+    text, out = run_case("/8+/32", 12444, 12445)
     line = [l for l in text.splitlines() if "accepted" in l]
     check("slash8-access-line", bool(line) and "127.*.*.*" in line[0], f"{line} | {out}")
     # 3) 非法值启动失败

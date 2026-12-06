@@ -125,7 +125,7 @@ def main():
     # 2) logger 初始化错误链
     rc, line = start_err({
         "log": {"loglevel": "warning", "access": "/proc/nonexistent/acc.log"},
-        "inbounds": [{"port": 39171, "protocol": "socks"}],
+        "inbounds": [{"port": 12446, "protocol": "socks"}],
         "outbounds": [{"protocol": "freedom"}],
     })
     check("access-open-fails", rc == 23 and line ==
@@ -134,7 +134,7 @@ def main():
 
     rc, line = start_err({
         "log": {"loglevel": "warning", "error": "/proc/nonexistent/err.log"},
-        "inbounds": [{"port": 39172, "protocol": "socks"}],
+        "inbounds": [{"port": 12447, "protocol": "socks"}],
         "outbounds": [{"protocol": "freedom"}],
     })
     check("error-open-fails", rc == 23 and line ==
@@ -143,7 +143,7 @@ def main():
 
     rc, line = start_err({
         "log": {"loglevel": "warning", "access": "/tmp"},
-        "inbounds": [{"port": 39173, "protocol": "socks"}],
+        "inbounds": [{"port": 12448, "protocol": "socks"}],
         "outbounds": [{"protocol": "freedom"}],
     })
     check("access-is-dir", rc == 23 and line ==
@@ -152,7 +152,7 @@ def main():
 
     rc, line = start_err({
         "log": {"loglevel": "warning", "maskAddress": "3"},
-        "inbounds": [{"port": 39174, "protocol": "socks"}],
+        "inbounds": [{"port": 12449, "protocol": "socks"}],
         "outbounds": [{"protocol": "freedom"}],
     })
     check("mask-invalid", rc == 23 and line ==

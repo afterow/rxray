@@ -6,7 +6,7 @@
 `GetLocalPort()`（即入站连接本地侧的地址与端口）匹配。
 
 用法：python3 testenv/route_local_e2e.py [binary]
-端口：socks 39977、TCP echo 39978。
+端口：socks 12687、TCP echo 12688。
 """
 import json
 import os
@@ -25,8 +25,8 @@ BIN = sys.argv[1] if len(sys.argv) > 1 else (
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 
-SOCKS = 39977
-TCP_ECHO = 39978
+SOCKS = 12687
+TCP_ECHO = 12688
 
 ok = 0
 fail = 0

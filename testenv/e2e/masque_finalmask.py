@@ -32,7 +32,7 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
-# 端口固定在内核临时端口范围（32768-60999）之外：CI 上并行分片里有大量用例用
+# 端口固定在内核临时端口范围（12346-60999）之外：CI 上并行分片里有大量用例用
 # `free_port()`（bind 0 拿临时端口），固定端口落在该范围就会被抢走，表现为
 # 「client socks 监听」25s 超时（串行重试时其它分片仍在跑，照样会撞）。
 # E2E_PORTS: 25840-25849

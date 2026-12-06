@@ -12,8 +12,8 @@
 127.0.0.1 的 echo，域名只来自 HTTP 首包的 Host，所以任意域名都能测。
 
 用法：python3 testenv/route_geosite_e2e.py [binary]
-端口：socks 39975、TCP echo 39976（route_source_proto 用 39971/39972，
-route_geoip_e2e 用 39973/39974）。
+端口：socks 12685、TCP echo 12686（route_source_proto 用 12681/12682，
+route_geoip_e2e 用 12683/12684）。
 """
 import json
 import os
@@ -32,8 +32,8 @@ BIN = sys.argv[1] if len(sys.argv) > 1 else (
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 
-SOCKS = 39975
-TCP_ECHO = 39976
+SOCKS = 12685
+TCP_ECHO = 12686
 TARGET = "127.0.0.1"
 
 ok = 0

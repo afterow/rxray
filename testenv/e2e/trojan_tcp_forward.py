@@ -4,11 +4,11 @@
 官方 trojan 入站 TCP 走 `dispatcher.DispatchLink`。rxray 的 `trojan_server::serve`
 原先直接拨号；批次 293 改走 `dispatch_stream`（`Ctx` 由 `run_server` 传入），出站转发生效。
 
-链路：socks(官方客户端) → 中游 trojan(39981) → 出站 trojan(39986，官方服务端) → echo(39972)。
+链路：socks(官方客户端) → 中游 trojan(12690) → 出站 trojan(12695，官方服务端) → echo(12682)。
 A. 中游 rxray、出站 trojan → 有回声；
 B. 中游官方二进制、同配置 → 有回声（对照）。
 
-端口：中游 trojan 39981、下游 trojan 39986、socks 39982、TCP echo 39972。
+端口：中游 trojan 12690、下游 trojan 12695、socks 12691、TCP echo 12682。
 """
 import json
 import os

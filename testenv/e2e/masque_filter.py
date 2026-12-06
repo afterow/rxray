@@ -118,9 +118,9 @@ def run_case(label, port, filter_settings, expect_tls):
 def main():
     os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
     print("== 1. masque 入站 blocked 命中本机来源 ==")
-    run_case("blocked", 39630, {"blockedSourceIPs": ["127.0.0.0/8"]}, False)
+    run_case("blocked", 12503, {"blockedSourceIPs": ["127.0.0.0/8"]}, False)
     print("== 2. masque 入站 allowed 放行本机来源 ==")
-    run_case("allowed", 39631, {"allowedSourceIPs": ["127.0.0.0/8"]}, True)
+    run_case("allowed", 12504, {"allowedSourceIPs": ["127.0.0.0/8"]}, True)
     print(f"SUMMARY: {ok} ok / {fail} err")
     return 1 if fail else 0
 

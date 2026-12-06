@@ -9,7 +9,7 @@ A. 首字节 0x01（非 vless version）→ 400 序列；
 B. 首字节 0x00 后接垃圾（uuid 不匹配）→ 无任何响应；
 C/D 同 A/B，用官方二进制对照。
 
-端口：vless 39991。
+端口：vless 12700。
 """
 import json
 import os
@@ -23,7 +23,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-PORT = 39991
+PORT = 12700
 
 ok = 0
 fail = 0

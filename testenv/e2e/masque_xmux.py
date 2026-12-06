@@ -32,7 +32,7 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
-WEB = 39730
+WEB = 12568
 HOST = [a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
         if not a.startswith("127.")]
 HOST = HOST[0] if HOST else "127.0.0.1"
@@ -281,10 +281,10 @@ def main():
 
     print(f"== {BIN} ==")
     try:
-        run_cfg_case("范围写法不生效", (39731, 39732, 39733), {"hMaxRequestTimes": "1-1"}, 2)
-        run_cfg_case("整数写法不生效", (39734, 39735, 39736), {"hMaxRequestTimes": 1}, 2)
-        run_cfg_case("复用秒数不生效", (39737, 39738, 39739), {"hMaxReusableSecs": "1-1"}, 2)
-        run_cfg_case("对象写法拒绝", (39741, 39742, 39743),
+        run_cfg_case("范围写法不生效", (12569, 12570, 12571), {"hMaxRequestTimes": "1-1"}, 2)
+        run_cfg_case("整数写法不生效", (12572, 12573, 12574), {"hMaxRequestTimes": 1}, 2)
+        run_cfg_case("复用秒数不生效", (12575, 12576, 12577), {"hMaxReusableSecs": "1-1"}, 2)
+        run_cfg_case("对象写法拒绝", (12579, 12580, 12581),
                      {"hMaxRequestTimes": {"from": 1, "to": 1}}, expect_start=False)
     finally:
         web.shutdown()

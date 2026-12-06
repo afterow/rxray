@@ -5,14 +5,14 @@
 优先于 selector/strategy。rxray 原来只在 API 侧记录（`GetBalancerInfo` 能看到），
 选路不读，批次 297 补上运行期读取。
 
-链路：socks(官方客户端) → 中游 vless(39991) → balancer b1 → p1(vless 39987 可用)
-/ p2(vless 10.255.255.1:39999 不可达) → echo(39973)。
+链路：socks(官方客户端) → 中游 vless(12700) → balancer b1 → p1(vless 12696 可用)
+/ p2(vless 10.255.255.1:12708 不可达) → echo(12683)。
 
 A. override → p1：请求有回声；
 B. override → p2：请求无回声；
 C/D 同 A/B，用官方二进制对照。
 
-端口：中游 vless 39991、下游 vless 39987、socks 39992、api 39997、echo 39973。
+端口：中游 vless 12700、下游 vless 12696、socks 12701、api 12706、echo 12683。
 """
 import json
 import os
@@ -28,7 +28,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-MID_PORT, DOWN_PORT, SOCKS_PORT, API_PORT, ECHO_PORT = 39991, 39987, 39992, 39997, 39973
+MID_PORT, DOWN_PORT, SOCKS_PORT, API_PORT, ECHO_PORT = 12700, 12696, 12701, 12706, 12683
 
 ok = 0
 fail = 0
@@ -97,7 +97,7 @@ MID = {
     ],
     "outbounds": [
         vless_out(DOWN_PORT, tag="p1"),
-        vless_out(39999, "10.255.255.1", tag="p2"),
+        vless_out(12708, "10.255.255.1", tag="p2"),
         {"protocol": "freedom", "tag": "direct", "settings": {"finalRules": [{"action": "allow"}]}},
         {"protocol": "blackhole", "tag": "block"},
     ],

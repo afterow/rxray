@@ -25,8 +25,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-TUNNEL_LISTEN = 39200
-ECHO_PORT = 39201
+TUNNEL_LISTEN = 12450
+ECHO_PORT = 12451
 
 ok = 0
 fail = 0

@@ -29,10 +29,10 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-WEB = 39980
-HOP = 39981
-SOCKS = 39982
-SOCKS_DIRECT = 39983
+WEB = 12689
+HOP = 12690
+SOCKS = 12691
+SOCKS_DIRECT = 12692
 
 ok = 0
 fail = 0

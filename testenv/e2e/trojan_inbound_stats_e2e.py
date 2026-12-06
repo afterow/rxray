@@ -255,8 +255,8 @@ def run_side(server_bin, label, tport, aport, sport, echo_port):
 def main():
     echo_port = echo_server()
     print("trojan 入站统计（官方 vs rxray，客户端统一用官方）")
-    run_side(OFFICIAL, "官方", 33001, 33011, 33101, echo_port)
-    run_side(RXRAY, "rxray", 33002, 33012, 33102, echo_port)
+    run_side(OFFICIAL, "官方", 12347, 12349, 12351, echo_port)
+    run_side(RXRAY, "rxray", 12348, 12350, 12352, echo_port)
     print(f"{ok} passed, {fail} failed")
     return 0 if fail == 0 else 1
 

@@ -368,7 +368,7 @@ def main():
     echo_port = echo_server()
     print("出站统计（官方 vs rxray，被测作客户端，服务端统一官方 26.11.9）")
 
-    for proto, base in (("trojan", 34000), ("vmess", 34100), ("ss", 34200)):
+    for proto, base in (("trojan", 12353), ("vmess", 12354), ("ss", 12355)):
         ports = (base + 1, base + 2, base + 3, base + 4)
         run_side(proto, OFFICIAL, OFFICIAL, "官方", ports, echo_port, strict=False)
         ports = (base + 11, base + 12, base + 13, base + 14)

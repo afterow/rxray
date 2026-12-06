@@ -33,7 +33,7 @@ KEY = os.path.abspath(os.path.join(ROOT, "certs", "h3.key"))
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
 NEEDLE = b"masque-official-interop"
-WEB = 38980
+WEB = 12410
 ok = 0
 fail = 0
 
@@ -192,19 +192,19 @@ def main():
     try:
         print(f"目标 {TARGET}:{WEB}（HTTP 服务绑 0.0.0.0）")
         print("== A. 官方服务端 h3 + rxray 客户端 ==")
-        run_pair("A", XRAY, BIN, 38982)
+        run_pair("A", XRAY, BIN, 12411)
         print("== B. rxray 服务端 h3 + 官方客户端 ==")
-        run_pair("B", BIN, XRAY, 38984)
+        run_pair("B", BIN, XRAY, 12412)
         print("== C. 官方服务端 h3(salamander) + rxray 客户端 ==")
-        run_pair("C", XRAY, BIN, 38986, udp_mask=SALAMANDER)
+        run_pair("C", XRAY, BIN, 12413, udp_mask=SALAMANDER)
         print("== D. rxray 服务端 h3(salamander) + 官方客户端 ==")
-        run_pair("D", BIN, XRAY, 38988, udp_mask=SALAMANDER)
+        run_pair("D", BIN, XRAY, 12414, udp_mask=SALAMANDER)
         print("== E. 官方服务端 h2 + rxray 客户端 ==")
-        run_pair("E", XRAY, BIN, 38990, alpn="h2")
+        run_pair("E", XRAY, BIN, 12415, alpn="h2")
         print("== F. rxray 服务端 h2 + 官方客户端 ==")
-        run_pair("F", BIN, XRAY, 38992, alpn="h2")
+        run_pair("F", BIN, XRAY, 12416, alpn="h2")
         print("== G. 官方服务端 h2(fragment) + rxray 客户端 ==")
-        run_pair("G", XRAY, BIN, 38994, alpn="h2", tcp_mask=FRAGMENT)
+        run_pair("G", XRAY, BIN, 12417, alpn="h2", tcp_mask=FRAGMENT)
     finally:
         jet.shutdown()
     print(f"RESULT ok={ok} fail={fail}")

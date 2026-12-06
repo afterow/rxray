@@ -296,8 +296,8 @@ def main():
     for i, case in enumerate(cases):
         method, password, spec = case
         shown = (method, password, spec)
-        run_side(OFFICIAL, "官方", shown, 35001 + i * 2, 35011 + i * 2, 35101 + i * 2, echo_port)
-        run_side(RXRAY, "rxray", shown, 35002 + i * 2, 35012 + i * 2, 35102 + i * 2, echo_port)
+        run_side(OFFICIAL, "官方", shown, 12356 + i * 2, 12360 + i * 2, 12364 + i * 2, echo_port)
+        run_side(RXRAY, "rxray", shown, 12357 + i * 2, 12361 + i * 2, 12365 + i * 2, echo_port)
     print(f"{ok} passed, {fail} failed")
     return 0 if fail == 0 else 1
 

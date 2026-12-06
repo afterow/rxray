@@ -23,7 +23,7 @@ import dns_hosts_domains_e2e as hd  # noqa: E402
 
 ROOT = base.ROOT
 BIN = sys.argv[1] if len(sys.argv) > 1 else base.BIN
-SOCKS_PORT = 39108
+SOCKS_PORT = 12434
 DNS_A = 15371   # 127.0.0.1
 SYS_HOST = "accounts.feishu.cn"   # /etc/hosts 里固定是 127.0.0.2
 

@@ -6,7 +6,7 @@ chunked 双向流）。本脚本服务端与客户端 alpn 都配 `["http/1.1"]`
 `stream-one` 路径与官方一致（此前只有手工复现，批次 284 记过缺口）。
 
 用法：python3 testenv/xhttp_stream_one_h11.py
-端口：服务端 39966、客户端 socks 39967、TCP echo 39968。
+端口：服务端 12676、客户端 socks 12677、TCP echo 12678。
 """
 import json
 import os
@@ -20,9 +20,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SERVER_PORT = 39966
-SOCKS_PORT = 39967
-TCP_ECHO = 39968
+SERVER_PORT = 12676
+SOCKS_PORT = 12677
+TCP_ECHO = 12678
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 

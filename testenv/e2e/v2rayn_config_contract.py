@@ -3,7 +3,7 @@
 并让 `outbound>>>proxy>>>traffic` 计数可读，v2rayN 的 StatisticsXrayService 只认 `proxy` 前缀与 `direct`。
 
 用法：python3 testenv/v2rayn_config_contract.py
-端口：socks 39090、metrics 12087、本地 HTTP 源 39091。
+端口：socks 12422、metrics 12087、本地 HTTP 源 12423。
 """
 import json
 import os
@@ -16,9 +16,9 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 仓库根
 BIN = os.path.join(ROOT, "target", "debug", "rxray")
 
-SOCKS_PORT = 39090
+SOCKS_PORT = 12422
 METRICS_PORT = 12087
-ORIGIN_PORT = 39091
+ORIGIN_PORT = 12423
 
 results = []
 

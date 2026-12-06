@@ -13,7 +13,7 @@
   C. UDP associate 被 `block` → associate 回 `0x00`，发出去的数据包收不到回声；
   D. 对照：正常目标 → 回 `0x00` 且有回声。
 
-端口：socks 39957、TCP echo 39958、UDP echo 39959。
+端口：socks 12670、TCP echo 12671、UDP echo 12672。
 """
 import json
 import os
@@ -28,9 +28,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SOCKS = 39957
-TCP_ECHO = 39958
-UDP_ECHO = 39959
+SOCKS = 12670
+TCP_ECHO = 12671
+UDP_ECHO = 12672
 
 ok = 0
 fail = 0

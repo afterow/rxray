@@ -22,7 +22,7 @@ import dns_sortclients_e2e as sc  # noqa: E402
 
 ROOT = base.ROOT
 BIN = sys.argv[1] if len(sys.argv) > 1 else base.BIN
-SOCKS_PORT = 39114
+SOCKS_PORT = 12440
 DNS_A = 15378   # 1.2.4.8（CN）
 DNS_B = 15379   # 8.8.4.4（非 CN）
 DNS_P = 15380   # 127.0.0.1（PRIVATE）

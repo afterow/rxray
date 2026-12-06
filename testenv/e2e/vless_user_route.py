@@ -9,7 +9,7 @@ A. user:["a@b"]（= clients[].email）→ block，无回声；
 B. user:["x@y"] → 不命中，正常回声；
 C/D 同 A/B，用官方二进制对照。
 
-端口：vless 39985、socks 39986、TCP echo 39976（避开 `trojan_user_route` 的 39981/39982/39972，两个用例并行时不再抢端口）。
+端口：vless 12694、socks 12695、TCP echo 12686（避开 `trojan_user_route` 的 12690/12691/12682，两个用例并行时不再抢端口）。
 """
 import json
 import os
@@ -26,7 +26,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-VLESS_PORT, SOCKS_PORT, ECHO_PORT = 39985, 39986, 39976
+VLESS_PORT, SOCKS_PORT, ECHO_PORT = 12694, 12695, 12686
 
 ok = 0
 fail = 0

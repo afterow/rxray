@@ -9,7 +9,7 @@ A. 规则 user:["a@b"]（= 服务端 email）→ block，无回声；
 B. 规则 user:["x@y"] → 不命中，正常回声；
 C/D 同 A/B，用官方二进制对照。
 
-端口：ss 39991、socks 39992、TCP echo 39972。
+端口：ss 12700、socks 12701、TCP echo 12682。
 """
 import json
 import os

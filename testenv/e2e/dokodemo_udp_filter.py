@@ -213,10 +213,10 @@ def run_case(name, filter_settings, expect_echo, port, echo_port, via="vless"):
 
 
 def main():
-    run_case("blocked", {"blockedSourceIPs": ["127.0.0.1/32"]}, False, 39420, 39422)
-    run_case("allowed", {"allowedSourceIPs": ["127.0.0.0/8"]}, True, 39430, 39432)
-    run_case("direct-blocked", {"blockedSourceIPs": ["127.0.0.1/32"]}, False, 39440, 39442, via="direct")
-    run_case("direct-allowed", {"allowedSourceIPs": ["127.0.0.0/8"]}, True, 39450, 39452, via="direct")
+    run_case("blocked", {"blockedSourceIPs": ["127.0.0.1/32"]}, False, 12484, 12486)
+    run_case("allowed", {"allowedSourceIPs": ["127.0.0.0/8"]}, True, 12487, 12489)
+    run_case("direct-blocked", {"blockedSourceIPs": ["127.0.0.1/32"]}, False, 12491, 12492, via="direct")
+    run_case("direct-allowed", {"allowedSourceIPs": ["127.0.0.0/8"]}, True, 12493, 12494, via="direct")
     print(f"SUMMARY: {ok} ok / {fail} err")
     return 0 if fail == 0 else 1
 

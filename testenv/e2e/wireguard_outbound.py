@@ -25,8 +25,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.path.join(ROOT, "..", "target", "debug", "rxray")
 GO_PEER = os.environ.get("WG_GO_PEER", os.path.join(ROOT, "bin", "wg_go_peer"))
-SOCKS_PORT = 39100
-WG_PEER_PORT = 39101  # rxray 侧 UDP 源端口不可控，对端靠报文学 endpoint
+SOCKS_PORT = 12429
+WG_PEER_PORT = 12430  # rxray 侧 UDP 源端口不可控，对端靠报文学 endpoint
 
 ok = 0
 fail = 0

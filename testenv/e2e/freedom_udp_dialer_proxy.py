@@ -11,7 +11,7 @@ B. hop 不在时同配置必须不通（证明包真的走了 hop，没有静默
 C. `dialerProxy:"httphop"`（http 出站）→ 不通，日志有 `UDP is not supported by HTTP outbound`；
 D. 不配 dialerProxy → 直拨 echo（对照）。
 
-端口：SOCKS 39985、HOP 39986、ECHO 39987。
+端口：SOCKS 12694、HOP 12695、ECHO 12696。
 """
 import json
 import os
@@ -26,9 +26,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SOCKS = 39985
-HOP = 39986
-ECHO = 39987
+SOCKS = 12694
+HOP = 12695
+ECHO = 12696
 
 ok = 0
 fail = 0

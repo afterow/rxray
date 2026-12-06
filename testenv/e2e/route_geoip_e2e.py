@@ -6,7 +6,7 @@
 运行期 `IPMatcher.Match` 用 dat 里的 CIDR（`!` 与条目 `reverse_match` 异或反向）。
 
 用法：python3 testenv/route_geoip_e2e.py [binary]
-端口：socks 39973、TCP echo 39974（`route_source_proto` 用 39971/39972）。
+端口：socks 12683、TCP echo 12684（`route_source_proto` 用 12681/12682）。
 """
 import json
 import os
@@ -24,8 +24,8 @@ BIN = sys.argv[1] if len(sys.argv) > 1 else (os.environ.get("RXRAY_BIN") or os.p
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 
-SOCKS = 39973
-TCP_ECHO = 39974
+SOCKS = 12683
+TCP_ECHO = 12684
 
 ok = 0
 fail = 0

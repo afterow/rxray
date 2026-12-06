@@ -26,7 +26,7 @@ import dns_outbound as base  # noqa: E402
 import dns_hosts_domains_e2e as hd  # noqa: E402
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else base.BIN
-SOCKS_PORT = 39112
+SOCKS_PORT = 12438
 DNS_A = 15383
 DNS_B = 15384
 
