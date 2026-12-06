@@ -203,6 +203,11 @@ pub fn open_packet(
     }
 }
 
+/// 官方只对 DNS 目标做 UDP 首包填充。
+const DNS_PORT: u16 = 53;
+/// 官方 `MaxPaddingLength`。
+const MAX_PADDING_LEN: u16 = 900;
+
 fn put_addr(buf: &mut Vec<u8>, host: &str, port: u16) {
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         buf.push(1);
@@ -247,11 +252,21 @@ fn read_addr(buf: &[u8]) -> Option<(String, u16, usize)> {
 }
 
 /// 客户端到服务端明文：`type | ts | padlen | pad | addr | port | payload`。
+///
+/// 官方 `ClientUDPSession.EncodePacket` 只在**目标端口 53**（DNS）且载荷不足
+/// `MaxPaddingLength`(900) 时填 `IntN(900)+1` 字节全零填充，其余情况恒为 0；
+/// 服务端回包（`EncodeServerPacket`）的填充则始终为 0。
 fn client_body(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(64 + payload.len());
+    let pad_len: u16 = if port == DNS_PORT && payload.len() < MAX_PADDING_LEN as usize {
+        (rand::random::<u16>() % MAX_PADDING_LEN) + 1
+    } else {
+        0
+    };
+    let mut b = Vec::with_capacity(64 + pad_len as usize + payload.len());
     b.push(TYPE_CLIENT);
     b.extend_from_slice(&now_secs().to_be_bytes());
-    b.extend_from_slice(&0u16.to_be_bytes());
+    b.extend_from_slice(&pad_len.to_be_bytes());
+    b.resize(b.len() + pad_len as usize, 0);
     put_addr(&mut b, host, port);
     b.extend_from_slice(payload);
     b
@@ -927,5 +942,35 @@ mod tests {
         // 官方在配置期就拒绝 chacha 方法的多用户 UDP。
         let err = open_packet_multi(Method::ChaCha20Poly1305, &mk, None, &pkt).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn udp_client_body_pads_only_for_dns_target() {
+        // 目标 53 且载荷 < 900：padlen ∈ [1, 900]，填充全零（官方 EncodePacket）。
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let b = client_body("1.1.1.1", DNS_PORT, b"abcd");
+            let pad = u16::from_be_bytes([b[9], b[10]]);
+            assert!((1..=MAX_PADDING_LEN).contains(&pad), "pad={pad}");
+            assert!(
+                b[11..11 + pad as usize].iter().all(|x| *x == 0),
+                "padding 必须是全零"
+            );
+            // 填充之后紧跟地址：IPv4 目标 1+4+2 = 7 字节，再是载荷。
+            let addr = &b[11 + pad as usize..];
+            assert_eq!(&addr[..7], &[1, 1, 1, 1, 1, 0, 53]);
+            assert_eq!(&addr[7..], b"abcd");
+            seen.insert(pad);
+        }
+        assert!(seen.len() > 32, "填充长度应有随机性: {}", seen.len());
+
+        // 非 53 端口不填充。
+        let b = client_body("1.1.1.1", 80, b"abcd");
+        assert_eq!(u16::from_be_bytes([b[9], b[10]]), 0);
+        assert_eq!(&b[11..], &[1, 1, 1, 1, 1, 0, 80, b'a', b'b', b'c', b'd']);
+
+        // 53 端口但载荷 >= 900 也不填充。
+        let b = client_body("1.1.1.1", DNS_PORT, &vec![7u8; MAX_PADDING_LEN as usize]);
+        assert_eq!(u16::from_be_bytes([b[9], b[10]]), 0);
     }
 }
