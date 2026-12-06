@@ -170,6 +170,11 @@ JSON / protobuf 互转：
 2. **端口指纹管「写死端口」**。还有一大批用例的端口是常量（`masque*`/`xhttp*`/`hysteria*` 的 39xxx、`dns_log_e2e.py` 的 18533/15373）：跑器启动时扫出每条用例的固定端口集合（常量、5 位数实参、`E2E_PORTS` 区间），集合有交集的用例不同时跑，其余照常并行——223 条里 140 条完全不冲突，平均冲突度 1.34，实测没牺牲并行度。
 3. **`ip_local_reserved_ports` 管「固定端口 vs 客户端源端口」**。用例固定端口几乎全在 32768–39999，正好落在内核临时端口池 32768–60999 里，并发一多，监听 bind 就会撞上某个已存在连接的源端口（`Address already in use`），串行复跑又好了。CI 的 `e2e` job 跑前 `sudo sysctl -w net.ipv4.ip_local_reserved_ports="32768-39999"` 把这段从临时池里保留出去（写不进去就退回把 `ip_local_port_range` 抬到 40000 起）；本地开发机 `/proc/sys` 只读时跑器会打一行警告，不影响跑。
 
+层与层之间还补了两处容易漏的：
+
+- **显式起点的 `free_port(start, span)`**：另外 31 条用例的 `free_port` 是「从固定起点往后扫」，`bind(..., 0)` 的窗口接管对它无效，各分片会扫到同一批端口。注入 `E2E_PORT_BASE` 时这些 `free_port` 改走 `bind(..., 0)`（落回本片窗口），串行时保持原逻辑。
+- **启动等待改成等端口真的监听**：`time.sleep(1.5)` 这种固定等待在 4 并行下不够，官方二进制起慢一点就变成「连不上」——症状和端口撞车一样（并行 FAIL、串行复跑 PASS）。`testenv/e2e/_wait.py` 读 `/proc/net/{tcp,udp}` 看端口是否进 LISTEN/已绑定，不建立连接，所以不会往被测进程的访问日志里多写行、影响断言。
+
 跑器仍保留「并行阶段失败就串行复跑一次」的兜底，但日志分开写：并行阶段 `<name>.log`、复跑 `<name>.retry.log`，不再出现复跑把真失败输出覆盖掉、只剩一片 PASS 的情况。
 
 另有 16 个文件不参与：`dns_outbound/dns_server/tls_www/_ipv6_required/_local_ip` 是被 import 的公共模块，`fbprobe/fbtest/udp_echo/udp_echo_delay/udp_probe/vmess_replay/vmess_tee/ss_udp_reuse/xhttp_limits` 是需要外部 rig 或命令行参数的探针，`bisect_debug/cli_contract` 是交互式排查工具。
