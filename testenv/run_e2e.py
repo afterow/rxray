@@ -81,6 +81,10 @@ def collect() -> list:
     names = []
     for path in glob.glob(os.path.join(E2E, "*.py")):
         name = os.path.basename(path)
+        # `_` 开头的是共享模块（`_local_ip.py`、`_ipv6_required.py`），不是用例：
+        # 它们没有自己的断言，被收进来只会多跑一条空壳。
+        if name.startswith("_"):
+            continue
         if name not in SKIP:
             names.append(name)
     return sorted(names)
