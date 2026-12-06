@@ -147,7 +147,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
         .or_else(|| inbound.settings.as_ref().and_then(|s| s.dest.clone()))
         .unwrap_or_else(|| "127.0.0.1:1".to_string());
 
-    let users: Vec<vless_server::VlessUser> = inbound
+    let users_vec: Vec<vless_server::VlessUser> = inbound
         .settings
         .as_ref()
         .map(|s| {
@@ -163,9 +163,15 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                 .collect()
         })
         .unwrap_or_default();
-    if users.is_empty() {
+    if users_vec.is_empty() {
         return Err("vless inbound: no valid clients".to_string());
     }
+    // 运行期可增删的用户表：`xray api adu/rmu` 改的就是这一份，监听循环每接一条连接取快照。
+    let users: vless_server::UserTable = std::sync::Arc::new(std::sync::RwLock::new(users_vec));
+    crate::obs::api::register_vless_user_table(
+        &inbound.tag.clone().unwrap_or_default(),
+        users.clone(),
+    );
 
     let short_ids: Vec<Vec<u8>> = rs
         .map(|r| r.short_ids.as_slice())
@@ -292,9 +298,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
             &format!("transport/internet/splithttp: listening QUIC for XHTTP/3 on {listen}"),
         );
         let h3_obfs = http_obfs_enabled(ss);
-        let users = Arc::new(users);
         if let Some(hub) = xhttp_hub.clone() {
-            let users = Arc::new(users);
             let trusted = Arc::new(
                 ss.sockopt
                     .as_ref()
@@ -315,7 +319,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                         if let Err(e) = proxy_serve(
                             kind,
                             stream,
-                            users.as_slice(),
+                            &users,
                             peer,
                             None,
                             udp_ctx.clone(),
@@ -347,7 +351,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                 if let Err(e) = proxy_serve(
                     kind,
                     stream,
-                    users.as_slice(),
+                    &users,
                     peer,
                     None,
                     udp_ctx.clone(),
@@ -434,7 +438,6 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         };
         log_udp_listening(&listen);
         let hy_obfs = http_obfs_enabled(ss);
-        let users = Arc::new(users);
         let on_tcp = {
             let users = users.clone();
             Arc::new(
@@ -450,7 +453,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         if let Err(e) = proxy_serve(
                             kind,
                             stream,
-                            users.as_slice(),
+                            &users,
                             Some(peer),
                             None,
                             udp_ctx,
@@ -496,7 +499,6 @@ transport/internet: failed to listen on address: {addr} > {inner}",
             &format!("transport/internet/kcp: listening on {listen}"),
         );
         let http_obfs = http_obfs_enabled(ss);
-        let users = Arc::new(users);
         return kcp::serve(
             addr,
             kcp_cfg_from(ss.kcp_settings.as_ref()),
@@ -508,7 +510,7 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                     if let Err(e) = proxy_serve(
                         kind,
                         stream,
-                        users.as_slice(),
+                        &users,
                         Some(peer),
                         None,
                         udp_ctx.clone(),
@@ -604,7 +606,6 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         return;
                     }
                     if params.xhttp_h2 {
-                        let users = Arc::new(users.clone());
                         let trusted = Arc::new(params.trusted_xff.clone());
                         if let Err(e) = http2::serve_streams(socket, trusted, peer, move |s, p| {
                             let udp_ctx = udp_ctx.clone();
@@ -659,7 +660,6 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                     return;
                 }
                 if let Some(service) = params.grpc.clone() {
-                    let users = Arc::new(users.clone());
                     let service = service.clone();
                     if let Err(e) = grpc::serve_session(socket, service, move |s| {
                         let udp_ctx = udp_ctx.clone();
@@ -833,7 +833,6 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                             return;
                         }
                         if params.xhttp_h2 {
-                            let users = Arc::new(users.clone());
                             let trusted = Arc::new(params.trusted_xff.clone());
                             if let Err(e) =
                                 http2::serve_streams(stream, trusted, peer, move |s, p| {
@@ -893,7 +892,6 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         return;
                     }
                     if let Some(service) = params.grpc.clone() {
-                        let users = Arc::new(users.clone());
                         let service = service.clone();
                         if let Err(e) = grpc::serve_session(stream, service, move |s| {
                             let udp_ctx = udp_ctx.clone();

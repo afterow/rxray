@@ -717,7 +717,7 @@ where
 pub(crate) async fn proxy_serve<S>(
     kind: ProxyKind,
     stream: S,
-    users: &[vless_server::VlessUser],
+    users: &vless_server::UserTable,
     peer: Option<std::net::SocketAddr>,
     // 入站连接本地侧地址（批次 350）；QUIC/kcp 之类的传输拿不到，传 None。
     local: Option<std::net::SocketAddr>,
@@ -754,7 +754,9 @@ where
                 vless_server::serve_with_peer(s, users, peer, local, udp_ctx, tcp_ctx.clone()).await
             }
             ProxyKind::Vmess => {
-                vmess_server::serve(ob, users, peer, local, udp_ctx, tcp_ctx.clone()).await
+                let table = vless_server::snapshot(users);
+                vmess_server::serve(ob, table.as_slice(), peer, local, udp_ctx, tcp_ctx.clone())
+                    .await
             }
         };
     }
@@ -765,7 +767,16 @@ where
             vless_server::serve_with_peer(s, users, peer, local, udp_ctx, tcp_ctx.clone()).await
         }
         ProxyKind::Vmess => {
-            vmess_server::serve(stream, users, peer, local, udp_ctx, tcp_ctx.clone()).await
+            let table = vless_server::snapshot(users);
+            vmess_server::serve(
+                stream,
+                table.as_slice(),
+                peer,
+                local,
+                udp_ctx,
+                tcp_ctx.clone(),
+            )
+            .await
         }
     }
 }
