@@ -243,7 +243,7 @@ cargo build                # debug 构建（e2e 依赖 target/debug）
 - 一批改动 = 一个分支 `b<批次号>`，提交即推送，门禁全绿后 `--no-ff` 合回 `master`。
 - `policy.levels.<level>` 的 `handshake` / `connIdle` / `uplinkOnly` / `downlinkOnly` / `bufferSize` 已能解析并按官方 `SessionDefault()`（60s / 300s / 1s / 1s / 512KB）取缺省；数据面只用了 `connIdle`（socks UDP 关联空闲回收）。TCP 隧道**故意**不加超时：官方把这些值交给 `signal.CancelAfterInactivity`，但取消 context 打断不了阻塞读，实测 `connIdle: 1` 下静置 2.5s 后照样收发（`testenv/e2e/policy_conn_idle_e2e.py` 双侧对照），多做一层「静置就断」反而不一致。
 - API 两种写法都支持：rxray 扩展的 `api.listen`，以及官方写法（`dokodemo-door` 入站 + routing 把 `inboundTag` 指到 `outboundTag: "api"`，`api.tag` 可改名）。后者由内置 gRPC handler 直接接管该入站，不再走 dokodemo 拨号。
-- 已知口径差异：`inbound` 的流量统计只算转发的 payload，官方把协议握手/请求字节也计入（socks 场景一次 5 字节回环官方记 18/17，rxray 记 5/5）。`outbound` 两侧一致。`api statsquery` 的零流量条目与 proto3 省略 `value` 的行为已对齐。
+- 流量统计口径与官方一致：`inbound` 含协议握手/请求/成功应答字节（socks 一次 5 字节回环两侧都是 uplink 18 = 3+10+5、downlink 17 = 2+10+5），`outbound` 只算转发 payload；`api statsquery` 的零流量条目与 proto3 省略 `value` 也已对齐。其余入站协议（vless/vmess/trojan/http/shadowsocks）的握手字节尚未计入，属待补。
 - 行为差异必须有证据：官方源码位置或带时间戳的双侧日志。
 - 提交说明与文档用中文，代码注释用英文。
 

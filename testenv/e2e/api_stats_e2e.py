@@ -214,14 +214,13 @@ def run_side(binary, label, api_port, socks_port, echo_port):
         rows, err = statsquery(binary, api_port)
         check(f"{label} 有流量后 statsquery 成功", rows is not None, err)
         rows = rows or {}
-        # 口径差异（已记录到 README）：官方 inbound 统计含 SOCKS 握手/请求字节
-        # （uplink 18 = 3+10+5，downlink 17 = 2+10+5），rxray 只算转发的 payload。
+        # 官方 inbound 统计含 SOCKS 握手、请求与成功应答：
+        # uplink 18 = 3(greeting) + 10(request) + 5(payload)
+        # downlink 17 = 2(method) + 10(reply) + 5(payload)
         up = rows.get("inbound>>>socks-in>>>traffic>>>uplink", -1)
         down = rows.get("inbound>>>socks-in>>>traffic>>>downlink", -1)
-        check(f"{label} inbound>>>socks-in uplink ≥ 5", up >= 5, f"got={up}")
-        check(f"{label} inbound>>>socks-in downlink ≥ 5", down >= 5, f"got={down}")
-        if label == "rxray":
-            check(f"rxray inbound 统计只算 payload（5/5）", (up, down) == (5, 5), f"got={up}/{down}")
+        check(f"{label} inbound>>>socks-in uplink=18（含握手）", up == 18, f"got={up}")
+        check(f"{label} inbound>>>socks-in downlink=17（含应答）", down == 17, f"got={down}")
         check(
             f"{label} outbound>>>direct 的上下行 ≥ 5",
             rows.get("outbound>>>direct>>>traffic>>>uplink", -1) >= 5
