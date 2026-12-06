@@ -55,7 +55,8 @@ rxray 是一个自研的 Xray 兼容内核，同时提供客户端与服务端�
 
 - 路由：`routing.rules`（domain / ip / port / network / inboundTag / attrs / ruleTag）、balancer、多 vnext 轮询
 - DNS：`dns.servers`（UDP / `localhost` / `fakedns` / `tcp://` / `tcp+local://` / `https://` / `https+local://` / `h2c://` / `h2c+local://` / `quic+local://`）、`domainStrategy`（IPIfNonMatch / UseIP）、`dns.hosts`、`dns.script`；`tcp://` 按官方 `internet.Dial` 语义经默认出站拨号，`https://` / `h2c://` 与裸地址（UDP）按 `dispatcher.Dispatch` 走完整路由（带 `+local` 的一律直连）
-- DNS 已核对到的剩余差异（有意保留，未实现）：DoH 的 ClientHello 没有复刻 uTLS `HelloChrome_Auto` 指纹（用自研 TLS 1.3 的默认套件与扩展顺序）；UDP 上游不带 EDNS0 padding（官方每次请求随机填 100–300 字节）；UDP 上游经 dispatcher 时已接代理与 `socks` 出站，`http` 出站（本身无 UDP 语义）仍退回本地直连
+- DNS 报文尾部的 OPT 与官方一致：`clientIp` 非空时挂 ECS（IPv4 /24、IPv6 /96）；**DoH（`https://` 与 `h2c://`）额外挂一条 EDNS0 padding（code 0xc，长度 `RandBetween(100, 300)` 即 100–299，数据全零）**，UDP / TCP / DoQ 三条上游的 padding 恒为 0（官方同样只有 DoH 填）
+- DNS 已核对到的剩余差异（有意保留，未实现）：DoH 的 ClientHello 没有复刻 uTLS `HelloChrome_Auto` 指纹（用自研 TLS 1.3 的默认套件与扩展顺序）；UDP 上游经 dispatcher 时已接代理与 `socks` 出站，`http` 出站（本身无 UDP 语义）仍退回本地直连
 - Mux（`common/mux` MuxCool，`command=3`）+ UDP（`command=2`）
 - 可观测性：`api` 子命令、stats / metrics、observatory 探活
 - 配置工具链：`-test` / `-dump` 解码期校验、`convert json|pb`、build 期 settings 校验

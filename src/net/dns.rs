@@ -1227,43 +1227,69 @@ fn ttl_ceil(until: Instant, now: Instant) -> u32 {
     secs.max(1) as u32
 }
 
-/// 官方 `genEDNS0Options`：`clientIP` 非空时在报文尾部挂一条 OPT（UDP 载荷 1350、
-/// `0x8000` DO 位、TTL 字节固定 `e0 00 80 00`），里面放 ECS（IPv4 /24、IPv6 /96）。
-fn append_ecs(msg: &mut Vec<u8>, ip: IpAddr) {
+/// 官方 `genEDNS0Options(clientIP, padding)`：`clientIP` 非空或 `padding` 非零时，在报文
+/// 尾部挂一条 OPT（UDP 载荷 1350、TTL 字节固定 `e0 00 80 00`），options 依次放
+/// ECS（IPv4 /24、IPv6 /96）与 EDNS0 padding（code 0xc，`padding` 个全零字节）。
+///
+/// 官方只有 DoH 传非零 padding（`crypto.RandBetween(100, 300)`，即 [100, 299]）；
+/// UDP / TCP / DoQ 三条都是 0，所以那三条不带 OPT（除非开了 `clientIp`）。
+fn append_opt(msg: &mut Vec<u8>, ip: Option<IpAddr>, padding: usize) {
     const EDNS0SUBNET: u16 = 0x8;
+    const EDNS0PADDING: u16 = 0xc;
     msg.push(0); // 根域名
     msg.extend_from_slice(&41u16.to_be_bytes()); // TYPE OPT
     msg.extend_from_slice(&1350u16.to_be_bytes()); // UDP payload size
     msg.extend_from_slice(&[0xe0, 0x00, 0x80, 0x00]); // 扩展 RCODE / version / DO
-    let mut data = Vec::new();
-    match ip {
-        IpAddr::V4(v4) => {
-            data.extend_from_slice(&1u16.to_be_bytes()); // family 1
-            data.push(24); // source prefix
-            data.push(0); // scope prefix
-            data.extend_from_slice(&v4.octets()[..3]);
+    let mut options = Vec::new();
+    if let Some(ip) = ip {
+        let mut data = Vec::new();
+        match ip {
+            IpAddr::V4(v4) => {
+                data.extend_from_slice(&1u16.to_be_bytes()); // family 1
+                data.push(24); // source prefix
+                data.push(0); // scope prefix
+                data.extend_from_slice(&v4.octets()[..3]);
+            }
+            IpAddr::V6(v6) => {
+                data.extend_from_slice(&2u16.to_be_bytes()); // family 2
+                data.push(96);
+                data.push(0);
+                data.extend_from_slice(&v6.octets()[..12]);
+            }
         }
-        IpAddr::V6(v6) => {
-            data.extend_from_slice(&2u16.to_be_bytes()); // family 2
-            data.push(96);
-            data.push(0);
-            data.extend_from_slice(&v6.octets()[..12]);
-        }
+        options.extend_from_slice(&EDNS0SUBNET.to_be_bytes());
+        options.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        options.extend_from_slice(&data);
     }
-    let mut option = Vec::new();
-    option.extend_from_slice(&EDNS0SUBNET.to_be_bytes());
-    option.extend_from_slice(&(data.len() as u16).to_be_bytes());
-    option.extend_from_slice(&data);
-    msg.extend_from_slice(&(option.len() as u16).to_be_bytes()); // RDLENGTH
-    msg.extend_from_slice(&option);
+    if padding != 0 {
+        // 官方的 padding 是 `make([]byte, padding)`，即全零。
+        options.extend_from_slice(&EDNS0PADDING.to_be_bytes());
+        options.extend_from_slice(&(padding as u16).to_be_bytes());
+        options.resize(options.len() + padding, 0);
+    }
+    msg.extend_from_slice(&(options.len() as u16).to_be_bytes()); // RDLENGTH
+    msg.extend_from_slice(&options);
+}
+
+/// 官方 DoH 的 `crypto.RandBetween(100, 300)`：上界开区间，取值 [100, 299]。
+fn doh_padding_len() -> usize {
+    use rand::Rng;
+    100 + rand::thread_rng().gen_range(0..200)
 }
 
 /// 一条标准查询（RD=1、单问题、class IN），`client_ip` 非空时尾部补 OPT/ECS。
-fn build_query_bytes(id: u16, host: &str, qtype: u16, client_ip: Option<IpAddr>) -> Vec<u8> {
+fn build_query_bytes(
+    id: u16,
+    host: &str,
+    qtype: u16,
+    client_ip: Option<IpAddr>,
+    padding: usize,
+) -> Vec<u8> {
     let mut msg = Vec::new();
+    let has_opt = client_ip.is_some() || padding != 0;
     msg.extend_from_slice(&id.to_be_bytes());
     msg.extend_from_slice(&[0x01, 0x00]); // standard query, recursion desired
-    msg.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, u8::from(client_ip.is_some())]);
+    msg.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, u8::from(has_opt)]);
     for label in host.trim_end_matches('.').split('.') {
         msg.push(label.len() as u8);
         msg.extend_from_slice(label.as_bytes());
@@ -1271,8 +1297,8 @@ fn build_query_bytes(id: u16, host: &str, qtype: u16, client_ip: Option<IpAddr>)
     msg.push(0);
     msg.extend_from_slice(&qtype.to_be_bytes());
     msg.extend_from_slice(&[0, 1]); // class IN
-    if let Some(ip) = client_ip {
-        append_ecs(&mut msg, ip);
+    if has_opt {
+        append_opt(&mut msg, client_ip, padding);
     }
     msg
 }
@@ -1287,9 +1313,9 @@ async fn query_addr(
 ) -> Option<(Vec<IpAddr>, Option<u64>, u16)> {
     {
         let server = addr;
-        // 官方 ClassicNameServer：ID 递增。
+        // 官方 ClassicNameServer：ID 递增。UDP 上游的 padding 是 0（只有 DoH 填）。
         let id = next_req_id();
-        let msg = build_query_bytes(id, host, qtype, client_ip);
+        let msg = build_query_bytes(id, host, qtype, client_ip, 0);
 
         // 官方 `nameserver_udp.go` 走 `udp.NewDispatcher(dispatcher, handler).Dispatch(...)`，
         // 即这一刻真正的出站由 dispatcher 决定（可能被规则指到代理）。回调拿到 `None`
@@ -1488,7 +1514,8 @@ impl QueryState {
         let client = guard.as_ref()?;
         // 官方 DoHNameServer.newReqID() 恒为 0。
         let id = 0u16;
-        let msg = build_query_bytes(id, host, qtype, client_ip);
+        // 官方 DoH 的 OPT 一定会带 padding（[100, 299]），这是与 UDP/TCP/DoQ 的区别。
+        let msg = build_query_bytes(id, host, qtype, client_ip, doh_padding_len());
         client.send(&msg);
         let mut buf = vec![0u8; 4096];
         let read = tokio::time::timeout(server.timeout, client.recv(&mut buf))
@@ -1574,7 +1601,7 @@ impl QueryState {
 
         // 官方 QUICNameServer.newReqID() 恒为 0。
         let id = 0u16;
-        let msg = build_query_bytes(id, host, qtype, client_ip);
+        let msg = build_query_bytes(id, host, qtype, client_ip, 0);
         let fut = async {
             let (mut send, mut recv) = conn.open_bi().await.ok()?;
             let mut framed = Vec::with_capacity(msg.len() + 2);
@@ -1665,9 +1692,9 @@ async fn query_h2c(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        // 官方 DoH 的 newReqID() 恒为 0（h2c 也是同一个 name server）。
+        // 官方 DoH 的 newReqID() 恒为 0（h2c 也是同一个 name server），padding 同 TLS 版。
         let id = 0u16;
-        let msg = build_query_bytes(id, host, qtype, client_ip);
+        let msg = build_query_bytes(id, host, qtype, client_ip, doh_padding_len());
         let req = http::Request::builder()
             .method("POST")
             .uri(uri.clone())
@@ -1733,7 +1760,7 @@ async fn query_tcp(
     };
     // 官方 TCPNameServer：ID 递增。
     let id = next_req_id();
-    let msg = build_query_bytes(id, host, qtype, client_ip);
+    let msg = build_query_bytes(id, host, qtype, client_ip, 0);
     // 不带 `+local` 的 `tcp://`：官方走 `internet.Dial`，也就是按路由规则选出站、
     // 可能经代理发出。回调存在就照这个语义拨，否则退回直连（等价于 `tcp+local://`）。
     let dialed: Option<DispatchStream> = match (via_local, dial) {
@@ -2306,7 +2333,7 @@ mod tests {
     #[test]
     fn append_ecs_matches_official_v4_and_v6() {
         let mut msg = Vec::new();
-        append_ecs(&mut msg, "1.2.3.4".parse().unwrap());
+        append_opt(&mut msg, Some("1.2.3.4".parse().unwrap()), 0);
         assert_eq!(
             msg.iter()
                 .map(|b| format!("{b:02x}"))
@@ -2315,7 +2342,7 @@ mod tests {
             "00 00 29 05 46 e0 00 80 00 00 0b 00 08 00 07 00 01 18 00 01 02 03"
         );
         let mut msg = Vec::new();
-        append_ecs(&mut msg, "2001:db8:1234:5678::1".parse().unwrap());
+        append_opt(&mut msg, Some("2001:db8:1234:5678::1".parse().unwrap()), 0);
         assert_eq!(
             msg.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
             "00 00 29 05 46 e0 00 80 00 00 14 00 08 00 10 00 02 60 00 20 01 0d b8 12 34 56 78 00 00 00 00"
@@ -2323,11 +2350,65 @@ mod tests {
     }
 
     #[test]
+    fn doh_query_carries_edns0_padding() {
+        // 官方 DoH：`genEDNS0Options(clientIP, RandBetween(100, 300))`，所以即使没有
+        // `clientIp` 也会挂 OPT，里面只有一条 padding（code 0xc）option。
+        let msg = build_query_bytes(0, "a.example.com", 1, None, 200);
+        let arcount = u16::from_be_bytes([msg[10], msg[11]]);
+        assert_eq!(arcount, 1, "DoH 查询必须带一条 OPT");
+        let opt = &msg[msg.len() - (11 + 4 + 200)..];
+        assert_eq!(opt[0], 0, "OPT 的 owner 是根域名");
+        assert_eq!(&opt[1..3], &41u16.to_be_bytes(), "TYPE OPT");
+        assert_eq!(&opt[3..5], &1350u16.to_be_bytes(), "UDP 载荷 1350");
+        assert_eq!(
+            &opt[5..9],
+            &[0xe0, 0x00, 0x80, 0x00],
+            "TTL 固定 e0 00 80 00"
+        );
+        assert_eq!(
+            &opt[9..11],
+            &(204u16).to_be_bytes(),
+            "RDLENGTH = 4 + padding"
+        );
+        assert_eq!(
+            &opt[11..13],
+            &0x000cu16.to_be_bytes(),
+            "padding option code"
+        );
+        assert_eq!(&opt[13..15], &200u16.to_be_bytes(), "padding 长度");
+        assert!(opt[15..].iter().all(|b| *b == 0), "padding 数据全零");
+    }
+
+    #[test]
+    fn doh_padding_len_in_official_range() {
+        // `crypto.RandBetween(100, 300)` 上界开区间。
+        for _ in 0..200 {
+            let n = doh_padding_len();
+            assert!((100..300).contains(&n), "padding={n}");
+        }
+    }
+
+    #[test]
+    fn ecs_and_padding_keep_official_order() {
+        // 官方按 `genEDNS0Options` 的顺序先塞 SUBNET 再塞 PADDING。
+        let msg = build_query_bytes(0, "a.example.com", 1, Some("1.2.3.4".parse().unwrap()), 120);
+        let opt = &msg[msg.len() - (11 + 4 + 7 + 4 + 120)..];
+        assert_eq!(&opt[11..13], &0x0008u16.to_be_bytes(), "先 ECS");
+        assert_eq!(&opt[22..24], &0x000cu16.to_be_bytes(), "后 padding");
+    }
+
+    #[test]
     fn client_ip_none_keeps_arcount_zero() {
         // 没有 clientIp 时报文不带 OPT：这里只验 ARCOUNT 位与报文长度不变。
-        let msg = build_query_bytes(0x4444, "a.example.com", 1, None);
+        let msg = build_query_bytes(0x4444, "a.example.com", 1, None, 0);
         assert_eq!(&msg[10..12], &[0, 0]);
-        let msg = build_query_bytes(0x4444, "a.example.com", 1, Some("1.2.3.4".parse().unwrap()));
+        let msg = build_query_bytes(
+            0x4444,
+            "a.example.com",
+            1,
+            Some("1.2.3.4".parse().unwrap()),
+            0,
+        );
         assert_eq!(&msg[10..12], &[0, 1]);
     }
 }
