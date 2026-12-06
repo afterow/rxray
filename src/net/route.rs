@@ -441,19 +441,22 @@ impl Router {
         &self,
         script: &std::sync::Arc<crate::route_script::RouteScript>,
         host: &str,
+        target_ip: Option<std::net::IpAddr>,
         port: u16,
         network: &str,
         inbound_tag: &str,
         meta: &RouteMeta,
     ) -> (Action, bool, Option<String>) {
         let host = host.trim_end_matches('.');
-        let target_ip = host.parse::<std::net::IpAddr>().ok();
+        // `TargetDomain` 与 `TargetIPs` 在官方是两份独立字段：host 本身是 IP 时
+        // 域名为空，反之域名有值、IP 可能另有来源（`api router test`）。
+        let is_ip_host = host.parse::<std::net::IpAddr>().is_ok();
         let ctx = crate::route_script::RouteCtx {
             inbound_tag: inbound_tag.to_string(),
             source_port: meta.source_port,
             target_port: port,
             local_port: meta.local_port,
-            target_domain: if target_ip.is_some() {
+            target_domain: if is_ip_host {
                 String::new()
             } else {
                 host.to_ascii_lowercase()
@@ -524,8 +527,29 @@ impl Router {
         inbound_tag: &str,
         meta: &RouteMeta,
     ) -> (Action, bool, Option<String>) {
+        let target_ip = host.parse::<std::net::IpAddr>().ok();
+        self.route_with_rule_ip(host, target_ip, port, network, inbound_tag, meta)
+    }
+
+    /// 同 [`Router::route_with_rule_ip`]，但目标 IP 单独给。
+    ///
+    /// 官方的 `routing.Context` 里 `TargetDomain` 与 `TargetIPs` 是两份独立字段
+    /// （`IPMatcher` 只看后者、`DomainMatcher` 只看前者），所以 `api router test`
+    /// 这类「只带上下文、不带连接」的选路必须能分别指定；普通连接路径两者同源，
+    /// 走上面的 [`Router::route_with_rule`] 即可。
+    pub fn route_with_rule_ip(
+        &self,
+        host: &str,
+        target_ip: Option<std::net::IpAddr>,
+        port: u16,
+        network: &str,
+        inbound_tag: &str,
+        meta: &RouteMeta,
+    ) -> (Action, bool, Option<String>) {
         if let Some(script) = &self.script {
-            return self.route_by_script(script, host, port, network, inbound_tag, meta);
+            return self.route_by_script(
+                script, host, target_ip, port, network, inbound_tag, meta,
+            );
         }
         // Xray 对输入做一次小写化（`ApplyDomain(strings.ToLower(domain))`）；
         // 正则模式本身不动。
@@ -608,7 +632,7 @@ impl Router {
             let ip_ok = if rule.nets.is_empty() {
                 true
             } else {
-                host.parse::<std::net::IpAddr>()
+                target_ip
                     .map(|ip| ip_rules_match(&rule.nets, ip))
                     .unwrap_or(false)
             };

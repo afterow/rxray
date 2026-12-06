@@ -638,6 +638,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
             std::sync::Arc::downgrade(&(ctx.clone() as std::sync::Arc<dyn route::BalancerPicker>));
         r.bind_picker(weak);
     }
+    // `api router test`（`RoutingService/TestRoute`）要真实路由表与 balancer 选择器，
+    // `Ctx` 就绪后回填给 api 服务（它比 `Ctx` 更早启动，之前只有配置快照）。
+    if let Some(s) = &api_state {
+        s.set_ctx(ctx.clone());
+    }
     // 官方 `tcp://` / `https://`（不带 `+local`）把「拨到 DNS 服务器」交给 dispatcher：
     // 先按路由规则选出站，再由出站把连接打到 DNS 服务器。`Ctx` 就绪后回填这个回调，
     // 之前的早期查询（启动期解析）仍是直连，与官方 DNS 先于 dispatcher 可用的时序一致。
