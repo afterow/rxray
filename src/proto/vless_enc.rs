@@ -641,6 +641,176 @@ pub struct ClientInstance {
     pub ticket: Vec<u8>,
 }
 
+/// 加密连接写半边：从 [`CommonConn::into_halves`] 拿到。
+pub struct EncWriter<W> {
+    io: W,
+    use_aes: bool,
+    united_key: Vec<u8>,
+    aead: Option<Aead>,
+    pre_write: Vec<u8>,
+    xor: Option<XorOut>,
+}
+
+impl<W: AsyncWrite + Unpin> EncWriter<W> {
+    /// 写一段明文：按记录上限切条，每条 `header + AEAD(明文)`。
+    pub async fn write_plain(&mut self, data: &[u8]) -> io::Result<usize> {
+        use tokio::io::AsyncWriteExt as _;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if !self.pre_write.is_empty() {
+            let mut pw = std::mem::take(&mut self.pre_write);
+            if let Some(x) = self.xor.as_mut() {
+                x.apply(&mut pw);
+            }
+            self.io.write_all(&pw).await?;
+        }
+        let mut n = 0usize;
+        while n < data.len() {
+            let take = (data.len() - n).min(MAX_PLAINTEXT_PER_RECORD);
+            let chunk = &data[n..n + take];
+            let mut header = [0u8; 5];
+            encode_header(&mut header, take + RECORD_TAG_LEN);
+            let max = self
+                .aead
+                .as_ref()
+                .map(|a| a.nonce_is_max())
+                .unwrap_or(false);
+            let ct = self.aead.as_mut().expect("aead").seal(chunk, &header);
+            let mut rec = Vec::with_capacity(5 + ct.len());
+            rec.extend_from_slice(&header);
+            rec.extend_from_slice(&ct);
+            if let Some(x) = self.xor.as_mut() {
+                x.apply(&mut rec);
+            }
+            if max {
+                self.aead = Some(new_aead(&rec, &self.united_key, self.use_aes));
+            }
+            self.io.write_all(&rec).await?;
+            n += take;
+        }
+        Ok(n)
+    }
+
+    pub async fn flush(&mut self) -> io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        self.io.flush().await
+    }
+}
+
+/// 加密连接读半边。
+pub struct EncReader<R> {
+    io: R,
+    use_aes: bool,
+    united_key: Vec<u8>,
+    peer_aead: Option<Aead>,
+    peer_padding: Option<Vec<u8>>,
+    need_peer_random: bool,
+    rnd: [u8; 16],
+    rnd_len: usize,
+    buf: Vec<u8>,
+    pos: usize,
+    xor: Option<XorIn>,
+}
+
+impl<R: AsyncRead + Unpin> EncReader<R> {
+    /// 读定长原始字节，并按需就地解 XOR。
+    async fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        use tokio::io::AsyncReadExt as _;
+        self.io.read_exact(buf).await?;
+        if let Some(x) = self.xor.as_mut() {
+            x.apply(buf);
+        }
+        Ok(())
+    }
+
+    /// 读一段明文（至少 1 字节；0 表示对端 EOF）。
+    pub async fn read_plain(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        use tokio::io::AsyncReadExt as _;
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.pos < self.buf.len() {
+            let take = (self.buf.len() - self.pos).min(out.len());
+            out[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+            return Ok(take);
+        }
+        if self.need_peer_random {
+            while self.rnd_len < 16 {
+                let n = self.io.read(&mut self.rnd[self.rnd_len..]).await?;
+                if n == 0 {
+                    return Ok(0);
+                }
+                if let Some(x) = self.xor.as_mut() {
+                    x.apply(&mut self.rnd[self.rnd_len..self.rnd_len + n]);
+                }
+                self.rnd_len += n;
+            }
+            self.peer_aead = Some(new_aead(&self.rnd, &self.united_key, self.use_aes));
+            self.need_peer_random = false;
+        }
+        if let Some(pad) = self.peer_padding.take() {
+            let mut got = vec![0u8; pad.len()];
+            self.read_raw(&mut got).await?;
+            self.peer_aead
+                .as_mut()
+                .expect("peer aead")
+                .open(&got, &[])?;
+        }
+        let mut header = [0u8; 5];
+        self.read_raw(&mut header).await?;
+        let l = match decode_header(&header) {
+            Ok(l) => l,
+            Err(e) => {
+                if e.starts_with("invalid header: ") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "new handshake needed",
+                    ));
+                }
+                return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+            }
+        };
+        let mut ct = vec![0u8; l];
+        self.read_raw(&mut ct).await?;
+        let max = self
+            .peer_aead
+            .as_ref()
+            .map(|a| a.nonce_is_max())
+            .unwrap_or(false);
+        let mut new_peer = None;
+        if max {
+            let mut ctx = Vec::with_capacity(5 + l);
+            ctx.extend_from_slice(&header);
+            ctx.extend_from_slice(&ct);
+            new_peer = Some(new_aead(&ctx, &self.united_key, self.use_aes));
+        }
+        let plain = self
+            .peer_aead
+            .as_mut()
+            .expect("peer aead")
+            .open(&ct, &header)?;
+        if let Some(a) = new_peer {
+            self.peer_aead = Some(a);
+        }
+        self.buf = plain;
+        self.pos = 0;
+        let take = self.buf.len().min(out.len());
+        out[..take].copy_from_slice(&self.buf[..take]);
+        self.pos = take;
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+        Ok(take)
+    }
+}
+
 impl ClientInstance {
     /// `Init`：`keys_raw` 每项 32 字节（X25519 公钥）或 1184 字节（ML-KEM 公钥）。
     pub fn init(
@@ -880,6 +1050,103 @@ impl XorState {
     }
 }
 
+/// `xorMode=random` 的写方向状态。
+///
+/// 拆出来是为了让读写两半可以各自推进：`XorState` 的 in/out 计数器本来就独立
+/// （Go 的 `XorConn` 也是两个方向各一套），只是原先存在同一个结构里，
+/// 导致 pump 只能单任务半双工地搬运。
+pub struct XorOut {
+    ctr: Ctr,
+    skip: usize,
+    hdr: Vec<u8>,
+}
+
+impl XorOut {
+    fn apply(&mut self, b: &mut [u8]) {
+        let mut off = 0usize;
+        loop {
+            let remain = b.len() - off;
+            if remain == 0 {
+                break;
+            }
+            if remain <= self.skip {
+                self.skip -= remain;
+                break;
+            }
+            off += self.skip;
+            self.skip = 0;
+            let need = 5 - self.hdr.len();
+            let remain = b.len() - off;
+            if remain < need {
+                self.hdr.extend_from_slice(&b[off..]);
+                self.ctr.apply_keystream(&mut b[off..]);
+                break;
+            }
+            let mut hdr = self.hdr.clone();
+            hdr.extend_from_slice(&b[off..off + need]);
+            self.skip = header_len(&hdr);
+            self.hdr.clear();
+            self.ctr.apply_keystream(&mut b[off..off + need]);
+            off += need;
+        }
+    }
+}
+
+/// `xorMode=random` 的读方向状态。
+pub struct XorIn {
+    ctr: Ctr,
+    skip: usize,
+    hdr: Vec<u8>,
+}
+
+impl XorIn {
+    fn apply(&mut self, b: &mut [u8]) {
+        let mut off = 0usize;
+        loop {
+            let remain = b.len() - off;
+            if remain == 0 {
+                break;
+            }
+            if remain <= self.skip {
+                self.skip -= remain;
+                break;
+            }
+            off += self.skip;
+            self.skip = 0;
+            let need = 5 - self.hdr.len();
+            let remain = b.len() - off;
+            if remain < need {
+                self.ctr.apply_keystream(&mut b[off..]);
+                self.hdr.extend_from_slice(&b[off..]);
+                break;
+            }
+            self.ctr.apply_keystream(&mut b[off..off + need]);
+            let mut hdr = self.hdr.clone();
+            hdr.extend_from_slice(&b[off..off + need]);
+            self.skip = header_len(&hdr);
+            self.hdr.clear();
+            off += need;
+        }
+    }
+}
+
+impl XorState {
+    fn into_halves(self) -> (XorOut, Option<XorIn>) {
+        (
+            XorOut {
+                ctr: self.out_ctr,
+                skip: self.out_skip,
+                hdr: self.out_hdr,
+            },
+            self.in_ctr.map(|ctr| XorIn {
+                ctr,
+                skip: self.in_skip,
+                hdr: self.in_hdr,
+            }),
+        )
+    }
+}
+
 pub struct CommonConn<S> {
     io: S,
     pub use_aes: bool,
@@ -1054,6 +1321,69 @@ impl<S: AsyncRead + AsyncWrite + Unpin> CommonConn<S> {
             self.pos = 0;
         }
         Ok(take)
+    }
+
+    /// 拆成读、写两半。
+    ///
+    /// 官方 Go 版的读写跑在不同 goroutine 里；rxray 早先把两个方向塞进一个
+    /// `select!` 循环，但分支体内 `write_plain` / `write_all` 的 await 一旦挂起，
+    /// 整个循环就不再 poll 另一个方向——双向同时有大流量时会互相卡死
+    /// （32KB 回环在 CI 的小 socket 缓冲下必现）。拆成两半后可真正并发推进。
+    pub fn into_halves(
+        self,
+    ) -> (
+        EncReader<tokio::io::ReadHalf<S>>,
+        EncWriter<tokio::io::WriteHalf<S>>,
+    )
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let CommonConn {
+            io,
+            use_aes,
+            united_key,
+            aead,
+            peer_aead,
+            peer_padding,
+            pre_write,
+            need_peer_random,
+            rnd,
+            rnd_len,
+            buf,
+            pos,
+            xor,
+        } = self;
+        let (rd, wr) = tokio::io::split(io);
+        let (xor_out, xor_in) = match xor {
+            Some(x) => {
+                let (o, i) = x.into_halves();
+                (Some(o), i)
+            }
+            None => (None, None),
+        };
+        (
+            EncReader {
+                io: rd,
+                use_aes,
+                united_key: united_key.clone(),
+                peer_aead,
+                peer_padding,
+                need_peer_random,
+                rnd,
+                rnd_len,
+                buf,
+                pos,
+                xor: xor_in,
+            },
+            EncWriter {
+                io: wr,
+                use_aes,
+                united_key,
+                aead,
+                pre_write,
+                xor: xor_out,
+            },
+        )
     }
 }
 
@@ -1526,34 +1856,43 @@ impl ServerInstance {
 }
 
 /// 把 `CommonConn` 与一条明文 `DuplexStream` 双向桥接：记录层在后台跑，上层按普通流读写。
-pub async fn pump<S>(mut conn: CommonConn<S>, io: tokio::io::DuplexStream) -> io::Result<()>
+pub async fn pump<S>(conn: CommonConn<S>, io: tokio::io::DuplexStream) -> io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    // 读写两半各自推进：官方 Go 版就是两个方向各一个 goroutine，单任务
+    // `select!` 在双向大流量时会把彼此堵死（见 `CommonConn::into_halves`）。
+    let (mut rd, mut wr) = conn.into_halves();
     let (mut plain_r, mut plain_w) = tokio::io::split(io);
-    let mut up_buf = vec![0u8; 8192];
-    let mut down_buf = vec![0u8; 8192];
-    loop {
-        tokio::select! {
-            r = plain_r.read(&mut up_buf) => {
-                let n = r?;
-                if n == 0 {
-                    break;
-                }
-                conn.write_plain(&up_buf[..n]).await?;
+    let up = async {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let n = plain_r.read(&mut buf).await?;
+            if n == 0 {
+                wr.flush().await?;
+                return Ok::<(), io::Error>(());
             }
-            r = conn.read_plain(&mut down_buf) => {
-                match r {
-                    Ok(0) => break,
-                    Ok(n) => plain_w.write_all(&down_buf[..n]).await?,
-                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => return Err(e),
+            wr.write_plain(&buf[..n]).await?;
+        }
+    };
+    let down = async {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match rd.read_plain(&mut buf).await {
+                Ok(0) => return Ok::<(), io::Error>(()),
+                Ok(n) => plain_w.write_all(&buf[..n]).await?,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Ok::<(), io::Error>(())
                 }
+                Err(e) => return Err(e),
             }
         }
+    };
+    tokio::select! {
+        r = up => r,
+        r = down => r,
     }
-    Ok(())
 }
 
 #[cfg(test)]
