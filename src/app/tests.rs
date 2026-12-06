@@ -3111,3 +3111,56 @@ fn alter_inbound_user_table_semantics_match_official() {
     );
     assert!(users[0].get("level").is_none());
 }
+
+#[test]
+fn trojan_alter_user_table_semantics_match_official() {
+    // 官方 `trojan.Validator`：`Add` 只在 email 非空且重复时报 `User <email> already exists.`，
+    // email 为空照存；`Del` 空 email 报 `Email must not be empty.`、找不到报 not found；
+    // `GetAll`/`GetCount` 遍历 email map，所以 **没有 email 的用户不出现也不计数**。
+    let table: crate::proto::trojan_server::TrojanUserTable =
+        std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
+    let user = serde_json::json!({
+        "email": "a",
+        "level": 2,
+        "account": {"_TypedMessage_": "xray.proxy.trojan.Account", "password": "p1"}
+    });
+    assert!(crate::obs::api::apply_trojan_add_user(&table, &user).is_ok());
+    // 没 email 的用户能进表，但不计入 GetAll。
+    let no_email = serde_json::json!({
+        "account": {"_TypedMessage_": "xray.proxy.trojan.Account", "password": "p9"}
+    });
+    assert!(crate::obs::api::apply_trojan_add_user(&table, &no_email).is_ok());
+    // email 比较与官方一样不区分大小写。
+    let dup = serde_json::json!({
+        "email": "A",
+        "account": {"_TypedMessage_": "xray.proxy.trojan.Account", "password": "p2"}
+    });
+    assert_eq!(
+        crate::obs::api::apply_trojan_add_user(&table, &dup).unwrap_err(),
+        "User A already exists."
+    );
+    // 同 password、不同 email：官方按 password hash 这个 key 覆盖，不报错。
+    let same_pw = serde_json::json!({
+        "email": "c",
+        "account": {"_TypedMessage_": "xray.proxy.trojan.Account", "password": "p1"}
+    });
+    assert!(crate::obs::api::apply_trojan_add_user(&table, &same_pw).is_ok());
+    assert_eq!(
+        crate::obs::api::apply_trojan_remove_user(&table, "").unwrap_err(),
+        "Email must not be empty."
+    );
+    assert_eq!(
+        crate::obs::api::apply_trojan_remove_user(&table, "zz").unwrap_err(),
+        "User zz not found."
+    );
+
+    let tag = "trojan-alter-test-table";
+    crate::obs::api::register_trojan_user_table(tag, table);
+    let users = crate::obs::api::trojan_users_pb(tag).unwrap();
+    // p1 被 email=c 覆盖过一次，只剩 a(已删?) 不删 —— 这里 a 还在：覆盖只发生在同 password 上。
+    assert_eq!(users.len(), 1, "{users:?}");
+    assert_eq!(users[0]["email"], "c");
+    assert_eq!(users[0]["account"]["password"], "p1");
+    // 覆盖是整条 MemoryUser 换掉：`same_pw` 没带 level，所以原来的 level 2 也没了。
+    assert!(users[0].get("level").is_none());
+}
