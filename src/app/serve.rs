@@ -26,6 +26,26 @@ pub(crate) fn log_outbound_tcp_dial(sid: u32, server: &str, ss: &StreamSettings)
     );
 }
 
+/// trojan / vless 明文请求头的字节数。
+///
+/// 官方出站统计在 transport 层（`getLink` 上的 `SizeStatWriter`），所以这段头
+/// 也会计入 uplink；rxray 的上下行循环只看到 payload，需要单独补一次。
+/// IPv4 目标时 trojan 68、vless 26。
+pub(crate) fn plain_header_len(trojan: bool, host: &str) -> u64 {
+    let addr = if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        4
+    } else if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        16
+    } else {
+        1 + host.len() as u64
+    };
+    if trojan {
+        56 + 2 + 1 + 1 + addr + 2 + 2
+    } else {
+        1 + 16 + 1 + 1 + 2 + 1 + addr
+    }
+}
+
 /// 官方各 proxy 出站请求头写完后的 `tunneling request to <network>:<dest> via <server>`
 /// （vless/vmess/trojan/ss 的动词都是单 l 的 `tunneling`）。
 pub(crate) fn log_tunneling_request(sid: u32, pkg: &str, dest: &str, server: &str) {
@@ -223,7 +243,7 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         let dest = server.to_string();
         let ss2 = ss.clone();
         log_outbound_tcp_dial(sid, &dest, &ss);
-        let mut tcp = send_through::retry_with(5, 200, || {
+        let tcp = send_through::retry_with(5, 200, || {
             let dest = dest.clone();
             let ss2 = ss2.clone();
             async move {
@@ -256,6 +276,9 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             &format!("tcp:{}:{}", req.host, req.port),
             server,
         );
+        // 出站统计包在 transport 上：vmess 的 header padding 与长度密文在 payload
+        // 层算不出来，只能数 socket 上的真实字节。后面的上下行循环不再记账。
+        let mut tcp = stats::outbound_meter(tcp, outbound_tag);
         let key = crate::vmess::cmd_key(uuid);
         let option = crate::vmess::body_option(security, vmess_experiments.as_deref());
         let keys = crate::vmess::client_handshake(
@@ -334,10 +357,10 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             Ok::<u64, io::Error>(total)
         };
         let (up, down) = tokio::join!(up, down);
-        let up_bytes = up?;
         let down_bytes = down?;
-        stats::add_inbound(inbound_tag, up_bytes, down_bytes);
-        stats::add_outbound(outbound_tag, up_bytes, down_bytes);
+        // 出站已按块实时累加，这里只补入站（vmess 上行在 payload 层拿不到，保持 0）。
+        stats::add_inbound(inbound_tag, 0, down_bytes);
+        up?;
         return Ok(());
     }
     if let Some((addr, method, password)) = ss_server.as_ref() {
@@ -368,7 +391,9 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             )
         })?;
         tcp.set_nodelay(true).ok();
-        let mut stream: SsStream<TcpStream> = match method {
+        // 同 vmess：ss 的 salt / AEAD tag / ss-2022 随机 padding 只有 socket 层看得到。
+        let tcp = stats::outbound_meter(tcp, outbound_tag);
+        let mut stream: SsStream<stats::OutMetered<TcpStream>> = match method {
             SsMethod::Legacy(m) => SsStream::Legacy(shadowsocks::client(tcp, *m, password).await?),
             SsMethod::V2022(m) => SsStream::V2022(ss2022::client_chain(tcp, *m, password)?),
         };
@@ -420,8 +445,8 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         };
         let up_bytes = up.as_ref().copied().unwrap_or(0);
         let down_bytes = down.as_ref().copied().unwrap_or(0);
+        // 出站由 socket 层实时计量（含加密开销），这里只补入站的 payload 字节。
         stats::add_inbound(inbound_tag, up_bytes, down_bytes);
-        stats::add_outbound(outbound_tag, up_bytes, down_bytes);
         up?;
         down?;
         return Ok(());
@@ -507,6 +532,13 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             server,
         );
     }
+    // 官方在 transport 层计数，明文请求头也算进 uplink；这里补记一次头长度，
+    // 后面的上下行循环只记 payload。
+    stats::add_outbound(
+        outbound_tag,
+        plain_header_len(trojan_password.is_some(), &req.host),
+        0,
+    );
     // Vision 对端会给载荷的前几个块加填充，回程时剥掉。
     let vision = vless_flow.is_some();
     let stream = if vision {
@@ -545,7 +577,23 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     }
     // 两个方向都跑到结束：curl 在请求后关闭写侧，
     // 因此上游拷贝结束不能把下游也拆掉。
-    let up = tokio::io::copy(&mut cr, &mut sw);
+    //
+    // 出站统计走实时累加（官方在 `getLink` 上给 link 套 `SizeStatWriter`，
+    // 每写一次就记一次），而不是连接结束时一次性入库：长连接期间
+    // `api statsquery` 必须能立刻看到数值。
+    let up_tag = outbound_tag.to_string();
+    let up = async {
+        use tokio::io::AsyncWriteExt as _;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = cr.read(&mut buf).await?;
+            if n == 0 {
+                return Ok::<(), io::Error>(());
+            }
+            sw.write_all(&buf[..n]).await?;
+            stats::add_outbound(&up_tag, n as u64, 0);
+        }
+    };
     // xray 的 VLESS 服务端不主动下发 2 字节确认（版本 0、无附加数据），
     // 而是把它放在首个下行载荷前面；这里把它剥掉。
     let down = async {
@@ -569,6 +617,9 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                     hdr_left = 0;
                 }
             }
+            // 出站下行按 socket 上真实收到的字节记（被剥掉的 2 字节确认也算），
+            // 这样与服务端入站的 downlink 守恒。
+            stats::add_outbound(outbound_tag, 0, n as u64);
             if off < n {
                 cw.write_all(&buf[off..n]).await?;
                 total += (n - off) as u64;
@@ -576,10 +627,9 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         }
     };
     let (up, down) = tokio::join!(up, down);
-    let up_bytes = up.as_ref().copied().unwrap_or(0);
     let down_bytes = down.as_ref().copied().unwrap_or(0);
-    stats::add_inbound(inbound_tag, up_bytes, down_bytes);
-    stats::add_outbound(outbound_tag, up_bytes, down_bytes);
+    // 出站字节已在上面按块实时累加；入站仍按连接结束时一次性入库。
+    stats::add_inbound(inbound_tag, 0, down_bytes);
     up?;
     down?;
     let _ = client.flush().await;
