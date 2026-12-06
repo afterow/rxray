@@ -94,7 +94,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         crate::stats::OnlineGuard::disabled()
     };
 
-    let header = match vmess::open_request_header(&mut stream, &cmd_key, &auth).await {
+    let (header, hdr_read) = match vmess::open_request_header(&mut stream, &cmd_key, &auth).await {
         Ok(h) => h,
         Err(e) => {
             let msg = e.to_string();
@@ -169,6 +169,12 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         vmess::seal_response_header(&header.body_key, &header.body_iv, header.response_header, 0);
     stream.write_all(&response).await?;
     stream.flush().await?;
+    // 官方把统计包在 transport 连接上：inbound uplink 含 16 字节 authID + 请求头
+    // （实测一次 5 字节回环 uplink 262 = 头 + payload，具体长度随客户端 padding 变化），
+    // downlink 含响应头 20 字节。payload 由 dispatcher 的泵另行记账，这里只补协议头。
+    if let Some((_, tag)) = tcp_ctx.as_ref() {
+        crate::stats::add_inbound(tag, 16 + hdr_read, response.len() as u64);
+    }
 
     let mut reader = BodyReader::new(
         header.security,

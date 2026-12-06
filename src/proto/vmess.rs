@@ -537,7 +537,7 @@ pub async fn open_request_header<S: AsyncRead + Unpin>(
     stream: &mut S,
     cmd_key: &[u8; 16],
     auth_id: &[u8; 16],
-) -> io::Result<RequestHeader> {
+) -> io::Result<(RequestHeader, u64)> {
     let mut len_cipher = [0u8; 18];
     read_exact_eof(stream, &mut len_cipher).await?;
     let mut nonce = [0u8; 8];
@@ -563,7 +563,11 @@ pub async fn open_request_header<S: AsyncRead + Unpin>(
     let plain = aead
         .open(&iv[..12], &cipher, auth_id)
         .map_err(|_| aead_failed())?;
-    parse_request_plaintext(&plain).ok_or_else(|| invalid("request header"))
+    // 请求头在线上占的字节数：长度密文 18 + nonce 8 + 密文头 length+16。
+    // 官方 `inbound>>>tag>>>traffic>>>uplink` 含这一段（不含前面的 16 字节 authID）。
+    let read = 18 + 8 + (length + 16) as u64;
+    let hdr = parse_request_plaintext(&plain).ok_or_else(|| invalid("request header"))?;
+    Ok((hdr, read))
 }
 
 fn parse_request_plaintext(buf: &[u8]) -> Option<RequestHeader> {
