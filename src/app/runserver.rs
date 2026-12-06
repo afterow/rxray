@@ -119,6 +119,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                 | "gun"
                 | "kcp"
                 | "hysteria"
+                | "xdrive"
         ) {
             return Err(format!("transport {net} not implemented"));
         }
@@ -546,6 +547,57 @@ transport/internet: failed to listen on address: {addr} > {inner}",
         )
         .await
         .map_err(|e| format!("kcp serve {listen}: {e}"));
+    }
+
+    // `network: "xdrive"`：服务端不绑端口，而是轮询对象存储里的 `sessions/` 接受连接。
+    if ss.network.as_deref() == Some("xdrive") {
+        if !matches!(kind, ProxyKind::Vless) {
+            return Err("the xdrive transport can only be used by VLESS".to_string());
+        }
+        let settings = ss.xdrive_settings.clone();
+        log_line(
+            LogLevel::Info,
+            &format!(
+                "transport/internet/xdrive: serving sessions from {:?}",
+                settings
+                    .as_ref()
+                    .and_then(|x| x.remote_folder.clone())
+                    .unwrap_or_default()
+            ),
+        );
+        // 官方 `Listener.collectLoop`：长期没人接的 session 目录会被删掉。
+        let collect_settings = settings.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::xdrive::collect_idle(collect_settings.as_ref()).await {
+                eprintln!("rxray: xdrive collect: {e}");
+            }
+        });
+        let users = users.clone();
+        let udp_ctx = udp_ctx.clone();
+        let tcp_ctx = tcp_ctx.clone();
+        return crate::xdrive::serve(settings.as_ref(), move |conn, session| {
+            let users = users.clone();
+            let udp_ctx = udp_ctx.clone();
+            let tcp_ctx = tcp_ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = proxy_serve(
+                    ProxyKind::Vless,
+                    conn,
+                    &users,
+                    None,
+                    None,
+                    udp_ctx,
+                    false,
+                    tcp_ctx,
+                )
+                .await
+                {
+                    eprintln!("rxray: xdrive session {session}: {e}");
+                }
+            });
+        })
+        .await
+        .map_err(|e| format!("xdrive serve: {e}"));
     }
 
     let mask = maskfilter::from_inbound(inbound, true)?;

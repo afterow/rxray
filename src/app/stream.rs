@@ -29,6 +29,8 @@ pub(crate) enum Transport {
     /// VLESS Encryption（`mlkem768x25519plus.*`）：记录层在后台 pump 里跑，
     /// 这里持有桥接出来的明文 duplex。
     Enc(tokio::io::DuplexStream),
+    /// `network: "xdrive"`：连接建立在对象存储目录树上的分片流。
+    Xdrive(Box<xdrive::XdriveConn>),
 }
 
 impl AsyncRead for Transport {
@@ -52,6 +54,7 @@ impl AsyncRead for Transport {
             Transport::Obfs(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Xmc(s) => Pin::new(s).poll_read(cx, buf),
             Transport::Enc(s) => Pin::new(s).poll_read(cx, buf),
+            Transport::Xdrive(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -77,6 +80,7 @@ impl AsyncWrite for Transport {
             Transport::Obfs(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Xmc(s) => Pin::new(s).poll_write(cx, buf),
             Transport::Enc(s) => Pin::new(s).poll_write(cx, buf),
+            Transport::Xdrive(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
 
@@ -96,6 +100,7 @@ impl AsyncWrite for Transport {
             Transport::Obfs(s) => Pin::new(s).poll_flush(cx),
             Transport::Xmc(s) => Pin::new(s).poll_flush(cx),
             Transport::Enc(s) => Pin::new(s).poll_flush(cx),
+            Transport::Xdrive(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
 
@@ -115,6 +120,7 @@ impl AsyncWrite for Transport {
             Transport::Obfs(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Xmc(s) => Pin::new(s).poll_shutdown(cx),
             Transport::Enc(s) => Pin::new(s).poll_shutdown(cx),
+            Transport::Xdrive(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }
