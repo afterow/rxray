@@ -165,6 +165,8 @@ struct Rule {
     outbound: String,
     /// 官方 `Rule.RuleTag`：非空时命中后 dispatcher 打 `Hit route rule: [...]`（批次 440）。
     rule_tag: String,
+    /// 官方 `Rule.Webhook`：命中后把连接事件 POST 出去（`app/router/webhook.go`）。
+    webhook: Option<std::sync::Arc<crate::webhook::WebhookNotifier>>,
 }
 
 /// 一次路由决策可用的连接元信息（官方 `routing.Context` 的 `GetSourceIPs`/`GetUser`/`GetProtocol`）。
@@ -314,6 +316,7 @@ impl Router {
                 };
                 Some(Rule {
                     rule_tag: r.rule_tag.clone().unwrap_or_default(),
+                    webhook: r.webhook.as_ref().and_then(crate::webhook::WebhookNotifier::from_rule),
                     domains: {
                         // 官方：`domains` 非空时覆盖 `domain`。
                         let list = if r.domains.is_empty() { &r.domain } else { &r.domains };
@@ -635,6 +638,19 @@ impl Router {
                     .unwrap_or(false)
             };
             if domain_ok && ip_ok {
+                if let Some(hook) = rule.webhook.as_ref() {
+                    // 官方 `PickRoute`：`GetTag()` 成功后才 `Fire(originalCtx, tag)`，
+                    // 事件里的 `outboundTag` 就是命中规则的目标。
+                    hook.fire(webhook_event(
+                        host,
+                        target_ip,
+                        port,
+                        network,
+                        inbound_tag,
+                        meta,
+                        &rule.outbound,
+                    ));
+                }
                 let action = match rule.outbound.as_str() {
                     "block" => Action::Block,
                     "direct" => Action::Direct,
@@ -672,6 +688,48 @@ impl Router {
             }
         }
         (Vec::new(), "random".into())
+    }
+}
+
+/// 把一次选路的上下文翻译成官方 `event`（`app/router/webhook.go` 的 `buildEvent`）。
+fn webhook_event(
+    host: &str,
+    target_ip: Option<std::net::IpAddr>,
+    port: u16,
+    network: &str,
+    inbound_tag: &str,
+    meta: &RouteMeta,
+    outbound_tag: &str,
+) -> crate::webhook::WebhookEvent {
+    let join = |ip: std::net::IpAddr, port: u16| match ip {
+        std::net::IpAddr::V4(v4) => format!("{v4}:{port}"),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    };
+    // 官方 `GetTargetDomain()` 优先；没有域名才回落到 `GetTargetIPs()[0]`。
+    let host_is_ip = host.parse::<std::net::IpAddr>().is_ok();
+    let destination = if !host_is_ip && !host.is_empty() {
+        let bare = host.trim_end_matches('.');
+        Some(if bare.contains(':') {
+            format!("[{bare}]:{port}")
+        } else {
+            format!("{bare}:{port}")
+        })
+    } else {
+        target_ip.map(|ip| join(ip, port))
+    };
+    crate::webhook::WebhookEvent {
+        email: meta.user.clone().filter(|u| !u.is_empty()),
+        level: None,
+        protocol: meta.protocol.clone().filter(|p| !p.is_empty()),
+        network: network.to_string(),
+        source: meta.source.map(|ip| join(ip, meta.source_port)),
+        destination,
+        original_target: None,
+        route_target: None,
+        inbound_tag: Some(inbound_tag.to_string()).filter(|t| !t.is_empty()),
+        inbound_name: None,
+        inbound_local: meta.local_ip.map(|ip| join(ip, meta.local_port)),
+        outbound_tag: Some(outbound_tag.to_string()),
     }
 }
 
@@ -1181,6 +1239,7 @@ mod tests {
                 attrs: vec![],
                 outbound: "block".into(),
                 rule_tag: String::new(),
+                webhook: None,
             }],
             default: "direct".into(),
             balancers: vec![],
