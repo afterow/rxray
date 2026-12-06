@@ -142,13 +142,18 @@ pub(crate) enum SsStream<S> {
 }
 
 impl<S> SsStream<S> {
-    pub(crate) async fn write_request_header(&mut self, host: &str, port: u16) -> io::Result<()>
+    pub(crate) async fn write_request_header(
+        &mut self,
+        host: &str,
+        port: u16,
+        payload: &[u8],
+    ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         match self {
             SsStream::Legacy(io) => shadowsocks::write_header(io, host, port).await,
-            SsStream::V2022(io) => io.write_request_header(host, port).await,
+            SsStream::V2022(io) => io.write_request_header(host, port, payload).await,
         }
     }
 
