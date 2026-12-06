@@ -395,6 +395,12 @@ pub struct InboundUser {
     pub uuid: [u8; 16],
     pub email: String,
     pub level: u32,
+    /// vmess 用户 `security` 的原始配置值（小写）：`auto`/`none`/`zero`/`aes-128-gcm`/
+    /// `chacha20-poly1305`；vless 用户为 `None`。官方在 `AsAccount()` 里就把它归一成
+    /// 具体枚举（`GetSecurityType`），所以 `inbounduser` 输出的是归一后的值。
+    pub security: Option<String>,
+    /// vmess 用户 `experiments`（官方 `Account.TestsEnabled`）。
+    pub experiments: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

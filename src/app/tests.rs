@@ -3164,3 +3164,81 @@ fn trojan_alter_user_table_semantics_match_official() {
     // 覆盖是整条 MemoryUser 换掉：`same_pw` 没带 level，所以原来的 level 2 也没了。
     assert!(users[0].get("level").is_none());
 }
+
+#[test]
+fn vmess_inbound_user_pb_matches_official_account_shape() {
+    // 官方 `vmess.MemoryAccount.ToProto()` + `AsAccount()` 的组合效果：
+    // - account typed 名是 `xray.proxy.vmess.Account`，带 `securitySettings.type`；
+    // - `securitySettings.type` 在解析时就按 `GetSecurityType()` 归一过（auto/none/zero
+    //   都变成具体算法，x86_64 上即 AES128_GCM）；
+    // - `testsEnabled` 按两个布尔重拼，`AuthenticatedLength` 后面固定带 `|`。
+    let table: crate::proto::vless_server::UserTable =
+        std::sync::Arc::new(std::sync::RwLock::new(vec![
+            crate::proto::vless_server::VlessUser {
+                uuid: [1u8; 16],
+                email: "auto".into(),
+                level: 0,
+                security: Some("auto".into()),
+                experiments: None,
+            },
+            crate::proto::vless_server::VlessUser {
+                uuid: [2u8; 16],
+                email: "chacha".into(),
+                level: 0,
+                security: Some("chacha20-poly1305".into()),
+                experiments: None,
+            },
+            crate::proto::vless_server::VlessUser {
+                uuid: [3u8; 16],
+                email: "exp".into(),
+                level: 7,
+                security: None,
+                experiments: Some("AuthenticatedLength|NoTerminationSignal".into()),
+            },
+        ]));
+    let tag = "vmess-alter-test-table";
+    crate::obs::api::register_vless_user_table(tag, table);
+    crate::obs::api::register_user_table_proto(tag, true);
+    let users = crate::obs::api::vless_users_pb(tag).unwrap();
+    assert_eq!(users.len(), 3);
+    for u in &users {
+        assert_eq!(u["account"]["_TypedMessage_"], "xray.proxy.vmess.Account");
+    }
+    let auto_type = users[0]["account"]["securitySettings"]["type"]
+        .as_str()
+        .unwrap();
+    assert!(
+        matches!(auto_type, "AES128_GCM" | "CHACHA20_POLY1305"),
+        "{auto_type}"
+    );
+    assert_eq!(
+        users[1]["account"]["securitySettings"]["type"],
+        "CHACHA20_POLY1305"
+    );
+    assert_eq!(
+        users[2]["account"]["testsEnabled"],
+        "AuthenticatedLength|NoTerminationSignal"
+    );
+    assert_eq!(users[2]["level"], 7);
+    assert!(users[1].get("level").is_none());
+
+    // 同一个表挂到 vless 名下时应回到 vless account 形状（不带 securitySettings）。
+    let vtag = "vless-alter-test-table";
+    let table2: crate::proto::vless_server::UserTable =
+        std::sync::Arc::new(std::sync::RwLock::new(vec![
+            crate::proto::vless_server::VlessUser {
+                uuid: [9u8; 16],
+                email: "v".into(),
+                level: 0,
+                security: None,
+                experiments: None,
+            },
+        ]));
+    crate::obs::api::register_vless_user_table(vtag, table2);
+    let vusers = crate::obs::api::vless_users_pb(vtag).unwrap();
+    assert_eq!(
+        vusers[0]["account"]["_TypedMessage_"],
+        "xray.proxy.vless.Account"
+    );
+    assert!(vusers[0]["account"].get("securitySettings").is_none());
+}
