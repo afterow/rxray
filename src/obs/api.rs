@@ -318,6 +318,66 @@ fn vless_user_table(tag: &str) -> Option<crate::proto::vless_server::UserTable> 
         .cloned()
 }
 
+/// `trojan` 入站的运行期用户表：官方 `trojan.Validator` 同样是 `UserManager`，
+/// `api adu/rmu` 改完当场生效（批次 473）。
+static TROJAN_USER_TABLES: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, crate::proto::trojan_server::TrojanUserTable>,
+    >,
+> = std::sync::OnceLock::new();
+
+fn trojan_user_tables() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, crate::proto::trojan_server::TrojanUserTable>,
+> {
+    TROJAN_USER_TABLES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn register_trojan_user_table(tag: &str, table: crate::proto::trojan_server::TrojanUserTable) {
+    trojan_user_tables()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(tag.to_string(), table);
+}
+
+fn trojan_user_table(tag: &str) -> Option<crate::proto::trojan_server::TrojanUserTable> {
+    trojan_user_tables()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(tag)
+        .cloned()
+}
+
+/// 当前进程里真正接了运行期用户表的入站（官方 `proxy.UserManager` 的实现者）。
+pub(crate) enum LiveTable {
+    Vless(crate::proto::vless_server::UserTable),
+    Trojan(crate::proto::trojan_server::TrojanUserTable),
+}
+
+pub(crate) fn live_user_table(tag: &str) -> Option<LiveTable> {
+    if let Some(t) = vless_user_table(tag) {
+        return Some(LiveTable::Vless(t));
+    }
+    trojan_user_table(tag).map(LiveTable::Trojan)
+}
+
+fn live_users_pb(tag: &str) -> Option<Vec<Value>> {
+    vless_users_pb(tag).or_else(|| trojan_users_pb(tag))
+}
+
+fn live_add_user(table: &LiveTable, user: &Value) -> Result<(), String> {
+    match table {
+        LiveTable::Vless(t) => apply_vless_add_user(t, user),
+        LiveTable::Trojan(t) => apply_trojan_add_user(t, user),
+    }
+}
+
+fn live_remove_user(table: &LiveTable, email: &str) -> Result<(), String> {
+    match table {
+        LiveTable::Vless(t) => apply_vless_remove_user(t, email),
+        LiveTable::Trojan(t) => apply_trojan_remove_user(t, email),
+    }
+}
+
 pub struct ApiState {
     data: std::sync::Mutex<ApiData>,
     /// 运行期上下文：`api router test`（`RoutingService/TestRoute`）要真的走一遍
@@ -666,7 +726,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             status = 2;
                             err = format!("app/proxyman/command: failed to get handler: {tag} > app/proxyman/inbound: handler not found: {tag}");
                         }
-                        Some(inbound) => match vless_users_pb(&tag)
+                        Some(inbound) => match live_users_pb(&tag)
                             .or_else(|| crate::confpb::inbound_users_for_api(&inbound))
                         {
                             None => {
@@ -712,7 +772,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             status = 2;
                             err = format!("app/proxyman/command: failed to get handler: {tag} > app/proxyman/inbound: handler not found: {tag}");
                         }
-                        Some(inbound) => match vless_users_pb(&tag)
+                        Some(inbound) => match live_users_pb(&tag)
                             .or_else(|| crate::confpb::inbound_users_for_api(&inbound))
                         {
                             None => {
@@ -821,7 +881,7 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                     // `lsi` 读的是 handler 的静态 `ProxySettings`（官方 `ListInbounds`），
                     // 而 `GetInboundUsers`/鉴权读的是 validator。vless 的运行期用户表就绪后，
                     // 两者必须分开：改表不能动快照，否则 `lsi` 会比官方多出用户。
-                    let vless_table = vless_user_table(&tag);
+                    let live_table = live_user_table(&tag);
                     let proto = inbound_proto_name(&state.data().inbounds[pos]);
                     let mut d = state.data();
                     if !is_user_manager(&d.inbounds[pos]) {
@@ -829,8 +889,8 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                         err = "app/proxyman/command: proxy is not a UserManager".to_string();
                     } else if op_type.ends_with("AddUserOperation") {
                         let user = op.get("user").cloned().unwrap_or_else(|| json!({}));
-                        if let Some(table) = vless_table {
-                            if let Err(e) = apply_vless_add_user(&table, &user) {
+                        if let Some(table) = live_table.as_ref() {
+                            if let Err(e) = live_add_user(table, &user) {
                                 status = 2;
                                 err = format!("proxy/{proto}: {e}");
                             }
@@ -877,8 +937,8 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        if let Some(table) = vless_table {
-                            if let Err(e) = apply_vless_remove_user(&table, &email) {
+                        if let Some(table) = live_table.as_ref() {
+                            if let Err(e) = live_remove_user(table, &email) {
                                 status = 2;
                                 err = format!("proxy/{proto}: {e}");
                             }
@@ -1261,6 +1321,88 @@ pub(crate) fn apply_vless_remove_user(
     }
 }
 
+/// trojan 的 `GetInboundUsers`：官方 `trojan.Validator.GetAll` 只遍历 email map，
+/// 所以 **email 为空的用户既不出现也不计数**（与 vless 的 users map 语义不同）。
+pub(crate) fn trojan_users_pb(tag: &str) -> Option<Vec<Value>> {
+    let table = trojan_user_table(tag)?;
+    let list = table.read().unwrap_or_else(|e| e.into_inner());
+    Some(
+        list.iter()
+            .filter(|u| !u.email.is_empty())
+            .map(|u| {
+                let mut m = serde_json::Map::new();
+                m.insert("email".into(), json!(u.email));
+                if u.level != 0 {
+                    m.insert("level".into(), json!(u.level));
+                }
+                m.insert(
+                    "account".into(),
+                    json!({
+                        "_TypedMessage_": "xray.proxy.trojan.Account",
+                        "password": u.password,
+                    }),
+                );
+                Value::Object(m)
+            })
+            .collect(),
+    )
+}
+
+/// `AddUserOperation` 落到 trojan 运行期表：官方 `trojan.Validator.Add` 先看 email，
+/// 非空且重复报 `User <email> already exists.`（不区分大小写）；email 为空照存不报错。
+/// 同 password 换 email 时按 key 覆盖，不报错。
+pub(crate) fn apply_trojan_add_user(
+    table: &crate::proto::trojan_server::TrojanUserTable,
+    user: &Value,
+) -> Result<(), String> {
+    let email = user
+        .get("email")
+        .and_then(|e| e.as_str())
+        .unwrap_or("")
+        .to_string();
+    let account = user.get("account").cloned().unwrap_or(Value::Null);
+    let password = account
+        .get("password")
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| "failed to parse user > trojan 用户缺少 password".to_string())?
+        .to_string();
+    let level = user.get("level").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
+    let mut list = table.write().unwrap_or_else(|e| e.into_inner());
+    if !email.is_empty() && list.iter().any(|u| u.email.eq_ignore_ascii_case(&email)) {
+        return Err(format!("User {email} already exists."));
+    }
+    list.retain(|u| u.password != password);
+    list.push(crate::proto::trojan_server::TrojanUser {
+        password,
+        email,
+        level,
+    });
+    Ok(())
+}
+
+/// `RemoveUserOperation`：官方 `trojan.Validator.Del`，email 为空报
+/// `Email must not be empty.`，找不到报 `User <email> not found.`。
+pub(crate) fn apply_trojan_remove_user(
+    table: &crate::proto::trojan_server::TrojanUserTable,
+    email: &str,
+) -> Result<(), String> {
+    if email.is_empty() {
+        return Err("Email must not be empty.".to_string());
+    }
+    let mut list = table.write().unwrap_or_else(|e| e.into_inner());
+    match list
+        .iter()
+        .position(|u| u.email.eq_ignore_ascii_case(email))
+    {
+        Some(i) => {
+            list.remove(i);
+            Ok(())
+        }
+        None => Err(format!("User {email} not found.")),
+    }
+}
+
 fn is_user_manager(inbound: &Value) -> bool {
     inbound
         .get("proxySettings")
@@ -1272,6 +1414,19 @@ fn is_user_manager(inbound: &Value) -> bool {
 /// 从 shape 推断协议名（用于复刻 `proxy/<proto>: ...` 错误前缀）。
 fn inbound_proto_name(inbound: &Value) -> &'static str {
     let p = inbound.get("proxySettings").unwrap_or(&Value::Null);
+    // 快照里的 proxySettings 带 typed 名，直接读最准；形状判定只在缺 typed 名时兜底。
+    match p
+        .get("_TypedMessage_")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+    {
+        "xray.proxy.trojan.ServerConfig" => return "trojan",
+        "xray.proxy.vless.inbound.Config" => return "vless",
+        "xray.proxy.vmess.inbound.Config" => return "vmess",
+        "xray.proxy.shadowsocks.ServerConfig" => return "shadowsocks",
+        "xray.proxy.shadowsocks_2022.MultiUserServerConfig" => return "shadowsocks-2022",
+        _ => {}
+    }
     if p.get("decryption").is_some() || p.get("flow").is_some() {
         return "vless";
     }

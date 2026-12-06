@@ -18,6 +18,13 @@ pub struct TrojanUser {
     pub level: u32,
 }
 
+/// 运行期可增删的 trojan 用户表：`xray api adu/rmu` 改的是 validator，与 vless 同一套做法。
+pub type TrojanUserTable = std::sync::Arc<std::sync::RwLock<Vec<TrojanUser>>>;
+
+pub fn snapshot(users: &TrojanUserTable) -> Vec<TrojanUser> {
+    users.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// 官方 `proxy/trojan/server.go::handleConnection` 正常收尾的文案（`task.Run` 返回
 /// `context canceled`，入站层再包一层 `connection ends`，批次 424 实测逐字如此）。
 pub(crate) const TROJAN_CONN_END: &str =
@@ -91,7 +98,7 @@ async fn fallback_inner<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
-    users: &[TrojanUser],
+    users: &TrojanUserTable,
     peer: Option<std::net::SocketAddr>,
     // 入站连接本地侧地址：官方 `routing.Context` 的 local IP/port（批次 350）。
     local: Option<std::net::SocketAddr>,
@@ -103,6 +110,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     tls_meta: Option<(&str, Option<&str>)>,
 ) -> io::Result<()> {
     let sid = crate::session::new_id();
+    let table = snapshot(users);
+    let users = table.as_slice();
     // 官方 `proxy/trojan/server.go:174`：先读首包，`firstLen < 58 || first[56] != '\r'`
     // 判为不是 trojan（Reason 固定 `proxy/trojan: not trojan protocol`）。
     let rejected = |reason: &str| {
