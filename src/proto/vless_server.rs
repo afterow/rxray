@@ -975,6 +975,8 @@ mod tests {
             uuid: user,
             email: "u@x".into(),
             level: 0,
+            security: None,
+            experiments: None,
         }];
         let mut req = vec![0u8]; // version
         req.extend_from_slice(&user);
