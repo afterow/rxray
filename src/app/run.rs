@@ -883,7 +883,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             Err(e) => Err(e),
                         };
                         match accepted {
-                            Ok((c, r)) => {
+                            Ok((c, r, hs_read, hs_written)) => {
+                                // 官方 inbound 统计含 SOCKS 握手、请求与成功应答字节：
+                                // 应答是 v4 的 8 字节或 v5 的 10 字节（BND 为 IPv4 时）。
+                                let reply_len = if r.socks4 { 8 } else { 10 };
+                                crate::stats::add_inbound(&tag, hs_read, hs_written + reply_len);
                                 // socks 入站同样创建 AccessMessage（官方 `server.go:147`）。
                                 // SOCKS4 的成功应答已经在 `handshake_ex` 里按 v4 格式写过，
                                 // 这里必须静默（否则客户端会先读到一条多余的 socks5 应答）。
@@ -962,7 +966,13 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                             // （官方 O-min:13 `from tcp:<peer> accepted tcp:<dest>`）：
                                             // From 带 `tcp:` 前缀、To 为 `tcp:host:port`，不是 `//host:port`。
                                             // SOCKS4 的应答同 socks 入站一样已在握手层写过。
-                                            Ok((c, r)) => {
+                                            Ok((c, r, hs_read, hs_written)) => {
+                                                let reply_len = if r.socks4 { 8 } else { 10 };
+                                                crate::stats::add_inbound(
+                                                    &tag,
+                                                    hs_read,
+                                                    hs_written + reply_len,
+                                                );
                                                 let reply = if r.socks4 { Reply::Silent } else { Reply::Socks { bnd } };
                                                 ctx.spawn_dispatch(c, r, tag, reply, Vec::new(), Vec::new(), true, true, None, false, None, true)
                                             }

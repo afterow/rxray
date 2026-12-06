@@ -1,6 +1,70 @@
 use std::io;
-use tokio::io::AsyncWriteExt;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+
+/// 握手阶段的读写字节计数：官方 `inbound>>>tag>>>traffic>>>uplink/downlink`
+/// 统计的是**入站连接上的全部字节**（含 SOCKS 握手与请求），不是只算转发的 payload。
+/// 一次 5 字节回环官方记 uplink 18（3+10+5）、downlink 17（2+10+5），就是这里差出来的。
+struct Counting<S> {
+    inner: S,
+    read: u64,
+    written: u64,
+}
+
+impl<S> Counting<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            read: 0,
+            written: 0,
+        }
+    }
+
+    fn finish(self) -> (S, u64, u64) {
+        (self.inner, self.read, self.written)
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counting<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = &mut *self;
+        let before = buf.remaining();
+        let r = Pin::new(&mut me.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &r {
+            me.read += (before - buf.remaining()) as u64;
+        }
+        r
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counting<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let me = &mut *self;
+        let r = Pin::new(&mut me.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &r {
+            me.written += *n as u64;
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -52,7 +116,7 @@ pub fn handshake_writes_ends(msg: &str) -> bool {
     PREFIX.iter().any(|p| msg.starts_with(p))
 }
 
-pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Request)> {
+pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Request, u64, u64)> {
     accept_auth(listener, &[]).await
 }
 
@@ -60,7 +124,7 @@ pub async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, Request)> 
 pub async fn accept_auth(
     listener: &TcpListener,
     auth: &[(String, String)],
-) -> io::Result<(TcpStream, Request)> {
+) -> io::Result<(TcpStream, Request, u64, u64)> {
     let (s, _) = listener.accept().await?;
     handshake(s, auth).await
 }
@@ -94,17 +158,20 @@ async fn read_until_nul<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Result<St
 pub async fn handshake(
     s: TcpStream,
     auth: &[(String, String)],
-) -> io::Result<(TcpStream, Request)> {
+) -> io::Result<(TcpStream, Request, u64, u64)> {
     handshake_ex(s, auth, true).await
 }
 
 /// `udp_enabled` 对应官方 `ServerConfig.UdpEnabled`：`mixed` 的 socks 部分与 `socks` 入站
 /// 各按自己的配置传；false 时 UDP ASSOCIATE 回 0x07 并报 `UDP is not enabled.`。
+/// 返回 `(流, 请求, 已读字节, 已写字节)`：后两个是握手阶段的计数，调用方把它累加进
+/// 入站流量统计（官方口径含握手与请求报文字节）。
 pub async fn handshake_ex(
-    mut s: TcpStream,
+    s: TcpStream,
     auth: &[(String, String)],
     udp_enabled: bool,
-) -> io::Result<(TcpStream, Request)> {
+) -> io::Result<(TcpStream, Request, u64, u64)> {
+    let mut s = Counting::new(s);
     // 官方 `Handshake`：先读 2 字节（VER + CMD/NMETHODS）
     let mut hdr = [0u8; 2];
     if let Err(e) = crate::trojan_server::read_full_go(&mut s, &mut hdr).await {
@@ -142,14 +209,17 @@ pub async fn handshake_ex(
             return Err(err(format!("unsupported command: {}", hdr[1])));
         }
         let _ = s.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).await;
+        let (inner, read, written) = s.finish();
         return Ok((
-            s,
+            inner,
             Request {
                 host,
                 port,
                 cmd: 1,
                 socks4: true,
             },
+            read,
+            written,
         ));
     }
     if version != 5 {
@@ -270,14 +340,17 @@ pub async fn handshake_ex(
         return Err(err(format!("failed to read address > {e}")));
     }
     let port = u16::from_be_bytes(p);
+    let (inner, read, written) = s.finish();
     Ok((
-        s,
+        inner,
         Request {
             host,
             port,
             cmd,
             socks4: false,
         },
+        read,
+        written,
     ))
 }
 
