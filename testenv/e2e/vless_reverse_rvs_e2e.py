@@ -183,15 +183,17 @@ def main():
     )
     check("两侧都不回包", o_got == b"" and r_got == b"", f"official={o_got!r} rxray={r_got!r}")
 
-    print("== 配了 reverse.tag 的用户：rxray 侧确认走到数据面缺口并被关连接")
+    print("== 配了 reverse.tag 的用户：连接变成反向通道（portal worker）")
     x_got, x_req, x_end = run_case(RXRAY, "rxray-tag", REVERSE_TAG)
     check("rxray(tag) 落 received request", x_req is not None, str(x_req))
+    # 通道建立时 portal 回 VLESS 响应头 `[0, 0]`，之后连接不再结束。
+    check("rxray(tag) 回 VLESS 响应头", x_got == b"\x00\x00", repr(x_got))
+    check("rxray(tag) 不报连接结束", x_end is None, str(x_end))
     check(
-        "rxray(tag) 报数据面尚未实现",
-        x_end is not None and "reverse: mux 数据面尚未实现" in x_end,
-        str(x_end),
+        "rxray(tag) 注册为 portal 通道",
+        "app/reverse: portal worker established for tag rvs-demo"
+        in "\n".join(read_lines(f"/tmp/vless_reverse_rvs-rxray-tag.log")),
     )
-    check("rxray(tag) 不回包", x_got == b"", repr(x_got))
 
     print(f"\n{ok} passed, {fail} failed")
     return 1 if fail else 0

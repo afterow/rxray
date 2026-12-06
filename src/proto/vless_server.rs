@@ -775,13 +775,43 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         // 官方 `proxy/vless/inbound/inbound.go`：`for safety reasons, user <id> is not allowed
         // to use forward proxy` 只挡普通命令；`rvs` 走 `GetReverse`，用户没配 `reverse.tag`
         // 时报 `reverse: user <id> is not allowed to create reverse proxy`（26.11.9 实测逐字）。
-        let id = crate::gencmd::fmt_uuid(&req.uuid);
-        let msg = match req.reverse.as_deref() {
-            None => format!("reverse: user {id} is not allowed to create reverse proxy"),
-            // 配了 `reverse.tag` 的用户才走到这里；数据面（mux 反向通道）在下一批补。
-            Some(tag) => format!("reverse: mux 数据面尚未实现（tag {tag}）"),
+        let Some(tag) = req.reverse.clone() else {
+            let id = crate::gencmd::fmt_uuid(&req.uuid);
+            let msg = format!("reverse: user {id} is not allowed to create reverse proxy");
+            crate::log_inbound_connection_end_with_id(sid, Some("proxy/vless/inbound"), &msg);
+            return Ok(());
         };
-        crate::log_inbound_connection_end_with_id(sid, Some("proxy/vless/inbound"), &msg);
+        // 有 `reverse.tag`：回 VLESS 响应头（官方 `proxy/vless/encoding` 的
+        // `ResponseHeader`，明文 2 字节），之后这条连接就是反向通道本体。
+        let mut stream = stream;
+        if let Err(e) = stream.write_all(&[0u8, 0u8]).await {
+            crate::log_inbound_connection_end_with_id(
+                sid,
+                Some("proxy/vless/inbound"),
+                &format!("reverse: failed to write response header > {e}"),
+            );
+            return Ok(());
+        }
+        // 通道上跑 mux：portal 是客户端（开子流），bridge 是服务端。
+        match crate::mux::Worker::new(stream, 0).await {
+            Ok(worker) => {
+                let active = worker.active();
+                crate::app::reverse::register_portal(&tag, worker);
+                crate::session::log_info(
+                    sid,
+                    &format!(
+                        "app/reverse: portal worker established for tag {tag} (active {active})"
+                    ),
+                );
+            }
+            Err(e) => {
+                crate::log_inbound_connection_end_with_id(
+                    sid,
+                    Some("proxy/vless/inbound"),
+                    &format!("reverse: failed to start mux worker > {e}"),
+                );
+            }
+        }
         return Ok(());
     }
 
