@@ -44,10 +44,7 @@ def check(name, cond, detail=""):
         print(f"  FAIL {name} {detail}")
 
 
-def local_ip():
-    out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "eth0"]).decode()
-    m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
-    return m.group(1)
+from _local_ip import local_ip
 
 
 IP = local_ip()
