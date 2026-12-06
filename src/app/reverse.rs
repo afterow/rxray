@@ -91,6 +91,65 @@ pub(crate) struct BridgeSpec {
     pub(crate) flow: Option<String>,
     pub(crate) ss: StreamSettings,
     pub(crate) via: Option<std::net::IpAddr>,
+    /// 子流要按本机 routing 分发（`inboundTag` 就是 `tag`），所以必须拿到 dispatcher 上下文。
+    pub(crate) ctx: std::sync::Arc<crate::Ctx>,
+}
+
+/// 启动配置里所有带 `settings.reverse.tag` 的 VLESS 出站（bridge 端）。
+///
+/// 必须在 `Ctx` 就绪之后调用：子流的分发要用到路由表与出站列表。
+pub(crate) fn start_bridges(cfg: &crate::config::Config, ctx: std::sync::Arc<crate::Ctx>) {
+    for ob in &cfg.outbounds {
+        if ob.protocol != "vless" {
+            continue;
+        }
+        let st = ob.settings.clone().unwrap_or_default();
+        let Some(rtag) = st.reverse.as_ref().and_then(|r| r.tag.clone()) else {
+            continue;
+        };
+        // 官方 vless outbound 两种写法：`settings.vnext[0]` 与扁平 `address/port/id`。
+        let endpoint = match st.vnext.as_ref().and_then(|l| l.first()) {
+            Some(v) => v.users.first().map(|u| {
+                (
+                    format!("{}:{}", v.address.clone().unwrap_or_default(), v.port),
+                    u.id.clone(),
+                    u.flow.clone(),
+                    v.address.clone().unwrap_or_default(),
+                )
+            }),
+            None => match (
+                st.address.as_ref().and_then(|a| a.text()),
+                st.port,
+                st.id.clone(),
+            ) {
+                (Some(addr), Some(p), Some(id)) => Some((
+                    format!("{addr}:{p}"),
+                    id,
+                    st.flow.clone().unwrap_or_default(),
+                    addr,
+                )),
+                _ => None,
+            },
+        };
+        let Some((server, id, flow, _addr)) = endpoint else {
+            continue;
+        };
+        let flow = if flow.is_empty() { None } else { Some(flow) };
+        let Ok(uuid) = crate::config::parse_uuid(&id) else {
+            continue;
+        };
+        // 与该出站共用同一份 streamSettings（tls/ws/xhttp 等），拨号逻辑与普通出站一致。
+        let ss = ob.stream_settings.clone().unwrap_or_default();
+        spawn_bridge(BridgeSpec {
+            tag: rtag,
+            server,
+            uuid,
+            flow,
+            ss,
+            via: None,
+            ctx: std::sync::Arc::clone(&ctx),
+        });
+    }
 }
 
 /// 启动 bridge 的常驻 monitor：连上就做 mux 服务端，断了 2 秒后重连
@@ -130,6 +189,11 @@ async fn bridge_once(spec: &BridgeSpec) -> std::io::Result<()> {
         let mut addons = vec![0u8; head[1] as usize];
         stream.read_exact(&mut addons).await?;
     }
-    // 这条连接之后就是 mux 服务端：每个子流按帧里的目标地址在本机分发。
-    crate::proto::mux::serve(stream, None, None).await
+    // 这条连接之后就是 mux 服务端：每个子流按本机 routing 分发
+    // （官方 `app/reverse/bridge.go` 交给 `handler.Process`，即 dispatcher）。
+    let route = crate::mux::BridgeRoute {
+        ctx: std::sync::Arc::clone(&spec.ctx),
+        in_tag: spec.tag.clone(),
+    };
+    crate::proto::mux::serve(stream, None, None, Some(route)).await
 }

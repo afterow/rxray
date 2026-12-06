@@ -177,31 +177,6 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
         } else {
             8
         };
-        // VLESS 出站的 `settings.reverse.tag`：bridge 端。主动向 portal 建反向通道，
-        // 并在本地表现为一个入口（收到的子流按目标地址在本机分发）。
-        if is_vless {
-            if let Some(rtag) = ob
-                .settings
-                .as_ref()
-                .and_then(|s| s.reverse.as_ref())
-                .and_then(|r| r.tag.clone())
-            {
-                if let Some(v) = vnexts.first() {
-                    crate::app::reverse::spawn_bridge(crate::app::reverse::BridgeSpec {
-                        tag: rtag,
-                        server: v.server.clone(),
-                        uuid: v.uuid,
-                        flow: if v.flow.is_empty() {
-                            None
-                        } else {
-                            Some(v.flow.clone())
-                        },
-                        ss: stream_settings.clone().unwrap_or_default(),
-                        via: None,
-                    });
-                }
-            }
-        }
         proxies.push(std::sync::Arc::new(ProxyOut {
             tag,
             vnexts,

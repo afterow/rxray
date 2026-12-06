@@ -281,7 +281,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 out_tag: crate::logsink::default_out_tag().unwrap_or_else(|| "direct".to_string()),
                 sid,
             });
-            return crate::mux::serve(ours, udp_ctx, mux_access).await;
+            return crate::mux::serve(ours, udp_ctx, mux_access, None).await;
         }
         vmess::CMD_UDP => {
             // 官方 VMess 入站的 UDP 同样进 `dispatcher`（`routing` 决定 block / direct / 出站转发）。
