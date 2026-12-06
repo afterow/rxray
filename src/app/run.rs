@@ -20,10 +20,66 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     }
     // Stats gRPC（`xray api statsquery`）在客户端与服务端
     // 配置下都可用 —— 官方把它当作通用能力，而不是仅服务端路径。
-    if let Some(listen) = cfg.api.as_ref().and_then(|a| a.listen.clone()) {
-        let api_state = std::sync::Arc::new(api::ApiState::from_raw(raw_cfg.as_ref()));
+    //
+    // 两种写法都支持：
+    // 1. rxray 扩展 `api.listen`（一个地址直接起 gRPC）；
+    // 2. 官方写法 —— `dokodemo-door` 入站 + routing 规则把它的流量指到 `api` tag
+    //    （`api.tag`，缺省 "api"）。官方靠 `app/api` 注册的同名 handler 接管连接，
+    //    rxray 之前没有这个 handler，官方标准配置跑起来 api 是静默不生效的。
+    let api_state = cfg
+        .api
+        .as_ref()
+        .map(|_| std::sync::Arc::new(api::ApiState::from_raw(raw_cfg.as_ref())));
+    let api_tag = cfg
+        .api
+        .as_ref()
+        .and_then(|a| a.tag.clone())
+        .unwrap_or_else(|| "api".to_string());
+    let mut api_gateways: Vec<(String, String)> = Vec::new();
+    if cfg.api.is_some() {
+        let rules = cfg
+            .routing
+            .as_ref()
+            .map(|r| r.rules.as_slice())
+            .unwrap_or(&[]);
+        for inb in &cfg.inbounds {
+            if !matches!(inb.protocol.as_str(), "dokodemo-door" | "tunnel") {
+                continue;
+            }
+            let tag = inb.tag.clone().unwrap_or_else(|| "in".to_string());
+            let hit = rules.iter().any(|rule| {
+                rule.outbound_tag.as_deref() == Some(api_tag.as_str())
+                    && rule
+                        .inbound_tag
+                        .as_ref()
+                        .is_none_or(|tags| tags.contains(&tag))
+            });
+            if hit {
+                let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
+                api_gateways.push((
+                    tag,
+                    crate::sockopt::join_host_port(&host, inb.port.unwrap_or(0)),
+                ));
+            }
+        }
+    }
+    if let (Some(state), Some(listen)) = (
+        api_state.clone(),
+        cfg.api.as_ref().and_then(|a| a.listen.clone()),
+    ) {
         tokio::spawn(async move {
-            if let Err(e) = api::serve(&listen, api_state).await {
+            if let Err(e) = api::serve(&listen, state).await {
+                eprintln!("rxray: stats api: {e}");
+            }
+        });
+    }
+    for (_tag, listen) in &api_gateways {
+        let Some(state) = api_state.clone() else {
+            break;
+        };
+        let listen = listen.clone();
+        tokio::spawn(async move {
+            if let Err(e) = api::serve(&listen, state).await {
                 eprintln!("rxray: stats api: {e}");
             }
         });
@@ -721,6 +777,10 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
         let listen = crate::sockopt::join_host_port(&host, inb.port.unwrap_or(0));
         let tag = inb.tag.clone().unwrap_or_else(|| "in".to_string());
+        // API 网关入站已经由内置 gRPC handler 接管，不能再按 dokodemo 拨号。
+        if api_gateways.iter().any(|(t, _)| *t == tag) {
+            continue;
+        }
         match inb.protocol.as_str() {
             "socks" => {
                 let l = TcpListener::bind(&listen)
@@ -1030,11 +1090,11 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                     .map(|a| a.text_or_empty())
                     .unwrap_or_default();
                 let port = settings.port.unwrap_or(0);
-                if addr.is_empty() || port == 0 {
-                    eprintln!(
-                        "rxray: {} {listen}: missing settings.address/port",
-                        inb.protocol
-                    );
+                // 官方 `dokodemo-door` 的 `settings.port` 可省略（`infra/conf` 里是
+                // `*PortList`，缺省即目标端口 0）。最典型的就是 API 入站：
+                // `{"address":"127.0.0.1"}` —— 只给地址，端口靠路由规则里的 tag 分发。
+                if addr.is_empty() {
+                    eprintln!("rxray: {} {listen}: missing settings.address", inb.protocol);
                     continue;
                 }
                 let network = settings.network.clone().unwrap_or_else(|| "tcp".into());

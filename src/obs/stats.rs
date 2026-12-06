@@ -76,6 +76,12 @@ fn record(scope: &str, tag: &str, up: u64, down: u64) {
 
 /// 启动期官方 `app/stats: create new counter inbound>>><tag>>>traffic>>><dir>`（Debug）。
 pub fn announce_inbound(tag: &str) {
+    // 官方 `app/stats` 的 `RegisterCounter` 真的把计数器放进内存统计表，
+    // 所以 `api statsquery` 在零流量时也能列出这两条（value 缺省即 0）。
+    {
+        let mut m = map().lock().unwrap();
+        m.entry(format!("inbound>>>{tag}")).or_default();
+    }
     for (dir, on) in [
         ("uplink", IN_UP.load(Ordering::Relaxed)),
         ("downlink", IN_DOWN.load(Ordering::Relaxed)),
@@ -91,6 +97,13 @@ pub fn announce_inbound(tag: &str) {
 
 /// 启动期官方 `app/stats: create new counter outbound>>><tag>>>traffic>>><dir>`（Debug）。
 pub fn announce_outbound(tag: &str) {
+    // 官方启动期就把 outbound 的 counter 也注册进统计表：零流量时
+    // `api statsquery` 同样能列出 `outbound>>><tag>>>traffic>>>{uplink,downlink}`
+    // （实测 26.11.9，value 缺省）。
+    {
+        let mut m = map().lock().unwrap();
+        m.entry(format!("outbound>>>{tag}")).or_default();
+    }
     for (dir, on) in [
         ("uplink", OUT_UP.load(Ordering::Relaxed)),
         ("downlink", OUT_DOWN.load(Ordering::Relaxed)),
