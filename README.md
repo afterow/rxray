@@ -7,7 +7,7 @@
 ![Rust](https://img.shields.io/badge/Rust-2021-ed6b3a?logo=rust&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-4a90d9)
 ![Tests](https://img.shields.io/badge/cargo%20test-850%20passed-2ea44f)
-![E2E](https://img.shields.io/badge/e2e-208%2F208-2ea44f)
+![E2E](https://img.shields.io/badge/e2e-209%2F209-2ea44f)
 ![Batch](https://img.shields.io/badge/batch-b486-6f42c1)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)
 
@@ -140,9 +140,9 @@ JSON / protobuf 互转：
 | 与官方互通 | `python3 testenv/smoke_interop.py` | 2 / 2（REALITY 双向） |
 | 差分对拍 | 官方二进制与 rxray 同配置行为差分管线 | 927 / 927 |
 | 配置构建校验 | settings 字段级错误链用例 | 189 / 189 |
-| 端到端 | `python3 testenv/run_e2e.py -j 6`（208 条，本机约 9 分钟；串行约 56 分钟） | 208 / 208 |
+| 端到端 | `python3 testenv/run_e2e.py -j 6`（209 条，本机约 9 分钟；串行约 56 分钟） | 209 / 209 |
 
-前五项在提交前本机手工执行，GitHub Actions 的 `gates` job（每次 PR 与 push master）会再跑一遍：先打开 `net.ipv4.ping_group_range`、下载 geoip/geosite，再依次执行 fmt / clippy / test / build / smoke；`build` job 接着验证 release 编译。打 `v*` tag 时 `release-build` 矩阵构建 linux-amd64 / linux-arm64 / macos-arm64 / windows-amd64 四个平台，`release` job 把产物上传到 GitHub Release。完整 e2e 不进日常 push 门禁，需要全量回归时在 Actions → CI → Run workflow 手动起 `e2e` job（`run_e2e.py -j 4` 四分片并行，208 条约 15 分钟；日志作为 artifact 留存）；本地只跑单条用例。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
+前五项在提交前本机手工执行，GitHub Actions 的 `gates` job（每次 PR 与 push master）会再跑一遍：先打开 `net.ipv4.ping_group_range`、下载 geoip/geosite，再依次执行 fmt / clippy / test / build / smoke；`build` job 接着验证 release 编译。打 `v*` tag 时 `release-build` 矩阵构建 linux-amd64 / linux-arm64 / macos-arm64 / windows-amd64 四个平台，`release` job 把产物上传到 GitHub Release。完整 e2e 不进日常 push 门禁，需要全量回归时在 Actions → CI → Run workflow 手动起 `e2e` job（`run_e2e.py -j 4` 四分片并行，209 条约 15 分钟；日志作为 artifact 留存）；本地只跑单条用例。互通冒烟依赖 `testenv/bin/xray` 与外网 REALITY 目标，只在本机跑。
 
 对照基线是官方 release 二进制（放在 `testenv/bin/`，不入库）。差分不是"看起来一样"，而是逐行比对日志与线上字节。后三项的大型测试台依赖 `testenv/run.sh up` 拉起的数百个实例，需要多 GB 内存，不适合在 CI 里跑。
 
@@ -153,7 +153,7 @@ JSON / protobuf 互转：
 
 ### 端到端脚本（`testenv/e2e`）怎么跑
 
-`testenv/run_e2e.py` 跑 208 个独立用例，逐条打印 PASS / FAIL，日志落在 `testenv/artifacts/e2e-logs/`。默认串行（约 55 分钟），`-j 6` 六分片并行约 9 分钟。三条硬约束：
+`testenv/run_e2e.py` 跑 209 个独立用例，逐条打印 PASS / FAIL，日志落在 `testenv/artifacts/e2e-logs/`。默认串行（约 55 分钟），`-j 6` 六分片并行约 9 分钟。三条硬约束：
 
 1. **必须注入 `XRAY_LOCATION_ASSET=testenv/bin`**（跑器已自动设）。`geoip:cn` 这类规则在配置构建期就要读 `geoip.dat`，默认找可执行文件同级目录，`target/debug/` 下没有，直接 `-test` 报 `failed to open geoip.dat`。
 2. **跑前清掉代理环境变量**（跑器已自动清）。容器里的全局 `http_proxy` 会让脚本内自环的 HTTP 请求走到外部代理，表现成莫名其妙的超时。
@@ -184,7 +184,7 @@ src/            内核实现，按功能分组的模块树（101 个模块 + mai
   app/          运行期分层，从原单文件 main.rs 拆出（21，见下）
   main.rs       模块声明、全局预导入与 fn main()
 testenv/        对照测试台（官方二进制 + 探针 + 互通台）
-  e2e/          端到端用例与探针脚本（208 条用例的执行体）
+  e2e/          端到端用例与探针脚本（209 条用例的执行体）
   scripts/      独立验收脚本（masque 系列 *.sh）
   configs/      配置样例，按传输 / 协议 / 异常场景分类
   certs/        自签证书与密钥
@@ -242,6 +242,8 @@ cargo build                # debug 构建（e2e 依赖 target/debug）
 
 - 一批改动 = 一个分支 `b<批次号>`，提交即推送，门禁全绿后 `--no-ff` 合回 `master`。
 - `policy.levels.<level>` 的 `handshake` / `connIdle` / `uplinkOnly` / `downlinkOnly` / `bufferSize` 已能解析并按官方 `SessionDefault()`（60s / 300s / 1s / 1s / 512KB）取缺省；数据面只用了 `connIdle`（socks UDP 关联空闲回收）。TCP 隧道**故意**不加超时：官方把这些值交给 `signal.CancelAfterInactivity`，但取消 context 打断不了阻塞读，实测 `connIdle: 1` 下静置 2.5s 后照样收发（`testenv/e2e/policy_conn_idle_e2e.py` 双侧对照），多做一层「静置就断」反而不一致。
+- API 两种写法都支持：rxray 扩展的 `api.listen`，以及官方写法（`dokodemo-door` 入站 + routing 把 `inboundTag` 指到 `outboundTag: "api"`，`api.tag` 可改名）。后者由内置 gRPC handler 直接接管该入站，不再走 dokodemo 拨号。
+- 已知口径差异：`inbound` 的流量统计只算转发的 payload，官方把协议握手/请求字节也计入（socks 场景一次 5 字节回环官方记 18/17，rxray 记 5/5）。`outbound` 两侧一致。`api statsquery` 的零流量条目与 proto3 省略 `value` 的行为已对齐。
 - 行为差异必须有证据：官方源码位置或带时间戳的双侧日志。
 - 提交说明与文档用中文，代码注释用英文。
 

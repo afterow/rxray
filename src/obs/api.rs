@@ -260,7 +260,18 @@ pub async fn cli(method: &str, server: &str, name: &str, reset: bool) -> Result<
         serde_json::json!({ "stat": { "name": n, "value": v } })
     } else {
         serde_json::json!({
-            "stat": rows.into_iter().map(|(n, v)| serde_json::json!({"name": n, "value": v})).collect::<Vec<_>>(),
+            // proto3 JSON：默认值（0）不输出 `value`，官方 CLI 打印时也能看到
+            // `{"name": "..."}` 这种只有名字的条目。
+            "stat": rows
+                .into_iter()
+                .map(|(n, v)| {
+                    if v == 0 {
+                        serde_json::json!({"name": n})
+                    } else {
+                        serde_json::json!({"name": n, "value": v})
+                    }
+                })
+                .collect::<Vec<_>>(),
         })
     };
     Ok(serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".to_string()))
