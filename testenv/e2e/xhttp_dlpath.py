@@ -12,7 +12,7 @@ C. rxray 客户端(不带 dl) + rxray 服务端(/dl)：应失败（服务端按 
 D. rxray 客户端(downloadSettings /dl) + 官方 服务端(/dl)：通路通（官方服务端验证客户端）
 
 用法：python3 testenv/xhttp_dlpath.py
-端口：39969 服务端、39970 socks、39971 echo。
+端口：12679 服务端、12680 socks、12681 echo。
 """
 import json
 import os
@@ -26,9 +26,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SERVER_PORT = 39966
-SOCKS_PORT = 39967
-TCP_ECHO = 39968
+SERVER_PORT = 12676
+SOCKS_PORT = 12677
+TCP_ECHO = 12678
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 
@@ -131,9 +131,9 @@ def socks_connect(port, target_port, payload):
 
 
 
-SERVER_PORT = 39969
-SOCKS_PORT = 39970
-TCP_ECHO = 39971
+SERVER_PORT = 12679
+SOCKS_PORT = 12680
+TCP_ECHO = 12681
 
 
 def server_cfg(dl):

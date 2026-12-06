@@ -29,9 +29,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.path.join(ROOT, "..", "target", "debug", "rxray")
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
-MPORT = 39790
-SOCKS = 39791
-ECHO = 39792
+MPORT = 12598
+SOCKS = 12599
+ECHO = 12600
 
 ok = 0
 fail = 0

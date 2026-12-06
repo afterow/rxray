@@ -13,7 +13,7 @@
      C rxray 服务端 + 官方客户端、D 官方↔官方（基准）、
      E/F/G `xorMode=random` 三组交叉。
 
-端口：vless 39940、socks 39941、UDP echo 39942。
+端口：vless 12657、socks 12658、UDP echo 12659。
 """
 import json
 import os
@@ -29,7 +29,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-VLESS_PORT, SOCKS_PORT, ECHO_PORT = 39940, 39941, 39942
+VLESS_PORT, SOCKS_PORT, ECHO_PORT = 12657, 12658, 12659
 
 ok = 0
 fail = 0

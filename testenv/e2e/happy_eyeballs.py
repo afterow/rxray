@@ -36,11 +36,11 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-DNS = 39950
-WEB = 39951
-SOCKS_RACE4 = 39952
-SOCKS_RACE6 = 39953
-SOCKS_PLAIN = 39954
+DNS = 12663
+WEB = 12664
+SOCKS_RACE4 = 12665
+SOCKS_RACE6 = 12666
+SOCKS_PLAIN = 12667
 
 BLACKHOLE = "240.0.0.1"
 

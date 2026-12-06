@@ -12,10 +12,10 @@
   D. vmess 入站 UDP 命中 `block` → 丢包；未命中 → 回声正常。
 
 用法：python3 testenv/vless_udp_routing.py
-端口：vless 39951、vmess 39952、UDP echo 39953、被 block 的 UDP 端口 39954、TCP echo 39955、
-    官方 vmess 客户端的 socks 39956、下游 vless 39957、走 proxy 出站的 UDP 目标端口 39958。
+端口：vless 12664、vmess 12665、UDP echo 12666、被 block 的 UDP 端口 12667、TCP echo 12668、
+    官方 vmess 客户端的 socks 12669、下游 vless 12670、走 proxy 出站的 UDP 目标端口 12671。
 
-另外验证 `Forward` 分支：`routing` 把 `network: udp` + 端口 39958 判给一个 `vless` 出站
+另外验证 `Forward` 分支：`routing` 把 `network: udp` + 端口 12671 判给一个 `vless` 出站
 （下游是官方 vless 服务端，直连自由度），命令 0x02 与 mux/xudp 两条路径都应拿到回声。
 """
 import json
@@ -31,14 +31,14 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-VLESS_PORT = 39951
-VMESS_PORT = 39952
-UDP_ECHO = 39953
-UDP_BLOCKED = 39954
-TCP_ECHO = 39955
-SOCKS_CLIENT = 39956
-DOWNSTREAM = 39957
-UDP_VIA_OUT = 39958
+VLESS_PORT = 12664
+VMESS_PORT = 12665
+UDP_ECHO = 12666
+UDP_BLOCKED = 12667
+TCP_ECHO = 12668
+SOCKS_CLIENT = 12669
+DOWNSTREAM = 12670
+UDP_VIA_OUT = 12671
 
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 # vless/vmess 入站按官方 `getDefaultFinalRule` 兜底阻断私有地址，回声服务因此绑在
@@ -442,7 +442,7 @@ def main():
             if p.poll() is None:
                 p.terminate()
         # 等子进程真正退出再返回：全量 e2e 的失败重试在 2 秒后重跑同一脚本，
-        # 只 terminate 不 wait 会让固定端口（39956 等）在下一次启动时仍被占用。
+        # 只 terminate 不 wait 会让固定端口（12669 等）在下一次启动时仍被占用。
         for p in procs:
             try:
                 p.wait(3)

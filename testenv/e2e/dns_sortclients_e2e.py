@@ -24,7 +24,7 @@ import dns_hosts_domains_e2e as hd  # noqa: E402
 
 ROOT = base.ROOT
 BIN = sys.argv[1] if len(sys.argv) > 1 else base.BIN
-SOCKS_PORT = 39107
+SOCKS_PORT = 12433
 DNS_A = 15367   # 127.0.0.1
 DNS_B = 15368   # 8.8.4.4
 DEAD = 15370    # 没人监听

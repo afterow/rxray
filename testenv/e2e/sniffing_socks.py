@@ -14,7 +14,7 @@ E. routeOnly:true + 规则「sniff.example.com → block」→ 仍然被拦（�
 F. routeOnly:false + 不拦（规则只拦别的域名）→ 拨号目标被改成 sniff.example.com，解析失败 → 不通；
    routeOnly:true 同配置 → 拨号仍是 127.0.0.1 → 通。
 
-端口：SOCKS 39992、TLS 目标 39993。
+端口：SOCKS 12701、TLS 目标 12702。
 """
 import json
 import os
@@ -29,8 +29,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SOCKS = 39992
-TARGET = 39993
+SOCKS = 12701
+TARGET = 12702
 
 ok = 0
 fail = 0

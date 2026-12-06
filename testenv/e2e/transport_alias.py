@@ -16,7 +16,7 @@
 5. `finalmask.quicParams` → `-test` 通过（官方同样接受，对应 quicParams 已实现）。
 
 用法：python3 testenv/transport_alias.py
-端口：rx 服务端 39096、rx 客户端 socks 39097、本地源 39098。
+端口：rx 服务端 12426、rx 客户端 socks 12427、本地源 12428。
 """
 import json
 import os
@@ -29,9 +29,9 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 仓库根
 BIN = os.path.join(ROOT, "target", "debug", "rxray")
-SERVER_PORT = 39096
-SOCKS_PORT = 39097
-ORIGIN_PORT = 39098
+SERVER_PORT = 12426
+SOCKS_PORT = 12427
+ORIGIN_PORT = 12428
 UUID = "b2c3d4e5-6789-4abc-8def-0123456789ab"
 
 results = []
@@ -140,7 +140,7 @@ def main():
         cwd=workdir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     # 源站是 python 起的，绑端口要一会儿；不等它就先跑 curl 会撞上
-    # 「服务端回连 39098 被拒」，而 socks 连接还挂着 → curl 只能等到超时。
+    # 「服务端回连 12428 被拒」，而 socks 连接还挂着 → curl 只能等到超时。
     if not wait_port(ORIGIN_PORT, 5.0):
         print("origin http server did not come up")
         origin.kill()

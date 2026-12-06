@@ -27,11 +27,11 @@ BIN = os.path.join(ROOT, "..", "target", "debug", "rxray")
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 
-ECHO_PORT = 38860
-UDP_ECHO_PORT = 38861
-FORWARD_PORT = 38862
-HY_PORT = 38863
-SOCKS_PORT = 38864
+ECHO_PORT = 12378
+UDP_ECHO_PORT = 12379
+FORWARD_PORT = 12380
+HY_PORT = 12381
+SOCKS_PORT = 12382
 AUTH = "hysecret"
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 NOISE_BYTES = "abababababababab"

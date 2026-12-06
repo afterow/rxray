@@ -131,40 +131,6 @@ def case_ports(name: str) -> set:
     return ports
 
 
-# 用例的固定端口几乎全落在 32768–39999（`ip_local_port_range` 是 32768–60999），
-# 也就是说它们和内核自动分配的**客户端源端口**抢同一段：并发一多，监听 bind 就会撞上
-# 某个已存在连接的源端口，报 `Address already in use`——串行复跑又好了。这正是那批
-# `RETRY-PASS` 的主要来源。做法是在跑之前把这段从临时端口池里**保留**出去。
-PORT_RESERVE = "32768-39999"
-
-
-def port_pool_note() -> str:
-    """把内核临时端口池与用例固定端口段的重叠情况说清楚（必要时自己动手保留）。"""
-    def read(path: str) -> str:
-        try:
-            with open(path) as f:
-                return f.read().strip()
-        except OSError:
-            return ""
-
-    rng = read("/proc/sys/net/ipv4/ip_local_port_range").split()
-    reserved = read("/proc/sys/net/ipv4/ip_local_reserved_ports")
-    lo = int(rng[0]) if rng and rng[0].isdigit() else 0
-    hi = int(rng[1]) if len(rng) > 1 and rng[1].isdigit() else 0
-    if lo and hi and lo > 32768:
-        return f"临时端口池 {lo}-{hi} 与用例固定端口段不重叠，无需处理"
-    if PORT_RESERVE in reserved:
-        return f"临时端口池 {lo}-{hi}，已保留 {PORT_RESERVE} 给用例固定端口"
-    # 没保留就试着保留（CI 里 runner 有 sudo，本地开发机一般没有，失败不致命）
-    used = os.system(f'sudo -n sysctl -w net.ipv4.ip_local_reserved_ports="{PORT_RESERVE}" >/dev/null 2>&1')
-    if used == 0 and PORT_RESERVE in read("/proc/sys/net/ipv4/ip_local_reserved_ports"):
-        return f"临时端口池 {lo}-{hi}，已保留 {PORT_RESERVE} 给用例固定端口"
-    return (
-        f"警告：临时端口池 {lo}-{hi} 覆盖了用例固定端口段，"
-        f"固定端口的用例偶发 `Address already in use`（CI 里由 sysctl 保留 {PORT_RESERVE} 解决）"
-    )
-
-
 def collect() -> list:
     names = []
     for path in glob.glob(os.path.join(E2E, "*.py")):
@@ -210,7 +176,6 @@ def main() -> int:
         print("\n".join(names))
         return 0
 
-    print(port_pool_note())
     os.makedirs(LOG_DIR, exist_ok=True)
     env = dict(os.environ)
     for k in PROXY_VARS:

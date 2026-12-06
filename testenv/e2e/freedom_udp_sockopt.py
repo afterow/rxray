@@ -9,7 +9,7 @@ rxray 之前 freedom 的 UDP 直连直接 `UdpSocket::bind(local)`，整份 sock
 写了不存在的网卡照样能通。这里用「坏网卡必须不通」做反向判定，再用 `lo` 与
 `domainStrategy`（本地 DNS 只认 udptarget.test）证明正向路径真的生效。
 
-端口：DNS 39970、UDP echo 39971、socks 39972/39973/39974/39975。
+端口：DNS 12680、UDP echo 12681、socks 12682/12683/12684/12685。
 """
 import json
 import os
@@ -24,12 +24,12 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-DNS = 39911
-ECHO = 39912
-SOCKS_OK = 39913
-SOCKS_BAD = 39914
-SOCKS_PLAIN = 39915
-SOCKS_DNS = 39916
+DNS = 12642
+ECHO = 12643
+SOCKS_OK = 12644
+SOCKS_BAD = 12645
+SOCKS_PLAIN = 12646
+SOCKS_DNS = 12647
 
 ok = 0
 fail = 0

@@ -218,11 +218,11 @@ def run_case(label, port, socks_port, echo_port, filter_settings, expect_blocked
 
 def main():
     print("== 1. blockedSourceIPs 命中本机来源 → 丢弃 ==")
-    run_case("blocked", 39380, 39381, 39382, {"blockedSourceIPs": ["127.0.0.0/8"]}, True)
+    run_case("blocked", 12467, 12468, 12469, {"blockedSourceIPs": ["127.0.0.0/8"]}, True)
     print("== 2. allowedSourceIPs 只放 127.0.0.0/8 → 正常 ==")
-    run_case("allowed", 39383, 39384, 39385, {"allowedSourceIPs": ["127.0.0.0/8"]}, False)
+    run_case("allowed", 12470, 12471, 12472, {"allowedSourceIPs": ["127.0.0.0/8"]}, False)
     print("== 3. 客户端侧 filter 丢掉服务端来源 → 建不起隧道 ==")
-    run_case("cli-blocked", 39386, 39387, 39388, {}, True, client_filter={"blockedSourceIPs": ["127.0.0.0/8"]})
+    run_case("cli-blocked", 12473, 12474, 12475, {}, True, client_filter={"blockedSourceIPs": ["127.0.0.0/8"]})
     print(f"SUMMARY: {ok} ok / {fail} err")
     return 1 if fail else 0
 

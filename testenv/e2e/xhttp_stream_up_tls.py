@@ -10,7 +10,7 @@ A. TLS + stream-up（无 downloadSettings）：通路通，服务端日志 GET `
 B. TLS + stream-up + downloadSettings(`/dl` + address/port)：通路通，服务端日志 GET `/dl`
 
 用法：python3 testenv/xhttp_stream_up_tls.py
-端口：39975 服务端、39976 socks、39977 echo。
+端口：12685 服务端、12686 socks、12687 echo。
 """
 import json
 import os
@@ -24,9 +24,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SERVER_PORT = 39975
-SOCKS_PORT = 39976
-TCP_ECHO = 39977
+SERVER_PORT = 12685
+SOCKS_PORT = 12686
+TCP_ECHO = 12687
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 

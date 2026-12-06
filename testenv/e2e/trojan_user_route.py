@@ -9,7 +9,7 @@ A. user:["a@b"]（= clients[].email）→ block，无回声；
 B. user:["x@y"] → 不命中，正常回声；
 C/D 同 A/B，用官方二进制对照。
 
-端口：trojan 39981、socks 39982、TCP echo 39972。
+端口：trojan 12690、socks 12691、TCP echo 12682。
 """
 import json
 import os

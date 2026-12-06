@@ -5,11 +5,11 @@
 chunk 自己拨号；批次 294 用一对 `duplex` 把 chunk 帧翻译成裸流后改走 `dispatch_stream`，
 出站转发生效。
 
-链路：socks(官方客户端) → 中游 vmess(39991) → 出站 vmess(39996，官方服务端) → echo(39973)。
+链路：socks(官方客户端) → 中游 vmess(12700) → 出站 vmess(12705，官方服务端) → echo(12683)。
 A. 中游 rxray、出站 vless → 有回声；
 B. 中游官方二进制、同配置 → 有回声（对照）。
 
-端口：中游 vmess 39991、下游 vmess 39996、socks 39992、TCP echo 39973。
+端口：中游 vmess 12700、下游 vmess 12705、socks 12701、TCP echo 12683。
 """
 import json
 import os
@@ -26,7 +26,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-MID_PORT, DOWN_PORT, SOCKS_PORT, ECHO_PORT = 39991, 39996, 39992, 39973
+MID_PORT, DOWN_PORT, SOCKS_PORT, ECHO_PORT = 12700, 12705, 12701, 12683
 
 ok = 0
 fail = 0

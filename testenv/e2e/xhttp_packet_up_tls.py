@@ -10,9 +10,9 @@ A. TLS + packet-up（无 downloadSettings）：通路通，服务端日志有 PO
 B. TLS + packet-up + downloadSettings(`/dl` + address/port)：通路通，POST `/up/` + GET `/dl/`
 
 用法：python3 testenv/xhttp_packet_up_tls.py
-端口：39578 服务端、39579 socks、39580 echo。
+端口：12500 服务端、12501 socks、12502 echo。
 
-# E2E_PORTS: 39578-39580
+# E2E_PORTS: 12500-12502
 """
 import json
 import os
@@ -26,9 +26,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SERVER_PORT = 39578
-SOCKS_PORT = 39579
-TCP_ECHO = 39580
+SERVER_PORT = 12500
+SOCKS_PORT = 12501
+TCP_ECHO = 12502
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 

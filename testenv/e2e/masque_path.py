@@ -101,12 +101,12 @@ def main():
         ("/.well-known/masque/ip/*/*/x", "404"),
         ("/.well-known/masque/ip/*/*/?a=1", "404"),
     ]
-    run(BIN, 39640, None, default_cases)
+    run(BIN, 12512, None, default_cases)
     # 自定义路径
     custom = [("/connect-ip", "405"), ("/connect", "404"), ("/connect-ip?v=1", "404")]
-    run(BIN, 39641, "/connect-ip", custom)
+    run(BIN, 12513, "/connect-ip", custom)
     # 官方对照（同一份配置）
-    run(OFFICIAL, 39642, None, default_cases)
+    run(OFFICIAL, 12514, None, default_cases)
     print(f"SUMMARY: {ok} ok / {fail} err")
     return 0 if fail == 0 else 1
 

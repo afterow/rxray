@@ -146,19 +146,19 @@ def run_case(label, mport, uport, needl_count):
 
 
 QUIC_SRV = {}
-WEB = 39630
+WEB = 12503
 
 
 def main():
     os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
     global QUIC_SRV, WEB
-    WEB = 39643
+    WEB = 12515
     print("== A. 入站 maxIdleTimeout=3 + keepAlivePeriod=2（保活应吊住连接） ==")
     QUIC_SRV = {"maxIdleTimeout": 3, "keepAlivePeriod": 2}
-    run_case("keepalive", 39640, 39641, 1)
+    run_case("keepalive", 12512, 12513, 1)
     print("== B. 入站 maxIdleTimeout=3，不给 keepAlivePeriod（应 3s 关连接、客户端重拨） ==")
     QUIC_SRV = {"maxIdleTimeout": 3}
-    run_case("idle", 39642, 39644, 2)
+    run_case("idle", 12514, 12516, 2)
     print(f"RESULT ok={ok} fail={fail}")
     return 0 if fail == 0 else 1
 

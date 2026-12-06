@@ -15,7 +15,7 @@
 `user`（email）尚未接线（vless/vmess 的 email 没传到路由层），本脚本不覆盖。
 
 用法：python3 testenv/route_source_proto.py
-端口：socks 39971、TCP echo 39972。
+端口：socks 12681、TCP echo 12682。
 """
 import json
 import os
@@ -31,8 +31,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 
-SOCKS = 39971
-TCP_ECHO = 39972
+SOCKS = 12681
+TCP_ECHO = 12682
 
 ok = 0
 fail = 0

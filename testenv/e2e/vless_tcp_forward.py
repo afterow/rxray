@@ -5,11 +5,11 @@
 转发。rxray 的 `handle_request` 原先直接拨号；批次 291 把 `Arc<Ctx>` 沿 `proxy_serve`
 下传后改走 `dispatch_stream`，出站转发与嗅探全部生效。
 
-链路：socks(官方客户端) → 中游 vless(39981) → 出站 vless(39986，官方服务端) → echo(39972)。
+链路：socks(官方客户端) → 中游 vless(12690) → 出站 vless(12695，官方服务端) → echo(12682)。
 A. 中游 rxray、出站 vless → 有回声；
 B. 中游官方二进制、同配置 → 有回声（对照）。
 
-端口：中游 vless 39981、下游 vless 39986、socks 39982、TCP echo 39972。
+端口：中游 vless 12690、下游 vless 12695、socks 12691、TCP echo 12682。
 """
 import json
 import os

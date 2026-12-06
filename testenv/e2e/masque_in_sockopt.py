@@ -35,14 +35,14 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
-WEB = 39700
-SRV_A = 39701
-SRV_B = 39702
-SRV_C = 39703
-SHIM_C = 39704
-SRV_D = 39705
-SHIM_D = 39706
-SRV_E = 39707
+WEB = 12549
+SRV_A = 12550
+SRV_B = 12551
+SRV_C = 12552
+SHIM_C = 12553
+SRV_D = 12554
+SHIM_D = 12555
+SRV_E = 12556
 HOST = [a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
         if not a.startswith("127.")]
 HOST = HOST[0] if HOST else "127.0.0.1"
@@ -236,18 +236,18 @@ def main():
     threading.Thread(target=web.serve_forever, daemon=True).start()
     try:
         print("== A. 入站 sockopt.interface=不存在的网卡（官方 listener 不设 interface，应正常起来） ==")
-        data, _ = start(SRV_A, {"interface": "rxray-no-such-if0"}, 39710, SRV_A)
+        data, _ = start(SRV_A, {"interface": "rxray-no-such-if0"}, 12557, SRV_A)
         check("[in-lo] 监听起得来且数据面通", b"200 OK" in data, f"data={data[:120]!r}")
 
         print("== B. 入站 sockopt.mark=1234（无 CAP_NET_ADMIN，官方只记日志） ==")
-        data, log = start(SRV_B, {"mark": 1234}, 39711, SRV_B)
+        data, log = start(SRV_B, {"mark": 1234}, 12558, SRV_B)
         check("[in-mark] 选项失败不影响监听与数据面", b"200 OK" in data, f"data={data[:120]!r}")
         if "target/debug/rxray" in os.path.abspath(BIN):
             text = open(log).read()
             check("[in-mark] 日志里能看到「sockopt mark 1234」", "sockopt mark 1234" in text, f"log={text[-160:]!r}")
 
         print("== C. 入站 acceptProxyProtocol=true，客户端经 PROXY v1 旁路 ==")
-        data, _ = start(SRV_C, {"acceptProxyProtocol": True}, 39712, SRV_C, shim_port=SHIM_C)
+        data, _ = start(SRV_C, {"acceptProxyProtocol": True}, 12559, SRV_C, shim_port=SHIM_C)
         check("[in-proxy] 吃掉 PROXY 头后数据面通", b"200 OK" in data, f"data={data[:120]!r}")
 
         print("== E. 入站其余 TCP 项（含一个必然失败的 congestion 值） ==")
@@ -258,7 +258,7 @@ def main():
             "tcpWindowClamp": 65535,
             "tcpUserTimeout": 60000,
             "tcpMaxSeg": 1400,
-        }, 39714, SRV_E)
+        }, 12561, SRV_E)
         check("[in-tcp-opts] 选项失败不影响监听与数据面", b"200 OK" in data, f"data={data[:120]!r}")
         if "target/debug/rxray" in os.path.abspath(BIN):
             text = open(log).read()
@@ -267,7 +267,7 @@ def main():
 
         print("== D. 同 C 但服务端不开 acceptProxyProtocol（应失败） ==")
         # 本场景是「预期失败」：只需确认拿不到 200 OK，不必等满 3×20s 的默认重试窗口。
-        data, _ = start(SRV_D, {}, 39713, SRV_D, shim_port=SHIM_D, fetch_timeout=3, fetch_tries=2)
+        data, _ = start(SRV_D, {}, 12560, SRV_D, shim_port=SHIM_D, fetch_timeout=3, fetch_tries=2)
         check("[in-proxy-off] 多出来的 PROXY 头让握手失败", b"200 OK" not in data, f"data={data[:120]!r}")
     finally:
         web.shutdown()

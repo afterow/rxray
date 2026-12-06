@@ -239,8 +239,8 @@ def main():
     encs = re.findall(r'"encryption":\s*"([^"]+)"', text)
     dec, enc = decs[-1], encs[-1]
     ep = echo()
-    pair("官方", OFFICIAL, (37001, 37002, 37003, 37004), dec, enc, ep, strict=False)
-    pair("rxray", RXRAY, (37011, 37012, 37013, 37014), dec, enc, ep, strict=True)
+    pair("官方", OFFICIAL, (12370, 12371, 12372, 12373), dec, enc, ep, strict=False)
+    pair("rxray", RXRAY, (12374, 12375, 12376, 12377), dec, enc, ep, strict=True)
     print(f"{ok} passed, {fail} failed")
     return 0 if fail == 0 else 1
 
