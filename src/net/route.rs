@@ -547,9 +547,7 @@ impl Router {
         meta: &RouteMeta,
     ) -> (Action, bool, Option<String>) {
         if let Some(script) = &self.script {
-            return self.route_by_script(
-                script, host, target_ip, port, network, inbound_tag, meta,
-            );
+            return self.route_by_script(script, host, target_ip, port, network, inbound_tag, meta);
         }
         // Xray 对输入做一次小写化（`ApplyDomain(strings.ToLower(domain))`）；
         // 正则模式本身不动。
