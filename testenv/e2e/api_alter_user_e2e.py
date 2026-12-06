@@ -297,6 +297,17 @@ def run_case(binary, name):
     return res
 
 
+def norm_users(text):
+    """官方 `GetInboundUsers` 走 validator 的 `sync.Map`（`GetAll` 遍历 map），
+    用户顺序本来就随机，所以只比集合、不比顺序。"""
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return text
+    users = obj.get("users") or []
+    return sorted(users, key=lambda u: u.get("email", ""))
+
+
 def main():
     official = run_case(OFFICIAL, "official")
     rxray = run_case(RXRAY, "rxray")
@@ -337,7 +348,8 @@ def main():
         )
 
     print("== inbounduser / inboundusercount 与官方逐字一致")
-    check("inbounduser 输出一致", official["inuser"] == rxray["inuser"],
+    check("inbounduser 输出一致（按 email 归一，官方 sync.Map 顺序随机）",
+          norm_users(official["inuser"][1]) == norm_users(rxray["inuser"][1]),
           f"{official['inuser']!r} vs {rxray['inuser']!r}")
     check("inboundusercount 输出一致", official["inuser_count"] == rxray["inuser_count"],
           f"{official['inuser_count']!r} vs {rxray['inuser_count']!r}")
