@@ -455,7 +455,15 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             .into_iter()
                             .filter_map(|t| u16::try_from(t).ok())
                             .collect(),
-                        timeout: std::time::Duration::from_secs(st.timeout.unwrap_or(300)),
+                        // 官方 `proxy/dns` 的 `Init`：
+                        // `h.timeout = policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle`
+                        // —— 空闲超时来自 `policy.levels[<userLevel>].connIdle`，
+                        // 未配置该 level 时是官方默认 300s。`settings.timeout`
+                        // 是本仓库扩展键（官方忽略未知键），显式写了才覆盖。
+                        timeout: crate::app::policy::dns_idle_timeout(
+                            st.user_level.unwrap_or(0),
+                            st.timeout,
+                        ),
                         resolver: std::sync::Arc::clone(&resolver),
                     })),
                 ));

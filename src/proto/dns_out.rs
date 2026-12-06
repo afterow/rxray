@@ -9,8 +9,10 @@
 //!   `skip` 原样转给上游 DNS；
 //! - `blockTypes` 命中的类型按官方语义终止该会话（`reject` 时先回 REFUSED）。
 //!
-//! 空闲超时对应官方 `policy.levels[*].connIdle`；rxray 还不支持 `policy.levels`，
-//! 因此读取 `settings.timeout`（秒，rxray 扩展，官方忽略未知键），缺省 300s。
+//! 空闲超时按官方 `proxy/dns` 的 `Init`：
+//! `policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle`，
+//! 即取 `policy.levels[<userLevel>].connIdle`（没配该 level 就是官方默认 300s）。
+//! 额外接受 `settings.timeout`（秒，rxray 扩展键，官方忽略未知键）作为显式覆盖。
 
 use crate::dns::Resolver;
 use crate::route::DomainPattern;
