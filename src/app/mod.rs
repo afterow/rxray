@@ -42,6 +42,9 @@ pub(crate) mod proxies;
 /// 出站健康观测与探测。
 pub(crate) mod observatory;
 
+/// VLESS 反向代理（portal / bridge）。
+pub(crate) mod reverse;
+
 /// 服务端主循环：监听、接入与关闭。
 pub(crate) mod runserver;
 

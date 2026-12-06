@@ -95,3 +95,29 @@ pub async fn write_request<W: AsyncWrite + Unpin>(
     w.write_all(&header).await?;
     w.flush().await
 }
+
+/// VLESS 反向代理请求：命令 4（rvs），与 mux 一样不带 port/地址。
+///
+/// 官方 `proxy/vless/encoding` 把目标固定成 `v1.rvs.cool:0`，wire 上只留
+/// `版本 + uuid + addons + 命令`。
+pub async fn write_rvs_request<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    uuid: &[u8; 16],
+    flow: Option<&str>,
+) -> io::Result<()> {
+    let mut header = Vec::with_capacity(24);
+    header.push(0u8);
+    header.extend_from_slice(uuid);
+    match flow {
+        Some(f) => {
+            header.push((2 + f.len()) as u8);
+            header.push(0x0a);
+            header.push(f.len() as u8);
+            header.extend_from_slice(f.as_bytes());
+        }
+        None => header.push(0),
+    }
+    header.push(4); // command: rvs
+    w.write_all(&header).await?;
+    w.flush().await
+}

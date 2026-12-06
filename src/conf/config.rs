@@ -944,6 +944,10 @@ pub struct OutSettings {
     /// 扁平 shadowsocks 出站：`method`（cipher）。
     #[serde(default)]
     pub method: Option<String>,
+    /// VLESS 出站：`reverse.tag`。带上它就是反向代理的 bridge 端，
+    /// 主动向远端建立反向通道，并在本地表现为一个入口（官方 `vless_reverse.md`）。
+    #[serde(default)]
+    pub reverse: Option<ReverseCfg>,
     /// loopback 出站：以该入站 tag 重新进入路由。
     #[serde(default, rename = "inboundTag")]
     pub inbound_tag: Option<String>,
