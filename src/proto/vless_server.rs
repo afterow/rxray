@@ -20,6 +20,15 @@ pub struct Request {
 }
 
 pub use crate::stats::InboundUser as VlessUser;
+/// 运行期可增删的 VLESS 用户表。官方 `xray api adu/rmu`（`AlterInbound` 的
+/// `AddUserOperation`/`RemoveUserOperation`）直接改 validator，所以新加的用户当场能登录、
+/// 被删的当场失效；rxray 早先只改 API 快照，监听循环用的还是启动时那份 `Vec`。
+pub type UserTable = std::sync::Arc<std::sync::RwLock<Vec<VlessUser>>>;
+
+/// 每接一条连接取一次快照：读锁不跨 `await`，改表也不会影响正在跑的连接。
+pub fn snapshot(users: &UserTable) -> Vec<VlessUser> {
+    users.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 fn find_user<'a>(users: &'a [VlessUser], id: &[u8]) -> Option<&'a VlessUser> {
     users.iter().find(|u| u.uuid[..] == id[..])
@@ -235,7 +244,7 @@ fn parse_addon_flow(addon: &[u8]) -> Option<String> {
 
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
-    users: &[VlessUser],
+    users: &UserTable,
 ) -> io::Result<()> {
     serve_with_peer(stream, users, None, None, None, None).await
 }
@@ -243,7 +252,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 /// 带对端地址的入口：`statsUserOnline` 打开时用它登记在线 IP。
 pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
-    users: &[VlessUser],
+    users: &UserTable,
     peer: Option<SocketAddr>,
     local: Option<SocketAddr>,
     udp: Option<crate::trojan_server::UdpRouteCtx>,
@@ -252,6 +261,8 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG serve start");
     }
+    let table = snapshot(users);
+    let users = table.as_slice();
     let mut stream = stream;
     let sid = crate::session::new_id();
     // 官方 `proxy/vless/inbound/inbound.go:286`：先 `first.ReadFrom(connection)` 读一个可读块，
@@ -325,7 +336,7 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_with_fallback<S>(
     mut stream: S,
-    users: &[VlessUser],
+    users: &UserTable,
     fallbacks: &[crate::config::Fallback],
     sni: Option<&str>,
     alpn: Option<&str>,
@@ -344,7 +355,8 @@ where
         inner: &mut stream,
         log: Vec::new(),
     };
-    match read_request(&mut tee, users).await {
+    let table = snapshot(users);
+    match read_request(&mut tee, table.as_slice()).await {
         Ok(req) => {
             let captured = std::mem::take(&mut tee.log);
             drop(tee);

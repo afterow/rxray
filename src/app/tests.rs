@@ -3060,3 +3060,54 @@ infra/conf: VLESS settings: please add/set \"decryption\":\"none\""
         "infra/conf: failed to build inbound handler for protocol socks > infra/conf: bad settings"
     );
 }
+
+#[test]
+fn alter_inbound_user_table_semantics_match_official() {
+    // 官方 `Validator.Add`：email 非空且已存在 → `User <email> already exists.`；
+    // `Validator.Del`：email 空 → `Email must not be empty.`，找不到 → `User <email> not found.`
+    let table: crate::proto::vless_server::UserTable =
+        std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
+    let user = serde_json::json!({
+        "email": "a",
+        "level": 3,
+        "account": {"_TypedMessage_": "xray.proxy.vless.Account", "id": "b831381d-6324-4d53-ad4f-8cda48b30811"}
+    });
+    assert!(crate::obs::api::apply_vless_add_user(&table, &user).is_ok());
+    // email 比较与官方一样不区分大小写。
+    let dup = serde_json::json!({
+        "email": "A",
+        "account": {"_TypedMessage_": "xray.proxy.vless.Account", "id": "11111111-2222-3333-4444-555555555555"}
+    });
+    assert_eq!(
+        crate::obs::api::apply_vless_add_user(&table, &dup).unwrap_err(),
+        "User A already exists."
+    );
+    // 同 uuid、不同 email：官方 validator 按 key 覆盖，不报错。
+    let same_uuid = serde_json::json!({
+        "email": "c",
+        "account": {"_TypedMessage_": "xray.proxy.vless.Account", "id": "b831381d-6324-4d53-ad4f-8cda48b30811"}
+    });
+    assert!(crate::obs::api::apply_vless_add_user(&table, &same_uuid).is_ok());
+
+    assert_eq!(
+        crate::obs::api::apply_vless_remove_user(&table, "").unwrap_err(),
+        "Email must not be empty."
+    );
+    assert_eq!(
+        crate::obs::api::apply_vless_remove_user(&table, "zz").unwrap_err(),
+        "User zz not found."
+    );
+    assert!(crate::obs::api::apply_vless_remove_user(&table, "A").is_ok());
+
+    // `inbounduser` 从运行期表生成 proto user：email 空就省略，level 0 也省略（proto3 默认）。
+    let tag = "alter-test-table";
+    crate::obs::api::register_vless_user_table(tag, table);
+    let users = crate::obs::api::vless_users_pb(tag).unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0]["email"], "c");
+    assert_eq!(
+        users[0]["account"]["id"],
+        "b831381d-6324-4d53-ad4f-8cda48b30811"
+    );
+    assert!(users[0].get("level").is_none());
+}
