@@ -602,6 +602,12 @@ impl Ctx {
         match self.proxies.iter().find(|p| p.tag == tag).cloned() {
             Some(p) => Target::Proxy(p),
             None => {
+                // 反向代理 portal：`reverse.tag` 是 bridge 连进来时**运行期**注册的出站，
+                // 配置里没有对应 outbound，官方也不会打 `non existing outTag`。
+                // 这里把 tag 原样带回 dispatcher，由它走反向通道转发。
+                if crate::app::reverse::portal_for(&tag).is_some() {
+                    return Target::MissingTag(tag);
+                }
                 // 官方 `app/dispatcher: non existing outTag: <tag>`（Warning），
                 // 带连接 ctx id；然后关闭 link，不会退回第一个出站（批次 444）。
                 // 批次 467：socks UDP ASSOCIATE 要求这条 Warning 落在「首包四行」之后，
@@ -1034,6 +1040,24 @@ impl Ctx {
                                 local.port()
                             ),
                         );
+                    }
+                    return;
+                }
+                // 反向代理 portal 的 tag：运行期注册，配置里没有对应 outbound。
+                // 命中它时走反向通道，而不是当「不存在的出站」丢掉。
+                Target::MissingTag(tag)
+                    if !udp && crate::app::reverse::portal_for(&tag).is_some() =>
+                {
+                    if let Some(portal) = crate::app::reverse::portal_for(&tag) {
+                        let _ = crate::app::dispatch::reverse_forward(
+                            client,
+                            req,
+                            portal,
+                            &tag,
+                            Some(conn_sid),
+                            &[],
+                        )
+                        .await;
                     }
                     return;
                 }

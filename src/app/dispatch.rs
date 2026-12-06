@@ -447,6 +447,13 @@ pub(crate) async fn dispatch_stream_resolved<C>(
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let access_sid = access.as_ref().map(|a| a.sid);
+    // 反向代理判定要在 `summary` 被 `let (_, rule_tag, rule_out) = summary;` 拆走之前做。
+    let reverse_out = match (&target, summary.2.clone()) {
+        // `reverse.tag` 是运行期注册的，配置里没有对应 outbound，路由只能落成 MissingTag。
+        (Target::MissingTag(t), _) => Some(t.clone()),
+        (_, Some(t)) => Some(t),
+        _ => None,
+    };
     // 官方 dispatcher 对直连目标的固定三行（顺序：default route → `dialing TCP to` → `dialing to`）：
     // `app/dispatcher: default route for tcp:<dest>`（命中规则时不打）、
     // `transport/internet/tcp: dialing TCP to tcp:<dest>`（Info）、
@@ -502,6 +509,14 @@ pub(crate) async fn dispatch_stream_resolved<C>(
             detour,
             a.email.as_deref(),
         );
+    }
+    // 反向代理出站：`reverse.tag` 是运行期注册的通道池，配置里没有对应的 outbound，
+    // 因此要在 `Target` 分支之前拦下来（官方把它注册成 handler，走了同一条 dispatch）。
+    if let Some(out_tag) = reverse_out {
+        if let Some(portal) = crate::app::reverse::portal_for(&out_tag) {
+            let _ = reverse_forward(client, req, portal, &out_tag, access_sid, prelude).await;
+            return;
+        }
     }
     // ss / trojan 入站解出来的流没有 SOCKS 层，不需要成功响应（各分支一律 `Reply::Silent`）。
     let out_pkg = outbound_pkg(&target);
@@ -1009,4 +1024,59 @@ pub(crate) async fn udp_roundtrip_through_dispatcher(
         // 直连、黑洞、以及尚未接 UDP 的非代理出站，都交回本地 socket 处理。
         _ => Ok(None),
     }
+}
+
+/// 反向代理出站：把用户连接接到 portal 通道上的一条 mux 子流。
+///
+/// 官方 `app/reverse/portal.go` 的 `Process`：从池里挑 worker → 开子流 →
+/// 双向 `buf.Copy`。这里把上行/下行字节记到该 tag 的 outbound 统计上，
+/// 与其它出站一致（`outbound>>>tag>>>traffic>>>uplink/downlink`）。
+pub(crate) async fn reverse_forward<C>(
+    client: C,
+    req: socks::Request,
+    portal: std::sync::Arc<crate::app::reverse::Portal>,
+    out_tag: &str,
+    sid: Option<u32>,
+    prelude: &[u8],
+) -> io::Result<()>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncWriteExt;
+    let sess = match portal.open(&req.host, req.port) {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(id) = sid {
+                crate::session::log_info(id, &crate::outbound_failure_line(out_tag, &e));
+            }
+            return Ok(());
+        }
+    };
+    if let Some(id) = sid {
+        crate::session::log_info(
+            id,
+            &format!(
+                "app/reverse: dispatching request to tcp:{}:{} via {out_tag}",
+                req.host, req.port
+            ),
+        );
+    }
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut sr, mut sw) = tokio::io::split(sess);
+    if !prelude.is_empty() {
+        let _ = sw.write_all(prelude).await;
+    }
+    let up = async {
+        let n = tokio::io::copy(&mut cr, &mut sw).await.unwrap_or(0);
+        let _ = sw.shutdown().await;
+        n
+    };
+    let down = async {
+        let n = tokio::io::copy(&mut sr, &mut cw).await.unwrap_or(0);
+        let _ = cw.shutdown().await;
+        n
+    };
+    let (up_n, down_n) = tokio::join!(up, down);
+    crate::stats::add_outbound(out_tag, up_n, down_n);
+    Ok(())
 }

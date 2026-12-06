@@ -780,7 +780,10 @@ impl Worker {
     /// 帧解析前先丢弃 `skip` 个字节：VLESS mux
     /// 请求会在线上留下 2 字节尾部，而 VMess mux body
     /// 直接从第一帧开始。
-    pub async fn new(stream: MuxTransport, skip: usize) -> io::Result<Arc<Worker>> {
+    pub async fn new<S>(stream: S, skip: usize) -> io::Result<Arc<Worker>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+    {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
