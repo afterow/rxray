@@ -191,6 +191,14 @@ async fn bridge_once(spec: &BridgeSpec) -> std::io::Result<()> {
     }
     // 这条连接之后就是 mux 服务端：每个子流按本机 routing 分发
     // （官方 `app/reverse/bridge.go` 交给 `handler.Process`，即 dispatcher）。
+    // `flow: xtls-rprx-vision` 时官方 portal 的下行是填充块（响应头 2 字节
+    // 已单独读掉，故 ack 为 0）；rxray 自己的 portal 发裸流，
+    // `Unpad::push` 初始态对两种走法都自适应。
+    let stream = if spec.flow.as_deref() == Some("xtls-rprx-vision") {
+        crate::vision::UnpadReader::server(stream, spec.uuid)
+    } else {
+        crate::vision::UnpadReader::raw(stream)
+    };
     let route = crate::mux::BridgeRoute {
         ctx: std::sync::Arc::clone(&spec.ctx),
         in_tag: spec.tag.clone(),
