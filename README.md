@@ -247,7 +247,7 @@ cargo build                # debug 构建（e2e 依赖 target/debug）
 
 - 出站统计口径（`outbound>>>tag>>>traffic>>>*`）也已对齐。官方在 dispatcher 的 `getLink` 上给连接套 `SizeStatWriter`，所以数值是**实时**的（长连接期间 `api statsquery` 就能看到），并且记的是 transport 层真实字节。rxray 原先在连接结束时一次性入库、只算明文 payload，导致三类代理出站的计数全是 0；现在 `vmess` / `shadowsocks` 把 `stats::outbound_meter` 包在拨号得到的 socket 上（写=uplink、读=downlink，每块立即入库），`trojan` / `vless` 的明文请求头长度确定，直接补记 68 / 26 字节（IPv4 目标），上下行循环按 socket 字节累加。对拍判据是「出站上行 == 服务端入站上行」的守恒关系：一次 5 字节回环 rxray 记 `trojan` 73/5、`vmess` 189/62、`ss-2022` 74～973/80，服务端看到的入站数字完全一致；官方自身因为上行 `CopyRawConn` splice 反而常记 0（trojan 就是 0/5），这点与官方自查一致（`testenv/e2e/outbound_stats_e2e.py`）。
 
-- ss-2022 首包随机填充也已对齐。官方 `WriteTCPRequest` 在首批载荷不足 900 字节时，往可变头里塞 `IntN(900)+1`（1～900）字节**全零**填充；rxray 原先填的是 `16 + rand % 48`（16～63）且内容是随机字节，长度分布与内容都不对，抗审查时的首包长度指纹因此不同。现在按官方取值，一次 5 字节回环的上行变成 `73 + padLen` 即在 74～973 之间随机（12 条独立连接采样全部落在区间内、取值分散、且与服务端入站逐条守恒，见 `testenv/e2e/ss2022_padding_e2e.py`）。
+- ss-2022 首包随机填充也已对齐。官方 `WriteTCPRequest` 在首批载荷不足 900 字节时，往可变头里塞 `IntN(900)+1`（1～900）字节**全零**填充；rxray 原先填的是 `16 + rand % 48`（16～63）且内容是随机字节，长度分布与内容都不对，抗审查时的首包长度指纹因此不同。现在按官方取值，一次 5 字节回环的上行变成 `73 + padLen` 即在 74～973 之间随机（12 条独立连接采样全部落在区间内、取值分散、且与服务端入站逐条守恒，见 `testenv/e2e/ss2022_padding_e2e.py`）。UDP 侧的规则不同：官方 `ClientUDPSession.EncodePacket` 只在**目标端口 53**（DNS）且载荷不足 900 时填 `IntN(900)+1` 字节全零，其余目标恒为 0，服务端回包的填充字段也恒为 0。rxray 原先 UDP 的 padlen 写死 0，现在按官方条件填充：payload 固定 12 字节时，非 53 目标的密文恒为 62 字节，53 目标落在 63～962（`testenv/e2e/ss2022_udp_dns_padding_e2e.py` 在客户端与服务端之间插 UDP 长度记录器，双侧 12 次采样都随机分布、跨度 > 300，非 DNS 目标两侧同为 62）。
 - 行为差异必须有证据：官方源码位置或带时间戳的双侧日志。
 - 提交说明与文档用中文，代码注释用英文。
 
