@@ -943,9 +943,11 @@ impl Ctx {
                         crate::logsink::fmt_addr(src.ip(), src.port())
                     };
                     // 官方 `isPickRoute == 2`（命中规则）时 Detour 用 `in -> out`，否则 `in >> out`。
-                    let hit = ctx
-                        .route_hit_rule(&req.host, req.port, network, &inbound_tag, &meta)
-                        .is_some();
+                    // 直接复用上面唯一一次路由判定的结果：官方 `isPickRoute` 就是路由阶段的
+                    // 产物，若在这里再调一次 `route_hit_rule`，`routing.script` 会被重跑一遍，
+                    // 脚本里的 `PickOutbound` 会把 roundRobin 推进两次——数据面每次都落到下一个
+                    // 之外的成员（本轮 e2e 就是这样发现 rxray 三次连接全走同一个出站）。
+                    let hit = route_summary.0;
                     let detour = udp_access_detour(&inbound_tag, tag, hit);
                     crate::logsink::write_access_detour(
                         &log_timestamp(),
