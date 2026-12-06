@@ -7,9 +7,9 @@ rxray 之前 h2 裸 `TcpStream::connect`、h3 裸 `PlainUdpSocket::bind`，配�
 
 判别（目标都是 `127.0.0.1`，服务端也只监听 loopback）：
 A. h2 出站 `sockopt.interface=lo` → 通；
-B. h2 出站 `sockopt.interface=eth0` → 到 loopback 地址没有路由，拨号必须失败；
+B. h2 出站 `sockopt.interface=<非 lo 网卡>` → 到 loopback 地址没有路由，拨号必须失败；
 C. h3 出站 `sockopt.interface=lo` → 通；
-D. h3 出站 `sockopt.interface=eth0` → QUIC 包发不出去，握手不成功。
+D. h3 出站 `sockopt.interface=<非 lo 网卡>` → 到 loopback 地址握手不成功。
 用 `RXRAY_BIN=testenv/bin/xray` 可以拿官方核对 B/D 的行为是否一致。
 """
 
@@ -31,24 +31,33 @@ KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
 WEB = 39650
-def pick_eth0_addr():
-    """取 `eth0` 自己的 IPv4：用例 C 绑的就是 eth0，目标得是本机 eth0 地址才叫
-    「经 eth0 回到自己」。CI 上 `hostname -I` 的第一项不一定是 eth0（多网卡时
-    可能是 docker0 之类），按网卡名取更稳。"""
+def pick_iface():
+    """取一块「非 lo」的网卡名与它自己的 IPv4。
+
+    用例 B/C 要在 `sockopt.interface=<非 lo 网卡>` 上（B 期望拨号失败、C 期望经它
+    回到自己），所以配置里的接口名必须是真的存在的网卡：本机叫 eth0，GitHub
+    runner 上却常是 ens* / 随机名，硬编码 eth0 会让 B 段「因为网卡不存在而失败」
+    假通过、C 段真失败。
+    """
     try:
-        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "eth0"],
+        names = [n for _i, n in socket.if_nameindex() if n != "lo"]
+    except OSError:
+        names = []
+    iface = "eth0" if "eth0" in names else (names[0] if names else "lo")
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", iface],
                              capture_output=True, text=True, timeout=5).stdout
         for tok in out.split():
             if tok.count(".") == 3 and not tok.startswith("127."):
-                return tok.split("/")[0]
+                return iface, tok.split("/")[0]
     except Exception:  # noqa: BLE001  没有 ip 命令就退回 hostname -I
         pass
     addrs = [a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
              if not a.startswith("127.")]
-    return addrs[0] if addrs else "127.0.0.1"
+    return iface, (addrs[0] if addrs else "127.0.0.1")
 
 
-HOST = pick_eth0_addr()
+IFACE, HOST = pick_iface()
 
 ok = 0
 fail = 0
@@ -222,10 +231,10 @@ def main():
     try:
         print("== A. h2 出站 sockopt.interface=lo ==")
         run_case("h2-lo", "h2", 39652, 39653, "lo", True)
-        print("== B. h2 出站 sockopt.interface=eth0（到 loopback 无路由） ==")
-        run_case("h2-eth0", "h2", 39654, 39655, "eth0", False)
-        print(f"== C. h3 出站 sockopt.interface=eth0，目标 {HOST} ==")
-        run_case("h3-eth0", "h3", 39656, 39657, "eth0", True, listen="0.0.0.0", target=HOST)
+        print(f"== B. h2 出站 sockopt.interface={IFACE}（到 loopback 无路由） ==")
+        run_case("h2-eth0", "h2", 39654, 39655, IFACE, False)
+        print(f"== C. h3 出站 sockopt.interface={IFACE}，目标 {HOST} ==")
+        run_case("h3-eth0", "h3", 39656, 39657, IFACE, True, listen="0.0.0.0", target=HOST)
         print("== D. h3 出站 sockopt.mark=1234（官方对 udp 的 mark 失败只记日志、不放败拨号） ==")
         run_case("h3-mark", "h3", 39658, 39659, None, True, listen="0.0.0.0", target=HOST, mark=1234,
                  want_log="sockopt mark 1234")
