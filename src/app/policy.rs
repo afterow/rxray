@@ -108,6 +108,17 @@ pub(crate) fn timeouts(level: u32) -> Timeouts {
         .unwrap_or_default()
 }
 
+/// 官方 `proxy/dns` 的 `Init`：
+/// `h.timeout = policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle`。
+/// `override_secs` 是本仓库扩展键 `settings.timeout`（官方忽略未知键）。
+pub(crate) fn dns_idle_timeout(level: u32, override_secs: Option<u64>) -> Duration {
+    dns_idle_timeout_with(timeouts(level), override_secs)
+}
+
+fn dns_idle_timeout_with(t: Timeouts, override_secs: Option<u64>) -> Duration {
+    override_secs.map_or(t.conn_idle, Duration::from_secs)
+}
+
 /// 官方 `platform.BufferSize = "xray.ray.buffer.size"`（环境变量名
 /// `XRAY_RAY_BUFFER_SIZE`）。未设置时返回 `None`。
 fn env_buffer_size() -> Option<i64> {
@@ -269,6 +280,21 @@ mod tests {
         assert_eq!(l1.handshake, Duration::from_secs(3));
         assert_eq!(l1.conn_idle, Duration::from_secs(300));
         assert_eq!(l1.uplink_only, Duration::from_secs(9));
+    }
+
+    #[test]
+    fn dns_out_idle_timeout_comes_from_policy_conn_idle() {
+        // 官方 `proxy/dns` 取 `policyManager.ForLevel(userLevel).Timeouts.ConnectionIdle`。
+        let d = Timeouts::default();
+        assert_eq!(dns_idle_timeout_with(d, None), Duration::from_secs(300));
+        let l7 = Timeouts {
+            conn_idle: Duration::from_secs(7),
+            ..Timeouts::default()
+        };
+        assert_eq!(dns_idle_timeout_with(l7, None), Duration::from_secs(7));
+        // 扩展键 `settings.timeout` 优先。
+        assert_eq!(dns_idle_timeout_with(l7, Some(11)), Duration::from_secs(11));
+        assert_eq!(dns_idle_timeout_with(d, Some(0)), Duration::from_secs(0));
     }
 
     #[test]
