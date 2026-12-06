@@ -212,10 +212,14 @@ pub(crate) async fn handle_udp_direct(
                     let ip = match host.parse::<std::net::IpAddr>() {
                         Ok(ip) => ip,
                         Err(_) => match tokio::net::lookup_host(format!("{host}:{port}")).await {
-                            Ok(mut it) => match it.next() {
-                                Some(a) => a.ip(),
-                                None => continue,
-                            },
+                            Ok(it) => {
+                                // 官方 `MakeResolveLocal`：按 sockopt.domainStrategy 收窄后随机挑。
+                                let ips: Vec<std::net::IpAddr> = it.map(|a| a.ip()).collect();
+                                match ob.pick_ip(&ips) {
+                                    Some(ip) => ip,
+                                    None => continue,
+                                }
+                            }
                             Err(_) => continue,
                         },
                     };

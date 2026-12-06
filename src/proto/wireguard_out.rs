@@ -35,6 +35,60 @@ pub struct WgPeer {
     pub allowed_ips: Option<Vec<String>>,
 }
 
+/// 官方 `internet.DomainStrategy` 的解析结果（只保留 wireguard 解析目标时用得上的差别）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpStrategy {
+    /// `AsIs` / `UseIP` / `ForceIP`：v4、v6 都在池里。
+    AsIs,
+    /// `UseIPv4` / `ForceIPv4`：只要 v4。
+    V4,
+    /// `UseIPv6` / `ForceIPv6`：只要 v6。
+    V6,
+    /// `UseIPv4v6` / `ForceIPv4v6`：v4 优先，没有才用 v6。
+    V46,
+    /// `UseIPv6v4` / `ForceIPv6v4`：v6 优先，没有才用 v4。
+    V64,
+}
+
+impl IpStrategy {
+    /// 官方 `infra/conf/transport_sockopt.go` 的白名单（大小写不敏感）。
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "" | "asis" | "useip" | "forceip" => Self::AsIs,
+            "useipv4" | "forceipv4" => Self::V4,
+            "useipv6" | "forceipv6" => Self::V6,
+            "useipv4v6" | "forceipv4v6" => Self::V46,
+            "useipv6v4" | "forceipv6v4" => Self::V64,
+            _ => return None,
+        })
+    }
+
+    /// 官方 `MakeResolveLocal` 的收窄规则：池子空就是 `dns.ErrEmptyResponse`。
+    pub fn candidates<'a>(&self, ips: &'a [std::net::IpAddr]) -> Vec<&'a std::net::IpAddr> {
+        let v4: Vec<&std::net::IpAddr> = ips.iter().filter(|i| i.is_ipv4()).collect();
+        let v6: Vec<&std::net::IpAddr> = ips.iter().filter(|i| i.is_ipv6()).collect();
+        match self {
+            Self::AsIs => ips.iter().collect(),
+            Self::V4 => v4,
+            Self::V6 => v6,
+            Self::V46 => {
+                if v4.is_empty() {
+                    v6
+                } else {
+                    v4
+                }
+            }
+            Self::V64 => {
+                if v6.is_empty() {
+                    v4
+                } else {
+                    v6
+                }
+            }
+        }
+    }
+}
+
 /// 设备级配置（官方 `DeviceConfig` 的 JSON 视图）。
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct WgSettings {
@@ -50,8 +104,13 @@ pub struct WgSettings {
     pub num_workers: Option<i32>,
     #[serde(default)]
     pub reserved: Option<Vec<u8>>,
+    /// `settings.domainStrategy`：rxray 扩展（官方 wireguard 出站没有这个键，
+    /// 官方取 `streamSettings.sockopt.domainStrategy`），作为 `sockopt` 未配时的兜底。
     #[serde(default, rename = "domainStrategy")]
     pub domain_strategy: Option<String>,
+    /// 官方 `MakeResolveLocal` 读的就是 `streamSettings.sockopt.domainStrategy`。
+    #[serde(skip)]
+    pub sockopt_domain_strategy: Option<String>,
     #[serde(default, rename = "noKernelTun")]
     pub no_kernel_tun: bool,
 }
@@ -86,6 +145,7 @@ impl WgSettings {
             Some(_) => return Err("wireguard reserved 只能是 base64 字符串或字节数组".to_string()),
         };
         Ok(WgSettings {
+            sockopt_domain_strategy: None,
             secret_key: st.secret_key.clone().unwrap_or_default(),
             address: st.address.as_ref().map(|a| a.list()),
             peers: st.peers.clone(),
@@ -295,6 +355,7 @@ struct Driver {
 pub struct WireguardOutbound {
     dev: WgDevice,
     driver: Mutex<Option<Arc<Driver>>>,
+    ip_strategy: IpStrategy,
 }
 
 impl std::fmt::Debug for WireguardOutbound {
@@ -314,23 +375,38 @@ impl WireguardOutbound {
         {
             return Err("wireguard: \"reserved\" 只能是空或 3 字节".to_string());
         }
-        match s.domain_strategy.as_deref().unwrap_or("") {
-            "" | "forceip" | "forceipv4" | "forceipv6" | "forceipv4v6" | "forceipv6v4" => {}
-            other => return Err(format!("wireguard: 不支持 domainStrategy {other}")),
-        }
+        let raw = s
+            .sockopt_domain_strategy
+            .as_deref()
+            .or(s.domain_strategy.as_deref())
+            .unwrap_or("");
+        let ip_strategy = IpStrategy::parse(raw)
+            .ok_or_else(|| format!("wireguard: 不支持 domainStrategy {raw}"))?;
         Ok(WireguardOutbound {
             dev: WgDevice::build(s)?,
             driver: Mutex::new(None),
+            ip_strategy,
         })
+    }
+
+    /// 官方 `MakeResolveLocal` 的最后一步：按策略收窄后随机挑一个。
+    /// 域名解析不出符合策略的地址就是 `dns.ErrEmptyResponse`。
+    pub fn pick_ip(&self, ips: &[std::net::IpAddr]) -> Option<std::net::IpAddr> {
+        let c = self.ip_strategy.candidates(ips);
+        if c.is_empty() {
+            return None;
+        }
+        let n = c.len();
+        let idx = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(0)
+            % n;
+        Some(*c[idx])
     }
 
     pub fn local_public_key(&self) -> [u8; 32] {
         self.dev.local_pub
-    }
-
-    /// 本端是否配置了 IPv6 隧道地址（pick 解析结果时用）。
-    pub fn allows_ipv6(&self) -> bool {
-        matches!(self.dev.ip, IpAddress::Ipv6(_))
     }
 
     fn driver(&self) -> io::Result<Arc<Driver>> {
@@ -947,6 +1023,77 @@ mod tests {
         assert!(WireguardOutbound::new(&s).is_err());
         s.reserved = Some(vec![1, 2, 3, 4]);
         assert!(WireguardOutbound::new(&s).is_err());
+    }
+
+    #[test]
+    fn ip_strategy_matches_official_whitelist() {
+        // 官方 `infra/conf/transport_sockopt.go` 的白名单，大小写不敏感。
+        for (raw, want) in [
+            ("", IpStrategy::AsIs),
+            ("AsIs", IpStrategy::AsIs),
+            ("useip", IpStrategy::AsIs),
+            ("FORCEIP", IpStrategy::AsIs),
+            ("useIpv4", IpStrategy::V4),
+            ("forceipv4", IpStrategy::V4),
+            ("UseIPv6", IpStrategy::V6),
+            ("forceipv6", IpStrategy::V6),
+            ("useipv4v6", IpStrategy::V46),
+            ("forceipv4v6", IpStrategy::V46),
+            ("useipv6v4", IpStrategy::V64),
+            ("forceipv6v4", IpStrategy::V64),
+        ] {
+            assert_eq!(IpStrategy::parse(raw), Some(want), "raw={raw}");
+        }
+        assert_eq!(IpStrategy::parse("bogus"), None);
+    }
+
+    #[test]
+    fn ip_strategy_narrows_pool_like_make_resolve_local() {
+        use std::net::IpAddr;
+        let v4: IpAddr = "1.1.1.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let both = [v4, v6];
+        assert_eq!(IpStrategy::AsIs.candidates(&both).len(), 2);
+        assert_eq!(IpStrategy::V4.candidates(&both), vec![&v4]);
+        assert_eq!(IpStrategy::V6.candidates(&both), vec![&v6]);
+        // v4 优先，空才退 v6；反过来同理。
+        assert_eq!(IpStrategy::V46.candidates(&both), vec![&v4]);
+        assert_eq!(IpStrategy::V46.candidates(&[v6]), vec![&v6]);
+        assert_eq!(IpStrategy::V64.candidates(&both), vec![&v6]);
+        assert_eq!(IpStrategy::V64.candidates(&[v4]), vec![&v4]);
+        // 池子空 = 官方 `dns.ErrEmptyResponse`。
+        assert!(IpStrategy::V6.candidates(&[v4]).is_empty());
+    }
+
+    #[test]
+    fn pick_ip_uses_sockopt_strategy_before_settings_key() {
+        use std::net::IpAddr;
+        let mut s = WgSettings {
+            secret_key: "00".repeat(32),
+            peers: Some(vec![WgPeer {
+                public_key: "01".repeat(32),
+                endpoint: Some("127.0.0.1:51820".into()),
+                ..Default::default()
+            }]),
+            mtu: Some(1280),
+            ..Default::default()
+        };
+        let v4: IpAddr = "1.1.1.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        // 只有 v6 可用时，V4 策略挑不出来。
+        s.sockopt_domain_strategy = Some("UseIPv4".into());
+        let out = WireguardOutbound::new(&s).unwrap();
+        assert_eq!(out.pick_ip(&[v6]), None);
+        assert_eq!(out.pick_ip(&[v4, v6]), Some(v4));
+        // sockopt 优先于扩展键 settings.domainStrategy：仍按 UseIPv4 挑。
+        s.domain_strategy = Some("ForceIPv6".into());
+        let out = WireguardOutbound::new(&s).unwrap();
+        assert_eq!(out.pick_ip(&[v4, v6]), Some(v4));
+        // 清掉 sockopt 才退回扩展键。
+        s.sockopt_domain_strategy = None;
+        let out = WireguardOutbound::new(&s).unwrap();
+        assert_eq!(out.pick_ip(&[v4]), None);
+        assert_eq!(out.pick_ip(&[v4, v6]), Some(v6));
     }
 
     fn hex32(b: &[u8; 32]) -> String {

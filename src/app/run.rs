@@ -469,8 +469,14 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 ));
             }
             "wireguard" => {
-                let wg = wireguard_out::WgSettings::from_out(&st)
+                let mut wg = wireguard_out::WgSettings::from_out(&st)
                     .map_err(|e| format!("outbound {tag}: {e}"))?;
+                // 官方 `MakeResolveLocal` 读的是 `streamSettings.sockopt.domainStrategy`。
+                wg.sockopt_domain_strategy = ob
+                    .stream_settings
+                    .as_ref()
+                    .and_then(|ss| ss.sockopt.as_ref())
+                    .and_then(|so| so.domain_strategy.clone());
                 let ob = wireguard_out::WireguardOutbound::new(&wg)
                     .map_err(|e| format!("outbound {tag}: {e}"))?;
                 misc.push((tag, MiscOutbound::Wireguard(std::sync::Arc::new(ob))));
