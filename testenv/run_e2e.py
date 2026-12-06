@@ -5,7 +5,7 @@
 不需要 `testenv/run.sh up` 那套 243 实例的大测试台（那套要多 GB 内存）。
 
 用法：
-    python3 testenv/run_e2e.py -j 6           # 六分片并行，全量约 9 分钟（串行约 55 分钟）
+    python3 testenv/run_e2e.py -j 6           # 六分片并行，全量约 8 分钟（串行约 45 分钟）
     python3 testenv/run_e2e.py                # 串行全跑
     python3 testenv/run_e2e.py --only masque  # 只跑名字里含 masque 的
     python3 testenv/run_e2e.py --list         # 只列会跑的用例

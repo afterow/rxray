@@ -1,13 +1,14 @@
 name: CI
 
+# 只有发版（打 v* tag）或手动触发（Actions → CI → Run workflow）才跑。
+# 日常提交不再自动触发：一次全量回归约 12 runner 分钟（gates 3.4 + build 5 + e2e 8），
+# 私有仓库按分钟计费，按提交节奏跑撑不住。需要在合并前验一遍时手动起一次即可。
 on:
-  pull_request:
   push:
-    branches: [master]
     tags: ['v*']
   workflow_dispatch:
 
-# 对 tag 发版不取消进行中的流程，避免发版被打断
+# 手动触发连续起多次时取消旧的；发版 tag 不取消，避免发版被打断
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -17,42 +18,49 @@ env:
   XRAY_VERSION: v26.11.9
 
 jobs:
-  # ── 快速门禁（PR + push 都跑，约 3-5 min）──────────────────────────────
+  # ── 快速门禁（约 3-4 min）────────────────────────────────────────────
   gates:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      # 共享 Rust 缓存：与 e2e 的 debug build 共用，显著缩短编译时间
+      # 共享 Rust 缓存：与 build / e2e 共用同一份依赖与 target
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ runner.os }}
+          # 只在 master 与 tag 上写缓存，避免一次性分支把主缓存挤掉
+          save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/') }}
 
       # ubuntu-latest 默认 net.ipv4.ping_group_range="1 0"（关闭非特权 ping socket），
       # dgram_loopback_kernel_echo 会 EACCES。打开范围后该用例真跑收发。
       - name: Enable unprivileged ICMP sockets
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
 
-      # route / confpb 的单元测试要读 geoip.dat / geosite.dat（默认找 testenv/bin），
-      # 该目录不入库，这里从官方 release 取两个数据文件（带缓存与校验）。
-      - name: 缓存 geo 数据
-        id: geo-cache
+      # 官方二进制与 geo 数据放同一个缓存：e2e 复用这一份，不必各自再下 25MB。
+      # 注意 path 必须是多行——写成一行空格分隔会被当成单个路径，永远「未命中 + 存不进去」。
+      - name: 缓存官方 Xray 与 geo 数据
+        id: vendor-cache
         uses: actions/cache@v4
         with:
-          path: testenv/bin/geoip.dat testenv/bin/geosite.dat
-          key: geo-${{ env.XRAY_VERSION }}
+          path: |
+            testenv/bin/xray
+            testenv/bin/geoip.dat
+            testenv/bin/geosite.dat
+          key: xray-${{ runner.os }}-${{ env.XRAY_VERSION }}
 
-      - name: 准备 geo 数据
-        if: steps.geo-cache.outputs.cache-hit != 'true'
+      - name: 准备官方 Xray 与 geo 数据
+        if: steps.vendor-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p testenv/bin
           curl -fsSL -o /tmp/xray.zip \
             "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
-          unzip -o /tmp/xray.zip geoip.dat geosite.dat -d testenv/bin
+          unzip -o /tmp/xray.zip xray geoip.dat geosite.dat -d testenv/bin
+          chmod +x testenv/bin/xray
+          ./testenv/bin/xray version
           sha256sum testenv/bin/geoip.dat testenv/bin/geosite.dat
 
       - name: cargo fmt
@@ -73,8 +81,17 @@ jobs:
               -u ALL_PROXY -u all_proxy \
               python3 testenv/smoke_loopback.py
 
-  # ── release 编译（每次 push / PR 验证 release profile 能过）────────────
+      # e2e 直接用这份二进制，省掉每个分片 60 多秒的重复编译
+      - name: 上传 debug 二进制给 e2e 复用
+        uses: actions/upload-artifact@v5
+        with:
+          name: rxray-debug-bin
+          path: target/debug/rxray
+          retention-days: 1
+
+  # ── release 编译验证（仅手动触发；发版走下面的 release-build，不必重复编一遍）──
   build:
+    if: github.event_name == 'workflow_dispatch'
     needs: gates
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -101,49 +118,58 @@ jobs:
           path: target/release/rxray
           retention-days: 7
 
-  # ── 完整 e2e（手动触发：Actions → CI → Run workflow）─────────────────
-  # 四分片并行（约 15 分钟；串行要 55 分钟以上）。日常 push 不跑：私网环境下
-  # 个别用例会假失败，把真问题的信号淹掉；需要全量回归时手动起一次。
+  # ── 完整 e2e（六分片并行，约 8 min）────────────────────────────────────
+  # 223 条用例串行 45 分钟，六分片后约 7.5 分钟；跑器是「取任务队列」式并行，
+  # 长用例（masque_keepalive 80s、masque_idle 75s）自然被摊开，不需要手工均衡。
   e2e:
+    needs: gates
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 40
     concurrency:
       group: e2e-${{ github.workflow }}-${{ github.ref }}
-      cancel-in-progress: false   # 跑得久，不轻易取消
+      cancel-in-progress: true   # 被新的一次取代就停，别白烧 8 分钟
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      # 与 gates 共享 debug 缓存，避免重复全量编译
-      - uses: Swatinem/rust-cache@v2
+      # 直接取 gates 编好的二进制：这台 runner 不用装 Rust，也不用再编 67 秒
+      - name: 取 gates 编好的 debug 二进制
+        uses: actions/download-artifact@v5
         with:
-          shared-key: ${{ runner.os }}
+          name: rxray-debug-bin
+          path: target/debug
 
-      - name: cargo build (debug)
-        run: cargo build
+      - name: 赋可执行权限
+        run: chmod +x target/debug/rxray && ./target/debug/rxray version
 
-      - name: 下载官方 Xray + geo 数据
+      - name: 取官方 Xray 与 geo 数据（与 gates 共用缓存）
+        id: vendor-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            testenv/bin/xray
+            testenv/bin/geoip.dat
+            testenv/bin/geosite.dat
+          key: xray-${{ runner.os }}-${{ env.XRAY_VERSION }}
+
+      - name: 缓存未命中时补下
+        if: steps.vendor-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p testenv/bin
-          cd testenv/bin
-          curl -fsSL -o xray.zip \
+          curl -fsSL -o /tmp/xray.zip \
             "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
-          unzip -o xray.zip xray geoip.dat geosite.dat
-          chmod +x xray
-          ./xray version
+          unzip -o /tmp/xray.zip xray geoip.dat geosite.dat -d testenv/bin
+          chmod +x testenv/bin/xray
+          ./testenv/bin/xray version
 
-      # 不加 `cache: 'pip'`：仓库里没有 requirements.txt / pyproject.toml，
-      # setup-python 的 pip 缓存会因找不到依赖文件直接失败（e2e 起不来）。
+      # 依赖清单固定在 testenv/requirements-e2e.txt，这样 pip 缓存才有 key 可挂
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: testenv/requirements-e2e.txt
 
       - name: 安装 e2e 的 python 依赖
-        run: |
-          # DoH(h2c) 用例需要 h2，DoQ 用例需要 aioquic
-          python3 -m pip install --quiet h2 aioquic
+        run: python3 -m pip install --quiet -r testenv/requirements-e2e.txt
 
       # hosted runner 无权直接写 /etc/hosts；预置后 dns_strategy 会验证
       # 配置 hosts 与 system hosts 的合并，而不会退化成权限失败。
@@ -165,11 +191,11 @@ jobs:
           cat /proc/sys/net/ipv4/ip_local_port_range
           cat /proc/sys/net/ipv4/ip_local_reserved_ports
 
-      - name: 跑完整 e2e（四分片并行）
+      - name: 跑完整 e2e（六分片并行）
         run: |
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
               -u ALL_PROXY -u all_proxy \
-              python3 testenv/run_e2e.py -j 4
+              python3 testenv/run_e2e.py -j 6
 
       - name: 上传 e2e 日志作为 artifact
         if: always()
