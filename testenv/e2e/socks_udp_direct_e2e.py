@@ -49,6 +49,16 @@ def check(name, cond, detail=""):
 
 
 def free_port(start, span=29):
+    if os.environ.get("E2E_PORT_BASE"):
+        # 并行跑（`run_e2e.py -j N`）时走分片窗口：`sitecustomize.py` 会把 `bind(..., 0)`
+        # 落到本分片独占的端口段里。否则各分片都从同一个固定起点往后扫，扫到同一批端口，
+        # 并行阶段就撞车（串行复跑又好了）。
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+        finally:
+            s.close()
     for p in range(start, start + span):
         s = socket.socket()
         try:
