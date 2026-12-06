@@ -255,15 +255,20 @@ def main():
         rdead = [l for l in rx if " is dead" in l]
         check(f"{kind} 双端 dead 行", bool(odead) and bool(rdead), f"off={len(odead)} rx={len(rdead)}")
         if odead and rdead:
-            if kind == "hysteria_expired":
-                # 过期文案里的 current time 每次不同，抹掉时间戳后比对。
-                import re as _re
-                norm = lambda x: _re.sub(r"current time \S+ is (after|before) \S+", r"current time <t> is \1 <cert>", x)
-                check(f"{kind} 整行逐字一致", norm(odead[-1]) == norm(rdead[-1]),
-                      f"\noff={odead[-1][:400]}\nrx ={rdead[-1][:400]}")
-            else:
-                check(f"{kind} 整行逐字一致", odead[-1] == rdead[-1],
-                      f"\noff={odead[-1][:400]}\nrx ={rdead[-1][:400]}")
+            import re as _re
+
+            def norm(x):
+                # 过期文案里的 current time 每次不同，抹掉时间戳。
+                x = _re.sub(r"current time \S+ is (after|before) \S+", r"current time <t> is \1 <cert>", x)
+                # Go 的 `net/http` 在这条链上是竞态：请求一个字节都没写出去时报裸的
+                # `io: read/write on closed pipe`（写失败路径），请求写出去之后才断则多一层
+                # `net/http: HTTP/1.x transport connection broken: `（readLoop 的包装）。
+                # 同一台机器上官方自己两种都出现过（本地 hysteria/ss 裸，CI 的 masque 带前缀），
+                # 故比对时把这层抹掉，只校验其余部分逐字一致。
+                return x.replace("net/http: HTTP/1.x transport connection broken: ", "")
+
+            check(f"{kind} 整行逐字一致", norm(odead[-1]) == norm(rdead[-1]),
+                  f"\noff={odead[-1][:400]}\nrx ={rdead[-1][:400]}")
             # hysteria 的 dead 是 HTTP 客户端 5s 超时（官方同样没有 outbound 包名前缀）。
             if kind in ("hysteria", "wireguard"):
                 check(f"{kind} 超时文案", "context deadline exceeded (Client.Timeout exceeded while awaiting headers)" in rdead[-1])
