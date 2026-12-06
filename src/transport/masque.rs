@@ -1441,6 +1441,7 @@ mod tests {
             security: None,
             alter_id: None,
             experiments: None,
+            reverse: None,
             email: Some(email.into()),
             user: None,
             pass: Some(pass.into()),

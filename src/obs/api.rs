@@ -1386,12 +1386,21 @@ pub(crate) fn apply_vless_add_user(
     if !email.is_empty() && list.iter().any(|u| u.email.eq_ignore_ascii_case(&email)) {
         return Err(format!("User {email} already exists."));
     }
+    // `adu` 下发的 account 里也可以带 `reverse.tag`（官方 `xray.proxy.vless.Reverse`），
+    // 带了的用户当场就能建反向通道，与启动配置里的用户同构。
+    let reverse = account
+        .get("reverse")
+        .and_then(|r| r.get("tag"))
+        .and_then(|t| t.as_str())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string());
     list.push(crate::proto::vless_server::VlessUser {
         uuid,
         email,
         level,
         security,
         experiments,
+        reverse,
     });
     Ok(())
 }
