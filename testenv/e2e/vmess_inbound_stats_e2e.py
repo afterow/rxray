@@ -271,9 +271,11 @@ def run_side(server_bin, label, vport, aport, sport, echo_port):
                 down >= len(PAYLOAD) + 16,
                 f"got={down}",
             )
+        # 这里只防「payload 被重复计多次」：官方没有 splice 时会把响应头（最多约 64 字节
+        # 缓冲）连同 payload 一起记，实测出现过 66，所以上界给 响头上限 + payload 一次。
         check(
-            f"{label} downlink 未重复计数 payload（<=64）",
-            down <= 64,
+            f"{label} downlink 未重复计数 payload（<=128）",
+            down <= 128,
             f"got={down}",
         )
     finally:
