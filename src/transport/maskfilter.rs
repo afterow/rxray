@@ -7,11 +7,14 @@
 
 use std::net::IpAddr;
 
-/// 一条 IP 规则：裸 IP（prefix 取满长度）或 CIDR。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 一条 IP 规则：若干 CIDR 的并集，`reverse` 表示「不在并集里才算命中」。
+///
+/// 裸 IP / CIDR 是只有一个元素的情形；`geoip:<code>` / `ext:<file>:<code>`
+/// 会被展开成整张列表（官方 `geodata.IPReg.BuildIPMatcher` 的同一语义）。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpRule {
-    base: IpAddr,
-    prefix: u8,
+    cidrs: Vec<(IpAddr, u8)>,
+    reverse: bool,
 }
 
 impl IpRule {
@@ -31,45 +34,84 @@ impl IpRule {
         if prefix > max {
             return Err(format!("illegal ip rule: {text}"));
         }
-        Ok(Self { base, prefix })
+        Ok(Self {
+            cidrs: vec![(base, prefix)],
+            reverse: false,
+        })
+    }
+
+    /// `geoip:<code>` / `ext:<file>:<code>`：读 dat 展开，`!` 与条目
+    /// `reverse_match` 异或到整条规则上（与路由规则的 `push_geoip` 一致）。
+    fn from_geoip(file: &str, code: &str, rev: bool) -> Result<Self, String> {
+        let mut rev = rev;
+        let mut code = code;
+        while let Some(rest) = code.strip_prefix('!') {
+            rev = !rev;
+            code = rest;
+        }
+        let (cidrs, entry_rev) = crate::geoip::load_cidrs(file, code)?;
+        Ok(Self {
+            cidrs,
+            reverse: rev ^ entry_rev,
+        })
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
-        // `::ffff:a.b.c.d` 归一到 v4，避免双栈监听时规则失配。
-        let ip = match (self.base, ip) {
-            (IpAddr::V4(_), IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
-                Some(v4) => IpAddr::V4(v4),
-                None => return false,
-            },
-            _ => ip,
-        };
-        match (self.base, ip) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => {
-                let mask = if self.prefix == 0 {
-                    0u32
-                } else {
-                    u32::MAX << (32 - self.prefix)
-                };
-                (u32::from(a) & mask) == (u32::from(b) & mask)
+        let hit = self.cidrs.iter().any(|(base, prefix)| {
+            // `::ffff:a.b.c.d` 归一到 v4，避免双栈监听时规则失配。
+            let ip = match (base, ip) {
+                (IpAddr::V4(_), IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+                    Some(v4) => IpAddr::V4(v4),
+                    None => return false,
+                },
+                _ => ip,
+            };
+            match (base, ip) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => {
+                    let mask = if *prefix == 0 {
+                        0u32
+                    } else {
+                        u32::MAX << (32 - *prefix)
+                    };
+                    (u32::from(*a) & mask) == (u32::from(b) & mask)
+                }
+                (IpAddr::V6(a), IpAddr::V6(b)) => {
+                    let mask = if *prefix == 0 {
+                        0u128
+                    } else {
+                        u128::MAX << (128 - *prefix)
+                    };
+                    (u128::from(*a) & mask) == (u128::from(b) & mask)
+                }
+                _ => false,
             }
-            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                let mask = if self.prefix == 0 {
-                    0u128
-                } else {
-                    u128::MAX << (128 - self.prefix)
-                };
-                (u128::from(a) & mask) == (u128::from(b) & mask)
-            }
-            _ => false,
-        }
+        });
+        hit ^ self.reverse
     }
 }
 
-/// 编译好的 `filter`：空的 blocked/allowed 表示「不过滤」。
+/// 一条 `filter` 条目编译出来的规则集：空的 blocked/allowed 表示这一层不过滤。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct MaskFilter {
+struct FilterLayer {
     blocked: Vec<IpRule>,
     allowed: Vec<IpRule>,
+}
+
+impl FilterLayer {
+    fn rejects(&self, ip: IpAddr) -> bool {
+        if self.blocked.iter().any(|r| r.contains(ip)) {
+            return true;
+        }
+        !self.allowed.is_empty() && !self.allowed.iter().any(|r| r.contains(ip))
+    }
+}
+
+/// 一条链上所有 `filter` 条目的叠加：任一层的 blocked 命中、或某层 allowed 不命中即拒。
+///
+/// 官方把每个 `filter` 包一层 listener，多层等价于逐层过筛，即逻辑与。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MaskFilter {
+    layers: Vec<FilterLayer>,
 }
 
 impl MaskFilter {
@@ -85,15 +127,24 @@ impl MaskFilter {
         if blocked.is_empty() && allowed.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Self { blocked, allowed }))
+        Ok(Some(Self {
+            layers: vec![FilterLayer { blocked, allowed }],
+        }))
+    }
+
+    /// 把同一方向的所有 `filter` 条目叠成一层过滤；一条都没有时返回 `None`。
+    fn from_layers(mut layers: Vec<FilterLayer>) -> Option<Self> {
+        layers.retain(|l| !l.blocked.is_empty() || !l.allowed.is_empty());
+        if layers.is_empty() {
+            None
+        } else {
+            Some(Self { layers })
+        }
     }
 
     /// 官方 `filter.rejects`：blocked 命中 → 拒；allowed 非空且不命中 → 拒。
     pub fn rejects(&self, ip: IpAddr) -> bool {
-        if self.blocked.iter().any(|r| r.contains(ip)) {
-            return true;
-        }
-        !self.allowed.is_empty() && !self.allowed.iter().any(|r| r.contains(ip))
+        self.layers.iter().any(|l| l.rejects(ip))
     }
 }
 
@@ -116,15 +167,45 @@ fn parse_list(value: Option<&serde_json::Value>, field: &str) -> Result<Vec<IpRu
                 "invalid \"{field}\": json: cannot unmarshal value into Go value of type string"
             ));
         };
-        if text.starts_with("geoip:") || text.starts_with("ext:") {
-            // 官方走 `geodata.ParseIPRules`，支持 geoip/ext 引用；rxray 本批只做字面 IP/CIDR，
-            // 显式拒绝而不是静默跳过（否则等于没装过滤器）。
-            return Err(format!(
-                "invalid \"{field}\": {text}: geoip/ext rules are not implemented (rxray supports literal IP/CIDR)"
-            ));
+        // `!` 前缀：官方 `cutReversePrefix`，叠着翻转整条规则。
+        let (mut body, mut rev) = (text, false);
+        while let Some(rest) = body.strip_prefix('!') {
+            body = rest;
+            rev = !rev;
         }
-        match IpRule::parse(text) {
-            Ok(r) => out.push(r),
+        if let Some(code) = body.strip_prefix("geoip:") {
+            // 官方 `BuildIPMatcher` 的文案：`invalid "x" > common/geodata: illegal ip rule: geoip:zzz
+            // > common/geodata: failed to check code ZZZ from geoip.dat > EOF`
+            let rule = IpRule::from_geoip("geoip.dat", code, rev).map_err(|e| {
+                format!(
+                    "invalid \"{field}\" > common/geodata: illegal ip rule: {text} > common/geodata: {e}"
+                )
+            })?;
+            out.push(rule);
+            continue;
+        }
+        if let Some(rest) = body
+            .strip_prefix("ext:")
+            .or_else(|| body.strip_prefix("ext-ip:"))
+        {
+            let Some((file, code)) = rest.split_once(':') else {
+                return Err(format!(
+                    "invalid \"{field}\": {text} > common/geodata: illegal ip rule: {text}"
+                ));
+            };
+            let rule = IpRule::from_geoip(file, code, rev).map_err(|e| {
+                format!(
+                    "invalid \"{field}\" > common/geodata: illegal ip rule: {text} > common/geodata: {e}"
+                )
+            })?;
+            out.push(rule);
+            continue;
+        }
+        match IpRule::parse(body) {
+            Ok(mut r) => {
+                r.reverse = rev;
+                out.push(r);
+            }
             Err(e) => {
                 return Err(format!(
                     "invalid \"{field}\" > common/geodata: {e} > common/geodata: unsupported address family"
@@ -159,12 +240,20 @@ pub fn from_stream_settings(
     } else {
         fm.udp.iter().collect()
     };
+    let mut layers = Vec::new();
     for e in entries {
-        if e.kind == "filter" {
-            return MaskFilter::from_settings(e.settings.as_ref());
+        if e.kind != "filter" {
+            continue;
         }
+        let Some(obj) = e.settings.as_ref().and_then(|v| v.as_object()) else {
+            continue;
+        };
+        layers.push(FilterLayer {
+            blocked: parse_list(obj.get("blockedSourceIPs"), "blockedSourceIPs")?,
+            allowed: parse_list(obj.get("allowedSourceIPs"), "allowedSourceIPs")?,
+        });
     }
-    Ok(None)
+    Ok(MaskFilter::from_layers(layers))
 }
 
 /// 入站 accept 的统一钩子：被 `filter` 拒绝的连接立即关闭并继续 accept，
@@ -238,5 +327,67 @@ mod tests {
     fn v4_mapped_v6_is_normalized() {
         let f = settings(serde_json::json!({"blockedSourceIPs": ["127.0.0.0/8"]})).unwrap();
         assert!(f.rejects("::ffff:127.0.0.1".parse().unwrap()));
+    }
+
+    /// `ext:` 不允许跳出 asset 目录（官方同一道防线），所以这里用
+    /// `XRAY_LOCATION_ASSET` 指向仓库里的 testenv/bin。
+    fn geoip_ref() -> &'static str {
+        std::env::set_var(
+            "XRAY_LOCATION_ASSET",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/testenv/bin"),
+        );
+        "geoip:cn"
+    }
+
+    /// `geoip:` / `ext:` 展开为整张 CIDR 列表：CN 段放行、非 CN 拒绝。
+    #[test]
+    fn geoip_rules_expand_and_match() {
+        let f = settings(serde_json::json!({"allowedSourceIPs": [geoip_ref()]})).unwrap();
+        assert!(!f.rejects("1.0.1.1".parse().unwrap()), "1.0.1.0/24 属于 CN");
+        assert!(f.rejects(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(f.rejects("8.8.8.8".parse().unwrap()));
+    }
+
+    /// `!` 前缀翻转整条规则（官方 `cutReversePrefix`）。
+    #[test]
+    fn bang_prefix_reverses_rule() {
+        let f = settings(serde_json::json!({"blockedSourceIPs": [format!("!{}", geoip_ref())]}))
+            .unwrap();
+        assert!(f.rejects("8.8.8.8".parse().unwrap()), "非 CN 命中反向规则");
+        assert!(!f.rejects("1.0.1.1".parse().unwrap()));
+    }
+
+    /// 一条链里多条 `filter` 是逻辑与：任一层拒绝就拒。
+    #[test]
+    fn multiple_filters_are_anded() {
+        let json = serde_json::json!({
+            "protocol": "socks",
+            "port": 10808,
+            "streamSettings": {"finalmask": {"tcp": [
+                {"type": "filter", "settings": {"allowedSourceIPs": ["0.0.0.0/0"]}},
+                {"type": "filter", "settings": {"blockedSourceIPs": ["10.0.0.0/8"]}}
+            ]}}
+        });
+        let inbound: crate::config::Inbound = serde_json::from_value(json).unwrap();
+        let f = from_inbound(&inbound, true).unwrap().unwrap();
+        assert!(!f.rejects("1.2.3.4".parse().unwrap()));
+        assert!(
+            f.rejects("10.1.2.3".parse().unwrap()),
+            "第二层 blocked 生效"
+        );
+
+        // 两层都是白名单：必须同时命中。
+        let json = serde_json::json!({
+            "protocol": "socks",
+            "port": 10808,
+            "streamSettings": {"finalmask": {"tcp": [
+                {"type": "filter", "settings": {"allowedSourceIPs": ["10.0.0.0/8"]}},
+                {"type": "filter", "settings": {"allowedSourceIPs": ["10.20.0.0/16"]}}
+            ]}}
+        });
+        let inbound: crate::config::Inbound = serde_json::from_value(json).unwrap();
+        let f = from_inbound(&inbound, true).unwrap().unwrap();
+        assert!(!f.rejects("10.20.1.1".parse().unwrap()));
+        assert!(f.rejects("10.30.1.1".parse().unwrap()));
     }
 }
