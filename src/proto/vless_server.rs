@@ -930,7 +930,7 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             out_tag: crate::logsink::default_out_tag().unwrap_or_else(|| "direct".to_string()),
             sid,
         });
-        return crate::mux::serve(stream, udp, mux_access).await;
+        return crate::mux::serve(stream, udp, mux_access, None).await;
     }
 
     // 官方 vless 入站 TCP 走 `dispatcher.DispatchLink`：整条流交给统一分发

@@ -631,6 +631,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
         sniffings,
         proxy_inbound_tags,
     });
+    // VLESS 反向代理的 bridge 端：配置里带 `settings.reverse.tag` 的出站要在 `Ctx`
+    // 就绪后启动（子流分发要用路由表），每 2 秒维护一条到 portal 的反向通道。
+    crate::app::reverse::start_bridges(&cfg, ctx.clone());
     // `xray.router.PickOutbound` 需要 `Ctx` 才有在途计数与 observatory 时延：
     // Router 只持弱引用，Ctx 建好后回填。
     if let Some(r) = &ctx.router {
