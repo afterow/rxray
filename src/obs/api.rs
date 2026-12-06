@@ -291,12 +291,17 @@ pub struct ApiData {
 
 pub struct ApiState {
     data: std::sync::Mutex<ApiData>,
+    /// 运行期上下文：`api router test`（`RoutingService/TestRoute`）要真的走一遍
+    /// 路由表（含 balancer 轮转），配置快照不够用。`run` 里 `Ctx` 建好后回填；
+    /// 单独跑 `rxray api ...` 的 CLI 路径永远拿不到，此时按「没有路由信息」处理。
+    ctx: std::sync::Mutex<Option<std::sync::Arc<crate::app::router::Ctx>>>,
 }
 
 impl Default for ApiState {
     fn default() -> Self {
         ApiState {
             data: std::sync::Mutex::new(ApiData::default()),
+            ctx: std::sync::Mutex::new(None),
         }
     }
 }
@@ -304,6 +309,15 @@ impl Default for ApiState {
 impl ApiState {
     fn data(&self) -> std::sync::MutexGuard<'_, ApiData> {
         self.data.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `Ctx` 建好后回填（`run` 里只有一处）。
+    pub fn set_ctx(&self, ctx: std::sync::Arc<crate::app::router::Ctx>) {
+        *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
+    }
+
+    fn ctx(&self) -> Option<std::sync::Arc<crate::app::router::Ctx>> {
+        self.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 用 `confpb::build_config` 把原始配置编成 pb，再 dump 回 JSON 取三段。
@@ -781,6 +795,15 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                         d.outbounds.remove(pos);
                     }
                 }
+                "/xray.app.router.command.RoutingService/TestRoute" => {
+                    match test_route(state.ctx().as_ref(), payload) {
+                        Ok(m) => msg = m,
+                        Err((st, e)) => {
+                            status = st;
+                            err = e;
+                        }
+                    }
+                }
                 "/xray.app.router.command.RoutingService/ListRule" => {
                     let rules = state.data().rules.clone();
                     encode_into(
@@ -1180,4 +1203,243 @@ mod tests {
         assert_eq!(name, "outbound>>>proxy>>>traffic>>>uplink");
         assert!(reset);
     }
+}
+
+
+/// 一条 `TestRouteRequest`。
+#[derive(Default)]
+struct TrCtx {
+    inbound: String,
+    network: u64,
+    source_ips: Vec<Vec<u8>>,
+    target_ips: Vec<Vec<u8>>,
+    source_port: u64,
+    target_port: u64,
+    domain: String,
+    protocol: String,
+    user: String,
+    attrs: Vec<(String, String)>,
+    local_ips: Vec<Vec<u8>>,
+    local_port: u64,
+    selectors: Vec<String>,
+}
+
+/// 遍历一层 protobuf 字段：`f(field, payload_bytes, varint_value)`。
+fn walk_pb(buf: &[u8], mut f: impl FnMut(u64, &[u8], u64)) -> Option<()> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let tag = read_varint(buf, &mut pos)?;
+        let num = tag >> 3;
+        match tag & 7 {
+            0 => {
+                let v = read_varint(buf, &mut pos)?;
+                f(num, &[], v);
+            }
+            1 => {
+                let end = pos + 8;
+                if end > buf.len() {
+                    return None;
+                }
+                f(num, &buf[pos..end], 0);
+                pos = end;
+            }
+            5 => {
+                let end = pos + 4;
+                if end > buf.len() {
+                    return None;
+                }
+                f(num, &buf[pos..end], 0);
+                pos = end;
+            }
+            2 => {
+                let len = read_varint(buf, &mut pos)? as usize;
+                if pos + len > buf.len() {
+                    return None;
+                }
+                f(num, &buf[pos..pos + len], 0);
+                pos += len;
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+fn put_bytes(field: u8, b: &[u8], out: &mut Vec<u8>) {
+    put_tagged(field, 2, out);
+    varint(b.len() as u64, out);
+    out.extend_from_slice(b);
+}
+
+fn ip_from_bytes(b: &[u8]) -> Option<std::net::IpAddr> {
+    match b.len() {
+        4 => Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            b[0], b[1], b[2], b[3],
+        ))),
+        16 => {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(b);
+            Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(a)))
+        }
+        _ => None,
+    }
+}
+
+fn parse_routing_context(buf: &[u8], c: &mut TrCtx) -> Option<()> {
+    walk_pb(buf, |f, b, v| match f {
+        1 => c.inbound = String::from_utf8_lossy(b).to_string(),
+        2 => c.network = v,
+        3 => c.source_ips.push(b.to_vec()),
+        4 => c.target_ips.push(b.to_vec()),
+        5 => c.source_port = v,
+        6 => c.target_port = v,
+        7 => c.domain = String::from_utf8_lossy(b).to_string(),
+        8 => c.protocol = String::from_utf8_lossy(b).to_string(),
+        9 => c.user = String::from_utf8_lossy(b).to_string(),
+        10 => {
+            let (mut k, mut val) = (String::new(), String::new());
+            let _ = walk_pb(b, |ff, bb, _| match ff {
+                1 => k = String::from_utf8_lossy(bb).to_string(),
+                2 => val = String::from_utf8_lossy(bb).to_string(),
+                _ => {}
+            });
+            c.attrs.push((k, val));
+        }
+        13 => c.local_ips.push(b.to_vec()),
+        14 => c.local_port = v,
+        _ => {}
+    })
+}
+
+fn parse_test_route_request(buf: &[u8]) -> Option<TrCtx> {
+    let mut c = TrCtx::default();
+    walk_pb(buf, |f, b, _| match f {
+        1 => {
+            let _ = parse_routing_context(b, &mut c);
+        }
+        2 => c.selectors.push(String::from_utf8_lossy(b).to_string()),
+        _ => {}
+    })?;
+    Some(c)
+}
+
+/// `api router test`：官方 `app/router/command.(*routingServer).TestRoute`
+/// —— 用请求里的 RoutingContext 走一遍真实路由表，命中就回显上下文 + `OutboundTag`；
+/// 一条规则都没命中时官方 `PickRoute` 返回 `ErrNoClue`，gRPC 上是
+/// status 2 + `common: not enough information for making a decision`。
+fn test_route(
+    ctx: Option<&std::sync::Arc<crate::app::router::Ctx>>,
+    buf: &[u8],
+) -> Result<Vec<u8>, (u64, String)> {
+    const NO_CLUE: &str = "common: not enough information for making a decision";
+    let req = parse_test_route_request(buf).ok_or((13, "unexpected EOF".to_string()))?;
+    let Some(ctx) = ctx else {
+        return Err((2, NO_CLUE.to_string()));
+    };
+    let Some(router) = ctx.router.as_ref() else {
+        return Err((2, NO_CLUE.to_string()));
+    };
+    let target_ip = req.target_ips.first().and_then(|b| ip_from_bytes(b));
+    // `TargetDomain` 优先当 host；只给了 IP 时用 IP 文本（rxray 的路由入口是单一 host 字符串，
+    // 独立的目标 IP 另走 `route_with_rule_ip`，与官方两份字段的语义一致）。
+    let host = if !req.domain.is_empty() {
+        req.domain.clone()
+    } else {
+        target_ip.map(|ip| ip.to_string()).unwrap_or_default()
+    };
+    let network = match req.network {
+        2 => "tcp",
+        3 => "udp",
+        4 => "unix",
+        _ => "",
+    };
+    let meta = crate::route::RouteMeta {
+        source: req.source_ips.first().and_then(|b| ip_from_bytes(b)),
+        source_port: req.source_port as u16,
+        local_ip: req.local_ips.first().and_then(|b| ip_from_bytes(b)),
+        local_port: req.local_port as u16,
+        user: (!req.user.is_empty()).then(|| req.user.clone()),
+        protocol: (!req.protocol.is_empty()).then(|| req.protocol.clone()),
+        attrs: (!req.attrs.is_empty()).then(|| req.attrs.clone()),
+        ..Default::default()
+    };
+    let (action, hit, _rule) = router.route_with_rule_ip(
+        &host,
+        target_ip,
+        req.target_port as u16,
+        network,
+        &req.inbound,
+        &meta,
+    );
+    if !hit {
+        return Err((2, NO_CLUE.to_string()));
+    }
+    // 官方 `PickRoute` 命中 balancer 时返回的是**选出来的成员**（`OutboundTag` 为成员 tag，
+    // `OutboundGroupTags` 保持空），轮转序号照样推进。
+    let out_tag = match action {
+        crate::route::Action::Block => "block".to_string(),
+        crate::route::Action::Direct => "direct".to_string(),
+        crate::route::Action::Proxy(t) => t,
+        crate::route::Action::Balancer(b) => match router.pick_balancer(&b) {
+            Ok(t) => t,
+            Err(e) => return Err((2, e)),
+        },
+    };
+
+    // 字段回显与官方 `fieldMap` 一致：selector 为空回全部，否则按**前缀**匹配字段名。
+    let want = |name: &str| {
+        req.selectors.is_empty() || req.selectors.iter().any(|s| name.starts_with(s.as_str()))
+    };
+    let mut out = Vec::new();
+    if want("inbound") && !req.inbound.is_empty() {
+        put_string(1, &req.inbound, &mut out);
+    }
+    if want("network") && req.network != 0 {
+        put_u64(2, req.network, &mut out);
+    }
+    if want("ip_source") {
+        for ip in &req.source_ips {
+            put_bytes(3, ip, &mut out);
+        }
+    }
+    if want("ip_target") {
+        for ip in &req.target_ips {
+            put_bytes(4, ip, &mut out);
+        }
+    }
+    if want("port_source") && req.source_port != 0 {
+        put_u64(5, req.source_port, &mut out);
+    }
+    if want("port_target") && req.target_port != 0 {
+        put_u64(6, req.target_port, &mut out);
+    }
+    if want("domain") && !req.domain.is_empty() {
+        put_string(7, &req.domain, &mut out);
+    }
+    if want("protocol") && !req.protocol.is_empty() {
+        put_string(8, &req.protocol, &mut out);
+    }
+    if want("user") && !req.user.is_empty() {
+        put_string(9, &req.user, &mut out);
+    }
+    if want("attributes") {
+        for (k, v) in &req.attrs {
+            let mut e = Vec::new();
+            put_string(1, k, &mut e);
+            put_string(2, v, &mut e);
+            put_message(10, &e, &mut out);
+        }
+    }
+    if want("ip_local") {
+        for ip in &req.local_ips {
+            put_bytes(13, ip, &mut out);
+        }
+    }
+    if want("port_local") && req.local_port != 0 {
+        put_u64(14, req.local_port, &mut out);
+    }
+    if want("outbound") && !out_tag.is_empty() {
+        put_string(12, &out_tag, &mut out);
+    }
+    Ok(out)
 }
