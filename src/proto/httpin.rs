@@ -64,6 +64,7 @@ impl Handler {
         Vec<(String, String)>,
         String,
         u32,
+        u64,
     )> {
         loop {
             let (s, peer) = self.listener.accept().await?;
@@ -97,6 +98,8 @@ impl Handler {
             Vec<(String, String)>,
             String,
             u32,
+            // 握手阶段从连接上读到的字节数（请求头块长度），调用方计入入站统计。
+            u64,
         )>,
     > {
         {
@@ -199,7 +202,10 @@ impl Handler {
                     method, req_host, access_to
                 ),
             );
-            Ok(Some((s, req, parsed.2, parsed.1, parsed.3, access_to, sid)))
+            let read = head.len() as u64;
+            Ok(Some((
+                s, req, parsed.2, parsed.1, parsed.3, access_to, sid, read,
+            )))
         }
     }
 }
