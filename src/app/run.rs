@@ -1269,7 +1269,7 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 tasks.push(tokio::spawn(async move {
                     loop {
                         match maskfilter::accept_checked(&l, mask.as_ref()).await {
-                            Ok((mut c, ss_peer)) => {
+                            Ok((c, ss_peer)) => {
                                 c.set_nodelay(true).ok();
                                 let ss_local = c.local_addr().ok();
                                 let ss_local_ip = ss_local.map(|a| a.ip());
@@ -1282,6 +1282,19 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                 let ss_email = ss_email.clone();
                                 let salt_filter = salt_filter.clone();
                                 tokio::spawn(async move {
+                                    // 官方把 `stat.CounterConnection` 包在 transport 连接上，
+                                    // shadowsocks 入站记的是 socket 上的加密字节（salt、长度、
+                                    // AEAD tag、ss-2022 的随机 padding 都算），payload 层推不出来。
+                                    // 计数器跟着连接走，Drop 时一次入库；同时声明这个 tag 由
+                                    // transport 层记账，dispatcher 不再按 payload 重复计。
+                                    let ss_up = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                                    let ss_down = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                                    let _ss_stat = shadowsocks::TransportStatGuard::new(
+                                        tag.clone(),
+                                        ss_up.clone(),
+                                        ss_down.clone(),
+                                    );
+                                    let mut c = shadowsocks::CountingStream::new(c, ss_up, ss_down);
                                     // 官方 `proxy/shadowsocks/protocol.go:59`：`ReadTCPSession` 先读满 50 字节，
                                     // 读不满 → `failed to read 50 bytes > <err>`；user 匹配不上 →
                                     // `failed to match an user > proxy/shadowsocks: Not Found`；
@@ -1335,7 +1348,9 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                         prefix = head.to_vec();
                                     }
                                     let c = crate::trojan_server::Prefixed { prefix, pos: 0, inner: c };
-                                    let mut io: SsStream<crate::trojan_server::Prefixed<TcpStream>> = match method {
+                                    let mut io: SsStream<
+                                        crate::trojan_server::Prefixed<shadowsocks::CountingStream<TcpStream>>,
+                                    > = match method {
                                         SsMethod::Legacy(m) => {
                                             SsStream::Legacy(shadowsocks::server(c, m, &password).await)
                                         }
