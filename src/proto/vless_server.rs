@@ -793,6 +793,14 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             return Ok(());
         }
         // 通道上跑 mux：portal 是客户端（开子流），bridge 是服务端。
+        // `flow: xtls-rprx-vision` 时官方 bridge 的首块带 UUID 填充，
+        // 这里按官方 `NewVisionReader` 解上行；下行保持裸流（官方
+        // bridge 的 `VisionReader` 初始态对裸流同样透传）。
+        let stream = if req.flow.as_deref() == Some("xtls-rprx-vision") {
+            crate::vision::UnpadReader::server(stream, req.uuid)
+        } else {
+            crate::vision::UnpadReader::raw(stream)
+        };
         match crate::mux::Worker::new(stream, 0).await {
             Ok(worker) => {
                 let active = worker.active();
