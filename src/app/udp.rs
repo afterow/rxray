@@ -278,7 +278,8 @@ pub(crate) async fn handle_udp(
                                         .await
                                         .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?
                                 };
-                                let (plain, enc_side) = tokio::io::duplex(1 << 16);
+                                let (plain, enc_side) =
+            tokio::io::duplex(crate::app::policy::pipe_capacity(0));
                                 tokio::spawn(async move {
                                     let _ = vless_enc::pump(conn, enc_side).await;
                                 });

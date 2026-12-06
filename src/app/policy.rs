@@ -151,13 +151,33 @@ static BUFFERS: OnceLock<HashMap<u32, i32>> = OnceLock::new();
 
 /// 某个 level 生效的 `bufferSize`（字节）：`policy.levels.*.bufferSize`（KB）换算后优先，
 /// 否则取 `XRAY_RAY_BUFFER_SIZE` / 架构默认。
-#[allow(dead_code)] // 数据面 pipe 容量还没接（见 docs/未对齐清单.md 第 6 项）
 pub(crate) fn buffer_size(level: u32) -> i32 {
     BUFFERS
         .get()
         .and_then(|m| m.get(&level).copied())
         .map(|kb| kb.saturating_mul(1024))
         .unwrap_or_else(default_buffer_size_bytes)
+}
+
+/// 官方 `transport/pipe.OptionsFromContext`：`PerConnection >= 0` 时
+/// `WithSizeLimit(n)`，`< 0`（`XRAY_RAY_BUFFER_SIZE=0` 那条路径）时
+/// `WithoutSizeLimit()`。`tokio::io::duplex` 必须给正的容量，又不预分配，
+/// 所以「不限」用一个足够大的上界近似，语义上只剩背压差异。
+const PIPE_UNLIMITED: usize = 16 * 1024 * 1024;
+
+fn capacity_of(bytes: i32) -> usize {
+    match bytes {
+        // 官方 0 表示上限 0：管道不缓冲，写要等读。duplex 至少给 1。
+        0 => 1,
+        n if n > 0 => n as usize,
+        _ => PIPE_UNLIMITED,
+    }
+}
+
+/// 链接管道的容量（字节），也就是官方 `pipe.WithSizeLimit` 的取值。
+/// `policy.levels.*.bufferSize` 与 `XRAY_RAY_BUFFER_SIZE` 都从这里落到数据面。
+pub(crate) fn pipe_capacity(level: u32) -> usize {
+    capacity_of(buffer_size(level))
 }
 
 /// `XRAY_BUF_READV`：官方仅用它切换 `common/buf` 的 readv 读法，
@@ -208,6 +228,17 @@ mod tests {
         std::env::set_var("XRAY_RAY_BUFFER_SIZE", "0");
         assert_eq!(default_buffer_size_bytes(), -1);
         std::env::remove_var("XRAY_RAY_BUFFER_SIZE");
+    }
+
+    #[test]
+    fn pipe_capacity_maps_official_size_limit() {
+        // 正数原样作为上限；0 是「不缓冲」（duplex 至少 1）；-1 是官方的不限。
+        assert_eq!(capacity_of(512 * 1024), 512 * 1024);
+        assert_eq!(capacity_of(1024 * 1024), 1024 * 1024);
+        assert_eq!(capacity_of(0), 1);
+        assert_eq!(capacity_of(-1), PIPE_UNLIMITED);
+        // 负数一律当「不限」，与官方 `PerConnection < 0` 一致。
+        assert_eq!(capacity_of(-17), PIPE_UNLIMITED);
     }
 
     #[test]

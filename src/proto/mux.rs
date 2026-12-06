@@ -656,7 +656,9 @@ where
                                 target.host, target.port
                             ),
                         );
-                        let (a, b) = tokio::io::duplex(64 * 1024);
+                        // 子流同样过 dispatcher，管道容量按官方 `pipe.WithSizeLimit` 口径
+                        // 取 policy 的 bufferSize（mux 子流无 level，用 level 0 的取值）。
+                        let (a, b) = tokio::io::duplex(crate::app::policy::pipe_capacity(0));
                         let (mut ar, mut aw) = tokio::io::split(a);
                         let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
                         tokio::spawn(async move {
