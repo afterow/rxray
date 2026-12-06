@@ -32,7 +32,9 @@ pub(crate) async fn run_trojan_server(
     let default_ss = config::StreamSettings::default();
     let ss = inbound.stream_settings.as_ref().unwrap_or(&default_ss);
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
-    if !matches!(network.as_str(), "tcp" | "raw") {
+    // 官方 trojan 入站和其它入站共用同一套 transport（`transport/internet`），
+    // ws 与 httpupgrade 在 TLS/REALITY 之后按帧/裸流还原再交给 `proxy/trojan`。
+    if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade") {
         return Err(format!(
             "trojan inbound: transport {network} not supported yet"
         ));
@@ -97,6 +99,24 @@ pub(crate) async fn run_trojan_server(
             .clone()
             .ok_or_else(|| "trojan tls: keyFile required".to_string())?;
         Some(tls_cert::ServerCert::load(&cert_file, &key_file).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    // 入站的 ws / httpupgrade 参数，供下面每条连接在 TLS 之后还原传输层。
+    let ws_cfg = if network == "ws" {
+        Some(crate::app::transport::ws_cfg_from(ss.ws_settings.as_ref()))
+    } else {
+        None
+    };
+    let up_path = if network == "httpupgrade" {
+        Some(
+            ss.httpupgrade_settings
+                .as_ref()
+                .and_then(|w| w.path.clone())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "/".to_string()),
+        )
     } else {
         None
     };
@@ -194,6 +214,9 @@ pub(crate) async fn run_trojan_server(
         let router = router.clone();
         let served_tag = served_tag.clone();
         let ctx_conn = ctx.clone();
+        let network_conn = network.clone();
+        let ws_cfg_conn = ws_cfg.clone();
+        let up_path_conn = up_path.clone();
         tokio::spawn(async move {
             // 入站连接的本地侧地址：`localIP`/`localPort` 规则与 `sendThrough: origin` 都要它。
             let conn_local = socket.local_addr().ok();
@@ -215,14 +238,17 @@ pub(crate) async fn run_trojan_server(
             let Some(stream) = stream else { return };
             let res = match stream {
                 SocketOrTls::Raw(s) => {
-                    trojan_server::serve(
+                    serve_trojan_transport(
                         s,
+                        &network_conn,
+                        ws_cfg_conn.as_ref(),
+                        up_path_conn.as_deref(),
                         &passwords,
                         Some(peer),
                         conn_local,
                         router.clone(),
                         &served_tag,
-                        Some((ctx_conn.clone(), served_tag.clone())),
+                        ctx_conn.clone(),
                         &trojan_fallbacks,
                         None,
                     )
@@ -231,14 +257,17 @@ pub(crate) async fn run_trojan_server(
                 SocketOrTls::Tls(s) => {
                     let sni = s.sni().map(|x| x.to_string());
                     let alpn = s.alpn().map(|x| x.to_string());
-                    trojan_server::serve(
+                    serve_trojan_transport(
                         *s,
+                        &network_conn,
+                        ws_cfg_conn.as_ref(),
+                        up_path_conn.as_deref(),
                         &passwords,
                         Some(peer),
                         conn_local,
                         router.clone(),
                         &served_tag,
-                        Some((ctx_conn.clone(), served_tag.clone())),
+                        ctx_conn.clone(),
                         &trojan_fallbacks,
                         Some((sni.as_deref().unwrap_or(""), alpn.as_deref())),
                     )
@@ -249,6 +278,90 @@ pub(crate) async fn run_trojan_server(
                 eprintln!("rxray: trojan error: {e}");
             }
         });
+    }
+}
+
+/// trojan 入站在 TLS/REALITY 之后还原传输层，再交给 `proxy/trojan`。
+///
+/// 官方 trojan 入站与其它入站共用 `transport/internet`：ws 走 HTTP Upgrade + 帧，
+/// httpupgrade 只做 Upgrade 之后就是裸流。这里用 `ws::accept_*` 复用同一套实现，
+/// 其余（tcp/raw）直通。
+#[allow(clippy::too_many_arguments)]
+async fn serve_trojan_transport<S>(
+    stream: S,
+    network: &str,
+    ws_cfg: Option<&crate::transport::ws::WsConfig>,
+    up_path: Option<&str>,
+    passwords: &trojan_server::TrojanUserTable,
+    peer: Option<std::net::SocketAddr>,
+    local: Option<std::net::SocketAddr>,
+    router: Option<std::sync::Arc<trojan_server::UdpRouter>>,
+    tag: &str,
+    ctx: std::sync::Arc<Ctx>,
+    fallbacks: &[crate::config::Fallback],
+    tls_meta: Option<(&str, Option<&str>)>,
+) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // ws/httpupgrade 的握手都需要对端地址（PROXY protocol / xff 判定）。
+    let remote = peer.unwrap_or_else(|| {
+        "0.0.0.0:0"
+            .parse()
+            .expect("0.0.0.0:0 一定是合法 SocketAddr")
+    });
+    match network {
+        "ws" => {
+            let cfg = ws_cfg.cloned().unwrap_or_default();
+            let (s, p) = crate::transport::ws::accept_with_xff(stream, &cfg, &[], remote).await?;
+            trojan_server::serve(
+                s,
+                passwords,
+                Some(p),
+                local,
+                router,
+                tag,
+                Some((ctx, tag.to_string())),
+                fallbacks,
+                tls_meta,
+            )
+            .await
+        }
+        "httpupgrade" => {
+            let (s, p) = crate::transport::ws::accept_httpupgrade_with_xff(
+                stream,
+                up_path.unwrap_or("/"),
+                &[],
+                remote,
+            )
+            .await?;
+            trojan_server::serve(
+                s,
+                passwords,
+                Some(p),
+                local,
+                router,
+                tag,
+                Some((ctx, tag.to_string())),
+                fallbacks,
+                tls_meta,
+            )
+            .await
+        }
+        _ => {
+            trojan_server::serve(
+                stream,
+                passwords,
+                peer,
+                local,
+                router,
+                tag,
+                Some((ctx, tag.to_string())),
+                fallbacks,
+                tls_meta,
+            )
+            .await
+        }
     }
 }
 
