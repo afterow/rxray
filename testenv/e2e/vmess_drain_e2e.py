@@ -18,6 +18,15 @@ XRAY_LOCATION_ASSET = os.path.join(ROOT, "bin")
 
 
 def free_port(start):
+    if os.environ.get("E2E_PORT_BASE"):
+        # 并行跑时走分片窗口（`sitecustomize.py` 接管 `bind(..., 0)`），避免各分片从
+        # 同一个固定起点扫到同一批端口。
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+        finally:
+            s.close()
     for p in range(start, start + 40):
         s = socket.socket()
         try:

@@ -27,6 +27,8 @@ import tempfile
 import threading
 import time
 
+import _wait
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
@@ -61,6 +63,16 @@ def record(name, detail=""):
 
 
 def free_port(start, span=40):
+    if os.environ.get("E2E_PORT_BASE"):
+        # 并行跑（`run_e2e.py -j N`）时走分片窗口：`sitecustomize.py` 会把 `bind(..., 0)`
+        # 落到本分片独占的端口段里。否则各分片都从同一个固定起点往后扫，扫到同一批端口，
+        # 并行阶段就撞车（串行复跑又好了）。
+        s = socket.socket()
+        try:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+        finally:
+            s.close()
     for p in range(start, start + span):
         s = socket.socket()
         try:
@@ -142,10 +154,12 @@ def run(which, proto, echo):
                           stderr=subprocess.STDOUT, text=True, env=env)
     lines = []
     threading.Thread(target=lambda: [lines.append(x.rstrip()) for x in p1.stdout], daemon=True).start()
-    time.sleep(1.6)
+    # 并行跑时 CPU 是抢的，官方二进制可能远超 1.6s 才起监听；死等固定秒数会在
+    # 并行阶段偶发连不上（串行复跑又好了）。改等端口真的进 LISTEN。
+    _wait.wait_tcp_listen(sport, 20)
     p2 = subprocess.Popen([OFFICIAL, "run", "-c", os.path.join(d, "c.json")], stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, env=env)
-    time.sleep(1.2)
+    _wait.wait_tcp_listen(cport, 20)
     try:
         s = socket.create_connection(("127.0.0.1", cport), timeout=4)
         s.settimeout(4)
