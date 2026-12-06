@@ -10,7 +10,9 @@
 用例：本机起一个明文 h2 的 DoH 桩（回 127.0.0.1、TTL 60），两侧各起一份 xray，
 用 dokodemo UDP + `dns` 出站做 DNS 入口，查 `a.test`：
   1. 拿到 127.0.0.1 与 TTL 60；
-  2. 桩确实收到一次 POST（说明真的走了 h2c，而不是回落 UDP/HTTP1）。
+  2. 桩确实收到一次 POST（说明真的走了 h2c，而不是回落 UDP/HTTP1）；
+  3. 查询报文带 EDNS0 padding（官方 DoH 传 `crypto.RandBetween(100, 300)`，上界
+     开区间即 [100, 299]；UDP/TCP/DoQ 三条上游恒为 0），padding 数据全零。
 
 依赖 python `h2` 包；缺失时整条跳过（CI 里由 workflow 装）。
 端口：DNS 入口 UDP 19781 / 19782，h2c 桩随机。
@@ -74,8 +76,30 @@ def dns_reply(query, ip="127.0.0.1", ttl=60):
     return query[:2] + b"\x81\x80" + struct.pack("!HHHH", 1, answers, 0, 0) + q + body
 
 
-def h2c_doh_server(hits):
-    """明文 HTTP/2 的 DoH 桩（prior knowledge）。"""
+def opt_info(body):
+    """解析查询报文里的 OPT：返回 (arcount, (class, ttl), [(option_code, len, data), …])。"""
+    qd, _an, _ns, ar = struct.unpack("!HHHH", body[4:12])
+    off = question_end(body, 12) + 4
+    opts, head = [], None
+    for _ in range(ar):
+        off += 1  # 根域名
+        rtype, cls, ttl, rdlen = struct.unpack("!HHIH", body[off:off + 10])
+        off += 10
+        if rtype == 41:
+            head = (cls, ttl)
+            end = off + rdlen
+            while off < end:
+                code, ln = struct.unpack("!HH", body[off:off + 4])
+                off += 4
+                opts.append((code, ln, body[off:off + ln]))
+                off += ln
+        else:
+            off += rdlen
+    return ar, head, opts
+
+
+def h2c_doh_server(hits, bodies_out=None):
+    """明文 HTTP/2 的 DoH 桩（prior knowledge）。`bodies_out` 非空时顺手留存查询报文。"""
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("127.0.0.1", 0))
@@ -104,6 +128,8 @@ def h2c_doh_server(hits):
                     # 记下查询报文的 ID（前 2 字节）：官方 DoH 的 newReqID() 恒为 0。
                     qid = struct.unpack("!H", body[:2])[0] if len(body) >= 2 else -1
                     hits.append((paths.get(ev.stream_id, b""), len(body), qid))
+                    if bodies_out is not None:
+                        bodies_out.append(body)
                     reply = dns_reply(body)
                     conn.send_headers(
                         ev.stream_id,
@@ -195,9 +221,49 @@ def config(dns_port, up_port, access="none"):
     }
 
 
+PAD_MIN, PAD_MAX = 100, 300  # 官方 RandBetween(100, 300)
+
+
+def check_padding(label, bodies):
+    """DoH 查询必须挂一条 OPT，里面是 code 0xc 的 padding，长度 [100, 299]、全零。"""
+    if not bodies:
+        check(f"{label}: DoH 桩收到查询", False, "没收到报文")
+        return
+    ar, head, opts = opt_info(bodies[0])
+    pads = [ln for code, ln, _data in opts if code == 0xC]
+    check(f"{label}: DoH 查询带 1 条 OPT", ar == 1, f"arcount={ar}")
+    check(
+        f"{label}: OPT 的 UDP 载荷 1350 / TTL e0 00 80 00",
+        head == (1350, 0xE0008000),
+        f"head={head}",
+    )
+    check(
+        f"{label}: 挂的是 EDNS0 padding 且长度在 [100, 299]",
+        len(pads) == 1 and PAD_MIN <= pads[0] < PAD_MAX,
+        f"opts={[(c, l) for c, l, _ in opts]}",
+    )
+    data = next((d for code, _ln, d in opts if code == 0xC), None)
+    check(f"{label}: padding 数据全零", bool(data) and set(data) == {0}, f"data={data!r:.40}")
+    lens = []
+    for body in bodies:
+        _, _, o = opt_info(body)
+        lens += [ln for code, ln, _d in o if code == 0xC]
+    check(
+        f"{label}: 每次查询的 padding 长度都在 [100, 299]（{len(lens)} 次）",
+        len(lens) == len(bodies) and all(PAD_MIN <= ln < PAD_MAX for ln in lens),
+        f"lens={lens}",
+    )
+    check(
+        f"{label}: padding 长度随机（{len(lens)} 次至少 8 个不同值）",
+        len(set(lens)) >= 8,
+        f"distinct={len(set(lens))} lens={lens}",
+    )
+
+
 def main():
     hits = []
-    up = h2c_doh_server(hits)
+    bodies = []
+    up = h2c_doh_server(hits, bodies)
     print(f"h2c DoH 桩端口 {up}")
 
     for binary, dns_port, label in [(OFFICIAL, 19781, "官方"), (RXRAY, 19782, "rxray")]:
@@ -214,6 +280,12 @@ def main():
             env=env,
         )
         time.sleep(1.5)
+        # 先查 10 个不同域名：每次都打上游，才能看出 padding 的随机分布。
+        for i in range(10):
+            try:
+                query(dns_port, f"pad{i}.test")
+            except Exception:  # noqa: BLE001
+                pass
         try:
             ips, ttls, rcode = query(dns_port, "a.test")
         except Exception as e:  # noqa: BLE001
@@ -234,6 +306,7 @@ def main():
             os.unlink(f.name)
         except OSError:
             pass
+        check_padding(label, bodies[before:])
         check(f"{label}: DoH(h2c) 拿到期望地址", "127.0.0.1" in ips, f"ips={ips} rcode={rcode}")
         check(f"{label}: TTL=60", ttls == [60] * len(ips) and bool(ips), f"ttls={ttls}")
         seen = hits[before:]
@@ -278,4 +351,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
