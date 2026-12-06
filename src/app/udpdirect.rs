@@ -279,8 +279,17 @@ pub(crate) async fn handle_udp_direct(
                     let mut dial_host = host.clone();
                     // 官方 UDP 侧同样把 `routing.Context` 带给规则：`source` 取 socks
                     // 客户端的对端地址，`protocol` 取 QUIC 嗅探结果（批次 288）。
+                    // 真实源端口：UDP 直连路径同样要带给路由脚本的 sport / FindProcess。
+                    // 取完即释放锁，不跨 await 持有。
+                    let (src_ip, src_port) = client_peer
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|p| (Some(p.ip()), p.port()))
+                        .unwrap_or((None, 0));
                     let mut udp_meta = crate::route::RouteMeta {
-                        source: client_peer.lock().unwrap().as_ref().map(|p| p.ip()),
+                        source: src_ip,
+                        source_port: src_port,
                         sid: Some(sid),
                         ..Default::default()
                     };

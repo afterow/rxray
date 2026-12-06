@@ -269,7 +269,14 @@ fn parse_cidr(cidr: &str) -> Option<(u128, u32)> {
         }
         let host_bits = 32 - prefix;
         let v = u32::from(v4);
-        Some(((v & (u32::MAX << host_bits)) as u128, 32))
+        // `/0` 时 host_bits == 32，`u32 << 32` 在 debug 构建会溢出 panic、release 退化为
+        // `<< 0`（静默算错 base）。与下方 IPv6 分支对齐：host 位占满时掩码直接取 0。
+        let masked = if host_bits >= 32 {
+            0
+        } else {
+            v & (u32::MAX << host_bits)
+        };
+        Some((masked as u128, 32))
     } else if let Ok(v6) = addr.parse::<Ipv6Addr>() {
         if prefix > 128 {
             return None;
@@ -364,5 +371,20 @@ mod tests {
             FakeDnsPools::from_config(&bad).err().as_deref(),
             Some("invalid fakeDNS setting")
         );
+    }
+
+    #[test]
+    fn v4_slash_zero_masks_base_without_shift_overflow() {
+        // `/0` 曾让 `parse_cidr` 做 `u32 << 32`：debug 构建启动期直接 panic，绕过
+        // run.rs 的干净退出路径；release 则静默把 base 算成未掩码的原始地址。
+        let p = FakeDnsPool::new("10.0.0.0/0", 100).expect("/0 池不应 panic");
+        // 掩码后 base 必须是 0，整个 v4 空间都在池内。
+        assert!(p.contains(Ipv4Addr::new(8, 8, 8, 8).into()));
+        assert!(p.contains(Ipv4Addr::new(0, 0, 0, 0).into()));
+        let ip = p.get_fake_ip("slash-zero.test")[0];
+        assert!(p.contains(ip));
+        // v6 `/0` 同样不应溢出（回归对照）。
+        let v6 = FakeDnsPool::new("::/0", 100).expect("v6 /0 池不应 panic");
+        assert!(v6.contains("::1".parse::<IpAddr>().unwrap()));
     }
 }

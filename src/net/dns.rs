@@ -1011,6 +1011,7 @@ impl Resolver {
         order: Vec<usize>,
         want_v4: bool,
     ) -> Lookup {
+        // 并行路径同样要按 kind 分派：Fake/Local/Tcp/DoH/DoQ server 不能直接走裸 UDP。
         let mut set = tokio::task::JoinSet::new();
         let st = self.qstate();
         for idx in order {
@@ -2246,6 +2247,43 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(r.lookup_full("x.test", 1).await, Lookup::Fail);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn parallel_lookup_honors_server_kind_fake_instead_of_raw_udp() {
+        // 回归：parallel_lookup / spawn_refresh 曾直接调裸 UDP 的 `query_addr`，把
+        // `fakedns` server 发到占位地址 0.0.0.0:0 → 并行模式下 fakeDns 被静默绕过，
+        // 只剩不可达的 UDP server 时直接 Lookup::Fail。并行路径必须按 kind 分派。
+        use crate::fakedns::{FakeDnsPool, FakeDnsPools};
+        let mut fake = DnsServer::new("0.0.0.0:0".parse().unwrap());
+        fake.kind = ServerKind::Fake;
+        let unreachable = DnsServer::new("127.0.0.1:1".parse().unwrap());
+        let pools = std::sync::Arc::new(FakeDnsPools::new(vec![FakeDnsPool::new(
+            "10.111.0.0/16",
+            65535,
+        )
+        .unwrap()]));
+        let mut r = Resolver::with_hosts(vec![fake, unreachable], Hosts::default());
+        r.set_parallel(true);
+        r.set_fake_pools(pools.clone());
+        match r.lookup_full("parallel-fake.test", 1).await {
+            Lookup::Ips(ips, _) => {
+                assert_eq!(ips.len(), 1, "并行模式应从 fakedns 拿到假地址：{ips:?}");
+                assert!(pools.any_contains(ips[0]), "假地址应落在池内：{}", ips[0]);
+            }
+            other => panic!("并行模式应回 fakedns 假地址，实际得到 {other:?}"),
+        }
+        // 串行为对照组：同样应拿到池内地址。
+        let mut serial = Resolver::with_hosts(
+            vec![DnsServer::new("0.0.0.0:0".parse().unwrap())],
+            Hosts::default(),
+        );
+        serial.servers[0].kind = ServerKind::Fake;
+        serial.set_fake_pools(pools);
+        match serial.lookup_full("serial-fake.test", 1).await {
+            Lookup::Ips(ips, _) => assert_eq!(ips.len(), 1),
+            other => panic!("串行模式应回 fakedns 假地址，实际得到 {other:?}"),
+        }
     }
 
     #[test]
