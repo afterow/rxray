@@ -34,6 +34,7 @@ mod client_tests {
             rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),
             trojan_password: None,
             ss_server: None,
+            socks_server: None,
             vmess_security: None,
             vmess_experiments: None,
         };

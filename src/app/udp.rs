@@ -491,6 +491,54 @@ pub(crate) async fn open_udp_outbound(
     inbound_tag: &str,
     via: Option<std::net::IpAddr>,
 ) -> io::Result<OutUdp> {
+    // socks 出站承载 UDP 目标：官方 `proxy/socks/client.go` 对 UDP 自动切 `cmd=3`
+    // （UDP ASSOCIATE），一条控制 TCP 对应一个目标，独立 UDP socket 双向泵。
+    // 服务端路径（vless/vmess/trojan/mux 的 UDP）原先对 socks 出站直接 Drop。
+    if let Some((server, user, pass)) = p.socks_server.clone() {
+        let (mut tcp, bnd) = crate::app::socksout::socks_udp_associate_endpoint(
+            &server,
+            user.as_deref(),
+            pass.as_deref(),
+        )
+        .await?;
+        // BND 可能是 IPv6：本地 socket 的族要跟它一致，否则 connect 必失败。
+        let bind_addr = if bnd.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let udp = tokio::net::UdpSocket::bind(bind_addr).await?;
+        udp.connect(bnd).await?;
+        let hdr = crate::socks::udp_header(host, port);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                tokio::select! {
+                    // 控制连接结束（上游关掉 associate）即整个会话结束。
+                    _ = async {
+                        let mut b = [0u8; 1];
+                        let _ = tokio::io::AsyncReadExt::read(&mut tcp, &mut b).await;
+                    } => return,
+                    p = rx.recv() => {
+                        let Some(p) = p else { return };
+                        let mut d = hdr.clone();
+                        d.extend_from_slice(&p);
+                        if udp.send(&d).await.is_err() {
+                            return;
+                        }
+                    }
+                    r = udp.recv(&mut buf) => {
+                        let Ok(n) = r else { return };
+                        let Some((_h, _p, payload)) = crate::socks::parse_udp(&buf[..n]) else {
+                            continue;
+                        };
+                        if tx_out.send(payload).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        return Ok(OutUdp { tx, rx: rx_out });
+    }
     if let Some((saddr, m, pw)) = p.ss_server.clone() {
         match m {
             SsMethod::V2022(method) => {

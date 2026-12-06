@@ -13,7 +13,8 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
         let is_ss = ob.protocol == "shadowsocks";
         let is_vmess = ob.protocol == "vmess";
         let is_vless = ob.protocol == "vless";
-        if ob.protocol != "vless" && !is_trojan && !is_ss && !is_vmess {
+        let is_socks = ob.protocol == "socks";
+        if ob.protocol != "vless" && !is_trojan && !is_ss && !is_vmess && !is_socks {
             continue;
         }
         let tag = ob
@@ -23,6 +24,7 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
         let mut vnexts = Vec::new();
         let mut trojan_password = None;
         let mut ss_server = None;
+        let mut socks_server = None;
         if is_ss {
             let st = ob.settings.clone().unwrap_or_default();
             let srv = out_servers(&st)
@@ -42,6 +44,24 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
                 ),
                 method,
                 srv.password.clone().unwrap_or_default(),
+            ));
+        }
+        if is_socks {
+            let st = ob.settings.clone().unwrap_or_default();
+            let srv = out_servers(&st)
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("outbound {tag}: socks needs settings.servers"))?;
+            let user = srv.users.first().and_then(|u| u.user.clone());
+            let pass = srv.users.first().and_then(|u| u.pass.clone());
+            socks_server = Some((
+                format!(
+                    "{}:{}",
+                    srv.address.clone().unwrap_or_default(),
+                    srv.port.unwrap_or(0)
+                ),
+                user,
+                pass,
             ));
         }
         let mut vmess_security = None;
@@ -150,7 +170,7 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
                 }
             }
         }
-        if vnexts.is_empty() && ss_server.is_none() {
+        if vnexts.is_empty() && ss_server.is_none() && socks_server.is_none() {
             return Err(format!("outbound {tag}: missing settings.vnext/servers"));
         }
         let stream_settings = ob.stream_settings.clone();
@@ -188,6 +208,7 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
             rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),
             trojan_password,
             ss_server,
+            socks_server,
             vmess_security,
             vmess_experiments,
         }));

@@ -118,6 +118,9 @@ pub(crate) struct ProxyOut {
     pub(crate) trojan_password: Option<String>,
     /// shadowsocks 出站使用：`(server, cipher, password)`。
     pub(crate) ss_server: Option<(String, SsMethod, String)>,
+    /// socks 出站使用：`(server, user, pass)`。服务端路径 UDP 走 UDP ASSOCIATE，
+    /// 官方 `proxy/socks/client.go` 对 UDP 目标自动切 `cmd=3`。
+    pub(crate) socks_server: Option<(String, Option<String>, Option<String>)>,
     /// vmess 出站使用：body 的 security 字节（0 none / 1 aes-128-gcm / 3 chacha20-poly1305）。
     pub(crate) vmess_security: Option<u8>,
     /// vmess 的 `experiments`（官方 `TestsEnabled`），例如 `AuthenticatedLength`。
