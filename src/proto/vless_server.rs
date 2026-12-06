@@ -640,16 +640,119 @@ pub fn fallback_prologue(
     }
 }
 
-/// Go `dial tcp <addr>: <op>: <errno text>` 的文本（批次 387，只覆盖常见 errno）。
-fn go_dial_err(dest: &str, e: &std::io::Error) -> String {
+/// Go `dial <network> <addr>: <op>: <errno text>` 的文本（批次 387，只覆盖常见 errno）。
+fn go_dial_err(network: &str, dest: &str, e: &std::io::Error) -> String {
     let op = match e.raw_os_error() {
         Some(111) => "connect: connection refused",
         Some(113) => "connect: no route to host",
         Some(110) => "connect: connection timed out",
         Some(101) => "connect: network is unreachable",
-        _ => return format!("dial tcp {dest}: {e}"),
+        // unix socket 不存在 / 目录不存在
+        Some(2) => "connect: no such file or directory",
+        Some(13) => "connect: permission denied",
+        _ => return format!("dial {network} {dest}: {e}"),
     };
-    format!("dial tcp {dest}: {op}")
+    format!("dial {network} {dest}: {op}")
+}
+
+/// fallback 上游：tcp 与 unix socket 用枚举收拢（tokio 的 AsyncRead/AsyncWrite
+/// 不能直接拼成 trait object），读写下推给内部流。
+enum FallbackStream {
+    Tcp(TcpStream),
+    Unix(tokio::net::UnixStream),
+}
+
+impl AsyncRead for FallbackStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Unix(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for FallbackStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Unix(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Unix(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Unix(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// 官方 `syscall.RawSockaddrUnix{}.Path` 的长度：`@@` 形态要补零到这个长度，
+/// 以便和 haproxy 的固定长度抽象 socket 名字对上（仅 linux/android）。
+const RAW_SOCKADDR_UNIX_PATH: usize = 107;
+
+async fn dial_fallback(fb: &crate::config::Fallback) -> io::Result<FallbackStream> {
+    match crate::app::validate::fallback_dest_kind(&fb.dest) {
+        Some(crate::app::validate::FallbackDestKind::Unix) => {
+            if fb.dest.starts_with("@@") {
+                // 官方：`copy(fullAddr, fb.Dest[1:])` 填到 `RawSockaddrUnix.Path` 的 107 字节，
+                // 再把整串交给 `net.Dial("unix", ...)`；Go 看到首字符 `@` 会当作抽象地址、
+                // **再去掉这一个 `@`**，所以内核侧的名字是 `dest[2..]` 补齐到 106 字节。
+                let mut buf = [0u8; RAW_SOCKADDR_UNIX_PATH - 1];
+                let src = &fb.dest.as_bytes()[2..];
+                let n = src.len().min(buf.len());
+                buf[..n].copy_from_slice(&src[..n]);
+                unix_abstract_connect(&buf).await
+            } else if let Some(name) = fb.dest.strip_prefix('@') {
+                unix_abstract_connect(name.as_bytes()).await
+            } else {
+                Ok(FallbackStream::Unix(
+                    tokio::net::UnixStream::connect(&fb.dest).await?,
+                ))
+            }
+        }
+        _ => Ok(FallbackStream::Tcp(
+            tokio::net::TcpStream::connect(&fb.dest).await?,
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn unix_abstract_connect(name: &[u8]) -> io::Result<FallbackStream> {
+    use std::os::linux::net::SocketAddrExt;
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+    let s = std::os::unix::net::UnixStream::connect_addr(&addr)?;
+    s.set_nonblocking(true)?;
+    Ok(FallbackStream::Unix(tokio::net::UnixStream::from_std(s)?))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn unix_abstract_connect(_name: &[u8]) -> io::Result<FallbackStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "abstract unix socket is only supported on linux",
+    ))
 }
 
 pub async fn fallback_forward<S>(
@@ -664,17 +767,21 @@ where
 {
     // 官方 `retry.ExponentialBackoff(5, 100)`：共 5 次尝试，每次失败后 sleep
     // 0/100/200/300/400ms（最后一次失败后同样 sleep），累计约 1s。
+    let network = match crate::app::validate::fallback_dest_kind(&fb.dest) {
+        Some(crate::app::validate::FallbackDestKind::Unix) => "unix",
+        _ => "tcp",
+    };
     let mut upstream = None;
     let mut errs: Vec<String> = Vec::new();
     for attempt in 0..5u64 {
-        match tokio::net::TcpStream::connect(fb.dest.as_str()).await {
+        match dial_fallback(fb).await {
             Ok(s) => {
                 upstream = Some(s);
                 break;
             }
             Err(e) => {
                 // 官方只保留「相邻文本不同」的错误，再按 `[e1, e2]` 聚合。
-                let text = go_dial_err(fb.dest.as_str(), &e);
+                let text = go_dial_err(network, fb.dest.as_str(), &e);
                 if errs.last() != Some(&text) {
                     errs.push(text);
                 }
@@ -698,7 +805,7 @@ where
     }
     // 两向独立复制：任一方向 EOF 不影响另一方向继续（官方 `buf.Copy` 双向同语义）。
     let (mut cr, mut cw) = tokio::io::split(stream);
-    let (mut ur, mut uw) = upstream.into_split();
+    let (mut ur, mut uw) = tokio::io::split(upstream);
     let up = async {
         let _ = tokio::io::copy(&mut cr, &mut uw).await;
         let _ = uw.shutdown().await;
@@ -1275,7 +1382,7 @@ mod tests {
         // Go `dial tcp <addr>: connect: connection refused` 文本。
         let e = std::io::Error::from_raw_os_error(111);
         assert_eq!(
-            go_dial_err("127.0.0.1:1", &e),
+            go_dial_err("tcp", "127.0.0.1:1", &e),
             "dial tcp 127.0.0.1:1: connect: connection refused"
         );
     }
