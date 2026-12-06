@@ -255,12 +255,15 @@ ERROR_CASES = {
 
 
 def main():
-    api_ports = {"off": free_port(), "rx": free_port()}
+    # 每侧的四个端口各自探测，不要用 `base + 1/+2/+3` 硬凑：两次 `free_port()` 可能只差
+    # 一两个号（并行分片共用端口池时尤其如此），硬凑出来的区间就会和另一侧的端口重叠，
+    # 表现为 rxray 起来就 `Address already in use`。
+    ports = {tag: [free_port() for _ in range(4)] for tag in ("off", "rx")}
+    api_ports = {tag: p[0] for tag, p in ports.items()}
     procs = {}
     cfgs = {}
     for tag, binary in (("off", OFFICIAL), ("rx", RXRAY)):
-        base = api_ports[tag]
-        cfg = full_config(base, base + 1, base + 2, base + 3)
+        cfg = full_config(*ports[tag])
         cfgs[tag] = cfg
         procs[tag] = launch(binary, cfg, tag)
 
