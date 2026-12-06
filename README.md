@@ -251,6 +251,8 @@ cargo build                # debug 构建（e2e 依赖 target/debug）
 - ss-2022 首包随机填充也已对齐。官方 `WriteTCPRequest` 在首批载荷不足 900 字节时，往可变头里塞 `IntN(900)+1`（1～900）字节**全零**填充；rxray 原先填的是 `16 + rand % 48`（16～63）且内容是随机字节，长度分布与内容都不对，抗审查时的首包长度指纹因此不同。现在按官方取值，一次 5 字节回环的上行变成 `73 + padLen` 即在 74～973 之间随机（12 条独立连接采样全部落在区间内、取值分散、且与服务端入站逐条守恒，见 `testenv/e2e/ss2022_padding_e2e.py`）。UDP 侧的规则不同：官方 `ClientUDPSession.EncodePacket` 只在**目标端口 53**（DNS）且载荷不足 900 时填 `IntN(900)+1` 字节全零，其余目标恒为 0，服务端回包的填充字段也恒为 0。rxray 原先 UDP 的 padlen 写死 0，现在按官方条件填充：payload 固定 12 字节时，非 53 目标的密文恒为 62 字节，53 目标落在 63～962（`testenv/e2e/ss2022_udp_dns_padding_e2e.py` 在客户端与服务端之间插 UDP 长度记录器，双侧 12 次采样都随机分布、跨度 > 300，非 DNS 目标两侧同为 62）。
 
 - VLESS Encryption 出站的统计也改到 transport 层。`mlkem768x25519plus.*` 的记录层跑在后台 pump 里，对外只有一条明文 duplex，早先按「明文 payload + 26 字节请求头」记账，一条 5 字节回环只记 31/7，而服务端实际看到 3KB 级（ML-KEM 768 握手就有 4KB 量级）。现在 `outbound_meter` 包在握手之前，握手与每条记录的 5+16 字节开销一并计入，判据仍是「出站 uplink/downlink == 服务端入站」，两侧逐字节守恒（`testenv/e2e/vless_enc_outbound_stats_e2e.py`）。
+
+- socks UDP ASSOCIATE 的统计按官方分成两层：**入站在 UDP socket 上计**（读到多少字节算多少，含 socks UDP 头 10 字节，控制连接的握手也记在同一条入站上），**出站只计载荷**（dispatcher 的 udp link 包在剥掉 socks 头之后）。一条 5 字节 `hello` 回环：入站 28/32、freedom 出站 5/10；多包按包累加（13 + 3×15 / 12 + 3×20），且计数跟着逐包路由走——UDP 目标被规则指到 `alt` 出站时，`outbound>>>alt` 有值、`direct` 保持 0（`testenv/e2e/socks_udp_stats_e2e.py`）。
 - 行为差异必须有证据：官方源码位置或带时间戳的双侧日志。
 - 提交说明与文档用中文，代码注释用英文。
 
