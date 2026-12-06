@@ -8,14 +8,55 @@ use crate::*;
 /// 轻量，但足以让坏配置在任何监听器绑定之前失败。
 /// 官方 `infra/conf/vless.go` 在 Build 期校验 `fallbacks`：xver 只接受 0/1/2、
 /// path 必须为空或以 `/` 开头、dest 必须能解析成可拨号地址（或 unix socket）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallbackDestKind {
+    Tcp,
+    /// 绝对路径（`/path`）或抽象命名空间（`@name` / `@@padding`）。
+    Unix,
+    /// `serve-ws-none`：同一条连接上直接跑 ws 服务。
+    Serve,
+}
+
+/// 官方 `infra/conf/vless.go` 的 dest -> type 推断：
+///
+/// - `serve-ws-none` → `serve`；
+/// - `filepath.IsAbs(dest)` 或以 `@` 开头 → `unix`（`@@` 在 linux/android 上
+///   会把 `@` 之后的字节拷进 `RawSockaddrUnix.Path` 长度的缓冲区，尾部补零）；
+/// - 纯数字 → `localhost:<port>`，再按 `host:port` 判成 `tcp`；
+/// - 其余不能解析的返回 `None`（官方随后报 `please fill in a valid value ...`）。
+pub(crate) fn fallback_dest_kind(dest: &str) -> Option<FallbackDestKind> {
+    if dest.is_empty() {
+        return None;
+    }
+    if dest == "serve-ws-none" {
+        return Some(FallbackDestKind::Serve);
+    }
+    if dest.starts_with('/') || dest.starts_with('@') {
+        return Some(FallbackDestKind::Unix);
+    }
+    if dest.parse::<u16>().is_ok() {
+        return Some(FallbackDestKind::Tcp);
+    }
+    if is_host_port(dest) {
+        return Some(FallbackDestKind::Tcp);
+    }
+    None
+}
+
+/// `net.SplitHostPort` 的可用子集：`1.2.3.4:80`、`[::1]:80`、`example.com:80`。
+fn is_host_port(dest: &str) -> bool {
+    if dest.parse::<std::net::SocketAddr>().is_ok() {
+        return true;
+    }
+    match dest.rsplit_once(':') {
+        Some((h, p)) => !h.is_empty() && !h.contains(':') && p.parse::<u16>().is_ok(),
+        None => false,
+    }
+}
+
 pub(crate) fn validate_fallbacks(fallbacks: &[config::Fallback]) -> Result<(), String> {
     for fb in fallbacks {
-        if fb.xver > 2 {
-            return Err(
-                "VLESS fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"
-                    .to_string(),
-            );
-        }
+        // 官方循环体顺序：path -> dest 类型 -> xver。
         if let Some(p) = fb.path.as_deref() {
             if !p.is_empty() && !p.starts_with('/') {
                 return Err(
@@ -23,25 +64,15 @@ pub(crate) fn validate_fallbacks(fallbacks: &[config::Fallback]) -> Result<(), S
                 );
             }
         }
-        if fb.dest.is_empty() {
+        if fallback_dest_kind(&fb.dest).is_none() {
             return Err(
                 "VLESS fallbacks: please fill in a valid value for every \"dest\"".to_string(),
             );
         }
-        if fb.dest.starts_with('@') || fb.dest.starts_with('/') {
-            return Err(format!(
-                "VLESS fallbacks: unix domain socket dest {:?} not supported",
-                fb.dest
-            ));
-        }
-        let valid = fb
-            .dest
-            .rsplit_once(':')
-            .map(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok())
-            .unwrap_or(false);
-        if !valid {
+        if fb.xver > 2 {
             return Err(
-                "VLESS fallbacks: please fill in a valid value for every \"dest\"".to_string(),
+                "VLESS fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"
+                    .to_string(),
             );
         }
     }
