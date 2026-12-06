@@ -1050,6 +1050,11 @@ pub fn to_json_string(value: &Value) -> String {
 const CONVERT_USAGE: &str = "xray convert provides tools to convert config.\n\nUsage:\n\n\txray convert <command> [arguments]\n\nThe commands are:\n\n\tpb           Convert multiple json configs to protobuf\n\tjson         Convert typedMessage to json\n\nUse \"xray help convert <command>\" for more information about a command.\n";
 
 pub(crate) fn read_input(path: &str) -> Result<Vec<u8>, String> {
+    // 官方 `main/confloader/external` 的远程源：`http(s)://` 与废弃的
+    // `http+unix://`（以及 `<socket>:/path` 形式）走 HTTP GET 取回。
+    if crate::conf::remote::is_remote(path) || crate::conf::remote::is_socket_path_target(path) {
+        return crate::conf::remote::fetch(path);
+    }
     if let Some(rest) = path.strip_prefix("stdin:") {
         let _ = rest;
         let mut buf = Vec::new();
