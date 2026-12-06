@@ -117,7 +117,34 @@ pub fn announce_outbound(tag: &str) {
     }
 }
 
+/// 由 transport 层自记账的入站 tag（见 [`mark_inbound_transport_metered`]）。
+static TRANSPORT_METERED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn transport_metered() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    TRANSPORT_METERED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 声明某个入站的流量由 transport 层自己记账。
+///
+/// 官方 `stat.CounterConnection` 包在 transport 连接上，所以
+/// `inbound>>>tag>>>traffic>>>uplink/downlink` 记的是 socket 上的**原始字节**。
+/// socks/http/vless/vmess/trojan 的协议头是明文，dispatcher 按「头 + payload」
+/// 记账与之一致；shadowsocks 是加密协议，原始字节里有 salt、AEAD tag 和随机
+/// padding，解密后的 payload 层还原不出来，只能回到 socket 层计数。
+pub fn mark_inbound_transport_metered(tag: &str) {
+    transport_metered().lock().unwrap().insert(tag.to_string());
+}
+
 pub fn add_inbound(tag: &str, up: u64, down: u64) {
+    if transport_metered().lock().unwrap().contains(tag) {
+        return;
+    }
+    record("inbound", tag, up, down);
+}
+
+/// 跳过「是否 transport 层记账」那层判断直接累加，给 transport 层的计数器用。
+pub fn add_inbound_raw(tag: &str, up: u64, down: u64) {
     record("inbound", tag, up, down);
 }
 

@@ -14,6 +14,111 @@ use ring::aead::{
 use ring::hmac;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+// ---------------------------------------------------------------------------
+// transport 层原始字节计数
+//
+// 官方把 `stat.CounterConnection` 包在 transport 连接上（
+// `app/proxyman/inbound/worker.go`），所以 shadowsocks 入站的
+// `inbound>>>tag>>>traffic>>>uplink/downlink` 记的是 socket 上的加密字节：
+// salt + 每块的长度/tag + 随机 padding，全都算。解密后的 payload 层推不出这些
+// 开销（ss-2022 的 padding 每次随机），只能在 socket 层数。
+// ---------------------------------------------------------------------------
+
+/// 包在 socket 上，按方向累加**原始**字节：读到的是客户端上行，写出的是下行。
+pub struct CountingStream<S> {
+    inner: S,
+    up: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    down: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<S> CountingStream<S> {
+    pub fn new(
+        inner: S,
+        up: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        down: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        Self { inner, up, down }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &r {
+            let n = buf.filled().len().saturating_sub(before);
+            if n > 0 {
+                this.up
+                    .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        r
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &r {
+            if *n > 0 {
+                this.down
+                    .fetch_add(*n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        r
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// 连接结束时把累计的原始字节写进 `inbound>>>tag>>>traffic`。
+///
+/// 用 Drop 而不是在每个返回分支上手写：shadowsocks 的连接有多条提前返回
+/// （读 50 字节失败、user 匹配失败、地址解析失败、finalRules 拦截），官方
+/// 在这些路径上也已经把读到的字节算进去了。
+pub struct TransportStatGuard {
+    tag: String,
+    up: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    down: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl TransportStatGuard {
+    pub fn new(
+        tag: String,
+        up: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        down: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        crate::stats::mark_inbound_transport_metered(&tag);
+        Self { tag, up, down }
+    }
+}
+
+impl Drop for TransportStatGuard {
+    fn drop(&mut self) {
+        let up = self.up.load(std::sync::atomic::Ordering::Relaxed);
+        let down = self.down.load(std::sync::atomic::Ordering::Relaxed);
+        if up > 0 || down > 0 {
+            crate::stats::add_inbound_raw(&self.tag, up, down);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Aes128Gcm,
@@ -541,6 +646,54 @@ pub async fn read_header<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<(String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// transport 层计数：读到的是上行、写出的是下行，且统计的是**原始**字节
+    /// （这里用明文 duplex 模拟 socket，只需验证两个方向分开计数、不重复）。
+    #[tokio::test]
+    async fn counting_stream_counts_each_direction() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, server) = tokio::io::duplex(64);
+        let up = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let down = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut counted = CountingStream::new(server, up.clone(), down.clone());
+
+        client.write_all(b"abcde").await.unwrap();
+        let mut buf = [0u8; 8];
+        let n = counted.read(&mut buf).await.unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(up.load(std::sync::atomic::Ordering::Relaxed), 5);
+        assert_eq!(down.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        counted.write_all(b"xy").await.unwrap();
+        assert_eq!(down.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(up.load(std::sync::atomic::Ordering::Relaxed), 5);
+    }
+
+    /// guard 在 Drop 时把累计值一次性写进 `inbound>>>tag>>>traffic`，
+    /// 并且声明该 tag 由 transport 层记账后，dispatcher 的 payload 记账
+    /// 不会再加一遍（否则上行会被算两次：加密字节 + 明文 payload）。
+    #[tokio::test]
+    async fn transport_stat_guard_records_raw_and_suppresses_dispatcher() {
+        let tag = format!("ss-stat-{}", std::process::id());
+        let up = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(96));
+        let down = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        {
+            let _g = TransportStatGuard::new(tag.clone(), up, down);
+            // dispatcher 视角的 payload 记账：应被忽略。
+            crate::stats::add_inbound(&tag, 5, 5);
+        }
+        let rows: std::collections::HashMap<String, u64> =
+            crate::stats::query(&tag, false).into_iter().collect();
+        assert_eq!(
+            rows.get(&format!("inbound>>>{tag}>>>traffic>>>uplink")),
+            Some(&96)
+        );
+        assert_eq!(
+            rows.get(&format!("inbound>>>{tag}>>>traffic>>>downlink")),
+            Some(&0)
+        );
+    }
 
     #[test]
     fn key_derivation_is_stable() {
