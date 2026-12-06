@@ -48,7 +48,108 @@ pub(crate) fn register_portal(tag: &str, worker: Arc<Worker>) {
     };
     let mut list = portal.workers.lock().unwrap();
     list.retain(|w| w.is_alive());
-    list.push(worker);
+    let worker = Arc::clone(&worker);
+    list.push(Arc::clone(&worker));
+    drop(list);
+    // 官方 `app/reverse/portal.go` 的 `NewPortalWorker`：通道建立后立刻起一个
+    // 2 秒周期的心跳任务，在一条 `reverse:0` 子流上写 Control 消息。
+    spawn_control(worker);
+}
+
+/// 内部域：官方 `app/reverse/reverse.go` 的 `internalDomain = "reverse"`。
+/// portal 发往这个域名的 mux 子流是 Control 心跳，bridge 侧只解析不转发。
+pub(crate) const INTERNAL_DOMAIN: &str = "reverse";
+
+/// 心跳一条 Control 消息。官方用 protobuf（`app/reverse/config.proto`）：
+/// `state` 是 field 1（varint），`FillInRandom` 再塞一段随机 bytes 当 field 2。
+fn control_bytes(state: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.push(0x08); // field 1, wire type 0 (varint)
+    out.push(state);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let rnd = nanos.to_le_bytes();
+    out.push(0x12); // field 2, wire type 2 (length-delimited)
+    out.push(rnd.len() as u8);
+    out.extend_from_slice(&rnd);
+    out
+}
+
+/// 解析一条 Control 消息，返回 `(state, 消费字节数)`。
+/// 只认 field 1 的 varint（官方 bridge 的 `handleInternalConn` 也只看 `State`）。
+pub(crate) fn parse_control(buf: &[u8]) -> Option<(u8, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        let key = buf[i];
+        let field = key >> 3;
+        let wire = key & 0x07;
+        match wire {
+            0 => {
+                let (val, used) = read_varint(&buf[i + 1..])?;
+                let end = i + 1 + used;
+                if field == 1 {
+                    return Some((val as u8, end));
+                }
+                i = end;
+            }
+            2 => {
+                let (len, used) = read_varint(&buf[i + 1..])?;
+                let end = i + 1 + used + len as usize;
+                if end > buf.len() {
+                    return None;
+                }
+                i = end;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn read_varint(buf: &[u8]) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    for (i, b) in buf.iter().enumerate().take(10) {
+        val |= ((b & 0x7f) as u64) << (7 * i);
+        if b & 0x80 == 0 {
+            return Some((val, i + 1));
+        }
+    }
+    None
+}
+
+fn spawn_control(worker: Arc<Worker>) {
+    let Ok(_) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        // 官方只建一条控制子流（`NewPortalWorker` 里 `client.Dispatch` 一次）。
+        let Ok(mut sess) = worker.open_session(Target::new(INTERNAL_DOMAIN, 0)) else {
+            return;
+        };
+        let mut counter = 0u32;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if !worker.is_alive() {
+                break;
+            }
+            // 官方 `heartbeat`：`counter = (counter+1) % 5`，只有 `counter == 1`
+            // 或 draining 时才真的写一条（即每 10 秒一条）。
+            let draining = worker.active() > 256;
+            counter = (counter + 1) % 5;
+            if draining || counter == 1 {
+                let msg = control_bytes(if draining { 1 } else { 0 });
+                if sess.write_all(&msg).await.is_err() {
+                    break;
+                }
+            }
+            if draining {
+                break;
+            }
+        }
+    });
 }
 
 /// 该 tag 是不是一个反向代理出站（运行期注册的）。
@@ -204,4 +305,42 @@ async fn bridge_once(spec: &BridgeSpec) -> std::io::Result<()> {
         in_tag: spec.tag.clone(),
     };
     crate::proto::mux::serve(stream, None, None, Some(route)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_roundtrip_active_and_drain() {
+        // 官方 `app/reverse/config.proto`：`Control{ state: field 1 (varint),
+        // random: field 2 (bytes) }`。`heartbeat` 只在这里回填状态。
+        let active = control_bytes(0);
+        assert_eq!(active[0], 0x08);
+        assert_eq!(active[1], 0);
+        assert_eq!(parse_control(&active).map(|(s, _)| s), Some(0));
+
+        let drain = control_bytes(1);
+        assert_eq!(parse_control(&drain).map(|(s, _)| s), Some(1));
+
+        // 只解出一个字段：field 2（随机填充）不参与状态判断。
+        let (state, used) = parse_control(&active).unwrap();
+        assert_eq!(state, 0);
+        assert_eq!(used, 2);
+    }
+
+    #[test]
+    fn parse_control_ignores_unknown_fields_first() {
+        // 官方 `FillInRandom` 可能把随机字段放前面：field 2 → field 1。
+        let mut buf = Vec::new();
+        buf.push(0x12);
+        buf.push(3);
+        buf.extend_from_slice(b"xyz");
+        buf.push(0x08);
+        buf.push(1);
+        assert_eq!(parse_control(&buf).map(|(s, _)| s), Some(1));
+        // 不完整（只有半个字段）时不能误判。
+        assert_eq!(parse_control(&[0x08]), None);
+        assert_eq!(parse_control(&[0x12, 5, 1]), None);
+    }
 }
