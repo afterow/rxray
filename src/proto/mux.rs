@@ -399,6 +399,9 @@ pub struct MuxAccess {
 pub struct BridgeRoute {
     pub ctx: std::sync::Arc<crate::Ctx>,
     pub in_tag: String,
+    /// 反向连接的对端地址：官方 access 行的 `from tcp:<反向连接源地址>`
+    /// 就是这一条（bridge 侧是它 dial 出去的 portal 地址）。
+    pub peer: Option<std::net::SocketAddr>,
 }
 
 pub async fn serve<S>(
@@ -668,6 +671,7 @@ where
                         let sess = frame.session;
                         let ctx = std::sync::Arc::clone(&br.ctx);
                         let in_tag = br.in_tag.clone();
+                        let br_peer = br.peer;
                         let w_end = writer.clone();
                         tokio::spawn(async move {
                             let mut req = crate::socks::Request {
@@ -680,6 +684,18 @@ where
                             let (tg, summary) = ctx
                                 .resolve_meta_summary(&mut req, &in_tag, "tcp", &meta)
                                 .await;
+                            // 官方 bridge 子流同样过 dispatcher，access 行的
+                            // `from` 是反向连接对端、`[in >> out]` 是 bridge tag 与出站 tag。
+                            let access = Some(crate::app::dispatch::AccessCtx {
+                                from: match br_peer {
+                                    Some(p) => format!("tcp:{p}"),
+                                    None => "tcp:".to_string(),
+                                },
+                                to: format!("tcp:{}:{}", req.host, req.port),
+                                detour: true,
+                                email: None,
+                                sid,
+                            });
                             crate::app::dispatch::dispatch_stream_resolved(
                                 ctx,
                                 b,
@@ -688,7 +704,7 @@ where
                                 summary,
                                 in_tag,
                                 (None, None),
-                                None,
+                                access,
                                 &[],
                                 false,
                                 None,
