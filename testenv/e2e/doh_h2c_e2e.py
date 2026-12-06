@@ -142,19 +142,24 @@ def h2c_doh_server(hits, bodies_out=None):
                     conn.send_data(ev.stream_id, reply, end_stream=True)
             sock.sendall(conn.data_to_send())
 
+    def handle(c):
+        try:
+            c.settimeout(10)
+            serve(c)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            c.close()
+
     def loop():
+        # 每条连接一个线程：官方/ rxray 都会复用连接，但缓存过期或重连时会新开一条，
+        # 串行 handle 会被「一条还在等下一帧」的连接卡住（CI 上曾把这条拖到 77s）。
         while True:
             try:
                 c, _ = s.accept()
             except OSError:
                 return
-            try:
-                c.settimeout(10)
-                serve(c)
-            except Exception:  # noqa: BLE001
-                pass
-            finally:
-                c.close()
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
 
     threading.Thread(target=loop, daemon=True).start()
     return port
