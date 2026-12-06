@@ -69,7 +69,10 @@ pub(crate) async fn run_trojan_server(
     if passwords.is_empty() {
         return Err("trojan inbound: no clients".to_string());
     }
-    let passwords = std::sync::Arc::new(passwords);
+    // 运行期可增删：`xray api adu/rmu` 改的就是这一份，监听循环每接一条连接取快照。
+    let passwords: trojan_server::TrojanUserTable =
+        std::sync::Arc::new(std::sync::RwLock::new(passwords));
+    crate::obs::api::register_trojan_user_table(&served_tag, passwords.clone());
     // 官方 `TrojanServerConfig.Fallbacks`：首包判定失败时转给 fallback（批次 378）。
     let trojan_fallbacks = std::sync::Arc::new(
         inbound
