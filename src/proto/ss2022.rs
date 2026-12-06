@@ -497,10 +497,16 @@ impl<S> Ss2022Io<S> {
     }
 
     /// 客户端：写出 salt + 固定头 + 可变头（地址与填充）。
-    pub async fn write_request_header(&mut self, host: &str, port: u16) -> io::Result<()>
+    pub async fn write_request_header(
+        &mut self,
+        host: &str,
+        port: u16,
+        payload: &[u8],
+    ) -> io::Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        let payload_len = payload.len();
         if self.w_header_sent {
             return Ok(());
         }
@@ -515,12 +521,20 @@ impl<S> Ss2022Io<S> {
         }
         let mut var = Vec::new();
         put_addr(&mut var, host, port);
-        // 此时还没有载荷：规范要求这种情况下的填充非零。
-        let pad_len: u16 = 16 + (rand::random::<u16>() % 48);
+        // 官方 `proxy/shadowsocks_2022/stream.go` 的 `WriteTCPRequest`：
+        // 载荷小于 `MaxPaddingLength`(900) 时填 `mrand.IntN(900)+1` 字节，
+        // 填充内容是 `zeroPadding`，即全零。规范只要求此时非零，官方取的是
+        // 1..900 的随机长度 + 零填充，两者都影响抗审查时首包长度的分布。
+        let pad_len: u16 = if payload_len < MAX_PADDING_LEN as usize {
+            (rand::random::<u16>() % MAX_PADDING_LEN) + 1
+        } else {
+            0
+        };
         var.extend_from_slice(&pad_len.to_be_bytes());
-        let mut pad = vec![0u8; pad_len as usize];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut pad[..]);
-        var.extend_from_slice(&pad);
+        var.resize(var.len() + pad_len as usize, 0);
+        // 官方把首批载荷一起塞进可变头（`WriteTCPRequest(dest, salt, payload)`），
+        // 这里能拿到就一起写，拿不到就按空载荷处理（规范要求此时填充非零）。
+        var.extend_from_slice(payload);
 
         let mut fixed = Vec::with_capacity(11);
         fixed.push(0u8); // client stream
@@ -701,6 +715,9 @@ impl<S> Ss2022Io<S> {
 }
 
 const MAX_CHUNK: usize = 0xFFFF;
+
+/// 官方 `MaxPaddingLength`：首包可变头里的随机填充上限（`IntN(900)+1`）。
+const MAX_PADDING_LEN: u16 = 900;
 
 impl<S: AsyncRead + Unpin> AsyncRead for Ss2022Io<S> {
     fn poll_read(
