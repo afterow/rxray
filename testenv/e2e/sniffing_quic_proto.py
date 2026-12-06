@@ -10,7 +10,7 @@ B. 规则 protocol:["http"] → 不命中，正常回声；
 C. 规则 source:["127.0.0.1"] → 命中 block，无回声；
 D. 规则 source:["10.0.0.0/8"] → 不命中，正常回声。
 
-端口：SOCKS 39984、UDP echo 39985。
+端口：SOCKS 12693、UDP echo 12694。
 """
 import json
 import os
@@ -30,8 +30,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SOCKS = 39984
-ECHO = 39985
+SOCKS = 12693
+ECHO = 12694
 SALT = bytes([0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
               0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a])
 

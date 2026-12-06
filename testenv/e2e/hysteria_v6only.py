@@ -33,13 +33,13 @@ KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 AUTH = "hysecret"
 
-WEB = 39800
-SRV_A = 39801
-SOCKS_A = 39802
-SRV_B = 39803
-SOCKS_A2 = 39805
-SOCKS_B = 39804
-SOCKS_B2 = 39806
+WEB = 12603
+SRV_A = 12604
+SOCKS_A = 12605
+SRV_B = 12606
+SOCKS_A2 = 12608
+SOCKS_B = 12607
+SOCKS_B2 = 12609
 HOST = [a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
         if not a.startswith("127.")]
 HOST = HOST[0] if HOST else "127.0.0.1"

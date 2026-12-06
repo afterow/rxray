@@ -14,7 +14,7 @@ TCP 字节双向中继、UDP 也走同一条流（xray 的 xudp over one stream�
   D. 客户端 ready 后服务端日志不出现 `xhttp` 报错。
 
 用法：python3 testenv/xhttp_stream_one_h3.py
-端口：服务端 h3(QUIC) 39966、客户端 socks 39967、TCP echo 39968。
+端口：服务端 h3(QUIC) 12676、客户端 socks 12677、TCP echo 12678。
 """
 import json
 import os
@@ -28,9 +28,9 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SERVER_PORT = 39966
-SOCKS_PORT = 39967
-TCP_ECHO = 39968
+SERVER_PORT = 12676
+SOCKS_PORT = 12677
+TCP_ECHO = 12678
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 

@@ -172,9 +172,9 @@ def run_case(label, port, echo_port, filter_settings, expect_reply):
 def main():
     os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
     print("== 1. socks UDP associate：blocked 命中本机来源 ==")
-    run_case("blocked", 39412, 39413, {"blockedSourceIPs": ["127.0.0.0/8"]}, False)
+    run_case("blocked", 12480, 12481, {"blockedSourceIPs": ["127.0.0.0/8"]}, False)
     print("== 2. socks UDP associate：allowed 放行本机来源 ==")
-    run_case("allowed", 39416, 39417, {"allowedSourceIPs": ["127.0.0.0/8"]}, True)
+    run_case("allowed", 12482, 12483, {"allowedSourceIPs": ["127.0.0.0/8"]}, True)
     print(f"SUMMARY: {ok} ok / {fail} err")
     return 1 if fail else 0
 

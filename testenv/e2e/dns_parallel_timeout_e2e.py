@@ -21,7 +21,7 @@ import dns_strategy_e2e as st  # noqa: E402
 
 ROOT = base.ROOT
 BIN = sys.argv[1] if len(sys.argv) > 1 else base.BIN
-SOCKS_PORT = 39109
+SOCKS_PORT = 12435
 st.SOCKS_PORT = SOCKS_PORT  # st.config / st.ask 都读这个模块级常量
 DNS_SLOW = 15372   # 9.9.9.9，延迟 2s
 DNS_FAST = 15373   # 8.8.4.4，立即答

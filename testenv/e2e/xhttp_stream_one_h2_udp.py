@@ -12,7 +12,7 @@ stream-one 连接里，服务端必须能按 `STATUS_NEW + NETWORK_UDP` 分流�
   D. 同一条隧道里再来一次 CONNECT 仍通。
 
 用法：python3 testenv/xhttp_stream_one_h2_udp.py
-端口：服务端 h2 39860、客户端 socks 39861、TCP echo 39862、UDP echo 39863。
+端口：服务端 h2 12625、客户端 socks 12626、TCP echo 12627、UDP echo 12628。
 """"""9-248 xhttp `stream-one` over TLS/h2 的独立端到端（批次 232）。
 
 KNOWN-DIFF #58t 记的缺口：stream-one 的 header 来源改写只有单测
@@ -27,7 +27,7 @@ TCP 字节双向中继、UDP 也走同一条流（xray 的 xudp over one stream�
   D. 客户端 ready 后服务端日志不出现 `xhttp` 报错。
 
 用法：python3 testenv/xhttp_stream_one_h2.py
-端口：服务端 h2 39961、客户端 socks 39962、TCP echo 39963。
+端口：服务端 h2 12673、客户端 socks 12674、TCP echo 12675。
 """
 import json
 import os
@@ -41,10 +41,10 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SERVER_PORT = 39860
-SOCKS_PORT = 39861
-UDP_ECHO = 39863
-TCP_ECHO = 39862
+SERVER_PORT = 12625
+SOCKS_PORT = 12626
+UDP_ECHO = 12628
+TCP_ECHO = 12627
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 
 

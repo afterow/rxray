@@ -28,15 +28,15 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
-WEB = 39680
-SRV_H2 = 39681
-SRV_H3 = 39682
-PRX_H2 = 39683
-PRX_H3 = 39684
-SRV_H2B = 39691
-PRX_H2B = 39692
-SRV_H3B = 39695
-PRX_H3B = 39696
+WEB = 12536
+SRV_H2 = 12537
+SRV_H3 = 12538
+PRX_H2 = 12539
+PRX_H3 = 12540
+SRV_H2B = 12545
+PRX_H2B = 12546
+SRV_H3B = 12547
+PRX_H3B = 12548
 HOST = [a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
         if not a.startswith("127.")]
 HOST = HOST[0] if HOST else "127.0.0.1"
@@ -275,13 +275,13 @@ def main():
     threading.Thread(target=web.serve_forever, daemon=True).start()
     try:
         print("== A. h2 出站 sendThrough=127.0.0.2 ==")
-        run_case("h2-via", "h2", SRV_H2, PRX_H2, 39685, "127.0.0.2", "127.0.0.2")
+        run_case("h2-via", "h2", SRV_H2, PRX_H2, 12541, "127.0.0.2", "127.0.0.2")
         print("== B. h2 出站不写 sendThrough（对照：源地址仍是 127.0.0.1） ==")
-        run_case("h2-plain", "h2", SRV_H2B, PRX_H2B, 39686, None, "127.0.0.1")
+        run_case("h2-plain", "h2", SRV_H2B, PRX_H2B, 12542, None, "127.0.0.1")
         print("== C. h3 出站 sendThrough=127.0.0.2 ==")
-        run_case("h3-via", "h3", SRV_H3, PRX_H3, 39687, "127.0.0.2", "127.0.0.2")
+        run_case("h3-via", "h3", SRV_H3, PRX_H3, 12543, "127.0.0.2", "127.0.0.2")
         print("== D. h3 出站不写 sendThrough（对照） ==")
-        run_case("h3-plain", "h3", SRV_H3B, PRX_H3B, 39688, None, "127.0.0.1")
+        run_case("h3-plain", "h3", SRV_H3B, PRX_H3B, 12544, None, "127.0.0.1")
     finally:
         web.shutdown()
     print(f"RESULT ok={ok} fail={fail}")

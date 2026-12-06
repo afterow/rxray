@@ -24,10 +24,10 @@ BIN = os.path.join(ROOT, "..", "target", "debug", "rxray")
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 
-HY_PORT = 39300
-SOCKS_PORT = 39302
-ECHO_PORT = 39301
-UDP_ECHO_PORT = 39303
+HY_PORT = 12452
+SOCKS_PORT = 12454
+ECHO_PORT = 12453
+UDP_ECHO_PORT = 12455
 AUTH = "hysecret"
 # h3.crt 的 DER sha256：官方已删除 allowInsecure，客户端必须用 pin 信任自签证书。
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"

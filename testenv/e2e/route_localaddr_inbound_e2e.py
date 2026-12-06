@@ -7,10 +7,10 @@
 rxray 此前只有 socks / ss 回填，trojan / vless / vmess 传 `(None, 0)`，导致 `localIP` / `localPort`
 规则永不命中。本脚本用「规则命中 block 则无回声、不命中走 freedom 则回声」来观测。
 
-链路：官方客户端(socks 39411) → 中游入站(trojan/vless/vmess，39410) → freedom → echo(39412)。
+链路：官方客户端(socks 12479) → 中游入站(trojan/vless/vmess，12478) → freedom → echo(12480)。
 每个场景都跑 rxray 中游与官方中游，要求两边结果一致且等于预期。
 
-端口：中游 39410、socks 39411、echo 39412。
+端口：中游 12478、socks 12479、echo 12480。
 """
 import json
 import os
@@ -28,7 +28,7 @@ OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 PW = "sekret"
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
-MID_PORT, SOCKS_PORT, ECHO_PORT = 39410, 39411, 39412
+MID_PORT, SOCKS_PORT, ECHO_PORT = 12478, 12479, 12480
 LOCAL_OTHER = "203.0.113.9"
 
 ok = 0
@@ -203,7 +203,7 @@ SCENARIOS = [
     (f"localIP 含网段 127.0.0.0/8 命中 block", {"localIP": ["127.0.0.0/8"]}, False),
     (f"localPort={MID_PORT} 命中 block", {"localPort": str(MID_PORT)}, False),
     ("localPort=1 不命中 direct", {"localPort": "1"}, True),
-    ("localPort 区间 39400-39420 命中 block", {"localPort": "39400-39420"}, False),
+    ("localPort 区间 12476-12484 命中 block", {"localPort": "12476-12484"}, False),
     ("无 routing 规则 direct", None, True),
 ]
 

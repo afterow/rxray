@@ -23,7 +23,7 @@ import dns_outbound as base  # noqa: E402
 
 ROOT = base.ROOT
 BIN = sys.argv[1] if len(sys.argv) > 1 else base.BIN
-SOCKS_PORT = 39110
+SOCKS_PORT = 12436
 DNS_PORT = 15374
 
 ECS_V4 = "00 00 29 05 46 e0 00 80 00 00 0b 00 08 00 07 00 01 18 00 01 02 03"

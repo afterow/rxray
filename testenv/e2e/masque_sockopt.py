@@ -30,7 +30,7 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
-WEB = 39650
+WEB = 12517
 def pick_iface():
     """取一块「非 lo」的网卡名与它自己的 IPv4。
 
@@ -230,13 +230,13 @@ def main():
     threading.Thread(target=jet.serve_forever, daemon=True).start()
     try:
         print("== A. h2 出站 sockopt.interface=lo ==")
-        run_case("h2-lo", "h2", 39652, 39653, "lo", True)
+        run_case("h2-lo", "h2", 12518, 12519, "lo", True)
         print(f"== B. h2 出站 sockopt.interface={IFACE}（到 loopback 无路由） ==")
-        run_case("h2-eth0", "h2", 39654, 39655, IFACE, False)
+        run_case("h2-eth0", "h2", 12520, 12521, IFACE, False)
         print(f"== C. h3 出站 sockopt.interface={IFACE}，目标 {HOST} ==")
-        run_case("h3-eth0", "h3", 39656, 39657, IFACE, True, listen="0.0.0.0", target=HOST)
+        run_case("h3-eth0", "h3", 12522, 12523, IFACE, True, listen="0.0.0.0", target=HOST)
         print("== D. h3 出站 sockopt.mark=1234（官方对 udp 的 mark 失败只记日志、不放败拨号） ==")
-        run_case("h3-mark", "h3", 39658, 39659, None, True, listen="0.0.0.0", target=HOST, mark=1234,
+        run_case("h3-mark", "h3", 12524, 12525, None, True, listen="0.0.0.0", target=HOST, mark=1234,
                  want_log="sockopt mark 1234")
     finally:
         jet.shutdown()

@@ -19,7 +19,7 @@
   J `[mc-dump-schema]`       `-dump` 的零值字段补全与官方逐字节一致（convert_pb 全量）
   K `[mc-dump-hysteria]`     `streamSettings.hysteriaSettings`（含 `masquerade`）的零值补全与官方逐字节一致
 
-端口：socks 39080、http 39081、TCP echo 39082。
+端口：socks 12418、http 12419、TCP echo 12420。
 """
 import json
 import os
@@ -34,7 +34,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
-SOCKS_PORT, HTTP_PORT, ECHO_PORT = 39080, 39081, 39082
+SOCKS_PORT, HTTP_PORT, ECHO_PORT = 12418, 12419, 12420
 
 ok = 0
 fail = 0
@@ -249,12 +249,12 @@ def main():
     def tag_replace_inbound():
         a = base_cfg()
         b = extra_cfg()
-        b["inbounds"] = [{"tag": "in-socks", "listen": "127.0.0.1", "port": 39083,
+        b["inbounds"] = [{"tag": "in-socks", "listen": "127.0.0.1", "port": 12421,
                           "protocol": "http", "settings": {}}]
 
         def probe():
             up80 = wait_port(SOCKS_PORT, 0.8)
-            d, e = http_connect(39083, ECHO_PORT) if wait_port(39083, 2) else (b"", "39083 未起")
+            d, e = http_connect(12421, ECHO_PORT) if wait_port(12421, 2) else (b"", "12421 未起")
             return (not up80 and b"echo:http-ok" in d), f"39080up={up80} d39083={d[:30]!r} {e}"
 
         return once_probe(tmp, a, b, "tagib", probe)

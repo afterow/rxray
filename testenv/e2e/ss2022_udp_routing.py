@@ -11,8 +11,8 @@
   D. 服务端仍能正常起监听（tcp+udp 同端口）。
 
 用法：python3 testenv/ss2022_udp_routing.py
-端口：ss2022 39920、UDP echo 39921、被 block 的 39922、走出站的 39923、客户端 socks 39924、
-      下游 vless 39925。
+端口：ss2022 12648、UDP echo 12649、被 block 的 12650、走出站的 12651、客户端 socks 12652、
+      下游 vless 12653。
 """
 import base64
 import json
@@ -29,12 +29,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 CLIENT = os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SS_PORT = 39920
-UDP_ECHO = 39921
-UDP_BLOCKED = 39922
-UDP_VIA_OUT = 39923
-SOCKS_CLIENT = 39924
-DOWNSTREAM = 39925
+SS_PORT = 12648
+UDP_ECHO = 12649
+UDP_BLOCKED = 12650
+UDP_VIA_OUT = 12651
+SOCKS_CLIENT = 12652
+DOWNSTREAM = 12653
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 # 2022 的 password 是 base64 的 16 字节 PSK（aes-128-gcm）。
 PASSWORD = base64.b64encode(b"rxray-ss2022-k16").decode()

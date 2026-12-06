@@ -9,7 +9,7 @@
   2. 收到明确的结束信号（FIN 或 RST），不能干等到超时；
   3. 同一客户端连接在 EOF 之后不再有数据。
 
-h3 入站只听 UDP，探活只能等 socks 端口；端口固定 39880/39881/39882。
+h3 入站只听 UDP，探活只能等 socks 端口；端口固定 12633/12634/12635。
 """
 
 import json
@@ -25,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
-MPORT = int(os.environ.get("MASQUE_TARGET_CLOSE_H3_MPORT", "39880"))
+MPORT = int(os.environ.get("MASQUE_TARGET_CLOSE_H3_MPORT", "12633"))
 SOCKS = MPORT + 1
 TARGET = MPORT + 2
 

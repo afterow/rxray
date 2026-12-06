@@ -29,10 +29,10 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
-WEB = 39770
-SRV_A = 39771
-SRV_B = 39772
-SRV_C = 39773
+WEB = 12588
+SRV_A = 12589
+SRV_B = 12590
+SRV_C = 12591
 HOST = [a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
         if not a.startswith("127.")]
 HOST = HOST[0] if HOST else "127.0.0.1"
@@ -173,21 +173,21 @@ def main():
         data, _, started = start(SRV_A, {
             "customSockopt": [{"system": "linux", "network": "tcp", "level": "1", "opt": "8",
                                "value": "65536", "type": "int"}],
-        }, 39774)
+        }, 12592)
         check("[custom-in-ok] 监听起来且数据面通", started and b"200 OK" in data, f"data={data[:120]!r}")
 
         print("== B. 入站失败项（opt=999）应只记日志 ==")
         data, log, started = start(SRV_B, {
             "customSockopt": [{"system": "linux", "network": "tcp", "level": "6", "opt": "999",
                                "value": "1", "type": "int"}],
-        }, 39775)
+        }, 12593)
         check("[custom-in-bad] 失败不影响监听与数据面", started and b"200 OK" in data, f"data={data[:120]!r}")
         if "target/debug/rxray" in os.path.abspath(BIN):
             text = open(log).read()
             check("[custom-in-bad] 日志里有 customSockopt 失败行", "customSockopt" in text, f"log={text[-200:]!r}")
 
         print("== C. 出站失败项（opt=999）应只记日志、仍然拨通 ==")
-        data, log, started = start(SRV_C, {}, 39776, {
+        data, log, started = start(SRV_C, {}, 12594, {
             "customSockopt": [{"system": "linux", "network": "tcp", "level": "6", "opt": "999",
                                "value": "1", "type": "int"}],
         })

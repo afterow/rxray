@@ -213,7 +213,7 @@ def run_case(srv_port, socks_port, trusted, xff):
 
 def run_case_with_data(srv_port, socks_port, trusted, xff, uuid):
     web = ReuseServer(
-        ("127.0.0.1", 39996), functools.partial(http.server.SimpleHTTPRequestHandler, directory=os.getcwd())
+        ("127.0.0.1", 12705), functools.partial(http.server.SimpleHTTPRequestHandler, directory=os.getcwd())
     )
     threading.Thread(target=web.serve_forever, daemon=True).start()
     log = tempfile.NamedTemporaryFile("w", delete=False).name
@@ -222,7 +222,7 @@ def run_case_with_data(srv_port, socks_port, trusted, xff, uuid):
     spawn(client_cfg(socks_port, srv_port, uuid, xff), log)
     wait_port(socks_port)
     time.sleep(0.5)
-    code, err = curl_via_socks(socks_port, "http://127.0.0.1:39996/")
+    code, err = curl_via_socks(socks_port, "http://127.0.0.1:12705/")
     time.sleep(0.3)
     for p in procs:
         p.terminate()
@@ -265,27 +265,27 @@ def main():
         print("== A. 配了信任头 + 客户端带 XFF（看服务端日志里的来源） ==")
         # 直接做一次 ws 升级 + 非法 vless 负载：vless 的 `invalid request from <peer>`
         # 会带上改写后的来源（`<xff>:0`），不依赖 curl 与源站是否存活。
-        log = run_ws_case(39990, ["X-Forwarded-For"], XFF_IP)
+        log = run_ws_case(12699, ["X-Forwarded-For"], XFF_IP)
         check("[xff-trusted] 服务端日志里的来源被改写成 XFF IP（端口 0）",
               XFF_IP + ":0" in log, log[-400:])
 
         print("== B. 没配信任头 + 客户端带 XFF ==")
-        _, log = run_case(39992, 39993, [], XFF_IP)
+        _, log = run_case(12701, 12702, [], XFF_IP)
         check('[xff-none] 有 "trustedXForwardedFor" is not configured 的 warning',
               '"sockopt.trustedXForwardedFor" is not configured' in log, log[-400:])
         check("[xff-none] 日志里没有采信 XFF IP", XFF_IP not in log, "")
 
         print("== C. 配了信任头 + 客户端不带 XFF ==")
-        _, log = run_case(39994, 39995, ["X-Forwarded-For"], None)
+        _, log = run_case(12703, 12704, ["X-Forwarded-For"], None)
         check("[xff-absent] 无 XFF 时不报 not-configured / forged",
               "not configured" not in log and "forged" not in log, log[-400:])
 
         print("== E. 真实数据面：配信任头 + 客户端 ws 头带 XFF → 仍拿到 200 ==")
-        head, log = run_case_with_data(39988, 39989, ["X-Forwarded-For"], XFF_IP, UUID)
+        head, log = run_case_with_data(12697, 12698, ["X-Forwarded-For"], XFF_IP, UUID)
         check("[xff-data] 带 XFF 时真实流量仍是 200", head == "200", f"code={head}")
 
         print("== D. 信任头配成 X-Real-IP + 只发 XFF（伪造判定） ==")
-        _, log = run_case(39997, 39998, ["X-Real-IP"], XFF_IP)
+        _, log = run_case(12706, 12707, ["X-Real-IP"], XFF_IP)
         check("[xff-forged] 有 potentially forged 的 error 文案", "potentially forged" in log, log[-400:])
     finally:
         for p in procs:

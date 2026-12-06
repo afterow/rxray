@@ -314,8 +314,8 @@ def sample(proto_label, client_bin, ports, echo_port, strict):
 def main():
     echo_port = echo_server()
     print("ss-2022 首包随机填充（服务端统一官方 26.11.9）")
-    sample("官方", OFFICIAL, (35001, 35002, 35003, 35004), echo_port, strict=False)
-    sample("rxray", RXRAY, (35011, 35012, 35013, 35014), echo_port, strict=True)
+    sample("官方", OFFICIAL, (12356, 12357, 12358, 12359), echo_port, strict=False)
+    sample("rxray", RXRAY, (12360, 12361, 12362, 12363), echo_port, strict=True)
     print(f"{ok} passed, {fail} failed")
     return 0 if fail == 0 else 1
 
