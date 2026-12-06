@@ -401,6 +401,9 @@ pub struct InboundUser {
     pub security: Option<String>,
     /// vmess 用户 `experiments`（官方 `Account.TestsEnabled`）。
     pub experiments: Option<String>,
+    /// vless 入站用户的 `reverse.tag`（官方 `xray.proxy.vless.Reverse.Tag`）：
+    /// 只有非空才允许用 `rvs` 命令建反向通道，否则 `GetReverse` 直接拒。
+    pub reverse: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

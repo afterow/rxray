@@ -1278,6 +1278,21 @@ pub struct User {
     /// vless 出站 users：`padding`（`"100-111-1111.75-0-111"`）。
     #[serde(default)]
     pub padding: Option<String>,
+    /// vless 入站 client 的 `reverse`（官方 `xray.proxy.vless.Reverse`）：带 `tag` 的用户
+    /// 才允许建立反向通道（命令 `rvs`），否则官方在 `GetReverse` 里直接拒。
+    #[serde(default)]
+    pub reverse: Option<ReverseCfg>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct ReverseCfg {
+    /// 官方 `Reverse.Tag`：入站侧表现为「一个可路由的出站」。
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// 只有出站侧的 reverse 才有 `sniffing`；入站侧带它会报
+    /// `VLESS users: inbound's "reverse" can't have "sniffing"`（由配置校验拦）。
+    #[serde(default)]
+    pub sniffing: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
