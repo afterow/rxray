@@ -1368,6 +1368,39 @@ pub struct XdriveSettings {
     pub s3: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "de_lenient_any")]
     pub template: Option<serde_json::Value>,
+    /// 官方 `Config.segment_bytes`：单个分片字节数（默认 512 KiB，上限 16 MiB）。
+    #[serde(default, rename = "segmentBytes", deserialize_with = "de_lenient_u32")]
+    pub segment_bytes: Option<u32>,
+    #[serde(
+        default,
+        rename = "flushIntervalMs",
+        deserialize_with = "de_lenient_u32"
+    )]
+    pub flush_interval_ms: Option<u32>,
+    #[serde(
+        default,
+        rename = "pollIntervalMs",
+        deserialize_with = "de_lenient_u32"
+    )]
+    pub poll_interval_ms: Option<u32>,
+    #[serde(
+        default,
+        rename = "maxPollIntervalMs",
+        deserialize_with = "de_lenient_u32"
+    )]
+    pub max_poll_interval_ms: Option<u32>,
+    #[serde(default, rename = "eagerWindowMs", deserialize_with = "de_lenient_u32")]
+    pub eager_window_ms: Option<u32>,
+    #[serde(default, rename = "holeTimeoutMs", deserialize_with = "de_lenient_u32")]
+    pub hole_timeout_ms: Option<u32>,
+    #[serde(
+        default,
+        rename = "sessionTtlSeconds",
+        deserialize_with = "de_lenient_u32"
+    )]
+    pub session_ttl_seconds: Option<u32>,
+    #[serde(default, deserialize_with = "de_lenient_u32")]
+    pub concurrency: Option<u32>,
 }
 
 /// `masqueSettings`：官方 `MasqueConfig` 的 JSON 字段（`warp` 单列，本步显式不实现）。
