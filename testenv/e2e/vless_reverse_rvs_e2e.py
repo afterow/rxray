@@ -186,8 +186,14 @@ def main():
     print("== 配了 reverse.tag 的用户：连接变成反向通道（portal worker）")
     x_got, x_req, x_end = run_case(RXRAY, "rxray-tag", REVERSE_TAG)
     check("rxray(tag) 落 received request", x_req is not None, str(x_req))
-    # 通道建立时 portal 回 VLESS 响应头 `[0, 0]`，之后连接不再结束。
-    check("rxray(tag) 回 VLESS 响应头", x_got == b"\x00\x00", repr(x_got))
+    # 通道建立时 portal 先回 VLESS 响应头 `[0, 0]`，之后连接不再结束。
+    # 响应头后面可能紧跟 mux 帧：通道注册后 portal 会起 Control 心跳
+    # （官方 `heartbeat` 2 秒一跳、5 跳发 1 条），所以只断言前缀。
+    check(
+        "rxray(tag) 回 VLESS 响应头",
+        x_got is not None and x_got.startswith(b"\x00\x00"),
+        repr(x_got),
+    )
     check("rxray(tag) 不报连接结束", x_end is None, str(x_end))
     check(
         "rxray(tag) 注册为 portal 通道",
