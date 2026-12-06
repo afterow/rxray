@@ -7,19 +7,30 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# 对 tag 发版不取消进行中的流程，避免发版被打断
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  # 统一 Xray 版本，避免多处硬编码不一致
+  XRAY_VERSION: v26.11.9
 
 jobs:
   # ── 快速门禁（PR + push 都跑，约 3-5 min）──────────────────────────────
   gates:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      # 共享 Rust 缓存：与 e2e 的 debug build 共用，显著缩短编译时间
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}
 
       # ubuntu-latest 默认 net.ipv4.ping_group_range="1 0"（关闭非特权 ping socket），
       # dgram_loopback_kernel_echo 会 EACCES。打开范围后该用例真跑收发。
@@ -27,13 +38,22 @@ jobs:
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
 
       # route / confpb 的单元测试要读 geoip.dat / geosite.dat（默认找 testenv/bin），
-      # 该目录不入库，这里从官方 release 取两个数据文件。
+      # 该目录不入库，这里从官方 release 取两个数据文件（带缓存与校验）。
+      - name: 缓存 geo 数据
+        id: geo-cache
+        uses: actions/cache@v4
+        with:
+          path: testenv/bin/geoip.dat testenv/bin/geosite.dat
+          key: geo-${{ env.XRAY_VERSION }}
+
       - name: 准备 geo 数据
+        if: steps.geo-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p testenv/bin
           curl -fsSL -o /tmp/xray.zip \
-            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+            "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
           unzip -o /tmp/xray.zip geoip.dat geosite.dat -d testenv/bin
+          sha256sum testenv/bin/geoip.dat testenv/bin/geosite.dat
 
       - name: cargo fmt
         run: cargo fmt --all --check
@@ -57,11 +77,17 @@ jobs:
   build:
     needs: gates
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # 与 gates 的 debug 构建区分，避免 target 目录互相覆盖
+          shared-key: ${{ runner.os }}-release
 
       - name: cargo build --release
         run: cargo build --release
@@ -88,18 +114,28 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      # 与 gates 共享 debug 缓存，避免重复全量编译
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ runner.os }}
+
       - name: cargo build (debug)
         run: cargo build
 
-      - name: 下载官方 Xray v26.11.9 + geo 数据
+      - name: 下载官方 Xray + geo 数据
         run: |
           mkdir -p testenv/bin
           cd testenv/bin
           curl -fsSL -o xray.zip \
-            https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip
+            "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
           unzip -o xray.zip xray geoip.dat geosite.dat
           chmod +x xray
           ./xray version
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
 
       - name: 安装 e2e 的 python 依赖
         run: |
@@ -138,6 +174,7 @@ jobs:
           - { os: macos-latest, target: aarch64-apple-darwin, name: rxray-macos-arm64, bin: rxray }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: rxray-windows-amd64.exe, bin: rxray.exe }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
@@ -145,6 +182,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # 每个 target 独立缓存，避免矩阵间污染
+          key: ${{ matrix.target }}
+          shared-key: ${{ runner.os }}
 
       - name: cargo build --release
         run: cargo build --release --target ${{ matrix.target }}
@@ -165,6 +208,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: release-build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -173,12 +217,27 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: 创建 Release 并上传产物（重跑时覆盖上传）
+      - name: 校验产物齐全（四平台）
         shell: bash
         run: |
           ls -l dist
-          gh release create "$TAG" dist/* --generate-notes \
-            || gh release upload "$TAG" dist/* --clobber
+          count=$(ls dist | wc -l)
+          if [ "$count" -ne 4 ]; then
+            echo "❌ 期望 4 个产物，实际 $count 个"
+            exit 1
+          fi
+          echo "✅ 4 个平台产物齐全"
+
+      - name: 创建 Release 并上传产物
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖上传产物"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            echo "创建新 Release $TAG"
+            gh release create "$TAG" dist/* --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
