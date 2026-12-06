@@ -501,17 +501,25 @@ pub(crate) async fn dispatch_stream_resolved<C>(
         }
     }
     if let Some(a) = access.as_ref() {
+        // 官方 `app/dispatcher/default.go` 的 Detour 是三态：平台注入的强制出站
+        // `==>`、`router.PickRoute` 命中规则 `->`、落默认出站 `>>`。rxray 没有
+        // 平台强制出站这层，只需按「是否命中规则」区分后两者；`dispatcher_out`
+        // 只在命中且 handler 存在时才被赋值，正好等价于 isPickRoute == 2。
+        let rule_hit = dispatcher_out.is_some();
         let out_tag = dispatcher_out.or_else(|| access_out_tag(&target));
         let detour = if a.detour {
-            Some((inbound_tag.as_str(), out_tag.as_deref().unwrap_or("")))
+            out_tag
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|t| format!("{inbound_tag} {} {t}", if rule_hit { "->" } else { ">>" }))
         } else {
             None
         };
-        crate::logsink::write_access_full(
+        crate::logsink::write_access_detour(
             &log_timestamp(),
             &a.from,
             &a.to,
-            detour,
+            detour.as_deref(),
             a.email.as_deref(),
         );
     }
