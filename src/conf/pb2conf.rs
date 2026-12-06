@@ -1194,7 +1194,7 @@ fn from_vless_in(obj: &Map<String, Value>) -> Result<Value, String> {
         }
     }
     if !users.is_empty() {
-        settings.insert("users".into(), Value::Array(users));
+        settings.insert("clients".into(), Value::Array(users));
     }
     let decryption = obj
         .get("decryption")
@@ -1337,7 +1337,7 @@ fn from_vmess_in(obj: &Map<String, Value>) -> Result<Value, String> {
         }
     }
     if !users.is_empty() {
-        settings.insert("users".into(), Value::Array(users));
+        settings.insert("clients".into(), Value::Array(users));
     }
     Ok(Value::Object(settings))
 }
@@ -1375,7 +1375,7 @@ fn from_trojan_in(obj: &Map<String, Value>) -> Result<Value, String> {
         }
     }
     if !users.is_empty() {
-        settings.insert("users".into(), Value::Array(users));
+        settings.insert("clients".into(), Value::Array(users));
     }
     if let Some(fbs) = obj.get("fallbacks").and_then(|x| x.as_array()) {
         let mut list = Vec::new();
@@ -1452,7 +1452,7 @@ fn from_ss_in(obj: &Map<String, Value>) -> Result<Value, String> {
         }
     }
     if !users.is_empty() {
-        settings.insert("users".into(), Value::Array(users));
+        settings.insert("clients".into(), Value::Array(users));
     }
     let networks = str_list(obj.get("network"));
     if !networks.is_empty() {
