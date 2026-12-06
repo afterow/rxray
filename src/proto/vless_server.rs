@@ -28,7 +28,7 @@ fn find_user<'a>(users: &'a [VlessUser], id: &[u8]) -> Option<&'a VlessUser> {
 pub async fn read_request<S: AsyncRead + Unpin>(
     stream: &mut S,
     users: &[VlessUser],
-) -> io::Result<Request> {
+) -> io::Result<(Request, u64)> {
     // 官方先只读 1 字节版本号（`proxy/vless/encoding/encoding.go`），版本非 0 立即报错。
     // 内层文本直接用官方 `proxy/vless/encoding` 的措辞，外层 `proxy/vless/inbound`
     // 的 `invalid request from <peer>` 由 `serve` 拼（与 26.11.9 实测逐字一致）。
@@ -62,10 +62,13 @@ pub async fn read_request<S: AsyncRead + Unpin>(
     };
     let (email, level) = (account.email.clone(), account.level);
     let addon_len = head[16] as usize;
+    // 请求头已读字节数：version(1) + uuid/flags(17)，其余按解析出的字段累加。
+    let mut hdr: u64 = 18;
     let mut flow = None;
     if addon_len > 0 {
         let mut addon = vec![0u8; addon_len];
         stream.read_exact(&mut addon).await?;
+        hdr += addon_len as u64;
         // addons 是带长度前缀的映射：[len][key][len][value]
         if let Some(flow_bytes) = parse_addon_flow(&addon) {
             flow = Some(flow_bytes);
@@ -74,6 +77,7 @@ pub async fn read_request<S: AsyncRead + Unpin>(
 
     let mut cmd = [0u8; 1];
     stream.read_exact(&mut cmd).await?;
+    hdr += 1;
     if std::env::var_os("RXRAY_DBG").is_some() {
         eprintln!("SDBG addon_len={addon_len} cmd={cmd:?}");
     }
@@ -82,15 +86,18 @@ pub async fn read_request<S: AsyncRead + Unpin>(
         // 官方解析后 Port 保持 0（wire 上没有 port 字段），日志/access 都是 `v1.mux.cool:0`。
         let mut user = [0u8; 16];
         user.copy_from_slice(&head[1..17]);
-        return Ok(Request {
-            uuid: user,
-            target: crate::mux::MUX_COOL_HOST.to_string(),
-            port: 0,
-            flow,
-            udp: false,
-            email,
-            level,
-        });
+        return Ok((
+            Request {
+                uuid: user,
+                target: crate::mux::MUX_COOL_HOST.to_string(),
+                port: 0,
+                flow,
+                udp: false,
+                email,
+                level,
+            },
+            hdr,
+        ));
     }
     if cmd[0] != 1 && cmd[0] != 2 {
         return Err(io::Error::new(
@@ -101,14 +108,17 @@ pub async fn read_request<S: AsyncRead + Unpin>(
     let udp = cmd[0] == 2;
     let mut port_bytes = [0u8; 2];
     stream.read_exact(&mut port_bytes).await?;
+    hdr += 2;
     let port = u16::from_be_bytes(port_bytes);
 
     let mut atyp = [0u8; 1];
     stream.read_exact(&mut atyp).await?;
+    hdr += 1;
     let target = match atyp[0] {
         1 => {
             let mut b = [0u8; 4];
             stream.read_exact(&mut b).await?;
+            hdr += 4;
             std::net::Ipv4Addr::from(b).to_string()
         }
         2 => {
@@ -116,11 +126,13 @@ pub async fn read_request<S: AsyncRead + Unpin>(
             stream.read_exact(&mut l).await?;
             let mut b = vec![0u8; l[0] as usize];
             stream.read_exact(&mut b).await?;
+            hdr += 1 + b.len() as u64;
             String::from_utf8_lossy(&b).into_owned()
         }
         3 => {
             let mut b = [0u8; 16];
             stream.read_exact(&mut b).await?;
+            hdr += 16;
             std::net::Ipv6Addr::from(b).to_string()
         }
         other => {
@@ -133,15 +145,18 @@ pub async fn read_request<S: AsyncRead + Unpin>(
 
     let mut user = [0u8; 16];
     user.copy_from_slice(&head[1..17]);
-    Ok(Request {
-        uuid: user,
-        target,
-        port,
-        flow,
-        udp,
-        email,
-        level,
-    })
+    Ok((
+        Request {
+            uuid: user,
+            target,
+            port,
+            flow,
+            udp,
+            email,
+            level,
+        },
+        hdr,
+    ))
 }
 
 fn parse_addon_flow(addon: &[u8]) -> Option<String> {
@@ -258,7 +273,7 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         pos: 0,
         inner: stream,
     };
-    let req = match read_request(&mut stream, users).await {
+    let (req, hdr_len) = match read_request(&mut stream, users).await {
         Ok(r) => r,
         Err(e) => {
             // 官方 `proxy/vless/inbound/inbound.go:517`：读请求失败写 rejected
@@ -301,7 +316,7 @@ pub async fn serve_with_peer<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
             return Err(io::Error::new(e.kind(), wrapped));
         }
     };
-    handle_request(stream, req, peer, local, udp, tcp, sid).await
+    handle_request(stream, req, peer, local, udp, tcp, sid, hdr_len).await
 }
 
 /// 带 `settings.fallbacks` 的 VLESS 入站：说不上 VLESS 的普通 TLS
@@ -339,7 +354,18 @@ where
                     captured.len()
                 );
             }
-            handle_request(stream, req, peer, local, udp, tcp, crate::session::new_id()).await
+            let (req, hdr_len) = req;
+            handle_request(
+                stream,
+                req,
+                peer,
+                local,
+                udp,
+                tcp,
+                crate::session::new_id(),
+                hdr_len,
+            )
+            .await
         }
         Err(e) => {
             let captured = tee.log.clone();
@@ -679,6 +705,9 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     udp: Option<crate::trojan_server::UdpRouteCtx>,
     tcp: Option<(std::sync::Arc<crate::Ctx>, String)>,
     sid: u32,
+    // 请求头已读字节数：官方 `inbound>>>tag>>>traffic>>>uplink` 含这段（实测 IPv4
+    // 目标为 26 字节），由 `read_request` 累加后传进来。
+    hdr_len: u64,
 ) -> io::Result<()> {
     // `statsUserOnline`：连上即登记该 IP，连接结束（任何路径返回）时移除。
     let _online = if crate::stats::tracks_online(req.level) && !req.email.is_empty() {
@@ -823,6 +852,9 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     if let Some((ctx, tag)) = tcp {
         stream.write_all(&[0u8, 0u8]).await?;
         stream.flush().await?;
+        // 官方明文 vless 的 inbound uplink 含请求头（26.11.9 实测：5 字节回环
+        // `firstLen = 31`、uplink 31）；payload 由 dispatcher 的泵另行记账。
+        crate::stats::add_inbound(&tag, hdr_len, 0);
         // 官方 access 行：`from <peer> accepted tcp:<host>:<port> [<inTag> >> <outTag>]`，
         // 与 `received request` 同一个 ctx（出站失败行也复用这个 id）。
         let access = peer.map(|p| crate::AccessCtx {
@@ -938,7 +970,7 @@ mod tests {
         req.push(3); // command: mux
         let (mut a, mut b) = tokio::io::duplex(64);
         a.write_all(&req).await.unwrap();
-        let r = read_request(&mut b, &users).await.unwrap();
+        let (r, _hdr) = read_request(&mut b, &users).await.unwrap();
         assert_eq!(r.target, crate::mux::MUX_COOL_HOST);
         assert_eq!(r.port, 0);
         assert!(!r.udp);
