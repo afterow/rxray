@@ -369,17 +369,14 @@ impl Router {
                 .first()
                 .map(|o| o.tag.clone().unwrap_or_else(|| "direct".to_string()))
                 .unwrap_or_else(|| "direct".to_string());
-            // 只有 `roundRobin` 需要跨请求的状态，其余策略每次现算。
+            // 每个 balancer 都留一个调用序号计数器：`roundRobin` 用它轮转，
+            // `xray.router.PickOutbound` 也用它——两者共用同一个计数器，脚本连续
+            // 多次选同一个 balancer 才能像官方那样在成员间轮转。只给 roundRobin
+            // 建计数器会让非 roundRobin 的调用落到「按 rules 数量算出的常量」，
+            // 结果是每次选中同一个成员。
             let rr_seq = routing
                 .balancers
                 .iter()
-                .filter(|b| {
-                    b.strategy
-                        .as_ref()
-                        .and_then(|s| s.kind.as_deref())
-                        .map(|k| k.eq_ignore_ascii_case("roundRobin"))
-                        .unwrap_or(false)
-                })
                 .map(|b| (b.tag.clone(), std::sync::atomic::AtomicUsize::new(0)))
                 .collect();
             let outbound_tags = cfg
@@ -509,9 +506,8 @@ impl Router {
         if candidates.is_empty() {
             return Err(format!("balancer {tag} has no available outbound"));
         }
-        let seq = self
-            .balancer_round_robin_seq(tag)
-            .unwrap_or_else(|| (self.rules.len() + tag.len()) % candidates.len());
+        // 每次调用都推进计数器：官方 `roundRobin` 就是按调用顺序取下一个成员。
+        let seq = self.balancer_round_robin_seq(tag).unwrap_or(0);
         // 没有 observatory 数据可参考，random / leastLoad 也只能按轮转取，
         // 保证同一次配置下不会把脚本的 `PickOutbound` 固定在同一个出站。
         let _ = strategy;
