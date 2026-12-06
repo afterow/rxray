@@ -317,6 +317,22 @@ impl<S> UnpadReader<S> {
         }
     }
 
+    /// 服务端方向：不消费响应头那 2 字节（那是下行方向的事），直接
+    /// 解客户端上行。官方 vision 客户端首块带 UUID，rxray 自己的
+    /// 客户端发裸流；`Unpad::push` 对这两种都自适应。
+    pub fn server(inner: S, uuid: [u8; 16]) -> Self {
+        Self {
+            inner,
+            unpad: Unpad::new(uuid),
+            state: VisionState::new(),
+            pending: Vec::new(),
+            bypass: false,
+            ack_left: 0,
+            xtls_logged: false,
+            raw_downlink: None,
+        }
+    }
+
     pub fn raw(inner: S) -> Self {
         Self {
             inner,
@@ -561,5 +577,23 @@ mod tests {
         assert!(u.push(&block[..10]).is_empty());
         let out = u.push(&block[10..]);
         assert_eq!(out, b"abcdef");
+    }
+
+    #[test]
+    fn server_reader_does_not_consume_ack_bytes() {
+        // `UnpadReader::new` 是客户端读侧：先吞掉服务端响应头的 2 字节；
+        // `server` 是服务端读侧：上行首块就是带 UUID 的填充块，一个字节都不能丢。
+        assert_eq!(UnpadReader::new(Vec::<u8>::new(), uuid()).ack_left, 2);
+        assert_eq!(UnpadReader::server(Vec::<u8>::new(), uuid()).ack_left, 0);
+        assert_eq!(UnpadReader::raw(Vec::<u8>::new()).ack_left, 0);
+
+        // 服务端读侧拿到官方 vision 客户端的首块能解出内容；
+        // 拿到 rxray 自己的裸流则原样透传（`Unpad::push` 初始态自适应）。
+        let mut once = Some(uuid());
+        let block = pad_block(&mut once, CMD_END, b"hello", 2);
+        let mut u = Unpad::new(uuid());
+        assert_eq!(u.push(&block), b"hello");
+        let mut u = Unpad::new(uuid());
+        assert_eq!(u.push(b"\x08\x00raw-mux-frame"), b"\x08\x00raw-mux-frame");
     }
 }
