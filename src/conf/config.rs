@@ -738,7 +738,9 @@ pub struct SniffingCfg {
 pub struct Inbound {
     #[serde(default)]
     pub tag: Option<String>,
-    /// 官方 `SniffingConfig`：当前 rxray 只做配置期校验，嗅探本身未实现。
+    /// 官方 `SniffingConfig`：这里只做配置期校验与结构承载；真正的嗅探在
+    /// `app/dispatch.rs` 的分发路径上做（TCP 先 `peek` 首包认 HTTP/TLS，UDP 侧只认 QUIC），
+    /// 命中 `destOverride` 后覆盖路由用的目标。
     #[serde(default)]
     pub sniffing: Option<SniffingCfg>,
     #[serde(default)]
