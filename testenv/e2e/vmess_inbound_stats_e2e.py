@@ -11,7 +11,8 @@ vmess 的请求头在客户端侧带随机 padding（header padding 0..15，开�
 
   * uplink  >= payload + 16(authID) + 18(len) + 8(nonce) + 38(最小明文头) + 16(tag)
   * uplink  <= payload + 2048（上限，防止把 payload 重复计多次）
-  * downlink >= payload + 16（响应头），<= payload + 64
+  * downlink：官方可能为 0（下行命中 `CopyRawConn` 的 splice 零拷贝，绕过
+    `WriteCounter`，与 vless 同一现象），rxray 记响应头 + payload
 
 两侧都用官方 26.11.9 作客户端（同一个 socks 入站 + vmess 出站），保证
 「客户端行为」这一侧的变量被消掉。
@@ -257,11 +258,19 @@ def run_side(server_bin, label, vport, aport, sport, echo_port):
             up <= 2048,
             f"got={up}",
         )
-        check(
-            f"{label} downlink 含响应头（>={len(PAYLOAD) + 16}）",
-            down >= len(PAYLOAD) + 16,
-            f"got={down}",
-        )
+        if label == "官方":
+            # 命中 splice 时官方 downlink 为 0；未命中时含响应头。
+            check(
+                f"{label} downlink 为 0（splice）或含响应头",
+                down == 0 or down >= len(PAYLOAD) + 16,
+                f"got={down}",
+            )
+        else:
+            check(
+                f"{label} downlink 含响应头（>={len(PAYLOAD) + 16}）",
+                down >= len(PAYLOAD) + 16,
+                f"got={down}",
+            )
         check(
             f"{label} downlink 未重复计数 payload（<=64）",
             down <= 64,
