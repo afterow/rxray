@@ -378,7 +378,9 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // 用一对 `duplex` 把它翻译成裸字节流（上行 `read -> write_chunk`，下行
     // `read_chunk -> write`），再交给统一分发（batch 294）。
     if let Some((ctx, tag)) = tcp_ctx {
-        let (a, b) = tokio::io::duplex(64 * 1024);
+        // 官方 vmess 入站的 link 是 dispatcher 的 `pipe.New(pipe.OptionsFromContext(ctx))`，
+        // 容量取该 level 的 `bufferSize`（`policy.levels.*.bufferSize` / `XRAY_RAY_BUFFER_SIZE`）。
+        let (a, b) = tokio::io::duplex(crate::app::policy::pipe_capacity(level));
         let (mut br, mut bw) = tokio::io::split(b);
         let email_pump = email.clone();
         tokio::spawn(async move {
