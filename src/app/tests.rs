@@ -3010,3 +3010,53 @@ mod dns_server_kind_tests {
         }
     }
 }
+
+#[test]
+fn dynamic_inbound_pb_roundtrip_keeps_clients() {
+    // `xray api adi` 拿到的入站是 pb：`build_inbound_for_api` → pb 字节 →
+    // `config_from_pb` 再变回配置。pb 里入站用户字段叫 `users`，配置里叫 `clients`，
+    // 少这一步 vless/vmess/trojan/ss 都会报 `no valid clients`。
+    let raw = serde_json::json!({
+        "tag": "v", "listen": "127.0.0.1", "port": 25031, "protocol": "vless",
+        "settings": {
+            "clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "email": "a@b"}],
+            "decryption": "none"
+        },
+        "streamSettings": {"network": "tcp"}
+    });
+    let built = crate::confpb::build_inbound_for_api(&raw).unwrap();
+    let bytes =
+        crate::pbjson::encode_message("xray.core.Config", &serde_json::json!({"inbound": [built]}))
+            .unwrap();
+    let back = crate::conf::pb2conf::config_from_pb(&bytes).unwrap();
+    let cfg: crate::config::Config = serde_json::from_value(back).unwrap();
+    let inb = cfg.inbounds.first().unwrap();
+    let st = inb.settings.as_ref().unwrap();
+    assert_eq!(st.clients.len(), 1);
+    assert_eq!(st.clients[0].id, "b831381d-6324-4d53-ad4f-8cda48b30811");
+    assert_eq!(st.decryption.as_deref(), Some("none"));
+}
+
+#[test]
+fn dynamic_inbound_build_error_wraps_like_official() {
+    // 官方 `InboundDetourConfig.Build()` 分两层包：loader 阶段（协议不在注册表）与
+    // handler 构建阶段（`VLESS settings: ...`）。
+    assert_eq!(
+        crate::confpb::inbound_build_error("nosuchproto", "unknown config id: nosuchproto"),
+        "infra/conf: failed to load inbound detour config for protocol nosuchproto > \
+infra/conf: unknown config id: nosuchproto"
+    );
+    assert_eq!(
+        crate::confpb::inbound_build_error(
+            "vless",
+            "VLESS settings: please add/set \"decryption\":\"none\""
+        ),
+        "infra/conf: failed to build inbound handler for protocol vless > \
+infra/conf: VLESS settings: please add/set \"decryption\":\"none\""
+    );
+    // 内层已经带 `infra/conf:` 前缀时不重复加。
+    assert_eq!(
+        crate::confpb::inbound_build_error("socks", "infra/conf: bad settings"),
+        "infra/conf: failed to build inbound handler for protocol socks > infra/conf: bad settings"
+    );
+}
