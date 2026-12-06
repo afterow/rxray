@@ -642,6 +642,8 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
     // `Ctx` 就绪后回填给 api 服务（它比 `Ctx` 更早启动，之前只有配置快照）。
     if let Some(s) = &api_state {
         s.set_ctx(ctx.clone());
+        // `api adi` 起 vless/vmess/trojan 时要按启动时的同一份配置复制出站、路由等段。
+        s.set_cfg(std::sync::Arc::new(cfg.clone()));
     }
     // 官方 `tcp://` / `https://`（不带 `+local`）把「拨到 DNS 服务器」交给 dispatcher：
     // 先按路由规则选出站，再由出站把连接打到 DNS 服务器。`Ctx` 就绪后回填这个回调，
@@ -773,172 +775,252 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
     }
 
     // 每个入站一个监听；socks 与 http 共用同一个分发器。
-    let mut tasks = Vec::new();
+    let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     for inb in &cfg.inbounds {
-        // vless/vmess/trojan 入站由 `run_server`（独立任务）负责，这里不能重复绑端口。
-        if matches!(inb.protocol.as_str(), "vless" | "vmess" | "trojan") {
-            continue;
+        tasks.extend(spawn_inbound_listeners(ctx.clone(), &cfg, inb, &api_gateways, false).await?);
+    }
+    let had_tasks = !tasks.is_empty();
+    for t in tasks {
+        let _ = t.await;
+    }
+    for t in server_tasks {
+        let _ = t.await;
+    }
+    if !had_tasks {
+        // 没有任何监听任务可 await 时，官方进程仍然是常驻的；直接 return 会让运行时销毁。
+        std::future::pending::<()>().await;
+    }
+    Ok(())
+}
+
+/// 按单个 inbound 起监听，返回本轮起的任务（`dokodemo-door` 会同时起 TCP 与 UDP 两个）。
+///
+/// `run` 启动时逐条调用；`xray api adi` 走的是同一条路径 —— 官方 `AddInbound` 会真的
+/// `Start()` 这个 handler 并绑定端口，rxray 早先只往 API 快照里塞一条，`lsi` 能看到、
+/// 端口却没人听。`dynamic` 为真时，`vless`/`vmess`/`trojan` 这类由 `run_server`
+/// 负责的协议也在这里单独起一个。
+pub(crate) async fn spawn_inbound_listeners(
+    ctx: std::sync::Arc<crate::app::router::Ctx>,
+    cfg: &Config,
+    inb: &crate::config::Inbound,
+    api_gateways: &[(String, String)],
+    dynamic: bool,
+) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+    let mut out: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // vless/vmess/trojan 入站由 `run_server` 跑：启动时 `run` 里已经按子 config 排好队，
+    // 动态添加（`xray api adi`）时这里自己起一个 —— 否则新加的节点根本不会监听。
+    if matches!(inb.protocol.as_str(), "vless" | "vmess" | "trojan") {
+        if dynamic {
+            let mut sub = cfg.clone();
+            sub.inbounds = vec![inb.clone()];
+            let ctx_srv = ctx.clone();
+            out.push(tokio::spawn(async move {
+                if let Err(e) = crate::app::runserver::run_server(&sub, ctx_srv).await {
+                    eprintln!("rxray: server: {e}");
+                }
+            }));
         }
-        let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
-        let listen = crate::sockopt::join_host_port(&host, inb.port.unwrap_or(0));
-        let tag = inb.tag.clone().unwrap_or_else(|| "in".to_string());
-        // API 网关入站已经由内置 gRPC handler 接管，不能再按 dokodemo 拨号。
-        if api_gateways.iter().any(|(t, _)| *t == tag) {
-            continue;
-        }
-        match inb.protocol.as_str() {
-            "socks" => {
-                let l = TcpListener::bind(&listen)
+        return Ok(out);
+    }
+    let host = inb.listen.clone().unwrap_or_else(|| "0.0.0.0".to_string());
+    let listen = crate::sockopt::join_host_port(&host, inb.port.unwrap_or(0));
+    let tag = inb.tag.clone().unwrap_or_else(|| "in".to_string());
+    // API 网关入站已经由内置 gRPC handler 接管，不能再按 dokodemo 拨号。
+    if api_gateways.iter().any(|(t, _)| *t == tag) {
+        return Ok(out);
+    }
+    match inb.protocol.as_str() {
+        "socks" => {
+            let l = TcpListener::bind(&listen)
+                .await
+                .map_err(|e| format!("bind {listen}: {e}"))?;
+            log_line(
+                LogLevel::Info,
+                &format!("transport/internet/tcp: listening tcp on {listen}"),
+            );
+            let accounts = inb
+                .settings
+                .as_ref()
+                .map(|s| {
+                    s.accounts
+                        .iter()
+                        .map(|a| (a.user.clone(), a.pass.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            // 官方 `inbound.Gateway` = 监听配置，CONNECT 成功响应直接回它（listen 缺省 0.0.0.0）。
+            let bnd = listen.parse::<std::net::SocketAddr>().ok();
+            // 官方 `filter` 包的是 tcp `Listener`：socks 入站同样适用。
+            let mask = maskfilter::from_inbound(inb, true)?;
+            let ctx = ctx.clone();
+            // 官方 `ServerConfig.UdpEnabled`：没写 `settings.udp: true` 时 UDP ASSOCIATE
+            // 在握手阶段就回 0x07 并写 rejected 行（`UDP is not enabled.`）。
+            let udp_ok = inb.settings.as_ref().and_then(|s| s.udp).unwrap_or(false);
+            // 官方 socks 入站在首字节不是 `0x05` / `0x04` 时把连接回退给 HTTP 解析
+            // （`proxy/socks` 内嵌的 http handler；失败时报 `proxy/http: failed to read http request …`）。
+            let h = std::sync::Arc::new(
+                httpin::Handler::detached(accounts.clone())
                     .await
-                    .map_err(|e| format!("bind {listen}: {e}"))?;
-                log_line(
-                    LogLevel::Info,
-                    &format!("transport/internet/tcp: listening tcp on {listen}"),
-                );
-                let accounts = inb
-                    .settings
-                    .as_ref()
-                    .map(|s| {
-                        s.accounts
-                            .iter()
-                            .map(|a| (a.user.clone(), a.pass.clone()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                // 官方 `inbound.Gateway` = 监听配置，CONNECT 成功响应直接回它（listen 缺省 0.0.0.0）。
-                let bnd = listen.parse::<std::net::SocketAddr>().ok();
-                // 官方 `filter` 包的是 tcp `Listener`：socks 入站同样适用。
-                let mask = maskfilter::from_inbound(inb, true)?;
-                let ctx = ctx.clone();
-                // 官方 `ServerConfig.UdpEnabled`：没写 `settings.udp: true` 时 UDP ASSOCIATE
-                // 在握手阶段就回 0x07 并写 rejected 行（`UDP is not enabled.`）。
-                let udp_ok = inb.settings.as_ref().and_then(|s| s.udp).unwrap_or(false);
-                // 官方 socks 入站在首字节不是 `0x05` / `0x04` 时把连接回退给 HTTP 解析
-                // （`proxy/socks` 内嵌的 http handler；失败时报 `proxy/http: failed to read http request …`）。
-                let h = std::sync::Arc::new(
-                    httpin::Handler::detached(accounts.clone())
-                        .await
-                        .map_err(|e| format!("socks http fallback: {e}"))?,
-                );
-                tasks.push(tokio::spawn(async move {
-                    loop {
-                        let accepted = match maskfilter::accept_checked(&l, mask.as_ref()).await {
-                            Ok((c, _)) => {
-                                let peer = c.peer_addr().ok();
-                                let mut first = [0u8; 1];
-                                let socks_first = c
-                                    .peek(&mut first)
-                                    .await
-                                    .map(|n| n > 0 && (first[0] == 0x05 || first[0] == 0x04))
-                                    .unwrap_or(false);
-                                if !socks_first {
-                                    if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid, hs_read))) = h.handle_stream(c, None).await {
-                                        let reply = match mode {
-                                            httpin::Mode::Tunnel => Reply::Http200,
-                                            httpin::Mode::Forward => Reply::Silent,
-                                        };
-                                        let reply_len =
-                                            if matches!(reply, Reply::Http200) { 39 } else { 0 };
-                                        crate::stats::add_inbound(&tag, hs_read, reply_len);
-                                        ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false, Some(hs_sid), false);
-                                    }
-                                    continue;
+                    .map_err(|e| format!("socks http fallback: {e}"))?,
+            );
+            out.push(tokio::spawn(async move {
+                loop {
+                    let accepted = match maskfilter::accept_checked(&l, mask.as_ref()).await {
+                        Ok((c, _)) => {
+                            let peer = c.peer_addr().ok();
+                            let mut first = [0u8; 1];
+                            let socks_first = c
+                                .peek(&mut first)
+                                .await
+                                .map(|n| n > 0 && (first[0] == 0x05 || first[0] == 0x04))
+                                .unwrap_or(false);
+                            if !socks_first {
+                                if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid, hs_read))) =
+                                    h.handle_stream(c, None).await
+                                {
+                                    let reply = match mode {
+                                        httpin::Mode::Tunnel => Reply::Http200,
+                                        httpin::Mode::Forward => Reply::Silent,
+                                    };
+                                    let reply_len = if matches!(reply, Reply::Http200) {
+                                        39
+                                    } else {
+                                        0
+                                    };
+                                    crate::stats::add_inbound(&tag, hs_read, reply_len);
+                                    ctx.spawn_dispatch(
+                                        c,
+                                        r,
+                                        tag.clone(),
+                                        reply,
+                                        pre,
+                                        attrs,
+                                        false,
+                                        false,
+                                        Some(url),
+                                        false,
+                                        Some(hs_sid),
+                                        false,
+                                    );
                                 }
-                                match socks::handshake_ex(c, &accounts, udp_ok).await {
-                                    Ok(v) => Ok(v),
-                                    Err(e) => {
-                                        // 官方 `server.go` processTCP：握手失败且 source 有效 → rejected 行
-                                        // （To 为空 → `rejected` 与 Reason 之间两个空格），随后 worker 写
-                                        // `connection ends > proxy/socks: failed to read request > …`。
-                                        // 例外：未知 Socks 版本官方实测不写（首字节非 5/4 走 HTTP 回退）。
-                                        //
-                                        // b470：standalone socks 与 mixed 同走官方 proxy/socks Server
-                                        // （infra/conf/xray.go 中 "mixed" 也映射 SocksServerConfig），
-                                        // 行序对齐 b469a mixed 臂的 ends→rejected。注意官方 access rejected
-                                        // 与 inbound ends 由两个异步 buffered logger 写出，实测行序竞态
-                                        // （b470 8 轮 × standalone/mixed 双协议双序均现，证据见
-                                        // artifacts/logs/b470-official-standalone-fore-run1.log 与
-                                        // b470-order-repeat 记录），rxray 按 b469a 既定口径确定性地先写
-                                        // ends 再写 rejected；官方侧行序在定点脚本中仅软记录、不判失败。
-                                        let msg = e.to_string();
-                                        if let Some(p) = peer.filter(|_| !msg.starts_with("unknown Socks version")) {
-                                            // 先写 connection ends（inbound Info 通道）。
-                                            if socks::handshake_writes_ends(&msg) {
-                                                crate::log_inbound_connection_end(
-                                                    Some("proxy/socks"),
-                                                    &format!("failed to read request > proxy/socks: {msg}"),
-                                                );
-                                            }
-                                            // 再写 rejected access 行（access 通道，To 为空 → 两空格）。
-                                            crate::logsink::write_access_status(
-                                                &log_timestamp(),
-                                                &format!("tcp:{p}"),
-                                                "rejected",
-                                                "",
-                                                None,
-                                                Some(&if msg == "EOF" || msg == "unexpected EOF" {
-                                                    msg.clone()
-                                                } else {
-                                                    format!("proxy/socks: {msg}")
-                                                }),
-                                                None,
+                                continue;
+                            }
+                            match socks::handshake_ex(c, &accounts, udp_ok).await {
+                                Ok(v) => Ok(v),
+                                Err(e) => {
+                                    // 官方 `server.go` processTCP：握手失败且 source 有效 → rejected 行
+                                    // （To 为空 → `rejected` 与 Reason 之间两个空格），随后 worker 写
+                                    // `connection ends > proxy/socks: failed to read request > …`。
+                                    // 例外：未知 Socks 版本官方实测不写（首字节非 5/4 走 HTTP 回退）。
+                                    //
+                                    // b470：standalone socks 与 mixed 同走官方 proxy/socks Server
+                                    // （infra/conf/xray.go 中 "mixed" 也映射 SocksServerConfig），
+                                    // 行序对齐 b469a mixed 臂的 ends→rejected。注意官方 access rejected
+                                    // 与 inbound ends 由两个异步 buffered logger 写出，实测行序竞态
+                                    // （b470 8 轮 × standalone/mixed 双协议双序均现，证据见
+                                    // artifacts/logs/b470-official-standalone-fore-run1.log 与
+                                    // b470-order-repeat 记录），rxray 按 b469a 既定口径确定性地先写
+                                    // ends 再写 rejected；官方侧行序在定点脚本中仅软记录、不判失败。
+                                    let msg = e.to_string();
+                                    if let Some(p) =
+                                        peer.filter(|_| !msg.starts_with("unknown Socks version"))
+                                    {
+                                        // 先写 connection ends（inbound Info 通道）。
+                                        if socks::handshake_writes_ends(&msg) {
+                                            crate::log_inbound_connection_end(
+                                                Some("proxy/socks"),
+                                                &format!(
+                                                    "failed to read request > proxy/socks: {msg}"
+                                                ),
                                             );
                                         }
-                                        Err(e)
+                                        // 再写 rejected access 行（access 通道，To 为空 → 两空格）。
+                                        crate::logsink::write_access_status(
+                                            &log_timestamp(),
+                                            &format!("tcp:{p}"),
+                                            "rejected",
+                                            "",
+                                            None,
+                                            Some(&if msg == "EOF" || msg == "unexpected EOF" {
+                                                msg.clone()
+                                            } else {
+                                                format!("proxy/socks: {msg}")
+                                            }),
+                                            None,
+                                        );
                                     }
-                                }
-                            }
-                            Err(e) => Err(e),
-                        };
-                        match accepted {
-                            Ok((c, r, hs_read, hs_written)) => {
-                                // 官方 inbound 统计含 SOCKS 握手、请求与成功应答字节：
-                                // 应答是 v4 的 8 字节或 v5 的 10 字节（BND 为 IPv4 时）。
-                                let reply_len = if r.socks4 { 8 } else { 10 };
-                                crate::stats::add_inbound(&tag, hs_read, hs_written + reply_len);
-                                // socks 入站同样创建 AccessMessage（官方 `server.go:147`）。
-                                // SOCKS4 的成功应答已经在 `handshake_ex` 里按 v4 格式写过，
-                                // 这里必须静默（否则客户端会先读到一条多余的 socks5 应答）。
-                                let reply = if r.socks4 { Reply::Silent } else { Reply::Socks { bnd } };
-                                ctx.spawn_dispatch(c, r, tag.clone(), reply, Vec::new(), Vec::new(), true, true, None, false, None, true)
-                            }
-                            Err(e) => {
-                                if e.kind() != io::ErrorKind::PermissionDenied {
-                                    eprintln!("rxray: socks accept error: {e}");
+                                    Err(e)
                                 }
                             }
                         }
+                        Err(e) => Err(e),
+                    };
+                    match accepted {
+                        Ok((c, r, hs_read, hs_written)) => {
+                            // 官方 inbound 统计含 SOCKS 握手、请求与成功应答字节：
+                            // 应答是 v4 的 8 字节或 v5 的 10 字节（BND 为 IPv4 时）。
+                            let reply_len = if r.socks4 { 8 } else { 10 };
+                            crate::stats::add_inbound(&tag, hs_read, hs_written + reply_len);
+                            // socks 入站同样创建 AccessMessage（官方 `server.go:147`）。
+                            // SOCKS4 的成功应答已经在 `handshake_ex` 里按 v4 格式写过，
+                            // 这里必须静默（否则客户端会先读到一条多余的 socks5 应答）。
+                            let reply = if r.socks4 {
+                                Reply::Silent
+                            } else {
+                                Reply::Socks { bnd }
+                            };
+                            ctx.spawn_dispatch(
+                                c,
+                                r,
+                                tag.clone(),
+                                reply,
+                                Vec::new(),
+                                Vec::new(),
+                                true,
+                                true,
+                                None,
+                                false,
+                                None,
+                                true,
+                            )
+                        }
+                        Err(e) => {
+                            if e.kind() != io::ErrorKind::PermissionDenied {
+                                eprintln!("rxray: socks accept error: {e}");
+                            }
+                        }
                     }
-                }));
-            }
-            // xray 的 `mixed`：同一端口先按首字节分流，0x05 走 SOCKS5，其余按 HTTP 代理。
-            // v2rayN 生成的客户端配置默认就是 `protocol: "mixed"`。
-            "mixed" => {
-                let l = TcpListener::bind(&listen)
+                }
+            }));
+        }
+        // xray 的 `mixed`：同一端口先按首字节分流，0x05 走 SOCKS5，其余按 HTTP 代理。
+        // v2rayN 生成的客户端配置默认就是 `protocol: "mixed"`。
+        "mixed" => {
+            let l = TcpListener::bind(&listen)
+                .await
+                .map_err(|e| format!("bind {listen}: {e}"))?;
+            log_tcp_listening(&listen);
+            let accounts: Vec<(String, String)> = inb
+                .settings
+                .as_ref()
+                .map(|s| {
+                    s.accounts
+                        .iter()
+                        .map(|a| (a.user.clone(), a.pass.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let h = std::sync::Arc::new(
+                httpin::Handler::detached(accounts.clone())
                     .await
-                    .map_err(|e| format!("bind {listen}: {e}"))?;
-                log_tcp_listening(&listen);
-                let accounts: Vec<(String, String)> = inb
-                    .settings
-                    .as_ref()
-                    .map(|s| {
-                        s.accounts
-                            .iter()
-                            .map(|a| (a.user.clone(), a.pass.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let h = std::sync::Arc::new(
-                    httpin::Handler::detached(accounts.clone())
-                        .await
-                        .map_err(|e| format!("mixed http handler: {e}"))?,
-                );
-                let bnd = listen.parse::<std::net::SocketAddr>().ok();
-                let mask = maskfilter::from_inbound(inb, true)?;
-                // mixed 的 socks 部分按本入站的 `settings.udp` 决定 UDP ASSOCIATE。
-                let udp_ok = inb.settings.as_ref().and_then(|s| s.udp).unwrap_or(false);
-                let ctx = ctx.clone();
-                tasks.push(tokio::spawn(async move {
+                    .map_err(|e| format!("mixed http handler: {e}"))?,
+            );
+            let bnd = listen.parse::<std::net::SocketAddr>().ok();
+            let mask = maskfilter::from_inbound(inb, true)?;
+            // mixed 的 socks 部分按本入站的 `settings.udp` 决定 UDP ASSOCIATE。
+            let udp_ok = inb.settings.as_ref().and_then(|s| s.udp).unwrap_or(false);
+            let ctx = ctx.clone();
+            out.push(tokio::spawn(async move {
                     loop {
                         match maskfilter::accept_checked(&l, mask.as_ref()).await {
                             Ok((s, _)) => {
@@ -1032,72 +1114,72 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         }
                     }
                 }));
-            }
-            "http" => {
-                let users = inb
-                    .settings
-                    .as_ref()
-                    .map(|s| {
-                        s.accounts
-                            .iter()
-                            .map(|a| (a.user.clone(), a.pass.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let h = std::sync::Arc::new(
-                    httpin::Handler::bind(&listen, users)
-                        .await
-                        .map_err(|e| format!("bind {listen}: {e}"))?
-                        .with_filter(maskfilter::from_inbound(inb, true)?.map(std::sync::Arc::new)),
-                );
-                log_tcp_listening(&listen);
-                let ctx = ctx.clone();
-                tasks.push(tokio::spawn(async move {
-                    loop {
-                        match h.accept().await {
-                            Ok((c, r, mode, pre, attrs, url, hs_sid, hs_read)) => {
-                                let reply = match mode {
-                                    httpin::Mode::Tunnel => Reply::Http200,
-                                    httpin::Mode::Forward => Reply::Silent,
-                                };
-                                // 官方 inbound 统计含 HTTP 请求头与 200 应答的字节。
-                                let reply_len = if matches!(reply, Reply::Http200) {
-                                    39
-                                } else {
-                                    0
-                                };
-                                crate::stats::add_inbound(&tag, hs_read, reply_len);
-                                ctx.spawn_dispatch(
-                                    c,
-                                    r,
-                                    tag.clone(),
-                                    reply,
-                                    pre,
-                                    attrs,
-                                    false,
-                                    false,
-                                    Some(url),
-                                    false,
-                                    Some(hs_sid),
-                                    false,
-                                );
-                            }
-                            Err(e) => eprintln!("rxray: http accept error: {e}"),
+        }
+        "http" => {
+            let users = inb
+                .settings
+                .as_ref()
+                .map(|s| {
+                    s.accounts
+                        .iter()
+                        .map(|a| (a.user.clone(), a.pass.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let h = std::sync::Arc::new(
+                httpin::Handler::bind(&listen, users)
+                    .await
+                    .map_err(|e| format!("bind {listen}: {e}"))?
+                    .with_filter(maskfilter::from_inbound(inb, true)?.map(std::sync::Arc::new)),
+            );
+            log_tcp_listening(&listen);
+            let ctx = ctx.clone();
+            out.push(tokio::spawn(async move {
+                loop {
+                    match h.accept().await {
+                        Ok((c, r, mode, pre, attrs, url, hs_sid, hs_read)) => {
+                            let reply = match mode {
+                                httpin::Mode::Tunnel => Reply::Http200,
+                                httpin::Mode::Forward => Reply::Silent,
+                            };
+                            // 官方 inbound 统计含 HTTP 请求头与 200 应答的字节。
+                            let reply_len = if matches!(reply, Reply::Http200) {
+                                39
+                            } else {
+                                0
+                            };
+                            crate::stats::add_inbound(&tag, hs_read, reply_len);
+                            ctx.spawn_dispatch(
+                                c,
+                                r,
+                                tag.clone(),
+                                reply,
+                                pre,
+                                attrs,
+                                false,
+                                false,
+                                Some(url),
+                                false,
+                                Some(hs_sid),
+                                false,
+                            );
                         }
+                        Err(e) => eprintln!("rxray: http accept error: {e}"),
                     }
-                }));
-            }
-            // `tun` 入站：官方在 Handler.Init 里 NewTun（拿不到设备直接失败）。
-            // 本环境无 /dev/net/tun、无 CAP_NET_ADMIN，因此只做配置加载 + 结构测试，
-            // 数据面（用户态栈 + 路由回注）显式报未实现，避免「看起来起来了其实没用」。
-            "tun" => {
-                let settings = inb.settings.clone().unwrap_or_default();
-                let tun = config::TunInbound::from_settings(&settings);
-                println!(
-                    "rxray: tun inbound tag={tag} name={} mtu={} userLevel={}",
-                    tun.name, tun.mtu, tun.user_level
-                );
-                match tun_device_probe() {
+                }
+            }));
+        }
+        // `tun` 入站：官方在 Handler.Init 里 NewTun（拿不到设备直接失败）。
+        // 本环境无 /dev/net/tun、无 CAP_NET_ADMIN，因此只做配置加载 + 结构测试，
+        // 数据面（用户态栈 + 路由回注）显式报未实现，避免「看起来起来了其实没用」。
+        "tun" => {
+            let settings = inb.settings.clone().unwrap_or_default();
+            let tun = config::TunInbound::from_settings(&settings);
+            println!(
+                "rxray: tun inbound tag={tag} name={} mtu={} userLevel={}",
+                tun.name, tun.mtu, tun.user_level
+            );
+            match tun_device_probe() {
                     Err(e) => {
                         return Err(format!("tun inbound {}: failed to create TUN device: {e}", tun.name))
                     }
@@ -1108,45 +1190,45 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         ))
                     }
                 }
+        }
+        // 官方把 `tunnel` 直接映射到 DokodemoConfig（`infra/conf/xray.go`）。
+        "dokodemo-door" | "tunnel" => {
+            let settings = inb.settings.clone().unwrap_or_default();
+            let addr = settings
+                .address
+                .as_ref()
+                .map(|a| a.text_or_empty())
+                .unwrap_or_default();
+            let port = settings.port.unwrap_or(0);
+            // 官方 `dokodemo-door` 的 `settings.port` 可省略（`infra/conf` 里是
+            // `*PortList`，缺省即目标端口 0）。最典型的就是 API 入站：
+            // `{"address":"127.0.0.1"}` —— 只给地址，端口靠路由规则里的 tag 分发。
+            if addr.is_empty() {
+                eprintln!("rxray: {} {listen}: missing settings.address", inb.protocol);
+                return Ok(out);
             }
-            // 官方把 `tunnel` 直接映射到 DokodemoConfig（`infra/conf/xray.go`）。
-            "dokodemo-door" | "tunnel" => {
-                let settings = inb.settings.clone().unwrap_or_default();
-                let addr = settings
-                    .address
-                    .as_ref()
-                    .map(|a| a.text_or_empty())
-                    .unwrap_or_default();
-                let port = settings.port.unwrap_or(0);
-                // 官方 `dokodemo-door` 的 `settings.port` 可省略（`infra/conf` 里是
-                // `*PortList`，缺省即目标端口 0）。最典型的就是 API 入站：
-                // `{"address":"127.0.0.1"}` —— 只给地址，端口靠路由规则里的 tag 分发。
-                if addr.is_empty() {
-                    eprintln!("rxray: {} {listen}: missing settings.address", inb.protocol);
-                    continue;
-                }
-                let network = settings.network.clone().unwrap_or_else(|| "tcp".into());
-                if network.contains("udp") {
-                    let udp_mask = maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new);
-                    // 必须把 handle 收进 tasks：否则 `run()` 在 tasks 为空时立即返回，
-                    // 运行时销毁，这个 UDP 监听连 bind 都来不及做。
-                    tasks.push(spawn_dokodemo_udp(
-                        ctx.clone(),
-                        listen.clone(),
-                        (addr.clone(), port),
-                        tag.clone(),
-                        udp_mask,
-                    ));
-                    log_udp_listening(&listen);
-                }
-                if network.contains("tcp") || network.is_empty() {
-                    let l = TcpListener::bind(&listen)
-                        .await
-                        .map_err(|e| format!("bind {listen}: {e}"))?;
-                    log_tcp_listening(&listen);
-                    let mask = maskfilter::from_inbound(inb, true)?;
-                    let ctx = ctx.clone();
-                    tasks.push(tokio::spawn(async move {
+            let network = settings.network.clone().unwrap_or_else(|| "tcp".into());
+            if network.contains("udp") {
+                let udp_mask = maskfilter::from_inbound(inb, false)?.map(std::sync::Arc::new);
+                // 必须把 handle 收进 tasks：否则 `run()` 在 tasks 为空时立即返回，
+                // 运行时销毁，这个 UDP 监听连 bind 都来不及做。
+                out.push(spawn_dokodemo_udp(
+                    ctx.clone(),
+                    listen.clone(),
+                    (addr.clone(), port),
+                    tag.clone(),
+                    udp_mask,
+                ));
+                log_udp_listening(&listen);
+            }
+            if network.contains("tcp") || network.is_empty() {
+                let l = TcpListener::bind(&listen)
+                    .await
+                    .map_err(|e| format!("bind {listen}: {e}"))?;
+                log_tcp_listening(&listen);
+                let mask = maskfilter::from_inbound(inb, true)?;
+                let ctx = ctx.clone();
+                out.push(tokio::spawn(async move {
                         loop {
                             match maskfilter::accept_checked(&l, mask.as_ref()).await {
                                 Ok((c, _)) => {
@@ -1171,107 +1253,107 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                             }
                         }
                     }));
-                }
             }
-            "shadowsocks" => {
-                let settings = inb.settings.clone().unwrap_or_default();
-                let method = settings.method.as_deref().and_then(SsMethod::parse);
-                let Some(method) = method else {
-                    eprintln!(
-                        "rxray: shadowsocks {listen}: unsupported method {:?}",
-                        settings.method
-                    );
-                    continue;
-                };
-                let password = settings.password.clone().unwrap_or_default();
-                // 官方 `ShadowsocksServerConfig.Email/Level`：单密码形态的账号标识。
-                let ss_email = settings.email.clone().unwrap_or_default();
-                let ss_level = settings.level.unwrap_or(0);
-                // 多用户形态：PSK 与 email/level 一一对应（顺序与 `clients` 一致）。
-                let client_users: Vec<(String, String, u32)> = settings
-                    .clients
-                    .iter()
-                    .filter_map(|u| {
-                        u.password.clone().map(|psk| {
-                            (
-                                psk,
-                                u.email.clone().unwrap_or_default(),
-                                u.level.unwrap_or(0),
-                            )
-                        })
+        }
+        "shadowsocks" => {
+            let settings = inb.settings.clone().unwrap_or_default();
+            let method = settings.method.as_deref().and_then(SsMethod::parse);
+            let Some(method) = method else {
+                eprintln!(
+                    "rxray: shadowsocks {listen}: unsupported method {:?}",
+                    settings.method
+                );
+                return Ok(out);
+            };
+            let password = settings.password.clone().unwrap_or_default();
+            // 官方 `ShadowsocksServerConfig.Email/Level`：单密码形态的账号标识。
+            let ss_email = settings.email.clone().unwrap_or_default();
+            let ss_level = settings.level.unwrap_or(0);
+            // 多用户形态：PSK 与 email/level 一一对应（顺序与 `clients` 一致）。
+            let client_users: Vec<(String, String, u32)> = settings
+                .clients
+                .iter()
+                .filter_map(|u| {
+                    u.password.clone().map(|psk| {
+                        (
+                            psk,
+                            u.email.clone().unwrap_or_default(),
+                            u.level.unwrap_or(0),
+                        )
                     })
-                    .collect();
-                let client_psks: Vec<String> = client_users.iter().map(|u| u.0.clone()).collect();
-                if password.is_empty() {
-                    eprintln!("rxray: shadowsocks {listen}: missing settings.password");
-                    continue;
-                }
-                let wants_udp = settings
-                    .network
-                    .as_deref()
-                    .map(|n| n.split(',').any(|x| x.trim() == "udp"))
-                    .unwrap_or(false);
-                if wants_udp {
-                    // 入站 UDP 的 routing 上下文（与 vless/vmess/trojan 共用同一个判定器）。
-                    let udp_ctx: Option<trojan_server::UdpRouteCtx> =
-                        route::Router::from_config(&cfg).map(|r| {
-                            (
-                                std::sync::Arc::new(trojan_server::UdpRouter {
-                                    router: r,
-                                    direct_tags: ctx.freedom_tags.clone(),
-                                    proxies: ctx.proxies.clone(),
-                                }),
-                                tag.clone(),
+                })
+                .collect();
+            let client_psks: Vec<String> = client_users.iter().map(|u| u.0.clone()).collect();
+            if password.is_empty() {
+                eprintln!("rxray: shadowsocks {listen}: missing settings.password");
+                return Ok(out);
+            }
+            let wants_udp = settings
+                .network
+                .as_deref()
+                .map(|n| n.split(',').any(|x| x.trim() == "udp"))
+                .unwrap_or(false);
+            if wants_udp {
+                // 入站 UDP 的 routing 上下文（与 vless/vmess/trojan 共用同一个判定器）。
+                let udp_ctx: Option<trojan_server::UdpRouteCtx> = route::Router::from_config(cfg)
+                    .map(|r| {
+                        (
+                            std::sync::Arc::new(trojan_server::UdpRouter {
+                                router: r,
+                                direct_tags: ctx.freedom_tags.clone(),
+                                proxies: ctx.proxies.clone(),
+                            }),
+                            tag.clone(),
+                        )
+                    });
+                let udp_ctx_child = udp_ctx.clone();
+                let udp_ctx_2022 = udp_ctx.clone();
+                match method {
+                    SsMethod::V2022(m) => {
+                        // 多用户（EIH）：`password` 作 master，每包按 EIH 反查 user；
+                        // 单用户仍走原入口（头用自身 PSK 加密，无 EIH 块）。
+                        let r = if client_psks.is_empty() {
+                            ss2022_udp::serve(listen.clone(), m, password.clone(), udp_ctx_2022)
+                        } else {
+                            let users: Vec<(String, String)> = client_users
+                                .iter()
+                                .map(|u| (u.0.clone(), u.1.clone()))
+                                .collect();
+                            ss2022_udp::serve_multi(
+                                listen.clone(),
+                                m,
+                                &password,
+                                &users,
+                                udp_ctx_2022,
                             )
-                        });
-                    let udp_ctx_child = udp_ctx.clone();
-                    let udp_ctx_2022 = udp_ctx.clone();
-                    match method {
-                        SsMethod::V2022(m) => {
-                            // 多用户（EIH）：`password` 作 master，每包按 EIH 反查 user；
-                            // 单用户仍走原入口（头用自身 PSK 加密，无 EIH 块）。
-                            let r = if client_psks.is_empty() {
-                                ss2022_udp::serve(listen.clone(), m, password.clone(), udp_ctx_2022)
-                            } else {
-                                let users: Vec<(String, String)> = client_users
-                                    .iter()
-                                    .map(|u| (u.0.clone(), u.1.clone()))
-                                    .collect();
-                                ss2022_udp::serve_multi(
-                                    listen.clone(),
-                                    m,
-                                    &password,
-                                    &users,
-                                    udp_ctx_2022,
-                                )
-                            };
-                            if let Err(e) = r {
-                                eprintln!("rxray: shadowsocks-2022 udp {listen}: {e}");
-                            }
-                        }
-                        SsMethod::Legacy(m) => {
-                            let listen2 = listen.clone();
-                            let password2 = password.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) =
-                                    ss_udp::serve(listen2, m, password2, udp_ctx_child).await
-                                {
-                                    eprintln!("rxray: shadowsocks udp: {e}");
-                                }
-                            });
+                        };
+                        if let Err(e) = r {
+                            eprintln!("rxray: shadowsocks-2022 udp {listen}: {e}");
                         }
                     }
+                    SsMethod::Legacy(m) => {
+                        let listen2 = listen.clone();
+                        let password2 = password.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) =
+                                ss_udp::serve(listen2, m, password2, udp_ctx_child).await
+                            {
+                                eprintln!("rxray: shadowsocks udp: {e}");
+                            }
+                        });
+                    }
                 }
-                let l = TcpListener::bind(&listen)
-                    .await
-                    .map_err(|e| format!("bind {listen}: {e}"))?;
-                // 官方 `filter` 在 tcp 链上包 `Listener`：shadowsocks 走 tcp 传输，同样适用。
-                let mask = maskfilter::from_inbound(inb, true)?;
-                log_tcp_listening(&listen);
-                let ctx = ctx.clone();
-                // 官方 `Inbound.saltFilter = antireplay.NewMapFilter(60)`：进程内所有 ss-2022 连接共享。
-                let salt_filter = std::sync::Arc::new(ss2022::SaltFilter::new(60));
-                tasks.push(tokio::spawn(async move {
+            }
+            let l = TcpListener::bind(&listen)
+                .await
+                .map_err(|e| format!("bind {listen}: {e}"))?;
+            // 官方 `filter` 在 tcp 链上包 `Listener`：shadowsocks 走 tcp 传输，同样适用。
+            let mask = maskfilter::from_inbound(inb, true)?;
+            log_tcp_listening(&listen);
+            let ctx = ctx.clone();
+            // 官方 `Inbound.saltFilter = antireplay.NewMapFilter(60)`：进程内所有 ss-2022 连接共享。
+            let salt_filter = std::sync::Arc::new(ss2022::SaltFilter::new(60));
+            out.push(tokio::spawn(async move {
                     loop {
                         match maskfilter::accept_checked(&l, mask.as_ref()).await {
                             Ok((c, ss_peer)) => {
@@ -1504,416 +1586,402 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                         }
                     }
                 }));
-            }
-            // masque 入站（9-6c）：TLS(ALPN h2) + HTTP/2 扩展 CONNECT(`:protocol: connect-ip`)。
-            // 地址池来自 `settings.address`，认证来自 `settings.users`；h3 路径留待后续。
-            "masque" => {
-                let settings = std::sync::Arc::new(
-                    masque::MasqueServerSettings::from_in(
-                        inb.settings.as_ref().unwrap_or(&Default::default()),
-                        inb.stream_settings.as_ref(),
-                    )
-                    .map_err(|e| format!("masque inbound: {e}"))?,
-                );
-                // 官方在 `proxy/masque.NewServer` 才检查「前缀内可用主机地址」，错误链挂创建期。
-                settings
-                    .validate_host_addrs()
-                    .map_err(|e| format!("main: failed to create server > proxy/masque: {e}"))?;
-                let ss = inb
-                    .stream_settings
-                    .as_ref()
-                    .ok_or_else(|| "masque inbound: streamSettings required".to_string())?;
-                let cert = ss
-                    .tls_settings
-                    .as_ref()
-                    .and_then(|t| t.certificates.first())
-                    .ok_or_else(|| {
-                        "masque inbound: tlsSettings.certificates[0] required".to_string()
-                    })?;
-                let cert_file = cert
-                    .certificate_file
-                    .clone()
-                    .ok_or_else(|| "masque inbound: certificateFile required".to_string())?;
-                let key_file = cert
-                    .key_file
-                    .clone()
-                    .ok_or_else(|| "masque inbound: keyFile required".to_string())?;
-                let tls_cert =
-                    tls_cert::ServerCert::load(&cert_file, &key_file).map_err(|e| e.to_string())?;
-                // 官方 `hub.go` 的 `serverVersions`：`h2 = alpn 含 h2`，`h3 = alpn 含 h3 || !h2`
-                // （也就是说「没写 alpn」默认只开 h3）。
-                let alpn: Vec<String> = ss
-                    .tls_settings
-                    .as_ref()
-                    .map(|t| t.alpn.iter().map(|a| a.to_ascii_lowercase()).collect())
-                    .unwrap_or_default();
-                let (h2, h3) = masque::server_versions(&alpn);
-                // 官方 `hub.go`：`h2` 开 TCP/h2 监听，`h3` 开 QUIC 监听（同一地址端口，UDP）。
-                let pool =
-                    std::sync::Arc::new(masque_h2_server::MasquePool::new(&settings.address));
-                // h3 分支要用的副本必须先取，h2 分支会把 settings/pool 移进监听任务。
-                let settings_h3 = settings.clone();
-                let pool_h3 = pool.clone();
-                let cert_h3 = cert_file.clone();
-                let key_h3 = key_file.clone();
-                if h2 {
-                    // 官方 `hub.go` 的 serverVersions：alpn 含 h2 才开 TCP/h2 监听。
-                    let params = std::sync::Arc::new(tls13_server::RealityServerParams {
-                        private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
-                        short_ids: Vec::new(),
-                        server_names: Vec::new(),
-                        dest: "127.0.0.1:1".to_string(),
-                        max_time_diff_secs: 0,
-                        cert: std::sync::Arc::new(
-                            crate::cert::RealityCert::generate().map_err(|e| e.to_string())?,
-                        ),
-                        tls_cert: Some(tls_cert),
-                        plain: false,
-                        ws: None,
-                        httpupgrade: None,
-                        xhttp: false,
-                        xhttp_h2: false,
-                        trusted_xff: Vec::new(),
-                        grpc: None,
-                        tcp_masks: tls13_server::tcp_mask_steps(
-                            ss.finalmask
-                                .as_ref()
-                                .map(|f| f.tcp.as_slice())
-                                .unwrap_or(&[]),
-                        )
-                        .map_err(|e| format!("infra/conf: {e}"))?,
-                        alpn: vec!["h2".to_string()],
-                        http_obfs: http_obfs_enabled(ss),
-                    });
-                    // 官方 `hub.go` 的 h2 监听走 `internet.ListenTCP(ctx, addr, listen, SocketSettings)`：
-                    // listener 本身也要吃 `sockopt`（mark / interface），interface 失败整体失败。
-                    let listen_addr: std::net::SocketAddr = listen
-                        .parse()
-                        .map_err(|e| format!("masque inbound: bad listen {listen}: {e}"))?;
-                    let std_l = crate::sockopt::bind_tcp_listener(
-                        listen_addr,
-                        ss.sockopt
+        }
+        // masque 入站（9-6c）：TLS(ALPN h2) + HTTP/2 扩展 CONNECT(`:protocol: connect-ip`)。
+        // 地址池来自 `settings.address`，认证来自 `settings.users`；h3 路径留待后续。
+        "masque" => {
+            let settings = std::sync::Arc::new(
+                masque::MasqueServerSettings::from_in(
+                    inb.settings.as_ref().unwrap_or(&Default::default()),
+                    inb.stream_settings.as_ref(),
+                )
+                .map_err(|e| format!("masque inbound: {e}"))?,
+            );
+            // 官方在 `proxy/masque.NewServer` 才检查「前缀内可用主机地址」，错误链挂创建期。
+            settings
+                .validate_host_addrs()
+                .map_err(|e| format!("main: failed to create server > proxy/masque: {e}"))?;
+            let ss = inb
+                .stream_settings
+                .as_ref()
+                .ok_or_else(|| "masque inbound: streamSettings required".to_string())?;
+            let cert = ss
+                .tls_settings
+                .as_ref()
+                .and_then(|t| t.certificates.first())
+                .ok_or_else(|| {
+                    "masque inbound: tlsSettings.certificates[0] required".to_string()
+                })?;
+            let cert_file = cert
+                .certificate_file
+                .clone()
+                .ok_or_else(|| "masque inbound: certificateFile required".to_string())?;
+            let key_file = cert
+                .key_file
+                .clone()
+                .ok_or_else(|| "masque inbound: keyFile required".to_string())?;
+            let tls_cert =
+                tls_cert::ServerCert::load(&cert_file, &key_file).map_err(|e| e.to_string())?;
+            // 官方 `hub.go` 的 `serverVersions`：`h2 = alpn 含 h2`，`h3 = alpn 含 h3 || !h2`
+            // （也就是说「没写 alpn」默认只开 h3）。
+            let alpn: Vec<String> = ss
+                .tls_settings
+                .as_ref()
+                .map(|t| t.alpn.iter().map(|a| a.to_ascii_lowercase()).collect())
+                .unwrap_or_default();
+            let (h2, h3) = masque::server_versions(&alpn);
+            // 官方 `hub.go`：`h2` 开 TCP/h2 监听，`h3` 开 QUIC 监听（同一地址端口，UDP）。
+            let pool = std::sync::Arc::new(masque_h2_server::MasquePool::new(&settings.address));
+            // h3 分支要用的副本必须先取，h2 分支会把 settings/pool 移进监听任务。
+            let settings_h3 = settings.clone();
+            let pool_h3 = pool.clone();
+            let cert_h3 = cert_file.clone();
+            let key_h3 = key_file.clone();
+            if h2 {
+                // 官方 `hub.go` 的 serverVersions：alpn 含 h2 才开 TCP/h2 监听。
+                let params = std::sync::Arc::new(tls13_server::RealityServerParams {
+                    private_key: x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng),
+                    short_ids: Vec::new(),
+                    server_names: Vec::new(),
+                    dest: "127.0.0.1:1".to_string(),
+                    max_time_diff_secs: 0,
+                    cert: std::sync::Arc::new(
+                        crate::cert::RealityCert::generate().map_err(|e| e.to_string())?,
+                    ),
+                    tls_cert: Some(tls_cert),
+                    plain: false,
+                    ws: None,
+                    httpupgrade: None,
+                    xhttp: false,
+                    xhttp_h2: false,
+                    trusted_xff: Vec::new(),
+                    grpc: None,
+                    tcp_masks: tls13_server::tcp_mask_steps(
+                        ss.finalmask
                             .as_ref()
-                            .unwrap_or(&crate::config::Sockopt::default()),
+                            .map(|f| f.tcp.as_slice())
+                            .unwrap_or(&[]),
                     )
-                    .map_err(|e| format!("bind {listen}: {e}"))?;
-                    let l =
-                        TcpListener::from_std(std_l).map_err(|e| format!("bind {listen}: {e}"))?;
-                    // 官方对 inbound 的统一包装：`sockopt.acceptProxyProtocol` 时先吃掉 PROXY 头，
-                    // 再交给 TLS 层（masque h2 同样适用）。
-                    let accept_proxy = ss
-                        .sockopt
+                    .map_err(|e| format!("infra/conf: {e}"))?,
+                    alpn: vec!["h2".to_string()],
+                    http_obfs: http_obfs_enabled(ss),
+                });
+                // 官方 `hub.go` 的 h2 监听走 `internet.ListenTCP(ctx, addr, listen, SocketSettings)`：
+                // listener 本身也要吃 `sockopt`（mark / interface），interface 失败整体失败。
+                let listen_addr: std::net::SocketAddr = listen
+                    .parse()
+                    .map_err(|e| format!("masque inbound: bad listen {listen}: {e}"))?;
+                let std_l = crate::sockopt::bind_tcp_listener(
+                    listen_addr,
+                    ss.sockopt
                         .as_ref()
-                        .and_then(|o| o.accept_proxy_protocol)
-                        .unwrap_or(false);
-                    // 官方 `filter` 包 tcp `Listener`：masque 入站（h2 over TLS）同样适用。
-                    let mask = maskfilter::from_inbound(inb, true)?;
-                    // 批次 472 取证（官方 transport/internet/masque/hub.go:86）：h2 监听打
-                    // `transport/internet/masque: listening TCP for MASQUE over HTTP/2 on <addr>`，
-                    // 不再用泛化的 `transport/internet/tcp: listening tcp on`。
-                    crate::log_line(
+                        .unwrap_or(&crate::config::Sockopt::default()),
+                )
+                .map_err(|e| format!("bind {listen}: {e}"))?;
+                let l = TcpListener::from_std(std_l).map_err(|e| format!("bind {listen}: {e}"))?;
+                // 官方对 inbound 的统一包装：`sockopt.acceptProxyProtocol` 时先吃掉 PROXY 头，
+                // 再交给 TLS 层（masque h2 同样适用）。
+                let accept_proxy = ss
+                    .sockopt
+                    .as_ref()
+                    .and_then(|o| o.accept_proxy_protocol)
+                    .unwrap_or(false);
+                // 官方 `filter` 包 tcp `Listener`：masque 入站（h2 over TLS）同样适用。
+                let mask = maskfilter::from_inbound(inb, true)?;
+                // 批次 472 取证（官方 transport/internet/masque/hub.go:86）：h2 监听打
+                // `transport/internet/masque: listening TCP for MASQUE over HTTP/2 on <addr>`，
+                // 不再用泛化的 `transport/internet/tcp: listening tcp on`。
+                crate::log_line(
                         crate::LogLevel::Info,
                         &format!("transport/internet/masque: listening TCP for MASQUE over HTTP/2 on {listen}"),
                     );
-                    tasks.push(tokio::spawn(async move {
-                        loop {
-                            let (mut c, peer) =
-                                match maskfilter::accept_checked(&l, mask.as_ref()).await {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        eprintln!("rxray: masque accept error: {e}");
-                                        continue;
-                                    }
-                                };
-                            if accept_proxy {
-                                match sockopt::accept_proxy_header(&mut c, true).await {
-                                    Ok(Some(real)) => {
-                                        eprintln!("rxray: masque PROXY src {real} (peer {peer})")
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        eprintln!(
-                                            "rxray: masque bad PROXY header from {peer}: {e}"
-                                        );
-                                        continue;
-                                    }
+                out.push(tokio::spawn(async move {
+                    loop {
+                        let (mut c, peer) =
+                            match maskfilter::accept_checked(&l, mask.as_ref()).await {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    eprintln!("rxray: masque accept error: {e}");
+                                    continue;
+                                }
+                            };
+                        if accept_proxy {
+                            match sockopt::accept_proxy_header(&mut c, true).await {
+                                Ok(Some(real)) => {
+                                    eprintln!("rxray: masque PROXY src {real} (peer {peer})")
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    eprintln!("rxray: masque bad PROXY header from {peer}: {e}");
+                                    continue;
                                 }
                             }
-                            let params = params.clone();
-                            let settings = settings.clone();
-                            let pool = pool.clone();
-                            tokio::spawn(async move {
-                                let addrs = tls13_server::MaskAddrs {
-                                    local: c.local_addr().ok(),
-                                    remote: c.peer_addr().ok(),
-                                };
-                                // 官方 `hub.go:206`：TLS 握手有 10s 上限，超时直接断开。
-                                let accepted = tokio::time::timeout(
-                                    std::time::Duration::from_secs(10),
-                                    tls13_server::accept_with_addrs(c, &params, addrs),
-                                )
-                                .await;
-                                match accepted {
-                                    Ok(Ok(tls13_server::Accepted::Proxy(stream))) => {
-                                        if let Err(e) =
-                                            masque_h2_server::serve(stream, settings, pool, peer)
-                                                .await
-                                        {
-                                            eprintln!("rxray: masque/h2: {e}");
-                                        }
-                                    }
-                                    Ok(Ok(tls13_server::Accepted::Fallback)) => {}
-                                    Ok(Err(e)) => eprintln!("rxray: masque tls accept: {e}"),
-                                    Err(_) => {
-                                        eprintln!("rxray: masque tls handshake timed out (10s)")
+                        }
+                        let params = params.clone();
+                        let settings = settings.clone();
+                        let pool = pool.clone();
+                        tokio::spawn(async move {
+                            let addrs = tls13_server::MaskAddrs {
+                                local: c.local_addr().ok(),
+                                remote: c.peer_addr().ok(),
+                            };
+                            // 官方 `hub.go:206`：TLS 握手有 10s 上限，超时直接断开。
+                            let accepted = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                tls13_server::accept_with_addrs(c, &params, addrs),
+                            )
+                            .await;
+                            match accepted {
+                                Ok(Ok(tls13_server::Accepted::Proxy(stream))) => {
+                                    if let Err(e) =
+                                        masque_h2_server::serve(stream, settings, pool, peer).await
+                                    {
+                                        eprintln!("rxray: masque/h2: {e}");
                                     }
                                 }
-                            });
-                        }
-                    }));
-                }
-                if h3 {
-                    let addr: std::net::SocketAddr = listen
-                        .parse()
-                        .map_err(|e| format!("masque h3 listen {listen}: {e}"))?;
-                    // 批次 472 取证（官方 transport/internet/masque/hub.go:79）：h3(QUIC) 监听打
-                    // `transport/internet/masque: listening UDP for MASQUE over HTTP/3 on <addr>`，
-                    // 不再用泛化的 `transport/internet/udp: listening UDP on`。
-                    crate::log_line(
+                                Ok(Ok(tls13_server::Accepted::Fallback)) => {}
+                                Ok(Err(e)) => eprintln!("rxray: masque tls accept: {e}"),
+                                Err(_) => {
+                                    eprintln!("rxray: masque tls handshake timed out (10s)")
+                                }
+                            }
+                        });
+                    }
+                }));
+            }
+            if h3 {
+                let addr: std::net::SocketAddr = listen
+                    .parse()
+                    .map_err(|e| format!("masque h3 listen {listen}: {e}"))?;
+                // 批次 472 取证（官方 transport/internet/masque/hub.go:79）：h3(QUIC) 监听打
+                // `transport/internet/masque: listening UDP for MASQUE over HTTP/3 on <addr>`，
+                // 不再用泛化的 `transport/internet/udp: listening UDP on`。
+                crate::log_line(
                         crate::LogLevel::Info,
                         &format!("transport/internet/masque: listening UDP for MASQUE over HTTP/3 on {listen}"),
                     );
-                    let quic_h3 = inb
-                        .stream_settings
-                        .as_ref()
-                        .and_then(|s| s.quic_params.clone());
-                    // 官方 `hub.go` 的 `finalmask.filter` 包的是 `ListenPacket`，h3（QUIC）同样生效；
-                    // 早先这里只给 h2 的 TCP 监听挂了 filter，h3 上「配置期通过、运行期不生效」。
-                    let filter_h3 = maskfilter::from_inbound(inb, false)
-                        .map_err(|e| format!("infra/conf: {e}"))?
-                        .map(std::sync::Arc::new);
-                    tasks.push(tokio::spawn(async move {
-                        if let Err(e) = masque_h3::serve(
-                            addr,
-                            &cert_h3,
-                            &key_h3,
-                            settings_h3,
-                            pool_h3,
-                            quic_h3.as_ref(),
-                            filter_h3,
-                        )
-                        .await
-                        {
-                            eprintln!("rxray: masque/h3: {e}");
-                        }
-                    }));
-                }
-            }
-            // `protocol: hysteria`（官方 `proxy/hysteria` 协议 + `network: hysteria` 传输）。
-            "hysteria" => {
-                let settings = Arc::new(hysteria_inbound_settings(inb)?);
-                // 官方 `proxy/hysteria` 的 UDP listener 走 `ListenSystemPacket(ctx, addr, listen, SocketSettings)`：
-                // `streamSettings.sockopt` 的 v6only / mark / interface 都要落在监听 socket 上。
-                let hy_opts = inb
+                let quic_h3 = inb
                     .stream_settings
                     .as_ref()
-                    .and_then(|s| s.sockopt.clone())
-                    .unwrap_or_default();
-                // 官方 `proxy/hysteria` 在回成功响应后走 `dispatcher.DispatchLink`，
-                // 因此这里的 TCP 会话必须交给 routing（含出站选择与 freedom finalRules），
-                // 不能直连。
-                let ctx_tcp = ctx.clone();
-                let tag_tcp = tag.clone();
-                let on_tcp = Arc::new(
-                    move |stream: hysteria_server::QuicStream,
-                          peer: std::net::SocketAddr,
-                          email: Option<String>| {
-                        let ctx = ctx_tcp.clone();
-                        let tag = tag_tcp.clone();
-                        tokio::spawn(async move {
-                            let sid = crate::session::new_id();
-                            let dispatch =
-                                move |s: hysteria_server::QuicStream, host: String, port: u16| {
-                                    let ctx = ctx.clone();
-                                    let tag = tag.clone();
-                                    async move {
-                                        let to = format!("tcp:{host}:{port}");
-                                        dispatch_stream(
-                                            ctx,
-                                            s,
-                                            socks::Request {
-                                                host,
-                                                port,
-                                                cmd: 1,
-                                                socks4: false,
-                                            },
-                                            tag,
-                                            // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
-                                            // `origin` 在这种入站上退化为不绑源地址。
-                                            (None, Some(peer.ip())),
-                                            0,
-                                            None,
-                                            Some(crate::AccessCtx {
-                                                from: crate::logsink::fmt_addr(
-                                                    peer.ip(),
-                                                    peer.port(),
-                                                ),
-                                                to,
-                                                email: email.clone(),
-                                                sid,
-                                                // 官方 hysteria 入站同样写 access 行，且带 `[hy-in >> <out>]`
-                                                // （批次 436 用 access 文件取证；出站无 tag 时只剩 `email: u1`）。
-                                                detour: true,
-                                            }),
-                                            // hysteria 走 QUIC/UDP，无 TCP 语义的客户端 socket，传 None。
-                                            None,
-                                        )
-                                        .await;
-                                    }
-                                };
-                            if let Err(e) =
-                                hysteria_proxy::serve_tcp_session(stream, Some(peer), sid, dispatch)
-                                    .await
-                            {
-                                eprintln!("rxray: hysteria error: {e}");
-                            }
-                        });
-                    },
-                )
-                    as Arc<
-                        dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr, Option<String>)
-                            + Send
-                            + Sync,
-                    >;
-                // UDP 会话同样要过 routing（官方 `udpSessionManager` → `DispatchLink`）。
-                let ctx_udp = ctx.clone();
-                let tag_udp = tag.clone();
-                let router: hysteria_proxy::UdpRouter = Arc::new(move |host: String, port: u16| {
-                    let ctx = ctx_udp.clone();
-                    let tag = tag_udp.clone();
+                    .and_then(|s| s.quic_params.clone());
+                // 官方 `hub.go` 的 `finalmask.filter` 包的是 `ListenPacket`，h3（QUIC）同样生效；
+                // 早先这里只给 h2 的 TCP 监听挂了 filter，h3 上「配置期通过、运行期不生效」。
+                let filter_h3 = maskfilter::from_inbound(inb, false)
+                    .map_err(|e| format!("infra/conf: {e}"))?
+                    .map(std::sync::Arc::new);
+                out.push(tokio::spawn(async move {
+                    if let Err(e) = masque_h3::serve(
+                        addr,
+                        &cert_h3,
+                        &key_h3,
+                        settings_h3,
+                        pool_h3,
+                        quic_h3.as_ref(),
+                        filter_h3,
+                    )
+                    .await
+                    {
+                        eprintln!("rxray: masque/h3: {e}");
+                    }
+                }));
+            }
+        }
+        // `protocol: hysteria`（官方 `proxy/hysteria` 协议 + `network: hysteria` 传输）。
+        "hysteria" => {
+            let settings = Arc::new(hysteria_inbound_settings(inb)?);
+            // 官方 `proxy/hysteria` 的 UDP listener 走 `ListenSystemPacket(ctx, addr, listen, SocketSettings)`：
+            // `streamSettings.sockopt` 的 v6only / mark / interface 都要落在监听 socket 上。
+            let hy_opts = inb
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.sockopt.clone())
+                .unwrap_or_default();
+            // 官方 `proxy/hysteria` 在回成功响应后走 `dispatcher.DispatchLink`，
+            // 因此这里的 TCP 会话必须交给 routing（含出站选择与 freedom finalRules），
+            // 不能直连。
+            let ctx_tcp = ctx.clone();
+            let tag_tcp = tag.clone();
+            let on_tcp = Arc::new(
+                move |stream: hysteria_server::QuicStream,
+                      peer: std::net::SocketAddr,
+                      email: Option<String>| {
+                    let ctx = ctx_tcp.clone();
+                    let tag = tag_tcp.clone();
+                    tokio::spawn(async move {
+                        let sid = crate::session::new_id();
+                        let dispatch =
+                            move |s: hysteria_server::QuicStream, host: String, port: u16| {
+                                let ctx = ctx.clone();
+                                let tag = tag.clone();
+                                async move {
+                                    let to = format!("tcp:{host}:{port}");
+                                    dispatch_stream(
+                                        ctx,
+                                        s,
+                                        socks::Request {
+                                            host,
+                                            port,
+                                            cmd: 1,
+                                            socks4: false,
+                                        },
+                                        tag,
+                                        // hysteria 走 QUIC/UDP，拿不到 TCP 语义的「本地地址」，
+                                        // `origin` 在这种入站上退化为不绑源地址。
+                                        (None, Some(peer.ip())),
+                                        0,
+                                        None,
+                                        Some(crate::AccessCtx {
+                                            from: crate::logsink::fmt_addr(peer.ip(), peer.port()),
+                                            to,
+                                            email: email.clone(),
+                                            sid,
+                                            // 官方 hysteria 入站同样写 access 行，且带 `[hy-in >> <out>]`
+                                            // （批次 436 用 access 文件取证；出站无 tag 时只剩 `email: u1`）。
+                                            detour: true,
+                                        }),
+                                        // hysteria 走 QUIC/UDP，无 TCP 语义的客户端 socket，传 None。
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            };
+                        if let Err(e) =
+                            hysteria_proxy::serve_tcp_session(stream, Some(peer), sid, dispatch)
+                                .await
+                        {
+                            eprintln!("rxray: hysteria error: {e}");
+                        }
+                    });
+                },
+            )
+                as Arc<
+                    dyn Fn(hysteria_server::QuicStream, std::net::SocketAddr, Option<String>)
+                        + Send
+                        + Sync,
+                >;
+            // UDP 会话同样要过 routing（官方 `udpSessionManager` → `DispatchLink`）。
+            let ctx_udp = ctx.clone();
+            let tag_udp = tag.clone();
+            let router: hysteria_proxy::UdpRouter = Arc::new(move |host: String, port: u16| {
+                let ctx = ctx_udp.clone();
+                let tag = tag_udp.clone();
+                Box::pin(async move {
+                    let mut req = socks::Request {
+                        host,
+                        port,
+                        cmd: 3,
+                        socks4: false,
+                    };
+                    match ctx.resolve(&mut req, &tag, "udp").await {
+                        Target::Block => hysteria_proxy::UdpVerdict::Deny,
+                        Target::BlockDelay(d) => hysteria_proxy::UdpVerdict::DenyDelay(d),
+                        // 批次 467：缺 handler 与 block 同义（该路径不置位 defer，仅防御）。
+                        Target::MissingTag(_) => hysteria_proxy::UdpVerdict::Deny,
+                        // `outboundTag` 指向 blackhole 出站时也是阻断（官方同义）。
+                        Target::Misc(MiscOutbound::Blackhole { .. }, _) => {
+                            hysteria_proxy::UdpVerdict::Deny
+                        }
+                        // proxy 出站：交给 outbound 的 UDP 处理（官方 DispatchLink 语义）。
+                        Target::Proxy(_) => hysteria_proxy::UdpVerdict::Forward,
+                        _ => hysteria_proxy::UdpVerdict::Allow,
+                    }
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = hysteria_proxy::UdpVerdict> + Send>,
+                    >
+            });
+            // 会话内按目标缓存出站通道：hysteria 一个 UDP session 固定一个目标。
+            let out_udp: Arc<tokio::sync::Mutex<std::collections::HashMap<(String, u16), OutUdp>>> =
+                Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+            let ctx_fwd = ctx.clone();
+            let tag_fwd = tag.clone();
+            let forwarder: hysteria_proxy::UdpForwarder =
+                Arc::new(move |host: String, port: u16, data: Vec<u8>| {
+                    let ctx = ctx_fwd.clone();
+                    let tag = tag_fwd.clone();
+                    let cache = out_udp.clone();
                     Box::pin(async move {
                         let mut req = socks::Request {
-                            host,
+                            host: host.clone(),
                             port,
                             cmd: 3,
                             socks4: false,
                         };
-                        match ctx.resolve(&mut req, &tag, "udp").await {
-                            Target::Block => hysteria_proxy::UdpVerdict::Deny,
-                            Target::BlockDelay(d) => hysteria_proxy::UdpVerdict::DenyDelay(d),
-                            // 批次 467：缺 handler 与 block 同义（该路径不置位 defer，仅防御）。
-                            Target::MissingTag(_) => hysteria_proxy::UdpVerdict::Deny,
-                            // `outboundTag` 指向 blackhole 出站时也是阻断（官方同义）。
-                            Target::Misc(MiscOutbound::Blackhole { .. }, _) => {
-                                hysteria_proxy::UdpVerdict::Deny
-                            }
-                            // proxy 出站：交给 outbound 的 UDP 处理（官方 DispatchLink 语义）。
-                            Target::Proxy(_) => hysteria_proxy::UdpVerdict::Forward,
-                            _ => hysteria_proxy::UdpVerdict::Allow,
-                        }
-                    })
-                        as std::pin::Pin<
-                            Box<
-                                dyn std::future::Future<Output = hysteria_proxy::UdpVerdict> + Send,
-                            >,
-                        >
-                });
-                // 会话内按目标缓存出站通道：hysteria 一个 UDP session 固定一个目标。
-                let out_udp: Arc<
-                    tokio::sync::Mutex<std::collections::HashMap<(String, u16), OutUdp>>,
-                > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-                let ctx_fwd = ctx.clone();
-                let tag_fwd = tag.clone();
-                let forwarder: hysteria_proxy::UdpForwarder =
-                    Arc::new(move |host: String, port: u16, data: Vec<u8>| {
-                        let ctx = ctx_fwd.clone();
-                        let tag = tag_fwd.clone();
-                        let cache = out_udp.clone();
-                        Box::pin(async move {
-                            let mut req = socks::Request {
-                                host: host.clone(),
-                                port,
-                                cmd: 3,
-                                socks4: false,
-                            };
-                            let Target::Proxy(p) = ctx.resolve(&mut req, &tag, "udp").await else {
-                                return None;
-                            };
-                            let key = (host.clone(), port);
-                            let mut g = cache.lock().await;
-                            if !g.contains_key(&key) {
-                                let opened = tokio::time::timeout(
-                                    std::time::Duration::from_secs(10),
-                                    open_udp_outbound(&p, &host, port, &tag, None),
-                                )
-                                .await;
-                                match opened {
-                                    Ok(Ok(c)) => {
-                                        crate::log_line(
-                                            crate::LogLevel::Info,
-                                            &format!(
-                                                "rxray: hysteria udp {host}:{port} via outbound {}",
-                                                p.tag
-                                            ),
-                                        );
-                                        g.insert(key.clone(), c);
-                                    }
-                                    Ok(Err(e)) => {
-                                        eprintln!("rxray: hysteria udp forward {host}:{port}: {e}");
-                                        return None;
-                                    }
-                                    Err(_) => {
-                                        eprintln!(
-                                            "rxray: hysteria udp forward {host}:{port}: timed out"
-                                        );
-                                        return None;
-                                    }
-                                }
-                            }
-                            let c = g.get_mut(&key)?;
-                            c.send(data);
-                            tokio::time::timeout(std::time::Duration::from_secs(10), c.recv())
-                                .await
-                                .ok()
-                                .flatten()
-                        })
-                            as std::pin::Pin<
-                                Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>,
-                            >
-                    });
-                let on_udp = Arc::new(
-                    move |conn: quinn::Connection,
-                          id: u32,
-                          rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-                          _user: Option<hysteria_server::HysteriaUser>| {
-                        let idle = std::time::Duration::from_secs(60);
-                        let router = router.clone();
-                        let forwarder = forwarder.clone();
-                        Box::pin(async move {
-                            let _ = hysteria_proxy::serve_udp_session(
-                                conn,
-                                id,
-                                rx,
-                                idle,
-                                Some(router),
-                                Some(forwarder),
+                        let Target::Proxy(p) = ctx.resolve(&mut req, &tag, "udp").await else {
+                            return None;
+                        };
+                        let key = (host.clone(), port);
+                        let mut g = cache.lock().await;
+                        if !g.contains_key(&key) {
+                            let opened = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                open_udp_outbound(&p, &host, port, &tag, None),
                             )
                             .await;
-                        }) as hysteria_server::UdpFuture
-                    },
-                ) as hysteria_server::UdpHandler;
-                let addr: std::net::SocketAddr = listen
-                    .parse()
-                    .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
-                // 官方在 inbound `listen` 阶段就构建 mask socket（`finalmask.NewServer`），
-                // 失败时错误链直接以 `Failed to start:` 终止启动。这里提前建，文案见
-                // `hysteria_server::prebuild_mask_socket`。
-                let prebuilt = match hysteria_server::prebuild_mask_socket(
-                    addr,
-                    &settings.udp_layers,
-                    &hy_opts,
-                )
-                .await
+                            match opened {
+                                Ok(Ok(c)) => {
+                                    crate::log_line(
+                                        crate::LogLevel::Info,
+                                        &format!(
+                                            "rxray: hysteria udp {host}:{port} via outbound {}",
+                                            p.tag
+                                        ),
+                                    );
+                                    g.insert(key.clone(), c);
+                                }
+                                Ok(Err(e)) => {
+                                    eprintln!("rxray: hysteria udp forward {host}:{port}: {e}");
+                                    return None;
+                                }
+                                Err(_) => {
+                                    eprintln!(
+                                        "rxray: hysteria udp forward {host}:{port}: timed out"
+                                    );
+                                    return None;
+                                }
+                            }
+                        }
+                        let c = g.get_mut(&key)?;
+                        c.send(data);
+                        tokio::time::timeout(std::time::Duration::from_secs(10), c.recv())
+                            .await
+                            .ok()
+                            .flatten()
+                    })
+                        as std::pin::Pin<
+                            Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send>,
+                        >
+                });
+            let on_udp = Arc::new(
+                move |conn: quinn::Connection,
+                      id: u32,
+                      rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+                      _user: Option<hysteria_server::HysteriaUser>| {
+                    let idle = std::time::Duration::from_secs(60);
+                    let router = router.clone();
+                    let forwarder = forwarder.clone();
+                    Box::pin(async move {
+                        let _ = hysteria_proxy::serve_udp_session(
+                            conn,
+                            id,
+                            rx,
+                            idle,
+                            Some(router),
+                            Some(forwarder),
+                        )
+                        .await;
+                    }) as hysteria_server::UdpFuture
+                },
+            ) as hysteria_server::UdpHandler;
+            let addr: std::net::SocketAddr = listen
+                .parse()
+                .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
+            // 官方在 inbound `listen` 阶段就构建 mask socket（`finalmask.NewServer`），
+            // 失败时错误链直接以 `Failed to start:` 终止启动。这里提前建，文案见
+            // `hysteria_server::prebuild_mask_socket`。
+            let prebuilt =
+                match hysteria_server::prebuild_mask_socket(addr, &settings.udp_layers, &hy_opts)
+                    .await
                 {
                     Ok(s) => s,
                     Err(inner) => {
@@ -1927,39 +1995,27 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         std::process::exit(255);
                     }
                 };
-                // 官方 hysteria 入站走的是 QUIC（`hub.go` 里自己 set up `quic.Transport`），
-                // 没有 `transport/internet/udp` 的 `listening UDP on` 行（批次 436 实测）。
-                let hy_opts = hy_opts.clone();
-                tasks.push(tokio::spawn(async move {
-                    if let Err(e) = hysteria_server::serve_with_socket(
-                        addr,
-                        settings,
-                        hysteria_server::Callbacks {
-                            on_tcp: Some(on_tcp),
-                            on_udp: Some(on_udp),
-                        },
-                        prebuilt,
-                        &hy_opts,
-                    )
-                    .await
-                    {
-                        eprintln!("rxray: hysteria serve {addr}: {e}");
-                    }
-                }));
-            }
-            other => eprintln!("rxray: inbound protocol '{other}' not implemented, skip {listen}"),
+            // 官方 hysteria 入站走的是 QUIC（`hub.go` 里自己 set up `quic.Transport`），
+            // 没有 `transport/internet/udp` 的 `listening UDP on` 行（批次 436 实测）。
+            let hy_opts = hy_opts.clone();
+            out.push(tokio::spawn(async move {
+                if let Err(e) = hysteria_server::serve_with_socket(
+                    addr,
+                    settings,
+                    hysteria_server::Callbacks {
+                        on_tcp: Some(on_tcp),
+                        on_udp: Some(on_udp),
+                    },
+                    prebuilt,
+                    &hy_opts,
+                )
+                .await
+                {
+                    eprintln!("rxray: hysteria serve {addr}: {e}");
+                }
+            }));
         }
+        other => eprintln!("rxray: inbound protocol '{other}' not implemented, skip {listen}"),
     }
-    let had_tasks = !tasks.is_empty();
-    for t in tasks {
-        let _ = t.await;
-    }
-    for t in server_tasks {
-        let _ = t.await;
-    }
-    if !had_tasks {
-        // 没有任何监听任务可 await 时，官方进程仍然是常驻的；直接 return 会让运行时销毁。
-        std::future::pending::<()>().await;
-    }
-    Ok(())
+    Ok(out)
 }
