@@ -162,7 +162,13 @@ JSON / protobuf 互转：
 
 另外两条 DoH/DoQ 用例依赖 python 包：`doh_h2c_e2e.py` 要 `h2`，`doq_e2e.py` 要 `aioquic`，跑之前先 `pip install h2 aioquic`（CI 的 `e2e` job 已装）。缺包时这两条会打印 SKIP 并以 0 退出，不会把 e2e 卡红。
 
-只有 57 条用例在文件头声明了 `E2E_PORTS` 端口段，其余走临时端口；并行时偶发撞车（6 分片实测约 3%），跑器会把并行阶段失败的用例自动串行复跑一次，转绿即计入通过。
+并行跑（`-j N`）时的端口是这样隔开的，三层各管一类问题：
+
+1. **分片窗口管「现取端口」**。绝大多数用例的 `free_port()` 是「`bind(..., 0)` 拿端口 → `close()` → 稍后再 bind」，内核会把刚释放的端口优先再分配给别的进程，`-j 4` 下两条用例经常拿到同一个号。跑器给每个分片注入 `E2E_PORT_BASE/E2E_PORT_SPAN`（27000 起、每片 350 个），`testenv/e2e_site/sitecustomize.py` 前置进 `PYTHONPATH` 后接管 `bind(..., 0)`，端口只在本片窗口内取；窗口内用 `$TMPDIR` 下的文件游标 + `flock` 分配，同一条用例起的几个 python 子进程也不会互相踩。不注入时行为完全不变。
+2. **端口指纹管「写死端口」**。还有一大批用例的端口是常量（`masque*`/`xhttp*`/`hysteria*` 的 39xxx、`dns_log_e2e.py` 的 18533/15373）：跑器启动时扫出每条用例的固定端口集合（常量、5 位数实参、`E2E_PORTS` 区间），集合有交集的用例不同时跑，其余照常并行——223 条里 140 条完全不冲突，平均冲突度 1.34，实测没牺牲并行度。
+3. **`ip_local_reserved_ports` 管「固定端口 vs 客户端源端口」**。用例固定端口几乎全在 32768–39999，正好落在内核临时端口池 32768–60999 里，并发一多，监听 bind 就会撞上某个已存在连接的源端口（`Address already in use`），串行复跑又好了。CI 的 `e2e` job 跑前 `sudo sysctl -w net.ipv4.ip_local_reserved_ports="32768-39999"` 把这段从临时池里保留出去（写不进去就退回把 `ip_local_port_range` 抬到 40000 起）；本地开发机 `/proc/sys` 只读时跑器会打一行警告，不影响跑。
+
+跑器仍保留「并行阶段失败就串行复跑一次」的兜底，但日志分开写：并行阶段 `<name>.log`、复跑 `<name>.retry.log`，不再出现复跑把真失败输出覆盖掉、只剩一片 PASS 的情况。
 
 另有 16 个文件不参与：`dns_outbound/dns_server/tls_www/_ipv6_required/_local_ip` 是被 import 的公共模块，`fbprobe/fbtest/udp_echo/udp_echo_delay/udp_probe/vmess_replay/vmess_tee/ss_udp_reuse/xhttp_limits` 是需要外部 rig 或命令行参数的探针，`bisect_debug/cli_contract` 是交互式排查工具。
 

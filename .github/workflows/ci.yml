@@ -150,6 +150,21 @@ jobs:
       - name: 准备 system-hosts e2e 条目
         run: printf '127.0.0.2\taccounts.feishu.cn\n' | sudo tee -a /etc/hosts >/dev/null
 
+      # 用例的固定端口几乎全在 32768–39999（`masque*`/`xhttp*`/`hysteria*` 那一批 39xxx），
+      # 而内核的临时端口池是 32768–60999，并发一多监听 bind 就会撞上别人连接的源端口，
+      # 报 `Address already in use`——串行复跑又好了，就是那批 `RETRY-PASS` 的来源。
+      # 把这段从临时端口池里保留出去，固定端口与客户端源端口从此井水不犯河水。
+      - name: 给用例固定端口让出临时端口池
+        run: |
+          # 首选「保留」而不是「改范围」：临时端口池仍是 32768–60999，只是内核不再自动
+          # 分配 32768–39999，行为改动最小。写不进去（只读 /proc/sys）就退而改范围。
+          if ! sudo sysctl -w net.ipv4.ip_local_reserved_ports="32768-39999"; then
+            echo "::warning::保留端口段失败，改为把临时端口池抬到 40000 起"
+            sudo sysctl -w net.ipv4.ip_local_port_range="40000 60999"
+          fi
+          cat /proc/sys/net/ipv4/ip_local_port_range
+          cat /proc/sys/net/ipv4/ip_local_reserved_ports
+
       - name: 跑完整 e2e（四分片并行）
         run: |
           env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
