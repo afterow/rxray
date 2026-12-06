@@ -827,11 +827,14 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                     .map(|n| n > 0 && (first[0] == 0x05 || first[0] == 0x04))
                                     .unwrap_or(false);
                                 if !socks_first {
-                                    if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid))) = h.handle_stream(c, None).await {
+                                    if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid, hs_read))) = h.handle_stream(c, None).await {
                                         let reply = match mode {
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
+                                        let reply_len =
+                                            if matches!(reply, Reply::Http200) { 39 } else { 0 };
+                                        crate::stats::add_inbound(&tag, hs_read, reply_len);
                                         ctx.spawn_dispatch(c, r, tag.clone(), reply, pre, attrs, false, false, Some(url), false, Some(hs_sid), false);
                                     }
                                     continue;
@@ -1008,11 +1011,14 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                                                 }
                                             }
                                         }
-                                    } else if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid))) = h.handle_stream(s, Some(conn_sid)).await {
+                                    } else if let Ok(Some((c, r, mode, pre, attrs, url, hs_sid, hs_read))) = h.handle_stream(s, Some(conn_sid)).await {
                                         let reply = match mode {
                                             httpin::Mode::Tunnel => Reply::Http200,
                                             httpin::Mode::Forward => Reply::Silent,
                                         };
+                                        let reply_len =
+                                            if matches!(reply, Reply::Http200) { 39 } else { 0 };
+                                        crate::stats::add_inbound(&tag, hs_read, reply_len);
                                         ctx.spawn_dispatch(c, r, tag, reply, pre, attrs, false, false, Some(url), false, Some(hs_sid), false);
                                     }
                                 });
@@ -1044,11 +1050,18 @@ infra/conf: failed to build outbound handler for protocol dns > infra/conf: unkn
                 tasks.push(tokio::spawn(async move {
                     loop {
                         match h.accept().await {
-                            Ok((c, r, mode, pre, attrs, url, hs_sid)) => {
+                            Ok((c, r, mode, pre, attrs, url, hs_sid, hs_read)) => {
                                 let reply = match mode {
                                     httpin::Mode::Tunnel => Reply::Http200,
                                     httpin::Mode::Forward => Reply::Silent,
                                 };
+                                // 官方 inbound 统计含 HTTP 请求头与 200 应答的字节。
+                                let reply_len = if matches!(reply, Reply::Http200) {
+                                    39
+                                } else {
+                                    0
+                                };
+                                crate::stats::add_inbound(&tag, hs_read, reply_len);
                                 ctx.spawn_dispatch(
                                     c,
                                     r,

@@ -68,7 +68,7 @@ def echo_server():
     return port
 
 
-def cfg(api_port, socks_port):
+def cfg(api_port, socks_port, http_port):
     return {
         "log": {"loglevel": "warning", "access": "none"},
         "api": {"tag": "api", "services": ["StatsService", "HandlerService"]},
@@ -95,6 +95,13 @@ def cfg(api_port, socks_port):
                 "port": socks_port,
                 "protocol": "socks",
                 "settings": {"auth": "noauth", "udp": True},
+            },
+            {
+                "tag": "http-in",
+                "listen": "127.0.0.1",
+                "port": http_port,
+                "protocol": "http",
+                "settings": {},
             },
         ],
         "outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}],
@@ -168,8 +175,20 @@ def socks_roundtrip(socks_port, dest_port, payload=b"hello"):
     return got
 
 
-def run_side(binary, label, api_port, socks_port, echo_port):
-    p = start(binary, cfg(api_port, socks_port))
+def http_connect(http_port, dest_port, payload=b"hello"):
+    """经 HTTP 代理 CONNECT 打隧道，返回 (请求字节数, 响应字节数, 回显)。"""
+    s = socket.create_connection(("127.0.0.1", http_port), timeout=6)
+    req = f"CONNECT 127.0.0.1:{dest_port} HTTP/1.1\r\nHost: 127.0.0.1:{dest_port}\r\n\r\n".encode()
+    s.sendall(req)
+    resp = s.recv(200)
+    s.sendall(payload)
+    got = s.recv(64)
+    s.close()
+    return len(req), len(resp), got
+
+
+def run_side(binary, label, api_port, socks_port, http_port, echo_port):
+    p = start(binary, cfg(api_port, socks_port, http_port))
     try:
         check(f"{label} api 入站已监听", wait_port(api_port), f"port={api_port}")
         check(f"{label} socks 入站已监听", wait_port(socks_port), f"port={socks_port}")
@@ -228,6 +247,26 @@ def run_side(binary, label, api_port, socks_port, echo_port):
             f"rows={ {k: v for k, v in rows.items() if k.startswith('outbound')} }",
         )
 
+        # C2. HTTP 入站：官方统计含请求头与 200 应答（39 字节）
+        req_len, resp_len, got = http_connect(http_port, echo_port)
+        check(f"{label} http CONNECT 拿到正文", got == b"hello", f"got={got!r}")
+        time.sleep(0.6)
+        rows, err = statsquery(binary, api_port)
+        check(f"{label} http 流量后 statsquery 成功", rows is not None, err)
+        rows = rows or {}
+        up = rows.get("inbound>>>http-in>>>traffic>>>uplink", -1)
+        down = rows.get("inbound>>>http-in>>>traffic>>>downlink", -1)
+        check(
+            f"{label} inbound>>>http-in uplink={req_len + 5}（含请求头）",
+            up == req_len + 5,
+            f"got={up} want={req_len + 5}",
+        )
+        check(
+            f"{label} inbound>>>http-in downlink={resp_len + 5}（含 200 应答）",
+            down == resp_len + 5,
+            f"got={down} want={resp_len + 5}",
+        )
+
         # C. pattern 过滤
         rows, err = statsquery(binary, api_port, pattern="inbound>>>socks-in")
         check(f"{label} pattern 过滤成功", rows is not None, err)
@@ -248,9 +287,9 @@ def main():
     echo_port = echo_server()
     print(f"TCP echo 桩 {echo_port}")
     print("== 官方 26.11.9 ==")
-    run_side(OFFICIAL, "官方", 19941, 19951, echo_port)
+    run_side(OFFICIAL, "官方", 19941, 19951, 19961, echo_port)
     print("== rxray ==")
-    run_side(RXRAY, "rxray", 19942, 19952, echo_port)
+    run_side(RXRAY, "rxray", 19942, 19952, 19962, echo_port)
     print()
     print(f"{ok} passed, {fail} failed")
     return 0 if fail == 0 else 1
