@@ -16,5 +16,6 @@ pub(crate) mod route;
 pub(crate) mod route_script;
 pub(crate) mod sniff;
 pub(crate) mod sockopt;
+pub(crate) mod webhook;
 pub(crate) mod xdns;
 pub(crate) mod xicmp;

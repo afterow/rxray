@@ -355,6 +355,22 @@ pub struct RoutingRule {
     /// 非字符串值由 `rules_build_error` 在解码前按 `invalid field rule` 报）。
     #[serde(default, deserialize_with = "de_attrs")]
     pub attrs: std::collections::BTreeMap<String, Option<String>>,
+    /// 官方 `RawFieldRule.webhook`（`conf.WebhookRuleConfig`）：命中该规则时
+    /// 把连接事件 POST 到这个 URL。
+    #[serde(default)]
+    pub webhook: Option<WebhookRule>,
+}
+
+/// 官方 `conf.WebhookRuleConfig`。`URL` 没有 json tag，Go 的 `encoding/json`
+/// 按字段名忽略大小写匹配，所以 `url` / `URL` 都认。
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct WebhookRule {
+    #[serde(default, alias = "URL")]
+    pub url: String,
+    #[serde(default, deserialize_with = "de_lenient_u32")]
+    pub deduplication: Option<u32>,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
 }
 
 fn de_attrs<'de, D>(d: D) -> Result<std::collections::BTreeMap<String, Option<String>>, D::Error>
