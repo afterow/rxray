@@ -17,6 +17,10 @@ pub struct Request {
     /// 认证出的账号：user 级统计/在线表要用（官方 `session.Inbound.User`）。
     pub email: String,
     pub level: u32,
+    /// 该用户的 `reverse.tag`（官方 `xray.proxy.vless.Reverse.Tag`）：`rvs` 命令的前置条件。
+    pub reverse: Option<String>,
+    /// 命令是否为 `rvs`（VLESS 反向代理的控制连接）。
+    pub rvs: bool,
 }
 
 pub use crate::stats::InboundUser as VlessUser;
@@ -70,6 +74,7 @@ pub async fn read_request<S: AsyncRead + Unpin>(
         ));
     };
     let (email, level) = (account.email.clone(), account.level);
+    let reverse = account.reverse.clone();
     let addon_len = head[16] as usize;
     // 请求头已读字节数：version(1) + uuid/flags(17)，其余按解析出的字段累加。
     let mut hdr: u64 = 18;
@@ -94,7 +99,7 @@ pub async fn read_request<S: AsyncRead + Unpin>(
         // 命令 mux 不带端口 / 地址；分发器为 `v1.mux.cool`。
         // 官方解析后 Port 保持 0（wire 上没有 port 字段），日志/access 都是 `v1.mux.cool:0`。
         let mut user = [0u8; 16];
-        user.copy_from_slice(&head[1..17]);
+        user.copy_from_slice(&head[..16]);
         return Ok((
             Request {
                 uuid: user,
@@ -104,6 +109,29 @@ pub async fn read_request<S: AsyncRead + Unpin>(
                 udp: false,
                 email,
                 level,
+                reverse,
+                rvs: false,
+            },
+            hdr,
+        ));
+    }
+    if cmd[0] == 4 {
+        // 命令 rvs（VLESS 反向代理）：与 mux 一样 wire 上没有 port/地址，官方
+        // `proxy/vless/encoding` 把地址固定成 `v1.rvs.cool:0`。能不能用取决于该用户
+        // 有没有 `reverse.tag`，判定放在 `handle_request`（官方 `GetReverse`）。
+        let mut user = [0u8; 16];
+        user.copy_from_slice(&head[..16]);
+        return Ok((
+            Request {
+                uuid: user,
+                target: "v1.rvs.cool".to_string(),
+                port: 0,
+                flow,
+                udp: false,
+                email,
+                level,
+                reverse,
+                rvs: true,
             },
             hdr,
         ));
@@ -153,7 +181,7 @@ pub async fn read_request<S: AsyncRead + Unpin>(
     };
 
     let mut user = [0u8; 16];
-    user.copy_from_slice(&head[1..17]);
+    user.copy_from_slice(&head[..16]);
     Ok((
         Request {
             uuid: user,
@@ -163,6 +191,8 @@ pub async fn read_request<S: AsyncRead + Unpin>(
             udp,
             email,
             level,
+            reverse,
+            rvs: false,
         },
         hdr,
     ))
@@ -741,6 +771,20 @@ async fn handle_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             &format!("proxy/vless/inbound: received request for {net}:{dest}"),
         );
     }
+    if req.rvs {
+        // 官方 `proxy/vless/inbound/inbound.go`：`for safety reasons, user <id> is not allowed
+        // to use forward proxy` 只挡普通命令；`rvs` 走 `GetReverse`，用户没配 `reverse.tag`
+        // 时报 `reverse: user <id> is not allowed to create reverse proxy`（26.11.9 实测逐字）。
+        let id = crate::gencmd::fmt_uuid(&req.uuid);
+        let msg = match req.reverse.as_deref() {
+            None => format!("reverse: user {id} is not allowed to create reverse proxy"),
+            // 配了 `reverse.tag` 的用户才走到这里；数据面（mux 反向通道）在下一批补。
+            Some(tag) => format!("reverse: mux 数据面尚未实现（tag {tag}）"),
+        };
+        crate::log_inbound_connection_end_with_id(sid, Some("proxy/vless/inbound"), &msg);
+        return Ok(());
+    }
+
     // `flow: xtls-rprx-vision` 会给首批载荷块加填充（并在开头
     // 带上一次用户 UUID）；这里解上行。我们的下行保持裸流，官方
     // vision 客户端会直接透传。
@@ -977,6 +1021,7 @@ mod tests {
             level: 0,
             security: None,
             experiments: None,
+            reverse: None,
         }];
         let mut req = vec![0u8]; // version
         req.extend_from_slice(&user);
@@ -988,6 +1033,34 @@ mod tests {
         assert_eq!(r.target, crate::mux::MUX_COOL_HOST);
         assert_eq!(r.port, 0);
         assert!(!r.udp);
+    }
+
+    #[tokio::test]
+    async fn batch475_rvs_command_targets_v1_rvs_cool() {
+        // 命令 4（rvs）与 mux 一样 wire 上没有 port/address，官方把它固定成
+        // `v1.rvs.cool:0`（`proxy/vless/encoding` 的 switch），是否放行看用户的 `reverse.tag`。
+        let user = [8u8; 16];
+        let users = vec![VlessUser {
+            uuid: user,
+            email: "rvs@x".into(),
+            level: 0,
+            security: None,
+            experiments: None,
+            reverse: Some("reverse-in".into()),
+        }];
+        let mut req = vec![0u8]; // version
+        req.extend_from_slice(&user);
+        req.push(0); // addon length
+        req.push(4); // command: rvs
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&req).await.unwrap();
+        let (r, hdr) = read_request(&mut b, &users).await.unwrap();
+        assert_eq!(r.target, "v1.rvs.cool");
+        assert_eq!(r.port, 0);
+        assert!(r.rvs);
+        assert!(!r.udp);
+        assert_eq!(r.reverse.as_deref(), Some("reverse-in"));
+        assert_eq!(hdr, 19); // version + uuid + addon_len + cmd
     }
 
     #[test]

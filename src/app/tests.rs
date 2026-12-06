@@ -3180,6 +3180,7 @@ fn vmess_inbound_user_pb_matches_official_account_shape() {
                 level: 0,
                 security: Some("auto".into()),
                 experiments: None,
+                reverse: None,
             },
             crate::proto::vless_server::VlessUser {
                 uuid: [2u8; 16],
@@ -3187,6 +3188,7 @@ fn vmess_inbound_user_pb_matches_official_account_shape() {
                 level: 0,
                 security: Some("chacha20-poly1305".into()),
                 experiments: None,
+                reverse: None,
             },
             crate::proto::vless_server::VlessUser {
                 uuid: [3u8; 16],
@@ -3194,6 +3196,7 @@ fn vmess_inbound_user_pb_matches_official_account_shape() {
                 level: 7,
                 security: None,
                 experiments: Some("AuthenticatedLength|NoTerminationSignal".into()),
+                reverse: None,
             },
         ]));
     let tag = "vmess-alter-test-table";
@@ -3232,6 +3235,7 @@ fn vmess_inbound_user_pb_matches_official_account_shape() {
                 level: 0,
                 security: None,
                 experiments: None,
+                reverse: None,
             },
         ]));
     crate::obs::api::register_vless_user_table(vtag, table2);

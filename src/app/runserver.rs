@@ -167,6 +167,15 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                         } else {
                             None
                         },
+                        // 只有 vless 入站认 `reverse.tag`；vmess/trojan 的用户表同构，填 None。
+                        reverse: if is_vmess {
+                            None
+                        } else {
+                            c.reverse
+                                .as_ref()
+                                .and_then(|r| r.tag.clone())
+                                .filter(|t| !t.is_empty())
+                        },
                     })
                 })
                 .collect()
