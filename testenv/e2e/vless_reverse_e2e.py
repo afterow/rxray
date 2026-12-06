@@ -189,9 +189,12 @@ def main():
     # 官方 `app/dispatcher/default.go`：bridge 子流也过 dispatcher，access 行是
     # `from tcp:<反向连接对端> accepted tcp:<目标> [<bridge tag> >> <outTag>]`。
     bridge_access = "/tmp/vless_reverse-bridge-access.log"
-    if os.path.exists(bridge_access):
-        os.remove(bridge_access)
+    portal_access = "/tmp/vless_reverse-portal-access.log"
+    for f in (bridge_access, portal_access):
+        if os.path.exists(f):
+            os.remove(f)
     bridge["log"] = {"loglevel": "info", "access": bridge_access}
+    portal["log"] = {"loglevel": "info", "access": portal_access}
 
     pp, pcfg, plog = launch(portal, "portal")
     try:
@@ -252,6 +255,20 @@ def main():
                 "bridge access 的 from 是反向连接对端",
                 "from tcp:127.0.0.1:%d accepted" % vless_port in read_log(bridge_access),
                 read_log(bridge_access)[-300:],
+            )
+            # 官方把 `reverse.tag` 注册成运行期 handler，portal 侧照样打
+            # `taking detour [reverse-out]` 并写 access 行，Detour 是 `->`（命中规则）。
+            check(
+                "portal 侧落 access 行",
+                "accepted tcp:127.0.0.1:%d [portal -> reverse-out]" % echo.port
+                in read_log(portal_access),
+                read_log(portal_access)[-300:],
+            )
+            check(
+                "portal 侧打 taking detour 行",
+                "app/dispatcher: taking detour [reverse-out] for [tcp:127.0.0.1:%d]" % echo.port
+                in read_log(plog),
+                read_log(plog)[-300:],
             )
             check(
                 "bridge 未按普通出站拨号",

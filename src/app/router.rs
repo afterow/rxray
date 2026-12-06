@@ -930,7 +930,21 @@ impl Ctx {
                         );
                     }
                     // 规则命中但 handler 不存在：官方只报 `non existing outTag`，不打 detour。
-                    (Some(_), None) => {}
+                    // 例外是反向代理：`reverse.tag` 在官方是运行期注册的 handler，
+                    // 因此照样打 `taking detour [<reverse tag>]` 并写 access 行
+                    // （portal 侧 `[portal -> reverse-out]`）。rxray 的 reverse tag 只在
+                    // `portal_for` 里注册，路由结果因此落成 `MissingTag`。
+                    (Some(_), None) => {
+                        if let Target::MissingTag(t) = &target {
+                            if crate::app::reverse::portal_for(t).is_some() {
+                                dispatcher_out = Some(t.clone());
+                                crate::session::log_info(
+                                    conn_sid,
+                                    &format!("app/dispatcher: taking detour [{t}] for [{dest}]"),
+                                );
+                            }
+                        }
+                    }
                 }
                 if matches!(target, Target::Direct | Target::DirectTag(_)) {
                     for (level, line) in direct_dial_lines(conn_sid, &dest, true) {
