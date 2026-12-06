@@ -289,6 +289,35 @@ pub struct ApiData {
     pub overrides: std::collections::HashMap<String, String>,
 }
 
+/// `vless` 入站的运行期用户表（inbound tag → 表）。官方 `AddUserOperation` 直接改
+/// validator，所以 `api adu` 加完用户当场能登录、`rmu` 删完当场失效；rxray 早先只改 API
+/// 快照，监听循环用的还是启动时那份 `Vec`，于是 `adu` 看着成功、实际一点用没有。
+static VLESS_USER_TABLES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, crate::proto::vless_server::UserTable>>,
+> = std::sync::OnceLock::new();
+
+fn vless_user_tables() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, crate::proto::vless_server::UserTable>,
+> {
+    VLESS_USER_TABLES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 入站起监听时登记自己的用户表（`run` / `adi` 两条路径都会走到）。
+pub fn register_vless_user_table(tag: &str, table: crate::proto::vless_server::UserTable) {
+    vless_user_tables()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(tag.to_string(), table);
+}
+
+fn vless_user_table(tag: &str) -> Option<crate::proto::vless_server::UserTable> {
+    vless_user_tables()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(tag)
+        .cloned()
+}
+
 pub struct ApiState {
     data: std::sync::Mutex<ApiData>,
     /// 运行期上下文：`api router test`（`RoutingService/TestRoute`）要真的走一遍
@@ -637,7 +666,9 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             status = 2;
                             err = format!("app/proxyman/command: failed to get handler: {tag} > app/proxyman/inbound: handler not found: {tag}");
                         }
-                        Some(inbound) => match crate::confpb::inbound_users_for_api(&inbound) {
+                        Some(inbound) => match vless_users_pb(&tag)
+                            .or_else(|| crate::confpb::inbound_users_for_api(&inbound))
+                        {
                             None => {
                                 status = 2;
                                 err =
@@ -681,7 +712,9 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             status = 2;
                             err = format!("app/proxyman/command: failed to get handler: {tag} > app/proxyman/inbound: handler not found: {tag}");
                         }
-                        Some(inbound) => match crate::confpb::inbound_users_for_api(&inbound) {
+                        Some(inbound) => match vless_users_pb(&tag)
+                            .or_else(|| crate::confpb::inbound_users_for_api(&inbound))
+                        {
                             None => {
                                 status = 2;
                                 err =
@@ -767,46 +800,74 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                         reply_now(status, &err, respond).await;
                         return;
                     };
+                    // 官方 `Validator.Del("")` 在 `RemoveUser` 最前面就返回，先处理掉，
+                    // 顺便避免把快照锁跨 await 持有。
+                    if op_type.ends_with("RemoveUserOperation")
+                        && op
+                            .get("email")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .is_empty()
+                    {
+                        let proto = {
+                            let d = state.data();
+                            inbound_proto_name(&d.inbounds[pos])
+                        };
+                        status = 2;
+                        err = format!("proxy/{proto}: Email must not be empty.");
+                        reply_now(status, &err, respond).await;
+                        return;
+                    }
+                    // `lsi` 读的是 handler 的静态 `ProxySettings`（官方 `ListInbounds`），
+                    // 而 `GetInboundUsers`/鉴权读的是 validator。vless 的运行期用户表就绪后，
+                    // 两者必须分开：改表不能动快照，否则 `lsi` 会比官方多出用户。
+                    let vless_table = vless_user_table(&tag);
+                    let proto = inbound_proto_name(&state.data().inbounds[pos]);
                     let mut d = state.data();
                     if !is_user_manager(&d.inbounds[pos]) {
                         status = 2;
                         err = "app/proxyman/command: proxy is not a UserManager".to_string();
                     } else if op_type.ends_with("AddUserOperation") {
                         let user = op.get("user").cloned().unwrap_or_else(|| json!({}));
-                        let email = user
-                            .get("email")
-                            .and_then(|e| e.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let exists = d.inbounds[pos]
-                            .get("proxySettings")
-                            .and_then(|p| p.get("users"))
-                            .and_then(|u| u.as_array())
-                            .map(|list| {
-                                list.iter().any(|u| {
-                                    u.get("email").and_then(|e| e.as_str()) == Some(email.as_str())
-                                })
-                            })
-                            .unwrap_or(false);
-                        if exists {
-                            let proto = inbound_proto_name(&d.inbounds[pos]);
-                            status = 2;
-                            err = format!("proxy/{proto}: User {email} already exists.");
-                            let _ = user;
-                            let _ = &d;
+                        if let Some(table) = vless_table {
+                            if let Err(e) = apply_vless_add_user(&table, &user) {
+                                status = 2;
+                                err = format!("proxy/{proto}: {e}");
+                            }
                         } else {
-                            let users = d.inbounds[pos]
-                                .as_object_mut()
-                                .and_then(|o| o.get_mut("proxySettings"))
-                                .and_then(|p| p.as_object_mut())
-                                .map(|p| {
-                                    p.entry("users").or_insert_with(|| Value::Array(Vec::new()))
-                                });
-                            match users.and_then(|u| u.as_array_mut()) {
-                                Some(list) => list.push(user),
-                                None => {
-                                    status = 13;
-                                    err = "app/proxyman/command: cannot add user".to_string();
+                            let email = user
+                                .get("email")
+                                .and_then(|e| e.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let exists = d.inbounds[pos]
+                                .get("proxySettings")
+                                .and_then(|p| p.get("users"))
+                                .and_then(|u| u.as_array())
+                                .map(|list| {
+                                    list.iter().any(|u| {
+                                        u.get("email").and_then(|e| e.as_str())
+                                            == Some(email.as_str())
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if exists {
+                                status = 2;
+                                err = format!("proxy/{proto}: User {email} already exists.");
+                            } else {
+                                let users = d.inbounds[pos]
+                                    .as_object_mut()
+                                    .and_then(|o| o.get_mut("proxySettings"))
+                                    .and_then(|p| p.as_object_mut())
+                                    .map(|p| {
+                                        p.entry("users").or_insert_with(|| Value::Array(Vec::new()))
+                                    });
+                                match users.and_then(|u| u.as_array_mut()) {
+                                    Some(list) => list.push(user),
+                                    None => {
+                                        status = 13;
+                                        err = "app/proxyman/command: cannot add user".to_string();
+                                    }
                                 }
                             }
                         }
@@ -816,32 +877,40 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        let existed = d.inbounds[pos]
-                            .get("proxySettings")
-                            .and_then(|p| p.get("users"))
-                            .and_then(|u| u.as_array())
-                            .map(|list| {
-                                list.iter().any(|u| {
-                                    u.get("email").and_then(|e| e.as_str()) == Some(email.as_str())
-                                })
-                            })
-                            .unwrap_or(false);
-                        if existed {
-                            if let Some(list) = d.inbounds[pos]
-                                .as_object_mut()
-                                .and_then(|o| o.get_mut("proxySettings"))
-                                .and_then(|p| p.as_object_mut())
-                                .and_then(|p| p.get_mut("users"))
-                                .and_then(|u| u.as_array_mut())
-                            {
-                                list.retain(|u| {
-                                    u.get("email").and_then(|e| e.as_str()) != Some(email.as_str())
-                                });
+                        if let Some(table) = vless_table {
+                            if let Err(e) = apply_vless_remove_user(&table, &email) {
+                                status = 2;
+                                err = format!("proxy/{proto}: {e}");
                             }
                         } else {
-                            let proto = inbound_proto_name(&d.inbounds[pos]);
-                            status = 2;
-                            err = format!("proxy/{proto}: User {email} not found.");
+                            let existed = d.inbounds[pos]
+                                .get("proxySettings")
+                                .and_then(|p| p.get("users"))
+                                .and_then(|u| u.as_array())
+                                .map(|list| {
+                                    list.iter().any(|u| {
+                                        u.get("email").and_then(|e| e.as_str())
+                                            == Some(email.as_str())
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if existed {
+                                if let Some(list) = d.inbounds[pos]
+                                    .as_object_mut()
+                                    .and_then(|o| o.get_mut("proxySettings"))
+                                    .and_then(|p| p.as_object_mut())
+                                    .and_then(|p| p.get_mut("users"))
+                                    .and_then(|u| u.as_array_mut())
+                                {
+                                    list.retain(|u| {
+                                        u.get("email").and_then(|e| e.as_str())
+                                            != Some(email.as_str())
+                                    });
+                                }
+                            } else {
+                                status = 2;
+                                err = format!("proxy/{proto}: User {email} not found.");
+                            }
                         }
                     } else {
                         status = 2;
@@ -1116,6 +1185,82 @@ fn rule_tag_of(v: &Value) -> String {
 /// 是否支持用户管理的入站协议（官方 `proxy.UserManager`）。
 /// dump 的 proxySettings 不带 typed 名，这里按字段形状判定：带 `users` 数组的
 /// vless/vmess/trojan/shadowsocks 等支持用户管理，socks 的 `{auth,udpEnabled}` 不支持。
+/// `GetInboundUsers`/`GetInboundUsersCount` 读 validator（官方 `um.GetUsers`），
+/// 所以 `adu` 之后能看到新用户；`lsi` 读 handler 的静态 `ProxySettings`，看不到。
+pub(crate) fn vless_users_pb(tag: &str) -> Option<Vec<Value>> {
+    let table = vless_user_table(tag)?;
+    let list = table.read().unwrap_or_else(|e| e.into_inner());
+    Some(
+        list.iter()
+            .map(|u| {
+                let mut m = serde_json::Map::new();
+                if !u.email.is_empty() {
+                    m.insert("email".into(), json!(u.email));
+                }
+                if u.level != 0 {
+                    m.insert("level".into(), json!(u.level));
+                }
+                m.insert(
+                    "account".into(),
+                    json!({
+                        "_TypedMessage_": "xray.proxy.vless.Account",
+                        "id": crate::gencmd::fmt_uuid(&u.uuid),
+                    }),
+                );
+                Value::Object(m)
+            })
+            .collect(),
+    )
+}
+
+/// `AddUserOperation` 落到运行期表：官方 `protocol.User.ToMemoryUser()` 先解析 account，
+/// email 非空且重复时报 `User <email> already exists.`（trojan/vless validator 同一句式）。
+pub(crate) fn apply_vless_add_user(
+    table: &crate::proto::vless_server::UserTable,
+    user: &Value,
+) -> Result<(), String> {
+    let email = user
+        .get("email")
+        .and_then(|e| e.as_str())
+        .unwrap_or("")
+        .to_string();
+    let account = user.get("account").cloned().unwrap_or(Value::Null);
+    let id = account
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "failed to parse user > vless 用户缺少 id".to_string())?;
+    let uuid = crate::config::parse_uuid(id).map_err(|e| format!("failed to parse user > {e}"))?;
+    let level = user.get("level").and_then(|l| l.as_u64()).unwrap_or(0) as u32;
+    let mut list = table.write().unwrap_or_else(|e| e.into_inner());
+    if !email.is_empty() && list.iter().any(|u| u.email.eq_ignore_ascii_case(&email)) {
+        return Err(format!("User {email} already exists."));
+    }
+    list.push(crate::proto::vless_server::VlessUser { uuid, email, level });
+    Ok(())
+}
+
+/// `RemoveUserOperation`：官方 `Validator.Del`，email 为空报 `Email must not be empty.`，
+/// 找不到报 `User <email> not found.`。
+pub(crate) fn apply_vless_remove_user(
+    table: &crate::proto::vless_server::UserTable,
+    email: &str,
+) -> Result<(), String> {
+    if email.is_empty() {
+        return Err("Email must not be empty.".to_string());
+    }
+    let mut list = table.write().unwrap_or_else(|e| e.into_inner());
+    match list
+        .iter()
+        .position(|u| u.email.eq_ignore_ascii_case(email))
+    {
+        Some(i) => {
+            list.remove(i);
+            Ok(())
+        }
+        None => Err(format!("User {email} not found.")),
+    }
+}
+
 fn is_user_manager(inbound: &Value) -> bool {
     inbound
         .get("proxySettings")
