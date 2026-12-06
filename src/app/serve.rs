@@ -505,11 +505,16 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             )
         })?
     };
+    // VLESS Encryption 打开时，出站统计改由 transport 层承担（见下）：握手与
+    // 记录层的字节只有 socket 层看得见，payload 层数不出来。
+    let enc_metered = enc.is_some();
     if let Some(spec) = enc.as_ref() {
         let inst = enc_client_for(spec)?;
         let conn = {
             let mut g = inst.lock().await;
-            g.handshake(stream, true)
+            // 计数器包在握手之前：ML-KEM 握手的 ~4KB 与每条记录的 5+16 字节头
+            // 都算进 uplink/downlink（官方 `getLink` 上的 `SizeStatWriter` 同理）。
+            g.handshake(stats::outbound_meter(stream, outbound_tag), true)
                 .await
                 .map_err(|e| io::Error::new(e.kind(), format!("vless enc: {e}")))?
         };
@@ -538,11 +543,13 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     }
     // 官方在 transport 层计数，明文请求头也算进 uplink；这里补记一次头长度，
     // 后面的上下行循环只记 payload。
-    stats::add_outbound(
-        outbound_tag,
-        plain_header_len(trojan_password.is_some(), &req.host),
-        0,
-    );
+    if !enc_metered {
+        stats::add_outbound(
+            outbound_tag,
+            plain_header_len(trojan_password.is_some(), &req.host),
+            0,
+        );
+    }
     // Vision 对端会给载荷的前几个块加填充，回程时剥掉。
     let vision = vless_flow.is_some();
     let stream = if vision {
@@ -595,7 +602,9 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 return Ok::<(), io::Error>(());
             }
             sw.write_all(&buf[..n]).await?;
-            stats::add_outbound(&up_tag, n as u64, 0);
+            if !enc_metered {
+                stats::add_outbound(&up_tag, n as u64, 0);
+            }
         }
     };
     // xray 的 VLESS 服务端不主动下发 2 字节确认（版本 0、无附加数据），
@@ -622,8 +631,10 @@ pub(crate) async fn handle<C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 }
             }
             // 出站下行按 socket 上真实收到的字节记（被剥掉的 2 字节确认也算），
-            // 这样与服务端入站的 downlink 守恒。
-            stats::add_outbound(outbound_tag, 0, n as u64);
+            // 这样与服务端入站的 downlink 守恒。enc 打开时由 transport 层计。
+            if !enc_metered {
+                stats::add_outbound(outbound_tag, 0, n as u64);
+            }
             if off < n {
                 cw.write_all(&buf[off..n]).await?;
                 total += (n - off) as u64;
