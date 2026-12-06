@@ -11,8 +11,8 @@
   D. 服务端仍能正常起监听（tcp+udp 同端口）。
 
 用法：python3 testenv/ss_udp_routing.py
-端口：ss 39940、UDP echo 39941、被 block 的 39942、走出站的 39943、客户端 socks 39944、
-      下游 vless 39945。
+端口：ss 12657、UDP echo 12658、被 block 的 12659、走出站的 12660、客户端 socks 12661、
+      下游 vless 12662。
 """
 import json
 import os
@@ -28,12 +28,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 CLIENT = os.path.join(ROOT, "..", "target", "debug", "rxray")
 
-SS_PORT = 39940
-UDP_ECHO = 39941
-UDP_BLOCKED = 39942
-UDP_VIA_OUT = 39943
-SOCKS_CLIENT = 39944
-DOWNSTREAM = 39945
+SS_PORT = 12657
+UDP_ECHO = 12658
+UDP_BLOCKED = 12659
+UDP_VIA_OUT = 12660
+SOCKS_CLIENT = 12661
+DOWNSTREAM = 12662
 UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
 PASSWORD = "ss-udp-pass-9"
 

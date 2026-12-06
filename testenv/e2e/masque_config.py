@@ -38,13 +38,13 @@ def base_cfg():
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [
-            {"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": 39410, "settings": {}}
+            {"tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": 12478, "settings": {}}
         ],
         "outbounds": [
             {
                 "tag": "mq-out",
                 "protocol": "masque",
-                "settings": {"address": "127.0.0.1", "port": 39401},
+                "settings": {"address": "127.0.0.1", "port": 12477},
                 "streamSettings": {
                     "network": "masque",
                     "security": "tls",
@@ -135,7 +135,7 @@ def main():
         cfg = {
             "log": {"loglevel": "warning"},
             "inbounds": [{
-                "listen": "127.0.0.1", "port": 39400, "protocol": "masque",
+                "listen": "127.0.0.1", "port": 12476, "protocol": "masque",
                 "settings": {},
                 "streamSettings": {},
             }],

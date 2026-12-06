@@ -26,7 +26,7 @@ import dns_outbound as base  # noqa: E402  复用报文构造/SOCKS 工具
 
 ROOT = base.ROOT
 BIN = sys.argv[1] if len(sys.argv) > 1 else base.BIN
-SOCKS_PORT = 39105
+SOCKS_PORT = 12431
 DNS_PORT = 15363
 FWD_PORT = 15364
 

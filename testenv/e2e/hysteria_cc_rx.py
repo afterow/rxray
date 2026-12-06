@@ -23,9 +23,9 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 AUTH = "hysecret"
-HY_PORT = 39350
-SOCKS_PORT = 39352
-ECHO_PORT = 39351
+HY_PORT = 12461
+SOCKS_PORT = 12463
+ECHO_PORT = 12462
 
 ok = 0
 fail = 0

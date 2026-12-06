@@ -9,7 +9,7 @@ A. user:["a@b"]（= clients[].email）→ block，无回声；
 B. user:["x@y"] → 不命中，正常回声；
 C/D 同 A/B，用官方二进制对照。
 
-端口：vmess 39991、socks 39992、TCP echo 39973。
+端口：vmess 12700、socks 12701、TCP echo 12683。
 """
 import json
 import os
@@ -26,7 +26,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-VLESS_PORT, SOCKS_PORT, ECHO_PORT = 39991, 39992, 39973
+VLESS_PORT, SOCKS_PORT, ECHO_PORT = 12700, 12701, 12683
 
 ok = 0
 fail = 0

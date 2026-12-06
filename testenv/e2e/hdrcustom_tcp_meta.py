@@ -177,34 +177,34 @@ def run_side(label, server_bin, server_cfg, client_bin, client_cfg, socks_port, 
 def main():
     os.makedirs(os.path.join(ROOT, "testenv/logs"), exist_ok=True)
     ready = threading.Event()
-    threading.Thread(target=echo_server, args=(39503, ready), daemon=True).start()
+    threading.Thread(target=echo_server, args=(12497, ready), daemon=True).start()
     ready.wait(5)
 
     # A. rxray 出站（地址用域名 localhost）→ 官方入站
     srv_cfg = {
         "log": {"loglevel": os.environ.get("HCLOG", "warning")},
-        "inbounds": [vless_in(39500, [hc_cfg("local_port")])],
+        "inbounds": [vless_in(12495, [hc_cfg("local_port")])],
         "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}],
     }
     cli_cfg = {
         "log": {"loglevel": "warning"},
-        "inbounds": [socks_in(39502)],
-        "outbounds": [vless_out("localhost", 39500, [hc_cfg("remote_port")])],
+        "inbounds": [socks_in(12496)],
+        "outbounds": [vless_out("localhost", 12495, [hc_cfg("remote_port")])],
     }
-    run_side("rxray出站→官方入站", OFFICIAL, srv_cfg, RXRAY, cli_cfg, 39502, 39503, "rx2go")
+    run_side("rxray出站→官方入站", OFFICIAL, srv_cfg, RXRAY, cli_cfg, 12496, 12497, "rx2go")
 
     # B. 官方出站 → rxray 入站
     srv_cfg2 = {
         "log": {"loglevel": os.environ.get("HCLOG", "warning")},
-        "inbounds": [vless_in(39510, [hc_cfg("local_port")])],
+        "inbounds": [vless_in(12498, [hc_cfg("local_port")])],
         "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}],
     }
     cli_cfg2 = {
         "log": {"loglevel": "warning"},
-        "inbounds": [socks_in(39512)],
-        "outbounds": [vless_out("localhost", 39510, [hc_cfg("remote_port")])],
+        "inbounds": [socks_in(12499)],
+        "outbounds": [vless_out("localhost", 12498, [hc_cfg("remote_port")])],
     }
-    run_side("官方出站→rxray入站", RXRAY, srv_cfg2, OFFICIAL, cli_cfg2, 39512, 39503, "go2rx")
+    run_side("官方出站→rxray入站", RXRAY, srv_cfg2, OFFICIAL, cli_cfg2, 12499, 12497, "go2rx")
 
     passed = sum(1 for _, ok, _ in results if ok)
     print(f"\n结果: {passed} passed, {len(results) - passed} failed")

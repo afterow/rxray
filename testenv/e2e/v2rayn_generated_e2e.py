@@ -7,7 +7,7 @@
   - 官方 Xray 服务端 `127.0.0.1:24443`（`testenv/configs/go-server-vision.json`）在跑。
 
 用法：python3 testenv/v2rayn_generated_e2e.py
-端口：mixed 39093（由 v2rayN 配置决定）、metrics 由生成配置决定、本地 HTTP 源 39094。
+端口：mixed 12424（由 v2rayN 配置决定）、metrics 由生成配置决定、本地 HTTP 源 12425。
 """
 import json
 import os
@@ -23,8 +23,8 @@ BIN = os.path.join(ROOT, "target", "debug", "rxray")
 V2RAYN = "/home/user/v2rayN"
 DOTNET = os.path.expanduser("~/.dotnet/dotnet")
 SERVER_PORT = 24443
-MIXED_PORT = 39093
-ORIGIN_PORT = 39094
+MIXED_PORT = 12424
+ORIGIN_PORT = 12425
 
 results = []
 

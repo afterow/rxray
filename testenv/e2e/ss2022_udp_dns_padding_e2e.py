@@ -284,8 +284,8 @@ def run_side(label, client_bin, ports):
 
 def main():
     print("ss-2022 UDP 客户端首包填充（服务端统一官方 26.11.9，中间插长度记录器）")
-    off_dns, off_plain = run_side("官方", OFFICIAL, (36001, 36101))
-    rc_dns, rc_plain = run_side("rxray", RXRAY, (36002, 36102))
+    off_dns, off_plain = run_side("官方", OFFICIAL, (12366, 12368))
+    rc_dns, rc_plain = run_side("rxray", RXRAY, (12367, 12369))
 
     # rxray 侧必须表现出与官方同规格的随机填充；官方侧只作参照，但随机性要成立。
     for label, dns in (("官方", off_dns), ("rxray", rc_dns)):

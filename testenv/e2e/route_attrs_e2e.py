@@ -13,7 +13,7 @@
 - `http` 入站（plain-http 属性）；
 - `socks` 入站 + `sniffing.destOverride=["http"]`（嗅探属性）。
 
-端口：http 入站 39431、socks 入站 39432、源站 39433。
+端口：http 入站 12488、socks 入站 12489、源站 12490。
 """
 import json
 import os
@@ -28,7 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
-HTTP_PORT, SOCKS_PORT, ORIGIN_PORT = 39431, 39432, 39433
+HTTP_PORT, SOCKS_PORT, ORIGIN_PORT = 12488, 12489, 12490
 
 ok = 0
 fail = 0

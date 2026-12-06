@@ -156,7 +156,7 @@ def main():
 
     # ---- 运行期：脚本存在时 rxray 不执行脚本体，仍按 servers 作答（官方会用脚本作答，见 KNOWN-DIFF）----
     print("== 运行期：脚本存在仍按 servers 解析 ==")
-    socks_port, dns_port = 39421, 15391
+    socks_port, dns_port = 12485, 15391
     srv = subprocess.Popen([sys.executable, os.path.join(ROOT, "e2e", "dns_server.py"), str(dns_port), "127.0.0.1"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     procs.append(srv)

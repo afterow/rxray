@@ -31,12 +31,12 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
-WEB = 39900
-HOP = 39901
-SRV = 39902
-SOCKS = 39903
-SRV_C = 39904
-SOCKS_C = 39905
+WEB = 12636
+HOP = 12637
+SRV = 12638
+SOCKS = 12639
+SRV_C = 12640
+SOCKS_C = 12641
 HOST = [a for a in subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
         if not a.startswith("127.")]
 HOST = HOST[0] if HOST else "127.0.0.1"

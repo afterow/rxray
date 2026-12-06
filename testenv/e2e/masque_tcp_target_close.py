@@ -9,7 +9,7 @@
   2. 收到明确的结束信号（FIN 或 RST），不能干等到超时；
   3. 同一客户端连接在 EOF 之后不再有数据。
 
-用 BIN 环境变量可以换二进制对照（例如官方 xray），端口固定 39870/39871/39872。
+用 BIN 环境变量可以换二进制对照（例如官方 xray），端口固定 12629/12630/12631。
 """
 
 import json
@@ -25,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
-MPORT = int(os.environ.get("MASQUE_TARGET_CLOSE_MPORT", "39870"))
+MPORT = int(os.environ.get("MASQUE_TARGET_CLOSE_MPORT", "12629"))
 SOCKS = MPORT + 1
 TARGET = MPORT + 2
 

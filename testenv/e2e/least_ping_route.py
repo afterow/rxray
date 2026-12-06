@@ -4,13 +4,13 @@
 官方 `strategyLeastPing` 取 observatory 探测到的成员时延最小值。rxray 用 TCP
 connect 时延近似 ping，启动后立刻观测一轮，`leastPing` 据此择小。
 
-链路：socks(官方客户端) → 中游 vless(39991) → balancer(leastPing) →
-p1(vless 39987 可用) / p2(vless 10.255.255.1:39999 不可达) → echo(39973)。
+链路：socks(官方客户端) → 中游 vless(12700) → balancer(leastPing) →
+p1(vless 12696 可用) / p2(vless 10.255.255.1:12708 不可达) → echo(12683)。
 
 可用的 p1 时延毫秒级，p2 直接超时（记为 u32::MAX），所以 5 次请求应全部走 p1。
 A. 中游 rxray；B. 中游官方二进制（对照）。
 
-端口：中游 vless 39991、下游 vless 39987、socks 39992、TCP echo 39973。
+端口：中游 vless 12700、下游 vless 12696、socks 12701、TCP echo 12683。
 """
 import json
 import os
@@ -26,7 +26,7 @@ BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug",
 OFFICIAL = os.path.join(ROOT, "bin", "xray")
 ASSET = os.path.join(ROOT, "bin")
 UUID = "b2f3d4c5-1111-2222-3333-444455556666"
-MID_PORT, DOWN_PORT, SOCKS_PORT, ECHO_PORT = 39991, 39987, 39992, 39973
+MID_PORT, DOWN_PORT, SOCKS_PORT, ECHO_PORT = 12700, 12696, 12701, 12683
 
 ok = 0
 fail = 0
@@ -89,7 +89,7 @@ MID = {
                   "settings": {"clients": [{"id": UUID, "email": "a@b"}], "decryption": "none"}}],
     "outbounds": [
         dict(vless_out(DOWN_PORT), tag="p1"),
-        dict(vless_out(39999, "10.255.255.1"), tag="p2"),
+        dict(vless_out(12708, "10.255.255.1"), tag="p2"),
         {"protocol": "freedom", "tag": "direct", "settings": {"finalRules": [{"action": "allow"}]}},
     ],
     "routing": {
@@ -196,7 +196,7 @@ def run_case(name, mid_bin, mid_cfg=None):
 def swapped_mid():
     """把可用/不可达对调：p1 不可达、p2 可用。若 leastPing 真按 RTT 选，5 次仍全通。"""
     c = json.loads(json.dumps(MID))
-    c["outbounds"][0] = dict(vless_out(39999, "10.255.255.1"), tag="p1")
+    c["outbounds"][0] = dict(vless_out(12708, "10.255.255.1"), tag="p1")
     c["outbounds"][1] = dict(vless_out(DOWN_PORT), tag="p2")
     return c
 
