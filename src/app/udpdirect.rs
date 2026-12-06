@@ -8,6 +8,9 @@ pub(crate) async fn handle_udp_direct(
     ctx: &Ctx,
     client: &mut TcpStream,
     inbound_tag: &str,
+    // 逐包命中的出站 tag（`direct` 或 `DirectTag(tag)`）：官方 UDP 的上行/下行都记在
+    // dispatcher 的 udp link 上，所以直连这一支也要按这个 tag 记 outbound 流量。
+    outbound_tag: &str,
     via: Option<UdpVia>,
     via_ip: Option<std::net::IpAddr>,
     opts: Option<&config::Sockopt>,
@@ -38,6 +41,8 @@ pub(crate) async fn handle_udp_direct(
     let mut tcpbuf = [0u8; 256];
     // 官方 socks UDP associate 的整个 socket 共用一个 ctx/logger，所以整条会话共用一个 id。
     let sid = crate::session::new_id();
+    let in_tag = inbound_tag.to_string();
+    let out_tag = outbound_tag.to_string();
     fn flush_access(pending: &mut Option<(String, String, String)>) {
         if let Some((from, to, detour)) = pending.take() {
             crate::logsink::write_access_detour(&log_timestamp(), &from, &to, Some(&detour), None);
@@ -52,6 +57,9 @@ pub(crate) async fn handle_udp_direct(
             }
             r = socks_sock.recv_from(&mut buf) => {
                 let (n, peer) = r?;
+                // 官方入站统计挂在 UDP socket 上（`SizeStatWriter`），读到多少算多少：
+                // 含 socks UDP 头，且被 filter 丢掉的包在读出时已经计过了。
+                crate::stats::add_inbound(inbound_tag, n as u64, 0);
                 // 官方 `filter.packetConn.ReadFrom`：被拒来源的包在读出来时静默丢弃。
                 if ctx.udp_filters.get(inbound_tag).is_some_and(|f| f.rejects(peer.ip())) {
                     continue;
@@ -109,6 +117,7 @@ pub(crate) async fn handle_udp_direct(
                             );
                             let relay = std::sync::Arc::clone(&socks_sock);
                             let peer_slot = std::sync::Arc::clone(&client_peer);
+                            let itag_t = in_tag.clone();
                             tokio::spawn(async move {
                                 let mut rx = rx;
                                 loop {
@@ -124,7 +133,9 @@ pub(crate) async fn handle_udp_direct(
                                             let Some(peer) = *peer_slot.lock().unwrap() else { continue };
                                             let mut framed = socks::udp_header(&host, port);
                                             framed.extend_from_slice(&p);
+                                            let len = framed.len() as u64;
                                             let _ = relay.send_to(&framed, peer).await;
+                                            crate::stats::add_inbound(&itag_t, 0, len);
                                         }
                                     }
                                 }
@@ -163,6 +174,7 @@ pub(crate) async fn handle_udp_direct(
                             };
                             let relay = std::sync::Arc::clone(&socks_sock);
                             let peer_slot = std::sync::Arc::clone(&client_peer);
+                            let itag_t = in_tag.clone();
                             let target_host = host.clone();
                             tokio::spawn(async move {
                                 let mut rx = rx;
@@ -179,7 +191,9 @@ pub(crate) async fn handle_udp_direct(
                                             let Some(peer) = *peer_slot.lock().unwrap() else { continue };
                                             let mut framed = socks::udp_header(&target_host, port);
                                             framed.extend_from_slice(&p);
+                                            let len = framed.len() as u64;
                                             let _ = relay.send_to(&framed, peer).await;
+                                            crate::stats::add_inbound(&itag_t, 0, len);
                                         }
                                     }
                                 }
@@ -217,6 +231,7 @@ pub(crate) async fn handle_udp_direct(
                         };
                         let relay = std::sync::Arc::clone(&socks_sock);
                         let peer_slot = std::sync::Arc::clone(&client_peer);
+                        let itag_t = in_tag.clone();
                         let framed_host = ip.to_string();
                         tokio::spawn(async move {
                             let mut rx = rx;
@@ -233,7 +248,9 @@ pub(crate) async fn handle_udp_direct(
                                         let Some(peer) = *peer_slot.lock().unwrap() else { continue };
                                         let mut framed = socks::udp_header(&framed_host, port);
                                         framed.extend_from_slice(&p);
+                                        let len = framed.len() as u64;
                                         let _ = relay.send_to(&framed, peer).await;
+                                        crate::stats::add_inbound(&itag_t, 0, len);
                                     }
                                 }
                             }
@@ -490,6 +507,8 @@ pub(crate) async fn handle_udp_direct(
                     // Reply pump: every datagram from this target goes back to the client.
                     let out = Arc::clone(&socks_sock);
                     let client_peer = Arc::clone(&client_peer);
+                    let itag_d = in_tag.clone();
+                    let otag_d = out_tag.clone();
                     let dst_host = addr.ip().to_string();
                     tokio::spawn(async move {
                         let mut rbuf = vec![0u8; 65536];
@@ -508,12 +527,20 @@ pub(crate) async fn handle_udp_direct(
                                 crate::LogLevel::Debug,
                                 &format!("[{sid}] proxy/socks: writing back UDP response with {n} bytes"),
                             );
+                            let len = framed.len() as u64;
                             let _ = out.send_to(&framed, peer).await;
+                            // 入站下行按「写回客户端的字节」计（含 socks UDP 头）；
+                            // 出站下行按 freedom 收到的载荷计（官方 udp link 上的写计数）。
+                            crate::stats::add_inbound(&itag_d, 0, len);
+                            crate::stats::add_outbound(&otag_d, 0, n as u64);
                         }
                     });
                 }
                 if let Some(sock) = sessions.get(&key) {
                     let _ = sock.send(&payload).await;
+                    // 出站上行按载荷计：官方 dispatcher 的 udp link 只包住 UDP 载荷，
+                    // socks UDP 头在入站侧就已经剥掉了（实测官方 direct 出站 5/10）。
+                    crate::stats::add_outbound(outbound_tag, payload.len() as u64, 0);
                 }
                 flush_access(&mut access_pending);
             }
