@@ -32,16 +32,20 @@ CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
 
-M_IN = 38840
-UP_RX = 38841
-WEB = 38842
-M_RX = 38843
-UP_OFF = 38844
-M_NOISE = 38845
-UP_NOISE = 38846
-UECHO = 38847
-M_H2 = 38848
-UP_H2 = 38849
+# 端口固定在内核临时端口范围（32768-60999）之外：CI 上并行分片里有大量用例用
+# `free_port()`（bind 0 拿临时端口），固定端口落在该范围就会被抢走，表现为
+# 「client socks 监听」25s 超时（串行重试时其它分片仍在跑，照样会撞）。
+# E2E_PORTS: 25840-25849
+M_IN = 25840
+UP_RX = 25841
+WEB = 25842
+M_RX = 25843
+UP_OFF = 25844
+M_NOISE = 25845
+UP_NOISE = 25846
+UECHO = 25847
+M_H2 = 25848
+UP_H2 = 25849
 
 ok = 0
 fail = 0
@@ -190,14 +194,26 @@ NOISE = [{"type": "noise", "settings": {"reset": "1-1", "noise": [{"type": "hex"
 
 def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, needle, needle_file,
              udp=False, alpn="h3", tcp_srv=None, tcp_cli=None):
+    # 子进程日志落到文件：启动失败时（例如端口被并行分片抢走）能直接看到原因，
+    # 而不是只有一句「client socks 监听」超时。
+    srv_log = open(f"/tmp/masque_finalmask-{name}-srv.log", "wb")
+    cli_log = open(f"/tmp/masque_finalmask-{name}-cli.log", "wb")
     srv = subprocess.Popen([srv_exe, "run", "-c", write_cfg(server_cfg(srv_port, mask_srv, alpn, tcp_srv))],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                           stdout=srv_log, stderr=subprocess.STDOUT)
     cli = subprocess.Popen([cli_exe, "run", "-c", write_cfg(
         rxray_client_cfg(cli_socks, srv_port, mask_cli, alpn, tcp_cli))],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                           stdout=cli_log, stderr=subprocess.STDOUT)
     try:
         if not wait_port(cli_socks):
-            check(f"[{name}] client socks 监听", False)
+            cli_log.flush()
+            cli_log.close()
+            tail = ""
+            try:
+                with open(f"/tmp/masque_finalmask-{name}-cli.log", "rb") as f:
+                    tail = f.read()[-400:].decode("utf-8", "replace")
+            except OSError:
+                pass
+            check(f"[{name}] client socks 监听", False, f"cli_log={tail!r}")
             return
         time.sleep(1.0)
         data = fetch(cli_socks, "127.0.0.1", WEB, needle_file)
@@ -215,6 +231,11 @@ def run_pair(name, srv_exe, cli_exe, srv_port, cli_socks, mask_srv, mask_cli, ne
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        for f in (cli_log, srv_log):
+            try:
+                f.close()
+            except OSError:
+                pass
         time.sleep(0.3)
 
 

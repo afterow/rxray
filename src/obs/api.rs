@@ -1190,22 +1190,6 @@ fn read_string_field(buf: &[u8], field: u64) -> Option<String> {
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_round_trip() {
-        let mut out = Vec::new();
-        put_string(1, "outbound>>>proxy>>>traffic>>>uplink", &mut out);
-        put_bool(2, true, &mut out);
-        let (name, reset) = decode_request(&out);
-        assert_eq!(name, "outbound>>>proxy>>>traffic>>>uplink");
-        assert!(reset);
-    }
-}
-
-
 /// 一条 `TestRouteRequest`。
 #[derive(Default)]
 struct TrCtx {
@@ -1442,4 +1426,19 @@ fn test_route(
         put_string(12, &out_tag, &mut out);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_round_trip() {
+        let mut out = Vec::new();
+        put_string(1, "outbound>>>proxy>>>traffic>>>uplink", &mut out);
+        put_bool(2, true, &mut out);
+        let (name, reset) = decode_request(&out);
+        assert_eq!(name, "outbound>>>proxy>>>traffic>>>uplink");
+        assert!(reset);
+    }
 }
