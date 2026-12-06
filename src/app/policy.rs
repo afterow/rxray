@@ -43,6 +43,29 @@ static LEVELS: OnceLock<HashMap<u32, Timeouts>> = OnceLock::new();
 /// 启动时按配置装一层（`boot` 里调用；没装之前一律取默认值）。
 pub(crate) fn install(cfg: &crate::Config) {
     let _ = LEVELS.set(parse_levels(cfg));
+    let _ = BUFFERS.set(parse_buffers(cfg));
+    if buf_readv_enabled() {
+        // 官方只是换 readv 读法，线上字节不变；rxray 侧无对应开关，记一行说明。
+        crate::log_line(
+            crate::LogLevel::Info,
+            "common/buf: XRAY_BUF_READV is set but rxray uses tokio buffered reads (no readv path)",
+        );
+    }
+}
+
+fn parse_buffers(cfg: &crate::Config) -> HashMap<u32, i32> {
+    let mut map = HashMap::new();
+    if let Some(policy) = cfg.policy.as_ref() {
+        for (k, lv) in &policy.levels {
+            let Ok(level) = k.trim().parse::<u32>() else {
+                continue;
+            };
+            if let Some(b) = lv.buffer_size {
+                map.insert(level, b);
+            }
+        }
+    }
+    map
 }
 
 /// 把 `policy.levels` 解析成 `level -> Timeouts`（未写的字段取官方默认）。
@@ -85,6 +108,70 @@ pub(crate) fn timeouts(level: u32) -> Timeouts {
         .unwrap_or_default()
 }
 
+/// 官方 `platform.BufferSize = "xray.ray.buffer.size"`（环境变量名
+/// `XRAY_RAY_BUFFER_SIZE`）。未设置时返回 `None`。
+fn env_buffer_size() -> Option<i64> {
+    for name in ["xray.ray.buffer.size", "XRAY_RAY_BUFFER_SIZE"] {
+        if let Ok(v) = std::env::var(name) {
+            let t = v.trim();
+            if t.is_empty() {
+                continue;
+            }
+            return t.parse::<i64>().ok();
+        }
+    }
+    None
+}
+
+/// 官方 `features/policy/policy.go` 的 `readDefaultBufferSize`：
+///
+/// - 环境变量设 0 → `-1`（pipe 不限）；
+/// - 没设 → 按架构：arm/mips/mipsle `0`，arm64/mips64/mips64le `4*1024`，
+///   其它 `512*1024`；
+/// - 其它值按 MB 换算（`值 * 1024 * 1024` 字节，即 1 → 1MB）。
+///
+/// 返回值是**字节**：`512*1024` 正好等于 `policy.levels.*.bufferSize` 的 512（KB）。
+pub(crate) fn default_buffer_size_bytes() -> i32 {
+    match env_buffer_size() {
+        Some(0) => -1,
+        Some(v) => (v.saturating_mul(1024 * 1024)) as i32,
+        None => platform_buffer_size_bytes(),
+    }
+}
+
+fn platform_buffer_size_bytes() -> i32 {
+    match std::env::consts::ARCH {
+        "arm" | "mips" | "mipsle" => 0,
+        "aarch64" | "mips64" | "mips64el" => 4 * 1024,
+        _ => 512 * 1024,
+    }
+}
+
+static BUFFERS: OnceLock<HashMap<u32, i32>> = OnceLock::new();
+
+/// 某个 level 生效的 `bufferSize`（字节）：`policy.levels.*.bufferSize`（KB）换算后优先，
+/// 否则取 `XRAY_RAY_BUFFER_SIZE` / 架构默认。
+pub(crate) fn buffer_size(level: u32) -> i32 {
+    BUFFERS
+        .get()
+        .and_then(|m| m.get(&level).copied())
+        .map(|kb| kb.saturating_mul(1024))
+        .unwrap_or_else(default_buffer_size_bytes)
+}
+
+/// `XRAY_BUF_READV`：官方仅用它切换 `common/buf` 的 readv 读法，
+/// 不改变任何线上字节。rxray 的读侧是 tokio，没有对应的 readv 开关，
+/// 这里只按官方口径读取值（`enable`/`true`）供启动日志与文档对齐。
+pub(crate) fn buf_readv_enabled() -> bool {
+    for name in ["xray.buf.readv", "XRAY_BUF_READV"] {
+        if let Ok(v) = std::env::var(name) {
+            let t = v.trim().to_ascii_lowercase();
+            return t == "enable" || t == "true";
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +187,40 @@ mod tests {
         assert_eq!(d.conn_idle, Duration::from_secs(300));
         assert_eq!(d.uplink_only, Duration::from_secs(1));
         assert_eq!(d.downlink_only, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn buffer_size_defaults_follow_official_rules() {
+        // 未设环境变量时按架构：本机是 x86_64/aarch64 之外的常见桌面架构。
+        std::env::remove_var("XRAY_RAY_BUFFER_SIZE");
+        std::env::remove_var("xray.ray.buffer.size");
+        let arch_default = match std::env::consts::ARCH {
+            "arm" | "mips" | "mipsle" => 0,
+            "aarch64" | "mips64" | "mips64el" => 4 * 1024,
+            _ => 512 * 1024,
+        };
+        assert_eq!(default_buffer_size_bytes(), arch_default);
+
+        // 环境变量单位是 MB：1 → 1024KB，0 → -1（pipe 不限）。
+        std::env::set_var("XRAY_RAY_BUFFER_SIZE", "1");
+        assert_eq!(default_buffer_size_bytes(), 1024 * 1024);
+        std::env::set_var("XRAY_RAY_BUFFER_SIZE", "0");
+        assert_eq!(default_buffer_size_bytes(), -1);
+        std::env::remove_var("XRAY_RAY_BUFFER_SIZE");
+    }
+
+    #[test]
+    fn readv_flag_accepts_enable_and_true() {
+        std::env::remove_var("XRAY_BUF_READV");
+        std::env::remove_var("xray.buf.readv");
+        assert!(!buf_readv_enabled());
+        std::env::set_var("XRAY_BUF_READV", "enable");
+        assert!(buf_readv_enabled());
+        std::env::set_var("XRAY_BUF_READV", "true");
+        assert!(buf_readv_enabled());
+        std::env::set_var("XRAY_BUF_READV", "off");
+        assert!(!buf_readv_enabled());
+        std::env::remove_var("XRAY_BUF_READV");
     }
 
     #[test]
