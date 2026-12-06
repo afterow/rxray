@@ -803,6 +803,43 @@ mod fallback_validate_tests {
         assert!(validate_fallbacks(&[fb("127.0.0.1:39502", 0, Some(""))]).is_ok());
     }
 
+    /// 官方 `infra/conf/vless.go` 的 dest -> type 推断。
+    #[test]
+    fn fallback_dest_kind_matches_official() {
+        use crate::app::validate::{fallback_dest_kind as k, FallbackDestKind as K};
+        assert_eq!(k("/tmp/x.sock"), Some(K::Unix));
+        assert_eq!(k("@abstract"), Some(K::Unix));
+        assert_eq!(k("@@padded"), Some(K::Unix));
+        assert_eq!(k("serve-ws-none"), Some(K::Serve));
+        assert_eq!(k("39502"), Some(K::Tcp));
+        assert_eq!(k("localhost:39502"), Some(K::Tcp));
+        assert_eq!(k("127.0.0.1:80"), Some(K::Tcp));
+        assert_eq!(k("[::1]:80"), Some(K::Tcp));
+        assert_eq!(k("example.com:443"), Some(K::Tcp));
+        assert_eq!(k("abc"), None);
+        assert_eq!(k("127.0.0.1"), None);
+        assert_eq!(k("127.0.0.1:0x10"), None);
+        assert_eq!(k(""), None);
+    }
+
+    /// unix dest 不再被拒；校验顺序按官方（path -> dest -> xver）。
+    #[test]
+    fn accepts_unix_dest_and_keeps_official_order() {
+        assert!(validate_fallbacks(&[fb("/tmp/x.sock", 0, None)]).is_ok());
+        assert!(validate_fallbacks(&[fb("@abstract", 0, None)]).is_ok());
+        assert!(validate_fallbacks(&[fb("@@padded", 0, None)]).is_ok());
+        let e = validate_fallbacks(&[fb("/tmp/x.sock", 3, Some("bad"))]).unwrap_err();
+        assert_eq!(
+            e,
+            "VLESS fallbacks: \"path\" must be empty or start with \"/\""
+        );
+        let e = validate_fallbacks(&[fb("/tmp/x.sock", 3, None)]).unwrap_err();
+        assert_eq!(
+            e,
+            "VLESS fallbacks: invalid PROXY protocol version, \"xver\" only accepts 0, 1, 2"
+        );
+    }
+
     #[test]
     fn rejects_unparsable_dest() {
         for dest in ["abc", "127.0.0.1", "127.0.0.1:0x10", ""] {

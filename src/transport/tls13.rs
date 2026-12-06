@@ -236,7 +236,11 @@ pub(crate) async fn write_record<W: AsyncWrite + Unpin>(
 /// TLS 1.3 流：记录层 IO 由两个后台任务负责，对外
 /// 暴露一对通道，因此可以像普通套接字一样被拆分。
 pub struct Tls13Stream {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// 写入队列；`shutdown` 时置 `None` 让写任务排空后退出。
+    tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// 写任务排空并退出后回一个信号，`poll_shutdown` 等它，
+    /// 否则关闭连接时最后一批明文可能还没落盘（fallback 回包偶发丢失）。
+    done_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
     pending: Vec<u8>,
     /// XTLS Vision `Direct`：置位后读任务停止解密，直接把
@@ -309,6 +313,7 @@ impl Tls13Stream {
     {
         let (mut rh, mut wh) = tokio::io::split(stream);
         let (tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let (out_tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let raw_read = Arc::new(AtomicBool::new(false));
         let raw_flag = raw_read.clone();
@@ -387,10 +392,12 @@ impl Tls13Stream {
                     break;
                 }
             }
+            let _ = done_tx.send(());
         });
 
         Self {
-            tx,
+            tx: Some(tx),
+            done_rx: Some(done_rx),
             rx,
             pending: Vec::new(),
             raw_read,
@@ -444,7 +451,13 @@ impl AsyncWrite for Tls13Stream {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.tx.send(buf.to_vec()).is_err() {
+        let Some(tx) = self.tx.as_ref() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "tls: writer gone",
+            )));
+        };
+        if tx.send(buf.to_vec()).is_err() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "tls: writer gone",
@@ -457,8 +470,20 @@ impl AsyncWrite for Tls13Stream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // 关掉写队列，写任务把剩余明文加密发完再退出；等它的信号，
+        // 免得调用方立刻 drop 连接把最后一批数据丢掉。
+        self.tx.take();
+        match self.done_rx.as_mut() {
+            Some(rx) => match std::future::Future::poll(Pin::new(rx), cx) {
+                Poll::Ready(_) => {
+                    self.done_rx = None;
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Pending => Poll::Pending,
+            },
+            None => Poll::Ready(Ok(())),
+        }
     }
 }
 
