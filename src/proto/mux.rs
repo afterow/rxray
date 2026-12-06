@@ -393,10 +393,19 @@ pub struct MuxAccess {
     pub sid: u32,
 }
 
+/// bridge 侧的反向通道：子流不直连，而是按 `inboundTag` 重新进一次路由与分发
+/// （官方 `app/reverse/bridge.go` 的 `handler.Process`，也就是 dispatcher.Dispatch）。
+#[derive(Clone)]
+pub struct BridgeRoute {
+    pub ctx: std::sync::Arc<crate::Ctx>,
+    pub in_tag: String,
+}
+
 pub async fn serve<S>(
     stream: S,
     udp: Option<crate::trojan_server::UdpRouteCtx>,
     access: Option<MuxAccess>,
+    bridge: Option<BridgeRoute>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -600,6 +609,84 @@ where
                         Some(t) => t,
                         None => continue,
                     };
+                    // 反向代理 bridge：这条连接是内网侧主动拨出去的反向通道，
+                    // 子流代表「portal 收到的一次请求」，要按本机 routing 分发
+                    // （文档里 `inboundTag: ["reverse-in"] → freedom redirect` 就靠这一步）。
+                    if let Some(br) = bridge.clone() {
+                        crate::session::log_info(
+                            sid,
+                            &format!(
+                                "common/mux: received request for tcp:{}:{}",
+                                target.host, target.port
+                            ),
+                        );
+                        let (a, b) = tokio::io::duplex(64 * 1024);
+                        let (mut ar, mut aw) = tokio::io::split(a);
+                        let (up_tx, mut up_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+                        tokio::spawn(async move {
+                            use tokio::io::AsyncWriteExt;
+                            while let Some(d) = up_rx.recv().await {
+                                if aw.write_all(&d).await.is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = aw.shutdown().await;
+                        });
+                        let sess = frame.session;
+                        let ctx = std::sync::Arc::clone(&br.ctx);
+                        let in_tag = br.in_tag.clone();
+                        let w_end = writer.clone();
+                        tokio::spawn(async move {
+                            let mut req = crate::socks::Request {
+                                host: target.host.clone(),
+                                port: target.port,
+                                cmd: 1,
+                                socks4: false,
+                            };
+                            let meta = crate::route::RouteMeta::default();
+                            let (tg, summary) = ctx
+                                .resolve_meta_summary(&mut req, &in_tag, "tcp", &meta)
+                                .await;
+                            crate::app::dispatch::dispatch_stream_resolved(
+                                ctx,
+                                b,
+                                req,
+                                tg,
+                                summary,
+                                in_tag,
+                                (None, None),
+                                None,
+                                &[],
+                                false,
+                                None,
+                            )
+                            .await;
+                            let f = encode_frame(sess, STATUS_END, 0, None, None);
+                            let _ = w_end.lock().await.write_all(&f).await;
+                        });
+                        let sess = frame.session;
+                        let w_down = writer.clone();
+                        tokio::spawn(async move {
+                            let mut b = [0u8; 8192];
+                            loop {
+                                match ar.read(&mut b).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        let f =
+                                            encode_frame(sess, STATUS_KEEP, 0, None, Some(&b[..n]));
+                                        if w_down.lock().await.write_all(&f).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        sessions.insert(frame.session, Session { up: up_tx.clone() });
+                        if let Some(data) = frame.data {
+                            let _ = up_tx.send(data);
+                        }
+                        continue;
+                    }
                     let peer = match resolve(&target).await {
                         Some(a) => a,
                         None => continue,

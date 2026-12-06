@@ -257,6 +257,109 @@ def main():
         echo.stop = True
         echo.sock.close()
 
+    # ---- 第二个场景：bridge 侧按 routing 分发（文档示例的 freedom redirect 写法）----
+    # portal 收到的目标可以是任意不可达地址，bridge 用
+    # `inboundTag: ["reverse-in"] → freedom redirect` 把它改写到本地服务。
+    echo2 = Echo()
+    vless2, socks2, noop2 = free_port(), free_port(), free_port()
+    portal2 = json.loads(json.dumps(portal))
+    portal2["inbounds"][0]["port"] = vless2
+    portal2["inbounds"][1]["port"] = socks2
+    bridge2 = {
+        "log": {"loglevel": "info"},
+        "inbounds": [
+            {
+                "tag": "noop",
+                "listen": "127.0.0.1",
+                "port": noop2,
+                "protocol": "dokodemo-door",
+                "settings": {"address": "127.0.0.1", "port": 1},
+            }
+        ],
+        "routing": {
+            "rules": [
+                {"type": "field", "inboundTag": ["reverse-in"], "outboundTag": "reverse-direct"}
+            ]
+        },
+        "outbounds": [
+            {"protocol": "freedom", "tag": "direct"},
+            {
+                "protocol": "freedom",
+                "tag": "reverse-direct",
+                "settings": {
+                    "redirect": f"127.0.0.1:{echo2.port}",
+                    "finalRules": [
+                        {
+                            "action": "allow",
+                            "network": "tcp",
+                            "ip": ["127.0.0.1"],
+                            "port": str(echo2.port),
+                        }
+                    ],
+                },
+            },
+            {
+                "protocol": "vless",
+                "tag": "to-portal",
+                "settings": {
+                    "address": "127.0.0.1",
+                    "port": vless2,
+                    "id": UUID,
+                    "encryption": "none",
+                    "reverse": {"tag": "reverse-in"},
+                },
+            },
+        ],
+    }
+    pp2, pcfg2, plog2 = launch(portal2, "portal2")
+    try:
+        check("portal2 起来", wait_port(socks2))
+        bp2, bcfg2, blog2 = launch(bridge2, "bridge2")
+        try:
+            check("bridge2 起来", wait_port(noop2))
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if "portal worker established" in read_log(plog2):
+                    break
+                time.sleep(0.1)
+            # 目标故意选不可达的 TEST-NET-1：只有 bridge 侧 redirect 生效才会通。
+            s2 = socks_connect(socks2, "192.0.2.1", 80)
+            check("不可达目标仍建立连接（redirect 生效）", s2 is not None)
+            if s2:
+                s2.sendall(b"redirected-through-routing")
+                s2.settimeout(6)
+                got = b""
+                while len(got) < 26:
+                    chunk = s2.recv(4096)
+                    if not chunk:
+                        break
+                    got += chunk
+                check("redirect 后回程数据正确", got == b"redirected-through-routing", repr(got))
+                s2.close()
+            # 命中 `reverse-in → reverse-direct` 后，freedom 的 redirect 把目标改写成本地 echo，
+            # 日志里能看到改写后的拨号目标（原始目标 192.0.2.1 只出现在 received request 行）。
+            check(
+                "bridge 侧按 routing 改写了目标",
+                f"connection opened to tcp:127.0.0.1:{echo2.port}" in read_log(blog2),
+                read_log(blog2)[-400:],
+            )
+        finally:
+            bp2.terminate()
+            try:
+                bp2.wait(5)
+            except subprocess.TimeoutExpired:
+                bp2.kill()
+            os.unlink(bcfg2)
+    finally:
+        pp2.terminate()
+        try:
+            pp2.wait(5)
+        except subprocess.TimeoutExpired:
+            pp2.kill()
+        os.unlink(pcfg2)
+        echo2.stop = True
+        echo2.sock.close()
+
     print(f"\n{ok} passed, {fail} failed")
     return 1 if fail else 0
 
