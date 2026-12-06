@@ -118,6 +118,10 @@ def norm(line):
     line = TS.sub("", line)
     line = SID.sub("[sid] ", line)
     line = re.sub(r":\d+\.[0-9]+$", ":<secs>", line)
+    # Go `net/http` 在「请求写没写出去」上有竞态：写失败报裸 `io: read/write on closed pipe`，
+    # 写出去之后才断则多一层 `net/http: HTTP/1.x transport connection broken: `。
+    # 官方自己两种都出现过（本地裸、CI 的 masque 带前缀），比对时抹掉这层。
+    line = line.replace("net/http: HTTP/1.x transport connection broken: ", "")
     return line
 
 

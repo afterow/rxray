@@ -293,14 +293,26 @@ pub(crate) async fn observatory_proxy_probe(
     match ok {
         Ok(true) => Ok(()),
         Ok(false) => Err("io: read/write on closed pipe".to_string()),
-        Err(e) if e == "closed" => Err(proxy_dead_inner_pkg(url, &failure, pkg)),
+        Err(e) if e == "closed-write" => Err(proxy_dead_inner_pkg(url, &failure, pkg)),
+        // 读阶段才包这一层：CI 上 masque 的 CONNECT-IP 隧道建立失败会走到这里。
+        Err(e) if e == "closed-read" => Err(format!(
+            "{HTTP_TRANSPORT_BROKEN}{}",
+            proxy_dead_inner_pkg(url, &failure, pkg)
+        )),
         Err(e) => Err(e),
     }
 }
 
 /// socks/http 等 `MiscOutbound` 的 observatory 探活（批次 449）：与代理出站同法，
 /// 通过 `handle_misc` 的 duplex 发 HTTP GET。
-/// 往探活连接写 GET 并读首块；`Ok(true)` 表示首块是 HTTP 响应，`Err("closed")` 表示对端关闭。
+/// 官方 `readLoop` 在「请求已写出、读响应失败」时加的那层包装。
+pub(crate) const HTTP_TRANSPORT_BROKEN: &str = "net/http: HTTP/1.x transport connection broken: ";
+
+/// 往探活连接写 GET 并读首块；`Ok(true)` 表示首块是 HTTP 响应。
+///
+/// 写和读阶段要分开报：官方 `http.Client`（Go `persistConn.readLoop`）只在**请求已经发出、
+/// 读响应时**才把底层错误包成 `net/http: HTTP/1.x transport connection broken: …`；
+/// 写请求就失败时是裸的 `io: read/write on closed pipe`（两条链路各有 e2e 覆盖）。
 pub(crate) async fn write_and_first_block<
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 >(
@@ -317,11 +329,11 @@ pub(crate) async fn write_and_first_block<
     .map_err(|_| format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}"))?
     .is_err()
     {
-        return Err("closed".to_string());
+        return Err("closed-write".to_string());
     }
     match tokio::time::timeout(std::time::Duration::from_secs(5), io.read(buf)).await {
         Err(_) => Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}")),
-        Ok(Err(_)) | Ok(Ok(0)) => Err("closed".to_string()),
+        Ok(Err(_)) | Ok(Ok(0)) => Err("closed-read".to_string()),
         Ok(Ok(_)) => Ok(buf.starts_with(b"HTTP/")),
     }
 }
@@ -416,7 +428,12 @@ pub(crate) async fn observatory_misc_probe(
             }
             Err(format!("{GO_CLIENT_TIMEOUT}{HTTPS_FAIL}"))
         }
-        Err(e) if e == "closed" => Err(proxy_dead_inner_pkg(url, &failure, pkg)),
+        Err(e) if e == "closed-write" => Err(proxy_dead_inner_pkg(url, &failure, pkg)),
+        // 读阶段才包这一层：CI 上 masque 的 CONNECT-IP 隧道建立失败会走到这里。
+        Err(e) if e == "closed-read" => Err(format!(
+            "{HTTP_TRANSPORT_BROKEN}{}",
+            proxy_dead_inner_pkg(url, &failure, pkg)
+        )),
         Err(e) => Err(e),
     }
 }
