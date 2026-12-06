@@ -253,6 +253,8 @@ cargo build                # debug 构建（e2e 依赖 target/debug）
 - VLESS Encryption 出站的统计也改到 transport 层。`mlkem768x25519plus.*` 的记录层跑在后台 pump 里，对外只有一条明文 duplex，早先按「明文 payload + 26 字节请求头」记账，一条 5 字节回环只记 31/7，而服务端实际看到 3KB 级（ML-KEM 768 握手就有 4KB 量级）。现在 `outbound_meter` 包在握手之前，握手与每条记录的 5+16 字节开销一并计入，判据仍是「出站 uplink/downlink == 服务端入站」，两侧逐字节守恒（`testenv/e2e/vless_enc_outbound_stats_e2e.py`）。
 
 - socks UDP ASSOCIATE 的统计按官方分成两层：**入站在 UDP socket 上计**（读到多少字节算多少，含 socks UDP 头 10 字节，控制连接的握手也记在同一条入站上），**出站只计载荷**（dispatcher 的 udp link 包在剥掉 socks 头之后）。一条 5 字节 `hello` 回环：入站 28/32、freedom 出站 5/10；多包按包累加（13 + 3×15 / 12 + 3×20），且计数跟着逐包路由走——UDP 目标被规则指到 `alt` 出站时，`outbound>>>alt` 有值、`direct` 保持 0（`testenv/e2e/socks_udp_stats_e2e.py`）。
+- observatory 的 dead 行内层错误分两层，取决于请求**有没有写出去**。官方 `http.Client` 走 `persistConn`：请求已写出、之后读响应失败时，错误前面带 `net/http: HTTP/1.x transport connection broken: `（`readLoop` 的包装）；请求根本没写出去（对端已经关闭）时是裸的 `io: read/write on closed pipe`（`writeLoop` 直接返回）。rxray 原先两种都报裸文案，CI 上 masque 的 CONNECT-IP 隧道建立失败就少一层前缀。现在 `write_and_first_block` 把写阶段和读阶段分开上报，读阶段补前缀。这条链官方自身是竞态（本机 hysteria / ss / socks 是裸的，CI 的 masque 带前缀），所以两条用例在比对时把这层前缀归一化（`testenv/e2e/observatory_proxy_dead_e2e.py`、`testenv/e2e/observatory_proxy_e2e.py`）。
+
 - 行为差异必须有证据：官方源码位置或带时间戳的双侧日志。
 - 提交说明与文档用中文，代码注释用英文。
 
