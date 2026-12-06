@@ -15,7 +15,7 @@
      开区间即 [100, 299]；UDP/TCP/DoQ 三条上游恒为 0），padding 数据全零。
 
 依赖 python `h2` 包；缺失时整条跳过（CI 里由 workflow 装）。
-端口：DNS 入口 UDP 19781 / 19782，h2c 桩随机。
+端口：DNS 入口 UDP 与 h2c 桩都现取（并行跑时固定端口会被别的分片踩）。
 """
 import json
 import os
@@ -31,6 +31,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 TESTENV = os.path.join(ROOT, "testenv")
 OFFICIAL = os.environ.get("XRAY_OFFICIAL_BIN") or os.path.join(TESTENV, "bin", "xray")
 RXRAY = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "target", "debug", "rxray")
+
+import _wait
 
 try:
     from h2.config import H2Configuration
@@ -96,6 +98,15 @@ def opt_info(body):
         else:
             off += rdlen
     return ar, head, opts
+
+
+def free_udp_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
 
 
 def h2c_doh_server(hits, bodies_out=None):
@@ -271,7 +282,8 @@ def main():
     up = h2c_doh_server(hits, bodies)
     print(f"h2c DoH 桩端口 {up}")
 
-    for binary, dns_port, label in [(OFFICIAL, 19781, "官方"), (RXRAY, 19782, "rxray")]:
+    # 端口现取：并行跑时固定 19781/19782 会被别的分片踩到。
+    for binary, dns_port, label in [(OFFICIAL, free_udp_port(), "官方"), (RXRAY, free_udp_port(), "rxray")]:
         before = len(hits)
         access = os.path.join(tempfile.gettempdir(), f"doh-access-{dns_port}.log")
         f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
@@ -284,7 +296,8 @@ def main():
             stderr=subprocess.PIPE,
             env=env,
         )
-        time.sleep(1.5)
+        # 并行跑时 CPU 是抢的，官方 1.5s 内不一定起监听；等 dokodemo 真绑上 UDP 再查。
+        _wait.wait_udp_bound(dns_port, 20)
         # 先查 10 个不同域名：每次都打上游，才能看出 padding 的随机分布。
         for i in range(10):
             try:
