@@ -240,6 +240,19 @@ def main():
                 "bridge 未按普通出站拨号",
                 "proxy/vless/outbound" not in blog_text or "v1.rvs.cool" in plog_text,
             )
+            # 官方 `app/reverse/portal.go` 的 `heartbeat`：2 秒一次的周期任务里
+            # 5 次才写一条（10 秒一条），走内部域 `reverse:0` 的子流。bridge 侧
+            # `handleInternalConn` 解析 Control 并更新状态。
+            deadline = time.time() + 13
+            while time.time() < deadline:
+                if "control state ACTIVE" in read_log(blog):
+                    break
+                time.sleep(0.2)
+            check(
+                "bridge 收到 Control 心跳",
+                "app/reverse: bridge reverse-in control state ACTIVE" in read_log(blog),
+                read_log(blog)[-300:],
+            )
         finally:
             bp.terminate()
             try:
