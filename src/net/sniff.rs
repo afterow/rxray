@@ -60,6 +60,7 @@ impl SniffCfg {
             // 官方把 https/ssl 当成 tls 的别名（`SniffingConfig.Build` 归一化）。
             Protocol::Tls => p == "tls" || p == "https" || p == "ssl",
             Protocol::Quic => p == "quic",
+            Protocol::BitTorrent => p == "bittorrent",
             Protocol::FakeDns | Protocol::FakeDnsPlus => false,
         })
     }
@@ -81,6 +82,9 @@ pub enum Protocol {
     Tls,
     /// 官方 `common/protocol/quic/sniff.go`：UDP 上解 QUIC Initial 的 CRYPTO 帧。
     Quic,
+    /// 官方 `common/protocol/bittorrent`：TCP 的握手串与 UDP 的 uTP ST_SYN。
+    /// 只有协议、没有域名（官方 `SniffHeader.Domain()` 返回空串）。
+    BitTorrent,
     /// 官方 `app/dispatcher/fakednssniffer.go`：目标地址在 `fakeDns` 池里，
     /// 域名直接从池里查回来，一个字节都不用解。
     FakeDns,
@@ -95,6 +99,7 @@ impl Protocol {
             Protocol::Http => "http",
             Protocol::Tls => "tls",
             Protocol::Quic => "quic",
+            Protocol::BitTorrent => "bittorrent",
             Protocol::FakeDns => "fakedns",
             Protocol::FakeDnsPlus => "fakedns+others",
         }
@@ -113,13 +118,21 @@ pub fn detect(buf: &[u8], cfg: &SniffCfg) -> Option<Sniffed> {
     if !cfg.enabled || cfg.metadata_only {
         return None;
     }
-    for protocol in [Protocol::Http, Protocol::Tls] {
+    for protocol in [Protocol::Http, Protocol::Tls, Protocol::BitTorrent] {
         if !cfg.allows(protocol) {
             continue;
         }
         let domain = match protocol {
             Protocol::Http => parse_http_host(buf)?,
             Protocol::Tls => parse_tls_sni(buf)?,
+            // BitTorrent 只有协议没有域名（官方 `Domain()` 返回空串）。
+            Protocol::BitTorrent => {
+                if sniff_bittorrent(buf) {
+                    String::new()
+                } else {
+                    return None;
+                }
+            }
             // TCP 数据集里没有 QUIC（QUIC 只走 `detect_udp`），假地址也不靠字节嗅探。
             Protocol::Quic | Protocol::FakeDns | Protocol::FakeDnsPlus => return None,
         };
@@ -193,15 +206,73 @@ pub fn detect_udp_target(
     })
 }
 
-/// UDP 侧嗅探：官方 UDP 数据集只有 QUIC（BitTorrent/uTP 本仓未实现）。
+/// UDP 侧嗅探，顺序与官方一致：QUIC 先，uTP 后。
 pub fn detect_udp(buf: &[u8], cfg: &SniffCfg) -> Option<Sniffed> {
-    if !cfg.enabled || cfg.metadata_only || !cfg.allows(Protocol::Quic) {
+    if !cfg.enabled || cfg.metadata_only {
         return None;
     }
-    parse_quic_sni(buf).map(|domain| Sniffed {
-        protocol: Protocol::Quic,
-        domain,
-    })
+    if cfg.allows(Protocol::Quic) {
+        if let Some(domain) = parse_quic_sni(buf) {
+            return Some(Sniffed {
+                protocol: Protocol::Quic,
+                domain,
+            });
+        }
+    }
+    if cfg.allows(Protocol::BitTorrent) && sniff_utp(buf) {
+        return Some(Sniffed {
+            protocol: Protocol::BitTorrent,
+            domain: String::new(),
+        });
+    }
+    None
+}
+
+/// 官方 `bittorrent.SniffBittorrent`：19 后面跟固定握手串。
+fn sniff_bittorrent(b: &[u8]) -> bool {
+    b.len() >= 20 && b[0] == 19 && &b[1..20] == b"BitTorrent protocol"
+}
+
+/// 官方 `bittorrent.SniffUTP`：ST_SYN（`0x41`）、时间差为 0、扩展链恰好铺满载荷。
+fn sniff_utp(b: &[u8]) -> bool {
+    if b.len() < 20 {
+        return false;
+    }
+    if b[0] != 0x41 {
+        return false;
+    }
+    if u32::from_be_bytes([b[8], b[9], b[10], b[11]]) != 0 {
+        return false;
+    }
+    let mut extension = b[1];
+    let mut offset = 20usize;
+    while extension != 0 {
+        if b.len() < offset + 2 {
+            return false;
+        }
+        let length = b[offset + 1] as usize;
+        match extension {
+            1 => {
+                // selective ack：长度是 4 的倍数且至少 4。
+                if length < 4 || !length.is_multiple_of(4) {
+                    return false;
+                }
+            }
+            2 => {
+                // extension bits：ST_SYN 里固定 8 字节。
+                if length != 8 {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        if b.len() < offset + 2 + length {
+            return false;
+        }
+        extension = b[offset];
+        offset += 2 + length;
+    }
+    b.len() == offset
 }
 
 /// `domainsExcluded` / `ipsExcluded`：命中就不改写目标（官方 `shouldOverride` 的语义）。
@@ -975,5 +1046,51 @@ mod tests {
         let cfg = cfg_with("fakedns");
         let got = detect_udp_target(b"", &cfg, &ip.to_string(), Some(&pools));
         assert_eq!(got.as_ref().map(|d| d.domain.as_str()), Some("quic.test"));
+    }
+
+    fn bt_cfg() -> SniffCfg {
+        SniffCfg {
+            enabled: true,
+            dest_override: vec!["bittorrent".to_string()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sniffs_bittorrent_handshake_without_domain() {
+        let mut hs = vec![19u8];
+        hs.extend_from_slice(b"BitTorrent protocol");
+        hs.extend_from_slice(&[0u8; 8]);
+        let got = detect(&hs, &bt_cfg()).expect("应识别为 bittorrent");
+        assert_eq!(got.protocol, Protocol::BitTorrent);
+        assert_eq!(got.domain, "");
+        // 官方 `Domain()` 返回空串：不在 destOverride 里就不产生结果。
+        let off = SniffCfg {
+            enabled: true,
+            dest_override: vec!["tls".to_string()],
+            ..Default::default()
+        };
+        assert!(detect(&hs, &off).is_none());
+    }
+
+    #[test]
+    fn sniffs_utp_st_syn() {
+        // ST_SYN + version 1，时间差 0，无扩展（extension = 0，载荷正好 20 字节）。
+        let mut pkt = vec![0x41u8, 0x00]; // type=ST_SYN+version1, extension=0
+        pkt.extend_from_slice(&[0u8; 2]); // connection_id
+        pkt.extend_from_slice(&[0u8; 4]); // timestamp_microseconds
+        pkt.extend_from_slice(&[0u8, 0, 0, 0]); // timestamp_difference
+        pkt.extend_from_slice(&[0u8; 4]); // wnd_size
+        pkt.extend_from_slice(&[0u8; 2]); // seq_nr
+        pkt.extend_from_slice(&[0u8; 2]); // ack_nr
+        assert_eq!(pkt.len(), 20);
+        let got = detect_udp(&pkt, &bt_cfg()).expect("应识别为 uTP");
+        assert_eq!(got.protocol, Protocol::BitTorrent);
+        assert_eq!(got.domain, "");
+
+        // 时间差非 0 → 不是新建连接。
+        let mut bad = pkt.clone();
+        bad[11] = 1;
+        assert!(detect_udp(&bad, &bt_cfg()).is_none());
     }
 }
