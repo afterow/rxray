@@ -171,6 +171,7 @@ JSON / protobuf 互转：
 - `wireguard` 出站用例需要先 `cd testenv/wg_interop && go build -o /tmp/wg_go_peer .`；缺这个外部对端时该条直接失败，不是实现问题。
 - `testenv/run.sh up` 那套 243 实例的大测试台需要多 GB 内存，本机 3G 可用内存跑不动；日常回归用 `testenv/run_e2e.py` 即可。
 - masque 出站隧道内的 MTU 固定 1280（与官方 connect-ip 客户端一致）。服务端 `masqueSettings.mtu` 下限也是 1280，本端发不出超过它的包，也就不依赖对端回 ICMP PTB —— smoltcp 不做 PMTUD。
+- `dokodemo-door` 的 `followRedirect` 只解析、运行期不生效：官方会把它翻成 `receiverSettings.receiveOriginalDestination`，再给监听 socket 上 `IP_TRANSPARENT` + `SO_ORIGINAL_DST`（无 root 时官方只打一条 `failed to set IP_TRANSPARENT` 然后照常监听）。所以 `xray convert pb` 对含 `followRedirect` 的配置，rxray 的 `ReceiverConfig` 会少一个字段，`lsi` 也看不到它；这条要等透明代理整套（root/iptables 环境）再补，目前不动。
 
 ## 仓库结构
 
@@ -256,6 +257,8 @@ cargo build                # debug 构建（e2e 依赖 target/debug）
 - observatory 的 dead 行内层错误分两层，取决于请求**有没有写出去**。官方 `http.Client` 走 `persistConn`：请求已写出、之后读响应失败时，错误前面带 `net/http: HTTP/1.x transport connection broken: `（`readLoop` 的包装）；请求根本没写出去（对端已经关闭）时是裸的 `io: read/write on closed pipe`（`writeLoop` 直接返回）。rxray 原先两种都报裸文案，CI 上 masque 的 CONNECT-IP 隧道建立失败就少一层前缀。现在 `write_and_first_block` 把写阶段和读阶段分开上报，读阶段补前缀。这条链官方自身是竞态（本机 hysteria / ss / socks 是裸的，CI 的 masque 带前缀），所以两条用例在比对时把这层前缀归一化（`testenv/e2e/observatory_proxy_dead_e2e.py`、`testenv/e2e/observatory_proxy_e2e.py`）。
 
 - `api router test`（`RoutingService/TestRoute`）也已实现。官方 `TestRoute` 直接调 `router.PickRoute`：命中规则回显上下文并带 `OutboundTag`，命中 `balancerTag` 时 `OutboundTag` 是轮转选出的**成员**（`OutboundGroupTags` 保持空），一条规则都没命中则返回 status 2 + `common: not enough information for making a decision`（无响应体），`FieldSelectors` 按前缀匹配字段名（`ip` 同时选中 ip_source/ip_target/ip_local）。官方 `routing.Context` 的 `TargetDomain` 与 `TargetIPs` 是两份独立字段，所以 Router 新增 `route_with_rule_ip`：普通连接路径两者同源、行为不变，只有 `TestRoute` 这类只带上下文的调用分别指定；`routing.script` 的 `target_domain` 也改成按 host 是否为 IP 判断（`testenv/e2e/api_testroute_e2e.py`，双侧 62 条断言）。
+
+- `api` 的 `lsi` / `lso` / `lsrules` 与 `xray convert pb` 现在都跟官方逐字节一致，这条路径上补齐了三处：`freedom` 的 `fragment` 与 `noises` 之前在 pb 里根本没实现（配置里带一项，`xray convert pb` 就报 `freedom settings.fragment 暂未实现`）；`dokodemo-door` 不写 `network` 时官方 `NetworkList.Build()` 给 `[TCP]`，rxray 不写这个缺省，`lsi` 里就少 `allowedNetworks`；官方结构里已经删掉的键（http 的 `timeout`、socks 的 `clients`）Go 的 `json.Unmarshal` 直接忽略，rxray 的严格校验却当「未实现」报错。最后一条后果比单点报错重：`ApiState::from_raw` 靠 `build_config` 生成快照，一处失败就整体早退，`lsi`/`lso`/`lsrules` 全回 `{}`、`bi` 报 `cannot find tag`、`inboundusercount` 报 `handler not found`，全是没提示的空结果。`fragment` 的 `packets: "tlshello"` 固定成 `packetsTo=1`、`length`/`interval` 必填，`noises` 的 `rand`/`str`/`hex`/`base64` 四种 `type` 与 `applyTo` 归一（缺省 `ip`）都按官方 `ParseNoise`，报错文案逐字对齐（`testenv/e2e/api_list_e2e.py`，25 条断言）。
 
 - 行为差异必须有证据：官方源码位置或带时间戳的双侧日志。
 - 提交说明与文档用中文，代码注释用英文。

@@ -109,7 +109,11 @@ fn is_ip_or_localhost(text: &str) -> bool {
 }
 
 fn socks_server_settings(settings: &Value) -> Result<Value, String> {
-    let obj = settings.as_object().cloned().unwrap_or_default();
+    // `clients` 是旧写法，官方 SocksServerConfig 只有 users/accounts，多出来的键被忽略。
+    let obj = strip_legacy(
+        settings.as_object().cloned().unwrap_or_default(),
+        &["clients"],
+    );
     strict_keys(
         &obj,
         &["auth", "users", "accounts", "udp", "ip", "userLevel"],
@@ -296,6 +300,17 @@ fn socks_client_settings(settings: &Value) -> Result<Value, String> {
     ))
 }
 
+/// 官方已经从配置结构里删掉、但老配置里仍会出现的键。
+/// Go 的 `json.Unmarshal` 会直接忽略它们，这里跟着忽略 ——
+/// 否则同一份配置官方能跑、rxray 的 `convert pb` 与 API 快照都会失败。
+fn strip_legacy(obj: Map<String, Value>, legacy: &[&str]) -> Map<String, Value> {
+    let mut out = obj;
+    for key in legacy {
+        out.remove(*key);
+    }
+    out
+}
+
 /// 严格校验 settings 的键：未实现的键必须报错，不允许静默丢弃字段。
 fn strict_keys(obj: &Map<String, Value>, allowed: &[&str], ctx: &str) -> Result<(), String> {
     for (k, v) in obj {
@@ -451,9 +466,16 @@ fn build_freedom(settings: &Value) -> Result<Value, String> {
             "redirect",
             "finalRules",
             "ipsBlocked",
+            "fragment",
+            "noise",
+            "noises",
         ],
         "freedom settings",
     )?;
+    // 官方已把单数 `noise` 移除，只留 `noises` 数组；这里照抄它的报错文案。
+    if obj.get("noise").is_some_and(|v| !v.is_null()) {
+        return Err("The feature noise = { ... } has been removed and migrated to noises = [ { ... } ]. Please update your config(s) according to release note and documentation.".to_string());
+    }
     let mut out = Map::new();
     let strategy = obj
         .get("targetStrategy")
@@ -513,7 +535,159 @@ fn build_freedom(settings: &Value) -> Result<Value, String> {
             out.insert("finalRules".into(), Value::Array(list));
         }
     }
+    if let Some(frag) = obj.get("fragment").filter(|v| !v.is_null()) {
+        out.insert("fragment".into(), build_freedom_fragment(frag)?);
+    }
+    if let Some(list) = obj.get("noises").and_then(|x| x.as_array()) {
+        let mut noises = Vec::new();
+        for n in list {
+            noises.push(build_freedom_noise(n)?);
+        }
+        if !noises.is_empty() {
+            out.insert("noises".into(), Value::Array(noises));
+        }
+    }
     Ok(typed("xray.proxy.freedom.Config", out))
+}
+
+/// 官方 `conf.FreedomConfig.Build` 的 `fragment` 段（已标记为 deprecated，
+/// 建议迁到 `streamSettings.finalmask.tcp`，但行为仍要一致）。
+fn build_freedom_fragment(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("fragment 必须是对象")?;
+    strict_keys(
+        obj,
+        &["packets", "length", "interval", "maxSplit"],
+        "fragment",
+    )?;
+    let packets = obj.get("packets").and_then(|v| v.as_str()).unwrap_or("");
+    let (from, to) = match packets.to_lowercase().as_str() {
+        "tlshello" => (0i64, 1i64),
+        "" => (0, 0),
+        _ => {
+            let (a, b) = parse_range_string(packets)
+                .ok_or_else(|| format!("Invalid PacketsFrom: invalid range string: {packets}"))?;
+            if a == 0 {
+                return Err("PacketsFrom can't be 0".to_string());
+            }
+            (a, b)
+        }
+    };
+    let length = obj.get("length").ok_or("Length can't be empty")?;
+    let (length_min, length_max) = int32_range(length)?;
+    if length_min == 0 {
+        return Err("LengthMin can't be 0".to_string());
+    }
+    let interval = obj.get("interval").ok_or("Interval can't be empty")?;
+    let (interval_min, interval_max) = int32_range(interval)?;
+    let mut out = Map::new();
+    if from > 0 {
+        out.insert("packetsFrom".into(), json!(from));
+    }
+    if to > 0 {
+        out.insert("packetsTo".into(), json!(to));
+    }
+    if length_min > 0 {
+        out.insert("lengthMin".into(), json!(length_min));
+    }
+    if length_max > 0 {
+        out.insert("lengthMax".into(), json!(length_max));
+    }
+    if interval_min > 0 {
+        out.insert("intervalMin".into(), json!(interval_min));
+    }
+    if interval_max > 0 {
+        out.insert("intervalMax".into(), json!(interval_max));
+    }
+    if let Some(ms) = obj.get("maxSplit").filter(|v| !v.is_null()) {
+        let (split_min, split_max) = int32_range(ms)?;
+        if split_min > 0 {
+            out.insert("maxSplitMin".into(), json!(split_min));
+        }
+        if split_max > 0 {
+            out.insert("maxSplitMax".into(), json!(split_max));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// 官方 `conf.ParseNoise`：`type` 决定 `packet` 怎么解释，`delay`/`applyTo` 共通。
+fn build_freedom_noise(raw: &Value) -> Result<Value, String> {
+    let obj = raw.as_object().ok_or("noises 元素必须是对象")?;
+    strict_keys(obj, &["type", "packet", "delay", "applyTo"], "noises")?;
+    let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let packet = obj
+        .get("packet")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut out = Map::new();
+    match kind {
+        "rand" => {
+            let (min, max) = parse_range_string(&packet).ok_or_else(|| {
+                format!("invalid value for rand Length: invalid range string: {packet}")
+            })?;
+            if min == 0 {
+                return Err("rand lengthMin or lengthMax cannot be 0".to_string());
+            }
+            if min > 0 {
+                out.insert("lengthMin".into(), json!(min));
+            }
+            if max > 0 {
+                out.insert("lengthMax".into(), json!(max));
+            }
+        }
+        "str" => {
+            let bytes: Vec<u64> = packet.as_bytes().iter().map(|b| *b as u64).collect();
+            out.insert(
+                "packet".into(),
+                Value::Array(bytes.iter().map(|b| json!(b)).collect()),
+            );
+        }
+        "hex" => {
+            let bytes = hex::decode(&packet).map_err(|_| "Invalid hex string".to_string())?;
+            out.insert(
+                "packet".into(),
+                Value::Array(bytes.iter().map(|b| json!(*b as u64)).collect()),
+            );
+        }
+        "base64" => {
+            let cleaned = packet.replace('+', "-").replace('/', "_").replace('=', "");
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(cleaned)
+                .map_err(|_| "Invalid base64 string".to_string())?;
+            out.insert(
+                "packet".into(),
+                Value::Array(bytes.iter().map(|b| json!(*b as u64)).collect()),
+            );
+        }
+        _ => return Err("Invalid packet, only rand/str/hex/base64 are supported".to_string()),
+    }
+    if let Some(delay) = obj.get("delay").filter(|v| !v.is_null()) {
+        let (min, max) = int32_range(delay)?;
+        if min > 0 {
+            out.insert("delayMin".into(), json!(min));
+        }
+        if max > 0 {
+            out.insert("delayMax".into(), json!(max));
+        }
+    }
+    let apply_to = obj
+        .get("applyTo")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let apply = match apply_to.as_str() {
+        "" | "ip" | "all" => "ip",
+        "ipv4" => "ipv4",
+        "ipv6" => "ipv6",
+        other => {
+            let _ = other;
+            return Err("Invalid applyTo, only ip/ipv4/ipv6 are supported".to_string());
+        }
+    };
+    out.insert("applyTo".into(), json!(apply));
+    Ok(Value::Object(out))
 }
 
 fn split_host_port(text: &str) -> Option<(String, String)> {
@@ -571,7 +745,11 @@ fn build_blackhole(settings: &Value) -> Result<Value, String> {
 }
 
 fn build_http_server(settings: &Value) -> Result<Value, String> {
-    let obj = settings.as_object().cloned().unwrap_or_default();
+    // `timeout` 是 v2ray 时代的字段，官方 26.11.9 的 HTTPServerConfig 已无此字段。
+    let obj = strip_legacy(
+        settings.as_object().cloned().unwrap_or_default(),
+        &["timeout"],
+    );
     strict_keys(
         &obj,
         &["users", "accounts", "allowTransparent", "userLevel"],
@@ -8989,7 +9167,11 @@ fn build_dokodemo(settings: &Value) -> Result<Value, String> {
         port = obj.get("rewritePort").and_then(|v| v.as_u64()).unwrap_or(0);
     }
     let mut out = Map::new();
-    let allowed = build_networks(networks);
+    // 官方 `NetworkList.Build()` 在 nil 时返回 `[TCP]`，所以不写 network 也要落 TCP。
+    let allowed = match networks {
+        None | Some(Value::Null) => vec![json!("TCP")],
+        Some(_) => build_networks(networks),
+    };
     if !allowed.is_empty() {
         out.insert("allowedNetworks".into(), Value::Array(allowed));
     }
@@ -10319,6 +10501,134 @@ pub fn build_config(cfg: &Value) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn official(b64: &str) -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap()
+    }
+
+    fn build_from(json_text: &str) -> Vec<u8> {
+        let cfg: Value = serde_json::from_str(json_text).unwrap();
+        build_config(&cfg).unwrap()
+    }
+
+    /// 官方 `conf.FreedomConfig.Build` 的 `fragment` 段：`packets: "tlshello"`
+    /// 固定成 packetsTo=1；`length` / `interval` 必填。基线是官方 `xray convert pb` 的字节。
+    #[test]
+    fn freedom_fragment_tlshello_matches_official_bytes() {
+        assert_eq!(
+            build_from(
+                r#"{"outbounds":[{"tag":"f","protocol":"freedom","settings":{"fragment":{"packets":"tlshello","length":"100-200","interval":"10-20"}}}]}"#
+            ),
+            official("ElEKAWYSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGioKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWcSDSoLEAEYZCDIASgKMBQiGwoTeHJheS5hcHAubG9nLkNvbmZpZxIECAEQAiIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+        );
+    }
+
+    /// `packets` 给区间（`"2-9"`）、`maxSplit` 也给时的字节。
+    #[test]
+    fn freedom_fragment_range_and_max_split_matches_official_bytes() {
+        assert_eq!(
+            build_from(
+                r#"{"outbounds":[{"tag":"f","protocol":"freedom","settings":{"fragment":{"packets":"2-9","length":"1","interval":"0-5","maxSplit":"3-4"}}}]}"#
+            ),
+            official("ElQKAWYSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGi0KGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWcSECoOCAIQCRgBIAEwBTgDQAQiGwoTeHJheS5hcHAubG9nLkNvbmZpZxIECAEQAiIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+        );
+    }
+
+    /// `noises` 的四种 `type`：`str` 直接把字符串当载荷、`hex`/`base64` 先解码、
+    /// `rand` 只写 length 区间；`applyTo` 缺省归一成 `ip`。
+    #[test]
+    fn freedom_noises_matches_official_bytes() {
+        assert_eq!(
+            build_from(
+                r#"{"outbounds":[{"tag":"f","protocol":"freedom","settings":{"noises":[{"type":"str","packet":"hello","applyTo":"ipv6"},{"type":"hex","packet":"deadbeef","delay":"3-9"},{"type":"base64","packet":"aGVsbG8"},{"type":"rand","packet":"10-20","applyTo":"all"}]}}]}"#
+            ),
+            official("EnoKAWYSIAoeeHJheS5hcHAucHJveHltYW4uU2VuZGVyQ29uZmlnGlMKGXhyYXkucHJveHkuZnJlZWRvbS5Db25maWcSNjoNKgVoZWxsbzIEaXB2NjoOGAMgCSoE3q2+7zICaXA6CyoFaGVsbG8yAmlwOggIChAUMgJpcCIbChN4cmF5LmFwcC5sb2cuQ29uZmlnEgQIARACIhwKGnhyYXkuYXBwLmRpc3BhdGNoZXIuQ29uZmlnIiIKIHhyYXkuYXBwLnByb3h5bWFuLk91dGJvdW5kQ29uZmlnIiEKH3hyYXkuYXBwLnByb3h5bWFuLkluYm91bmRDb25maWc=")
+        );
+    }
+
+    /// dokodemo 不写 `network` 时，官方 `NetworkList.Build()` 给 `[TCP]`。
+    #[test]
+    fn dokodemo_default_network_is_tcp_matches_official_bytes() {
+        assert_eq!(
+            build_from(
+                r#"{"inbounds":[{"tag":"d","listen":"127.0.0.1","port":1234,"protocol":"dokodemo-door","settings":{"address":"1.1.1.1"}}]}"#
+            ),
+            official("CmYKAWQSNgogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSEgoICgYI0gkQ0gkSBgoEfwAAARopChp4cmF5LnByb3h5LmRva29kZW1vLkNvbmZpZxILCgYKBAEBAQE6AQIiGwoTeHJheS5hcHAubG9nLkNvbmZpZxIECAEQAiIcChp4cmF5LmFwcC5kaXNwYXRjaGVyLkNvbmZpZyIiCiB4cmF5LmFwcC5wcm94eW1hbi5PdXRib3VuZENvbmZpZyIhCh94cmF5LmFwcC5wcm94eW1hbi5JbmJvdW5kQ29uZmln")
+        );
+    }
+
+    /// 官方结构里已经删掉的键（http 的 `timeout`、socks 的 `clients`）要当不存在，
+    /// 否则同一份配置官方能跑、rxray 的 `convert pb` 会直接报错。
+    #[test]
+    fn legacy_keys_are_ignored_like_official() {
+        assert_eq!(
+            build_from(
+                r#"{"inbounds":[{"tag":"h","listen":"127.0.0.1","port":1234,"protocol":"http","settings":{"timeout":300,"accounts":[{"user":"a","pass":"b"}]}},{"tag":"s","listen":"127.0.0.1","port":1235,"protocol":"socks","settings":{"auth":"password","clients":[{"user":"a","pass":"b"}]}}]}"#
+            ),
+            official("CmUKAWgSNgogeHJheS5hcHAucHJveHltYW4uUmVjZWl2ZXJDb25maWcSEgoICgYI0gkQ0gkSBgoEfwAAARooChx4cmF5LnByb3h5Lmh0dHAuU2VydmVyQ29uZmlnEggSBgoBYRIBYgpgCgFzEjYKIHhyYXkuYXBwLnByb3h5bWFuLlJlY2VpdmVyQ29uZmlnEhIKCAoGCNMJENMJEgYKBH8AAAEaIwodeHJheS5wcm94eS5zb2Nrcy5TZXJ2ZXJDb25maWcSAggBIhsKE3hyYXkuYXBwLmxvZy5Db25maWcSBAgBEAIiHAoaeHJheS5hcHAuZGlzcGF0Y2hlci5Db25maWciIgogeHJheS5hcHAucHJveHltYW4uT3V0Ym91bmRDb25maWciIQofeHJheS5hcHAucHJveHltYW4uSW5ib3VuZENvbmZpZw==")
+        );
+    }
+
+    fn freedom_error(settings: Value) -> String {
+        let cfg = json!({"outbounds": [{"tag": "f", "protocol": "freedom", "settings": settings}]});
+        build_config(&cfg).unwrap_err()
+    }
+
+    /// fragment / noises 的配置错误要逐字对上官方文案，别自己另编一套。
+    #[test]
+    fn freedom_fragment_and_noise_error_messages_match_official() {
+        assert_eq!(
+            freedom_error(json!({"fragment": {"packets": "tlshello", "interval": "1-2"}})),
+            "Length can't be empty"
+        );
+        assert_eq!(
+            freedom_error(
+                json!({"fragment": {"packets": "0-3", "length": "1-2", "interval": "1-2"}})
+            ),
+            "PacketsFrom can't be 0"
+        );
+        assert_eq!(
+            freedom_error(
+                json!({"fragment": {"packets": "tlshello", "length": "0-2", "interval": "1-2"}})
+            ),
+            "LengthMin can't be 0"
+        );
+        assert_eq!(
+            freedom_error(json!({"fragment": {"packets": "tlshello", "length": "1-2"}})),
+            "Interval can't be empty"
+        );
+        assert!(
+            freedom_error(json!({"noise": {"type": "rand", "packet": "1-2"}})).starts_with(
+                "The feature noise = { ... } has been removed and migrated to noises = [ { ... } ]"
+            )
+        );
+        assert_eq!(
+            freedom_error(json!({"noises": [{"type": "rand", "packet": "0-2"}]})),
+            "rand lengthMin or lengthMax cannot be 0"
+        );
+        assert!(
+            freedom_error(json!({"noises": [{"type": "rand", "packet": "abc"}]}))
+                .starts_with("invalid value for rand Length")
+        );
+        assert_eq!(
+            freedom_error(json!({"noises": [{"type": "plain", "packet": "x"}]})),
+            "Invalid packet, only rand/str/hex/base64 are supported"
+        );
+        assert_eq!(
+            freedom_error(json!({"noises": [{"type": "hex", "packet": "zz"}]})),
+            "Invalid hex string"
+        );
+        assert_eq!(
+            freedom_error(json!({"noises": [{"type": "base64", "packet": "***"}]})),
+            "Invalid base64 string"
+        );
+        assert_eq!(
+            freedom_error(json!({"noises": [{"type": "str", "packet": "x", "applyTo": "udp"}]})),
+            "Invalid applyTo, only ip/ipv4/ipv6 are supported"
+        );
+    }
 
     fn official_pb() -> Vec<u8> {
         base64::engine::general_purpose::STANDARD
