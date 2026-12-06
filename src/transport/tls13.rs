@@ -581,6 +581,202 @@ fn build_client_hello(
     msg
 }
 
+/// GREASE 值按 RFC 8701：`0x?a?a`，a 随机。
+fn next_grease(rng: &mut OsRng) -> u16 {
+    let mut b = [0u8; 1];
+    rng.fill_bytes(&mut b);
+    let v = (b[0] & 0x0f) as u16;
+    (v << 12) | (v << 4) | 0x0a0a
+}
+
+fn rand_bytes(rng: &mut OsRng, n: usize) -> Vec<u8> {
+    let mut v = vec![0u8; n];
+    rng.fill_bytes(&mut v);
+    v
+}
+
+/// 官方 `tls ping` 用 `utls.GeneraticUClient` → `utls.UClient(..., HelloChrome_Auto)`。
+/// 官方 26.11.9 的二进制里这套 spec 是 Chrome 120 形态，抓包实测的特征是：
+/// GREASE 打头的 16 个套件、GREASE 曲线 + X25519MLKEM768、GREASE 版本、
+/// 19 个扩展（含假 ECH、ALPS、compress_cert），扩展顺序每次随机。
+///
+/// 这里按实测样本还原，扩展集合与套件/曲线顺序逐项可比；GREASE 值、ECH 负载
+/// 与 session id 走随机，不参与指纹比对（官方同样每次不同）。
+fn build_chrome_client_hello(
+    sni: &str,
+    random: &[u8; 32],
+    eph_pub: &[u8; 32],
+    mlkem_ek: Option<&[u8]>,
+    _alpn: &[String],
+) -> Vec<u8> {
+    let mut rng = OsRng;
+    // utls 在同一条 hello 里复用同一个 GREASE 值：曲线表、versions、key_share
+    // 里必须是同一个组，否则服务端按「key_share 组不在 supported_groups」拒绝
+    // （OpenSSL 实测回 BAD_KEY_SHARE）。这里统一用同一个随机值。
+    let grease = next_grease(&mut rng);
+    let grease_suite = grease;
+    let grease_ext_a = grease;
+    let grease_ext_b = grease;
+    let grease_curve = grease;
+    let grease_ver = grease;
+    let grease_sig = grease;
+    let grease_ks = grease;
+
+    // 与样本一致的套件顺序：GREASE + TLS1.3 三件 + ECDHE + RSA。
+    const SUITES: [u16; 15] = [
+        0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
+        0x009c, 0x009d, 0x002f, 0x0035,
+    ];
+
+    let mut exts: Vec<(u16, Vec<u8>)> = Vec::new();
+    // 占位：头尾两个 GREASE 扩展在乱序里不参与交换。
+    exts.push((grease_ext_a, Vec::new()));
+    if !sni.is_empty() {
+        let name = sni.as_bytes();
+        let mut body = Vec::with_capacity(name.len() + 5);
+        body.extend_from_slice(&((name.len() + 3) as u16).to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        body.extend_from_slice(name);
+        exts.push((0, body));
+    }
+    // supported_groups：GREASE + X25519MLKEM768 + X25519 + P256 + P384
+    {
+        let groups = [grease_curve, 0x11ec, 0x001d, 0x0017, 0x0018];
+        let mut b = Vec::with_capacity(groups.len() * 2 + 2);
+        b.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
+        for g in groups {
+            b.extend_from_slice(&g.to_be_bytes());
+        }
+        exts.push((10, b));
+    }
+    exts.push((11, vec![1, 0]));
+    // 签名算法：GREASE + ML-DSA 三件 + ECDSA/RSA 组合（与样本 13 项一致）
+    {
+        let algs = [
+            grease_sig, 0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501,
+            0x0806, 0x0601,
+        ];
+        let mut b = Vec::with_capacity(algs.len() * 2 + 2);
+        b.extend_from_slice(&((algs.len() * 2) as u16).to_be_bytes());
+        for a in algs {
+            b.extend_from_slice(&a.to_be_bytes());
+        }
+        exts.push((13, b));
+    }
+    exts.push((23, Vec::new()));
+    exts.push((18, Vec::new()));
+    exts.push((35, Vec::new()));
+    exts.push((65281, vec![0]));
+    exts.push((5, vec![1, 0, 0, 0, 0]));
+    // ALPS：官方 spec 自带，ping 也照发（服务端忽略）
+    exts.push((0x44cd, vec![0, 3, 2, b'h', b'2']));
+    exts.push((27, vec![2, 0, 2]));
+    // ALPN：spec 里固定 h2 / http/1.1
+    {
+        let protos = [b"h2".as_slice(), b"http/1.1".as_slice()];
+        let mut list = Vec::new();
+        for p in protos {
+            list.push(p.len() as u8);
+            list.extend_from_slice(p);
+        }
+        let mut b = Vec::with_capacity(list.len() + 2);
+        b.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        b.extend_from_slice(&list);
+        exts.push((16, b));
+    }
+    // supported_versions：GREASE + 1.3 + 1.2
+    exts.push((
+        43,
+        vec![6, (grease_ver >> 8) as u8, grease_ver as u8, 3, 4, 3, 3],
+    ));
+    // psk_key_exchange_modes
+    exts.push((45, vec![1, 1]));
+    // 假 ECH（utls 的 BoringGREASEECH）：结构必须合法，否则服务端按 ECH 解析报错。
+    // 布局 = 类型(1) + KDF(2) + AEAD(2) + config_id(1) + enc(2+32) + payload(2+n)。
+    {
+        let choices = [144usize, 176, 208, 240];
+        let plen = choices[(rand_bytes(&mut rng, 1)[0] as usize) % choices.len()];
+        let mut body = Vec::with_capacity(46 + plen);
+        body.push(0); // outer client hello
+        body.extend_from_slice(&1u16.to_be_bytes()); // HKDF-SHA256
+        body.extend_from_slice(&1u16.to_be_bytes()); // AES-128-GCM
+        body.push(rand_bytes(&mut rng, 1)[0]); // config id
+        body.extend_from_slice(&32u16.to_be_bytes());
+        body.extend_from_slice(&rand_bytes(&mut rng, 32)); // encapsulated key
+        body.extend_from_slice(&(plen as u16).to_be_bytes());
+        body.extend_from_slice(&rand_bytes(&mut rng, plen));
+        exts.push((0xfe0d, body));
+    }
+    // 0xca34：官方固定 186 字节的 trust-anchor 形态扩展，同样只影响长度不影响 JA3
+    {
+        let mut body = rand_bytes(&mut rng, 186);
+        body[0] = 0x00;
+        body[1] = 0xb8;
+        exts.push((0xca34, body));
+    }
+    // key_share：GREASE 占位（1 字节）+ 混合份额 + 裸 x25519
+    {
+        let mut list = Vec::new();
+        list.extend_from_slice(&grease_ks.to_be_bytes());
+        list.extend_from_slice(&1u16.to_be_bytes());
+        list.push(0);
+        if let Some(ek) = mlkem_ek {
+            list.extend_from_slice(&0x11ecu16.to_be_bytes());
+            list.extend_from_slice(&((ek.len() + 32) as u16).to_be_bytes());
+            list.extend_from_slice(ek);
+            list.extend_from_slice(eph_pub);
+        }
+        list.extend_from_slice(&0x001du16.to_be_bytes());
+        list.extend_from_slice(&32u16.to_be_bytes());
+        list.extend_from_slice(eph_pub);
+        let mut b = Vec::with_capacity(list.len() + 2);
+        b.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        b.extend_from_slice(&list);
+        exts.push((51, b));
+    }
+    // 尾部 GREASE（1 字节零负载），同样不参与乱序
+    exts.push((grease_ext_b, vec![0]));
+
+    // Chrome 的乱序规则：首尾两个 GREASE 之外的全部打乱。
+    let inner_len = exts.len() - 2;
+    for i in (1..1 + inner_len).rev() {
+        let mut b = [0u8; 8];
+        rng.fill_bytes(&mut b);
+        let j = 1 + (u64::from_be_bytes(b) % (i as u64)) as usize;
+        exts.swap(i, j);
+    }
+
+    let mut ext_bytes = Vec::new();
+    for (id, body) in &exts {
+        ext_bytes.extend_from_slice(&id.to_be_bytes());
+        ext_bytes.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        ext_bytes.extend_from_slice(body);
+    }
+
+    let mut msg = Vec::with_capacity(ext_bytes.len() + 128);
+    msg.push(1u8);
+    msg.extend_from_slice(&[0, 0, 0]);
+    msg.extend_from_slice(&0x0303u16.to_be_bytes());
+    msg.extend_from_slice(random);
+    msg.push(32);
+    msg.extend_from_slice(&[0u8; 32]); // session id：调用方随后覆盖成随机值 / REALITY 加密值
+    msg.extend_from_slice(&((SUITES.len() * 2 + 2) as u16).to_be_bytes());
+    msg.extend_from_slice(&grease_suite.to_be_bytes());
+    for s in SUITES {
+        msg.extend_from_slice(&s.to_be_bytes());
+    }
+    msg.push(1);
+    msg.push(0);
+    msg.extend_from_slice(&(ext_bytes.len() as u16).to_be_bytes());
+    msg.extend_from_slice(&ext_bytes);
+    let len = msg.len() - 4;
+    msg[1] = (len >> 16) as u8;
+    msg[2] = (len >> 8) as u8;
+    msg[3] = (len & 0xff) as u8;
+    msg
+}
+
 fn seal_reality_session_id(
     reality: &RealityClient,
     random: &[u8; 32],
@@ -746,7 +942,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     sni: &str,
     reality: Option<RealityClient>,
 ) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, None, false, &[], None).await
+    handshake(stream, sni, reality, None, false, &[], None, false).await
 }
 
 /// 官方 pcs/vcn 语义（`transport/internet/tls` 的 `verifyPeerCert`）：非空时由
@@ -758,7 +954,17 @@ pub async fn connect_policy<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     policy: &crate::peer_verify::TlsClientPolicy,
     alpn: Vec<String>,
 ) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, None, false, &alpn, Some(policy)).await
+    handshake(
+        stream,
+        sni,
+        reality,
+        None,
+        false,
+        &alpn,
+        Some(policy),
+        false,
+    )
+    .await
 }
 
 /// 带 ALPN 的握手：`alpn` 为空时与 `connect` 完全一致（不下发 extension 16）。
@@ -771,7 +977,7 @@ pub async fn connect_with_alpn<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     insecure: bool,
     alpn: Vec<String>,
 ) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, pin, insecure, &alpn, None).await
+    handshake(stream, sni, reality, pin, insecure, &alpn, None, false).await
 }
 
 /// 带 ALPN 的 policy 版握手：masque 的 h2 出站用 `alpn = ["h2"]`，证书校验走 pcs/vcn。
@@ -782,7 +988,17 @@ pub async fn connect_with_alpn_policy<S: AsyncRead + AsyncWrite + Unpin + Send +
     policy: &crate::peer_verify::TlsClientPolicy,
     alpn: Vec<String>,
 ) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, None, false, &alpn, Some(policy)).await
+    handshake(
+        stream,
+        sni,
+        reality,
+        None,
+        false,
+        &alpn,
+        Some(policy),
+        false,
+    )
+    .await
 }
 
 /// `insecure` 完全跳过证书认证（对应官方 `allowInsecure`，
@@ -794,7 +1010,7 @@ pub async fn connect_insecure<S: AsyncRead + AsyncWrite + Unpin + Send + 'static
     pin: Option<[u8; 32]>,
     insecure: bool,
 ) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, pin, insecure, &[], None).await
+    handshake(stream, sni, reality, pin, insecure, &[], None, true).await
 }
 
 async fn handshake<S>(
@@ -805,6 +1021,7 @@ async fn handshake<S>(
     insecure: bool,
     alpn: &[String],
     policy: Option<&crate::peer_verify::TlsClientPolicy>,
+    chrome_fingerprint: bool,
 ) -> io::Result<Tls13Stream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -823,17 +1040,16 @@ where
     let (mlkem_dk, mlkem_ek) = MlKem768::generate(&mut OsRng);
     let mlkem_ek_bytes = mlkem_ek.as_bytes();
 
-    let mut hello = build_client_hello(
-        sni,
-        &random,
-        eph_pub.as_bytes(),
-        if hybrid {
-            Some(mlkem_ek_bytes.as_slice())
-        } else {
-            None
-        },
-        alpn,
-    );
+    let mlkem_for_hello = if hybrid {
+        Some(mlkem_ek_bytes.as_slice())
+    } else {
+        None
+    };
+    let mut hello = if chrome_fingerprint {
+        build_chrome_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, alpn)
+    } else {
+        build_client_hello(sni, &random, eph_pub.as_bytes(), mlkem_for_hello, alpn)
+    };
     let mut session_id = [0u8; 32];
     if let Some(ref r) = reality {
         reality_auth_key =
@@ -1299,5 +1515,155 @@ mod alpn_tests {
         assert_eq!(&body[3..5], b"h2");
         assert_eq!(body[5], 8);
         assert_eq!(&body[6..14], b"http/1.1");
+    }
+}
+
+#[cfg(test)]
+mod chrome_fingerprint_tests {
+    use super::*;
+
+    fn extensions(hello: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let mut off = 4 + 2 + 32 + 1 + hello[4 + 2 + 32] as usize;
+        let suites = u16::from_be_bytes([hello[off], hello[off + 1]]) as usize;
+        off += 2 + suites + 1 + 1;
+        let total = u16::from_be_bytes([hello[off], hello[off + 1]]) as usize;
+        off += 2;
+        let end = off + total;
+        let mut out = Vec::new();
+        while off + 4 <= end {
+            let kind = u16::from_be_bytes([hello[off], hello[off + 1]]);
+            let len = u16::from_be_bytes([hello[off + 2], hello[off + 3]]) as usize;
+            out.push((kind, hello[off + 4..off + 4 + len].to_vec()));
+            off += 4 + len;
+        }
+        out
+    }
+
+    fn is_grease(v: u16) -> bool {
+        v & 0x0f0f == 0x0a0a
+    }
+
+    fn chrome_hello() -> Vec<u8> {
+        build_chrome_client_hello(
+            "example.com",
+            &[1u8; 32],
+            &[9u8; 32],
+            Some(&vec![7u8; 1184]),
+            &[],
+        )
+    }
+
+    /// 套件顺序、session id、扩展集合与官方 26.11.9 二进制的实测样本一致。
+    #[test]
+    fn chrome_hello_layout_matches_official_binary() {
+        let h = chrome_hello();
+        assert_eq!(h[0], 1, "handshake type = client_hello");
+        assert_eq!(&h[4..6], &[0x03, 0x03]);
+        assert_eq!(h[4 + 2 + 32], 32, "官方发 32 字节 session id");
+        let off = 4 + 2 + 32 + 1 + 32;
+        let clen = u16::from_be_bytes([h[off], h[off + 1]]) as usize;
+        let suites: Vec<u16> = h[off + 2..off + 2 + clen]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(suites.len(), 16);
+        assert!(
+            is_grease(suites[0]),
+            "首项必须是 GREASE: {:#06x}",
+            suites[0]
+        );
+        assert_eq!(
+            &suites[1..],
+            &[
+                0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013,
+                0xc014, 0x009c, 0x009d, 0x002f, 0x0035
+            ]
+        );
+
+        let mut kinds: Vec<u16> = extensions(&h).iter().map(|(k, _)| *k).collect();
+        let grease_count = kinds.iter().filter(|k| is_grease(**k)).count();
+        assert_eq!(grease_count, 2, "官方首尾各一个 GREASE 扩展");
+        kinds.retain(|k| !is_grease(*k));
+        kinds.sort_unstable();
+        assert_eq!(
+            kinds,
+            vec![0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17613, 51764, 65037, 65281]
+        );
+    }
+
+    /// 曲线、签名算法、版本、密钥份额要逐项与样本相等（GREASE 项只校验模式）。
+    #[test]
+    fn chrome_hello_extension_bodies_match_official_binary() {
+        let h = chrome_hello();
+        let ext = extensions(&h);
+        let get = |id: u16| ext.iter().find(|(k, _)| *k == id).map(|(_, b)| b.clone());
+
+        let groups = get(10).unwrap();
+        let g: Vec<u16> = groups[2..]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(g.len(), 5);
+        assert!(is_grease(g[0]), "曲线表首项是 GREASE");
+        assert_eq!(&g[1..], &[0x11ec, 0x001d, 0x0017, 0x0018]);
+
+        let sig = get(13).unwrap();
+        let algs: Vec<u16> = sig[2..]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(algs.len(), 12);
+        assert!(is_grease(algs[0]));
+        assert_eq!(
+            &algs[1..],
+            &[
+                0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806,
+                0x0601
+            ]
+        );
+
+        let ver = get(43).unwrap();
+        assert_eq!(ver.len(), 7);
+        assert_eq!(ver[0], 6);
+        assert!(is_grease(u16::from_be_bytes([ver[1], ver[2]])));
+        assert_eq!(&ver[3..], &[0x03, 0x04, 0x03, 0x03]);
+
+        // key_share：GREASE 占位（1 字节）+ 11ec(1184+32) + 001d(32)
+        let ks = get(51).unwrap();
+        assert_eq!(u16::from_be_bytes([ks[0], ks[1]]) as usize, ks.len() - 2);
+        assert!(is_grease(u16::from_be_bytes([ks[2], ks[3]])));
+        assert_eq!(u16::from_be_bytes([ks[4], ks[5]]), 1);
+        assert_eq!(&ks[7..9], &[0x11, 0xec]);
+        assert_eq!(u16::from_be_bytes([ks[9], ks[10]]) as usize, 1184 + 32);
+
+        // ALPN 固定 h2 / http/1.1（官方 spec 自带，不随 ping 参数变化）
+        assert_eq!(
+            get(16).unwrap(),
+            vec![0, 12, 2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']
+        );
+        // 假 ECH 与 trust-anchor 形态扩展只要求长度落在官方区间
+        assert!([186usize, 218, 250, 282].contains(&get(65037).unwrap().len()));
+        assert_eq!(get(51764).unwrap().len(), 186);
+    }
+
+    /// Chrome 的乱序规则：GREASE 之外每次顺序不同。
+    #[test]
+    fn chrome_hello_shuffles_extensions() {
+        let strip = |h: &[u8]| -> Vec<u16> {
+            extensions(h)
+                .iter()
+                .map(|(k, _)| *k)
+                .filter(|k| !is_grease(*k))
+                .collect()
+        };
+        let first = strip(&chrome_hello());
+        let mut differs = false;
+        for _ in 0..32 {
+            if strip(&chrome_hello()) != first {
+                differs = true;
+                break;
+            }
+        }
+        assert!(differs, "扩展顺序应当随机化（与 Chrome 一致）");
     }
 }
