@@ -255,6 +255,8 @@ cargo build                # debug 构建（e2e 依赖 target/debug）
 - socks UDP ASSOCIATE 的统计按官方分成两层：**入站在 UDP socket 上计**（读到多少字节算多少，含 socks UDP 头 10 字节，控制连接的握手也记在同一条入站上），**出站只计载荷**（dispatcher 的 udp link 包在剥掉 socks 头之后）。一条 5 字节 `hello` 回环：入站 28/32、freedom 出站 5/10；多包按包累加（13 + 3×15 / 12 + 3×20），且计数跟着逐包路由走——UDP 目标被规则指到 `alt` 出站时，`outbound>>>alt` 有值、`direct` 保持 0（`testenv/e2e/socks_udp_stats_e2e.py`）。
 - observatory 的 dead 行内层错误分两层，取决于请求**有没有写出去**。官方 `http.Client` 走 `persistConn`：请求已写出、之后读响应失败时，错误前面带 `net/http: HTTP/1.x transport connection broken: `（`readLoop` 的包装）；请求根本没写出去（对端已经关闭）时是裸的 `io: read/write on closed pipe`（`writeLoop` 直接返回）。rxray 原先两种都报裸文案，CI 上 masque 的 CONNECT-IP 隧道建立失败就少一层前缀。现在 `write_and_first_block` 把写阶段和读阶段分开上报，读阶段补前缀。这条链官方自身是竞态（本机 hysteria / ss / socks 是裸的，CI 的 masque 带前缀），所以两条用例在比对时把这层前缀归一化（`testenv/e2e/observatory_proxy_dead_e2e.py`、`testenv/e2e/observatory_proxy_e2e.py`）。
 
+- `api router test`（`RoutingService/TestRoute`）也已实现。官方 `TestRoute` 直接调 `router.PickRoute`：命中规则回显上下文并带 `OutboundTag`，命中 `balancerTag` 时 `OutboundTag` 是轮转选出的**成员**（`OutboundGroupTags` 保持空），一条规则都没命中则返回 status 2 + `common: not enough information for making a decision`（无响应体），`FieldSelectors` 按前缀匹配字段名（`ip` 同时选中 ip_source/ip_target/ip_local）。官方 `routing.Context` 的 `TargetDomain` 与 `TargetIPs` 是两份独立字段，所以 Router 新增 `route_with_rule_ip`：普通连接路径两者同源、行为不变，只有 `TestRoute` 这类只带上下文的调用分别指定；`routing.script` 的 `target_domain` 也改成按 host 是否为 IP 判断（`testenv/e2e/api_testroute_e2e.py`，双侧 62 条断言）。
+
 - 行为差异必须有证据：官方源码位置或带时间戳的双侧日志。
 - 提交说明与文档用中文，代码注释用英文。
 
