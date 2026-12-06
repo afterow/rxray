@@ -148,6 +148,74 @@ pub fn add_inbound_raw(tag: &str, up: u64, down: u64) {
     record("inbound", tag, up, down);
 }
 
+/// 出站连接的实时计量：包在 transport 连接上，写=上行、读=下行，每块立即入库。
+///
+/// 官方在 `app/dispatcher` 的 `getLink` 上给 link 套 `SizeStatWriter`，所以数值是
+/// 实时的（长连接期间 `api statsquery` 就能看到）。vmess / shadowsocks 这类加密
+/// 出站的协议开销（长度字段、AEAD tag、随机 padding）在 payload 层算不出来，
+/// 只能包在 socket 上数。包完记得别再在连接结束时补一遍，否则双计。
+pub struct OutMetered<S> {
+    inner: S,
+    tag: String,
+}
+
+pub fn outbound_meter<S>(inner: S, tag: &str) -> OutMetered<S> {
+    OutMetered {
+        inner,
+        tag: tag.to_string(),
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for OutMetered<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &r {
+            let n = buf.filled().len().saturating_sub(before);
+            if n > 0 {
+                add_outbound(&this.tag, 0, n as u64);
+            }
+        }
+        r
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for OutMetered<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let r = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &r {
+            if *n > 0 {
+                add_outbound(&this.tag, *n as u64, 0);
+            }
+        }
+        r
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 pub fn add_outbound(tag: &str, up: u64, down: u64) {
     record("outbound", tag, up, down);
 }
@@ -535,6 +603,45 @@ pub fn users_stats(include_traffic: bool) -> Vec<UserStat> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn outbound_meter_counts_on_socket_io() {
+        // 出站统计必须包在 transport 上实时累加：写一次记 uplink、读一次记 downlink，
+        // 不等连接结束，也不受 payload 层协议开销影响。
+        let (mut peer, link) = tokio::io::duplex(64);
+        let mut metered = outbound_meter(link, "meter-probe");
+        {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            metered.write_all(b"abcde").await.unwrap();
+            metered.flush().await.unwrap();
+            let mut back = [0u8; 3];
+            peer.write_all(b"xyz").await.unwrap();
+            metered.read_exact(&mut back).await.unwrap();
+            assert_eq!(&back, b"xyz");
+        }
+        let got = query("outbound>>>meter-probe", false);
+        assert!(
+            got.iter().any(|(n, v)| n.ends_with("uplink") && *v == 5),
+            "{got:?}"
+        );
+        assert!(
+            got.iter().any(|(n, v)| n.ends_with("downlink") && *v == 3),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn plain_header_len_matches_wire_header() {
+        // IPv4 目标：trojan 请求头 68 字节、vless 26 字节（与 proto 层写出的头一致）。
+        assert_eq!(crate::app::serve::plain_header_len(true, "127.0.0.1"), 68);
+        assert_eq!(crate::app::serve::plain_header_len(false, "127.0.0.1"), 26);
+        // 域名目标：trojan 56+2+1+1+(1+len)+2+2、vless 22+(1+len)。
+        assert_eq!(crate::app::serve::plain_header_len(true, "example.com"), 76);
+        assert_eq!(
+            crate::app::serve::plain_header_len(false, "example.com"),
+            34
+        );
+    }
 
     #[test]
     fn user_stats_follow_policy_levels() {
