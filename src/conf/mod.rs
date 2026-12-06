@@ -16,3 +16,4 @@ pub(crate) mod mergeconf;
 pub(crate) mod pb2conf;
 pub(crate) mod pbconfig;
 pub(crate) mod pbjson;
+pub(crate) mod remote;
