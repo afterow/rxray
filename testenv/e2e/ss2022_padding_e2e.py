@@ -44,6 +44,9 @@ SS_KEY = base64.b64encode(b"0123456789abcdef").decode()
 SAMPLES = 12
 UP_MIN = 74   # 73 + padLen(1)
 UP_MAX = 973  # 73 + padLen(900)
+# 首批载荷（socks 侧读到的 0~15 字节）会并进可变头，两侧都会偶发越界几字节，
+# 所以上界留一个 socks 请求长度的余量：多出来的部分只可能是载荷，不可能是填充。
+UP_SLACK = 64
 
 ok = 0
 fail = 0
@@ -280,8 +283,8 @@ def sample(proto_label, client_bin, ports, echo_port, strict):
         print(f"    {proto_label} 出站 uplink 采样: {outs}")
         print(f"    {proto_label} 服务端入站 uplink: {ins}")
         check(
-            f"{proto_label} 每条连接上行都在 [74, 973]（73 + padLen 1..900）",
-            all(UP_MIN <= v <= UP_MAX for v in outs),
+            f"{proto_label} 每条连接上行都在 [74, {UP_MAX + UP_SLACK}]（73 + padLen 1..900 + 首批载荷）",
+            all(UP_MIN <= v <= UP_MAX + UP_SLACK for v in outs),
             f"got={outs}",
         )
         check(
