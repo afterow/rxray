@@ -300,9 +300,17 @@ async fn bridge_once(spec: &BridgeSpec) -> std::io::Result<()> {
     } else {
         crate::vision::UnpadReader::raw(stream)
     };
+    // access 行的 `from` 用反向连接的对端地址（官方取 `conn.RemoteAddr()`）。
+    // `open_transport` 不透出底层 socket，这里按配置的 server 解析一次：
+    // 配置就是 IP:port 时与官方逐字一致，域名则取解析结果。
+    let peer = tokio::net::lookup_host(spec.server.as_str())
+        .await
+        .ok()
+        .and_then(|mut it| it.next());
     let route = crate::mux::BridgeRoute {
         ctx: std::sync::Arc::clone(&spec.ctx),
         in_tag: spec.tag.clone(),
+        peer,
     };
     crate::proto::mux::serve(stream, None, None, Some(route)).await
 }

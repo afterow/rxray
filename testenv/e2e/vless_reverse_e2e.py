@@ -186,6 +186,13 @@ def main():
         ],
     }
 
+    # 官方 `app/dispatcher/default.go`：bridge 子流也过 dispatcher，access 行是
+    # `from tcp:<反向连接对端> accepted tcp:<目标> [<bridge tag> >> <outTag>]`。
+    bridge_access = "/tmp/vless_reverse-bridge-access.log"
+    if os.path.exists(bridge_access):
+        os.remove(bridge_access)
+    bridge["log"] = {"loglevel": "info", "access": bridge_access}
+
     pp, pcfg, plog = launch(portal, "portal")
     try:
         check("portal 起来", wait_port(socks_port))
@@ -235,6 +242,16 @@ def main():
             check(
                 "bridge 落 mux 子流行",
                 "common/mux: received request for tcp:127.0.0.1:%d" % echo.port in blog_text,
+            )
+            check(
+                "bridge 落 access 行",
+                "accepted tcp:127.0.0.1:%d [reverse-in >> direct]" % echo.port in read_log(bridge_access),
+                read_log(bridge_access)[-300:],
+            )
+            check(
+                "bridge access 的 from 是反向连接对端",
+                "from tcp:127.0.0.1:%d accepted" % vless_port in read_log(bridge_access),
+                read_log(bridge_access)[-300:],
             )
             check(
                 "bridge 未按普通出站拨号",
