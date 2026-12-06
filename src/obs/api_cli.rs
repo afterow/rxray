@@ -843,8 +843,17 @@ async fn add_inbounds(args: &[String]) -> Result<(), String> {
             .unwrap_or("")
             .to_string();
         println!("adding: {tag}");
-        let built = crate::confpb::build_inbound_for_api(&inbound)
-            .map_err(|e| format!("failed to build conf: {e}"))?;
+        let protocol = inbound
+            .get("protocol")
+            .and_then(|p| p.as_str())
+            .unwrap_or("")
+            .to_string();
+        let built = crate::confpb::build_inbound_for_api(&inbound).map_err(|e| {
+            format!(
+                "failed to build conf: {}",
+                crate::confpb::inbound_build_error(&protocol, &e)
+            )
+        })?;
         let req = msg(
             "xray.app.proxyman.command.AddInboundRequest",
             &[("inbound", built)],

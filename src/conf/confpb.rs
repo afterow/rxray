@@ -9562,6 +9562,25 @@ pub fn build_inbound_for_api(raw: &Value) -> Result<Value, String> {
     build_inbound(raw)
 }
 
+/// `infra/conf.InboundDetourConfig.Build()` 的两层错误包装：loader 阶段（协议 id 不在
+/// 注册表、settings 反序列化失败）报 `infra/conf: failed to load inbound detour config
+/// for protocol <p> > <inner>`；handler 构建阶段（`VLESS settings: ...` 这类）报
+/// `infra/conf: failed to build inbound handler for protocol <p> > <inner>`。
+pub fn inbound_build_error(protocol: &str, err: &str) -> String {
+    let inner = if err.starts_with("infra/conf:") {
+        err.to_string()
+    } else {
+        format!("infra/conf: {err}")
+    };
+    if err.starts_with("unknown config id:") {
+        format!(
+            "infra/conf: failed to load inbound detour config for protocol {protocol} > {inner}"
+        )
+    } else {
+        format!("infra/conf: failed to build inbound handler for protocol {protocol} > {inner}")
+    }
+}
+
 /// `xray api ado`：把单个 outbound 段构建成 `xray.core.OutboundHandlerConfig` 的字段值。
 pub fn build_outbound_for_api(raw: &Value) -> Result<Value, String> {
     build_outbound(raw)

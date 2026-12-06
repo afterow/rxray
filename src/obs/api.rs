@@ -295,6 +295,10 @@ pub struct ApiState {
     /// 路由表（含 balancer 轮转），配置快照不够用。`run` 里 `Ctx` 建好后回填；
     /// 单独跑 `rxray api ...` 的 CLI 路径永远拿不到，此时按「没有路由信息」处理。
     ctx: std::sync::Mutex<Option<std::sync::Arc<crate::app::router::Ctx>>>,
+    /// 运行期配置：`xray api adi` 起 vless/vmess/trojan 时要用它复制出站、路由等段。
+    cfg: std::sync::Mutex<Option<std::sync::Arc<crate::config::Config>>>,
+    /// `adi` 真正起的监听任务（tag → handles）：`rmi` 时 abort，端口才会真的空出来。
+    dynamic: std::sync::Mutex<std::collections::HashMap<String, Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Default for ApiState {
@@ -302,6 +306,8 @@ impl Default for ApiState {
         ApiState {
             data: std::sync::Mutex::new(ApiData::default()),
             ctx: std::sync::Mutex::new(None),
+            cfg: std::sync::Mutex::new(None),
+            dynamic: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -314,6 +320,71 @@ impl ApiState {
     /// `Ctx` 建好后回填（`run` 里只有一处）。
     pub fn set_ctx(&self, ctx: std::sync::Arc<crate::app::router::Ctx>) {
         *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
+    }
+
+    /// 运行期配置回填（`run` 里只有一处），`adi` 起子服务时复制用。
+    pub fn set_cfg(&self, cfg: std::sync::Arc<crate::config::Config>) {
+        *self.cfg.lock().unwrap_or_else(|e| e.into_inner()) = Some(cfg);
+    }
+
+    fn cfg(&self) -> Option<std::sync::Arc<crate::config::Config>> {
+        self.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// `AddInbound` 真正起监听：官方 `handlerServer.AddInbound` 会 `AddHandler`，inbound
+    /// manager 当场 `Start()` 这个 handler，端口立刻可连。rxray 早先只往 API 快照里塞一条，
+    /// `lsi` 能看到、端口却没人听 —— 这里按启动时同一条路径补上监听。
+    async fn start_dynamic_inbound(
+        &self,
+        inbound: &Value,
+    ) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
+        let Some(ctx) = self.ctx() else {
+            return Err("app/proxyman/command: api has no runtime context".to_string());
+        };
+        let Some(cfg) = self.cfg() else {
+            return Err("app/proxyman/command: api has no runtime config".to_string());
+        };
+        let bytes =
+            crate::pbjson::encode_message("xray.core.Config", &json!({"inbound": [inbound]}))
+                .map_err(|e| format!("app/proxyman/command: failed to re-encode inbound: {e}"))?;
+        let raw = crate::conf::pb2conf::config_from_pb(&bytes)
+            .map_err(|e| format!("app/proxyman/command: failed to decode inbound: {e}"))?;
+        let parsed: crate::config::Config = serde_json::from_value(raw)
+            .map_err(|e| format!("app/proxyman/command: failed to parse inbound: {e}"))?;
+        let inb = parsed
+            .inbounds
+            .first()
+            .cloned()
+            .ok_or_else(|| "app/proxyman/command: no valid inbound found".to_string())?;
+        crate::app::run::spawn_inbound_listeners(ctx, cfg.as_ref(), &inb, &[], true).await
+    }
+
+    fn register_dynamic(&self, tag: String, handles: Vec<tokio::task::JoinHandle<()>>) {
+        if handles.is_empty() {
+            return;
+        }
+        self.dynamic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tag, handles);
+    }
+
+    /// 停掉 `adi` 起的监听；返回是否确实停过（配置里原本就有的入站返回 false）。
+    fn stop_dynamic(&self, tag: &str) -> bool {
+        let handles = self
+            .dynamic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(tag);
+        match handles {
+            Some(list) => {
+                for h in list {
+                    h.abort();
+                }
+                true
+            }
+            None => false,
+        }
     }
 
     fn ctx(&self) -> Option<std::sync::Arc<crate::app::router::Ctx>> {
@@ -635,18 +706,29 @@ async fn serve_conn(client: tokio::net::TcpStream, state: Arc<ApiState>) -> io::
                         Some(v) => {
                             let inbound = v.get("inbound").cloned().unwrap_or_else(|| json!({}));
                             let tag = tag_of(&inbound);
-                            let mut d = state.data();
-                            if d.inbounds.iter().any(|i| tag_of(i) == tag) {
+                            let exists = state.data().inbounds.iter().any(|i| tag_of(i) == tag);
+                            if exists {
                                 status = 2;
                                 err = format!("app/proxyman/inbound: existing tag found: {tag}");
                             } else {
-                                d.inbounds.push(inbound);
+                                match state.start_dynamic_inbound(&inbound).await {
+                                    Ok(handles) => {
+                                        state.data().inbounds.push(inbound);
+                                        state.register_dynamic(tag, handles);
+                                    }
+                                    Err(e) => {
+                                        status = 2;
+                                        err = e;
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 "/xray.app.proxyman.command.HandlerService/RemoveInbound" => {
                     let tag = read_string_field(payload, 1).unwrap_or_default();
+                    // 动态加的监听要一起撤，否则端口还占着。
+                    state.stop_dynamic(&tag);
                     let mut d = state.data();
                     match d.inbounds.iter().position(|i| tag_of(i) == tag) {
                         Some(pos) => {
