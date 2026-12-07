@@ -890,13 +890,13 @@ mod vless_enc_guard_tests {
 
     #[test]
     fn guard_allows_mlkem_modes() {
-        assert!(vless_encryption_unimplemented(&cfg(Some("none"))).is_none());
-        assert!(vless_encryption_unimplemented(&cfg(None)).is_none());
-        assert!(vless_encryption_unimplemented(&cfg(Some(
+        assert!(vless_encryption_startup_check(&cfg(Some("none"))).is_none());
+        assert!(vless_encryption_startup_check(&cfg(None)).is_none());
+        assert!(vless_encryption_startup_check(&cfg(Some(
             "mlkem768x25519plus.native.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         )))
         .is_none());
-        assert!(vless_encryption_unimplemented(&cfg(Some(
+        assert!(vless_encryption_startup_check(&cfg(Some(
             "mlkem768x25519plus.random.600s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         )))
         .is_none());

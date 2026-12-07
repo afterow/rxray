@@ -5,7 +5,7 @@
 use crate::*;
 
 pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Result<(), String> {
-    if let Some(e) = vless_encryption_unimplemented(&cfg) {
+    if let Some(e) = vless_encryption_startup_check(&cfg) {
         return Err(e);
     }
     // `XRAY_BROWSER_DIALER`：与官方 `browser_dialer` 的 init 一样在启动期起来，
