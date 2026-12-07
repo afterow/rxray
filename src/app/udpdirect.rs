@@ -372,7 +372,7 @@ pub(crate) async fn handle_udp_direct(
                         }
                         Target::Misc(MiscOutbound::Dns(d), _) => {
                             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
-                            match d.route(&host, port).await {
+                            match d.route(&host, port, false).await {
                                 Ok(route) => {
                                     let relay = Arc::clone(&socks_sock);
                                     let peer = Arc::clone(&client_peer);
