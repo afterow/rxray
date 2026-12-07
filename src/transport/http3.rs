@@ -168,16 +168,37 @@ pub(crate) fn masque_client_config(
     keep_alive: Option<std::time::Duration>,
     quic: Option<&crate::config::QuicParams>,
     initial_mtu: Option<u16>,
+    warp: Option<&crate::transport::masque_warp::WarpCert>,
+    warp_pin: Option<&[u8]>,
 ) -> io::Result<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let use_policy = !policy.is_empty() && (!allow_self_signed || policy.has_explicit_rules());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::other(format!("masque/h3: tls: {e}")))?;
-    let mut cfg = builder
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-    let verifier: Arc<dyn ServerCertVerifier> = if let Some(pin) = pin {
+    let builder = builder.with_root_certificates(rustls::RootCertStore::empty());
+    // WARP：客户端必须出示自签 ECDSA 证书（官方 `GetClientCertificate`）。
+    let mut cfg = match warp {
+        Some(w) => {
+            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(w.pkcs8_der.clone()),
+            );
+            builder
+                .with_client_auth_cert(
+                    vec![rustls::pki_types::CertificateDer::from(w.cert_der.clone())],
+                    key,
+                )
+                .map_err(|e| io::Error::other(format!("masque/h3: warp client cert: {e}")))?
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let verifier: Arc<dyn ServerCertVerifier> = if let Some(spki) = warp_pin {
+        // 官方 warp：跳过链校验，只按 SPKI 原始字节钉对端。
+        Arc::new(crate::transport::masque_warp::WarpSpkiVerifier {
+            expected: spki.to_vec(),
+            provider: provider.clone(),
+        })
+    } else if let Some(pin) = pin {
         Arc::new(PinnedCertVerifier {
             pin,
             algs: provider.signature_verification_algorithms,

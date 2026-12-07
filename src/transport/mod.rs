@@ -24,6 +24,7 @@ pub(crate) mod masque_h2_server;
 pub(crate) mod masque_h3;
 pub(crate) mod masque_netstack;
 pub(crate) mod masque_out;
+pub(crate) mod masque_warp;
 pub(crate) mod mkcp_legacy;
 pub(crate) mod noise_mask;
 pub(crate) mod peer_verify;
