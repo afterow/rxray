@@ -2,11 +2,13 @@
 """9-213 masque 的 `xmux.hMaxRequestTimes` / `hMaxReusableSecs` 口径。
 
 官方 26.11.9 的 masque 出站**确实**用 `splithttp.NewXmuxManager`（`proxy/masque/client.go:97-100`
-把整个 `transportConfig.Xmux` 传进去），但两条上限在 masque 路径上一条生效、一条不生效：
-`hMaxReusableSecs` 落到 `XmuxClient.UnreusableAt`、到点淘汰（默认 1800–3000s 随机，e2e 不可观测）；
-`hMaxRequestTimes` 落到 `LeftRequests`，而 masque 的 `getTunnel` 从不递减它（只有 splithttp 的
-dialer 与 xdrive 会 `LeftRequests.Add(-1)`），所以配了也不生效。结论：三条都还是复用同一条连接，
-rxray 按同一口径只校验写法（`Int32Range` 写法是 `123` 或 `"100-200"`）。
+把整个 `transportConfig.Xmux` 传进去），但两条上限一条生效、一条不生效：
+`hMaxReusableSecs` 落到 `XmuxClient.UnreusableAt`，`getXmuxClient` 到点淘汰，**真的生效**
+（显式配 `"1-1"` 时每次请求都换新连接）；`hMaxRequestTimes` 落到 `LeftRequests`，而 masque 的
+`getTunnel` 从不递减它（只有 splithttp 的 dialer 与 xdrive 会 `LeftRequests.Add(-1)`），配了不生效。
+
+rxray 按同一口径：`hMaxReusableSecs` 接进运行期（默认 1800–3000s 随机），`hMaxRequestTimes` 只校验写法。
+`Int32Range` 的写法是 `123` 或 `"100-200"`，对象写法两边都拒绝。
 
 判别方式：masque 服务端前放一个只转发的 TCP 探针，数它 accept 了几条连接（即几条 h2 TLS 连接）。
 - `hMaxRequestTimes: "1-1"`：连做 3 次 socks 请求 → 仍复用 1 条连接（与官方一致）；
@@ -29,6 +31,10 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # testenv/
 BIN = os.environ.get("RXRAY_BIN") or os.path.join(ROOT, "..", "target", "debug", "rxray")
+# 服务端固定用官方二进制：这里测的是**客户端**的连接复用/到期上限，服务端只用官方参照实现。
+# 顺带避开已知的 rxray 客户端 ↔ rxray 服务端长会话问题（第 3 条流会重建 h2 连接，见台账 B32），
+# 免得两件事混在一个断言里。
+SRV_BIN = os.environ.get("RXRAY_SRV_BIN") or os.path.join(ROOT, "bin", "xray")
 CERT = os.path.join(ROOT, "certs", "h3.crt")
 KEY = os.path.join(ROOT, "certs", "h3.key")
 PIN = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"
@@ -197,7 +203,7 @@ def run_case(label, ports, xmux, steps, expect):
     srv_port, prx_port, uport = ports
     probe = TcpProbe(prx_port, ("127.0.0.1", srv_port))
     srv_log = tempfile.NamedTemporaryFile("w", delete=False).name
-    srv = subprocess.Popen([BIN, "run", "-c", write_cfg(server_cfg(srv_port))],
+    srv = subprocess.Popen([SRV_BIN, "run", "-c", write_cfg(server_cfg(srv_port))],
                            stdout=open(srv_log, "w"), stderr=subprocess.STDOUT)
     cli = subprocess.Popen([BIN, "run", "-c", write_cfg(client_cfg(uport, prx_port, xmux))],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -230,12 +236,12 @@ def run_case(label, ports, xmux, steps, expect):
         probe.close()
 
 
-def run_cfg_case(label, ports, xmux, expect_conns=None, expect_start=True):
+def run_cfg_case(label, ports, xmux, expect_conns=None, expect_start=True, steps=None):
     srv_port, prx_port, uport = ports
     probe = TcpProbe(prx_port, ("127.0.0.1", srv_port))
     srv_log = tempfile.NamedTemporaryFile("w", delete=False).name
     cli_log = tempfile.NamedTemporaryFile("w", delete=False).name
-    srv = subprocess.Popen([BIN, "run", "-c", write_cfg(server_cfg(srv_port))],
+    srv = subprocess.Popen([SRV_BIN, "run", "-c", write_cfg(server_cfg(srv_port))],
                            stdout=open(srv_log, "w"), stderr=subprocess.STDOUT)
     cli = subprocess.Popen([BIN, "run", "-c", write_cfg(client_cfg(uport, prx_port, xmux))],
                            stdout=open(cli_log, "w"), stderr=subprocess.STDOUT)
@@ -251,18 +257,18 @@ def run_cfg_case(label, ports, xmux, expect_conns=None, expect_start=True):
         if not started:
             check(f"[{label}] 起监听", False, open(cli_log).read()[-200:])
             return
-        time.sleep(0.6)
-        for _ in range(3):
-            got = fetch(uport, b"200 OK")
-            check(f"[{label}] 请求成功", b"200 OK" in got, f"data={got[:120]!r}")
+        if steps is None:
+            steps = [(0.0, 3)]
+        for wait, n in steps:
+            if wait:
+                time.sleep(wait)
+            for _ in range(n):
+                got = fetch(uport, b"200 OK")
+                check(f"[{label}] 请求成功", b"200 OK" in got, f"data={got[:120]!r}")
         time.sleep(0.5)
-        # 3 次请求若每次都建连就是 3；≤2 说明连接确实被复用了（首连偶发一次重拨）。
-        # 官方 masque 自己没接 XmuxManager，连接数会飘（1–3 都见过），只对 rxray 断言复用。
-        if "target/debug/rxray" in os.path.abspath(BIN):
-            check(f"[{label}] h2 连接数 ≤2（复用）", probe.accepts <= expect_conns,
-                  f"accepts={probe.accepts}")
-        else:
-            print(f"  INFO [{label}] 官方 accepts={probe.accepts}（不断言）")
+        # 官方 26.11.9 与 rxray 逐项对照（两边跑的是同一份脚本，二进制由 RXRAY_BIN 指定）。
+        check(f"[{label}] h2 连接数 {expect_conns}", probe.accepts == expect_conns,
+              f"accepts={probe.accepts}")
     finally:
         for p in (cli, srv):
             p.terminate()
@@ -282,9 +288,12 @@ def main():
 
     print(f"== {BIN} ==")
     try:
-        run_cfg_case("范围写法不生效", (12569, 12570, 12571), {"hMaxRequestTimes": "1-1"}, 2)
-        run_cfg_case("整数写法不生效", (12572, 12573, 12574), {"hMaxRequestTimes": 1}, 2)
-        run_cfg_case("复用秒数不生效", (12575, 12576, 12577), {"hMaxReusableSecs": "1-1"}, 2)
+        # 请求次数：官方 `LeftRequests` 在 masque 里从不递减，配 1 也还是复用同一条。
+        run_cfg_case("请求次数不生效", (12569, 12570, 12571), {"hMaxRequestTimes": "1-1"}, 1)
+        run_cfg_case("整数写法不生效", (12572, 12573, 12574), {"hMaxRequestTimes": 1}, 1)
+        # 复用秒数：官方到点换连接，每条请求间隔 1.4s > 1s，所以 3 次请求 3 条连接。
+        run_cfg_case("复用秒数生效", (12575, 12576, 12577), {"hMaxReusableSecs": "1-1"}, 3,
+                     steps=[(0.0, 1), (1.4, 1), (1.4, 1)])
         run_cfg_case("对象写法拒绝", (12579, 12580, 12581),
                      {"hMaxRequestTimes": {"from": 1, "to": 1}}, expect_start=False)
     finally:
