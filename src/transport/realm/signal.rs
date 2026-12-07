@@ -3,7 +3,7 @@
 //! 官方用 `net/http` + 默认 Transport（keep-alive）。这里用最简的「一请求一连接」
 //! （`Connection: close`），语义等价，且不必维护连接池；SSE 走流式读取不关连接。
 //! `realm+http` 明文直连；`realm`（https）走仓库自研 tls13 客户端，按 `tlsConfig` 的
-//! `pinnedPeerCertSha256` / `verifyPeerCertByName` 校验 relay 证书（rxray 不做系统根校验，
+//! `pinnedPeerCertSha256` / `verifyPeerCertByName` 校验 relay 证书（都没配时按官方用系统根，
 //! 无 pin 时显式拒绝。
 
 use std::io;
@@ -80,20 +80,22 @@ impl SignalClient {
         }
     }
 
-    /// https 用的证书策略；官方用 `tlsConfig.GetTLSConfig()`（系统根 + pcs/vcn），
-    /// rxray 只实现 pcs/vcn 两条。
+    /// https 用的证书策略：官方 `tlsConfig.GetTLSConfig()`（pcs/vcn，都没配时系统根）；
+    /// `tlsConfig` 整个省略时官方退回 `http.DefaultClient`，同样按系统根 + SNI 验链。
     /// https 的策略前置检查（`new_client`/`new_server` 入口调用，让配置错误在打洞前暴露）。
     pub fn check_tls_policy(&self) -> io::Result<()> {
         self.policy().map(|_| ())
     }
 
     fn policy(&self) -> io::Result<crate::peer_verify::TlsClientPolicy> {
-        let ts = self.tls.as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "realm: https 需要 tlsConfig 提供 pinnedPeerCertSha256 或 verifyPeerCertByName（rxray 未实现系统根校验）",
-            )
-        })?;
+        let Some(ts) = self.tls.as_ref() else {
+            // 官方 `NewClient`：`tlsConfig == nil` 时直接用 `http.DefaultClient`，
+            // 即系统根 + SNI（IP 目标按 IP SAN 校验）。所以不配 tlsConfig 的
+            // https 是合法的，不该在这里拒绝。
+            return Ok(crate::peer_verify::TlsClientPolicy::with_system_roots(
+                &self.host,
+            ));
+        };
         let mut pol = crate::peer_verify::TlsClientPolicy::from_settings(ts, Some(&self.host))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         // 官方 `GetTLSConfig()`：pcs/vcn 都不配时用系统根 + SNI 验链。
@@ -706,6 +708,23 @@ pub fn path_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_without_tls_config_uses_system_roots() {
+        // 官方 `realm/http.go` 的 `NewClient`：tlsConfig 为 nil 就用 `http.DefaultClient`，
+        // 不报错。所以 `check_tls_policy` 对没有 tlsConfig 的 https 必须 Ok。
+        let c = SignalClient {
+            scheme: "https".into(),
+            host: "realm.example.com".into(),
+            port: "443".into(),
+            token: "tok".into(),
+            tls: None,
+        };
+        assert!(c.check_tls_policy().is_ok());
+        let pol = c.policy().unwrap();
+        assert!(pol.pcs.is_empty() && pol.vcn.is_empty(), "没有 pin/vcn");
+        assert!(pol.system_roots.is_some(), "退回系统根验链");
+    }
 
     #[test]
     fn path_join_and_escape() {
