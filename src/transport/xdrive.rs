@@ -301,6 +301,8 @@ pub enum Storage {
     Local(LocalStorage),
     /// `service: "template"`：把每次操作变成一次可变模板的 REST 调用。
     Template(std::sync::Arc<crate::transport::xdrive_template::TemplateStorage>),
+    /// `service: "s3"`：S3 兼容对象存储 + SigV4 签名。
+    S3(std::sync::Arc<crate::transport::xdrive_s3::S3Storage>),
 }
 
 impl Storage {
@@ -313,6 +315,11 @@ impl Storage {
                 let folder = x.and_then(|x| x.remote_folder.clone()).unwrap_or_default();
                 Ok(Storage::Local(LocalStorage::new(&folder)?))
             }
+            "s3" => Ok(Storage::S3(std::sync::Arc::new(
+                crate::transport::xdrive_s3::S3Storage::build(
+                    x.ok_or_else(|| "service \"s3\" needs an \"s3\" object".to_string())?,
+                )?,
+            ))),
             "template" => {
                 let Some(value) = x.and_then(|x| x.template.as_ref()) else {
                     return Err("infra/conf: service \"template\" needs a \"template\" object".into());
@@ -343,6 +350,12 @@ impl Storage {
                     .await
                     .map_err(|e| format!("template storage join error: {e}"))?
             }
+            Storage::S3(s) => {
+                let (s, name, data) = (s.clone(), name.to_string(), data.to_vec());
+                tokio::task::spawn_blocking(move || s.put(&name, &data))
+                    .await
+                    .map_err(|e| format!("s3 storage join error: {e}"))?
+            }
         }
     }
 
@@ -354,6 +367,12 @@ impl Storage {
                 tokio::task::spawn_blocking(move || s.get(&name))
                     .await
                     .map_err(|e| format!("template storage join error: {e}"))?
+            }
+            Storage::S3(s) => {
+                let (s, name) = (s.clone(), name.to_string());
+                tokio::task::spawn_blocking(move || s.get(&name))
+                    .await
+                    .map_err(|e| format!("s3 storage join error: {e}"))?
             }
         }
     }
@@ -367,6 +386,12 @@ impl Storage {
                     .await
                     .map_err(|e| format!("template storage join error: {e}"))?
             }
+            Storage::S3(s) => {
+                let (s, name) = (s.clone(), name.to_string());
+                tokio::task::spawn_blocking(move || s.delete(&name))
+                    .await
+                    .map_err(|e| format!("s3 storage join error: {e}"))?
+            }
         }
     }
 
@@ -378,6 +403,12 @@ impl Storage {
                 tokio::task::spawn_blocking(move || s.list(&prefix))
                     .await
                     .map_err(|e| format!("template storage join error: {e}"))?
+            }
+            Storage::S3(s) => {
+                let (s, prefix) = (s.clone(), prefix.to_string());
+                tokio::task::spawn_blocking(move || s.list(&prefix))
+                    .await
+                    .map_err(|e| format!("s3 storage join error: {e}"))?
             }
         }
     }
