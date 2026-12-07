@@ -548,7 +548,16 @@ fn from_inbound(v: &Value) -> Result<Value, String> {
         if ranges.len() == 1 && ranges[0].0 == ranges[0].1 {
             out.insert("port".into(), json!(ranges[0].0));
         } else if !ranges.is_empty() {
-            return Err("多端口（portList 区间）暂不支持运行期转换".into());
+            // 多段 `PortList` 在 JSON 侧是逗号分隔串，单段区间写 `a-b`。
+            let mut parts = Vec::new();
+            for (a, b) in &ranges {
+                if a == b {
+                    parts.push(a.to_string());
+                } else {
+                    parts.push(format!("{a}-{b}"));
+                }
+            }
+            out.insert("port".into(), json!(parts.join(",")));
         }
         if let Some(ss) = robj.get("streamSettings") {
             out.insert("streamSettings".into(), from_stream(ss)?);
@@ -609,8 +618,23 @@ fn from_sniffing(v: &Value) -> Result<Value, String> {
     if bool_of_value(obj.get("routeOnly")) {
         out.insert("routeOnly".into(), json!(true));
     }
-    if obj.get("domainsExcluded").is_some() || obj.get("ipsExcluded").is_some() {
-        return Err("sniffing 的 domainsExcluded / ipsExcluded 暂不支持运行期转换".into());
+    if let Some(list) = obj.get("domainsExcluded").and_then(|x| x.as_array()) {
+        let mut out_rules = Vec::new();
+        for rule in list {
+            out_rules.push(json!(domain_rule_text(rule)?));
+        }
+        if !out_rules.is_empty() {
+            out.insert("domainsExcluded".into(), Value::Array(out_rules));
+        }
+    }
+    if let Some(list) = obj.get("ipsExcluded").and_then(|x| x.as_array()) {
+        let mut out_rules = Vec::new();
+        for rule in list {
+            out_rules.push(json!(ip_rule_text(rule)?));
+        }
+        if !out_rules.is_empty() {
+            out.insert("ipsExcluded".into(), Value::Array(out_rules));
+        }
     }
     Ok(Value::Object(out))
 }
@@ -1746,18 +1770,37 @@ fn from_sockopt(v: &Value) -> Result<Value, String> {
     if bool_of(&all, "acceptProxyProtocol") {
         m.insert("acceptProxyProtocol".into(), json!(true));
     }
-    for key in [
-        "penetrate",
-        "v6only",
-        "tcpMptcp",
-        "receiveOriginalDestAddress",
-    ] {
+    if bool_of_value(obj.get("v6only")) {
+        m.insert("v6only".into(), json!(true));
+    }
+    if let Some(list) = obj.get("customSockopt").and_then(|x| x.as_array()) {
+        let mut out_list = Vec::new();
+        for item in list {
+            let mut cs = Map::new();
+            for key in ["system", "network", "level", "opt", "value"] {
+                if let Some(text) = item.get(key).and_then(|x| x.as_str()) {
+                    if !text.is_empty() {
+                        cs.insert(key.into(), json!(text));
+                    }
+                }
+            }
+            if let Some(text) = item.get("type").and_then(|x| x.as_str()) {
+                if !text.is_empty() {
+                    cs.insert("type".into(), json!(text));
+                }
+            }
+            out_list.push(Value::Object(cs));
+        }
+        if !out_list.is_empty() {
+            m.insert("customSockopt".into(), Value::Array(out_list));
+        }
+    }
+    // 这三个字段在 JSON 侧没有对应键（pb-only），rxray 运行期也没有接线；
+    // 出现时明确报错而不是静默丢，保证「不能翻译就不装作翻译了」。
+    for key in ["penetrate", "tcpMptcp", "receiveOriginalDestAddress"] {
         if obj.get(key).is_some() {
             return Err(format!("sockopt.{key} 暂不支持运行期转换"));
         }
-    }
-    if obj.get("customSockopt").is_some() {
-        return Err("sockopt.customSockopt 暂不支持运行期转换".into());
     }
     Ok(Value::Object(m))
 }
@@ -2736,6 +2779,49 @@ mod tests {
         let back = config_from_pb(&pb).expect("dns 全字段应能反向");
         let again = crate::confpb::build_config(&back).expect("重编码应成功");
         assert_eq!(again, pb, "dns 全字段往返字节不一致");
+    }
+
+    /// sniffing 的排除规则、入站多段 `PortList`、sockopt 的 `v6only` 与
+    /// `customSockopt` 往返：这些原先都显式报「暂不支持运行期转换」。
+    #[test]
+    fn sniffing_port_sockopt_roundtrip() {
+        let raw = r#"{
+          "inbounds": [
+            {
+              "listen": "127.0.0.1",
+              "port": "1000-2000,3000",
+              "protocol": "socks",
+              "settings": {},
+              "sniffing": {
+                "enabled": true,
+                "destOverride": ["http", "tls"],
+                "domainsExcluded": ["domain:aa.example", "full:x.example"],
+                "ipsExcluded": ["10.0.0.0/8", "192.168.0.0/16"]
+              },
+              "streamSettings": {
+                "network": "tcp",
+                "sockopt": {
+                  "v6only": true,
+                  "customSockopt": [
+                    {
+                      "system": "linux",
+                      "network": "tcp",
+                      "level": "6",
+                      "opt": "42",
+                      "value": "7",
+                      "type": "int"
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        }"#;
+        let json: Value = serde_json::from_str(raw).unwrap();
+        let pb = crate::confpb::build_config(&json).expect("正向编码应成功");
+        let back = config_from_pb(&pb).expect("sniffing/端口/sockopt 应能反向");
+        let again = crate::confpb::build_config(&back).expect("重编码应成功");
+        assert_eq!(again, pb, "sniffing/端口/sockopt 往返字节不一致");
     }
 
     /// balancer `leastload` 的 `strategySettings` 往返：costs / baselines /
