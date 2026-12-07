@@ -442,6 +442,53 @@ fn resolve_redirect(base: &Url, location: &str) -> Option<String> {
     None
 }
 
+/// 官方 `main/commands/all/api/shared.go` 的 `fetchHTTPContent`：api CLI 的远程参数
+/// 只认 `http(s)://`，错误文案也比配置加载那条短（`fmt.Errorf` 不挂 inner chain）。
+pub(crate) fn fetch_api_arg(target: &str) -> Result<Vec<u8>, String> {
+    let url = Url::parse(target).map_err(|_| {
+        let scheme = target.split(':').next().unwrap_or("");
+        format!("invalid scheme: {scheme}")
+    })?;
+    if url.scheme != "http" && url.scheme != "https" {
+        return Err(format!("invalid scheme: {}", url.scheme));
+    }
+    let mut cur = url;
+    let mut redirects = 0usize;
+    loop {
+        let mut conn = open_stream(&cur, "").map_err(|_| format!("failed to dial to {target}"))?;
+        let req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Go-http-client/1.1\r\nConnection: close\r\n\r\n",
+            cur.path,
+            cur.host_header()
+        );
+        conn.write_all(req.as_bytes())
+            .map_err(|_| format!("failed to dial to {target}"))?;
+        let _ = conn.flush();
+        let resp = read_response(&mut conn)
+            .map_err(|e| e.split_once(" > ").map(|(_, b)| b.to_string()).unwrap_or(e))?;
+        if (300..400).contains(&resp.status) {
+            if let Some(loc) = resp.header("location").map(|s| s.to_string()) {
+                redirects += 1;
+                if redirects > MAX_REDIRECTS {
+                    return Err(format!("failed to dial to {target}"));
+                }
+                match resolve_redirect(&cur, &loc) {
+                    Some(next) => {
+                        cur =
+                            Url::parse(&next).map_err(|_| format!("failed to dial to {target}"))?;
+                        continue;
+                    }
+                    None => return Err(format!("failed to dial to {target}")),
+                }
+            }
+        }
+        if resp.status != 200 {
+            return Err(format!("unexpected HTTP status code: {}", resp.status));
+        }
+        return Ok(resp.body);
+    }
+}
+
 /// 官方 `FetchHTTPContent`：返回响应体，错误文本为官方链的内层
 /// （不含 `main/confloader/external:` 前缀，由调用方补）。
 pub(crate) fn fetch_http_content(target: &str) -> Result<Vec<u8>, String> {
