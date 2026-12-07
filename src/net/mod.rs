@@ -11,6 +11,7 @@ pub(crate) mod finalrule;
 pub(crate) mod find_process;
 pub(crate) mod geoip;
 pub(crate) mod geosite;
+pub(crate) mod inbound_stack;
 pub(crate) mod lua_geodata;
 pub(crate) mod resolv;
 pub(crate) mod route;
