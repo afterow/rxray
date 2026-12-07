@@ -371,7 +371,12 @@ impl UdpHopSettings {
     }
 }
 
-/// 从 finalmask 的 udp 链里取 udphop（链上最多一条，按官方 `Build` 语义）。
+/// 从 finalmask 的 udp 链里取 udphop。
+///
+/// 官方口径（Xray 26.11.9 实测）：`-test` 不校验 udphop 条数，多条配置可通过；
+/// 但运行期只支持客户端侧单条——服务端入站挂 udphop 启动即报 `udphop: client only`，
+/// 客户端出站挂第二条在拨号期报 `incorrect index: 1 *udphop.Config`。
+/// 本仓在链解析阶段遇到第二条即拒绝（见下方报错），与官方运行期限制等价，故不放宽。
 pub fn from_mask_chain(
     chain: &[crate::config::MaskEntry],
 ) -> Result<Option<UdpHopSettings>, String> {
@@ -381,6 +386,9 @@ pub fn from_mask_chain(
             continue;
         }
         if found.is_some() {
+            // 仅补注释、不改报错文案：官方 `-test` 放行多条但运行期仅客户端单条
+            // （服务端 `udphop: client only`；客户端第二条 `incorrect index: 1 *udphop.Config`），
+            // 本仓在此提前拒绝，语义与官方运行期限制等价。
             return Err("finalmask: multiple udphop entries in one chain are not implemented (rxray supports one)".to_string());
         }
         found = Some(UdpHopSettings::from_conf(entry.settings.as_ref())?);
