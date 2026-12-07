@@ -3156,11 +3156,16 @@ fn build_networks(v: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-fn build_webhook(v: &Value) -> Result<Value, String> {
+/// `xray.app.router.WebhookConfig` 正向映射。
+///
+/// 官方 `infra/conf` 的 webhook 反序列化遇到空 `url` 时**整条丢弃**（`convert`
+/// 仍然是 rc=0，产出的 pb 里 webhook 条目数为 0），这里用 `Ok(None)` 对齐，
+/// 调用方据此省略 `webhook` 键，不要退化成报错。
+fn build_webhook(v: &Value) -> Result<Option<Value>, String> {
     let obj = v.as_object().ok_or("webhook 必须是对象")?;
     let url = obj.get("url").and_then(|x| x.as_str()).unwrap_or("");
     if url.is_empty() {
-        return Err("webhook.url 为空".into());
+        return Ok(None);
     }
     let mut out = Map::new();
     out.insert("url".into(), json!(url));
@@ -3174,7 +3179,7 @@ fn build_webhook(v: &Value) -> Result<Value, String> {
             out.insert("headers".into(), Value::Object(h.clone()));
         }
     }
-    Ok(Value::Object(out))
+    Ok(Some(Value::Object(out)))
 }
 
 /// `PortList.UnmarshalJSON` 只接受字符串或单个数字，数组是不合法的。
@@ -3298,7 +3303,9 @@ fn build_routing_rule(raw: &Value) -> Result<Value, String> {
         }
     }
     if let Some(v) = obj.get("webhook") {
-        out.insert("webhook".into(), build_webhook(v)?);
+        if let Some(w) = build_webhook(v)? {
+            out.insert("webhook".into(), w);
+        }
     }
     Ok(Value::Object(out))
 }
@@ -10553,6 +10560,31 @@ mod tests {
     fn build_from(json_text: &str) -> Vec<u8> {
         let cfg: Value = serde_json::from_str(json_text).unwrap();
         build_config(&cfg).unwrap()
+    }
+
+    /// #56：官方 `infra/conf` 遇到空 `url` 的 webhook 是**整条丢弃**（`convert`
+    /// 仍 rc=0，pb 里 webhook 条目数为 0），rxray 之前退化成报错，这里对齐。
+    #[test]
+    fn webhook_empty_url_is_dropped_like_official() {
+        let empty = serde_json::json!({"url": ""});
+        assert!(build_webhook(&empty).unwrap().is_none());
+        let blank = serde_json::json!({"deduplication": 3});
+        assert!(build_webhook(&blank).unwrap().is_none());
+        let full = serde_json::json!({
+            "url": "https://example.com/hook",
+            "deduplication": 5,
+            "headers": {"X-A": "1"}
+        });
+        let got = build_webhook(&full).unwrap().unwrap();
+        assert_eq!(got["url"], "https://example.com/hook");
+        assert_eq!(got["deduplication"], 5);
+        assert_eq!(got["headers"]["X-A"], "1");
+        // 规则层：空 url 时整个 webhook 键都不该出现在正向结果里。
+        let rule = serde_json::json!({
+            "type": "field", "outboundTag": "direct", "webhook": {"url": ""}
+        });
+        let built = build_routing_rule(&rule).unwrap();
+        assert!(built.get("webhook").is_none(), "空 url 的 webhook 应被整条丢弃");
     }
 
     /// 官方 `conf.FreedomConfig.Build` 的 `fragment` 段：`packets: "tlshello"`
