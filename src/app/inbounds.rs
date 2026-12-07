@@ -37,7 +37,9 @@ pub(crate) async fn run_trojan_server(
     let network = ss.network.clone().unwrap_or_else(|| "tcp".into());
     // 官方 trojan 入站和其它入站共用同一套 transport（`transport/internet`），
     // ws 与 httpupgrade 在 TLS/REALITY 之后按帧/裸流还原再交给 `proxy/trojan`。
-    if !matches!(network.as_str(), "tcp" | "raw" | "ws" | "httpupgrade") {
+    // 官方 trojan 入站与其它入站共用 `transport/internet`：grpc/xhttp 走 TCP/TLS 之上的
+    // HTTP/2 或 HTTP 传输，kcp 走独立 UDP 监听（下面在 TCP bind 前分流）。
+    if !trojan_transport_supported(&network) {
         return Err(format!(
             "trojan inbound: transport {network} not supported yet"
         ));
@@ -123,6 +125,19 @@ pub(crate) async fn run_trojan_server(
     } else {
         None
     };
+    // grpc 服务名：官方 `GRPCConfig.Build` 在 serviceName 为空时归一为 `GunService`，
+    // 与 rxray 出站侧（app/transport.rs）及 vless/vmess 入站（runserver.rs）保持一致。
+    let grpc_service = if network == "grpc" {
+        Some(trojan_grpc_service(ss))
+    } else {
+        None
+    };
+    // xhttp（含旧名 splithttp）：stream-one 直连路径复用 transport/xhttp 的 accept_cfg。
+    let xhttp_cfg = if matches!(network.as_str(), "xhttp" | "splithttp") {
+        Some(crate::app::checks::xhttp_cfg_from(ss.xhttp_settings.as_ref()))
+    } else {
+        None
+    };
 
     let params = if tls_mode || reality_mode {
         let rs = ss.reality_settings.as_ref();
@@ -181,6 +196,54 @@ pub(crate) async fn run_trojan_server(
         inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
         inbound.port.unwrap_or(0)
     );
+    // kcp 是 UDP 传输：官方 `streamSettings.network=kcp` 时直接起 UDP 监听，
+    // 不走下面的 TCP/TLS accept 循环（与 runserver.rs 里 vless/vmess 的 kcp 分支一致）。
+    // 每条 KcpStream 是一条可靠字节流，还原后交给 `proxy/trojan`。
+    if network == "kcp" {
+        let addr: std::net::SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
+        crate::app::log::log_udp_listening(&listen);
+        log_line(
+            LogLevel::Info,
+            &format!("transport/internet/kcp: listening on {listen}"),
+        );
+        let passwords_k = passwords.clone();
+        let fallbacks_k = trojan_fallbacks.clone();
+        let router_k = router.clone();
+        let tag_k = served_tag.clone();
+        let ctx_k = ctx.clone();
+        return crate::transport::kcp::serve(
+            addr,
+            crate::app::transport::kcp_cfg_from(ss.kcp_settings.as_ref()),
+            move |stream, peer| {
+                let passwords = passwords_k.clone();
+                let fallbacks = fallbacks_k.clone();
+                let router = router_k.clone();
+                let tag = tag_k.clone();
+                let ctx = ctx_k.clone();
+                async move {
+                    if let Err(e) = trojan_server::serve(
+                        stream,
+                        &passwords,
+                        Some(peer),
+                        None,
+                        router,
+                        &tag,
+                        Some((ctx, tag.clone())),
+                        &fallbacks,
+                        None,
+                    )
+                    .await
+                    {
+                        eprintln!("rxray: trojan kcp error: {e}");
+                    }
+                }
+            },
+        )
+        .await
+        .map_err(|e| format!("kcp serve {listen}: {e}"));
+    }
     let mask = maskfilter::from_inbound(inbound, true)?;
     let listener = TcpListener::bind(&listen)
         .await
@@ -220,6 +283,8 @@ pub(crate) async fn run_trojan_server(
         let network_conn = network.clone();
         let ws_cfg_conn = ws_cfg.clone();
         let up_path_conn = up_path.clone();
+        let grpc_service_conn = grpc_service.clone();
+        let xhttp_cfg_conn = xhttp_cfg.clone();
         tokio::spawn(async move {
             // 入站连接的本地侧地址：`localIP`/`localPort` 规则与 `sendThrough: origin` 都要它。
             let conn_local = socket.local_addr().ok();
@@ -246,6 +311,8 @@ pub(crate) async fn run_trojan_server(
                         &network_conn,
                         ws_cfg_conn.as_ref(),
                         up_path_conn.as_deref(),
+                        grpc_service_conn.as_deref(),
+                        xhttp_cfg_conn.as_ref(),
                         &passwords,
                         Some(peer),
                         conn_local,
@@ -265,6 +332,8 @@ pub(crate) async fn run_trojan_server(
                         &network_conn,
                         ws_cfg_conn.as_ref(),
                         up_path_conn.as_deref(),
+                        grpc_service_conn.as_deref(),
+                        xhttp_cfg_conn.as_ref(),
                         &passwords,
                         Some(peer),
                         conn_local,
@@ -295,6 +364,8 @@ async fn serve_trojan_transport<S>(
     network: &str,
     ws_cfg: Option<&crate::transport::ws::WsConfig>,
     up_path: Option<&str>,
+    grpc_service: Option<&str>,
+    xhttp_cfg: Option<&crate::transport::xhttp::XhttpConfig>,
     passwords: &trojan_server::TrojanUserTable,
     peer: Option<std::net::SocketAddr>,
     local: Option<std::net::SocketAddr>,
@@ -350,6 +421,78 @@ where
                 tls_meta,
             )
             .await
+        }
+        "grpc" => {
+            // 一条 h2 会话上的每条 `/<service>/Tun` 流都是一条独立 trojan 连接
+            // （官方客户端会在一条 h2 连接上复用多条隧道）。handler 必须是 'static，
+            // 因此把表/路由/上下文/回退等克隆进闭包。
+            let service = grpc_service.unwrap_or("GunService").to_string();
+            let passwords = passwords.clone();
+            let fallbacks = fallbacks.to_vec();
+            let router = router.clone();
+            let tag = tag.to_string();
+            let ctx = ctx.clone();
+            let tls_meta_owned: Option<(String, Option<String>)> =
+                tls_meta.map(|(s, a)| (s.to_string(), a.map(str::to_string)));
+            let res = crate::transport::grpc::serve_session(stream, service, move |s| {
+                let passwords = passwords.clone();
+                let fallbacks = fallbacks.clone();
+                let router = router.clone();
+                let tag = tag.clone();
+                let ctx = ctx.clone();
+                let tls_meta = tls_meta_owned.clone();
+                async move {
+                    let meta = tls_meta.as_ref().map(|(s, a)| (s.as_str(), a.as_deref()));
+                    if let Err(e) = trojan_server::serve(
+                        s,
+                        &passwords,
+                        Some(remote),
+                        local,
+                        router,
+                        &tag,
+                        Some((ctx, tag.clone())),
+                        &fallbacks,
+                        meta,
+                    )
+                    .await
+                    {
+                        eprintln!("rxray: trojan grpc stream error: {e}");
+                    }
+                }
+            })
+            .await;
+            // 与 runserver 的 grpc 入站同口径：握手失败官方全程静默，仅 RXRAY_DBG_ERR 时打印。
+            if let Err(e) = res {
+                crate::app::dispatch::log_grpc_error(remote, &e);
+            }
+            Ok(())
+        }
+        "xhttp" | "splithttp" => {
+            // stream-one 直连路径：accept 读完 HTTP 请求头并回 200，返回双向 XhttpStream，
+            // 再把 trojan 协议跑在这条流上。packet-up/stream-up 的多请求会话由 XhttpHub 承载，
+            // 暂未在 trojan 入站接入（见回传遗留问题）。
+            let cfg = xhttp_cfg.cloned().unwrap_or_default();
+            match crate::transport::xhttp::accept_cfg_with_xff(stream, &cfg, &[], remote).await {
+                Ok((s, p)) => {
+                    trojan_server::serve(
+                        s,
+                        passwords,
+                        Some(p),
+                        local,
+                        router,
+                        tag,
+                        Some((ctx, tag.to_string())),
+                        fallbacks,
+                        tls_meta,
+                    )
+                    .await
+                }
+                Err(e) => {
+                    // 与 runserver 的 xhttp 入站同口径：path/padding 失败按官方文案落日志，其余静默。
+                    crate::app::dispatch::log_xhttp_error(remote, &e);
+                    Ok(())
+                }
+            }
         }
         _ => {
             trojan_server::serve(
@@ -448,4 +591,94 @@ pub(crate) fn hysteria_inbound_settings(
         quic: quic_params,
         filter,
     })
+}
+
+// ---------------------------------------------------------------------------
+// trojan 入站传输分派的纯函数（grpc/xhttp/kcp 接入，台账 A10 剩余项）。
+// ---------------------------------------------------------------------------
+
+/// trojan 入站支持的传输网络。官方 trojan 入站与其它入站共用 `transport/internet`，
+/// 这里只放行已在 `run_trojan_server` / `serve_trojan_transport` 落地的传输；
+/// 其余网络仍由入口显式报错，避免「配置说支持、实际裸奔」。
+fn trojan_transport_supported(network: &str) -> bool {
+    matches!(
+        network,
+        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "xhttp" | "splithttp" | "kcp"
+    )
+}
+
+/// grpc 服务名缺省归一：官方 `GRPCConfig.Build` 在 `serviceName` 为空时落 `GunService`，
+/// 与 rxray 出站侧（`app/transport.rs`）及 vless/vmess 入站（`runserver.rs`）一致。
+fn trojan_grpc_service(ss: &config::StreamSettings) -> String {
+    ss.grpc_settings
+        .as_ref()
+        .and_then(|g| g.service_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "GunService".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trojan_transport_gate_allows_implemented() {
+        for n in [
+            "tcp", "raw", "ws", "httpupgrade", "grpc", "xhttp", "splithttp", "kcp",
+        ] {
+            assert!(trojan_transport_supported(n), "{n} 应被 trojan 入站支持");
+        }
+    }
+
+    #[test]
+    fn trojan_transport_gate_rejects_unimplemented() {
+        for n in ["hysteria", "masque", "quic", "xdrive", ""] {
+            assert!(!trojan_transport_supported(n), "{n} 不应被静默放行");
+        }
+    }
+
+    #[test]
+    fn trojan_grpc_service_defaults_to_gun_service() {
+        let ss = config::StreamSettings::default();
+        assert_eq!(trojan_grpc_service(&ss), "GunService");
+    }
+
+    #[test]
+    fn trojan_grpc_service_uses_configured_name() {
+        let grpc: config::GrpcSettings = serde_json::from_value(serde_json::json!({
+            "serviceName": "my-svc"
+        }))
+        .expect("grpcSettings JSON 可解析");
+        let ss = config::StreamSettings {
+            grpc_settings: Some(grpc),
+            ..Default::default()
+        };
+        assert_eq!(trojan_grpc_service(&ss), "my-svc");
+    }
+
+    #[test]
+    fn trojan_xhttp_cfg_selects_stream_one() {
+        let x: config::XhttpSettings = serde_json::from_value(serde_json::json!({
+            "path": "/tjx",
+            "mode": "stream-one"
+        }))
+        .expect("xhttpSettings JSON 可解析");
+        let cfg = crate::app::checks::xhttp_cfg_from(Some(&x));
+        assert_eq!(cfg.path, "/tjx");
+        assert_eq!(cfg.mode, "stream-one");
+    }
+
+    #[test]
+    fn trojan_kcp_cfg_maps_overrides() {
+        let k: config::KcpSettings = serde_json::from_value(serde_json::json!({
+            "mtu": 1234,
+            "tti": 20
+        }))
+        .expect("kcpSettings JSON 可解析");
+        let cfg = crate::app::transport::kcp_cfg_from(Some(&k));
+        assert_eq!(cfg.mtu, 1234);
+        assert_eq!(cfg.tti, 20);
+        // 缺省配置也能构造（不 panic）。
+        let _ = crate::app::transport::kcp_cfg_from(None);
+    }
 }
