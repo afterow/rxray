@@ -652,6 +652,19 @@ pub(crate) fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpC
             );
             std::process::exit(1);
         }
+        // 官方 `hub.go:559-565` 用 `encoding/json` 反序列化 `http.HTTP2Config`：
+        // 未知键静默忽略，但已识别字段类型不符会拒绝启动。
+        // 实测官方 26.11.9 只识别 `maxConcurrentStreams`（int），故只校验该字段。
+        if let Some(mcs) = v.get("maxConcurrentStreams") {
+            let ok = mcs.is_i64() || mcs.is_u64();
+            if !ok {
+                eprintln!(
+                    "Failed to start: failed to parse HTTP2Config: json: cannot unmarshal {} into Go struct field HTTP2Config.maxConcurrentStreams of type int",
+                    json_kind_name(mcs)
+                );
+                std::process::exit(1);
+            }
+        }
     }
     let pad = s
         .x_padding_bytes
@@ -745,4 +758,16 @@ pub(crate) fn xhttp_cfg_from_plain(s: Option<&config::XhttpSettings>) -> xhttp::
     let mut cfg = xhttp_cfg_from(s);
     cfg.download = None;
     cfg
+}
+
+/// `encoding/json` 报错里对 JSON 值类型的称呼，用于与官方 `cannot unmarshal <kind>` 对齐。
+fn json_kind_name(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
 }
