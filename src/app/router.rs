@@ -1486,7 +1486,7 @@ pub(crate) async fn handle_misc<C: tokio::io::AsyncRead + tokio::io::AsyncWrite 
         }
         MiscOutbound::Dns(d) => {
             // 官方先完成入站握手再处理 DNS（`Process` 只碰 link，不动握手）。
-            let route = d.route(&req.host, req.port).await?;
+            let route = d.route(&req.host, req.port, true).await?;
             match reply {
                 Reply::Socks { .. } => socks::reply_ok(client).await?,
                 Reply::Http200 => {

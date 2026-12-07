@@ -75,7 +75,11 @@ impl TunDevice {
             unsafe { libc::close(fd) };
             return Err(format!("fcntl(O_NONBLOCK): {e}"));
         }
-        Ok(TunDevice { fd, name: name.to_string(), mtu })
+        Ok(TunDevice {
+            fd,
+            name: name.to_string(),
+            mtu,
+        })
     }
 }
 
@@ -89,7 +93,10 @@ pub(crate) async fn start(
     let name = dev.name.clone();
     log_line(
         LogLevel::Info,
-        &format!("transport/internet/tun: created tun device {name} (mtu={})", tun.mtu),
+        &format!(
+            "transport/internet/tun: created tun device {name} (mtu={})",
+            tun.mtu
+        ),
     );
     let tag = tag.to_string();
     Ok(tokio::spawn(async move {
