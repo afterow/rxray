@@ -2094,6 +2094,9 @@ pub struct TlsSettings {
 pub struct GrpcSettings {
     #[serde(rename = "serviceName", default)]
     pub service_name: Option<String>,
+    /// 官方 `GRPCConfig.Authority`：gRPC dial 的 `:authority`，空则用目标地址。
+    #[serde(default, deserialize_with = "de_lenient_string")]
+    pub authority: Option<String>,
     #[serde(
         default,
         rename = "permit_without_stream",
