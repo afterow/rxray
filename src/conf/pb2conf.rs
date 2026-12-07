@@ -2196,20 +2196,92 @@ fn from_balancer(v: &Value) -> Result<Value, String> {
     if selectors.is_empty() {
         return Err(format!("balancer {tag} 缺少 outboundSelector"));
     }
-    if obj.get("strategySettings").is_some() {
-        return Err(format!(
-            "balancer {tag} 的 strategySettings 暂不支持运行期转换"
-        ));
-    }
     let strategy = obj
         .get("strategy")
         .and_then(|x| x.as_str())
         .unwrap_or("random")
         .to_lowercase();
+    let mut strategy_json = Map::new();
+    strategy_json.insert("type".into(), json!(strategy));
+    // `leastload` 的 `strategySettings`：pb 里是 `StrategyLeastLoadConfig` 的
+    // TypedMessage，`costs` / `baselines` / `expected` / `maxRTT` / `tolerance`
+    // 五个字段。时长在 pb 里就是纳秒 int64，JSON 侧直接写数字（正向
+    // `parse_duration_ns` 同样接受数字），避免再复刻 Go 的 Duration 字符串格式。
+    if strategy == "leastload" {
+        let settings = match obj.get("strategySettings") {
+            Some(v) => {
+                let name = typed_name(v).unwrap_or("");
+                if !name.is_empty() && !name.ends_with("StrategyLeastLoadConfig") {
+                    return Err(format!(
+                        "balancer {tag} 的 strategySettings 类型 {name} 暂不支持"
+                    ));
+                }
+                body(v, "balancer.strategySettings")?
+            }
+            None => Map::new(),
+        };
+        let mut settings_json = Map::new();
+        let mut costs = Vec::new();
+        for c in settings
+            .get("costs")
+            .and_then(|x| x.as_array())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+        {
+            let c = body(c, "balancer.strategySettings.costs")?;
+            let mut w = Map::new();
+            if c.get("regexp").and_then(|x| x.as_bool()).unwrap_or(false) {
+                w.insert("regexp".into(), Value::Bool(true));
+            }
+            if let Some(m) = c.get("match").and_then(|x| x.as_str()) {
+                if !m.is_empty() {
+                    w.insert("match".into(), json!(m));
+                }
+            }
+            if let Some(val) = c.get("value").and_then(|x| x.as_f64()) {
+                if val != 0.0 {
+                    w.insert("value".into(), json!(val));
+                }
+            }
+            if !w.is_empty() {
+                costs.push(Value::Object(w));
+            }
+        }
+        if !costs.is_empty() {
+            settings_json.insert("costs".into(), Value::Array(costs));
+        }
+        if let Some(list) = settings.get("baselines").and_then(|x| x.as_array()) {
+            let values: Vec<Value> = list
+                .iter()
+                .filter_map(|b| b.as_i64().filter(|v| *v > 0))
+                .map(|v| json!(v))
+                .collect();
+            if !values.is_empty() {
+                settings_json.insert("baselines".into(), Value::Array(values));
+            }
+        }
+        for key in ["expected", "maxRTT"] {
+            if let Some(v) = settings
+                .get(key)
+                .and_then(|x| x.as_i64())
+                .filter(|v| *v > 0)
+            {
+                settings_json.insert(key.into(), json!(v));
+            }
+        }
+        if let Some(t) = settings.get("tolerance").and_then(|x| x.as_f64()) {
+            if t != 0.0 {
+                settings_json.insert("tolerance".into(), json!(t));
+            }
+        }
+        // 正向对 `leastload` 一律写一个（可能是空 body 的）TypedMessage，
+        // 这里同样总是给 `settings`，重编码才逐字节一致。
+        strategy_json.insert("settings".into(), Value::Object(settings_json));
+    }
     let mut out = Map::new();
     out.insert("tag".into(), json!(tag));
     out.insert("selector".into(), json!(selectors));
-    out.insert("strategy".into(), json!({ "type": strategy }));
+    out.insert("strategy".into(), Value::Object(strategy_json));
     if let Some(f) = obj.get("fallbackTag").and_then(|x| x.as_str()) {
         if !f.is_empty() {
             out.insert("fallbackTag".into(), json!(f));
@@ -2664,5 +2736,50 @@ mod tests {
         let back = config_from_pb(&pb).expect("dns 全字段应能反向");
         let again = crate::confpb::build_config(&back).expect("重编码应成功");
         assert_eq!(again, pb, "dns 全字段往返字节不一致");
+    }
+
+    /// balancer `leastload` 的 `strategySettings` 往返：costs / baselines /
+    /// expected / maxRTT / tolerance 全字段 + 默认空 settings。
+    #[test]
+    fn balancer_leastload_roundtrip() {
+        let raw = r#"{
+          "routing": {
+            "balancers": [
+              {
+                "tag": "ll",
+                "selector": ["out-a", "out-b"],
+                "strategy": {
+                  "type": "leastLoad",
+                  "settings": {
+                    "costs": [
+                      {"regexp": true, "match": "^hk$", "value": 0.5},
+                      {"match": "tw", "value": 1.2}
+                    ],
+                    "baselines": ["800ms", "1s"],
+                    "expected": 2,
+                    "maxRTT": "2s",
+                    "tolerance": 0.3
+                  }
+                },
+                "fallbackTag": "direct"
+              },
+              {
+                "tag": "ll-empty",
+                "selector": ["out-a"],
+                "strategy": {"type": "leastLoad"}
+              },
+              {
+                "tag": "rr",
+                "selector": ["out-a"],
+                "strategy": {"type": "roundRobin"}
+              }
+            ]
+          }
+        }"#;
+        let json: Value = serde_json::from_str(raw).unwrap();
+        let pb = crate::confpb::build_config(&json).expect("正向编码应成功");
+        let back = config_from_pb(&pb).expect("leastload 应能反向");
+        let again = crate::confpb::build_config(&back).expect("重编码应成功");
+        assert_eq!(again, pb, "leastload 往返字节不一致");
     }
 }
