@@ -1313,13 +1313,17 @@ pub(crate) async fn spawn_inbound_listeners(
                 .unwrap_or(false);
             if wants_udp {
                 // 入站 UDP 的 routing 上下文（与 vless/vmess/trojan 共用同一个判定器）。
+                // ctx.proxies 是五类代理出站；隧道型（wireguard/hysteria/masque）从
+                // ctx.misc 合成后追加，SS 入站 UDP 才能 Forward 到它们。
+                let mut udp_proxies = ctx.proxies.clone();
+                udp_proxies.extend(crate::tunnel_proxies_from_misc(&ctx.misc));
                 let udp_ctx: Option<trojan_server::UdpRouteCtx> = route::Router::from_config(cfg)
                     .map(|r| {
                         (
                             std::sync::Arc::new(trojan_server::UdpRouter {
                                 router: r,
                                 direct_tags: ctx.freedom_tags.clone(),
-                                proxies: ctx.proxies.clone(),
+                                proxies: udp_proxies.clone(),
                             }),
                             tag.clone(),
                         )

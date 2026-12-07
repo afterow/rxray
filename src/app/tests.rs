@@ -37,6 +37,7 @@ mod client_tests {
             socks_server: None,
             vmess_security: None,
             vmess_experiments: None,
+            udp_via: None,
         };
         assert_eq!(out.pick().server, "a:1");
         assert_eq!(out.pick().server, "b:2");
