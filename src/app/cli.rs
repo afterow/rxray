@@ -282,19 +282,3 @@ pub(crate) fn pick_configs(paths: Vec<String>, verbose: bool) -> Result<Vec<Stri
     }
     Ok(vec![discover_config(verbose)?])
 }
-
-/// 探测 `/dev/net/tun` 是否可用（不创建接口，只验证环境条件）。
-pub(crate) fn tun_device_probe() -> Result<(), String> {
-    let path = std::path::Path::new("/dev/net/tun");
-    if !path.exists() {
-        return Err("/dev/net/tun not present".to_string());
-    }
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-    {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("/dev/net/tun: {e}")),
-    }
-}

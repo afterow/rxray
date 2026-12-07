@@ -94,10 +94,24 @@ impl Device for Dev {
 // TCP 连接级 NAT（与 masque_netstack 同构）
 // ---------------------------------------------------------------------------
 
+/// 一条 TCP 流的原始五元组（客户端视角）：
+/// 合成端口 → 客户端源地址 + 客户端眼里的目标地址。
+///
+/// 客户端源 IP 必须单独记下来：IPv6 入包在 `prepare_tcp` 里会被改写成接口地址，
+/// 之后从 smoltcp socket 的 `remote_endpoint()` 只能读到改写后的地址，
+/// 路由脚本 / access 日志就会拿到假的源 IP（TCP 地址元数据问题）。
+#[derive(Clone, Copy, Debug)]
+struct FlowOrigin {
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+}
+
 struct TcpNat {
     dst: HashMap<u16, SocketAddr>,
-    origin: HashMap<u16, (u16, u16, IpAddr)>,
-    forward: HashMap<(u16, u16, IpAddr), u16>,
+    origin: HashMap<u16, FlowOrigin>,
+    forward: HashMap<(IpAddr, u16, IpAddr, u16), u16>,
 }
 
 // ---------------------------------------------------------------------------
@@ -207,8 +221,8 @@ impl Core {
             self.tcp_flowing.remove(&port);
             self.sockets.remove(h);
             let mut n = self.tcp_nat.lock().unwrap();
-            if let Some(k) = n.origin.remove(&port) {
-                n.forward.remove(&k);
+            if let Some(o) = n.origin.remove(&port) {
+                n.forward.remove(&(o.src_ip, o.src_port, o.dst_ip, o.dst_port));
             }
             n.dst.remove(&port);
         }
@@ -218,10 +232,10 @@ impl Core {
     /// - TCP：分配/查找合成端口、改写目的端口（v6 改目的地址），返回 true 表示应入栈；
     /// - 非 TCP：返回 true（交给上层决定是否入栈；UDP/ICMP 由 run_stack 旁路处理）。
     fn prepare_tcp(&mut self, pkt: &mut [u8]) -> bool {
-        let Some((sport, dport, is_syn, dst)) = tcp_parts(pkt).map(|(s, d, y, a, _)| (s, d, y, a)) else {
+        let Some((sport, dport, is_syn, dst, _, src)) = tcp_parts(pkt) else {
             return true;
         };
-        let key = (sport, dport, dst.ip());
+        let key = (src, sport, dst.ip(), dport);
         let synth = {
             let mut n = self.tcp_nat.lock().unwrap();
             match n.forward.get(&key).copied() {
@@ -241,7 +255,10 @@ impl Core {
                     }
                     self.next_synth = if s >= 40000 { 20000 } else { s + 1 };
                     n.forward.insert(key, s);
-                    n.origin.insert(s, key);
+                    n.origin.insert(
+                        s,
+                        FlowOrigin { src_ip: src, src_port: sport, dst_ip: dst.ip(), dst_port: dport },
+                    );
                     n.dst.insert(s, dst);
                     s
                 }
@@ -348,7 +365,23 @@ impl Core {
 type UdpKey = (IpAddr, u16, IpAddr, u16); // src_ip, src_port, dst_ip, dst_port
 
 struct UdpFlows {
-    map: HashMap<UdpKey, mpsc::UnboundedSender<Vec<u8>>>,
+    /// key → (代次, 收包口)。代次用来避免「旧任务退出时删掉新会话」：
+    /// 同一条五元组在旧任务收尾期间可能已经建了新会话，旧任务只能删自己那一代。
+    map: HashMap<UdpKey, (u64, mpsc::UnboundedSender<Vec<u8>>)>,
+    next_id: u64,
+}
+
+impl UdpFlows {
+    /// 只在当前表项仍是 `id` 这一代时才移除，返回是否真删掉了。
+    fn remove_if(&mut self, key: &UdpKey, id: u64) -> bool {
+        match self.map.get(key) {
+            Some((cur, _)) if *cur == id => {
+                self.map.remove(key);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// UDP 会话出站侧拆成互不借用冲突的句柄：
@@ -364,6 +397,7 @@ async fn run_udp_flow(
     ctx: Arc<Ctx>,
     tag: String,
     key: UdpKey,
+    flow_id: u64,
     mut inbox: mpsc::UnboundedReceiver<Vec<u8>>,
     reply_tx: mpsc::UnboundedSender<Vec<u8>>,
     flows: Arc<Mutex<UdpFlows>>,
@@ -405,7 +439,7 @@ async fn run_udp_flow(
         }
     };
     let Some(out) = outbound else {
-        let _ = flows.lock().unwrap().map.remove(&key);
+        let _ = flows.lock().unwrap().remove_if(&key, flow_id);
         return;
     };
     let UdpOutbound { direct, proxy_tx, mut proxy_rx } = out;
@@ -447,7 +481,7 @@ async fn run_udp_flow(
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
-    let _ = flows.lock().unwrap().map.remove(&key);
+    let _ = flows.lock().unwrap().remove_if(&key, flow_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -461,17 +495,17 @@ async fn run_stack(
     reply_tx: mpsc::UnboundedSender<Vec<u8>>,
 ) {
     let local_v4 = cfg.local_addrs.iter().find_map(|a| match a {
-        IpAddr::V4(v) => Some(smoltcp::wire::Ipv4Address::from(v)),
+        IpAddr::V4(v) => Some(smoltcp::wire::Ipv4Address::from(*v)),
         _ => None,
     });
     let local_v6 = cfg.local_addrs.iter().find_map(|a| match a {
-        IpAddr::V6(v) => Some(smoltcp::wire::Ipv6Address::from(v)),
+        IpAddr::V6(v) => Some(smoltcp::wire::Ipv6Address::from(*v)),
         _ => None,
     });
     let local_set: HashSet<IpAddr> = cfg.local_addrs.iter().copied().collect();
     let tag = cfg.inbound_tag.clone();
     let core = Arc::new(Mutex::new(Core::new(cfg.mtu.max(576), local_v4, local_v6)));
-    let udp_flows = Arc::new(Mutex::new(UdpFlows { map: HashMap::new() }));
+    let udp_flows = Arc::new(Mutex::new(UdpFlows { map: HashMap::new(), next_id: 1 }));
     let mut tick = tokio::time::interval(Duration::from_millis(5));
 
     loop {
@@ -487,16 +521,18 @@ async fn run_stack(
                 let sender = {
                     let mut f = udp_flows.lock().unwrap();
                     match f.map.get(&key) {
-                        Some(s) => Some(s.clone()),
+                        Some((_, s)) => Some(s.clone()),
                         None => {
                             let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                            f.map.insert(key, tx.clone());
+                            let flow_id = f.next_id;
+                            f.next_id = f.next_id.wrapping_add(1);
+                            f.map.insert(key, (flow_id, tx.clone()));
                             // 首包先存下来，任务起来后再发。
                             let ctx = ctx.clone();
                             let tag = tag.clone();
                             let reply_tx = reply_tx.clone();
                             let flows = udp_flows.clone();
-                            tokio::spawn(run_udp_flow(ctx, tag, key, rx, reply_tx, flows));
+                            tokio::spawn(run_udp_flow(ctx, tag, key, flow_id, rx, reply_tx, flows));
                             Some(tx)
                         }
                     }
@@ -554,26 +590,31 @@ async fn pump_tcp_flow(
     h: SocketHandle,
     dst: SocketAddr,
 ) -> std::io::Result<()> {
-    // 地址元数据：客户端源 IP 取 smoltcp socket 的 remote endpoint，
-    // 源端口取 NAT origin；本端取接口地址；目标即 dst。
-    // 这样路由脚本 / sendThrough origin 拿到的是真实内层地址，而非 0.0.0.0。
-    let client_src_port = {
+    // 地址元数据全部取 NAT 里记下的原始五元组：
+    // - `conn_ips.0`（本端）= 客户端原本要连的目标地址（隧道里的对端）；
+    // - `conn_ips.1`（客户端源）= 内层报文的真实源地址。
+    // 不能从 smoltcp socket 的 remote_endpoint 取源地址：IPv6 入包在 `prepare_tcp`
+    // 里已被改写成接口地址，那样路由脚本会拿到假源 IP（TCP 地址元数据问题）。
+    let origin = {
         let cg = core.lock().unwrap();
-        let n = cg.tcp_nat.lock().unwrap();
-        n.origin.get(&port).map(|(sp, _, _)| *sp).unwrap_or(0)
+        let nat = cg.tcp_nat.lock().unwrap();
+        nat.origin.get(&port).copied()
     };
-    let (local_ip, client_src_ip) = {
-        let c = core.lock().unwrap();
-        let local = c
-            .local_v4
-            .map(|v| IpAddr::V4(Ipv4Addr::from(v.0)))
-            .or_else(|| c.local_v6.map(|v| IpAddr::V6(Ipv6Addr::from(v.0))));
-        let src = c
-            .sockets
-            .get::<tcp::Socket>(h)
-            .remote_endpoint()
-            .map(|e| to_std_ip(e.addr));
-        (local, src)
+    let (local_ip, client_src_ip, client_src_port) = match origin {
+        Some(o) => (Some(o.dst_ip), Some(o.src_ip), o.src_port),
+        None => {
+            let c = core.lock().unwrap();
+            let local = c
+                .local_v4
+                .map(|v| IpAddr::V4(Ipv4Addr::from(v.0)))
+                .or_else(|| c.local_v6.map(|v| IpAddr::V6(Ipv6Addr::from(v.0))));
+            let src = c
+                .sockets
+                .get::<tcp::Socket>(h)
+                .remote_endpoint()
+                .map(|e| to_std_ip(e.addr));
+            (local, src, 0)
+        }
     };
     let conn_ips = (local_ip, client_src_ip);
     let client_addrs = match (local_ip, client_src_ip) {
@@ -706,8 +747,9 @@ fn inet_csum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, SocketAddr, usize)> {
-    let (l4, dst_ip) = match pkt.first().map(|b| b >> 4) {
+/// 解析 TCP 报文：`(源端口, 目的端口, 是否 SYN, 目的地址, L4 偏移, 源 IP)`。
+fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, SocketAddr, usize, IpAddr)> {
+    let (l4, src_ip, dst_ip) = match pkt.first().map(|b| b >> 4) {
         Some(4) if pkt.len() >= 40 && pkt[9] == 6 => {
             let ihl = ((pkt[0] & 0x0f) as usize) << 2;
             if ihl < 20 || pkt.len() < ihl + 20 {
@@ -715,13 +757,16 @@ fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, SocketAddr, usize)> {
             }
             (
                 ihl,
+                IpAddr::V4(Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15])),
                 IpAddr::V4(Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19])),
             )
         }
         Some(6) if pkt.len() >= 60 && pkt[6] == 6 => {
+            let mut s = [0u8; 16];
+            s.copy_from_slice(&pkt[8..24]);
             let mut ip = [0u8; 16];
             ip.copy_from_slice(&pkt[24..40]);
-            (40, IpAddr::V6(Ipv6Addr::from(ip)))
+            (40, IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(ip)))
         }
         _ => return None,
     };
@@ -732,11 +777,11 @@ fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, SocketAddr, usize)> {
     let dport = u16::from_be_bytes([pkt[l4 + 2], pkt[l4 + 3]]);
     let flags = pkt[l4 + 13];
     let syn = flags & 0x02 != 0 && flags & 0x10 == 0;
-    Some((sport, dport, syn, SocketAddr::new(dst_ip, dport), l4))
+    Some((sport, dport, syn, SocketAddr::new(dst_ip, dport), l4, src_ip))
 }
 
 fn fix_tcp_checksum(pkt: &mut [u8]) {
-    let Some((_, _, _, _, l4)) = tcp_parts(pkt) else { return };
+    let Some((_, _, _, _, l4, _)) = tcp_parts(pkt) else { return };
     match pkt[0] >> 4 {
         4 => {
             pkt[10] = 0;
@@ -770,20 +815,15 @@ fn fix_tcp_checksum(pkt: &mut [u8]) {
 }
 
 fn rewrite_dport(pkt: &mut [u8], synth: u16) {
-    let Some((_, _, _, _, l4)) = tcp_parts(pkt) else { return };
+    let Some((_, _, _, _, l4, _)) = tcp_parts(pkt) else { return };
     pkt[l4 + 2..l4 + 4].copy_from_slice(&synth.to_be_bytes());
     fix_tcp_checksum(pkt);
 }
 
 fn rewrite_source_tcp(pkt: &mut [u8], nat: &Arc<Mutex<TcpNat>>) {
-    let Some((sport, _, _, _, l4)) = tcp_parts(pkt) else { return };
-    let (client_dport, dst) = {
-        let n = nat.lock().unwrap();
-        let Some((_, cd, _)) = n.origin.get(&sport).copied() else { return };
-        (cd, n.dst.get(&sport).copied())
-    };
-    let Some(dst) = dst else { return };
-    pkt[l4..l4 + 2].copy_from_slice(&client_dport.to_be_bytes());
+    let Some((sport, _, _, _, l4, _)) = tcp_parts(pkt) else { return };
+    let Some(dst) = nat.lock().unwrap().dst.get(&sport).copied() else { return };
+    pkt[l4..l4 + 2].copy_from_slice(&dst.port().to_be_bytes());
     match (pkt[0] >> 4, dst.ip()) {
         (4, IpAddr::V4(target)) => {
             let cur = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
@@ -855,7 +895,7 @@ fn build_udp_reply(src_ip: IpAddr, src_port: u16, dst_ip: IpAddr, dst_port: u16,
     }
 }
 
-fn build_ipv4_udp(src: Ipv4Addr, src_port: u16, dst: Ipv4Addr, dst_port: u16, data: &[u8]) -> Vec<u8> {
+pub(crate) fn build_ipv4_udp(src: Ipv4Addr, src_port: u16, dst: Ipv4Addr, dst_port: u16, data: &[u8]) -> Vec<u8> {
     let udp_len = 8 + data.len();
     let total = 20 + udp_len;
     let mut p = vec![0u8; total];
@@ -866,7 +906,8 @@ fn build_ipv4_udp(src: Ipv4Addr, src_port: u16, dst: Ipv4Addr, dst_port: u16, da
     p[12..16].copy_from_slice(&src.octets());
     p[16..20].copy_from_slice(&dst.octets());
     // IP 头校验和
-    p[10..12].copy_from_slice(&inet_csum(&p[..20]).to_be_bytes());
+    let ip_csum = inet_csum(&p[..20]);
+    p[10..12].copy_from_slice(&ip_csum.to_be_bytes());
     p[20..22].copy_from_slice(&src_port.to_be_bytes());
     p[22..24].copy_from_slice(&dst_port.to_be_bytes());
     p[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
@@ -939,7 +980,8 @@ fn icmp_echo_reply(pkt: &[u8], local: &HashSet<IpAddr>) -> Option<Vec<u8>> {
             // IP 头校验和
             r[10] = 0;
             r[11] = 0;
-            r[10..12].copy_from_slice(&inet_csum(&r[..20]).to_be_bytes());
+            let ip_csum = inet_csum(&r[..20]);
+            r[10..12].copy_from_slice(&ip_csum.to_be_bytes());
             Some(r)
         }
         Some(6) if pkt.len() >= 48 && pkt[6] == 58 => {
@@ -1059,7 +1101,8 @@ mod tests {
         p[9] = 1;
         p[12..16].copy_from_slice(&src.octets());
         p[16..20].copy_from_slice(&dst.octets());
-        p[10..12].copy_from_slice(&inet_csum(&p[..20]).to_be_bytes());
+        let ip_csum = inet_csum(&p[..20]);
+        p[10..12].copy_from_slice(&ip_csum.to_be_bytes());
         p[20] = 8;
         p[21] = 0;
         p[22] = 0;
@@ -1067,7 +1110,8 @@ mod tests {
         p[24..26].copy_from_slice(&id.to_be_bytes());
         p[26..28].copy_from_slice(&seq.to_be_bytes());
         p[28..].copy_from_slice(data);
-        p[22..24].copy_from_slice(&inet_csum(&p[20..total]).to_be_bytes());
+        let icmp_csum = inet_csum(&p[20..total]);
+        p[22..24].copy_from_slice(&icmp_csum.to_be_bytes());
         p
     }
 }
