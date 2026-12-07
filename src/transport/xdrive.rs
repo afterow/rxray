@@ -303,6 +303,8 @@ pub enum Storage {
     Template(std::sync::Arc<crate::transport::xdrive_template::TemplateStorage>),
     /// `service: "s3"`：S3 兼容对象存储 + SigV4 签名。
     S3(std::sync::Arc<crate::transport::xdrive_s3::S3Storage>),
+    /// `service: "google-drive"`：Drive REST + OAuth refresh token。
+    GDrive(std::sync::Arc<crate::transport::xdrive_gdrive::GDriveStorage>),
 }
 
 impl Storage {
@@ -315,6 +317,13 @@ impl Storage {
                 let folder = x.and_then(|x| x.remote_folder.clone()).unwrap_or_default();
                 Ok(Storage::Local(LocalStorage::new(&folder)?))
             }
+            "google-drive" => Ok(Storage::GDrive(std::sync::Arc::new(
+                crate::transport::xdrive_gdrive::GDriveStorage::build(
+                    x.ok_or_else(|| {
+                        "service \"google-drive\" needs a \"google-drive\" object".to_string()
+                    })?,
+                )?,
+            ))),
             "s3" => Ok(Storage::S3(std::sync::Arc::new(
                 crate::transport::xdrive_s3::S3Storage::build(
                     x.ok_or_else(|| "service \"s3\" needs an \"s3\" object".to_string())?,
@@ -356,6 +365,12 @@ impl Storage {
                     .await
                     .map_err(|e| format!("s3 storage join error: {e}"))?
             }
+            Storage::GDrive(s) => {
+                let (s, name, data) = (s.clone(), name.to_string(), data.to_vec());
+                tokio::task::spawn_blocking(move || s.put(&name, &data))
+                    .await
+                    .map_err(|e| format!("google-drive storage join error: {e}"))?
+            }
         }
     }
 
@@ -373,6 +388,12 @@ impl Storage {
                 tokio::task::spawn_blocking(move || s.get(&name))
                     .await
                     .map_err(|e| format!("s3 storage join error: {e}"))?
+            }
+            Storage::GDrive(s) => {
+                let (s, name) = (s.clone(), name.to_string());
+                tokio::task::spawn_blocking(move || s.get(&name))
+                    .await
+                    .map_err(|e| format!("google-drive storage join error: {e}"))?
             }
         }
     }
@@ -392,6 +413,12 @@ impl Storage {
                     .await
                     .map_err(|e| format!("s3 storage join error: {e}"))?
             }
+            Storage::GDrive(s) => {
+                let (s, name) = (s.clone(), name.to_string());
+                tokio::task::spawn_blocking(move || s.delete(&name))
+                    .await
+                    .map_err(|e| format!("google-drive storage join error: {e}"))?
+            }
         }
     }
 
@@ -409,6 +436,12 @@ impl Storage {
                 tokio::task::spawn_blocking(move || s.list(&prefix))
                     .await
                     .map_err(|e| format!("s3 storage join error: {e}"))?
+            }
+            Storage::GDrive(s) => {
+                let (s, prefix) = (s.clone(), prefix.to_string());
+                tokio::task::spawn_blocking(move || s.list(&prefix))
+                    .await
+                    .map_err(|e| format!("google-drive storage join error: {e}"))?
             }
         }
     }
