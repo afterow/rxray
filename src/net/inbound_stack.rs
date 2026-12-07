@@ -553,7 +553,7 @@ impl Core {
     /// 取走并清空所有 waker（每次 poll 后唤醒一次，避免空转）。
     fn take_wakers(&mut self) -> Vec<Waker> {
         let mut out = Vec::new();
-        for (_, (r, w)) in self.wakers.iter_mut() {
+        for (r, w) in self.wakers.values_mut() {
             if let Some(wk) = r.take() {
                 out.push(wk);
             }
