@@ -37,6 +37,31 @@ pub(crate) fn compare_versions(v1: &str, v2: &str) -> Result<i32, String> {
 /// 单文件加载：json/jsonc 走原文（保留字节级错误位置），yaml/toml 先转 JSON 文本再走同一套检查。
 pub(crate) fn load_single_config(p: &str) -> Result<Config, String> {
     let fmt = crate::configfmt::config_format(p);
+    // 官方 `main/confloader/external`：`http(s)://`、`@abstract[:/api]`、`/path.sock[:/api]`
+    // 先按 URL 发 GET 拿内容，再走同一个 `Decode*Config`。错误链是
+    // `infra/conf/serial: failed to read config: &{Name:…} > main/confloader/external: …`。
+    if crate::configfetch::is_remote_source(p) {
+        let target = crate::configfetch::canonical_target(p);
+        let raw = crate::configfetch::fetch_http_content(&target).map_err(|e| {
+            format!(
+                "infra/conf/serial: failed to read config: &{{Name:{p} Format:{fmt}}} > main/confloader/external: {e}"
+            )
+        })?;
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let json_text = crate::configfmt::convert_text_to_json(&text, fmt).map_err(|e| {
+            let inner = match e {
+                crate::configfmt::ConfigReadError::Open(x) => x,
+                crate::configfmt::ConfigReadError::Decode(x) => x,
+            };
+            format!(
+                "infra/conf/serial: failed to decode config: &{{Name:{p} Format:{fmt}}} > {inner}"
+            )
+        })?;
+        let text = crate::configfmt::decode_json_text(&json_text).map_err(|e| {
+            format!("infra/conf/serial: failed to decode config: &{{Name:{p} Format:{fmt}}} > {e}")
+        })?;
+        return Config::load_text(text, p).map_err(|e| wrap_json_parse_err(e, p));
+    }
     if fmt == "json" {
         let raw = crate::pbjson::read_input(p).map_err(|e| {
             let inner = e
