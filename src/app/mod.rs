@@ -27,6 +27,12 @@ pub(crate) mod outbound;
 /// 直连 UDP 转发与 NAT 会话。
 pub(crate) mod udpdirect;
 
+/// `wireguard` 入站：UDP 握手、会话表与内层包注入 L3 栈。
+pub(crate) mod wginbound;
+
+/// `tun` 入站：TUN 设备读写循环，与 wireguard 共用 L3 数据面。
+pub(crate) mod tuninbound;
+
 /// 运行期总装配：从配置到各入站监听任务。
 pub(crate) mod run;
 

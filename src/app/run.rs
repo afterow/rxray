@@ -1187,26 +1187,24 @@ pub(crate) async fn spawn_inbound_listeners(
             }));
         }
         // `tun` 入站：官方在 Handler.Init 里 NewTun（拿不到设备直接失败）。
-        // 本环境无 /dev/net/tun、无 CAP_NET_ADMIN，因此只做配置加载 + 结构测试，
-        // 数据面（用户态栈 + 路由回注）显式报未实现，避免「看起来起来了其实没用」。
+        // 数据面走与 wireguard 共用的 L3 栈：设备读到的 IP 包注入栈，栈的回包写回设备。
+        // 注意设备本身不带地址/路由配置，路由由用户侧工具负责（与官方一致）。
         "tun" => {
             let settings = inb.settings.clone().unwrap_or_default();
             let tun = config::TunInbound::from_settings(&settings);
-            println!(
-                "rxray: tun inbound tag={tag} name={} mtu={} userLevel={}",
-                tun.name, tun.mtu, tun.user_level
+            out.push(
+                tuninbound::start(ctx.clone(), tun, &tag)
+                    .await
+                    .map_err(|e| format!("tun inbound: {e}"))?,
             );
-            match tun_device_probe() {
-                    Err(e) => {
-                        return Err(format!("tun inbound {}: failed to create TUN device: {e}", tun.name))
-                    }
-                    Ok(()) => {
-                        return Err(format!(
-                            "tun inbound {}: /dev/net/tun 可用，但用户态数据面尚未实现（当前仅覆盖配置加载与结构测试）",
-                            tun.name
-                        ))
-                    }
-                }
+        }
+        // `wireguard` 入站：UDP 握手 + 内层 IP 包交给 L3 栈（与 `tun` 共用数据面）。
+        // 配置缺 secretKey/peers 直接失败，不起一个「空监听」。
+        "wireguard" => {
+            let settings = inb.settings.clone().unwrap_or_default();
+            let wg = wginbound::WgInboundCfg::from_settings(&settings)?;
+            let (h, _bound) = wginbound::start(ctx.clone(), wg, &listen, &tag).await?;
+            out.push(h);
         }
         // 官方把 `tunnel` 直接映射到 DokodemoConfig（`infra/conf/xray.go`）。
         "dokodemo-door" | "tunnel" => {

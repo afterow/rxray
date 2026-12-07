@@ -23,7 +23,7 @@ mod app;
 pub(crate) use app::{
     boot::*, checks::*, cli::*, dispatch::*, dnsconf::*, inbounds::*, loader::*, log::*,
     observatory::*, outbound::*, proxies::*, router::*, run::*, runserver::*, serve::*,
-    socksout::*, stream::*, transport::*, udp::*, udpdirect::*, validate::*,
+    socksout::*, stream::*, transport::*, tuninbound, udp::*, udpdirect::*, validate::*, wginbound,
 };
 pub(crate) use conf::*;
 pub(crate) use net::*;
