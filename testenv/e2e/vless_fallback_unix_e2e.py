@@ -70,6 +70,13 @@ class UnixMark:
             try:
                 c.recv(4096)
                 c.sendall(self.mark)
+                # 只写不读就 close 会让内核发 RST，对端接收缓冲里的 mark 会被丢掉，
+                # 客户端只能看到 EOF（偶发 `b''`）。半关写端后把剩余数据读干净。
+                c.shutdown(socket.SHUT_WR)
+                while c.recv(4096):
+                    pass
+            except OSError:
+                pass
             finally:
                 c.close()
 
