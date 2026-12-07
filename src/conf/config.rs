@@ -1637,6 +1637,12 @@ pub struct QuicParams {
     pub brutal_down: Option<String>,
     #[serde(default, rename = "brutalDisableLossCompensation")]
     pub brutal_disable_loss_compensation: Option<bool>,
+    /// 官方 `debug`（开启 BBR/Brutal 调试日志，会 `os.Setenv`），rxray 只解析不生效。
+    #[serde(default)]
+    pub debug: Option<bool>,
+    /// 官方 `disableStatelessReset`，quinn 无对应开关，只解析。
+    #[serde(default, rename = "disableStatelessReset")]
+    pub disable_stateless_reset: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]

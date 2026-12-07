@@ -103,6 +103,65 @@ pub fn apply(q: Option<&QuicParams>, tc: &mut quinn::TransportConfig) {
     }
 }
 
+/// 官方 `QuicParamsConfig` 的字段 → JSON 类型名（Go `encoding/json` 的报错里用）。
+/// 顺序无关：调用方按 JSON 文档里的键顺序逐个检查，和 Go 一样「先撞先报」。
+fn go_field_type(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "congestion" | "bbrProfile" => ("string", "string"),
+        "brutalUp" | "brutalDown" => ("conf.Bandwidth", "string"),
+        "debug"
+        | "brutalDisableLossCompensation"
+        | "disablePathMTUDiscovery"
+        | "disableChromeParrot"
+        | "disableGSO"
+        | "disableStatelessReset" => ("bool", "bool"),
+        "initStreamReceiveWindow"
+        | "maxStreamReceiveWindow"
+        | "initConnectionReceiveWindow"
+        | "maxConnectionReceiveWindow" => ("uint64", "number"),
+        "maxIdleTimeout" | "keepAlivePeriod" | "maxIncomingStreams" => ("int64", "number"),
+        _ => return None,
+    })
+}
+
+fn json_kind(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// 复刻 Go `encoding/json` 的类型错误文案：
+/// `json: cannot unmarshal <kind> into Go struct field XDNS.resolvers.<i>.quicConfig.<key> of type <goType>`。
+/// `null` 在 Go 里对任何目标类型都合法（置零值），所以放过。
+pub fn check_json_types(v: &serde_json::Value, index: usize) -> Result<(), String> {
+    let Some(obj) = v.as_object() else {
+        return Err(format!(
+            "json: cannot unmarshal {} into Go struct field XDNS.resolvers.{index}.quicConfig of type conf.QuicParamsConfig",
+            json_kind(v)
+        ));
+    };
+    for (key, val) in obj {
+        let Some((go_ty, allowed)) = go_field_type(key) else {
+            continue;
+        };
+        if val.is_null() {
+            continue;
+        }
+        let kind = json_kind(val);
+        if kind != allowed {
+            return Err(format!(
+                "json: cannot unmarshal {kind} into Go struct field XDNS.resolvers.{index}.quicConfig.{key} of type {go_ty}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
