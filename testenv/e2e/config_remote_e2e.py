@@ -73,6 +73,10 @@ def cfg(port):
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    # Python 的默认协议版本是 HTTP/1.0；HTTP/1.0 里 `Transfer-Encoding: chunked`
+    # 属于协议违规（官方 Go 客户端也按裸 body 读、随后 JSON 解析失败），
+    # 所以这里显式用 HTTP/1.1 发分块响应，才是「合法的 chunked」场景。
+    protocol_version = "HTTP/1.1"
     directory = ""
     mode = "file"
 
