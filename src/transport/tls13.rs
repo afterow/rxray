@@ -1516,7 +1516,7 @@ where
         let sig = auth
             .key
             .sign(&ring::rand::SystemRandom::new(), &signed)
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "tls: client certificate sign"))?;
+            .map_err(|_| io::Error::other("tls: client certificate sign"))?;
         let sig = sig.as_ref();
         let mut cv_body = vec![0x04, 0x03]; // ecdsa_secp256r1_sha256
         cv_body.push(((sig.len() >> 8) & 0xff) as u8);
