@@ -926,6 +926,38 @@ pub fn json_error_prefix() -> &'static str {
     }
 }
 
+/// 把任意支持的格式的配置文本转成 JSON 文本（远程配置源先用它做 yaml/toml 转换）。
+/// 错误文本与本地路径完全同一套（`failed to convert …`）。
+pub fn convert_text_to_json(text: &str, fmt: &str) -> Result<String, ConfigReadError> {
+    match fmt {
+        "yaml" => {
+            let v = yaml_to_json(text).map_err(|e| {
+                ConfigReadError::Decode(format!(
+                    "infra/conf/serial: failed to convert yaml to json > {e}"
+                ))
+            })?;
+            serde_json::to_string(&v).map_err(|e| {
+                ConfigReadError::Decode(format!(
+                    "infra/conf/serial: failed to convert yaml to json > {e}"
+                ))
+            })
+        }
+        "toml" => {
+            let v = toml_to_json(text).map_err(|e| {
+                ConfigReadError::Decode(format!(
+                    "infra/conf/serial: failed to convert toml to map > {e}"
+                ))
+            })?;
+            serde_json::to_string(&v).map_err(|e| {
+                ConfigReadError::Decode(format!(
+                    "infra/conf/serial: failed to convert map to json > {e}"
+                ))
+            })
+        }
+        _ => Ok(text.to_string()),
+    }
+}
+
 pub fn read_config_json(path: &str) -> Result<(String, &'static str), ConfigReadError> {
     let fmt = config_format(path);
     let raw = crate::pbjson::read_input(path).map_err(|e| {
@@ -937,33 +969,7 @@ pub fn read_config_json(path: &str) -> Result<(String, &'static str), ConfigRead
         )
     })?;
     let text = String::from_utf8_lossy(&raw).to_string();
-    let json_text = match fmt {
-        "yaml" => {
-            let v = yaml_to_json(&text).map_err(|e| {
-                ConfigReadError::Decode(format!(
-                    "infra/conf/serial: failed to convert yaml to json > {e}"
-                ))
-            })?;
-            serde_json::to_string(&v).map_err(|e| {
-                ConfigReadError::Decode(format!(
-                    "infra/conf/serial: failed to convert yaml to json > {e}"
-                ))
-            })?
-        }
-        "toml" => {
-            let v = toml_to_json(&text).map_err(|e| {
-                ConfigReadError::Decode(format!(
-                    "infra/conf/serial: failed to convert toml to map > {e}"
-                ))
-            })?;
-            serde_json::to_string(&v).map_err(|e| {
-                ConfigReadError::Decode(format!(
-                    "infra/conf/serial: failed to convert map to json > {e}"
-                ))
-            })?
-        }
-        _ => text,
-    };
+    let json_text = convert_text_to_json(&text, fmt)?;
     Ok((json_text, fmt))
 }
 
