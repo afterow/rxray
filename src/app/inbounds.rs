@@ -38,7 +38,7 @@ pub(crate) async fn run_trojan_server(
     // 官方 trojan 入站和其它入站共用同一套 transport（`transport/internet`），
     // ws 与 httpupgrade 在 TLS/REALITY 之后按帧/裸流还原再交给 `proxy/trojan`。
     // 官方 trojan 入站与其它入站共用 `transport/internet`：grpc/xhttp 走 TCP/TLS 之上的
-    // HTTP/2 或 HTTP 传输，kcp 走独立 UDP 监听（下面在 TCP bind 前分流）。
+    // HTTP/2 或 HTTP 传输。
     if !trojan_transport_supported(&network) {
         return Err(format!(
             "trojan inbound: transport {network} not supported yet"
@@ -129,6 +129,12 @@ pub(crate) async fn run_trojan_server(
     // 与 rxray 出站侧（app/transport.rs）及 vless/vmess 入站（runserver.rs）保持一致。
     let grpc_service = if network == "grpc" {
         Some(trojan_grpc_service(ss))
+    } else {
+        None
+    };
+    // xhttp（含旧名 splithttp）：stream-one 直连路径复用 transport/xhttp 的 accept_cfg。
+    let xhttp_cfg = if matches!(network.as_str(), "xhttp" | "splithttp") {
+        Some(crate::app::checks::xhttp_cfg_from(ss.xhttp_settings.as_ref()))
     } else {
         None
     };
@@ -230,6 +236,7 @@ pub(crate) async fn run_trojan_server(
         let ws_cfg_conn = ws_cfg.clone();
         let up_path_conn = up_path.clone();
         let grpc_service_conn = grpc_service.clone();
+        let xhttp_cfg_conn = xhttp_cfg.clone();
         tokio::spawn(async move {
             // 入站连接的本地侧地址：`localIP`/`localPort` 规则与 `sendThrough: origin` 都要它。
             let conn_local = socket.local_addr().ok();
@@ -257,6 +264,7 @@ pub(crate) async fn run_trojan_server(
                         ws_cfg_conn.as_ref(),
                         up_path_conn.as_deref(),
                         grpc_service_conn.as_deref(),
+                        xhttp_cfg_conn.as_ref(),
                         &passwords,
                         Some(peer),
                         conn_local,
@@ -277,6 +285,7 @@ pub(crate) async fn run_trojan_server(
                         ws_cfg_conn.as_ref(),
                         up_path_conn.as_deref(),
                         grpc_service_conn.as_deref(),
+                        xhttp_cfg_conn.as_ref(),
                         &passwords,
                         Some(peer),
                         conn_local,
@@ -308,6 +317,7 @@ async fn serve_trojan_transport<S>(
     ws_cfg: Option<&crate::transport::ws::WsConfig>,
     up_path: Option<&str>,
     grpc_service: Option<&str>,
+    xhttp_cfg: Option<&crate::transport::xhttp::XhttpConfig>,
     passwords: &trojan_server::TrojanUserTable,
     peer: Option<std::net::SocketAddr>,
     local: Option<std::net::SocketAddr>,
@@ -408,6 +418,33 @@ where
                 crate::app::dispatch::log_grpc_error(remote, &e);
             }
             Ok(())
+        }
+        "xhttp" | "splithttp" => {
+            // stream-one 直连路径：accept 读完 HTTP 请求头并回 200，返回双向 XhttpStream，
+            // 再把 trojan 协议跑在这条流上。packet-up/stream-up 的多请求会话由 XhttpHub 承载，
+            // 暂未在 trojan 入站接入（见回传遗留问题）。
+            let cfg = xhttp_cfg.cloned().unwrap_or_default();
+            match crate::transport::xhttp::accept_cfg_with_xff(stream, &cfg, &[], remote).await {
+                Ok((s, p)) => {
+                    trojan_server::serve(
+                        s,
+                        passwords,
+                        Some(p),
+                        local,
+                        router,
+                        tag,
+                        Some((ctx, tag.to_string())),
+                        fallbacks,
+                        tls_meta,
+                    )
+                    .await
+                }
+                Err(e) => {
+                    // 与 runserver 的 xhttp 入站同口径：path/padding 失败按官方文案落日志，其余静默。
+                    crate::app::dispatch::log_xhttp_error(remote, &e);
+                    Ok(())
+                }
+            }
         }
         _ => {
             trojan_server::serve(
@@ -518,7 +555,7 @@ pub(crate) fn hysteria_inbound_settings(
 fn trojan_transport_supported(network: &str) -> bool {
     matches!(
         network,
-        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc"
+        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "xhttp" | "splithttp"
     )
 }
 
@@ -538,7 +575,9 @@ mod tests {
 
     #[test]
     fn trojan_transport_gate_allows_implemented() {
-        for n in ["tcp", "raw", "ws", "httpupgrade", "grpc"] {
+        for n in [
+            "tcp", "raw", "ws", "httpupgrade", "grpc", "xhttp", "splithttp",
+        ] {
             assert!(trojan_transport_supported(n), "{n} 应被 trojan 入站支持");
         }
     }
@@ -567,5 +606,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(trojan_grpc_service(&ss), "my-svc");
+    }
+
+    #[test]
+    fn trojan_xhttp_cfg_selects_stream_one() {
+        let x: config::XhttpSettings = serde_json::from_value(serde_json::json!({
+            "path": "/tjx",
+            "mode": "stream-one"
+        }))
+        .expect("xhttpSettings JSON 可解析");
+        let cfg = crate::app::checks::xhttp_cfg_from(Some(&x));
+        assert_eq!(cfg.path, "/tjx");
+        assert_eq!(cfg.mode, "stream-one");
     }
 }
