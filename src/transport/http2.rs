@@ -10,9 +10,50 @@ use http::Request;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::unbounded_channel;
 
-use crate::xhttp::{XhttpConfig, XhttpStream};
+use crate::xhttp::{
+    normalize_path, validate_host, validate_mode_gate, PushError, XhttpConfig, XhttpStream,
+};
 
 const CHUNK_MAX: usize = 64 * 1024;
+
+/// 把官方 `h2Params`（`http.HTTP2Config` 原始 JSON，hub.go:559-565）best-effort 应用到
+/// h2 crate 服务端 Builder。只映射 h2 0.4 支持的常见字段；未知/非法字段忽略（h2 crate
+/// 与 Go net/http 的参数集合不完全一致，精确对齐留待抓包验证）。
+fn apply_h2_params(builder: &mut h2::server::Builder, params: &serde_json::Value) {
+    let obj = match params.as_object() {
+        Some(o) => o,
+        None => return,
+    };
+    let u64 = |key: &str| -> Option<u64> {
+        obj.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .and_then(|(_, v)| v.as_u64())
+    };
+    if let Some(v) = u64("maxConcurrentStreams") {
+        builder.max_concurrent_streams(v.min(u32::MAX as u64) as u32);
+    }
+    if let Some(v) = u64("initialWindowSize") {
+        builder.initial_window_size(v.min(u32::MAX as u64) as u32);
+    }
+    if let Some(v) = u64("maxReadFrameSize") {
+        builder.max_frame_size(v.min(u32::MAX as u64) as u32);
+    }
+    if let Some(v) = u64("maxHeaderListSize") {
+        builder.max_header_list_size(v.min(u32::MAX as u64) as u32);
+    }
+    if let Some(v) = u64("maxUploadBufferPerConnection") {
+        builder.max_send_buffer_size(v.min(usize::MAX as u64) as usize);
+    }
+}
+
+/// 用可选 h2Params 构造 h2 服务端 Builder（调用方再 `.handshake(stream)`）。
+fn build_server(h2_params: Option<&serde_json::Value>) -> h2::server::Builder {
+    let mut builder = h2::server::Builder::new();
+    if let Some(p) = h2_params {
+        apply_h2_params(&mut builder, p);
+    }
+    builder
+}
 
 /// 一条复用的 HTTP/2 连接：官方 xray 的 `xmux` 让多个隧道共享一条 h2
 /// 会话，每个隧道用自己的流。
@@ -283,6 +324,7 @@ pub async fn serve_streams<S, F, Fut>(
     stream: S,
     trusted: std::sync::Arc<Vec<String>>,
     remote: std::net::SocketAddr,
+    h2_params: Option<serde_json::Value>,
     handler: F,
 ) -> io::Result<()>
 where
@@ -291,7 +333,8 @@ where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let mut conn = h2::server::handshake(stream)
+    let mut conn = build_server(h2_params.as_ref())
+        .handshake(stream)
         .await
         .map_err(|e| io::Error::other(format!("xhttp/h2: handshake: {e}")))?;
     while let Some(accepted) = conn.accept().await {
@@ -327,7 +370,8 @@ where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let dbg = std::env::var_os("RXRAY_DBG").is_some();
-    let mut conn = h2::server::handshake(stream)
+    let mut conn = build_server(hub.cfg().h2_params.as_ref())
+        .handshake(stream)
         .await
         .map_err(|e| io::Error::other(format!("xhttp/h2: handshake: {e}")))?;
 
@@ -380,6 +424,28 @@ async fn dispatch<F, Fut>(
             .body(())
             .unwrap_or_else(|_| http::Response::new(()))
     };
+    let reply_headers = |status: u16, hdrs: &[(&str, &str)]| {
+        let mut builder = http::Response::builder().status(status);
+        for (k, v) in hdrs {
+            builder = builder.header(*k, *v);
+        }
+        builder
+            .body(())
+            .unwrap_or_else(|_| http::Response::new(()))
+    };
+
+    // h2 的 `:authority` 即 Host 头；对齐官方 hub.go:98-108 的 host/path 校验。
+    let authority = req.uri().host().unwrap_or("");
+    if !validate_host(authority, &hub.cfg().host) {
+        let _ = respond.send_response(reply(404), true);
+        return;
+    }
+    let path_only = target.split('?').next().unwrap_or("/");
+    let want_path = normalize_path(&hub.cfg().path);
+    if !path_only.starts_with(&want_path) {
+        let _ = respond.send_response(reply(404), true);
+        return;
+    }
 
     let (session, seq, _padding) = match hub.cfg().extract_meta(&headers, &target) {
         Some(v) => v,
@@ -389,7 +455,16 @@ async fn dispatch<F, Fut>(
         }
     };
 
+    // mode 门禁对齐官方 hub.go:157-161,202-206,244-248。
+    if let Err((status, _msg)) =
+        validate_mode_gate(hub.cfg(), &session, seq.as_deref(), method.as_str())
+    {
+        let _ = respond.send_response(reply(status), true);
+        return;
+    }
+
     if seq.is_some() && (method == http::Method::POST || method == http::Method::GET) {
+        // packet-up：seq 重组 + 尺寸/序号校验，复用 hub 状态机（与 h1 同源）。
         let carried = matches!(hub.cfg().uplink_placement(), "body" | "auto");
         let mut data = Vec::new();
         if carried {
@@ -415,8 +490,26 @@ async fn dispatch<F, Fut>(
                 return;
             }
         };
-        if !hub.push(&session, payload).await {
-            let _ = respond.send_response(reply(409), true);
+        let limit = hub.cfg().max_post_limit();
+        if payload.len() > limit {
+            let _ = respond.send_response(reply(413), true);
+            return;
+        }
+        let seq_num: u64 = match seq.as_deref().unwrap_or("").parse() {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = respond.send_response(reply(500), true);
+                return;
+            }
+        };
+        if let Err(e) = hub.push_packet(&session, seq_num, payload).await {
+            if dbg {
+                eprintln!("H2DBG packet push failed: {e:?}");
+            }
+            let status = match e {
+                PushError::QueueTooLarge | PushError::Closed | PushError::ReaderExists => 500,
+            };
+            let _ = respond.send_response(reply(status), true);
             return;
         }
         if let Ok(mut send) = respond.send_response(reply(200), false) {
@@ -426,19 +519,32 @@ async fn dispatch<F, Fut>(
     }
 
     if method == http::Method::POST {
-        // stream-up：请求体就是上行。
+        // stream-up：单 reader CAS，同会话重复 POST → 409（upload_queue.go:41-43）。
+        if !hub.acquire_stream_reader(&session).await {
+            let _ = respond.send_response(reply(409), true);
+            return;
+        }
         let mut send = match respond.send_response(reply(200), false) {
             Ok(s) => s,
-            Err(_) => return,
+            Err(_) => {
+                hub.release_stream_reader(&session).await;
+                return;
+            }
         };
         let mut body = req.into_body();
+        let hub2 = hub.clone();
+        let session2 = session.clone();
         tokio::spawn(async move {
             while let Some(chunk) = body.data().await {
                 match chunk {
                     Ok(buf) => {
                         let len = buf.len();
                         let _ = body.flow_control().release_capacity(len);
-                        if !hub.push(&session, buf.to_vec()).await {
+                        if hub2
+                            .push_stream_chunk(&session2, buf.to_vec())
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -446,6 +552,8 @@ async fn dispatch<F, Fut>(
                 }
             }
             let _ = send.send_data(Bytes::new(), true);
+            hub2.release_stream_reader(&session2).await;
+            hub2.remove_session(&session2).await;
         });
         return;
     }
@@ -458,7 +566,21 @@ async fn dispatch<F, Fut>(
                 return;
             }
         };
-        let mut send = match respond.send_response(reply(200), false) {
+        let ct = if hub.cfg().no_sse_header {
+            String::new()
+        } else {
+            "text/event-stream".to_string()
+        };
+        let pad = hub.cfg().padding_value();
+        let mut hdrs: Vec<(&str, &str)> = vec![
+            ("cache-control", "no-store"),
+            ("x-accel-buffering", "no"),
+            ("x-padding", &pad),
+        ];
+        if !ct.is_empty() {
+            hdrs.push(("content-type", &ct));
+        }
+        let mut send = match respond.send_response(reply_headers(200, &hdrs), false) {
             Ok(s) => s,
             Err(_) => return,
         };
@@ -712,6 +834,7 @@ mod tests {
                 sock,
                 std::sync::Arc::new(Vec::new()),
                 peer,
+                None,
                 |mut s: XhttpStream, _p| async move {
                     let mut buf = [0u8; 32];
                     let n = s.read(&mut buf).await.unwrap_or(0);
@@ -735,5 +858,28 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = c.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"echo:hello");
+    }
+
+    #[test]
+    fn h2_params_apply_is_lenient() {
+        // 合法对象：常见字段被接受，未知字段忽略，不 panic。
+        let mut b = h2::server::Builder::new();
+        let ok = serde_json::json!({
+            "maxConcurrentStreams": 64,
+            "initialWindowSize": 65536,
+            "maxReadFrameSize": 16384,
+            "maxHeaderListSize": 8192,
+            "maxUploadBufferPerConnection": 32768,
+            "unknownField": "ignored"
+        });
+        apply_h2_params(&mut b, &ok);
+        // 非对象 / 错误类型 / 空对象：全部 best-effort 忽略，不 panic。
+        let mut b2 = h2::server::Builder::new();
+        apply_h2_params(&mut b2, &serde_json::json!("bad"));
+        apply_h2_params(&mut b2, &serde_json::json!([1, 2]));
+        apply_h2_params(&mut b2, &serde_json::json!({"initialWindowSize": "not-a-number"}));
+        apply_h2_params(&mut b2, &serde_json::json!({}));
+        // None 走默认 Builder。
+        let _ = build_server(None);
     }
 }

@@ -81,6 +81,8 @@ pub struct XhttpConfig {
     pub download: Option<Box<XhttpConfig>>,
     /// 下载方向自己的对端地址（`downloadSettings.address:port`）；None 表示沿用主 server。
     pub peer: Option<String>,
+    /// 官方 `h2Params`（`http.HTTP2Config` 原始 JSON）；h2 服务端启动时 best-effort 应用。
+    pub h2_params: Option<serde_json::Value>,
 }
 
 /// 一个具体的 xhttp 请求目标：路径，加上 xray 可能用来承载
@@ -2334,6 +2336,18 @@ impl XhttpHub {
     /// 兼容 h2/h3 适配层的旧入口：按到达顺序入队（无 seq 重组）。
     pub async fn push(&self, id: &str, data: Vec<u8>) -> bool {
         self.push_stream_chunk(id, data).await.is_ok()
+    }
+
+    /// stream-up 长连 POST 占用单 reader（h2/h3 适配层共用，对齐 upload_queue.go CAS）。
+    pub async fn acquire_stream_reader(&self, id: &str) -> bool {
+        self.upsert_session(id).await.acquire_stream_reader()
+    }
+
+    /// stream-up 长连 POST 结束后释放 reader CAS。
+    pub async fn release_stream_reader(&self, id: &str) {
+        if let Some(sess) = self.sessions.lock().await.get(id) {
+            sess.release_stream_reader();
+        }
     }
 
     /// 下行 GET 打开：取走有序上行接收端，并启动泵把有界通道转发给 `XhttpStream`；

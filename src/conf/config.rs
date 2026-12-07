@@ -1979,6 +1979,11 @@ pub struct XhttpSettings {
     pub x_padding_obfs_mode: Option<bool>,
     #[serde(default, rename = "xmux", alias = "XmuxConfig")]
     pub xmux: Option<XmuxSettings>,
+    /// 官方 `h2Params`（proto field 30）：h2 载体的 `http.HTTP2Config` 原始 JSON，
+    /// 服务端 h2 启动时 best-effort 应用到 h2 crate Builder（hub.go:559-565）。
+    /// 畸形 JSON 语法在配置解析期即报错；非对象在 checks 层按官方 `failed to parse HTTP2Config` 拒绝。
+    #[serde(default, rename = "h2Params")]
+    pub h2_params: Option<serde_json::Value>,
     /// 官方 `extra` 会二次反序列化成 `conf.SplitHTTPConfig`；rxray 只保留原值。
     #[serde(default)]
     pub extra: Option<serde_json::Value>,

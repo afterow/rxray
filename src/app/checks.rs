@@ -643,6 +643,16 @@ pub(crate) fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpC
         }
         None => outer,
     };
+    // 官方 hub.go:559-565：h2Params 必须能反序列化为 `http.HTTP2Config`（JSON 对象），
+    // 非对象按 `failed to parse HTTP2Config` 拒绝启动；字段级类型错误在 serde 解析期即报错。
+    if let Some(v) = &s.h2_params {
+        if !v.is_object() {
+            eprintln!(
+                "Failed to start: failed to parse HTTP2Config: json: cannot unmarshal non-object into Go value of type http.HTTP2Config"
+            );
+            std::process::exit(1);
+        }
+    }
     let pad = s
         .x_padding_bytes
         .unwrap_or(config::RangeConfig { from: 0, to: 0 });
@@ -703,6 +713,7 @@ pub(crate) fn xhttp_cfg_from(s: Option<&config::XhttpSettings>) -> xhttp::XhttpC
             .map(|r| r.to)
             .unwrap_or(0),
         peer: None,
+        h2_params: s.h2_params.clone(),
         download: match s.download_settings.as_deref() {
             // 官方 `DownloadSettings` 是一份完整 `StreamSettings`：其 `xhttpSettings`
             // 供下载方向（GET）使用；`network` 必须是 xhttp（空视为默认 xhttp）。

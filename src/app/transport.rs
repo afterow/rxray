@@ -932,8 +932,16 @@ pub(crate) async fn open_transport_inner(
                     }
                     None => Default::default(),
                 };
+                // 透传 `tlsSettings.alpn`：xhttp over h2 必须在 ClientHello 里通告 `h2`，
+                // 否则官方 Go 服务端（alpn=["h2"]）会回退 HTTP/1.1，h2 preface 被拒
+                // （commit③ 四象限 D 实测）。空列表时与旧行为一致（不下发 ALPN 扩展）。
+                let alpn = ss
+                    .tls_settings
+                    .as_ref()
+                    .map(|t| t.alpn.clone())
+                    .unwrap_or_default();
                 let tls =
-                    tls13::connect_policy(base, &server_name, None, &policy, Vec::new()).await?;
+                    tls13::connect_policy(base, &server_name, None, &policy, alpn).await?;
                 Transport::Tls(tls)
             }
             // 官方把 `""` 与 `"none"` 都当明文：只有私网/回环/私有域名才允许，
