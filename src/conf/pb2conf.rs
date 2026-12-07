@@ -2424,8 +2424,30 @@ fn from_routing_rule(v: &Value) -> Result<Value, String> {
             rule.insert("attrs".into(), Value::Object(attrs.clone()));
         }
     }
-    if v.get("webhook").is_some() {
-        return Err("routing 规则的 webhook 暂不支持运行期转换".into());
+    // `xray.app.router.WebhookConfig`（RoutingRule 字段 #22）：url / deduplication /
+    // headers。官方 `parseFieldRule` 语义：url 为空（含字段缺省）时整条 webhook 不挂载，
+    // 也不报错；deduplication=0、headers 为空在 pb 线上本就缺省，反向不得写出多余字段，
+    // 否则正向重编码会与原始 pb 字节不一致。
+    if let Some(hook) = v.get("webhook") {
+        let Some(hook_obj) = hook.as_object() else {
+            return Err("routing 规则的 webhook 字段形态非法".into());
+        };
+        let url = hook_obj.get("url").and_then(|x| x.as_str()).unwrap_or("");
+        if !url.is_empty() {
+            let mut wh = Map::new();
+            wh.insert("url".into(), json!(url));
+            if let Some(d) = hook_obj.get("deduplication").and_then(|x| x.as_u64()) {
+                if d > 0 {
+                    wh.insert("deduplication".into(), json!(d));
+                }
+            }
+            if let Some(h) = hook_obj.get("headers").and_then(|x| x.as_object()) {
+                if !h.is_empty() {
+                    wh.insert("headers".into(), Value::Object(h.clone()));
+                }
+            }
+            rule.insert("webhook".into(), Value::Object(wh));
+        }
     }
     Ok(Value::Object(rule))
 }
@@ -2867,5 +2889,97 @@ mod tests {
         let back = config_from_pb(&pb).expect("leastload 应能反向");
         let again = crate::confpb::build_config(&back).expect("重编码应成功");
         assert_eq!(again, pb, "leastload 往返字节不一致");
+    }
+
+    /// webhook 往返公共流程：JSON → pb → 反向 JSON → 重编码 pb，断言逐字节一致，
+    /// 并返回反向得到的第一条规则 webhook 对象供字段断言。
+    fn webhook_roundtrip(raw: &str) -> Value {
+        let json: Value = serde_json::from_str(raw).unwrap();
+        let pb = crate::confpb::build_config(&json).expect("正向编码应成功");
+        let back = config_from_pb(&pb).expect("webhook 应能反向");
+        let again = crate::confpb::build_config(&back).expect("重编码应成功");
+        assert_eq!(again, pb, "webhook 往返字节不一致");
+        back["routing"]["rules"][0]["webhook"].clone()
+    }
+
+    /// 全字段：url + deduplication + 非空 headers 都应原样往返。
+    #[test]
+    fn routing_webhook_full_roundtrip() {
+        let raw = r#"{
+          "inbounds": [{"protocol": "socks", "port": 1080}],
+          "outbounds": [{"protocol": "freedom", "tag": "d"}],
+          "routing": {
+            "rules": [{
+              "type": "field", "domain": ["full:wh.test"], "outboundTag": "d",
+              "webhook": {
+                "url": "http://127.0.0.1:9/alert",
+                "deduplication": 300,
+                "headers": {"X-API-Key": "k"}
+              }
+            }]
+          }
+        }"#;
+        let hook = webhook_roundtrip(raw);
+        assert_eq!(hook["url"], "http://127.0.0.1:9/alert");
+        assert_eq!(hook["deduplication"], 300);
+        assert_eq!(hook["headers"]["X-API-Key"], "k");
+        assert_eq!(hook.as_object().unwrap().len(), 3);
+    }
+
+    /// headers 为空对象：正向本就丢弃，反向不得写出 `headers` 多余字段。
+    #[test]
+    fn routing_webhook_empty_headers_roundtrip() {
+        let raw = r#"{
+          "inbounds": [{"protocol": "socks", "port": 1081}],
+          "outbounds": [{"protocol": "freedom", "tag": "d"}],
+          "routing": {
+            "rules": [{
+              "type": "field", "domain": ["full:eh.test"], "outboundTag": "d",
+              "webhook": {"url": "http://127.0.0.1:9/alert", "headers": {}}
+            }]
+          }
+        }"#;
+        let hook = webhook_roundtrip(raw);
+        assert_eq!(hook["url"], "http://127.0.0.1:9/alert");
+        assert!(hook.get("headers").is_none(), "空 headers 不得写出");
+        assert!(hook.get("deduplication").is_none());
+        assert_eq!(hook.as_object().unwrap().len(), 1);
+    }
+
+    /// deduplication=0：正向按 0 值丢弃，反向不得写出 `deduplication` 多余字段。
+    #[test]
+    fn routing_webhook_dedup_zero_roundtrip() {
+        let raw = r#"{
+          "inbounds": [{"protocol": "socks", "port": 1082}],
+          "outbounds": [{"protocol": "freedom", "tag": "d"}],
+          "routing": {
+            "rules": [{
+              "type": "field", "domain": ["full:d0.test"], "outboundTag": "d",
+              "webhook": {"url": "http://127.0.0.1:9/alert", "deduplication": 0}
+            }]
+          }
+        }"#;
+        let hook = webhook_roundtrip(raw);
+        assert_eq!(hook["url"], "http://127.0.0.1:9/alert");
+        assert!(hook.get("deduplication").is_none(), "deduplication=0 不得写出");
+        assert!(hook.get("headers").is_none());
+        assert_eq!(hook.as_object().unwrap().len(), 1);
+    }
+
+    /// 空 url（含缺省）：官方 `parseFieldRule` 不挂 webhook 也不报错，反向结果不含 webhook。
+    #[test]
+    fn routing_webhook_empty_url_ignored() {
+        for hook in [
+            json!({"url": ""}),
+            json!({}),
+            json!({"url": "", "deduplication": 5, "headers": {"X-API-Key": "k"}}),
+        ] {
+            let rule = json!({"TargetTag": {"Tag": "d"}, "webhook": hook});
+            let out = from_routing_rule(&rule).expect("空 url webhook 不应报错");
+            assert!(out.get("webhook").is_none(), "空 url 应省略 webhook：{out}");
+        }
+        // 解码层不可能产出非对象 webhook；若真出现非法形态仍显式报错，不静默丢弃。
+        let bad = json!({"TargetTag": {"Tag": "d"}, "webhook": 123});
+        assert!(from_routing_rule(&bad).is_err());
     }
 }
