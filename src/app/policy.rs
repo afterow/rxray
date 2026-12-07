@@ -191,6 +191,17 @@ pub(crate) fn pipe_capacity(level: u32) -> usize {
     capacity_of(buffer_size(level))
 }
 
+/// 另外四个只影响官方内部实现路径、线上行为不变的开关，这里留作对照记录
+/// （不读取、不改变行为，官方侧也没有额外日志）：
+/// - `XRAY_BUF_SPLICE`（`xray.buf.splice`，默认 auto）——只切换 freedom 出站的
+///   `splice(2)` 零拷贝读法，字节不变；
+/// - `XRAY_VMESS_PADDING`（`xray.vmess.padding`）——只在 `security: none` 这种
+///   官方本来就不走 padding 的配置上有差别，正常 `auto/aes128-gcm/chacha20` 一律
+///   已加填充；
+/// - `XRAY_CONE_DISABLED`（`xray.cone.disabled`）——关掉 full-cone 复用；
+///   rxray 的 mux xudp 本来就是「每会话一个 socket」，等价于 cone disabled；
+/// - `XRAY_XUDP_SHOW`（`xray.xudp.show`）——只多打一行 globalID 日志。
+///
 /// `XRAY_BUF_READV`：官方仅用它切换 `common/buf` 的 readv 读法，
 /// 不改变任何线上字节。rxray 的读侧是 tokio，没有对应的 readv 开关，
 /// 这里只按官方口径读取值（`enable`/`true`）供启动日志与文档对齐。
@@ -204,12 +215,76 @@ pub(crate) fn buf_readv_enabled() -> bool {
     false
 }
 
+/// `XRAY_XUDP_BASEKEY`：官方 `common/xudp.init.0` 在包初始化阶段解码
+/// `RawURLEncoding` 的 32 字节 key，长度不对直接 panic（连子命令都起不来）。
+///
+/// rxray 的 mux xudp 没有「按入站源地址算 globalID」这层，key 用不到，
+/// 但「坏值必须启动失败」这件事是与官方一致的行为，这里照样校验并给出
+/// 官方原文 `xray.xudp.basekey: invalid value (BaseKey must be 32 bytes): <raw> len <n>`。
+pub(crate) fn xudp_basekey_panic() -> Option<String> {
+    let raw = env_flag_value("xray.xudp.basekey", "XRAY_XUDP_BASEKEY")?;
+    use base64::Engine as _;
+    let t = raw.trim();
+    // Go 的 `RawURLEncoding.DecodeString` 遇到尾部残字时返回「已解出的前缀 + 错误」，
+    // 官方 panic 里的 len 就是这个前缀长度（如 "short" → 3），这里按同样口径算。
+    let (decoded_len, ok) = match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(t) {
+        Ok(k) => (k.len(), k.len() == 32),
+        Err(_) => {
+            let n = t.len();
+            (
+                n / 4 * 3
+                    + if n % 4 == 2 {
+                        1
+                    } else if n % 4 == 3 {
+                        2
+                    } else {
+                        0
+                    },
+                false,
+            )
+        }
+    };
+    if ok {
+        return None;
+    }
+    Some(format!(
+        "common/xudp: xray.xudp.basekey: invalid value (BaseKey must be 32 bytes): {raw} len {decoded_len}"
+    ))
+}
+
+/// 官方 `platform.EnvFlag.GetValue`：先查带点名字，再查规范化的大写名字。
+fn env_flag_value(dotted: &str, alt: &str) -> Option<String> {
+    std::env::var(dotted)
+        .ok()
+        .or_else(|| std::env::var(alt).ok())
+        .filter(|v| !v.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn cfg_of(raw: &str) -> crate::Config {
         serde_json::from_str(raw).expect("配置应能解析")
+    }
+
+    #[test]
+    fn xudp_basekey_accepts_only_32_bytes() {
+        std::env::remove_var("xray.xudp.basekey");
+        std::env::remove_var("XRAY_XUDP_BASEKEY");
+        assert!(xudp_basekey_panic().is_none());
+        // 43 个字符的 RawURLEncoding 正好 32 字节。
+        std::env::set_var(
+            "XRAY_XUDP_BASEKEY",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        );
+        assert!(xudp_basekey_panic().is_none());
+        std::env::set_var("XRAY_XUDP_BASEKEY", "short");
+        let e = xudp_basekey_panic().unwrap();
+        // 官方 `RawURLEncoding.DecodeString("short")` 只解出前 4 个字符的 3 字节。
+        assert!(e.starts_with("common/xudp: xray.xudp.basekey:"));
+        assert!(e.ends_with("invalid value (BaseKey must be 32 bytes): short len 3"));
+        std::env::remove_var("XRAY_XUDP_BASEKEY");
     }
 
     #[test]
