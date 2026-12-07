@@ -638,13 +638,167 @@ fn from_freedom(obj: &Map<String, Value>) -> Result<Value, String> {
             settings.insert("redirect".into(), json!(text));
         }
     }
-    if obj.get("finalRules").is_some() || obj.get("fragment").is_some() {
-        return Err("freedom 的 finalRules / fragment 暂不支持运行期转换".into());
+    if let Some(rules) = obj.get("finalRules").and_then(|x| x.as_array()) {
+        let mut list = Vec::new();
+        for r in rules {
+            list.push(from_freedom_final_rule(r)?);
+        }
+        settings.insert("finalRules".into(), Value::Array(list));
     }
-    if obj.get("noises").is_some() {
-        return Err("freedom 的 noises 暂不支持运行期转换".into());
+    if let Some(frag) = obj.get("fragment").filter(|x| !x.is_null()) {
+        settings.insert("fragment".into(), from_freedom_fragment(frag)?);
+    }
+    if let Some(list) = obj.get("noises").and_then(|x| x.as_array()) {
+        let mut noises = Vec::new();
+        for n in list {
+            noises.push(from_freedom_noise(n)?);
+        }
+        settings.insert("noises".into(), Value::Array(noises));
     }
     Ok(Value::Object(settings))
+}
+
+/// 整数区间反向成 JSON 侧写法：两端相同给数字，否则给 `"min-max"`。
+fn range_text(min: u64, max: u64) -> Value {
+    if min == max {
+        json!(min)
+    } else {
+        json!(format!("{min}-{max}"))
+    }
+}
+
+fn from_freedom_final_rule(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "freedom.finalRules")?;
+    let mut out = Map::new();
+    // pb 侧只有 `Block` 才写 `action`；JSON 侧 `action` 必填（缺省会报 unknown action）。
+    let block = str_of(v, "action").is_some_and(|a| a.eq_ignore_ascii_case("Block"));
+    out.insert(
+        "action".into(),
+        json!(if block { "block" } else { "allow" }),
+    );
+    if let Some(list) = obj.get("networks").and_then(|x| x.as_array()) {
+        let mut nets = Vec::new();
+        for n in list {
+            let name = n.as_str().unwrap_or("").to_lowercase();
+            if !name.is_empty() && name != "unknown" {
+                nets.push(json!(name));
+            }
+        }
+        if !nets.is_empty() {
+            out.insert("network".into(), Value::Array(nets));
+        }
+    }
+    if let Some(p) = obj.get("portList").filter(|x| !x.is_null()) {
+        out.insert("port".into(), p.clone());
+    }
+    if let Some(list) = obj.get("ip").and_then(|x| x.as_array()) {
+        let mut rules = Vec::new();
+        for item in list {
+            rules.push(json!(ip_rule_text(item)?));
+        }
+        if !rules.is_empty() {
+            out.insert("ip".into(), Value::Array(rules));
+        }
+    }
+    if let Some(delay) = obj.get("delay") {
+        let min = u64_of(delay, "min").unwrap_or(0);
+        let max = u64_of(delay, "max").unwrap_or(0);
+        if min > 0 || max > 0 {
+            out.insert("delay".into(), range_text(min, max));
+        }
+    }
+    if let Some(level) = str_of(v, "logLevel") {
+        let text = match level.as_str() {
+            "Unknown" => "none",
+            "Debug" => "debug",
+            "Warning" => "warning",
+            "Error" => "error",
+            // 空值等价 info，官方 block 规则总写 "Info"。
+            _ => "info",
+        };
+        if text != "info" {
+            out.insert("logLevel".into(), json!(text));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn from_freedom_fragment(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "freedom.fragment")?;
+    let from = u64_of(v, "packetsFrom").unwrap_or(0);
+    let to = u64_of(v, "packetsTo").unwrap_or(0);
+    let packets = if from == 0 && to == 1 {
+        json!("tlshello")
+    } else if from == 0 && to == 0 {
+        json!("")
+    } else {
+        json!(format!("{from}-{to}"))
+    };
+    let length = range_text(
+        u64_of(v, "lengthMin").unwrap_or(0),
+        u64_of(v, "lengthMax").unwrap_or(0),
+    );
+    let interval = range_text(
+        u64_of(v, "intervalMin").unwrap_or(0),
+        u64_of(v, "intervalMax").unwrap_or(0),
+    );
+    let mut out = Map::new();
+    out.insert("packets".into(), packets);
+    out.insert("length".into(), length);
+    out.insert("interval".into(), interval);
+    let split_min = u64_of(v, "maxSplitMin").unwrap_or(0);
+    let split_max = u64_of(v, "maxSplitMax").unwrap_or(0);
+    if split_min > 0 || split_max > 0 {
+        out.insert("maxSplit".into(), range_text(split_min, split_max));
+    }
+    let _ = obj;
+    Ok(Value::Object(out))
+}
+
+fn from_freedom_noise(v: &Value) -> Result<Value, String> {
+    let obj = body(v, "freedom.noises")?;
+    let mut out = Map::new();
+    let length_min = u64_of(v, "lengthMin").unwrap_or(0);
+    let length_max = u64_of(v, "lengthMax").unwrap_or(0);
+    if length_min > 0 || length_max > 0 {
+        // `rand` 只留长度区间，类型由「无 packet 字节、只有 length*」反推。
+        out.insert("type".into(), json!("rand"));
+        out.insert("packet".into(), range_text(length_min, length_max));
+    } else {
+        let bytes: Vec<u8> = obj
+            .get("packet")
+            .and_then(|x| x.as_array())
+            .map(|list| {
+                list.iter()
+                    .map(|b| b.as_u64().unwrap_or(0) as u8)
+                    .collect::<Vec<u8>>()
+            })
+            .unwrap_or_default();
+        // `str` / `hex` / `base64` 在 pb 里都是同一份字节数组，反向只能按可打印性选一种；
+        // 三种写法重新编码出的 pb 完全一致。
+        if !bytes.is_empty()
+            && bytes
+                .iter()
+                .all(|b| *b == 0x20 || (0x21..=0x7e).contains(b))
+        {
+            out.insert("type".into(), json!("str"));
+            out.insert("packet".into(), json!(String::from_utf8_lossy(&bytes)));
+        } else {
+            out.insert("type".into(), json!("hex"));
+            out.insert("packet".into(), json!(hex_lower(&bytes)));
+        }
+    }
+    let delay_min = u64_of(v, "delayMin").unwrap_or(0);
+    let delay_max = u64_of(v, "delayMax").unwrap_or(0);
+    if delay_min > 0 || delay_max > 0 {
+        out.insert("delay".into(), range_text(delay_min, delay_max));
+    }
+    if let Some(apply) = str_of(v, "applyTo") {
+        if !apply.is_empty() {
+            out.insert("applyTo".into(), json!(apply));
+        }
+    }
+    Ok(Value::Object(out))
 }
 
 fn from_blackhole(obj: &Map<String, Value>) -> Result<Value, String> {
@@ -1951,5 +2105,11 @@ mod tests {
             eprintln!("  不一致 {m}");
         }
         assert!(mismatched.is_empty(), "存在翻译后重编码不一致的配置");
+        // 覆盖率下限：freedom 的 finalRules / fragment / noises 接上后从 123/268 升到 206/268，
+        // 这里钉住 76%，防止后续把已经能翻的构造又退回「暂不支持」。
+        assert!(
+            supported * 100 >= total * 76,
+            "pb 运行期转换覆盖率退化：{supported}/{total}"
+        );
     }
 }
