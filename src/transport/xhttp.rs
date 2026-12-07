@@ -886,6 +886,24 @@ impl BufferedPosts {
     }
 }
 
+/// 上行带 `scMaxBufferedPosts` 背压的流（`packet-up` 的两条路径共用同一套槽位）：
+/// `poll_write` 先占槽，写任务把块真正送出去后再归还；槽位占满时调用方被挂起，
+/// 不会在内存里无界堆积。
+fn uplink_stream(
+    up_tx: UnboundedSender<Vec<u8>>,
+    down_rx: UnboundedReceiver<Vec<u8>>,
+    flow: std::sync::Arc<BufferedPosts>,
+) -> XhttpStream {
+    XhttpStream {
+        tx: Some(up_tx),
+        rx: down_rx,
+        pending: None,
+        _guard: None,
+        pool_slot: None,
+        flow: Some(flow),
+    }
+}
+
 impl XhttpStream {
     pub(crate) fn from_parts(
         tx: Option<UnboundedSender<Vec<u8>>>,
@@ -1163,6 +1181,11 @@ pub async fn connect_browser_packet_up(
     });
 
     let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+    // 与 TCP 的 `packet-up` 一致：排队中的上行块占槽位，浏览器一侧慢
+    // （或标签页被关掉）时调用方会被挂起，而不是把整个隧道的上行数据
+    // 都堆在内存里。
+    let flow = BufferedPosts::new(cfg.buffered_posts());
+    let flow_w = flow.clone();
     let cfgc = cfg.clone();
     let session = session.to_string();
     let server = server.to_string();
@@ -1197,13 +1220,16 @@ pub async fn connect_browser_packet_up(
                     r.as_ref().err().map(|e| e.to_string())
                 );
             }
+            // 不论成功失败都要还槽：失败会跳出循环，但已占的槽位仍要清掉，
+            // 否则同一流上残留的许可会永久少一个。
+            flow_w.release();
             if r.is_err() {
                 break;
             }
         }
     });
 
-    Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+    Ok(uplink_stream(up_tx, down_rx, flow))
 }
 
 pub async fn connect<S>(stream: S, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream>
@@ -2438,6 +2464,21 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = c.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"echo:hello");
+    }
+
+    /// 浏览器拨号器的 `packet-up` 必须和 TCP 版一样带 `scMaxBufferedPosts`：
+    /// 上行块占满后 `poll_write` 要挂起，不能无限往通道里塞。
+    #[tokio::test]
+    async fn browser_packet_up_write_is_backpressured() {
+        let (up_tx, _up_rx) = unbounded_channel::<Vec<u8>>();
+        // `_up_rx` 故意不消费：模拟浏览器一侧慢/挂住。
+        let (_down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
+        let mut s = uplink_stream(up_tx, down_rx, BufferedPosts::new(2));
+        s.write_all(b"a").await.unwrap();
+        s.write_all(b"b").await.unwrap();
+        // 第 3 片必须挂起（2 个槽位已被前两片占住）。
+        let r = tokio::time::timeout(std::time::Duration::from_millis(80), s.write_all(b"c")).await;
+        assert!(r.is_err(), "第 3 片应被背压挂起，而不是继续堆进通道");
     }
 
     #[test]
