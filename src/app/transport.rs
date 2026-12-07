@@ -627,7 +627,15 @@ pub(crate) async fn open_transport(
     if is_xhttp {
         // 官方 splithttp 出站拨号/握手失败一律静默（实测 404/半关/拒绝三例均无
         // `failed to process outbound traffic` 行）；这里用专用前缀让日志层跳过。
-        return r.map_err(|e| io::Error::other(format!("xhttp: silent dial failure: {e}")));
+        // 浏览器拨号器自己的错误不走这套：官方 BrowserDialerClient 的
+        // `OpenStream` 失败是普通出站错误，必须能被看见。
+        return r.map_err(|e| {
+            if e.to_string().contains("browser dialer") {
+                io::Error::other(e.to_string())
+            } else {
+                io::Error::other(format!("xhttp: silent dial failure: {e}"))
+            }
+        });
     }
     r
 }
@@ -778,6 +786,20 @@ pub(crate) async fn open_transport_inner(
             .await
             .map_err(|e| io::Error::other(format!("browser dialer: {e}")))?;
         return Ok(Transport::Browser(conn));
+    }
+    // `XRAY_BROWSER_DIALER` 下的 xhttp：官方 `getHTTPClient` 在 REALITY 之外
+    // 一律用 `BrowserDialerClient`，连 TCP/TLS 都不建。该 client 的 `OpenStream`
+    // 对带 body 的请求直接报「bidirectional streaming…」，所以只有 packet-up 可用。
+    if network == "xhttp" && browser_dialer::active() && security != "reality" {
+        if mode == "packet-up" {
+            let session = xhttp::random_session();
+            let secure = matches!(security.as_str(), "tls");
+            let conn = xhttp::connect_browser_packet_up(&xcfg, &session, server, secure).await?;
+            return Ok(Transport::H2(Box::new(conn)));
+        }
+        return Err(io::Error::other(
+            "bidirectional streaming for browser dialer not implemented yet",
+        ));
     }
     // HTTP/3 上的 XHTTP：TLS 由 QUIC 负责，因此不使用外层 TCP/TLS。
     let use_h3 = network == "xhttp" && decide_xhttp_version(ss) == "3";

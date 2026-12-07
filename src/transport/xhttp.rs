@@ -1074,6 +1074,138 @@ fn h1_head(cfg: &XhttpConfig, method: &str, t: &HttpTarget, extra: &[(&str, &str
     head
 }
 
+/// 把 `cookie` 头拆成浏览器拨号器要的 `(name, value)` 列表：
+/// 浏览器里 `Set-Cookie`/`Cookie` 头是禁止设置的，官方改用 `document.cookie`。
+fn split_cookie_header(
+    headers: Vec<(String, String)>,
+) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let mut hs = Vec::with_capacity(headers.len());
+    let mut cookies = Vec::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("cookie") {
+            for pair in v.split(';') {
+                if let Some((name, value)) = pair.trim().split_once('=') {
+                    cookies.push((name.trim().to_string(), value.trim().to_string()));
+                }
+            }
+            continue;
+        }
+        hs.push((k, v));
+    }
+    (hs, cookies)
+}
+
+/// 浏览器拨号器版的 `packet-up`，对应官方 `BrowserDialerClient`：
+/// 下行是一条 GET（`FillStreamRequest`，body 为 nil），上行每片是一次非流式请求
+/// （`FillPacketRequest` → `DialPacket`，浏览器回 `ok` 才算送出一片）。
+///
+/// 官方在 `OpenStream` 里对带 body 的请求直接报
+/// `bidirectional streaming for browser dialer not implemented yet`，
+/// 所以 `stream-one` / `stream-up` 在浏览器模式下没有可用路径。
+/// 官方 `dialer.go:302-320` 的浏览器 URI：scheme 由是否有 TLS 决定
+/// （浏览器模式下 REALITY 已被排除，所以只有 `https` / `http` 两种），
+/// host 取 `xhttpSettings.host` → 目标地址，非默认端口才带端口。
+fn browser_uri(cfg: &XhttpConfig, t: &HttpTarget, server: &str, secure: bool) -> String {
+    let (target_host, port) = match server.rsplit_once(':') {
+        Some((h, p)) => (h, p),
+        None => (server, ""),
+    };
+    let mut host = match cfg.host.as_deref() {
+        Some(h) if !h.is_empty() => h.to_string(),
+        _ => target_host.to_string(),
+    };
+    let scheme = if secure { "https" } else { "http" };
+    let default_port = (scheme == "http" && port == "80") || (scheme == "https" && port == "443");
+    if !default_port && !port.is_empty() {
+        host.push(':');
+        host.push_str(port);
+    }
+    let mut u = format!("{scheme}://{host}{}", t.path);
+    if !t.query.is_empty() {
+        u.push('?');
+        u.push_str(&t.query_string());
+    }
+    u
+}
+
+pub async fn connect_browser_packet_up(
+    cfg: &XhttpConfig,
+    session: &str,
+    server: &str,
+    secure: bool,
+) -> io::Result<XhttpStream> {
+    let down_target = cfg.build_target(Some(session), None);
+    let down_uri = browser_uri(cfg, &down_target, server, secure);
+    let mut down_headers = cfg.extra_headers.clone();
+    down_headers.extend(down_target.headers.clone());
+    if let Some(c) = down_target.cookie_header() {
+        down_headers.push(("cookie".to_string(), c));
+    }
+    let (down_headers, down_cookies) = split_cookie_header(down_headers);
+    let down = crate::transport::browser_dialer::dial_get(&down_uri, &down_headers, &down_cookies)
+        .await
+        .map_err(|e| io::Error::other(format!("browser dialer: {e}")))?;
+
+    let (down_tx, down_rx) = unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let mut rd = down;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if down_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let (up_tx, mut up_rx) = unbounded_channel::<Vec<u8>>();
+    let cfgc = cfg.clone();
+    let session = session.to_string();
+    let server = server.to_string();
+    tokio::spawn(async move {
+        let mut seq = 0u64;
+        while let Some(chunk) = up_rx.recv().await {
+            if std::env::var_os("RXRAY_DBG").is_some() {
+                eprintln!("XDBG browser packet {} bytes seq={}", chunk.len(), seq);
+            }
+            let seq_str = seq.to_string();
+            seq += 1;
+            // `uplinkDataPlacement` 为 body（缺省）时载荷走 body，
+            // 否则由 `build_packet_target` 编进头 / cookie。
+            let in_body = cfgc.uplink_placement() == PLACEMENT_BODY;
+            let target = cfgc.build_packet_target(Some(&session), Some(&seq_str), &chunk);
+            let uri = browser_uri(&cfgc, &target, &server, secure);
+            let mut headers = cfgc.extra_headers.clone();
+            headers.extend(target.headers.clone());
+            if let Some(c) = target.cookie_header() {
+                headers.push(("cookie".to_string(), c));
+            }
+            let (method, headers) = (cfgc.uplink_method(), headers);
+            let (headers, cookies) = split_cookie_header(headers);
+            let body: &[u8] = if in_body { &chunk } else { &[] };
+            let r = crate::transport::browser_dialer::dial_packet(
+                &method, &uri, &headers, &cookies, body,
+            )
+            .await;
+            if std::env::var_os("RXRAY_DBG").is_some() {
+                eprintln!(
+                    "XDBG browser packet result {:?}",
+                    r.as_ref().err().map(|e| e.to_string())
+                );
+            }
+            if r.is_err() {
+                break;
+            }
+        }
+    });
+
+    Ok(XhttpStream::from_parts(Some(up_tx), down_rx, None))
+}
+
 pub async fn connect<S>(stream: S, cfg: &XhttpConfig, session: &str) -> io::Result<XhttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
