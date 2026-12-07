@@ -255,11 +255,18 @@ impl VisionState {
 /// 读任务据此在对端开始发裸字节之前停止解密
 /// （该块本身仍会交给解填充器）。
 pub fn payload_has_direct(payload: &[u8], uuid: Option<&[u8; 16]>) -> bool {
+    // 官方只在 VLESS Vision 的连接上扫这个块（`proxy/vless/outbound` 里的
+    // `switchToRaw` 由 vision 开关决定）；没有 uuid 说明这条 TLS 流跟 vision
+    // 无关（masque / 普通 vless / fallback 都在这一类），绝不能扫——否则
+    // 任意首字节恰好等于 `CMD_DIRECT`、且后 4 字节能拼出合法长度的载荷
+    // （例如 h2 里长度 0x02xx 的 DATA 帧）都会被误判成「对端切成裸流」，
+    // 之后读任务直接把 TLS 记录密文上交，h2 立刻报 frame with invalid size。
+    let Some(uuid) = uuid else {
+        return false;
+    };
     let mut pos = 0usize;
-    if let Some(uuid) = uuid {
-        if payload.len() >= 16 && payload[..16] == uuid[..] {
-            pos = 16;
-        }
+    if payload.len() >= 16 && payload[..16] == uuid[..] {
+        pos = 16;
     }
     loop {
         if payload.len() < pos + 5 {
@@ -466,6 +473,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UnpadReader<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 没有 uuid（非 vision 流）时一律不扫，避免 h2 帧被误判成 `CMD_DIRECT`。
+    #[test]
+    fn payload_has_direct_needs_uuid() {
+        // 首字节 0x02 = CMD_DIRECT，后两字节 0x02 0x00 让 content=512、padding=0，
+        // 总计 517 字节 —— 正是 h2 长度 0x0200 的 DATA 帧开头。
+        let mut payload = vec![0u8; 517];
+        payload[0] = CMD_DIRECT;
+        payload[1] = 0x02;
+        payload[2] = 0x00;
+        payload[3] = 0x00;
+        payload[4] = 0x00;
+        assert!(!payload_has_direct(&payload, None));
+        let uuid = [7u8; 16];
+        let mut with_uuid = uuid.to_vec();
+        with_uuid.extend_from_slice(&payload);
+        assert!(payload_has_direct(&with_uuid, Some(&uuid)));
+    }
 
     fn server_hello(cipher: [u8; 2], with_tls13: bool) -> Vec<u8> {
         // 真实的 ServerHello 都大于 79 字节；官方解析器需要这么多
