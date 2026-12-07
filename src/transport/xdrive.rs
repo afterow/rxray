@@ -299,6 +299,8 @@ impl LocalStorage {
 #[derive(Clone, Debug)]
 pub enum Storage {
     Local(LocalStorage),
+    /// `service: "template"`：把每次操作变成一次可变模板的 REST 调用。
+    Template(std::sync::Arc<crate::transport::xdrive_template::TemplateStorage>),
 }
 
 impl Storage {
@@ -311,9 +313,23 @@ impl Storage {
                 let folder = x.and_then(|x| x.remote_folder.clone()).unwrap_or_default();
                 Ok(Storage::Local(LocalStorage::new(&folder)?))
             }
+            "template" => {
+                let Some(value) = x.and_then(|x| x.template.as_ref()) else {
+                    return Err("infra/conf: service \"template\" needs a \"template\" object".into());
+                };
+                let folder = x
+                    .and_then(|x| x.remote_folder.clone())
+                    .unwrap_or_default();
+                let secrets = x.map(|x| x.secrets.clone()).unwrap_or_default();
+                Ok(Storage::Template(std::sync::Arc::new(
+                    crate::transport::xdrive_template::TemplateStorage::build(
+                        value, &folder, &secrets,
+                    )?,
+                )))
+            }
             "" => Err("xdrive: \"service\" is required".into()),
             other => Err(format!(
-                "xdrive: service \"{other}\" is not implemented in rxray yet (only \"local\")"
+                "infra/conf: unknown \"service\": \"{other}\", use \"google-drive\", \"template\", \"s3\" or \"local\""
             )),
         }
     }
@@ -321,24 +337,48 @@ impl Storage {
     async fn put(&self, name: &str, data: &[u8]) -> Result<(), String> {
         match self {
             Storage::Local(s) => s.put(name, data).await,
+            Storage::Template(s) => {
+                let (s, name, data) = (s.clone(), name.to_string(), data.to_vec());
+                tokio::task::spawn_blocking(move || s.put(&name, &data))
+                    .await
+                    .map_err(|e| format!("template storage join error: {e}"))?
+            }
         }
     }
 
     async fn get(&self, name: &str) -> Result<Vec<u8>, String> {
         match self {
             Storage::Local(s) => s.get(name).await,
+            Storage::Template(s) => {
+                let (s, name) = (s.clone(), name.to_string());
+                tokio::task::spawn_blocking(move || s.get(&name))
+                    .await
+                    .map_err(|e| format!("template storage join error: {e}"))?
+            }
         }
     }
 
     async fn delete(&self, name: &str) -> Result<(), String> {
         match self {
             Storage::Local(s) => s.delete(name).await,
+            Storage::Template(s) => {
+                let (s, name) = (s.clone(), name.to_string());
+                tokio::task::spawn_blocking(move || s.delete(&name))
+                    .await
+                    .map_err(|e| format!("template storage join error: {e}"))?
+            }
         }
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
         match self {
             Storage::Local(s) => s.list(prefix).await,
+            Storage::Template(s) => {
+                let (s, prefix) = (s.clone(), prefix.to_string());
+                tokio::task::spawn_blocking(move || s.list(&prefix))
+                    .await
+                    .map_err(|e| format!("template storage join error: {e}"))?
+            }
         }
     }
 }
