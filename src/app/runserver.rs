@@ -681,7 +681,12 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                     }
                     if params.xhttp_h2 {
                         let trusted = Arc::new(params.trusted_xff.clone());
-                        if let Err(e) = http2::serve_streams(socket, trusted, peer, move |s, p| {
+                        if let Err(e) = http2::serve_streams(
+                            socket,
+                            trusted,
+                            peer,
+                            xhttp_cfg.h2_params.clone(),
+                            move |s, p| {
                             let udp_ctx = udp_ctx.clone();
                             let tcp_ctx = tcp_ctx.clone();
                             let users = users.clone();
@@ -909,7 +914,12 @@ transport/internet: failed to listen on address: {addr} > {inner}",
                         if params.xhttp_h2 {
                             let trusted = Arc::new(params.trusted_xff.clone());
                             if let Err(e) =
-                                http2::serve_streams(stream, trusted, peer, move |s, p| {
+                                http2::serve_streams(
+                                    stream,
+                                    trusted,
+                                    peer,
+                                    xhttp_cfg.h2_params.clone(),
+                                    move |s, p| {
                                     let udp_ctx = udp_ctx.clone();
                                     let tcp_ctx = tcp_ctx.clone();
                                     let users = users.clone();

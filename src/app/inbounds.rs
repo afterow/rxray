@@ -173,7 +173,9 @@ pub(crate) async fn run_trojan_server(
             ws: None,
             httpupgrade: None,
             xhttp: false,
-            xhttp_h2: false,
+            // h2 是 TLS/ALPN 载体而非独立 mode：alpn 恰好 ["http/1.1"] 走 h1，
+            // 其余（["h2"]/空/多元素）由 decide_xhttp_version 判为 h2（对齐 dialer.go:82-99）。
+            xhttp_h2: crate::app::transport::decide_xhttp_version(ss) != "1.1",
             trusted_xff: Vec::new(),
             http_obfs: http_obfs_enabled(ss),
             grpc: None,
