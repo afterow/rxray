@@ -31,12 +31,6 @@ pub(crate) async fn async_main() {
                 std::process::exit(1);
             }
         }
-        Command::Unimplemented(name) => {
-            eprintln!(
-                "rxray: command \"{name}\" is not implemented yet (official 26.11.9 ships it)"
-            );
-            std::process::exit(1);
-        }
         Command::Api(args) => {
             if let Err(e) = api_cli::run(&args).await {
                 if !e.text.is_empty() {
