@@ -42,6 +42,7 @@ pub(crate) mod tls_tools;
 pub(crate) mod udp_filter;
 pub(crate) mod ws;
 pub(crate) mod xdrive;
+pub(crate) mod xdrive_gdrive;
 pub(crate) mod xdrive_s3;
 pub(crate) mod xdrive_template;
 pub(crate) mod xhttp;
