@@ -12,10 +12,6 @@ pub(crate) enum Command {
     Test(Vec<String>),
     Version,
     Help(Vec<String>),
-    /// 官方有、rxray 尚未实现的命令（先如实报未实现，不伪装成 unknown command）
-    // 未实现命令的占位分支，帮助文案里仍会列出。
-    #[allow(dead_code)]
-    Unimplemented(String),
     Convert(Vec<String>),
     Api(Vec<String>),
     /// 官方生成器命令：`uuid -i <text>`
