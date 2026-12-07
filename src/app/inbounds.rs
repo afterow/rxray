@@ -17,7 +17,10 @@ pub(crate) async fn run_trojan_server(
     // trojan/shadowsocks/socks）时走 `open_udp_outbound` 真转发，block 才丢。
     // 与官方 `proxy/trojan/server.go::handleUDPPayload` 的 dispatcher 语义一致，
     // 端到端见 `testenv/e2e/udp_server_path_socks_out_e2e.py`。
-    let proxies = build_proxies(cfg)?;
+    let mut proxies = build_proxies(cfg)?;
+    // wireguard/hysteria/masque 是隧道型出站（不在 build_proxies 的五类里），
+    // 从已构建的 ctx.misc 合成成带 udp_via 的 ProxyOut，服务端 UDP 才能 Forward。
+    proxies.extend(crate::tunnel_proxies_from_misc(&ctx.misc));
     let router = route::Router::from_config(cfg).map(|r| {
         std::sync::Arc::new(trojan_server::UdpRouter {
             router: r,

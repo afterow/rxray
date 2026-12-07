@@ -839,6 +839,7 @@ mod route_tests {
             socks_server: None,
             vmess_security: None,
             vmess_experiments: None,
+            udp_via: None,
         })
     }
 
@@ -912,6 +913,121 @@ mod route_tests {
             udp_route(Some(&u), "127.0.0.1", 39195, "in"),
             UdpVerdict::Direct
         ));
+    }
+
+    /// 隧道型出站（wireguard/hysteria/masque）从 `Ctx.misc` 合成成带 `udp_via`
+    /// 的 ProxyOut；socks 等普通 misc 不参与合成。
+    #[test]
+    fn tunnel_proxies_from_misc_maps_three_kinds() {
+        let wg: crate::wireguard_out::WgSettings = serde_json::from_str(
+            r#"{"secretKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "address":["10.7.0.1/32"],
+                "peers":[{"publicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                          "endpoint":"127.0.0.1:1"}]}"#,
+        )
+        .unwrap();
+        let wg_ob = std::sync::Arc::new(crate::wireguard_out::WireguardOutbound::new(&wg).unwrap());
+
+        let st: crate::config::OutSettings =
+            serde_json::from_str(r#"{"version":2,"address":"127.0.0.1","port":1}"#).unwrap();
+        let ss: crate::config::StreamSettings = serde_json::from_str(
+            r#"{"network":"hysteria","security":"tls",
+                "hysteriaSettings":{"version":2,"auth":"x"},
+                "tlsSettings":{"serverName":"localhost","alpn":["h3"]}}"#,
+        )
+        .unwrap();
+        let hy_cfg = crate::hysteria::HysteriaSettings::from_out(&st, Some(&ss)).unwrap();
+        let hy_ob = crate::hysteria::HysteriaOutbound::new(hy_cfg).unwrap();
+
+        let mq_ob = std::sync::Arc::new(crate::masque_out::MasqueOutbound::new(
+            crate::masque::MasqueClientSettings::default(),
+        ));
+
+        let misc = vec![
+            ("wg".to_string(), crate::MiscOutbound::Wireguard(wg_ob)),
+            ("hy".to_string(), crate::MiscOutbound::Hysteria(hy_ob)),
+            ("mq".to_string(), crate::MiscOutbound::Masque(mq_ob)),
+            (
+                "socks".to_string(),
+                crate::MiscOutbound::Socks {
+                    addr: "127.0.0.1:1".into(),
+                    user: None,
+                    pass: None,
+                },
+            ),
+        ];
+        let tunnels = crate::tunnel_proxies_from_misc(&misc);
+        assert_eq!(tunnels.len(), 3);
+        let by_tag: std::collections::HashMap<_, _> =
+            tunnels.iter().map(|p| (p.tag.clone(), p)).collect();
+        assert!(matches!(
+            by_tag["wg"].udp_via,
+            Some(crate::UdpVia::Wireguard(_))
+        ));
+        assert!(matches!(
+            by_tag["hy"].udp_via,
+            Some(crate::UdpVia::Hysteria(_))
+        ));
+        assert!(matches!(
+            by_tag["mq"].udp_via,
+            Some(crate::UdpVia::Masque(_))
+        ));
+        // 合成条目没有 vnext/口令，只携带隧道句柄。
+        for p in &tunnels {
+            assert!(p.vnexts.is_empty());
+            assert!(p.socks_server.is_none());
+            assert!(p.trojan_password.is_none());
+            assert!(p.ss_server.is_none());
+        }
+    }
+
+    /// 服务端 UDP 路由把隧道型出站判成 `Forward(ProxyOut)`（UDP 关联分支），
+    /// 未注册的隧道 tag 仍 `Drop`，不静默放行。
+    #[test]
+    fn udp_router_forwards_tunnel_outbound() {
+        let c = cfg(r#"{
+            "inbounds":[{"protocol":"trojan","port":24451,"tag":"in","settings":{"clients":[{"password":"sekret"}]}}],
+            "outbounds":[{"tag":"mq","protocol":"masque"},
+                         {"tag":"direct","protocol":"freedom"}],
+            "routing":{"rules":[{"type":"field","inboundTag":["in"],"port":"39201","outboundTag":"mq"},
+                                {"type":"field","inboundTag":["in"],"port":"39202","outboundTag":"missing-tunnel"}]}
+        }"#);
+        let r = crate::route::Router::from_config(&c).unwrap();
+        let mq_ob = std::sync::Arc::new(crate::masque_out::MasqueOutbound::new(
+            crate::masque::MasqueClientSettings::default(),
+        ));
+        let tunnel = crate::ProxyOut::tunnel("mq".into(), crate::UdpVia::Masque(mq_ob));
+        let u = UdpRouter {
+            router: r,
+            direct_tags: vec!["direct".into()],
+            proxies: vec![tunnel],
+        };
+        let verdict = udp_route(Some(&u), "127.0.0.1", 39201, "in");
+        let UdpVerdict::Forward(p) = verdict else {
+            panic!("隧道出站应判 Forward");
+        };
+        assert_eq!(p.tag, "mq");
+        assert!(matches!(p.udp_via, Some(crate::UdpVia::Masque(_))));
+        // 未在 UdpRouter 注册的 tag：Drop（调用方据此丢弃并记账，不会静默转发）。
+        assert!(matches!(
+            udp_route(Some(&u), "127.0.0.1", 39202, "in"),
+            UdpVerdict::Drop(_)
+        ));
+    }
+
+    /// 隧道合成条目的 in-flight 记账随 UDP 会话生命周期增减（trojan/vless 服务端
+    /// UDP 循环在 Forward 后挂 `inflight_guard`，drop 即归还）。
+    #[test]
+    fn tunnel_proxy_inflight_guard_lifecycle() {
+        let mq_ob = std::sync::Arc::new(crate::masque_out::MasqueOutbound::new(
+            crate::masque::MasqueClientSettings::default(),
+        ));
+        let p = crate::ProxyOut::tunnel("mq".into(), crate::UdpVia::Masque(mq_ob));
+        assert_eq!(p.inflight_count(), 0);
+        let g = p.inflight_guard();
+        assert_eq!(p.inflight_count(), 1);
+        drop(g);
+        assert_eq!(p.inflight_count(), 0);
     }
 
     #[test]

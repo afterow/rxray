@@ -211,6 +211,7 @@ pub(crate) fn build_proxies(cfg: &Config) -> Result<Vec<std::sync::Arc<ProxyOut>
             socks_server,
             vmess_security,
             vmess_experiments,
+            udp_via: None,
         }));
     }
     Ok(proxies)

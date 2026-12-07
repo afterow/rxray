@@ -125,6 +125,11 @@ pub(crate) struct ProxyOut {
     pub(crate) vmess_security: Option<u8>,
     /// vmess 的 `experiments`（官方 `TestsEnabled`），例如 `AuthenticatedLength`。
     pub(crate) vmess_experiments: Option<String>,
+    /// 隧道型出站（wireguard/masque/hysteria）的 UDP 隧道句柄。服务端路径 UDP
+    /// 路由（`UdpRouter`）把这类出站合成成 `Forward(ProxyOut)`，`open_udp_outbound`
+    /// 优先走这里的 `connect_udp` 数据面，而不是落到末尾的 vless 兜底。
+    /// 普通五类代理出站恒为 `None`。
+    pub(crate) udp_via: Option<crate::UdpVia>,
     /// 最近一次观测时延（毫秒；`u32::MAX` = 从未探测）。`observatory` 用
     /// TCP connect 近似官方 ping，`leastPing` 据它择小（批次 296）。
     pub(crate) rtt_ms: std::sync::atomic::AtomicU32,
@@ -142,6 +147,28 @@ impl Drop for InflightGuard {
 }
 
 impl ProxyOut {
+    /// 隧道型出站（wireguard/masque/hysteria）在服务端 UDP 路由里的合成条目：
+    /// 没有 vnext/口令，只携带 UDP 隧道句柄，供 `open_udp_outbound` 走 `connect_udp`。
+    /// 合成的 `Arc` 在 `UdpRouter` 里长期持有，`inflight` 记账与 balancer leastLoad 复用。
+    pub(crate) fn tunnel(tag: String, via: crate::UdpVia) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            tag,
+            vnexts: Vec::new(),
+            ss: None,
+            mux_enabled: false,
+            mux_concurrency: 8,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            rtt_ms: std::sync::atomic::AtomicU32::new(u32::MAX),
+            trojan_password: None,
+            ss_server: None,
+            socks_server: None,
+            vmess_security: None,
+            vmess_experiments: None,
+            udp_via: Some(via),
+        })
+    }
+
     /// 当前在途会话数（`balancerTag` + `leastLoad` 用；UDP 服务端路径也会挂 guard）。
     pub(crate) fn inflight_count(&self) -> usize {
         self.inflight.load(std::sync::atomic::Ordering::Relaxed)
@@ -447,6 +474,28 @@ pub(crate) enum UdpVia {
     Wireguard(std::sync::Arc<wireguard_out::WireguardOutbound>),
     Hysteria(std::sync::Arc<hysteria::HysteriaOutbound>),
     Masque(std::sync::Arc<masque_out::MasqueOutbound>),
+}
+
+/// 从 `Ctx.misc` 里已构建的隧道型出站（wireguard/hysteria/masque）合成
+/// `ProxyOut::tunnel` 条目，供服务端 UDP 路由（`trojan_server::UdpRouter`）
+/// 把这类出站判成 `UdpVerdict::Forward(ProxyOut)`，再由 `open_udp_outbound`
+/// 走 `udp_via.connect_udp` 数据面。普通五类代理出站已由 `build_proxies` 注册，
+/// 这里只挑隧道型，避免重复。
+pub(crate) fn tunnel_proxies_from_misc(
+    misc: &[(String, crate::MiscOutbound)],
+) -> Vec<std::sync::Arc<ProxyOut>> {
+    misc.iter()
+        .filter_map(|(tag, m)| {
+            let via = match m {
+                crate::MiscOutbound::Wireguard(ob) => UdpVia::Wireguard(ob.clone()),
+                crate::MiscOutbound::Hysteria(ob) => UdpVia::Hysteria(ob.clone()),
+                crate::MiscOutbound::Masque(ob) => UdpVia::Masque(ob.clone()),
+                // socks/http/dns/blackhole/loopback 不走隧道合成。
+                _ => return None,
+            };
+            Some(ProxyOut::tunnel(tag.clone(), via))
+        })
+        .collect()
 }
 
 /// 官方 dispatcher 对直连 TCP 目标打的三行（`app/dispatcher: default route` /
