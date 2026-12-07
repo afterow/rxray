@@ -78,6 +78,10 @@ func main() {
 			tc := c.(*tls.Conn)
 			if err := tc.Handshake(); err != nil {
 				fmt.Println("handshake:", err)
+				mu.Lock()
+				fmt.Fprintln(out, "HANDSHAKE_ERROR "+err.Error())
+				out.Sync()
+				mu.Unlock()
 				return
 			}
 			st := tc.ConnectionState()
@@ -240,8 +244,8 @@ def main():
     check("Go 假 WARP 端点启动", srv_spki is not None and wait_port(port),
           proc.stdout.read() if proc.poll() is not None else "timeout")
 
-    def run_client(cfg):
-        socks = free_port()
+    def run_client(cfg, socks):
+        # 端口必须与 cfg 里 inbound 用的是同一个，别再 free_port() 一次。
         c = subprocess.Popen([BIN, "run", "-c", write_cfg(cfg)],
                              env={**os.environ, "XRAY_LOCATION_ASSET": ASSET},
                              stdout=open(os.path.join(work, "cli.log"), "w"),
@@ -267,7 +271,8 @@ def main():
 
     if srv_spki:
         # A. 正常握手：客户端证书的 SPKI 必须等于我们配置的私钥对应公钥。
-        run_client(cli_cfg(port, free_port(), cli_b64, srv_spki))
+        sp = free_port()
+        run_client(cli_cfg(port, sp, cli_b64, srv_spki), sp)
         lines = srv_lines()
         cli_spki_lines = [l for l in lines.splitlines() if l.startswith("CLIENT_SPKI ")]
         check("[warp] 服务端收到客户端证书", bool(cli_spki_lines), lines.strip()[:120])
@@ -279,16 +284,23 @@ def main():
 
         # B. publicKey 换成另一把 → 钉扎失败。
         other_pub = srv_spki_b64(other_key) if other_key else None
-        run_client(cli_cfg(port, free_port(), cli_b64, other_pub))
+        sp = free_port()
+        cfg_b = cli_cfg(port, sp, cli_b64, other_pub)
+        cfg_b["log"]["loglevel"] = "debug"
+        before = len([l for l in srv_lines().splitlines() if l.startswith("CLIENT_SPKI ")])
+        run_client(cfg_b, sp)
+        after = len([l for l in srv_lines().splitlines() if l.startswith("CLIENT_SPKI ")])
         log = open(os.path.join(work, "cli.log")).read()
         check("[warp] publicKey 不匹配时拒绝握手",
-              "doesn't match" in log or "publicKey" in log or "certificate" in log, log.strip().splitlines()[-3:])
+              "doesn't match" in log and after == before, log.strip().splitlines()[-3:])
 
         # C. 不带 warp：服务端会看到没有客户端证书。
-        run_client(no_warp_cfg(port, free_port()))
+        sp = free_port()
+        run_client(no_warp_cfg(port, sp), sp)
         lines = srv_lines()
         check("[warp] 无 warp 配置时不带客户端证书",
-              "NO_CLIENT_CERT" in lines or "handshake:" in lines or "certificate" in lines, lines.strip()[-80:])
+              "NO_CLIENT_CERT" in lines or "HANDSHAKE_ERROR" in lines
+              or "certificate required" in lines, lines.strip()[-120:])
 
     proc.terminate()
     try:
