@@ -8,6 +8,9 @@ pub(crate) async fn run(cfg: Config, raw_cfg: Option<serde_json::Value>) -> Resu
     if let Some(e) = vless_encryption_unimplemented(&cfg) {
         return Err(e);
     }
+    // `XRAY_BROWSER_DIALER`：与官方 `browser_dialer` 的 init 一样在启动期起来，
+    // 之后所有 ws 出站的拨号都转交页面里的浏览器。
+    crate::transport::browser_dialer::init_from_env();
     stats::configure(&cfg);
     // `/debug/vars`（v2rayN 的流量显示）在客户端与服务端配置下都会
     // 提供，因此在下面任何分支之前就要启动它。

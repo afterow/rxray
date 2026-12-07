@@ -755,6 +755,30 @@ pub(crate) async fn open_transport_inner(
     } else {
         xcfg.mode.clone()
     };
+    // `XRAY_BROWSER_DIALER` 下 ws 的出站拨号由页面里的浏览器代做：官方
+    // `transport/internet/websocket/dialer.go:106` 在真正的 TCP/TLS 拨号之前就
+    // 短路返回，所以这里同样不建连、不套 TLS，直接把 task 交给浏览器。
+    if network == "ws" && browser_dialer::active() {
+        let protocol = if matches!(security.as_str(), "tls" | "reality") {
+            "wss"
+        } else {
+            "ws"
+        };
+        let wcfg = ws_cfg_from(ss.ws_settings.as_ref());
+        let ws_host = wcfg.host.as_deref().filter(|h| !h.is_empty());
+        let uri = browser_dialer::ws_uri(
+            protocol,
+            ws_host,
+            &server_name,
+            server,
+            &wcfg.path_or_default(),
+        );
+        // rxray 的 ws 出站目前不发早期数据（官方 `ed` 来自 dialer 上下文），传空。
+        let conn = browser_dialer::dial_ws(&uri, &[])
+            .await
+            .map_err(|e| io::Error::other(format!("browser dialer: {e}")))?;
+        return Ok(Transport::Browser(conn));
+    }
     // HTTP/3 上的 XHTTP：TLS 由 QUIC 负责，因此不使用外层 TCP/TLS。
     let use_h3 = network == "xhttp" && decide_xhttp_version(ss) == "3";
     let tcp = if use_h3 || network == "kcp" {
