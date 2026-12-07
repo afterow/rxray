@@ -47,6 +47,16 @@ pub(crate) use tokio::net::{TcpListener, TcpStream};
 pub(crate) use x25519_dalek::StaticSecret;
 
 fn main() {
+    // 官方 `common/xudp.init.0` 在包初始化阶段就解 `XRAY_XUDP_BASEKEY`，
+    // 值不合法直接 panic（连 `xray version` 都起不来）。这里放在同样早的位置：
+    // 打出官方原文并按其退出码 2 结束。
+    if let Some(e) = app::policy::xudp_basekey_panic() {
+        eprintln!("panic: {e}");
+        eprintln!();
+        eprintln!("goroutine 1 [running]:");
+        eprintln!("github.com/xtls/xray-core/common/xudp.init.0()");
+        std::process::exit(2);
+    }
     // `handle` 的各出站分支把 `open_transport`（future 体积很大）包进了重试循环，
     // 直接把 `handle` 的 future 撑大；tokio 默认 2MB 的 worker 栈会 stack overflow
     // （批次 390 的 vless_tcp_forward 复现）。官方 Go 协程栈可增长，这里给足 16MB。
