@@ -13,6 +13,7 @@ pub(crate) mod httpin;
 pub(crate) mod hysteria;
 pub(crate) mod hysteria_proxy;
 pub(crate) mod hysteria_server;
+pub(crate) mod l3stack;
 pub(crate) mod mux;
 pub(crate) mod send_through;
 pub(crate) mod session_history;

@@ -840,6 +840,15 @@ pub struct InSettings {
     /// `tun` inbound: 策略级别（官方默认 0）。
     #[serde(default, rename = "userLevel")]
     pub user_level: Option<u32>,
+    // ---- wireguard inbound（官方 `WireGuardConfig` 的 JSON 视图）----
+    /// 本端私钥：64 位 hex 或 base64。
+    #[serde(default, rename = "secretKey")]
+    pub secret_key: Option<String>,
+    #[serde(default)]
+    pub peers: Option<Vec<crate::wireguard_out::WgPeer>>,
+    /// WARP 的 3 字节握手扰动；官方 proto 是 `bytes`，JSON 里是 base64/数组。
+    #[serde(default)]
+    pub reserved: Option<serde_json::Value>,
 }
 
 /// `tun` 入站的生效参数（官方 `proxy/tun.Config` 的三个字段）。
