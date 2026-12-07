@@ -3617,19 +3617,21 @@ fn settings_shape_error(
                 ("userLevel", "num", "uint32"),
             ],
         ),
+        // 官方 `infra/conf/tun.go:16-27`：`gateway` / `dns` / `autoSystemRoutingTable` /
+        // `autoSystemWfpBlockLeak` 都是 `[]string`，`autoOutboundsInterface` 是 `*string`。
         "tun" => (
             "TunConfig",
             &[
                 ("name", "str", "string"),
                 ("desc", "str", "string"),
                 ("mtu", "num", "uint32"),
-                ("gateway", "str", "string"),
-                ("dns", "strlist", "[]string"),
+                ("gateway", "arr", "[]string"),
+                ("dns", "arr", "[]string"),
                 ("userLevel", "num", "uint32"),
-                ("autoSystemRoutingTable", "bool", "bool"),
-                ("autoOutboundsInterface", "bool", "bool"),
+                ("autoSystemRoutingTable", "arr", "[]string"),
+                ("autoOutboundsInterface", "str", "*string"),
                 ("autoSystemDnsToGateway", "bool", "bool"),
-                ("autoSystemWfpBlockLeak", "bool", "bool"),
+                ("autoSystemWfpBlockLeak", "arr", "[]string"),
             ],
         ),
         _ => return None,
@@ -8476,4 +8478,39 @@ fn dns_script_conflicts() {
     // `script` 为空串时不做任何互斥校验。
     let c = r#"{"dns":{"script":"","servers":["1.1.1.1"],"disableFallback":true}}"#;
     assert!(dns_build_error(c).is_none());
+}
+
+#[cfg(test)]
+mod tun_shape_tests {
+    use super::inbound_build_error;
+
+    #[test]
+    fn tun_array_fields_match_official() {
+        // 官方 `TunConfig.gateway` 是 `[]string`，写字符串要报 unmarshal 错。
+        let e = inbound_build_error(
+            r#"{"inbounds":[{"protocol":"tun","settings":{"gateway":"10.0.0.1/24"}}]}"#,
+        )
+        .expect("gateway type");
+        assert!(
+            e.ends_with(
+                "json: cannot unmarshal string into Go struct field TunConfig.gateway of type []string"
+            ),
+            "{e}"
+        );
+        let e = inbound_build_error(
+            r#"{"inbounds":[{"protocol":"tun","settings":{"autoSystemRoutingTable":true}}]}"#,
+        )
+        .expect("autoSystemRoutingTable type");
+        assert!(
+            e.ends_with(
+                "json: cannot unmarshal bool into Go struct field TunConfig.autoSystemRoutingTable of type []string"
+            ),
+            "{e}"
+        );
+        // 官方形状（数组）不报错。
+        assert!(inbound_build_error(
+            r#"{"inbounds":[{"protocol":"tun","settings":{"gateway":["10.0.0.1/24"],"autoSystemRoutingTable":["10.0.0.0/24"],"autoOutboundsInterface":"eth0","dns":["1.1.1.1"]}}]}"#
+        )
+        .is_none());
+    }
 }
