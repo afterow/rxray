@@ -71,11 +71,20 @@ impl Device for Dev {
     fn receive(&mut self, _t: SmolInstant) -> Option<(RxTok, TxTok<'_>)> {
         let pkt = self.rx.pop_front()?;
         let mtu = self.mtu;
-        Some((RxTok(pkt), TxTok { queue: &mut self.tx, mtu }))
+        Some((
+            RxTok(pkt),
+            TxTok {
+                queue: &mut self.tx,
+                mtu,
+            },
+        ))
     }
     fn transmit(&mut self, _t: SmolInstant) -> Option<TxTok<'_>> {
         let mtu = self.mtu;
-        Some(TxTok { queue: &mut self.tx, mtu })
+        Some(TxTok {
+            queue: &mut self.tx,
+            mtu,
+        })
     }
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
@@ -136,10 +145,7 @@ impl L3Handle {
 }
 
 /// 启动 L3 栈。返回 (注入句柄, 回包接收端)。
-pub fn start(
-    ctx: Arc<Ctx>,
-    cfg: L3Config,
-) -> (L3Handle, mpsc::UnboundedReceiver<Vec<u8>>) {
+pub fn start(ctx: Arc<Ctx>, cfg: L3Config) -> (L3Handle, mpsc::UnboundedReceiver<Vec<u8>>) {
     let (inject_tx, inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (reply_tx, reply_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     tokio::spawn(run_stack(ctx, cfg, inject_rx, reply_tx));
@@ -163,10 +169,18 @@ struct Core {
 }
 
 impl Core {
-    fn new(mtu: usize, local_v4: Option<smoltcp::wire::Ipv4Address>, local_v6: Option<smoltcp::wire::Ipv6Address>) -> Self {
+    fn new(
+        mtu: usize,
+        local_v4: Option<smoltcp::wire::Ipv4Address>,
+        local_v6: Option<smoltcp::wire::Ipv6Address>,
+    ) -> Self {
         let mut cfg = Config::new(HardwareAddress::Ip);
         cfg.random_seed = 0x5eed_1234;
-        let mut dev = Dev { rx: VecDeque::new(), tx: VecDeque::new(), mtu };
+        let mut dev = Dev {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+            mtu,
+        };
         let mut iface = Interface::new(cfg, &mut dev, SmolInstant::from_millis(0));
         iface.update_ip_addrs(|addrs| {
             if let Some(v4) = local_v4 {
@@ -201,7 +215,9 @@ impl Core {
     }
 
     fn poll(&mut self) {
-        let _ = self.iface.poll(SmolInstant::now(), &mut self.dev, &mut self.sockets);
+        let _ = self
+            .iface
+            .poll(SmolInstant::now(), &mut self.dev, &mut self.sockets);
     }
 
     fn gc_closed(&mut self) {
@@ -222,7 +238,8 @@ impl Core {
             self.sockets.remove(h);
             let mut n = self.tcp_nat.lock().unwrap();
             if let Some(o) = n.origin.remove(&port) {
-                n.forward.remove(&(o.src_ip, o.src_port, o.dst_ip, o.dst_port));
+                n.forward
+                    .remove(&(o.src_ip, o.src_port, o.dst_ip, o.dst_port));
             }
             n.dst.remove(&port);
         }
@@ -257,7 +274,12 @@ impl Core {
                     n.forward.insert(key, s);
                     n.origin.insert(
                         s,
-                        FlowOrigin { src_ip: src, src_port: sport, dst_ip: dst.ip(), dst_port: dport },
+                        FlowOrigin {
+                            src_ip: src,
+                            src_port: sport,
+                            dst_ip: dst.ip(),
+                            dst_port: dport,
+                        },
                     );
                     n.dst.insert(s, dst);
                     s
@@ -354,7 +376,10 @@ impl Core {
         }
     }
     fn send_to_client(&mut self, h: SocketHandle, data: &[u8]) -> usize {
-        self.sockets.get_mut::<tcp::Socket>(h).send_slice(data).unwrap_or(0)
+        self.sockets
+            .get_mut::<tcp::Socket>(h)
+            .send_slice(data)
+            .unwrap_or(0)
     }
 }
 
@@ -405,7 +430,12 @@ async fn run_udp_flow(
     let (src_ip, src_port, dst_ip, dst_port) = key;
     let host = dst_ip.to_string();
     // 解析目标：直连本地 socket，或经出站 UDP。
-    let mut req = socks::Request { host: host.clone(), port: dst_port, cmd: 3, socks4: false };
+    let mut req = socks::Request {
+        host: host.clone(),
+        port: dst_port,
+        cmd: 3,
+        socks4: false,
+    };
     let outbound = match ctx.resolve(&mut req, &tag, "udp").await {
         Target::Proxy(p) => {
             match tokio::time::timeout(
@@ -416,7 +446,11 @@ async fn run_udp_flow(
             {
                 Ok(Ok(o)) => {
                     let (tx, rx, _) = o.into_parts();
-                    Some(UdpOutbound { direct: None, proxy_tx: Some(tx), proxy_rx: Some(rx) })
+                    Some(UdpOutbound {
+                        direct: None,
+                        proxy_tx: Some(tx),
+                        proxy_rx: Some(rx),
+                    })
                 }
                 _ => None,
             }
@@ -425,11 +459,19 @@ async fn run_udp_flow(
         Target::Misc(MiscOutbound::Blackhole { .. }, _) => None,
         _ => {
             // 直连：按目标族绑定本地 socket 并 connect。
-            let bind = if dst_ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+            let bind = if dst_ip.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
             match tokio::net::UdpSocket::bind(bind).await {
                 Ok(s) => {
                     if s.connect(SocketAddr::new(dst_ip, dst_port)).await.is_ok() {
-                        Some(UdpOutbound { direct: Some(Arc::new(s)), proxy_tx: None, proxy_rx: None })
+                        Some(UdpOutbound {
+                            direct: Some(Arc::new(s)),
+                            proxy_tx: None,
+                            proxy_rx: None,
+                        })
                     } else {
                         None
                     }
@@ -442,7 +484,11 @@ async fn run_udp_flow(
         let _ = flows.lock().unwrap().remove_if(&key, flow_id);
         return;
     };
-    let UdpOutbound { direct, proxy_tx, mut proxy_rx } = out;
+    let UdpOutbound {
+        direct,
+        proxy_tx,
+        mut proxy_rx,
+    } = out;
 
     let mut last = Instant::now();
     let mut buf = vec![0u8; 65536];
@@ -505,7 +551,10 @@ async fn run_stack(
     let local_set: HashSet<IpAddr> = cfg.local_addrs.iter().copied().collect();
     let tag = cfg.inbound_tag.clone();
     let core = Arc::new(Mutex::new(Core::new(cfg.mtu.max(576), local_v4, local_v6)));
-    let udp_flows = Arc::new(Mutex::new(UdpFlows { map: HashMap::new(), next_id: 1 }));
+    let udp_flows = Arc::new(Mutex::new(UdpFlows {
+        map: HashMap::new(),
+        next_id: 1,
+    }));
     let mut tick = tokio::time::interval(Duration::from_millis(5));
 
     loop {
@@ -618,7 +667,10 @@ async fn pump_tcp_flow(
     };
     let conn_ips = (local_ip, client_src_ip);
     let client_addrs = match (local_ip, client_src_ip) {
-        (Some(l), Some(s)) => Some((SocketAddr::new(l, dst.port()), SocketAddr::new(s, client_src_port))),
+        (Some(l), Some(s)) => Some((
+            SocketAddr::new(l, dst.port()),
+            SocketAddr::new(s, client_src_port),
+        )),
         _ => None,
     };
     let req = socks::Request {
@@ -766,7 +818,11 @@ fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, SocketAddr, usize, IpAddr)> 
             s.copy_from_slice(&pkt[8..24]);
             let mut ip = [0u8; 16];
             ip.copy_from_slice(&pkt[24..40]);
-            (40, IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(ip)))
+            (
+                40,
+                IpAddr::V6(Ipv6Addr::from(s)),
+                IpAddr::V6(Ipv6Addr::from(ip)),
+            )
         }
         _ => return None,
     };
@@ -777,11 +833,20 @@ fn tcp_parts(pkt: &[u8]) -> Option<(u16, u16, bool, SocketAddr, usize, IpAddr)> 
     let dport = u16::from_be_bytes([pkt[l4 + 2], pkt[l4 + 3]]);
     let flags = pkt[l4 + 13];
     let syn = flags & 0x02 != 0 && flags & 0x10 == 0;
-    Some((sport, dport, syn, SocketAddr::new(dst_ip, dport), l4, src_ip))
+    Some((
+        sport,
+        dport,
+        syn,
+        SocketAddr::new(dst_ip, dport),
+        l4,
+        src_ip,
+    ))
 }
 
 fn fix_tcp_checksum(pkt: &mut [u8]) {
-    let Some((_, _, _, _, l4, _)) = tcp_parts(pkt) else { return };
+    let Some((_, _, _, _, l4, _)) = tcp_parts(pkt) else {
+        return;
+    };
     match pkt[0] >> 4 {
         4 => {
             pkt[10] = 0;
@@ -815,14 +880,20 @@ fn fix_tcp_checksum(pkt: &mut [u8]) {
 }
 
 fn rewrite_dport(pkt: &mut [u8], synth: u16) {
-    let Some((_, _, _, _, l4, _)) = tcp_parts(pkt) else { return };
+    let Some((_, _, _, _, l4, _)) = tcp_parts(pkt) else {
+        return;
+    };
     pkt[l4 + 2..l4 + 4].copy_from_slice(&synth.to_be_bytes());
     fix_tcp_checksum(pkt);
 }
 
 fn rewrite_source_tcp(pkt: &mut [u8], nat: &Arc<Mutex<TcpNat>>) {
-    let Some((sport, _, _, _, l4, _)) = tcp_parts(pkt) else { return };
-    let Some(dst) = nat.lock().unwrap().dst.get(&sport).copied() else { return };
+    let Some((sport, _, _, _, l4, _)) = tcp_parts(pkt) else {
+        return;
+    };
+    let Some(dst) = nat.lock().unwrap().dst.get(&sport).copied() else {
+        return;
+    };
     pkt[l4..l4 + 2].copy_from_slice(&dst.port().to_be_bytes());
     match (pkt[0] >> 4, dst.ip()) {
         (4, IpAddr::V4(target)) => {
@@ -872,7 +943,11 @@ fn udp_parts(pkt: &[u8]) -> Option<(IpAddr, u16, IpAddr, u16, usize, usize)> {
             s.copy_from_slice(&pkt[8..24]);
             let mut d = [0u8; 16];
             d.copy_from_slice(&pkt[24..40]);
-            (40, IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(d)))
+            (
+                40,
+                IpAddr::V6(Ipv6Addr::from(s)),
+                IpAddr::V6(Ipv6Addr::from(d)),
+            )
         }
         _ => return None,
     };
@@ -886,7 +961,13 @@ fn udp_parts(pkt: &[u8]) -> Option<(IpAddr, u16, IpAddr, u16, usize, usize)> {
     Some((src_ip, sport, dst_ip, dport, payload, total))
 }
 
-fn build_udp_reply(src_ip: IpAddr, src_port: u16, dst_ip: IpAddr, dst_port: u16, data: &[u8]) -> Vec<u8> {
+fn build_udp_reply(
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+    data: &[u8],
+) -> Vec<u8> {
     // 注意：调用方语义是「对客户端回包」，所以源 = 原目标(dst)，目的 = 原源(src)。
     match (dst_ip, src_ip) {
         (IpAddr::V4(s), IpAddr::V4(d)) => build_ipv4_udp(s, dst_port, d, src_port, data),
@@ -895,7 +976,13 @@ fn build_udp_reply(src_ip: IpAddr, src_port: u16, dst_ip: IpAddr, dst_port: u16,
     }
 }
 
-pub(crate) fn build_ipv4_udp(src: Ipv4Addr, src_port: u16, dst: Ipv4Addr, dst_port: u16, data: &[u8]) -> Vec<u8> {
+pub(crate) fn build_ipv4_udp(
+    src: Ipv4Addr,
+    src_port: u16,
+    dst: Ipv4Addr,
+    dst_port: u16,
+    data: &[u8],
+) -> Vec<u8> {
     let udp_len = 8 + data.len();
     let total = 20 + udp_len;
     let mut p = vec![0u8; total];
@@ -906,8 +993,8 @@ pub(crate) fn build_ipv4_udp(src: Ipv4Addr, src_port: u16, dst: Ipv4Addr, dst_po
     p[12..16].copy_from_slice(&src.octets());
     p[16..20].copy_from_slice(&dst.octets());
     // IP 头校验和
-    let ip_csum = inet_csum(&p[..20]);
-    p[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+    let csum = inet_csum(&p[..20]).to_be_bytes();
+    p[10..12].copy_from_slice(&csum);
     p[20..22].copy_from_slice(&src_port.to_be_bytes());
     p[22..24].copy_from_slice(&dst_port.to_be_bytes());
     p[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
@@ -926,7 +1013,13 @@ pub(crate) fn build_ipv4_udp(src: Ipv4Addr, src_port: u16, dst: Ipv4Addr, dst_po
     p
 }
 
-fn build_ipv6_udp(src: Ipv6Addr, src_port: u16, dst: Ipv6Addr, dst_port: u16, data: &[u8]) -> Vec<u8> {
+fn build_ipv6_udp(
+    src: Ipv6Addr,
+    src_port: u16,
+    dst: Ipv6Addr,
+    dst_port: u16,
+    data: &[u8],
+) -> Vec<u8> {
     let udp_len = 8 + data.len();
     let total = 40 + udp_len;
     let mut p = vec![0u8; total];
@@ -980,8 +1073,8 @@ fn icmp_echo_reply(pkt: &[u8], local: &HashSet<IpAddr>) -> Option<Vec<u8>> {
             // IP 头校验和
             r[10] = 0;
             r[11] = 0;
-            let ip_csum = inet_csum(&r[..20]);
-            r[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+            let csum = inet_csum(&r[..20]).to_be_bytes();
+            r[10..12].copy_from_slice(&csum);
             Some(r)
         }
         Some(6) if pkt.len() >= 48 && pkt[6] == 58 => {
@@ -1091,7 +1184,13 @@ mod tests {
         assert_eq!(&reply[rp_off..r_total], b"dns-resp");
     }
 
-    fn icmp_echo_request_v4(src: Ipv4Addr, dst: Ipv4Addr, id: u16, seq: u16, data: &[u8]) -> Vec<u8> {
+    fn icmp_echo_request_v4(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        id: u16,
+        seq: u16,
+        data: &[u8],
+    ) -> Vec<u8> {
         let icmp_len = 8 + data.len();
         let total = 20 + icmp_len;
         let mut p = vec![0u8; total];
@@ -1101,8 +1200,8 @@ mod tests {
         p[9] = 1;
         p[12..16].copy_from_slice(&src.octets());
         p[16..20].copy_from_slice(&dst.octets());
-        let ip_csum = inet_csum(&p[..20]);
-        p[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        let csum = inet_csum(&p[..20]).to_be_bytes();
+        p[10..12].copy_from_slice(&csum);
         p[20] = 8;
         p[21] = 0;
         p[22] = 0;
@@ -1110,8 +1209,8 @@ mod tests {
         p[24..26].copy_from_slice(&id.to_be_bytes());
         p[26..28].copy_from_slice(&seq.to_be_bytes());
         p[28..].copy_from_slice(data);
-        let icmp_csum = inet_csum(&p[20..total]);
-        p[22..24].copy_from_slice(&icmp_csum.to_be_bytes());
+        let csum = inet_csum(&p[20..total]).to_be_bytes();
+        p[22..24].copy_from_slice(&csum);
         p
     }
 }

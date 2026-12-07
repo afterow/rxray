@@ -88,10 +88,9 @@ impl WgInboundCfg {
                 Some(list) => {
                     let mut out = Vec::with_capacity(list.len());
                     for c in list {
-                        out.push(
-                            parse_cidr(c)
-                                .map_err(|e| format!("wireguard inbound: peers[{i}].allowedIPs: {e}"))?,
-                        );
+                        out.push(parse_cidr(c).map_err(|e| {
+                            format!("wireguard inbound: peers[{i}].allowedIPs: {e}")
+                        })?);
                     }
                     out
                 }
@@ -108,7 +107,11 @@ impl WgInboundCfg {
             0 => 1420,
             v => v as usize,
         };
-        Ok(WgInboundCfg { secret_key, peers, mtu })
+        Ok(WgInboundCfg {
+            secret_key,
+            peers,
+            mtu,
+        })
     }
 }
 
@@ -211,7 +214,11 @@ impl State {
             .enumerate()
             .map(|(i, p)| wg::Responder::new(cfg.secret_key, p.psk, index_of(i)))
             .collect();
-        State { cfg, responders, sessions: HashMap::new() }
+        State {
+            cfg,
+            responders,
+            sessions: HashMap::new(),
+        }
     }
 
     /// 收一个 UDP 报文：握手、传输数据各自分流。
@@ -235,7 +242,10 @@ impl State {
         let peers = &self.cfg.peers;
         for (i, resp) in self.responders.iter_mut().enumerate() {
             // 只允许本 peer 自己的公钥：官方按 peer 逐个校验，不存在「任意已知 peer 互串」。
-            if resp.consume_initiation(msg, &[peers[i].public_key]).is_none() {
+            if resp
+                .consume_initiation(msg, &[peers[i].public_key])
+                .is_none()
+            {
                 continue;
             }
             let response = resp.create_response();
@@ -263,8 +273,12 @@ impl State {
             return;
         }
         let idx = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
-        let Some(sess) = self.sessions.get_mut(&idx) else { return };
-        let Some((_, plain)) = sess.keypair.open(msg) else { return };
+        let Some(sess) = self.sessions.get_mut(&idx) else {
+            return;
+        };
+        let Some((_, plain)) = sess.keypair.open(msg) else {
+            return;
+        };
         // 保活包（空内层负载）只用来刷新地址，不进数据面。
         if plain.is_empty() {
             sess.endpoint = from;
@@ -295,7 +309,9 @@ impl State {
         }
         let Some((peer, _)) = best else { return };
         let idx = index_of(peer);
-        let Some(sess) = self.sessions.get_mut(&idx) else { return };
+        let Some(sess) = self.sessions.get_mut(&idx) else {
+            return;
+        };
         let sealed = sess.keypair.seal(pkt);
         if sock.send_to(&sealed, sess.endpoint).await.is_ok() {
             sess.last_sent = Instant::now();
@@ -309,7 +325,8 @@ impl State {
             if sess.keep_alive == 0 {
                 continue;
             }
-            if now.duration_since(sess.last_sent) < Duration::from_secs(u64::from(sess.keep_alive)) {
+            if now.duration_since(sess.last_sent) < Duration::from_secs(u64::from(sess.keep_alive))
+            {
                 continue;
             }
             let sealed = sess.keypair.seal(&[]);

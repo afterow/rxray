@@ -551,6 +551,11 @@ pub(crate) fn check_inbound_filter(
     if protocol == "hysteria" || net == "hysteria" {
         return Ok(());
     }
+    // `tun` 是 L3 监听，没有 TCP accept 层。官方只是把 `filter` 编译进
+    // streamSettings，从不使用，所以配置照旧通过；这里同样放行。
+    if protocol == "tun" || net == "tun" {
+        return Ok(());
+    }
     let protocol_ok = matches!(
         protocol,
         "vless"
