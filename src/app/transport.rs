@@ -264,6 +264,7 @@ pub(crate) enum DialSpec<'a> {
         server_name: &'a str,
         pin: Option<&'a str>,
         via: Option<std::net::IpAddr>,
+        quic: Option<&'a crate::config::QuicParams>,
     },
 }
 
@@ -278,8 +279,9 @@ impl<'a> DialSpec<'a> {
                 server_name,
                 pin,
                 via,
+                quic,
             } => Ok(XmuxConn::H3(
-                http3::H3Conn::handshake(*addr, server_name, *pin, *via).await?,
+                http3::H3Conn::handshake(*addr, server_name, *pin, *via, *quic).await?,
             )),
         }
     }
@@ -485,6 +487,7 @@ pub(crate) async fn open_xhttp_h3_xmux(
             server_name,
             pin,
             via,
+            quic: ss.quic_params.as_ref(),
         },
         &xm,
         xcfg,
@@ -854,14 +857,38 @@ pub(crate) async fn open_transport_inner(
         }
         let s3 = match mode.as_str() {
             "packet-up" => {
-                http3::connect_packet_up(addr, &server_name, &xcfg, &session, pin.as_deref(), via)
-                    .await?
+                http3::connect_packet_up(
+                    addr,
+                    &server_name,
+                    &xcfg,
+                    &session,
+                    pin.as_deref(),
+                    via,
+                    ss.quic_params.as_ref(),
+                )
+                .await?
             }
             "stream-up" => {
-                http3::connect_stream_up(addr, &server_name, &xcfg, &session, pin.as_deref(), via)
-                    .await?
+                http3::connect_stream_up(
+                    addr,
+                    &server_name,
+                    &xcfg,
+                    &session,
+                    pin.as_deref(),
+                    via,
+                    ss.quic_params.as_ref(),
+                )
+                .await?
             }
-            _ => http3::connect(addr, &server_name, &xcfg, pin.as_deref(), via).await?,
+            _ => http3::connect(
+                addr,
+                &server_name,
+                &xcfg,
+                pin.as_deref(),
+                via,
+                ss.quic_params.as_ref(),
+            )
+            .await?,
         };
         Transport::H2(Box::new(s3))
     } else {

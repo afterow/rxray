@@ -167,7 +167,7 @@ fn h3_server_config_with_mtu(
     quic: Option<&crate::config::QuicParams>,
     initial_mtu: Option<u16>,
 ) -> io::Result<quinn::ServerConfig> {
-    let mut server_cfg = crate::http3::server_config(cert_path, key_path, &["h3"])?;
+    let mut server_cfg = crate::http3::server_config(cert_path, key_path, &["h3"], quic)?;
     let mut transport = TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(1 << 20));
     transport.datagram_send_buffer_size(1 << 20);
@@ -700,6 +700,7 @@ mod tests {
         let cfg = crate::http3::quic_client_config(
             None,
             Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"),
+            None,
         )
         .await
         .unwrap();
@@ -785,6 +786,7 @@ mod tests {
         let cfg = crate::http3::quic_client_config(
             None,
             Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"),
+            None,
         )
         .await
         .unwrap();
@@ -945,6 +947,7 @@ mod tests {
         let cfg = crate::http3::quic_client_config(
             None,
             Some("3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be"),
+            None,
         )
         .await
         .unwrap();
