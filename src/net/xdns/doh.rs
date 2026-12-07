@@ -49,7 +49,8 @@ impl std::fmt::Debug for DohResolver {
 
 impl DohResolver {
     /// 官方 `NewDOHResolver`：先校验 `worker` 与 `tlsConfig`，再按 `nextProtocol` 选 h3/h2。
-    /// 本仓只实现 h2 路径（DoH 服务端基本都支持 h2）。
+    /// 本仓 h2 / HTTP/1.1 / h3 三条路径均已实现：h3 走 `worker_loop_h3` / `dial_h3` /
+    /// `post_h3`（`nextProtocol == ["h3"]` 时启用）；运行期实际 h3 协商尚无真链路 e2e。
     pub async fn connect(
         url: &str,
         tls: Option<&serde_json::Value>,
