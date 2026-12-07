@@ -167,7 +167,7 @@ class XhttpBrowser(threading.Thread):
             tasks_seen.append(task)
             if os.environ.get("BD_DEBUG"):
                 print(f"  [bd] task {json.dumps(task)[:200]}", flush=True)
-            # 模拟 check()：有 task 在手上时立刻再挂一条空闲连接。
+            # 有 task 在手上时立刻再挂一条空闲连接。
             threading.Thread(
                 target=XhttpBrowser(self.dialer_port, self.token, self.want_tasks).start,
                 daemon=True,
