@@ -962,12 +962,20 @@ fn parse_server_hello(body: &[u8]) -> io::Result<(u16, u16, Vec<u8>)> {
     Ok((cipher, group, data))
 }
 
+/// 客户端证书材料（masque 的 `warp`）：自签证书 + 对应私钥。
+pub struct ClientAuth<'a> {
+    pub cert_der: &'a [u8],
+    pub key: &'a ring::signature::EcdsaKeyPair,
+    /// 非空时按 SPKI 原始字节钉对端（WARP），否则按 `policy` 走。
+    pub spki: Option<&'a [u8]>,
+}
+
 pub async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     sni: &str,
     reality: Option<RealityClient>,
 ) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, None, false, &[], None, false).await
+    handshake(stream, sni, reality, None, false, &[], None, false, None).await
 }
 
 /// 官方 pcs/vcn 语义（`transport/internet/tls` 的 `verifyPeerCert`）：非空时由
@@ -988,6 +996,7 @@ pub async fn connect_policy<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &alpn,
         Some(policy),
         false,
+        None,
     )
     .await
 }
@@ -1002,7 +1011,10 @@ pub async fn connect_with_alpn<S: AsyncRead + AsyncWrite + Unpin + Send + 'stati
     insecure: bool,
     alpn: Vec<String>,
 ) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, pin, insecure, &alpn, None, false).await
+    handshake(
+        stream, sni, reality, pin, insecure, &alpn, None, false, None,
+    )
+    .await
 }
 
 /// 带 ALPN 的 policy 版握手：masque 的 h2 出站用 `alpn = ["h2"]`，证书校验走 pcs/vcn。
@@ -1022,6 +1034,30 @@ pub async fn connect_with_alpn_policy<S: AsyncRead + AsyncWrite + Unpin + Send +
         &alpn,
         Some(policy),
         false,
+        None,
+    )
+    .await
+}
+
+/// 带 ALPN + pcs/vcn + 客户端证书的 handshake（masque h2 的 WARP）。
+pub async fn connect_with_alpn_policy_auth<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    sni: &str,
+    reality: Option<RealityClient>,
+    policy: &crate::peer_verify::TlsClientPolicy,
+    alpn: Vec<String>,
+    auth: ClientAuth<'_>,
+) -> io::Result<Tls13Stream> {
+    handshake(
+        stream,
+        sni,
+        reality,
+        None,
+        false,
+        &alpn,
+        Some(policy),
+        false,
+        Some(auth),
     )
     .await
 }
@@ -1035,7 +1071,7 @@ pub async fn connect_insecure<S: AsyncRead + AsyncWrite + Unpin + Send + 'static
     pin: Option<[u8; 32]>,
     insecure: bool,
 ) -> io::Result<Tls13Stream> {
-    handshake(stream, sni, reality, pin, insecure, &[], None, true).await
+    handshake(stream, sni, reality, pin, insecure, &[], None, true, None).await
 }
 
 async fn handshake<S>(
@@ -1047,6 +1083,7 @@ async fn handshake<S>(
     alpn: &[String],
     policy: Option<&crate::peer_verify::TlsClientPolicy>,
     chrome_fingerprint: bool,
+    client_auth: Option<ClientAuth<'_>>,
 ) -> io::Result<Tls13Stream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1225,6 +1262,8 @@ where
     let client_finished_key = suite.expand_label(&client_hs, "finished", &[], hl);
 
     let mut server_finished = false;
+    // 服务端是否发了 CertificateRequest（WARP 的 mTLS 会发）。
+    let mut cert_requested = false;
     // EncryptedExtensions（消息类型 8）里带回 ALPN 协商结果：RFC 7301 下服务端只会
     // 回一个协议名，客户端据此决定走 h2 还是 HTTP/1.1（官方 `http.Transport`
     // `ForceAttemptHTTP2` 也靠这个结果回落）。
@@ -1316,7 +1355,17 @@ where
                 peer_certs.clear();
                 peer_certs.push(leaf.clone());
                 peer_certs.extend(chain.iter().cloned());
-                if let Some(pol) = policy.filter(|p| !p.is_empty()) {
+                if let Some(spki) = client_auth.as_ref().and_then(|a| a.spki) {
+                    // 官方 warp：跳过链校验，只比对叶证书的 RawSubjectPublicKeyInfo。
+                    if !crate::transport::masque_warp::leaf_spki_matches(&leaf, spki) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "the WARP endpoint's key doesn't match \"publicKey\"",
+                        ));
+                    }
+                    reality_cert_key = Some([0u8; 32]);
+                    insecure = true;
+                } else if let Some(pol) = policy.filter(|p| !p.is_empty()) {
                     let leaf_der = rustls::pki_types::CertificateDer::from(leaf.clone());
                     let chain_der: Vec<rustls::pki_types::CertificateDer<'_>> = chain
                         .iter()
@@ -1366,6 +1415,11 @@ where
                 if std::env::var_os("RXRAY_DBG").is_some() {
                     eprintln!("CDBG reality server cert authenticated");
                 }
+                transcript.extend_from_slice(&msg);
+            } else if mt == 13 {
+                // CertificateRequest：官方 WARP 服务端必发。记下「要客户端证书」，
+                // 自身消息照常进 transcript（后面 CertificateVerify 的签名覆盖它）。
+                cert_requested = true;
                 transcript.extend_from_slice(&msg);
             } else if mt == 8 {
                 // EncryptedExtensions: body(2) extensions length + 若干 extension。
@@ -1425,6 +1479,57 @@ where
     let th_app = suite.transcript_hash(&transcript);
     let client_app = suite.expand_label(&master, "c ap traffic", &th_app, hl);
     let server_app = suite.expand_label(&master, "s ap traffic", &th_app, hl);
+
+    if cert_requested {
+        let Some(auth) = client_auth.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "tls: the server asked for a client certificate but none is configured",
+            ));
+        };
+        // Certificate（空 context + 一条自签证书）：
+        // `uint24 列表长度` 内是 `uint24 der 长度 + der + uint16 扩展长度`。
+        let mut cert_body = vec![0u8]; // certificate_request_context 为空，长度 0
+        let entry_len = 3 + auth.cert_der.len() + 2;
+        cert_body.push(((entry_len >> 16) & 0xff) as u8);
+        cert_body.push(((entry_len >> 8) & 0xff) as u8);
+        cert_body.push((entry_len & 0xff) as u8);
+        cert_body.push(((auth.cert_der.len() >> 16) & 0xff) as u8);
+        cert_body.push(((auth.cert_der.len() >> 8) & 0xff) as u8);
+        cert_body.push((auth.cert_der.len() & 0xff) as u8);
+        cert_body.extend_from_slice(auth.cert_der);
+        cert_body.extend_from_slice(&[0, 0]); // 无扩展
+        let mut cert_msg = vec![11u8];
+        cert_msg.push(((cert_body.len() >> 16) & 0xff) as u8);
+        cert_msg.push(((cert_body.len() >> 8) & 0xff) as u8);
+        cert_msg.push((cert_body.len() & 0xff) as u8);
+        cert_msg.extend_from_slice(&cert_body);
+        transcript.extend_from_slice(&cert_msg);
+        write_record(&mut stream, &mut wkeys, 22, &cert_msg).await?;
+
+        // CertificateVerify：RFC 8446 §4.4.3 的签名输入。
+        let th_cert = suite.transcript_hash(&transcript);
+        let mut signed = vec![0x20u8; 64];
+        signed.extend_from_slice(b"TLS 1.3, client CertificateVerify");
+        signed.push(0x00);
+        signed.extend_from_slice(&th_cert);
+        let sig = auth
+            .key
+            .sign(&ring::rand::SystemRandom::new(), &signed)
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "tls: client certificate sign"))?;
+        let sig = sig.as_ref();
+        let mut cv_body = vec![0x04, 0x03]; // ecdsa_secp256r1_sha256
+        cv_body.push(((sig.len() >> 8) & 0xff) as u8);
+        cv_body.push((sig.len() & 0xff) as u8);
+        cv_body.extend_from_slice(sig);
+        let mut cv_msg = vec![15u8];
+        cv_msg.push(((cv_body.len() >> 16) & 0xff) as u8);
+        cv_msg.push(((cv_body.len() >> 8) & 0xff) as u8);
+        cv_msg.push((cv_body.len() & 0xff) as u8);
+        cv_msg.extend_from_slice(&cv_body);
+        transcript.extend_from_slice(&cv_msg);
+        write_record(&mut stream, &mut wkeys, 22, &cv_msg).await?;
+    }
 
     let th_client = suite.transcript_hash(&transcript);
     let verify = finished_mac(suite, &client_finished_key, &th_client);
