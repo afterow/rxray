@@ -743,6 +743,23 @@ pub async fn dial_tcp_opts(
     opts: &Sockopt,
     via: Option<std::net::IpAddr>,
 ) -> io::Result<TcpStream> {
+    // 官方 `DialSystem` 先跑 `checkAddressPortStrategy`（按 SRV/TXT 改写目标），
+    // 再按 `domainStrategy` 解析 IP。查询失败只打日志、不改目标。
+    let (owned_host, port) = match opts
+        .address_port_strategy
+        .as_deref()
+        .and_then(crate::net::resolv::PortStrategy::parse)
+    {
+        Some(st) => match crate::net::resolv::apply(st, host, port).await {
+            Some((h, p)) => {
+                eprintln!("rxray: replace destination with {h}:{p}");
+                (h, p)
+            }
+            None => (host.to_string(), port),
+        },
+        None => (host.to_string(), port),
+    };
+    let host = owned_host.as_str();
     let mut target = join_host_port(host, port);
     if opts.domain_strategy.as_deref().unwrap_or("AsIs") != "AsIs" {
         match resolve(host, port, opts.domain_strategy.as_deref()).await {
