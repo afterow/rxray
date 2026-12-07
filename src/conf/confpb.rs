@@ -110,15 +110,34 @@ fn is_ip_or_localhost(text: &str) -> bool {
 
 fn socks_server_settings(settings: &Value) -> Result<Value, String> {
     // `clients` 是旧写法，官方 SocksServerConfig 只有 users/accounts，多出来的键被忽略。
+    // `authType` / `udpEnabled` 是 proto 字段名，官方走 `encoding/json` 时同样被静默忽略
+    // （`auth` / `udp` 才是配置文件字段），这里按同样的语义剥掉而不是报错。
     let obj = strip_legacy(
         settings.as_object().cloned().unwrap_or_default(),
-        &["clients"],
+        &["clients", "authType", "udpEnabled"],
     );
     strict_keys(
         &obj,
         &["auth", "users", "accounts", "udp", "ip", "userLevel"],
         "socks settings",
     )?;
+    // 官方 `accounts`/`users` 是 `[]*conf.SocksAccount`，写成对象会直接 unmarshal 失败。
+    for key in ["accounts", "users"] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_array() {
+                let kind = match v {
+                    Value::Object(_) => "object",
+                    Value::String(_) => "string",
+                    Value::Number(_) => "number",
+                    Value::Bool(_) => "bool",
+                    _ => "null",
+                };
+                return Err(format!(
+                    "json: cannot unmarshal {kind} into Go struct field SocksServerConfig.{key} of type []*conf.SocksAccount"
+                ));
+            }
+        }
+    }
     let mut out = Map::new();
     let auth = obj
         .get("auth")
@@ -9567,12 +9586,16 @@ pub fn build_inbound_for_api(raw: &Value) -> Result<Value, String> {
 /// for protocol <p> > <inner>`；handler 构建阶段（`VLESS settings: ...` 这类）报
 /// `infra/conf: failed to build inbound handler for protocol <p> > <inner>`。
 pub fn inbound_build_error(protocol: &str, err: &str) -> String {
-    let inner = if err.starts_with("infra/conf:") {
+    // `encoding/json` 的报错是解码器原文，官方不加 `infra/conf:` 前缀。
+    let json_err = err.starts_with("json: cannot unmarshal");
+    let inner = if json_err || err.starts_with("infra/conf:") {
         err.to_string()
     } else {
         format!("infra/conf: {err}")
     };
-    if err.starts_with("unknown config id:") {
+    // `encoding/json` 的反序列化失败同样停在 loader 阶段（`LoadWithID` 里就返回了），
+    // 走不到 `Build()`，所以前缀是 `failed to load inbound detour config`。
+    if err.starts_with("unknown config id:") || json_err {
         format!(
             "infra/conf: failed to load inbound detour config for protocol {protocol} > {inner}"
         )
