@@ -214,6 +214,25 @@ impl XhttpConfig {
         std::time::Duration::from_secs(secs)
     }
 
+    /// 官方 `GetNormalizedScStreamUpServerSecs().rand()`：stream-up POST 响应体周期写
+    /// `X` 保活填充的随机间隔，默认 20-80 秒（hub.go:222-234）。
+    pub fn stream_up_keepalive_interval(&self) -> std::time::Duration {
+        let from = if self.stream_up_secs_from <= 0 {
+            20
+        } else {
+            self.stream_up_secs_from
+        };
+        let to = if self.stream_up_secs_to <= 0 {
+            80
+        } else {
+            self.stream_up_secs_to
+        };
+        let lo = from.min(to).max(1) as u64;
+        let hi = from.max(to).max(1) as u64;
+        let span = (hi - lo + 1).max(1);
+        std::time::Duration::from_secs(lo + rand::random::<u64>() % span)
+    }
+
     pub fn stream_one(&self) -> bool {
         self.mode.is_empty() || self.mode == "auto" || self.mode == "stream-one"
     }
@@ -2115,13 +2134,27 @@ pub(crate) fn validate_mode_gate(
     Ok(())
 }
 
+/// stream-up POST 响应体保活填充的启动门，对齐官方 `hub.go:222-234`：
+/// 带 legacy Referer 兼容标记，或 obfs padding 被接受（`XPaddingObfsMode && padding!=""`，
+/// 见 hub.go:159），且 `scStreamUpServerSecs` 归一化后为正（rxray 默认 20-80s）。
+pub(crate) fn stream_up_keepalive_enabled(
+    cfg: &XhttpConfig,
+    referer_present: bool,
+    padding_valid: bool,
+) -> bool {
+    let obfs_accepted = cfg.x_padding_obfs && padding_valid;
+    (referer_present || obfs_accepted) && cfg.stream_up_keepalive_interval().as_secs() > 0
+}
+
 /// 一个 xhttp 会话：packet-up 重组堆 + 有序输出有界通道，stream-up 长连 reader
-/// （CAS 在 stream-up 批次接入），以及预连接 30s TTL / GET 打开后的生命周期。
+/// 单 CAS，以及预连接 30s TTL / GET 打开后的生命周期。
 pub(crate) struct XhttpSession {
     reorder: AsyncMutex<ReorderBuffer>,
     /// 有序上行输出（packet-up 重组后 / stream-up 原始块），容量 = scMaxBufferedPosts。
     bounded_tx: AsyncMutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
     bounded_rx: AsyncMutex<Option<tokio::sync::mpsc::Receiver<Vec<u8>>>>,
+    /// stream-up 长连 POST 的单 reader CAS（对齐 upload_queue.go:41-43）。
+    stream_reader: AtomicBool,
     /// GET 下行打开后通知 TTL reaper 退出（对齐 `isFullyConnected`）。
     fully_connected: tokio::sync::Notify,
     down_opened: AtomicBool,
@@ -2136,6 +2169,7 @@ impl XhttpSession {
             reorder: AsyncMutex::new(ReorderBuffer::new(cap)),
             bounded_tx: AsyncMutex::new(Some(bounded_tx)),
             bounded_rx: AsyncMutex::new(Some(bounded_rx)),
+            stream_reader: AtomicBool::new(false),
             fully_connected: tokio::sync::Notify::new(),
             down_opened: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -2144,6 +2178,19 @@ impl XhttpSession {
 
     async fn take_bounded_rx(&self) -> Option<tokio::sync::mpsc::Receiver<Vec<u8>>> {
         self.bounded_rx.lock().await.take()
+    }
+
+    /// 占用 stream-up 长连 reader；已有 reader 时返回 `false`（官方 409
+    /// `h.reader already exists`，upload_queue.go:41-43）。
+    fn acquire_stream_reader(&self) -> bool {
+        self.stream_reader
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// 长连 POST 结束后释放 CAS，允许同会话后续重试。
+    fn release_stream_reader(&self) {
+        self.stream_reader.store(false, Ordering::SeqCst);
     }
 
     fn mark_connected(&self) {
@@ -2402,7 +2449,7 @@ impl XhttpHub {
                 ));
             }
         }
-        let (session_id, seq, _padding) = match meta_cfg.extract_meta(&headers, &target) {
+        let (session_id, seq, padding) = match meta_cfg.extract_meta(&headers, &target) {
             Some(v) => v,
             None => {
                 // 官方 `hub.go:148-152`：padding 非法（或 meta 缺失）回 400。
@@ -2529,30 +2576,74 @@ impl XhttpHub {
 
         if method == "POST" {
             // stream-up：请求体本身就是上行长连（seq 为空）。
+            let sess = self.upsert_session(&session_id).await;
+            // 单长连 CAS：同一会话只允许一条 stream-up POST，重复 POST 对齐官方 409
+            // （upload_queue.go:41-43 "h.reader already exists" → hub.go:215-218）。
+            if !sess.acquire_stream_reader() {
+                wr.write_all(
+                    b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n",
+                )
+                .await?;
+                wr.flush().await?;
+                if dbg {
+                    eprintln!("XDBG srv stream-up reader already exists -> 409");
+                }
+                return Ok(None);
+            }
+            // 保活门：Referer 非空，或 obfs padding 命中，且 scStreamUpServerSecs 为正。
+            let referer_present = headers.get("referer").map(|v| !v.is_empty()).unwrap_or(false);
+            let keepalive =
+                stream_up_keepalive_enabled(&self.cfg, referer_present, !padding.is_empty());
+            let ka_cfg = self.cfg.clone();
+            // 官方 Push 成功后才 WriteHeader(200)（hub.go:219-221）。
             wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
             wr.flush().await?;
-            let sess = self.upsert_session(&session_id).await;
-            // `scStreamUpServerSecs`：静默超过该时长就关闭上行。
-            let idle = self.cfg.stream_up_idle();
+            let sess_task = sess.clone();
             tokio::spawn(async move {
-                // 持有响应写端，保持 POST 响应体长连直到上行读取结束（对齐官方
-                // stream-up 客户端 uploadOnly 丢弃响应体，但服务端响应不能提前关闭）。
-                let _wr = wr;
+                // 持有响应写端，保持 POST 响应体长连直到上行读取结束（官方 stream-up
+                // 客户端 uploadOnly 丢弃响应体，但服务端响应不能提前关闭）。
+                let mut ka_dur = if keepalive {
+                    Some(ka_cfg.stream_up_keepalive_interval())
+                } else {
+                    None
+                };
                 loop {
-                    let next = match tokio::time::timeout(idle, read_chunk(&mut rd)).await {
-                        Ok(v) => v,
-                        Err(_) => break,
+                    // 保活定时器每轮重建，间隔按官方 rand([From,To]) 随机。
+                    let ka_wait = ka_dur; // Option<Duration> 为 Copy，避免与分支内赋值冲突
+                    let ka_sleep = async move {
+                        match ka_wait {
+                            Some(d) => tokio::time::sleep(d).await,
+                            None => std::future::pending::<()>().await,
+                        }
                     };
-                    match next {
-                        Ok(Some(data)) => {
-                            if sess.push_stream_chunk(data).await.is_err() {
-                                break;
+                    tokio::pin!(ka_sleep);
+                    tokio::select! {
+                        next = read_chunk(&mut rd) => {
+                            match next {
+                                Ok(Some(data)) => {
+                                    if sess_task.push_stream_chunk(data).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(_) => break,
                             }
                         }
-                        Ok(None) => break,
-                        Err(_) => break,
+                        _ = &mut ka_sleep => {
+                            // 周期写 X 填充到 POST 响应体；客户端 uploadOnly 丢弃，不污染隧道。
+                            let chunk = ka_cfg.padding_value().into_bytes();
+                            if write_chunk(&mut wr, &chunk).await.is_err() {
+                                break;
+                            }
+                            ka_dur = Some(ka_cfg.stream_up_keepalive_interval());
+                        }
                     }
                 }
+                let _ = finish_body(&mut wr).await;
+                // 上行长连结束：释放 CAS 并关闭上行通道，让 GET 下行读到 EOF（对齐
+                // hub.go:235-240 的 httpSC.Close 与 upload_queue.go:55-61）。
+                sess_task.release_stream_reader();
+                sess_task.close().await;
             });
             return Ok(None);
         }
@@ -3237,5 +3328,147 @@ mod tests {
         hub.push_packet("s3", 2, b"c".to_vec()).await.unwrap();
         let err = hub.push_packet("s3", 3, b"d".to_vec()).await.unwrap_err();
         assert_eq!(err, PushError::QueueTooLarge);
+    }
+
+    #[tokio::test]
+    async fn stream_up_cas_single_reader() {
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            mode: "stream-up".into(),
+            ..Default::default()
+        };
+        let hub = XhttpHub::new(cfg);
+        let sess = hub.upsert_session("cas").await;
+        assert!(sess.acquire_stream_reader(), "首条 stream-up POST 应占用 reader");
+        assert!(
+            !sess.acquire_stream_reader(),
+            "重复 stream-up POST 必须被单 reader CAS 拒绝（官方 409）"
+        );
+        sess.release_stream_reader();
+        assert!(sess.acquire_stream_reader(), "长连结束释放后允许新的 POST");
+        sess.release_stream_reader();
+    }
+
+    #[test]
+    fn stream_up_keepalive_gate_truth_table() {
+        let mut cfg = XhttpConfig {
+            path: "/x".into(),
+            mode: "stream-up".into(),
+            ..Default::default()
+        };
+        // 默认非 obfs、无 Referer：官方默认客户端不发 Referer，不启动保活。
+        assert!(!stream_up_keepalive_enabled(&cfg, false, true));
+        // legacy Referer 兼容标记命中即启动。
+        assert!(stream_up_keepalive_enabled(&cfg, true, true));
+        // obfs 模式 + 合法 padding 启动。
+        cfg.x_padding_obfs = true;
+        assert!(stream_up_keepalive_enabled(&cfg, false, true));
+        // obfs 但 padding 为空不启动（hub.go:159）。
+        assert!(!stream_up_keepalive_enabled(&cfg, false, false));
+        // 非 obfs 时即使带 padding 也只靠 Referer 启动。
+        cfg.x_padding_obfs = false;
+        assert!(!stream_up_keepalive_enabled(&cfg, false, true));
+        assert!(stream_up_keepalive_enabled(&cfg, true, false));
+    }
+
+    #[test]
+    fn stream_up_keepalive_interval_in_range() {
+        let cfg = XhttpConfig {
+            stream_up_secs_from: 1,
+            stream_up_secs_to: 3,
+            ..Default::default()
+        };
+        for _ in 0..50 {
+            let secs = cfg.stream_up_keepalive_interval().as_secs();
+            assert!((1..=3).contains(&secs), "间隔应落在 [1,3]，实际 {secs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hub_stream_up_chunk_flows_to_down() {
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            mode: "stream-up".into(),
+            max_buffered_posts: 8,
+            ..Default::default()
+        };
+        let hub = XhttpHub::new(cfg);
+        hub.push_stream_chunk("s", b"abc".to_vec()).await.unwrap();
+        hub.push_stream_chunk("s", b"def".to_vec()).await.unwrap();
+        let mut rx = hub.open_down("s").await.expect("down receiver");
+        let mut got = Vec::new();
+        while got.len() < 6 {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await {
+                Ok(Some(chunk)) => got.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        assert_eq!(got, b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn hub_stream_up_duplicate_post_conflict() {
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            mode: "stream-up".into(),
+            ..Default::default()
+        };
+        let hub = std::sync::Arc::new(XhttpHub::new(cfg));
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            0,
+        ))));
+        let remote = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+
+        // 第一条 stream-up POST 长连：保持请求体不结束，CAS 被占用。
+        let (a1, mut c1) = tokio::io::duplex(4096);
+        let h1 = hub.clone();
+        let s1 = slot.clone();
+        let t1 = tokio::spawn(async move {
+            let _ = h1.handle(a1, &[], remote, &s1).await;
+        });
+        let pad = "x".repeat(200);
+        let head1 = format!(
+            "POST /x/sid-dup?x_padding={pad} HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        c1.write_all(head1.as_bytes()).await.unwrap();
+        c1.flush().await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), c1.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"),
+            "首条 POST 应 200，实际 {}",
+            String::from_utf8_lossy(&buf[..n])
+        );
+
+        // 第二条同会话 POST：CAS 冲突 → 409。
+        let (a2, mut c2) = tokio::io::duplex(4096);
+        let h2 = hub.clone();
+        let s2 = slot.clone();
+        let t2 = tokio::spawn(async move {
+            let _ = h2.handle(a2, &[], remote, &s2).await;
+        });
+        let head2 = format!(
+            "POST /x/sid-dup?x_padding={pad} HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        c2.write_all(head2.as_bytes()).await.unwrap();
+        c2.flush().await.unwrap();
+        let n2 = tokio::time::timeout(std::time::Duration::from_secs(2), c2.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&buf[..n2]).starts_with("HTTP/1.1 409"),
+            "重复 stream-up POST 应 409，实际 {}",
+            String::from_utf8_lossy(&buf[..n2])
+        );
+
+        drop(c1);
+        drop(c2);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t1).await;
+        let _ = t2.await;
     }
 }
