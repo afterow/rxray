@@ -3508,3 +3508,76 @@ mod wireguard_inbound_e2e_tests {
         assert!(got.is_err(), "越权源地址不应触发任何回包");
     }
 }
+
+#[cfg(test)]
+mod transport_binding_tests {
+    use crate::*;
+
+    fn cfg(json: &str) -> Config {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn masque_outbound_requires_masque_transport() {
+        let c = cfg(
+            r#"{"outbounds":[{"protocol":"masque","settings":{"address":"1.2.3.4","port":443}}]}"#,
+        );
+        let err = validate_config(&c).unwrap_err();
+        assert_eq!(
+            err,
+            "CREATE_RAW:main: failed to create server > proxy/masque: not masque transport"
+        );
+        let ok = cfg(
+            r#"{"outbounds":[{"protocol":"masque","settings":{"address":"1.2.3.4","port":443},"streamSettings":{"network":"masque","security":"tls"}}]}"#,
+        );
+        assert!(validate_config(&ok).is_ok(), "{:?}", validate_config(&ok));
+    }
+
+    #[test]
+    fn hysteria_outbound_requires_hysteria_transport() {
+        let c = cfg(
+            r#"{"outbounds":[{"protocol":"hysteria","settings":{"version":2,"address":"1.2.3.4","port":443}}]}"#,
+        );
+        let err = validate_config(&c).unwrap_err();
+        assert_eq!(
+            err,
+            "CREATE_RAW:main: failed to create server > proxy/hysteria: not hysteria transport"
+        );
+    }
+
+    #[test]
+    fn masque_transport_only_for_masque_entities() {
+        let out = cfg(
+            r#"{"outbounds":[{"protocol":"freedom","streamSettings":{"network":"masque","security":"tls"}}]}"#,
+        );
+        assert_eq!(
+            validate_config(&out).unwrap_err(),
+            "infra/conf: failed to build outbound config with tag  > \
+infra/conf: the masque transport can only be used by the masque outbound"
+        );
+        let inb = cfg(
+            r#"{"inbounds":[{"port":1080,"protocol":"vless","settings":{"clients":[{"id":"b831381d-6324-4d53-ad4f-8cda48b30811"}],"decryption":"none"},"streamSettings":{"network":"masque","security":"tls"}}],"outbounds":[{"protocol":"freedom"}]}"#,
+        );
+        assert_eq!(
+            validate_config(&inb).unwrap_err(),
+            "infra/conf: failed to build inbound config with tag  > \
+infra/conf: the masque transport can only be used by the masque inbound"
+        );
+    }
+
+    #[test]
+    fn metrics_requires_tag_or_listen() {
+        let c = cfg(r#"{"metrics":{},"outbounds":[{"protocol":"freedom"}]}"#);
+        assert_eq!(
+            validate_config(&c).unwrap_err(),
+            "infra/conf: failed to build metrics configuration > \
+infra/conf: Metrics must have a tag or listen address."
+        );
+        for ok in [
+            r#"{"metrics":{"tag":"M"},"outbounds":[{"protocol":"freedom"}]}"#,
+            r#"{"metrics":{"listen":"127.0.0.1:1081"},"outbounds":[{"protocol":"freedom"}]}"#,
+        ] {
+            assert!(validate_config(&cfg(ok)).is_ok(), "{ok}");
+        }
+    }
+}
