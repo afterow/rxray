@@ -349,19 +349,33 @@ impl Core {
     fn has_port(&self, port: u16) -> bool {
         self.tcp_ports.contains_key(&port)
     }
-    fn close_socket(&mut self, h: SocketHandle) {
-        self.sockets.get_mut::<tcp::Socket>(h).close();
+    /// 句柄是否还活着。`run_stack` 的 `gc_closed` 会删掉已关闭的 socket，
+    /// 而搬运任务在 `.await` 期间可能被回收，之后再按旧句柄取 socket
+    /// （`SocketSet::get` 对失效句柄是 panic）就会打死整个任务。
+    fn socket_alive(&self, port: u16, h: SocketHandle) -> bool {
+        self.tcp_ports.get(&port) == Some(&h)
     }
-    fn peer_half_closed(&self, h: SocketHandle) -> bool {
+    fn close_socket(&mut self, port: u16, h: SocketHandle) {
+        if self.socket_alive(port, h) {
+            self.sockets.get_mut::<tcp::Socket>(h).close();
+        }
+    }
+    fn peer_half_closed(&self, port: u16, h: SocketHandle) -> bool {
+        if !self.socket_alive(port, h) {
+            return false;
+        }
         matches!(
             self.sockets.get::<tcp::Socket>(h).state(),
             tcp::State::CloseWait | tcp::State::Closing | tcp::State::LastAck | tcp::State::Closed
         )
     }
-    fn peer_half_closed_drained(&self, h: SocketHandle) -> bool {
-        self.peer_half_closed(h) && !self.sockets.get::<tcp::Socket>(h).can_recv()
+    fn peer_half_closed_drained(&self, port: u16, h: SocketHandle) -> bool {
+        self.peer_half_closed(port, h) && !self.sockets.get::<tcp::Socket>(h).can_recv()
     }
-    fn recv_from_client(&mut self, h: SocketHandle, max: usize) -> Option<Vec<u8>> {
+    fn recv_from_client(&mut self, port: u16, h: SocketHandle, max: usize) -> Option<Vec<u8>> {
+        if !self.socket_alive(port, h) {
+            return None;
+        }
         let s = self.sockets.get_mut::<tcp::Socket>(h);
         if !s.can_recv() {
             return None;
@@ -375,11 +389,18 @@ impl Core {
             _ => None,
         }
     }
-    fn send_to_client(&mut self, h: SocketHandle, data: &[u8]) -> usize {
-        self.sockets
-            .get_mut::<tcp::Socket>(h)
-            .send_slice(data)
-            .unwrap_or(0)
+    /// 返回 `None` 表示该连接已经被回收（调用方应结束搬运任务），
+    /// 与「缓冲区满、暂时发不出去」的 `Some(0)` 区分开。
+    fn send_to_client(&mut self, port: u16, h: SocketHandle, data: &[u8]) -> Option<usize> {
+        if !self.socket_alive(port, h) {
+            return None;
+        }
+        Some(
+            self.sockets
+                .get_mut::<tcp::Socket>(h)
+                .send_slice(data)
+                .unwrap_or(0),
+        )
     }
 }
 
@@ -710,7 +731,7 @@ async fn pump_tcp_flow(
         loop {
             let chunk = {
                 let mut c = core.lock().unwrap();
-                c.recv_from_client(h, 16 * 1024)
+                c.recv_from_client(port, h, 16 * 1024)
             };
             match chunk {
                 Some(d) => {
@@ -720,7 +741,7 @@ async fn pump_tcp_flow(
                 None => break,
             }
         }
-        if !sent_fin && core.lock().unwrap().peer_half_closed_drained(h) {
+        if !sent_fin && core.lock().unwrap().peer_half_closed_drained(port, h) {
             let _ = l3.shutdown().await;
             sent_fin = true;
         }
@@ -730,7 +751,7 @@ async fn pump_tcp_flow(
                 let _ = l3.shutdown().await;
                 let mut c = core.lock().unwrap();
                 c.tcp_flowing.remove(&port);
-                c.close_socket(h);
+                c.close_socket(port, h);
                 break;
             }
             Ok(Ok(n)) => {
@@ -738,13 +759,17 @@ async fn pump_tcp_flow(
                 while off < n {
                     let sent = {
                         let mut c = core.lock().unwrap();
-                        c.send_to_client(h, &back[off..n])
+                        c.send_to_client(port, h, &back[off..n])
                     };
-                    if sent == 0 {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                        continue;
+                    match sent {
+                        // 连接已被 gc_closed 回收：结束搬运，外层按 has_port 退出。
+                        None => break,
+                        Some(0) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            continue;
+                        }
+                        Some(s) => off += s,
                     }
-                    off += sent;
                 }
                 progressed = true;
             }
@@ -757,8 +782,8 @@ async fn pump_tcp_flow(
     }
     let mut c = core.lock().unwrap();
     c.tcp_flowing.remove(&port);
-    if c.peer_half_closed(h) {
-        c.close_socket(h);
+    if c.peer_half_closed(port, h) {
+        c.close_socket(port, h);
     }
     Ok(())
 }
@@ -958,6 +983,12 @@ fn udp_parts(pkt: &[u8]) -> Option<(IpAddr, u16, IpAddr, u16, usize, usize)> {
     let dport = u16::from_be_bytes([pkt[l4 + 2], pkt[l4 + 3]]);
     let payload = l4 + 8;
     let total = ip_total_len(pkt).min(pkt.len());
+    // IP 头的 total length 与 UDP 头不一致（伪造/截断报文）时 total 会小于
+    // payload，调用方按 `pkt[payload..total]` 取载荷会直接 panic 打死整个
+    // L3 栈任务。这种包本身就不合法，直接丢弃。
+    if total < payload {
+        return None;
+    }
     Some((src_ip, sport, dst_ip, dport, payload, total))
 }
 
@@ -1182,6 +1213,49 @@ mod tests {
         assert_eq!(r_sport, 53);
         assert_eq!(r_dport, 50000);
         assert_eq!(&reply[rp_off..r_total], b"dns-resp");
+    }
+
+    /// IP 头 total length 与 UDP 头不一致（total < l4+8）时必须丢弃，
+    /// 不能让调用方按 `pkt[payload..total]` 切片而 panic。
+    #[test]
+    fn udp_parts_rejects_inconsistent_total_len() {
+        let mut pkt = build_ipv4_udp(
+            Ipv4Addr::new(10, 0, 0, 2),
+            50000,
+            Ipv4Addr::new(10, 0, 0, 1),
+            53,
+            b"payload",
+        );
+        // 把 total length 改小到 20（只剩 IP 头），UDP 头仍在报文里。
+        pkt[2..4].copy_from_slice(&20u16.to_be_bytes());
+        assert!(udp_parts(&pkt).is_none());
+        // IPv6 同理：payload length 字段为 0 时只剩 40 字节头。
+        let mut v6 = build_ipv6_udp(
+            "fd00::2".parse().unwrap(),
+            50000,
+            "fd00::1".parse().unwrap(),
+            53,
+            b"payload",
+        );
+        v6[4..6].copy_from_slice(&0u16.to_be_bytes());
+        assert!(udp_parts(&v6).is_none());
+    }
+
+    /// socket 被 `gc_closed` 回收后，搬运任务再用旧句柄访问不能 panic
+    /// （`SocketSet::get` 对失效句柄是 panic）。
+    #[test]
+    fn stale_socket_handle_is_not_fatal() {
+        let mut c = Core::new(1500, None, None);
+        let port = 20000u16;
+        c.ensure_port(port);
+        let h = *c.tcp_ports.get(&port).expect("应建好 socket");
+        // 模拟 gc_closed 删除该连接。
+        c.tcp_ports.remove(&port);
+        assert!(c.recv_from_client(port, h, 1024).is_none());
+        assert_eq!(c.send_to_client(port, h, b"x"), None);
+        assert!(!c.peer_half_closed(port, h));
+        assert!(!c.peer_half_closed_drained(port, h));
+        c.close_socket(port, h);
     }
 
     fn icmp_echo_request_v4(
