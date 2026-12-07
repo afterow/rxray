@@ -2350,6 +2350,15 @@ impl XhttpHub {
         }
     }
 
+    /// stream-up 长连 POST 结束：关闭上行有界通道，让 GET 下行读到 EOF
+    /// （对齐 h1 `sess.close()`，hub.go:235-240）；保留会话条目，由 GET 泵结束时
+    /// `open_down` 的转发任务统一 `remove_session`。
+    pub async fn close_uplink(&self, id: &str) {
+        if let Some(sess) = self.sessions.lock().await.get(id) {
+            sess.close().await;
+        }
+    }
+
     /// 下行 GET 打开：取走有序上行接收端，并启动泵把有界通道转发给 `XhttpStream`；
     /// `XhttpStream` 接收端 drop（代理结束）时删除会话。
     pub async fn open_down(&self, id: &str) -> Option<UnboundedReceiver<Vec<u8>>> {
@@ -3361,6 +3370,39 @@ mod tests {
         sess.release_stream_reader();
         assert!(sess.acquire_stream_reader(), "长连结束释放后允许新的 POST");
         sess.release_stream_reader();
+    }
+
+    #[tokio::test]
+    async fn hub_close_uplink_eofs_downstream_and_keeps_cas_release() {
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            mode: "stream-up".into(),
+            ..Default::default()
+        };
+        let hub = XhttpHub::new(cfg);
+        // 先打开下行（GET），拿到有序接收端。
+        let mut down = hub.open_down("sess").await.expect("open_down");
+        hub.push_stream_chunk("sess", b"abc".to_vec())
+            .await
+            .expect("push chunk");
+        let chunk = tokio::time::timeout(Duration::from_secs(2), down.recv())
+            .await
+            .expect("recv timeout")
+            .expect("down rx closed");
+        assert_eq!(chunk, b"abc");
+        // 占用 CAS 后关闭上行：GET 下行应读到 EOF；CAS 释放后可重新占用。
+        assert!(hub.acquire_stream_reader("sess").await);
+        hub.close_uplink("sess").await;
+        let eof = tokio::time::timeout(Duration::from_secs(2), down.recv()).await;
+        assert!(
+            matches!(eof, Ok(None)),
+            "close_uplink 后 GET 下行应 EOF，实际 {eof:?}"
+        );
+        hub.release_stream_reader("sess").await;
+        assert!(
+            hub.acquire_stream_reader("sess").await,
+            "CAS 释放后应可重新占用"
+        );
     }
 
     #[test]

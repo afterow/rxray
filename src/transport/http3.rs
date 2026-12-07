@@ -328,18 +328,47 @@ pub(crate) fn masque_quic_plan(quic: Option<&crate::config::QuicParams>) -> Masq
     }
 }
 
+/// 把官方 `streamSettings.quicParams` 映射到 quinn `TransportConfig`，
+/// xhttp h3 客户端/服务端共用（官方 `splithttp/dialer.go:156-184` 与 hub 服务端同口径）。
+/// 窗口取 max、idle 0→30s、keepAlive 正数生效/负数显式关闭、拥塞控制器透传。
+fn apply_xhttp_quic_plan(
+    transport: &mut quinn::TransportConfig,
+    quic: Option<&crate::config::QuicParams>,
+) {
+    let plan = masque_quic_plan(quic);
+    // HTTP/3 DATAGRAM（RFC 9221）缓冲，xhttp 虽不跑 IP 包，保留与 masque 一致的余量。
+    transport.datagram_receive_buffer_size(Some(1 << 20));
+    transport.datagram_send_buffer_size(1 << 20);
+    transport.max_idle_timeout(plan.idle_timeout.and_then(|t| t.try_into().ok()));
+    if let Some(Some(d)) = plan.keep_alive {
+        transport.keep_alive_interval(Some(d));
+    }
+    if let Some(n) = plan.stream_window {
+        if let Ok(v) = quinn::VarInt::try_from(n) {
+            transport.stream_receive_window(v);
+        }
+    }
+    if let Some(n) = plan.conn_window {
+        if let Ok(v) = quinn::VarInt::try_from(n) {
+            transport.receive_window(v);
+        }
+    }
+    if let Some(cc) = plan.cc {
+        transport.congestion_controller_factory(cc.factory());
+    }
+}
+
 pub(crate) async fn quic_client_config(
     ca: Option<&str>,
     pin: Option<&str>,
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<quinn::ClientConfig> {
     let tls = client_tls(ca, pin)?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
-    // HTTP/3 DATAGRAM（RFC 9221）：masque 的 IP 包就走这条通道。
-    transport.datagram_receive_buffer_size(Some(1 << 20));
-    transport.datagram_send_buffer_size(1 << 20);
+    apply_xhttp_quic_plan(&mut transport, quic);
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
 }
@@ -350,8 +379,9 @@ pub async fn connect(
     cfg: &XhttpConfig,
     pin: Option<&str>,
     via: Option<std::net::IpAddr>,
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<XhttpStream> {
-    H3Conn::handshake(addr, server_name, pin, via)
+    H3Conn::handshake(addr, server_name, pin, via, quic)
         .await?
         .open_stream_one(cfg)
         .await
@@ -445,6 +475,7 @@ pub async fn serve<F, Fut>(
     key_path: &str,
     trusted: Arc<Vec<String>>,
     handler: F,
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<()>
 where
     F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Send + Sync + 'static,
@@ -461,7 +492,9 @@ where
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server_cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
+    let mut transport = quinn::TransportConfig::default();
+    apply_xhttp_quic_plan(&mut transport, quic);
+    server_cfg.transport_config(Arc::new(transport));
     let endpoint = quinn::Endpoint::server(server_cfg, addr)?;
     let handler = Arc::new(handler);
     loop {
@@ -565,6 +598,7 @@ async fn client_open(
     server_name: &str,
     pin: Option<&str>,
     via: Option<std::net::IpAddr>,
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<(SendHandle, quinn::Connection)> {
     let ca = std::env::var("RXRAY_H3_CA").ok();
     // `sendThrough`：固定源地址就直接绑它，否则按目标族绑通配地址。
@@ -573,7 +607,7 @@ async fn client_open(
         None => crate::send_through::wildcard_for(addr),
     };
     let mut endpoint = quinn::Endpoint::client(bind)?;
-    endpoint.set_default_client_config(quic_client_config(ca.as_deref(), pin).await?);
+    endpoint.set_default_client_config(quic_client_config(ca.as_deref(), pin, quic).await?);
     let conn = endpoint
         .connect(addr, server_name)
         .map_err(|e| io::Error::other(format!("h3: quic connect: {e}")))?
@@ -639,8 +673,9 @@ pub async fn connect_packet_up(
     session: &str,
     pin: Option<&str>,
     via: Option<std::net::IpAddr>,
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<XhttpStream> {
-    H3Conn::handshake(addr, server_name, pin, via)
+    H3Conn::handshake(addr, server_name, pin, via, quic)
         .await?
         .open_packet_up(cfg, session)
         .await
@@ -657,8 +692,9 @@ impl H3Conn {
         server_name: &str,
         pin: Option<&str>,
         via: Option<std::net::IpAddr>,
+        quic: Option<&crate::config::QuicParams>,
     ) -> io::Result<Arc<H3Conn>> {
-        let (handle, conn) = client_open(addr, server_name, pin, via).await?;
+        let (handle, conn) = client_open(addr, server_name, pin, via, quic).await?;
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let flag = Arc::clone(&alive);
         tokio::spawn(async move {
@@ -858,8 +894,9 @@ pub async fn connect_stream_up(
     session: &str,
     pin: Option<&str>,
     via: Option<std::net::IpAddr>,
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<XhttpStream> {
-    H3Conn::handshake(addr, server_name, pin, via)
+    H3Conn::handshake(addr, server_name, pin, via, quic)
         .await?
         .open_stream_up(cfg, session)
         .await
@@ -870,6 +907,7 @@ pub(crate) fn server_config(
     cert_path: &str,
     key_path: &str,
     alpn: &[&str],
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<quinn::ServerConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -882,7 +920,16 @@ pub(crate) fn server_config(
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("h3: quic tls: {e}")))?;
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    server_cfg.transport_config(Arc::new(quinn::TransportConfig::default()));
+    let mut transport = quinn::TransportConfig::default();
+    apply_xhttp_quic_plan(&mut transport, quic);
+    // 官方服务端 `MaxIncomingStreams` 缺省 100（quic-go）；显式配置时透传到 bidi/uni。
+    if let Some(n) = masque_quic_plan(quic).max_incoming {
+        if let Ok(v) = quinn::VarInt::try_from(n) {
+            transport.max_concurrent_bidi_streams(v);
+            transport.max_concurrent_uni_streams(v);
+        }
+    }
+    server_cfg.transport_config(Arc::new(transport));
     Ok(server_cfg)
 }
 
@@ -890,8 +937,9 @@ fn build_server_endpoint(
     addr: SocketAddr,
     cert_path: &str,
     key_path: &str,
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<quinn::Endpoint> {
-    let server_cfg = server_config(cert_path, key_path, &["h3"])?;
+    let server_cfg = server_config(cert_path, key_path, &["h3"], quic)?;
     quinn::Endpoint::server(server_cfg, addr)
 }
 
@@ -904,12 +952,13 @@ pub async fn serve_hub<F, Fut>(
     hub: Arc<crate::xhttp::XhttpHub>,
     trusted: Arc<Vec<String>>,
     handler: F,
+    quic: Option<&crate::config::QuicParams>,
 ) -> io::Result<()>
 where
     F: Fn(XhttpStream, Option<SocketAddr>) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let endpoint = build_server_endpoint(addr, cert_path, key_path)?;
+    let endpoint = build_server_endpoint(addr, cert_path, key_path, quic)?;
     loop {
         let Some(connecting) = endpoint.accept().await else {
             break;
@@ -963,6 +1012,8 @@ async fn dispatch<F, Fut>(
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
+    // `:authority` 在 h3 上是伪头，某些栈不会同步进 `headers`，单独留一份回退值。
+    let target_authority = req.uri().authority().map(|a| a.to_string());
     let mut headers = std::collections::HashMap::new();
     for (k, v) in req.headers() {
         headers.insert(k.to_string(), v.to_str().unwrap_or("").to_string());
@@ -981,7 +1032,29 @@ async fn dispatch<F, Fut>(
             .unwrap_or_else(|_| Response::new(()))
     };
 
-    let (session, seq, _padding) = match hub.cfg().extract_meta(&headers, &target) {
+    // 官方 `hub.go:98-108`：先校验 Host（失败 404），再校验 path 前缀（失败 404）。
+    // h3 的 `:authority` 不一定落进 `headers`（官方 quic-go 只发伪头），
+    // 因此与 h2 侧 `http2.rs` 同口径：优先 Host 头，回落到 URI authority。
+    let host_header = headers
+        .get("host")
+        .map(String::as_str)
+        .filter(|h| !h.is_empty())
+        .or(target_authority.as_deref())
+        .unwrap_or_default();
+    if !crate::xhttp::validate_host(host_header, &hub.cfg().host) {
+        let _ = send.send_response(status(404)).await;
+        let _ = send.finish().await;
+        return;
+    }
+    let path_only = target.split('?').next().unwrap_or("/");
+    let want_path = crate::xhttp::normalize_path(&hub.cfg().path);
+    if !path_only.starts_with(&want_path) {
+        let _ = send.send_response(status(404)).await;
+        let _ = send.finish().await;
+        return;
+    }
+
+    let (session, seq, padding) = match hub.cfg().extract_meta(&headers, &target) {
         Some(v) => v,
         None => {
             let _ = send.send_response(status(400)).await;
@@ -990,7 +1063,25 @@ async fn dispatch<F, Fut>(
         }
     };
 
+    if dbg {
+        eprintln!("XDBG server {method} {path_only} seq={seq:?}");
+    }
+
+    // 官方 `hub.go:157-161,202-206,244-248` 的 mode 门禁：错配形态直接 400。
+    if let Err((code, msg)) =
+        crate::xhttp::validate_mode_gate(hub.cfg(), &session, seq.as_deref(), method.as_str())
+    {
+        if dbg {
+            eprintln!("XDBG srv mode gate reject: {msg}");
+        }
+        let _ = send.send_response(status(code)).await;
+        let _ = send.finish().await;
+        return;
+    }
+
     if seq.is_some() && (method == http::Method::POST || method == http::Method::GET) {
+        // packet-up：载荷走 body，或走 header/cookie；seq 必须是十进制 uint64。
+        let limit = hub.cfg().max_post_limit();
         let carried = matches!(hub.cfg().uplink_placement(), "body" | "auto");
         let mut data = Vec::new();
         if carried {
@@ -998,6 +1089,11 @@ async fn dispatch<F, Fut>(
                 match recv.recv_data().await {
                     Ok(Some(mut buf)) => {
                         let d = buf.copy_to_bytes(buf.remaining());
+                        if data.len() + d.len() > limit {
+                            let _ = send.send_response(status(413)).await;
+                            let _ = send.finish().await;
+                            return;
+                        }
                         data.extend_from_slice(&d);
                     }
                     Ok(None) => break,
@@ -1016,34 +1112,111 @@ async fn dispatch<F, Fut>(
                 return;
             }
         };
-        if !hub.push(&session, payload).await {
-            let _ = send.send_response(status(409)).await;
+        if payload.len() > limit {
+            let _ = send.send_response(status(413)).await;
             let _ = send.finish().await;
             return;
         }
-        let _ = send.send_response(status(200)).await;
+        let seq_num: u64 = match seq.as_deref().unwrap_or("").parse() {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = send.send_response(status(500)).await;
+                let _ = send.finish().await;
+                return;
+            }
+        };
+        // 走 packet-up 重组队列（seq 乱序/重复/背压），对齐 h1 `push_packet`。
+        if let Err(e) = hub.push_packet(&session, seq_num, payload).await {
+            if dbg {
+                eprintln!("XDBG srv packet push failed: {e:?}");
+            }
+            let _ = send.send_response(status(500)).await;
+            let _ = send.finish().await;
+            return;
+        }
+        let resp = Response::builder()
+            .status(200)
+            .header("cache-control", "no-store")
+            .body(())
+            .unwrap_or_else(|_| Response::new(()));
+        let _ = send.send_response(resp).await;
         let _ = send.finish().await;
         return;
     }
 
     if method == http::Method::POST {
-        if send.send_response(status(200)).await.is_err() {
+        // stream-up：请求体本身就是上行长连（seq 为空）。单 reader CAS，
+        // 同一会话第二条 POST 对齐官方 409（upload_queue.go:41-43 → hub.go:215-218）。
+        if !hub.acquire_stream_reader(&session).await {
+            if dbg {
+                eprintln!("XDBG srv stream-up reader already exists -> 409");
+            }
+            let _ = send.send_response(status(409)).await;
+            let _ = send.finish().await;
+            return;
+        }
+        // 保活门：Referer 非空，或 obfs padding 命中，且 scStreamUpServerSecs 为正。
+        let referer_present = headers.get("referer").map(|v| !v.is_empty()).unwrap_or(false);
+        let keepalive = crate::xhttp::stream_up_keepalive_enabled(
+            hub.cfg(),
+            referer_present,
+            !padding.is_empty(),
+        );
+        let ka_cfg = hub.cfg().clone();
+        let resp = Response::builder()
+            .status(200)
+            .header("content-type", "application/octet-stream")
+            .header("cache-control", "no-store")
+            .header("x-accel-buffering", "no")
+            .body(())
+            .unwrap_or_else(|_| Response::new(()));
+        if send.send_response(resp).await.is_err() {
+            hub.release_stream_reader(&session).await;
             return;
         }
         tokio::spawn(async move {
+            let mut ka_dur = if keepalive {
+                Some(ka_cfg.stream_up_keepalive_interval())
+            } else {
+                None
+            };
             loop {
-                match recv.recv_data().await {
-                    Ok(Some(mut buf)) => {
-                        let d = buf.copy_to_bytes(buf.remaining());
-                        if !hub.push(&session, d.to_vec()).await {
-                            break;
+                // 保活定时器每轮重建，间隔按官方 rand([From,To]) 随机。
+                let ka_wait = ka_dur;
+                let ka_sleep = async move {
+                    match ka_wait {
+                        Some(d) => tokio::time::sleep(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(ka_sleep);
+                tokio::select! {
+                    next = recv.recv_data() => {
+                        match next {
+                            Ok(Some(mut buf)) => {
+                                let d = buf.copy_to_bytes(buf.remaining());
+                                if hub.push_stream_chunk(&session, d.to_vec()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(_) => break,
                         }
                     }
-                    Ok(None) => break,
-                    Err(_) => break,
+                    _ = &mut ka_sleep => {
+                        // 周期写 X 填充到 POST 响应体；客户端 uploadOnly 丢弃，不污染隧道。
+                        let chunk = ka_cfg.padding_value().into_bytes();
+                        if send.send_data(Bytes::from(chunk)).await.is_err() {
+                            break;
+                        }
+                        ka_dur = Some(ka_cfg.stream_up_keepalive_interval());
+                    }
                 }
             }
             let _ = send.finish().await;
+            // 上行长连结束：释放 CAS 并关闭上行通道，让 GET 下行读到 EOF。
+            hub.release_stream_reader(&session).await;
+            hub.close_uplink(&session).await;
         });
         return;
     }
@@ -1057,11 +1230,16 @@ async fn dispatch<F, Fut>(
                 return;
             }
         };
-        let resp = Response::builder()
+        // 对齐 h1 GET：非 obfs 响应固定写一次性 X-Padding 头，SSE 头可被 no_sse_header 关闭。
+        let mut builder = Response::builder()
             .status(200)
-            .header("content-type", "text/event-stream")
-            .body(())
-            .unwrap_or_else(|_| Response::new(()));
+            .header("cache-control", "no-store")
+            .header("x-accel-buffering", "no")
+            .header("x-padding", hub.cfg().padding_value());
+        if !hub.cfg().no_sse_header {
+            builder = builder.header("content-type", "text/event-stream");
+        }
+        let resp = builder.body(()).unwrap_or_else(|_| Response::new(()));
         if send.send_response(resp).await.is_err() {
             return;
         }
@@ -1157,5 +1335,37 @@ mod masque_quic_tests {
         assert_eq!(masque_quic_plan(Some(&b)).max_incoming, None);
         b.max_incoming_streams = Some(512);
         assert_eq!(masque_quic_plan(Some(&b)).max_incoming, Some(512));
+    }
+
+    #[tokio::test]
+    async fn xhttp_quic_client_config_accepts_quic_params() {
+        // 无 quicParams：用钉住证书建客户端配置（client_tls 无 CA 时要求 pin）。
+        let pin = "3c7f75578ffde88883f689310ef79b4cb693c0e2b990e55aec310bd3c64099be";
+        assert!(quic_client_config(None, Some(pin), None).await.is_ok());
+        // 显式 quicParams（窗口/idle/keepAlive/最大流）应被 quinn 接受并完成 VarInt 转换。
+        let q = QuicParams {
+            max_idle_timeout: Some(30),
+            keep_alive_period: Some(10),
+            max_stream_receive_window: Some(262144),
+            max_conn_receive_window: Some(262144),
+            max_incoming_streams: Some(100),
+            ..QuicParams::default()
+        };
+        assert!(quic_client_config(None, Some(pin), Some(&q)).await.is_ok());
+    }
+
+    #[test]
+    fn xhttp_server_config_accepts_quic_params() {
+        let cert = concat!(env!("CARGO_MANIFEST_DIR"), "/testenv/certs/h3.crt");
+        let key = concat!(env!("CARGO_MANIFEST_DIR"), "/testenv/certs/h3.key");
+        // 无 quicParams 与显式 quicParams 都应能构造服务端配置（含 max_concurrent_streams）。
+        assert!(server_config(cert, key, &["h3"], None).is_ok());
+        let q = QuicParams {
+            max_idle_timeout: Some(30),
+            keep_alive_period: Some(10),
+            max_incoming_streams: Some(100),
+            ..QuicParams::default()
+        };
+        assert!(server_config(cert, key, &["h3"], Some(&q)).is_ok());
     }
 }
