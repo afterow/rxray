@@ -156,6 +156,16 @@ impl XhttpConfig {
         pick.clamp(64, 8 * 1024 * 1024) as usize
     }
 
+    /// 服务端 `scMaxEachPostBytes` 校验上限：取配置上界（默认 1MB），
+    /// 对齐官方 `GetNormalizedScMaxEachPostBytes().To`（hub.go:188,293,323）。
+    pub fn max_post_limit(&self) -> usize {
+        if self.max_post_to <= 0 {
+            1_000_000
+        } else {
+            (self.max_post_to.max(64)) as usize
+        }
+    }
+
     pub fn min_interval_ms(&self) -> u64 {
         let (from, to) = if self.min_interval_to <= 0 {
             (30, 30)
@@ -1960,26 +1970,226 @@ where
     })
 }
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
-struct Session {
-    up_tx: UnboundedSender<Vec<u8>>,
-    up_rx: AsyncMutex<Option<UnboundedReceiver<Vec<u8>>>>,
+/// packet-up 分片推送错误，对齐官方 `upload_queue.go` 的 Push 失败语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushError {
+    /// 同一会话已有 stream-up 长连 reader（`h.reader already exists`）。
+    ReaderExists,
+    /// 会话已关闭（`packet queue closed`）。
+    Closed,
+    /// 重组堆超过 `scMaxBufferedPosts`（`packet queue is too large`）。
+    QueueTooLarge,
 }
 
-impl Session {
-    fn new() -> Self {
-        let (up_tx, up_rx) = unbounded_channel::<Vec<u8>>();
-        Session {
-            up_tx,
-            up_rx: AsyncMutex::new(Some(up_rx)),
+/// 重组堆插入结果的纯逻辑错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReorderError {
+    TooLarge,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SeqPacket {
+    seq: u64,
+    payload: Vec<u8>,
+}
+
+/// packet-up 序号重组核心（对齐官方 `upload_queue.go:63-143`）。
+///
+/// - `seq == next_seq`：立即按序投递并自增，随后排空堆中连续分片；
+/// - `seq > next_seq`：乱序/缺口，入最小堆等待，堆长超 `max_packets` 报错；
+/// - `seq < next_seq`：重复/旧分片，静默丢弃（官方 `upload_queue.go:84-119`）。
+pub(crate) struct ReorderBuffer {
+    next_seq: u64,
+    heap: BinaryHeap<std::cmp::Reverse<SeqPacket>>,
+    max_packets: usize,
+}
+
+impl ReorderBuffer {
+    pub(crate) fn new(max_packets: usize) -> Self {
+        ReorderBuffer {
+            next_seq: 0,
+            heap: BinaryHeap::new(),
+            max_packets: max_packets.max(1),
         }
     }
 
-    async fn take_rx(&self) -> Option<UnboundedReceiver<Vec<u8>>> {
-        self.up_rx.lock().await.take()
+    /// 插入一个分片，返回本次可按序交付的字节块（可能为空）。
+    pub(crate) fn insert(
+        &mut self,
+        seq: u64,
+        payload: Vec<u8>,
+    ) -> Result<Vec<Vec<u8>>, ReorderError> {
+        if seq < self.next_seq {
+            // 重复 / 过期 seq：官方在 Read 循环里等价静默跳过。
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        if seq == self.next_seq {
+            out.push(payload);
+            self.next_seq += 1;
+            self.drain(&mut out);
+        } else {
+            self.heap
+                .push(std::cmp::Reverse(SeqPacket { seq, payload }));
+            if self.heap.len() > self.max_packets {
+                return Err(ReorderError::TooLarge);
+            }
+        }
+        Ok(out)
+    }
+
+    fn drain(&mut self, out: &mut Vec<Vec<u8>>) {
+        while let Some(top) = self.heap.peek() {
+            if top.0.seq != self.next_seq {
+                break;
+            }
+            let std::cmp::Reverse(packet) = self.heap.pop().expect("peeked");
+            out.push(packet.payload);
+            self.next_seq += 1;
+        }
+    }
+}
+
+/// 服务端 Host 校验，对齐官方 `internet.IsValidHTTPHost`（`internet.go:8-16`）：
+/// 配置为空时放行；否则小写、去端口后精确相等。
+pub(crate) fn validate_host(host_header: &str, cfg_host: &Option<String>) -> bool {
+    let Some(cfg) = cfg_host.as_ref().filter(|h| !h.is_empty()) else {
+        return true;
+    };
+    let request = host_header.to_ascii_lowercase();
+    let config = cfg.to_ascii_lowercase();
+    let request_host = if request.contains(':') {
+        request.split(':').next().unwrap_or("")
+    } else {
+        request.as_str()
+    };
+    request_host == config
+}
+
+/// 服务端 mode 门禁，对齐官方 `hub.go:157-161,202-206,244-248`。
+///
+/// 返回 `Err((status, 官方文案))`；`Ok(())` 表示放行。
+/// - 无 session 且模式非 stream-one/stream-up → 400 `stream-one mode is not allowed`；
+/// - 上行无 seq（stream-up）且模式非 auto/stream-up → 400 `stream-up mode is not allowed`；
+/// - 上行带 seq（packet-up）且模式非 auto/packet-up → 400 `packet-up mode is not allowed`。
+pub(crate) fn validate_mode_gate(
+    cfg: &XhttpConfig,
+    session_id: &str,
+    seq: Option<&str>,
+    method: &str,
+) -> Result<(), (u16, &'static str)> {
+    let mode = cfg.mode.as_str();
+    let mode_allows = |allowed: &[&str]| {
+        mode.is_empty() || mode == "auto" || allowed.contains(&mode)
+    };
+
+    // hub.go:157：无 session 的 stream-one 形态，只允许 stream-one/stream-up/auto/空。
+    if session_id.is_empty() && !mode_allows(&["stream-one", "stream-up"]) {
+        return Err((400, "stream-one mode is not allowed"));
+    }
+
+    // hub.go:191-196：GET 带 seq 也算上行；其余非 GET（POST）默认上行。
+    let is_uplink = if method == "GET" {
+        seq.is_some()
+    } else {
+        true
+    };
+
+    if is_uplink && !session_id.is_empty() {
+        if seq.is_none() {
+            // hub.go:202-206：stream-up 长连 POST。
+            if !mode_allows(&["stream-up"]) {
+                return Err((400, "stream-up mode is not allowed"));
+            }
+        } else if !mode_allows(&["packet-up"]) {
+            // hub.go:244-248：packet-up 分片 POST。
+            return Err((400, "packet-up mode is not allowed"));
+        }
+    }
+    Ok(())
+}
+
+/// 一个 xhttp 会话：packet-up 重组堆 + 有序输出有界通道，stream-up 长连 reader
+/// （CAS 在 stream-up 批次接入），以及预连接 30s TTL / GET 打开后的生命周期。
+pub(crate) struct XhttpSession {
+    reorder: AsyncMutex<ReorderBuffer>,
+    /// 有序上行输出（packet-up 重组后 / stream-up 原始块），容量 = scMaxBufferedPosts。
+    bounded_tx: AsyncMutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    bounded_rx: AsyncMutex<Option<tokio::sync::mpsc::Receiver<Vec<u8>>>>,
+    /// GET 下行打开后通知 TTL reaper 退出（对齐 `isFullyConnected`）。
+    fully_connected: tokio::sync::Notify,
+    down_opened: AtomicBool,
+    closed: AtomicBool,
+}
+
+impl XhttpSession {
+    fn new(max_packets: usize) -> Arc<Self> {
+        let cap = max_packets.max(1);
+        let (bounded_tx, bounded_rx) = tokio::sync::mpsc::channel(cap);
+        Arc::new(XhttpSession {
+            reorder: AsyncMutex::new(ReorderBuffer::new(cap)),
+            bounded_tx: AsyncMutex::new(Some(bounded_tx)),
+            bounded_rx: AsyncMutex::new(Some(bounded_rx)),
+            fully_connected: tokio::sync::Notify::new(),
+            down_opened: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    async fn take_bounded_rx(&self) -> Option<tokio::sync::mpsc::Receiver<Vec<u8>>> {
+        self.bounded_rx.lock().await.take()
+    }
+
+    fn mark_connected(&self) {
+        self.down_opened.store(true, Ordering::SeqCst);
+        self.fully_connected.notify_one();
+    }
+
+    fn down_opened(&self) -> bool {
+        self.down_opened.load(Ordering::SeqCst)
+    }
+
+    /// 关闭会话：丢弃 sender 以关闭接收端，并唤醒阻塞在背压发送上的 POST。
+    async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.bounded_tx.lock().await.take();
+    }
+
+    async fn sender(&self) -> Option<tokio::sync::mpsc::Sender<Vec<u8>>> {
+        self.bounded_tx.lock().await.clone()
+    }
+
+    /// packet-up 分片入队：先做 seq 重组，连续块按序写入有界通道（背压）。
+    async fn push_packet(&self, seq: u64, payload: Vec<u8>) -> Result<(), PushError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(PushError::Closed);
+        }
+        let tx = self.sender().await.ok_or(PushError::Closed)?;
+        let mut reorder = self.reorder.lock().await;
+        let chunks = reorder
+            .insert(seq, payload)
+            .map_err(|_| PushError::QueueTooLarge)?;
+        for chunk in chunks {
+            if tx.send(chunk).await.is_err() {
+                return Err(PushError::Closed);
+            }
+        }
+        Ok(())
+    }
+
+    /// stream-up 长连 POST 的原始块顺序入队（CAS reader 在 stream-up 批次补）。
+    async fn push_stream_chunk(&self, data: Vec<u8>) -> Result<(), PushError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(PushError::Closed);
+        }
+        let tx = self.sender().await.ok_or(PushError::Closed)?;
+        tx.send(data).await.map_err(|_| PushError::Closed)
     }
 }
 
@@ -2003,14 +2213,14 @@ pub(crate) fn xff_from_header_map(
 
 pub struct XhttpHub {
     cfg: XhttpConfig,
-    sessions: AsyncMutex<HashMap<String, Arc<Session>>>,
+    sessions: Arc<AsyncMutex<HashMap<String, Arc<XhttpSession>>>>,
 }
 
 impl XhttpHub {
     pub fn new(cfg: XhttpConfig) -> Self {
         XhttpHub {
             cfg,
-            sessions: AsyncMutex::new(HashMap::new()),
+            sessions: Arc::new(AsyncMutex::new(HashMap::new())),
         }
     }
 
@@ -2018,21 +2228,93 @@ impl XhttpHub {
         &self.cfg
     }
 
-    async fn session(&self, id: &str) -> Arc<Session> {
+    /// 对齐官方 `hub.go:57-95`：fast path 读表，slow path 加锁双检；
+    /// 新建会话启动 30s 预连接 TTL reaper，GET 打开后由 `open_down` 取消回收。
+    async fn upsert_session(&self, id: &str) -> Arc<XhttpSession> {
+        {
+            let map = self.sessions.lock().await;
+            if let Some(s) = map.get(id) {
+                return s.clone();
+            }
+        }
         let mut map = self.sessions.lock().await;
-        map.entry(id.to_string())
-            .or_insert_with(|| Arc::new(Session::new()))
-            .clone()
+        if let Some(s) = map.get(id) {
+            return s.clone();
+        }
+        let sess = XhttpSession::new(self.cfg.buffered_posts());
+        map.insert(id.to_string(), sess.clone());
+        let sessions = self.sessions.clone();
+        let sid = id.to_string();
+        let sess_reap = sess.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if !sess_reap.down_opened() {
+                sessions.lock().await.remove(&sid);
+                sess_reap.close().await;
+            }
+        });
+        sess
     }
 
-    /// 往某个会话里推一个上行块（packet-up / stream-up / h2 / h3）。
+    /// GET 下行结束（或 TTL 回收）时删除会话，对齐官方 `hub.go:357` 的 defer delete。
+    pub async fn remove_session(&self, id: &str) {
+        if let Some(sess) = self.sessions.lock().await.remove(id) {
+            sess.close().await;
+        }
+    }
+
+    /// packet-up 分片：seq 重组 + 窗口背压。
+    pub async fn push_packet(
+        &self,
+        id: &str,
+        seq: u64,
+        payload: Vec<u8>,
+    ) -> Result<(), PushError> {
+        self.upsert_session(id)
+            .await
+            .push_packet(seq, payload)
+            .await
+    }
+
+    /// stream-up 长连块顺序入队（h2/h3 过渡与 stream-up 批次共用）。
+    pub async fn push_stream_chunk(&self, id: &str, data: Vec<u8>) -> Result<(), PushError> {
+        self.upsert_session(id)
+            .await
+            .push_stream_chunk(data)
+            .await
+    }
+
+    /// 兼容 h2/h3 适配层的旧入口：按到达顺序入队（无 seq 重组）。
     pub async fn push(&self, id: &str, data: Vec<u8>) -> bool {
-        self.session(id).await.up_tx.send(data).is_ok()
+        self.push_stream_chunk(id, data).await.is_ok()
     }
 
-    /// 会话的下行打开时，取走它的上行接收端。
+    /// 下行 GET 打开：取走有序上行接收端，并启动泵把有界通道转发给 `XhttpStream`；
+    /// `XhttpStream` 接收端 drop（代理结束）时删除会话。
     pub async fn open_down(&self, id: &str) -> Option<UnboundedReceiver<Vec<u8>>> {
-        self.session(id).await.take_rx().await
+        let sess = self.upsert_session(id).await;
+        let bounded_rx = sess.take_bounded_rx().await?;
+        let (out_tx, out_rx) = unbounded_channel::<Vec<u8>>();
+        let sessions = self.sessions.clone();
+        let sid = id.to_string();
+        let sess_close = sess.clone();
+        tokio::spawn(async move {
+            let mut rx = bounded_rx;
+            loop {
+                tokio::select! {
+                    Some(chunk) = rx.recv() => {
+                        if out_tx.send(chunk).is_err() {
+                            break;
+                        }
+                    }
+                    _ = out_tx.closed() => break,
+                }
+            }
+            sessions.lock().await.remove(&sid);
+            sess_close.close().await;
+        });
+        sess.mark_connected();
+        Some(out_rx)
     }
 
     /// 处理一个 HTTP/1.1 请求。当请求是下行 GET 时返回双工流；
@@ -2094,12 +2376,26 @@ impl XhttpHub {
         } else {
             &self.cfg
         };
-        // 官方 `splithttp` 先校验 path（`normalizePath` 给配置补尾部 `/`），再校验
-        // `x_padding`；两者失败都只打 transport 层日志，不回 HTTP 状态码。
+        // 官方 `hub.go:98-108`：先校验 Host（失败 404），再校验 path 前缀（失败 404）。
+        // rxray 历史上 path 失败只返回 io::Error；这里补齐 HTTP 404 响应体，
+        // 同时保留 Err 让调用方落 transport 日志。
+        let host_header = headers.get("host").map(String::as_str).unwrap_or("");
+        if !validate_host(host_header, &self.cfg.host) {
+            wr.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            wr.flush().await?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("failed to validate host, request:{host_header}, config:{:?}", self.cfg.host),
+            ));
+        }
         {
             let got = target.split('?').next().unwrap_or("");
             let want = normalize_path(&meta_cfg.path);
             if !got.starts_with(&want) {
+                wr.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
+                wr.flush().await?;
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("failed to validate path, request:{got}, config:{want}"),
@@ -2109,6 +2405,10 @@ impl XhttpHub {
         let (session_id, seq, _padding) = match meta_cfg.extract_meta(&headers, &target) {
             Some(v) => v,
             None => {
+                // 官方 `hub.go:148-152`：padding 非法（或 meta 缺失）回 400。
+                wr.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await?;
+                wr.flush().await?;
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     meta_cfg.padding_error_line(&headers, &target),
@@ -2121,22 +2421,55 @@ impl XhttpHub {
         if dbg {
             eprintln!("XDBG server {method} {path_only} seq={seq:?}");
         }
-        let sess = self.session(&session_id).await;
+
+        // 官方 `hub.go:157-161,202-206,244-248` 的 mode 门禁：错配形态直接 400。
+        if let Err((status, msg)) =
+            validate_mode_gate(&self.cfg, &session_id, seq.as_deref(), &method)
+        {
+            let reason = if status == 400 { "Bad Request" } else { "Error" };
+            let _ = wr
+                .write_all(
+                    format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                )
+                .await;
+            let _ = wr.flush().await;
+            if dbg {
+                eprintln!("XDBG srv mode gate reject: {msg}");
+            }
+            return Ok(None);
+        }
 
         if seq.is_some() && (method == "POST" || method == "GET") {
             // packet-up：载荷走 body，或走 header/cookie。
+            let limit = self.cfg.max_post_limit();
             let body = if matches!(self.cfg.uplink_placement(), "body" | "auto") {
                 let mut body = Vec::new();
                 if let Some(len) = headers
                     .get("content-length")
                     .and_then(|v| v.parse::<usize>().ok())
                 {
+                    if len > limit {
+                        wr.write_all(
+                            b"HTTP/1.1 413 Request Entity Too Large\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await?;
+                        wr.flush().await?;
+                        return Ok(None);
+                    }
                     body.resize(len, 0);
                     if len > 0 {
                         rd.read_exact(&mut body).await?;
                     }
                 } else {
                     while let Some(chunk) = read_chunk(&mut rd).await? {
+                        if body.len() + chunk.len() > limit {
+                            wr.write_all(
+                                b"HTTP/1.1 413 Request Entity Too Large\r\nContent-Length: 0\r\n\r\n",
+                            )
+                            .await?;
+                            wr.flush().await?;
+                            return Ok(None);
+                        }
                         body.extend_from_slice(&chunk);
                     }
                 }
@@ -2153,9 +2486,36 @@ impl XhttpHub {
                     return Ok(None);
                 }
             };
-            if sess.up_tx.send(payload).is_err() {
-                wr.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")
+            // hub.go:323-327：合并 header/cookie/body 后再查一次尺寸。
+            if payload.len() > limit {
+                wr.write_all(
+                    b"HTTP/1.1 413 Request Entity Too Large\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await?;
+                wr.flush().await?;
+                return Ok(None);
+            }
+            // hub.go:329-334：seq 必须是十进制 uint64，解析失败回 500。
+            let seq_num: u64 = match seq.as_deref().unwrap_or("").parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    wr.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+                    )
                     .await?;
+                    wr.flush().await?;
+                    return Ok(None);
+                }
+            };
+            // hub.go:336-344：Push 失败（队列关闭 / 重组超窗）回 500。
+            if let Err(e) = self.push_packet(&session_id, seq_num, payload).await {
+                if dbg {
+                    eprintln!("XDBG srv packet push failed: {e:?}");
+                }
+                wr.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await?;
                 wr.flush().await?;
                 return Ok(None);
             }
@@ -2168,13 +2528,16 @@ impl XhttpHub {
         }
 
         if method == "POST" {
-            // stream-up：请求体本身就是上行。
-            wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
+            // stream-up：请求体本身就是上行长连（seq 为空）。
+            wr.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n").await?;
             wr.flush().await?;
-            let up_tx = sess.up_tx.clone();
+            let sess = self.upsert_session(&session_id).await;
             // `scStreamUpServerSecs`：静默超过该时长就关闭上行。
             let idle = self.cfg.stream_up_idle();
             tokio::spawn(async move {
+                // 持有响应写端，保持 POST 响应体长连直到上行读取结束（对齐官方
+                // stream-up 客户端 uploadOnly 丢弃响应体，但服务端响应不能提前关闭）。
+                let _wr = wr;
                 loop {
                     let next = match tokio::time::timeout(idle, read_chunk(&mut rd)).await {
                         Ok(v) => v,
@@ -2182,7 +2545,7 @@ impl XhttpHub {
                     };
                     match next {
                         Ok(Some(data)) => {
-                            if up_tx.send(data).is_err() {
+                            if sess.push_stream_chunk(data).await.is_err() {
                                 break;
                             }
                         }
@@ -2195,7 +2558,7 @@ impl XhttpHub {
         }
 
         if method == "GET" {
-            let up_rx = match sess.take_rx().await {
+            let up_rx = match self.open_down(&session_id).await {
                 Some(rx) => rx,
                 None => {
                     wr.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")
@@ -2209,9 +2572,11 @@ impl XhttpHub {
             } else {
                 "Content-Type: text/event-stream\r\n".to_string()
             };
+            // 官方 `hub.go:110-128` 对非 obfs 响应固定写一次性 `X-Padding` 头。
+            let pad = self.cfg.padding_value();
             wr.write_all(
                 format!(
-                    "HTTP/1.1 200 OK\r\n{ct}Cache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\n{ct}X-Padding: {pad}\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -2688,5 +3053,189 @@ mod tests {
             accepts.load(Ordering::SeqCst) >= 3,
             "mock 服务端应收到 3 条连接"
         );
+    }
+
+    // ===== packet-up 重组核心（对齐 upload_queue.go）=====
+
+    #[test]
+    fn reorder_in_order_delivers_immediately() {
+        let mut rb = ReorderBuffer::new(30);
+        assert_eq!(rb.insert(0, b"a".to_vec()).unwrap(), vec![b"a".to_vec()]);
+        assert_eq!(rb.insert(1, b"b".to_vec()).unwrap(), vec![b"b".to_vec()]);
+        assert_eq!(rb.insert(2, b"c".to_vec()).unwrap(), vec![b"c".to_vec()]);
+    }
+
+    #[test]
+    fn reorder_out_of_order_is_reordered_on_gap_fill() {
+        let mut rb = ReorderBuffer::new(30);
+        // seq=1 先到：缺口，暂存堆，不交付。
+        assert!(rb.insert(1, b"b".to_vec()).unwrap().is_empty());
+        // seq=0 到达：交付 0，并排空堆里连续的 1。
+        let out = rb.insert(0, b"a".to_vec()).unwrap();
+        assert_eq!(out, vec![b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[test]
+    fn reorder_duplicate_and_old_seq_are_dropped() {
+        let mut rb = ReorderBuffer::new(30);
+        assert_eq!(rb.insert(0, b"a".to_vec()).unwrap(), vec![b"a".to_vec()]);
+        // 重复 seq=0：静默丢弃，不重复投递。
+        assert!(rb.insert(0, b"a2".to_vec()).unwrap().is_empty());
+        // 已越过的旧 seq=0 同样丢弃。
+        assert!(rb.insert(0, b"a3".to_vec()).unwrap().is_empty());
+        // 后续 seq=1 正常。
+        assert_eq!(rb.insert(1, b"b".to_vec()).unwrap(), vec![b"b".to_vec()]);
+    }
+
+    #[test]
+    fn reorder_gap_then_fill_delivers_contiguous_run() {
+        let mut rb = ReorderBuffer::new(30);
+        assert!(rb.insert(2, b"c".to_vec()).unwrap().is_empty());
+        assert!(rb.insert(3, b"d".to_vec()).unwrap().is_empty());
+        // 只补 seq=0：交付 0，seq=1 仍缺，堆里 2/3 不能跳号交付。
+        let out = rb.insert(0, b"a".to_vec()).unwrap();
+        assert_eq!(out, vec![b"a".to_vec()]);
+        // 补 seq=1：连续排空 1/2/3。
+        let out = rb.insert(1, b"b".to_vec()).unwrap();
+        assert_eq!(
+            out,
+            vec![b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+        );
+    }
+
+    #[test]
+    fn reorder_over_window_errors() {
+        let mut rb = ReorderBuffer::new(2);
+        assert!(rb.insert(1, b"b".to_vec()).is_ok());
+        assert!(rb.insert(2, b"c".to_vec()).is_ok());
+        // 堆长超过 max_packets=2：报 QueueTooLarge（对齐 upload_queue.go:105-110）。
+        assert_eq!(
+            rb.insert(3, b"d".to_vec()).unwrap_err(),
+            ReorderError::TooLarge
+        );
+    }
+
+    // ===== mode 门禁（对齐 hub.go:157/202/244）=====
+
+    fn gate_cfg(mode: &str) -> XhttpConfig {
+        XhttpConfig {
+            mode: mode.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mode_gate_packet_up_server_accepts_packet_and_rejects_stream() {
+        let cfg = gate_cfg("packet-up");
+        // 带 seq 的 packet-up 上行放行。
+        assert!(validate_mode_gate(&cfg, "sid", Some("0"), "POST").is_ok());
+        // 无 seq 的 stream-up 上行被拒。
+        let err = validate_mode_gate(&cfg, "sid", None, "POST").unwrap_err();
+        assert_eq!(err.0, 400);
+        assert_eq!(err.1, "stream-up mode is not allowed");
+        // 无 session 的 stream-one 形态被拒（hub.go:157）。
+        let err = validate_mode_gate(&cfg, "", None, "POST").unwrap_err();
+        assert_eq!(err.1, "stream-one mode is not allowed");
+    }
+
+    #[test]
+    fn mode_gate_stream_one_server_rejects_multi_modes() {
+        let cfg = gate_cfg("stream-one");
+        let err = validate_mode_gate(&cfg, "sid", Some("0"), "POST").unwrap_err();
+        assert_eq!(err.0, 400);
+        assert_eq!(err.1, "packet-up mode is not allowed");
+        let err = validate_mode_gate(&cfg, "sid", None, "POST").unwrap_err();
+        assert_eq!(err.1, "stream-up mode is not allowed");
+        // stream-one 自身（无 session、无 seq）放行。
+        assert!(validate_mode_gate(&cfg, "", None, "POST").is_ok());
+    }
+
+    #[test]
+    fn mode_gate_auto_accepts_both_uplink_kinds() {
+        let cfg = gate_cfg("auto");
+        assert!(validate_mode_gate(&cfg, "sid", Some("7"), "POST").is_ok());
+        assert!(validate_mode_gate(&cfg, "sid", None, "POST").is_ok());
+        assert!(validate_mode_gate(&cfg, "", None, "GET").is_ok());
+    }
+
+    #[test]
+    fn mode_gate_stream_up_server_rejects_packet() {
+        let cfg = gate_cfg("stream-up");
+        let err = validate_mode_gate(&cfg, "sid", Some("0"), "POST").unwrap_err();
+        assert_eq!(err.1, "packet-up mode is not allowed");
+        assert!(validate_mode_gate(&cfg, "sid", None, "POST").is_ok());
+    }
+
+    // ===== host 校验（对齐 internet.IsValidHTTPHost）=====
+
+    #[test]
+    fn host_validation_matches_official() {
+        assert!(validate_host("example.com", &Some("example.com".into())));
+        assert!(validate_host("EXAMPLE.COM", &Some("example.com".into())));
+        assert!(validate_host("example.com:443", &Some("example.com".into())));
+        assert!(!validate_host("evil.com", &Some("example.com".into())));
+        // 配置为空：放行（官方调用方先判 len(h.host)>0）。
+        assert!(validate_host("anything", &None));
+        assert!(validate_host("", &Some(String::new())));
+    }
+
+    // ===== hub 级：push_packet 重组 + open_down 泵按序交付 =====
+
+    #[tokio::test]
+    async fn hub_packet_reassembly_pump_delivers_in_seq_order() {
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            mode: "packet-up".into(),
+            max_buffered_posts: 30,
+            ..Default::default()
+        };
+        let hub = std::sync::Arc::new(XhttpHub::new(cfg));
+        // seq=1 先到（缺口），seq=0 后到，应在 open_down 后按 0,1 交付。
+        hub.push_packet("s1", 1, b"b".to_vec()).await.unwrap();
+        hub.push_packet("s1", 0, b"a".to_vec()).await.unwrap();
+        let mut rx = hub.open_down("s1").await.expect("down receiver");
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await {
+                Ok(Some(chunk)) => got.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        assert_eq!(got, b"ab");
+    }
+
+    #[tokio::test]
+    async fn hub_packet_duplicate_seq_not_redelivered() {
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            mode: "packet-up".into(),
+            max_buffered_posts: 30,
+            ..Default::default()
+        };
+        let hub = std::sync::Arc::new(XhttpHub::new(cfg));
+        hub.push_packet("s2", 0, b"a".to_vec()).await.unwrap();
+        // 重复 seq=0：幂等丢弃，不报错也不重复入队。
+        hub.push_packet("s2", 0, b"a2".to_vec()).await.unwrap();
+        let mut rx = hub.open_down("s2").await.unwrap();
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunk, b"a");
+    }
+
+    #[tokio::test]
+    async fn hub_packet_over_window_returns_error() {
+        let cfg = XhttpConfig {
+            path: "/x".into(),
+            mode: "packet-up".into(),
+            max_buffered_posts: 2,
+            ..Default::default()
+        };
+        let hub = XhttpHub::new(cfg);
+        hub.push_packet("s3", 1, b"b".to_vec()).await.unwrap();
+        hub.push_packet("s3", 2, b"c".to_vec()).await.unwrap();
+        let err = hub.push_packet("s3", 3, b"d".to_vec()).await.unwrap_err();
+        assert_eq!(err, PushError::QueueTooLarge);
     }
 }
