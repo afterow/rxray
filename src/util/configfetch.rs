@@ -402,6 +402,40 @@ fn read_response(conn: &mut Stream) -> Result<Response, String> {
     })
 }
 
+/// 更底层的一次性请求：调用方自己给 host 与 request-target（路径 + 查询），
+/// 用于需要自己控制转义（比如 SigV4 签名）的场景。返回值带上响应头。
+pub(crate) fn http_send(
+    method: &str,
+    host_url: &str,
+    request_target: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+    let url = Url::parse(host_url).map_err(|e| format!("request failed > {e}"))?;
+    let mut conn = open_stream(&url, "").map_err(|e| format!("request failed > {e}"))?;
+    let mut head = format!(
+        "{method} {request_target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        url.host_header()
+    );
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        head.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    head.push_str("\r\n");
+    conn.write_all(head.as_bytes())
+        .map_err(|e| format!("request failed > {}", io_err_text(&e)))?;
+    if let Some(b) = body {
+        conn.write_all(b)
+            .map_err(|e| format!("request failed > {}", io_err_text(&e)))?;
+    }
+    conn.flush()
+        .map_err(|e| format!("request failed > {}", io_err_text(&e)))?;
+    let resp = read_response(&mut conn).map_err(|e| format!("request failed > {e}"))?;
+    Ok((resp.status, resp.headers, resp.body))
+}
+
 /// 给 xdrive 的 template 后端用的一次性 HTTP 调用（阻塞，`Connection: close`）。
 /// 返回 `(状态码, body)`；连接/读失败统一成 `request failed > <原因>`。
 pub(crate) fn http_call(
