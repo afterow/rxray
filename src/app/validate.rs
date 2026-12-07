@@ -1727,6 +1727,16 @@ infra/conf: BurstObservatory requires a valid pingConfig"
             );
         }
     }
+    // 官方 `infra/conf/xray.go:623` 在入站之前先 Build `metrics`，`MetricsConfig.Build`
+    // 对「tag 与 listen 都不写」直接报（`infra/conf/metrics.go:11-13`）。
+    if let Some(m) = cfg.metrics.as_ref() {
+        let empty = |v: &Option<String>| v.as_deref().map(|s| s.is_empty()).unwrap_or(true);
+        if empty(&m.tag) && empty(&m.listen) {
+            return Err("infra/conf: failed to build metrics configuration > \
+infra/conf: Metrics must have a tag or listen address."
+                .to_string());
+        }
+    }
     // 官方 `-test` 允许「只有出站」的配置（构建完出站就报 Configuration OK），
     // 所以这里不再要求至少一个入站；`run` 阶段另有检查。
     let known_in = [
@@ -2099,6 +2109,21 @@ infra/conf: failed to build inbound handler for protocol masque > infra/conf: {e
                 },
             )?;
         }
+        // 官方 `infra/conf/xray.go:212-215`：handler 建完后，若 stream 是 masque 传输
+        // 而 handler 不是 `*masque.ServerConfig`，直接报（load 期）。
+        if i.protocol != "masque"
+            && i.stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .map(|n| n.eq_ignore_ascii_case("masque"))
+                .unwrap_or(false)
+        {
+            let itag = i.tag.clone().unwrap_or_default();
+            return Err(format!(
+                "infra/conf: failed to build inbound config with tag {itag} > \
+infra/conf: the masque transport can only be used by the masque inbound"
+            ));
+        }
         let tag = i
             .tag
             .clone()
@@ -2182,6 +2207,38 @@ infra/conf: failed to build stream settings for outbound detour",
                 o.tag.clone().unwrap_or_default()
             );
             check_stream(&who, &mask_prefix, ss)?;
+        }
+        // 官方 `infra/conf/xray.go:405-408`：handler 建完后，若 stream 是 masque 传输
+        // 而 handler 不是 `*masque.ClientConfig`，直接报（load 期，早于 create server）。
+        if o.protocol != "masque"
+            && o.stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .map(|n| n.eq_ignore_ascii_case("masque"))
+                .unwrap_or(false)
+        {
+            let otag = o.tag.clone().unwrap_or_default();
+            return Err(format!(
+                "infra/conf: failed to build outbound config with tag {otag} > \
+infra/conf: the masque transport can only be used by the masque outbound"
+            ));
+        }
+        // 官方 `proxy/hysteria.NewClient`（`client.go:35-37`）与 `proxy/masque.NewClient`
+        // （`client.go:60-64`）在建 server 期先看 stream settings 里的 `ProtocolSettings`
+        // 是不是同协议传输：不是就报 `not <协议> transport`。也就是说这两个出站**必须**
+        // 配 `streamSettings.network` 且与该协议同名，缺省或不匹配都算错。
+        if matches!(o.protocol.as_str(), "hysteria" | "masque") {
+            let want = o.protocol.as_str();
+            let net = o
+                .stream_settings
+                .as_ref()
+                .and_then(|s| s.network.as_deref())
+                .map(|n| n.to_ascii_lowercase());
+            if net.as_deref() != Some(want) {
+                return Err(format!(
+                    "CREATE_RAW:main: failed to create server > proxy/{want}: not {want} transport"
+                ));
+            }
         }
         // 官方 `HysteriaClientConfig.Build` 只认 version=2，且 address/port 必填。
         if o.protocol == "hysteria" {
@@ -2314,32 +2371,7 @@ infra/conf: failed to load outbound detour config for protocol {0} > infra/conf:
                 );
             }
         }
-        // 批次 357：官方 `proxy/hysteria` 建 server 时要求 version==2 且 address/port 齐全，
-        // 否则回落到 freedom 语义并报 `not hysteria transport`。
-        if o.protocol == "hysteria" {
-            let st = o.settings.clone().unwrap_or_default();
-            let addr = st
-                .address
-                .as_ref()
-                .map(|a| a.all().into_iter().next().unwrap_or_default())
-                .unwrap_or_default();
-            // `streamSettings.network: hysteria` 本身就是 hysteria 传输，此时 settings 不需要地址。
-            let has_transport = o
-                .stream_settings
-                .as_ref()
-                .and_then(|s| s.network.as_deref())
-                .map(|n| n.eq_ignore_ascii_case("hysteria"))
-                .unwrap_or(false);
-            if st.version == Some(2)
-                && !has_transport
-                && (addr.is_empty() || st.port.unwrap_or(0) == 0)
-            {
-                return Err(
-                    "CREATE_RAW:main: failed to create server > proxy/hysteria: not hysteria transport"
-                        .to_string(),
-                );
-            }
-        }
+        // 建 server 期的传输绑定已在前面统一处理（官方 `not hysteria transport`）。
     }
     if let Some(routing) = cfg.routing.as_ref() {
         // 官方 `infra/conf/routing.go`：规则必须至少有一个目标，否则加载期就报。
