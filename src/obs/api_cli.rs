@@ -286,6 +286,29 @@ fn show(resp_type: &str, body: &[u8]) -> String {
 }
 
 /// 单次调用 + 输出；错误按命令文案包装。
+/// 官方 `dialAPIServer`（`grpc.WithBlock`）在「打印 adding:」与逐条 RPC **之前**
+/// 就建立连接，失败直接 `base.Fatalf("failed to dial %s", addr)`。这里用一次
+/// 阻塞 TCP 连接复刻同一条顺序与文案。
+fn check_api_reachable(server: &str) -> Result<(), String> {
+    let addr = if server.contains("://") {
+        server
+            .rsplit_once("://")
+            .map(|(_, a)| a.to_string())
+            .unwrap_or_else(|| server.to_string())
+    } else {
+        server.to_string()
+    };
+    match std::net::TcpStream::connect_timeout(
+        &addr
+            .parse()
+            .map_err(|_| format!("failed to dial {server}"))?,
+        std::time::Duration::from_secs(2),
+    ) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!("failed to dial {server}")),
+    }
+}
+
 async fn call_and_show(
     server: &str,
     timeout: u64,
@@ -799,7 +822,8 @@ async fn balancer_override(args: &[String]) -> Result<(), String> {
 /// `loadArg`：http(s) 远程、`stdin:` 或本地文件。
 fn load_arg(arg: &str) -> Result<Vec<u8>, String> {
     if arg.starts_with("http://") || arg.starts_with("https://") {
-        return Err(format!("failed to load {arg}: remote url is not supported"));
+        return crate::configfetch::fetch_api_arg(arg)
+            .map_err(|e| format!("failed to load {arg}: {e}"));
     }
     crate::pbjson::read_input(arg).map_err(|e| {
         let e = e
@@ -836,6 +860,7 @@ async fn add_inbounds(args: &[String]) -> Result<(), String> {
         return Err("no valid inbound found".to_string());
     }
     let (server, timeout) = (server_of(&f), timeout_of(&f));
+    check_api_reachable(&server)?;
     for inbound in ins {
         let tag = inbound
             .get("tag")
@@ -888,6 +913,7 @@ async fn add_outbounds(args: &[String]) -> Result<(), String> {
         return Err("no valid outbound found".to_string());
     }
     let (server, timeout) = (server_of(&f), timeout_of(&f));
+    check_api_reachable(&server)?;
     for outbound in outs {
         let tag = outbound
             .get("tag")
