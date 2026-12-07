@@ -153,14 +153,15 @@ class XhttpBrowser(threading.Thread):
     def run(self):
         try:
             ws = ws_connect(self.dialer_port, f"/websocket?token={self.token}")
+            self.port = ws.getsockname()[1]
             if os.environ.get("BD_DEBUG"):
-                print("  [bd] spare conn up", flush=True)
+                print(f"  [bd] spare conn up port={self.port}", flush=True)
             # 真实浏览器不会给等待 task 的连接设读超时；这里放宽到 90s，
             # 否则空闲连接会在任务下发前超时退出，服务端拿到的是一条死连接。
             ws.settimeout(90)
             op, payload = ws_recv(ws)
             if os.environ.get("BD_DEBUG"):
-                print(f"  [bd] spare frame op={op} len={len(payload)} head={payload[:40]!r}", flush=True)
+                print(f"  [bd] spare frame port={self.port} op={op} len={len(payload)}", flush=True)
             if op != 0x1:
                 raise RuntimeError(f"task not text: {op}")
             task = json.loads(payload.decode())
