@@ -1735,6 +1735,7 @@ infra/conf: BurstObservatory requires a valid pingConfig"
         "dokodemo-door",
         "tunnel",
         "tun",
+        "wireguard",
         "masque",
         "hysteria",
     ];
