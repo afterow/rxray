@@ -1004,7 +1004,8 @@ impl MasqueClientSettings {
                     }
                 }
                 // `warp` 的配置校验一律由 main.rs 的 `check_masque_warp` 完成（顺序早于本函数），
-                // 校验通过的 warp 在运行期仍按主 masqueSettings 建隧道（WARP 数据面未接线）。
+                // warp 的运行期数据面（`cf-connect-ip` 协议头、H3 datagram-draft-00 设置、QUIC 20 字节 CID、
+                // `SetAssignedAddresses` 由 `masque_h2` 在建隧道时落地）见 `masque_h2.rs`。
                 let _ = ms.warp.as_ref();
                 if let Some(x) = ms.xmux.as_ref() {
                     // 官方 masque 确实用 `splithttp.NewXmuxManager`（`proxy/masque/client.go:97-100`
