@@ -1448,7 +1448,9 @@ pub struct MasqueStreamSettings {
     /// 显式写 `"allowSelfSigned": false` 时按 `pinnedPeerCertSha256` 校验，缺 pin 就拒绝。
     #[serde(default, rename = "allowSelfSigned")]
     pub allow_self_signed: Option<bool>,
-    /// 官方 `transport/internet/masque.Config.xmux`（只有 `hKeepAlivePeriod` 对 h2 生效）。
+    /// 官方 `transport/internet/masque.Config.xmux`。真实生效的只有 `hKeepAlivePeriod`（h2）；
+    /// `hMaxReusableSecs` 是 30–50 分钟量级的上限（不可观测），`hMaxRequestTimes` 官方在
+    /// masque 路径上从不递减计数、实际不生效，详见 `masque.rs` 的解析处注释。
     #[serde(default)]
     pub xmux: Option<MasqueXmuxSettings>,
 }
