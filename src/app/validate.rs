@@ -573,7 +573,7 @@ pub(crate) fn check_inbound_filter(
     );
     if !protocol_ok || !tcp_family || h3 {
         return Err(format!(
-            "{mask_prefix} > finalmask filter is not implemented for inbound {tag} (rxray supports vless/vmess/trojan over tcp/ws/httpupgrade/grpc/h2/http/xhttp)"
+            "{mask_prefix} > finalmask filter is not implemented for inbound {tag} (rxray supports socks/http/mixed/dokodemo-door/vless/vmess/trojan/shadowsocks/tunnel/masque inbounds over tcp)"
         ));
     }
     Ok(())

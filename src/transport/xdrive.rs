@@ -308,8 +308,8 @@ pub enum Storage {
 }
 
 impl Storage {
-    /// 官方 `newStorage` 的 service 分派。`local` 之外一律报 not implemented
-    /// （不是静默改成 local）。
+    /// 官方 `newStorage` 的 service 分派：`local` / `template` / `s3` / `google-drive` 四个后端
+    /// 都已实现；未知 service 按官方报错，不会静默退化成 `local`。
     pub fn build(x: Option<&XdriveSettings>) -> Result<Storage, String> {
         let service = x.and_then(|x| x.service.clone()).unwrap_or_default();
         match service.as_str() {
