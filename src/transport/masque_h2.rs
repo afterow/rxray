@@ -321,7 +321,18 @@ impl MasqueH2 {
             loop {
                 let chunk = match body.data().await {
                     Some(Ok(c)) => c,
-                    Some(Err(_)) | None => break,
+                    Some(Err(e)) => {
+                        if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
+                            eprintln!("masque client: h2 body read error: {e}");
+                        }
+                        break;
+                    }
+                    None => {
+                        if std::env::var("RXRAY_MASQUE_DEBUG").is_ok() {
+                            eprintln!("masque client: h2 body ended (END_STREAM)");
+                        }
+                        break;
+                    }
                 };
                 buf.extend_from_slice(&chunk);
                 act.refresh();
