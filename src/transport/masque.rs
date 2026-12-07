@@ -931,9 +931,14 @@ impl MasqueClientSettings {
                 // 校验通过的 warp 在运行期仍按主 masqueSettings 建隧道（WARP 数据面未接线）。
                 let _ = ms.warp.as_ref();
                 if let Some(x) = ms.xmux.as_ref() {
-                    // 官方 masque 只把 `xmux.hKeepAlivePeriod` 接进运行期（`masque/config.go:15-18`），
-                    // `hMaxRequestTimes` / `hMaxReusableSecs` 配了也只是解析、不生效（那套
-                    // `XmuxManager` 只在 splithttp 里用）。这里同样只校验写法合法、不当运行期参数。
+                    // 官方 masque 确实用 `splithttp.NewXmuxManager`（`proxy/masque/client.go:97-100`
+                    // 把整个 `transportConfig.Xmux` 传进去），但两条上限在 masque 路径上一条生效、
+                    // 一条不生效：
+                    // - `hMaxReusableSecs` → `XmuxClient.UnreusableAt`，`getXmuxClient` 到点淘汰，
+                    //   在 masque 里真的生效（默认 1800–3000s 随机）；
+                    // - `hMaxRequestTimes` → `LeftRequests`，而 masque 的 `getTunnel` 从不递减它
+                    //   （只有 splithttp 的 dialer 和 xdrive 会 `LeftRequests.Add(-1)`），配了也不生效。
+                    // 半小时以上的时标尺度在 e2e 里不可观测，rxray 同样只校验写法合法。
                     if let Some(v) = x.h_max_request_times.as_ref() {
                         v.bounds(600, 900).map_err(|e| format!("MASQUE: {e}"))?;
                     }

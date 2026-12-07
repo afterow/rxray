@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """9-213 masque 的 `xmux.hMaxRequestTimes` / `hMaxReusableSecs` 口径。
 
-官方 26.11.9 的 masque 只把 `xmux.hKeepAlivePeriod` 接进运行期
-（`transport/internet/masque/config.go:15-18`）；`hMaxRequestTimes` / `hMaxReusableSecs`
-虽然能被配置解析（`Int32Range`，写法是 `123` 或 `"100-200"`），但消费它们的
-`XmuxManager` 只在 splithttp 里用，masque 连接照样一直复用。rxray 按同一口径：
-只校验写法、不当运行期上限。
+官方 26.11.9 的 masque 出站**确实**用 `splithttp.NewXmuxManager`（`proxy/masque/client.go:97-100`
+把整个 `transportConfig.Xmux` 传进去），但两条上限在 masque 路径上一条生效、一条不生效：
+`hMaxReusableSecs` 落到 `XmuxClient.UnreusableAt`、到点淘汰（默认 1800–3000s 随机，e2e 不可观测）；
+`hMaxRequestTimes` 落到 `LeftRequests`，而 masque 的 `getTunnel` 从不递减它（只有 splithttp 的
+dialer 与 xdrive 会 `LeftRequests.Add(-1)`），所以配了也不生效。结论：三条都还是复用同一条连接，
+rxray 按同一口径只校验写法（`Int32Range` 写法是 `123` 或 `"100-200"`）。
 
 判别方式：masque 服务端前放一个只转发的 TCP 探针，数它 accept 了几条连接（即几条 h2 TLS 连接）。
 - `hMaxRequestTimes: "1-1"`：连做 3 次 socks 请求 → 仍复用 1 条连接（与官方一致）；
