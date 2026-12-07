@@ -108,6 +108,43 @@ def launch(cfg, name, env=None):
 GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
+class WsSock:
+    """包一层 socket，保留握手响应头之后的残留字节。
+
+    官方页面脚本用浏览器原生 WebSocket，握手帧不会丢；这里若把 101 响应头
+    后面同一 recv 里的任务帧丢掉，就会出现「服务端已下发 task、页面却什么
+    也没收到」的假死（frame 与 head 撞在同一个 TCP 段时必现）。
+    """
+
+    def __init__(self, sock, leftover=b""):
+        self.sock = sock
+        self.buf = leftover
+
+    def recv(self, n):
+        if self.buf:
+            out, self.buf = self.buf[:n], self.buf[n:]
+            return out
+        return self.sock.recv(n)
+
+    def sendall(self, data):
+        return self.sock.sendall(data)
+
+    def settimeout(self, t):
+        return self.sock.settimeout(t)
+
+    def fileno(self):
+        return self.sock.fileno()
+
+    def getsockname(self):
+        return self.sock.getsockname()
+
+    def close(self):
+        return self.sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self.sock, name)
+
+
 def ws_connect(port, path, protocol=None, timeout=10):
     s = socket.create_connection(("127.0.0.1", port), timeout)
     s.settimeout(timeout)
@@ -139,7 +176,7 @@ def ws_connect(port, path, protocol=None, timeout=10):
     want = base64.b64encode(hashlib.sha1((key + GUID.decode()).encode()).digest())
     if want.lower() not in head.lower():
         raise RuntimeError("ws accept key mismatch")
-    return s
+    return WsSock(s, head.split(b"\r\n\r\n", 1)[1])
 
 
 def ws_send(s, opcode, payload, mask=True):
