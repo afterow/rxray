@@ -690,6 +690,46 @@ impl MasqueServerSettings {
 }
 
 /// Go `url.Parse` 的 percent 解码（`%XX` 失败时原样保留，与 Go 的宽松行为近似）。
+/// 官方 `Int32Range` 的 `rand()`：在 `[from, to]` 里随机取一个（`from == to` 时是定值）。
+/// 显式配 0 时返回 0，调用方按官方语义处理成「不限」。
+fn int_range_pick(r: &crate::config::XmuxIntRange, dflt: (i64, i64)) -> i64 {
+    pick_in_range(r.from, r.to, dflt)
+}
+
+fn int_range_pick_default(dflt: (i64, i64)) -> i64 {
+    pick_in_range(dflt.0, dflt.1, dflt)
+}
+
+fn pick_in_range(from: i64, to: i64, dflt: (i64, i64)) -> i64 {
+    let (mut f, mut t) = (from, to);
+    if f == 0 && t == 0 {
+        return 0;
+    }
+    if f <= 0 || t <= 0 {
+        f = dflt.0;
+        t = dflt.1;
+    }
+    let (lo, hi) = (f.min(t), f.max(t));
+    let span = (hi - lo + 1) as u64;
+    lo + (next_rand() % span) as i64
+}
+
+/// 无依赖的 LCG：只用来「在区间里随机取一个」，同一个连接内值固定。
+fn next_rand() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mut cur = SEED.load(Ordering::Relaxed);
+    loop {
+        let next = cur
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        match SEED.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next >> 17,
+            Err(seen) => cur = seen,
+        }
+    }
+}
+
 pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -794,6 +834,9 @@ pub struct MasqueClientSettings {
     pub keep_alive: Option<std::time::Duration>,
     /// `xmux.hKeepAlivePeriod` 的原始秒数（未配置为 `None`）：h3 的 KeepAlivePeriod 直接用它。
     pub keep_alive_raw: Option<i64>,
+    /// 官方 `xmux.hMaxReusableSecs`（默认 1800–3000 随机取一个）：一条隧道用满多久就不再复用。
+    /// `None` 表示不限（配成 0 时官方不设 `UnreusableAt`）。官方 masque 会真的消费这个值。
+    pub max_reusable: Option<std::time::Duration>,
     /// `tlsSettings.alpn`：官方 `usesHTTP2` 据此选择 h2 / h3。
     pub alpn: Vec<String>,
     /// 官方 `streamSettings.quicParams`（masque h3 的 idle/窗口/MTU 参数）。
@@ -886,6 +929,11 @@ impl MasqueClientSettings {
                 .filter(|t| !t.is_empty()),
             allow_self_signed: true,
             keep_alive: Some(std::time::Duration::from_secs(45)),
+            // 官方在 `xmux` 缺省时也走 `&splithttp.XmuxConfig{}`，于是拿归一化默认值
+            // 1800–3000s 随机取一个当 `UnreusableAt`；这里同样给个默认到期时刻。
+            max_reusable: Some(std::time::Duration::from_secs(
+                int_range_pick_default((1800, 3000)) as u64,
+            )),
             ..Default::default()
         };
         for s in &out.remote_dns.clone() {
@@ -935,15 +983,21 @@ impl MasqueClientSettings {
                     // 把整个 `transportConfig.Xmux` 传进去），但两条上限在 masque 路径上一条生效、
                     // 一条不生效：
                     // - `hMaxReusableSecs` → `XmuxClient.UnreusableAt`，`getXmuxClient` 到点淘汰，
-                    //   在 masque 里真的生效（默认 1800–3000s 随机）；
+                    //   在 masque 里**真的生效**（显式配 `"1-1"` 时能观测到每次都换新连接）；
                     // - `hMaxRequestTimes` → `LeftRequests`，而 masque 的 `getTunnel` 从不递减它
                     //   （只有 splithttp 的 dialer 和 xdrive 会 `LeftRequests.Add(-1)`），配了也不生效。
-                    // 半小时以上的时标尺度在 e2e 里不可观测，rxray 同样只校验写法合法。
+                    // 所以这里只把 `hMaxReusableSecs` 接进运行期，`hMaxRequestTimes` 只校验写法。
                     if let Some(v) = x.h_max_request_times.as_ref() {
+                        // 官方 `LeftRequests` 在 masque 路径上从不递减，配了也不生效；这里只校验写法。
                         v.bounds(600, 900).map_err(|e| format!("MASQUE: {e}"))?;
                     }
                     if let Some(v) = x.h_max_reusable_secs.as_ref() {
-                        v.bounds(1800, 3000).map_err(|e| format!("MASQUE: {e}"))?;
+                        let secs = int_range_pick(v, (1800, 3000));
+                        out.max_reusable = if secs > 0 {
+                            Some(std::time::Duration::from_secs(secs as u64))
+                        } else {
+                            None
+                        };
                     }
                     if let Some(v) = x.h_keep_alive_period {
                         out.keep_alive_raw = Some(v);
@@ -1076,6 +1130,31 @@ pub fn default_address_requests() -> Vec<(u64, IpPrefix)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn int_range_pick_uses_explicit_value_and_defaults() {
+        let exact = crate::config::XmuxIntRange { from: 1, to: 1 };
+        assert_eq!(
+            int_range_pick(&exact, (1800, 3000)),
+            1,
+            "from==to 必须取定值"
+        );
+        let none = crate::config::XmuxIntRange { from: 0, to: 0 };
+        assert_eq!(int_range_pick(&none, (1800, 3000)), 0, "显式 0 = 不限");
+        for _ in 0..50 {
+            let r = int_range_pick(
+                &crate::config::XmuxIntRange { from: 5, to: 9 },
+                (1800, 3000),
+            );
+            assert!((5..=9).contains(&r), "区间写法落在 [5,9]，实际 {r}");
+            let d = int_range_pick_default((1800, 3000));
+            assert!(
+                (1800..=3000).contains(&d),
+                "默认区间落在 [1800,3000]，实际 {d}"
+            );
+        }
+    }
+
     use super::*;
     use crate::config::{MasqueStreamSettings, TlsSettings};
 
