@@ -203,6 +203,9 @@ struct Tunnel {
     alive: Arc<AtomicBool>,
     /// 建这条隧道时用的源地址（`sendThrough`），用来判断缓存能不能复用。
     via: Option<std::net::IpAddr>,
+    /// 官方 `XmuxClient.UnreusableAt`：到这个时刻之后这条隧道不再复用（`None` 表示不限）。
+    /// 官方 masque 只把 `hMaxReusableSecs` 接进运行期，`hMaxRequestTimes` 的计数从不递减。
+    unreusable_at: Option<std::time::Instant>,
 }
 
 /// 一条隧道内的 UDP 会话（一个目标一条）。
@@ -301,13 +304,14 @@ impl std::fmt::Debug for MasqueOutbound {
 }
 
 impl MasqueOutbound {
-    /// 取一条可用隧道：缓存里那条还活着**且源地址相同**就直接复用，否则丢掉重拨。
+    /// 取一条可用隧道：缓存里那条还活着、源地址相同、且没过 `xmux.hMaxReusableSecs`
+    /// 的到期时刻就直接复用，否则丢掉重拨（官方 `getXmuxClient` 的淘汰条件）。
     /// 官方每次 `Dial` 都把 `Outbound.Gateway`（`sendThrough`）交给系统拨号器，
     /// 所以 `origin` / `srcip` 这类随连接变化的源地址会自然换绑；缓存隧道也必须跟着换。
     async fn tunnel(&self, via: Option<std::net::IpAddr>) -> std::io::Result<Arc<Tunnel>> {
         let mut guard = self.tunnel.lock().await;
         if let Some(t) = guard.as_ref() {
-            if t.is_alive() && t.via == via {
+            if t.is_alive() && t.via == via && t.reusable() {
                 return Ok(t.clone());
             }
             // 旧隧道已经断了或源地址变了：先置空（Drop 里会 close 连接），再重拨。
@@ -390,6 +394,14 @@ impl MasqueOutbound {
 impl Tunnel {
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
+    }
+
+    /// 官方 `getXmuxClient` 的淘汰条件里与 masque 相关的那条：过了 `UnreusableAt` 就不再复用。
+    fn reusable(&self) -> bool {
+        match self.unreusable_at {
+            Some(t) => std::time::Instant::now() < t,
+            None => true,
+        }
     }
 
     async fn start(
@@ -656,6 +668,7 @@ impl Tunnel {
             local_ip6: local6,
             alive,
             via,
+            unreusable_at: settings.max_reusable.map(|d| std::time::Instant::now() + d),
         }))
     }
 }
