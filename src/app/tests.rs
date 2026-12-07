@@ -3122,6 +3122,14 @@ fn dynamic_inbound_pb_roundtrip_keeps_clients() {
 
 #[test]
 fn dynamic_inbound_build_error_wraps_like_official() {
+    // `encoding/json` 的反序列化错误停在 loader 阶段，前缀与官方一致。
+    assert_eq!(
+        crate::confpb::inbound_build_error(
+            "socks",
+            "json: cannot unmarshal object into Go struct field SocksServerConfig.accounts of type []*conf.SocksAccount"
+        ),
+        "infra/conf: failed to load inbound detour config for protocol socks > json: cannot unmarshal object into Go struct field SocksServerConfig.accounts of type []*conf.SocksAccount"
+    );
     // 官方 `InboundDetourConfig.Build()` 分两层包：loader 阶段（协议不在注册表）与
     // handler 构建阶段（`VLESS settings: ...`）。
     assert_eq!(
