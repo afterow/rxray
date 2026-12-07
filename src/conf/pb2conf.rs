@@ -74,6 +74,10 @@ fn u64_of(v: &Value, key: &str) -> Option<u64> {
     v.get(key).and_then(|x| x.as_u64())
 }
 
+fn u64_of_value(v: Option<&Value>) -> Option<u64> {
+    v.and_then(|x| x.as_u64())
+}
+
 fn i64_of(v: &Value, key: &str) -> Option<i64> {
     v.get(key).and_then(|x| x.as_i64())
 }
@@ -224,75 +228,205 @@ fn apply_app(app: &Value, out: &mut Map<String, Value>) -> Result<(), String> {
     }
 }
 
-/// DNS app 的 pb 形态：目前只反解「字符串/对象形式的 nameserver + queryStrategy」，
-/// 其余段（staticHosts、clientIp、script、hosts 等）遇到就明确报错，不假装支持。
+/// DNS app 的 pb 形态（`xray.app.dns.Config`）。顶层开关、`clientIp`、
+/// `staticHosts`（`hosts`）、`script`、`tag` 以及 nameserver 的高级字段全部反向；
+/// 只有 `useSystemHosts` 无法分辨（它 Build 出来的结果与 `hosts` 同形，反向统一写
+/// `hosts`，重编码字节一致）。
 fn from_dns_app(obj: &Map<String, Value>) -> Result<Value, String> {
     let mut dns = Map::new();
     if let Some(qs) = obj.get("queryStrategy").and_then(|x| x.as_str()) {
-        let text = match qs {
-            "USE_IP4" => Some("UseIPv4"),
-            "USE_IP6" => Some("UseIPv6"),
-            "USE_SYS" => Some("UseSystem"),
-            // USE_IP 是缺省值，写不写都一样。
-            _ => None,
-        };
-        if let Some(text) = text {
+        if let Some(text) = query_strategy_text(qs) {
             dns.insert("queryStrategy".into(), json!(text));
         }
     }
     for key in [
-        "staticHosts",
-        "clientIp",
-        "script",
-        "tag",
         "disableCache",
         "serveStale",
-        "serveExpiredTTL",
         "disableFallback",
         "disableFallbackIfMatch",
         "enableParallelQuery",
-        "useSystemHosts",
     ] {
-        if obj.get(key).is_some() {
-            return Err(format!("dns.{key} 暂不支持运行期转换"));
+        if obj.get(key).and_then(|x| x.as_bool()).unwrap_or(false) {
+            dns.insert(key.into(), Value::Bool(true));
+        }
+    }
+    if let Some(ttl) = u64_of_value(obj.get("serveExpiredTTL")).filter(|v| *v != 0) {
+        dns.insert("serveExpiredTTL".into(), json!(ttl));
+    }
+    for key in ["tag", "script"] {
+        if let Some(text) = obj.get(key).and_then(|x| x.as_str()) {
+            if !text.is_empty() {
+                dns.insert(key.into(), json!(text));
+            }
+        }
+    }
+    if let Some(ip) = ip_bytes_text(obj.get("clientIp")) {
+        dns.insert("clientIp".into(), json!(ip));
+    }
+    if let Some(list) = obj.get("staticHosts").and_then(|x| x.as_array()) {
+        let mut hosts = Map::new();
+        for m in list {
+            let m = body(m, "dns.staticHosts")?;
+            let rule = m.get("domain").ok_or("dns.staticHosts 缺少 domain")?;
+            let key = domain_rule_text(rule)?;
+            let value = if let Some(pd) = m.get("proxiedDomain").and_then(|x| x.as_str()) {
+                if pd.is_empty() {
+                    return Err("dns.staticHosts.proxiedDomain 为空".into());
+                }
+                json!(pd)
+            } else {
+                let mut ips = Vec::new();
+                for ip in m
+                    .get("ip")
+                    .and_then(|x| x.as_array())
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[])
+                {
+                    ips.push(json!(
+                        ip_bytes_text(Some(ip)).ok_or("dns.staticHosts.ip 不是合法 IP")?
+                    ));
+                }
+                if ips.is_empty() {
+                    return Err("dns.staticHosts 既没有 ip 也没有 proxiedDomain".into());
+                }
+                if ips.len() == 1 {
+                    ips.remove(0)
+                } else {
+                    Value::Array(ips)
+                }
+            };
+            hosts.insert(key, value);
+        }
+        if !hosts.is_empty() {
+            dns.insert("hosts".into(), Value::Object(hosts));
         }
     }
     if let Some(list) = obj.get("nameServer").and_then(|x| x.as_array()) {
         let mut servers = Vec::new();
         for ns in list {
             let nsobj = body(ns, "dns.nameServer")?;
-            for key in nsobj.keys() {
-                if key != "address" && key != "policyID" {
-                    return Err(format!("dns.nameServer.{key} 暂不支持运行期转换"));
-                }
-            }
-            let mut text = String::new();
-            if let Some(endpoint) = nsobj.get("address") {
-                if let Some(ep) = endpoint.get("address") {
-                    if let Some(host) = ip_or_domain(Some(ep), "dns.nameServer.address")? {
-                        text = host;
-                    }
-                }
-                if let Some(port) = u64_of(endpoint, "port") {
-                    if port != 0 {
-                        text = if text.contains(':') {
-                            format!("[{text}]:{port}")
-                        } else {
-                            format!("{text}:{port}")
-                        };
-                    }
-                }
-            }
-            if text.is_empty() {
-                return Err("dns.nameServer 缺少地址".into());
-            }
-            servers.push(json!(text));
+            servers.push(from_dns_nameserver(&nsobj)?);
         }
         if !servers.is_empty() {
             dns.insert("servers".into(), Value::Array(servers));
         }
     }
     Ok(Value::Object(dns))
+}
+
+fn query_strategy_text(qs: &str) -> Option<&'static str> {
+    match qs {
+        "USE_IP4" => Some("UseIPv4"),
+        "USE_IP6" => Some("UseIPv6"),
+        "USE_SYS" => Some("UseSystem"),
+        // USE_IP 是缺省值，写不写都一样。
+        _ => None,
+    }
+}
+
+/// pb `bytes` → IP 文本（`[u8,...]` 形态）。
+fn ip_bytes_text(v: Option<&Value>) -> Option<String> {
+    let ip = bytes_of(v)?;
+    match ip.len() {
+        4 => Some(std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]).to_string()),
+        16 => {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&ip);
+            Some(std::net::Ipv6Addr::from(a).to_string())
+        }
+        _ => None,
+    }
+}
+
+/// 一个 nameserver：地址（含端口）、`id`/`tag`/`timeoutMs`、`skipFallback`、
+/// `domains`、`expectedIp`/`unexpectedIp`（`actPrior`/`actUnprior` 回填 `*`）、
+/// `queryStrategy`、`disableCache`/`serveStale`/`serveExpiredTTL`、`finalQuery`。
+fn from_dns_nameserver(nsobj: &Map<String, Value>) -> Result<Value, String> {
+    let mut out = Map::new();
+    let endpoint = nsobj.get("address").ok_or("dns.nameServer 缺少地址")?;
+    let ep = body(endpoint, "dns.nameServer.address")?;
+    if let Some(net) = ep.get("network").and_then(|x| x.as_str()) {
+        if !net.is_empty() && net != "UDP" {
+            return Err(format!(
+                "dns.nameServer.address.network={net} 暂不支持运行期转换"
+            ));
+        }
+    }
+    let text = ip_or_domain(ep.get("address"), "dns.nameServer.address")?
+        .ok_or("dns.nameServer 缺少地址")?;
+    out.insert("address".into(), json!(text));
+    // 端口在 pb 里是 `address` 端点自己的字段，JSON 侧必须写成对象里的 `port`；
+    // 拼进地址串会被正向再解析成域名（`9.9.9.9:5353` 不是合法 IP）。
+    if let Some(port) = u64_of_value(endpoint.get("port")).filter(|p| *p != 0) {
+        out.insert("port".into(), json!(port));
+    }
+    for key in ["id", "tag"] {
+        if let Some(v) = nsobj.get(key).and_then(|x| x.as_str()) {
+            if !v.is_empty() {
+                out.insert(key.into(), json!(v));
+            }
+        }
+    }
+    if let Some(t) = u64_of_value(nsobj.get("timeoutMs")).filter(|t| *t != 0) {
+        out.insert("timeoutMs".into(), json!(t));
+    }
+    if nsobj
+        .get("skipFallback")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+    {
+        out.insert("skipFallback".into(), Value::Bool(true));
+    }
+    if let Some(list) = nsobj.get("domain").and_then(|x| x.as_array()) {
+        if !list.is_empty() {
+            let mut domains = Vec::new();
+            for r in list {
+                domains.push(json!(domain_rule_text(r)?));
+            }
+            out.insert("domains".into(), Value::Array(domains));
+        }
+    }
+    for (pb_key, json_key, act_key) in [
+        ("expectedIp", "expectedIPs", "actPrior"),
+        ("unexpectedIp", "unexpectedIPs", "actUnprior"),
+    ] {
+        let mut ips = Vec::new();
+        for r in nsobj
+            .get(pb_key)
+            .and_then(|x| x.as_array())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+        {
+            ips.push(json!(ip_rule_text(r)?));
+        }
+        if nsobj
+            .get(act_key)
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+        {
+            ips.push(json!("*"));
+        }
+        if !ips.is_empty() {
+            out.insert(json_key.into(), Value::Array(ips));
+        }
+    }
+    if let Some(qs) = nsobj.get("queryStrategy").and_then(|x| x.as_str()) {
+        if let Some(text) = query_strategy_text(qs) {
+            out.insert("queryStrategy".into(), json!(text));
+        }
+    }
+    for key in ["disableCache", "serveStale", "finalQuery"] {
+        if nsobj.get(key).and_then(|x| x.as_bool()).unwrap_or(false) {
+            out.insert(key.into(), Value::Bool(true));
+        }
+    }
+    if let Some(ttl) = u64_of_value(nsobj.get("serveExpiredTTL")).filter(|t| *t != 0) {
+        out.insert("serveExpiredTTL".into(), json!(ttl));
+    }
+    if let Some(ci) = ip_bytes_text(nsobj.get("clientIp")) {
+        out.insert("clientIp".into(), json!(ci));
+    }
+    Ok(Value::Object(out))
 }
 
 /// `api` 的 pb 形态（`xray.app.commander.Config`）：`tag` / `listen` / `service[]`，
@@ -2470,5 +2604,65 @@ mod tests {
             supported * 100 >= total * 95,
             "pb 运行期转换覆盖率退化：{supported}/{total}"
         );
+    }
+
+    /// dns app 的「全字段」往返：顶层开关 + 静态 hosts + nameserver 高级字段
+    /// （domains / expectedIPs / unexpectedIPs / clientIp / 端口 / 策略 ID）。
+    #[test]
+    fn dns_app_full_roundtrip() {
+        let raw = r#"{
+          "dns": {
+            "tag": "dns-in",
+            "clientIp": "1.2.3.4",
+            "queryStrategy": "UseIPv4",
+            "disableCache": true,
+            "serveStale": true,
+            "serveExpiredTTL": 60,
+            "disableFallback": true,
+            "disableFallbackIfMatch": true,
+            "enableParallelQuery": true,
+            "hosts": {
+              "example.com": ["1.1.1.1", "2.2.2.2"],
+              "proxied.example": "real.example",
+              "full:hosts.example": "3.3.3.3"
+            },
+            "servers": [
+              "8.8.8.8:53",
+              {
+                "address": "9.9.9.9",
+                "port": 5353,
+                "id": "s1",
+                "clientIp": "5.6.7.8",
+                "tag": "ns-tag",
+                "queryStrategy": "UseIPv6",
+                "timeoutMs": 3000,
+                "skipFallback": true,
+                "finalQuery": true,
+                "disableCache": true,
+                "serveStale": true,
+                "serveExpiredTTL": 30,
+                "domains": ["domain:aa.example", "full:x.example"],
+                "expectedIPs": ["1.0.0.0/8", "*"],
+                "unexpectedIPs": ["2.0.0.0/8", "*"]
+              },
+              {
+                "address": "10.0.0.8",
+                "domains": ["domain:aa.example", "full:x.example"],
+                "expectedIPs": ["1.0.0.0/8", "*"],
+                "unexpectedIPs": ["2.0.0.0/8", "*"],
+                "skipFallback": true,
+                "finalQuery": true,
+                "clientIp": "5.6.7.8",
+                "tag": "ns-tag",
+                "queryStrategy": "UseIPv6"
+              }
+            ]
+          }
+        }"#;
+        let json: Value = serde_json::from_str(raw).unwrap();
+        let pb = crate::confpb::build_config(&json).expect("正向编码应成功");
+        let back = config_from_pb(&pb).expect("dns 全字段应能反向");
+        let again = crate::confpb::build_config(&back).expect("重编码应成功");
+        assert_eq!(again, pb, "dns 全字段往返字节不一致");
     }
 }
