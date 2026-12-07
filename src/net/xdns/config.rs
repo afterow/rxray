@@ -39,7 +39,9 @@ pub struct ResolverCfg {
     /// 官方 `ResolverProto.tlsConfig`（DoH 必需）。配置期只原样保存，运行期
     /// `DohResolver::connect` 才反序列化成 `TlsSettings`（与官方 `-test` 不校验 resolver 一致）。
     pub tls: Option<serde_json::Value>,
-    /// 官方 `ResolverProto.quicConfig`（仅 h3 路径用；本仓未实现 h3，保留原样）。
+    /// 官方 `ResolverProto.quicConfig`（仅 h3 路径用）。
+    /// 本仓 h3 已实现：`doh.rs` 的 `worker_loop_h3` / `dial_h3` / `post_h3`，
+    /// 按 `tlsConfig.nextProtocol == ["h3"]` 选择；运行期实际 h3 协商尚无真链路 e2e。
     pub quic: Option<serde_json::Value>,
 }
 

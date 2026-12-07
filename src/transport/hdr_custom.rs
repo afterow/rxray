@@ -445,6 +445,11 @@ fn measure_arg(arg: &ExprArg, sizes: &mut HashMap<String, usize>) -> Result<usiz
             Some(v) => Ok(*v),
             None => Err(format!("unknown variable: {name}")),
         },
+        // 该报错仅出现在 `measure_arg` 的 capture 尺寸预热路径，与官方 `measureExprArg`
+        // 同款（官方二进制同样含 `metadata not implemented:` 字面量）；运行期求值走
+        // `evaluate_arg` 的 `ExprArg::Metadata` 分支，已支持 8 个 metadata 名：
+        // local/remote_port、src/dst_port_u16、local/remote_ip4_u32、src/dst_ip4_u32
+        // （TCP 官方↔官方双向握手已实测 echo 通过）；UDP 真链路尚未实测。
         ExprArg::Metadata(name) => Err(format!("metadata not implemented: {name}")),
         ExprArg::Expr(inner) => measure_expr(inner, sizes),
     }
