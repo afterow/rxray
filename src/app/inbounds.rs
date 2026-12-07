@@ -38,7 +38,7 @@ pub(crate) async fn run_trojan_server(
     // 官方 trojan 入站和其它入站共用同一套 transport（`transport/internet`），
     // ws 与 httpupgrade 在 TLS/REALITY 之后按帧/裸流还原再交给 `proxy/trojan`。
     // 官方 trojan 入站与其它入站共用 `transport/internet`：grpc/xhttp 走 TCP/TLS 之上的
-    // HTTP/2 或 HTTP 传输。
+    // HTTP/2 或 HTTP 传输，kcp 走独立 UDP 监听（下面在 TCP bind 前分流）。
     if !trojan_transport_supported(&network) {
         return Err(format!(
             "trojan inbound: transport {network} not supported yet"
@@ -196,6 +196,54 @@ pub(crate) async fn run_trojan_server(
         inbound.listen.clone().unwrap_or_else(|| "0.0.0.0".into()),
         inbound.port.unwrap_or(0)
     );
+    // kcp 是 UDP 传输：官方 `streamSettings.network=kcp` 时直接起 UDP 监听，
+    // 不走下面的 TCP/TLS accept 循环（与 runserver.rs 里 vless/vmess 的 kcp 分支一致）。
+    // 每条 KcpStream 是一条可靠字节流，还原后交给 `proxy/trojan`。
+    if network == "kcp" {
+        let addr: std::net::SocketAddr = listen
+            .parse()
+            .map_err(|e| format!("bad listen addr {listen}: {e}"))?;
+        crate::app::log::log_udp_listening(&listen);
+        log_line(
+            LogLevel::Info,
+            &format!("transport/internet/kcp: listening on {listen}"),
+        );
+        let passwords_k = passwords.clone();
+        let fallbacks_k = trojan_fallbacks.clone();
+        let router_k = router.clone();
+        let tag_k = served_tag.clone();
+        let ctx_k = ctx.clone();
+        return crate::transport::kcp::serve(
+            addr,
+            crate::app::transport::kcp_cfg_from(ss.kcp_settings.as_ref()),
+            move |stream, peer| {
+                let passwords = passwords_k.clone();
+                let fallbacks = fallbacks_k.clone();
+                let router = router_k.clone();
+                let tag = tag_k.clone();
+                let ctx = ctx_k.clone();
+                async move {
+                    if let Err(e) = trojan_server::serve(
+                        stream,
+                        &passwords,
+                        Some(peer),
+                        None,
+                        router,
+                        &tag,
+                        Some((ctx, tag.clone())),
+                        &fallbacks,
+                        None,
+                    )
+                    .await
+                    {
+                        eprintln!("rxray: trojan kcp error: {e}");
+                    }
+                }
+            },
+        )
+        .await
+        .map_err(|e| format!("kcp serve {listen}: {e}"));
+    }
     let mask = maskfilter::from_inbound(inbound, true)?;
     let listener = TcpListener::bind(&listen)
         .await
@@ -555,7 +603,7 @@ pub(crate) fn hysteria_inbound_settings(
 fn trojan_transport_supported(network: &str) -> bool {
     matches!(
         network,
-        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "xhttp" | "splithttp"
+        "tcp" | "raw" | "ws" | "httpupgrade" | "grpc" | "xhttp" | "splithttp" | "kcp"
     )
 }
 
@@ -576,7 +624,7 @@ mod tests {
     #[test]
     fn trojan_transport_gate_allows_implemented() {
         for n in [
-            "tcp", "raw", "ws", "httpupgrade", "grpc", "xhttp", "splithttp",
+            "tcp", "raw", "ws", "httpupgrade", "grpc", "xhttp", "splithttp", "kcp",
         ] {
             assert!(trojan_transport_supported(n), "{n} 应被 trojan 入站支持");
         }
@@ -618,5 +666,19 @@ mod tests {
         let cfg = crate::app::checks::xhttp_cfg_from(Some(&x));
         assert_eq!(cfg.path, "/tjx");
         assert_eq!(cfg.mode, "stream-one");
+    }
+
+    #[test]
+    fn trojan_kcp_cfg_maps_overrides() {
+        let k: config::KcpSettings = serde_json::from_value(serde_json::json!({
+            "mtu": 1234,
+            "tti": 20
+        }))
+        .expect("kcpSettings JSON 可解析");
+        let cfg = crate::app::transport::kcp_cfg_from(Some(&k));
+        assert_eq!(cfg.mtu, 1234);
+        assert_eq!(cfg.tti, 20);
+        // 缺省配置也能构造（不 panic）。
+        let _ = crate::app::transport::kcp_cfg_from(None);
     }
 }
