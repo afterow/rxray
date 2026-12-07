@@ -55,6 +55,11 @@ pub(crate) async fn observatory_loop(
                 }
             }
             for p in ctx.proxies.iter() {
+                // socks 出站同时登记在 `proxies`（供路由复用拨号）与 `misc`，探活只按
+                // 官方通用出站 handler 走 `misc`（`proxy/socks: …` 那条失败链），否则会多探一次。
+                if p.socks_server.is_some() {
+                    continue;
+                }
                 if selector.iter().any(|s| s == &p.tag) {
                     targets.push(ObsTarget::Proxy(p.clone()));
                 }
