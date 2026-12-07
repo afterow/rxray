@@ -8,7 +8,11 @@
 //!   NotBefore=now-1h、NotAfter=now+expire、KeyUsage/ExtKeyUsage/BasicConstraints/SAN
 //!   逐项照抄；私钥 PEM 标签官方硬编码为 `RSA PRIVATE KEY`（内容仍是 PKCS#8）。
 //!
-//! `ech`（HPKE/ECH 配置）已实现；`ping`（uTLS 指纹拨号）尚未实现。
+//! `ech`（HPKE/ECH 配置）与 `ping`（uTLS Chrome 指纹拨号）均已实现：
+//! `ping` 由 `run_cli` 的 `"ping"` 分支解析参数后调用本文件的 `cmd_tls_ping`，
+//! 握手走 `crate::transport::tls13::connect_insecure`（insecure 跳过证书链校验），
+//! 其 Chrome 指纹 ClientHello 由 `crate::transport::tls13::build_chrome_client_hello`
+//! 构造（GREASE 套件/扩展 + X25519MLKEM768 混合份额，对齐官方 utls HelloChrome_Auto）。
 
 use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
