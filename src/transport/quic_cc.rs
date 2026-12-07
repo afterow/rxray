@@ -27,7 +27,13 @@ pub fn parse_bandwidth(s: &str) -> Result<u64, String> {
     let idx = t
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(t.len());
-    let num: f64 = t[..idx].parse().map_err(|e| format!("{e}"))?;
+    // 官方 `strconv.ParseFloat(numStr, 64)` 的错误是**裸 Go 错误**（错误链里没有包名）。
+    let num: f64 = t[..idx].parse().map_err(|_| {
+        format!(
+            "strconv.ParseFloat: parsing \"{}\": invalid syntax",
+            &t[..idx]
+        )
+    })?;
     let unit = t[idx..].trim();
     let mul: u64 = match unit {
         "" | "b" | "bps" => 1,

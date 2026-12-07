@@ -237,6 +237,25 @@ fn normalize_host_port(raw: &str) -> Result<String, String> {
 }
 
 /// 等价 `XDNS.Build`：逐域名校验并打印 `[Info] infra/conf: <name> <cap>`，
+/// 官方 `infra/conf` 在 `resolvers[i].quicConfig` 上直接调 `QuicParamsConfig.Build`
+/// （`transport_finalmask.go:893-899`），所以非法值会在加载配置时就报错。
+fn check_quic(quic: &Option<serde_json::Value>, index: usize) -> Result<(), String> {
+    let Some(v) = quic else { return Ok(()) };
+    // 1) Go 的类型错误（`encoding/json` 文案，无 `infra/conf:` 前缀）。
+    crate::transport::quic_params::check_json_types(v, index)?;
+    let q: crate::config::QuicParams =
+        serde_json::from_value(v.clone()).map_err(|e| format!("infra/conf: {e}"))?;
+    // 2) `Build` 的语义校验：`errors.New` 出来的带包名前缀，
+    //    `strconv.ParseFloat` 这种裸错误不带（官方同理）。
+    crate::quic_cc::validate(Some(&q)).map_err(|e| {
+        if e.starts_with("strconv.") {
+            e
+        } else {
+            format!("infra/conf: {e}")
+        }
+    })
+}
+
 /// 逐 resolver 解析地址，最后校验 `extraPoll`。
 pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSettings, String> {
     let empty = serde_json::Map::new();
@@ -285,7 +304,7 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
     }
     let mut resolvers = Vec::new();
     if let Some(list) = obj.get("resolvers").and_then(|v| v.as_array()) {
-        for r in list {
+        for (resolved_index, r) in list.iter().enumerate() {
             let worker = r.get("worker").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let worker = if worker == 0 { 32 } else { worker };
             // 官方 schema 是 `ResolverProto{type, addr, worker}`（`type` 默认 udp，
@@ -305,6 +324,7 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
                 };
                 let tls = r.get("tlsConfig").cloned();
                 let quic = r.get("quicConfig").cloned();
+                check_quic(&quic, resolved_index)?;
                 resolvers.push(ResolverCfg {
                     kind,
                     addr,
@@ -323,6 +343,7 @@ pub fn from_settings(settings: Option<&serde_json::Value>) -> Result<XdnsSetting
                 let raw = a.as_str().unwrap_or("");
                 // `url.Parse` 错误是裸 `*url.Error`（官方链路里没有 `infra/conf:` 前缀），
                 // 只有 `errors.New("invalid protocol")` 才带包名。
+                check_quic(&r.get("quicConfig").cloned(), resolved_index)?;
                 let (kind, addr) = parse_resolver_addr(raw).map_err(|e| {
                     if e == "invalid protocol" {
                         format!("infra/conf: {e}")
@@ -497,6 +518,72 @@ mod tests {
         assert!(from_settings(Some(
             &serde_json::json!({"domains":[{"names":["a.b"]}],"resolvers":[]})
         ))
+        .is_ok());
+    }
+
+    /// 官方对每个 resolver 的 `quicConfig` 走 `QuicParamsConfig.Build`
+    /// （`transport_finalmask.go:893-899`），所以非法值在加载配置时就报错，
+    /// 不是静默忽略。这里覆盖语义校验与 Go 类型错误两类文案。
+    #[test]
+    fn resolver_quic_config_is_validated_like_official() {
+        let bad = |q: serde_json::Value| {
+            from_settings(Some(
+                &serde_json::json!({"resolvers":[{"addrs":["1.1.1.1"],"quicConfig":q}]}),
+            ))
+            .unwrap_err()
+        };
+        assert_eq!(
+            bad(serde_json::json!({"congestion":"bogus"})),
+            "infra/conf: unknown congestion control: bogus, valid values: reno, bbr, brutal, force-brutal"
+        );
+        assert_eq!(
+            bad(serde_json::json!({"bbrProfile":"fast"})),
+            "infra/conf: unknown bbr profile"
+        );
+        assert_eq!(
+            bad(serde_json::json!({"brutalUp":"1 kbps"})),
+            "infra/conf: BrutalUp must be at least 65536 bytes per second"
+        );
+        assert_eq!(
+            bad(serde_json::json!({"brutalUp":"abc"})),
+            "strconv.ParseFloat: parsing \"\": invalid syntax"
+        );
+        assert_eq!(
+            bad(serde_json::json!({"initStreamReceiveWindow":1000})),
+            "infra/conf: InitStreamReceiveWindow must be at least 16384"
+        );
+        assert_eq!(
+            bad(serde_json::json!({"maxIdleTimeout":200})),
+            "infra/conf: MaxIdleTimeout must be between 4 and 120"
+        );
+        assert_eq!(
+            bad(serde_json::json!({"keepAlivePeriod":1})),
+            "infra/conf: KeepAlivePeriod must be between 2 and 60"
+        );
+        assert_eq!(
+            bad(serde_json::json!({"maxIncomingStreams":4})),
+            "infra/conf: MaxIncomingStreams must be at least 8"
+        );
+        assert_eq!(
+            bad(serde_json::json!({"brutalUp":1024})),
+            "json: cannot unmarshal number into Go struct field XDNS.resolvers.0.quicConfig.brutalUp of type conf.Bandwidth"
+        );
+        assert_eq!(
+            bad(serde_json::json!({"congestion":123})),
+            "json: cannot unmarshal number into Go struct field XDNS.resolvers.0.quicConfig.congestion of type string"
+        );
+        assert_eq!(
+            bad(serde_json::json!({"debug":"yes"})),
+            "json: cannot unmarshal string into Go struct field XDNS.resolvers.0.quicConfig.debug of type bool"
+        );
+        // 合法值照旧通过（含 `force-brutal`、大小写归一、null 放宽）
+        assert!(from_settings(Some(&serde_json::json!({"resolvers":[
+            {"addrs":["1.1.1.1"],"quicConfig":{"congestion":"force-brutal","brutalUp":"100 mbps","bbrProfile":"Aggressive"}}
+        ]})))
+        .is_ok());
+        assert!(from_settings(Some(&serde_json::json!({"resolvers":[
+            {"addrs":["1.1.1.1"],"quicConfig":{"congestion":null,"whatever":1}}
+        ]})))
         .is_ok());
     }
 }

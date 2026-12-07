@@ -416,9 +416,8 @@ pub(crate) fn check_stream(
     mask_prefix: &str,
     ss: &config::StreamSettings,
 ) -> Result<(), String> {
-    if let Some(fm) = ss.finalmask.as_ref() {
-        validate_finalmask(mask_prefix, fm)?;
-    }
+    // 官方 `StreamConfig.Build` 的层次是「传输 → security → TLS → hysteria/masque →
+    // sockopt → finalmask」，mask 链与 `quicParams` 的校验排在这些之后，所以挪到函数末尾。
     // 官方 `TransportProtocol.Build` 的别名归一：`http`/`quic` 两个旧传输已移除，
     // 而且这条校验在 `security` 分派**之前**（用「坏 network + 坏 security」探出的顺序）。
     let net = ss
@@ -504,6 +503,9 @@ pub(crate) fn check_stream(
                 "{mask_prefix} > infra/conf: Failed to build Hysteria config. > infra/conf: {e}"
             )
         })?;
+    }
+    if let Some(fm) = ss.finalmask.as_ref() {
+        validate_finalmask(mask_prefix, fm)?;
     }
     Ok(())
 }
