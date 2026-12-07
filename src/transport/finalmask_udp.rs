@@ -1187,8 +1187,13 @@ impl AsyncUdpSocket for StandaloneSocket {
 
 // ------------------------------------------------- finalmask.udp.header-custom
 
-/// 官方 `header-custom` 的 UDP 侧两种形态。rxray 目前实现 `prefix`（每包加头）；
-/// `standalone`（先握手后裸传）只在配置期校验，运行期由 `layers_from_chain` 拒绝。
+/// 官方 `header-custom` 的 UDP 侧两种形态，rxray 两种都实现：
+/// - `prefix`：每包加头；
+/// - `standalone`：先用 `client` 序列发一个握手包、等对端用 `server` 序列应答，之后裸传。
+///
+/// 单测见 `standalone_server_answers_hello_and_passes_through` /
+/// `standalone_client_handshakes_then_sends_bare`；端到端见
+/// `testenv/e2e/hysteria_outbound.py` 的 `hc-standalone+salamander` 组合。
 pub struct HeaderCustomSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     cfg: Arc<crate::hdr_custom_conf::HdrCustomUdpCfg>,
