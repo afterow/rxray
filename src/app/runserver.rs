@@ -355,6 +355,7 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                         }
                     }
                 },
+                ss.quic_params.as_ref(),
             )
             .await
             .map_err(|e| format!("h3 serve {listen}: {e}"))?;
@@ -386,7 +387,9 @@ pub(crate) async fn run_server(cfg: &Config, ctx: std::sync::Arc<Ctx>) -> Result
                     log_proxy_serve_error(kind, None, &e);
                 }
             }
-        })
+        },
+        ss.quic_params.as_ref(),
+        )
         .await
         .map_err(|e| format!("h3 serve {listen}: {e}"))?;
         return Ok(());
