@@ -35,6 +35,7 @@ base64 = "0.22"
 hex = "0.4"
 socket2 = "0.6"
 libc = "0.2"
+time = { version = "0.3", features = ["std"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
 ring = "0.17"

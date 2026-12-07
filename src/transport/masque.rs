@@ -822,6 +822,12 @@ pub struct MasqueClientSettings {
     pub headers: HashMap<String, String>,
     /// 是否带 WARP（官方 `config.Warp != nil` 时走 Cloudflare 协议）。
     pub warp: bool,
+    /// WARP 客户端证书（私钥现算，见 `masque_warp`）。
+    pub warp_cert: Option<std::sync::Arc<crate::transport::masque_warp::WarpCert>>,
+    /// WARP 对端公钥 SPKI DER（钉扎用）。
+    pub warp_public_key: Option<Vec<u8>>,
+    /// `warp.address`：隧道本地地址（官方 `SetAssignedAddresses`）。
+    pub warp_address: Vec<String>,
     /// TLS SNI：`tlsSettings.serverName`，缺省回落到 `masqueSettings.host`。
     pub sni: Option<String>,
     /// 是否接受自签名证书，默认 `true`；`allowSelfSigned=false` 时必须有 pin 才放行。
@@ -965,6 +971,28 @@ impl MasqueClientSettings {
             out.quic = st.quic_params.clone();
             out.sockopt = st.sockopt.clone();
             if let Some(ms) = st.masque_settings.as_ref() {
+                if let Some(w) = ms.warp.as_ref() {
+                    // 官方 `useWarp`：私钥必须在造证书时就校验，失败即 `invalid WARP private key`。
+                    let cert = crate::transport::masque_warp::WarpCert::from_private_key(
+                        w.private_key.as_deref().unwrap_or_default(),
+                    )
+                    .map_err(|e| format!("MASQUE: {e}"))?;
+                    let public = crate::transport::masque_warp::parse_public_key(
+                        w.public_key.as_deref().unwrap_or_default(),
+                    )
+                    .map_err(|e| format!("MASQUE: invalid WARP publicKey > {e}"))?;
+                    out.warp = true;
+                    out.warp_cert = Some(std::sync::Arc::new(cert));
+                    out.warp_public_key = Some(public);
+                    out.warp_address = w.address.clone().unwrap_or_default();
+                    // 官方：warp 下 host/path 缺省分别回落到 WarpHost / WarpPath。
+                    if out.host.as_deref().map(|h| h.is_empty()).unwrap_or(true) {
+                        out.host = Some("cloudflareaccess.com".to_string());
+                    }
+                    if out.path.is_empty() || out.path == DEFAULT_PATH {
+                        out.path = "/".to_string();
+                    }
+                }
                 if let Some(v) = ms.allow_self_signed {
                     out.allow_self_signed = v;
                     // 关闭自签名放行时，必须能和某个 pin 对上，否则握手阶段必然失败。

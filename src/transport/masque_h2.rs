@@ -173,7 +173,30 @@ impl MasqueH2 {
         // 不能被「官方默认装系统根」的 policy 顶掉（否则自签名服务端永远握手失败）。
         let use_policy =
             !s.policy.is_empty() && (!s.allow_self_signed || s.policy.has_explicit_rules());
-        let tls = if !use_policy {
+        // WARP：客户端认证 + SPKI 钉扎（官方 h2 分支也走同一套 `useWarp`）。
+        let warp_signer = match s.warp_cert.as_deref() {
+            Some(w) => Some(w.signer().map_err(io::Error::other)?),
+            None => None,
+        };
+        let warp_auth = match (warp_signer.as_ref(), s.warp_cert.as_deref()) {
+            (Some(key), Some(w)) => Some(crate::tls13::ClientAuth {
+                cert_der: &w.cert_der,
+                key,
+                spki: s.warp_public_key.as_deref(),
+            }),
+            _ => None,
+        };
+        let tls = if let Some(auth) = warp_auth {
+            crate::tls13::connect_with_alpn_policy_auth(
+                tcp,
+                &sni,
+                None,
+                &s.policy,
+                vec!["h2".to_string()],
+                auth,
+            )
+            .await?
+        } else if !use_policy {
             crate::tls13::connect_with_alpn(
                 tcp,
                 &sni,
@@ -430,6 +453,8 @@ impl MasqueH2 {
             } else {
                 Some(1500)
             },
+            s.warp_cert.as_deref(),
+            s.warp_public_key.as_deref(),
         )?;
         let dest: std::net::SocketAddr = match format!("{}:{}", s.address, s.port).parse() {
             Ok(a) => a,
