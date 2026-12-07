@@ -480,6 +480,138 @@ impl OutUdp {
     }
 }
 
+/// wireguard/masque 隧道内层承载真实 IP 包，域名目标先解析成 IP（与
+/// `udpdirect.rs` 的 SOCKS UDP 隧道分支口径一致）；hysteria 直接把 `host:port`
+/// 字符串放进 UDPMessage，不需要本地解析。
+async fn resolve_tunnel_ips(host: &str, port: u16) -> io::Result<Vec<std::net::IpAddr>> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    let ips: Vec<std::net::IpAddr> = tokio::net::lookup_host(format!("{host}:{port}"))
+        .await?
+        .map(|a| a.ip())
+        .collect();
+    if ips.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("隧道出站无法解析目标 {host}:{port}"),
+        ));
+    }
+    Ok(ips)
+}
+
+/// 隧道型出站（wireguard/hysteria/masque）的服务端 UDP 数据面：把 `UdpVia`
+/// 接到各自的 `connect_udp`，用一对 unbounded mpsc 通道把「入站裸 payload」与
+/// 「出站回包」桥成 [`OutUdp`]。调用方 drop 发送侧后 `rx.recv()` 返回 None，
+/// 泵任务退出并关闭隧道，等价官方 dispatcher 的 UDP link 生命周期。
+pub(crate) async fn open_tunnel_udp(
+    tunnel: crate::UdpVia,
+    host: &str,
+    port: u16,
+    via_ip: Option<std::net::IpAddr>,
+) -> io::Result<OutUdp> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx_out, rx_out) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    match tunnel {
+        crate::UdpVia::Hysteria(ob) => {
+            // hysteria 出站：目标串直接进 QUIC datagram（官方 proxy/hysteria UDP）。
+            let addr = format!("{host}:{port}");
+            let mut udp = ob.connect_udp(&addr).await?;
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        maybe = rx.recv() => {
+                            let Some(data) = maybe else { break };
+                            if udp.send(&data).await.is_err() {
+                                break;
+                            }
+                        }
+                        r = udp.recv() => {
+                            match r {
+                                Ok(p) => {
+                                    if tx_out.send(p).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+                udp.close().await;
+            });
+        }
+        crate::UdpVia::Masque(ob) => {
+            // masque：内层是真实 IP 包，域名先解析成 IPv4，CONNECT-UDP 建会话。
+            let ip = resolve_tunnel_ips(host, port)
+                .await?
+                .into_iter()
+                .find(|i| i.is_ipv4())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("masque 出站未拿到 IPv4 目标 {host}"),
+                    )
+                })?;
+            let dst = std::net::SocketAddr::new(ip, port);
+            let mut udp = ob.connect_udp(dst, via_ip).await?;
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        maybe = rx.recv() => {
+                            let Some(data) = maybe else { break };
+                            if udp.send(&data).await.is_err() {
+                                break;
+                            }
+                        }
+                        p = udp.recv() => {
+                            let Some(p) = p else { break };
+                            if tx_out.send(p).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        crate::UdpVia::Wireguard(ob) => {
+            // wireguard：内层是真实 IP 包，按 sockopt.domainStrategy 收窄后挑 IP。
+            let ips = resolve_tunnel_ips(host, port).await?;
+            let ip = ob.pick_ip(&ips).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("wireguard 无法为 {host} 按 domainStrategy 选择 IP"),
+                )
+            })?;
+            let dst = std::net::SocketAddr::new(ip, port);
+            let mut udp = ob.connect_udp(dst).await?;
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        maybe = rx.recv() => {
+                            let Some(data) = maybe else { break };
+                            if udp.send(&data).await.is_err() {
+                                break;
+                            }
+                        }
+                        r = udp.recv() => {
+                            match r {
+                                Ok(p) => {
+                                    if tx_out.send(p).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+    Ok(OutUdp { tx, rx: rx_out })
+}
+
 /// 按出站配置打开一条到 `host:port` 的 UDP 通道（裸 payload，不含 SOCKS5 头）。
 ///
 /// 官方 hysteria 服务端把每个 datagram 交给 `dispatcher` 后的 outbound UDP 处理，
@@ -491,6 +623,12 @@ pub(crate) async fn open_udp_outbound(
     inbound_tag: &str,
     via: Option<std::net::IpAddr>,
 ) -> io::Result<OutUdp> {
+    // 隧道型出站（wireguard/hysteria/masque）：UdpRouter 把它们合成成带 `udp_via`
+    // 的 ProxyOut，这里优先走各自的 `connect_udp` 数据面（裸 payload，无 SOCKS 头），
+    // 而不是落到末尾的 vless 兜底。`inbound_tag` 仅用于日志，隧道泵不直接使用。
+    if let Some(tunnel) = p.udp_via.clone() {
+        return open_tunnel_udp(tunnel, host, port, via).await;
+    }
     // socks 出站承载 UDP 目标：官方 `proxy/socks/client.go` 对 UDP 自动切 `cmd=3`
     // （UDP ASSOCIATE），一条控制 TCP 对应一个目标，独立 UDP socket 双向泵。
     // 服务端路径（vless/vmess/trojan/mux 的 UDP）原先对 socks 出站直接 Drop。
