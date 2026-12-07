@@ -4,6 +4,7 @@
 // 运行期不一定全部从启动路径可达，故在此组级放行 `dead_code`。
 #![allow(dead_code)]
 
+pub(crate) mod browser_dialer;
 pub(crate) mod cert;
 pub(crate) mod finalmask_udp;
 pub(crate) mod fragment_stream;
