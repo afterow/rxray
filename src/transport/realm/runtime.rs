@@ -367,8 +367,9 @@ fn json_addresses(v: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `realm+http` 明文可用；`realm`（https）要求 `tlsConfig` 给出 pin/vcn
-/// （rxray 未实现系统根校验），在建连前就报错，避免跑到信令才失败。
+/// `realm+http` 明文可用；`realm`（https）与官方一致：`tlsConfig` 可省略
+/// （官方 `NewClient` 用 `http.DefaultClient`，即系统根 + SNI），
+/// 只有 tlsConfig 里的 pin/vcn 自身写错才在建连前报错。
 fn check_scheme(cfg: &RealmCfg) -> io::Result<()> {
     match cfg.scheme.as_str() {
         "http" => Ok(()),
@@ -796,14 +797,14 @@ mod tests {
     }
 
     #[test]
-    fn https_requires_pin() {
+    fn https_without_pin_uses_system_roots() {
         let cfg = cfg_json(serde_json::json!({
             "url": "realm://tok@127.0.0.1:9000/myid",
             "stunServers": ["127.0.0.1:3478"]
         }));
         assert_eq!(cfg.scheme, "https");
-        let err = check_scheme(&cfg).err().unwrap();
-        assert!(err.to_string().contains("pinnedPeerCertSha256"));
+        // 官方 `NewClient`：没有 tlsConfig 就用 http.DefaultClient（系统根 + SNI），合法。
+        assert!(check_scheme(&cfg).is_ok());
 
         // 带 pin 即放行（证书内容运行期才用，配置期只认 32 字节 hex）。
         let cfg = cfg_json(serde_json::json!({
