@@ -2855,8 +2855,21 @@ mod route_summary_once_tests {
 
     /// 构造一个最小 `Ctx`：`direct` / `member1` / `member2` 三个 freedom 出站，
     /// 路由由 `r` 决定。domainStrategy 保持 `AsIs`，避免触发 DNS 解析。
-    fn ctx_with_router(
+    ///
+    /// `pub(super)`：`wireguard_inbound_e2e_tests` 复用同一份最小 Ctx。
+    pub(super) fn ctx_with_router(
         r: std::sync::Arc<route::Router>,
+    ) -> std::sync::Arc<crate::app::router::Ctx> {
+        ctx_build(Some(r))
+    }
+
+    /// 没有 `routing` 段的最小 Ctx：全部流量交给第一条出站（`direct`）。
+    pub(super) fn ctx_direct() -> std::sync::Arc<crate::app::router::Ctx> {
+        ctx_build(None)
+    }
+
+    fn ctx_build(
+        r: Option<std::sync::Arc<route::Router>>,
     ) -> std::sync::Arc<crate::app::router::Ctx> {
         std::sync::Arc::new(crate::app::router::Ctx {
             proxies: vec![],
@@ -2869,7 +2882,7 @@ mod route_summary_once_tests {
             ],
             first_outbound: Some("direct".to_string()),
             default_tag: "direct".to_string(),
-            router: Some(r),
+            router: r,
             resolver: std::sync::Arc::new(net::dns::Resolver::new(vec![])),
             domain_strategy: "AsIs".to_string(),
             final_rules: net::finalrule::RuleSet::from_config(&[]),
@@ -3328,4 +3341,161 @@ fn vmess_inbound_user_pb_matches_official_account_shape() {
         "xray.proxy.vless.Account"
     );
     assert!(vusers[0]["account"].get("securitySettings").is_none());
+}
+
+#[cfg(test)]
+mod wireguard_inbound_e2e_tests {
+    use crate::*;
+
+    fn hex(k: &[u8; 32]) -> String {
+        k.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// 走真实 WireGuard 握手 + 加密内层 UDP 包，验证入站数据面（不是只有结构）：
+    ///
+    /// 客户端（`wireguard::Initiator`）→ 服务端（`wginbound`）→ L3 栈 → dispatcher
+    /// → 直连 UDP echo → 回包按 allowedIPs 选 peer 加密 → 客户端解出同样的负载。
+    #[tokio::test]
+    async fn wireguard_inbound_udp_roundtrip() {
+        use crate::wireguard as wg;
+
+        // 目标：本地 UDP echo（扮演客户端要访问的「公网」服务）。
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut b = vec![0u8; 2048];
+            while let Ok((n, from)) = echo.recv_from(&mut b).await {
+                if echo.send_to(&b[..n], from).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let server_sk = wg::generate_private();
+        let server_pub = wg::public_of(&server_sk);
+        let client_sk = wg::generate_private();
+        let client_pub = wg::public_of(&client_sk);
+        let psk = [9u8; 32];
+
+        // 入站配置：只允许内层源 10.0.0.2/32（回包也按这个网段选 peer）。
+        let settings: crate::config::InSettings = serde_json::from_value(serde_json::json!({
+            "secretKey": hex(&server_sk),
+            "mtu": 1420,
+            "peers": [{
+                "publicKey": hex(&client_pub),
+                "preSharedKey": hex(&psk),
+                "allowedIPs": ["10.0.0.2/32"]
+            }]
+        }))
+        .expect("settings");
+        let cfg = crate::app::wginbound::WgInboundCfg::from_settings(&settings).expect("wg cfg");
+
+        let ctx = super::route_summary_once_tests::ctx_direct();
+        let (_h, addr) = crate::app::wginbound::start(ctx, cfg, "127.0.0.1:0", "wg-in")
+            .await
+            .expect("wireguard inbound 起监听");
+
+        // 客户端侧：握手。
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut ini = wg::Initiator::new(client_sk, server_pub, Some(psk), 0x00c0_ffee);
+        let msg1 = ini.create_initiation();
+        sock.send_to(&msg1, addr).await.unwrap();
+        let mut resp = vec![0u8; 2048];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv(&mut resp))
+            .await
+            .expect("等服务端握手响应超时")
+            .expect("recv response");
+        let mut client_kp = ini.consume_response(&resp[..n]).expect("握手响应应可用");
+
+        // 内层：10.0.0.2:40000 → echo 服务，负载 "ping"。
+        let inner = crate::proto::l3stack::build_ipv4_udp(
+            std::net::Ipv4Addr::new(10, 0, 0, 2),
+            40000,
+            match echo_addr.ip() {
+                std::net::IpAddr::V4(v) => v,
+                _ => panic!("echo 必须是 v4"),
+            },
+            echo_addr.port(),
+            b"ping",
+        );
+        sock.send_to(&client_kp.seal(&inner), addr).await.unwrap();
+
+        // 回包：解出来应是与内层包对调的 UDP 报文，负载一致。
+        let mut enc = vec![0u8; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "等不到内层回包");
+            let n = match tokio::time::timeout(left, sock.recv(&mut enc)).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => panic!("recv: {e}"),
+                Err(_) => continue,
+            };
+            let Some((_, plain)) = client_kp.open(&enc[..n]) else {
+                continue; // 可能是服务端保活包
+            };
+            assert!(plain.len() >= 28, "回包太短: {}", plain.len());
+            assert_eq!(plain[0] >> 4, 4, "内层回包应是 IPv4");
+            let ihl = ((plain[0] & 0x0f) as usize) << 2;
+            assert_eq!(
+                &plain[12..16],
+                &[127, 0, 0, 1],
+                "回包源应是客户端访问的目标地址（echo 服务）"
+            );
+            assert_eq!(&plain[16..20], &[10, 0, 0, 2], "回包目的应是内层客户端地址");
+            assert_eq!(
+                u16::from_be_bytes([plain[ihl + 2], plain[ihl + 3]]),
+                40000,
+                "回包目的端口应是客户端内层源端口"
+            );
+            assert_eq!(&plain[ihl + 8..], b"ping", "负载应原样回环");
+            break;
+        }
+    }
+
+    /// 源地址不在 allowedIPs 里的内层包必须丢弃（不能被当成代理请求）。
+    #[tokio::test]
+    async fn wireguard_inbound_drops_foreign_source() {
+        use crate::wireguard as wg;
+
+        let server_sk = wg::generate_private();
+        let server_pub = wg::public_of(&server_sk);
+        let client_sk = wg::generate_private();
+        let client_pub = wg::public_of(&client_sk);
+
+        let settings: crate::config::InSettings = serde_json::from_value(serde_json::json!({
+            "secretKey": hex(&server_sk),
+            "peers": [{ "publicKey": hex(&client_pub), "allowedIPs": ["10.0.0.2/32"] }]
+        }))
+        .expect("settings");
+        let cfg = crate::app::wginbound::WgInboundCfg::from_settings(&settings).expect("wg cfg");
+
+        let ctx = super::route_summary_once_tests::ctx_direct();
+        let (_h, addr) = crate::app::wginbound::start(ctx, cfg, "127.0.0.1:0", "wg-in")
+            .await
+            .expect("wireguard inbound 起监听");
+
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut ini = wg::Initiator::new(client_sk, server_pub, None, 0x0abc_def1);
+        sock.send_to(&ini.create_initiation(), addr).await.unwrap();
+        let mut resp = vec![0u8; 2048];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv(&mut resp))
+            .await
+            .expect("握手超时")
+            .expect("recv");
+        let mut kp = ini.consume_response(&resp[..n]).expect("握手响应");
+
+        // 源 10.0.0.9 不在 allowedIPs（只放 10.0.0.2）→ 应无回包。
+        let inner = crate::proto::l3stack::build_ipv4_udp(
+            std::net::Ipv4Addr::new(10, 0, 0, 9),
+            40001,
+            std::net::Ipv4Addr::new(127, 0, 0, 1),
+            9,
+            b"nope",
+        );
+        sock.send_to(&kp.seal(&inner), addr).await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let got = tokio::time::timeout(std::time::Duration::from_millis(600), sock.recv(&mut buf)).await;
+        assert!(got.is_err(), "越权源地址不应触发任何回包");
+    }
 }
