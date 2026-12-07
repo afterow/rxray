@@ -283,7 +283,11 @@ impl MasqueH2 {
             .body(())
             .map_err(|e| io::Error::other(format!("masque/h2: bad request: {e}")))?;
         req.extensions_mut()
-            .insert(h2::ext::Protocol::from_static("connect-ip"));
+            .insert(h2::ext::Protocol::from_static(if s.warp {
+                "cf-connect-ip"
+            } else {
+                "connect-ip"
+            }));
         for (k, v) in &s.headers {
             if k.eq_ignore_ascii_case("authorization") {
                 req.headers_mut().insert(
@@ -309,18 +313,21 @@ impl MasqueH2 {
         }
         let mut body = resp.into_body();
 
-        // 申请地址：官方固定申请 0.0.0.0/32 与 ::/128。
-        let reqs = masque::default_address_requests();
-        // encode_address_request 返回的已经是完整 capsule（type+len+payload），
-        // 这里绝不能再套一层 encode_capsule，否则官方会把内层长度字节当成 ipVersion。
-        let cap = masque::encode_address_request(&reqs);
-        debug_assert_eq!(
-            cap[0], 2,
-            "ADDRESS_REQUEST capsule type must lead the buffer"
-        );
-        uplink
-            .send_data(Bytes::from(cap), false)
-            .map_err(|e| io::Error::other(format!("masque/h2: address request: {e}")))?;
+        // warp：官方 `SetAssignedAddresses` 直接用配置里的地址，不申请；否则申请 0.0.0.0/32 与 ::/128。
+        let local = Arc::new(Mutex::new(warp_local_prefixes(s)));
+        if !s.warp {
+            let reqs = masque::default_address_requests();
+            // encode_address_request 返回的已经是完整 capsule（type+len+payload），
+            // 这里绝不能再套一层 encode_capsule，否则官方会把内层长度字节当成 ipVersion。
+            let cap = masque::encode_address_request(&reqs);
+            debug_assert_eq!(
+                cap[0], 2,
+                "ADDRESS_REQUEST capsule type must lead the buffer"
+            );
+            uplink
+                .send_data(Bytes::from(cap), false)
+                .map_err(|e| io::Error::other(format!("masque/h2: address request: {e}")))?;
+        }
 
         // 上行：channel → 写任务（独占 SendStream）。
         let (up_tx, mut up_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -332,7 +339,6 @@ impl MasqueH2 {
             }
         });
 
-        let local = Arc::new(Mutex::new(Vec::<IpPrefix>::new()));
         let routes = Arc::new(Mutex::new(Vec::<masque::IpRoute>::new()));
         let (down_tx, down) = mpsc::unbounded_channel();
         let local_r = Arc::clone(&local);
@@ -474,8 +480,22 @@ impl MasqueH2 {
         // 没有 udp 链时仍走原生 `Endpoint::client`：真 socket 才能做 DPLPMTUD，
         // 换成 `AsyncUdpSocket` 包装后 quinn 探不到 MTU，会退到 1280 让隧道包长不足。
         let custom = !s.udp_layers.is_empty() || s.sockopt_active() || via.is_some();
+        let mut econf = quinn::EndpointConfig::default();
+        if s.warp {
+            // 官方 `tr.ConnectionIDLength = 20`（QuicParams 之外的 Cloudflare 要求）。
+            econf.cid_generator(|| {
+                Box::new(quinn_proto::RandomConnectionIdGenerator::new(20))
+                    as Box<dyn quinn::ConnectionIdGenerator>
+            });
+        }
         let mut ep = if !custom {
-            quinn::Endpoint::client(bind)?
+            let sock = std::net::UdpSocket::bind(bind)?;
+            // IPv6 通配时尽量放开双栈（与 `Endpoint::client` 同语义，失败不影响使用）。
+            #[cfg(all(unix, not(target_os = "linux")))]
+            if bind.is_ipv6() {
+                let _ = sock.set_only_v6(false);
+            }
+            quinn::Endpoint::new(econf, None, sock, std::sync::Arc::new(quinn::TokioRuntime))?
         } else {
             let raw: std::sync::Arc<dyn quinn::AsyncUdpSocket> =
                 crate::finalmask_udp::PlainUdpSocket::bind_with_opts_via(
@@ -499,7 +519,7 @@ impl MasqueH2 {
                 .await
                 .map_err(|e| io::Error::other(format!("masque/h3: finalmask: {e}")))?;
             quinn::Endpoint::new_with_abstract_socket(
-                quinn::EndpointConfig::default(),
+                econf,
                 None,
                 raw,
                 std::sync::Arc::new(quinn::TokioRuntime),
@@ -522,6 +542,11 @@ impl MasqueH2 {
         put_varint(&mut settings, 1);
         put_varint(&mut settings, SETTINGS_H3_DATAGRAM);
         put_varint(&mut settings, 1);
+        if s.warp {
+            // 官方 `h3.AdditionalSettings{connectip.SettingDatagramDraft00: 1}`。
+            put_varint(&mut settings, SETTING_DATAGRAM_DRAFT00);
+            put_varint(&mut settings, 1);
+        }
         let mut ctrl_frame = Vec::new();
         put_varint(&mut ctrl_frame, STREAM_TYPE_CONTROL);
         put_varint(&mut ctrl_frame, FRAME_SETTINGS);
@@ -580,22 +605,24 @@ impl MasqueH2 {
             )));
         }
 
-        // 申请地址：官方固定申请 0.0.0.0/32 与 ::/128。
-        let cap = masque::encode_address_request(&masque::default_address_requests());
-        let mut frame = Vec::new();
-        put_varint(&mut frame, FRAME_DATA);
-        put_varint(&mut frame, cap.len() as u64);
-        frame.extend_from_slice(&cap);
-        send.write_all(&frame)
-            .await
-            .map_err(|e| io::Error::other(format!("masque/h3: address request: {e}")))?;
+        // warp：本地地址直接用配置（官方 `SetAssignedAddresses`）；否则申请 0.0.0.0/32 与 ::/128。
+        let local = Arc::new(Mutex::new(warp_local_prefixes(s)));
+        if !s.warp {
+            let cap = masque::encode_address_request(&masque::default_address_requests());
+            let mut frame = Vec::new();
+            put_varint(&mut frame, FRAME_DATA);
+            put_varint(&mut frame, cap.len() as u64);
+            frame.extend_from_slice(&cap);
+            send.write_all(&frame)
+                .await
+                .map_err(|e| io::Error::other(format!("masque/h3: address request: {e}")))?;
+        }
 
         let ctx = send.id().index() / 4;
         let max_datagram = conn.max_datagram_size().ok_or_else(|| {
             io::Error::other("the tunnel can only carry 0-byte packets, less than 1280")
         })?;
         let max_packet = h3_max_packet_size(max_datagram, ctx)?;
-        let local = Arc::new(Mutex::new(Vec::<IpPrefix>::new()));
         let routes = Arc::new(Mutex::new(Vec::<masque::IpRoute>::new()));
         let (down_tx, down) = mpsc::unbounded_channel::<Vec<u8>>();
         let mut tasks = Vec::new();
@@ -1686,6 +1713,24 @@ mod tests {
     }
 }
 
+/// `warp.address`（如 `172.16.0.2/32`）→ `IpPrefix`；配置期已校验过，这里解析失败只当没有。
+fn warp_address_prefix(text: &str) -> Option<IpPrefix> {
+    let (ip, bits) = text.split_once('/')?;
+    let octets: Vec<u8> = match ip.parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+        std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    IpPrefix::new(octets, bits.parse().ok()?).ok()
+}
+
+/// warp 的本地地址来自配置（官方 `SetAssignedAddresses`），不再向服务端申请。
+fn warp_local_prefixes(s: &MasqueClientSettings) -> Vec<IpPrefix> {
+    s.warp_address
+        .iter()
+        .filter_map(|a| warp_address_prefix(a))
+        .collect()
+}
+
 /// extended CONNECT 的请求头：`:path`/`:scheme`/`:authority` 三者 quic-go 服务端都要求非空，
 /// 额外头一律转小写（官方 h2 分支同样 `strings.ToLower`，大写字段名会被判 MESSAGE_ERROR）。
 fn h3_request_fields(
@@ -1697,7 +1742,14 @@ fn h3_request_fields(
         crate::h3_qpack::HeaderField::new(":authority", authority.as_bytes().to_vec()),
         crate::h3_qpack::HeaderField::new(":path", s.path.as_bytes().to_vec()),
         crate::h3_qpack::HeaderField::new(":scheme", b"https".to_vec()),
-        crate::h3_qpack::HeaderField::new(":protocol", b"connect-ip".to_vec()),
+        crate::h3_qpack::HeaderField::new(
+            ":protocol",
+            if s.warp {
+                b"cf-connect-ip".to_vec()
+            } else {
+                b"connect-ip".to_vec()
+            },
+        ),
         crate::h3_qpack::HeaderField::new("capsule-protocol", b"?1".to_vec()),
         crate::h3_qpack::HeaderField::new("user-agent", b"Go-http-client/3.0".to_vec()),
     ];
@@ -1744,6 +1796,8 @@ const FRAME_HEADERS: u64 = 0x1;
 const FRAME_SETTINGS: u64 = 0x4;
 const SETTINGS_ENABLE_CONNECT_PROTOCOL: u64 = 0x8;
 const SETTINGS_H3_DATAGRAM: u64 = 0x33;
+/// Cloudflare CONNECT-IP 的 draft-00 datagram 设置项（官方 `SettingDatagramDraft00 = 0x276`）。
+const SETTING_DATAGRAM_DRAFT00: u64 = 0x276;
 
 /// 读一个 h3 帧（帧头与载荷都是 varint 长度），未读满时继续读流。
 async fn read_h3_frame(
@@ -1837,6 +1891,45 @@ mod h3_client_tests {
             keep_alive: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn warp_address_prefix_parses_v4_and_v6() {
+        let p4 = warp_address_prefix("172.16.0.2/32").expect("v4");
+        assert_eq!(p4.ip, vec![172, 16, 0, 2]);
+        assert_eq!(p4.bits, 32);
+        let p6 = warp_address_prefix("2606:4700:110:8a36::2/128").expect("v6");
+        assert_eq!(p6.bits, 128);
+        assert_eq!(p6.ip.len(), 16);
+        assert!(warp_address_prefix("bogus/32").is_none());
+    }
+
+    #[test]
+    fn warp_local_prefixes_seed_from_config() {
+        let mut cs = client_settings(1);
+        assert!(warp_local_prefixes(&cs).is_empty());
+        cs.warp = true;
+        cs.warp_address = vec!["172.16.0.2/32".into(), "2606:4700:110:8a36::2/128".into()];
+        let seeded = warp_local_prefixes(&cs);
+        assert_eq!(seeded.len(), 2);
+        assert_eq!(seeded[0].ip, vec![172, 16, 0, 2]);
+    }
+
+    #[test]
+    fn h3_request_fields_use_cf_protocol_only_for_warp() {
+        let mut cs = client_settings(443);
+        let plain = h3_request_fields(&cs, "cloudflareaccess.com");
+        let proto = |fields: &[crate::h3_qpack::HeaderField]| {
+            fields
+                .iter()
+                .find(|f| f.name.as_ref() == b":protocol")
+                .map(|f| f.value.clone())
+                .unwrap()
+        };
+        assert_eq!(proto(&plain), b"connect-ip".to_vec());
+        cs.warp = true;
+        let warp = h3_request_fields(&cs, "cloudflareaccess.com");
+        assert_eq!(proto(&warp), b"cf-connect-ip".to_vec());
     }
 
     fn udp_packet(dst: std::net::Ipv4Addr, dport: u16, sport: u16, payload: &[u8]) -> Vec<u8> {
