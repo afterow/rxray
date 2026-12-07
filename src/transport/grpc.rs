@@ -91,7 +91,12 @@ fn trailers_ok() -> HeaderMap {
     trailers
 }
 
-pub async fn connect<S>(stream: S, authority: &str, service: &str) -> io::Result<XhttpStream>
+pub async fn connect<S>(
+    stream: S,
+    authority: &str,
+    service: &str,
+    user_agent: Option<&str>,
+) -> io::Result<XhttpStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -101,10 +106,14 @@ where
         .map_err(|e| io::Error::other(format!("grpc: handshake: {e}")))?;
 
     let uri = format!("https://{}/{}/Tun", authority, service);
-    let req = Request::builder()
+    let mut builder = Request::builder()
         .method("POST")
         .uri(uri)
-        .header("content-type", "application/grpc")
+        .header("content-type", "application/grpc");
+    if let Some(ua) = user_agent {
+        builder = builder.header("user-agent", ua);
+    }
+    let req = builder
         .header("te", "trailers")
         .header("grpc-accept-encoding", "identity")
         .body(())
