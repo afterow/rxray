@@ -137,6 +137,9 @@ pub fn start(
     let nat = Arc::new(Mutex::new(NatTable::default()));
     let core = Arc::new(Mutex::new(Core::new(&opts, nat.clone())));
     let mtu = opts.mtu.clamp(576, 65535);
+    // 后台任务里也要改写回包源地址；`nat` 还要留在 `InboundStack` 里给入站用，
+    // 所以单独克隆一个句柄进去。
+    let task_nat = nat.clone();
 
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(5));
@@ -144,7 +147,7 @@ pub fn start(
             tokio::select! {
                 _ = tick.tick() => {}
                 pkt = in_rx.recv() => {
-                    let Some(mut pkt) = pkt else { break };
+                    let Some(pkt) = pkt else { break };
                     handle_incoming(&core, pkt, &on_tcp, &on_udp, &reply, mtu);
                     // 一次唤醒里把已到的包都处理掉，避免每包一次 select。
                     while let Ok(pkt) = in_rx.try_recv() {
@@ -161,7 +164,7 @@ pub fn start(
                 let wakers = c.take_wakers();
                 let mut out: Vec<Vec<u8>> = c.dev.tx.drain(..).collect();
                 for pkt in out.iter_mut() {
-                    rewrite_source(pkt, &nat);
+                    rewrite_source(pkt, &task_nat);
                 }
                 (out, wakers)
             };
@@ -939,7 +942,7 @@ fn icmp_reply(pkt: &[u8], mtu: usize) -> Option<Vec<u8>> {
                 let copy = (total - ihl).min(8);
                 out[48..48 + copy].copy_from_slice(&pkt[ihl..ihl + copy]);
             }
-            out[22..24] = [0, 0];
+            out[22..24].copy_from_slice(&[0, 0]);
             let csum = inet_csum(&out[20..]);
             out[22..24].copy_from_slice(&csum.to_be_bytes());
             Some(out)
@@ -976,7 +979,7 @@ fn icmp_reply(pkt: &[u8], mtu: usize) -> Option<Vec<u8>> {
                 let copy = (total - 40).min(8);
                 out[88..88 + copy].copy_from_slice(&pkt[40..40 + copy]);
             }
-            out[42..44] = [0, 0];
+            out[42..44].copy_from_slice(&[0, 0]);
             // ICMPv6 校验和带伪首部。
             let mut buf = Vec::with_capacity(40 + out_icmp_len);
             buf.extend_from_slice(&out[8..24]);
