@@ -468,6 +468,17 @@ impl Responder {
         Some(self.peer_index)
     }
 
+    /// 服务端多 peer 场景：`consume_initiation` 还原出对端静态公钥后，
+    /// 再按该公钥查到的 peer 配置回填 PSK（`create_response` 会用到）。
+    pub fn set_psk(&mut self, psk: [u8; 32]) {
+        self.psk = psk;
+    }
+
+    /// `consume_initiation` 成功后还原出的对端静态公钥，用于查 peer 配置。
+    pub fn peer_static(&self) -> [u8; 32] {
+        self.peer_static
+    }
+
     pub fn create_response(&mut self) -> Vec<u8> {
         self.eph_sk = generate_private();
         self.eph_pub = public_of(&self.eph_sk);
