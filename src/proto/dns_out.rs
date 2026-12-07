@@ -212,10 +212,13 @@ const LOCAL_TTL: u32 = 60;
 
 impl DnsOutbound {
     /// 官方 `Handler.Init` + `Process` 里确定 `dest` 的那一段。
-    pub async fn route(&self, host: &str, port: u16) -> io::Result<Route> {
+    pub async fn route(&self, host: &str, port: u16, src_tcp: bool) -> io::Result<Route> {
+        // 官方 `Process`：`dest.Network` 来自 `ob.Target`（客户端请求的目标），
+        // 也就是上游网络跟随来源；`rewriteServer.network` 才会覆盖。
         let tcp = match self.network.as_deref() {
             Some("tcp") => true,
-            Some("udp") | None => false,
+            Some("udp") => false,
+            None => src_tcp,
             Some(other) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -348,27 +351,50 @@ async fn write_framed<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, msg: &[u8]) -
     w.write_all(msg).await
 }
 
-/// 上游一问一答。`route.tcp` 时用 TCP（2 字节长度前缀），否则 UDP。
-async fn roundtrip(route: &Route, msg: &[u8]) -> io::Result<Vec<u8>> {
-    if route.tcp {
-        let mut s = tokio::net::TcpStream::connect(&route.addr).await?;
-        write_framed(&mut s, msg).await?;
-        match read_framed(&mut s).await? {
-            Some(r) => Ok(r),
-            None => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "dns upstream closed",
-            )),
+/// 上游连接。官方 `proxy/dns` 的 `Process` 只 dial 一次 `conn`，之后
+/// `request()` 循环在一问一答里复用它（UDP 是同一个 socket，TCP 是同一条流），
+/// 直到会话结束才关。
+enum Upstream {
+    Tcp(tokio::net::TcpStream),
+    Udp(tokio::net::UdpSocket),
+}
+
+impl Upstream {
+    async fn connect(route: &Route) -> io::Result<Self> {
+        if route.tcp {
+            Ok(Self::Tcp(
+                tokio::net::TcpStream::connect(&route.addr).await?,
+            ))
+        } else {
+            let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            s.connect(&route.addr).await?;
+            Ok(Self::Udp(s))
         }
-    } else {
-        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        s.connect(&route.addr).await?;
-        s.send(msg).await?;
-        let mut buf = vec![0u8; 4096];
-        let n = tokio::time::timeout(Duration::from_secs(5), s.recv(&mut buf))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))??;
-        Ok(buf[..n].to_vec())
+    }
+
+    async fn exchange(&mut self, msg: &[u8]) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Tcp(s) => {
+                write_framed(s, msg).await?;
+                match read_framed(s).await? {
+                    Some(r) => Ok(r),
+                    None => Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "dns upstream closed",
+                    )),
+                }
+            }
+            Self::Udp(s) => {
+                s.send(msg).await?;
+                let mut buf = vec![0u8; 4096];
+                let n = tokio::time::timeout(Duration::from_secs(5), s.recv(&mut buf))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out")
+                    })??;
+                Ok(buf[..n].to_vec())
+            }
+        }
     }
 }
 
@@ -383,6 +409,8 @@ pub async fn serve_tcp<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    // 官方 `Process` 只 dial 一次上游，整个会话复用这条连接。
+    let mut upstream: Option<Upstream> = None;
     loop {
         let Some(msg) = read_framed(client).await? else {
             return Ok(());
@@ -401,10 +429,29 @@ where
             }
             Verdict::Drop => continue,
             Verdict::Stop => return Ok(()),
-            Verdict::Forward => match roundtrip(&route, &msg).await {
-                Ok(resp) => write_framed(client, &resp).await?,
-                Err(e) => eprintln!("rxray: dns outbound upstream: {e}"),
-            },
+            Verdict::Forward => {
+                if upstream.is_none() {
+                    upstream = match Upstream::connect(&route).await {
+                        Ok(u) => Some(u),
+                        Err(e) => {
+                            eprintln!("rxray: dns outbound upstream: {e}");
+                            None
+                        }
+                    };
+                }
+                let resp = match upstream.as_mut() {
+                    Some(u) => u.exchange(&msg).await,
+                    None => Err(io::Error::other("dns upstream unavailable")),
+                };
+                match resp {
+                    Ok(resp) => write_framed(client, &resp).await?,
+                    Err(e) => {
+                        eprintln!("rxray: dns outbound upstream: {e}");
+                        // 上游坏了就丢掉，下一条报文重新 dial（官方此时是结束会话）。
+                        upstream = None;
+                    }
+                }
+            }
         }
     }
 }
@@ -437,7 +484,7 @@ pub async fn serve_udp(
             let _ = relay.send_to(&framed, p).await;
         }
     };
-    let mut up_udp: Option<Arc<tokio::net::UdpSocket>> = None;
+    let mut upstream: Option<Upstream> = None;
     loop {
         let idle = tokio::time::sleep(out.timeout);
         tokio::select! {
@@ -450,32 +497,20 @@ pub async fn serve_udp(
                     Verdict::Drop => {}
                     Verdict::Stop => return,
                     Verdict::Forward => {
-                        let resp = if route.tcp {
-                            roundtrip(&route, &msg).await
-                        } else {
-                            if up_udp.is_none() {
-                                if let Ok(s) = tokio::net::UdpSocket::bind("127.0.0.1:0").await {
-                                    if s.connect(&route.addr).await.is_ok() {
-                                        up_udp = Some(Arc::new(s));
-                                    }
-                                }
-                            }
-                            match up_udp.as_ref() {
-                                Some(s) => {
-                                    let _ = s.send(&msg).await;
-                                    let mut buf = vec![0u8; 4096];
-                                    match tokio::time::timeout(Duration::from_secs(5), s.recv(&mut buf)).await {
-                                        Ok(Ok(n)) => Ok(buf[..n].to_vec()),
-                                        Ok(Err(e)) => Err(e),
-                                        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out")),
-                                    }
-                                }
-                                None => Err(io::Error::other("dns upstream unavailable")),
-                            }
+                        // 与 TCP 来源一致：整条会话复用一条上游连接。
+                        if upstream.is_none() {
+                            upstream = Upstream::connect(&route).await.ok();
+                        }
+                        let resp = match upstream.as_mut() {
+                            Some(u) => u.exchange(&msg).await,
+                            None => Err(io::Error::other("dns upstream unavailable")),
                         };
                         match resp {
                             Ok(resp) => reply(resp).await,
-                            Err(e) => eprintln!("rxray: dns outbound upstream: {e}"),
+                            Err(e) => {
+                                eprintln!("rxray: dns outbound upstream: {e}");
+                                upstream = None;
+                            }
                         }
                     }
                 }
